@@ -46,6 +46,7 @@ defmodule Tightbeam.Productions.BubbleSweeper do
       failures: %{},
       retries: %{},
       advance_retry: nil,
+      row_retry_at: %{},
       boot_attempt: 0
     }
 
@@ -86,8 +87,7 @@ defmodule Tightbeam.Productions.BubbleSweeper do
       :ok ->
         state
         |> clear_retry(seq)
-        |> Map.update!(:recognized, &MapSet.put(&1, seq))
-        |> Map.update!(:failures, &Map.delete(&1, seq))
+        |> settle_row(seq)
         |> advance_cursor_or_defer()
 
       {:error, %DB.Overloaded{}} ->
@@ -101,8 +101,7 @@ defmodule Tightbeam.Productions.BubbleSweeper do
 
           state
           |> clear_retry(seq)
-          |> Map.update!(:recognized, &MapSet.put(&1, seq))
-          |> Map.update!(:failures, &Map.delete(&1, seq))
+          |> settle_row(seq)
           |> advance_cursor_or_defer()
         else
           retry_later(%{state | failures: Map.put(state.failures, seq, failures)}, seq)
@@ -168,36 +167,47 @@ defmodule Tightbeam.Productions.BubbleSweeper do
   # The boot sweep pages through the backlog until a page comes back short,
   # and a refused page is retried with backoff: there is no periodic pass.
   def handle_info(:boot_sweep, state) do
-    case DB.background_pass(fn -> sweep_pass(state) end, :deferred) do
+    case DB.background_pass(fn -> sweep_pass(state, true) end, :deferred) do
       :deferred ->
         attempt = state.boot_attempt
         Process.send_after(self(), :boot_sweep, min(1_000 * Integer.pow(2, attempt), 30_000))
         {:noreply, %{state | boot_attempt: attempt + 1}}
 
-      {count, state} ->
-        unfinished? = state.page_full or count < state.page_rows
+      {_count, state} ->
+        # Recognition is kept even when the cursor advance is refused; that
+        # advance is retried on its own.
+        state = advance_cursor_or_defer(%{state | boot_attempt: 0})
 
         cond do
-          # A full page that made progress: take the next page now.
-          state.page_full and count > 0 ->
+          # A full page: take the next one now. Rows waiting out their own
+          # backoff are left out of it, so healthy work keeps moving.
+          state.page_full ->
             send(self(), :boot_sweep)
-            {:noreply, %{state | boot_attempt: 0}}
+            {:noreply, state}
 
-          # Rows that failed or were refused, or no progress: retry with backoff.
-          unfinished? ->
-            attempt = state.boot_attempt
-            Process.send_after(self(), :boot_sweep, min(1_000 * Integer.pow(2, attempt), 30_000))
-            {:noreply, %{state | boot_attempt: attempt + 1}}
+          # A short page with rows still owed: come back when the first is due.
+          map_size(Map.get(state, :row_retry_at, %{})) > 0 ->
+            due = state.row_retry_at |> Map.values() |> Enum.min()
+            delay = max(due - System.system_time(:millisecond), 0)
+            Process.send_after(self(), :boot_sweep, delay)
+            {:noreply, state}
 
           true ->
-            {:noreply, %{state | boot_attempt: 0}}
+            {:noreply, state}
         end
     end
   end
 
-  defp sweep(state), do: DB.background_pass(fn -> sweep_pass(state) end, {0, state})
+  # The explicit sweep (the test seam) takes every unrecognized row; only the
+  # boot sweep honours each row's own backoff.
+  defp sweep(state) do
+    case DB.background_pass(fn -> sweep_pass(state, false) end, :deferred) do
+      :deferred -> {0, state}
+      {count, state} -> {count, advance_cursor_or_defer(state)}
+    end
+  end
 
-  defp sweep_pass(state) do
+  defp sweep_pass(state, honor_backoff?) do
     cursor = read_cursor(state.db)
 
     {:ok, rows} =
@@ -209,37 +219,27 @@ defmodule Tightbeam.Productions.BubbleSweeper do
           AND seq NOT IN (SELECT value FROM json_each(?3))
         ORDER BY seq LIMIT ?2
         """,
-        [cursor, @batch, JSON.encode!(MapSet.to_list(state.recognized))]
+        [cursor, @batch, JSON.encode!(excluded(state, honor_backoff?))]
       )
 
     {count, state} =
       Enum.reduce(rows, {0, state}, fn [seq, _ended_at], {count, state} ->
         case recognize_one(state.db, seq) do
           :ok ->
-            {count + 1,
-             %{
-               state
-               | recognized: MapSet.put(state.recognized, seq),
-                 failures: Map.delete(state.failures, seq)
-             }}
+            {count + 1, settle_row(state, seq)}
 
           {:error, %DB.Overloaded{}} ->
-            {count, state}
+            {count, delay_row(state, seq, 0)}
 
           _ ->
             failures = Map.get(state.failures, seq, 0) + 1
 
             if failures >= 5 do
               Logger.error("bubble recognition skipping turn #{seq} after #{failures} failures")
-
-              {count,
-               %{
-                 state
-                 | recognized: MapSet.put(state.recognized, seq),
-                   failures: Map.delete(state.failures, seq)
-               }}
+              {count, settle_row(state, seq)}
             else
-              {count, %{state | failures: Map.put(state.failures, seq, failures)}}
+              state = %{state | failures: Map.put(state.failures, seq, failures)}
+              {count, delay_row(state, seq, failures)}
             end
         end
       end)
@@ -247,25 +247,36 @@ defmodule Tightbeam.Productions.BubbleSweeper do
     state =
       state |> Map.put(:page_full, length(rows) == @batch) |> Map.put(:page_rows, length(rows))
 
-    {count, advance_cursor(state)}
+    {count, state}
+  end
+
+  # Recognized rows, and rows still waiting out their own backoff.
+  defp excluded(state, false), do: MapSet.to_list(state.recognized)
+
+  defp excluded(state, true) do
+    now = System.system_time(:millisecond)
+    waiting = for {seq, due} <- Map.get(state, :row_retry_at, %{}), due > now, do: seq
+    MapSet.to_list(state.recognized) ++ waiting
+  end
+
+  defp settle_row(state, seq) do
+    state
+    |> Map.update!(:recognized, &MapSet.put(&1, seq))
+    |> Map.update!(:failures, &Map.delete(&1, seq))
+    |> Map.update(:row_retry_at, %{}, &Map.delete(&1, seq))
+  end
+
+  # A failed row waits 1 s, doubling per counted failure to at most 30 s; an
+  # overload (not counted) waits 1 s.
+  defp delay_row(state, seq, failures) do
+    delay = min(1_000 * Integer.pow(2, max(failures - 1, 0)), 30_000)
+    due = System.system_time(:millisecond) + delay
+    Map.update(state, :row_retry_at, %{seq => due}, &Map.put(&1, seq, due))
   end
 
   defp advance_cursor(state) do
     cursor = read_cursor(state.db)
-
-    {:ok, rows} =
-      DB.query(
-        state.db,
-        "SELECT seq, endedAt IS NOT NULL FROM turns WHERE seq>?1 ORDER BY seq LIMIT ?2",
-        [cursor, @batch]
-      )
-
-    prefix =
-      Enum.take_while(rows, fn [seq, ended] ->
-        ended == 1 and MapSet.member?(state.recognized, seq)
-      end)
-
-    last = if prefix == [], do: cursor, else: prefix |> List.last() |> hd()
+    last = contiguous_end(state, cursor)
 
     if last > cursor do
       {:ok, _} =
@@ -279,6 +290,28 @@ defmodule Tightbeam.Productions.BubbleSweeper do
     # A completed advance settles any owed cursor retry.
     %{state | recognized: MapSet.reject(state.recognized, &(&1 <= last))}
     |> Map.put(:advance_retry, nil)
+  end
+
+  # The end of the recognized terminal prefix after `from`, read a window at a
+  # time until a gap or the end of the turns.
+  defp contiguous_end(state, from) do
+    {:ok, rows} =
+      DB.query(
+        state.db,
+        "SELECT seq, endedAt IS NOT NULL FROM turns WHERE seq>?1 ORDER BY seq LIMIT ?2",
+        [from, @batch]
+      )
+
+    prefix =
+      Enum.take_while(rows, fn [seq, ended] ->
+        ended == 1 and MapSet.member?(state.recognized, seq)
+      end)
+
+    cond do
+      prefix == [] -> from
+      length(prefix) == @batch -> contiguous_end(state, prefix |> List.last() |> hd())
+      true -> prefix |> List.last() |> hd()
+    end
   end
 
   # An aggregated outcome is an overload only when each of its parts either

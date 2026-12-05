@@ -100,6 +100,47 @@ defmodule Tightbeam.Productions.BubbleTest do
     def handle_call(request, _from, state), do: {:reply, GenServer.call(state.db, request), state}
   end
 
+  # Counts the bubble's turn-context read per turn, fails the first read of
+  # one chosen turn with a genuine error, and can refuse the cursor advance.
+  defmodule BubbleRowProbe do
+    use GenServer
+    def start_link({db, fail_seq}), do: GenServer.start_link(__MODULE__, {db, fail_seq})
+
+    def init({db, fail_seq}),
+      do: {:ok, %{db: db, fail_seq: fail_seq, reads: %{}, refuse_advance: false}}
+
+    def handle_call(:reads, _from, state), do: {:reply, state.reads, state}
+
+    def handle_call({:refuse_advance, on}, _from, state),
+      do: {:reply, :ok, %{state | refuse_advance: on}}
+
+    def handle_call({:query, sql, params} = request, _from, state) do
+      cond do
+        String.contains?(sql, "FROM turns AS t JOIN sessions AS s") ->
+          [seq] = params
+          stamps = Map.get(state.reads, seq, [])
+
+          state = %{
+            state
+            | reads: Map.put(state.reads, seq, stamps ++ [System.monotonic_time(:millisecond)])
+          }
+
+          if seq == state.fail_seq and stamps == [],
+            do: {:reply, {:error, %DB.Error{message: "transient recognition failure"}}, state},
+            else: {:reply, GenServer.call(state.db, request), state}
+
+        state.refuse_advance and
+            String.contains?(sql, "SELECT seq, endedAt IS NOT NULL FROM turns") ->
+          {:reply, {:error, %DB.Overloaded{}}, state}
+
+        true ->
+          {:reply, GenServer.call(state.db, request), state}
+      end
+    end
+
+    def handle_call(request, _from, state), do: {:reply, GenServer.call(state.db, request), state}
+  end
+
   # Exercise the real registry implementation until the first terminal-alert
   # transaction has committed, then disconnect that local publication handoff.
   defmodule OwnerAlertDisconnect do
@@ -453,6 +494,28 @@ defmodule Tightbeam.Productions.BubbleTest do
       fun.() -> true
       attempts == 0 -> false
       true -> Process.sleep(20) && eventually(fun, attempts - 1)
+    end
+  end
+
+  defp insert_turns!(db, session_key, count, status) do
+    ended = if status == "running", do: nil, else: System.system_time(:millisecond)
+
+    for n <- 1..count do
+      {:ok, [[seq]]} =
+        DB.query(
+          db,
+          "INSERT INTO turns (sessionKey,messageId,origin,prompt,createdAt,status,endedAt) VALUES (?1,?2,'user:carla','raw',1,?3,?4) RETURNING seq",
+          [session_key, "raw-#{status}-#{n}-#{System.unique_integer([:positive])}", status, ended]
+        )
+
+      seq
+    end
+  end
+
+  defp cursor(db) do
+    case DB.query(db, "SELECT seq FROM production_cursors WHERE name='bubble'") do
+      {:ok, [[seq]]} -> seq
+      {:ok, []} -> 0
     end
   end
 
@@ -2026,6 +2089,76 @@ defmodule Tightbeam.Productions.BubbleTest do
            end)
 
     assert :sys.get_state(sweeper).advance_retry == nil
+  end
+
+  test "closing the oldest gap advances the cursor past more than one page of recognized turns",
+       ctx do
+    # The oldest turn is still running while 205 later turns end.
+    [oldest] = insert_turns!(ctx.db, ctx.main.session_key, 1, "running")
+    later = insert_turns!(ctx.db, ctx.main.session_key, 205, "delivered")
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper, db: ctx.db, name: :gap_bubble_sweeper}
+      )
+
+    assert eventually(fn -> MapSet.size(:sys.get_state(sweeper).recognized) == 205 end)
+    assert cursor(ctx.db) < oldest
+
+    # When the oldest ends, its one signal carries the cursor to the last turn.
+    {:ok, _} =
+      DB.query(ctx.db, "UPDATE turns SET status='delivered', endedAt=?2 WHERE seq=?1", [
+        oldest,
+        System.system_time(:millisecond)
+      ])
+
+    Tightbeam.Productions.BubbleSweeper.recognize(sweeper, oldest)
+    :sys.get_state(sweeper)
+    assert cursor(ctx.db) == List.last(later)
+    assert MapSet.size(:sys.get_state(sweeper).recognized) == 0
+  end
+
+  test "a transient failure amid full pages waits its own backoff while the rest drains", ctx do
+    later = insert_turns!(ctx.db, ctx.main.session_key, 205, "delivered")
+    failing = Enum.at(later, 3)
+    proxy = start_supervised!({BubbleRowProbe, {ctx.db, failing}})
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper, db: proxy, name: :backoff_bubble_sweeper}
+      )
+
+    assert eventually(fn -> cursor(ctx.db) == List.last(later) end)
+    reads = GenServer.call(proxy, :reads)
+
+    # The failed turn was read twice: the failure, then one retry after its
+    # backoff. Every other turn was read once.
+    assert [first, second] = reads[failing]
+    assert second - first >= 900
+    assert Enum.all?(later -- [failing], &(length(reads[&1]) == 1))
+    assert :sys.get_state(sweeper).failures == %{}
+  end
+
+  test "a cursor advance refused after a boot page keeps the page's recognition", ctx do
+    later = insert_turns!(ctx.db, ctx.main.session_key, 5, "delivered")
+    proxy = start_supervised!({BubbleRowProbe, {ctx.db, nil}})
+    :ok = GenServer.call(proxy, {:refuse_advance, true})
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper, db: proxy, name: :kept_bubble_sweeper}
+      )
+
+    assert eventually(fn -> MapSet.size(:sys.get_state(sweeper).recognized) == 5 end)
+    assert %{attempt: _} = :sys.get_state(sweeper).advance_retry
+    assert cursor(ctx.db) == 0
+
+    :ok = GenServer.call(proxy, {:refuse_advance, false})
+    assert eventually(fn -> cursor(ctx.db) == List.last(later) end)
+
+    # No turn was recognized again while the cursor waited.
+    reads = GenServer.call(proxy, :reads)
+    assert Enum.all?(later, &(length(reads[&1]) == 1))
   end
 
   test "the substrate may not assert work-blocked; agents may not file the alert kinds", ctx do
