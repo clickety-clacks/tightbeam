@@ -45,6 +45,61 @@ defmodule Tightbeam.Productions.BubbleTest do
     def handle_call(request, _from, state), do: {:reply, GenServer.call(state.db, request), state}
   end
 
+  # Answers one shape with an overload until allowed: the bubble's turn context
+  # read (:contexts), the sweeper's cursor advance (:advance), or the plain
+  # transactions of delivered-source actions (:source).
+  defmodule BubbleOverload do
+    use GenServer
+    def start_link({db, target}), do: GenServer.start_link(__MODULE__, {db, target})
+
+    def init({db, target}),
+      do: {:ok, %{db: db, target: target, source_armed: false, source_refused: 0}}
+
+    def handle_call(:allow, _from, state),
+      do: {:reply, :ok, %{state | target: nil, source_armed: false}}
+
+    def handle_call({:target, target}, _from, state), do: {:reply, :ok, %{state | target: target}}
+    def handle_call(:source_refused, _from, state), do: {:reply, state.source_refused, state}
+
+    # :source refuses only the delivered-source actions' plain transactions:
+    # armed by recognize_terminal's source lookup (after report_failed_delivery
+    # has committed), disarmed by the bubble's own context read that follows.
+    def handle_call({:transaction, _fun}, _from, %{target: :source, source_armed: true} = state),
+      do:
+        {:reply, {:error, %DB.Overloaded{}}, %{state | source_refused: state.source_refused + 1}}
+
+    def handle_call(
+          {:query, "SELECT wakeId,sessionKey FROM turns WHERE seq=?1", _} = request,
+          _from,
+          %{target: :source} = state
+        ),
+        do: {:reply, GenServer.call(state.db, request), %{state | source_armed: true}}
+
+    def handle_call({:query, sql, _params} = request, _from, %{target: :source} = state) do
+      state =
+        if String.contains?(sql, "FROM turns AS t JOIN sessions AS s"),
+          do: %{state | source_armed: false},
+          else: state
+
+      {:reply, GenServer.call(state.db, request), state}
+    end
+
+    def handle_call({:query, sql, _params} = request, _from, state) do
+      refused? =
+        case state.target do
+          :contexts -> String.contains?(sql, "FROM turns AS t JOIN sessions AS s")
+          :advance -> String.contains?(sql, "SELECT seq, endedAt IS NOT NULL FROM turns")
+          _ -> false
+        end
+
+      if refused?,
+        do: {:reply, {:error, %DB.Overloaded{}}, state},
+        else: {:reply, GenServer.call(state.db, request), state}
+    end
+
+    def handle_call(request, _from, state), do: {:reply, GenServer.call(state.db, request), state}
+  end
+
   # Exercise the real registry implementation until the first terminal-alert
   # transaction has committed, then disconnect that local publication handoff.
   defmodule OwnerAlertDisconnect do
@@ -390,6 +445,14 @@ defmodule Tightbeam.Productions.BubbleTest do
           Enum.map(carriers, & &1.wake_id) ++ delivered,
           rounds + 1
         )
+    end
+  end
+
+  defp eventually(fun, attempts \\ 250) do
+    cond do
+      fun.() -> true
+      attempts == 0 -> false
+      true -> Process.sleep(20) && eventually(fun, attempts - 1)
     end
   end
 
@@ -1804,6 +1867,208 @@ defmodule Tightbeam.Productions.BubbleTest do
 
     assert cursor >= seq
     assert [[_, _, _, _, _]] = notice_turn(ctx.db, "supervisor")
+  end
+
+  test "a refused cast-path recognition retries with backoff and lands without a sweep", ctx do
+    proxy = start_supervised!({RecognitionRefusal, ctx.db})
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper,
+         db: proxy, interval: 3_600_000, name: :"retrying_bubble_sweeper_#{ctx.db}"}
+      )
+
+    # The boot sweep has run; no later sweep is due for an hour.
+    :sys.get_state(sweeper)
+    seq = fail_turn!(ctx.db, "holder")
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      Tightbeam.Productions.BubbleSweeper.recognize(sweeper, seq)
+      state = :sys.get_state(sweeper)
+      assert state.failures[seq] == 1
+      assert state.retries[seq] == 1
+    end)
+
+    assert notice_turn(ctx.db, "supervisor") == []
+    assert :ok = GenServer.call(proxy, :allow)
+
+    # The retry, about a second later, recognizes it and moves the cursor.
+    assert eventually(fn -> notice_turn(ctx.db, "supervisor") != [] end)
+    assert [[_, ref, _, _, _]] = notice_turn(ctx.db, "supervisor")
+    assert ref == "bubble:#{seq}"
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[cursor]]} when cursor >= seq,
+               DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
+             )
+           end)
+
+    state = :sys.get_state(sweeper)
+    assert state.failures == %{}
+    assert state.retries == %{}
+
+    # A later signal for the same turn recognizes nothing more.
+    Tightbeam.Productions.BubbleSweeper.recognize(sweeper, seq)
+    :sys.get_state(sweeper)
+    assert [[_, _, _, _, _]] = notice_turn(ctx.db, "supervisor")
+  end
+
+  test "an overloaded context read is retried without spending the failure budget", ctx do
+    proxy = start_supervised!({BubbleOverload, {ctx.db, :contexts}})
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper,
+         db: proxy, interval: 3_600_000, name: :"overloaded_bubble_sweeper_#{ctx.db}"}
+      )
+
+    :sys.get_state(sweeper)
+    seq = fail_turn!(ctx.db, "holder")
+    Tightbeam.Productions.BubbleSweeper.recognize(sweeper, seq)
+    state = :sys.get_state(sweeper)
+    refute Map.has_key?(state.failures, seq)
+    assert state.retries[seq] == 1
+
+    # Repeated signals while it waits keep the one retry and its backoff.
+    for _ <- 1..3, do: Tightbeam.Productions.BubbleSweeper.recognize(sweeper, seq)
+    assert :sys.get_state(sweeper).retries[seq] == 1
+    assert notice_turn(ctx.db, "supervisor") == []
+
+    assert :ok = GenServer.call(proxy, :allow)
+    assert eventually(fn -> notice_turn(ctx.db, "supervisor") != [] end)
+    assert [[_, ref, _, _, _]] = notice_turn(ctx.db, "supervisor")
+    assert ref == "bubble:#{seq}"
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[cursor]]} when cursor >= seq,
+               DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
+             )
+           end)
+
+    assert :sys.get_state(sweeper).retries == %{}
+  end
+
+  test "a refused cursor advance after recognition is retried without a sweep", ctx do
+    proxy = start_supervised!({BubbleOverload, {ctx.db, :advance}})
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper,
+         db: proxy, interval: 3_600_000, name: :"advance_bubble_sweeper_#{ctx.db}"}
+      )
+
+    :sys.get_state(sweeper)
+    seq = fail_turn!(ctx.db, "holder")
+    Tightbeam.Productions.BubbleSweeper.recognize(sweeper, seq)
+    state = :sys.get_state(sweeper)
+
+    # Recognition landed; only the cursor advance was refused, and it is owed.
+    assert [[_, ref, _, _, _]] = notice_turn(ctx.db, "supervisor")
+    assert ref == "bubble:#{seq}"
+    assert %{attempt: 1} = state.advance_retry
+    assert {:ok, []} = DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
+
+    assert :ok = GenServer.call(proxy, :allow)
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[cursor]]} when cursor >= seq,
+               DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
+             )
+           end)
+
+    assert :sys.get_state(sweeper).advance_retry == nil
+    assert [[_, _, _, _, _]] = notice_turn(ctx.db, "supervisor")
+  end
+
+  test "a refused source action on a wake-bearing turn spends no failure budget", ctx do
+    proxy = start_supervised!({BubbleOverload, {ctx.db, nil}})
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper,
+         db: proxy, interval: 3_600_000, name: :"source_bubble_sweeper_#{ctx.db}"}
+      )
+
+    :sys.get_state(sweeper)
+    seq = fail_turn!(ctx.db, "holder")
+    {:ok, _} = DB.query(ctx.db, "UPDATE turns SET wakeId='w_source_owed' WHERE seq=?1", [seq])
+    assert :ok = GenServer.call(proxy, {:target, :source})
+
+    for _ <- 1..6 do
+      Tightbeam.Productions.BubbleSweeper.recognize(sweeper, seq)
+      state = :sys.get_state(sweeper)
+      refute Map.has_key?(state.failures, seq)
+      assert state.retries[seq] == 1
+    end
+
+    # The refusal hit the aggregated source actions, after report_failed_delivery.
+    assert GenServer.call(proxy, :source_refused) > 0
+
+    # The owed source work holds the turn: the cursor has not passed it.
+    assert {:ok, cursor_rows} =
+             DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
+
+    assert cursor_rows == [] or hd(hd(cursor_rows)) < seq
+
+    assert :ok = GenServer.call(proxy, :allow)
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[cursor]]} when cursor >= seq,
+               DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
+             )
+           end)
+
+    state = :sys.get_state(sweeper)
+    assert state.failures == %{}
+    assert state.retries == %{}
+  end
+
+  test "one owed cursor advance keeps one live retry across an intervening success", ctx do
+    proxy = start_supervised!({BubbleOverload, {ctx.db, :advance}})
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper,
+         db: proxy, interval: 3_600_000, name: :"token_bubble_sweeper_#{ctx.db}"}
+      )
+
+    :sys.get_state(sweeper)
+    # Delivered turns queue no supervisor notice, so nothing blocks the cursor.
+    first = fail_turn!(ctx.db, "holder", "delivered", nil)
+    Tightbeam.Productions.BubbleSweeper.recognize(sweeper, first)
+    assert %{token: stale, attempt: 1} = :sys.get_state(sweeper).advance_retry
+
+    # An intervening advance succeeds and settles the owed retry.
+    assert :ok = GenServer.call(proxy, :allow)
+    second = fail_turn!(ctx.db, "holder", "delivered", nil)
+    Tightbeam.Productions.BubbleSweeper.recognize(sweeper, second)
+    assert :sys.get_state(sweeper).advance_retry == nil
+
+    # A second refusal owes a new retry with a new token.
+    assert :ok = GenServer.call(proxy, {:target, :advance})
+    third = fail_turn!(ctx.db, "holder", "delivered", nil)
+    Tightbeam.Productions.BubbleSweeper.recognize(sweeper, third)
+    assert %{token: current, attempt: 1} = :sys.get_state(sweeper).advance_retry
+    refute current == stale
+
+    # The first retry's timer is inert: it neither advances nor rearms.
+    send(sweeper, {:retry_advance, stale})
+    assert %{token: ^current, attempt: 1} = :sys.get_state(sweeper).advance_retry
+
+    assert :ok = GenServer.call(proxy, :allow)
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[cursor]]} when cursor >= third,
+               DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
+             )
+           end)
+
+    assert :sys.get_state(sweeper).advance_retry == nil
   end
 
   test "the substrate may not assert work-blocked; agents may not file the alert kinds", ctx do
