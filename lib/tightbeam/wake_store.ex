@@ -43,13 +43,15 @@ defmodule Tightbeam.WakeStore do
 
   defp project_column("prompt", _trigger), do: WakeMessages.prompt_sql()
 
-  defp project_column("dueAt", trigger) do
+  def due_at_sql(wake, trigger) do
     """
-    CASE WHEN wakes.consumer='cron' THEN COALESCE(
-      (SELECT nextDueAt FROM cron_wake_jobs WHERE wakeId=wakes.wakeId), wakes.dueAt)
-    ELSE #{WakeTriggers.field_sql("wakes", trigger, "dueAt")} END AS dueAt
+    CASE WHEN #{wake}.consumer='cron' THEN COALESCE(
+      (SELECT nextDueAt FROM cron_wake_jobs WHERE wakeId=#{wake}.wakeId), #{wake}.dueAt)
+    ELSE #{WakeTriggers.field_sql(wake, trigger, "dueAt")} END
     """
   end
+
+  defp project_column("dueAt", trigger), do: "#{due_at_sql("wakes", trigger)} AS dueAt"
 
   # The companion owns the entire trigger, including nullable fields.
   defp project_column(column, trigger) when column in @trigger_columns,
