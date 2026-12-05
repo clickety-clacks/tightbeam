@@ -670,14 +670,18 @@ defmodule Tightbeam.DBObservation do
   def loggable_sql(sql),
     do: sql |> String.replace(~r/\s+/, " ") |> String.trim() |> String.slice(0, 4_000)
 
+  @doc false
+  # Two atoms: cheap to keep per statement, unlike the callback's closure.
+  def callback_name(callback) when is_function(callback) do
+    {:module, module} = Function.info(callback, :module)
+    {:name, name} = Function.info(callback, :name)
+    {module, name}
+  end
+
   # The transaction callback names the code holding the owner. A plain query
   # carries no callback.
   @doc false
-  def owner_caller(%{callback: callback}) when is_function(callback) do
-    {:module, module} = Function.info(callback, :module)
-    {:name, name} = Function.info(callback, :name)
-    "#{inspect(module)}.#{name}"
-  end
+  def owner_caller(%{callback: {module, name}}), do: "#{inspect(module)}.#{name}"
 
   def owner_caller(_envelope), do: "query"
 
