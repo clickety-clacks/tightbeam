@@ -1,7 +1,8 @@
 defmodule Tightbeam.Productions.BubbleSweeper do
   @moduledoc """
-  Recognizes committed terminals from turn-end signals. A slow consistency
-  check repairs missed signals using the durable terminal-prefix cursor.
+  Recognizes committed terminals from turn-end signals, retrying a failed
+  signal with backoff. A boot sweep recognizes whatever terminalized while
+  no sweeper was alive, from the durable terminal-prefix cursor.
   An in-memory set prevents repeated recognition of out-of-order terminals
   until restart. Recognition is idempotent across restarts.
   """
@@ -41,19 +42,17 @@ defmodule Tightbeam.Productions.BubbleSweeper do
   def init(opts) do
     state = %{
       db: Keyword.get(opts, :db, Tightbeam.DB),
-      interval: Keyword.get(opts, :interval, 180_000),
       recognized: MapSet.new(),
-      missed: MapSet.new(),
       failures: %{},
       retries: %{},
       advance_retry: nil,
-      boot_at: System.system_time(:millisecond)
+      boot_attempt: 0
     }
 
     # Boot IS a sweep: whatever terminalized while no sweeper was alive —
     # boot-recovered failed_unknown rows, retire-drained cancels, and any
     # terminal whose cast was lost to a crash — is behind the cursor.
-    send(self(), :tick)
+    send(self(), :boot_sweep)
     {:ok, state}
   end
 
@@ -166,10 +165,34 @@ defmodule Tightbeam.Productions.BubbleSweeper do
   # A timer from a retry that an intervening advance already settled.
   def handle_info({:retry_advance, _stale}, state), do: {:noreply, state}
 
-  def handle_info(:tick, state) do
-    {_count, state} = sweep(state)
-    Process.send_after(self(), :tick, state.interval)
-    {:noreply, state}
+  # The boot sweep pages through the backlog until a page comes back short,
+  # and a refused page is retried with backoff: there is no periodic pass.
+  def handle_info(:boot_sweep, state) do
+    case DB.background_pass(fn -> sweep_pass(state) end, :deferred) do
+      :deferred ->
+        attempt = state.boot_attempt
+        Process.send_after(self(), :boot_sweep, min(1_000 * Integer.pow(2, attempt), 30_000))
+        {:noreply, %{state | boot_attempt: attempt + 1}}
+
+      {count, state} ->
+        unfinished? = state.page_full or count < state.page_rows
+
+        cond do
+          # A full page that made progress: take the next page now.
+          state.page_full and count > 0 ->
+            send(self(), :boot_sweep)
+            {:noreply, %{state | boot_attempt: 0}}
+
+          # Rows that failed or were refused, or no progress: retry with backoff.
+          unfinished? ->
+            attempt = state.boot_attempt
+            Process.send_after(self(), :boot_sweep, min(1_000 * Integer.pow(2, attempt), 30_000))
+            {:noreply, %{state | boot_attempt: attempt + 1}}
+
+          true ->
+            {:noreply, %{state | boot_attempt: 0}}
+        end
+    end
   end
 
   defp sweep(state), do: DB.background_pass(fn -> sweep_pass(state) end, {0, state})
@@ -189,26 +212,10 @@ defmodule Tightbeam.Productions.BubbleSweeper do
         [cursor, @batch, JSON.encode!(MapSet.to_list(state.recognized))]
       )
 
-    cutoff = System.system_time(:millisecond) - 60_000
-
     {count, state} =
-      Enum.reduce(rows, {0, state}, fn [seq, ended_at], {count, state} ->
+      Enum.reduce(rows, {0, state}, fn [seq, _ended_at], {count, state} ->
         case recognize_one(state.db, seq) do
           :ok ->
-            state =
-              if ended_at >= state.boot_at and ended_at < cutoff and
-                   not MapSet.member?(state.missed, seq) do
-                Tightbeam.SchedulerMisses.record(
-                  :bubble,
-                  seq,
-                  max(0, System.system_time(:millisecond) - ended_at)
-                )
-
-                %{state | missed: MapSet.put(state.missed, seq)}
-              else
-                state
-              end
-
             {count + 1,
              %{
                state
@@ -236,6 +243,9 @@ defmodule Tightbeam.Productions.BubbleSweeper do
             end
         end
       end)
+
+    state =
+      state |> Map.put(:page_full, length(rows) == @batch) |> Map.put(:page_rows, length(rows))
 
     {count, advance_cursor(state)}
   end
@@ -267,11 +277,7 @@ defmodule Tightbeam.Productions.BubbleSweeper do
     end
 
     # A completed advance settles any owed cursor retry.
-    %{
-      state
-      | recognized: MapSet.reject(state.recognized, &(&1 <= last)),
-        missed: MapSet.reject(state.missed, &(&1 <= last))
-    }
+    %{state | recognized: MapSet.reject(state.recognized, &(&1 <= last))}
     |> Map.put(:advance_retry, nil)
   end
 

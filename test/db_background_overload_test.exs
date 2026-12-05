@@ -45,9 +45,11 @@ defmodule Tightbeam.DBBackgroundOverloadTest do
     assert {:noreply, ^state} = Tightbeam.LaneManager.handle_info(:tick, state)
   end
 
-  test "bubble sweep keeps its cursor under overload", %{db: db} do
-    state = %{db: db, interval: 3_600_000}
-    assert {:noreply, ^state} = Tightbeam.Productions.BubbleSweeper.handle_info(:tick, state)
+  test "bubble boot sweep keeps its cursor and retries later under overload", %{db: db} do
+    state = %{db: db, boot_attempt: 0}
+
+    assert {:noreply, %{db: ^db, boot_attempt: 1}} =
+             Tightbeam.Productions.BubbleSweeper.handle_info(:boot_sweep, state)
   end
 
   test "a due event retries overload without advancing its scan point", %{db: db} do
