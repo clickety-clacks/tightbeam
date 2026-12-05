@@ -640,8 +640,19 @@ defmodule Tightbeam.Harness.Codex do
 
   @impl true
   def credential_live?(target, home, opts) do
-    script = liveness_script(Keyword.fetch!(opts, :credential_kind))
+    script =
+      liveness_script(
+        Keyword.fetch!(opts, :credential_kind),
+        Keyword.get(opts, :check_expiry, false)
+      )
+
     request = %{command: ["node", "--no-warnings", "-e", script, Path.join(home, "auth.json")]}
+
+    request =
+      if Keyword.get(opts, :check_expiry, false),
+        do: Map.put(request, :response, :credential_recheck),
+        else: request
+
     Support.credential_live_result(target, request, opts)
   end
 
@@ -650,10 +661,11 @@ defmodule Tightbeam.Harness.Codex do
   # cannot reach the ChatGPT account route, so there is no single probe that
   # serves both — liveness is kind-shaped all the way down. This is what
   # docs/SMOKE.md P2 promises; the two must move together.
-  defp liveness_script(:subscription) do
+  defp liveness_script(:subscription, check_expiry?) do
     """
     const fs = require("node:fs");
     const auth = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    #{subscription_expiry_check(check_expiry?)}
     fetch("https://chatgpt.com/backend-api/wham/accounts/check", {
       headers: {
         "Authorization": `Bearer ${auth.tokens.access_token}`,
@@ -664,7 +676,7 @@ defmodule Tightbeam.Harness.Codex do
     """
   end
 
-  defp liveness_script(:api_key) do
+  defp liveness_script(:api_key, _check_expiry?) do
     """
     const fs = require("node:fs");
     const auth = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
@@ -674,6 +686,26 @@ defmodule Tightbeam.Harness.Codex do
         "User-Agent": "codex_cli_rs/0.145.0"
       }
     })#{liveness_tail()}
+    """
+  end
+
+  defp subscription_expiry_check(false), do: ""
+
+  defp subscription_expiry_check(true) do
+    """
+    let expiry;
+    try {
+      const claims = JSON.parse(Buffer.from(auth.tokens.access_token.split(".")[1], "base64url"));
+      if (typeof claims.exp === "number") expiry = claims.exp * 1000;
+    } catch {}
+    const verification = !Number.isFinite(expiry) ? "expiry_unknown"
+      : expiry <= Date.now() ? "expired" : null;
+    if (verification) {
+      const refresh = auth.tokens && auth.tokens.refresh_token;
+      const refreshable = typeof refresh === "string" && refresh.trim() !== "";
+      process.stdout.write(JSON.stringify({verification, refreshable}));
+      process.exit(0);
+    }
     """
   end
 

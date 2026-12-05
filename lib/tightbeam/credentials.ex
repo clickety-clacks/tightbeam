@@ -347,8 +347,8 @@ defmodule Tightbeam.Credentials do
           {:ok, metadata} when is_map(metadata) ->
             if native_claude_login?(base_dir, machine, provider, metadata) or
                  credential_present_at?(base_dir, machine, provider),
-              do: decode_kind(metadata["kind"]),
-              else: :none
+               do: decode_kind(metadata["kind"]),
+               else: :none
 
           {:ok, _other} ->
             kind_fallback(provider, path, :none, "is not a JSON object")
@@ -389,6 +389,67 @@ defmodule Tightbeam.Credentials do
   def onboard(provider, server \\ __MODULE__),
     do: GenServer.call(server, {:onboard, provider}, :infinity)
 
+  @doc "Re-verify the existing Claude or Codex credential without a sign-in or credential write."
+  def recheck(provider, server \\ __MODULE__),
+    do: GenServer.call(server, {:recheck, provider}, :infinity)
+
+  @doc "Credential readiness for admission, retrying a stale verification failure."
+  def admission_status(provider, server \\ __MODULE__) do
+    case status(provider, server) do
+      {:needs_onboarding, {:present_but_unverified, _}} when provider in [:anthropic, :openai] ->
+        case recheck(provider, server) do
+          :ok ->
+            :onboarded
+
+          {:error, {:credential_verification_unavailable, {reason, :refresh_token_present}}}
+          when reason in [:credential_expired, :credential_expiry_unknown] ->
+            :onboarded
+
+          _ ->
+            status(provider, server)
+        end
+
+      status ->
+        status
+    end
+  end
+
+  @doc false
+  def verify_banked_credential(config, provider, machine, kind)
+      when provider in [:anthropic, :openai] do
+    with {:ok, target} <- Tightbeam.Placement.account_target(config, machine) do
+      home = resolved_home(config, target, harness_id(provider), "shared")
+
+      opts = [
+        transport:
+          Map.get(
+            config,
+            :account_credential_transport,
+            &Tightbeam.Harness.Support.credential_transport/2
+          )
+      ]
+
+      liveness =
+        case provider do
+          :anthropic ->
+            Tightbeam.Harness.Claude.recheck_credential(target, home, kind, opts)
+
+          :openai ->
+            Tightbeam.Harness.Codex.credential_live?(
+              target,
+              home,
+              opts |> Keyword.put(:credential_kind, kind) |> Keyword.put(:check_expiry, true)
+            )
+        end
+
+      case liveness do
+        :live -> :ok
+        {:dead, reason} -> {:error, {:credential_rejected, reason}}
+        {:unknown, reason} -> {:error, {:credential_verification_unavailable, reason}}
+      end
+    end
+  end
+
   @doc "Begin an interactive CLI onboarding lease after gating new work, without stopping the serving runtime."
   @spec begin_onboard(provider(), GenServer.server()) ::
           {:ok, String.t(), String.t()} | {:error, term()}
@@ -421,8 +482,10 @@ defmodule Tightbeam.Credentials do
         end)
 
       script =
-        native_claude_path_prefix(config, host) <> (pin || "") <>
-          "exec " <> Enum.map_join(ClaudeCli.selection_args(adapter, ""), " ", &Support.shell_quote/1)
+        native_claude_path_prefix(config, host) <>
+          (pin || "") <>
+          "exec " <>
+          Enum.map_join(ClaudeCli.selection_args(adapter, ""), " ", &Support.shell_quote/1)
 
       command = Support.catalog_probe_argv(target.host_config.ssh, script)
       runner = Map.get(config, :sh_out) || target.sh
@@ -459,13 +522,20 @@ defmodule Tightbeam.Credentials do
       )
 
   @doc false
-  def finish_account_onboard(provider, account_id, lease_id, config, server, mode \\ :staged_file),
-    do:
-      GenServer.call(
+  def finish_account_onboard(
+        provider,
+        account_id,
+        lease_id,
+        config,
         server,
-        {:finish_account_onboard, provider, account_id, lease_id, config, mode},
-        :infinity
-      )
+        mode \\ :staged_file
+      ),
+      do:
+        GenServer.call(
+          server,
+          {:finish_account_onboard, provider, account_id, lease_id, config, mode},
+          :infinity
+        )
 
   @doc "Begin an onboarding lease from the daemon's fixed credential directory."
   @spec begin_daemon_onboard(provider(), GenServer.server()) ::
@@ -905,6 +975,7 @@ defmodule Tightbeam.Credentials do
        pending: %{},
        account_pending: %{},
        status_reads: %{},
+       rechecks: %{},
        last_status: %{},
        provider_accounts_db: Keyword.get(opts, :provider_accounts_db),
        account_writer_config: Keyword.get(opts, :account_writer_config),
@@ -919,6 +990,31 @@ defmodule Tightbeam.Credentials do
   end
 
   @impl true
+  def handle_call({:recheck, provider}, from, state) when provider in [:anthropic, :openai] do
+    cond do
+      Map.has_key?(state.pending, provider) ->
+        {:reply, {:error, :in_progress}, state}
+
+      recheck = state.rechecks[provider] ->
+        {:noreply, put_in(state.rechecks[provider].waiters, [from | recheck.waiters])}
+
+      true ->
+        owner = self()
+        ref = make_ref()
+
+        {pid, monitor} =
+          spawn_monitor(fn ->
+            send(owner, {:recheck_result, provider, ref, perform_recheck(state, provider)})
+          end)
+
+        recheck = %{ref: ref, pid: pid, monitor: monitor, waiters: [from]}
+        {:noreply, put_in(state.rechecks[provider], recheck)}
+    end
+  end
+
+  def handle_call({:recheck, _provider}, _from, state),
+    do: {:reply, {:error, :unsupported_recheck_provider}, state}
+
   def handle_call({:status, provider, deadline}, from, state) do
     state = start_shared_backfill(state, provider)
 
@@ -1175,7 +1271,8 @@ defmodule Tightbeam.Credentials do
                    account_id,
                    nil
                  ),
-               {:ok, identity} <- install_account_stage(config, state, provider, account, path, :subscription) do
+               {:ok, identity} <-
+                 install_account_stage(config, state, provider, account, path, :subscription) do
             {:ok, %{identity_unverified: identity["identityUnverified"] == true}}
           end
 
@@ -1338,7 +1435,12 @@ defmodule Tightbeam.Credentials do
   # The API-key probe stays under the credential owner until confirmation.
   defp confirm_terminal_auth(state, :anthropic, %{"authStatus" => %{"kind" => "none"}}) do
     home =
-      resolved_home(state.account_writer_config || %{}, credential_target(state), :claude, "shared")
+      resolved_home(
+        state.account_writer_config || %{},
+        credential_target(state),
+        :claude,
+        "shared"
+      )
 
     case credential_kind(state, :anthropic) do
       kind when kind in [:subscription, :api_key] ->
@@ -1366,6 +1468,20 @@ defmodule Tightbeam.Credentials do
 
   def handle_info({:shared_backfill_finished, provider}, state),
     do: {:noreply, update_in(state.shared_backfills, &Map.delete(&1, provider))}
+
+  def handle_info({:recheck_result, provider, ref, result}, state) do
+    case state.rechecks[provider] do
+      %{ref: ^ref} = recheck ->
+        Process.demonitor(recheck.monitor, [:flush])
+        state = update_in(state.rechecks, &Map.delete(&1, provider))
+        {reply, state} = finish_recheck(state, provider, result)
+        Enum.each(recheck.waiters, &GenServer.reply(&1, reply))
+        {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
 
   def handle_info({:status_result, ref, result}, state) do
     case Map.pop(state.status_reads, ref) do
@@ -1410,7 +1526,7 @@ defmodule Tightbeam.Credentials do
   def handle_info({:DOWN, monitor, :process, _pid, reason} = message, state) do
     case Enum.find(state.status_reads, fn {_ref, read} -> read.monitor == monitor end) do
       nil ->
-        handle_park_info(message, state)
+        handle_recheck_down(monitor, reason, message, state)
 
       {ref, read} ->
         Process.cancel_timer(read.timer)
@@ -1428,6 +1544,69 @@ defmodule Tightbeam.Credentials do
   def handle_info(message, state) when map_size(state.park_pending) > 0 do
     handle_park_info(message, state)
   end
+
+  defp handle_recheck_down(monitor, reason, message, state) do
+    case Enum.find(state.rechecks, fn {_provider, recheck} -> recheck.monitor == monitor end) do
+      nil ->
+        handle_park_info(message, state)
+
+      {provider, recheck} ->
+        error =
+          {:error,
+           {:credential_verification_unavailable,
+            {:worker_failed, ErrorDiagnostic.redact_text(inspect(reason))}}}
+
+        Enum.each(recheck.waiters, &GenServer.reply(&1, error))
+        {:noreply, update_in(state.rechecks, &Map.delete(&1, provider))}
+    end
+  end
+
+  defp perform_recheck(state, provider) do
+    case read_effective_metadata(state, provider) do
+      {:ok, metadata} ->
+        if credential_record_present?(state, provider, metadata) do
+          {metadata, start_for_finish(state, provider, decode_kind(metadata["kind"]))}
+        else
+          {:error, :missing}
+        end
+
+      error ->
+        error
+    end
+  end
+
+  defp finish_recheck(state, provider, {metadata, :ok}) when is_map(metadata) do
+    verified =
+      metadata
+      |> Map.delete("present_but_unverified")
+      |> Map.merge(%{"onboarded" => true, "terminal" => false, "last_health" => "onboarded"})
+
+    case write_metadata_result(state, provider, verified) do
+      :ok ->
+        state = cancel_status_reads(state, provider)
+        finish_activation_notifications(state, provider)
+
+      error ->
+        {error, state}
+    end
+  end
+
+  defp finish_recheck(state, provider, {metadata, failure}) when is_map(metadata) do
+    cause = %{"recheck" => ErrorDiagnostic.redact_text(inspect(failure))}
+
+    failed =
+      Map.merge(metadata, %{
+        "onboarded" => false,
+        "last_health" => "present_but_unverified",
+        "present_but_unverified" => cause
+      })
+
+    marker = write_metadata_result(state, provider, failed)
+    state = put_in(state.present_but_unverified[provider], cause)
+    {if(marker == :ok, do: failure, else: marker), state}
+  end
+
+  defp finish_recheck(state, _provider, error), do: {error, state}
 
   defp handle_park_info(message, state) when map_size(state.park_pending) > 0 do
     case CommandEdge.check_response(message, state.park_requests) do
@@ -1751,6 +1930,8 @@ defmodule Tightbeam.Credentials do
   end
 
   defp cancel_status_reads(state, provider) do
+    state = cancel_recheck(state, provider)
+
     reads =
       Enum.reduce(state.status_reads, %{}, fn {ref, read}, remaining ->
         if read.provider == provider do
@@ -1770,6 +1951,19 @@ defmodule Tightbeam.Credentials do
       end)
 
     %{state | status_reads: reads, last_status: Map.delete(state.last_status, provider)}
+  end
+
+  defp cancel_recheck(state, provider) do
+    case Map.pop(state.rechecks, provider) do
+      {nil, _} ->
+        state
+
+      {recheck, remaining} ->
+        Process.demonitor(recheck.monitor, [:flush])
+        Process.exit(recheck.pid, :kill)
+        Enum.each(recheck.waiters, &GenServer.reply(&1, {:error, :lifecycle_changed}))
+        %{state | rechecks: remaining}
+    end
   end
 
   defp cancel_status_worker(pid) do
@@ -1871,7 +2065,9 @@ defmodule Tightbeam.Credentials do
 
       with true <- file_ready? or provider == :anthropic,
            {:ok, metadata} <- read_metadata(state, provider),
-           true <- file_ready? or native_claude_login?(state.base_dir, state.machine, provider, metadata) do
+           true <-
+             file_ready? or
+               native_claude_login?(state.base_dir, state.machine, provider, metadata) do
         {login_state, reason} = backfill_login_state(metadata)
 
         Tightbeam.ProviderAccounts.record_existing_shared(
@@ -1935,13 +2131,27 @@ defmodule Tightbeam.Credentials do
     else
       account = ProviderAccounts.get(db, ProviderAccounts.shared_id(db, :claude, state.machine))
 
-      {:ok,
-       %{
-         "kind" => account["kind"],
-         "terminal" => account["loginReason"] == "rejected_by_provider",
-         "onboarded_at_ms" => account["signedInAt"],
-         "nativeHome" => %{"epoch" => pointer.epoch, "path" => pointer.path}
-       }}
+      effective = %{
+        "kind" => account["kind"],
+        "terminal" => account["loginReason"] == "rejected_by_provider",
+        "onboarded_at_ms" => account["signedInAt"],
+        "nativeHome" => %{"epoch" => pointer.epoch, "path" => pointer.path}
+      }
+
+      # A recheck belongs to this home epoch. A marker from an older login
+      # must not taint a newly committed home, nor disappear after a restart.
+      native_home = effective["nativeHome"]
+
+      case read_metadata(state, :anthropic) do
+        {:ok, %{"nativeHome" => ^native_home} = metadata} ->
+          {:ok, Map.merge(Map.take(metadata, ["present_but_unverified"]), effective)}
+
+        {:ok, _} ->
+          {:ok, effective}
+
+        error ->
+          error
+      end
     end
   end
 
@@ -2155,10 +2365,12 @@ defmodule Tightbeam.Credentials do
     db = state.provider_accounts_db
 
     with %{"host" => host, "slot" => ^slot, "harness" => "claude", "loginState" => login_state} =
-           account when host == state.machine and login_state != "removed" <-
+           account
+         when host == state.machine and login_state != "removed" <-
            ProviderAccounts.get(db, id),
          :ok <- native_claude_ready(config, state, lease),
-         {:ok, identity} <- ProviderAccounts.check_sign_in_identity(db, account, native_identity()),
+         {:ok, identity} <-
+           ProviderAccounts.check_sign_in_identity(db, account, native_identity()),
          :ok <-
            commit_managed_claude_home(config, state, slot, fn ->
              mark_native_claude_signed_in(db, id, identity, lease)
@@ -2197,8 +2409,11 @@ defmodule Tightbeam.Credentials do
         end
 
         case state.commit_shared_claude_home do
-          nil -> with :ok <- stop_for_finish(state, :anthropic), do: commit.()
-          commit_under_custody -> commit_under_custody.({:claude, "shared", state.machine}, commit)
+          nil ->
+            with :ok <- stop_for_finish(state, :anthropic), do: commit.()
+
+          commit_under_custody ->
+            commit_under_custody.({:claude, "shared", state.machine}, commit)
         end
       end
     end
