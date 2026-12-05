@@ -234,6 +234,8 @@ defmodule Tightbeam.LaneManager do
     case Map.pop(state.lanes, pid) do
       {{^ref, key, _seq}, lanes} ->
         state = %{state | lanes: lanes}
+        # A lane that died may have committed a terminal it never published.
+        if abnormal_exit?(reason), do: republish_terminals(state, false, key)
         {:noreply, repair_lane(state, key)}
 
       _ ->
@@ -299,12 +301,16 @@ defmodule Tightbeam.LaneManager do
 
   defp recover_failed_parks(state), do: state
 
-  defp republish_terminals(state, detect) do
+  defp abnormal_exit?(reason),
+    do: reason not in [:normal, :shutdown] and not match?({:shutdown, _}, reason)
+
+  defp republish_terminals(state, detect, session_key \\ nil) do
     DB.background_pass(fn ->
       # Re-publish terminals whose publication may have been lost to a crash —
       # to the WIRE, not just the ledger: without frames, a client whose turn
       # died with the gateway keeps a stuck typing indicator forever.
       for %{seq: seq} = row <- Ledger.unpublished_terminals(state.db),
+          is_nil(session_key) or row.session_key == session_key,
           not detect or System.system_time(:millisecond) - row.ended_at >= 10_000,
           not lane_publishing?(seq),
           unpublished?(state.db, seq) do
