@@ -120,6 +120,8 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
 
       log = ExUnit.CaptureLog.capture_log(fn -> refuse_record(db, store) end)
       assert log =~ "Artifact store full notice persistence failed"
+      assert log =~ "Tightbeam.DB.Error"
+      refute log =~ "notice persistence fixture failure"
       assert Process.alive?(store)
       assert notice_count(db) == 0
       assert :ok = Store.append(store, pending, "ur")
@@ -136,7 +138,7 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
     assert :ok = stop_supervised(:durable_notice_db)
 
     log = ExUnit.CaptureLog.capture_log(fn -> refuse_record(db, store) end)
-    assert log =~ "Artifact store full notice persistence exit"
+    assert log =~ "Artifact store full notice persistence exit noproc: process unavailable"
     assert Process.alive?(store)
     assert {:ok, %{used_bytes: 0}} = Store.capacity(store)
   end

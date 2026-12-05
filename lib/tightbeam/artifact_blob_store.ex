@@ -3,7 +3,7 @@ defmodule Tightbeam.ArtifactBlobStore do
   use GenServer
   require Logger
 
-  alias Tightbeam.{ArtifactArchive, ArtifactBlobTombstone}
+  alias Tightbeam.{ArtifactArchive, ArtifactBlobTombstone, ErrorDiagnostic}
 
   @gib 1024 * 1024 * 1024
   @default_budget 64 * @gib
@@ -522,17 +522,26 @@ defmodule Tightbeam.ArtifactBlobStore do
         {:ok, _} = result ->
           result
 
-        {:error, _} = error ->
-          Logger.warning("Artifact store full notice persistence failed; will retry on refusal")
+        {:error, cause} = error ->
+          Logger.warning(
+            "Artifact store full notice persistence failed (#{ErrorDiagnostic.log_summary(:error, cause)}); will retry on refusal"
+          )
+
           error
       end
     rescue
-      _ ->
-        Logger.warning("Artifact store full notice persistence raised; will retry on refusal")
+      cause ->
+        Logger.warning(
+          "Artifact store full notice persistence raised (#{ErrorDiagnostic.log_summary(:error, cause)}); will retry on refusal"
+        )
+
         {:error, :notice_failed}
     catch
-      kind, _ ->
-        Logger.warning("Artifact store full notice persistence #{kind}; will retry on refusal")
+      kind, cause ->
+        Logger.warning(
+          "Artifact store full notice persistence #{ErrorDiagnostic.log_summary(kind, cause)}; will retry on refusal"
+        )
+
         {:error, :notice_failed}
     end
   end
