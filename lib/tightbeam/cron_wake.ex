@@ -1,6 +1,6 @@
 defmodule Tightbeam.CronWake do
   @moduledoc "Elect, store, list and claim recurring wakes in the gateway’s local time zone."
-  alias Tightbeam.{DB, Wakes}
+  alias Tightbeam.{DB, ErrorDiagnostic, Wakes}
   alias Tightbeam.NoticeTransition
   alias Tightbeam.DB.Txn
   require Logger
@@ -64,15 +64,24 @@ defmodule Tightbeam.CronWake do
   @doc false
   def with_schedule_in_txn(%{consumer: "cron"} = wake, %Txn{} = txn) do
     case schedule_in_txn(txn, wake.wake_id) do
-      [[schedule]] -> Map.put(wake, :cron, schedule)
-      [] -> wake
+      {schedule, _advance} -> Map.put(wake, :cron, schedule)
+      nil -> wake
     end
   end
 
   def with_schedule_in_txn(wake, %Txn{}), do: wake
 
   defp schedule_in_txn(txn, id) do
-    Txn.q(txn, "SELECT schedule FROM cron_wake_schedules WHERE wakeId=?1", [id])
+    case Txn.q(txn, "SELECT schedule FROM cron_wake_jobs WHERE wakeId=?1", [id]) do
+      [[schedule]] ->
+        {schedule, :advance_compact_cron}
+
+      [] ->
+        case Txn.q(txn, "SELECT schedule FROM cron_wake_schedules WHERE wakeId=?1", [id]) do
+          [[schedule]] -> {schedule, :advance_cron}
+          [] -> nil
+        end
+    end
   end
 
   def valid?(schedule) do
@@ -173,12 +182,16 @@ defmodule Tightbeam.CronWake do
 
           [[1]] ->
             Txn.q(txn, """
-            SELECT w.wakeId, w.sessionKey, w.targetRole, w.prompt, w.dueAt, s.schedule,
+            SELECT w.wakeId, w.sessionKey, w.targetRole, w.prompt,
+                   COALESCE(j.nextDueAt,w.dueAt) AS deadline, COALESCE(j.schedule,s.schedule),
                    w.origin, w.creatorSessionKey,
                    (SELECT reason FROM wake_wait_reasons WHERE wakeId=w.wakeId)
-            FROM wakes w JOIN cron_wake_schedules s ON s.wakeId=w.wakeId
+            FROM wakes w
+            LEFT JOIN cron_wake_jobs j ON j.wakeId=w.wakeId
+            LEFT JOIN cron_wake_schedules s ON s.wakeId=w.wakeId
             WHERE w.state='pending' AND w.consumer='cron'
-            ORDER BY w.dueAt, w.wakeId
+              AND (j.wakeId IS NOT NULL OR s.wakeId IS NOT NULL)
+            ORDER BY deadline, w.wakeId
             """)
         end
       end)
@@ -205,13 +218,21 @@ defmodule Tightbeam.CronWake do
       DB.query(
         db,
         """
-        SELECT wakeId FROM wakes INDEXED BY wakes_due
-        WHERE state='pending' AND consumer='cron' AND dueAt<=?1 ORDER BY dueAt
+        SELECT w.wakeId, w.dueAt AS deadline, w.rowid AS filing_order
+        FROM wakes w INDEXED BY wakes_due
+        WHERE w.state='pending' AND w.consumer='cron' AND w.dueAt<=?1
+          AND NOT EXISTS (SELECT 1 FROM cron_wake_jobs j WHERE j.wakeId=w.wakeId)
+        UNION ALL
+        SELECT w.wakeId, j.nextDueAt, w.rowid
+        FROM cron_wake_jobs j INDEXED BY cron_wake_jobs_due
+        CROSS JOIN wakes w ON w.wakeId=j.wakeId
+        WHERE j.nextDueAt<=?1 AND w.state='pending' AND w.consumer='cron'
+        ORDER BY deadline, filing_order
         """,
         [at]
       )
 
-    Enum.each(rows, fn [id] ->
+    Enum.each(rows, fn [id, _deadline, _filing_order] ->
       try do
         {:ok, :ok} = DB.transaction(db, &claim_due_in_txn(&1, id, at))
       rescue
@@ -219,14 +240,20 @@ defmodule Tightbeam.CronWake do
           reraise error, __STACKTRACE__
 
         error in MatchError ->
-          if match?({:error, %DB.Overloaded{}}, error.term),
-            do: reraise(error, __STACKTRACE__),
-            else: Logger.warning("cron wake #{id} deferred: #{Exception.message(error)}")
+          case error.term do
+            {:error, %DB.Overloaded{}} -> reraise error, __STACKTRACE__
+            {:error, %{__exception__: true} = cause} -> log_deferral(id, cause)
+            _ -> log_deferral(id, error)
+          end
 
         error ->
-          Logger.warning("cron wake #{id} deferred: #{Exception.message(error)}")
+          log_deferral(id, error)
       end
     end)
+  end
+
+  defp log_deferral(id, error) do
+    Logger.warning("cron wake #{id} deferred: #{ErrorDiagnostic.safe_log_summary(error)}")
   end
 
   # The due scan is advisory. Recheck the root inside the transaction that
@@ -234,7 +261,7 @@ defmodule Tightbeam.CronWake do
   defp claim_due_in_txn(txn, id, at) do
     case Wakes.get_in_txn(txn, id) do
       %{state: "pending", due_at: due} = wake when due <= at ->
-        [[schedule]] = schedule_in_txn(txn, id)
+        {schedule, advance} = schedule_in_txn(txn, id)
         next = next_at(schedule, at)
         input = if wake.class_election == "classifier", do: Map.delete(wake, :class), else: wake
 
@@ -243,7 +270,7 @@ defmodule Tightbeam.CronWake do
         |> Map.merge(%{consumer: "prompt", due_at: at})
         |> then(&Wakes.schedule_in_txn(txn, &1))
 
-        NoticeTransition.apply_in_txn(txn, :advance_cron, [id, next, at])
+        NoticeTransition.apply_in_txn(txn, advance, [id, next, at])
         Wakes.schedule_changed_in_txn(txn, {:schedule_changed, next})
 
       _ ->

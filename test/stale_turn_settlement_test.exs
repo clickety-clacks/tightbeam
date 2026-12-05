@@ -65,12 +65,15 @@ defmodule Tightbeam.StaleTurnSettlementTest do
     start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: adapter_sup})
 
     owner = self()
+    scheduler = :"stale_wake_scheduler_#{nonce}"
+    Process.register(owner, scheduler)
 
     start_supervised!(
       {LaneManager,
        db: db,
        lane_sup: lane_sup,
        task_sup: task_sup,
+       wake_scheduler: scheduler,
        runner: fn turn ->
          send(owner, {:runner_started, turn.seq})
 
@@ -116,6 +119,39 @@ defmodule Tightbeam.StaleTurnSettlementTest do
     %{db: db, base: base, handlers: handlers, adapter: adapter}
   end
 
+  test "account-backed stale turns refuse settlement even with matching route generations", ctx do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(ctx.db)
+
+    {:ok, account} =
+      Tightbeam.ProviderAccounts.onboarding_target(
+        ctx.db,
+        "testhost",
+        "anthropic",
+        "claude",
+        "new",
+        "Private"
+      )
+
+    id = account["id"]
+
+    assert {:ok, _private_adapter, 1} =
+             AdapterCoordinator.adapter_for(
+               Tightbeam.AdapterCoordinator,
+               {:claude, id, "testhost"}
+             )
+
+    target = stale_turn!(ctx.db, "k1", "private route", 42)
+    assert {:ok, _} = DB.query(ctx.db, "UPDATE turns SET accountId=?2 WHERE seq=?1", [target, id])
+    before = mutation_snapshot(ctx.db, target)
+    call = settle_call("k1", target, "cancel", "request absent", "private-account-refusal")
+
+    assert {:error, %{code: "turn_status_ambiguous", message: message}} =
+             Dispatch.dispatch(ctx.db, ctx.handlers, call)
+
+    assert message =~ "account-backed"
+    assert mutation_snapshot(ctx.db, target) == before
+  end
+
   test "authorized cancel is atomic, replay-safe, private, and releases queued work", ctx do
     target = stale_turn!(ctx.db, "k1", "phantom", 42)
     successor = enqueue!(ctx.db, "k1", "successor")
@@ -131,6 +167,7 @@ defmodule Tightbeam.StaleTurnSettlementTest do
             }} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
 
     assert_receive {:terminal_published, %{status: "canceled", session_key: "k1"}}
+    assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
     assert_receive {:terminal_callback, "k1", ^target}
     assert_receive {:runner_started, ^successor}
     assert eventually(fn -> turn_status(ctx.db, successor) == "delivered" end)

@@ -386,10 +386,14 @@ defmodule GuardSplitMessages do
       else
         assert_receive {:proof_terminal, ^key, ^retry}, 15_000
 
-        assert {:ok, [["delivered", published]]} =
-                 DB.query(db, "SELECT status,publishedAt FROM turns WHERE seq=?1", [retry])
+        # The lane notifies, then marks the turn published.
+        assert wait_until(fn ->
+                 match?(
+                   {:ok, [["delivered", published]]} when is_integer(published),
+                   DB.query(db, "SELECT status,publishedAt FROM turns WHERE seq=?1", [retry])
+                 )
+               end)
 
-        assert is_integer(published)
         assert Ledger.claim_next(db, key, "extra") == :none
         assert [reply] = health_replies(db, key, message_id)
         assert reply.content == String.upcase(prompt)

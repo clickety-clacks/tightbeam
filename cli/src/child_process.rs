@@ -521,6 +521,7 @@ impl Drop for NonblockingFd {
 #[derive(Debug)]
 pub(crate) enum RunError {
     Failed(String),
+    Spawn(io::Error),
     Interrupted {
         signal: libc::c_int,
         message: String,
@@ -540,6 +541,7 @@ impl RunError {
             Self::Failed(message) => {
                 Self::Failed(format!("{message}; cleanup also failed: {cleanup}"))
             }
+            Self::Spawn(error) => Self::Failed(format!("{error}; cleanup also failed: {cleanup}")),
             Self::Interrupted { signal, message } => Self::Interrupted {
                 signal,
                 message: format!("{message}; cleanup also failed: {cleanup}"),
@@ -564,6 +566,7 @@ impl std::fmt::Display for RunError {
             Self::Failed(message) | Self::Interrupted { message, .. } => {
                 formatter.write_str(message)
             }
+            Self::Spawn(error) => std::fmt::Display::fmt(error, formatter),
         }
     }
 }
@@ -602,7 +605,7 @@ pub(crate) fn supervise<T>(
 
     let forwarding = SignalForwarding::install().map_err(|error| error.to_string())?;
     reset_sigchld_before_spawn();
-    let child = command.spawn().map_err(|error| error.to_string())?;
+    let child = command.spawn().map_err(RunError::Spawn)?;
     // The parent's copies of whatever stdio the caller configured close here, before the
     // driver waits for the child's end of them to report EOF.
     drop(command);

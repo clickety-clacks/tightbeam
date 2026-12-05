@@ -18,6 +18,7 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
            "post-commit handoff transport failed:",
            "database query rerouted to owner:",
            "database reader query failed before deadline reply:",
+           "database owner exited (",
            "database owner close failed:",
            "database reader close failed:",
            "statement cache clear failed:",
@@ -42,6 +43,85 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
     :ok = :logger.add_handler(handler, LogSignal, %{level: :warning, config: %{test: self()}})
     on_exit(fn -> :logger.remove_handler(handler) end)
     %{db: db}
+  end
+
+  for {label, signal, reason, summary} <- [
+        {"kill", :kill, :killed, "exit killed: process killed"},
+        {"tagged exit", {:timeout, @secret}, {:timeout, @secret},
+         "exit timeout: operation timed out"}
+      ] do
+    test "a database owner #{label} is recorded once by a surviving observer" do
+      owner = start_observed_owner()
+      worker = :sys.get_state(owner).retry
+      worker_monitor = Process.monitor(worker)
+      # The monitor request goes from this test to the worker, but the exit
+      # that kills the worker comes from the owner over their link. The BEAM
+      # orders signals only per sender, so the worker can die before it handles
+      # the monitor, which then reports :noproc. A call into the worker is
+      # answered after the earlier monitor request, so on return it is in place.
+      _ = :sys.get_state(worker)
+      Process.exit(owner, unquote(signal))
+
+      assert_receive {:DOWN, ^worker_monitor, :process, ^worker, unquote(reason)}, 5_000
+
+      assert_receive {:diagnostic_log, observer, message = "database owner exited (" <> _},
+                     5_000
+
+      assert message == "database owner exited (#{unquote(summary)})"
+      assert observer != owner
+      assert observer != worker
+      refute_receive {:diagnostic_log, _, "database owner exited (" <> _}
+    end
+  end
+
+  test "an owner exit with a raised exception and stack logs only its safe cause" do
+    owner = start_observed_owner()
+    monitor = Process.monitor(owner)
+
+    crash =
+      try do
+        raise DB.Error, message: "UNIQUE constraint failed: #{@private_text} #{@secret}"
+      rescue
+        error -> {error, __STACKTRACE__}
+      end
+
+    Process.exit(owner, crash)
+    assert_receive {:DOWN, ^monitor, :process, ^owner, ^crash}, 5_000
+
+    assert_receive {:diagnostic_log, observer,
+                    "database owner exited (exit Tightbeam.DB.Error: UNIQUE constraint failed)"},
+                   5_000
+
+    assert observer != owner
+    refute_receive {:diagnostic_log, _, "database owner exited (" <> _}
+  end
+
+  test "a signal carrying a fake exception does not expose its fields" do
+    owner = start_observed_owner()
+    reason = %{__exception__: true, __struct__: :private_signal_tag, message: @secret}
+    Process.exit(owner, reason)
+
+    assert_receive {:diagnostic_log, _observer,
+                    "database owner exited (exit: unspecified reason)"},
+                   5_000
+  end
+
+  test "stopping the database owner normally or under shutdown stays quiet" do
+    for reason <- [:normal, :shutdown, {:shutdown, @secret}] do
+      owner = start_observed_owner()
+      monitor = Process.monitor(owner)
+      :ok = GenServer.stop(owner, reason)
+      assert_receive {:DOWN, ^monitor, :process, ^owner, ^reason}, 5_000
+      refute_receive {:diagnostic_log, _, "database owner exited (" <> _}
+    end
+  end
+
+  defp start_observed_owner do
+    start_supervised!(%{
+      id: make_ref(),
+      start: {Tightbeam.Application, :start_database, [[path: ":memory:", name: nil]]},
+      restart: :temporary
+    })
   end
 
   test "a failed audit records its exception without the secret", %{db: db} do
@@ -321,7 +401,7 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
   end
 
   test "failed migration cleanup records the prior class and still stops the owner" do
-    db = start_temporary_database!()
+    db = start_observed_owner()
     monitor = Process.monitor(db)
 
     assert {:error, %DB.Error{} = failure} =
@@ -336,6 +416,13 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
                    5_000
 
     assert_receive {:DOWN, ^monitor, :process, ^db, ^failure}, 5_000
+
+    assert_receive {:diagnostic_log, observer,
+                    "database owner exited (exit Tightbeam.DB.Error: migration PRAGMA restoration failed)"},
+                   5_000
+
+    assert observer != db
+    refute_receive {:diagnostic_log, _, "database owner exited (" <> _}
   end
 
   test "a rollback on a closed connection retains the native category", %{db: db} do

@@ -18,8 +18,9 @@ defmodule Tightbeam.NoticeBatcher do
     Gateway,
     Harness,
     Org,
-    RetiredEffortWakes,
     SubmissionSize,
+    WakeMessages,
+    WakeStore,
     Wakes
   }
 
@@ -412,7 +413,7 @@ defmodule Tightbeam.NoticeBatcher do
   end
 
   def enqueue_or_recover_in_txn(%Txn{} = txn, {:enqueue, source_wake_id, policy_ref}) do
-    case Wakes.get_in_txn(txn, source_wake_id) do
+    case WakeStore.get_in_txn(txn, source_wake_id) do
       %{consumer: "prompt", digest: false, state: "pending"} ->
         if policy_ref == policy_ref(source_wake_id) do
           {:deferred,
@@ -719,7 +720,10 @@ defmodule Tightbeam.NoticeBatcher do
         reason =
           if match?(%DB.Error{}, error), do: :persistence_refused, else: :recognition_failed
 
-        Logger.warning("notice source #{wake_id} preparation deferred: #{reason}")
+        Logger.warning(
+          "notice source #{wake_id} preparation deferred (#{reason}): #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
+
         {targets, MapSet.put(deferred, wake_id)}
     end
   end
@@ -794,72 +798,24 @@ defmodule Tightbeam.NoticeBatcher do
       {:canceled, {wake_id, notice}} ->
         {:undeliverable, wake_id, source.session_key, notice}
 
+      :unresolved ->
+        Logger.warning("notice source #{source.wake_id} cancellation failed: unresolved")
+        nil
+
       _ ->
         nil
     end
   end
 
-  # A recipient-specific pass considers only the sources that can resolve to
-  # that recipient: its own session-addressed prompts, prompts for a role bound
-  # to it, and role prompts whose role resolves to no active session (so they
-  # are still disposed of promptly). A session-addressed prompt resolves only to
-  # its own stored session (Gateway.delivery_target/3), so prompts addressed to
-  # other sessions can never belong to this recipient. Without this, every turn
-  # end walked every prompt due anywhere in the org.
-  @recipient_candidates_sql """
-  AND w.wakeId IN (
-    SELECT c.wakeId FROM wakes c
-    WHERE c.sessionKey=?2 AND c.state='pending' AND c.consumer='prompt'
-      AND c.targetRole IS NULL
-    UNION ALL
-    SELECT c.wakeId FROM wakes c
-    WHERE c.targetRole IS NOT NULL AND c.state='pending' AND c.consumer='prompt'
-      AND NOT EXISTS (
-        SELECT 1 FROM roles r JOIN sessions s ON s.sessionKey=r.boundSessionKey
-        WHERE r.name=c.targetRole AND s.state='active' AND s.sessionKey<>?2))
-  """
-
-  # Every ready source in the org (`:all`), or only those that can resolve to
-  # one recipient (`:recipient`, parameter ?2).
-  defp ready_sources_sql(scope) when scope in [:all, :recipient] do
-    candidates = if scope == :recipient, do: @recipient_candidates_sql, else: ""
-
-    """
-      SELECT w.wakeId FROM wakes w
-      WHERE w.state='pending' AND w.consumer='prompt' AND w.digest=0
-        #{candidates}
-        AND COALESCE(w.deliveryRule,'')<>'turn-boundary-digest r1'
-        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude, "w")}
-        AND (w.conditionKind IS NULL OR w.firedAt IS NOT NULL)
-        AND (w.waitMode IS NULL OR w.recognitionAt IS NOT NULL)
-        AND (w.dueAt<=?1 OR w.firedAt IS NOT NULL OR w.recognitionAt IS NOT NULL)
-        AND (w.dueAt<=?1 OR NOT EXISTS (
-          SELECT 1 FROM wake_retry_attempts r WHERE r.wakeId=w.wakeId))
-        AND NOT EXISTS (SELECT 1 FROM notice_batch_members m
-          WHERE m.sourceWakeId=w.wakeId AND m.state IN ('active','included'))
-      ORDER BY CASE w.class WHEN 'algedonic' THEN 0 WHEN 'blocker' THEN 1
-        WHEN 'input-needed' THEN 2 WHEN 'status-query' THEN 3
-        WHEN 'fyi' THEN 4 WHEN 'information' THEN 4 ELSE 5 END,
-        w.createdAt,COALESCE((SELECT root.rowid FROM wake_retry_attempts r
-          JOIN wakes root ON root.wakeId=r.rootWakeId WHERE r.wakeId=w.wakeId),w.rowid)
-    """
-  end
-
-  defp ready_sources_in_txn(txn, at, recipient \\ nil) do
-    {sql, params} =
-      if is_nil(recipient),
-        do: {ready_sources_sql(:all), [at]},
-        else: {ready_sources_sql(:recipient), [at, recipient]}
-
+  defp ready_sources_in_txn(txn, at, recipient) do
     txn
-    |> Txn.q(sql, params)
-    |> Enum.map(&hd/1)
+    |> WakeStore.ready_source_ids_in_txn(at, recipient)
     |> then(&Tightbeam.HarklightLifecycle.ready_sources_in_txn(txn, &1))
   end
 
   defp prepared_source_in_txn(txn, wake_id, at) do
     if prepare_due_source_in_txn(txn, wake_id, at) do
-      case Wakes.get_in_txn(txn, wake_id) do
+      case WakeStore.get_in_txn(txn, wake_id) do
         %{state: "pending"} = source -> source
         _ -> nil
       end
@@ -868,7 +824,7 @@ defmodule Tightbeam.NoticeBatcher do
 
   # Resolve only the stored recipient address and current role binding.
   defp source_recipient_in_txn(txn, wake_id, at) do
-    case Wakes.get_in_txn(txn, wake_id) do
+    case WakeStore.get_in_txn(txn, wake_id) do
       %{state: "pending"} = wake ->
         case source_delivery_target(txn, wake) do
           {target, _, _} ->
@@ -887,7 +843,7 @@ defmodule Tightbeam.NoticeBatcher do
   # snapshot. An unresolvable source, or one whose read fails, is left to the
   # write path.
   defp read_source_recipient_in_txn(txn, wake_id) do
-    case Wakes.get_in_txn(txn, wake_id) do
+    case WakeStore.get_in_txn(txn, wake_id) do
       %{state: "pending"} = wake ->
         case source_delivery_target(txn, wake) do
           {target, _, _} -> {:target, target}
@@ -953,8 +909,17 @@ defmodule Tightbeam.NoticeBatcher do
       source
     rescue
       error ->
-        :ok = Txn.exec(txn, "ROLLBACK TO notice_source_prepare")
-        :ok = Txn.exec(txn, "RELEASE notice_source_prepare")
+        try do
+          :ok = Txn.exec(txn, "ROLLBACK TO notice_source_prepare")
+          :ok = Txn.exec(txn, "RELEASE notice_source_prepare")
+        rescue
+          cleanup_error ->
+            Logger.warning(
+              "notice source preparation cleanup failed: #{ErrorDiagnostic.safe_log_summary(cleanup_error)}. Source preparation failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+            )
+
+            reraise cleanup_error, __STACKTRACE__
+        end
 
         reason =
           if match?(%DB.Error{}, error), do: :persistence_refused, else: :recognition_failed
@@ -1199,7 +1164,7 @@ defmodule Tightbeam.NoticeBatcher do
       "rule=#{@rule} batchId=#{batch_id} members=#{length(rows)} trigger=session-readiness"
     )
 
-    case Gateway.deliver_prompt_in_txn(
+    case Tightbeam.Delivery.deliver_prompt_in_txn(
            txn,
            target,
            carrier.origin,
@@ -1235,7 +1200,7 @@ defmodule Tightbeam.NoticeBatcher do
         false
 
       :no_turn ->
-        case Wakes.get_in_txn(txn, wake_id) do
+        case WakeStore.get_in_txn(txn, wake_id) do
           %{state: "pending"} = wake ->
             if Tightbeam.HolderProd.prepare_in_txn(txn, wake, at) do
               update_source_lane_in_txn(txn, wake)
@@ -1361,7 +1326,7 @@ defmodule Tightbeam.NoticeBatcher do
         )
         |> Enum.flat_map(fn [wake_id] ->
           if source_readable?(txn, wake_id, principal) do
-            case Wakes.get_in_txn(txn, wake_id) do
+            case WakeStore.get_in_txn(txn, wake_id) do
               nil -> []
               source -> [source]
             end
@@ -1580,7 +1545,7 @@ defmodule Tightbeam.NoticeBatcher do
     |> Enum.flat_map(fn source_wake_id ->
       case Txn.q(
              txn,
-             "SELECT origin,prompt,createdAt FROM wakes WHERE wakeId=?1 AND sourceClientIdentity IS NOT NULL",
+             "SELECT origin,#{WakeMessages.prompt_sql()},createdAt FROM wakes WHERE wakeId=?1 AND sourceClientIdentity IS NOT NULL",
              [source_wake_id]
            ) do
         [[origin, prompt, created_at]] when is_binary(origin) ->
@@ -1629,10 +1594,10 @@ defmodule Tightbeam.NoticeBatcher do
   end
 
   defp source_delivery_target(txn, %{target_role: role}) when is_binary(role),
-    do: Gateway.delivery_target(txn, nil, %{target_role: role})
+    do: Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: role})
 
   defp source_delivery_target(txn, %{session_key: session_key} = wake),
-    do: Gateway.delivery_target(txn, session_key, wake)
+    do: Tightbeam.Delivery.delivery_target(txn, session_key, wake)
 
   defp recipient_lane(recipient) do
     target_role = recipient[:target_role]
@@ -1662,7 +1627,7 @@ defmodule Tightbeam.NoticeBatcher do
   defp recipient_running?(txn, session_key, target_role) do
     resolved =
       if is_binary(target_role) do
-        case Gateway.delivery_target(txn, nil, %{target_role: target_role}) do
+        case Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: target_role}) do
           {key, _role, _fallback} -> key
           nil -> nil
         end
@@ -1698,7 +1663,7 @@ defmodule Tightbeam.NoticeBatcher do
     recipient_running?(txn, session_key, target_role) or
       Enum.any?(ready_sources_in_txn(txn, at, session_key), fn wake_id ->
         wake_id != source_wake_id and
-          case source_delivery_target(txn, Wakes.get_in_txn(txn, wake_id)) do
+          case source_delivery_target(txn, WakeStore.get_in_txn(txn, wake_id)) do
             {^session_key, _, _} -> true
             _ -> false
           end
@@ -1708,7 +1673,7 @@ defmodule Tightbeam.NoticeBatcher do
   defp latest_turn_end(txn, session_key, target_role) do
     resolved =
       if is_binary(target_role) do
-        case Gateway.delivery_target(txn, nil, %{target_role: target_role}) do
+        case Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: target_role}) do
           {key, _role, _fallback} -> key
           nil -> nil
         end

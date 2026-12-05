@@ -27,6 +27,10 @@ defmodule Tightbeam.FeatureFlags do
     {"TIGHTBEAM_DIAGNOSTIC_EXPIRY", :diagnostic_expiry, "TIGHTBEAM_DIAGNOSTIC_EXPIRY", false,
      :data, :boolean},
     {"subtree_rules", :subtree_rules, "TIGHTBEAM_SUBTREE_RULES", false, :data, :boolean},
+    {"TIGHTBEAM_ROW_REACTION_ASSIGN_WRITER", :row_reaction_assign_writer,
+     "TIGHTBEAM_ROW_REACTION_ASSIGN_WRITER", false, :data, :boolean},
+    {"TIGHTBEAM_WORK_ITEM_STATE_CAPTURE", :row_reaction_work_item_state_capture,
+     "TIGHTBEAM_WORK_ITEM_STATE_CAPTURE", false, :data, :boolean},
     {"TIGHTBEAM_REGISTRY_ROUTES", :registry_routes, "TIGHTBEAM_REGISTRY_ROUTES", false, :data,
      :boolean},
     {"harness_switch_context_enabled", :harness_switch_context_enabled,
@@ -35,6 +39,8 @@ defmodule Tightbeam.FeatureFlags do
      :schema, :boolean},
     {"TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", :people_message_relay_session,
      "TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", nil, :data, :raw},
+    {"harklight_multi_binding", :harklight_multi_binding, "TIGHTBEAM_HARKLIGHT_MULTI_BINDING",
+     false, :data, :boolean},
     {"harklight_pending_open_enabled", :harklight_pending_open_enabled,
      "TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED", false, :schema, :boolean},
     {"harklight_grouped_outage_notices_enabled", :harklight_grouped_outage_notices_enabled,
@@ -43,6 +49,8 @@ defmodule Tightbeam.FeatureFlags do
      "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", false, :schema, :numeric_boolean}
   ]
   @late_startup [
+    {"TIGHTBEAM_WORK_ITEM_FOLLOWTHROUGH_ENABLED", :work_item_followthrough_enabled,
+     "TIGHTBEAM_WORK_ITEM_FOLLOWTHROUGH_ENABLED", false, :data, :enable_only},
     {"TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED", :work_item_indicators_enabled,
      "TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED", false, :none, :boolean},
     {"TIGHTBEAM_WAIT_LINKS_ENABLED", :wait_links_enabled, "TIGHTBEAM_WAIT_LINKS_ENABLED", false,
@@ -57,6 +65,8 @@ defmodule Tightbeam.FeatureFlags do
     {"holder-prod-quiet-minutes", :holder_prod_quiet_minutes,
      "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES", 30, :data, :quiet_minutes},
     {"TIGHTBEAM_FOLLOW_UP_DATA_ROWS", :follow_up_data_rows, "TIGHTBEAM_FOLLOW_UP_DATA_ROWS",
+     false, :data, :boolean},
+    {"TIGHTBEAM_COMPACT_WAKE_WRITES", :compact_wake_writes, "TIGHTBEAM_COMPACT_WAKE_WRITES",
      false, :data, :boolean}
   ]
   @settings @early_startup ++
@@ -146,6 +156,9 @@ defmodule Tightbeam.FeatureFlags do
   defp parse(_value, type, env) when type in [:boolean, :enable_only],
     do: raise(ArgumentError, "#{env} must be true or false")
 
+  @doc false
+  def harklight_multi_binding?, do: read(:harklight_multi_binding) == true
+
   @doc """
   Whether subtree rules are enabled: role-anchored rule scope, the `roles`
   filter, and the facts, operator and reminder form built on them.
@@ -156,6 +169,9 @@ defmodule Tightbeam.FeatureFlags do
   """
   @spec subtree_rules?() :: boolean()
   def subtree_rules?, do: read(:subtree_rules) == true
+
+  @doc "Whether a selected reaction may admit a new assignment action. Existing actions remain readable and executable with this writer disabled."
+  def row_reaction_assign_writer?, do: read(:row_reaction_assign_writer) == true
 
   @doc """
   Whether new routes are validated against the harness registry: the selected
@@ -184,6 +200,10 @@ defmodule Tightbeam.FeatureFlags do
   """
   @spec follow_up_data_rows?() :: boolean()
   def follow_up_data_rows?, do: read(:follow_up_data_rows) == true
+
+  @doc "Whether ordinary prompt retries write linked payloads."
+  @spec compact_wake_writes?() :: boolean()
+  def compact_wake_writes?, do: read(:compact_wake_writes) == true
 
   @doc "Whether consumers may use the shipped advisory model metadata."
   def known_models?, do: Tightbeam.KnownModels.Lookup.enabled?()

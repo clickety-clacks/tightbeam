@@ -305,6 +305,134 @@ defmodule Tightbeam.WaitLinksTest do
            )
   end
 
+  test "the compact switch moves ordinary timers and facts but keeps guarded waits inline", ctx do
+    session = ctx.admin_session.session_key
+    at = System.system_time(:millisecond) + 600_000
+    sentinel = Wakes.no_deadline()
+
+    Application.put_env(:tightbeam, :compact_wake_writes, false)
+    assert %{wake_id: inline, due_at: ^at} = gw(ctx, session, %{at: at})
+
+    assert {:ok, [[^at, nil]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT w.dueAt,t.wakeId FROM wakes w
+               LEFT JOIN wake_triggers t USING(wakeId) WHERE w.wakeId=?1
+               """,
+               [inline]
+             )
+
+    Application.put_env(:tightbeam, :compact_wake_writes, true)
+    assert %{wake_id: timer, due_at: ^at} = gw(ctx, session, %{at: at})
+
+    assert %{wake_id: fact, due_at: ^at} =
+             gw(ctx, session, %{
+               at: at,
+               condition_kind: "fixture-fact",
+               condition_scope: "fixture-scope",
+               wait_reason: "Waiting for a fixture fact"
+             })
+
+    assert {:ok, [[^sentinel, nil, nil, ^at, "fixture-fact", "fixture-scope", after_id]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT w.dueAt,w.conditionKind,w.conditionScope,t.dueAt,t.conditionKind,
+                      t.conditionScope,t.conditionAfterId
+               FROM wakes w JOIN wake_triggers t USING(wakeId) WHERE w.wakeId=?1
+               """,
+               [fact]
+             )
+
+    assert is_integer(after_id)
+
+    assert {:ok, [[^sentinel, ^at]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT w.dueAt,t.dueAt FROM wakes w
+               JOIN wake_triggers t USING(wakeId) WHERE w.wakeId=?1
+               """,
+               [timer]
+             )
+
+    assert %{wake_id: dated, due_at: ^at} =
+             gw(ctx, session, %{
+               at: at,
+               assignment_id: ctx.assignment.id,
+               wait_reason: "Continuing the assignment later"
+             })
+
+    {:ok, _} = Ledger.claim_next(ctx.db, session, "test")
+
+    assert %{wake_id: after_turn} =
+             gw(ctx, session, %{
+               after_turn: true,
+               assignment_id: ctx.assignment.id,
+               wait_reason: "Continuing the assignment after the turn"
+             })
+
+    for guarded <- [dated, after_turn] do
+      assert {:ok, [["holder_continuation", nil]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT c.controllerOrigin,t.wakeId FROM supervision_liveness_sidecar c
+                 LEFT JOIN wake_triggers t USING(wakeId) WHERE c.wakeId=?1
+                 """,
+                 [guarded]
+               )
+    end
+
+    Application.put_env(:tightbeam, :compact_wake_writes, false)
+    assert %{due_at: ^at, condition_kind: nil} = Wakes.get(ctx.db, timer)
+
+    assert %{due_at: ^at, condition_kind: "fixture-fact", condition_after_id: ^after_id} =
+             Wakes.get(ctx.db, fact)
+  end
+
+  test "assignment wait links read a trigger stored in a companion row", ctx do
+    {:ok, _} = Ledger.claim_next(ctx.db, ctx.admin_session.session_key, "test")
+
+    reply =
+      gw(ctx, ctx.admin_session.session_key, %{
+        after_turn: true,
+        assignment_id: ctx.assignment.id,
+        wait_reason: "Continue after this turn"
+      })
+
+    assert {:ok, []} =
+             DB.transaction(ctx.db, fn txn ->
+               [] =
+                 Tightbeam.DB.Txn.q(
+                   txn,
+                   """
+                   INSERT INTO wake_triggers(wakeId,dueAt,waitMode,originatingTurnSeq)
+                   SELECT wakeId,dueAt,waitMode,originatingTurnSeq FROM wakes WHERE wakeId=?1
+                   """,
+                   [reply.wake_id]
+                 )
+
+               Tightbeam.DB.Txn.q(
+                 txn,
+                 """
+                 UPDATE wakes SET dueAt=createdAt,waitMode=NULL,originatingTurnSeq=NULL WHERE wakeId=?1
+                 """,
+                 [reply.wake_id]
+               )
+             end)
+
+    for suffix <- ["", "&includeEnded=true"] do
+      assert Enum.any?(
+               links(ctx, "assignments", ctx.assignment.id, suffix)["items"],
+               &(&1["wakeId"] == reply.wake_id && &1["kind"] == "after-turn")
+             )
+    end
+
+    assert item(ctx)["waiting"]["agent"]
+  end
+
   test "operator question follows the user and publishes indicator changes", ctx do
     before = item(ctx)
     key = ctx.admin_session.session_key

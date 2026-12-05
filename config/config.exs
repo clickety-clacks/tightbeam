@@ -4,7 +4,20 @@ config :tightbeam, :escalation_decision_deadline_ms, 86_400_000
 
 config :tightbeam, :ledger_callbacks,
   decorate_prompt: {Tightbeam.HarklightLifecycle, :decorate_turn_in_txn},
-  measure_finish: {Tightbeam.HolderProd.TurnFinishMetrics, :measure}
+  measure_finish: {Tightbeam.HolderProd.TurnFinishMetrics, :measure},
+  claim_account_trial: {Tightbeam.RateLimitReset, :claim_account_trial_in_txn},
+  finish_account_trial: {Tightbeam.RateLimitReset, :finish_ledger_account_trial_in_txn}
+
+config :tightbeam, :account_capacity_service, Tightbeam.Capacity.Service
+
+config :tightbeam, :account_fence_probe_callbacks,
+  probe: {Tightbeam.Harness.RecoveryProbe, :run_route},
+  release_circuit: {Tightbeam.AdapterCoordinator, :release_account_recovery_circuit},
+  route_parked?: {Tightbeam.HarnessProcess, :route_parked_in_txn?},
+  begin_park: {Tightbeam.HarnessProcess, :begin_account_route_park_in_txn},
+  complete_park: {Tightbeam.HarnessProcess, :complete_proven_park_in_txn},
+  resume_queued: {Tightbeam.HarnessProcess, :resume_queued_in_txn}
+
 
 # Compaction uses the host's existing gateway ACP access. The selected model
 # must be offered in the exact host/harness catalog and cheaper than the source.
@@ -70,15 +83,18 @@ config :tightbeam, :harness_switch_context, %{
 # Follow-up kinds whose handlers live above the recognition worker. The worker
 # only looks kinds up by name; this is where the build wires them in.
 config :tightbeam, :recognition_kinds, %{
-  "filing-remedy" => Tightbeam.FilingRemedy.Data
+  "filing-remedy" => Tightbeam.FilingRemedy.Data,
+  "row-reaction-assign" => Tightbeam.RowReactions.Assign
 }
 
 config :tightbeam, :db_owner_adapters,
   transaction_followups: Tightbeam.Recognition,
+  row_capture: Tightbeam.RowReactions.Capture,
   audit_worker: Tightbeam.DispatchAudit,
   owner_registrations: [Tightbeam.DispatchAudit, Tightbeam.Recognition, Tightbeam.FilingRemedy]
 
 config :tightbeam, :db_admission_adapter, Tightbeam.LiveBaseAdmission
+config :tightbeam, :delivery_admission_adapter, Tightbeam.Delivery.AdmissionEffects
 
 if config_env() == :test do
   import_config "test.exs"

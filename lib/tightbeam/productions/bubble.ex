@@ -368,7 +368,7 @@ defmodule Tightbeam.Productions.Bubble do
 
     try do
       delivery =
-        Gateway.deliver_prompt_in_txn(
+        Tightbeam.Delivery.deliver_prompt_in_txn(
           txn,
           recipient,
           "process:tightbeam",
@@ -680,7 +680,9 @@ defmodule Tightbeam.Productions.Bubble do
             {published, Enum.flat_map(facts, &ConditionFacts.recognize_in_txn(txn, &1))}
           end,
           fallback: fn {published, _facts} -> {published, []} end,
-          retry_deliveries: true
+          retry_deliveries: true,
+          data_kind: "condition-fact-recognition",
+          data_transitions: fn _txn, {published, facts} -> {{published, []}, [], facts} end
         )
 
       ConditionFacts.complete_deliveries(db, deliveries)
@@ -1006,7 +1008,9 @@ defmodule Tightbeam.Productions.Bubble do
              {fact, ConditionFacts.recognize_in_txn(txn, fact.fact_id)}
            end,
            fallback: fn fact -> {fact, []} end,
-           retry_deliveries: true
+           retry_deliveries: true,
+           data_kind: "condition-fact-recognition",
+           data_transitions: fn _txn, fact -> {{fact, []}, [], [fact.fact_id]} end
          ) do
       {:ok, {%{fact_id: _}, deliveries}} ->
         ConditionFacts.complete_deliveries(db, deliveries)

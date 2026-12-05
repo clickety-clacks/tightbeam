@@ -507,86 +507,7 @@ defmodule Tightbeam.EscalationDeliveryFixture do
              "#{file} #{ref} inserts/retargets a decision request without arming a prompt wake in the transaction"
     end
 
-    # Every turn-bearing delivery sink, keyed by enclosing definition with its
-    # exact call count: a new site changes the map and fails.
-    assert sink_sites() == %{
-             {"lib/tightbeam/gateway.ex", "Gateway.deliver_prompt/4",
-              "children_after_preflight/1"} => 1,
-             {"lib/tightbeam/gateway.ex", "Gateway.deliver_prompt/4", "handler_specs/1"} => 1,
-             {"lib/tightbeam/gateway.ex", "Gateway.deliver_prompt/4",
-              "execute_assignment_repair/6"} => 1,
-             {"lib/tightbeam/gateway.ex", "Gateway.deliver_prompt/4", "notify_session/4"} => 1,
-             # The fault bubble's transactional notice enqueue: a
-             # substrate-authored turn to the failing session's nearest active
-             # ancestor, deduped by deterministic wakeId and committed with
-             # the current cannot-proceed disposer.
-             {"lib/tightbeam/productions/bubble.ex", "Gateway.deliver_prompt_in_txn/5",
-              "deliver_bubble_notice_in_txn/4"} => 1,
-             {"lib/tightbeam/gateway.ex", "Gateway.notify_session/4", "remove_override_result/3"} =>
-               1,
-             # A queued human post carries its source wake, client identity and
-             # attachments through the transaction that admits its prompt and turn.
-             {"lib/tightbeam/gateway.ex", "Gateway.deliver_prompt_in_txn/5",
-              "deliver_waiting_human_post_in_txn/6"} => 1,
-             {"lib/tightbeam/assignments.ex", "Gateway.deliver_prompt_in_txn/5",
-              "open_dispatch_result/2"} => 1,
-             {"lib/tightbeam/wakes.ex", "Gateway.deliver_prompt_in_txn/5", "fire_in_txn/3"} => 1,
-             {"lib/tightbeam/wakes.ex", "Gateway.deliver_prompt_in_txn/5",
-              "deliver_wait_in_txn/3"} => 1,
-             {"lib/tightbeam/gateway.ex", "Gateway.deliver_prompt_in_txn/5", "deliver_prompt/4"} =>
-               1,
-             # `deliver_prompt_in_txn/5` declines undeliverable addresses before
-             # appending the echo. Message enqueue then reaches this one turn sink.
-             {"lib/tightbeam/gateway.ex", "Ledger.enqueue_in_txn/2", "enqueue_message_in_txn/9"} =>
-               1,
-             {"lib/tightbeam/harness_health.ex", "Gateway.deliver_prompt_in_txn/5",
-              "incident_notice_in_txn/4"} => 1,
-             # One concrete-session snapshot admits its carrier and actual turn
-             # together; the inventory still rejects any additional turn sink.
-             {"lib/tightbeam/notice_batcher.ex", "Gateway.deliver_prompt_in_txn/5",
-              "admit_session_chunk_in_txn/6"} => 1,
-             {"lib/tightbeam/wakes.ex", "Ledger.enqueue_in_txn/2",
-              "redeliver_health_source_in_txn/3"} => 1,
-             {"lib/tightbeam/ledger.ex", "Ledger.enqueue_in_txn/2", "enqueue/2"} => 1,
-             {"lib/tightbeam/ledger.ex", "Ledger.enqueue_in_txn/2", "append_repair_attempt/5"} =>
-               1
-           }
-
-    # `Ledger.enqueue/2` has zero production call sites: the wrapper exists for
-    # tests only, so no path bypasses `enqueue_in_txn/2`'s callers.
-    assert Enum.filter(Map.keys(sink_sites()), &(elem(&1, 1) == "Ledger.enqueue/2")) == []
-
-    # A hand-written turn insert would step around every AST allowlist above.
-    # Case-, whitespace- and quoting-insensitive: `insert into turns`, the phrase
-    # broken across lines, and `insert into "turns"` / `[turns]` / backticked are
-    # all the same step-around as the canonical spelling (SQLite accepts every
-    # one of those identifier quotings).
-    #
-    # The quoting class is a RUN that includes a backslash on purpose. Because
-    # this scan reads SOURCE TEXT, a double-quoted identifier inside an ordinary
-    # Elixir string is spelled `\"turns\"` in the file, while the same identifier
-    # in a heredoc is spelled `"turns"`. A class matching only the quote character
-    # catches the heredoc form and misses the escaped one — which is exactly how
-    # the first attempt at this fix still let the reviewer's case through.
-    #
-    # WHAT EACH SCAN READS, AND WHAT NEITHER CATCHES. This one greps the ENTIRE
-    # SOURCE TEXT of each production file, so it sees the phrase wherever it is
-    # written — including in a comment, which would be a false positive it
-    # deliberately accepts rather than parsing to exclude. The decision-request
-    # scan below is different: it walks the AST and inspects individual string
-    # LITERALS.
-    #
-    # Neither catches SQL whose table name is assembled at runtime —
-    # `"INSERT INTO " <> table`, an interpolated name, or a query built from
-    # fragments — because the phrase is then never adjacent in one place to be
-    # found. That limit is deliberate: folding arbitrary concatenation is
-    # unbounded, and someone concatenating SQL to slip past a named guard is
-    # evading review, which no test prevents. The guard is a floor against drift,
-    # not a sandbox against intent.
-    assert Enum.filter(
-             production_files(),
-             &(File.read!(&1) =~ ~r/insert\s+into\s*[\\"\[`\s]*turns\b/i)
-           ) == ["lib/tightbeam/ledger.ex"]
+    assert_delivery_sinks!()
 
     # The request modules cannot reach a delivery seam through an injected fun.
     for file <- ["lib/tightbeam/escalation.ex", "lib/tightbeam/effort_checkin.ex"] do
@@ -838,9 +759,90 @@ defmodule Tightbeam.EscalationDeliveryFixture do
 
   ## Helpers — closure law
 
+  def assert_delivery_sinks! do
+    # Every turn-bearing delivery sink, keyed by enclosing definition with its
+    # exact call count: a new site changes the map and fails.
+    assert sink_sites() == %{
+             {"lib/tightbeam/gateway.ex", "Gateway.deliver_prompt/4", "build_runtime/3"} => 1,
+             {"lib/tightbeam/gateway.ex", "Gateway.deliver_prompt/4", "handler_specs/1"} => 1,
+             {"lib/tightbeam/gateway.ex", "Gateway.deliver_prompt/4",
+              "execute_assignment_repair/6"} => 1,
+             {"lib/tightbeam/gateway.ex", "Gateway.deliver_prompt/4", "notify_session/4"} => 1,
+             # The fault bubble's transactional notice enqueue: a
+             # substrate-authored turn to the failing session's nearest active
+             # ancestor, deduped by deterministic wakeId and committed with
+             # the current cannot-proceed disposer.
+             {"lib/tightbeam/productions/bubble.ex", "Delivery.deliver_prompt_in_txn/5",
+              "admit_bubble_notice_in_txn/5"} => 1,
+             {"lib/tightbeam/gateway.ex", "Gateway.notify_session/4", "remove_override_result/3"} =>
+               1,
+             # A queued human post carries its source wake, client identity and
+             # attachments through the transaction that admits its prompt and turn.
+             {"lib/tightbeam/delivery.ex", "Delivery.deliver_prompt_in_txn/5",
+              "deliver_waiting_human_post_in_txn/6"} => 1,
+             {"lib/tightbeam/assignments.ex", "Delivery.deliver_prompt_in_txn/5",
+              "open_dispatch_result/2"} => 1,
+             {"lib/tightbeam/wakes.ex", "Delivery.deliver_prompt_in_txn/5", "fire_in_txn/3"} => 1,
+             {"lib/tightbeam/wakes.ex", "Delivery.deliver_prompt_in_txn/5",
+              "deliver_wait_in_txn/3"} => 1,
+             {"lib/tightbeam/gateway.ex", "Gateway.deliver_prompt_in_txn/5", "deliver_prompt/4"} =>
+               1,
+             # `deliver_prompt_in_txn/5` declines undeliverable addresses before
+             # appending the echo. Message enqueue then reaches this one turn sink.
+             {"lib/tightbeam/delivery.ex", "Ledger.enqueue_in_txn/2", "enqueue_message_in_txn/9"} =>
+               1,
+             {"lib/tightbeam/harness_health.ex", "Delivery.deliver_prompt_in_txn/5",
+              "incident_notice_in_txn/4"} => 1,
+             # One concrete-session snapshot admits its carrier and actual turn
+             # together; the inventory still rejects any additional turn sink.
+             {"lib/tightbeam/notice_batcher.ex", "Delivery.deliver_prompt_in_txn/5",
+              "admit_session_chunk_in_txn/6"} => 1,
+             {"lib/tightbeam/wakes.ex", "Ledger.enqueue_in_txn/2",
+              "redeliver_health_source_in_txn/3"} => 1,
+             {"lib/tightbeam/ledger.ex", "Ledger.enqueue_in_txn/2", "enqueue/2"} => 1,
+             {"lib/tightbeam/ledger.ex", "Ledger.enqueue_in_txn/2", "append_repair_attempt/5"} =>
+               1
+           }
+
+    # `Ledger.enqueue/2` has zero production call sites: the wrapper exists for
+    # tests only, so no path bypasses `enqueue_in_txn/2`'s callers.
+    assert Enum.filter(Map.keys(sink_sites()), &(elem(&1, 1) == "Ledger.enqueue/2")) == []
+
+    # A hand-written turn insert would step around every AST allowlist above.
+    # Case-, whitespace- and quoting-insensitive: `insert into turns`, the phrase
+    # broken across lines, and `insert into "turns"` / `[turns]` / backticked are
+    # all the same step-around as the canonical spelling (SQLite accepts every
+    # one of those identifier quotings).
+    #
+    # The quoting class is a RUN that includes a backslash on purpose. Because
+    # this scan reads SOURCE TEXT, a double-quoted identifier inside an ordinary
+    # Elixir string is spelled `\"turns\"` in the file, while the same identifier
+    # in a heredoc is spelled `"turns"`. A class matching only the quote character
+    # catches the heredoc form and misses the escaped one — which is exactly how
+    # the first attempt at this fix still let the reviewer's case through.
+    #
+    # WHAT EACH SCAN READS, AND WHAT NEITHER CATCHES. This one greps the ENTIRE
+    # SOURCE TEXT of each production file, so it sees the phrase wherever it is
+    # written — including in a comment, which would be a false positive it
+    # deliberately accepts rather than parsing to exclude. The decision-request
+    # scan below is different: it walks the AST and inspects individual string
+    # LITERALS.
+    #
+    # Neither catches SQL whose table name is assembled at runtime —
+    # `"INSERT INTO " <> table`, an interpolated name, or a query built from
+    # fragments — because the phrase is then never adjacent in one place to be
+    # found. That limit is deliberate: folding arbitrary concatenation is
+    # unbounded, and someone concatenating SQL to slip past a named guard is
+    # evading review, which no test prevents. The guard is a floor against drift,
+    # not a sandbox against intent.
+    assert Enum.filter(
+             production_files(),
+             &(File.read!(&1) =~ ~r/insert\s+into\s*[\\"\[`\s]*turns\b/i)
+           ) == ["lib/tightbeam/ledger.ex"]
+  end
+
   @sinks %{
     {:deliver_prompt, 4} => "Gateway.deliver_prompt/4",
-    {:deliver_prompt_in_txn, 5} => "Gateway.deliver_prompt_in_txn/5",
     {:notify_session, 4} => "Gateway.notify_session/4",
     {:enqueue_in_txn, 2} => "Ledger.enqueue_in_txn/2",
     {:enqueue, 2} => "Ledger.enqueue/2"
@@ -875,20 +877,36 @@ defmodule Tightbeam.EscalationDeliveryFixture do
   defp sink_sites do
     for file <- production_files(),
         {ref, body} <- definitions(file),
-        sink <- collect(body, &sink_label/1),
+        sink <- collect(body, &sink_label(&1, file)),
         reduce: %{} do
       acc -> Map.update(acc, {file, sink, ref}, 1, &(&1 + 1))
     end
   end
 
-  defp sink_label({{:., _, [_mod, name]}, _meta, args}), do: sink_label(name, args)
+  defp sink_label({{:., _, [module, :deliver_prompt_in_txn]}, _, args}, _file)
+       when length(args) in [4, 5] do
+    module = module |> Macro.to_string() |> String.trim_leading("Tightbeam.")
+    "#{module}.deliver_prompt_in_txn/#{length(args)}"
+  end
 
-  defp sink_label({name, _meta, args}) when is_atom(name) and is_list(args),
-    do: sink_label(name, args)
+  defp sink_label({:deliver_prompt_in_txn, _, args}, file) when length(args) in [4, 5] do
+    module =
+      case file do
+        "lib/tightbeam/gateway.ex" -> "Gateway"
+        "lib/tightbeam/delivery.ex" -> "Delivery"
+        _ -> "local"
+      end
 
-  defp sink_label(_), do: nil
+    "#{module}.deliver_prompt_in_txn/#{length(args)}"
+  end
 
-  defp sink_label(name, args), do: Map.get(@sinks, {name, length(args)})
+  defp sink_label({{:., _, [_mod, name]}, _, args}, _file) when is_list(args),
+    do: Map.get(@sinks, {name, length(args)})
+
+  defp sink_label({name, _, args}, _file) when is_atom(name) and is_list(args),
+    do: Map.get(@sinks, {name, length(args)})
+
+  defp sink_label(_, _file), do: nil
 
   # Every definition whose body inserts into or retargets `decision_requests`.
   defp decision_request_sites do

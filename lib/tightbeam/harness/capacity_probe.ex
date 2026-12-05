@@ -1,6 +1,8 @@
 defmodule Tightbeam.Harness.CapacityProbe do
   @moduledoc false
 
+  require Logger
+
   alias Tightbeam.Harness.Support
 
   @error_codes ~w(
@@ -8,6 +10,34 @@ defmodule Tightbeam.Harness.CapacityProbe do
     CREDENTIAL_EXPIRED CREDENTIAL_EXPIRY_UNKNOWN TOKEN_SCOPE_INSUFFICIENT REFRESH_REJECTED
     UPSTREAM_CONTRACT_CHANGED UPSTREAM_RATE_LIMITED UPSTREAM_TIMEOUT UPSTREAM_UNAVAILABLE
   )
+
+  @json_categories ~w(Io Syntax Data Eof)
+  @date_categories ~w(OutOfRange Impossible NotEnough Invalid TooShort TooLong BadFormat)
+  @parse_warnings (for {field, categories} <- [
+                         {"credential JSON", @json_categories},
+                         {"upstream response JSON", @json_categories},
+                         {"Retry-After duration", ["PosOverflow"]},
+                         {"Retry-After date", @date_categories},
+                         {"provider timestamp", @date_categories},
+                         {"provider statement time", [~s("duplicate field")]}
+                       ],
+                       category <- categories do
+                     "capacity probe: invalid #{field} (#{category})"
+                   end)
+  @warning_filter Enum.map_join(@parse_warnings, " ", fn warning ->
+                    "-e " <> Support.shell_quote(warning)
+                  end)
+  @claude_renewal_warnings [
+    "Claude renewal: invalid writer descriptor",
+    "Claude renewal: invalid writer descriptor encoding",
+    "Claude renewal: spawn executable missing",
+    "Claude renewal: spawn permission denied",
+    "Claude renewal: spawn failed",
+    "Claude renewal: interrupted",
+    "Claude renewal: timed out",
+    "Claude renewal: supervision failed",
+    "Claude renewal: child terminated by signal"
+  ]
 
   def provider_atom("openai"), do: :openai
   def provider_atom("anthropic"), do: :anthropic
@@ -20,27 +50,71 @@ defmodule Tightbeam.Harness.CapacityProbe do
   end
 
   @doc false
-  def idle_argv(executable, vendor_binary, provider, home) do
-    [executable, "capacity-probe", "--idle-native", to_string(provider), home, vendor_binary]
+  def claude_renewal_argv(executable, home) do
+    [executable, "capacity-probe", "--renew-claude", home, Tightbeam.Harness.Claude.cli_binary()]
   end
+
+  @doc false
+  def log_claude_renewal_warnings({:ok, {output, status}})
+      when is_binary(output) and status != 0 do
+    output
+    |> :binary.split("\n", [:global])
+    |> Enum.each(fn line ->
+      if line in @claude_renewal_warnings, do: Logger.warning(line)
+    end)
+  end
+
+  def log_claude_renewal_warnings(_result), do: :ok
 
   def read(target, executable, provider, credential_path) do
     command = [executable, "capacity-probe", to_string(provider), credential_path]
-    script = "exec " <> Enum.map_join(command, " ", &Support.shell_quote/1) <> " 2>/dev/null"
+    argv = Support.catalog_probe_argv(target.host_config.ssh, probe_script(command))
+    {output, exit_status} = target.sh.(["sh", "-c", ~S(exec "$@" 2>/dev/null), "sh" | argv])
+    output = log_parse_warnings(output)
 
-    case target.sh.(Support.catalog_probe_argv(target.host_config.ssh, script)) do
-      {output, 0} ->
+    case exit_status do
+      0 ->
         decode(output)
 
-      {_, 255} ->
+      255 ->
         {:error, %{code: "HOST_UNREACHABLE"}}
 
-      {_, 127} ->
+      127 ->
         {:error, %{code: "CLI_MISSING"}}
 
-      {_, _exit} ->
+      _ ->
         {:error, %{code: "UPSTREAM_UNAVAILABLE"}}
     end
+  end
+
+  defp probe_script(command) do
+    command = Enum.map_join(command, " ", &Support.shell_quote/1)
+
+    # Leave the probe's stdout alone. Append only exact diagnostic lines after
+    # the probe exits, and return its status even if the filter finds no match.
+    """
+    exec 3>&1
+    report=$(
+      #{command} 2>&1 1>&3 3>&-
+      printf '\\n%d' "$?"
+    )
+    exec 3>&-
+    newline='
+    '
+    status=${report##*"$newline"}
+    printf '%s\\n' "${report%"$newline"*}" | LC_ALL=C grep -axF #{@warning_filter}
+    exit "$status"
+    """
+  end
+
+  defp log_parse_warnings(output) do
+    {warnings, body} =
+      output
+      |> :binary.split("\n", [:global])
+      |> Enum.split_with(&(&1 in @parse_warnings))
+
+    Enum.each(warnings, fn warning -> Logger.warning(warning) end)
+    Enum.join(body, "\n")
   end
 
   def decode(output) do

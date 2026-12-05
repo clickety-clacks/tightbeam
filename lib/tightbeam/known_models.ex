@@ -7,12 +7,15 @@ defmodule Tightbeam.KnownModels do
 
   alias Tightbeam.KnownModels.Lookup
 
-  @asset "priv/known-models-v1.json"
-  @max_bytes 1_048_576
   @refresh_interval :timer.hours(24)
   @url ~c"https://tightbeam.ing/known-models/v1.json"
 
   defdelegate lookup(harness, model), to: Lookup
+  def lookup(harness, model, health) do
+    if Tightbeam.Harness.retired_subscription_catalog?(harness, health),
+      do: Lookup.bundled(harness, model),
+      else: Lookup.lookup(harness, model)
+  end
   defdelegate refresh_enabled?(), to: Lookup
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -21,7 +24,7 @@ defmodule Tightbeam.KnownModels do
   def init(opts) do
     path = Path.join(Keyword.fetch!(opts, :base_dir), "known-models-v1.cache.json")
     fetch = Keyword.get(opts, :fetch, &fetch/0)
-    Lookup.put(:shipped, load_catalog(asset_path()))
+    Lookup.put(:shipped, load_catalog(Lookup.asset_path()))
     {:ok, {path, fetch}, {:continue, :load_cache}}
   end
 
@@ -44,14 +47,12 @@ defmodule Tightbeam.KnownModels do
 
   @doc "Read, validate, and retain the exact selected archive asset before packaging."
   def install_release_asset!(input) do
-    destination = asset_path()
+    destination = Lookup.asset_path()
     bytes = File.read!(input || destination)
     {:ok, _catalog} = decode(bytes)
     if input, do: File.write!(destination, bytes)
     Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
   end
-
-  defp asset_path, do: Application.app_dir(:tightbeam, @asset)
 
   @impl true
   def handle_info(:refresh, {path, fetch} = state) do
@@ -77,32 +78,16 @@ defmodule Tightbeam.KnownModels do
   end
 
   @doc false
-  def decode(bytes) when is_binary(bytes) and byte_size(bytes) <= @max_bytes do
-    with {:ok, %{"version" => 1, "harnesses" => rows}} when is_map(rows) <- JSON.decode(bytes),
-         true <- Enum.all?(rows, &valid_harness?/1) do
+  def decode(bytes) do
+    known = MapSet.new(Tightbeam.Harness.known(), & &1.wire_name())
+
+    with {:ok, rows} <- Lookup.decode(bytes),
+         true <- Enum.all?(Map.keys(rows), &MapSet.member?(known, &1)) do
       {:ok, rows}
     else
       _ -> {:error, :invalid_catalog}
     end
   end
-
-  def decode(_bytes), do: {:error, :invalid_catalog}
-
-  defp valid_harness?({harness, entries}) when is_map(entries) do
-    Enum.any?(Tightbeam.Harness.known(), &(&1.wire_name() == harness)) and
-      Enum.all?(entries, fn {id, entry} -> id != "" and valid_entry?(entry) end)
-  end
-
-  defp valid_harness?(_row), do: false
-
-  defp valid_entry?(%{"max_input_tokens" => limit, "efforts" => efforts}) do
-    (is_nil(limit) or (is_integer(limit) and limit > 0)) and
-      (is_nil(efforts) or
-         (is_list(efforts) and Enum.all?(efforts, &(is_binary(&1) and &1 != "")) and
-            Enum.uniq(efforts) == efforts))
-  end
-
-  defp valid_entry?(_entry), do: false
 
   defp replace_cache(path, bytes) do
     temporary = path <> "." <> Tightbeam.Id.uuid4()

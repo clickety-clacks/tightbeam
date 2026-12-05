@@ -1254,7 +1254,7 @@ defmodule Tightbeam.HarklightSend do
 
   defp origin_ready?(db, session_key) do
     case Org.get(db, session_key) do
-      %{state: "active", host: host} -> host == Placement.local_host_name()
+      %{state: "active"} -> true
       _ -> false
     end
   end
@@ -1263,7 +1263,7 @@ defmodule Tightbeam.HarklightSend do
     allowed =
       ~w(
         harklight_session sender_id title message_type message_kind importance stake by_when reply
-        body choices files answer_ui vendor_session_id supersedes decision_request_id progress progress_stage progress_note
+        body choices files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
       )a
 
     session = params[:harklight_session]
@@ -1324,6 +1324,12 @@ defmodule Tightbeam.HarklightSend do
 
       not (is_list(supersedes) and Enum.all?(supersedes, &is_binary/1)) ->
         {:error, "invalid_harklight_send"}
+
+      not is_nil(params[:filing_wake_id]) and
+          (is_nil(decision_request_id) or not is_binary(params[:filing_wake_id]) or
+             not String.starts_with?(params[:filing_wake_id], "w_")) ->
+        {:error, "harklight_filing_wake_invalid",
+         "a filing wake requires a linked decision request"}
 
       not (is_nil(decision_request_id) or
                (is_binary(decision_request_id) and

@@ -87,7 +87,7 @@ defmodule Tightbeam.RowReactions.Store do
            Process.put({Tightbeam.RowReactions, txn.conn}, true)
            :ok
          end) do
-      {:ok, :ok} -> :ok
+      {:ok, :ok} -> Tightbeam.RowReactions.Capture.install(db)
       {:error, error} -> raise error
     end
   end
@@ -101,6 +101,7 @@ defmodule Tightbeam.RowReactions.Store do
 
         for plan <- Rules.reaction_plans(txn, event, Map.put(facts, "original", facts)),
             plan.selected,
+            plan.kind != "assign" or Tightbeam.FeatureFlags.row_reaction_assign_writer?(),
             do: insert(txn, plan, "pending", nil, event["at"])
 
       {stored, _facts} ->
@@ -123,16 +124,196 @@ defmodule Tightbeam.RowReactions.Store do
     actions(txn, event["org"], event["id"])
   end
 
+  # Captured source writes must commit even when one installed rule evaluates
+  # badly. Keep the event and evaluate each existing effect under its own
+  # savepoint, retaining a pending action with failure evidence for recovery.
+  def admit_captured(txn, event, facts) do
+    if is_nil(event(txn, event["org"], event["id"])) do
+      put_event(txn, event, Map.delete(facts, Tightbeam.RowReactions.Plan.subtree_facts_key()))
+
+      candidates =
+        for rail <- Rules.reaction_rails(txn),
+            rail.mode == :event,
+            event["kind"] in rail.events,
+            effect <- rail.effects,
+            do: {rail, effect}
+
+      for {identity, owners} <-
+            Enum.group_by(candidates, fn {rail, effect} ->
+              [event["org"], rail.family, event["id"], effect["slot"]]
+            end) do
+        case owners do
+          [{rail, effect}] ->
+            admit_captured_candidate(txn, event, facts, rail, effect)
+
+          _ ->
+            # No candidate owns this shared key. A held diagnostic action has
+            # no receipt or invocation and cannot be mistaken for either rule.
+            [_, family, _, slot] = identity
+
+            insert(
+              txn,
+              %{
+                identity: identity,
+                family: family,
+                source_event_id: event["id"],
+                slot: slot,
+                rule: nil,
+                kind: "identity_conflict",
+                selected: false,
+                value: nil,
+                candidates: Enum.map(owners, fn {rail, _} -> rail.name end)
+              },
+              "held",
+              nil,
+              event["at"]
+            )
+
+            record(
+              txn,
+              %{"id" => id(identity), "result" => nil},
+              "held",
+              nil,
+              event["at"],
+              "reaction identity collision: " <>
+                (owners |> Enum.map(fn {rail, _} -> rail.name end) |> Enum.join(", "))
+            )
+        end
+      end
+
+      actions(txn, event["org"], event["id"])
+    else
+      admit(txn, event, facts)
+    end
+  end
+
+  defp admit_captured_candidate(txn, event, facts, rail, effect) do
+    checkpoint = Txn.handoff_checkpoint(txn)
+    :ok = Txn.exec(txn, "SAVEPOINT capture_candidate")
+
+    try do
+      for plan <-
+            Tightbeam.RowReactions.Plan.evaluate(
+              [%{rail | effects: [effect]}],
+              event,
+              Map.put(facts, "original", facts)
+            ),
+          plan.selected,
+          plan.kind != "assign" or Tightbeam.FeatureFlags.row_reaction_assign_writer?(),
+          do: insert(txn, plan, "pending", nil, event["at"])
+
+      :ok = Txn.exec(txn, "RELEASE capture_candidate")
+    rescue
+      error ->
+        :ok = Txn.exec(txn, "ROLLBACK TO capture_candidate")
+        :ok = Txn.exec(txn, "RELEASE capture_candidate")
+        :ok = Txn.restore_handoffs(txn, checkpoint)
+
+        if effect["kind"] != "assign" or Tightbeam.FeatureFlags.row_reaction_assign_writer?() do
+          identity = [event["org"], rail.family, event["id"], effect["slot"]]
+
+          plan = %{
+            identity: identity,
+            family: rail.family,
+            source_event_id: event["id"],
+            slot: effect["slot"],
+            rule: rail.name,
+            provenance: rail.provenance,
+            kind: effect["kind"],
+            scope_role: Map.get(rail, :scope_role),
+            selected: true,
+            evaluation_failed: true,
+            value: nil,
+            withdraw: nil
+          }
+
+          insert(txn, plan, "pending", nil, event["at"])
+
+          record(
+            txn,
+            %{"id" => id(identity), "result" => nil},
+            "pending",
+            nil,
+            event["at"],
+            Exception.message(error)
+          )
+        end
+    end
+  end
+
   def adopt(txn, event, facts, plan, status, result, at) do
     if is_nil(event(txn, event["org"], event["id"])), do: put_event(txn, event, facts)
     insert(txn, plan, status, result, at)
   end
 
   def record_scheduled_notice(txn, event, rule_name, input, wake) do
+    # This action completes at scheduling. The wake retains the legacy
+    # delivery contract, which never re-elects the notice at delivery time.
+    if is_nil(event(txn, event["org"], event["id"])), do: put_event(txn, event, %{})
+
+    record_rule_output(txn, event, rule_name, "schedule", "schedule_notice", input, %{
+      "scheduled_wake_id" => wake.wake_id,
+      "due_at" => wake.due_at
+    })
+  end
+
+  def record_compatibility_notice(txn, event, name, provenance, emission, input, wake) do
+    org = event["org"]
+    event_id = event["id"]
+    selector = provenance["source"]
+
+    family =
+      "rule-notice:" <>
+        JSON.encode!([
+          selector["source"],
+          selector["owner"] || selector["role"],
+          selector["name"]
+        ])
+
+    slot = Integer.to_string(emission)
+
+    plan = %{
+      identity: [org, family, event_id, slot],
+      family: family,
+      slot: slot,
+      source_event_id: event_id,
+      rule: name,
+      kind: "schedule_notice",
+      value: input,
+      provenance: provenance
+    }
+
+    if is_nil(event(txn, org, event_id)), do: put_event(txn, event, %{})
+
+    insert(
+      txn,
+      plan,
+      "accepted",
+      %{
+        "scheduled_wake_id" => wake.wake_id,
+        "due_at" => wake.due_at
+      },
+      event["at"]
+    )
+  end
+
+  def record_rule_decision(txn, event, rule_name, request, input) do
+    # Escalation returns the same request on replay, including if an older
+    # build filed it. Preserve its identity and its original deadline.
+    if is_nil(event(txn, event["org"], event["id"])) do
+      put_event(txn, event, %{})
+
+      record_rule_output(txn, event, rule_name, "request", "request_operator_decision", input, %{
+        "decision_request_id" => request.id,
+        "deadline_at" => request.deadline_at
+      })
+    end
+  end
+
+  defp record_rule_output(txn, event, rule_name, slot, kind, input, result) do
     org = event["org"]
     event_id = event["id"]
     family = "row-commit:" <> rule_name
-    slot = "schedule"
 
     plan = %{
       identity: [org, family, event_id, slot],
@@ -140,52 +321,193 @@ defmodule Tightbeam.RowReactions.Store do
       slot: slot,
       source_event_id: event_id,
       rule: rule_name,
-      kind: "schedule_notice",
+      kind: kind,
       value: input
     }
 
-    # This action completes at scheduling. The wake retains the legacy
-    # delivery contract, which never re-elects the notice at delivery time.
-    if is_nil(event(txn, org, event_id)), do: put_event(txn, event, %{})
-
-    insert(
-      txn,
-      plan,
-      "accepted",
-      %{"scheduled_wake_id" => wake.wake_id, "due_at" => wake.due_at},
-      event["at"]
-    )
+    insert(txn, plan, "accepted", result, event["at"])
   end
 
   def remember(txn, event, facts), do: put_event(txn, event, facts)
 
   def reconcile(txn, event, original, current, at) do
-    plans =
-      Rules.reaction_plans(txn, event, Map.put(current, "original", original))
-      |> Map.new(&{id(&1.identity), &1})
+    existing = actions(txn, event["org"], event["id"])
 
-    for action <- actions(txn, event["org"], event["id"]), action["status"] == "pending" do
-      case Map.get(plans, action["id"]) do
-        %{selected: true} = plan ->
-          Txn.q(
+    audience_overrides =
+      for %{
+            "status" => "pending",
+            "plan" => %{
+              "kind" => "assign",
+              "identity" => identity,
+              "value" => %{"session_key" => recipient}
+            }
+          } <- existing,
+          into: %{},
+          do: {identity, recipient}
+
+    {plans, evaluation_errors} =
+      if event["kind"] in ["work_item_state_change", "work_item_state_created"] do
+        captured_plan_results(
+          txn,
+          event,
+          Map.put(current, "original", original),
+          audience_overrides,
+          existing
+        )
+      else
+        {Rules.reaction_plans(
+           txn,
+           event,
+           Map.put(current, "original", original),
+           audience_overrides
+         )
+         |> Map.new(&{id(&1.identity), &1}), %{}}
+      end
+
+    for action <- existing, action["status"] == "pending" do
+      case Map.fetch(evaluation_errors, action["id"]) do
+        {:ok, message} ->
+          # An elected action retains its frozen plan across a failed live
+          # recheck. Only the admission placeholder has no invocation yet.
+          record(
             txn,
-            "UPDATE row_reaction_actions SET plan=?2,payloadDigest=?3,updatedAt=?4 WHERE id=?1 AND status='pending'",
-            [action["id"], JSON.encode!(plan), digest(plan.value), at]
+            action,
+            "pending",
+            action["result"],
+            at,
+            preserve_assignment_rearm_reason(action, message)
           )
 
-        nil ->
-          if hold_for_unloaded_rail?(action) do
-            hold_unloaded_rail(txn, action, at)
-          else
-            cancel_unplanned(txn, action, nil, at)
-          end
-
-        plan ->
-          cancel_unplanned(txn, action, plan, at)
+        :error ->
+          reconcile_selected_plan(txn, action, Map.get(plans, action["id"]), at)
       end
     end
 
-    actions(txn, event["org"], event["id"])
+    # A failed live check records its attempt but cannot execute this slot in
+    # the same pass. A later withdrawal still returns the canceled action so
+    # its previously recorded wake can be cleaned up.
+    eligible =
+      Enum.reject(actions(txn, event["org"], event["id"]), fn action ->
+        action["status"] == "pending" and Map.has_key?(evaluation_errors, action["id"])
+      end)
+
+    {eligible, MapSet.new(Map.keys(evaluation_errors))}
+  end
+
+  defp preserve_assignment_rearm_reason(
+         %{"plan" => %{"kind" => "assign"}, "error" => prior},
+         message
+       )
+       when is_binary(prior) do
+    cond do
+      String.contains?(prior, "target_unavailable") ->
+        message <> " (prior assignment refusal: target_unavailable)"
+
+      String.contains?(prior, "reaction_action_stale") ->
+        message <> " (prior assignment refusal: reaction_action_stale)"
+
+      true ->
+        message
+    end
+  end
+
+  defp preserve_assignment_rearm_reason(_action, message), do: message
+
+  defp reconcile_selected_plan(txn, action, plan, at) do
+    case plan do
+      %{selected: true} = plan ->
+        cond do
+          action["plan"]["evaluation_failed"] == true and
+              plan.provenance != action["plan"]["provenance"] ->
+            # A never-elected candidate can recover under its own revision,
+            # but a replacement revision starts with the next occurrence.
+            cancel_unplanned(txn, action, plan, at)
+
+          plan.kind != action["plan"]["kind"] and
+              (plan.kind == "assign" or action["plan"]["kind"] == "assign") ->
+            # A slot cannot retroactively gain or lose a command effect.
+            # Existing notice-to-cancellation edits retain their behavior.
+            cancel_unplanned(txn, action, plan, at)
+
+          action["plan"]["kind"] == "assign" ->
+            # A command action keeps the invocation and revision accepted at
+            # its source commit. Current law can withdraw it, but cannot
+            # silently change what that accepted action will dispatch.
+            cond do
+              plan.provenance != action["plan"]["provenance"] ->
+                cancel_unplanned(txn, action, plan, at)
+
+              action["plan"]["evaluation_failed"] == true ->
+                # The failed candidate never acquired an invocation to freeze.
+                Txn.q(
+                  txn,
+                  "UPDATE row_reaction_actions SET plan=?2,payloadDigest=?3,updatedAt=?4 WHERE id=?1 AND status='pending'",
+                  [action["id"], JSON.encode!(plan), digest(plan.value), at]
+                )
+
+              true ->
+                :ok
+            end
+
+          true ->
+            Txn.q(
+              txn,
+              "UPDATE row_reaction_actions SET plan=?2,payloadDigest=?3,updatedAt=?4 WHERE id=?1 AND status='pending'",
+              [action["id"], JSON.encode!(plan), digest(plan.value), at]
+            )
+        end
+
+      nil ->
+        if hold_for_unloaded_rail?(action) do
+          hold_unloaded_rail(txn, action, at)
+        else
+          cancel_unplanned(txn, action, nil, at)
+        end
+
+      plan ->
+        cancel_unplanned(txn, action, plan, at)
+    end
+  end
+
+  defp captured_plan_results(txn, event, facts, audience_overrides, existing) do
+    rails = Rules.reaction_rails(txn)
+
+    for %{"status" => "pending", "id" => action_id, "plan" => stored} <- existing,
+        reduce: {%{}, %{}} do
+      {plans, errors} ->
+        candidates =
+          for rail <- rails,
+              rail.mode == :event,
+              rail.name == stored["rule"],
+              rail.family == stored["family"],
+              event["kind"] in rail.events,
+              effect <- rail.effects,
+              effect["slot"] == stored["slot"],
+              do: %{rail | effects: [effect]}
+
+        case candidates do
+          [candidate] ->
+            try do
+              [plan] =
+                Tightbeam.RowReactions.Plan.evaluate(
+                  [candidate],
+                  event,
+                  facts,
+                  audience_overrides
+                )
+
+              {Map.put(plans, action_id, plan), errors}
+            rescue
+              error -> {plans, Map.put(errors, action_id, Exception.message(error))}
+            end
+
+          [] ->
+            {plans, errors}
+
+          _ ->
+            {plans, Map.put(errors, action_id, "reaction action owner is ambiguous")}
+        end
+    end
   end
 
   # Adopted legacy work-item pointers predate the rails that now own them. While
@@ -299,6 +621,28 @@ defmodule Tightbeam.RowReactions.Store do
         "error" => error
       }
     end)
+  end
+
+  def action(txn, id) do
+    case Txn.q(
+           txn,
+           "SELECT org,eventId,plan,status,result,lastError FROM row_reaction_actions WHERE id=?1",
+           [id]
+         ) do
+      [[org, event_id, plan, status, result, error]] ->
+        %{
+          "id" => id,
+          "org" => org,
+          "event_id" => event_id,
+          "plan" => JSON.decode!(plan),
+          "status" => status,
+          "result" => if(result, do: JSON.decode!(result)),
+          "error" => error
+        }
+
+      [] ->
+        nil
+    end
   end
 
   def pending_events(txn) do

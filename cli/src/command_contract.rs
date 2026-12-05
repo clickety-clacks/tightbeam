@@ -814,6 +814,14 @@ mod tests {
         }
     }
 
+    fn sample_param(command: &CommandSpec, param: &ParamSpec) -> Value {
+        if command.verb == "accounts" && param.wire == "action" {
+            "verify".into()
+        } else {
+            sample_wire(param.param_type)
+        }
+    }
+
     /// The argv a caller types for `chosen`, built only from the description.
     fn described_argv(command: &CommandSpec, chosen: &[&ParamSpec]) -> Vec<String> {
         let mut positional: Vec<&ParamSpec> = chosen
@@ -825,6 +833,9 @@ mod tests {
         // Flags first, so a presence flag is followed by a positional when there is
         // one: the tokenizer must not take that word as the flag's value.
         let mut argv = vec![command.verb.clone()];
+        if command.verb == "decision-requests-catchup" {
+            argv.extend(["--as-user".to_owned(), "contract".to_owned()]);
+        }
         for param in chosen {
             if let Some(flag) = &param.flag {
                 argv.push(format!("--{flag}"));
@@ -836,7 +847,8 @@ mod tests {
         argv.extend(
             positional
                 .iter()
-                .map(|param| sample_arg(param.param_type).to_owned()),
+                .map(|param| sample_param(command, param).as_str().map(str::to_owned)
+                    .unwrap_or_else(|| sample_arg(param.param_type).to_owned())),
         );
         argv
     }
@@ -896,7 +908,7 @@ mod tests {
                 assert_eq!(body["verb"], Value::from(verb.as_str()), "{argv:?}");
                 let expected: Map<String, Value> = chosen
                     .iter()
-                    .map(|param| (param.wire.clone(), sample_wire(param.param_type)))
+                    .map(|param| (param.wire.clone(), sample_param(command, param)))
                     .collect();
                 assert_eq!(body["params"], Value::Object(expected), "{argv:?}");
                 for field in TARGET_KINDS {
@@ -906,15 +918,24 @@ mod tests {
                     );
                 }
 
-                for (flag, field) in [
-                    ("--as-process", "asProcess"),
-                    ("--as-user", "asUser"),
-                    ("--as", "as"),
-                ] {
-                    let mut with_identity = argv.clone();
-                    with_identity.extend([flag.to_owned(), "contract".to_owned()]);
-                    let body = emitted(with_identity).unwrap();
-                    assert_eq!(body[field], Value::from("contract"), "{verb} {flag}");
+                if verb == "decision-requests-catchup" {
+                    assert_eq!(body["asUser"], "contract");
+                    for flag in ["--as-process", "--as"] {
+                        let mut with_identity = argv.clone();
+                        with_identity.extend([flag.to_owned(), "contract".to_owned()]);
+                        assert!(emitted(with_identity).is_err(), "{verb} accepted {flag}");
+                    }
+                } else {
+                    for (flag, field) in [
+                        ("--as-process", "asProcess"),
+                        ("--as-user", "asUser"),
+                        ("--as", "as"),
+                    ] {
+                        let mut with_identity = argv.clone();
+                        with_identity.extend([flag.to_owned(), "contract".to_owned()]);
+                        let body = emitted(with_identity).unwrap();
+                        assert_eq!(body[field], Value::from("contract"), "{verb} {flag}");
+                    }
                 }
 
                 let mut mistyped = argv.clone();

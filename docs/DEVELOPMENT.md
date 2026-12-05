@@ -62,14 +62,19 @@ for existing `0.1.*` branches.
 For each release, manually dispatch `.github/workflows/release-candidate.yml`
 from `main` to build the final unpublished candidate from the exact release
 commit. Supply `candidate_branch=main` and the full SHA of the exact current
-`main` tip. The workflow refuses a different SHA, runs the full Linux and macOS
-test gates, builds both native packages, and uploads a proof artifact with the
-canonical manifest, package bytes and `SHA256SUMS`. For a main candidate it
-also uploads `release-candidate-stage-<sha>` with selector-ready package names,
+`main` tip. The workflow refuses a different SHA, runs the full Linux test
+gate, builds its native package, and uploads
+`release-candidate-proof-<sha>-linux-x86_64` with the canonical manifest,
+package bytes and `SHA256SUMS`. For the first install from a main candidate,
+use `release-candidate-stage-<sha>-linux-x86_64` after the Linux test, package,
+proof and installer setup jobs pass. These jobs do not wait for Darwin.
+The stage contains selector-ready package names,
 the same package bytes, candidate manifest, candidate provenance and
 `SHA256SUMS`. The top-level `workflow` field binds the candidate run; the
 planned release tag in that provenance is metadata only. Neither a Git tag nor
-a GitHub Release is created before the soak.
+a GitHub Release is created before the soak. The macOS test, package and proof
+jobs run independently when a runner is available. After both platforms pass,
+the unsuffixed proof and stage artifacts contain both platforms for publication.
 
 Staging and publication verify that the exact candidate is still in the
 fetched canonical `main` history.

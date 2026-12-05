@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the exact packaged gateway using only its ordinary HTTP listener."""
 from pathlib import Path
+import errno
 import hashlib
 import json
 import os
@@ -258,16 +259,11 @@ def prepare_provider(root, fixture):
     (provider / ".bin/claude-agent-acp").symlink_to(executable)
 
 
-def onboard_provider(root, fixture, origin, headers):
-    # The gateway installs its real CLI at boot. Substitute only the scratch
-    # projection before committing the generated credential.
-    cli = root / "base/bin/tightbeam"
-    temporary = cli.with_suffix(".fixture")
-    shutil.copyfile(fixture / "catalog-probe-fixture.sh", temporary)
-    temporary.chmod(0o700)
-    temporary.replace(cli)
-
-    params = {"provider": "anthropic", "kind": "subscription", "machine": "packaged-smoke"}
+def onboard_provider(root, env, origin, headers):
+    params = {
+        "provider": "anthropic", "kind": "subscription", "machine": "packaged-smoke",
+        "source": "nativeCli",
+    }
 
     def onboard(phase, **extra):
         try:
@@ -284,26 +280,20 @@ def onboard_provider(root, fixture, origin, headers):
 
     lease = onboard("begin")
     lease_id, raw_path = lease.get("leaseId"), lease.get("stagingPath")
+    executable = root / "tools/claude"
     if (lease.get("status") != "ready" or not isinstance(lease_id, str) or not lease_id
-            or not isinstance(raw_path, str)):
-        raise SmokeError("generated credential onboarding did not open a lease")
+            or not isinstance(raw_path, str) or lease.get("claudeExecutable") != str(executable)):
+        raise SmokeError("generated credential onboarding did not select the smoke CLI and open a lease")
     staging = Path(raw_path)
-    if (staging.parent != root / "tmp" or not staging.name.startswith("tightbeam-anthropic-onboard-")
+    login_homes = root / "base/homes/packaged-smoke/claude/.tightbeam/login-homes"
+    if (staging.parent != login_homes or staging.name != lease_id
             or staging.resolve(strict=True) != staging or not staging.is_dir()):
-        raise SmokeError("generated credential staging is outside the private smoke directory")
+        raise SmokeError("generated login directory is outside the private smoke home")
 
-    credential = staging / ".credentials.json"
-    fd = os.open(credential, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "w") as stream:
-            json.dump({"claudeAiOauth": {
-                "accessToken": "generated-only", "refreshToken": "generated-only",
-                "expiresAt": 4102444800000, "scopes": [],
-            }}, stream)
-        if onboard("finish", leaseId=lease_id).get("status") != "onboarded":
-            raise SmokeError("generated credential onboarding did not commit")
-    finally:
-        credential.unlink(missing_ok=True)
+    subprocess.run([executable, "auth", "login", "--claudeai"], cwd=root,
+                   env=dict(env, CLAUDE_CONFIG_DIR=str(staging)), check=True, timeout=10)
+    if onboard("finish", leaseId=lease_id).get("status") != "onboarded":
+        raise SmokeError("generated credential onboarding did not commit")
 
 
 @contextmanager
@@ -348,7 +338,7 @@ def start_gateway(gateway, root, env, port, lsof, log, expected, *, on_start=Non
 
 def packaged_chat(gateway, root, env, port, lsof, log, expected, org_token):
     fixture = Path(__file__).parent.resolve() / "smoke"
-    env = dict(env, TB_PACKAGED_SMOKE_ROOT=str(root), TB_PACKAGED_SMOKE_SEED=str(fixture / "seed-chat.exs"))
+    env = dict(env, TB_PACKAGED_SMOKE_SEED=str(fixture / "seed-chat.exs"))
     prepare_provider(root, fixture)
     # Local eval seeds only the test session. Every Chat request and readback
     # below is against a separately started, normal packaged gateway.
@@ -398,19 +388,9 @@ def packaged_chat(gateway, root, env, port, lsof, log, expected, org_token):
                 if previous != saved:
                     raise SmokeError("Chat receipt changed on packaged restart")
                 verify(origin, "Alpha", previous)
-            catalog = root / "fixture-catalog.log"
-            catalog.unlink(missing_ok=True)
             home = root / "base/homes/packaged-smoke/claude"
             try:
-                onboard_provider(root, fixture, origin, org_headers)
-                deadline = time.monotonic() + 20
-                while time.monotonic() < deadline:
-                    ordinary_http(origin, "/api/sessions?asUser=packaged-smoke", org_headers)
-                    if catalog.is_file():
-                        break
-                    time.sleep(0.25)
-                else:
-                    raise SmokeError("packaged startup did not derive the generated catalog")
+                onboard_provider(root, env, origin, org_headers)
                 dispatch = ordinary_http(origin, "/agent/dispatch", org_headers, {
                     "verb": "post", "asUser": "packaged-smoke", "sessionKey": "agent:packaged-smoke",
                     "params": {"content": f"Generated stock Chat request {label}",
@@ -430,15 +410,84 @@ def packaged_chat(gateway, root, env, port, lsof, log, expected, org_token):
                 verify(origin, label, row)
                 saved = row
             finally:
-                for generated_input in (home / ".tightbeam/credential.json", home / ".credentials.json"):
-                    generated_input.unlink(missing_ok=True)
+                (home / ".tightbeam/credential.json").unlink(missing_ok=True)
     if (root / "fixture-turns.log").read_text().splitlines() != ["Alpha", "Bravo"]:
         raise SmokeError("generated provider did not receive exactly the two Chat turns")
 
 
+def smoke_cleanup_details(root):
+    # Print relative names only. Escape control characters in directory entries
+    # and keep process command lines and absolute paths out of the CI log.
+    entries = sorted(
+        ascii(str((Path(parent) / name).relative_to(root)))
+        for parent, dirs, files in os.walk(root)
+        for name in dirs + files
+    )
+    try:
+        result = observe(["ps", "-axo", "pid=,ppid=,state=,command="])
+        result.check_returncode()
+        processes = {}
+        for line in result.stdout.splitlines():
+            pid, parent, state, *args = line.split(maxsplit=3)
+            processes[int(pid)] = (int(parent), state, args[0] if args else "")
+
+        children = {os.getpid()}
+        while True:
+            descendants = {pid for pid, (parent, _, _) in processes.items() if parent in children}
+            if descendants <= children:
+                break
+            children.update(descendants)
+        children.remove(os.getpid())
+        pids = sorted(
+            pid for pid, (_, state, args) in processes.items()
+            if not state.startswith("Z") and (pid in children or f"{root}/" in args)
+        )
+        process_detail = ", ".join(map(str, pids)) or "none observed"
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        process_detail = f"unavailable ({type(error).__name__})"
+    return f"leftover entries: {', '.join(entries) or 'none observed'}; child/scratch PIDs: {process_detail}"
+
+
+def remove_smoke_directory(directory):
+    # An exiting helper can create an entry after rmtree enumerates a
+    # directory. Give that writer time to exit, then remove the whole tree.
+    timeout = 5
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            directory.cleanup()
+            return
+        except OSError as error:
+            if error.errno != errno.ENOTEMPTY:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                detail = smoke_cleanup_details(Path(directory.name))
+                raise SmokeError(
+                    f"remove smoke scratch: OSError [Errno {error.errno}] "
+                    f"{error.strerror} after {timeout} seconds ({detail})"
+                ) from error
+            time.sleep(min(0.25, remaining))
+
+
+@contextmanager
+def smoke_directory():
+    directory = tempfile.TemporaryDirectory(prefix="tightbeam-packaged-smoke-")
+    try:
+        yield Path(directory.name).resolve()
+    except BaseException:
+        try:
+            remove_smoke_directory(directory)
+        except Exception as error:
+            detail = str(error) if isinstance(error, SmokeError) else failure_message(error)
+            print(f"package smoke: cleanup also failed: {detail}", file=sys.stderr)
+        raise
+    else:
+        remove_smoke_directory(directory)
+
+
 def smoke(archive, lsof):
-    with tempfile.TemporaryDirectory(prefix="tightbeam-packaged-smoke-") as scratch:
-        root = Path(scratch).resolve()
+    with smoke_directory() as root:
         subprocess.run([sys.executable, str(Path(__file__).with_name("extract-payload.py")),
                         archive, str(root)], check=True, timeout=60)
         inventory_control(root)
@@ -446,11 +495,9 @@ def smoke(archive, lsof):
         for name in ("home", "base", "tmp", "tools"):
             (root / name).mkdir(mode=0o700)
         epmd_attribution_control(root, lsof)
-        discovery = root / "tools/claude"
-        discovery.write_text(
-            '#!/bin/sh\ncase "${1-}" in --version) echo "2.1.321 (generated discovery)";; *) exit 64;; esac\n'
-        )
-        discovery.chmod(0o700)
+        executable = root / "tools/claude"
+        shutil.copyfile(Path(__file__).resolve().with_name("smoke") / "fixture-claude.js", executable)
+        executable.chmod(0o700)
         with socket.socket() as reservation:
             reservation.bind((LOOPBACK, 0))
             port = reservation.getsockname()[1]
@@ -463,7 +510,7 @@ def smoke(archive, lsof):
                "LC_ALL": "C", "npm_config_offline": "true", "TIGHTBEAM_DEFAULT_HARNESS": "claude",
                "TIGHTBEAM_BASE_DIR": str(root / "base"), "TIGHTBEAM_PORT": str(port),
                "ERL_FLAGS": "+S 4:4 +SDcpu 2 +SDio 2",
-               "TIGHTBEAM_LOCAL_HOST_NAME": "packaged-smoke"}
+               "TIGHTBEAM_LOCAL_HOST_NAME": "packaged-smoke", "TB_PACKAGED_SMOKE_ROOT": str(root)}
         gateway = package / "bin/tightbeam-gateway"
         origin = f"http://{LOOPBACK}:{port}"
         expected = json.loads((package / "package.json").read_text())["version"]

@@ -1,7 +1,9 @@
 {
+  "accounts": ["accounts", "verify", "acct_fixture"],
   "add-user": ["add-user", "fixture-user"],
   "answer": ["answer", "--request", "dr_12345678-1234-1234-1234-123456789abc", "--answer", "fixture"],
   "artifact-content-capacity": ["artifact-content-capacity"],
+  "artifact-content-tombstone": ["artifact-content-tombstone", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--reason", "fixture"],
   "artifact-content-fetch": ["artifact-content-fetch", "art_fixture"],
   "artifact-content-promote": ["artifact-content-promote", "art_fixture"],
   "artifact-record": ["artifact-record", "--kind", "report", "--title", "fixture", "--path", "fixture.txt"],
@@ -22,6 +24,7 @@
   "config": ["config", "get", "default-priority"],
   "decision-request": ["decision-request", "--request", "dr_12345678-1234-4234-9234-123456789abc"],
   "decision-requests": ["decision-requests"],
+  "decision-requests-catchup": ["decision-requests-catchup", "--as-user", "reader"],
   "dispatch": ["dispatch", "--to", "agent:fixture", "--subject", "fixture", "--brief", "fixture"],
   "execution-map": ["execution-map"],
   "execution-map-select": ["execution-map-select", "--under", "wi_fixture"],

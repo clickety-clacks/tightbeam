@@ -11,11 +11,19 @@ on:
         required: true
         type: string
       candidate_sha:
-        description: "Exact 40-hex branch head"
+        description: "Exact 40-hex candidate commit (branch head for normal runs)"
         required: true
         type: string
+      recovery_run_id:
+        description: "Prior failed candidate run to resume (leave empty for a normal full-suite run)"
+        required: false
+        type: string
+      recovery_tests:
+        description: 'Isolated flakes: JSON platform-to-tests map with test/*.exs:line or exact cargo names, e.g. {"linux-x86_64":["module::tests::example"]}'
+        required: false
+        type: string
       darwin_test_runner:
-        description: "Runner for the full Darwin test. self-hosted-tb-macos is accepted only for a manual run of main on this repository's main workflow."
+        description: "Runner for the full Darwin test. self-hosted-tb-macos requires a manual run from the exact candidate branch head."
         required: false
         type: choice
         default: hosted
@@ -25,15 +33,55 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  recover:
+    if: github.event_name == 'workflow_dispatch' && inputs.recovery_run_id != ''
+    runs-on: [self-hosted, tb-linux]
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PRIOR_RUN_ID: ${{ inputs.recovery_run_id }}
+      CANDIDATE_BRANCH: ${{ inputs.candidate_branch }}
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      RECOVERY_TESTS: ${{ inputs.recovery_tests }}
+    steps:
+      # This dispatch only requests a rerun. The original candidate workflow,
+      # commit and runner routing perform tests, packaging and proof.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify all failures and prepare the targeted request
+        id: request
+        run: |
+          python3 scripts/recover_candidate_tests.py prepare \
+            --prior-run-id "$PRIOR_RUN_ID" \
+            --candidate-branch "$CANDIDATE_BRANCH" \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --tests "$RECOVERY_TESTS" \
+            --output "$RUNNER_TEMP/request.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.request.outputs.artifact_name }}
+          path: ${{ runner.temp }}/request.json
+          retention-days: 90
+          if-no-files-found: error
+      - name: Resume only failed jobs and their dependents in the original candidate run
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR_RUN_ID/rerun-failed-jobs"
+
   metadata:
+    if: github.event_name != 'workflow_dispatch' || inputs.recovery_run_id == ''
     runs-on: [self-hosted, tb-linux]
     outputs:
       candidate_branch: ${{ steps.candidate.outputs.branch }}
       candidate_ref: ${{ steps.candidate.outputs.ref }}
       candidate_sha: ${{ steps.candidate.outputs.sha }}
       darwin_test_runner: ${{ steps.candidate.outputs.darwin_test_runner }}
+      manual_branch: ${{ steps.candidate.outputs.manual_branch }}
+      protected_base_sha: ${{ steps.candidate.outputs.protected_base_sha }}
     env:
       CANDIDATE_BRANCH: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_branch || github.ref_name }}
       CANDIDATE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_sha || github.sha }}
@@ -54,9 +102,19 @@ jobs:
           git check-ref-format "refs/heads/$CANDIDATE_BRANCH"
           [ "$(git rev-parse HEAD)" = "$CANDIDATE_SHA" ]
 
-          # The full Darwin test stays on the hosted runner unless a manual run of
-          # this repository's main workflow, for its exact main head, asks for the
-          # self-hosted tb-macos runner. Any other request fails here.
+          manual_branch=false
+          if [ "$GITHUB_REPOSITORY" = clickety-clacks/tightbeam ] &&
+             [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] &&
+             [ "$GITHUB_REF_TYPE" = branch ] &&
+             printf '%s\n' "$CANDIDATE_BRANCH" | grep -Eq '^release-candidate/[A-Za-z0-9._/-]+$' &&
+             [ "$GITHUB_REF" = "refs/heads/$CANDIDATE_BRANCH" ] &&
+             [ "$GITHUB_REF_NAME" = "$CANDIDATE_BRANCH" ] &&
+             [ "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/release-candidate.yml@$GITHUB_REF" ] &&
+             [ "$CANDIDATE_SHA" = "$GITHUB_SHA" ] &&
+             [ "$CANDIDATE_SHA" = "$GITHUB_WORKFLOW_SHA" ]; then
+            manual_branch=true
+          fi
+
           case "$DARWIN_TEST_RUNNER" in
             hosted) ;;
             self-hosted-tb-macos)
@@ -70,8 +128,10 @@ jobs:
                  [ "$CANDIDATE_SHA" = "$GITHUB_SHA" ] &&
                  [ "$CANDIDATE_SHA" = "$GITHUB_WORKFLOW_SHA" ]; then
                 :
+              elif [ "$manual_branch" = true ]; then
+                :
               else
-                echo "release candidate: darwin_test_runner=self-hosted-tb-macos is only accepted for a manual run of main, dispatched from main of this repository, with candidate_sha equal to that main head" >&2
+                echo "release candidate: self-hosted Darwin requires a manual run from the exact candidate branch head in this repository" >&2
                 exit 1
               fi
               ;;
@@ -120,6 +180,8 @@ jobs:
           printf 'ref=refs/heads/%s\n' "$CANDIDATE_BRANCH" >> "$GITHUB_OUTPUT"
           printf 'sha=%s\n' "$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
           printf 'darwin_test_runner=%s\n' "$DARWIN_TEST_RUNNER" >> "$GITHUB_OUTPUT"
+          printf 'manual_branch=%s\n' "$manual_branch" >> "$GITHUB_OUTPUT"
+          printf 'protected_base_sha=%s\n' "$base" >> "$GITHUB_OUTPUT"
 
       # This one-day artifact only carries the checked input between jobs. It is not proof.
       - uses: actions/upload-artifact@v4
@@ -138,8 +200,6 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: linux-x86_64
-          - os: macos-latest
-            platform: darwin-aarch64
     name: test ${{ matrix.platform }}
     # Linux candidate tests run on the self-hosted pool, which carries only
     # release work. By default the macOS candidate tests run on a hosted arm64
@@ -153,7 +213,7 @@ jobs:
       ${{ matrix.platform == 'linux-x86_64' && fromJSON('["self-hosted", "tb-linux"]')
       || needs.metadata.outputs.darwin_test_runner == 'self-hosted-tb-macos' && fromJSON('["self-hosted", "tb-macos"]')
       || 'macos-latest' }}
-    steps:
+    steps: &candidate-test-steps
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.metadata.outputs.candidate_sha }}
@@ -230,31 +290,58 @@ jobs:
           printf 'DD36_DARWIN_DIAGNOSTIC_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
           python3 scripts/collect_darwin_diagnostic.py prepare "$directory" "$CANDIDATE_SHA"
 
+      - name: Resolve an attempt-specific targeted rerun request
+        id: recovery
+        if: github.run_attempt > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          python3 scripts/recover_candidate_tests.py resolve \
+            --platform '${{ matrix.platform }}' \
+            --output "$RUNNER_TEMP/candidate-test-recovery.json"
+
       - name: Run authoritative gates
         id: gates
         env:
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
         run: |
-          if [ "$RUNNER_OS" = macOS ]; then
-            set +e
-            scripts/verify_mix.sh > "$DD36_DARWIN_DIAGNOSTIC_DIR/full.log" 2>&1
-            status=$?
-            printf '%s\n' "$status" > "$DD36_DARWIN_DIAGNOSTIC_DIR/exit.txt"
-            cat "$DD36_DARWIN_DIAGNOSTIC_DIR/full.log"
-            [ "$status" -eq 0 ] || exit "$status"
-            set -e
+          if [ '${{ steps.recovery.outputs.targeted }}' = true ]; then
+            python3 scripts/recover_candidate_tests.py execute \
+              --request "$RUNNER_TEMP/candidate-test-recovery.json" \
+              --platform '${{ matrix.platform }}' \
+              --output "$RUNNER_TEMP/targeted-test-result"
           else
-            scripts/verify_mix.sh
+            if [ "$RUNNER_OS" = macOS ]; then
+              set +e
+              scripts/verify_mix.sh > "$DD36_DARWIN_DIAGNOSTIC_DIR/full.log" 2>&1
+              status=$?
+              printf '%s\n' "$status" > "$DD36_DARWIN_DIAGNOSTIC_DIR/exit.txt"
+              cat "$DD36_DARWIN_DIAGNOSTIC_DIR/full.log"
+              [ "$status" -eq 0 ] || exit "$status"
+              set -e
+            else
+              scripts/verify_mix.sh
+            fi
+            (cd cli && cargo test --no-fail-fast)
           fi
-          (cd cli && cargo test)
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.recovery.outputs.targeted == 'true'
+        with:
+          name: targeted-test-result-${{ needs.metadata.outputs.candidate_sha }}-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/targeted-test-result/
+          retention-days: 90
+          if-no-files-found: error
 
       - name: Collect bounded Darwin failure evidence
-        if: failure() && runner.os == 'macOS' && steps.gates.outcome == 'failure'
+        if: failure() && runner.os == 'macOS' && steps.gates.outcome == 'failure' && steps.recovery.outputs.targeted != 'true'
         env:
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
         run: python3 scripts/collect_darwin_diagnostic.py collect "$DD36_DARWIN_DIAGNOSTIC_DIR" "$CANDIDATE_SHA"
       - uses: actions/upload-artifact@v4
-        if: failure() && runner.os == 'macOS' && steps.gates.outcome == 'failure'
+        if: failure() && runner.os == 'macOS' && steps.gates.outcome == 'failure' && steps.recovery.outputs.targeted != 'true'
         with:
           name: darwin-failure-${{ needs.metadata.outputs.candidate_sha }}
           retention-days: 1
@@ -266,6 +353,31 @@ jobs:
             ${{ env.DD36_DARWIN_DIAGNOSTIC_DIR }}/exit.txt
             ${{ env.DD36_DARWIN_DIAGNOSTIC_DIR }}/crash.json
             ${{ env.DD36_DARWIN_DIAGNOSTIC_DIR }}/full.log
+
+
+  test-darwin:
+    needs: metadata
+    if: needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: darwin-aarch64
+    name: test ${{ matrix.platform }}
+    # Linux candidate tests run on the self-hosted pool, which carries only
+    # release work. By default the macOS candidate tests run on a hosted arm64
+    # runner, the same macos-latest image pull request CI uses for its macOS
+    # suite: the shared self-hosted Macs can be loaded heavily enough by other
+    # work that the suite times out. A manual run of main may explicitly choose
+    # the self-hosted tb-macos runner (validated in metadata). The package and
+    # proof jobs below still build and check the shipped archives on the
+    # self-hosted pools.
+    runs-on: >-
+      ${{ matrix.platform == 'linux-x86_64' && fromJSON('["self-hosted", "tb-linux"]')
+      || needs.metadata.outputs.darwin_test_runner == 'self-hosted-tb-macos' && fromJSON('["self-hosted", "tb-macos"]')
+      || 'macos-latest' }}
+    steps: *candidate-test-steps
 
   darwin-diagnostic:
     needs: metadata
@@ -345,11 +457,9 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: linux-x86_64
-          - os: macos-latest
-            platform: darwin-aarch64
     name: package ${{ matrix.platform }}
     runs-on: ${{ matrix.platform == 'linux-x86_64' && fromJSON('["self-hosted", "tb-linux"]') || fromJSON('["self-hosted", "tb-macos"]') }}
-    steps:
+    steps: &candidate-package-steps
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.metadata.outputs.candidate_sha }}
@@ -388,6 +498,8 @@ jobs:
           CANDIDATE_BRANCH: ${{ needs.metadata.outputs.candidate_branch }}
           CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
+          CANDIDATE_PROTECTED_BASE_SHA: ${{ needs.metadata.outputs.protected_base_sha }}
+          MANUAL_BRANCH_CANDIDATE: ${{ needs.metadata.outputs.manual_branch }}
         run: |
           sh packaging/assemble.sh
           package=$(find _build/npm -maxdepth 1 -type f -name 'tightbeam-*.tgz')
@@ -417,11 +529,27 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  proof:
+
+  package-darwin:
+    needs: [metadata, test-darwin]
+    if: needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664' && success()
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: darwin-aarch64
+    name: package ${{ matrix.platform }}
+    runs-on: ${{ matrix.platform == 'linux-x86_64' && fromJSON('["self-hosted", "tb-linux"]') || fromJSON('["self-hosted", "tb-macos"]') }}
+    steps: *candidate-package-steps
+
+  proof-linux:
     needs: [metadata, package]
     if: ${{ success() }}
     runs-on: [self-hosted, tb-linux]
-    steps:
+    env:
+      PROOF_PLATFORM: linux-x86_64
+    steps: &candidate-proof-steps
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.metadata.outputs.candidate_sha }}
@@ -434,7 +562,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          pattern: candidate-staging-${{ needs.metadata.outputs.candidate_sha }}-*
+          pattern: candidate-staging-${{ needs.metadata.outputs.candidate_sha }}-${{ env.PROOF_PLATFORM == 'all' && '*' || env.PROOF_PLATFORM }}
           path: evidence
           merge-multiple: true
 
@@ -445,12 +573,14 @@ jobs:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           python3 scripts/verify_release_candidate_manifest.py create \
+            --platform "$PROOF_PLATFORM" \
             --candidate-input evidence/candidate-input.json \
             --evidence-root evidence \
             --workflow-sha "$WORKFLOW_SHA" \
             --run-id "$GITHUB_RUN_ID" \
             --output evidence/release-candidate-manifest.json
           python3 scripts/verify_release_candidate_manifest.py verify \
+            --platform "$PROOF_PLATFORM" \
             --manifest evidence/release-candidate-manifest.json \
             --evidence-root evidence \
             --repository-root . \
@@ -464,17 +594,26 @@ jobs:
             sha256sum release-candidate-manifest.json
           ) > evidence/SHA256SUMS
 
-      - name: Create the selector-ready staging payload for a main candidate
-        if: needs.metadata.outputs.candidate_branch == 'main'
+      - name: Create the selector-ready staging payload
+        if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
         env:
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
+          CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
+          MANUAL_BRANCH: ${{ needs.metadata.outputs.manual_branch }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' cli/Cargo.toml)
           build=$(git rev-list --count "$CANDIDATE_SHA")
           release_tag="v$version+$build"
-          sh scripts/validate_release_tag.sh "$release_tag" "$CANDIDATE_SHA" --selected-candidate
+          set --
+          if [ "$MANUAL_BRANCH" = true ]; then
+            sh scripts/validate_release_tag.sh "$release_tag" "$CANDIDATE_SHA" --selected-candidate-branch "$CANDIDATE_REF"
+            set -- --expected-ref "$CANDIDATE_REF"
+          else
+            sh scripts/validate_release_tag.sh "$release_tag" "$CANDIDATE_SHA" --selected-candidate
+          fi
           python3 scripts/verify_release_candidate_stage.py create \
+            --platform "$PROOF_PLATFORM" \
             --proof-manifest evidence/release-candidate-manifest.json \
             --evidence-root evidence \
             --stage-root candidate-stage \
@@ -486,31 +625,32 @@ jobs:
             --workflow-sha "$WORKFLOW_SHA" \
             --release-tag "$release_tag" \
             --version "$version" \
-            --require-embedded-provenance
+            --require-embedded-provenance "$@"
           (
             cd candidate-stage
             sha256sum --check SHA256SUMS
           )
 
       - uses: actions/setup-node@v4
-        if: needs.metadata.outputs.candidate_branch == 'main'
+        if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
         with:
           node-version: "24"
 
       - name: Dry-run the install channel payloads
-        if: needs.metadata.outputs.candidate_branch == 'main'
+        if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
         run: |
           release_tag=$(jq -er .tag candidate-stage/release-provenance.json)
-          node packaging/prepare-install-channels.mjs "$release_tag" candidate-stage/SHA256SUMS "$RUNNER_TEMP/install-channels"
+          node packaging/prepare-install-channels.mjs "$release_tag" candidate-stage/SHA256SUMS "$RUNNER_TEMP/install-channels" "$PROOF_PLATFORM"
           if [ -f packaging/smoke/verify-setup-entrypoints.sh ]; then
             jq -e '.engines.node == ">=24"' "$RUNNER_TEMP/install-channels/npm/package.json" >/dev/null
           fi
           npm pack --dry-run "$RUNNER_TEMP/install-channels/npm"
 
-      # Neither candidate artifact exists unless metadata, both test jobs, and both package jobs passed.
+      # Each platform artifact requires its own tests, package smoke and proof.
+      # Unsuffixed complete artifacts still require both platform proofs.
       - uses: actions/upload-artifact@v4
         with:
-          name: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}
+          name: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}${{ env.PROOF_PLATFORM != 'all' && format('-{0}', env.PROOF_PLATFORM) || '' }}
           path: |
             evidence/release-candidate-manifest.json
             evidence/SHA256SUMS
@@ -520,16 +660,34 @@ jobs:
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
-        if: needs.metadata.outputs.candidate_branch == 'main'
+        if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
         with:
-          name: release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}
+          name: release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}${{ env.PROOF_PLATFORM != 'all' && format('-{0}', env.PROOF_PLATFORM) || '' }}
           path: candidate-stage/
           retention-days: 90
           if-no-files-found: error
 
+
+  proof-darwin:
+    needs: [metadata, package-darwin]
+    if: ${{ success() }}
+    runs-on: [self-hosted, tb-linux]
+    env:
+      PROOF_PLATFORM: darwin-aarch64
+    steps: *candidate-proof-steps
+
+
+  proof:
+    needs: [metadata, proof-linux, proof-darwin]
+    if: ${{ success() }}
+    runs-on: [self-hosted, tb-linux]
+    env:
+      PROOF_PLATFORM: all
+    steps: *candidate-proof-steps
+
   installer-setup:
-    needs: [metadata, proof]
-    if: needs.metadata.outputs.candidate_branch == 'main'
+    needs: [metadata, proof-linux]
+    if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
     runs-on: ubuntu-24.04
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -547,7 +705,7 @@ jobs:
       - uses: actions/download-artifact@v4
         if: ${{ hashFiles('packaging/smoke/verify-setup-entrypoints.sh') != '' }}
         with:
-          name: release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}
+          name: release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
           path: candidate-stage
 
       - uses: actions/setup-node@v4
@@ -563,4 +721,4 @@ jobs:
         shell: bash
         run: |
           source packaging/smoke/verify-setup-entrypoints.sh
-          verify_staged_setup_entrypoints "$PWD/candidate-stage"
+          verify_staged_setup_entrypoints "$PWD/candidate-stage" linux-x86_64

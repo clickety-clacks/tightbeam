@@ -90,7 +90,6 @@ Tightbeam.Gateway -> Tightbeam.Acp.Adapter
 Tightbeam.Gateway -> Tightbeam.Acp.Conn
 Tightbeam.Gateway -> Tightbeam.AdapterCoordinator
 Tightbeam.Gateway -> Tightbeam.AdminProjection
-Tightbeam.Gateway -> Tightbeam.Application
 Tightbeam.Gateway -> Tightbeam.Archetypes
 Tightbeam.Gateway -> Tightbeam.ArtifactBlobStore
 Tightbeam.Gateway -> Tightbeam.ArtifactCapture
@@ -135,7 +134,6 @@ Tightbeam.Gateway -> Tightbeam.HarnessHealth.Hold
 Tightbeam.Gateway -> Tightbeam.HarnessHealth.RecoverySchedule
 Tightbeam.Gateway -> Tightbeam.HarnessHealth.RecoveryScheduler
 Tightbeam.Gateway -> Tightbeam.HarnessProcess
-Tightbeam.Gateway -> Tightbeam.HarnessRecoveryNotice
 Tightbeam.Gateway -> Tightbeam.HolderProd.Report
 Tightbeam.Gateway -> Tightbeam.HolderProd.Scheduler
 Tightbeam.Gateway -> Tightbeam.HolderProdConfig
@@ -215,7 +213,6 @@ Tightbeam.JobTrace -> Tightbeam.Mementos
 Tightbeam.LaneManager -> Tightbeam.HarnessHealth
 Tightbeam.LaneManager -> Tightbeam.HarnessProcess
 Tightbeam.LaneManager -> Tightbeam.HarnessRecoveryNotice
-Tightbeam.LaneManager -> Tightbeam.SchedulerMisses
 Tightbeam.Ledger -> Tightbeam.FeatureFlags
 Tightbeam.Ledger -> Tightbeam.Firehose.Publisher
 Tightbeam.Ledger -> Tightbeam.HarnessHealth

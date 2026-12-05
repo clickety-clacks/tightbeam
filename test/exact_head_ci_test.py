@@ -318,7 +318,7 @@ class ExactHeadCI(unittest.TestCase):
         self.assertIn('- *report-pr-checkout-failure', self.jobs['test'])
         self.assertIn('Darwin arm64', smoke)
         self.assertIn('scripts/verify_mix.sh test/application_test.exs test/containment_test.exs', smoke)
-        self.assertIn('--test doctor_exit --test harness_group_authority', smoke)
+        self.assertRegex(smoke, r'(?m)^          cargo test --locked --manifest-path cli/Cargo.toml$')
 
     def test_merge_guard_reports_actual_base_when_event_base_is_stale(self):
         smoke = self.jobs['pr-mac-smoke']

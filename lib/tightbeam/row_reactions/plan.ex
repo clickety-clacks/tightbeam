@@ -101,7 +101,7 @@ defmodule Tightbeam.RowReactions.Plan do
       fields!(effect, ~w(slot kind when value), ~w(withdraw))
       text!(effect["slot"])
 
-      unless effect["kind"] in ["notice", "cancel_notice"],
+      unless effect["kind"] in ["notice", "cancel_notice", "assign"],
         do: raise(ArgumentError, "unsupported reaction effect")
 
       Enum.each(~w(when value withdraw), fn key ->
@@ -155,7 +155,7 @@ defmodule Tightbeam.RowReactions.Plan do
 
   # A nonmatching rail still supplies its typed withdrawal parameters. They
   # cannot admit work; they describe how an already pending output is canceled.
-  def evaluate(rails, event, facts) do
+  def evaluate(rails, event, facts, audience_overrides \\ %{}) do
     plans =
       for rail <- rails,
           rail.mode == :event,
@@ -190,7 +190,15 @@ defmodule Tightbeam.RowReactions.Plan do
             |> Expression.evaluate(plan.context)
             |> coverage_notice(plan, event, facts)
 
-          scoped? = scope_matches?(plan.rail, event, facts, value)
+          audience_value =
+            case Map.fetch(audience_overrides, plan.identity) do
+              # Audience selection reads only the effect's recipient. Keep the
+              # frozen one even if a conditional expression now yields a scalar.
+              {:ok, recipient} -> %{"session_key" => recipient}
+              _ -> value
+            end
+
+          scoped? = scope_matches?(plan.rail, event, facts, audience_value)
 
           plan
           |> Map.put(:selected, scoped?)
@@ -208,6 +216,11 @@ defmodule Tightbeam.RowReactions.Plan do
     unique!(Enum.map(plans, & &1.identity))
 
     Enum.map(plans, fn plan ->
+      plan =
+        if plan.kind == "assign",
+          do: Map.put(plan, :scope_role, Map.get(plan.rail, :scope_role)),
+          else: plan
+
       plan |> Map.delete(:context) |> Map.delete(:rail)
     end)
   end
@@ -416,9 +429,27 @@ defmodule Tightbeam.RowReactions.Plan do
       rail |> coverage_notice_event(event) |> then(&item_wait_resume_event(rail, &1, facts))
 
     Enum.reduce(rail.bindings, base_context(rail, evaluated_event, facts), fn binding, context ->
-      Map.put(context, binding["name"], Expression.evaluate(binding["value"], context))
+      value = Expression.evaluate(binding["value"], context)
+      value = slate_attempt_binding(rail, binding["name"], value, facts)
+      Map.put(context, binding["name"], value)
     end)
   end
+
+  # A transport retry retains the same elected notice identity. Older served
+  # rails compare the saved pointer with their wake_id binding; resolve that
+  # binding to the current attempt without changing recorded source facts.
+  defp slate_attempt_binding(%{family: "r05-work-item"}, "wake_id", value, facts) do
+    Enum.find_value(Map.get(facts, "reaction_actions", []), value, fn action ->
+      result = action["result"] || %{}
+
+      if action["family"] == "r05-work-item" and action["slot"] == "notice" and
+           result["intent_wake_id"] == value and is_binary(result["wake_id"]) and
+           result["wake_id"] == get_in(facts, ["work_item", "slateWakeId"]),
+         do: result["wake_id"]
+    end)
+  end
+
+  defp slate_attempt_binding(_rail, _name, value, _facts), do: value
 
   defp item_wait_resume_event(
          rail,
@@ -493,6 +524,25 @@ defmodule Tightbeam.RowReactions.Plan do
        )
        when is_binary(prompt),
        do: Map.merge(value, %{"prompt" => prompt, "session_key" => recipient})
+
+  # Ordinary coverage still owns fallback and custody changes. Preserve an
+  # explicitly elected escalation only for the same current owner episode.
+  defp coverage_notice(
+         %{"session_key" => recipient} = value,
+         %{kind: "notice", family: "r05-work-item"},
+         %{
+           "kind" => "work_item_observation",
+           "operation" => "owner_turn_completed",
+           "sourceAfter" => %{"followThrough" => %{"ownerSessionKey" => owner, "misses" => misses}}
+         },
+         %{
+           "work_item_followthrough_enabled" => true,
+           "work_item" => %{"deliveryOwnerSessionKey" => owner},
+           "work_item_supervision" => %{"status" => "available", "recipient" => recipient}
+         }
+       )
+       when is_integer(misses) and misses >= 2,
+       do: value
 
   defp coverage_notice(
          value,

@@ -1,0 +1,1235 @@
+{
+  "version": 1,
+  "providers": {
+    "memento": {
+      "description": "Memento facts. The fixed names are listed in this catalog with family memento. Names built from a configured memento declaration are resolved from that declaration when a rule is validated and are not listed here.",
+      "patterns": [
+        "work_item.<operator>.<memento>",
+        "assignment.<operator>.<memento>",
+        "call.<operator>.<memento>",
+        "assignment.<selector>.<operator>.<judgment>"
+      ]
+    }
+  },
+  "facts": [
+    {
+      "path": "caller.origin_class",
+      "family": "rule",
+      "eventKind": "caller",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "computed"
+    },
+    {
+      "path": "caller.user",
+      "family": "rule",
+      "eventKind": "caller",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "computed"
+    },
+    {
+      "path": "caller.is_admin",
+      "family": "rule",
+      "eventKind": "caller",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "computed"
+    },
+    {
+      "path": "caller.roles",
+      "family": "rule",
+      "eventKind": "caller",
+      "type": {
+        "list": "string"
+      },
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "computed"
+    },
+    {
+      "path": "caller.delivery_responsibility",
+      "family": "rule",
+      "eventKind": "caller",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "computed"
+    },
+    {
+      "path": "target.owner",
+      "family": "rule",
+      "eventKind": "target",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "computed"
+    },
+    {
+      "path": "target.archetype",
+      "family": "rule",
+      "eventKind": "target",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "computed",
+      "tags": [
+        "archetype"
+      ]
+    },
+    {
+      "path": "target.host",
+      "family": "rule",
+      "eventKind": "target",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "computed"
+    },
+    {
+      "path": "target.kind",
+      "family": "rule",
+      "eventKind": "target",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "computed"
+    },
+    {
+      "path": "target.state",
+      "family": "rule",
+      "eventKind": "target",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "computed"
+    },
+    {
+      "path": "target.delivery_responsibility",
+      "family": "rule",
+      "eventKind": "target",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "computed"
+    },
+    {
+      "path": "spawn.archetype",
+      "family": "rule",
+      "eventKind": "archetype",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed",
+      "tags": [
+        "archetype"
+      ]
+    },
+    {
+      "path": "spawn.itemless_ephemeral_caller_qualified",
+      "family": "rule",
+      "eventKind": "caller",
+      "type": "bool",
+      "presence": "always",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "computed"
+    },
+    {
+      "path": "org.live_sessions_owned_by_caller",
+      "family": "rule",
+      "eventKind": "org",
+      "type": "int",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "computed"
+    },
+    {
+      "path": "caller.verb_count_24h",
+      "family": "rule",
+      "eventKind": "caller",
+      "type": "int",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "computed"
+    },
+    {
+      "path": "attest.kind",
+      "family": "rule",
+      "eventKind": "call",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
+    },
+    {
+      "path": "call.file_effect_manifest.valid",
+      "family": "rule",
+      "eventKind": "call",
+      "type": "bool",
+      "presence": "always",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
+    },
+    {
+      "path": "assignment.verdicts",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": {
+        "list": "string"
+      },
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed",
+      "tags": [
+        "verdict"
+      ]
+    },
+    {
+      "path": "assignment.is_producing_card",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
+    },
+    {
+      "path": "assignment.effect_kind",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
+    },
+    {
+      "path": "assignment.declared_files_present",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
+    },
+    {
+      "path": "assignment.state",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed",
+      "transition": {
+        "kind": "row",
+        "domains": [
+          "assignment"
+        ],
+        "binding": "assignmentId"
+      }
+    },
+    {
+      "path": "assignment.outcome",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed",
+      "transition": {
+        "kind": "row",
+        "domains": [
+          "assignment"
+        ],
+        "binding": "assignmentId"
+      }
+    },
+    {
+      "path": "assignment.holder_noted_verdict_kinds",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": {
+        "list": "string"
+      },
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
+    },
+    {
+      "path": "assignment.independent_verdict_kinds",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": {
+        "list": "string"
+      },
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed",
+      "tags": [
+        "verdict",
+        "linked_review"
+      ]
+    },
+    {
+      "path": "assignment.qualifying_review_verdict_kinds",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": {
+        "list": "string"
+      },
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed",
+      "tags": [
+        "verdict",
+        "linked_review"
+      ]
+    },
+    {
+      "path": "assignment.qualifying_verification_verdict_kinds",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": {
+        "list": "string"
+      },
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed",
+      "tags": [
+        "verdict"
+      ]
+    },
+    {
+      "path": "assignment.artifact_kinds",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": {
+        "list": "string"
+      },
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
+    },
+    {
+      "path": "assignment.holder_archetype",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed",
+      "tags": [
+        "archetype"
+      ]
+    },
+    {
+      "path": "assignment.caller_is_holder",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "computed"
+    },
+    {
+      "path": "work_item.is_bug",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "computed"
+    },
+    {
+      "path": "work_item.state",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "computed",
+      "capture": {
+        "table": "work_items",
+        "keyParts": ["id"],
+        "before": {"column": "state", "type": "string"},
+        "after": {"column": "state", "type": "string"},
+        "privateValue": "plain"
+      },
+      "transition": {
+        "kind": "row",
+        "domains": [
+          "work_item"
+        ],
+        "binding": "workItemId"
+      }
+    },
+    {
+      "path": "work_item.has_topline",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "computed"
+    },
+    {
+      "path": "work_item.has_spec_ref",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "computed"
+    },
+    {
+      "path": "work_item.verdict_kinds",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": {
+        "list": "string"
+      },
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "computed",
+      "tags": [
+        "verdict"
+      ]
+    },
+    {
+      "path": "work_item.reference_state",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": "string",
+      "presence": "always",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "computed"
+    },
+    {
+      "path": "work_item.has_delivery_owner",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": "bool",
+      "presence": "always",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "computed"
+    },
+    {
+      "path": "work_item.delivery_owner_ref",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "computed"
+    },
+    {
+      "path": "work_item.delivery_owner_state",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "computed"
+    },
+    {
+      "path": "assignment.review_verdict_count",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": "int",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "row_commit",
+      "domains": [
+        "assignment",
+        "attest"
+      ]
+    },
+    {
+      "path": "assignment.prior_completed_fix_count",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": "int",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "row_commit",
+      "domains": [
+        "assignment"
+      ]
+    },
+    {
+      "path": "work_item.review_verdict_count",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": "int",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "row_commit",
+      "domains": [
+        "attest"
+      ]
+    },
+    {
+      "path": "work_item.changes_requested_count",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": "int",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "row_commit",
+      "domains": [
+        "attest"
+      ]
+    },
+    {
+      "path": "work_item.fourth_round_kind",
+      "family": "rule",
+      "eventKind": "work_item",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "work_item",
+      "provenance": "row_commit",
+      "domains": [
+        "assignment",
+        "attest"
+      ]
+    },
+    {
+      "path": "turn.queued_count",
+      "family": "rule",
+      "eventKind": "turn",
+      "type": "int",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "row_commit",
+      "domains": [
+        "queued_turn"
+      ]
+    },
+    {
+      "path": "turn.oldest_age_ms",
+      "family": "rule",
+      "eventKind": "turn",
+      "type": "int",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "row_commit",
+      "domains": [
+        "queued_turn"
+      ]
+    },
+    {
+      "path": "turn.caller_queued_count",
+      "family": "rule",
+      "eventKind": "turn",
+      "type": "int",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "row_commit",
+      "domains": [
+        "queued_turn"
+      ]
+    },
+    {
+      "path": "turn.backlogged",
+      "family": "rule",
+      "eventKind": "turn",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "row_commit",
+      "domains": [
+        "queued_turn"
+      ]
+    },
+    {
+      "path": "turn.backlog_episode_id",
+      "family": "rule",
+      "eventKind": "turn",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "row_commit",
+      "domains": [
+        "queued_turn"
+      ]
+    },
+    {
+      "path": "turn.caller_threshold_seq",
+      "family": "rule",
+      "eventKind": "turn",
+      "type": "int",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "row_commit",
+      "domains": [
+        "queued_turn"
+      ]
+    },
+    {
+      "path": "session.working_without_open_assignment",
+      "family": "rule",
+      "eventKind": "session",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "row_commit",
+      "domains": [
+        "running_turn"
+      ]
+    },
+    {
+      "path": "session.unassigned_stretch_id",
+      "family": "rule",
+      "eventKind": "session",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "target",
+      "provenance": "row_commit",
+      "domains": [
+        "running_turn"
+      ]
+    },
+    {
+      "path": "assign.is_linked_review",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": "bool",
+      "presence": "always",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
+    },
+    {
+      "path": "assign.effect_kind",
+      "family": "rule",
+      "eventKind": "call",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
+    },
+    {
+      "path": "assign.declared_files_overlap_open",
+      "family": "rule",
+      "eventKind": "assignment",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "org",
+      "provenance": "computed"
+    },
+    {
+      "path": "assign.delegates_delivery",
+      "family": "rule",
+      "eventKind": "call",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
+    },
+    {
+      "path": "decision_request.status",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "computed",
+      "transition": {
+        "kind": "row",
+        "domains": [
+          "decision_request"
+        ],
+        "binding": "decisionRequestId"
+      }
+    },
+    {
+      "path": "decision_request.addressed_principal",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "row_commit",
+      "domains": [
+        "condition_fact"
+      ]
+    },
+    {
+      "path": "artifact.present",
+      "family": "rule",
+      "eventKind": "artifact",
+      "type": "bool",
+      "presence": "always",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "computed",
+      "transition": {
+        "kind": "artifact",
+        "domains": [
+          "artifact"
+        ],
+        "binding": "artifact"
+      },
+      "tags": [
+        "artifact"
+      ]
+    },
+    {
+      "path": "artifact.content_sha256",
+      "family": "rule",
+      "eventKind": "artifact",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "computed",
+      "transition": {
+        "kind": "artifact",
+        "domains": [
+          "artifact"
+        ],
+        "binding": "artifact"
+      },
+      "tags": [
+        "artifact"
+      ]
+    },
+    {
+      "path": "review.qualifying_verdict_kinds",
+      "family": "rule",
+      "eventKind": "review",
+      "type": {
+        "list": "string"
+      },
+      "presence": "always",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "computed",
+      "transition": {
+        "kind": "artifact",
+        "domains": [
+          "artifact",
+          "attest"
+        ],
+        "binding": "artifact"
+      },
+      "tags": [
+        "artifact"
+      ]
+    },
+    {
+      "path": "condition_fact.matches",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "bool",
+      "presence": "always",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "computed",
+      "transition": {
+        "kind": "condition_fact",
+        "domains": [
+          "condition_fact"
+        ]
+      }
+    },
+    {
+      "path": "condition_fact.kind",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "string",
+      "presence": "when_available",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "row_commit",
+      "domains": [
+        "condition_fact"
+      ]
+    },
+    {
+      "path": "wait.obligation_matches",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "wait_context",
+      "audience": "wait",
+      "provenance": "wait_context"
+    },
+    {
+      "path": "wait.admitted",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "wait_context",
+      "audience": "wait",
+      "provenance": "wait_context"
+    },
+    {
+      "path": "wait.after_turn_eligible",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "wait_context",
+      "audience": "wait",
+      "provenance": "wait_context"
+    },
+    {
+      "path": "wait.coverage_valid",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "wait_context",
+      "audience": "wait",
+      "provenance": "wait_context"
+    },
+    {
+      "path": "wait.continuation_state",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "string",
+      "presence": "when_available",
+      "source": "wait_context",
+      "audience": "wait",
+      "provenance": "wait_context"
+    },
+    {
+      "path": "wait.recognized",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "wait_context",
+      "audience": "wait",
+      "provenance": "wait_context"
+    },
+    {
+      "path": "wait.declaration_complete",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "wait_context",
+      "audience": "wait",
+      "provenance": "wait_context"
+    },
+    {
+      "path": "wait.verification_accountable",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "wait_context",
+      "audience": "wait",
+      "provenance": "wait_context"
+    },
+    {
+      "path": "wait.verification_state",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "string",
+      "presence": "when_available",
+      "source": "wait_context",
+      "audience": "wait",
+      "provenance": "wait_context"
+    },
+    {
+      "path": "resolver.open",
+      "family": "rule",
+      "eventKind": "resolver",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "wait_context",
+      "audience": "wait",
+      "provenance": "wait_context"
+    },
+    {
+      "path": "resolver.owed_by_other",
+      "family": "rule",
+      "eventKind": "resolver",
+      "type": "bool",
+      "presence": "when_available",
+      "source": "wait_context",
+      "audience": "wait",
+      "provenance": "wait_context"
+    },
+    {
+      "path": "wake.has_obligation",
+      "family": "rule",
+      "eventKind": "wake",
+      "type": "bool",
+      "presence": "always",
+      "source": "compute",
+      "audience": "call",
+      "provenance": "computed"
+    },
+    {
+      "path": "wake.registrant_is_holder",
+      "family": "rule",
+      "eventKind": "wake",
+      "type": "bool",
+      "presence": "always",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "computed"
+    },
+    {
+      "path": "wake.registrant_is_ancestor",
+      "family": "rule",
+      "eventKind": "wake",
+      "type": "bool",
+      "presence": "always",
+      "source": "compute",
+      "audience": "caller",
+      "provenance": "computed"
+    },
+    {
+      "path": "verifier.open",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "bool",
+      "presence": "always",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "computed"
+    },
+    {
+      "path": "verifier.holder_is_other",
+      "family": "rule",
+      "eventKind": "wait",
+      "type": "bool",
+      "presence": "always",
+      "source": "compute",
+      "audience": "wait",
+      "provenance": "computed"
+    },
+    {
+      "path": "assignment",
+      "family": "row_reaction"
+    },
+    {
+      "path": "assignment_owner_user_id",
+      "family": "row_reaction"
+    },
+    {
+      "path": "assignments",
+      "family": "row_reaction"
+    },
+    {
+      "path": "attests",
+      "family": "row_reaction"
+    },
+    {
+      "path": "child",
+      "family": "row_reaction"
+    },
+    {
+      "path": "configured_triage_deadline_ms",
+      "family": "row_reaction"
+    },
+    {
+      "path": "coordination_parent",
+      "family": "row_reaction"
+    },
+    {
+      "path": "current_opener",
+      "family": "row_reaction"
+    },
+    {
+      "path": "delivery_owner",
+      "family": "row_reaction"
+    },
+    {
+      "path": "hold",
+      "family": "row_reaction"
+    },
+    {
+      "path": "open_assignment_count",
+      "family": "row_reaction"
+    },
+    {
+      "path": "opener_responsibility",
+      "family": "row_reaction"
+    },
+    {
+      "path": "parent_activity_at",
+      "family": "row_reaction"
+    },
+    {
+      "path": "personal_session_key",
+      "family": "row_reaction"
+    },
+    {
+      "path": "process_notification_recipient",
+      "family": "row_reaction"
+    },
+    {
+      "path": "recovery_check",
+      "family": "row_reaction"
+    },
+    {
+      "path": "request",
+      "family": "row_reaction"
+    },
+    {
+      "path": "ruling_result_recipients",
+      "family": "row_reaction"
+    },
+    {
+      "path": "scope_participant_archetypes",
+      "family": "row_reaction"
+    },
+    {
+      "path": "scope_record_session_groups",
+      "family": "row_reaction"
+    },
+    {
+      "path": "sessions",
+      "family": "row_reaction"
+    },
+    {
+      "path": "terminal_sources",
+      "family": "row_reaction"
+    },
+    {
+      "path": "wakes",
+      "family": "row_reaction"
+    },
+    {
+      "path": "work_item",
+      "family": "row_reaction"
+    },
+    {
+      "path": "work_item_followthrough_enabled",
+      "family": "row_reaction"
+    },
+    {
+      "path": "work_item_slate_action_current",
+      "family": "row_reaction"
+    },
+    {
+      "path": "work_item_supervision",
+      "family": "row_reaction"
+    },
+    {
+      "path": "assignment.effect_kind",
+      "family": "reminder",
+      "events": [
+        "assignment"
+      ]
+    },
+    {
+      "path": "assignment.is_review",
+      "family": "reminder",
+      "events": [
+        "assignment"
+      ]
+    },
+    {
+      "path": "assignment.notes",
+      "family": "reminder",
+      "events": [
+        "assignment"
+      ],
+      "tags": [
+        "list"
+      ]
+    },
+    {
+      "path": "assignment.verdicts",
+      "family": "reminder",
+      "events": [
+        "assignment"
+      ],
+      "tags": [
+        "list"
+      ]
+    },
+    {
+      "path": "work_item.title",
+      "family": "reminder",
+      "events": [
+        "assignment",
+        "work_item"
+      ]
+    },
+    {
+      "path": "work_item.state",
+      "family": "reminder",
+      "events": [
+        "assignment",
+        "work_item"
+      ]
+    },
+    {
+      "path": "work_item.artifact_titles",
+      "family": "reminder",
+      "events": [
+        "assignment",
+        "work_item"
+      ],
+      "tags": [
+        "list"
+      ]
+    },
+    {
+      "path": "work_item.artifact_kinds",
+      "family": "reminder",
+      "events": [
+        "assignment",
+        "work_item"
+      ],
+      "tags": [
+        "list"
+      ]
+    },
+    {
+      "path": "holder",
+      "family": "reminder",
+      "events": [],
+      "tags": [
+        "people"
+      ]
+    },
+    {
+      "path": "opener",
+      "family": "reminder",
+      "events": [],
+      "tags": [
+        "people"
+      ]
+    },
+    {
+      "path": "delivery_owner",
+      "family": "reminder",
+      "events": [],
+      "tags": [
+        "people"
+      ]
+    },
+    {
+      "path": "call.comparison_value",
+      "family": "memento",
+      "type": "string",
+      "provider": "memento"
+    },
+    {
+      "path": "call.has_comparison_value",
+      "family": "memento",
+      "type": "bool",
+      "provider": "memento"
+    },
+    {
+      "path": "call.memento_names",
+      "family": "memento",
+      "type": {
+        "list": "string"
+      },
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_linked_review.present",
+      "family": "memento",
+      "type": "bool",
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_linked_review.has_judgment_kind",
+      "family": "memento",
+      "type": "bool",
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_linked_review.judgment_kind",
+      "family": "memento",
+      "type": "string",
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_linked_review.independent",
+      "family": "memento",
+      "type": "bool",
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_holder_verdict.present",
+      "family": "memento",
+      "type": "bool",
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_holder_verdict.has_judgment_kind",
+      "family": "memento",
+      "type": "bool",
+      "provider": "memento"
+    },
+    {
+      "path": "assignment.latest_holder_verdict.judgment_kind",
+      "family": "memento",
+      "type": "string",
+      "provider": "memento"
+    }
+  ]
+}

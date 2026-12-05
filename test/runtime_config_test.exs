@@ -124,6 +124,26 @@ defmodule Tightbeam.RuntimeConfigTest do
     assert Config.Reader.read!("config/runtime.exs", env: :test) == []
   end
 
+  test "packaged provider accounts are default-off with explicit on and off values" do
+    key = "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED"
+    previous = System.get_env(key)
+
+    on_exit(fn ->
+      if previous, do: System.put_env(key, previous), else: System.delete_env(key)
+    end)
+
+    System.delete_env(key)
+    assert Tightbeam.FeatureFlags.default(:provider_accounts_enabled) == false
+    runtime = Config.Reader.read!("config/runtime.exs", env: :prod)
+    refute Keyword.has_key?(runtime[:tightbeam], :provider_accounts_enabled)
+
+    for {value, enabled?} <- [{"0", false}, {"false", false}, {"1", true}, {"true", true}] do
+      System.put_env(key, value)
+      runtime = Config.Reader.read!("config/runtime.exs", env: :prod)
+      assert Keyword.fetch!(runtime[:tightbeam], :provider_accounts_enabled) == enabled?
+    end
+  end
+
   test "gateway boot defaults harness switch context on without application config" do
     key = :harness_switch_context_enabled
     previous = Application.fetch_env!(:tightbeam, key)

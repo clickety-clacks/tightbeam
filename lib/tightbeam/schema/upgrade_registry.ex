@@ -19,10 +19,39 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
 
   @component_roots %{
     pending_recognition: :format_1,
+    holder_prod_agent_pending: :missing,
+    harklight_briefing_storage: :request_key,
     command_execution_storage: :missing_objects,
-    harness_process_storage: :missing_objects
+    harness_process_storage: :missing_objects,
+    wake_storage: :missing_objects
   }
   @steps [
+    %{
+      id: :holder_prod_agent_pending,
+      domain: :holder_prod_agent_pending,
+      domain_reason:
+        "An additive pending-creator index makes agent eligibility independent of wake history size; previous releases ignore it.",
+      predecessor: :missing,
+      target: :present,
+      phase: :holder_prod_agent_pending_storage,
+      transformation: :install_agent_pending_index_v1,
+      previous_release:
+        {:starts,
+         "+5741 and +5993 ignore the new index and marker; existing storage, global stamp and quiet-wake predicate remain unchanged. Rollback resumes their previous per-assignment prod policy."}
+    },
+    %{
+      id: :holder_prod_unused_indexes_retired,
+      domain: :holder_prod_agent_pending,
+      domain_reason:
+        "Agent-level eligibility has no readers for the three historical wake indexes.",
+      predecessor: :present,
+      target: :unused_indexes_retired,
+      phase: :holder_prod_agent_pending_storage,
+      transformation: :retire_unused_indexes_v1,
+      previous_release:
+        {:starts,
+         "Candidate predecessors recreate the historical indexes during boot before their first prodder query; published predecessors do not reference them. No data or global stamp changes."}
+    },
     %{
       id: :pending_recognition_data_format,
       domain: :pending_recognition,
@@ -51,6 +80,18 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
          "The previous release ignores the table. Its deletes of recognition rows cascade to their failure records; rows it fails keep the last record this build wrote."}
     },
     %{
+      id: :harklight_briefing_binding_key,
+      domain: :harklight_briefing_storage,
+      domain_reason: "The additive binding key retains the existing request primary key.",
+      predecessor: :request_key,
+      target: "harklight-briefing-binding-key/v1",
+      phase: :harklight_briefing_storage,
+      transformation: :apply_binding_key_upgrade,
+      previous_release:
+        {:starts,
+         "The previous release reads by requestId and can still upsert it. Its inserts receive the legacy binding key by default."}
+    },
+    %{
       id: :command_execution_storage_v1,
       domain: :command_execution_storage,
       domain_reason:
@@ -74,6 +115,68 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
       previous_release:
         {:starts,
          "The previous release recognizes the same tables and indexes and reconciles existing launch and park records."}
+    },
+    %{
+      id: :wake_messages_v1,
+      domain: :wake_storage,
+      domain_reason:
+        "Wake message storage adds empty companion tables without changing wake rows.",
+      predecessor: :missing_objects,
+      target: :wake_messages_v1,
+      phase: :wake_storage,
+      transformation: :install_wake_messages_v1,
+      previous_release:
+        {:starts,
+         "The previous release ignores the new tables and continues to use inline wake payloads while compact writes are off and no compact rows exist."}
+    },
+    %{
+      id: :wake_triggers_v1,
+      domain: :wake_storage,
+      domain_reason:
+        "Wake trigger storage adds an empty companion table without changing wake rows.",
+      predecessor: :wake_messages_v1,
+      target: :wake_triggers_v1,
+      phase: :wake_storage,
+      transformation: :install_wake_triggers_v1,
+      previous_release:
+        {:starts,
+         "The previous release ignores the companion table and continues to use inline triggers while no compact trigger rows exist. Payload rollback still follows its own compatibility boundary."}
+    },
+    %{
+      id: :wake_holder_activity_v1,
+      domain: :wake_storage,
+      domain_reason: "Wake activity indexing adds an ordered lookup without rewriting wake rows.",
+      predecessor: :wake_triggers_v1,
+      target: :wake_holder_activity_v1,
+      phase: :wake_storage,
+      transformation: :install_wake_holder_activity_v1,
+      previous_release:
+        {:starts,
+         "The previous release tolerates the extra index. Existing wake payload and trigger compatibility boundaries still apply."}
+    },
+    %{
+      id: :wake_holder_activity_retired_v1,
+      domain: :wake_storage,
+      domain_reason: "Agent-level prod eligibility removes the activity index's last reader.",
+      predecessor: :wake_holder_activity_v1,
+      target: :wake_holder_activity_retired_v1,
+      phase: :wake_storage,
+      transformation: :retire_wake_holder_activity_v1,
+      previous_release:
+        {:starts,
+         "The trigger-bridge predecessor recreates its expected index on boot; earlier packages ignore its absence. No wake rows, trigger layout or global stamp are changed."}
+    },
+    %{
+      id: :cron_wake_jobs_v1,
+      domain: :wake_storage,
+      domain_reason: "Recurring wake job storage adds an empty table and its due index.",
+      predecessor: :wake_holder_activity_retired_v1,
+      target: :cron_wake_jobs_v1,
+      phase: :wake_storage,
+      transformation: :install_cron_wake_jobs_v1,
+      previous_release:
+        {:starts,
+         "The previous release ignores the new table and continues operating inline recurring wakes while no compact cron roots exist."}
     }
   ]
 

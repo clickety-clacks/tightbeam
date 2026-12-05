@@ -213,7 +213,7 @@ defmodule Tightbeam.JobForensicsTest do
 
     assert_keys(
       fetch_item(db, "wi_disp").workItem,
-      ~w(body bodyUpdatedAt bodyUpdatedBySession bodyUpdatedByUser createdAt
+      ~w(body bodyUpdatedAt bodyUpdatedBySession bodyUpdatedByUser closeReason createdAt
          createdBySession createdByUser deliveryOwnerSessionKey failReason id isBug ownerUserId priority
          mementos rowVersion specRefName specRefSha256 state title started holders attestCounts
          verdictCounts effectiveCommitRefs landings waiting running)a

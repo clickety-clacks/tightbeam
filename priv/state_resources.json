@@ -1,8 +1,135 @@
 {
   "version": 1,
   "resources": {
+    "account limits": {
+      "itemName": "account limits",
+      "fields": [
+        "id",
+        "accountId",
+        "identityKey",
+        "scope",
+        "observedAt",
+        "lastObservedAt",
+        "resetAt",
+        "resetSource",
+        "standingId",
+        "evidenceKind",
+        "evidenceTurnSeq",
+        "clearedAt",
+        "clearCause"
+      ],
+      "wireCategories": {
+        "strings": [
+          "id",
+          "accountId",
+          "identityKey",
+          "scope",
+          "resetSource",
+          "standingId",
+          "evidenceKind",
+          "clearCause"
+        ],
+        "integers": [
+          "observedAt",
+          "lastObservedAt",
+          "resetAt",
+          "evidenceTurnSeq",
+          "clearedAt"
+        ],
+        "booleans": [],
+        "nullable": [
+          "identityKey",
+          "resetAt",
+          "evidenceTurnSeq",
+          "clearedAt",
+          "clearCause"
+        ]
+      }
+    },
+    "account serving": {
+      "itemName": "account serving",
+      "fields": [
+        "harness",
+        "host",
+        "accountId",
+        "revision",
+        "reason",
+        "sinceAt",
+        "previousAccountId"
+      ],
+      "wireCategories": {
+        "strings": [
+          "harness",
+          "host",
+          "accountId",
+          "reason",
+          "previousAccountId"
+        ],
+        "integers": [
+          "revision",
+          "sinceAt"
+        ],
+        "booleans": [],
+        "nullable": [
+          "accountId",
+          "previousAccountId"
+        ]
+      }
+    },
     "artifacts": {
       "itemName": "artifacts",
+      "fields": [
+        "artifactId",
+        "kind",
+        "title",
+        "description",
+        "createdBySession",
+        "createdByProcess",
+        "workItemId",
+        "parentSession",
+        "originPath",
+        "contentSha256",
+        "recordedMessageId",
+        "recordedTurnEvidence",
+        "state",
+        "home",
+        "createdAt",
+        "updatedAt",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "artifactId",
+          "kind",
+          "title",
+          "description",
+          "createdBySession",
+          "createdByProcess",
+          "workItemId",
+          "parentSession",
+          "originPath",
+          "contentSha256",
+          "recordedMessageId",
+          "recordedTurnEvidence",
+          "state",
+          "home"
+        ],
+        "integers": [
+          "createdAt",
+          "updatedAt",
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": [
+          "description",
+          "createdBySession",
+          "createdByProcess",
+          "parentSession",
+          "contentSha256",
+          "recordedMessageId",
+          "home"
+        ]
+      },
       "serializer": "artifact",
       "primaryRefs": [
         "artifactId"
@@ -29,6 +156,83 @@
     },
     "assignments": {
       "itemName": "assignments",
+      "fields": [
+        "id",
+        "subject",
+        "holderKey",
+        "holderRole",
+        "holderFallback",
+        "openedByUser",
+        "openedBySession",
+        "openedAt",
+        "state",
+        "outcome",
+        "closedAt",
+        "closedByUser",
+        "closedBySession",
+        "closedByProcess",
+        "closingAttestId",
+        "revocationReason",
+        "workItemId",
+        "reviewsAssignmentId",
+        "parentAssignmentId",
+        "holderHarness",
+        "holderProvider",
+        "files",
+        "effectKind",
+        "derivedStatus",
+        "fyi",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "id",
+          "subject",
+          "holderKey",
+          "holderRole",
+          "openedByUser",
+          "openedBySession",
+          "state",
+          "outcome",
+          "closedByUser",
+          "closedBySession",
+          "closedByProcess",
+          "closingAttestId",
+          "revocationReason",
+          "workItemId",
+          "reviewsAssignmentId",
+          "parentAssignmentId",
+          "holderHarness",
+          "holderProvider",
+          "effectKind",
+          "derivedStatus"
+        ],
+        "integers": [
+          "openedAt",
+          "closedAt",
+          "rowVersion"
+        ],
+        "booleans": [
+          "holderFallback"
+        ],
+        "nullable": [
+          "holderRole",
+          "openedByUser",
+          "openedBySession",
+          "outcome",
+          "closedAt",
+          "closedByUser",
+          "closedBySession",
+          "closedByProcess",
+          "closingAttestId",
+          "revocationReason",
+          "workItemId",
+          "reviewsAssignmentId",
+          "parentAssignmentId",
+          "holderHarness",
+          "holderProvider"
+        ]
+      },
       "serializer": "assignment",
       "primaryRefs": [
         "assignmentId"
@@ -57,6 +261,54 @@
     },
     "attests": {
       "itemName": "attests",
+      "fields": [
+        "id",
+        "assignmentId",
+        "kind",
+        "verdictKind",
+        "note",
+        "bySession",
+        "byUser",
+        "producer",
+        "producerCommand",
+        "byHarness",
+        "byProvider",
+        "commitRefs",
+        "fyi",
+        "ts",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "id",
+          "assignmentId",
+          "kind",
+          "verdictKind",
+          "note",
+          "bySession",
+          "byUser",
+          "producer",
+          "producerCommand",
+          "byHarness",
+          "byProvider"
+        ],
+        "integers": [
+          "ts",
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": [
+          "verdictKind",
+          "note",
+          "bySession",
+          "byUser",
+          "producer",
+          "producerCommand",
+          "byHarness",
+          "byProvider",
+          "commitRefs"
+        ]
+      },
       "serializer": "attest",
       "primaryRefs": [
         "attestId"
@@ -80,6 +332,30 @@
       "aliases": [
         "condition-facts"
       ],
+      "fields": [
+        "id",
+        "ts",
+        "kind",
+        "scope",
+        "origin",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "kind",
+          "scope",
+          "origin"
+        ],
+        "integers": [
+          "id",
+          "ts",
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": [
+          "scope"
+        ]
+      },
       "serializer": "condition_fact",
       "primaryRefs": [
         "factId"
@@ -101,6 +377,26 @@
     "config": {
       "itemName": "config",
       "admin": true,
+      "fields": [
+        "key",
+        "value",
+        "updatedAt",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "key",
+          "value"
+        ],
+        "integers": [
+          "updatedAt",
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": [
+          "value"
+        ]
+      },
       "serializer": "config",
       "primaryRefs": [
         "key"
@@ -131,6 +427,30 @@
       "aliases": [
         "critical-state"
       ],
+      "fields": [
+        "sessionKey",
+        "reason",
+        "startedAt",
+        "expiresAt",
+        "hardDeadline",
+        "updatedAt",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "sessionKey",
+          "reason"
+        ],
+        "integers": [
+          "startedAt",
+          "expiresAt",
+          "hardDeadline",
+          "updatedAt",
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": []
+      },
       "serializer": "critical_state",
       "primaryRefs": [
         "sessionKey"
@@ -154,6 +474,105 @@
       "aliases": [
         "decision-requests"
       ],
+      "fields": [
+        "id",
+        "kind",
+        "raiserId",
+        "raiserSessionKey",
+        "ownerUserId",
+        "assignmentId",
+        "expecterSessionKey",
+        "expecterUserId",
+        "lineageRung",
+        "effortGeneration",
+        "deadlineWakeId",
+        "raisedAt",
+        "deadlineAt",
+        "statuteName",
+        "question",
+        "options",
+        "context",
+        "status",
+        "decision",
+        "rationale",
+        "ruledBy",
+        "ruledAt",
+        "consumedAt",
+        "withdrawnBy",
+        "withdrawnReason",
+        "withdrawnAt",
+        "askedOfRole",
+        "answer",
+        "answeredBy",
+        "answeredAt",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "id",
+          "kind",
+          "raiserId",
+          "raiserSessionKey",
+          "ownerUserId",
+          "assignmentId",
+          "expecterSessionKey",
+          "expecterUserId",
+          "deadlineWakeId",
+          "statuteName",
+          "question",
+          "status",
+          "decision",
+          "rationale",
+          "ruledBy",
+          "withdrawnBy",
+          "withdrawnReason",
+          "askedOfRole",
+          "answer",
+          "answeredBy",
+          "returnedBy",
+          "returnReason"
+        ],
+        "integers": [
+          "lineageRung",
+          "effortGeneration",
+          "raisedAt",
+          "deadlineAt",
+          "ruledAt",
+          "consumedAt",
+          "withdrawnAt",
+          "answeredAt",
+          "returnedAt",
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": [
+          "raiserId",
+          "raiserSessionKey",
+          "ownerUserId",
+          "assignmentId",
+          "expecterSessionKey",
+          "expecterUserId",
+          "deadlineWakeId",
+          "statuteName",
+          "decision",
+          "rationale",
+          "ruledBy",
+          "ruledAt",
+          "consumedAt",
+          "withdrawnBy",
+          "withdrawnReason",
+          "withdrawnAt",
+          "askedOfRole",
+          "answer",
+          "answeredBy",
+          "answeredAt",
+          "returnedBy",
+          "returnReason",
+          "returnedAt",
+          "deadlineAt",
+          "context"
+        ]
+      },
       "serializer": "decision_request",
       "primaryRefs": [
         "decisionRequestId"
@@ -199,6 +618,36 @@
     },
     "devices": {
       "itemName": "devices",
+      "fields": [
+        "deviceId",
+        "userId",
+        "claimedName",
+        "status",
+        "platform",
+        "model",
+        "createdAt",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "deviceId",
+          "userId",
+          "claimedName",
+          "status",
+          "platform",
+          "model"
+        ],
+        "integers": [
+          "createdAt",
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": [
+          "claimedName",
+          "platform",
+          "model"
+        ]
+      },
       "serializer": "device",
       "primaryRefs": [
         "deviceId"
@@ -229,9 +678,65 @@
         }
       }
     },
+    "harness processes": {
+      "itemName": "harness processes",
+      "fields": [
+        "id",
+        "host",
+        "harness",
+        "pid",
+        "state",
+        "createdAt",
+        "resolvedAt"
+      ],
+      "wireCategories": {
+        "strings": [
+          "id",
+          "host",
+          "harness"
+        ],
+        "integers": [
+          "pid",
+          "createdAt",
+          "resolvedAt"
+        ],
+        "booleans": [],
+        "nullable": [
+          "pid",
+          "resolvedAt"
+        ]
+      }
+    },
     "host environment": {
       "itemName": "host environment",
       "admin": true,
+      "fields": [
+        "host",
+        "harness",
+        "name",
+        "value",
+        "valuePresent",
+        "updatedAt",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "host",
+          "harness",
+          "name",
+          "value"
+        ],
+        "integers": [
+          "updatedAt",
+          "rowVersion"
+        ],
+        "booleans": [
+          "valuePresent"
+        ],
+        "nullable": [
+          "value"
+        ]
+      },
       "serializer": "host_environment",
       "primaryRefs": [
         "host",
@@ -266,6 +771,20 @@
     "hosts": {
       "itemName": "hosts",
       "admin": true,
+      "fields": [
+        "host",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "host"
+        ],
+        "integers": [
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": []
+      },
       "serializer": "host",
       "primaryRefs": [
         "host"
@@ -294,6 +813,27 @@
     "identity": {
       "itemName": "identity",
       "admin": true,
+      "fields": [
+        "name",
+        "liveRevision",
+        "state",
+        "sessionRevisions",
+        "staleness",
+        "conflicts",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "name",
+          "liveRevision",
+          "state"
+        ],
+        "integers": [
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": []
+      },
       "serializer": "identity",
       "primaryRefs": [
         "name"
@@ -323,6 +863,32 @@
     "kungfu": {
       "itemName": "kungfu",
       "admin": true,
+      "fields": [
+        "name",
+        "purpose",
+        "phrases",
+        "rootArchetype",
+        "installedRevision",
+        "status",
+        "documents",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "name",
+          "purpose",
+          "rootArchetype",
+          "installedRevision",
+          "status"
+        ],
+        "integers": [
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": [
+          "installedRevision"
+        ]
+      },
       "serializer": "kungfu",
       "primaryRefs": [
         "name"
@@ -354,6 +920,88 @@
       "aliases": [
         "messages"
       ],
+      "fields": [
+        "id",
+        "seq",
+        "sessionKey",
+        "role",
+        "messageType",
+        "marker",
+        "content",
+        "at",
+        "sender",
+        "submitter",
+        "deviceId",
+        "clientMessageId",
+        "replyToMessageId",
+        "replyToClientMessageId",
+        "llmVisibleMessageId",
+        "attachments",
+        "recordEventIds",
+        "attentionTier",
+        "turnSeq",
+        "turnIncludesHuman",
+        "isBatchCarrier",
+        "assignmentId",
+        "jobRef",
+        "harness",
+        "provider",
+        "model",
+        "effort",
+        "context",
+        "accountId",
+        "accountLabel",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "id",
+          "sessionKey",
+          "role",
+          "messageType",
+          "content",
+          "sender",
+          "deviceId",
+          "clientMessageId",
+          "replyToMessageId",
+          "replyToClientMessageId",
+          "llmVisibleMessageId",
+          "assignmentId",
+          "jobRef",
+          "harness",
+          "provider",
+          "model",
+          "effort",
+          "accountId",
+          "accountLabel"
+        ],
+        "integers": [
+          "seq",
+          "at",
+          "attentionTier",
+          "turnSeq",
+          "rowVersion"
+        ],
+        "booleans": [
+          "turnIncludesHuman",
+          "isBatchCarrier"
+        ],
+        "nullable": [
+          "sender",
+          "deviceId",
+          "clientMessageId",
+          "replyToMessageId",
+          "replyToClientMessageId",
+          "assignmentId",
+          "jobRef",
+          "harness",
+          "provider",
+          "model",
+          "effort",
+          "turnSeq",
+          "context"
+        ]
+      },
       "serializer": "message",
       "primaryRefs": [
         "messageId",
@@ -375,11 +1023,80 @@
         }
       }
     },
+    "provider accounts": {
+      "itemName": "provider accounts",
+      "fields": [
+        "id",
+        "host",
+        "provider",
+        "harness",
+        "label",
+        "kind",
+        "slot",
+        "loginState",
+        "loginReason",
+        "identityKey",
+        "identityReason",
+        "enabled",
+        "signedInAt",
+        "updatedAt",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "id",
+          "host",
+          "provider",
+          "harness",
+          "label",
+          "kind",
+          "slot",
+          "loginState",
+          "loginReason",
+          "identityKey",
+          "identityReason"
+        ],
+        "integers": [
+          "signedInAt",
+          "updatedAt",
+          "rowVersion"
+        ],
+        "booleans": [
+          "enabled"
+        ],
+        "nullable": [
+          "identityKey",
+          "identityReason",
+          "signedInAt"
+        ]
+      }
+    },
     "read-markers": {
       "itemName": "read markers",
       "aliases": [
         "read-markers"
       ],
+      "fields": [
+        "userId",
+        "scopeKey",
+        "marker",
+        "updatedAt",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "userId",
+          "scopeKey"
+        ],
+        "integers": [
+          "updatedAt",
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": [
+          "marker"
+        ]
+      },
       "serializer": "read_marker",
       "primaryRefs": [
         "userId",
@@ -403,6 +1120,31 @@
     },
     "roles": {
       "itemName": "roles",
+      "fields": [
+        "name",
+        "boundSessionKey",
+        "ownerUserId",
+        "createdAt",
+        "updatedAt",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "name",
+          "boundSessionKey",
+          "ownerUserId"
+        ],
+        "integers": [
+          "createdAt",
+          "updatedAt",
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": [
+          "boundSessionKey",
+          "ownerUserId"
+        ]
+      },
       "serializer": "role",
       "primaryRefs": [
         "role"
@@ -430,6 +1172,92 @@
     },
     "sessions": {
       "itemName": "sessions",
+      "fields": [
+        "sessionKey",
+        "displayName",
+        "kind",
+        "orderIndex",
+        "isBuiltIn",
+        "adopted",
+        "ownerUserId",
+        "origin",
+        "spawnedBy",
+        "topologyParent",
+        "handle",
+        "archetype",
+        "overrides",
+        "identityName",
+        "identityRevision",
+        "harness",
+        "provider",
+        "model",
+        "thinkingLevel",
+        "modelContext",
+        "host",
+        "clearedThroughSeq",
+        "state",
+        "createdAt",
+        "updatedAt",
+        "mechanicalStatus",
+        "runningModel",
+        "capabilities",
+        "fyi",
+        "accountId",
+        "accountLabel",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "sessionKey",
+          "displayName",
+          "kind",
+          "ownerUserId",
+          "origin",
+          "spawnedBy",
+          "topologyParent",
+          "handle",
+          "archetype",
+          "identityName",
+          "identityRevision",
+          "harness",
+          "provider",
+          "model",
+          "thinkingLevel",
+          "modelContext",
+          "host",
+          "state",
+          "mechanicalStatus",
+          "accountId",
+          "accountLabel"
+        ],
+        "integers": [
+          "orderIndex",
+          "clearedThroughSeq",
+          "createdAt",
+          "updatedAt",
+          "rowVersion"
+        ],
+        "booleans": [
+          "isBuiltIn",
+          "adopted"
+        ],
+        "nullable": [
+          "ownerUserId",
+          "spawnedBy",
+          "topologyParent",
+          "handle",
+          "identityName",
+          "identityRevision",
+          "provider",
+          "model",
+          "thinkingLevel",
+          "modelContext",
+          "host",
+          "clearedThroughSeq",
+          "overrides",
+          "runningModel"
+        ]
+      },
       "serializer": "session",
       "primaryRefs": [
         "sessionKey"
@@ -464,6 +1292,52 @@
     },
     "tool calls": {
       "itemName": "tool calls",
+      "fields": [
+        "id",
+        "seq",
+        "sessionKey",
+        "turnSeq",
+        "afterMessageSeq",
+        "harnessToolCallId",
+        "title",
+        "kind",
+        "toolName",
+        "status",
+        "rawInput",
+        "rawOutput",
+        "content",
+        "truncated",
+        "startedAt",
+        "endedAt",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "id",
+          "sessionKey",
+          "harnessToolCallId",
+          "title",
+          "kind",
+          "toolName",
+          "status"
+        ],
+        "integers": [
+          "seq",
+          "turnSeq",
+          "afterMessageSeq",
+          "startedAt",
+          "endedAt",
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": [
+          "toolName",
+          "rawInput",
+          "rawOutput",
+          "content",
+          "endedAt"
+        ]
+      },
       "serializer": "tool_call",
       "primaryRefs": [
         "toolCallId",
@@ -490,6 +1364,43 @@
       "aliases": [
         "turn-events"
       ],
+      "fields": [
+        "id",
+        "sessionKey",
+        "turnSeq",
+        "turnEventSeq",
+        "kind",
+        "messageId",
+        "toolCallId",
+        "content",
+        "toolCall",
+        "accountId",
+        "accountLabel",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "id",
+          "sessionKey",
+          "kind",
+          "messageId",
+          "toolCallId",
+          "accountId",
+          "accountLabel"
+        ],
+        "integers": [
+          "turnSeq",
+          "turnEventSeq",
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": [
+          "messageId",
+          "toolCallId",
+          "content",
+          "toolCall"
+        ]
+      },
       "serializer": "turn_event",
       "primaryRefs": [
         "turnEventId",
@@ -511,6 +1422,104 @@
     },
     "turns": {
       "itemName": "turns",
+      "fields": [
+        "seq",
+        "sessionKey",
+        "messageId",
+        "wakeId",
+        "origin",
+        "prompt",
+        "roleRef",
+        "roleFallback",
+        "assignmentId",
+        "jobRef",
+        "model",
+        "thinkingLevel",
+        "modelContext",
+        "harness",
+        "replyAttention",
+        "status",
+        "owner",
+        "adapterGen",
+        "requestRef",
+        "error",
+        "createdAt",
+        "startedAt",
+        "endedAt",
+        "publishedAt",
+        "triggerSource",
+        "batchMemberCount",
+        "accountId",
+        "accountLabel",
+        "holdSince",
+        "holdIncidentId",
+        "holdFailureClass",
+        "holdRelease",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "sessionKey",
+          "messageId",
+          "wakeId",
+          "origin",
+          "prompt",
+          "roleRef",
+          "roleFallback",
+          "assignmentId",
+          "jobRef",
+          "model",
+          "thinkingLevel",
+          "modelContext",
+          "harness",
+          "status",
+          "owner",
+          "requestRef",
+          "error",
+          "triggerSource",
+          "holdIncidentId",
+          "holdFailureClass",
+          "holdRelease",
+          "accountId",
+          "accountLabel"
+        ],
+        "integers": [
+          "seq",
+          "replyAttention",
+          "adapterGen",
+          "createdAt",
+          "startedAt",
+          "endedAt",
+          "publishedAt",
+          "batchMemberCount",
+          "holdSince",
+          "rowVersion"
+        ],
+        "booleans": [],
+        "nullable": [
+          "messageId",
+          "wakeId",
+          "roleRef",
+          "roleFallback",
+          "assignmentId",
+          "jobRef",
+          "model",
+          "thinkingLevel",
+          "modelContext",
+          "harness",
+          "owner",
+          "adapterGen",
+          "requestRef",
+          "error",
+          "startedAt",
+          "endedAt",
+          "publishedAt",
+          "triggerSource",
+          "batchMemberCount",
+          "holdIncidentId",
+          "holdFailureClass"
+        ]
+      },
       "serializer": "turn",
       "primaryRefs": [
         "turnSeq"
@@ -533,6 +1542,25 @@
     "users": {
       "itemName": "users",
       "admin": true,
+      "fields": [
+        "userId",
+        "isAdmin",
+        "createdAt",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "userId"
+        ],
+        "integers": [
+          "createdAt",
+          "rowVersion"
+        ],
+        "booleans": [
+          "isAdmin"
+        ],
+        "nullable": []
+      },
       "serializer": "user",
       "primaryRefs": [
         "userId"
@@ -569,6 +1597,97 @@
     },
     "wakes": {
       "itemName": "wakes",
+      "fields": [
+        "wakeId",
+        "sessionKey",
+        "targetRole",
+        "origin",
+        "prompt",
+        "consumer",
+        "dueAt",
+        "state",
+        "createdAt",
+        "firedAt",
+        "reresolve",
+        "reresolveSeed",
+        "reresolveRung",
+        "conditionKind",
+        "conditionScope",
+        "conditionAfterId",
+        "firedBy",
+        "creatorSessionKey",
+        "rumination",
+        "workItemId",
+        "assignmentId",
+        "canceledAt",
+        "targetGate",
+        "class",
+        "classElection",
+        "deliveryRule",
+        "digest",
+        "summon",
+        "deliveryStatus",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "wakeId",
+          "sessionKey",
+          "targetRole",
+          "origin",
+          "prompt",
+          "consumer",
+          "state",
+          "reresolve",
+          "reresolveSeed",
+          "conditionKind",
+          "conditionScope",
+          "firedBy",
+          "creatorSessionKey",
+          "workItemId",
+          "assignmentId",
+          "class",
+          "classElection",
+          "deliveryRule",
+          "deliveryStatus",
+          "waitReason"
+        ],
+        "integers": [
+          "dueAt",
+          "createdAt",
+          "firedAt",
+          "reresolveRung",
+          "conditionAfterId",
+          "canceledAt",
+          "targetGate",
+          "rowVersion"
+        ],
+        "booleans": [
+          "rumination",
+          "digest",
+          "summon"
+        ],
+        "nullable": [
+          "targetRole",
+          "prompt",
+          "firedAt",
+          "reresolve",
+          "reresolveSeed",
+          "reresolveRung",
+          "conditionKind",
+          "conditionScope",
+          "conditionAfterId",
+          "firedBy",
+          "creatorSessionKey",
+          "workItemId",
+          "assignmentId",
+          "canceledAt",
+          "class",
+          "classElection",
+          "deliveryRule",
+          "deliveryStatus"
+        ]
+      },
       "serializer": "wake",
       "primaryRefs": [
         "wakeId"
@@ -594,6 +1713,74 @@
       "aliases": [
         "work-items"
       ],
+      "fields": [
+        "id",
+        "title",
+        "specRefName",
+        "specRefSha256",
+        "isBug",
+        "ownerUserId",
+        "state",
+        "failReason",
+        "closeReason",
+        "routingWakeId",
+        "slateWakeId",
+        "createdByUser",
+        "createdBySession",
+        "createdInTurnSeq",
+        "createdContextKnown",
+        "createdAt",
+        "priority",
+        "holders",
+        "started",
+        "attestCounts",
+        "verdictCounts",
+        "effectiveCommitRefs",
+        "landings",
+        "waiting",
+        "running",
+        "rowVersion"
+      ],
+      "wireCategories": {
+        "strings": [
+          "id",
+          "title",
+          "specRefName",
+          "specRefSha256",
+          "ownerUserId",
+          "state",
+          "failReason",
+          "closeReason",
+          "routingWakeId",
+          "slateWakeId",
+          "createdByUser",
+          "createdBySession"
+        ],
+        "integers": [
+          "createdInTurnSeq",
+          "createdAt",
+          "priority",
+          "rowVersion"
+        ],
+        "booleans": [
+          "isBug",
+          "createdContextKnown",
+          "started",
+          "running"
+        ],
+        "nullable": [
+          "specRefName",
+          "specRefSha256",
+          "ownerUserId",
+          "failReason",
+          "closeReason",
+          "routingWakeId",
+          "slateWakeId",
+          "createdByUser",
+          "createdBySession",
+          "createdInTurnSeq"
+        ]
+      },
       "serializer": "work_item",
       "primaryRefs": [
         "workItemId"

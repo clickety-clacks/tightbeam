@@ -493,72 +493,21 @@ defmodule Tightbeam.TerminalCredentialFailure do
     end
   end
 
+  @doc false
+  def resolve_native_claude_in_txn(%Txn{} = txn, host, harness, fact_id) do
+    case get_open_in_txn(txn, host, harness) do
+      %{provider: "anthropic", opening_watermark: watermark} = incident when fact_id > watermark ->
+        resolve_recovery_in_txn(txn, incident, fact_id, nil, "native-claude-login-confirmed")
+
+      _ ->
+        :stale
+    end
+  end
+
   defp finish_recovery_in_txn(txn, incident_id, fact_id, "catalog_published" = outcome) do
     case get_in_txn(txn, incident_id) do
       %{state: "open", claimed_fact_id: ^fact_id} = incident ->
-        now = System.system_time(:millisecond)
-
-        resolution =
-          ConditionFacts.file_in_txn(txn, %{
-            kind: @retract_kind,
-            scope: scope(incident.host, incident.harness),
-            origin: "process:tightbeam"
-          })
-
-        Txn.q(
-          txn,
-          """
-          UPDATE terminal_credential_incidents
-          SET state='resolved', recoveryState='idle', claimedFactId=NULL, pendingFactId=NULL,
-              consumedFactId=?2,lastOutcomeClass=?3,resolvedAt=?4,resolutionFactId=?5
-          WHERE id=?1 AND state='open' AND claimedFactId=?2
-          """,
-          [incident_id, fact_id, outcome, now, resolution.fact_id]
-        )
-
-        insert_observation(
-          txn,
-          "tcfo_" <> Id.uuid4(),
-          "recovery-outcome:#{incident_id}:#{fact_id}",
-          incident_id,
-          "recovery-outcome",
-          "credential-present",
-          "process:tightbeam",
-          fact_id,
-          outcome,
-          now
-        )
-
-        insert_observation(
-          txn,
-          "tcfo_" <> Id.uuid4(),
-          "resolution:#{incident_id}",
-          incident_id,
-          "resolution",
-          "catalog-published",
-          "process:tightbeam",
-          fact_id,
-          outcome,
-          now
-        )
-
-        Txn.q(
-          txn,
-          "UPDATE terminal_credential_deliveries SET state='resolved',updatedAt=?2 WHERE incidentId=?1 AND state<>'resolved'",
-          [incident_id, now]
-        )
-
-        lifecycle(
-          txn,
-          "recovery_outcome",
-          incident_id,
-          incident.host,
-          incident.harness,
-          "outcome=#{outcome}"
-        )
-
-        lifecycle(txn, "resolved", incident_id, incident.host, incident.harness, nil)
-        {:resolved, get_in_txn(txn, incident_id)}
+        resolve_recovery_in_txn(txn, incident, fact_id, outcome, "catalog-published")
 
       _ ->
         :stale
@@ -681,6 +630,73 @@ defmodule Tightbeam.TerminalCredentialFailure do
   @spec reconcile_personal_session_in_txn(Txn.t(), String.t()) :: :ok
   def reconcile_personal_session_in_txn(%Txn{} = txn, user_id),
     do: reconcile_admin_in_txn(txn, user_id)
+
+  defp resolve_recovery_in_txn(txn, incident, fact_id, outcome, source) do
+    incident_id = incident.id
+    now = System.system_time(:millisecond)
+
+    resolution =
+      ConditionFacts.file_in_txn(txn, %{
+        kind: @retract_kind,
+        scope: scope(incident.host, incident.harness),
+        origin: "process:tightbeam"
+      })
+
+    Txn.q(
+      txn,
+      """
+      UPDATE terminal_credential_incidents
+      SET state='resolved', recoveryState='idle', claimedFactId=NULL, pendingFactId=NULL,
+          consumedFactId=?2,lastOutcomeClass=?3,resolvedAt=?4,resolutionFactId=?5
+      WHERE id=?1 AND state='open'
+      """,
+      [incident_id, fact_id, outcome, now, resolution.fact_id]
+    )
+
+    insert_observation(
+      txn,
+      "tcfo_" <> Id.uuid4(),
+      "recovery-outcome:#{incident_id}:#{fact_id}",
+      incident_id,
+      "recovery-outcome",
+      "credential-present",
+      "process:tightbeam",
+      fact_id,
+      outcome,
+      now
+    )
+
+    insert_observation(
+      txn,
+      "tcfo_" <> Id.uuid4(),
+      "resolution:#{incident_id}",
+      incident_id,
+      "resolution",
+      source,
+      "process:tightbeam",
+      fact_id,
+      outcome,
+      now
+    )
+
+    Txn.q(
+      txn,
+      "UPDATE terminal_credential_deliveries SET state='resolved',updatedAt=?2 WHERE incidentId=?1 AND state<>'resolved'",
+      [incident_id, now]
+    )
+
+    lifecycle(
+      txn,
+      "recovery_outcome",
+      incident_id,
+      incident.host,
+      incident.harness,
+      "outcome=#{outcome || source}"
+    )
+
+    lifecycle(txn, "resolved", incident_id, incident.host, incident.harness, nil)
+    {:resolved, get_in_txn(txn, incident_id)}
+  end
 
   defp claim_incident_in_txn(txn, incident, fact_id) do
     floor =

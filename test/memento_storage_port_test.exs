@@ -1,7 +1,7 @@
 defmodule Tightbeam.MementoStoragePortTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, MementoFacts, Mementos}
+  alias Tightbeam.{DB, MementoFacts, Mementos, WorkItems}
   alias Tightbeam.DB.Txn
 
   setup do
@@ -118,6 +118,75 @@ defmodule Tightbeam.MementoStoragePortTest do
              ) ==
                false
     end)
+  end
+
+  test "list keeps existing memento omissions and logs safe decoder categories", %{db: db} do
+    :ok = Tightbeam.Schema.ensure_all(db)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "INSERT INTO users (userId, isAdmin, createdAt) VALUES (?1, 0, 1)",
+               ["fixture-owner"]
+             )
+
+    principal = {:user, "fixture-owner"}
+    call = %{principal: principal, origin: "user:fixture-owner", session_key: nil}
+
+    create = fn title ->
+      WorkItems.__handle__(db, "work-item-create", Map.put(call, :params, %{title: title}))
+    end
+
+    intact = create.("Intact")
+    malformed = create.("Malformed")
+    truncated = create.("Truncated")
+    name = "private-memento-name"
+    value = "private-memento-value"
+
+    for {id, json} <- [{malformed.id, ~s(["#{value}", !])}, {truncated.id, "["}] do
+      assert {:ok, _} =
+               DB.transaction(db, fn txn ->
+                 Mementos.append_in_txn!(
+                   txn,
+                   "work_item",
+                   id,
+                   [{name, [value]}],
+                   principal,
+                   "test-revision"
+                 )
+               end)
+
+      assert {:ok, []} =
+               DB.query(
+                 db,
+                 "UPDATE memento_current SET valueJson=?1 WHERE recordKind='work_item' AND recordId=?2",
+                 [json, id]
+               )
+    end
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{
+                 workItems: [%{id: intact_id, mementos: %{}}],
+                 partial: true,
+                 omissions: omissions
+               } = WorkItems.__handle__(db, "work-item-list", Map.put(call, :params, %{}))
+
+        assert intact_id == intact.id
+
+        assert MapSet.new(omissions) ==
+                 MapSet.new([
+                   %{work_item_id: malformed.id, fields: ["mementos"]},
+                   %{work_item_id: truncated.id, fields: ["mementos"]}
+                 ])
+      end)
+
+    assert log =~ "Memento list decoding failed (invalid_byte)"
+    assert log =~ "Memento list decoding failed (unexpected_end)"
+    refute log =~ name
+    refute log =~ value
+    refute log =~ malformed.id
+    refute log =~ truncated.id
   end
 
   defp append(db, values) do

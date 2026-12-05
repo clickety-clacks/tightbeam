@@ -1,6 +1,6 @@
 defmodule Tightbeam.RowReactions.Notice do
   @moduledoc false
-  alias Tightbeam.{HarnessRecoveryNotice, NoticeBatcher, Wakes}
+  alias Tightbeam.{DB, Escalation, EventLog, HarnessRecoveryNotice, NoticeBatcher, Wakes}
   alias Tightbeam.NoticeTransition
   alias Tightbeam.DB.Txn
   alias Tightbeam.RowReactions.{Reference, Store}
@@ -10,6 +10,118 @@ defmodule Tightbeam.RowReactions.Notice do
   @review_rules ~w(ac6a-third-review-rejection ac6a-fourth-review-or-fix-round
                    agentic-engineering.ac6a-third-review-rejection
                    agentic-engineering.ac6a-fourth-review-or-fix-round)
+
+  @queue_backlog_rules ~w(ac6a-queue-backlog agentic-engineering.ac6a-queue-backlog)
+  @queue_rules @queue_backlog_rules ++ ~w(ac6a-sender-flood agentic-engineering.ac6a-sender-flood)
+
+  @stretch_rules ~w(ac6a-unassigned-agent-turn agentic-engineering.ac6a-unassigned-agent-turn)
+
+  def queue_backlog_rule?(name), do: name in @queue_backlog_rules
+
+  def operational_rule?(name, "queued_turn"), do: name in @queue_rules
+  def operational_rule?(name, "running_turn"), do: name in @stretch_rules
+  def operational_rule?(_name, _domain), do: false
+
+  def compatibility_rule?(name, call, domain) do
+    name not in @review_rules and not operational_rule?(name, domain) and
+      is_nil(filing_rule_notice_request_id(call))
+  end
+
+  def filing_rule_notice_request_id(%{
+        transition: %{
+          domain: "condition_fact",
+          bindings: %{conditionKind: "decision-request-filed", decisionRequestId: request_id}
+        },
+        params: %{decision_request_id: request_id}
+      })
+      when is_binary(request_id),
+      do: request_id
+
+  def filing_rule_notice_request_id(_call), do: nil
+
+  # The event and its accepted emissions commit together. The presence check
+  # runs before election and only for an ordinary persisted follow-up.
+  def settled_occurrence?(txn, ["recognition", _, nil, _] = source, position, transition) do
+    owner = transition[:owner_user_id] || transition["owner_user_id"]
+    event_id = compatibility_event_id(source ++ [position])
+
+    if is_binary(owner) do
+      Store.event(txn, owner, event_id) != nil
+    else
+      Txn.q(txn, "SELECT 1 FROM row_reaction_events WHERE eventId=?1 LIMIT 1", [event_id]) != []
+    end
+  end
+
+  def settled_occurrence?(_txn, _source, _position, _transition), do: false
+
+  def notice_occurrence(%Txn{notice_occurrence: {id, attempt, passes}}) do
+    :ok = :counters.add(passes, 1, 1)
+    ["recognition", id, attempt, :counters.get(passes, 1)]
+  end
+
+  def notice_occurrence(%Txn{}), do: ["evaluation", Tightbeam.Id.uuid4()]
+
+  def schedule_compatibility_rule_in_txn(txn, name, call, resolved, input, occurrence) do
+    {source, position, emission} = occurrence
+    wake_id = rule_wake_id(name, resolved)
+
+    if is_nil(wake_id) or
+         Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1 AND origin=?2", [wake_id, input.origin]) ==
+           [] do
+      with_rule_output_savepoint(txn, fn ->
+        # The compatibility family completes at scheduling. The wake and its
+        # accepted receipt are visible together, including to older readers.
+        input = Map.put(input, :wake_id, wake_id || "w_" <> Tightbeam.Id.uuid4())
+        wake = Wakes.schedule_in_txn(txn, input)
+
+        event =
+          compatibility_event(
+            call,
+            source,
+            position,
+            wake.owner_user_id,
+            input.due_at
+          )
+
+        Store.record_compatibility_notice(
+          txn,
+          event,
+          name,
+          resolved.rule_provenance,
+          emission,
+          input,
+          wake
+        )
+
+        wake
+      end)
+    end
+  end
+
+  defp compatibility_event(call, source, position, owner, at) do
+    transition = Map.get(call, :transition) || %{}
+    occurrence = source ++ [position]
+
+    %{
+      "id" => compatibility_event_id(occurrence),
+      "org" => Map.get(call, :predicate_owner_user_id) || owner || "legacy-unscoped",
+      "kind" => "generic_rule_notice",
+      "at" => at,
+      "occurrence" => occurrence,
+      "edge" => Atom.to_string(Map.get(call, :edge, :verb)),
+      "verb" => call.verb,
+      "principal" => transition[:principal] || transition["principal"] || Map.get(call, :origin),
+      "source" => %{
+        "kind" => transition[:domain] || transition["domain"] || "command",
+        "id" => transition[:row_id] || transition["row_id"] || Enum.at(source, 1)
+      }
+    }
+  end
+
+  defp compatibility_event_id(occurrence) do
+    digest = :crypto.hash(:sha256, JSON.encode!(occurrence)) |> Base.encode16(case: :lower)
+    "generic-rule-notice:" <> digest
+  end
 
   def schedule_filing_rule_in_txn(txn, request_id, rule_name, transition, input) do
     wake_id = rule_wake_id([rule_name, request_id])
@@ -28,26 +140,95 @@ defmodule Tightbeam.RowReactions.Notice do
 
   def schedule_review_rule_in_txn(txn, name, %{edge: :row_commit} = call, resolved, input)
       when name in @review_rules do
+    {:handled,
+     schedule_elected_rule_in_txn(txn, "review_rule_notice", name, call, resolved, input)}
+  end
+
+  def schedule_review_rule_in_txn(_txn, _name, _call, _resolved, _input), do: :not_applicable
+
+  def schedule_operational_rule_in_txn(txn, name, call, resolved, input) do
+    schedule_elected_rule_in_txn(txn, "operational_rule_notice", name, call, resolved, input)
+  end
+
+  defp schedule_elected_rule_in_txn(txn, kind, name, call, resolved, input) do
     wake_id = rule_wake_id(name, resolved) || "w_" <> Tightbeam.Id.uuid4()
+
+    # Several source rows can elect the same notice. The existing wake ID
+    # includes the recipient and identifies the single scheduling action.
+    event =
+      rule_event(
+        call,
+        kind,
+        String.replace(kind, "_", "-") <> ":" <> wake_id,
+        input.due_at
+      )
+
+    schedule_rule_in_txn(txn, event, name, input, wake_id)
+  end
+
+  defp rule_event(call, kind, id, at) do
     transition = call.transition
 
-    # Several transitions can elect the same round. The existing rule wake ID
-    # includes the recipient and defines which elections represent one notice.
-    event = %{
-      "id" => "review-rule-notice:" <> wake_id,
+    %{
+      "id" => id,
       "org" => call.predicate_owner_user_id,
-      "kind" => "review_rule_notice",
-      "at" => input.due_at,
+      "kind" => kind,
+      "at" => at,
       "source" => %{
         "kind" => transition[:domain] || transition["domain"],
         "id" => transition[:row_id] || transition["row_id"]
       }
     }
-
-    {:handled, schedule_rule_in_txn(txn, event, name, input, wake_id)}
   end
 
-  def schedule_review_rule_in_txn(_txn, _name, _call, _resolved, _input), do: :not_applicable
+  def request_unowned_stretch_in_txn(txn, name, call, evidence) when name in @stretch_rules do
+    session_key = Map.get(call.params, :session_key)
+    caller_origin = Map.get(call.params, :caller_origin)
+
+    case List.keyfind(evidence, "session.unassigned_stretch_id", 0) do
+      {_, stretch_id}
+      when is_binary(session_key) and is_binary(caller_origin) and is_binary(stretch_id) and
+             stretch_id != "" ->
+        with_rule_output_savepoint(txn, fn ->
+          case Escalation.request_unowned_agent_stretch_in_txn(
+                 txn,
+                 session_key,
+                 caller_origin,
+                 stretch_id
+               ) do
+            %{code: code, message: message} ->
+              EventLog.lifecycle_in_txn(
+                txn,
+                "rule_notice_failed",
+                name,
+                "operator decision request failed (#{code}): #{message}"
+              )
+
+            request ->
+              event =
+                rule_event(
+                  call,
+                  "unowned_stretch_decision",
+                  "unowned-stretch-decision:#{name}:#{request.id}",
+                  request.raised_at
+                )
+
+              Store.record_rule_decision(txn, event, name, request, %{
+                session_key: session_key,
+                caller_origin: caller_origin,
+                stretch_id: stretch_id
+              })
+          end
+
+          :handled
+        end)
+
+      _ ->
+        :not_applicable
+    end
+  end
+
+  def request_unowned_stretch_in_txn(_txn, _name, _call, _evidence), do: :not_applicable
 
   def rule_wake_id(name, %{bound_session: session_key, idempotency_key: key})
       when is_binary(session_key) and is_binary(key),
@@ -70,19 +251,30 @@ defmodule Tightbeam.RowReactions.Notice do
   end
 
   defp record_rule_in_txn(txn, event, rule_name, input) do
-    checkpoint = Txn.handoff_checkpoint(txn)
+    with_rule_output_savepoint(txn, fn ->
+      wake = Wakes.schedule_in_txn(txn, input)
+      Store.record_scheduled_notice(txn, event, rule_name, input, wake)
+      wake
+    end)
+  end
+
+  defp with_rule_output_savepoint(txn, produce) do
+    handoffs = Txn.handoff_checkpoint(txn)
+    transitions = DB.take_row_commits(txn)
+    Enum.each(transitions, &DB.record_row_commit(txn, &1))
     :ok = Txn.exec(txn, "SAVEPOINT schedule_rule_notice")
 
     try do
-      wake = Wakes.schedule_in_txn(txn, input)
-      Store.record_scheduled_notice(txn, event, rule_name, input, wake)
+      output = produce.()
       :ok = Txn.exec(txn, "RELEASE schedule_rule_notice")
-      wake
+      output
     rescue
       error ->
         :ok = Txn.exec(txn, "ROLLBACK TO schedule_rule_notice")
         :ok = Txn.exec(txn, "RELEASE schedule_rule_notice")
-        :ok = Txn.restore_handoffs(txn, checkpoint)
+        :ok = Txn.restore_handoffs(txn, handoffs)
+        DB.take_row_commits(txn)
+        Enum.each(transitions, &DB.record_row_commit(txn, &1))
         reraise error, __STACKTRACE__
     end
   end
@@ -102,7 +294,10 @@ defmodule Tightbeam.RowReactions.Notice do
         )
 
       %{state: "canceled"} ->
-        if Wakes.undelivered_notice_in_txn?(txn, id) do
+        if Wakes.undelivered_notice_in_txn?(txn, id,
+             consumer_unavailable:
+               slate_reference?(get_in(action, ["plan", "value", "reference"]))
+           ) do
           Store.record(
             txn,
             action,
@@ -171,7 +366,15 @@ defmodule Tightbeam.RowReactions.Notice do
 
   def execute(txn, action, at) do
     value = action["plan"]["value"]
-    value = Map.put(value, "prompt", render(txn, value, at))
+    compact = compact_slate?(txn, action, value)
+
+    prompt =
+      if compact,
+        do:
+          "Work item #{value["work_item_id"]} still needs a disposition. The previous reminder exceeded the delivery limit. Read the item, then close or fail it, assign the next work, or record its real dependency wait.",
+        else: render(txn, value, at)
+
+    value = Map.put(value, "prompt", prompt)
 
     unless is_map(value) and is_binary(value["wake_id"]) and is_binary(value["prompt"]) and
              is_binary(value["origin"]) and is_binary(value["owner_user_id"]) and
@@ -231,7 +434,10 @@ defmodule Tightbeam.RowReactions.Notice do
             %{state: "canceled", delivered_turn_seq: nil} ->
               if (available or value["on_unavailable"] == "schedule") and
                    get_in(action, ["result", "delivery"]) == "undelivered" do
-                Wakes.retry_undelivered_notice_in_txn(txn, id, input, at)
+                Wakes.retry_undelivered_notice_in_txn(txn, id, input, at,
+                  paced: slate_reference?(value["reference"]),
+                  consumer_unavailable: slate_reference?(value["reference"])
+                )
               else
                 raise ArgumentError, "reaction output identity is already terminal"
               end
@@ -240,8 +446,14 @@ defmodule Tightbeam.RowReactions.Notice do
               raise ArgumentError, "reaction output identity is already terminal"
           end
 
+        reference =
+          if wake.wake_id != id and slate_reference?(value["reference"]),
+            do: Map.put(value["reference"], "expected", id),
+            else: value["reference"]
+
         id = wake.wake_id
-        Reference.put(txn, value["reference"], id)
+        replace_notice(txn, value["reference"], value["replace_wake_id"], id, at)
+        Reference.put(txn, reference, id)
         input = Map.put(input, :wake_id, id)
 
         result =
@@ -251,6 +463,7 @@ defmodule Tightbeam.RowReactions.Notice do
               get_in(action, ["result", "intent_wake_id"]) ||
                 get_in(action, ["result", "wake_id"]) || id,
             "delivery" => "queued",
+            "compact_slate" => compact,
             "requested_due_at" => input.due_at,
             "emitted" => Map.new(input, fn {key, value} -> {Atom.to_string(key), value} end)
           })
@@ -277,6 +490,37 @@ defmodule Tightbeam.RowReactions.Notice do
     end
 
     :ok
+  end
+
+  defp replace_notice(_txn, _reference, nil, _replacement, _at), do: :ok
+  defp replace_notice(_txn, _reference, id, id, _at), do: :ok
+
+  defp replace_notice(
+         txn,
+         %{"resource" => "work_item", "field" => "slateWakeId", "id" => item_id},
+         old,
+         replacement,
+         at
+       ) do
+    case Wakes.get_in_txn(txn, old) do
+      %{state: "pending", delivered_turn_seq: nil} ->
+        command = %{
+          wake_id: old,
+          requester: %{kind: "process", id: "tightbeam:work-items"},
+          reason_kind: "routing_bracket_satisfied",
+          causal_source: %{kind: "routing_bracket", id: item_id},
+          outcome: %{kind: "replacement", replacement_wake_id: replacement}
+        }
+
+        unless Wakes.cancel_in_txn(txn, command, fn -> at end),
+          do: raise(WithdrawalRefused, wake_id: old)
+
+      %{state: "canceled"} ->
+        :ok
+
+      _ ->
+        raise ArgumentError, "reaction replacement is no longer pending"
+    end
   end
 
   defp withdraw_action(txn, id, action, at) do
@@ -312,6 +556,19 @@ defmodule Tightbeam.RowReactions.Notice do
 
     Tightbeam.Reminders.render(txn, template, values)
   end
+
+  defp compact_slate?(txn, action, value) do
+    slate_reference?(value["reference"]) and
+      (get_in(action, ["result", "compact_slate"]) == true or
+         Txn.q(
+           txn,
+           "SELECT 1 FROM lifecycle_events WHERE kind='notice_source_submission_too_large' AND subject=?1 LIMIT 1",
+           [get_in(action, ["result", "wake_id"])]
+         ) == [[1]])
+  end
+
+  defp slate_reference?(%{"resource" => "work_item", "field" => "slateWakeId"}), do: true
+  defp slate_reference?(_), do: false
 
   defp revise(txn, old, input, result) do
     # A scheduler may defer an unchanged request while its recipient is busy.

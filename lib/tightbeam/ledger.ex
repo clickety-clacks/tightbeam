@@ -253,6 +253,8 @@ defmodule Tightbeam.Ledger do
              attrs.origin
            ) do
         DB.record_row_commit(txn, transition)
+        %{assignmentId: assignment_id, workItemId: work_item_id} = transition.bindings
+        Publisher.breathing_changed_in_txn(txn, assignment_id, work_item_id, session_key)
       end
 
       Org.sync_mechanical_status_in_txn(txn, session_key)
@@ -591,13 +593,21 @@ defmodule Tightbeam.Ledger do
           | {:claim_stale, map()}
           | {:claim_reconcile, integer()}
           | {:error, term()}
-  def claim_next(db \\ Tightbeam.DB, session_key, owner, retry_target \\ nil) do
+  def claim_next(db \\ Tightbeam.DB, session_key, owner, retry_target \\ nil)
+
+  def claim_next(db, session_key, owner, enabled) when is_boolean(enabled),
+    do: claim_next(db, session_key, owner, nil, enabled)
+
+  def claim_next(db, session_key, owner, retry_target),
+    do: claim_next(db, session_key, owner, retry_target, false)
+
+  def claim_next(db, session_key, owner, retry_target, provider_accounts_enabled) do
     case claim_candidate(db, session_key) do
       {:ok, {:inconclusive, seq, reason}} ->
         park_claim(db, session_key, seq, %RuntimeError{message: reason}, true)
 
       {:ok, expected_seq} ->
-        claim_expected(db, session_key, owner, retry_target, expected_seq)
+        claim_expected(db, session_key, owner, retry_target, expected_seq, provider_accounts_enabled)
 
       {:error, reason} ->
         {:error, reason}
@@ -663,7 +673,7 @@ defmodule Tightbeam.Ledger do
     end)
   end
 
-  defp claim_expected(db, session_key, owner, retry_target, expected_seq) do
+  defp claim_expected(db, session_key, owner, retry_target, expected_seq, provider_accounts_enabled) do
     recovery_principal =
       case retry_target && retry_target[:principal] do
         {kind, id} -> "#{kind}:#{id}"
@@ -703,6 +713,27 @@ defmodule Tightbeam.Ledger do
                   :busy
 
                 [] ->
+                  route = claim_account_route(txn, session_key, provider_accounts_enabled)
+
+                  route =
+                    if provider_accounts_enabled and route != :held do
+                      account_id =
+                        case route do
+                          {id, _slot, _signed_in_at} -> id
+                          :legacy -> nil
+                        end
+
+                      if Tightbeam.AccountSelectionReads.replay_claim_allowed?(
+                           txn,
+                           expected_seq,
+                           account_id
+                         ),
+                        do: route,
+                        else: :held
+                    else
+                      route
+                    end
+
                   selected_mind =
                     case Txn.q(
                            txn,
@@ -733,7 +764,7 @@ defmodule Tightbeam.Ledger do
                                        WHERE s.sessionKey = t.sessionKey AND s.state = 'active'
                                      )
                                    ORDER BY seq LIMIT 1)
-                        AND status = 'queued' AND seq = ?8
+                        AND status = 'queued' AND seq = ?8 AND ?9 = 1
                     """,
                     [
                       session_key,
@@ -743,7 +774,8 @@ defmodule Tightbeam.Ledger do
                       elem(selected_mind, 3),
                       elem(selected_mind, 1),
                       elem(selected_mind, 2),
-                      expected_seq
+                      expected_seq,
+                      if(route == :held, do: 0, else: 1)
                     ]
                   )
 
@@ -772,8 +804,14 @@ defmodule Tightbeam.Ledger do
                         [session_key]
                       )
 
-                    {decorator, decorate} = ledger_callback!(:decorate_prompt)
-                    decorated_prompt = apply(decorator, decorate, [txn, wake_id, prompt])
+                    if is_tuple(route) do
+                      {account_id, _slot, _signed_in_at} = route
+                      Txn.q(txn, "UPDATE turns SET accountId = ?2 WHERE seq = ?1", [seq, account_id])
+                      ledger_callback(:claim_account_trial, [txn, account_id, seq])
+                    end
+
+                    decorated_prompt =
+                      ledger_callback(:decorate_prompt, [txn, wake_id, prompt])
 
                     if decorated_prompt != prompt do
                       Txn.q(txn, "UPDATE turns SET prompt=?2 WHERE seq=?1", [
@@ -855,9 +893,10 @@ defmodule Tightbeam.Ledger do
                        job_ref: job_ref,
                        request_ref: request_ref,
                        owner_lease: owner_lease
-                     }}
+                     }
+                     |> put_claim_account(route)}
                   else
-                    no_claim(txn, session_key)
+                    if route == :held, do: :held, else: no_claim(txn, session_key)
                   end
               end
           end
@@ -1141,7 +1180,55 @@ defmodule Tightbeam.Ledger do
     {:claim_refused, hold}
   end
 
-  @doc "Cancel one queued turn through the normal terminal publication seam."
+  defp claim_account_route(_txn, _session_key, false), do: :legacy
+
+  defp claim_account_route(txn, session_key, true) do
+    {trial_seq, trial_join} =
+      case Txn.q(
+             txn,
+             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_reset_trials'"
+           ) do
+        [[1]] ->
+          {"trial.firstTurnSeq",
+           "LEFT JOIN account_reset_trials AS trial ON trial.accountId = account.id"}
+
+        [] ->
+          {"NULL", ""}
+      end
+
+    case Txn.q(
+           txn,
+           """
+           SELECT serving.accountId, account.slot, account.signedInAt, account.loginState,
+                  account.enabled, #{trial_seq}, fence.adapterKey
+           FROM sessions INNER JOIN account_serving AS serving
+             ON sessions.harness = serving.harness AND sessions.host = serving.host
+           LEFT JOIN provider_accounts AS account ON account.id = serving.accountId
+           #{trial_join}
+           LEFT JOIN harness_park_fences AS fence
+             ON fence.adapterKey = serving.harness || ':shared@' || serving.host
+           WHERE sessions.sessionKey = ?1
+           """,
+           [session_key]
+         ) do
+      [[id, slot, signed_in_at, "signed_in", 1, nil, nil]]
+      when is_binary(id) and is_binary(slot) ->
+        {id, slot, signed_in_at}
+
+      [] -> :legacy
+      _ -> :held
+    end
+  end
+
+  defp put_claim_account(turn, {id, slot, signed_in_at}),
+    do: Map.merge(turn, %{account_id: id, account_slot: slot, account_signed_in_at: signed_in_at})
+
+  defp put_claim_account(turn, _route), do: turn
+
+  @doc """
+  Cancel one queued turn. A winning cancel hands the turn to the lane
+  manager's terminal publication at commit.
+  """
   @spec cancel_queued_in_txn(Txn.t(), integer(), String.t()) :: boolean()
   def cancel_queued_in_txn(%Txn{} = txn, seq, reason)
       when is_integer(seq) and is_binary(reason) do
@@ -1156,6 +1243,8 @@ defmodule Tightbeam.Ledger do
     won = Txn.changes(txn) == 1
 
     if won do
+      Tightbeam.LaneManager.publish_terminals_in_txn(txn, [seq])
+
       end_turns_in_txn(
         txn,
         [seq],
@@ -1216,9 +1305,9 @@ defmodule Tightbeam.Ledger do
 
   @doc """
   Age a session's queued turns into `failed` under a named cause — the backstop
-  for work no claim can ever reach. Returns the seqs transitioned; they carry
-  `endedAt` with no `publishedAt`, so the reconciler's existing
-  `unpublished_terminals/1` feed publishes them like any other terminal.
+  for work no claim can ever reach. Returns the seqs transitioned. They carry
+  `endedAt` with no `publishedAt`, and the commit hands them to the lane
+  manager, which publishes them like any other terminal.
 
   The CAUSE is a predicate of the UPDATE, not a fact sampled beforehand. The
   diagnosis in `claim_next/3` and the failure here are separate transactions, so
@@ -1275,6 +1364,8 @@ defmodule Tightbeam.Ledger do
             )
             |> Enum.map(&hd/1)
             |> Enum.sort()
+
+          Tightbeam.LaneManager.publish_terminals_in_txn(txn, seqs)
 
           end_turns_in_txn(
             txn,
@@ -1487,7 +1578,8 @@ defmodule Tightbeam.Ledger do
 
   Invariant (newly minted): a retired session can never execute, so its queued
   turns are canceled, not failed; this is the single drain point for every retire.
-  Setting endedAt routes each row through the existing terminal publication sweep.
+  The commit hands the drained seqs to the lane manager, which publishes them;
+  rows left unpublished by a crash are published by its startup pass.
   """
   @spec drain_queued_for_retire_in_txn(Txn.t(), String.t(), String.t()) :: [integer()]
   def drain_queued_for_retire_in_txn(%Txn{} = txn, session_key, reason) do
@@ -1513,6 +1605,7 @@ defmodule Tightbeam.Ledger do
     )
 
     seqs = Enum.map(rows, &hd/1)
+    Tightbeam.LaneManager.publish_terminals_in_txn(txn, seqs)
 
     end_turns_in_txn(
       txn,
@@ -1549,16 +1642,26 @@ defmodule Tightbeam.Ledger do
       db,
       "sessionKey = ?1 AND (owner IS NULL OR owner <> ?2)",
       [session_key, replacement_owner],
-      Keyword.get(opts, :retry_interrupted, false)
+      Keyword.get(opts, :retry_interrupted, false),
+      Keyword.get(opts, :publish_to)
     )
   end
 
-  defp recover_running_where(db, predicate, predicate_params, retry_interrupted_notices?) do
+  # `publish_to` names a lane manager that publishes the recovered turns. The
+  # handoff rides the recovery's own COMMIT, so a reply lost after the commit
+  # cannot lose it.
+  defp recover_running_where(
+         db,
+         predicate,
+         predicate_params,
+         retry_interrupted_notices?,
+         publish_to \\ nil
+       ) do
     {:ok, rows} = DB.query(db, recover_running_rows_sql(predicate), predicate_params)
 
     Enum.flat_map(rows, fn [seq, _session] ->
       try do
-        recover_running_turn(db, "seq = ?1", [seq], retry_interrupted_notices?)
+        recover_running_turn(db, "seq = ?1", [seq], retry_interrupted_notices?, publish_to)
       rescue
         error ->
           Logger.warning(
@@ -1570,7 +1673,13 @@ defmodule Tightbeam.Ledger do
     end)
   end
 
-  defp recover_running_turn(db, predicate, predicate_params, retry_interrupted_notices?) do
+  defp recover_running_turn(
+         db,
+         predicate,
+         predicate_params,
+         retry_interrupted_notices?,
+         publish_to
+       ) do
     now = System.system_time(:millisecond)
 
     {:ok, {seqs, publications}} =
@@ -1587,6 +1696,9 @@ defmodule Tightbeam.Ledger do
             )
 
           seqs = Enum.map(rows, fn [seq, _session_key] -> seq end)
+
+          if publish_to != nil,
+            do: Tightbeam.LaneManager.publish_terminals_in_txn(txn, seqs, publish_to)
 
           transitions =
             Enum.map(seqs, &turn_terminal_transition_in_txn(txn, &1, "running", "failed_unknown"))
@@ -1973,6 +2085,13 @@ defmodule Tightbeam.Ledger do
         Enum.each(seqs, &append_terminal_in_txn(txn, &1, terminal, opts))
         []
 
+      :work_item_followthrough ->
+        Enum.each(seqs, fn seq ->
+          Tightbeam.RowReactions.work_item_terminal_in_txn(txn, seq, terminal, opts[:work_outcome])
+        end)
+
+        []
+
       :stale_settlement_history ->
         event = Keyword.fetch!(opts, :stale_settlement_event)
         Enum.each(seqs, &append_stale_settlement_terminal_in_txn(txn, &1, terminal, event))
@@ -2038,7 +2157,7 @@ defmodule Tightbeam.Ledger do
     do: [:recovery_notice, :history, :row_commit, :publish, :session_status]
 
   defp terminal_effects(:normal_finish),
-    do: [:row_commit, :history, :publish, :session_status, :recovery_notice]
+    do: [:row_commit, :history, :work_item_followthrough, :publish, :session_status, :recovery_notice]
 
   defp terminal_effects(:retirement_drain),
     do: [:row_commit, :recovery_notice, :history, :publish, :retired_session_status]
@@ -2090,9 +2209,24 @@ defmodule Tightbeam.Ledger do
     Tightbeam.PathNotes.terminal_in_txn(txn, seq)
   end
 
+  defp ledger_callback(name, args) do
+    {module, function} = ledger_callback!(name)
+    apply(module, function, args)
+  end
+
   defp append_terminal_in_txn(txn, seq, terminal, opts) do
     opts = Map.new(opts)
     detail = %{v: 1, status: terminal}
+
+    if opts[:provider_accounts_enabled] == true or terminal == "failed_unknown" do
+      ledger_callback(:finish_account_trial, [
+        txn,
+        seq,
+        terminal,
+        opts[:provider_accounts_enabled] == true,
+        System.system_time(:millisecond)
+      ])
+    end
 
     detail =
       case Map.get(opts, :prewrite_evidence) do

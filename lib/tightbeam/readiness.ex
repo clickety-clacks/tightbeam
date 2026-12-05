@@ -48,7 +48,8 @@ defmodule Tightbeam.Readiness do
           harness: String.t(),
           adapter: :present | {:missing, String.t()} | {:unknown, atom()},
           binary: :runnable | {:broken, term()} | {:unknown, atom()},
-          credential: :live | {:absent, atom()} | {:unknown, term()} | {:degraded, term()},
+          credential:
+            :live | :configured | {:absent, atom()} | {:unknown, term()} | {:degraded, term()},
           catalog_health: ModelCatalog.health(),
           model: :selectable | :unset | {:unroutable, Unroutable.t()} | :unknown,
           runnable?: boolean()
@@ -179,7 +180,7 @@ defmodule Tightbeam.Readiness do
       # render as an executability gap rather than as READY.
       runnable?:
         not match?({:missing, _}, adapter) and not match?({:broken, _}, binary) and
-          credential == :live and model == :selectable
+          credential in [:live, :configured] and model == :selectable
     }
   end
 
@@ -266,6 +267,8 @@ defmodule Tightbeam.Readiness do
     do: {:unknown, :credential_server_unavailable}
 
   defp classify({:needs_onboarding, reason}), do: {:absent, reason}
+  defp classify(:subscription_catalog_unavailable), do: :configured
+
   defp classify(:catalog_not_started), do: {:unknown, :catalog_not_started}
   # The first refresh has not landed yet, so this credential is unverified.
   defp classify(:not_derived), do: {:unknown, :catalog_not_derived_yet}
@@ -345,6 +348,9 @@ defmodule Tightbeam.Readiness do
       end
   end
 
+  defp catalog_unconfirmed?(%{catalog_health: {:unavailable, :subscription_catalog_unavailable}}),
+    do: false
+
   defp catalog_unconfirmed?(row) do
     health = Map.get(row, :catalog_health)
     stale_catalog?(health) or match?({:unavailable, _}, health)
@@ -364,7 +370,7 @@ defmodule Tightbeam.Readiness do
   # (which stays 401-observed, I3/I8) — it only names the absence so the operator
   # learns the credential's one real failure signal.
   defp pre_expiry_lines(rows) do
-    case Enum.filter(rows, &(&1.credential == :live)) do
+    case Enum.filter(rows, &(&1.credential in [:live, :configured])) do
       [] ->
         []
 
@@ -527,7 +533,7 @@ defmodule Tightbeam.Readiness do
       "#{package_for(wire)}@#{version_for(wire)}"
   end
 
-  defp credential_line(%{credential: :live}), do: nil
+  defp credential_line(%{credential: credential}) when credential in [:live, :configured], do: nil
 
   defp credential_line(%{
          provider: provider,

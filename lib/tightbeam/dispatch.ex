@@ -350,7 +350,7 @@ defmodule Tightbeam.Dispatch do
     do: RailRemedy.close(db, statute, subject, occurrence)
 
   @doc false
-  def close_rule_effects(db, _handlers, effects),
+  def close_rule_effects(db, effects),
     do: Enum.each(effects, &close(db, &1))
 
   defp dispatch_to_handler(db, handlers, call, verb, origin, principal, session_key) do
@@ -405,7 +405,7 @@ defmodule Tightbeam.Dispatch do
           {:returned, {:memento_admission, admitted_call, refusal, to_close}} ->
             # The handler has rolled back. Enact the rule effects using the
             # refused write's context while keeping the host call refused.
-            close_rule_effects(db, handlers, to_close)
+            close_rule_effects(db, to_close)
             dispatch_rule_refusal(db, handlers, admitted_call, refusal, nil)
 
           {:returned, %{code: _} = error} ->
@@ -857,10 +857,10 @@ defmodule Tightbeam.Dispatch do
     exception in DB.Timeout ->
       reraise exception, __STACKTRACE__
 
-    exception in [DB.Overloaded, MatchError, CaseClauseError] ->
-      # An overloaded database is a refusal for the caller to retry, decided in
-      # dispatch/3, not a handler crash to record.
-      if DB.overload_error?(exception),
+    exception in [DB.Overloaded, DB.DeadlineExceeded, DB.Error, MatchError, CaseClauseError] ->
+      # Preserve owner-confirmed transient failures for the request boundary.
+      # They are not handler crashes to audit as permanent failures.
+      if DB.overload_error?(exception) or DB.transient_error?(exception),
         do: reraise(exception, __STACKTRACE__),
         else: {:raised, exception, __STACKTRACE__}
 

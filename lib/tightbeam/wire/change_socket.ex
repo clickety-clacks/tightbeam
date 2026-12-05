@@ -397,11 +397,11 @@ defmodule Tightbeam.Wire.ChangeSocket do
 
     if is_binary(session_key) do
       StateResources.query_active_turns_for_session(db(state), session_key)
-      |> Enum.flat_map(fn turn ->
+      |> Enum.flat_map(fn {turn, assignment_item} ->
         class = if turn.status == "queued", do: "turn.queued", else: "turn.started"
 
         try do
-          [Publisher.committed_notice(class, turn, %{"sessionKey" => session_key})]
+          [Publisher.committed_notice(class, turn, Publisher.turn_refs(turn, assignment_item))]
         rescue
           error ->
             Logger.error(

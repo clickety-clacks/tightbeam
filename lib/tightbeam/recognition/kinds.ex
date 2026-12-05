@@ -6,7 +6,10 @@ defmodule Tightbeam.Recognition.Kinds do
   for a build that knows it rather than failed.
   """
 
-  @kinds %{"row-commit-effects" => Tightbeam.Recognition.RowCommitEffects}
+  @kinds %{
+           "row-commit-effects" => Tightbeam.Recognition.RowCommitEffects,
+           "condition-fact-recognition" => Tightbeam.Recognition.ConditionFactRecognition
+         }
          # Kinds handled above this layer, such as filing remedies, are wired in
          # by the build's configuration.
          |> Map.merge(Application.compile_env!(:tightbeam, :recognition_kinds))

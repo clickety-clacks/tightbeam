@@ -20,7 +20,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     {status, ready?, output} = await_exit(boot(runtime, db, false, false))
     assert {status, ready?} == {0, true}, "default boot did not complete:\n#{output}"
     assert intact?(db)
-    assert preserved_rows(db) == original
+    assert_rows_after_upgrade(db, original)
     assert_default_schema(db)
   end
 
@@ -253,7 +253,8 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert sqlite(db, """
            SELECT name FROM sqlite_schema
            WHERE name IN (
-             'account_writer_leases', 'provider_accounts', 'provider_account_schema_stamp',
+             'account_writer_leases', 'account_writer_launches',
+             'provider_accounts', 'provider_account_schema_stamp',
              'account_serving', 'account_limits', 'capacity_windows', 'account_home_epochs',
              'execution_map_turn_versions', 'execution_map_turn_version_activation',
              'execution_map_revisions', 'harklight_pending_opens', 'harklight_item_ids',
@@ -277,6 +278,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
 
     {runtime, db} = restore(filename)
     original = preserved_rows(db)
+    original_columns = work_item_columns(db)
     schema_existed? = provider_schema?(db)
     if filename == @predecessor, do: refute(schema_existed?)
 
@@ -286,6 +288,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert {137, false, _output} = await_exit(port)
 
     assert provider_schema?(db) == schema_existed?
+    assert work_item_columns(db) == original_columns
     assert intact?(db)
     assert preserved_rows(db) == original
 
@@ -313,7 +316,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
       assert output =~ "UPGRADE_SUBTREE_RULES #{enabled?}"
       assert sqlite(db, "SELECT count(*) FROM saved_rules") == "0\n"
       assert intact?(db)
-      assert preserved_rows(db) == original
+      assert_rows_after_upgrade(db, original)
     end
   end
 
@@ -383,8 +386,20 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert sqlite(db, "SELECT name FROM sqlite_schema WHERE name = 'account_writer_leases'") ==
              "account_writer_leases\n"
 
+    assert sqlite(db, "SELECT name FROM sqlite_schema WHERE name = 'account_writer_launches'") ==
+             "account_writer_launches\n"
+
     assert intact?(db)
-    assert preserved_rows(db) == original
+    assert_rows_after_upgrade(db, original)
+  end
+
+  defp assert_rows_after_upgrade(db, original) do
+    assert Map.delete(preserved_rows(db), :close_reasons) == Map.delete(original, :close_reasons)
+
+    expected_reasons =
+      original[:close_reasons] || sqlite(db, "SELECT NULL FROM work_items ORDER BY id")
+
+    assert sqlite(db, "SELECT closeReason FROM work_items ORDER BY id") == expected_reasons
   end
 
   defp provider_schema?(db) do
@@ -393,8 +408,27 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   end
 
   defp preserved_rows(db) do
-    # The provider migration adds schema without rewriting these seeded tables.
-    Map.new(@preserved_tables, fn table -> {table, sqlite(db, "SELECT * FROM #{table}")} end)
+    # Compare the predecessor's fields even after the nullable closeReason column is added.
+    fields =
+      db
+      |> sqlite(
+        "SELECT group_concat(name, ',') FROM pragma_table_info('work_items') WHERE name != 'closeReason'"
+      )
+      |> String.trim()
+
+    rows =
+      Map.new(@preserved_tables, fn
+        "work_items" -> {"work_items", sqlite(db, "SELECT #{fields} FROM work_items")}
+        table -> {table, sqlite(db, "SELECT * FROM #{table}")}
+      end)
+
+    if sqlite(db, "SELECT name FROM pragma_table_info('work_items') WHERE name='closeReason'") !=
+         "" do
+      Map.put(rows, :close_reasons, sqlite(db, "SELECT closeReason FROM work_items ORDER BY id"))
+    else
+      rows
+    end
   end
 
+  defp work_item_columns(db), do: sqlite(db, "PRAGMA table_info(work_items)")
 end

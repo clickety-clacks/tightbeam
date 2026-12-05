@@ -137,7 +137,11 @@ defmodule Tightbeam.ConditionFacts do
              recognize_after_commit(txn, result)
            end,
            fallback: fn result -> {result, []} end,
-           retry_deliveries: true
+           retry_deliveries: true,
+           data_kind: "condition-fact-recognition",
+           data_transitions: fn _txn, result ->
+             {{result, []}, [], recognized_fact_ids(result)}
+           end
          ) do
       {:ok, {result, deliveries}} ->
         complete_deliveries(db, scheduler, deliveries)
@@ -572,7 +576,11 @@ defmodule Tightbeam.ConditionFacts do
              end
            end,
            fallback: fn {result, filed?} -> {result, [], filed?} end,
-           retry_deliveries: true
+           retry_deliveries: true,
+           data_kind: "condition-fact-recognition",
+           data_transitions: fn _txn, {result, filed?} ->
+             {{result, [], filed?}, [], if(filed?, do: recognized_fact_ids(result), else: [])}
+           end
          ) do
       {:ok, {result, deliveries, filed?}} ->
         complete_deliveries(db, scheduler, deliveries)
@@ -589,6 +597,10 @@ defmodule Tightbeam.ConditionFacts do
   end
 
   defp recognize_after_commit(_txn, result), do: {result, []}
+
+  # The fact recognize_after_commit/2 recognizes for a filing's result.
+  defp recognized_fact_ids(%{fact_id: fact_id}) when is_integer(fact_id), do: [fact_id]
+  defp recognized_fact_ids(_result), do: []
 
   @doc false
   @spec recognize_in_txn(Txn.t(), pos_integer()) :: [term()]
@@ -659,6 +671,32 @@ defmodule Tightbeam.ConditionFacts do
     do: Wakes.nudge_matching(scheduler, fact_id)
 
   defp notify_scheduler(_scheduler, _result), do: :ok
+
+  @doc false
+  def filing_transition_in_txn(txn, owner_user_id, request_id) do
+    case Txn.q(
+           txn,
+           """
+           SELECT id,payload FROM condition_facts
+           WHERE kind='decision-request-filed' AND ownerUserId=?1 AND scope=?2
+           """,
+           [owner_user_id, request_id]
+         ) do
+      [[id, payload]] ->
+        condition_transition(
+          %{
+            kind: "decision-request-filed",
+            scope: request_id,
+            fact_id: id,
+            payload: JSON.decode!(payload)
+          },
+          owner_user_id
+        )
+
+      [] ->
+        nil
+    end
+  end
 
   defp condition_transition(fact, owner_user_id) do
     bindings = %{

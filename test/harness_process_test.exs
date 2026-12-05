@@ -186,6 +186,14 @@ defmodule Tightbeam.HarnessProcessTest do
       end
     }
 
+    assert {:error, :account_writer_target_changed} =
+             Tightbeam.AccountWriter.run(db, key, target, tmp, fn ->
+               assert {:ok, {:error, :credential_writer_active}} =
+                        Tightbeam.AccountWriter.reserve(db, key)
+
+               {:error, :account_writer_target_changed}
+             end, run_command: fn _argv -> flunk("stale writer must never start") end)
+
     assert {:error, :unconfirmed_writer_settlement} =
              Tightbeam.AccountWriter.run(db, key, target, tmp, ["/bin/true"],
                run_command: stdout_runner
@@ -293,6 +301,82 @@ defmodule Tightbeam.HarnessProcessTest do
 
     assert {:ok, {:ok, successor}} = AccountWriter.reserve(db, key)
     refute successor == lease
+  end
+
+  test "shared credential replacement reserves the slot while the old adapter settles", %{
+    tmp_dir: tmp
+  } do
+    alias Tightbeam.AccountWriter
+
+    db = start_supervised!({DB, path: ":memory:", name: :replacement_writer_fixture})
+    :ok = HarnessProcess.ensure_schema(db)
+    :ok = AccountWriter.ensure_schema(db)
+    key = {:claude, "shared", "testhost"}
+    key_name = "claude:shared@testhost"
+
+    launch = fn credential_opts ->
+      HarnessProcess.prepare_launch(
+        [
+          cmd: ["ssh", "fixture-host", "exec", "/bin/true"],
+          process_ssh: "fixture-host",
+          process_helper: "/fixture/bin/tightbeam",
+          process_identity_dir: tmp,
+          home: tmp
+        ] ++ credential_opts,
+        db,
+        key
+      )
+    end
+
+    target = %{
+      host_config: %{ssh: nil},
+      cli_bin: tmp,
+      sh: fn
+        [_helper, "harness-exec", _identity, lease, _, _, _, receipt, _, "/bin/true"] ->
+          send(self(), {:replacement_started, lease, receipt})
+          {"transport lost", 255}
+
+        ["cat", path] ->
+          case File.read(path) do
+            {:ok, bytes} -> {bytes, 0}
+            {:error, :enoent} -> {"absent", 1}
+          end
+      end
+    }
+
+    subscription = [account_writer_lock: Path.join(tmp, "writer.lock")]
+    launch.(subscription)
+    assert {:ok, lease} = AccountWriter.reserve_replacement(db, key_name, target, tmp)
+    assert {:ok, %{state: "park_requested"}} = HarnessProcess.begin_park(db, key)
+    refute HarnessProcess.parked?(db, key)
+    assert_raise RuntimeError, ~r/credential writer active/, fn -> launch.(subscription) end
+    assert_raise RuntimeError, ~r/credential writer active/, fn -> launch.([]) end
+
+    assert {:error, :adapter_unresolved} =
+             AccountWriter.run_replacement(db, key_name, target, tmp, lease, ["/bin/true"])
+
+    assert :ok =
+             DB.execute(db, """
+             UPDATE harness_processes SET state='exited',resolvedAt=1
+             WHERE adapterKey='claude:shared@testhost'
+             """)
+
+    assert {:error, :unconfirmed_writer_settlement} =
+             AccountWriter.run_replacement(db, key_name, target, tmp, lease, ["/bin/true"])
+
+    assert_receive {:replacement_started, ^lease, receipt}
+
+    assert {:error, :unconfirmed_writer_settlement} =
+             AccountWriter.reserve_replacement(db, key_name, target, tmp)
+
+    File.mkdir_p!(Path.dirname(receipt))
+    File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
+    assert :unconfirmed = AccountWriter.reconcile(db, key_name, target, tmp)
+    assert_raise RuntimeError, ~r/credential writer active/, fn -> launch.(subscription) end
+    assert {:ok, retry} = AccountWriter.reserve_replacement(db, key_name, target, tmp)
+    refute retry == lease
+    assert {:ok, true} = AccountWriter.settle(db, key_name, retry)
+    launch.([])
   end
 
   test "local Cursor launch switches identity before the session helper records it", %{
@@ -441,6 +525,12 @@ defmodule Tightbeam.HarnessProcessTest do
     tmp_dir: tmp
   } do
     Tightbeam.HarnessProcessFixture.run!(tmp, 18)
+  end
+
+  test "writer-managed adapter death settles its surviving group before writer admission", %{
+    tmp_dir: tmp
+  } do
+    Tightbeam.HarnessProcessFixture.run!(tmp, 44)
   end
 
   test "a second reconciler losing the terminal race cannot corrupt the resolved row", %{

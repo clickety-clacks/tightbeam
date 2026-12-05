@@ -35,6 +35,10 @@ defmodule Tightbeam.EscalationDeliveryTest do
     Tightbeam.EscalationDeliveryFixture.run!(tmp, 9)
   end
 
+  test "proof 10: turn-bearing delivery sinks are enumerated" do
+    Tightbeam.EscalationDeliveryFixture.assert_delivery_sinks!()
+  end
+
   test "proof 11: retirement readdresses the addressed ask before delivery", %{
     tmp_dir: tmp
   } do

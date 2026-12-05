@@ -1,5 +1,6 @@
 defmodule Tightbeam.HarnessSwitchContextTest do
-  use ExUnit.Case, async: true
+  # These tests change application-wide catalog flags and start the named KnownModels worker.
+  use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{DB, HarnessHealth, HarnessProcess, HarnessSwitchContext}
 
@@ -433,6 +434,69 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     assert Process.alive?(db)
   end
 
+  test "runtime compaction skips a model held for the serving account and captures the replacement slot" do
+    alias Tightbeam.ProviderAccounts
+    alias Tightbeam.HarnessHealth.ModelRateLimit
+
+    host = Tightbeam.Placement.local_host_name()
+    db = start_supervised!({DB, path: ":memory:", name: nil})
+    :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: true)
+    model = "gpt-6-luna"
+
+    [first, other] =
+      for label <- ["First", "Other"] do
+        {:ok, %{"id" => id}} =
+          ProviderAccounts.onboarding_target(db, host, "openai", "codex", "new", label)
+
+        assert {:ok, :ok} =
+                 ProviderAccounts.mark_signed_in(db, id, %{"identityReason" => "not_checked"})
+
+        id
+      end
+
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+
+    assert %{status: "recorded"} =
+             ModelRateLimit.record_compactor_attempt(db, %{
+               harness: "codex",
+               host: host,
+               model: model,
+               account_id: first,
+               compaction_attempt_key: "fixture-limited-account",
+               observed_at: System.system_time(:millisecond),
+               cause: "fixture model limit",
+               principal: "process:tightbeam"
+             })
+
+    owner = self()
+
+    plan =
+      runtime_plan(
+        db,
+        %{"codex" => {[catalog_entry(model, :openai)], :fresh}},
+        %{compactor: compactor(nil)},
+        fn _, _ -> flunk("account routes must use their recorded slot") end,
+        fn route, _, _ ->
+          send(owner, {:account_compaction, route.account_id, route.account_slot, route.model})
+          {:ok, "compacted", %{route: "codex_acp"}}
+        end,
+        true
+      )
+
+    limited = compact_history(plan)
+    assert limited.outcome == "fallback"
+
+    assert [%{reason: "model is limited on the serving account"}] =
+             limited.compaction_evidence.unavailable
+
+    refute_received {:account_compaction, _, _, _}
+
+    assert {:ok, {:ok, 2}} = ProviderAccounts.use_account(db, other, 1)
+    assert compact_history(plan).outcome == "compacted"
+    assert_received {:account_compaction, ^other, ^other, ^model}
+    assert Tightbeam.ModelLimitReads.account_held?(db, "codex", host, model, first)
+  end
+
   test "destination allowance tracks the captured instructions, tools, and actual current input" do
     config = %{
       harness_switch_catalog_entry: fn "test-host", "codex", %Tightbeam.Model{context: nil} ->
@@ -526,6 +590,61 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     assert {:error, :credential_unavailable} = denied.resolve.(claude)
   end
 
+  test "retired Claude subscription metadata supports compactor routes and destination sizing" do
+    start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
+    previous = Application.fetch_env(:tightbeam, :known_models)
+    Application.put_env(:tightbeam, :known_models, false)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
+        :error -> Application.delete_env(:tightbeam, :known_models)
+      end
+    end)
+
+    db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
+    :ok = Tightbeam.Schema.ensure_all(db)
+    [_, claude] = Application.fetch_env!(:tightbeam, :harness_switch_context).compactors
+    settings = %{compactors: [claude]}
+    call = fn _, _, _ -> flunk("resolving a compactor must not invoke it") end
+
+    for reason <- [:empty_inventory, :subscription_catalog_unavailable] do
+      inventories = %{"claude" => {[], {:unavailable, reason}}}
+      plan = runtime_plan(db, inventories, settings, fn _, :anthropic -> :onboarded end, call)
+
+      if reason == :subscription_catalog_unavailable do
+        assert {:ok, %{context_tokens: 1_000_000}} = plan.resolve.(claude)
+
+        assert {:error, :catalog_route_unavailable} =
+                 plan.resolve.(%{claude | model: "arbitrary-unlisted-model"})
+      else
+        assert {:error, :catalog_route_unavailable} = plan.resolve.(claude)
+      end
+
+      :ok = stop_supervised(CatalogFixture)
+    end
+
+    retired = %{"claude" => {[], {:unavailable, :subscription_catalog_unavailable}}}
+    catalog = start_supervised!({CatalogFixture, {self(), retired}})
+    config = %{model_catalog: catalog}
+
+    session = %{
+      host: "test-host",
+      harness: "claude",
+      model: Tightbeam.Model.new("claude-haiku-5-5")
+    }
+
+    payload = %{identity_tokens_upper: 0, tool_definition_tokens_upper: 0, component_sources: %{}}
+
+    assert %{context_tokens: 1_000_000} =
+             HarnessSwitchContext.destination_budget(config, session, "next", [], payload)
+
+    unknown = %{session | model: Tightbeam.Model.new("claude-fable-5", context: "1m")}
+
+    assert %{status: "unverified"} =
+             HarnessSwitchContext.destination_budget(config, unknown, "next", [], payload)
+  end
+
   test "a real health fence steers candidates, and account quota is committed before failover" do
     host = Tightbeam.Placement.local_host_name()
     now = System.system_time(:millisecond)
@@ -582,7 +701,8 @@ defmodule Tightbeam.HarnessSwitchContextTest do
   test "a model-named Claude weekly limit steers later switches and fails over without parking Claude" do
     host = Tightbeam.Placement.local_host_name()
     db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
-    :ok = Tightbeam.Schema.ensure_all(db)
+    :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: false)
+    refute Tightbeam.ModelLimitReads.account_schema?(db)
 
     catalog = %{
       "codex" => {[catalog_entry("gpt-6-luna", :openai)], :fresh},
@@ -966,13 +1086,14 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     {db, plan}
   end
 
-  defp runtime_plan(db, inventories, settings, credential_status, call) do
+  defp runtime_plan(db, inventories, settings, credential_status, call, accounts? \\ false) do
     catalog = start_supervised!({CatalogFixture, {self(), inventories}})
 
     config = %{
       base_dir: System.tmp_dir!(),
       model_catalog: catalog,
       harness_switch_context: settings,
+      provider_accounts_enabled: accounts?,
       harness_switch_credential_status: credential_status,
       harness_switch_compactor_call: call
     }

@@ -1,10 +1,10 @@
 defmodule Tightbeam.RowReactions do
   @moduledoc false
-  alias Tightbeam.DB
+  alias Tightbeam.{DB, Rules}
   alias Tightbeam.DB.Txn
   alias Tightbeam.HarnessHealth.RecoverySchedule
   alias Tightbeam.HarnessHealth.RecoveryScheduler
-  alias Tightbeam.RowReactions.{Cutover, Notice, Snapshot, Store}
+  alias Tightbeam.RowReactions.{Assign, Cutover, Notice, Snapshot, Store}
   require Logger
 
   defmodule CapturedAssignmentStartInvalid do
@@ -17,11 +17,30 @@ defmodule Tightbeam.RowReactions do
     ]
   end
 
+  defdelegate work_item_followthrough_enabled?(),
+    to: Tightbeam.RowReactions.WorkItemFollowthrough,
+    as: :enabled?
+
+  defdelegate work_item_delivery_context(txn, wake_id, item_id),
+    to: Tightbeam.RowReactions.WorkItemFollowthrough,
+    as: :delivery_context
+
+  defdelegate work_item_terminal_in_txn(txn, seq, terminal, work_outcome),
+    to: Tightbeam.RowReactions.WorkItemFollowthrough,
+    as: :terminal_in_txn
+
   def observe_work_item_in_txn(txn, id, operation, source, before, transition \\ nil) do
     Cutover.adopt(txn)
 
+    kind =
+      case {source.kind, operation} do
+        {"row_capture", "state_created"} -> "work_item_state_created"
+        {"row_capture", _} -> "work_item_state_change"
+        _ -> "work_item_observation"
+      end
+
     after_row =
-      Snapshot.current(txn, %{"kind" => "work_item_observation", "workItemId" => id}, %{})[
+      Snapshot.current(txn, %{"kind" => kind, "workItemId" => id}, %{})[
         "work_item"
       ]
 
@@ -29,12 +48,12 @@ defmodule Tightbeam.RowReactions do
       event = %{
         "id" => "work-item:#{id}:#{operation}:#{source.kind}:#{source[:generation] || source.id}",
         "org" => after_row["ownerUserId"],
-        "kind" => "work_item_observation",
+        "kind" => kind,
         "workItemId" => id,
         "operation" => operation,
         "at" => source[:at] || after_row["createdAt"],
         "generation" => source[:generation] || source.id,
-        "source" => stringify(Map.take(source, [:kind, :id])),
+        "source" => stringify(Map.take(source, [:kind, :id, :requestId])),
         "principal" => observation_principal(source[:principal]),
         "before" =>
           Map.merge(before || %{}, %{
@@ -54,6 +73,7 @@ defmodule Tightbeam.RowReactions do
 
       # Expressions and durable replay must see the same nested key types.
       event = event |> JSON.encode!() |> JSON.decode!()
+      event = Tightbeam.RowReactions.Capture.project_existing_in_txn(txn, event, source)
 
       # A repeated observation reads its captured event, rather than inventing
       # another occurrence or changing the occurrence timestamp.
@@ -557,7 +577,11 @@ defmodule Tightbeam.RowReactions do
         Snapshot.subtree_facts(txn, event, Snapshot.current(txn, event, %{}))
       )
 
-    actions = Store.admit(txn, event, facts)
+    actions =
+      if event["kind"] in ["work_item_state_change", "work_item_state_created"],
+        do: Store.admit_captured(txn, event, facts),
+        else: Store.admit(txn, event, facts)
+
     Enum.each(actions, &execute_action(txn, event, &1, event["at"]))
     Store.actions(txn, event["org"], event["id"])
   end
@@ -624,6 +648,28 @@ defmodule Tightbeam.RowReactions do
     :ok
   end
 
+  # Terminal delivery failure leaves the scheduler queue. Reconcile its single
+  # slate intent now; the next transport attempt has a capped backoff deadline.
+  def retry_slate_in_txn(txn, wake_id) do
+    if ready?(txn) do
+      case Store.output_event(txn, wake_id) do
+        {%{"kind" => "work_item_observation"} = event, _} ->
+          case Txn.q(txn, "SELECT 1 FROM work_items WHERE id=?1 AND slateWakeId=?2", [
+                 event["workItemId"],
+                 wake_id
+               ]) do
+            [[1]] -> reconcile(txn, event)
+            _ -> :ok
+          end
+
+        _ ->
+          :ok
+      end
+    end
+
+    :ok
+  end
+
   def reconcile_work_item_in_txn(txn, item_id) do
     for [org, event_id] <-
           Txn.q(
@@ -659,46 +705,125 @@ defmodule Tightbeam.RowReactions do
         :ready
 
       {event, _facts} ->
-        reconcile_safely(txn, event)
+        check = reconcile_safely(txn, event)
 
         case Txn.q(
                txn,
-               "SELECT status FROM row_reaction_actions WHERE json_extract(result,'$.wake_id')=?1",
+               "SELECT id,status FROM row_reaction_actions WHERE json_extract(result,'$.wake_id')=?1",
                [wake_id]
              ) do
-          [[state]] when state in ["held", "canceled"] -> :held
+          [[_, state]] when state in ["held", "canceled"] -> :held
+          [[id, _]] -> if(recheck_failed?(check, id, event["kind"]), do: :held, else: :ready)
           _ -> :ready
         end
     end
   end
 
   def reconcile(txn, event, transition \\ nil) do
+    reconcile_with_failures(txn, event, transition)
+    :ok
+  end
+
+  defp reconcile_with_failures(txn, event, transition) do
     at = System.system_time(:millisecond)
+
+    Enum.each(
+      Store.actions(txn, event["org"], event["id"]),
+      &Assign.settle_accepted_in_txn(txn, &1)
+    )
+
     Enum.each(Store.actions(txn, event["org"], event["id"]), &Notice.synchronize(txn, &1, at))
     {_event, original} = Store.event(txn, event["org"], event["id"])
 
-    facts =
-      event_scope_facts(
-        txn,
-        event,
-        Snapshot.subtree_facts(txn, event, Snapshot.current(txn, event, original))
-      )
-      |> Map.put("transition", transition)
-      |> Map.put(
-        "reaction_actions",
-        Enum.map(Store.actions(txn, event["org"], event["id"]), fn action ->
-          %{
-            "family" => action["plan"]["family"],
-            "slot" => action["plan"]["slot"],
-            "result" => action["result"]
-          }
-        end)
-      )
+    facts = current_facts(txn, event, original, transition)
 
-    Store.reconcile(txn, event, original, facts, at)
-    |> Enum.each(&execute_action(txn, event, &1, at))
+    {eligible, failed_actions} = Store.reconcile(txn, event, original, facts, at)
+    Enum.each(eligible, &execute_action(txn, event, &1, at))
 
-    :ok
+    Assign.rearm_selected_in_txn(txn, eligible)
+
+    failed_actions
+  end
+
+  @doc false
+  # Called through the ordinary assignment transaction's existing interlock
+  # callback, after its idempotency lookup and before the assignment insert.
+  def claim_assignment_in_txn(txn, %{"id" => id, "org" => org, "event_id" => event_id} = owed) do
+    with %{"status" => "pending", "plan" => plan} = current <- Store.action(txn, id),
+         true <- current["org"] == org and current["event_id"] == event_id,
+         true <- plan == owed["plan"],
+         {event, original} <- Store.event(txn, org, event_id),
+         facts <- current_facts(txn, event, original, nil),
+         %{selected: true, kind: "assign", provenance: provenance} = current_plan <-
+           current_assignment_plan(txn, event, original, facts, plan),
+         true <- provenance == plan["provenance"] do
+      case plan["value"] do
+        %{"target_role" => role, "session_key" => session, "work_item_id" => target} ->
+          with [[^org]] <- Txn.q(txn, "SELECT ownerUserId FROM work_items WHERE id=?1", [target]),
+               true <-
+                 Tightbeam.SubtreeScope.covers?(txn, current_plan.scope_role, %{
+                   work_item_id: target
+                 }),
+               [[^session]] <-
+                 Txn.q(txn, "SELECT boundSessionKey FROM roles WHERE name=?1", [role]) do
+            :ok
+          else
+            _ -> {:error, :reaction_assignment_target_unavailable}
+          end
+
+        _ ->
+          {:error, :reaction_assignment_target_unavailable}
+      end
+    else
+      _ -> {:error, :reaction_action_stale}
+    end
+  end
+
+  defp current_assignment_plan(txn, event, original, facts, plan) do
+    candidates =
+      for rail <- Rules.reaction_rails(txn),
+          rail.mode == :event,
+          rail.name == plan["rule"],
+          rail.family == plan["family"],
+          event["kind"] in rail.events,
+          effect <- rail.effects,
+          effect["slot"] == plan["slot"],
+          do: %{rail | effects: [effect]}
+
+    case candidates do
+      [candidate] ->
+        [current] =
+          Tightbeam.RowReactions.Plan.evaluate(
+            [candidate],
+            event,
+            Map.put(facts, "original", original),
+            %{plan["identity"] => get_in(plan, ["value", "session_key"])}
+          )
+
+        current
+
+      _ ->
+        nil
+    end
+  end
+
+  defp current_facts(txn, event, original, transition) do
+    event_scope_facts(
+      txn,
+      event,
+      Snapshot.subtree_facts(txn, event, Snapshot.current(txn, event, original))
+    )
+    |> Map.put("transition", transition)
+    |> Map.put(
+      "reaction_actions",
+      Enum.map(Store.actions(txn, event["org"], event["id"]), fn action ->
+        %{
+          "family" => action["plan"]["family"],
+          "slot" => action["plan"]["slot"],
+          "result" => action["result"]
+        }
+      end)
+    )
   end
 
   defp reconcile_safely(txn, event) do
@@ -706,14 +831,15 @@ defmodule Tightbeam.RowReactions do
     :ok = Txn.exec(txn, "SAVEPOINT terminal_reaction_reconcile")
 
     try do
-      reconcile(txn, event)
+      failed_actions = reconcile_with_failures(txn, event, nil)
       :ok = Txn.exec(txn, "RELEASE terminal_reaction_reconcile")
+      {:ok, failed_actions}
     rescue
       error in DB.Error ->
         if retryable_recovery_event?(event) do
           rollback_reconciliation!(txn, checkpoint)
           record_recovery_failures(txn, event, Exception.message(error))
-          :ok
+          :failed_all
         else
           # Unknown database shapes and failed writes are defects, not uncertain
           # historical recipients. Do not hide them as a route hold.
@@ -738,14 +864,40 @@ defmodule Tightbeam.RowReactions do
                   Exception.message(error)
                 )
         end
+
+        :failed_all
     end
   end
 
+  defp recheck_failed?({:ok, failed_actions}, action_id, _kind),
+    do: MapSet.member?(failed_actions, action_id)
+
+  # Older event kinds use a single planner pass. After its outer rescue, their
+  # persisted action status remains the delivery decision, as before capture.
+  defp recheck_failed?(:failed_all, _action_id, kind)
+       when kind in ["work_item_state_change", "work_item_state_created"],
+       do: true
+  defp recheck_failed?(:failed_all, _action_id, _kind), do: false
+
+  defp execute_action(
+         _txn,
+         _event,
+         %{"status" => "pending", "plan" => %{"evaluation_failed" => true}},
+         _at
+       ),
+       do: :ok
+
   defp execute_action(txn, event, action, at) do
-    if recovery_notice_action?(event, action) do
-      execute_recovery_notice_safely(txn, event, action, at)
-    else
-      Notice.execute(txn, action, at)
+    case action["plan"]["kind"] do
+      "assign" ->
+        Assign.record_pointer_in_txn(txn, action)
+
+      _ ->
+        if recovery_notice_action?(event, action) do
+          execute_recovery_notice_safely(txn, event, action, at)
+        else
+          Notice.execute(txn, action, at)
+        end
     end
   end
 
@@ -799,12 +951,23 @@ defmodule Tightbeam.RowReactions do
        ),
        do: event["cycleRelease"] != true
 
+  defp recovery_notice_action?(
+         %{"kind" => kind},
+         _action
+       )
+       when kind in ["work_item_state_change", "work_item_state_created"],
+       do: true
+
   defp recovery_notice_action?(_event, _action), do: false
 
   defp retryable_recovery_event?(
          %{"kind" => "harness_health_hold", "transition" => "resolved"} = event
        ),
        do: event["cycleRelease"] != true
+
+  defp retryable_recovery_event?(%{"kind" => kind})
+       when kind in ["work_item_state_change", "work_item_state_created"],
+    do: true
 
   defp retryable_recovery_event?(_event), do: false
 
@@ -826,7 +989,8 @@ defmodule Tightbeam.RowReactions do
     try do
       for action <- Store.actions(txn, event["org"], event["id"]),
           action["status"] == "pending",
-          action["plan"]["family"] == "harness-recovery",
+          event["kind"] in ["work_item_state_change", "work_item_state_created"] or
+            action["plan"]["family"] == "harness-recovery",
           do: record_recovery_failure(txn, action, at, message)
     rescue
       error ->
@@ -1009,9 +1173,15 @@ defmodule Tightbeam.RowReactions do
 
     work_item_id =
       case event["kind"] do
-        "work_item_observation" -> event["workItemId"]
-        "assignment" -> get_in(event, ["terminal", "work_item_id"])
-        _ -> nil
+        kind
+        when kind in ["work_item_observation", "work_item_state_change", "work_item_state_created"] ->
+          event["workItemId"]
+
+        "assignment" ->
+          get_in(event, ["terminal", "work_item_id"])
+
+        _ ->
+          nil
       end
 
     %{

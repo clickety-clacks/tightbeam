@@ -1,7 +1,7 @@
 defmodule Tightbeam.PeopleMessages do
   @moduledoc "Durable conversations with people and their independent delivery relay."
 
-  alias Tightbeam.{DB, Escalation, Id, Org, Wakes}
+  alias Tightbeam.{DB, Escalation, Id, Org, Wakes, WakeTriggers}
   alias Tightbeam.DB.Txn
   alias Tightbeam.PeopleReadiness
 
@@ -924,11 +924,14 @@ defmodule Tightbeam.PeopleMessages do
   end
 
   defp move_pending_wakes(txn, id, retiring, successor) do
+    condition_kind = WakeTriggers.field_sql("w", "t", "conditionKind")
+
     Txn.q(
       txn,
       """
       SELECT w.wakeId FROM wakes w
-      WHERE w.state='pending' AND w.conditionKind IS NULL AND w.wakeId IN (
+      LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
+      WHERE w.state='pending' AND #{condition_kind} IS NULL AND w.wakeId IN (
         SELECT wakeId FROM people_events WHERE conversation=?1 UNION
         SELECT wakeId FROM people_operations WHERE conversation=?1
       )
@@ -952,14 +955,17 @@ defmodule Tightbeam.PeopleMessages do
   end
 
   defp handoff_ruling_context(txn, conversation, successor) do
+    condition_kind = WakeTriggers.field_sql("w", "t", "conditionKind")
+
     pending =
       Txn.q(
         txn,
         """
         SELECT e.event,e.payload FROM people_events e
         JOIN wakes w ON w.wakeId=e.wakeId
+        LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
         WHERE e.conversation=?1 AND e.kind='answer'
-          AND w.conditionKind='escalation-ruled' AND w.state='pending'
+          AND #{condition_kind}='escalation-ruled' AND w.state='pending'
         """,
         [conversation.id]
       )

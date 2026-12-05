@@ -27,7 +27,6 @@ lib/tightbeam/gateway.ex	antigravity	defp credential_kind(_host, :antigravity),
 lib/tightbeam/gateway.ex	antigravity	defp host_move_ready(config, db, %{harness: "antigravity"} = session, host) do
 lib/tightbeam/gateway.ex	antigravity	defp move_session_workdir(config, %{harness: "antigravity"} = session, host)
 lib/tightbeam/gateway.ex	antigravity	else: check_credential(config, :antigravity, host)
-lib/tightbeam/gateway.ex	antigravity	if harness == "antigravity",
 lib/tightbeam/gateway.ex	antigravity	{:error, Placement.unknown_host_denial(machine, "antigravity")}
 lib/tightbeam/gateway.ex	antigravity	{:error, _reason} when harness == :antigravity ->
 lib/tightbeam/gateway.ex	cursor	identity_apply_step(config, db, sessions, params[:cursor], limit)

@@ -47,9 +47,20 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
   def ensure_schema(db \\ DB), do: DB.execute(db, @ddl)
 
+  def ensure_account_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS harness_model_rate_limit_accounts (
+      limitId TEXT PRIMARY KEY REFERENCES harness_model_rate_limits(id) ON DELETE CASCADE,
+      accountId TEXT NOT NULL REFERENCES provider_accounts(id)
+    );
+    """)
+  end
+
   @doc "Record one model-scoped limit."
   @spec record_in_txn(Txn.t(), map()) :: :ok | :recorded | :duplicate
   def record_in_txn(%Txn{} = txn, input) do
+    id = "hmrl_" <> Tightbeam.Id.uuid4()
+
     case Map.fetch(input, :compaction_attempt_key) do
       {:ok, attempt_key} ->
         Txn.q(
@@ -62,7 +73,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
           ON CONFLICT(compactionAttemptKey) WHERE compactionAttemptKey IS NOT NULL DO NOTHING
           """,
           [
-            "hmrl_" <> Tightbeam.Id.uuid4(),
+            id,
             input.harness,
             input.host,
             input.model,
@@ -75,6 +86,17 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
         )
 
         if Txn.changes(txn) == 1 do
+          if Tightbeam.ModelLimitReads.account_schema?(txn) do
+            Txn.q(
+              txn,
+              """
+              INSERT INTO harness_model_rate_limit_accounts(limitId,accountId)
+              SELECT ?1,id FROM provider_accounts WHERE id=?2 AND harness=?3 AND host=?4
+              """,
+              [id, Map.get(input, :account_id), input.harness, input.host]
+            )
+          end
+
           Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
           :recorded
         else
@@ -92,7 +114,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
           ON CONFLICT(turnSeq) WHERE turnSeq IS NOT NULL DO NOTHING
           """,
           [
-            "hmrl_" <> Tightbeam.Id.uuid4(),
+            id,
             input.harness,
             input.host,
             input.model,
@@ -105,7 +127,21 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
           ]
         )
 
-        if Txn.changes(txn) == 1, do: Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+        if Txn.changes(txn) == 1 do
+          if Tightbeam.ModelLimitReads.account_schema?(txn) do
+            Txn.q(
+              txn,
+              """
+              INSERT INTO harness_model_rate_limit_accounts(limitId,accountId)
+              SELECT ?1,accountId FROM turns WHERE seq=?2 AND accountId IS NOT NULL
+              """,
+              [id, input.turn_seq]
+            )
+          end
+
+          Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+        end
+
         :ok
     end
   end
@@ -123,6 +159,14 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
   @doc "Release every held record for the model a normal turn just answered on."
   @spec release_in_txn(Txn.t(), String.t(), String.t(), integer()) :: non_neg_integer()
   def release_in_txn(%Txn{} = txn, harness, host, turn_seq) do
+    if Tightbeam.ModelLimitReads.account_schema?(txn) do
+      release_scoped_in_txn(txn, harness, host, turn_seq)
+    else
+      release_legacy_in_txn(txn, harness, host, turn_seq)
+    end
+  end
+
+  defp release_legacy_in_txn(txn, harness, host, turn_seq) do
     case Txn.q(
            txn,
            """
@@ -140,6 +184,47 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimit do
           WHERE harness=?1 AND host=?2 AND model=?3 AND releasedAt IS NULL
           """,
           [harness, host, model, System.system_time(:millisecond), turn_seq]
+        )
+
+        released = Txn.changes(txn)
+        if released > 0, do: Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+        released
+
+      _ ->
+        0
+    end
+  end
+
+  defp release_scoped_in_txn(txn, harness, host, turn_seq) do
+    case Txn.q(
+           txn,
+           """
+           SELECT COALESCE(t.model,s.model),t.accountId,t.startedAt FROM turns t
+           JOIN sessions s ON s.sessionKey=t.sessionKey WHERE t.seq=?1
+           """,
+           [turn_seq]
+         ) do
+      [[model, account_id, started_at]] when is_binary(model) ->
+        Txn.q(
+          txn,
+          """
+          UPDATE harness_model_rate_limits AS held
+          SET releasedAt=?4,releaseCause='normal-turn',releaseTurnSeq=?5
+          WHERE harness=?1 AND host=?2 AND model=?3 AND releasedAt IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM harness_model_rate_limit_accounts scope WHERE scope.limitId=held.id
+                AND (scope.accountId IS NOT ?6 OR ?7 IS NULL OR ?7<=held.observedAt)
+            )
+          """,
+          [
+            harness,
+            host,
+            model,
+            System.system_time(:millisecond),
+            turn_seq,
+            account_id,
+            started_at
+          ]
         )
 
         released = Txn.changes(txn)

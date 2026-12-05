@@ -274,7 +274,7 @@ defmodule Tightbeam.HarklightFollows do
 
     if is_binary(call[:session_key]) and call[:principal] == {:session, call.session_key} and
          call[:transport_session_key] == call.session_key and
-         match?(%{state: "active"}, org) and org.host == Placement.local_host_name(),
+         match?(%{state: "active"}, org),
        do: :ok,
        else: {:error, "harklight_origin_unavailable"}
   end

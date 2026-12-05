@@ -1,6 +1,8 @@
 defmodule Tightbeam.CronWakeTest do
   use Tightbeam.TestCase, async: false
 
+  import ExUnit.CaptureLog
+
   setup do
     previous = Application.get_env(:tightbeam, :wait_links_enabled)
     Application.put_env(:tightbeam, :wait_links_enabled, true)
@@ -14,7 +16,8 @@ defmodule Tightbeam.CronWakeTest do
     :ok
   end
 
-  alias Tightbeam.{CronWake, DB, Gateway, Schema, Wakes}
+  alias Tightbeam.{CronWake, DB, Gateway, Ledger, NoticeBatcher, Schema, Wakes}
+  alias Tightbeam.DB.Txn
 
   defmodule OverloadedDB do
     use GenServer
@@ -288,6 +291,7 @@ defmodule Tightbeam.CronWakeTest do
   test "cron claim and cursor advance roll back together and retry only once", %{db: db} do
     wake = schedule(db)
     due_at = wake.due_at
+    private_input = "synthetic-private-cron-input"
 
     # The occurrence and its side effects have already been written when this
     # statement aborts the cursor update inside the claim transaction.
@@ -296,11 +300,13 @@ defmodule Tightbeam.CronWakeTest do
       CREATE TRIGGER fail_cron_advance BEFORE UPDATE OF firedAt ON wakes
       WHEN OLD.consumer='cron'
       BEGIN
-        SELECT RAISE(ABORT, 'cron cursor update refused');
+        SELECT RAISE(ABORT, 'no such function: #{private_input}');
       END;
       """)
 
-    CronWake.fire_due(db, due_at)
+    log = capture_log(fn -> CronWake.fire_due(db, due_at) end)
+    assert log =~ "cron wake #{wake.wake_id} deferred: Tightbeam.DB.Error: no such function"
+    refute log =~ private_input
     assert %{state: "pending", due_at: ^due_at, fired_at: nil} = Wakes.get(db, wake.wake_id)
     assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM wakes WHERE consumer='prompt'")
 
@@ -406,6 +412,155 @@ defmodule Tightbeam.CronWakeTest do
              DB.query(db, "SELECT schedule FROM cron_wake_schedules WHERE wakeId=?1", [
                wake.wake_id
              ])
+  end
+
+  test "the bridge keeps writing new roots inline with the compact switch enabled", %{db: db} do
+    Application.put_env(:tightbeam, :compact_wake_writes, true)
+    root = schedule(db)
+
+    assert {:ok, [[due_at, "*/30 * * * *"]]} =
+             DB.query(
+               db,
+               """
+               SELECT w.dueAt,s.schedule FROM wakes w
+               JOIN cron_wake_schedules s ON s.wakeId=w.wakeId WHERE w.wakeId=?1
+               """,
+               [root.wake_id]
+             )
+
+    assert due_at == root.due_at
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM cron_wake_jobs")
+  end
+
+  test "mixed cron roots preserve claim ties, recurring order, and one receipt for each occurrence",
+       %{db: db, delivery_opts: opts} do
+    Application.put_env(:tightbeam, :compact_wake_writes, false)
+    at = local_ms({2026, 10, 16}, {16, 0, 0})
+
+    compact =
+      schedule(db, %{wake_id: "z-compact", prompt: "First filed", wait_reason: "Calendar"})
+
+    inline = schedule(db, %{wake_id: "a-inline", prompt: "Second filed"})
+    store_cron_job(db, compact, at)
+
+    assert {:ok, []} =
+             DB.query(db, "UPDATE wakes SET dueAt=?2 WHERE wakeId=?1", [inline.wake_id, at])
+
+    assert %{due_at: ^at} = Wakes.get(db, compact.wake_id)
+
+    assert [
+             %{wake_id: "a-inline", due_at: ^at},
+             %{
+               wake_id: "z-compact",
+               due_at: ^at,
+               schedule: "*/30 * * * *",
+               wait_reason: "Calendar"
+             }
+           ] = CronWake.list_active(db)
+
+    assert :ok = CronWake.fire_due(db, at - 1)
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM wakes WHERE consumer='prompt'")
+    CronWake.fire_due(db, at)
+    CronWake.fire_due(db, at)
+
+    assert {:ok, [[first, "First filed"], [second, "Second filed"]]} =
+             DB.query(
+               db,
+               "SELECT wakeId,prompt FROM wakes WHERE consumer='prompt' ORDER BY rowid"
+             )
+
+    assert [carrier] =
+             NoticeBatcher.recover(db, System.system_time(:millisecond), opts, "recipient")
+
+    assert {:ok, turn} = Ledger.claim_next(db, "recipient", "test")
+    assert turn.wake_id == carrier
+    assert :ok = Ledger.finish(db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+
+    for id <- [first, second] do
+      assert %{state: "fired", delivered_turn_seq: receipt} = Wakes.get(db, id)
+      assert receipt == turn.seq
+    end
+
+    assert [] = NoticeBatcher.recover(db, System.system_time(:millisecond), opts, "recipient")
+
+    assert {:ok, [[sentinel, ^at]]} =
+             DB.query(db, "SELECT dueAt,firedAt FROM wakes WHERE wakeId=?1", [compact.wake_id])
+
+    assert sentinel == Wakes.no_deadline()
+    assert %{due_at: next, state: "pending"} = Wakes.get(db, compact.wake_id)
+    assert next == CronWake.next_at("*/30 * * * *", at)
+
+    assert {:ok, [[^next]]} =
+             DB.query(db, "SELECT nextDueAt FROM cron_wake_jobs WHERE wakeId=?1", [
+               compact.wake_id
+             ])
+  end
+
+  test "a compact claim rolls back its occurrence before either cancel or retry wins", %{db: db} do
+    at = local_ms({2026, 10, 16}, {16, 0, 0})
+    canceled = schedule(db, %{origin: "session:recipient", creator_session_key: "recipient"})
+    retried = schedule(db, %{origin: "session:recipient", creator_session_key: "recipient"})
+    store_cron_job(db, canceled, at)
+    store_cron_job(db, retried, at)
+
+    :ok =
+      DB.execute(db, """
+      CREATE TRIGGER abort_cron_job_advance BEFORE UPDATE OF nextDueAt ON cron_wake_jobs
+      BEGIN SELECT RAISE(ABORT, 'fixture refuses cursor'); END;
+      """)
+
+    CronWake.fire_due(db, at)
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM wakes WHERE consumer='prompt'")
+
+    for root <- [canceled, retried] do
+      assert %{due_at: ^at, fired_at: nil, state: "pending"} = Wakes.get(db, root.wake_id)
+    end
+
+    :ok = DB.execute(db, "DROP TRIGGER abort_cron_job_advance")
+    cancel_cron(db, canceled)
+    CronWake.fire_due(db, at)
+    cancel_cron(db, retried)
+    CronWake.fire_due(db, at + 86_400_000)
+
+    assert %{state: "canceled", fired_at: nil} = Wakes.get(db, canceled.wake_id)
+    assert %{state: "canceled", fired_at: ^at} = Wakes.get(db, retried.wake_id)
+    assert {:ok, [[1]]} = DB.query(db, "SELECT COUNT(*) FROM wakes WHERE consumer='prompt'")
+    assert CronWake.list_active(db) == []
+  end
+
+  defp store_cron_job(db, root, next_due_at) do
+    assert {:ok, []} =
+             DB.transaction(db, fn txn ->
+               Txn.q(
+                 txn,
+                 """
+                 INSERT INTO cron_wake_jobs(wakeId,schedule,nextDueAt)
+                 SELECT wakeId,schedule,?2 FROM cron_wake_schedules WHERE wakeId=?1
+                 """,
+                 [root.wake_id, next_due_at]
+               )
+
+               Txn.q(txn, "DELETE FROM cron_wake_schedules WHERE wakeId=?1", [root.wake_id])
+
+               Txn.q(txn, "UPDATE wakes SET dueAt=?2 WHERE wakeId=?1", [
+                 root.wake_id,
+                 Wakes.no_deadline()
+               ])
+             end)
+  end
+
+  defp cancel_cron(db, root) do
+    handler = Gateway.handlers(%{db: db})["wake"]
+
+    result =
+      handler.(%{
+        origin: "session:recipient",
+        principal: {:session, "recipient"},
+        session_key: "recipient",
+        params: %{cancel_wake_id: root.wake_id}
+      })
+
+    assert result == %{canceled: true} or match?({:accepted_in_txn, _, %{canceled: true}}, result)
   end
 
   test "R1.1 additive migration follows a captured predecessor upgrade" do

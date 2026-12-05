@@ -6,7 +6,7 @@ defmodule Tightbeam.NoticeTransition do
   """
 
   alias Tightbeam.DB.Txn
-  alias Tightbeam.NoticeProgress
+  alias Tightbeam.{NoticeProgress, WakeMessages, WakeTriggers}
 
   # Preserve authored/raw values and recognition, not the rendered envelope.
   # Client dedupe authority remains on the original row. Historical members,
@@ -19,6 +19,7 @@ defmodule Tightbeam.NoticeTransition do
     selectedPolicyName verificationState verificationAttestId verificationNoticeWakeId
     originatingTurnSeq recognitionAt recognitionPath recognitionReason recognitionEvidence
     recognitionDisposition recognitionTransition sourceAttachments sourceVisibilityScope sourceAddress)
+  @trigger_columns WakeTriggers.columns()
 
   @doc """
   Apply a delivery action using the caller's transaction. The caller can read
@@ -73,10 +74,87 @@ defmodule Tightbeam.NoticeTransition do
     end
   end
 
+  @reschedulable "wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL"
+  @unfired "wakeId=?1 AND state='pending' AND firedAt IS NULL"
+
+  def apply_in_txn(%Txn{} = txn, :advance_compact_cron, [wake_id, next, at]) do
+    Txn.q(txn, "UPDATE cron_wake_jobs SET nextDueAt=?2 WHERE wakeId=?1", [wake_id, next])
+    Txn.q(txn, "UPDATE wakes SET firedAt=?2 WHERE wakeId=?1", [wake_id, at])
+  end
+
+  def apply_in_txn(%Txn{} = txn, :reschedule_source, [wake_id, _, _, due_at] = params) do
+    # A revised source writes its new prompt inline. Keep the linked payload
+    # intact when the existing compare-and-set would refuse the revision.
+    Txn.q(
+      txn,
+      """
+      DELETE FROM wake_message_links
+      WHERE wakeId=?1 AND EXISTS (SELECT 1 FROM wakes WHERE #{@reschedulable})
+      """,
+      [wake_id]
+    )
+
+    Txn.q(
+      txn,
+      """
+      UPDATE wake_triggers SET dueAt=?2
+      WHERE wakeId=?1 AND EXISTS (SELECT 1 FROM wakes WHERE #{@reschedulable})
+      """,
+      [wake_id, due_at]
+    )
+
+    Txn.q(txn, statement(:reschedule_source), params)
+  end
+
+  def apply_in_txn(
+        %Txn{} = txn,
+        {:recognize_condition, _} = action,
+        [wake_id, _, _, evidence] = params
+      ) do
+    Txn.q(
+      txn,
+      """
+      UPDATE wake_triggers SET recognitionEvidence=?2
+      WHERE wakeId=?1 AND EXISTS (SELECT 1 FROM wakes WHERE #{@unfired})
+      """,
+      [wake_id, evidence]
+    )
+
+    Txn.q(txn, statement(action), params)
+  end
+
+  def apply_in_txn(%Txn{} = txn, :record_wait_recognition, [wake_id | _] = params) do
+    if Txn.q(txn, "SELECT 1 FROM wake_triggers WHERE wakeId=?1", [wake_id]) == [[1]] do
+      Txn.q(
+        txn,
+        """
+        UPDATE wake_triggers
+        SET recognitionAt=?2,recognitionPath=?3,recognitionReason=?4,
+            recognitionEvidence=?5,recognitionDisposition=?6,recognitionTransition=?7
+        WHERE wakeId=?1 AND recognitionAt IS NULL
+          AND EXISTS (SELECT 1 FROM wakes WHERE wakeId=?1 AND state='pending')
+        """,
+        params
+      )
+    else
+      Txn.q(
+        txn,
+        """
+        UPDATE wakes
+        SET recognitionAt=?2,recognitionPath=?3,recognitionReason=?4,
+            recognitionEvidence=?5,recognitionDisposition=?6,recognitionTransition=?7
+        WHERE wakeId=?1 AND state='pending' AND recognitionAt IS NULL
+        """,
+        params
+      )
+    end
+  end
+
   def apply_in_txn(%Txn{} = txn, action, params)
       when action not in [
              :acknowledge_existing_turn,
              :release_batch_members,
+             :reschedule_source,
              :cancel_released_batch
            ] do
     Txn.q(txn, statement(action), params)
@@ -103,6 +181,9 @@ defmodule Tightbeam.NoticeTransition do
     do:
       "UPDATE wakes SET state='pending',firedAt=COALESCE(firedAt,?2) WHERE wakeId=?1 AND state IN ('pending','fired')"
 
+  defp statement(:stage_for_batch_with_assignment_item),
+    do: statement(:stage_for_batch) <> assignment_item_returning()
+
   defp statement(:consume_internal),
     do:
       "UPDATE wakes SET state='fired',firedAt=?2 WHERE wakeId=?1 AND state='pending' AND consumer!='prompt'"
@@ -127,6 +208,16 @@ defmodule Tightbeam.NoticeTransition do
             ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37,
             ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)
     """
+  end
+
+  defp statement(:create_source_with_assignment_item),
+    do: statement(:create_source) <> assignment_item_returning()
+
+  defp statement(:create_trigger) do
+    columns = Enum.join(["wakeId" | @trigger_columns], ",")
+    parameters = Enum.map_join(1..(length(@trigger_columns) + 1), ",", &"?#{&1}")
+
+    "INSERT INTO wake_triggers(#{columns}) VALUES (#{parameters})"
   end
 
   defp statement(:create_retry) do
@@ -162,9 +253,14 @@ defmodule Tightbeam.NoticeTransition do
   defp statement(:advance_cron),
     do: "UPDATE wakes SET dueAt=?2, firedAt=?3 WHERE wakeId=?1"
 
-  defp statement(:reschedule_source),
-    do:
-      "UPDATE wakes SET sessionKey=?2,prompt=?3,dueAt=?4,firedAt=NULL WHERE wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL"
+  defp statement(:reschedule_source) do
+    """
+    UPDATE wakes
+    SET sessionKey=?2,prompt=?3,firedAt=NULL,
+        dueAt=CASE WHEN EXISTS (SELECT 1 FROM wake_triggers WHERE wakeId=?1) THEN dueAt ELSE ?4 END
+    WHERE #{@reschedulable}
+    """
+  end
 
   defp statement(:release_readdressed_member) do
     """
@@ -263,20 +359,40 @@ defmodule Tightbeam.NoticeTransition do
     do:
       "UPDATE wakes SET state='fired',firedAt=?2 WHERE wakeId=?1 AND state='pending' AND firedAt IS NULL"
 
-  defp statement({:recognize_condition, :staged}),
-    do:
-      "UPDATE wakes SET firedAt = ?2, firedBy = ?3, recognitionEvidence = ?4 WHERE wakeId = ?1 AND state = 'pending' AND firedAt IS NULL"
+  defp statement({:recognize_condition, state}) when state in [:staged, :fired] do
+    fired_state = if state == :fired, do: "state='fired',", else: ""
 
-  defp statement({:recognize_condition, :fired}),
-    do:
-      "UPDATE wakes SET state = 'fired', firedAt = ?2, firedBy = ?3, recognitionEvidence = ?4 WHERE wakeId = ?1 AND state = 'pending' AND firedAt IS NULL"
+    """
+    UPDATE wakes
+    SET #{fired_state} firedAt=?2, firedBy=?3,
+        recognitionEvidence=CASE WHEN EXISTS (SELECT 1 FROM wake_triggers WHERE wakeId=?1)
+          THEN recognitionEvidence ELSE ?4 END
+    WHERE #{@unfired}
+    """
+  end
 
   defp statement(:restore_source) do
     columns = Enum.join(@source_columns, ",")
 
+    source_values =
+      Enum.map_join(@source_columns, ",", fn
+        "prompt" ->
+          WakeMessages.prompt_sql()
+
+        column when column in @trigger_columns ->
+          WakeTriggers.field_sql("wakes", "trigger_row", column)
+
+        column ->
+          column
+      end)
+
     """
     INSERT INTO wakes(wakeId,state,dueAt,#{columns})
-    SELECT ?2,'pending',?3,#{columns} FROM wakes WHERE wakeId=?1
+    SELECT ?2,'pending',?3,#{source_values}
+    FROM wakes LEFT JOIN wake_triggers trigger_row USING(wakeId) WHERE wakeId=?1
     """
   end
+
+  defp assignment_item_returning,
+    do: " RETURNING (SELECT a.workItemId FROM assignments a WHERE a.id=wakes.assignmentId)"
 end

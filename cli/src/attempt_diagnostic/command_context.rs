@@ -4,7 +4,7 @@
 
 use super::TransportOperation;
 use super::observation::EffectContract;
-use crate::args::Command;
+use crate::args::{AccountAction, Command};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Requests {
@@ -50,12 +50,17 @@ impl CommandContext {
             // dedicated transport callers are explicitly integrated.
             IdentityCurrent
             | GithubAuthCheck { .. }
+            | Accounts {
+                action: AccountAction::List | AccountAction::Show(_),
+                ..
+            }
             | Capacity { .. }
             | SessionConnect { .. }
             | DecisionWatch { .. }
             | SessionDiagnose { .. } => {
                 return None;
             }
+            Accounts { .. } => ("cli.accounts", DispatchPath),
             Help => ("cli.help", Catalog),
             CommandHelp(_) => ("cli.command_help", Catalog),
             Doctor { .. } => ("cli.doctor", CatalogAndDispatch),
@@ -90,6 +95,7 @@ impl CommandContext {
             HarklightBriefingsCatchup { .. } => ("cli.harklight_briefings_catchup", DispatchPath),
             HarklightRetry { .. } => ("cli.harklight_retry", DispatchPath),
             Described { .. } => ("cli.described", DispatchPath),
+            ArtifactContentTombstone { .. } => ("cli.artifact_content_tombstone", DispatchPath),
             ArtifactContentFetch { .. } => ("cli.artifact_content_fetch", DispatchPath),
             ArtifactContentPromote { .. } => ("cli.artifact_content_promote", DispatchPath),
             ArtifactContentCapacity { .. } => ("cli.artifact_content_capacity", DispatchPath),
@@ -119,6 +125,7 @@ impl CommandContext {
             OperatorRule { .. } => ("cli.operator_rule", DispatchPath),
             OperatorWithdraw { .. } => ("cli.operator_withdraw", DispatchPath),
             DecisionRequests { .. } => ("cli.decision_requests", DispatchPath),
+            DecisionRequestsCatchup { .. } => ("cli.decision_requests_catchup", DispatchPath),
             DecisionRequest { .. } => ("cli.decision_request", DispatchPath),
             AssignmentStopTurn { .. } => ("cli.assignment_stop_turn", DispatchPath),
             CancelTurn { .. } => ("cli.cancel_turn", DispatchPath),
@@ -355,7 +362,12 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | GithubAuthCheck { .. }
         | SessionConnect { .. }
         | DecisionWatch { .. }
-        | Capacity { .. } => Unknown,
+        | Capacity { .. }
+        | Accounts {
+            action: AccountAction::List | AccountAction::Show(_),
+            ..
+        } => Unknown,
+        Accounts { .. } => WriteWithoutIdempotency,
         // A described command's description does not yet say whether retrying it
         // is safe, so it gets no retry advice.
         Described { .. } => Unknown,
@@ -377,6 +389,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | FactProducers { .. }
         | List { .. }
         | DecisionRequests { .. }
+        | DecisionRequestsCatchup { .. }
         | DecisionRequest { .. }
         | WorkItemGet { .. }
         | WorkItemTrace { .. }
@@ -510,7 +523,8 @@ fn dispatch_effect(command: &Command) -> EffectContract {
             _ => Unknown,
         },
 
-        ArtifactRecord { .. }
+        ArtifactContentTombstone { .. }
+        | ArtifactRecord { .. }
         | ArtifactContentPromote { .. }
         | HarnessHealthRetry { .. }
         | FactProducerClaim { .. }
@@ -645,6 +659,7 @@ mod tests {
         let command = Command::HarklightBriefingsCatchup {
             identity: Identity::Session,
             limit: Some(7),
+            rule: None,
         };
         let context = CommandContext::for_command(&command).unwrap();
         assert_eq!(

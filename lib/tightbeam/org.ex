@@ -20,7 +20,8 @@ defmodule Tightbeam.Org do
     SessionStore,
     Supervision,
     TerminalCredentialFailure,
-    Wakes
+    Wakes,
+    WakeTriggers
   }
 
   alias Tightbeam.DB.Txn
@@ -1348,8 +1349,13 @@ defmodule Tightbeam.Org do
   end
 
   defp people_wake_exclusions do
+    condition_kind = WakeTriggers.field_sql("w", "t", "conditionKind")
+
     """
-    AND NOT EXISTS (SELECT 1 FROM people_events e WHERE e.wakeId=w.wakeId AND w.conditionKind IS NULL)
+    AND NOT EXISTS (
+      SELECT 1 FROM people_events e LEFT JOIN wake_triggers t ON t.wakeId=e.wakeId
+      WHERE e.wakeId=w.wakeId AND #{condition_kind} IS NULL
+    )
     AND NOT EXISTS (SELECT 1 FROM people_operations o WHERE o.wakeId=w.wakeId)
     """
   end
@@ -1834,14 +1840,19 @@ defmodule Tightbeam.Org do
   """
   @spec append_pointer(db(), String.t(), String.t(), String.t()) :: pointer()
   def append_pointer(db \\ Tightbeam.DB, session_key, harness_session_id, reason) do
+    append_pointer(db, session_key, harness_session_id, reason, nil)
+  end
+
+  @doc false
+  def append_pointer(db, session_key, harness_session_id, reason, account_residency) do
     transaction!(db, fn txn ->
-      append_pointer_in_txn(txn, session_key, harness_session_id, reason)
+      append_pointer_in_txn(txn, session_key, harness_session_id, reason, account_residency)
     end)
   end
 
   @doc false
   @spec append_pointer_in_txn(Txn.t(), String.t(), String.t(), String.t()) :: pointer()
-  def append_pointer_in_txn(txn, session_key, harness_session_id, reason) do
+  def append_pointer_in_txn(txn, session_key, harness_session_id, reason, account_residency \\ nil) do
     session = must_get(txn, session_key)
     previous_pointer = current_pointer_snapshot_in_txn(txn, session_key)
     created_at = now()
@@ -1867,11 +1878,21 @@ defmodule Tightbeam.Org do
       ]
     )
 
-    # A different harness session is a different engine state (fork, reset, engine
-    # swap, resumed elsewhere): the old value no longer describes it. Empty it in
-    # this transaction; the writer restores a report it already holds for the new
-    # id when the handoff below arrives.
-    if previous_pointer && previous_pointer.harness_session_id != harness_session_id do
+    current_pointer = current_pointer_snapshot_in_txn(txn, session_key)
+
+    if account_residency do
+      :ok =
+        Tightbeam.AccountPointerResidency.bind_pointer_in_txn(txn, current_pointer.id, account_residency)
+    end
+
+    # Loading the same conversation on a different account is a different
+    # adapter residency. Bind and clear in one transaction before any model
+    # report can be applied to the new residency.
+    if previous_pointer &&
+         (previous_pointer.harness_session_id != harness_session_id ||
+            (not is_nil(session.running_model) &&
+               Tightbeam.AccountPointerResidency.pointer_model_scope_in_txn(txn, previous_pointer) !=
+                 Tightbeam.AccountPointerResidency.pointer_model_scope_in_txn(txn, current_pointer))) do
       mutate_session_in_txn(txn, session_key, fn ->
         SessionStore.clear_running_model_in_txn(txn, session_key)
       end)

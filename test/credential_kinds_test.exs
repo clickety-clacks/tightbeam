@@ -513,35 +513,13 @@ defmodule Tightbeam.CredentialKindsTest do
       end
     end
 
-    test "a subscription claude host still sends a bearer token", ctx do
-      stage!(
-        ctx.base,
-        "claude",
-        ".credentials.json",
-        ~s({"claudeAiOauth":{"accessToken":"sk-ant-oat01-catalog"}})
-      )
-
-      owner = self()
-
-      fetch = fn _path, headers ->
-        send(
-          owner,
-          {:claude_probe, Enum.map(headers, fn {n, v} -> {to_string(n), to_string(v)} end)}
-        )
-
-        {:ok, @claude_body}
-      end
-
-      assert {:ok, [_entry]} =
+    test "a Claude subscription leaves catalog authentication to Claude Code", ctx do
+      assert {:error, :subscription_catalog_unavailable} =
                Claude.fetch_catalog(%{
                  base_dir: ctx.base,
                  credential_kind: :subscription,
-                 options: %{claude_fetch: fetch}
+                 options: %{sh: fn _ -> flunk("unexpected subscription catalog command") end}
                })
-
-      assert_receive {:claude_probe, headers}
-      assert {"authorization", "Bearer sk-ant-oat01-catalog"} in headers
-      refute Enum.any?(headers, fn {name, _} -> name == "x-api-key" end)
     end
 
     test "an api-key codex host reads the platform route, not the account route", ctx do
@@ -1095,7 +1073,7 @@ defmodule Tightbeam.CredentialKindsTest do
       assert %{"nativeHome" => %{"path" => ^first}} = metadata |> File.read!() |> JSON.decode!()
       refute File.exists?(Path.join(first, ".credentials.json"))
 
-      assert {:error, :native_catalog_unavailable} =
+      assert {:error, :subscription_catalog_unavailable} =
                Claude.fetch_catalog(%{
                  base_dir: ctx.base,
                  host_name: host,
@@ -1189,7 +1167,7 @@ defmodule Tightbeam.CredentialKindsTest do
       call = %{
         origin: "user:owner-admin",
         principal: {:user, "owner-admin"},
-        params: %{provider: "anthropic"}
+        params: %{provider: "openai"}
       }
 
       assert %{status: "ready", owner_user_id: "owner-admin"} =
@@ -1237,8 +1215,7 @@ defmodule Tightbeam.CredentialKindsTest do
         |> put_in([:params, :lease_id], lease_id)
       )
 
-      assert %{provider: :anthropic, kind: "subscription", status: "ready"} =
-               onboard.(put_in(call.params[:kind], "subscription"))
+      assert %{code: "invalid_message"} = onboard.(put_in(call.params[:kind], "subscription"))
 
       # A lease banks nothing, and the wire translation did not leak into the
       # store, whose spelling is its own (invariant: one authority per
@@ -1371,23 +1348,15 @@ defmodule Tightbeam.CredentialKindsTest do
   # ------------------------------------------------------------------
 
   describe "liveness probes the route its kind can reach" do
-    test "the liveness reader handles each credential as its recorded kind", ctx do
-      subscription_home = Path.join(ctx.base, "subscription-home")
-      api_key_home = Path.join(ctx.base, "api-key-home")
-      File.mkdir_p!(subscription_home)
-      File.mkdir_p!(api_key_home)
+    test "subscription liveness leaves the file to Claude and uses turn evidence" do
+      assert {:unknown, :subscription_auth_confirmed_by_turn} =
+               Claude.credential_live?(%{}, "/unused", credential_kind: :subscription)
+    end
 
-      File.write!(
-        Path.join(subscription_home, ".credentials.json"),
-        ~s({"claudeAiOauth":{"accessToken":"subscription-access","refreshToken":"must-not-leak"}})
-      )
-
-      File.write!(Path.join(api_key_home, ".credentials.json"), "api-key-secret\n")
-
-      assert %{"Authorization" => "Bearer subscription-access"} =
-               liveness_headers(subscription_home, :subscription)
-
-      assert %{"x-api-key" => "api-key-secret"} = liveness_headers(api_key_home, :api_key)
+    test "API-key liveness reads the recorded key", ctx do
+      File.mkdir_p!(ctx.base)
+      File.write!(Path.join(ctx.base, ".credentials.json"), "api-key-secret\n")
+      assert %{"x-api-key" => "api-key-secret"} = liveness_headers(ctx.base, :api_key)
     end
 
     test "a rejected api key is dead, from the vendor's own recorded refusal" do

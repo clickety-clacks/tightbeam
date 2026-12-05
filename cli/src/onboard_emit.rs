@@ -21,7 +21,7 @@ pub(crate) enum Deliverable {
     /// codex / OpenAI RFC-8628 device code: a verification URL AND a one-time code, both
     /// extracted from the teed vendor stream.
     DeviceCode { url: String, code: String },
-    /// claude / Anthropic carry-back: a sign-in URL we minted in-process. There is no code
+    /// claude / Anthropic carry-back: a sign-in URL printed by Claude. There is no code
     /// on our side -- the operator pastes `code#state` BACK from the callback page.
     SignInUrl { url: String },
     /// Extraction missed (vendor output changed shape): the raw, ansi-stripped tail of the
@@ -202,6 +202,22 @@ pub(crate) fn strip_ansi(raw: &str) -> String {
     out
 }
 
+/// Claude 2.1.280 prints the manual browser URL on one complete stdout line.
+pub(crate) fn extract_claude_sign_in(raw: &str) -> Option<Deliverable> {
+    let text = strip_ansi(raw);
+    let (complete, _) = text.rsplit_once('\n')?;
+    complete
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("If the browser didn't open, visit: ")
+        })
+        .find(|url| url.starts_with("https://") && !url.contains(char::is_whitespace))
+        .map(|url| Deliverable::SignInUrl {
+            url: url.to_owned(),
+        })
+}
+
 /// Pull the verification URL and one-time code out of a teed `codex login --device-auth`
 /// stream. Best-effort and ansi-tolerant: strips ANSI first, then reads the URL as the first
 /// `https://` token and the code as the first `XXXX-XXXX` group AFTER the "one-time code"
@@ -300,6 +316,19 @@ mod tests {
                 url: "https://auth.openai.com/codex/device".to_owned(),
                 code: "VG6S-L35ON".to_owned(),
             }
+        );
+    }
+
+    #[test]
+    fn claude_delivery_waits_for_a_complete_url() {
+        let prompt = "Opening browser to sign in…\nIf the browser didn't open, visit: ";
+        let url = "https://provider.example/authorize?state=fixture";
+        assert!(extract_claude_sign_in(&format!("{prompt}{url}")).is_none());
+        assert_eq!(
+            extract_claude_sign_in(&format!("{prompt}{url}\nPaste code here if prompted > ")),
+            Some(Deliverable::SignInUrl {
+                url: url.to_owned(),
+            })
         );
     }
 

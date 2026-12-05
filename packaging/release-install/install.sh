@@ -71,8 +71,9 @@ if [[ $PURPOSE == candidate-soak || -f "$DIR/release-candidate-manifest.json" ]]
   CANDIDATE_WORKFLOW_SHA=$(value '.candidate.workflow_sha')
   CANDIDATE_PROOF_SHA=$(value '.candidate.proof_manifest_sha256')
   [[ $(/usr/bin/sha256sum "$DIR/release-candidate-manifest.json" | /usr/bin/awk '{print $1}') == "$CANDIDATE_PROOF_SHA" ]] || fail 'candidate proof manifest hash mismatch'
-  /usr/bin/jq -e --arg source "$NEW_SOURCE" --arg run "$CANDIDATE_RUN" --arg workflow_sha "$CANDIDATE_WORKFLOW_SHA" --arg package_sha "$NEW_PACKAGE_SHA" --arg version "$NEW_VERSION" '
-    .schema == "tightbeam-release-candidate-proof/v1"
+  /usr/bin/jq -e --arg source "$NEW_SOURCE" --arg run "$CANDIDATE_RUN" --arg workflow_sha "$CANDIDATE_WORKFLOW_SHA" --arg package_sha "$NEW_PACKAGE_SHA" --arg version "$NEW_VERSION" --arg purpose "$PURPOSE" '
+    (.schema == "tightbeam-release-candidate-proof/v1"
+     or ($purpose == "candidate-soak" and .schema == "tightbeam-release-candidate-proof/v2" and .platforms == ["linux-x86_64"]))
     and .repository == "clickety-clacks/tightbeam"
     and .candidate_ref == "refs/heads/main"
     and .run_id == $run

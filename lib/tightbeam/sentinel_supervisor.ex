@@ -95,6 +95,14 @@ defmodule Tightbeam.SentinelSupervisor do
     {:noreply, do_reconcile(state, [], [qualified])}
   end
 
+  def handle_info({:EXIT, port, reason}, state) when is_port(port) and reason != :normal do
+    if find_by_port(state, port) do
+      Logger.warning("sentinel port exited abnormally (#{port_exit_class(reason)})")
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info({:EXIT, _from, _reason}, state), do: {:noreply, state}
 
   @impl true
@@ -141,13 +149,30 @@ defmodule Tightbeam.SentinelSupervisor do
           rescue
             error ->
               reason = Exception.message(error)
-              Logger.error("sentinel #{qualified} startup failed: #{reason}")
+
+              Logger.error(
+                "sentinel #{qualified} startup failed (#{startup_failure_class(error)})"
+              )
+
               Sentinels.mark_stopped(acc.db, acc.host, qualified, reason)
               acc
+          else
+            {:command_read_failed, status, reason} ->
+              Logger.error("sentinel command-byte read failed (git show exit #{status})")
+              Sentinels.mark_stopped(acc.db, acc.host, qualified, reason)
+              acc
+
+            started ->
+              started
           end
       end
     end)
   end
+
+  defp startup_failure_class(%File.Error{reason: reason}) when is_atom(reason),
+    do: "File.Error, #{reason}"
+
+  defp startup_failure_class(error), do: inspect(error.__struct__)
 
   defp start_child(state, qualified, %{revision: revision, sentinels: sentinels}) do
     case Enum.find(sentinels, &(&1.qualified == qualified)) do
@@ -158,44 +183,59 @@ defmodule Tightbeam.SentinelSupervisor do
         state
 
       sentinel ->
-        bytes = Identity.revision_file_bytes!(state.base_dir, revision, sentinel.command_path)
-        sha256 = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
-        run_dir = Path.join([state.base_dir, "sentinels", sentinel.bundle, sentinel.name])
-        File.mkdir_p!(run_dir)
-        program = Path.join(run_dir, Path.basename(sentinel.command_path))
-        File.rm(program)
-        File.write!(program, bytes)
-        File.chmod!(program, 0o755)
-        log = File.open!(Path.join(run_dir, "sentinel.log"), [:append, :binary])
-        started_at = System.system_time(:millisecond)
+        case Identity.revision_file_bytes(state.base_dir, revision, sentinel.command_path) do
+          {:ok, bytes} ->
+            launch_child(state, sentinel, revision, bytes)
 
-        IO.binwrite(
-          log,
-          "[tightbeam] #{iso(started_at)} start #{qualified} revision=#{revision} sha256=#{sha256}\n"
-        )
-
-        port =
-          Port.open({:spawn_executable, program}, [
-            :binary,
-            :exit_status,
-            :stderr_to_stdout,
-            {:cd, run_dir},
-            {:env, child_env(state, sentinel)}
-          ])
-
-        # A child that exits at once has already closed its port; its exit status
-        # still arrives as a message, so it is handled like any other exit.
-        os_pid =
-          case Port.info(port, :os_pid) do
-            {:os_pid, os_pid} -> os_pid
-            nil -> nil
-          end
-
-        :ok = Sentinels.mark_started(state.db, state.host, qualified, sha256, started_at)
-
-        child = %{port: port, os_pid: os_pid, started_at: started_at, log: log}
-        put_in(state.children[qualified], child)
+          {:error, status, reason} ->
+            {:command_read_failed, status, reason}
+        end
     end
+  end
+
+  defp launch_child(state, sentinel, revision, bytes) do
+    qualified = sentinel.qualified
+    sha256 = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+    run_dir = Path.join([state.base_dir, "sentinels", sentinel.bundle, sentinel.name])
+    File.mkdir_p!(run_dir)
+    program = Path.join(run_dir, Path.basename(sentinel.command_path))
+
+    case File.rm(program) do
+      result when result in [:ok, {:error, :enoent}] -> :ok
+      {:error, reason} -> Logger.warning("sentinel executable removal failed (#{reason})")
+    end
+
+    File.write!(program, bytes)
+    File.chmod!(program, 0o755)
+    log = File.open!(Path.join(run_dir, "sentinel.log"), [:append, :binary])
+    started_at = System.system_time(:millisecond)
+
+    IO.binwrite(
+      log,
+      "[tightbeam] #{iso(started_at)} start #{qualified} revision=#{revision} sha256=#{sha256}\n"
+    )
+
+    port =
+      Port.open({:spawn_executable, program}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        {:cd, run_dir},
+        {:env, child_env(state, sentinel)}
+      ])
+
+    # A child that exits at once has already closed its port; its exit status
+    # still arrives as a message, so it is handled like any other exit.
+    os_pid =
+      case Port.info(port, :os_pid) do
+        {:os_pid, os_pid} -> os_pid
+        nil -> nil
+      end
+
+    :ok = Sentinels.mark_started(state.db, state.host, qualified, sha256, started_at)
+
+    child = %{port: port, os_pid: os_pid, started_at: started_at, log: log}
+    put_in(state.children[qualified], child)
   end
 
   # The child's environment is the gateway's minus everything Tightbeam or the
@@ -228,7 +268,7 @@ defmodule Tightbeam.SentinelSupervisor do
   defp child_exited(state, qualified, child, status) do
     ended_at = System.system_time(:millisecond)
     IO.binwrite(child.log, "[tightbeam] #{iso(ended_at)} exit #{qualified} status=#{status}\n")
-    File.close(child.log)
+    close_log(child.log)
     state = %{state | children: Map.delete(state.children, qualified)}
 
     fast? = ended_at - child.started_at < state.fast_exit_ms
@@ -274,10 +314,11 @@ defmodule Tightbeam.SentinelSupervisor do
 
         :ok
 
+      {:error, %{code: code}} ->
+        Logger.error("sentinel restart notice principal resolution failed (#{code})")
+
       :none ->
-        Logger.error(
-          "sentinel #{qualified} quick exits have no principal to wake (enabled by #{inspect(enabled_by)})"
-        )
+        Logger.error("sentinel restart notice skipped (unsupported_or_missing_principal)")
     end
   end
 
@@ -286,7 +327,7 @@ defmodule Tightbeam.SentinelSupervisor do
   defp principal_session(db, "agent:" <> role) do
     case Tightbeam.Origin.resolve_agent(db, role) do
       {:ok, session_key, _fallback} -> {:ok, session_key}
-      {:error, _denial} -> :none
+      {:error, _denial} = error -> error
     end
   end
 
@@ -298,9 +339,14 @@ defmodule Tightbeam.SentinelSupervisor do
         state
 
       {child, children} ->
-        if child.os_pid,
-          do:
-            System.cmd("kill", ["-TERM", Integer.to_string(child.os_pid)], stderr_to_stdout: true)
+        if child.os_pid do
+          case System.cmd("kill", ["-TERM", Integer.to_string(child.os_pid)],
+                 stderr_to_stdout: true
+               ) do
+            {_output, 0} -> :ok
+            {_output, status} -> Logger.warning("sentinel stop signal failed (exit #{status})")
+          end
+        end
 
         if Port.info(child.port), do: Port.close(child.port)
 
@@ -309,10 +355,24 @@ defmodule Tightbeam.SentinelSupervisor do
           "[tightbeam] #{iso(System.system_time(:millisecond))} stop #{qualified}\n"
         )
 
-        File.close(child.log)
+        close_log(child.log)
         %{state | children: children}
     end
   end
+
+  defp close_log(log) do
+    case File.close(log) do
+      :ok -> :ok
+      {:error, reason} -> Logger.warning("sentinel log close failed (#{reason})")
+    end
+  end
+
+  defp port_exit_class(reason)
+       when reason in [:badsig, :ebadf, :einval, :eio, :epipe, :killed, :shutdown],
+       do: reason
+
+  defp port_exit_class({:shutdown, _detail}), do: :shutdown
+  defp port_exit_class(_reason), do: :exit
 
   defp find_by_port(state, port), do: Enum.find(state.children, fn {_q, c} -> c.port == port end)
 

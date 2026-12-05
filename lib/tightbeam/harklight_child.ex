@@ -1,5 +1,8 @@
 defmodule Tightbeam.HarklightChild do
   @moduledoc false
+  require Logger
+
+  alias Tightbeam.ErrorDiagnostic
 
   # The wrapper reserves this status for an unsuccessful output drain.
   @unverified_exit 125
@@ -36,7 +39,10 @@ defmodule Tightbeam.HarklightChild do
         error
     end
   rescue
-    error -> {:error, {:child_launch, Exception.message(error)}}
+    error ->
+      Logger.warning("Harklight child launch failed (#{helper_error(error)}).")
+
+      {:error, {:child_launch, Exception.message(error)}}
   end
 
   def command({manager, handle, executable}, args) do
@@ -114,8 +120,16 @@ defmodule Tightbeam.HarklightChild do
       {_, status} -> {:error, {:child_exit_unconfirmed, status}}
     end
   rescue
-    error -> {:error, {:child_exit_unconfirmed, Exception.message(error)}}
+    error ->
+      Logger.warning("Harklight child wait failed (#{helper_error(error)}).")
+      {:error, {:child_exit_unconfirmed, Exception.message(error)}}
   end
+
+  defp helper_error(%ErlangError{original: reason})
+       when reason in [:enoent, :eacces, :eperm, :enotdir, :enoexec, :emfile, :enfile, :eagain],
+       do: "ErlangError, #{reason}"
+
+  defp helper_error(error), do: ErrorDiagnostic.safe_log_summary(error)
 
   defp paths(key, opts) do
     base = Keyword.get_lazy(opts, :base_dir, &Tightbeam.BaseDir.resolve/0)

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::attempt_diagnostic::command_context::CommandContext;
 
-use crate::args::{Command, Identity, Target, ToplineSelection, TuneControl};
+use crate::args::{AccountAction, Command, Identity, Target, ToplineSelection, TuneControl};
 use crate::attempt_diagnostic::{
     Action, AttemptCause, AttemptRender, DiagnosticCode, DiagnosticOperation, EffectKind,
     EffectState, FailureDiagnostic, FailurePresentation, GatewayAccepted, ReceiptAvailability,
@@ -224,6 +224,29 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         | Command::DecisionWatch { .. }
         | Command::Capacity { .. } => {
             Err("command does not dispatch through /agent/dispatch".to_owned())
+        }
+        Command::Accounts {
+            identity, action, ..
+        } => {
+            let (action, account, label) = match action {
+                AccountAction::Use(account) => ("use", account, None),
+                AccountAction::Rename { account, label } => ("rename", account, Some(label)),
+                AccountAction::Enable(account) => ("enable", account, None),
+                AccountAction::Disable(account) => ("disable", account, None),
+                AccountAction::Remove(account) => ("remove", account, None),
+                AccountAction::Verify(account) => ("verify", account, None),
+                AccountAction::List | AccountAction::Show(_) => {
+                    return Err("account reads use REST".into());
+                }
+            };
+            let mut params = vec![
+                string_field("action", action),
+                string_field("accountId", account),
+            ];
+            if let Some(label) = label {
+                params.push(string_field("label", label));
+            }
+            Ok(request(identity, "accounts", vec![], params))
         }
         Command::Wake {
             identity,
@@ -521,6 +544,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vec![],
             vec![string_field("incidentId", incident_id)],
         )),
+        Command::ArtifactContentTombstone {
+            identity,
+            sha256,
+            reason,
+        } => Ok(request(
+            identity,
+            "artifact-content-tombstone",
+            vec![],
+            vec![
+                string_field("sha256", sha256),
+                string_field("reason", reason),
+            ],
+        )),
         Command::ArtifactContentFetch {
             identity,
             artifact_id,
@@ -626,6 +662,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vendor_session_id,
             supersedes,
             decision_request_id,
+            filing_wake_id,
             progress,
             progress_stage,
             progress_note,
@@ -672,6 +709,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = decision_request_id {
                 params.push(string_field("decisionRequestId", value));
+            }
+            if let Some(value) = filing_wake_id {
+                params.push(string_field("filingWakeId", value));
             }
             if let Some(value) = progress {
                 params.push(format!("\"progress\":{value}"));
@@ -1350,6 +1390,25 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 string_field("reason", reason),
             ],
         )),
+        Command::DecisionRequestsCatchup {
+            identity,
+            limit,
+            cursor,
+        } => {
+            let mut params = Vec::new();
+            if let Some(limit) = limit {
+                params.push(format!("\"limit\":{limit}"));
+            }
+            if let Some(cursor) = cursor {
+                params.push(format!("\"cursor\":{cursor}"));
+            }
+            Ok(request(
+                identity,
+                "decision-requests-catchup",
+                vec![],
+                params,
+            ))
+        }
         Command::DecisionRequests { identity, status } => {
             let mut params = Vec::new();
             if let Some(value) = status {
@@ -1357,11 +1416,18 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "decision-requests", vec![], params))
         }
-        Command::HarklightBriefingsCatchup { identity, limit } => {
-            let params = limit
-                .map(|value| format!("\"limit\":{value}"))
-                .into_iter()
-                .collect();
+        Command::HarklightBriefingsCatchup {
+            identity,
+            limit,
+            rule,
+        } => {
+            let mut params = Vec::new();
+            if let Some(value) = limit {
+                params.push(format!("\"limit\":{value}"));
+            }
+            if let Some(name) = rule {
+                params.push(string_field("rule", name));
+            }
             Ok(request(
                 identity,
                 "harklight-briefings-catchup",
@@ -1824,12 +1890,14 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         Command::WorkItemClose {
             identity,
             work_item_id,
-        } => Ok(request(
-            identity,
-            "work-item-close",
-            vec![],
-            vec![string_field("workItemId", work_item_id)],
-        )),
+            reason,
+        } => {
+            let mut params = vec![string_field("workItemId", work_item_id)];
+            if let Some(value) = reason {
+                params.push(string_field("reason", value));
+            }
+            Ok(request(identity, "work-item-close", vec![], params))
+        }
         Command::WorkItemFail {
             identity,
             work_item_id,
@@ -2270,11 +2338,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             identity,
             provider,
             owner_user_id,
+            account,
+            label,
             ..
         } => {
             let mut params = vec![string_field("provider", provider)];
             if let Some(owner) = owner_user_id {
                 params.push(string_field("ownerUserId", owner));
+            }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
+            if let Some(label) = label {
+                params.push(string_field("label", label));
             }
             Ok(request(identity, "onboard", vec![], params))
         }
@@ -2291,19 +2367,25 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 format!("\"isAdmin\":{admin}"),
             ],
         )),
-        Command::ConfigGet { identity, setting } => Ok(request(
+        Command::ConfigGet {
             identity,
-            "config",
-            vec![],
-            vec![
+            setting,
+            harness,
+        } => {
+            let mut params = vec![
                 string_field("action", "get"),
                 string_field("setting", setting),
-            ],
-        )),
+            ];
+            if let Some(harness) = harness {
+                params.push(string_field("harness", harness));
+            }
+            Ok(request(identity, "config", vec![], params))
+        }
         Command::ConfigSet {
             identity,
             setting,
             value,
+            harness,
         } => {
             let encoded_value = if matches!(
                 setting.as_str(),
@@ -2313,16 +2395,15 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             } else {
                 string_field("value", value)
             };
-            Ok(request(
-                identity,
-                "config",
-                vec![],
-                vec![
-                    string_field("action", "set"),
-                    string_field("setting", setting),
-                    encoded_value,
-                ],
-            ))
+            let mut params = vec![
+                string_field("action", "set"),
+                string_field("setting", setting),
+                encoded_value,
+            ];
+            if let Some(harness) = harness {
+                params.push(string_field("harness", harness));
+            }
+            Ok(request(identity, "config", vec![], params))
         }
         Command::HolderProdReport {
             identity,
@@ -4387,6 +4468,11 @@ where
         Command::Help | Command::CommandHelp(_) => {
             unreachable!("help is handled before dispatch")
         }
+        Command::Accounts {
+            action: action @ (AccountAction::List | AccountAction::Show(_)),
+            identity,
+            json,
+        } => crate::accounts_cli::run_accounts(&discover_endpoint()?, &identity, &action, json),
         Command::Capacity {
             identity,
             action,
@@ -4469,6 +4555,8 @@ where
             provider_name: local_provider_name,
             hostname,
             remote,
+            account,
+            label,
         } => {
             if provider == "github" {
                 return crate::github_auth::onboard(
@@ -4478,6 +4566,7 @@ where
             }
             let endpoint = discover_endpoint()?;
             require_session_endpoint(&identity, &endpoint)?;
+            let selected_account = std::cell::RefCell::new(account.clone());
             crate::ceremonies::onboard(
                 &identity,
                 &provider,
@@ -4488,15 +4577,46 @@ where
                 &endpoint,
                 |endpoint, request, deadline| {
                     let mut request = request.clone();
+                    if owner_user_id.is_none() && account.is_none() {
+                        return send_request(endpoint, &request, deadline);
+                    }
+
+                    let mut body: serde_json::Value = serde_json::from_str(&request.body_json)
+                        .expect("onboarding requests contain JSON");
+                    if body["verb"] != "onboard" {
+                        return send_request(endpoint, &request, deadline);
+                    }
+                    let begin = body["params"]["phase"] == "begin";
                     if let Some(owner) = &owner_user_id {
-                        let mut body: serde_json::Value = serde_json::from_str(&request.body_json)
-                            .expect("onboarding requests contain JSON");
-                        if body["verb"] == "onboard" {
-                            body["params"]["ownerUserId"] = owner.clone().into();
-                            request.body_json = body.to_string();
+                        body["params"]["ownerUserId"] = owner.clone().into();
+                    }
+                    if let Some(id) = selected_account.borrow().as_ref() {
+                        body["params"]["account"] = id.clone().into();
+                    }
+                    if begin {
+                        if let Some(label) = &label {
+                            body["params"]["label"] = label.clone().into();
                         }
                     }
-                    send_request(endpoint, &request, deadline)
+                    request.body_json = body.to_string();
+                    let result = send_request(endpoint, &request, deadline)?;
+                    if begin && account.is_some() {
+                        let id = result
+                            .as_ref()
+                            .and_then(|value| value["accountId"].as_str())
+                            .filter(|id| id.starts_with("acct_"))
+                            .ok_or("gateway did not bind the sign-in lease to an account")?;
+                        if account
+                            .as_deref()
+                            .is_some_and(|selector| selector != "new" && selector != id)
+                        {
+                            return Err(
+                                "gateway returned a different account for sign-in".to_owned()
+                            );
+                        }
+                        selected_account.replace(Some(id.to_owned()));
+                    }
+                    Ok(result)
                 },
                 load_harnesses,
             )
@@ -4579,7 +4699,9 @@ where
             let request = build_request(&command)?;
             let mut command_failure = None;
             if let Some(result) = send_request(&endpoint, &request, None)? {
-                if matches!(command, Command::Wake { .. }) {
+                if matches!(command, Command::Wake { .. })
+                    || matches!(&command, Command::ConfigSet { setting, .. } if setting == "account-switching")
+                {
                     if let Some(warnings) = result.get("warnings").and_then(Value::as_array) {
                         for warning in warnings {
                             if let Some(message) = warning.get("message").and_then(Value::as_str) {
@@ -4747,6 +4869,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::HarnessHealthEvidenceOther { identity, .. }
         | Command::HarnessHealthRetry { identity, .. }
         | Command::ArtifactRecord { identity, .. }
+        | Command::ArtifactContentTombstone { identity, .. }
         | Command::ArtifactContentFetch { identity, .. }
         | Command::ArtifactContentPromote { identity, .. }
         | Command::ArtifactContentCapacity { identity, .. }
@@ -4789,6 +4912,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::SavedRuleShow { identity, .. }
         | Command::OperatorRule { identity, .. }
         | Command::OperatorWithdraw { identity, .. }
+        | Command::DecisionRequestsCatchup { identity, .. }
         | Command::DecisionRequests { identity, .. }
         | Command::DecisionRequest { identity, .. }
         | Command::AssignmentStopTurn { identity, .. }
@@ -4838,6 +4962,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::Unlearn { identity, .. }
         | Command::KungfuList { identity }
         | Command::IdentityApply { identity, .. }
+        | Command::Accounts { identity, .. }
         | Command::Onboard { identity, .. }
         | Command::AddUser { identity, .. }
         | Command::HolderProdReport { identity, .. }
@@ -5205,6 +5330,33 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn account_switching_config_passes_selected_harness() {
+        let parse =
+            |args: &str| crate::args::parse(args.split_whitespace().map(str::to_owned).collect());
+
+        for (args, expected) in [
+            (
+                "config get account-switching",
+                serde_json::json!({"action": "get", "setting": "account-switching"}),
+            ),
+            (
+                "config set account-switching on --harness claude",
+                serde_json::json!({
+                    "action": "set", "setting": "account-switching", "value": "on", "harness": "claude"
+                }),
+            ),
+        ] {
+            let request = build_request(&parse(args).unwrap()).unwrap();
+            let body: Value = serde_json::from_str(&request.body_json).unwrap();
+            assert_eq!(body["verb"], "config");
+            assert_eq!(body["params"], expected);
+        }
+
+        assert!(parse("config set account-switching off --harness cursor").is_err());
+        assert!(parse("config set account-switching maybe").is_err());
     }
 
     #[test]
@@ -5631,6 +5783,23 @@ mod tests {
             assert_eq!(request["params"]["ownerUserId"], "carla");
             assert!(request.get("asUser").is_none());
         }
+    }
+
+    #[test]
+    fn tombstone_sends_sha_reason_and_identity() {
+        let request = build_request(&parse(&[
+            "artifact-content-tombstone",
+            "hash",
+            "--reason",
+            "unused",
+            "--as-user",
+            "carla",
+        ]))
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap(),
+            serde_json::json!({"verb":"artifact-content-tombstone", "asUser":"carla", "params":{"sha256":"hash", "reason":"unused"}})
+        );
     }
 
     #[test]
@@ -7244,6 +7413,10 @@ mod tests {
             r#"{"asUser":"carla","verb":"work-item-close","params":{"workItemId":"wi_1"}}"#
         );
         assert_eq!(
+            body(&["work-item-close", "wi_1", "--reason", "superseded"]),
+            r#"{"verb":"work-item-close","params":{"workItemId":"wi_1","reason":"superseded"}}"#
+        );
+        assert_eq!(
             body(&[
                 "work-item-fail",
                 "wi_1",
@@ -8352,6 +8525,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             },
             || {
                 discoveries.set(discoveries.get() + 1);
@@ -8469,6 +8644,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             },
             || {
                 Ok(Endpoint {

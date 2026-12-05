@@ -20,6 +20,14 @@ defmodule Tightbeam.GatewayCrashPathsTest do
         end
       end)
 
+    known_models = inspect(Tightbeam.KnownModels)
+    assert known_models in documented
+
+    documented =
+      if Tightbeam.FeatureFlags.known_models?(),
+        do: documented,
+        else: List.delete(documented, known_models)
+
     runtime = Tightbeam.Application.runtime_child([])
     assert documented == modules ++ [inspect(runtime.id)]
   end
@@ -35,10 +43,22 @@ defmodule Tightbeam.GatewayCrashPathsTest do
 
   @tag :tmp_dir
   @tag timeout: 180_000
+  test "a follow-up whose commit signal was lost is replayed once by the restarted database owner",
+       %{tmp_dir: tmp} do
+    output = runtime_output!(tmp, "recognition-lost-signal")
+    assert output =~ "gateway recovery: replacement owner replayed the lost-signal row once"
+  end
+
+  @tag :tmp_dir
+  @tag timeout: 180_000
   test "database and lane manager restarts preserve boot scope and complete a filing remedy once",
        %{tmp_dir: tmp} do
     output = runtime_output!(tmp, "database-owner-restart")
     assert output =~ "gateway recovery: replacement database owner completed one filing remedy"
+
+    assert length(Regex.scan(~r/database owner exited \(exit killed: process killed\)/, output)) ==
+             1
+
     assert output =~ "startup recover_prior_run: skipped (root already started)"
     # Preparation runs for the fixture's seed connection, cold boot, and the
     # replacement owner. Restarting only the manager leaves the store prepared.

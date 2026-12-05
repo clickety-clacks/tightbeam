@@ -20,6 +20,59 @@ defmodule Tightbeam.DBObservation do
 
   def operations, do: @operations
 
+  @doc false
+  def watch_owner(owner) when is_pid(owner) do
+    # Start unlinked so the observer outlives the owner and its linked workers.
+    # Acknowledge after monitoring so the supervisor cannot finish starting the
+    # owner before its lifetime is observed.
+    :proc_lib.start(__MODULE__, :observe_owner_exit, [owner])
+  end
+
+  @doc false
+  def observe_owner_exit(owner) do
+    monitor = Process.monitor(owner)
+    :proc_lib.init_ack(:ok)
+
+    receive do
+      {:DOWN, ^monitor, :process, ^owner, reason} when reason in [:normal, :shutdown] ->
+        :ok
+
+      {:DOWN, ^monitor, :process, ^owner, {:shutdown, _detail}} ->
+        :ok
+
+      {:DOWN, ^monitor, :process, ^owner, reason} ->
+        Logger.warning("database owner exited (#{owner_exit_summary(reason)})")
+    end
+  end
+
+  defp owner_exit_summary({exception, stacktrace})
+       when is_exception(exception) and is_list(stacktrace),
+       do: owner_exit_summary(exception)
+
+  defp owner_exit_summary(%Tightbeam.DB.Error{message: "migration " <> detail} = error) do
+    if String.contains?(detail, "; pragma restoration failed: ") do
+      "exit Tightbeam.DB.Error: migration PRAGMA restoration failed"
+    else
+      owner_exception_summary(error)
+    end
+  end
+
+  defp owner_exit_summary(exception) when is_exception(exception),
+    do: owner_exception_summary(exception)
+
+  defp owner_exit_summary({tag, _detail}) when is_atom(tag), do: owner_exit_summary(tag)
+  defp owner_exit_summary(tag) when is_atom(tag), do: ErrorDiagnostic.log_summary(:exit, tag)
+  defp owner_exit_summary(_reason), do: "exit: unspecified reason"
+
+  defp owner_exception_summary(%{__struct__: type} = exception) do
+    # An external exit signal can carry a map that merely looks like an exception.
+    if function_exported?(type, :exception, 1) do
+      "exit #{ErrorDiagnostic.safe_log_summary(exception)}"
+    else
+      "exit: unspecified reason"
+    end
+  end
+
   def call(server, payload, operation, budget, mode \\ :ordinary)
 
   def call(server, {:transaction, callback} = payload, operation, budget, mode)
@@ -138,6 +191,7 @@ defmodule Tightbeam.DBObservation do
     try do
       request = build_request.(envelope)
       {reply, timing} = send_request(server, request, envelope, budget)
+      note_effect(request, reply, envelope)
 
       with event_id when is_integer(event_id) <- Map.get(timing, :dispatch_audited),
            true <- reply == :ok or match?({:ok, _}, reply) do
@@ -157,6 +211,7 @@ defmodule Tightbeam.DBObservation do
     catch
       :exit, {:timeout, _call} ->
         elapsed = elapsed(started)
+        if envelope.effect_kind != "read", do: RequestContext.db_effect_possible()
 
         emit(envelope, %{
           event: "db_call_abandoned",
@@ -185,6 +240,28 @@ defmodule Tightbeam.DBObservation do
             effect_state: if(envelope.effect_kind == "read", do: "none", else: "unknown")
         end
     end
+  end
+
+  # A later rejected transaction cannot make an earlier commit retry-safe.
+  # Treat unknown query shapes conservatively; this changes only eligibility
+  # for the new retry response, never which SQL the database accepts.
+  defp note_effect(request, reply, envelope) do
+    read? =
+      case request do
+        {:db_call, _, {:query, sql, _}} -> String.match?(sql, ~r/\A\s*SELECT\b/i)
+        _ -> envelope.effect_kind == "read"
+      end
+
+    refused? =
+      case reply do
+        {:error, error} ->
+          Tightbeam.DB.overload_error?(error) or Tightbeam.DB.transient_error?(error)
+
+        _ ->
+          false
+      end
+
+    if not read? and not refused?, do: RequestContext.db_effect_possible()
   end
 
   defp send_request(server, {:db_call, envelope, {:query, sql, params}} = request, _, budget) do
@@ -265,6 +342,9 @@ defmodule Tightbeam.DBObservation do
   def audit_active?, do: is_map(get_in(Process.get(@key, %{}), [:dispatch_audit]))
 
   @doc false
+  def envelope, do: get_in(Process.get(@key, %{}), [:envelope])
+
+  @doc false
   # Remembers the id of the audit row a handler wrote in its own transaction,
   # so the dispatcher completes that row instead of writing a second one.
   def audit_recorded(verb, event_id) do
@@ -310,6 +390,9 @@ defmodule Tightbeam.DBObservation do
     Process.put(@key, %{
       dispatch_audit: Map.get(envelope, :dispatch_audit),
       dispatch_audited: false,
+      envelope: envelope,
+      sql_count: 0,
+      top_sql: [],
       sql: 0,
       sql_observed: false,
       callback: 0,
@@ -370,7 +453,18 @@ defmodule Tightbeam.DBObservation do
   # The full exception and stack stay only in this call's ephemeral state.
   # Matching the observed raise, not an arbitrary exception message, lets
   # Txn.exec retain its public MatchError while reporting the real SQLite class.
-  def sqlite(fun) do
+  # Only a digest leaves this seam. Neither SQL text nor bind values are retained.
+  # Whitespace normalization makes formatting-only edits keep the same label.
+  @doc false
+  def statement_id(sql) do
+    normalized = sql |> String.replace(~r/\s+/, " ") |> String.trim()
+
+    "sql_" <>
+      (:crypto.hash(:sha256, normalized) |> binary_part(0, 8) |> Base.encode16(case: :lower))
+  end
+
+  def sqlite(sql, fun) do
+    identity = if Process.get(@key), do: statement_id(sql)
     started = System.monotonic_time()
 
     try do
@@ -392,9 +486,22 @@ defmodule Tightbeam.DBObservation do
       duration = System.monotonic_time() - started
 
       update(fn state ->
+        span = %{
+          statement_id: identity,
+          duration_ms: ms(duration),
+          in_callback: state.in_callback
+        }
+
+        emit(state.envelope, Map.merge(span, %{event: "db_sql_completed"}))
+
+        # Compare native durations so sub-millisecond statements sort correctly.
+        top = Enum.take(Enum.sort_by([{duration, span} | state.top_sql], &elem(&1, 0), :desc), 5)
+
         %{
           state
-          | sql: state.sql + duration,
+          | sql_count: state.sql_count + 1,
+            top_sql: top,
+            sql: state.sql + duration,
             sql_observed: true,
             callback_sql_observed: state.callback_sql_observed or state.in_callback,
             callback_sql: state.callback_sql + if(state.in_callback, do: duration, else: 0)
@@ -490,6 +597,17 @@ defmodule Tightbeam.DBObservation do
       result_class: class
     }
 
+    timing =
+      if envelope.operation == "db.transaction" and
+           timing.total_ms - timing.queue_ms >= 1_000 do
+        Map.merge(timing, %{
+          sql_count: state.sql_count,
+          top_sql: Enum.map(state.top_sql, &elem(&1, 1))
+        })
+      else
+        timing
+      end
+
     emit(envelope, Map.merge(timing, %{event: "db_server_completed", cause: cause(class)}))
     timing
   end
@@ -509,10 +627,10 @@ defmodule Tightbeam.DBObservation do
   defp result_class(_, _, _), do: nil
 
   defp same_observed_error?(left, right) when is_map(left) and is_map(right) do
-    # The DB owner adds this safe caller diagnostic after the original exception
-    # has been observed. Ignore only that additive field when recovering the
-    # already-recorded result class; every original exception field still matches.
-    Map.delete(left, :diagnostic) == Map.delete(right, :diagnostic)
+    # The owner adds diagnostics and a confirmed-rollback marker after the
+    # original exception was observed. Ignore those additive fields when
+    # recovering the already-recorded result class.
+    Map.drop(left, [:diagnostic, :retryable]) == Map.drop(right, [:diagnostic, :retryable])
   end
 
   defp same_observed_error?(left, right), do: left == right

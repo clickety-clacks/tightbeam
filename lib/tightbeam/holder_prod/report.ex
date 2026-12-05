@@ -30,7 +30,8 @@ defmodule Tightbeam.HolderProd.Report do
   defp invalid_window do
     %{
       code: "invalid",
-      message: "report needs an increasing since/until window of at most 7 days (Unix milliseconds)"
+      message:
+        "report needs an increasing since/until window of at most 7 days (Unix milliseconds)"
     }
   end
 
@@ -42,7 +43,7 @@ defmodule Tightbeam.HolderProd.Report do
     SELECT n.id, n.assignmentId, n.holderKey, n.repeatNumber, n.episodeId,
            w.wakeId, w.firedAt, w.deliveredTurnSeq, w.work_item_id,
            LEAD(w.firedAt) OVER (
-             PARTITION BY n.assignmentId,n.holderKey ORDER BY w.firedAt,n.id
+             PARTITION BY n.holderKey ORDER BY w.firedAt,n.id
            ) AS nextProdAt
     FROM wakes w JOIN assignment_holder_prod_attempts n ON n.wakeId=w.wakeId
     WHERE w.firedAt>=?1 AND w.firedAt<?2 AND w.deliveredTurnSeq IS NOT NULL
@@ -50,21 +51,17 @@ defmodule Tightbeam.HolderProd.Report do
       AND substr(w.obligationRef,1,#{byte_size(@marker)})='#{@marker}'
   ), responses AS (
     SELECT p.id, a.ts AS at, a.kind AS kind
-    FROM delivered p JOIN attests a ON a.assignmentId=p.assignmentId AND a.bySession=p.holderKey
+    FROM delivered p JOIN attests a ON a.bySession=p.holderKey
     WHERE a.kind IN ('progress','cannot-proceed','completion')
       AND a.ts>p.firedAt AND a.ts<COALESCE(p.nextProdAt,?2)
     UNION ALL
     SELECT p.id, a.createdAt, 'progress'
-    FROM delivered p JOIN artifacts a ON a.producedByAssignmentId=p.assignmentId
-      AND a.createdBySession=p.holderKey
+    FROM delivered p JOIN artifacts a ON a.createdBySession=p.holderKey
     WHERE a.createdAt>p.firedAt AND a.createdAt<COALESCE(p.nextProdAt,?2)
     UNION ALL
     SELECT p.id, w.createdAt, 'wait'
-    FROM delivered p JOIN wakes w ON w.creatorSessionKey=p.holderKey AND w.sessionKey=p.holderKey
-    JOIN wake_wait_reasons r ON r.wakeId=w.wakeId
-    WHERE (w.assignmentId=p.assignmentId OR
-           (w.assignmentId IS NULL AND (w.work_item_id IS NULL OR w.work_item_id=p.work_item_id)))
-      AND w.createdAt>p.firedAt AND w.createdAt<COALESCE(p.nextProdAt,?2)
+    FROM delivered p JOIN wakes w ON w.creatorSessionKey=p.holderKey
+    WHERE w.createdAt>p.firedAt AND w.createdAt<COALESCE(p.nextProdAt,?2)
   ), first_response AS (
     SELECT id,at,kind, ROW_NUMBER() OVER (
       PARTITION BY id ORDER BY at,
@@ -131,7 +128,8 @@ defmodule Tightbeam.HolderProd.Report do
       noise: %{
         delivered: length(prods),
         wouldSend: would_send,
-        perHour: Enum.frequencies_by(prods, &Integer.to_string(div(&1.deliveredAt, @hour_ms) * @hour_ms)),
+        perHour:
+          Enum.frequencies_by(prods, &Integer.to_string(div(&1.deliveredAt, @hour_ms) * @hour_ms)),
         perHolder: Enum.frequencies_by(prods, & &1.holderSessionKey),
         repeatedAssignments: Map.filter(by_assignment, fn {_id, count} -> count > 1 end),
         repeatProdsInWindow: length(prods) - map_size(by_assignment),

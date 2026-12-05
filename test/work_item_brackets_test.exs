@@ -31,6 +31,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     Org,
     Projection,
     RailRemedy,
+    Roles,
     Rules,
     Wakes,
     WorkItems,
@@ -72,7 +73,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     def handle_info({:push, payload}, received), do: {:noreply, [payload | received]}
   end
 
-  setup do
+  setup context do
     previous_item_wait_flag = Application.get_env(:tightbeam, :work_item_waits_enabled)
     Application.put_env(:tightbeam, :work_item_waits_enabled, true)
 
@@ -83,7 +84,29 @@ defmodule Tightbeam.WorkItemBracketsTest do
     end)
 
     db = :"brackets_db_#{System.unique_integer([:positive])}"
-    start_supervised!({DB, path: ":memory:", name: db})
+
+    db_opts =
+      if context[:persistent_db] do
+        base =
+          Path.join(
+            System.tmp_dir!(),
+            "tb-followthrough-restart-#{System.unique_integer([:positive])}"
+          )
+
+        on_exit(fn -> File.rm_rf!(base) end)
+        prepared = Tightbeam.GuardRuntimeFixture.prepare!(base, "schema_shape_runtime.exs")
+
+        [
+          path: Path.join(prepared.base, "state.db"),
+          name: db,
+          guard_inputs: [],
+          payload_root: prepared.payload
+        ]
+      else
+        [path: ":memory:", name: db]
+      end
+
+    start_supervised!({DB, db_opts})
     start_supervised!({ConnRegistry, name: ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
@@ -117,12 +140,726 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
     %{
       db: db,
+      db_opts: db_opts,
       law_base: base,
       handlers: handlers,
       carla_main: carla_main,
       holder: holder,
       dsession: dsession
     }
+  end
+
+  test "owner follow-through observes only successful exact notice turns once", ctx do
+    Application.put_env(:tightbeam, :work_item_followthrough_enabled, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :work_item_followthrough_enabled) end)
+
+    for terminal <- ~w(delivered failed canceled failed_unknown) do
+      item = create(ctx, {:user, "carla"}, %{title: "Follow through #{terminal}"})
+      update(ctx, item.id, %{delivery_owner_session_key: "holder"})
+      {:ok, assignment} = disp_assign(ctx, {:user, "carla"}, "holder", "work", item.id)
+      complete(ctx, "holder", assignment.id)
+      finish_delivery_queue(ctx.db, "holder")
+      wake_id = slate_wake_id(ctx.db, item.id)
+
+      {:ok, seq} =
+        Ledger.enqueue(ctx.db, %{
+          session_key: "holder",
+          message_id: "s_follow_#{terminal}",
+          origin: "process:tightbeam",
+          prompt: "slate notice",
+          wake_id: wake_id
+        })
+
+      {:ok, _} =
+        DB.query(ctx.db, "UPDATE wakes SET state='fired',deliveredTurnSeq=?2 WHERE wakeId=?1", [
+          wake_id,
+          seq
+        ])
+
+      {:ok, turn} = Ledger.claim_next(ctx.db, "holder", "follow-through-test")
+      assert turn.seq == seq
+      assert :ok = Ledger.finish(ctx.db, seq, terminal, nil, owner_lease: turn.owner_lease)
+
+      assert :already_terminal =
+               Ledger.finish(ctx.db, seq, terminal, nil, owner_lease: turn.owner_lease)
+
+      {:ok, rows} =
+        DB.query(
+          ctx.db,
+          "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+          [item.id]
+        )
+
+      if terminal == "delivered" do
+        assert [[encoded]] = rows
+        event = JSON.decode!(encoded)
+        assert event["source"]["id"] == seq
+        assert event["sourceAfter"]["followThrough"]["misses"] == 1
+      else
+        assert rows == []
+      end
+    end
+  end
+
+  test "successive misses keep one owner notice and expose missing supervision", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    finish_notice(ctx, first)
+    second = slate_wake_id(ctx.db, item.id)
+    assert second != first
+    assert Wakes.get(ctx.db, second).session_key == "holder"
+    assert Wakes.get(ctx.db, second).prompt =~ "route: unavailable"
+    assert item_wake_count(ctx.db, item.id) == 1
+    finish_notice(ctx, second)
+    third = slate_wake_id(ctx.db, item.id)
+    assert third != second
+    assert Wakes.get(ctx.db, third).session_key == "holder"
+    assert item_wake_count(ctx.db, item.id) == 1
+    :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert slate_wake_id(ctx.db, item.id) == third
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  test "explicit policy elects a unique current exec and ambiguous election stays with owner",
+       ctx do
+    enable_followthrough()
+    session(ctx.db, "exec-a", "carla")
+    session(ctx.db, "exec-b", "carla")
+
+    for candidates <- [["exec-a"], ["exec-a", "exec-b"]] do
+      relations =
+        Enum.map_join(candidates, ",", fn key ->
+          ~s({ owner_session_key = "holder", supervisor_session_key = "#{key}" })
+        end)
+
+      File.write!(Path.join(ctx.law_base, "identity/rules/followthrough-supervision.toml"), """
+      [[reaction]]
+      name = "explicit-supervision"
+      family = "work-item-followthrough-supervision"
+      archetypes = ["*"]
+      english = "Explicit current supervision for this isolated test."
+      settings = { relations = [#{relations}] }
+      """)
+
+      Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+      {item, first} = followthrough_item(ctx)
+      finish_notice(ctx, first)
+      second = slate_wake_id(ctx.db, item.id)
+      assert Wakes.get(ctx.db, second).session_key == "holder"
+      finish_notice(ctx, second)
+      notice = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+      assert notice.session_key == if(length(candidates) == 1, do: "exec-a", else: "holder")
+
+      assert notice.prompt =~
+               if(length(candidates) == 1, do: "route: available", else: "route: ambiguous")
+
+      assert item_wake_count(ctx.db, item.id) == 1
+      :ok = Tightbeam.RowReactions.recover(ctx.db)
+      assert Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id)).session_key == notice.session_key
+
+      Application.put_env(:tightbeam, :work_item_followthrough_enabled, false)
+      :ok = Tightbeam.RowReactions.recover(ctx.db)
+      assert Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id)).session_key == "holder"
+      assert item_wake_count(ctx.db, item.id) == 1
+      enable_followthrough()
+    end
+  end
+
+  test "disposition, new work, custody change and cancellation before terminal do not count",
+       ctx do
+    enable_followthrough()
+    session(ctx.db, "next-owner", "carla")
+
+    for change <- [:close, :assign, :handoff, :cancel] do
+      {item, first} = followthrough_item(ctx)
+      turn = start_notice(ctx, first)
+
+      case change do
+        :close ->
+          dispose(ctx, "work-item-close", {:user, "carla"}, item.id)
+
+        :assign ->
+          disp_assign(ctx, {:user, "carla"}, "holder", "next work", item.id)
+
+        :handoff ->
+          update(ctx, item.id, %{delivery_owner_session_key: "next-owner"})
+
+        :cancel ->
+          current = slate_wake_id(ctx.db, item.id)
+
+          DB.transaction(ctx.db, fn txn ->
+            command = %{
+              wake_id: current,
+              requester: %{kind: "process", id: "tightbeam:row-reactions"},
+              reason_kind: "superseded",
+              causal_source: %{kind: "wake", id: current}
+            }
+
+            {:ok, outcome} = Wakes.public_cancellation_outcome_in_txn(txn, command)
+            Wakes.cancel_in_txn(txn, Map.put(command, :outcome, outcome))
+          end)
+      end
+
+      :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+
+      assert {:ok, [[0]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+                 [item.id]
+               )
+    end
+  end
+
+  test "standing item wait suppresses terminal follow-through and resets after resolution", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    turn = start_notice(ctx, first)
+
+    assert %{wait: %{active: true}} =
+             record_item_wait(ctx, item.id, %{
+               condition_kind: "test-dependency",
+               condition_scope: item.id
+             })
+
+    :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    assert item_wake_count(ctx.db, item.id) == 1
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert slate_wake_id(ctx.db, item.id) == nil
+    scheduler = item_wait_scheduler(ctx)
+
+    Tightbeam.ConditionFacts.file(ctx.db, scheduler, %{
+      kind: "test-dependency",
+      scope: item.id,
+      origin: "process:tightbeam"
+    })
+
+    refute get(ctx, item.id).wait.active
+    finish_delivery_queue(ctx.db, "holder")
+    resumed = slate_wake_id(ctx.db, item.id)
+    assert is_binary(resumed)
+    finish_notice(ctx, resumed)
+    event = item_observation(ctx.db, item.id, "owner_turn_completed")
+    assert event["sourceAfter"]["followThrough"]["misses"] == 1
+  end
+
+  test "terminal rollback emits no follow-up and retry commits one", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    turn = start_notice(ctx, first)
+    pending = slate_wake_id(ctx.db, item.id)
+
+    assert {:error, %RuntimeError{}} =
+             DB.transaction(ctx.db, fn txn ->
+               assert Ledger.finish_in_txn(txn, turn.seq, "delivered", nil,
+                        owner_lease: turn.owner_lease
+                      )
+
+               raise "rollback terminal"
+             end)
+
+    assert slate_wake_id(ctx.db, item.id) == pending
+    assert Wakes.get(ctx.db, pending).state == "pending"
+    assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    refute slate_wake_id(ctx.db, item.id) == pending
+    assert Wakes.get(ctx.db, pending).state == "canceled"
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  test "gateway delivery provenance drives follow-through for the actual owner turn", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    deliver_bracket_wake(ctx.db, Wakes.get(ctx.db, first))
+    source = Wakes.get(ctx.db, first)
+    assert is_integer(source.delivered_turn_seq)
+
+    assert {:ok, [["delivered"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [source.delivered_turn_seq])
+
+    next = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+    assert next.prompt =~ "completed owner turn"
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  test "successor starts a new episode after coverage replaces the pending follow-up", ctx do
+    enable_followthrough()
+    session(ctx.db, "successor-owner", "carla")
+    {item, first} = followthrough_item(ctx)
+    finish_notice(ctx, first)
+    pending = slate_wake_id(ctx.db, item.id)
+    update(ctx, item.id, %{delivery_owner_session_key: "successor-owner"})
+    successor = slate_wake_id(ctx.db, item.id)
+    assert successor != pending
+    assert Wakes.get(ctx.db, pending).state == "canceled"
+    assert Wakes.get(ctx.db, successor).session_key == "successor-owner"
+    assert item_wake_count(ctx.db, item.id) == 1
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert slate_wake_id(ctx.db, item.id) == successor
+    finish_notice(ctx, successor)
+
+    {:ok, [[encoded]]} =
+      DB.query(
+        ctx.db,
+        "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1 ORDER BY admittedAt DESC,rowid DESC LIMIT 1",
+        [item.id]
+      )
+
+    context = JSON.decode!(encoded)["sourceAfter"]["followThrough"]
+    assert context["ownerSessionKey"] == "successor-owner"
+    assert context["misses"] == 1
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  test "a disposition after successful terminal withdraws the sole follow-up", ctx do
+    enable_followthrough()
+
+    for disposition <- [:close, :assign, :wait] do
+      {item, first} = followthrough_item(ctx)
+      finish_notice(ctx, first)
+      pending = slate_wake_id(ctx.db, item.id)
+
+      case disposition do
+        :close ->
+          dispose(ctx, "work-item-close", {:user, "carla"}, item.id)
+
+        :assign ->
+          disp_assign(ctx, {:user, "carla"}, "holder", "next work", item.id)
+
+        :wait ->
+          record_item_wait(ctx, item.id, %{
+            condition_kind: "after-terminal",
+            condition_scope: item.id
+          })
+      end
+
+      assert Wakes.get(ctx.db, pending).state == "canceled"
+      assert slate_wake_id(ctx.db, item.id) == nil
+      :ok = Tightbeam.RowReactions.recover(ctx.db)
+      assert Wakes.get(ctx.db, pending).state == "canceled"
+    end
+  end
+
+  test "one successful batch counts each slate source and ignores its disposed sibling", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    {sibling, second} = followthrough_item(ctx)
+    _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1000)
+    assert [%{delivery_wake_id: carrier}] = NoticeBatcher.source_refs(ctx.db, first)
+    assert [%{delivery_wake_id: ^carrier}] = NoticeBatcher.source_refs(ctx.db, second)
+    {:ok, turn} = Ledger.claim_next(ctx.db, "holder", "batch-follow-through-test")
+    assert turn.wake_id == carrier
+    assert %{ok: true} = dispose(ctx, "work-item-close", {:user, "carla"}, sibling.id)
+    assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    assert item_wake_count(ctx.db, item.id) == 1
+    assert item_wake_count(ctx.db, sibling.id) == 0
+    assert item_observation(ctx.db, item.id, "owner_turn_completed")["source"]["id"] == turn.seq
+  end
+
+  test "follow-through stays disabled when recorded item waits are disabled", ctx do
+    enable_followthrough()
+    Application.put_env(:tightbeam, :work_item_waits_enabled, false)
+    refute Tightbeam.RowReactions.work_item_followthrough_enabled?()
+    {item, first} = followthrough_item(ctx)
+    finish_notice(ctx, first)
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    assert Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id)).due_at >
+             System.system_time(:millisecond) + 60_000
+  end
+
+  test "disabling either flag restores one ordinary horizon across repeated recovery", ctx do
+    enable_followthrough()
+
+    for flag <- [:work_item_followthrough_enabled, :work_item_waits_enabled] do
+      Application.put_env(:tightbeam, :work_item_followthrough_enabled, true)
+      Application.put_env(:tightbeam, :work_item_waits_enabled, true)
+      {item, first} = followthrough_item(ctx)
+      finish_notice(ctx, first)
+      pending = slate_wake_id(ctx.db, item.id)
+      assert Wakes.get(ctx.db, pending).prompt =~ "completed owner turn"
+      Application.put_env(:tightbeam, flag, false)
+      :ok = Tightbeam.RowReactions.recover(ctx.db)
+      restored = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+      assert restored.wake_id == pending
+      assert restored.session_key == "holder"
+      refute restored.prompt =~ "completed owner turn"
+      assert restored.due_at > System.system_time(:millisecond) + 60_000
+      :ok = Tightbeam.RowReactions.recover(ctx.db)
+      assert Wakes.get(ctx.db, pending).due_at == restored.due_at
+      assert item_wake_count(ctx.db, item.id) == 1
+      assert %{ok: true} = dispose(ctx, "work-item-close", {:user, "carla"}, item.id)
+    end
+  end
+
+  test "terminally undeliverable follow-up retries the actual pointer with bounded pacing", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    finish_notice(ctx, first)
+    failed = slate_wake_id(ctx.db, item.id)
+    at = System.system_time(:millisecond)
+
+    {:ok, {:canceled, _}} =
+      DB.transaction(ctx.db, fn txn ->
+        Wakes.undeliverable_delivery_in_txn(txn, failed, "target unavailable", at)
+      end)
+
+    retry = slate_wake_id(ctx.db, item.id)
+    assert retry != failed
+    assert Wakes.get(ctx.db, failed).state == "canceled"
+    wake = Wakes.get(ctx.db, retry)
+    assert wake.due_at >= at + 30_000
+    assert wake.due_at <= at + 1_800_000
+    assert wake.session_key == "holder"
+    for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
+    assert slate_wake_id(ctx.db, item.id) == retry
+    assert Wakes.get(ctx.db, retry).due_at == wake.due_at
+    assert item_wake_count(ctx.db, item.id) == 1
+
+    session(ctx.db, "retry-successor", "carla")
+    update(ctx, item.id, %{delivery_owner_session_key: "retry-successor"})
+
+    successor = slate_wake_id(ctx.db, item.id)
+    assert successor != retry
+    assert Wakes.get(ctx.db, retry).state == "canceled"
+    assert Wakes.get(ctx.db, successor).session_key == "retry-successor"
+    assert item_wake_count(ctx.db, item.id) == 1
+
+    # The ownership transition elects a new coverage notice. Its first failed
+    # attempt starts a fresh retry chain; later failures still reach the cap.
+    for attempt <- 1..9 do
+      previous = slate_wake_id(ctx.db, item.id)
+      before = System.system_time(:millisecond)
+
+      {:ok, {:canceled, _}} =
+        DB.transaction(ctx.db, fn txn ->
+          Wakes.undeliverable_delivery_in_txn(txn, previous, "target unavailable", before)
+        end)
+
+      after_at = System.system_time(:millisecond)
+      next = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+      delay = min(30_000 * Integer.pow(2, attempt - 1), 1_800_000)
+      assert next.wake_id != previous
+      assert next.session_key == "retry-successor"
+      assert next.due_at >= before + delay
+      assert next.due_at <= after_at + delay
+      assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+      assert slate_wake_id(ctx.db, item.id) == next.wake_id
+      assert item_wake_count(ctx.db, item.id) == 1
+    end
+
+    assert {:ok, [[1, 1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*), MAX(json_extract(event,'$.sourceAfter.followThrough.misses')) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+  end
+
+  test "a real wait withdraws the paced retry without reviving the failed notice", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    finish_notice(ctx, first)
+    failed = slate_wake_id(ctx.db, item.id)
+
+    {:ok, {:canceled, _}} =
+      DB.transaction(ctx.db, fn txn ->
+        Wakes.undeliverable_delivery_in_txn(
+          txn,
+          failed,
+          "target unavailable",
+          System.system_time(:millisecond)
+        )
+      end)
+
+    retry = slate_wake_id(ctx.db, item.id)
+    assert retry != failed
+
+    assert %{wait: %{active: true}} =
+             record_item_wait(ctx, item.id, %{
+               condition_kind: "retry-dependency",
+               condition_scope: item.id
+             })
+
+    for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
+    assert slate_wake_id(ctx.db, item.id) == nil
+    assert Wakes.get(ctx.db, retry).state == "canceled"
+    assert Wakes.get(ctx.db, failed).state == "canceled"
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  test "scalar supervision settings leave ordinary operations and terminal commits available",
+       ctx do
+    enable_followthrough()
+
+    for scalar <- [~s("invalid"), "true", "7"], enabled <- [false, true] do
+      Application.put_env(:tightbeam, :work_item_followthrough_enabled, enabled)
+
+      File.write!(Path.join(ctx.law_base, "identity/rules/followthrough-supervision.toml"), """
+      [[reaction]]
+      name = "explicit-supervision"
+      family = "work-item-followthrough-supervision"
+      archetypes = ["*"]
+      english = "Malformed supervision must not block ordinary work."
+      settings = { relations = #{scalar} }
+      """)
+
+      Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+      {item, first} = followthrough_item(ctx)
+      finish_notice(ctx, first)
+      wake = Wakes.get(ctx.db, slate_wake_id(ctx.db, item.id))
+      assert wake.session_key == "holder"
+      if enabled, do: assert(wake.prompt =~ "route: unavailable")
+      assert %{ok: true} = dispose(ctx, "work-item-close", {:user, "carla"}, item.id)
+      assert item_wake_count(ctx.db, item.id) == 0
+    end
+  end
+
+  test "flag-off retries survive old served rules through recovery and real delivery", ctx do
+    Application.delete_env(:tightbeam, :work_item_followthrough_enabled)
+
+    File.cp!(
+      Path.join(__DIR__, "fixtures/work_items/pre_followthrough_rules.toml"),
+      Path.join(ctx.law_base, "identity/rules/row-reaction-work-items.toml")
+    )
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    {item, first} = followthrough_item(ctx)
+
+    {:ok, {:canceled, _}} =
+      DB.transaction(ctx.db, fn txn ->
+        Wakes.undeliverable_delivery_in_txn(
+          txn,
+          first,
+          "recipient unavailable",
+          System.system_time(:millisecond)
+        )
+      end)
+
+    retry = slate_wake_id(ctx.db, item.id)
+    assert retry != first
+    for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
+    assert slate_wake_id(ctx.db, item.id) == retry
+    assert item_wake_count(ctx.db, item.id) == 1
+    _ = NoticeBatcher.recover(ctx.db, Wakes.get(ctx.db, retry).due_at + 1000)
+    assert [%{delivery_wake_id: carrier}] = NoticeBatcher.source_refs(ctx.db, retry)
+    {:ok, turn} = Ledger.claim_next(ctx.db, "holder", "old-rule-retry")
+    assert turn.wake_id == carrier
+    assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    assert :ok = Wakes.reconcile_turn_delivered_sources(ctx.db, turn.seq)
+    assert item_wake_count(ctx.db, item.id) == 1
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+  end
+
+  test "oversized ordinary routing notice keeps its cancellation through general recovery", ctx do
+    Application.delete_env(:tightbeam, :work_item_followthrough_enabled)
+    path = Path.join(ctx.law_base, "identity/rules/row-reaction-work-items.toml")
+    oversized = String.duplicate("x", 1_100_000)
+
+    rules =
+      String.replace(
+        File.read!(path),
+        ~s(template = "work-item-routing",),
+        ~s(template = "work-item-routing", prompt = "#{oversized}",)
+      )
+
+    File.write!(path, rules)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    item = create(ctx, {:user, "carla"}, %{title: "Ordinary routing size failure"})
+    first = routing_wake_id(ctx.db, item.id)
+    wake = Wakes.get(ctx.db, first)
+
+    DB.query(ctx.db, "UPDATE sessions SET harness='codex' WHERE sessionKey=?1", [wake.session_key])
+
+    assert byte_size(wake.prompt) == 1_100_000
+    _ = NoticeBatcher.recover(ctx.db, wake.due_at + 1000)
+    assert Wakes.get(ctx.db, first).state == "canceled"
+    for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
+    assert routing_wake_id(ctx.db, item.id) == nil
+    assert item_wake_count(ctx.db, item.id) == 0
+
+    assert {:ok, [["canceled"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status FROM row_reaction_actions WHERE json_extract(result,'$.wake_id')=?1",
+               [first]
+             )
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM wake_retry_attempts WHERE predecessorWakeId=?1",
+               [first]
+             )
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM lifecycle_events WHERE kind='notice_source_submission_too_large' AND subject=?1",
+               [first]
+             )
+  end
+
+  test "oversized rendered slate becomes one paced compact retry without an owner miss", ctx do
+    Application.delete_env(:tightbeam, :work_item_followthrough_enabled)
+    rules_path = Path.join(ctx.law_base, "identity/rules/row-reaction-work-items.toml")
+    oversized = String.duplicate("x", 1_100_000)
+    rules = File.read!(rules_path)
+
+    rules =
+      Regex.replace(
+        ~r/prompt = .*?, replace_wake_id =/,
+        rules,
+        fn _ -> "prompt = \"#{oversized}\", replace_wake_id =" end
+      )
+
+    File.write!(rules_path, rules)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    DB.query(ctx.db, "UPDATE sessions SET harness='codex' WHERE sessionKey='holder'", [])
+    {item, coverage} = followthrough_item(ctx)
+    assert Wakes.get(ctx.db, coverage).prompt =~ "Open a card, record a wait"
+    # Coverage events have a substrate prompt. Actual delivery rearms the
+    # ordinary slate using the elected rule's oversized rendered prompt.
+    finish_notice(ctx, coverage)
+    first = slate_wake_id(ctx.db, item.id)
+    assert first != coverage
+    assert byte_size(Wakes.get(ctx.db, first).prompt) == 1_100_000
+    at = System.system_time(:millisecond)
+    _ = NoticeBatcher.recover(ctx.db, Wakes.get(ctx.db, first).due_at + 1000)
+    retry = slate_wake_id(ctx.db, item.id)
+    assert retry != first
+    assert Wakes.get(ctx.db, first).state == "canceled"
+    compact = Wakes.get(ctx.db, retry)
+    assert compact.due_at >= at + 30_000
+    assert compact.prompt =~ item.id
+    assert compact.prompt =~ "exceeded the delivery limit"
+    assert byte_size(compact.prompt) < 1000
+    for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
+    assert Wakes.get(ctx.db, retry).prompt == compact.prompt
+    assert item_wake_count(ctx.db, item.id) == 1
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM lifecycle_events WHERE kind='notice_source_submission_too_large' AND subject=?1",
+               [first]
+             )
+
+    _ = NoticeBatcher.recover(ctx.db, compact.due_at + 1000)
+    assert [%{delivery_wake_id: carrier}] = NoticeBatcher.source_refs(ctx.db, retry)
+    {:ok, turn} = Ledger.claim_next(ctx.db, "holder", "compact-retry")
+    assert turn.wake_id == carrier
+    assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    assert :ok = Wakes.reconcile_turn_delivered_sources(ctx.db, turn.seq)
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  @tag persistent_db: true
+  test "database restart retains the episode and single pending follow-up", ctx do
+    enable_followthrough()
+    {item, first} = followthrough_item(ctx)
+    finish_notice(ctx, first)
+    pending = slate_wake_id(ctx.db, item.id)
+    stop_supervised!(DB)
+    start_supervised!({DB, ctx.db_opts})
+    :ok = Tightbeam.Schema.ensure_all(ctx.db)
+    :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert slate_wake_id(ctx.db, item.id) == pending
+    assert item_wake_count(ctx.db, item.id) == 1
+    finish_notice(ctx, pending)
+
+    {:ok, [[encoded]]} =
+      DB.query(
+        ctx.db,
+        "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1 ORDER BY admittedAt DESC,rowid DESC LIMIT 1",
+        [item.id]
+      )
+
+    assert JSON.decode!(encoded)["sourceAfter"]["followThrough"]["misses"] == 2
+    assert item_wake_count(ctx.db, item.id) == 1
+  end
+
+  defp enable_followthrough do
+    prior = Application.get_env(:tightbeam, :work_item_followthrough_enabled)
+    Application.put_env(:tightbeam, :work_item_followthrough_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(prior),
+        do: Application.delete_env(:tightbeam, :work_item_followthrough_enabled),
+        else: Application.put_env(:tightbeam, :work_item_followthrough_enabled, prior)
+    end)
+  end
+
+  defp followthrough_item(ctx) do
+    item = create(ctx, {:user, "carla"}, %{title: "Owner follow-through"})
+    update(ctx, item.id, %{delivery_owner_session_key: "holder"})
+    {:ok, assignment} = disp_assign(ctx, {:user, "carla"}, "holder", "work", item.id)
+    complete(ctx, "holder", assignment.id)
+    finish_delivery_queue(ctx.db, "holder")
+    {item, slate_wake_id(ctx.db, item.id)}
+  end
+
+  defp start_notice(ctx, wake_id) do
+    wake = Wakes.get(ctx.db, wake_id)
+
+    {:ok, seq} =
+      Ledger.enqueue(ctx.db, %{
+        session_key: wake.session_key,
+        message_id: "s_notice_#{System.unique_integer([:positive])}",
+        origin: "process:tightbeam",
+        prompt: wake.prompt,
+        wake_id: wake_id
+      })
+
+    {:ok, _} =
+      DB.query(ctx.db, "UPDATE wakes SET state='fired',deliveredTurnSeq=?2 WHERE wakeId=?1", [
+        wake_id,
+        seq
+      ])
+
+    :ok = WorkItems.reconcile_delivered_brackets(ctx.db, wake.session_key, wake_id)
+    {:ok, turn} = Ledger.claim_next(ctx.db, wake.session_key, "follow-through-test")
+    assert turn.seq == seq
+    turn
+  end
+
+  defp finish_notice(ctx, wake_id) do
+    turn = start_notice(ctx, wake_id)
+    assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
   end
 
   test "item waits default off refuses commands without storing wakes or links", ctx do
@@ -654,6 +1391,843 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert routing_wake_id(ctx.db, item.id) == id
     assert item_wake_count(ctx.db, item.id) == 1
     assert Wakes.get(ctx.db, id).state == "pending"
+  end
+
+  test "an elected reopen reaction records an assignment action before its command runs", ctx do
+    refute Tightbeam.FeatureFlags.subtree_rules?()
+    refute Tightbeam.FeatureFlags.follow_up_data_rows?()
+    refute Tightbeam.FeatureFlags.row_reaction_assign_writer?()
+
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_assign_writer) end)
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    item = create(ctx, {:user, "carla"}, %{title: "Reopen assignment action"})
+
+    assert %{deliveryOwnerSessionKey: "holder"} =
+             update(ctx, item.id, %{delivery_owner_session_key: "holder"})
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, item.id, %{reason: "waiting"})
+
+    # No source operation creates an assignment until a rule is explicitly elected.
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, item.id)
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+
+    Roles.create!(ctx.db, "reopen-handler", "carla", "holder")
+
+    rule_path = Path.join(ctx.law_base, "identity/rules/reopen-assign.toml")
+
+    rule_source = """
+    [[reaction]]
+    name = "reopen-assign"
+    family = "reopen-assignment"
+    archetypes = ["*"]
+    events = ["work_item_observation"]
+    when = { op = "and", args = [{ op = "eq", args = [{ ref = "event.operation" }, "reopened"] }, { op = "eq", args = [{ ref = "event.before.sourceRow.state" }, "iceboxed"] }, { op = "eq", args = [{ ref = "event.sourceAfter.state" }, "open"] }] }
+
+    [[reaction.effects]]
+    slot = "assignment"
+    kind = "assign"
+    when = true
+    value = { target_role = "reopen-handler", session_key = "holder", work_item_id = { ref = "event.workItemId" }, subject = "Resume this item" }
+    """
+
+    File.write!(rule_path, rule_source)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    :ok = Tightbeam.FilingRemedy.install_handlers(ctx.db, ctx.handlers)
+    worker = :persistent_term.get({Tightbeam.Recognition, GenServer.whereis(ctx.db)}, nil)
+    if worker, do: :ok = :sys.suspend(worker)
+    on_exit(fn -> if worker && Process.alive?(worker), do: :sys.resume(worker) end)
+
+    # The compatible reader loads this rule while the writer is off.
+    off_item = create(ctx, {:user, "carla"}, %{title: "Writer disabled"})
+    update(ctx, off_item.id, %{delivery_owner_session_key: "holder"})
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, off_item.id, %{reason: "waiting"})
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, off_item.id)
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_actions WHERE family='reopen-assignment'"
+             )
+
+    Application.put_env(:tightbeam, :row_reaction_assign_writer, true)
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, item.id, %{reason: "again"})
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, item.id)
+
+    assert {:ok, [[action_id, "pending", plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,status,plan FROM row_reaction_actions WHERE family='reopen-assignment'"
+             )
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.kind')='work_item_state_change'",
+               [item.id]
+             )
+
+    assert JSON.decode!(plan)["kind"] == "assign"
+
+    assert {:ok, [[^action_id, 2]]} =
+             DB.query(ctx.db, "SELECT id,version FROM pending_recognition WHERE id=?1", [
+               action_id
+             ])
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+
+    facts = %{
+      "actionId" => action_id,
+      "org" => "carla",
+      "eventId" => JSON.decode!(plan)["source_event_id"]
+    }
+
+    # A compatible rollback reader keeps elected work and ordinary commands
+    # working while its new-action writer is disabled.
+    Application.put_env(:tightbeam, :row_reaction_assign_writer, false)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["pending"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [action_id])
+
+    assert {:ok, [[2, 0]]} =
+             DB.query(ctx.db, "SELECT version,flagged FROM pending_recognition WHERE id=?1", [
+               action_id
+             ])
+
+    ordinary_item = create(ctx, {:user, "carla"}, %{title: "Ordinary command under reader"})
+
+    assert {:ok, %{id: _}} =
+             disp_assign(ctx, {:user, "carla"}, "holder", "ordinary", ordinary_item.id)
+
+    Application.put_env(:tightbeam, :row_reaction_assign_writer, true)
+
+    File.write!(rule_path, String.replace(rule_source, "Resume this item", "Changed subject"))
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+
+    assert_raise RuntimeError, ~r/reaction assignment action failed/, fn ->
+      Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
+    end
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+
+    assert {:ok, [["pending", stale_error]]} =
+             DB.query(ctx.db, "SELECT status,lastError FROM row_reaction_actions WHERE id=?1", [
+               action_id
+             ])
+
+    assert stale_error =~ "reaction_action_stale"
+
+    File.write!(rule_path, rule_source)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    assert :ok = Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
+
+    assert {:ok, [[assignment_id, "holder", "Resume this item"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,holderKey,subject FROM assignments WHERE workItemId=?1",
+               [
+                 item.id
+               ]
+             )
+
+    assert {:ok, [["accepted", result]]} =
+             DB.query(ctx.db, "SELECT status,result FROM row_reaction_actions WHERE id=?1", [
+               action_id
+             ])
+
+    assert JSON.decode!(result)["assignment_id"] == assignment_id
+    assert :ok = Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+
+    # Simulate a worker stopping after the command commits but before it
+    # settles the action. Recovery must read back the original accepted ID.
+    retry_item = create(ctx, {:user, "carla"}, %{title: "Reopen assignment retry"})
+    update(ctx, retry_item.id, %{delivery_owner_session_key: "holder"})
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, retry_item.id, %{
+               reason: "waiting"
+             })
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, retry_item.id)
+
+    assert {:ok, [[retry_action_id, retry_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,plan FROM row_reaction_actions WHERE family='reopen-assignment' AND json_extract(plan,'$.value.work_item_id')=?1",
+               [retry_item.id]
+             )
+
+    {:ok, call} =
+      RailRemedy.assign_action_call(
+        ctx.db,
+        "reopen-assign",
+        "carla",
+        "reopen-handler",
+        %{subject: "Resume this item", work_item: retry_item.id},
+        retry_action_id
+      )
+
+    assert {:ok, %{id: original_id}} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
+    :ok = Roles.bind(ctx.db, "reopen-handler", "dsession")
+    File.rm!(rule_path)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+
+    :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["accepted", recovered_result]]} =
+             DB.query(ctx.db, "SELECT status,result FROM row_reaction_actions WHERE id=?1", [
+               retry_action_id
+             ])
+
+    assert JSON.decode!(recovered_result)["assignment_id"] == original_id
+
+    assert :ok =
+             Tightbeam.RowReactions.Assign.run(ctx.db, retry_action_id, 1, %{
+               "actionId" => retry_action_id,
+               "org" => "carla",
+               "eventId" => JSON.decode!(retry_plan)["source_event_id"]
+             })
+
+    File.write!(rule_path, rule_source)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    :ok = Roles.bind(ctx.db, "reopen-handler", "holder")
+
+    assert {:ok, [["accepted", retry_result]]} =
+             DB.query(ctx.db, "SELECT status,result FROM row_reaction_actions WHERE id=?1", [
+               retry_action_id
+             ])
+
+    assert JSON.decode!(retry_result)["assignment_id"] == original_id
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [
+               retry_item.id
+             ])
+
+    assert is_pid(worker)
+    :ok = :sys.resume(worker)
+    worker_item = create(ctx, {:user, "carla"}, %{title: "Worker reopen action"})
+    update(ctx, worker_item.id, %{delivery_owner_session_key: "holder"})
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, worker_item.id, %{
+               reason: "waiting"
+             })
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, worker_item.id)
+    assert [[_, "holder"]] = await_item_assignments(ctx.db, worker_item.id)
+    :ok = :sys.suspend(worker)
+
+    canceled_item = create(ctx, {:user, "carla"}, %{title: "Withdrawn reopen action"})
+    update(ctx, canceled_item.id, %{delivery_owner_session_key: "holder"})
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, canceled_item.id, %{
+               reason: "waiting"
+             })
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, canceled_item.id)
+
+    assert {:ok, [[canceled_action_id, canceled_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,plan FROM row_reaction_actions WHERE family='reopen-assignment' AND json_extract(plan,'$.value.work_item_id')=?1",
+               [canceled_item.id]
+             )
+
+    :ok = Roles.bind(ctx.db, "reopen-handler", "dsession")
+
+    assert_raise RuntimeError, ~r/reaction assignment action failed/, fn ->
+      Tightbeam.RowReactions.Assign.run(ctx.db, canceled_action_id, 1, %{
+        "actionId" => canceled_action_id,
+        "org" => "carla",
+        "eventId" => JSON.decode!(canceled_plan)["source_event_id"]
+      })
+    end
+
+    assert {:ok, [["pending", 1, error]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,attempts,lastError FROM row_reaction_actions WHERE id=?1",
+               [
+                 canceled_action_id
+               ]
+             )
+
+    assert error =~ "target_unavailable"
+    assert WorkItems.state_for(ctx.db, canceled_item.id) == "open"
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "UPDATE pending_recognition SET attempts=5,flagged=1 WHERE id=?1",
+               [canceled_action_id]
+             )
+
+    :ok = Roles.bind(ctx.db, "reopen-handler", "holder")
+
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [[5, 0]]} =
+             DB.query(ctx.db, "SELECT attempts,flagged FROM pending_recognition WHERE id=?1", [
+               canceled_action_id
+             ])
+
+    :ok = :sys.resume(worker)
+    assert [[_, "holder"]] = await_item_assignments(ctx.db, canceled_item.id)
+    :ok = :sys.suspend(worker)
+
+    assert {:ok, [["accepted", ^error]]} =
+             DB.query(ctx.db, "SELECT status,lastError FROM row_reaction_actions WHERE id=?1", [
+               canceled_action_id
+             ])
+
+    withdrawn_item = create(ctx, {:user, "carla"}, %{title: "Withdrawn pending action"})
+    update(ctx, withdrawn_item.id, %{delivery_owner_session_key: "holder"})
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, withdrawn_item.id, %{
+               reason: "waiting"
+             })
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, withdrawn_item.id)
+
+    assert {:ok, [[withdrawn_action_id, withdrawn_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,plan FROM row_reaction_actions WHERE family='reopen-assignment' AND json_extract(plan,'$.value.work_item_id')=?1",
+               [withdrawn_item.id]
+             )
+
+    File.rm!(rule_path)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["canceled"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [
+               withdrawn_action_id
+             ])
+
+    assert :ok =
+             Tightbeam.RowReactions.Assign.run(ctx.db, withdrawn_action_id, 1, %{
+               "actionId" => withdrawn_action_id,
+               "org" => "carla",
+               "eventId" => JSON.decode!(withdrawn_plan)["source_event_id"]
+             })
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [
+               withdrawn_item.id
+             ])
+  end
+
+  test "assignment claim checks the computed target and its current role inside the command",
+       ctx do
+    previous_scope = Application.get_env(:tightbeam, :subtree_rules)
+    Application.put_env(:tightbeam, :subtree_rules, true)
+    Application.put_env(:tightbeam, :row_reaction_assign_writer, true)
+
+    on_exit(fn ->
+      if is_nil(previous_scope),
+        do: Application.delete_env(:tightbeam, :subtree_rules),
+        else: Application.put_env(:tightbeam, :subtree_rules, previous_scope)
+
+      Application.delete_env(:tightbeam, :row_reaction_assign_writer)
+    end)
+
+    session(ctx.db, "outside-branch", "carla")
+    Roles.create!(ctx.db, "source-root", "carla", "holder")
+    Roles.create!(ctx.db, "reopen-handler", "carla", "holder")
+
+    source = create(ctx, {:user, "carla"}, %{title: "Reopen in source scope"})
+    target = create(ctx, {:user, "carla"}, %{title: "Computed target"})
+    update(ctx, source.id, %{delivery_owner_session_key: "holder"})
+    update(ctx, target.id, %{delivery_owner_session_key: "outside-branch"})
+
+    rule_path = Path.join(ctx.law_base, "identity/rules/reopen-scoped-assign.toml")
+
+    File.write!(rule_path, """
+    [[reaction]]
+    name = "reopen-scoped-assign"
+    family = "scoped-reopen-assignment"
+    archetypes = ["*"]
+    scope = { subtree_of = "role:source-root" }
+    events = ["work_item_observation"]
+    when = { op = "and", args = [{ op = "eq", args = [{ ref = "event.operation" }, "reopened"] }, { op = "eq", args = [{ ref = "event.before.sourceRow.state" }, "iceboxed"] }] }
+
+    [[reaction.effects]]
+    slot = "assignment"
+    kind = "assign"
+    when = true
+    value = { target_role = "reopen-handler", session_key = "holder", work_item_id = "#{target.id}", subject = "Scoped assignment" }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    :ok = Tightbeam.FilingRemedy.install_handlers(ctx.db, ctx.handlers)
+    worker = :persistent_term.get({Tightbeam.Recognition, GenServer.whereis(ctx.db)}, nil)
+    if worker, do: :ok = :sys.suspend(worker)
+    on_exit(fn -> if worker && Process.alive?(worker), do: :sys.resume(worker) end)
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, source.id, %{reason: "wait"})
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, source.id)
+
+    assert {:ok, [[action_id, plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,plan FROM row_reaction_actions WHERE family='scoped-reopen-assignment'"
+             )
+
+    assert JSON.decode!(plan)["scope_role"] == "source-root"
+
+    facts = %{
+      "actionId" => action_id,
+      "org" => "carla",
+      "eventId" => JSON.decode!(plan)["source_event_id"]
+    }
+
+    assert_raise RuntimeError, ~r/reaction assignment action failed/, fn ->
+      Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
+    end
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [target.id])
+
+    # A pre-dispatch read succeeds, then the role moves before the ordinary
+    # assignment transaction reaches its insert. Its internal callback refuses.
+    update(ctx, target.id, %{delivery_owner_session_key: "holder"})
+
+    {:ok, call} =
+      RailRemedy.assign_action_call(
+        ctx.db,
+        "reopen-scoped-assign",
+        "carla",
+        "reopen-handler",
+        %{subject: "Scoped assignment", work_item: target.id},
+        action_id
+      )
+
+    {:ok, action} = DB.transaction(ctx.db, &Tightbeam.RowReactions.Store.action(&1, action_id))
+
+    call =
+      Map.put(call, :on_work_item_interlock, fn txn ->
+        case Tightbeam.RowReactions.claim_assignment_in_txn(txn, action) do
+          :ok ->
+            :ok
+
+          {:error, reason} ->
+            throw(
+              {:delivery_owner_error, %{code: Atom.to_string(reason), message: inspect(reason)}}
+            )
+        end
+      end)
+
+    update(ctx, target.id, %{delivery_owner_session_key: "outside-branch"})
+    refute match?({:ok, _}, Dispatch.dispatch(ctx.db, ctx.handlers, call))
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [target.id])
+
+    update(ctx, target.id, %{delivery_owner_session_key: "holder"})
+    :ok = Roles.bind(ctx.db, "reopen-handler", "outside-branch")
+    refute match?({:ok, _}, Dispatch.dispatch(ctx.db, ctx.handlers, call))
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [target.id])
+
+    :ok = Roles.bind(ctx.db, "reopen-handler", "holder")
+    assert :ok = Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [target.id])
+  end
+
+  test "a pending notice cannot turn into an assignment when its rule changes", ctx do
+    Application.put_env(:tightbeam, :row_reaction_assign_writer, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_assign_writer) end)
+
+    Roles.create!(ctx.db, "reopen-handler", "carla", "holder")
+    item = create(ctx, {:user, "carla"}, %{title: "Notice remains notice"})
+    update(ctx, item.id, %{delivery_owner_session_key: "holder"})
+    rule_path = Path.join(ctx.law_base, "identity/rules/reopen-kind-change.toml")
+
+    header = """
+    [[reaction]]
+    name = "reopen-kind-change"
+    family = "reopen-kind-change"
+    archetypes = ["*"]
+    events = ["work_item_observation"]
+    when = { op = "eq", args = [{ ref = "event.operation" }, "reopened"] }
+
+    [[reaction.effects]]
+    slot = "same-slot"
+    when = true
+    """
+
+    File.write!(
+      rule_path,
+      header <>
+        """
+        kind = "notice"
+        value = { wake_id = "w_kind_change", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "notice", due_at = 4102444800000, on_unavailable = "schedule" }
+        """
+    )
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    :ok = Tightbeam.FilingRemedy.install_handlers(ctx.db, ctx.handlers)
+    worker = :persistent_term.get({Tightbeam.Recognition, GenServer.whereis(ctx.db)}, nil)
+    if worker, do: :ok = :sys.suspend(worker)
+    on_exit(fn -> if worker && Process.alive?(worker), do: :sys.resume(worker) end)
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, item.id, %{reason: "wait"})
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, item.id)
+
+    assert {:ok, [[action_id, "pending"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,status FROM row_reaction_actions WHERE family='reopen-kind-change'"
+             )
+
+    File.write!(
+      rule_path,
+      header <>
+        """
+        kind = "assign"
+        value = { target_role = "reopen-handler", session_key = "holder", work_item_id = "#{item.id}", subject = "Never retroactive" }
+        """
+    )
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["canceled", plan]]} =
+             DB.query(ctx.db, "SELECT status,plan FROM row_reaction_actions WHERE id=?1", [
+               action_id
+             ])
+
+    assert JSON.decode!(plan)["kind"] == "notice"
+    assert Wakes.get(ctx.db, "w_kind_change").state == "canceled"
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, item.id, %{reason: "again"})
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, item.id)
+
+    assert {:ok, [[new_action_id, "pending", new_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,status,plan FROM row_reaction_actions WHERE family='reopen-kind-change' AND id!=?1",
+               [action_id]
+             )
+
+    assert JSON.decode!(new_plan)["kind"] == "assign"
+
+    assert :ok =
+             Tightbeam.RowReactions.Assign.run(ctx.db, new_action_id, 1, %{
+               "actionId" => new_action_id,
+               "org" => "carla",
+               "eventId" => JSON.decode!(new_plan)["source_event_id"]
+             })
+
+    assert {:ok, [["accepted"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [
+               new_action_id
+             ])
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+  end
+
+  test "a delivery-owner handoff evaluates the frozen recipient's audience in both directions",
+       ctx do
+    previous_scope = Application.get_env(:tightbeam, :subtree_rules)
+    Application.put_env(:tightbeam, :subtree_rules, true)
+    Application.put_env(:tightbeam, :row_reaction_assign_writer, true)
+
+    on_exit(fn ->
+      if is_nil(previous_scope),
+        do: Application.delete_env(:tightbeam, :subtree_rules),
+        else: Application.put_env(:tightbeam, :subtree_rules, previous_scope)
+
+      Application.delete_env(:tightbeam, :row_reaction_assign_writer)
+    end)
+
+    session(ctx.db, "new-delivery-owner", "carla")
+    Roles.create!(ctx.db, "reopen-handler", "carla", "holder")
+    Roles.create!(ctx.db, "audience:assign", "carla", "holder")
+    item = create(ctx, {:user, "carla"}, %{title: "Frozen recipient audience"})
+    update(ctx, item.id, %{delivery_owner_session_key: "holder"})
+    rule_path = Path.join(ctx.law_base, "identity/rules/reopen-audience-assign.toml")
+
+    File.write!(rule_path, """
+    [[reaction]]
+    name = "reopen-audience-assign"
+    family = "reopen-audience-assign"
+    archetypes = ["other-agent"]
+    roles = ["audience:*"]
+    events = ["work_item_observation"]
+    when = { op = "and", args = [{ op = "eq", args = [{ ref = "event.operation" }, "reopened"] }, { op = "eq", args = [{ ref = "event.before.sourceRow.state" }, "iceboxed"] }] }
+
+    [[reaction.effects]]
+    slot = "assignment"
+    kind = "assign"
+    when = true
+    value = { target_role = "reopen-handler", session_key = { ref = "facts.people.delivery_owner.session_key" }, work_item_id = { ref = "event.workItemId" }, subject = "Audience bound assignment" }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    :ok = Tightbeam.FilingRemedy.install_handlers(ctx.db, ctx.handlers)
+    worker = :persistent_term.get({Tightbeam.Recognition, GenServer.whereis(ctx.db)}, nil)
+    if worker, do: :ok = :sys.suspend(worker)
+    on_exit(fn -> if worker && Process.alive?(worker), do: :sys.resume(worker) end)
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, item.id, %{reason: "wait"})
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, item.id)
+
+    assert {:ok, [[action_id, plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,plan FROM row_reaction_actions WHERE family='reopen-audience-assign'"
+             )
+
+    assert JSON.decode!(plan)["value"]["session_key"] == "holder"
+    assert :ok = Roles.bind(ctx.db, "audience:assign", "new-delivery-owner")
+    update(ctx, item.id, %{delivery_owner_session_key: "new-delivery-owner"})
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["canceled"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [action_id])
+
+    facts = %{
+      "actionId" => action_id,
+      "org" => "carla",
+      "eventId" => JSON.decode!(plan)["source_event_id"]
+    }
+
+    assert :ok = Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, facts)
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+
+    :ok = Roles.bind(ctx.db, "audience:assign", "holder")
+
+    # The inverse handoff changes the live expression to an ineligible new
+    # owner. Recovery must keep the originally elected holder's action.
+    inverse = create(ctx, {:user, "carla"}, %{title: "Eligible frozen recipient"})
+    update(ctx, inverse.id, %{delivery_owner_session_key: "holder"})
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, inverse.id, %{reason: "wait"})
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, inverse.id)
+
+    assert {:ok, [[inverse_action_id, inverse_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,plan FROM row_reaction_actions WHERE family='reopen-audience-assign' AND json_extract(plan,'$.value.work_item_id')=?1",
+               [inverse.id]
+             )
+
+    update(ctx, inverse.id, %{delivery_owner_session_key: "new-delivery-owner"})
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["pending"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [
+               inverse_action_id
+             ])
+
+    assert :ok =
+             Tightbeam.RowReactions.Assign.run(ctx.db, inverse_action_id, 1, %{
+               "actionId" => inverse_action_id,
+               "org" => "carla",
+               "eventId" => JSON.decode!(inverse_plan)["source_event_id"]
+             })
+
+    assert {:ok, [["holder"]]} =
+             DB.query(ctx.db, "SELECT holderKey FROM assignments WHERE workItemId=?1", [
+               inverse.id
+             ])
+
+    # This revision elects a map initially, then a scalar after handoff.
+    # The scalar must not erase the audience check for the frozen holder.
+    File.write!(rule_path, """
+    [[reaction]]
+    name = "reopen-audience-assign"
+    family = "reopen-audience-assign"
+    archetypes = ["other-agent"]
+    roles = ["audience:*"]
+    events = ["work_item_observation"]
+    when = { op = "and", args = [{ op = "eq", args = [{ ref = "event.operation" }, "reopened"] }, { op = "eq", args = [{ ref = "event.before.sourceRow.state" }, "iceboxed"] }] }
+
+    [[reaction.effects]]
+    slot = "assignment"
+    kind = "assign"
+    when = true
+    value = { op = "if", args = [{ op = "eq", args = [{ ref = "facts.people.delivery_owner.session_key" }, "holder"] }, { target_role = "reopen-handler", session_key = "holder", work_item_id = { ref = "event.workItemId" }, subject = "Conditional audience" }, "scalar"] }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    scalar_item = create(ctx, {:user, "carla"}, %{title: "Conditional frozen recipient"})
+    update(ctx, scalar_item.id, %{delivery_owner_session_key: "holder"})
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, scalar_item.id, %{
+               reason: "wait"
+             })
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, scalar_item.id)
+
+    assert {:ok, [[scalar_action_id, scalar_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,plan FROM row_reaction_actions WHERE family='reopen-audience-assign' AND json_extract(plan,'$.value.work_item_id')=?1",
+               [scalar_item.id]
+             )
+
+    assert JSON.decode!(scalar_plan)["value"]["session_key"] == "holder"
+    update(ctx, scalar_item.id, %{delivery_owner_session_key: "new-delivery-owner"})
+    assert :ok = Roles.bind(ctx.db, "audience:assign", "new-delivery-owner")
+
+    # The role change leaves a window before recovery. The ordinary assignment
+    # transaction must reject the now-ineligible frozen holder in that window.
+    assert {:ok, [["pending"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [
+               scalar_action_id
+             ])
+
+    scalar_facts = %{
+      "actionId" => scalar_action_id,
+      "org" => "carla",
+      "eventId" => JSON.decode!(scalar_plan)["source_event_id"]
+    }
+
+    assert_raise RuntimeError, ~r/reaction_action_stale/, fn ->
+      Tightbeam.RowReactions.Assign.run(ctx.db, scalar_action_id, 1, scalar_facts)
+    end
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [
+               scalar_item.id
+             ])
+
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["canceled"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [
+               scalar_action_id
+             ])
+
+    assert :ok = Tightbeam.RowReactions.Assign.run(ctx.db, scalar_action_id, 1, scalar_facts)
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [
+               scalar_item.id
+             ])
+  end
+
+  test "notice-to-cancellation edits keep their selected target with the assignment writer off",
+       ctx do
+    refute Tightbeam.FeatureFlags.row_reaction_assign_writer?()
+    item = create(ctx, {:user, "carla"}, %{title: "Notice cancellation edit"})
+    update(ctx, item.id, %{delivery_owner_session_key: "holder"})
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: "w_requested_cancel",
+      session_key: "holder",
+      owner_user_id: "carla",
+      origin: "process:tightbeam",
+      prompt: "requested cancellation target",
+      due_at: 4_102_444_800_000,
+      sender_scheduled: true
+    })
+
+    rule_path = Path.join(ctx.law_base, "identity/rules/reopen-cancel-edit.toml")
+
+    header = """
+    [[reaction]]
+    name = "reopen-cancel-edit"
+    family = "reopen-cancel-edit"
+    archetypes = ["*"]
+    events = ["work_item_observation"]
+    when = { op = "eq", args = [{ ref = "event.operation" }, "reopened"] }
+
+    [[reaction.effects]]
+    slot = "same-slot"
+    when = true
+    """
+
+    File.write!(
+      rule_path,
+      header <>
+        """
+        kind = "notice"
+        value = { wake_id = "w_original_notice", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "original notice", due_at = 4102444800000, on_unavailable = "schedule" }
+        """
+    )
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, item.id, %{reason: "wait"})
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, item.id)
+
+    assert {:ok, [[action_id, "pending"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,status FROM row_reaction_actions WHERE family='reopen-cancel-edit'"
+             )
+
+    assert Wakes.get(ctx.db, "w_original_notice").state == "pending"
+    assert Wakes.get(ctx.db, "w_requested_cancel").state == "pending"
+
+    File.write!(
+      rule_path,
+      header <>
+        """
+        kind = "cancel_notice"
+        value = { wake_id = "w_requested_cancel" }
+        """
+    )
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["accepted", result]]} =
+             DB.query(ctx.db, "SELECT status,result FROM row_reaction_actions WHERE id=?1", [
+               action_id
+             ])
+
+    assert JSON.decode!(result)["canceled_wake_id"] == "w_requested_cancel"
+    assert Wakes.get(ctx.db, "w_requested_cancel").state == "canceled"
+    assert Wakes.get(ctx.db, "w_original_notice").state == "pending"
   end
 
   test "changed withdrawal preserves explicit icebox and reopen for routing and slate populations",
@@ -1782,7 +3356,8 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   for resolution <- [:release, :withdraw, :fallback] do
     @resolution resolution
-    test "handoff card inherits only its own item wait until #{@resolution}", ctx do
+    test "a user-filed item wait follows handoff without silencing either agent until #{@resolution}",
+         ctx do
       item = create(ctx, {:user, "carla"}, %{title: "Handoff during a wait"})
       session(ctx.db, "new-owner", "carla")
       upstream = create(ctx, {:user, "carla"}, %{title: "Dependency"})
@@ -1813,8 +3388,9 @@ defmodule Tightbeam.WorkItemBracketsTest do
                  ]
                )
 
-      # Hold only the brief out of the eligibility window so it cannot mask the
-      # inherited wait. The wait itself still goes through the real commands.
+      # Keep the incoming brief pending. It was created by another principal;
+      # the new agent policy suppresses only wakes the holder created.
+      # The work-item wait still goes through the real commands.
       assert {:ok, _} =
                DB.query(ctx.db, "UPDATE wakes SET dueAt=?2 WHERE assignmentId=?1", [
                  card,
@@ -1824,7 +3400,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
       {:ok, separate} = disp_assign(ctx, {:user, "carla"}, "holder", "Separate work", item.id)
       assert Wakes.get(ctx.db, wait.wakeId).session_key == "new-owner"
       assert get(ctx, item.id).wait.active
-      refute Tightbeam.HolderProd.evidence(ctx.db, card, "new-owner")
+      assert Tightbeam.HolderProd.evidence(ctx.db, card, "new-owner")
       assert Tightbeam.HolderProd.evidence(ctx.db, separate.id, "holder")
       assert slate_wake_id(ctx.db, item.id) == nil
 
@@ -1985,6 +3561,58 @@ defmodule Tightbeam.WorkItemBracketsTest do
              handler.(work_item_call("work-item-wait", {:user, "carla"}, params))
 
     assert get(ctx, item.id).wait.active
+  end
+
+  test "a compact item dependency keeps its trigger and settles with compact writes off", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Waiting for an assignment"})
+    upstream = create(ctx, {:user, "carla"}, %{title: "Upstream work"})
+    {:ok, resolver} = disp_assign(ctx, {:user, "carla"}, "holder", "Dependency", upstream.id)
+    sentinel = Wakes.no_deadline()
+    Application.put_env(:tightbeam, :compact_wake_writes, true)
+
+    assert %{wait: %{active: true, wakeId: wake_id}} =
+             record_item_wait(ctx, item.id, %{assignment_id: resolver.id})
+
+    assert {:ok, [[^sentinel, nil, "dependency", "assignment", resolver_id]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT w.dueAt,w.waitMode,t.waitMode,t.resolverKind,t.resolverId
+               FROM wakes w JOIN wake_triggers t USING(wakeId) WHERE w.wakeId=?1
+               """,
+               [wake_id]
+             )
+
+    assert resolver_id == resolver.id
+    Application.put_env(:tightbeam, :compact_wake_writes, false)
+
+    for item_waits? <- [false, true], wait_links? <- [false, true] do
+      Application.put_env(:tightbeam, :work_item_waits_enabled, item_waits?)
+      Application.put_env(:tightbeam, :wait_links_enabled, wait_links?)
+      result = get(ctx, item.id)
+
+      if item_waits? do
+        assert %{wait: %{active: true, wakeId: ^wake_id} = wait} = result
+        assert Map.has_key?(wait, :waitOn) == wait_links?
+      else
+        refute Map.has_key?(result, :wait)
+      end
+    end
+
+    assert %{assignment: %{outcome: "completed"}} = complete(ctx, "holder", resolver.id)
+
+    assert %{wait: %{active: false, wakeId: ^wake_id, recognitionPath: "success"}} =
+             get(ctx, item.id)
+
+    assert {:ok, [[nil, "success"]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT w.recognitionPath,t.recognitionPath FROM wakes w
+               JOIN wake_triggers t USING(wakeId) WHERE w.wakeId=?1
+               """,
+               [wake_id]
+             )
   end
 
   test "invalid declarations refuse without quieting the current reminder", ctx do
@@ -2546,6 +4174,1413 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   ## Helpers ----------------------------------------------------------------
 
+  test "work-item state capture remains off by default", ctx do
+    refute Tightbeam.FeatureFlags.read(:row_reaction_work_item_state_capture)
+    item = create(ctx, {:user, "carla"}, %{title: "Uncaptured direct state"})
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, [["iceboxed"]]} =
+             DB.query(ctx.db, "SELECT state FROM work_items WHERE id=?1", [item.id])
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM sqlite_temp_master WHERE name='capture_work_item_state'"
+             )
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.source.kind')='row_capture'",
+               [item.id]
+             )
+  end
+
+  test "catalog state capture shares the existing source and sees direct writer transactions",
+       ctx do
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    direct = create(ctx, {:user, "carla"}, %{title: "Captured direct state"})
+
+    assert {:error, %RuntimeError{}} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [direct.id])
+               raise "source rollback"
+             end)
+
+    assert {:ok, [["open"]]} =
+             DB.query(ctx.db, "SELECT state FROM work_items WHERE id=?1", [direct.id])
+
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM temp.capture_work_item_state")
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.exec(txn, "SAVEPOINT captured_state")
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [direct.id])
+               Txn.exec(txn, "ROLLBACK TO captured_state")
+               Txn.exec(txn, "RELEASE captured_state")
+               :ok
+             end)
+
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM temp.capture_work_item_state")
+
+    for {from, to} <- [{"open", "open"}, {"open", "iceboxed"}, {"iceboxed", "open"}] do
+      assert {:ok, :ok} =
+               DB.transaction(ctx.db, fn txn ->
+                 Txn.q(txn, "UPDATE work_items SET state=?2 WHERE id=?1 AND state=?3", [
+                   direct.id,
+                   to,
+                   from
+                 ])
+
+                 :ok
+               end)
+    end
+
+    assert {:ok, rows} =
+             DB.query(
+               ctx.db,
+               "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.kind')='work_item_state_change' ORDER BY admittedAt,eventId",
+               [direct.id]
+             )
+
+    assert length(rows) == 2
+    events = Enum.map(rows, fn [encoded] -> JSON.decode!(encoded) end)
+    assert events |> Enum.map(& &1["id"]) |> Enum.uniq() |> length() == 2
+
+    assert MapSet.new(
+             Enum.map(events, fn event ->
+               assert event["kind"] == "work_item_state_change"
+               {get_in(event, ["before", "sourceRow", "state"]), event["after"]["state"]}
+             end)
+           ) == MapSet.new([{"open", "iceboxed"}, {"iceboxed", "open"}])
+
+    wrapped = create(ctx, {:user, "carla"}, %{title: "Captured disposition"})
+
+    assert %{ok: true} =
+             dispose(ctx, "work-item-icebox", {:user, "carla"}, wrapped.id, %{reason: "wait"})
+
+    assert %{ok: true} = dispose(ctx, "work-item-reopen", {:user, "carla"}, wrapped.id)
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.operation')='reopened'",
+               [wrapped.id]
+             )
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.kind')='work_item_state_change'",
+               [wrapped.id]
+             )
+
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM temp.capture_work_item_state")
+  end
+
+  test "one captured source keeps a failed action separate from another action", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Captured effect isolation"})
+    rule_path = Path.join(ctx.law_base, "identity/rules/captured-state-effects.toml")
+
+    File.write!(rule_path, """
+    # This legacy observer deliberately does not constrain the operation. A
+    # direct captured write must never enter its event kind.
+    [[reaction]]
+    name = "capture-legacy-broad"
+    family = "capture-legacy-broad"
+    archetypes = ["*"]
+    events = ["work_item_observation"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "cancel"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_legacy_observer_target" }
+
+    [[reaction]]
+    name = "capture-failed-cancel"
+    family = "capture-failed-cancel"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = { op = "if", args = [{ op = "eq", args = [{ ref = "facts.work_item.state" }, "open"] }, { ref = "event.after.state" }, true] }
+
+    [[reaction.effects]]
+    slot = "cancel"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_missing_capture_target" }
+
+    [[reaction]]
+    name = "capture-good-notice"
+    family = "capture-good-notice"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = { op = "eq", args = [{ ref = "event.operation" }, "state_captured"] }
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_captured_good_notice", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "captured state", due_at = 4102444800000, on_unavailable = "schedule" }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, [["iceboxed"]]} =
+             DB.query(ctx.db, "SELECT state FROM work_items WHERE id=?1", [item.id])
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_actions WHERE family='capture-legacy-broad'"
+             )
+
+    assert {:ok, [["pending", error]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError FROM row_reaction_actions WHERE family='capture-failed-cancel'"
+             )
+
+    assert error =~ "reaction output is missing"
+
+    assert {:ok, [["pending", nil, result]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError,result FROM row_reaction_actions WHERE family='capture-good-notice'"
+             )
+
+    assert JSON.decode!(result)["wake_id"] == "w_captured_good_notice"
+    assert Wakes.get(ctx.db, "w_captured_good_notice").state == "pending"
+
+    # The compatible reader can finish this elected action with its writer off.
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: "w_missing_capture_target",
+      session_key: "holder",
+      owner_user_id: "carla",
+      origin: "process:tightbeam",
+      prompt: "target now available",
+      due_at: 4_102_444_800_000,
+      sender_scheduled: true
+    })
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='open' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["pending", recheck_error]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError FROM row_reaction_actions WHERE family='capture-failed-cancel'"
+             )
+
+    assert recheck_error =~ "reaction condition must be boolean"
+    assert Wakes.get(ctx.db, "w_missing_capture_target").state == "pending"
+    assert Wakes.get(ctx.db, "w_captured_good_notice").state == "pending"
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='failed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.kind')='work_item_state_change' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    assert {:ok, [["accepted", nil]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError FROM row_reaction_actions WHERE family='capture-failed-cancel'"
+             )
+
+    assert Wakes.get(ctx.db, "w_missing_capture_target").state == "canceled"
+    assert Wakes.get(ctx.db, "w_captured_good_notice").state == "pending"
+  end
+
+  test "unmanaged state writes leave no staged occurrence for a later managed reversal", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Managed capture boundary"})
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM temp.capture_work_item_state")
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='open' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert :ok =
+             DB.execute(ctx.db, "UPDATE work_items SET state='iceboxed' WHERE id='#{item.id}'")
+
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM temp.capture_work_item_state")
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='open' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, rows} =
+             DB.query(
+               ctx.db,
+               "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.workItemId')=?1 AND json_extract(event,'$.kind')='work_item_state_change'",
+               [item.id]
+             )
+
+    assert length(rows) == 2
+
+    for [encoded] <- rows do
+      event = JSON.decode!(encoded)
+      assert get_in(event, ["before", "sourceRow", "state"]) == "iceboxed"
+      assert event["after"]["state"] == "open"
+    end
+  end
+
+  test "a captured rule evaluation failure retains its action and a healthy sibling", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Captured evaluation isolation"})
+    rule_path = Path.join(ctx.law_base, "identity/rules/captured-evaluation.toml")
+
+    rule_source = """
+    [[reaction]]
+    name = "capture-evaluation-fails"
+    family = "capture-evaluation-fails"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = { ref = "event.after.state" }
+
+    [[reaction.effects]]
+    slot = "cancel"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_capture_evaluation_target" }
+
+    [[reaction]]
+    name = "capture-evaluation-sibling"
+    family = "capture-evaluation-sibling"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_capture_evaluation_sibling", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "sibling elected", due_at = 4102444800000, on_unavailable = "schedule" }
+    """
+
+    File.write!(rule_path, rule_source)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, [["iceboxed"]]} =
+             DB.query(ctx.db, "SELECT state FROM work_items WHERE id=?1", [item.id])
+
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.kind')='work_item_state_change' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    assert {:ok, [["pending", first_error, first_attempts]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError,attempts FROM row_reaction_actions WHERE family='capture-evaluation-fails'"
+             )
+
+    assert is_binary(first_error) and first_error != ""
+    assert first_attempts >= 1
+    assert Wakes.get(ctx.db, "w_capture_evaluation_sibling").state == "pending"
+
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["pending", retry_error, retry_attempts]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError,attempts FROM row_reaction_actions WHERE family='capture-evaluation-fails'"
+             )
+
+    assert is_binary(retry_error) and retry_error != ""
+    assert retry_attempts > first_attempts
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: "w_capture_evaluation_target",
+      session_key: "holder",
+      owner_user_id: "carla",
+      origin: "process:tightbeam",
+      prompt: "capture evaluation target",
+      due_at: 4_102_444_800_000,
+      sender_scheduled: true
+    })
+
+    File.write!(
+      rule_path,
+      String.replace(rule_source, ~s(when = { ref = "event.after.state" }), "when = true")
+    )
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["canceled", first_error]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError FROM row_reaction_actions WHERE family='capture-evaluation-fails'"
+             )
+
+    assert Wakes.get(ctx.db, "w_capture_evaluation_target").state == "pending"
+    assert Wakes.get(ctx.db, "w_capture_evaluation_sibling").state == "pending"
+
+    # The replacement revision can elect its effect on a new occurrence.
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='open' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert Wakes.get(ctx.db, "w_capture_evaluation_target").state == "canceled"
+
+    assert {:ok, [[2]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_actions WHERE family='capture-evaluation-fails'"
+             )
+  end
+
+  test "captured placeholder retries only its elected revision", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Captured revision retry"})
+    rule_path = Path.join(ctx.law_base, "identity/rules/captured-retry.toml")
+
+    File.write!(rule_path, """
+    [[reaction]]
+    name = "capture-retry"
+    family = "capture-retry"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = { op = "if", args = [{ op = "eq", args = [{ ref = "facts.work_item.state" }, "iceboxed"] }, { ref = "event.after.state" }, true] }
+
+    [[reaction.effects]]
+    slot = "cancel"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_capture_retry_target" }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, [["pending", failed_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,plan FROM row_reaction_actions WHERE family='capture-retry'"
+             )
+
+    assert JSON.decode!(failed_plan)["evaluation_failed"] == true
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: "w_capture_retry_target",
+      session_key: "holder",
+      owner_user_id: "carla",
+      origin: "process:tightbeam",
+      prompt: "retry target",
+      due_at: 4_102_444_800_000,
+      sender_scheduled: true
+    })
+
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='open' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["accepted", selected_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,plan FROM row_reaction_actions WHERE family='capture-retry'"
+             )
+
+    refute JSON.decode!(selected_plan)["evaluation_failed"]
+    assert Wakes.get(ctx.db, "w_capture_retry_target").state == "canceled"
+  end
+
+  test "a selected captured notice withdraws its wake after a failed recheck", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Captured notice withdrawal"})
+    rule_path = Path.join(ctx.law_base, "identity/rules/captured-withdrawal.toml")
+
+    File.write!(rule_path, """
+    [[reaction]]
+    name = "capture-withdrawal"
+    family = "capture-withdrawal"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = { op = "if", args = [{ op = "eq", args = [{ ref = "facts.work_item.state" }, "iceboxed"] }, true, { ref = "event.after.state" }] }
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_capture_withdrawal", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "withdraw me", due_at = 4102444800000, on_unavailable = "schedule" }
+
+    [[reaction]]
+    name = "capture-withdrawal-sibling"
+    family = "capture-withdrawal-sibling"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_capture_withdrawal_sibling", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "healthy sibling", due_at = 4102444800000, on_unavailable = "schedule" }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert Wakes.get(ctx.db, "w_capture_withdrawal").state == "pending"
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='open' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["pending", failed_plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,plan FROM row_reaction_actions WHERE family='capture-withdrawal'"
+             )
+
+    refute JSON.decode!(failed_plan)["evaluation_failed"]
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE wakes SET dueAt=1 WHERE wakeId IN (?1,?2)", [
+                 "w_capture_withdrawal",
+                 "w_capture_withdrawal_sibling"
+               ])
+
+               :ok
+             end)
+
+    _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1000)
+    assert NoticeBatcher.source_refs(ctx.db, "w_capture_withdrawal") == []
+    assert Wakes.get(ctx.db, "w_capture_withdrawal").state == "pending"
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM turns WHERE wakeId=?1",
+               ["w_capture_withdrawal"]
+             )
+
+    assert [%{delivery_wake_id: sibling_carrier}] =
+             NoticeBatcher.source_refs(ctx.db, "w_capture_withdrawal_sibling")
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM turns WHERE wakeId=?1", [sibling_carrier])
+
+    assert {:ok, [["pending", failed_reason, attempts]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError,attempts FROM row_reaction_actions WHERE family='capture-withdrawal'"
+             )
+
+    assert is_binary(failed_reason) and failed_reason != ""
+    assert attempts >= 2
+    File.rm!(rule_path)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["canceled"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status FROM row_reaction_actions WHERE family='capture-withdrawal'"
+             )
+
+    assert Wakes.get(ctx.db, "w_capture_withdrawal").state == "canceled"
+  end
+
+  test "colliding captured slots hold no candidate receipt and leave another slot independent",
+       ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Captured identity collision"})
+    rule_path = Path.join(ctx.law_base, "identity/rules/captured-collision.toml")
+
+    File.write!(rule_path, """
+    [[reaction]]
+    name = "capture-collision-a"
+    family = "capture-collision"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "same"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_capture_collision_a" }
+
+    [[reaction]]
+    name = "capture-collision-b"
+    family = "capture-collision"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "same"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_capture_collision_b" }
+
+    [[reaction]]
+    name = "capture-collision-independent"
+    family = "capture-collision"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "independent"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_capture_collision_good", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "independent", due_at = 4102444800000, on_unavailable = "schedule" }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, [["iceboxed"]]} =
+             DB.query(ctx.db, "SELECT state FROM work_items WHERE id=?1", [item.id])
+
+    assert {:ok, [["held", conflict_plan, conflict_result, conflict_error]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,plan,result,lastError FROM row_reaction_actions WHERE family='capture-collision' AND slot='same'"
+             )
+
+    assert JSON.decode!(conflict_plan)["kind"] == "identity_conflict"
+    assert JSON.decode!(conflict_result) == nil
+    assert conflict_error =~ "reaction identity collision"
+
+    assert Enum.sort(JSON.decode!(conflict_plan)["candidates"]) ==
+             ["capture-collision-a", "capture-collision-b"]
+
+    assert Wakes.get(ctx.db, "w_capture_collision_good").state == "pending"
+  end
+
+  test "late slot collision cannot take an existing captured action receipt", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Captured incumbent"})
+    rule_path = Path.join(ctx.law_base, "identity/rules/captured-late-collision.toml")
+
+    incumbent = """
+    [[reaction]]
+    name = "capture-late-incumbent"
+    family = "capture-late"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "same"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_capture_late_a_missing" }
+
+    [[reaction]]
+    name = "capture-late-independent"
+    family = "capture-late"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "independent"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_capture_late_good", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "independent", due_at = 4102444800000, on_unavailable = "schedule" }
+    """
+
+    challenger = """
+    [[reaction]]
+    name = "capture-late-challenger"
+    family = "capture-late"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "same"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_capture_late_b" }
+    """
+
+    File.write!(rule_path, incumbent)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, [[action_id, "pending"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,status FROM row_reaction_actions WHERE family='capture-late' AND slot='same'"
+             )
+
+    assert Wakes.get(ctx.db, "w_capture_late_good").state == "pending"
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: "w_capture_late_b",
+      session_key: "holder",
+      owner_user_id: "carla",
+      origin: "process:tightbeam",
+      prompt: "challenger target",
+      due_at: 4_102_444_800_000,
+      sender_scheduled: true
+    })
+
+    File.write!(rule_path, incumbent <> challenger)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["pending", pending_plan]]} =
+             DB.query(ctx.db, "SELECT status,plan FROM row_reaction_actions WHERE id=?1", [
+               action_id
+             ])
+
+    assert JSON.decode!(pending_plan)["rule"] == "capture-late-incumbent"
+    assert Wakes.get(ctx.db, "w_capture_late_b").state == "pending"
+    assert Wakes.get(ctx.db, "w_capture_late_good").state == "pending"
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: "w_capture_late_a_ready",
+      session_key: "holder",
+      owner_user_id: "carla",
+      origin: "process:tightbeam",
+      prompt: "edited incumbent target",
+      due_at: 4_102_444_800_000,
+      sender_scheduled: true
+    })
+
+    File.write!(
+      rule_path,
+      String.replace(incumbent, "w_capture_late_a_missing", "w_capture_late_a_ready") <>
+        challenger
+    )
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["accepted", accepted_plan]]} =
+             DB.query(ctx.db, "SELECT status,plan FROM row_reaction_actions WHERE id=?1", [
+               action_id
+             ])
+
+    assert JSON.decode!(accepted_plan)["rule"] == "capture-late-incumbent"
+    assert Wakes.get(ctx.db, "w_capture_late_a_ready").state == "canceled"
+    assert Wakes.get(ctx.db, "w_capture_late_b").state == "pending"
+    assert Wakes.get(ctx.db, "w_capture_late_good").state == "pending"
+  end
+
+  test "a captured assignment claim ignores a failing sibling candidate", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Captured assign isolation"})
+    update(ctx, item.id, %{delivery_owner_session_key: "holder"})
+    Roles.create!(ctx.db, "capture-assignee", "carla", "holder")
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    rule_path = Path.join(ctx.law_base, "identity/rules/captured-assign-isolation.toml")
+
+    File.write!(rule_path, """
+    [[reaction]]
+    name = "capture-assign-isolation"
+    family = "capture-assign-isolation"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = { op = "eq", args = [{ ref = "event.after.state" }, "open"] }
+
+    [[reaction.effects]]
+    slot = "assignment"
+    kind = "assign"
+    when = true
+    value = { target_role = "capture-assignee", session_key = "holder", work_item_id = { ref = "event.workItemId" }, subject = "Captured assignment" }
+
+    [[reaction]]
+    name = "capture-assign-bad-sibling"
+    family = "capture-assign-bad-sibling"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = { ref = "event.after.state" }
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_capture_assign_bad_sibling" }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    :ok = Tightbeam.FilingRemedy.install_handlers(ctx.db, ctx.handlers)
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    Application.put_env(:tightbeam, :row_reaction_assign_writer, true)
+
+    on_exit(fn ->
+      Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture)
+      Application.delete_env(:tightbeam, :row_reaction_assign_writer)
+    end)
+
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+    worker = :persistent_term.get({Tightbeam.Recognition, GenServer.whereis(ctx.db)}, nil)
+    if worker, do: :ok = :sys.suspend(worker)
+    on_exit(fn -> if worker && Process.alive?(worker), do: :sys.resume(worker) end)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='open' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, [[action_id, plan]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,plan FROM row_reaction_actions WHERE family='capture-assign-isolation'"
+             )
+
+    assert :ok =
+             Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, %{
+               "actionId" => action_id,
+               "org" => "carla",
+               "eventId" => JSON.decode!(plan)["source_event_id"]
+             })
+
+    assert {:ok, [["accepted"]]} =
+             DB.query(ctx.db, "SELECT status FROM row_reaction_actions WHERE id=?1", [action_id])
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+
+    assert {:ok, [["pending", error]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError FROM row_reaction_actions WHERE family='capture-assign-bad-sibling'"
+             )
+
+    assert is_binary(error)
+  end
+
+  test "a captured assignment keeps its frozen payload through a failed recheck", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Original"})
+    session(ctx.db, "outside-branch", "carla")
+    update(ctx, item.id, %{delivery_owner_session_key: "holder"})
+    Roles.create!(ctx.db, "capture-frozen-assignee", "carla", "holder")
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    rule_path = Path.join(ctx.law_base, "identity/rules/captured-frozen.toml")
+
+    File.write!(rule_path, """
+    [[reaction]]
+    name = "capture-frozen"
+    family = "capture-frozen"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_change"]
+    when = { op = "if", args = [{ op = "eq", args = [{ ref = "facts.work_item.deliveryOwnerSessionKey" }, "outside-branch"] }, { ref = "event.after.state" }, true] }
+
+    [[reaction.effects]]
+    slot = "assignment"
+    kind = "assign"
+    when = true
+    value = { target_role = "capture-frozen-assignee", session_key = "holder", work_item_id = { ref = "event.workItemId" }, subject = { op = "if", args = [{ op = "eq", args = [{ ref = "facts.work_item.title" }, "Rebound"] }, "Changed", "Original"] } }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    Application.put_env(:tightbeam, :row_reaction_assign_writer, true)
+
+    on_exit(fn ->
+      Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture)
+      Application.delete_env(:tightbeam, :row_reaction_assign_writer)
+    end)
+
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+    worker = :persistent_term.get({Tightbeam.Recognition, GenServer.whereis(ctx.db)}, nil)
+    if worker, do: :ok = :sys.suspend(worker)
+    on_exit(fn -> if worker && Process.alive?(worker), do: :ok = :sys.resume(worker) end)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='open' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, [[action_id, frozen]]} =
+             DB.query(
+               ctx.db,
+               "SELECT id,plan FROM row_reaction_actions WHERE family='capture-frozen'"
+             )
+
+    assert JSON.decode!(frozen)["value"]["subject"] == "Original"
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+
+    :ok = Roles.bind(ctx.db, "capture-frozen-assignee", "dsession")
+
+    assert_raise RuntimeError, ~r/reaction assignment action failed/, fn ->
+      Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, %{
+        "actionId" => action_id,
+        "org" => "carla",
+        "eventId" => JSON.decode!(frozen)["source_event_id"]
+      })
+    end
+
+    assert {:ok, [["pending", refusal]]} =
+             DB.query(ctx.db, "SELECT status,lastError FROM row_reaction_actions WHERE id=?1", [
+               action_id
+             ])
+
+    assert refusal =~ "target_unavailable"
+
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE pending_recognition SET attempts=5,flagged=1 WHERE id=?1", [
+               action_id
+             ])
+
+    :ok = Roles.bind(ctx.db, "capture-frozen-assignee", "holder")
+
+    assert %{deliveryOwnerSessionKey: "outside-branch"} =
+             update(ctx, item.id, %{delivery_owner_session_key: "outside-branch"})
+
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["pending", ^frozen, error]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,plan,lastError FROM row_reaction_actions WHERE id=?1",
+               [action_id]
+             )
+
+    assert error =~ "reaction condition must be boolean"
+    assert error =~ "target_unavailable"
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT flagged FROM pending_recognition WHERE id=?1", [action_id])
+
+    update(ctx, item.id, %{delivery_owner_session_key: "holder", title: "Rebound"})
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert {:ok, [["pending", ^frozen]]} =
+             DB.query(ctx.db, "SELECT status,plan FROM row_reaction_actions WHERE id=?1", [
+               action_id
+             ])
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT flagged FROM pending_recognition WHERE id=?1", [action_id])
+
+    :ok = :sys.resume(worker)
+    assert [[assignment_id, "holder"]] = await_item_assignments(ctx.db, item.id)
+    :ok = :sys.suspend(worker)
+
+    assert {:ok, [[^assignment_id, "Original"]]} =
+             DB.query(ctx.db, "SELECT id,subject FROM assignments WHERE workItemId=?1", [item.id])
+
+    assert :ok =
+             Tightbeam.RowReactions.Assign.run(ctx.db, action_id, 1, %{
+               "actionId" => action_id,
+               "org" => "carla",
+               "eventId" => JSON.decode!(frozen)["source_event_id"]
+             })
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+  end
+
+  test "captured managed writes keep the available principal and request identity", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Captured source attribution"})
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+
+    for {context, state} <- [
+          {%{request_id: "req_capture_user", principal_kind: "user", principal_ref: "user:carla"},
+           "iceboxed"},
+          {%{
+             request_id: "req_capture_session",
+             principal_kind: "session",
+             principal_ref: "session:holder"
+           }, "open"}
+        ] do
+      assert {:ok, :ok} =
+               Tightbeam.RequestContext.bind(context, fn ->
+                 DB.transaction(ctx.db, fn txn ->
+                   Txn.q(txn, "UPDATE work_items SET state=?2 WHERE id=?1", [item.id, state])
+                   :ok
+                 end)
+               end)
+    end
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, rows} =
+             DB.query(
+               ctx.db,
+               "SELECT event FROM row_reaction_events WHERE json_extract(event,'$.kind')='work_item_state_change' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
+    assert length(rows) == 3
+    events = Enum.map(rows, fn [encoded] -> JSON.decode!(encoded) end)
+    by_request = Map.new(events, &{get_in(&1, ["source", "requestId"]), &1})
+
+    assert by_request["req_capture_user"]["principal"] == %{"kind" => "user", "id" => "carla"}
+
+    assert by_request["req_capture_session"]["principal"] == %{
+             "kind" => "session",
+             "id" => "holder"
+           }
+
+    background =
+      Enum.find(events, &(&1["principal"] == %{"kind" => "process", "id" => "tightbeam"}))
+
+    assert is_map(background)
+    assert is_binary(get_in(background, ["source", "requestId"]))
+    assert events |> Enum.map(& &1["id"]) |> Enum.uniq() |> length() == 3
+  end
+
+  test "managed creates and handoffs capture only genuine inserts and preserve filing", ctx do
+    enable_insert_capture(ctx)
+    alias Tightbeam.Firehose.Hub
+    hub = start_supervised!({Hub, name: Hub})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: true})
+    principal = {:session, "holder"}
+
+    item =
+      insert_request("req_insert_create", fn ->
+        create(ctx, principal, %{title: "Keyed creation", idempotency_key: "managed-insert"})
+      end)
+
+    assert create(ctx, principal, %{title: "Keyed creation", idempotency_key: "managed-insert"}).id ==
+             item.id
+
+    first = create(ctx, principal, %{title: "Unkeyed creation"})
+    second = create(ctx, principal, %{title: "Unkeyed creation"})
+    refute first.id == second.id
+
+    assert %{created: true, wakeScheduled: true, workItem: handed} =
+             insert_request("req_insert_handoff", fn ->
+               insert_handoff(ctx, %{title: "New handoff"})
+             end)
+
+    assert %{created: false, wakeScheduled: true, workItem: %{id: existing_id}} =
+             insert_handoff(ctx, %{work_item_id: first.id})
+
+    assert existing_id == first.id
+
+    for {row, request} <- [{item, "req_insert_create"}, {handed, "req_insert_handoff"}] do
+      assert [event] = insert_events(ctx.db, row.id)
+      assert event["operation"] == "state_created"
+      assert event["principal"] == %{"kind" => "session", "id" => "holder"}
+      assert event["source"]["requestId"] == request
+      assert event["source"]["kind"] == "row_capture"
+      assert event["sourceAfter"] == %{"state" => "open"}
+      assert event["before"]["sourceRow"] == nil
+    end
+
+    assert [event1] = insert_events(ctx.db, first.id)
+    assert [event2] = insert_events(ctx.db, second.id)
+    refute event1["id"] == event2["id"]
+
+    assert {:ok, [[card, "insert-recipient"]]} =
+             DB.query(ctx.db, "SELECT id,holderKey FROM assignments WHERE workItemId=?1", [
+               handed.id
+             ])
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM wakes WHERE assignmentId=?1", [card])
+
+    notices = drain_insert_notices(hub)
+
+    assert Enum.sort(
+             for %{
+                   "class" => "session_record_event.created",
+                   "refs" => %{"sessionKey" => "holder"},
+                   "payload" => %{"eventId" => "work_item.filed:" <> id}
+                 } <- notices,
+                 do: id
+           ) == Enum.sort([item.id, first.id, second.id, handed.id])
+  end
+
+  test "managed insert keeps initial and final images apart from updates and savepoint rollback",
+       ctx do
+    enable_insert_capture(ctx)
+
+    File.write!(Path.join(ctx.law_base, "identity/rules/managed-insert-image.toml"), """
+    [[reaction]]
+    name = "managed-insert-final-state"
+    family = "managed-insert-final-state"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_created"]
+    when = { op = "and", args = [{ op = "eq", args = [{ ref = "event.sourceAfter.state" }, "open"] }, { op = "eq", args = [{ ref = "event.after.state" }, "iceboxed"] }] }
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_insert_final_image", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "Final image matched", due_at = 4102444800000, on_unavailable = "schedule" }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               raw_insert(txn, "wi_insert_survives")
+               :ok = Txn.exec(txn, "SAVEPOINT rolled_insert")
+               raw_insert(txn, "wi_insert_rolled_back")
+               :ok = Txn.exec(txn, "ROLLBACK TO rolled_insert")
+               :ok = Txn.exec(txn, "RELEASE rolled_insert")
+
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id='wi_insert_survives'")
+               :ok
+             end)
+
+    assert insert_events(ctx.db, "wi_insert_rolled_back") == []
+    assert {:ok, []} =
+             DB.query(ctx.db, "SELECT id FROM work_items WHERE id='wi_insert_rolled_back'")
+    assert [creation] = insert_events(ctx.db, "wi_insert_survives")
+    assert creation["before"]["sourceRow"] == nil
+    assert creation["sourceAfter"] == %{"state" => "open"}
+    assert creation["after"]["state"] == "iceboxed"
+    assert creation["principal"] == %{"kind" => "process", "id" => "tightbeam"}
+
+    assert {:ok, [[encoded]]} =
+             DB.query(ctx.db, """
+             SELECT event FROM row_reaction_events
+             WHERE json_extract(event,'$.kind')='work_item_state_change'
+               AND json_extract(event,'$.workItemId')='wi_insert_survives'
+             """)
+
+    update = JSON.decode!(encoded)
+    assert update["before"]["sourceRow"] == %{"state" => "open"}
+    assert update["sourceAfter"] == %{"state" => "iceboxed"}
+    refute update["id"] == creation["id"]
+    assert Wakes.get(ctx.db, "w_insert_final_image").state == "pending"
+  end
+
+  test "failure to store creation rolls back the item, card and staged publications", ctx do
+    enable_insert_capture(ctx)
+    alias Tightbeam.Firehose.Hub
+    hub = start_supervised!({Hub, name: Hub})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: true})
+
+    assert :ok =
+             DB.execute(ctx.db, """
+             CREATE TEMP TRIGGER refuse_managed_insert_event BEFORE INSERT ON main.row_reaction_events
+             WHEN json_extract(NEW.event,'$.kind')='work_item_state_created'
+             BEGIN SELECT RAISE(ABORT, 'test: creation event cannot be stored'); END
+             """)
+
+    assert {:ok, [before]} = DB.query(ctx.db, insert_publication_counts())
+
+    assert_raise DB.Error, ~r/creation event cannot be stored/, fn ->
+      insert_handoff(ctx, %{title: "Rolled back handoff"})
+    end
+
+    assert {:ok, [^before]} = DB.query(ctx.db, insert_publication_counts())
+    assert drain_insert_notices(hub) == []
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM temp.capture_work_item_state")
+  end
+
+  for subtree <- [false, true] do
+    @insert_subtree subtree
+    @tag persistent_db: true
+    test "creation election and recovery with subtree_rules=#{subtree}", ctx do
+      previous = Application.get_env(:tightbeam, :subtree_rules)
+      Application.put_env(:tightbeam, :subtree_rules, @insert_subtree)
+
+      on_exit(fn ->
+        if is_nil(previous),
+          do: Application.delete_env(:tightbeam, :subtree_rules),
+          else: Application.put_env(:tightbeam, :subtree_rules, previous)
+      end)
+      enable_insert_capture(ctx)
+
+      File.write!(Path.join(ctx.law_base, "identity/rules/managed-insert.toml"), """
+      [[reaction]]
+      name = "managed-insert-cancel"
+      family = "managed-insert-cancel"
+      policy_context = "organization"
+      archetypes = ["*"]
+      events = ["work_item_state_created"]
+      when = true
+
+      [[reaction.effects]]
+      slot = "cancel"
+      kind = "cancel_notice"
+      when = true
+      value = { wake_id = "w_insert_late_target" }
+
+      [[reaction]]
+      name = "managed-insert-notice"
+      family = "managed-insert-notice"
+      policy_context = "organization"
+      archetypes = ["*"]
+      events = ["work_item_state_created"]
+      when = { op = "eq", args = [{ ref = "event.after.state" }, "open"] }
+
+      [[reaction.effects]]
+      slot = "notice"
+      kind = "notice"
+      when = true
+      value = { wake_id = "w_insert_healthy_sibling", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "An item was created", due_at = 4102444800000, on_unavailable = "schedule" }
+
+      [[reaction]]
+      name = "managed-insert-update-only"
+      family = "managed-insert-update-only"
+      policy_context = "organization"
+      archetypes = ["*"]
+      events = ["work_item_state_change"]
+      when = true
+
+      [[reaction.effects]]
+      slot = "notice"
+      kind = "notice"
+      when = true
+      value = { wake_id = "w_insert_actual_update", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "An item was updated", due_at = 4102444800000, on_unavailable = "schedule" }
+      """)
+
+      Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+      item = create(ctx, {:user, "carla"}, %{title: "Replay creation"})
+      assert [_event] = insert_events(ctx.db, item.id)
+      assert Wakes.get(ctx.db, "w_insert_healthy_sibling").state == "pending"
+      assert Wakes.get(ctx.db, "w_insert_actual_update") == nil
+
+      action_sql = """
+      SELECT id,status,lastError FROM row_reaction_actions WHERE family='managed-insert-cancel'
+      """
+
+      assert {:ok, [[action_id, "pending", error]]} = DB.query(ctx.db, action_sql)
+      assert error =~ "reaction output is missing"
+
+      assert {:ok, :ok} =
+               DB.transaction(ctx.db, fn txn ->
+                 Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+                 :ok
+               end)
+
+      assert Wakes.get(ctx.db, "w_insert_actual_update").state == "pending"
+      Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+      stop_supervised!(DB)
+      start_supervised!({DB, ctx.db_opts})
+      :ok = Tightbeam.Schema.ensure_all(ctx.db)
+
+      Wakes.schedule(ctx.db, %{
+        wake_id: "w_insert_late_target",
+        session_key: "holder",
+        owner_user_id: "carla",
+        origin: "process:tightbeam",
+        prompt: "Target now available",
+        due_at: 4_102_444_800_000,
+        sender_scheduled: true
+      })
+
+      for _ <- 1..2 do
+        assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+        assert {:ok, [[^action_id, "accepted", nil]]} = DB.query(ctx.db, action_sql)
+        assert Wakes.get(ctx.db, "w_insert_late_target").state == "canceled"
+        assert Wakes.get(ctx.db, "w_insert_healthy_sibling").state == "pending"
+      end
+
+      assert {:ok, [[1]]} =
+               DB.query(ctx.db, "SELECT COUNT(*) FROM wake_cancellations WHERE wakeId=?1", [
+                 "w_insert_late_target"
+               ])
+
+      off_item = create(ctx, {:user, "carla"}, %{title: "Ordinary create after restart"})
+      assert %{created: true, workItem: off_handoff} = insert_handoff(ctx, %{title: "Off handoff"})
+      assert insert_events(ctx.db, off_item.id) == []
+      assert insert_events(ctx.db, off_handoff.id) == []
+    end
+  end
+
+  defp enable_insert_capture(ctx) do
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+    session(ctx.db, "insert-recipient", "carla")
+  end
+
+  defp insert_request(request_id, fun) do
+    Tightbeam.RequestContext.bind(
+      %{request_id: request_id, principal_kind: "session", principal_ref: "session:holder"},
+      fun
+    )
+  end
+
+  defp insert_handoff(ctx, params) do
+    call =
+      work_item_call(
+        "work-item-handoff",
+        {:session, "holder"},
+        Map.merge(%{delivery_owner_session_key: "insert-recipient", brief: "Take this work"}, params)
+      )
+
+    ctx.handlers["work-item-handoff"].(call)
+  end
+
+  defp raw_insert(txn, id) do
+    Txn.q(
+      txn,
+      """
+      INSERT INTO work_items(id,title,ownerUserId,state,createdByUser,createdAt)
+      VALUES (?1,'Managed insert','carla','open','carla',1)
+      """,
+      [id]
+    )
+  end
+
+  defp insert_events(db, id) do
+    assert {:ok, rows} =
+             DB.query(
+               db,
+               """
+               SELECT event FROM row_reaction_events
+               WHERE json_extract(event,'$.kind')='work_item_state_created'
+                 AND json_extract(event,'$.workItemId')=?1
+               """,
+               [id]
+             )
+
+    Enum.map(rows, fn [encoded] -> JSON.decode!(encoded) end)
+  end
+
+  defp insert_publication_counts do
+    """
+    SELECT (SELECT count(*) FROM work_items), (SELECT count(*) FROM assignments),
+           (SELECT count(*) FROM wakes), (SELECT count(*) FROM row_reaction_events)
+    """
+  end
+
+  defp drain_insert_notices(hub) do
+    case Tightbeam.Firehose.Hub.connection_stats(hub, self()) do
+      %{in_flight: false, queued: 0} ->
+        []
+
+      _ ->
+        assert_receive {:firehose_notice, notice}
+        Tightbeam.Firehose.Hub.delivered(hub, self())
+        [notice | drain_insert_notices(hub)]
+    end
+  end
+
   defp create(ctx, principal, params) do
     ctx.handlers["work-item-create"].(work_item_call("work-item-create", principal, params))
   end
@@ -2560,6 +5595,19 @@ defmodule Tightbeam.WorkItemBracketsTest do
       ctx.handlers["work-item-get"].(
         work_item_call("work-item-get", {:user, "carla"}, %{work_item_id: id})
       )
+
+  defp await_item_assignments(db, id, attempts \\ 100) do
+    {:ok, rows} = DB.query(db, "SELECT id,holderKey FROM assignments WHERE workItemId=?1", [id])
+
+    case rows do
+      [] when attempts > 0 ->
+        Process.sleep(20)
+        await_item_assignments(db, id, attempts - 1)
+
+      _ ->
+        rows
+    end
+  end
 
   defp list(ctx),
     do: ctx.handlers["work-item-list"].(work_item_call("work-item-list", {:user, "carla"}, %{}))

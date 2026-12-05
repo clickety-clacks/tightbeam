@@ -53,6 +53,15 @@ fn staging_path(ready: &serde_json::Value) -> Result<&str, String> {
         .ok_or_else(|| "onboarding did not return a staging path".to_owned())
 }
 
+fn native_claude_executable(ready: &serde_json::Value) -> Result<&Path, String> {
+    ready
+        .get("claudeExecutable")
+        .and_then(serde_json::Value::as_str)
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| "onboarding did not return an absolute Claude executable".to_owned())
+}
+
 fn lease_id(ready: &serde_json::Value) -> Result<&str, String> {
     ready
         .get("leaseId")
@@ -185,9 +194,7 @@ where
     P: Fn(&str) -> Result<(), String>,
 {
     let machine = onboard_machine(
-        std::env::var("TIGHTBEAM_MACHINE")
-            .ok()
-            .filter(|name| !name.is_empty()),
+        optional_setting("TIGHTBEAM_MACHINE").filter(|name| !name.is_empty()),
         provisioned,
     )?;
     if onboarding(provider) == Some(Onboarding::CursorApiKey) {
@@ -246,6 +253,7 @@ where
     } else {
         "subscription"
     };
+    let native_source = native_onboard_source(provider, kind);
     let begin = dispatch::build_onboard_phase_request(
         identity,
         provider,
@@ -254,7 +262,9 @@ where
         machine,
         None,
         None,
-        daemon_credential.then_some("daemonCredential"),
+        daemon_credential
+            .then_some("daemonCredential")
+            .or(native_source),
     );
     let ready = send_request(endpoint, &begin, None)?;
     let deadline = ready.as_ref().map_or_else(
@@ -374,25 +384,40 @@ where
         .map_err(StageFailure::from)
     } else if api_key {
         run_api_key_onboarding(provider, staging, machine, &ceremony).map_err(StageFailure::from)
+    } else if native_source.is_some() {
+        native_claude_executable(&ready)
+            .map_err(StageFailure::from)
+            .and_then(|claude| run_anthropic_onboarding(claude, staging, &ceremony))
     } else {
-        run_provider_onboarding(provider, staging, machine, &ceremony)
+        run_provider_onboarding(provider, staging, &ceremony)
     };
 
     if let Err(failure) = staged {
-        let _ = fs::remove_dir_all(staging);
+        if native_source.is_none() {
+            report_cleanup(
+                fs::remove_dir_all(staging),
+                "remove onboarding staging",
+                true,
+            );
+        }
         if failure.interrupted {
             let reason = failure.reason;
-            let _ = cancel_after_begin(
+            let cancel = dispatch::build_onboard_phase_request(
                 identity,
                 provider,
+                "cancel",
                 kind,
                 machine,
                 Some(lease_id),
                 None,
-                &reason,
-                &ceremony,
-                &send_request,
+                native_source,
             );
+            if let Err(cause) = send_request(ceremony.endpoint, &cancel, Some(ceremony.deadline)) {
+                ceremony_warning(format_args!(
+                    "Onboarding cancellation failed {}",
+                    cancellation_diagnostic(&cause)
+                ));
+            }
             return Err(reason);
         }
         let reason = failure.reason;
@@ -422,7 +447,7 @@ where
         machine,
         Some(lease_id),
         None,
-        None,
+        native_source,
     );
     let outcome = match send_request(ceremony.endpoint, &finish, Some(ceremony.deadline)) {
         Ok(reply) => onboarded_outcome(reply),
@@ -436,7 +461,13 @@ where
             );
         }
         Err(reason) => {
-            let _ = fs::remove_dir_all(staging);
+            if native_source.is_none() {
+                report_cleanup(
+                    fs::remove_dir_all(staging),
+                    "remove onboarding staging",
+                    true,
+                );
+            }
             return Err(cancel_after_begin(
                 identity,
                 provider,
@@ -577,6 +608,53 @@ const FINISH_UNCONFIRMED: &str = "the gateway accepted the finish request but di
      credential can be assumed either way -- run `tightbeam doctor` to see what is \
      actually installed, and re-run the ceremony if it is not there.";
 
+// Retain the local deadline refusal or controlled classes from the machine
+// reading. Never print free-form messages or request fields.
+fn cancellation_diagnostic(error: &str) -> String {
+    if error == "gateway request refused because the onboarding lease expired" {
+        return "(lease_expired): onboarding lease expired before cancellation was confirmed"
+            .to_owned();
+    }
+
+    let diagnostic = error
+        .lines()
+        .last()
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok());
+    if let Some(diagnostic) = diagnostic {
+        match diagnostic
+            .pointer("/error/code")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("transport_failed") => {
+                let kind = match diagnostic
+                    .pointer("/error/kind")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    Some("ConnectionFailed") => "ConnectionFailed",
+                    Some("Dns") => "Dns",
+                    Some("Io") => "Io",
+                    _ => "transport_failed",
+                };
+                return format!("({kind}): gateway transport failed");
+            }
+            Some("response_unreadable") => {
+                return "(response_unreadable): could not read the gateway response".to_owned();
+            }
+            Some("response_undecodable") => {
+                return "(response_undecodable): could not decode the gateway response".to_owned();
+            }
+            _ => {}
+        }
+        if let Some(status) = diagnostic["httpStatus"]
+            .as_u64()
+            .filter(|status| (100..=599).contains(status))
+        {
+            return format!("(HTTP): gateway returned status {status}");
+        }
+    }
+    "(request): cancellation was not confirmed".to_owned()
+}
+
 fn cancel_after_begin<S>(
     identity: &Identity,
     provider: &str,
@@ -592,7 +670,14 @@ where
     S: Fn(&Endpoint, &RequestSpec, Option<Instant>) -> Result<Option<serde_json::Value>, String>,
 {
     let cancel = dispatch::build_onboard_phase_request(
-        identity, provider, "cancel", kind, machine, lease_id, classified, None,
+        identity,
+        provider,
+        "cancel",
+        kind,
+        machine,
+        lease_id,
+        classified,
+        native_onboard_source(provider, kind),
     );
     match send_request(ceremony.endpoint, &cancel, Some(ceremony.deadline)) {
         // Every cancel failure stays beside the primary one; the cancel was still sent
@@ -1019,15 +1104,17 @@ fn bank_local_openai_credential(
     })
 }
 
+fn native_onboard_source(provider: &str, kind: &str) -> Option<&'static str> {
+    (provider == "anthropic" && kind == "subscription").then_some("nativeCli")
+}
+
 fn run_provider_onboarding(
     provider: &str,
     staging: &str,
-    machine: Option<&str>,
     ceremony: &Ceremony<'_>,
 ) -> Result<(), StageFailure> {
     match onboarding(provider) {
         Some(Onboarding::OpenAiLogin) => run_openai_onboarding(staging, ceremony),
-        Some(Onboarding::AnthropicOAuth) => run_anthropic_onboarding(staging, machine, ceremony),
         #[cfg(test)]
         Some(Onboarding::Fixture) => std::fs::write(
             std::path::Path::new(staging).join("fixture.json"),
@@ -1054,7 +1141,7 @@ fn run_api_key_onboarding(
     let key = read_api_key(provider)?;
     let implementation = onboarding(provider);
     let configured_model = if implementation == Some(Onboarding::OpenCodeGoKey) {
-        std::env::var("TIGHTBEAM_DEFAULT_MODEL").ok()
+        optional_setting("TIGHTBEAM_DEFAULT_MODEL")
     } else {
         None
     };
@@ -1483,19 +1570,69 @@ fn require_on_path(binary: &str, search_path: &str, absent: &str) -> Result<(), 
     }
 }
 
+fn ceremony_warning(message: std::fmt::Arguments<'_>) {
+    drop(writeln!(io::stderr().lock(), "{message}"));
+}
+
+fn io_diagnostic(error: &io::Error) -> String {
+    let kind = error.kind();
+    let safe = match error.raw_os_error() {
+        Some(errno) => io::Error::from_raw_os_error(errno),
+        None => io::Error::from(kind),
+    };
+    format!("{kind:?}: {safe}")
+}
+
+fn report_cleanup<T>(result: io::Result<T>, operation: &str, absent_is_ok: bool) {
+    if let Err(error) = result
+        && !(absent_is_ok && error.kind() == io::ErrorKind::NotFound)
+    {
+        ceremony_warning(format_args!(
+            "Could not {operation} ({})",
+            io_diagnostic(&error)
+        ));
+    }
+}
+
+fn optional_setting(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            ceremony_warning(format_args!(
+                "Could not read {name} (NotUnicode): value is not valid Unicode"
+            ));
+            None
+        }
+    }
+}
+
 fn search_path() -> String {
-    std::env::var("PATH").unwrap_or_default()
+    optional_setting("PATH").unwrap_or_default()
 }
 
 /// This machine, for a message an operator reads. Not the registered host name -- the
 /// refusal is about a PATH on the box in front of them, so its own idea of its name is
 /// the useful one.
 fn this_host() -> String {
-    ProcessCommand::new("uname")
-        .arg("-n")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
+    let output = match ProcessCommand::new("uname").arg("-n").output() {
+        Ok(output) if output.status.success() => Some(output),
+        Ok(output) => {
+            ceremony_warning(format_args!(
+                "Host name lookup failed (exit): {}",
+                output.status
+            ));
+            None
+        }
+        Err(error) => {
+            ceremony_warning(format_args!(
+                "Host name lookup failed ({})",
+                io_diagnostic(&error)
+            ));
+            None
+        }
+    };
+    output
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "this machine".to_owned())
@@ -1707,7 +1844,11 @@ fn supervise_teed(
 
     supervise(
         command,
-        "codex device-code login",
+        if ceremony.provider == "anthropic" {
+            "Claude subscription login"
+        } else {
+            "codex device-code login"
+        },
         ceremony.deadline,
         |supervised| attend_teed(supervised, ceremony, emitted, buffer),
     )
@@ -1740,8 +1881,12 @@ fn attend_teed(
     // that also has to notice the lease expiring. A child whose stdout cannot be made
     // non-blocking is left to the loop (it just gets no passthrough), not failed.
     let mut piped = supervised.child().stdout.take();
-    if let Some(out) = piped.as_ref() {
-        let _ = nonblocking(out.as_raw_fd());
+    if let Some(out) = piped.as_ref()
+        && let Err(reason) = nonblocking(out.as_raw_fd())
+    {
+        ceremony_warning(format_args!(
+            "Could not configure onboarding output pipe (fcntl): {reason}"
+        ));
     }
 
     loop {
@@ -1787,8 +1932,12 @@ fn tee_pump(
         match out.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let _ = stdout.write_all(&chunk[..n]);
-                let _ = stdout.flush();
+                report_cleanup(
+                    stdout.write_all(&chunk[..n]),
+                    "forward onboarding output",
+                    false,
+                );
+                report_cleanup(stdout.flush(), "flush onboarding output", false);
                 buffer.extend_from_slice(&chunk[..n]);
                 // The code sits in the first few hundred bytes; a generous cap bounds memory
                 // without ever dropping it.
@@ -1797,164 +1946,62 @@ fn tee_pump(
                     buffer.drain(..overflow);
                 }
                 if !*emitted {
-                    if let Some(deliverable) =
-                        onboard_emit::extract_codex_device(&String::from_utf8_lossy(buffer))
-                    {
-                        // codex's own message says the code expires in fifteen minutes.
-                        emit_delivery(ceremony, &deliverable, Some(Duration::from_secs(15 * 60)));
+                    let output = String::from_utf8_lossy(buffer);
+                    let (deliverable, timeout) = if ceremony.provider == "anthropic" {
+                        (onboard_emit::extract_claude_sign_in(&output), None)
+                    } else {
+                        (
+                            onboard_emit::extract_codex_device(&output),
+                            Some(Duration::from_secs(15 * 60)),
+                        )
+                    };
+                    if let Some(deliverable) = deliverable {
+                        emit_delivery(ceremony, &deliverable, timeout);
                         *emitted = true;
                     }
                 }
             }
             Err(ref error) if error.kind() == io::ErrorKind::WouldBlock => break,
             Err(ref error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(error) => {
+                ceremony_warning(format_args!(
+                    "Onboarding output read failed ({})",
+                    io_diagnostic(&error)
+                ));
+                break;
+            }
         }
     }
 }
 
-/// The subscription ceremony: `claude setup-token` under a pty, the token read off the
-/// replayed screen, one live validation call, then the staged install.
-///
-/// The ORDER is the requirement, not an implementation detail -- validate, then bank.
-/// This path banked first for as long as it existed, and the capture it banks is the
-/// one that can silently lose characters (#80): a truncated token has the right prefix
-/// and the right alphabet, so it stages, reports `onboarded: true` with a year's expiry,
-/// and is discovered a month later as a turn failing with an auth error nobody traces
-/// back to onboarding. One authenticated call with the captured bytes is the only thing
-/// that can tell a captured token from a captured fragment.
+/// Claude handles the browser exchange and writes its own login in the staged home.
 fn run_anthropic_onboarding(
+    claude: &Path,
     staging: &str,
-    machine: Option<&str>,
     ceremony: &Ceremony<'_>,
 ) -> Result<(), StageFailure> {
-    let challenge = crate::anthropic_oauth::begin();
-    // Deliver the sign-in URL out of band BEFORE blocking on the pasted code: an operator who
-    // cannot see this terminal must still receive the link to open. There is no code on our
-    // side here -- the anthropic flow returns `code#state` FROM the operator (pasted below).
-    emit_delivery(
-        ceremony,
-        &Deliverable::SignInUrl {
-            url: challenge.url.clone(),
-        },
-        None,
-    );
-    let pasted = ask_for_code(&challenge.url)?;
-    let credential =
-        crate::anthropic_oauth::complete(&challenge, &pasted).map_err(StageFailure::from)?;
+    let mut command = ProcessCommand::new(claude);
+    command
+        .args(["auth", "login", "--claudeai"])
+        .env("CLAUDE_CONFIG_DIR", staging)
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .env_remove("CLAUDE_CODE_OAUTH_REFRESH_TOKEN")
+        .env_remove("CLAUDE_CODE_OAUTH_SCOPES")
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit());
 
-    // Validated with the access token before anything is staged, for the same reason a
-    // pasted token was: a credential that authenticates is the only evidence the exchange
-    // produced a usable one, and a refusal here must not be discovered by a turn failing a
-    // month later.
-    validate_setup_token(&credential.access_token, machine, ceremony.deadline)
-        .map_err(StageFailure::from)?;
-
-    // `credentials.json`, not `oauth-token`. The OAuth credential is an access token PLUS a
-    // refresh token, and only the file form has anywhere to put the second one -- an env
-    // var carries the access token alone, so it works until the token lapses and then dies
-    // with no way back. Claude Code refreshes this file itself, which is the same shape
-    // codex already has: the vendor maintains its own credential and we hold the directory.
-    let path = PathBuf::from(staging).join(".credentials.json");
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| StageFailure::from(error.to_string()))?;
-    file.write_all(crate::anthropic_oauth::credentials_json(&credential).as_bytes())
-        .map_err(|error| StageFailure::from(error.to_string()))?;
-
-    Ok(())
-}
-
-/// Print the sign-in link and take back what the callback page shows.
-///
-/// The operator may be on another machine -- that is the ordinary case for an install over
-/// ssh -- so this prints a link rather than opening a browser, and asks for the code the
-/// page displays rather than listening on localhost.
-fn ask_for_code(url: &str) -> Result<String, StageFailure> {
-    println!("\nOpen this and sign in:\n\n    {url}\n");
-    println!("Then paste the code it shows you (code#state) and press enter:");
-
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .map_err(|error| StageFailure::from(format!("could not read the code: {error}")))?;
-    let line = line.trim().to_owned();
-    if line.is_empty() {
-        return Err(
-            "no code was provided; onboarding needs the code the sign-in page shows"
-                .to_owned()
-                .into(),
-        );
-    }
-    Ok(line)
-}
-/// The route and headers a SUBSCRIPTION credential is authenticated with.
-///
-/// Not the api-key path's header. `validate_api_key` sends anthropic `x-api-key`, which
-/// a setup-token is not: sending one as the other refuses a perfectly good credential
-/// and blames the operator's capture for it. The pairing here is the live one --
-/// `Tightbeam.Harness.Claude` routes a subscription credential as `Authorization: Bearer`
-/// and an api key as `x-api-key`, against this same models route, on every catalog
-/// derivation in production. Recorded rather than reasoned: the two kinds answer with
-/// distinguishable 401 bodies, "Invalid bearer token" against a bearer and "API key is
-/// invalid." against an x-api-key.
-fn subscription_probe(token: &str) -> (&'static str, [(&'static str, String); 2]) {
-    (
-        "https://api.anthropic.com/v1/models?limit=1",
-        [
-            ("authorization", format!("Bearer {token}")),
-            ("anthropic-version", "2023-06-01".to_owned()),
-        ],
-    )
-}
-
-/// One authenticated call with the CAPTURED bytes, before anything is staged.
-///
-/// Made in-process, and made exactly once: a 401 on this route is deterministic, so a
-/// retry would only spend the operator's time, and a network failure is a different
-/// refusal that must not be reported as either a bad capture or a missing subscription.
-fn validate_setup_token(
-    token: &str,
-    machine: Option<&str>,
-    deadline: Instant,
-) -> Result<(), String> {
-    let host = machine.map(str::to_owned).unwrap_or_else(this_host);
-    let token = token.to_owned();
-    validation_before_deadline(deadline, "setup-token validation", move |remaining| {
-        validate_setup_token_with_timeout(&token, &host, remaining)
-    })
-}
-
-fn validate_setup_token_with_timeout(
-    token: &str,
-    host: &str,
-    timeout: Duration,
-) -> Result<(), String> {
-    let (url, headers) = subscription_probe(token);
-    let agent = validation_agent(timeout);
-    let mut request = agent.get(url);
-    for (name, value) in &headers {
-        request = request.set(name, value);
-    }
-
-    match request.call() {
-        Ok(_response) => Ok(()),
-        Err(ureq::Error::Status(status, response)) => {
-            let body = match response.into_string() {
-                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                    return Err(unvalidated_setup_token(&error.to_string(), host));
-                }
-                read => rejected_body_text(read, token),
-            };
-            Err(rejected_setup_token(status, &body, host))
-        }
-        Err(ureq::Error::Transport(error)) => {
-            Err(unvalidated_setup_token(&error.to_string(), host))
-        }
+    let mut emitted = false;
+    let mut buffer = Vec::new();
+    let status =
+        supervise_teed(command, ceremony, &mut emitted, &mut buffer).map_err(StageFailure::from)?;
+    // Finish validates and publishes the prepared home. On macOS, successful
+    // native sign-in may have written a Keychain entry instead of a file.
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("Claude subscription login failed: {status}").into())
     }
 }
 
@@ -1983,13 +2030,6 @@ fn unvalidated_api_key(provider: &str, error: &str, host: &str) -> String {
     )
 }
 
-/// The captured token does not work, and CAPTURE is the suspect.
-///
-/// Deliberately not phrased as a subscription problem: `claude setup-token` only
-/// prints a token to an account that has one, so a token that reached this point and
-/// was refused is far more likely to be the wrong bytes than the wrong account. It
-/// must also not read as `unsupported (no subscription)` -- `onboard` classifies the
-/// cancel phase off that exact phrase, and this is not that.
 /// A rejected response body is the provider's own account of the refusal, so the
 /// operator sees it. It answers a request that carried a secret, though, and some
 /// providers echo the presented key or a prefix of it; those runs are masked. A
@@ -2035,28 +2075,6 @@ fn presented_secret_redacted(text: &str, secret: &str) -> String {
         }
     }
     redacted
-}
-
-fn rejected_setup_token(status: u16, body: &str, host: &str) -> String {
-    format!(
-        "the Anthropic setup token was rejected on {host}: HTTP {status} {body}. \
-         claude prints a token only to an account that has a subscription, so the likely \
-         fault is the TOKEN rather than the account -- a partial copy is still well-formed \
-         and fails exactly like this. Nothing was banked; the anthropic credential on \
-         {host} is unchanged. Run `claude setup-token` again and paste the whole token."
-    )
-}
-
-/// Unreachable is not invalid. Neither the capture nor the subscription is implicated,
-/// and saying so is the difference between an operator re-running a ceremony and an
-/// operator re-authorizing an account that was never the problem.
-fn unvalidated_setup_token(error: &str, host: &str) -> String {
-    format!(
-        "could not reach anthropic from {host} to validate the setup token: \
-         {error}. The token was NOT validated. Nothing was banked -- the anthropic \
-         credential on {host} is unchanged. This is a network failure on {host}, not a \
-         verdict on the token or the subscription."
-    )
 }
 
 fn validate_harnesses(harnesses: &[String], catalog: &HarnessCatalog) -> Result<(), String> {
@@ -2315,7 +2333,11 @@ impl TemporaryFile {
                 }
             };
             if let Err(error) = file.write_all(bytes) {
-                let _ = fs::remove_file(&path);
+                report_cleanup(
+                    fs::remove_file(&path),
+                    "remove temporary release file",
+                    true,
+                );
                 return Err(format!("cannot write temporary release file: {error}"));
             }
             return Ok(Self { path });
@@ -2326,7 +2348,11 @@ impl TemporaryFile {
 
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        report_cleanup(
+            fs::remove_file(&self.path),
+            "remove temporary release file",
+            true,
+        );
     }
 }
 
@@ -2638,10 +2664,14 @@ impl CeremonyIo for SystemIo {
                     thread::sleep(Duration::from_millis(10));
                 }
                 Ok(_) => {
-                    unsafe {
-                        libc::killpg(pgid, libc::SIGKILL);
+                    if unsafe { libc::killpg(pgid, libc::SIGKILL) } != 0 {
+                        report_cleanup(
+                            Err::<(), _>(io::Error::last_os_error()),
+                            "stop timed-out command",
+                            false,
+                        );
                     }
-                    let _ = child.wait();
+                    report_cleanup(child.wait(), "reap timed-out command", false);
                     let stdout = joined_pipe(stdout_reader, "stdout");
                     let stderr = joined_pipe(stderr_reader, "stderr");
                     return Err(ExecFailure {
@@ -3605,6 +3635,48 @@ fn target_from_probe(output: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn temporary_release_cleanup_preserves_the_os_diagnostic() {
+        const INNER: &str = "TIGHTBEAM_CLEANUP_DIAGNOSTIC_INNER";
+        if std::env::var_os(INNER).is_some() {
+            let staged = TemporaryFile::create("private-cleanup-path", "", b"fixture").unwrap();
+            let path = staged.path.clone();
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            drop(staged);
+            assert!(path.is_dir());
+            fs::remove_dir_all(path).unwrap();
+            return;
+        }
+
+        // Removing a directory as a file has an OS-specific kind and message.
+        let probe = TemporaryFile::create("cleanup-diagnostic-probe", "", b"fixture").unwrap();
+        fs::remove_file(&probe.path).unwrap();
+        fs::create_dir(&probe.path).unwrap();
+        let expected_error = fs::remove_file(&probe.path).unwrap_err();
+        fs::remove_dir(&probe.path).unwrap();
+
+        let result = ProcessCommand::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ceremonies::tests::temporary_release_cleanup_preserves_the_os_diagnostic",
+                "--nocapture",
+            ])
+            .env(INNER, "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!(
+                "Could not remove temporary release file ({:?}: {expected_error})",
+                expected_error.kind()
+            )),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("private-cleanup-path"));
+    }
+
     // Synthetic sentinel only; it never names a real credential.
     const SENTINEL_KEY: &str = "sk-fixture-SENTINEL-0123456789abcdef";
 
@@ -4024,24 +4096,28 @@ mod tests {
         assert!(invalid.contains("API key was rejected"), "{invalid}");
     }
 
-    /// A subscription credential is a BEARER token, and sending it as `x-api-key` would
-    /// refuse a perfectly good one -- a fail-closed regression that would then be
-    /// reported as a bad capture, sending the operator to re-run a ceremony that was
-    /// never wrong. The pairing is asserted directly because it is the one thing here
-    /// no unit test can learn from the network.
     #[test]
-    fn a_setup_token_is_validated_as_a_bearer_not_an_api_key() {
-        let (url, headers) = subscription_probe("sk-ant-oat01-EXAMPLE");
-        let names: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
+    fn claude_login_uses_only_the_executable_bound_to_the_lease() {
+        for value in [serde_json::Value::Null, serde_json::json!("claude")] {
+            let ready = serde_json::json!({"claudeExecutable": value});
+            assert!(native_claude_executable(&ready).is_err());
+        }
 
-        assert_eq!(url, "https://api.anthropic.com/v1/models?limit=1");
-        assert_eq!(names, vec!["authorization", "anthropic-version"]);
-        assert_eq!(headers[0].1, "Bearer sk-ant-oat01-EXAMPLE");
-        assert_eq!(headers[1].1, "2023-06-01");
-        assert!(
-            !names.contains(&"x-api-key"),
-            "x-api-key is the OTHER kind's header"
+        let ready = serde_json::json!({"claudeExecutable": "/fixture/tool chain/claude"});
+        assert_eq!(
+            native_claude_executable(&ready),
+            Ok(Path::new("/fixture/tool chain/claude"))
         );
+    }
+
+    #[test]
+    fn native_onboarding_source_only_marks_claude_subscriptions() {
+        assert_eq!(
+            native_onboard_source("anthropic", "subscription"),
+            Some("nativeCli")
+        );
+        assert_eq!(native_onboard_source("anthropic", "apiKey"), None);
+        assert_eq!(native_onboard_source("openai", "subscription"), None);
     }
 
     /// Cursor's documented user-key probe is GET /v0/me with the key as the
@@ -4056,61 +4132,6 @@ mod tests {
         assert_eq!(name, "authorization");
         assert_eq!(value, "Basic Y3VyLXRlc3Qta2V5Og==");
         assert!(!value.contains("Bearer"));
-    }
-
-    /// The refusal a truncated capture earns. Recorded signature: a bearer route answers
-    /// an invalid token with 401 "Invalid bearer token" (the x-api-key route says "API key
-    /// is invalid.", which is how the two are told apart).
-    ///
-    /// It has to point at CAPTURE, because that is what is actually broken when a token
-    /// gets this far and fails -- claude prints one only to an account that has a
-    /// subscription. And it must not collide with the `unsupported (no subscription)`
-    /// phrase, which `onboard` matches to classify the cancel phase.
-    #[test]
-    fn a_rejected_token_blames_the_token_and_banks_nothing() {
-        let message = rejected_setup_token(
-            401,
-            "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\
-             \"message\":\"Invalid bearer token\"}}",
-            "node-c",
-        );
-
-        assert!(message.contains("Invalid bearer token"), "{message}");
-        assert!(message.contains("401"), "{message}");
-        assert!(message.contains("TOKEN"), "{message}");
-        // Must not read as a subscription problem: `onboard` classifies the cancel
-        // phase off that exact phrase, and a rejected paste is not that.
-        assert!(!message.contains("no subscription"), "{message}");
-        assert!(message.contains("node-c"), "{message}");
-        assert!(
-            message.contains("Nothing was banked"),
-            "the api-key path's promise, verbatim: {message}"
-        );
-        assert!(
-            !message.contains("setup-token-failure.log"),
-            "a live credential must not be written to a diagnostic log: {message}"
-        );
-        assert!(
-            !message.contains("unsupported (no subscription)"),
-            "must not be classified as a missing subscription: {message}"
-        );
-    }
-
-    /// Unreachable is not invalid. A network failure during validation must implicate
-    /// neither the capture nor the account, or the operator burns a single-use
-    /// authorization re-authorizing something that was never broken.
-    #[test]
-    fn an_unreachable_provider_is_not_a_verdict_on_the_token() {
-        let message = unvalidated_setup_token("dns error: failed to lookup address", "node-c");
-
-        assert!(message.contains("could not reach anthropic"), "{message}");
-        assert!(message.contains("NOT validated"), "{message}");
-        assert!(message.contains("Nothing was banked"), "{message}");
-        assert!(message.contains("not a verdict"), "{message}");
-        assert!(
-            !message.contains("CAPTURE"),
-            "a network failure does not implicate the token: {message}"
-        );
     }
 
     #[test]
@@ -4263,12 +4284,7 @@ mod tests {
         };
 
         assert_eq!(
-            run_provider_onboarding(
-                "fixture-provider",
-                staging.to_str().unwrap(),
-                None,
-                &ceremony
-            ),
+            run_provider_onboarding("fixture-provider", staging.to_str().unwrap(), &ceremony),
             Ok(())
         );
         assert_eq!(
@@ -4351,7 +4367,7 @@ mod tests {
         const STAGING: &str = "TIGHTBEAM_CODEX_SIGNAL_STAGING";
         const CANCEL: &str = "TIGHTBEAM_CODEX_SIGNAL_CANCEL";
 
-        if std::env::var_os(INNER).is_some() {
+        if let Ok(scenario) = std::env::var(INNER) {
             let marker = std::env::var(MARKER).expect("outer supplied marker");
             let staging = std::env::var(STAGING).expect("outer supplied staging path");
             let cancel = std::env::var(CANCEL).expect("outer supplied cancel marker");
@@ -4360,6 +4376,7 @@ mod tests {
                 token: "signal-fixture-token".to_owned(),
                 origin: crate::dispatch::Origin::Provisioned,
             };
+            let cancellations = std::cell::Cell::new(0);
             let result = onboard(
                 &Identity::User("signal-fixture".to_owned()),
                 "openai",
@@ -4368,9 +4385,8 @@ mod tests {
                 None,
                 None,
                 &endpoint,
-                |_, request, _| {
-                    let request: serde_json::Value =
-                        serde_json::from_str(&request.body_json).unwrap();
+                |endpoint, spec, deadline| {
+                    let request: serde_json::Value = serde_json::from_str(&spec.body_json).unwrap();
                     match request
                         .pointer("/params/phase")
                         .and_then(serde_json::Value::as_str)
@@ -4385,8 +4401,39 @@ mod tests {
                                 .pointer("/params/leaseId")
                                 .and_then(serde_json::Value::as_str)
                                 .expect("cancel must identify the lease from begin");
+                            assert!(
+                                deadline.is_some(),
+                                "cancellation uses the ceremony deadline"
+                            );
+                            cancellations.set(cancellations.get() + 1);
                             fs::write(&cancel, lease).unwrap();
-                            Err("cancel transport failed".to_owned())
+                            if scenario == "expired" {
+                                return dispatch::send_to_with_deadline(
+                                    endpoint,
+                                    spec,
+                                    Some(Instant::now() - Duration::from_secs(1)),
+                                );
+                            }
+                            let diagnostic = match scenario.as_str() {
+                                "transport" => serde_json::json!({"ok": false, "error": {
+                                    "code": "transport_failed", "kind": "ConnectionFailed",
+                                    "message": "private-cancellation-marker"
+                                }}),
+                                "gateway" => serde_json::json!({"ok": false, "httpStatus": 409,
+                                    "error": {"code": "lease_conflict",
+                                              "message": "private-cancellation-marker"}
+                                }),
+                                "unreadable" => serde_json::json!({"ok": false, "httpStatus": 200,
+                                    "error": {"code": "response_unreadable",
+                                              "message": "private-cancellation-marker"}
+                                }),
+                                "undecodable" => serde_json::json!({"ok": false, "httpStatus": 200,
+                                    "error": {"code": "response_undecodable",
+                                              "body": "private-cancellation-marker"}
+                                }),
+                                _ => panic!("unexpected cancellation scenario"),
+                            };
+                            Err(format!("private-cancellation-marker\n{diagnostic}"))
                         }
                         phase => panic!("unexpected onboarding phase: {phase:?}"),
                     }
@@ -4398,44 +4445,61 @@ mod tests {
                 error,
                 "codex device-code login was interrupted by signal 15"
             );
+            assert_eq!(cancellations.get(), 1);
             assert!(!std::path::Path::new(&staging).exists());
             assert!(std::path::Path::new(&marker).exists());
             return;
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "tightbeam-codex-signal-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let marker = root.join("descendant.pid");
-        let staging = root.join("staging");
-        let cancel = root.join("cancel-entered");
-        let bin = root.join("bin");
-        fs::create_dir_all(&staging).unwrap();
-        fs::create_dir_all(&bin).unwrap();
-        let codex = bin.join("codex");
-        // Keep the owned group signalable through the graceful cleanup window.
-        // Otherwise the forwarded TERM can empty it before settle's TERM/KILL pass,
-        // which Darwin may report as EPERM.
-        fs::write(
-            &codex,
-            format!(
-                "#!/bin/sh\ntrap '' TERM\nsleep 300 & printf '%s' \"$!\" > '{}'\nwait\n",
-                marker.display()
+        for (scenario, expected) in [
+            ("transport", "(ConnectionFailed): gateway transport failed"),
+            ("gateway", "(HTTP): gateway returned status 409"),
+            (
+                "expired",
+                "(lease_expired): onboarding lease expired before cancellation was confirmed",
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut inner = ProcessCommand::new(std::env::current_exe().unwrap());
-        inner
+            (
+                "unreadable",
+                "(response_unreadable): could not read the gateway response",
+            ),
+            (
+                "undecodable",
+                "(response_undecodable): could not decode the gateway response",
+            ),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "tightbeam-codex-signal-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let marker = root.join("descendant.pid");
+            let staging = root.join("staging");
+            let cancel = root.join("cancel-entered");
+            let bin = root.join("bin");
+            fs::create_dir_all(&staging).unwrap();
+            fs::create_dir_all(&bin).unwrap();
+            let codex = bin.join("codex");
+            // Keep the owned group signalable through the graceful cleanup window.
+            // Otherwise the forwarded TERM can empty it before settle's TERM/KILL pass,
+            // which Darwin may report as EPERM.
+            fs::write(
+                &codex,
+                format!(
+                    "#!/bin/sh\ntrap '' TERM\nsleep 300 & printf '%s' \"$!\" > '{}'\nwait\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut inner = ProcessCommand::new(std::env::current_exe().unwrap());
+            inner
             .args([
                 "--exact",
                 "ceremonies::tests::term_during_codex_onboarding_cancels_its_exact_lease_and_keeps_the_interrupt",
                 "--nocapture",
             ])
-            .env(INNER, "1")
+            .env(INNER, scenario)
             .env(MARKER, &marker)
             .env(STAGING, &staging)
             .env(CANCEL, &cancel)
@@ -4444,87 +4508,92 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut inner = inner.spawn().unwrap();
+            let mut inner = inner.spawn().unwrap();
 
-        let ready_by = Instant::now() + Duration::from_secs(5);
-        let grandchild_pid = loop {
-            assert!(
-                Instant::now() < ready_by,
-                "codex fixture did not publish a valid descendant PID before readiness deadline"
-            );
-            if let Ok(contents) = fs::read_to_string(&marker) {
-                if let Ok(pid) = contents.trim().parse::<libc::pid_t>() {
-                    if pid > 0 {
-                        assert!(
-                            Instant::now() < ready_by,
-                            "codex fixture did not publish a valid descendant PID before readiness deadline"
-                        );
-                        break pid;
+            let ready_by = Instant::now() + Duration::from_secs(5);
+            let grandchild_pid = loop {
+                assert!(
+                    Instant::now() < ready_by,
+                    "codex fixture did not publish a valid descendant PID before readiness deadline"
+                );
+                if let Ok(contents) = fs::read_to_string(&marker) {
+                    if let Ok(pid) = contents.trim().parse::<libc::pid_t>() {
+                        if pid > 0 {
+                            assert!(
+                                Instant::now() < ready_by,
+                                "codex fixture did not publish a valid descendant PID before readiness deadline"
+                            );
+                            break pid;
+                        }
                     }
                 }
-            }
-            thread::sleep(
-                Duration::from_millis(10).min(ready_by.saturating_duration_since(Instant::now())),
-            );
-        };
-        assert_eq!(
-            unsafe { libc::kill(inner.id() as libc::pid_t, libc::SIGTERM) },
-            0
-        );
-
-        let mut stderr = inner.stderr.take().unwrap();
-        let drain = thread::spawn(move || {
-            let mut discarded = Vec::new();
-            let _ = stderr.read_to_end(&mut discarded);
-            discarded
-        });
-        let exit_by = Instant::now() + Duration::from_secs(5);
-        let mut status = None;
-        while status.is_none() && Instant::now() < exit_by {
-            status = inner.try_wait().unwrap();
-            thread::sleep(Duration::from_millis(10));
-        }
-        let required_kill = status.is_none();
-        if required_kill {
+                thread::sleep(
+                    Duration::from_millis(10)
+                        .min(ready_by.saturating_duration_since(Instant::now())),
+                );
+            };
             assert_eq!(
-                unsafe { libc::kill(inner.id() as libc::pid_t, libc::SIGKILL) },
+                unsafe { libc::kill(inner.id() as libc::pid_t, libc::SIGTERM) },
                 0
             );
-            let _ = inner.wait();
-        }
-        let stderr = String::from_utf8_lossy(&drain.join().unwrap()).into_owned();
 
-        let mut alive = unsafe { libc::kill(grandchild_pid, 0) } == 0
-            || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-        // Keep descendant cleanup inside the same five-second deadline used for the
-        // inner process; SIGKILL can complete just after its group leader is reaped.
-        while alive && Instant::now() < exit_by {
-            thread::sleep(Duration::from_millis(10));
-            alive = unsafe { libc::kill(grandchild_pid, 0) } == 0
+            let mut stderr = inner.stderr.take().unwrap();
+            let drain = thread::spawn(move || {
+                let mut discarded = Vec::new();
+                let _ = stderr.read_to_end(&mut discarded);
+                discarded
+            });
+            let exit_by = Instant::now() + Duration::from_secs(5);
+            let mut status = None;
+            while status.is_none() && Instant::now() < exit_by {
+                status = inner.try_wait().unwrap();
+                thread::sleep(Duration::from_millis(10));
+            }
+            let required_kill = status.is_none();
+            if required_kill {
+                assert_eq!(
+                    unsafe { libc::kill(inner.id() as libc::pid_t, libc::SIGKILL) },
+                    0
+                );
+                let _ = inner.wait();
+            }
+            let stderr = String::from_utf8_lossy(&drain.join().unwrap()).into_owned();
+
+            let mut alive = unsafe { libc::kill(grandchild_pid, 0) } == 0
                 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-        }
-        let canceled_lease = fs::read_to_string(&cancel).ok();
-        let staging_survived = staging.exists();
-        let _ = fs::remove_dir_all(&root);
+            // Keep descendant cleanup inside the same five-second deadline used for the
+            // inner process; SIGKILL can complete just after its group leader is reaped.
+            while alive && Instant::now() < exit_by {
+                thread::sleep(Duration::from_millis(10));
+                alive = unsafe { libc::kill(grandchild_pid, 0) } == 0
+                    || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            }
+            let canceled_lease = fs::read_to_string(&cancel).ok();
+            let staging_survived = staging.exists();
+            let _ = fs::remove_dir_all(&root);
 
-        assert!(
-            !required_kill,
-            "TERM did not promptly exit codex onboarding; canceled_lease={canceled_lease:?}, \
+            assert!(
+                !required_kill,
+                "TERM did not promptly exit codex onboarding; canceled_lease={canceled_lease:?}, \
              staging={staging_survived}, descendant_alive={alive}"
-        );
-        assert!(
-            status
-                .expect("promptly exited inner test must have a status")
-                .success(),
-            "the inner interrupted-reason assertion failed; stderr={stderr:?}"
-        );
-        assert_eq!(
-            canceled_lease.as_deref(),
-            Some("signal-fixture-lease"),
-            "TERM did not cancel the lease returned by begin"
-        );
-        assert!(!alive, "codex descendant {grandchild_pid} survived TERM");
-        assert!(!staging_survived, "TERM left codex staging behind");
+            );
+            assert!(
+                status
+                    .expect("promptly exited inner test must have a status")
+                    .success(),
+                "the inner interrupted-reason assertion failed; stderr={stderr:?}"
+            );
+            assert_eq!(
+                canceled_lease.as_deref(),
+                Some("signal-fixture-lease"),
+                "TERM did not cancel the lease returned by begin"
+            );
+            assert!(!alive, "codex descendant {grandchild_pid} survived TERM");
+            assert!(!staging_survived, "TERM left codex staging behind");
+            assert!(stderr.contains(expected), "{stderr}");
+            assert!(!stderr.contains("private-cancellation-marker"));
+            assert!(!stderr.contains("signal-fixture-lease"));
+        }
     }
 
     /// A child that never reads the key it was handed used to own the lease.

@@ -1499,6 +1499,95 @@ defmodule Tightbeam.CliIntegrationTest do
   end
 
   @tag artifact_pin_store: true
+  test "real CLI tombstones shared pins and restores them through recapture", ctx do
+    bytes = String.duplicate("retired content", 100)
+    path = Path.join(ctx.workdir, "tombstone.bin")
+    File.write!(path, bytes)
+
+    item =
+      ctx.handlers["work-item-create"].(%{
+        principal: {:user, "carla"},
+        params: %{title: "Tombstone fixture"}
+      })
+
+    run = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir, stderr_to_stdout: true) end
+
+    record = [
+      "artifact-record",
+      "--kind",
+      "data",
+      "--title",
+      "Captured",
+      "--path",
+      path,
+      "--work-item",
+      item.id
+    ]
+
+    {first, 0} = run.(record)
+    {second, 0} = run.(record)
+    first = JSON.decode!(first)
+    second = JSON.decode!(second)
+
+    {removed, 0} =
+      run.(["artifact-content-tombstone", first["contentSha256"], "--reason", "obsolete"])
+
+    assert %{"tombstone" => %{"who" => who, "when" => at, "why" => "obsolete", "size" => size}} =
+             JSON.decode!(removed)
+
+    assert who == "session:" <> ctx.session.session_key
+    assert is_integer(at)
+    assert size == byte_size(bytes)
+
+    for id <- [first["artifactId"], second["artifactId"]] do
+      {unavailable, 1} = run.(["artifact-content-fetch", id])
+      assert unavailable =~ "artifact_tombstoned"
+      assert unavailable =~ "tombstoned: obsolete"
+      assert unavailable =~ who
+      assert unavailable =~ Integer.to_string(at)
+    end
+
+    {again, 0} =
+      run.(["artifact-content-tombstone", first["contentSha256"], "--reason", "different"])
+
+    assert JSON.decode!(again) == JSON.decode!(removed)
+    {capacity, 0} = run.(["artifact-content-capacity"])
+    assert JSON.decode!(capacity)["usedBytes"] < byte_size(bytes)
+
+    {unknown, 1} =
+      run.(["artifact-content-tombstone", String.duplicate("f", 64), "--reason", "obsolete"])
+
+    assert unknown =~ "unknown blob SHA-256"
+    {_, 0} = run.(record)
+    {restored, 0} = run.(["artifact-content-fetch", first["artifactId"]])
+    assert Base.decode64!(JSON.decode!(restored)["contentBase64"]) == bytes
+    # Organization credentials may use a bound role, which has no tuple principal.
+    env = [
+      {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
+      {"TIGHTBEAM_TOKEN", "tbc_cli_integration"}
+    ]
+
+    {org_result, 0} =
+      System.cmd(
+        ctx.binary,
+        [
+          "artifact-content-tombstone",
+          first["contentSha256"],
+          "--reason",
+          "organization cleanup",
+          "--as",
+          "cli-holder"
+        ],
+        cd: ctx.outside,
+        env: env,
+        stderr_to_stdout: true
+      )
+
+    assert JSON.decode!(org_result)["tombstone"]["who"] == "organization:agent:cli-holder"
+    assert JSON.decode!(org_result)["tombstone"]["why"] == "organization cleanup"
+  end
+
+  @tag artifact_pin_store: true
   test "real CLI streams large pins, deduplicates, and makes the capacity fallback explicit",
        ctx do
     bytes = :binary.copy(<<0, 255>>, 70_000)
@@ -3626,6 +3715,48 @@ defmodule Tightbeam.CliIntegrationTest do
       assert status != 0
       assert output =~ "unknown command"
     end
+  end
+
+  test "packaged decision catch-up prints unwrapped pages and round-trips nextCursor", ctx do
+    file = fn key, at ->
+      assert {:ok, request} =
+               DB.transaction(ctx.db, fn txn ->
+                 Escalation.file_coordinator_hold_in_txn(
+                   txn,
+                   "carla",
+                   key,
+                   "Retain the hold?",
+                   ["Keep", "Release"],
+                   at
+                 )
+               end)
+
+      request.id
+    end
+
+    first = file.("first", 100)
+    last = file.("next", 200)
+    args = ["decision-requests-catchup", "--as-user", "carla", "--limit", "1"]
+
+    run = fn extra ->
+      System.cmd(ctx.binary, args ++ extra,
+        cd: ctx.outside,
+        env: [
+          {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
+          {"TIGHTBEAM_TOKEN", "tbc_cli_integration"}
+        ]
+      )
+    end
+
+    assert {bytes, 0} = run.([])
+
+    assert %{
+             "decisionRequests" => [%{"id" => ^first, "sourceVersion" => 1}],
+             "nextCursor" => %{"raisedAt" => 100, "requestId" => ^first} = cursor
+           } = JSON.decode!(bytes)
+
+    assert {bytes, 0} = run.(["--cursor", JSON.encode!(cursor)])
+    assert %{"decisionRequests" => [%{"id" => ^last}], "nextCursor" => nil} = JSON.decode!(bytes)
   end
 
   test "real gateway dispatch preserves ruled list and exact response equality",

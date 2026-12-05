@@ -292,7 +292,6 @@ struct BaseDir {
 struct CredentialHealth {
     kind: &'static str,
     status: &'static str,
-    corrupt_fields: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1013,87 +1012,71 @@ fn inspect_base_dir(io: &impl ProbeIo, path: &Path, notes: &mut Vec<String>) -> 
     }
 }
 
-fn inspect_credential_health(base_dir: &Path) -> BTreeMap<String, CredentialHealth> {
-    BTreeMap::from([("anthropic".to_owned(), inspect_anthropic_oauth(base_dir))])
+fn inspect_credential_health(
+    base_dir: &Path,
+    machine: Option<&str>,
+) -> BTreeMap<String, CredentialHealth> {
+    BTreeMap::from([(
+        "anthropic".to_owned(),
+        inspect_anthropic_login(base_dir, machine),
+    )])
 }
 
-fn inspect_anthropic_oauth(base_dir: &Path) -> CredentialHealth {
-    let metadata_path = base_dir
+fn inspect_anthropic_login(base_dir: &Path, machine: Option<&str>) -> CredentialHealth {
+    let legacy_path = base_dir
         .join("auth")
         .join("claude")
         .join(".tightbeam")
         .join("credential.json");
-    let metadata = match fs::read(&metadata_path) {
+    let bytes = match machine {
+        Some(machine) => fs::read(
+            base_dir
+                .join("homes")
+                .join(machine)
+                .join("claude")
+                .join(".tightbeam")
+                .join("credential.json"),
+        )
+        .or_else(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                fs::read(&legacy_path)
+            } else {
+                Err(error)
+            }
+        }),
+        None => fs::read(&legacy_path),
+    };
+    let metadata = match bytes {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(metadata)) => metadata,
-            _ => return credential_health("unverifiable", Vec::new()),
+            _ => return credential_health("unverifiable"),
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return credential_health("not_banked", Vec::new());
+            return credential_health("not_banked");
         }
-        Err(_) => return credential_health("unverifiable", Vec::new()),
+        Err(_) => return credential_health("unverifiable"),
     };
 
     if metadata.get("onboarded") != Some(&Value::Bool(true)) {
-        return credential_health("not_banked", Vec::new());
+        return credential_health("not_banked");
     }
     // The recorded kind is authoritative. Metadata predating the kind field is a
     // subscription by construction, matching Credentials.kind_at/2; an API key is a bare
     // secret in this same file and must never be parsed as OAuth by shape.
     if metadata.get("kind").and_then(Value::as_str) == Some("api_key") {
-        return credential_health("not_oauth", Vec::new());
+        return credential_health("not_oauth");
     }
 
-    let credential_path = base_dir
-        .join("auth")
-        .join("claude")
-        .join(".credentials.json");
-    let credential = match fs::read(&credential_path) {
-        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(Value::Object(credential)) => credential,
-            _ => return credential_health("unverifiable", Vec::new()),
-        },
-        Err(_) => return credential_health("unverifiable", Vec::new()),
-    };
-    let Some(Value::Object(oauth)) = credential.get("claudeAiOauth") else {
-        return credential_health("unverifiable", Vec::new());
-    };
-
-    // Mechanical projection of the authoritative Elixir refuse_hollow! rule. Only field
-    // names survive this function; token bytes never enter the report or an error string.
-    let mut fields = Vec::new();
-    if blank_oauth_token(oauth.get("accessToken")) {
-        fields.push("claudeAiOauth.accessToken");
-    }
-    if oauth.contains_key("refreshToken") && blank_oauth_token(oauth.get("refreshToken")) {
-        fields.push("claudeAiOauth.refreshToken");
-    }
-    if oauth
-        .get("expiresAt")
-        .and_then(Value::as_i64)
-        .is_some_and(|expires_at| expires_at <= 0)
-    {
-        fields.push("claudeAiOauth.expiresAt");
-    }
-
-    if fields.is_empty() {
-        credential_health("healthy", fields)
-    } else {
-        credential_health("corrupt", fields)
-    }
+    // Doctor only has local onboarding metadata. Inspecting the vendor store
+    // would read secrets, and running auth status here can refresh the login
+    // while an adapter owns it.
+    credential_health("managed_by_harness")
 }
 
-fn blank_oauth_token(value: Option<&Value>) -> bool {
-    value
-        .and_then(Value::as_str)
-        .is_none_or(|token| token.trim().is_empty())
-}
-
-fn credential_health(status: &'static str, corrupt_fields: Vec<&'static str>) -> CredentialHealth {
+fn credential_health(status: &'static str) -> CredentialHealth {
     CredentialHealth {
         kind: "oauth",
         status,
-        corrupt_fields,
     }
 }
 
@@ -1223,18 +1206,10 @@ fn human(report: &Report) -> String {
         report.host.hostname, report.host.platform, report.base_dir.path, report.base_dir.status
     )];
     for (provider, health) in &report.credential_health {
-        if health.status == "corrupt" {
-            lines.push(format!(
-                "credential {provider} {}: CORRUPT ({})",
-                health.kind,
-                health.corrupt_fields.join(", ")
-            ));
-        } else {
-            lines.push(format!(
-                "credential {provider} {}: {}",
-                health.kind, health.status
-            ));
-        }
+        lines.push(format!(
+            "credential {provider} {}: {}",
+            health.kind, health.status
+        ));
     }
     if report.marked_candidates.is_empty() {
         lines.push("no marked candidates".to_owned());
@@ -1376,16 +1351,7 @@ fn credential_health_value(entries: &BTreeMap<String, CredentialHealth>) -> Valu
                     object([
                         ("kind", Value::from(health.kind)),
                         ("status", Value::from(health.status)),
-                        (
-                            "corrupt_fields",
-                            Value::Array(
-                                health
-                                    .corrupt_fields
-                                    .iter()
-                                    .map(|field| Value::from(*field))
-                                    .collect(),
-                            ),
-                        ),
+                        ("corrupt_fields", Value::Array(Vec::new())),
                     ]),
                 )
             })
@@ -1570,8 +1536,12 @@ pub fn run(
     add_elapsed(&io, &mut raw);
     let hostname = hostname(&io, &mut raw.notes);
     let base_dir = inspect_base_dir(&io, &resolved_base_dir, &mut raw.notes);
+    let machine = std::env::var("TIGHTBEAM_MACHINE")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| hostname.clone());
     let mut report = assemble(raw, probed_at_ms, 0, hostname, base_dir);
-    report.credential_health = inspect_credential_health(&resolved_base_dir);
+    report.credential_health = inspect_credential_health(&resolved_base_dir, Some(&machine));
     report.collection_ms = u64::try_from(monotonic.elapsed().as_millis()).unwrap_or(u64::MAX);
     let sentinels = doctor_sentinels(&resolved_base_dir, explicit_base_dir, identity);
     let event_paths = doctor_event_paths(&resolved_base_dir, explicit_base_dir);
@@ -1594,7 +1564,6 @@ pub fn run(
         println!("{}", event_paths_lines(&event_paths).join("\n"));
     }
     require_runnable_harness_cli(harness_catalog.as_ref())?;
-    require_credential_integrity(&report.credential_health)?;
     match collection_failure {
         Some(failure) => Err(failure),
         None => Ok(()),
@@ -1891,21 +1860,6 @@ fn sentinel_lines(status: &SentinelStatus) -> Vec<String> {
     lines
 }
 
-fn require_credential_integrity(
-    credential_health: &BTreeMap<String, CredentialHealth>,
-) -> Result<(), String> {
-    let Some((provider, health)) = credential_health
-        .iter()
-        .find(|(_provider, health)| health.status == "corrupt")
-    else {
-        return Ok(());
-    };
-    Err(format!(
-        "doctor: banked OAuth credential for {provider} is CORRUPT ({}); run tightbeam onboard {provider}",
-        health.corrupt_fields.join(", ")
-    ))
-}
-
 fn require_runnable_harness_cli(
     catalog: Option<&crate::harnesses::HarnessCatalog>,
 ) -> Result<(), String> {
@@ -2098,7 +2052,7 @@ mod tests {
         ))
     }
 
-    fn bank_anthropic(root: &Path, kind: Option<&str>, oauth: Value) {
+    fn mark_anthropic_onboarded(root: &Path, kind: Option<&str>) {
         let store = root.join("auth").join("claude");
         fs::create_dir_all(store.join(".tightbeam")).unwrap();
         let mut metadata = serde_json::json!({"onboarded": true});
@@ -2108,11 +2062,6 @@ mod tests {
         fs::write(
             store.join(".tightbeam").join("credential.json"),
             serde_json::to_vec(&metadata).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            store.join(".credentials.json"),
-            serde_json::to_vec(&serde_json::json!({"claudeAiOauth": oauth})).unwrap(),
         )
         .unwrap();
     }
@@ -2309,71 +2258,30 @@ mod tests {
     }
 
     #[test]
-    fn banked_oauth_hollow_fields_are_structured_corrupt_and_fail_doctor() {
+    fn doctor_reports_the_recorded_kind_without_opening_claudes_login() {
         let root = doctor_credential_root();
-        let cases = [
-            (
-                serde_json::json!({
-                    "accessToken": "",
-                    "refreshToken": "refresh-ok",
-                    "expiresAt": 4_102_444_800_000_i64
-                }),
-                "claudeAiOauth.accessToken",
-            ),
-            (
-                serde_json::json!({
-                    "accessToken": "access-ok",
-                    "refreshToken": "",
-                    "expiresAt": 4_102_444_800_000_i64
-                }),
-                "claudeAiOauth.refreshToken",
-            ),
-            (
-                serde_json::json!({
-                    "accessToken": "access-ok",
-                    "refreshToken": "refresh-ok",
-                    "expiresAt": 0
-                }),
-                "claudeAiOauth.expiresAt",
-            ),
-        ];
 
-        for (oauth, expected_field) in cases {
-            bank_anthropic(&root, Some("subscription"), oauth);
-            let health = inspect_credential_health(&root);
-            let anthropic = &health["anthropic"];
-            assert_eq!(anthropic.status, "corrupt");
-            assert_eq!(anthropic.corrupt_fields, vec![expected_field]);
-            assert!(require_credential_integrity(&health).is_err());
+        for kind in [None, Some("subscription")] {
+            mark_anthropic_onboarded(&root, kind);
+            assert_eq!(
+                inspect_credential_health(&root, None)["anthropic"].status,
+                "managed_by_harness"
+            );
         }
 
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn omitted_refresh_and_recorded_api_key_are_not_corrupt_oauth() {
-        let root = doctor_credential_root();
-        bank_anthropic(
-            &root,
-            Some("subscription"),
-            serde_json::json!({
-                "accessToken": "setup-token",
-                "expiresAt": 4_102_444_800_000_i64
-            }),
+        mark_anthropic_onboarded(&root, Some("api_key"));
+        assert_eq!(
+            inspect_credential_health(&root, None)["anthropic"].status,
+            "not_oauth"
         );
-        let health = inspect_credential_health(&root);
-        assert_eq!(health["anthropic"].status, "healthy");
-        assert!(health["anthropic"].corrupt_fields.is_empty());
-        assert!(require_credential_integrity(&health).is_ok());
 
-        bank_anthropic(
-            &root,
-            Some("api_key"),
-            serde_json::json!({"accessToken": "", "refreshToken": "", "expiresAt": 0}),
+        let metadata = root.join("homes/fixture-host/claude/.tightbeam/credential.json");
+        fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        fs::write(metadata, r#"{"kind":"subscription","onboarded":true}"#).unwrap();
+        assert_eq!(
+            inspect_credential_health(&root, Some("fixture-host"))["anthropic"].status,
+            "managed_by_harness"
         );
-        let health = inspect_credential_health(&root);
-        assert_eq!(health["anthropic"].status, "not_oauth");
-        assert!(require_credential_integrity(&health).is_ok());
 
         fs::remove_dir_all(root).unwrap();
     }

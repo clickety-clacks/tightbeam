@@ -312,6 +312,169 @@ defmodule Tightbeam.ProviderAccountsUpgradeTest do
     assert ProviderAccounts.committed_claude_home(db, @host, "shared") == nil
   end
 
+  test "new sign-in targets reserve a disabled slot bound to the selected host and harness" do
+    db = start_supervised!({DB, path: ":memory:", name: :new_account_slot_fixture})
+    assert :ok = Schema.ensure_all(db)
+
+    assert {:ok, row} =
+             ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "Second")
+
+    assert %{
+             "id" => id,
+             "slot" => id,
+             "loginState" => "needs_sign_in",
+             "enabled" => false
+           } = row
+
+    assert {:ok, ^row} =
+             ProviderAccounts.onboarding_target(db, @host, "openai", "codex", id, nil)
+
+    assert {:error, :account_label_taken} =
+             ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "Second")
+
+    assert {:error, :account_not_available_for_sign_in} =
+             ProviderAccounts.onboarding_target(db, "other-host", "openai", "codex", id, nil)
+
+    assert {:error, :account_not_available_for_sign_in} =
+             ProviderAccounts.onboarding_target(db, @host, "anthropic", "claude", id, nil)
+
+    assert ProviderAccounts.serving(db, "codex", @host) == nil
+  end
+
+  test "identity preflight refuses replacement and duplicate accounts without writing rows" do
+    db = start_supervised!({DB, path: ":memory:", name: :account_identity_fixture})
+    assert :ok = Schema.ensure_all(db)
+
+    {:ok, first} =
+      ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "First")
+
+    {:ok, second} =
+      ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "Second")
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "UPDATE provider_accounts SET identityKey='first',identityReason=NULL WHERE id=?1",
+               [first["id"]]
+             )
+
+    id = first["id"]
+    first = ProviderAccounts.get(db, id)
+    before = ProviderAccounts.list(db)
+
+    assert {:error, :account_identity_changed} =
+             ProviderAccounts.check_sign_in_identity(db, first, %{"identityKey" => "different"})
+
+    assert {:error, {:duplicate_account, ^id}} =
+             ProviderAccounts.check_sign_in_identity(db, second, %{"identityKey" => "first"})
+
+    assert {:ok, %{"identityKey" => "first", "identityUnverified" => true}} =
+             ProviderAccounts.check_sign_in_identity(db, first, %{"identityKey" => nil})
+
+    assert ProviderAccounts.list(db) == before
+  end
+
+  test "serving-account updates are revision checked and preserve the previous selection" do
+    db = start_supervised!({DB, path: ":memory:", name: :serving_account_fixture})
+    assert :ok = Schema.ensure_all(db)
+
+    {:ok, first} =
+      ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "First")
+
+    {:ok, second} =
+      ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "Second")
+
+    first_id = first["id"]
+    second_id = second["id"]
+    identity = %{"identityKey" => nil, "identityReason" => "not_checked"}
+
+    assert {:ok, {:error, :account_not_eligible}} = ProviderAccounts.use_account(db, first_id, 0)
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, first_id, identity)
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, second_id, identity)
+
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first_id, 0)
+
+    assert {:ok, {:error, :serving_revision_changed}} =
+             ProviderAccounts.use_account(db, second_id, 0)
+
+    assert {:ok, {:ok, 2}} = ProviderAccounts.use_account(db, second_id, 1)
+    assert {:ok, {:ok, 2}} = ProviderAccounts.use_account(db, second_id, 2)
+
+    assert %{
+             "accountId" => ^second_id,
+             "previousAccountId" => ^first_id,
+             "revision" => 2,
+             "reason" => "operator"
+           } = ProviderAccounts.serving(db, "codex", @host)
+  end
+
+  test "a Claude login publishes its private home in the same account update" do
+    db = start_supervised!({DB, path: ":memory:", name: :account_home_fixture})
+    assert :ok = Schema.ensure_all(db, provider_accounts_enabled: false)
+    assert {:ok, []} =
+             DB.query(db, "SELECT name FROM sqlite_master WHERE name='account_home_epochs'")
+    assert :ok = Schema.ensure_all(db, provider_accounts_enabled: true)
+
+    {:ok, %{"id" => id, "slot" => slot}} =
+      ProviderAccounts.onboarding_target(db, @host, "anthropic", "claude", "new", "Claude")
+
+    assert ProviderAccounts.committed_claude_home(db, @host, slot) == nil
+
+    identity = %{"identityReason" => "not_exposed_by_provider"}
+    home = %{epoch: "epoch-1", path: "/fixture/claude/epoch-1"}
+
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, identity, :subscription, home)
+    assert ProviderAccounts.committed_claude_home(db, @host, slot) == home
+    refute Map.has_key?(ProviderAccounts.get(db, id), "path")
+
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, identity)
+    assert ProviderAccounts.committed_claude_home(db, @host, slot) == home
+
+    assert {:ok, :ok} = ProviderAccounts.remove(db, id)
+
+    assert {:ok, {:error, :account_not_available_for_sign_in}} =
+             ProviderAccounts.mark_signed_in(db, id, identity, :subscription, %{
+               epoch: "epoch-2",
+               path: "/fixture/claude/epoch-2"
+             })
+
+    assert {:ok, [["epoch-1"]]} =
+             DB.query(db, "SELECT epoch FROM account_home_epochs WHERE accountId = ?1", [id])
+
+    assert ProviderAccounts.committed_claude_home(db, @host, slot) == nil
+  end
+
+  test "account management keeps attribution and refuses removal under writer custody" do
+    db = start_supervised!({DB, path: ":memory:", name: :manage_account_fixture})
+    assert :ok = Schema.ensure_all(db)
+
+    {:ok, account} =
+      ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "Before")
+
+    id = account["id"]
+    assert {:ok, :ok} = ProviderAccounts.rename(db, id, "After")
+
+    assert {:ok, :ok} =
+             ProviderAccounts.mark_signed_in(db, id, %{"identityReason" => "not_checked"})
+
+    assert {:ok, :ok} = ProviderAccounts.set_enabled(db, id, false)
+    assert {:ok, {:error, :account_not_eligible}} = ProviderAccounts.use_account(db, id, 0)
+    assert {:ok, :ok} = ProviderAccounts.set_enabled(db, id, true)
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, id, 0)
+
+    key = "codex:#{id}@#{@host}"
+    assert {:ok, {:ok, lease}} = Tightbeam.AccountWriter.reserve(db, key)
+    assert {:ok, {:error, :account_in_use}} = ProviderAccounts.remove(db, id)
+    assert {:ok, true} = Tightbeam.AccountWriter.settle(db, key, lease)
+    assert {:ok, :ok} = ProviderAccounts.remove(db, id)
+
+    assert %{"label" => "After", "enabled" => false, "loginState" => "removed"} =
+             ProviderAccounts.get(db, id)
+
+    assert %{"accountId" => nil, "previousAccountId" => ^id, "reason" => "all_removed"} =
+             ProviderAccounts.serving(db, "codex", @host)
+  end
+
   defp load_predecessor(db, filename) do
     bytes =
       Path.join([__DIR__, "fixtures", filename])

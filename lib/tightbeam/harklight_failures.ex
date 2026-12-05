@@ -31,6 +31,9 @@ defmodule Tightbeam.HarklightFailures do
   defp db_diagnostic_class(%DB.Error{message: message}),
     do: sqlite_diagnostic_class({:error, message})
 
+  defp db_diagnostic_class(%MatchError{term: {:error, cause}}) when is_exception(cause),
+    do: db_diagnostic_class(cause)
+
   defp db_diagnostic_class(%MatchError{term: term} = error),
     do: sqlite_diagnostic_class(term) || local_class(error)
 
@@ -51,6 +54,7 @@ defmodule Tightbeam.HarklightFailures do
 
   def local_class({:invalid_byte, _offset, _byte}), do: "json_invalid_byte"
   def local_class({:unexpected_end, _offset}), do: "json_unexpected_end"
+  def local_class({:unexpected_sequence, _offset, _bytes}), do: "json_unexpected_sequence"
 
   def local_class(reason) do
     runner_cause(reason) || term_class(reason)

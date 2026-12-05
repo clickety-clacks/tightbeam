@@ -143,20 +143,15 @@ provider on the same host supersedes the first.
 ten and cannot be reused. The real deadline is the code's life. Do not arm a
 ceremony unless someone is ready to complete it within a few minutes.
 
-**Driving one non-interactively:** the code must be written to the ceremony's
-stdin followed by a SEPARATE bare carriage return (`\r`) to submit. A trailing
-newline fills the input box without submitting: the ceremony sits at the prompt
-looking exactly like a hang while the clock runs down.
+**Driving the Claude ceremony non-interactively:** feed the browser's code
+and a newline to the waiting process on stdin. Claude Code reads the line
+directly, so a terminal is optional.
 
 **An abandoned ceremony reaps itself.** After 1800s the watchdog terminates the
 harness CLI and its whole process group — including children in their own
 process groups — names what it killed, and leaves the harness-home credential
 untouched. It does not write a failure log on that path; the watchdog line in
 the gateway log is the record.
-
-**A failed capture is not persisted.** The transcript can contain a live year-long
-credential, so the refusal explains the screen shape without copying the bytes to a log.
-Report that refusal before re-arming; codes are single-use.
 
 **Scanning a ceremony's working directory for leaked secrets: match regular
 files only** (`find … -type f`, or exclude non-regular files). A ceremony's
@@ -166,21 +161,15 @@ a wedged host.
 
 ## Proving a credential is LIVE
 
-A banked credential is not a working one. Dead auth does not fail as "auth"
-downstream — it masquerades (an expired claude grant surfaces as "Invalid value
-for config option model: <ref>", because no auth → no model catalog → every
-value invalid). Prove liveness per `{harness × host}` against the provider.
+Claude subscription readiness uses the configured login and does not need an
+API model catalog. A turn through Claude Code establishes provider acceptance.
+Claude Code manages authentication and renewal for its own config directory.
 
-The cheapest proof is the model catalog: a host with a live credential has a
-non-empty catalog for that harness, and the gateway's boot summary says so.
+Other credentials can use the direct probes below. Choose the route by the
+recorded credential kind.
 
-For a direct probe, the route follows the host's RECORDED kind, from that
-host's `credential.json`, never from a guess about the file — the kinds reach
-different endpoints, so a guess produces a confident answer about the wrong one.
-
-- **claude**, either kind: `GET https://api.anthropic.com/v1/models?limit=1`
-  with the header that kind requires — `Authorization: Bearer` for a
-  subscription OAuth access token, `x-api-key` for an API key.
+- **claude, api key**: `GET https://api.anthropic.com/v1/models?limit=1`
+  with the `x-api-key` header.
 - **codex, subscription**: `GET https://chatgpt.com/backend-api/wham/accounts/check`
   with the host-local ChatGPT grant and account header. The platform route
   refuses this grant (403, missing scope `api.model.read`).
@@ -225,38 +214,36 @@ fixture credentials and never contact a provider.
    sh scripts/verify_mix.sh test/model_catalog_test.exs
    ~~~
 
-   PASS: local and remote provider 401 responses are surfaced after one request,
-   for both credential kinds, without changing any credential file.
+   PASS: local and remote API-key catalog requests surface 401 once without
+   changing the key. Subscription catalog retirement makes no provider request.
 
 3. Record every prerequisite and test command exit, plus both test counts. A
    skipped negative row is not a pass. Do not use a real credential to satisfy
    either check.
 
-## What a credential looks like on disk
+## Where a credential lives
 
-Each credential exists only as a regular file in its exact harness home:
+The credential belongs to its account's harness home on the owning host:
 
-- Codex: `homes/<machine>/codex/auth.json`;
-- Claude: `homes/<machine>/claude/.credentials.json`;
-- Pi: `homes/<machine>/pi/auth.json`;
+- Codex uses `auth.json` in its home.
+- Claude uses `.credentials.json` or a macOS Keychain entry scoped to its
+  config directory. The config directory used during sign-in is kept after
+  onboarding so the same Keychain entry remains available.
+- Pi uses `auth.json` in its home.
 - kind metadata: `homes/<machine>/<harness>/.tightbeam/credential.json` with
   `"onboarded": true` AND `"kind": "subscription" | "api_key"`.
 
 Record the KIND during onboarding; do not infer it from a filename or secret.
 Current legacy metadata handling retains its historical subscription default
 when the recorded kind is absent. That compatibility is not permission to omit
-the kind from a new onboarding record. Under a subscription, the
-selected Claude setup token is non-rotating. The harness reads the
-home-local subscription record; Tightbeam does not run a Claude refresher.
-Codex owns its rotating grant and must have a single refresher. For a Claude
+the kind from a new onboarding record. Claude Code and Codex own the
+subscription sign-in and renewal in their respective homes. For a Claude
 API key, `.credentials.json` holds the bare secret, which is still injected
 through `ANTHROPIC_API_KEY`. The filename is NOT evidence of the kind.
 
-File absence in the exact home is an onboarding signal, not the only
-refusal. Current status also rejects recorded expiry, terminal revocation,
-unsupported subscriptions, and present-but-unverified activation. Preserve those
-checks. A provider 401 is an observed authentication failure; file presence and
-metadata alone do not prove liveness.
+File-backed credentials require a file in the account's home. Claude's native
+sign-in checks its own auth status before a new home becomes current. A provider
+401 remains the evidence that an active login was rejected.
 
 Pi's backing file is its native provider map:
 `{"opencode-go":{"type":"api_key","key":"…"}}`. Tightbeam refuses any
@@ -265,6 +252,27 @@ other shape before banking it and keeps the file at mode 0600.
 `tightbeam onboard <provider>` on the host is the only sanctioned path. There is
 no credential-import verb, and copying a credential between machines is never
 correct.
+
+## Rechecking an existing Claude or Codex login
+
+The authenticated `onboard` API accepts `{"provider":"anthropic","phase":"recheck"}`
+or `{"provider":"openai","phase":"recheck"}` (with an optional `machine`) to
+verify the existing banked credential without signing in again. This uses a
+read-only provider request, without launching an adapter or refreshing or replacing the credential. Subscription logins use the
+OAuth profile endpoint for Claude and the existing account probe for Codex;
+API keys use their provider's models endpoint.
+
+A successful check returns `{"ok":true,"provider":"anthropic","status":"verified"}`
+(or `"provider":"openai"` for Codex) and clears a stale `present_but_unverified`
+marker. A rejected credential stays unverified with its failure visible. An unavailable provider also leaves it
+unverified so a later attempt can retry. Admission automatically rechecks this
+marker on the next credential check for a spawn or turn; ordinary status reads
+remain read-only. An expired subscription access token, or missing expiry
+evidence, does not declare the login rejected. If a refresh token is present,
+admission proceeds so the harness can renew it; the recheck API returns
+`"status":"refresh_required"`. The marker stays visible until a later successful
+recheck clears it. Without a refresh token, verification remains unavailable. A missing credential
+still requires onboarding.
 
 ## Prerequisites and how they fail
 

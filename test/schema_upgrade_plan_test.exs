@@ -7,6 +7,12 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   # Match the identified migration and its specific constituent SQL. A
   # recognized stamp or marker gives no blanket exemption to other DDL.
   @constituent_statements %{
+    {:marker, {"supervision_liveness_migrations", "holder-prod-unused-indexes-retired/v1"}} => [
+      ~r/\ADROP INDEX IF EXISTS holder_prod_(own_wake|quiet_wake|pending_wake)\z/
+    ],
+    {:marker, {"supervision_liveness_migrations", "wake-holder-activity-retired/v1"}} => [
+      ~r/\ADROP INDEX IF EXISTS wakes_holder_activity\z/
+    ],
     {:stored_shape, :record_fyis} => [~r/\ADROP TABLE record_fyis\z/],
     {:stored_shape, :assignment_commit_ref_corrections} => [
       ~r/\ADROP TABLE assignment_commit_ref_corrections\z/
@@ -16,6 +22,10 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     ],
     {:marker, {"supervision_liveness_migrations", "pending-recognition-data-format/v1"}} => [
       ~r/\AUPDATE sqlite_master SET sql=\?1 WHERE type='table' AND name='pending_recognition'\z/
+    ],
+    {:marker, {"supervision_liveness_migrations", "harklight-briefing-binding-key/v1"}} => [
+      ~r/\AALTER TABLE harklight_decision_briefings ADD COLUMN bindingKey TEXT NOT NULL DEFAULT 'legacy'\z/,
+      ~r/\ACREATE UNIQUE INDEX harklight_decision_briefings_binding\s+ON harklight_decision_briefings\(requestId,bindingKey\)\s*\z/
     ],
     {:stored_shape, :route_identifiers} => [
       ~r/\ADROP TABLE (sessions|subagent_markers)\z/
@@ -657,6 +667,107 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
   end
 
+  @tag :tmp_dir
+  test "briefing binding migration preserves legacy rows and the previous write contract", %{
+    tmp_dir: tmp
+  } do
+    db = restore_fixture(tmp, Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql"))
+    request = "dr_00000000-0000-4000-8000-000000000001"
+
+    assert :ok =
+             DB.execute(db, """
+             INSERT INTO harklight_decision_briefings
+               (requestId,ownerUserId,state,disposition,sessionKey,wakeId,sendOpId,
+                handle,senderId,messageId,createdAt,updatedAt)
+             VALUES ('#{request}','fixture','bound','original','fixture-compiler','fixture-wake',
+                     'fixture-op','fixture-handle','fixture-sender','fixture-item',1,1)
+             """)
+
+    assert {:ok, steps} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+    assert Enum.any?(steps, &(&1.name == :harklight_briefing_binding_key))
+    assert :ok = Schema.ensure_all(db)
+
+    assert {:ok,
+            [
+              [
+                "legacy",
+                "fixture-compiler",
+                "fixture-wake",
+                "fixture-op",
+                "fixture-handle",
+                "fixture-sender",
+                "fixture-item"
+              ]
+            ]} =
+             DB.query(
+               db,
+               """
+               SELECT bindingKey,sessionKey,wakeId,sendOpId,handle,senderId,messageId
+               FROM harklight_decision_briefings WHERE requestId=?1 AND bindingKey='legacy'
+               """,
+               [request]
+             )
+
+    # The preceding binary omits bindingKey and upserts by requestId.
+    assert {:ok, _} =
+             DB.query(
+               db,
+               """
+               INSERT INTO harklight_decision_briefings
+                 (requestId,ownerUserId,state,disposition,createdAt,updatedAt)
+               VALUES (?1,'fixture','bound','previous writer',2,2)
+               ON CONFLICT(requestId) DO UPDATE SET disposition=excluded.disposition
+               """,
+               [request]
+             )
+
+    assert {:ok, [["legacy", "previous writer", "fixture-op"]]} =
+             DB.query(
+               db,
+               """
+               SELECT bindingKey,disposition,sendOpId
+               FROM harklight_decision_briefings WHERE requestId=?1
+               """,
+               [request]
+             )
+
+    assert :ok = Schema.ensure_all(db)
+    assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+  end
+
+  @tag :tmp_dir
+  test "an interrupted briefing upgrade rolls back its column and resumes on boot", %{
+    tmp_dir: tmp
+  } do
+    db = restore_fixture(tmp, Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql"))
+
+    assert :ok =
+             DB.execute(db, """
+             CREATE TEMP TRIGGER interrupt_briefing_upgrade
+             BEFORE INSERT ON supervision_liveness_migrations
+             WHEN NEW.migrationId='harklight-briefing-binding-key/v1'
+             BEGIN SELECT RAISE(ABORT, 'interrupted briefing upgrade'); END;
+             """)
+
+    assert_raise DB.Error, ~r/interrupted briefing upgrade/, fn -> Schema.ensure_all(db) end
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "SELECT name FROM pragma_table_info('harklight_decision_briefings') WHERE name='bindingKey'"
+             )
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "SELECT name FROM sqlite_schema WHERE name='harklight_decision_briefings_binding'"
+             )
+
+    assert :ok = DB.execute(db, "DROP TRIGGER interrupt_briefing_upgrade")
+    assert :ok = Schema.ensure_all(db)
+    assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+  end
+
   defp restore_fixture(tmp, fixture, prepare_db \\ fn _path -> :ok end) do
     %{base: base, payload: payload} =
       GuardRuntimeFixture.prepare!(tmp, "release_upgrade_boot.exs")
@@ -1003,6 +1114,15 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
 
   defp observe_query("ALTER TABLE messages ADD COLUMN recordEventIds TEXT", [], stamp, steps),
     do: {stamp, [observed_step({:stored_shape, :record_events}, :predecessor, :current) | steps]}
+
+  defp observe_query(
+         "ALTER TABLE work_items ADD COLUMN closeReason TEXT CHECK (closeReason IS NULL OR " <>
+           "(state = 'closed' AND closeReason IN ('completed', 'canceled', 'superseded')))",
+         [],
+         stamp,
+         steps
+       ),
+       do: {stamp, [column_step(:work_item_close_reason, ["closeReason"]) | steps]}
 
   defp observe_query(
          "ALTER TABLE harness_model_rate_limits RENAME TO harness_model_rate_limits_legacy",
