@@ -17565,7 +17565,7 @@ defmodule Tightbeam.GatewayTest do
   end
 
   @tag cold_gateway: true, gateway_credential_runtime: true, tmp_dir: true
-  test "provider onboarding starts every matching harness and aggregates runtime failures", ctx do
+  test "provider onboarding verifies read-only without starting a runtime", ctx do
     Tightbeam.GuardRuntimeFixture.run!(
       ctx.tmp_dir,
       "live_base_gateway_credential_runtime.exs",
