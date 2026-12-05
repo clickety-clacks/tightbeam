@@ -1,7 +1,8 @@
 defmodule Tightbeam.AttachmentDelivery do
   @moduledoc false
+  require Logger
 
-  alias Tightbeam.{Assets, DB, Harness}
+  alias Tightbeam.{Assets, DB, ErrorDiagnostic, Harness}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.Publisher
 
@@ -81,7 +82,11 @@ defmodule Tightbeam.AttachmentDelivery do
        }}
     end
   rescue
-    _error ->
+    error ->
+      Logger.warning(
+        "Attachment delivery assessment failed: #{ErrorDiagnostic.log_summary(:error, error)}"
+      )
+
       {:error, %{code: "assessment-unavailable", message: @assessment_unavailable_message}}
   end
 
@@ -276,8 +281,15 @@ defmodule Tightbeam.AttachmentDelivery do
 
   defp post_asset_size(base_dir, asset) do
     case File.stat(Assets.file_path(base_dir, asset.asset_id)) do
-      {:ok, %{size: size}} -> size
-      {:error, _} -> asset.size
+      {:ok, %{size: size}} ->
+        size
+
+      {:error, :enoent} ->
+        asset.size
+
+      {:error, reason} ->
+        Logger.warning("Attachment size check failed (#{reason})")
+        asset.size
     end
   end
 
@@ -287,10 +299,18 @@ defmodule Tightbeam.AttachmentDelivery do
     path = Assets.file_path(base_dir, asset.asset_id)
 
     case File.stat(path) do
-      {:ok, %{size: size}} when size == asset.size -> {:ok, path, size}
-      {:ok, _stat} -> :unknown
-      {:error, :enoent} -> {:missing, path}
-      {:error, _reason} -> :unknown
+      {:ok, %{size: size}} when size == asset.size ->
+        {:ok, path, size}
+
+      {:ok, _stat} ->
+        :unknown
+
+      {:error, :enoent} ->
+        {:missing, path}
+
+      {:error, reason} ->
+        Logger.warning("Attachment source verification failed (#{reason})")
+        :unknown
     end
   end
 
