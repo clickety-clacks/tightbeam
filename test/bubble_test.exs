@@ -1763,6 +1763,7 @@ defmodule Tightbeam.Productions.BubbleTest do
     refute Map.has_key?(state, :interval)
     refute MapSet.member?(state.recognized, lost)
     assert cursor(ctx.db) < lost
+    assert Tightbeam.Wakes.get(ctx.db, "bubble:#{lost}:supervisor") == nil
 
     # The next boot sweep recognizes it from the cursor. Its notice joins the
     # supervisor's still-queued notice, which also holds the cursor behind it,
@@ -1778,6 +1779,10 @@ defmodule Tightbeam.Productions.BubbleTest do
              MapSet.member?(:sys.get_state(replacement).recognized, lost) or
                cursor(ctx.db) >= lost
            end)
+
+    # The lost turn's own notice source now exists (its id is unique, so once).
+    assert %{session_key: "supervisor"} =
+             Tightbeam.Wakes.get(ctx.db, "bubble:#{lost}:supervisor")
 
     refs = for [_, r, _, _, _] <- notice_turn(ctx.db, "supervisor"), do: r
     assert Enum.count(refs, &(&1 == "bubble:#{seq}")) == 1
