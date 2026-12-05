@@ -2,10 +2,7 @@ defmodule Tightbeam.RowReactions.Capture do
   @moduledoc false
 
   alias Tightbeam.{DB, FeatureFlags, RuleFactCatalog, RowReactions}
-  alias Tightbeam.DB.Txn
-
-  @stage "capture_work_item_state"
-  @gate "capture_work_item_state_gate"
+  alias Tightbeam.DB.CaptureStage
 
   # TEMP schema objects live only on the one SQLite writer connection. They
   # participate in its statements and savepoints; no second durable log exists.
@@ -13,51 +10,12 @@ defmodule Tightbeam.RowReactions.Capture do
   def install(db) do
     if FeatureFlags.read(:row_reaction_work_item_state_capture) do
       case DB.transaction(db, fn txn ->
-             {"work_item.state", descriptor} =
-               Enum.find(RuleFactCatalog.capture_descriptors(), fn {path, _} ->
-                 path == "work_item.state"
-               end)
+             :ok = CaptureStage.install(txn)
 
-             :ok =
-               Txn.exec(
-                 txn,
-                 "CREATE TEMP TABLE IF NOT EXISTS #{@stage} (seq INTEGER PRIMARY KEY, workItemId TEXT NOT NULL, beforeState TEXT, afterState TEXT NOT NULL, sourceEventId TEXT)"
-               )
-
-             :ok =
-               Txn.exec(
-                 txn,
-                 "CREATE TEMP TABLE IF NOT EXISTS #{@gate} (active INTEGER PRIMARY KEY CHECK(active=1))"
-               )
-
-             :ok =
-               Txn.exec(
-                 txn,
-                 """
-                   CREATE TEMP TRIGGER IF NOT EXISTS capture_work_item_state_update
-                   AFTER UPDATE OF #{descriptor.after} ON main.#{descriptor.table}
-                   WHEN OLD.#{descriptor.before} IS NOT NEW.#{descriptor.after}
-                     AND EXISTS(SELECT 1 FROM #{@gate})
-                   BEGIN
-                     INSERT INTO #{@stage}(workItemId,beforeState,afterState)
-                     VALUES(NEW.#{hd(descriptor.key_parts)},OLD.#{descriptor.before},NEW.#{descriptor.after});
-                   END
-                 """
-               )
-
-             :ok =
-               Txn.exec(
-                 txn,
-                 """
-                   CREATE TEMP TRIGGER IF NOT EXISTS capture_work_item_state_insert
-                   AFTER INSERT ON main.#{descriptor.table}
-                   WHEN EXISTS(SELECT 1 FROM #{@gate})
-                   BEGIN
-                     INSERT INTO #{@stage}(workItemId,afterState)
-                     VALUES(NEW.#{hd(descriptor.key_parts)},NEW.#{descriptor.after});
-                   END
-                 """
-               )
+             for {path, descriptor} <- RuleFactCatalog.capture_descriptors() do
+               CaptureStage.install_update_trigger(txn, path, descriptor)
+               if path == "work_item.state", do: CaptureStage.install_insert_trigger(txn, path, descriptor)
+             end
 
              :ok
            end) do
@@ -69,31 +27,21 @@ defmodule Tightbeam.RowReactions.Capture do
     end
   end
 
-  # The marker is inserted only after a managed BEGIN and removed before its
-  # COMMIT. Autocommit DB.query/execute and reference-fence commits cannot leave
-  # a TEMP row for a later transaction to misattribute or combine.
-  def begin_in_txn(txn) do
-    if stage_ready?(txn), do: :ok = Txn.exec(txn, "INSERT INTO temp.#{@gate}(active) VALUES(1)")
-    :ok
-  end
+  defdelegate begin_in_txn(txn), to: CaptureStage
 
   # An explicit WorkItems observation and the trigger describe one occurrence.
   # Attach the captured state to that existing identity and mark its stage row
   # so the finalizer cannot elect a second action for it.
   def project_existing_in_txn(txn, %{"workItemId" => id, "id" => event_id} = event, source) do
     if FeatureFlags.read(:row_reaction_work_item_state_capture) and
-         source[:kind] == "work_item_transition" and stage_ready?(txn) do
-      case Txn.q(
-             txn,
-             "SELECT seq,beforeState,afterState FROM temp.#{@stage} WHERE workItemId=?1 AND beforeState IS NOT NULL AND sourceEventId IS NULL ORDER BY seq DESC LIMIT 1",
-             [id]
-           ) do
+         source[:kind] == "work_item_transition" and CaptureStage.ready?(txn) do
+      case CaptureStage.latest_unclaimed_update_in_txn(txn, "work_item.state", id) do
         [[seq, before_state, after_state]] ->
           if get_in(event, ["after", "state"]) != after_state or
                get_in(event, ["before", "sourceRow", "state"]) != before_state,
              do: raise("work-item capture differs from explicit transition")
 
-          Txn.q(txn, "UPDATE temp.#{@stage} SET sourceEventId=?2 WHERE seq=?1", [seq, event_id])
+          CaptureStage.associate_in_txn(txn, seq, event_id)
 
           event
           |> put_in(["before", "sourceRow", "state"], before_state)
@@ -110,57 +58,51 @@ defmodule Tightbeam.RowReactions.Capture do
   # Called by the DB owner's composed adapter before COMMIT. An exception here
   # rolls back the source write and discards its post-commit handoffs.
   def drain_in_txn(txn, envelope) do
-    if stage_ready?(txn) do
-      rows =
-        Txn.q(
-          txn,
-          "SELECT seq,workItemId,beforeState,afterState,sourceEventId FROM temp.#{@stage} ORDER BY seq"
-        )
+    if CaptureStage.ready?(txn) do
+      rows = CaptureStage.rows_in_txn(txn)
 
       rows
-      |> Enum.filter(fn [_seq, _id, _before, _after, source_id] -> is_nil(source_id) end)
+      |> Enum.filter(fn [_seq, _path, _id, _before, _after, source_id] -> is_nil(source_id) end)
       |> Enum.group_by(fn
-        [seq, id, nil | _] -> {id, seq}
-        [_seq, id | _] -> {id, :updates}
+        [seq, "assignment.state", id | _] -> {"assignment.state", id, seq}
+        [seq, path, id, nil | _] -> {path, id, seq}
+        [_seq, path, id | _] -> {path, id, :updates}
       end)
       |> Enum.sort_by(fn {_id, changes} -> hd(hd(changes)) end)
-      |> Enum.each(fn {{id, _group}, changes} ->
-        [_seq, _id, before_state | _] = hd(changes)
-        [_seq, _id, _before, after_state | _] = List.last(changes)
+      |> Enum.each(fn {{path, id, _group}, changes} ->
+        [_seq, _path, _id, before_state | _] = hd(changes)
+        [_seq, _path, _id, _before, after_state | _] = List.last(changes)
 
         if before_state != after_state do
           occurrence = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
 
-          RowReactions.observe_work_item_in_txn(
-            txn,
-            id,
-            if(is_nil(before_state), do: "state_created", else: "state_captured"),
-            %{
-              kind: "row_capture",
-              id: occurrence,
-              requestId: envelope && envelope[:request_id],
-              at: System.system_time(:millisecond),
-              principal: source_principal(envelope),
-              before: if(before_state, do: %{"state" => before_state}),
-              after: %{"state" => after_state}
-            },
-            %{}
-          )
+          source = %{
+            kind: "row_capture",
+            id: occurrence,
+            requestId: envelope && envelope[:request_id],
+            at: System.system_time(:millisecond),
+            principal: source_principal(envelope),
+            before: if(before_state, do: %{"state" => before_state}),
+            after: %{"state" => after_state}
+          }
+
+          observe_in_txn(txn, path, id, source)
         end
       end)
 
-      if rows != [], do: :ok = Txn.exec(txn, "DELETE FROM temp.#{@stage}")
-      :ok = Txn.exec(txn, "DELETE FROM temp.#{@gate}")
+      CaptureStage.clear_in_txn(txn, rows)
     end
 
     :ok
   end
 
-  defp stage_ready?(txn) do
-    Txn.q(txn, "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name=?1", [@stage]) == [
-      [1]
-    ]
+  defp observe_in_txn(txn, "work_item.state", id, source) do
+    operation = if is_nil(source.before), do: "state_created", else: "state_captured"
+    RowReactions.observe_work_item_in_txn(txn, id, operation, source, %{})
   end
+
+  defp observe_in_txn(txn, "assignment.state", id, source),
+    do: RowReactions.observe_assignment_state_in_txn(txn, id, source)
 
   defp source_principal(%{principal_kind: kind, principal_ref: ref})
        when kind in ["user", "session", "process"] and is_binary(ref) do

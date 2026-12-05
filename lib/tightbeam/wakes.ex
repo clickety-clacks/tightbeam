@@ -809,17 +809,17 @@ defmodule Tightbeam.Wakes do
   This is admission only: replay never resets delivery state or changes the recipient.
   The caller must roll back its terminal transition on an error result.
   """
-  def admit_terminal_notification_in_txn(%Txn{} = txn, assignment_id, before \\ nil) do
+  def admit_terminal_notification_in_txn(%Txn{} = txn, assignment_id, before \\ nil, stage \\ nil) do
     with {:ok, event} <- terminal_event_in_txn(txn, assignment_id) do
-      Tightbeam.RowReactions.terminal_in_txn(txn, event, before)
+      Tightbeam.RowReactions.terminal_in_txn(txn, event, before, stage)
     end
   end
 
   @doc false
-  def admit_terminal_revocation_in_txn(%Txn{} = txn, assignment_id, revocation_id, before \\ nil)
+  def admit_terminal_revocation_in_txn(%Txn{} = txn, assignment_id, revocation_id, before \\ nil, stage \\ nil)
       when is_binary(revocation_id) do
     with {:ok, event} <- terminal_revocation_event_in_txn(txn, assignment_id, revocation_id) do
-      Tightbeam.RowReactions.terminal_in_txn(txn, event, before)
+      Tightbeam.RowReactions.terminal_in_txn(txn, event, before, stage)
     end
   end
 

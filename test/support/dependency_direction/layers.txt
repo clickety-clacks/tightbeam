@@ -1,6 +1,7 @@
 kernel Tightbeam.BaseDir
 kernel Tightbeam.CausalEvents
 kernel Tightbeam.DB
+kernel Tightbeam.DB.CaptureStage
 kernel Tightbeam.DB.Reader
 kernel Tightbeam.DBObservation
 kernel Tightbeam.ErrorDiagnostic

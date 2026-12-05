@@ -338,8 +338,16 @@ defmodule Tightbeam.RuleFactCatalogTest do
     assert {:error, "unsupported version 2"} = parse(%{"version" => 2, "facts" => []})
   end
 
-  test "the existing work-item state fact supplies the one row capture mapping" do
+  test "work-item and assignment state facts supply row capture mappings" do
     assert RuleFactCatalog.capture_descriptors() == [
+             {"assignment.state",
+              %{
+                table: "assignments",
+                key_parts: ["id"],
+                before: "state",
+                after: "state",
+                private_value: "plain"
+              }},
              {"work_item.state",
               %{
                 table: "work_items",
