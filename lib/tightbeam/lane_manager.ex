@@ -425,6 +425,14 @@ defmodule Tightbeam.LaneManager do
   end
 
   defp repair_lane(state, session_key, mode \\ :manual) do
+    # A pending startup obligation is met by whichever repair runs next: the
+    # repair that recovers an interrupted turn must carry the startup intent.
+    mode =
+      case Map.get(state.repair_retries, session_key) do
+        %{mode: :startup} -> :startup
+        _ -> mode
+      end
+
     cond do
       Enum.any?(state.reaping, fn {_ref, {key, _mode}} -> key == session_key end) ->
         state
@@ -475,10 +483,16 @@ defmodule Tightbeam.LaneManager do
          ) do
       {:ok, []} -> Tightbeam.RuntimeChanges.pending(state.db, key) != []
       {:ok, _rows} -> true
-      {:error, _} -> true
+      {:error, reason} -> owed_unknown(reason)
     end
   rescue
-    _ -> true
+    error -> owed_unknown(error)
+  end
+
+  # Unreadable owed work is treated as owed, and the cause is kept.
+  defp owed_unknown(reason) do
+    log_failure("could not read a session's owed work", "error", reason)
+    true
   end
 
   defp clear_repair_retry(state, key),

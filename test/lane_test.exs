@@ -187,21 +187,46 @@ defmodule Tightbeam.LaneTest do
       do: {:ok, %{db: db, test: test, error: error, armed: false, used: false}}
 
     def handle_call({:query, sql, _params} = request, _from, state) do
+      reply = GenServer.call(state.db, request, :infinity)
+
       armed? =
         state.armed or
-          (not state.used and
+          (not state.used and match?({:ok, [_ | _]}, reply) and
              String.starts_with?(
                sql,
                "SELECT seq, sessionKey FROM turns WHERE status = 'running'"
              ))
 
-      {:reply, GenServer.call(state.db, request, :infinity), %{state | armed: armed?}}
+      {:reply, reply, %{state | armed: armed?}}
     end
 
-    def handle_call({:transaction_then, _prepare, _after, opts}, _from, %{armed: true} = state)
+    # :rollback runs the recovery and then rolls it back inside the transaction.
+    def handle_call(
+          {:transaction_then, prepare, after_commit, opts},
+          _from,
+          %{armed: true} = state
+        )
         when is_list(opts) do
       send(state.test, :recovery_refused)
-      {:reply, {:error, state.error}, %{state | armed: false, used: true}}
+      state = %{state | armed: false, used: true}
+
+      case state.error do
+        :rollback ->
+          rolled_back = fn txn ->
+            _ = prepare.(txn)
+            raise "forced recovery rollback"
+          end
+
+          {:reply,
+           GenServer.call(
+             state.db,
+             {:transaction_then, rolled_back, after_commit, opts},
+             :infinity
+           ), state}
+
+        error ->
+          {:reply, {:error, error}, state}
+      end
     end
 
     def handle_call(request, _from, state),
@@ -1110,10 +1135,7 @@ defmodule Tightbeam.LaneTest do
     assert {:ok, %{seq: ^seq}} = Ledger.claim_next(ctx.db, "k1", "dead-owner")
 
     proxy =
-      start_supervised!(
-        {RecoveryRefusalDB,
-         {ctx.db, parent, %DB.Error{message: "constraint failed; rolled back"}}}
-      )
+      start_supervised!({RecoveryRefusalDB, {ctx.db, parent, :rollback}})
 
     start_supervised!(
       {LaneManager,
@@ -1126,7 +1148,7 @@ defmodule Tightbeam.LaneTest do
        runner: fn _ -> {:ok, %{}} end}
     )
 
-    # The recovery failed without committing: reported, not read as repaired.
+    # The recovery's UPDATE ran and was rolled back: reported, not repaired.
     assert_receive :recovery_refused, 5_000
     assert_receive {:manager_diagnostic, "lane repair task failed: error " <> _}, 5_000
     assert {:ok, [["running"]]} = DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
