@@ -51,15 +51,38 @@ defmodule Tightbeam.Productions.BubbleTest do
   defmodule BubbleOverload do
     use GenServer
     def start_link({db, target}), do: GenServer.start_link(__MODULE__, {db, target})
-    def init({db, target}), do: {:ok, %{db: db, target: target}}
-    def handle_call(:allow, _from, state), do: {:reply, :ok, %{state | target: nil}}
+
+    def init({db, target}),
+      do: {:ok, %{db: db, target: target, source_armed: false, source_refused: 0}}
+
+    def handle_call(:allow, _from, state),
+      do: {:reply, :ok, %{state | target: nil, source_armed: false}}
 
     def handle_call({:target, target}, _from, state), do: {:reply, :ok, %{state | target: target}}
+    def handle_call(:source_refused, _from, state), do: {:reply, state.source_refused, state}
 
-    # :source refuses plain transactions, the shape the delivered-source
-    # actions use; bubble's own recognition commits through transaction_then.
-    def handle_call({:transaction, _fun}, _from, %{target: :source} = state),
-      do: {:reply, {:error, %DB.Overloaded{}}, state}
+    # :source refuses only the delivered-source actions' plain transactions:
+    # armed by recognize_terminal's source lookup (after report_failed_delivery
+    # has committed), disarmed by the bubble's own context read that follows.
+    def handle_call({:transaction, _fun}, _from, %{target: :source, source_armed: true} = state),
+      do:
+        {:reply, {:error, %DB.Overloaded{}}, %{state | source_refused: state.source_refused + 1}}
+
+    def handle_call(
+          {:query, "SELECT wakeId,sessionKey FROM turns WHERE seq=?1", _} = request,
+          _from,
+          %{target: :source} = state
+        ),
+        do: {:reply, GenServer.call(state.db, request), %{state | source_armed: true}}
+
+    def handle_call({:query, sql, _params} = request, _from, %{target: :source} = state) do
+      state =
+        if String.contains?(sql, "FROM turns AS t JOIN sessions AS s"),
+          do: %{state | source_armed: false},
+          else: state
+
+      {:reply, GenServer.call(state.db, request), state}
+    end
 
     def handle_call({:query, sql, _params} = request, _from, state) do
       refused? =
@@ -1981,6 +2004,9 @@ defmodule Tightbeam.Productions.BubbleTest do
       assert state.retries[seq] == 1
     end
 
+    # The refusal hit the aggregated source actions, after report_failed_delivery.
+    assert GenServer.call(proxy, :source_refused) > 0
+
     # The owed source work holds the turn: the cursor has not passed it.
     assert {:ok, cursor_rows} =
              DB.query(ctx.db, "SELECT seq FROM production_cursors WHERE name='bubble'")
@@ -2011,19 +2037,20 @@ defmodule Tightbeam.Productions.BubbleTest do
       )
 
     :sys.get_state(sweeper)
-    first = fail_turn!(ctx.db, "holder")
+    # Delivered turns queue no supervisor notice, so nothing blocks the cursor.
+    first = fail_turn!(ctx.db, "holder", "delivered", nil)
     Tightbeam.Productions.BubbleSweeper.recognize(sweeper, first)
     assert %{token: stale, attempt: 1} = :sys.get_state(sweeper).advance_retry
 
     # An intervening advance succeeds and settles the owed retry.
     assert :ok = GenServer.call(proxy, :allow)
-    second = fail_turn!(ctx.db, "holder")
+    second = fail_turn!(ctx.db, "holder", "delivered", nil)
     Tightbeam.Productions.BubbleSweeper.recognize(sweeper, second)
     assert :sys.get_state(sweeper).advance_retry == nil
 
     # A second refusal owes a new retry with a new token.
     assert :ok = GenServer.call(proxy, {:target, :advance})
-    third = fail_turn!(ctx.db, "holder")
+    third = fail_turn!(ctx.db, "holder", "delivered", nil)
     Tightbeam.Productions.BubbleSweeper.recognize(sweeper, third)
     assert %{token: current, attempt: 1} = :sys.get_state(sweeper).advance_retry
     refute current == stale
