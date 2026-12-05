@@ -5581,6 +5581,266 @@ defmodule Tightbeam.WorkItemBracketsTest do
     end
   end
 
+  for subtree <- [false, true] do
+    @assignment_capture_subtree subtree
+    test "canonical completion, revocation and reopen keep one occurrence with subtree_rules=#{subtree}",
+         ctx do
+      previous = Application.get_env(:tightbeam, :subtree_rules)
+      Application.put_env(:tightbeam, :subtree_rules, @assignment_capture_subtree)
+
+      on_exit(fn ->
+        if is_nil(previous),
+          do: Application.delete_env(:tightbeam, :subtree_rules),
+          else: Application.put_env(:tightbeam, :subtree_rules, previous)
+      end)
+
+      enable_assignment_capture(ctx)
+      item = create(ctx, {:user, "carla"}, %{title: "Capture canonical assignment close"})
+
+      for {item_id, close_kind} <- [{item.id, "attest"}, {nil, "assignment_revocation"}] do
+        {:ok, card} = disp_assign(ctx, {:user, "carla"}, "Canonical card", item_id)
+
+        case close_kind do
+          "attest" -> complete(ctx, "holder", card.id)
+          "assignment_revocation" -> revoke(ctx, card.id)
+        end
+
+        assert {:ok, [["closed"]]} =
+                 DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [card.id])
+
+        assert [event_id] = terminal_assignment_events(ctx.db, card.id)
+        assert String.starts_with?(event_id, "assignment:#{close_kind}:")
+        assert assignment_capture_events(ctx.db, card.id) == []
+
+        Assignments.__handle__(ctx.db, "reopen-assignment", %{
+          verb: "reopen-assignment",
+          origin: "user:carla",
+          principal: {:user, "carla"},
+          session_key: nil,
+          params: %{assignment_id: card.id, reason: "Resume fixture work"}
+        })
+
+        assert {:ok, [["open", 1]]} =
+                 DB.query(
+                   ctx.db,
+                   """
+                   SELECT state,(SELECT count(*) FROM assignment_reopenings WHERE assignmentId=?1)
+                   FROM assignments WHERE id=?1
+                   """,
+                   [card.id]
+                 )
+
+        assert terminal_assignment_events(ctx.db, card.id) == [event_id]
+        assert assignment_capture_events(ctx.db, card.id) == []
+      end
+    end
+  end
+
+  test "assignment capture keeps savepoints, no-ops and the ordered canonical update separate",
+       ctx do
+    enable_assignment_capture(ctx)
+
+    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "Interrupted card", nil)
+    {:ok, blocked} = disp_assign(ctx, {:user, "carla"}, "Blocked card", nil)
+    assert %{cannotProceed: _} = cannot_proceed(ctx, "holder", blocked.id)
+
+    assert {:ok, :ok} =
+             Tightbeam.RequestContext.bind(
+               %{request_id: "req_assignment_capture", principal_kind: "user", principal_ref: "user:carla"},
+               fn ->
+                 DB.transaction(ctx.db, fn txn ->
+                   Txn.q(txn, "UPDATE assignments SET state=state WHERE id=?1", [card.id])
+                   :ok = Txn.exec(txn, "SAVEPOINT assignment_capture_rollback")
+                   raw_assignment_close(txn, blocked.id)
+                   :ok = Txn.exec(txn, "ROLLBACK TO assignment_capture_rollback")
+                   :ok = Txn.exec(txn, "RELEASE assignment_capture_rollback")
+
+                   raw_assignment_close(txn, card.id)
+                   Txn.q(
+                     txn,
+                     """
+                     UPDATE assignments SET state='open',outcome=NULL,closedAt=NULL,closedByUser=NULL
+                     WHERE id=?1
+                     """,
+                     [card.id]
+                   )
+
+                   Assignments.interrupt_for_retire_in_txn(txn, "holder", "carla", "user:carla")
+                   :ok
+                 end)
+               end
+             )
+
+    assert [_terminal] = terminal_assignment_events(ctx.db, card.id)
+    assert terminal_assignment_events(ctx.db, blocked.id) == []
+    assert assignment_capture_events(ctx.db, blocked.id) == []
+    assert {:ok, [["open"]]} =
+             DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [blocked.id])
+
+    events = assignment_capture_events(ctx.db, card.id)
+
+    assert MapSet.new(events, fn event ->
+             assert event["principal"] == %{"kind" => "user", "id" => "carla"}
+             assert event["source"]["requestId"] == "req_assignment_capture"
+             assert event["after"]["assignment"]["state"] == "closed"
+             {event["before"]["sourceRow"]["state"], event["sourceAfter"]["state"]}
+           end) == MapSet.new([{"open", "closed"}, {"closed", "open"}])
+
+    assert length(events) == 2
+
+    assert {:error, %RuntimeError{}} =
+             DB.transaction(ctx.db, fn txn ->
+               raw_assignment_close(txn, blocked.id)
+               raise "rollback assignment state"
+             end)
+
+    assert assignment_capture_events(ctx.db, blocked.id) == []
+  end
+
+  @tag persistent_db: true
+  test "raw assignment change isolates a failed candidate and recovers with capture off", ctx do
+    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "Raw assignment transition", nil)
+
+    File.write!(Path.join(ctx.law_base, "identity/rules/assignment-state-capture.toml"), """
+    [[reaction]]
+    name = "raw-assignment-legacy"
+    family = "raw-assignment-legacy"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["assignment"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_raw_assignment_legacy", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "Legacy", due_at = 4102444800000, on_unavailable = "schedule" }
+
+    [[reaction]]
+    name = "raw-assignment-cancel"
+    family = "raw-assignment-cancel"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["assignment_state_change"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "cancel"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_raw_assignment_target" }
+
+    [[reaction]]
+    name = "raw-assignment-sibling"
+    family = "raw-assignment-sibling"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["assignment_state_change"]
+    when = { op = "eq", args = [{ ref = "event.after.assignment.state" }, "closed"] }
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_raw_assignment_sibling", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "Captured", due_at = 4102444800000, on_unavailable = "schedule" }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    enable_assignment_capture(ctx)
+
+    assert {:ok, []} = DB.transaction(ctx.db, &raw_assignment_close(&1, card.id))
+    assert [event] = assignment_capture_events(ctx.db, card.id)
+    assert event["principal"] == %{"kind" => "process", "id" => "tightbeam"}
+    assert event["sourceAfter"] == %{"state" => "closed"}
+    assert terminal_assignment_events(ctx.db, card.id) == []
+    assert Wakes.get(ctx.db, "w_raw_assignment_legacy") == nil
+    assert Wakes.get(ctx.db, "w_raw_assignment_sibling").state == "pending"
+
+    action_sql =
+      "SELECT id,status,lastError FROM row_reaction_actions WHERE family='raw-assignment-cancel'"
+
+    assert {:ok, [[action_id, "pending", failure]]} = DB.query(ctx.db, action_sql)
+    assert failure =~ "reaction output is missing"
+
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+    stop_supervised!(DB)
+    start_supervised!({DB, ctx.db_opts})
+    :ok = Tightbeam.Schema.ensure_all(ctx.db)
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: "w_raw_assignment_target",
+      session_key: "holder",
+      owner_user_id: "carla",
+      origin: "process:tightbeam",
+      prompt: "Target now available",
+      due_at: 4_102_444_800_000,
+      sender_scheduled: true
+    })
+
+    for _ <- 1..2 do
+      assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+      assert {:ok, [[^action_id, "accepted", nil]]} = DB.query(ctx.db, action_sql)
+      assert Wakes.get(ctx.db, "w_raw_assignment_target").state == "canceled"
+      assert Wakes.get(ctx.db, "w_raw_assignment_sibling").state == "pending"
+    end
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM wake_cancellations WHERE wakeId=?1", [
+               "w_raw_assignment_target"
+             ])
+
+    {:ok, writer_off} = disp_assign(ctx, {:user, "carla"}, "Capture disabled", nil)
+    assert {:ok, []} = DB.transaction(ctx.db, &raw_assignment_close(&1, writer_off.id))
+    assert assignment_capture_events(ctx.db, writer_off.id) == []
+  end
+
+  defp enable_assignment_capture(ctx) do
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
+    assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+  end
+
+  defp raw_assignment_close(txn, id) do
+    Txn.q(
+      txn,
+      """
+      UPDATE assignments SET state='closed',outcome='revoked',closedAt=1,closedByUser='carla'
+      WHERE id=?1
+      """,
+      [id]
+    )
+  end
+
+  defp assignment_capture_events(db, id) do
+    assert {:ok, rows} =
+             DB.query(
+               db,
+               """
+               SELECT event FROM row_reaction_events
+               WHERE json_extract(event,'$.kind')='assignment_state_change'
+                 AND json_extract(event,'$.assignmentId')=?1
+               """,
+               [id]
+             )
+
+    Enum.map(rows, fn [event] -> JSON.decode!(event) end)
+  end
+
+  defp terminal_assignment_events(db, id) do
+    assert {:ok, rows} =
+             DB.query(
+               db,
+               """
+               SELECT eventId FROM row_reaction_events
+               WHERE json_extract(event,'$.kind')='assignment'
+                 AND json_extract(event,'$.terminal.assignment_id')=?1
+               """,
+               [id]
+             )
+
+    List.flatten(rows)
+  end
+
   defp create(ctx, principal, params) do
     ctx.handlers["work-item-create"].(work_item_call("work-item-create", principal, params))
   end
