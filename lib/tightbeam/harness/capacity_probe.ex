@@ -39,8 +39,8 @@ defmodule Tightbeam.Harness.CapacityProbe do
   end
 
   @doc false
-  def idle_argv(executable, vendor_binary, provider, home) do
-    [executable, "capacity-probe", "--idle-native", to_string(provider), home, vendor_binary]
+  def claude_renewal_argv(executable, home) do
+    [executable, "capacity-probe", "--renew-claude", home, Tightbeam.Harness.Claude.cli_binary()]
   end
 
   def read(target, executable, provider, credential_path) do
