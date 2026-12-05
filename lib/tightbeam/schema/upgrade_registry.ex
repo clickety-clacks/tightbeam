@@ -101,6 +101,19 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
       previous_release:
         {:starts,
          "The previous release ignores the new tables and continues to use inline wake payloads while compact writes are off and no compact rows exist."}
+    },
+    %{
+      id: :wake_triggers_v1,
+      domain: :wake_storage,
+      domain_reason:
+        "Wake trigger storage adds an empty companion table without changing wake rows.",
+      predecessor: :wake_messages_v1,
+      target: :wake_triggers_v1,
+      phase: :wake_storage,
+      transformation: :install_wake_triggers_v1,
+      previous_release:
+        {:starts,
+         "The previous release ignores the companion table and continues to use inline triggers while no compact trigger rows exist. Payload rollback still follows its own compatibility boundary."}
     }
   ]
 
