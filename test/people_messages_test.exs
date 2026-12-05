@@ -342,13 +342,23 @@ defmodule Tightbeam.PeopleMessagesTest do
       assert %{
                state: "pending",
                condition_kind: "escalation-ruled",
-               condition_scope: ^request_id,
-               prompt: ruling_prompt
+               condition_scope: ^request_id
              } =
                Wakes.get(db, ruling_wake)
 
       assert {:ok, [[^ruling_wake]]} =
-               DB.query(db, "SELECT wakeId FROM wakes WHERE prompt=?1", [ruling_prompt])
+               DB.query(
+                 db,
+                 """
+                 SELECT w.wakeId FROM wakes w
+                 LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
+                 WHERE (CASE WHEN t.wakeId IS NULL THEN w.conditionKind ELSE t.conditionKind END)
+                         ='escalation-ruled'
+                   AND (CASE WHEN t.wakeId IS NULL THEN w.conditionScope ELSE t.conditionScope END)
+                         =?1
+                 """,
+                 [request_id]
+               )
 
       assert {:ok, prompt} =
                DB.transaction(db, &Wakes.delivery_prompt_in_txn(&1, ruling_wake))
