@@ -420,8 +420,11 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   @impl true
-  def session_config(_session, _guidance) do
+  def session_config(_session, guidance) do
+    # Guidance reaches Antigravity only through the PreInvocation identity
+    # hook, so it is returned here but not placed in the ACP session meta.
     %{
+      guidance: guidance,
       meta: %{},
       effort_config: "effort",
       resident_model_switch: :in_place,
@@ -819,10 +822,8 @@ defmodule Tightbeam.Harness.Antigravity do
   def profile(_turn), do: :background
 
   def admit_live(turn) do
-    profile = profile(turn)
-
-    if profile == :interactive and Tightbeam.FeatureFlags.antigravity_interactive?(),
+    if Tightbeam.FeatureFlags.antigravity_interactive?(),
       do: :ok,
-      else: {:error, {:antigravity_unavailable, profile}}
+      else: {:error, {:antigravity_unavailable, profile(turn)}}
   end
 end

@@ -12207,7 +12207,7 @@ defmodule Tightbeam.GatewayTest do
     assert Org.get(ctx.db, "k1").host == "testhost"
   end
 
-  test "Antigravity admits a satellite direct-device turn and retains origin and opt-in checks",
+  test "Antigravity admits satellite direct-device and background turns behind the opt-in",
        ctx do
     for {key, value} <- [
           antigravity_interactive: true,
@@ -12237,17 +12237,14 @@ defmodule Tightbeam.GatewayTest do
       request_ref: nil
     }
 
-    assert :ok = Gateway.admit_turn_route(ctx.db, session, direct)
+    background = [
+      %{direct | direct_device_post: false},
+      %{direct | wake_id: "fixture-wake"},
+      %{direct | assignment_id: "fixture-assignment"}
+    ]
 
-    for noninteractive <- [
-          %{direct | direct_device_post: false},
-          %{direct | wake_id: "fixture-wake"},
-          %{direct | assignment_id: "fixture-assignment"}
-        ] do
-      assert {:error, %{code: "harness_route_disabled", message: message}} =
-               Gateway.admit_turn_route(ctx.db, session, noninteractive)
-
-      assert message =~ "Antigravity background turns are unavailable."
+    for turn <- [direct | background] do
+      assert :ok = Gateway.admit_turn_route(ctx.db, session, turn)
     end
 
     Application.delete_env(:tightbeam, :antigravity_native_home)
@@ -12262,6 +12259,13 @@ defmodule Tightbeam.GatewayTest do
 
     assert {:error, %{code: "harness_route_disabled"}} =
              Gateway.admit_turn_route(ctx.db, session, direct)
+
+    for turn <- background do
+      assert {:error, %{code: "harness_route_disabled", message: message}} =
+               Gateway.admit_turn_route(ctx.db, session, turn)
+
+      assert message =~ "Antigravity background turns are unavailable."
+    end
   end
 
   test "parked Antigravity still notifies a sender while keeping the original prompt", ctx do

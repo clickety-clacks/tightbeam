@@ -379,6 +379,20 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     assert {:error, {:antigravity_unavailable, :interactive}} = Antigravity.admit_live(direct)
 
+    previous = Application.fetch_env(:tightbeam, :antigravity_interactive)
+    Application.put_env(:tightbeam, :antigravity_interactive, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, original} -> Application.put_env(:tightbeam, :antigravity_interactive, original)
+        :error -> Application.delete_env(:tightbeam, :antigravity_interactive)
+      end
+    end)
+
+    assert :ok = Antigravity.admit_live(direct)
+    assert :ok = Antigravity.admit_live(%{direct | wake_id: "wake"})
+    Application.put_env(:tightbeam, :antigravity_interactive, false)
+
     for change <- [
           %{direct_device_post: false},
           %{wake_id: "wake"},
@@ -414,6 +428,47 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     assert {:error, :invalid_antigravity_initialize} =
              Antigravity.capabilities(%{"protocolVersion" => 2})
+  end
+
+  test "catalog probe names why a signed-out or empty session yields no models" do
+    root =
+      Path.join(System.tmp_dir!(), "antigravity-catalog-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+    script = Path.join(root, "adapter.py")
+
+    File.write!(script, """
+    import json, sys
+    mode = sys.argv[1]
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if "id" not in msg:
+            continue
+        method, reply = msg["method"], {"jsonrpc": "2.0", "id": msg["id"]}
+        if method == "initialize":
+            reply["result"] = {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"close": {}}}}
+        elif method == "session/new" and mode == "signed-out":
+            reply["error"] = {"code": -32000, "message": "Authentication required"}
+        elif method == "session/new":
+            reply["result"] = {"sessionId": "s1", "configOptions": []}
+        else:
+            reply["result"] = {}
+        print(json.dumps(reply), flush=True)
+    """)
+
+    for {mode, expected} <- [
+          {"signed-out", {:error, {:needs_onboarding, :antigravity_sign_in_required}}},
+          {"empty", {:error, {:antigravity_catalog_unavailable, :no_listed_models}}}
+        ] do
+      {:ok, conn} = Tightbeam.Acp.Conn.start_link(cmd: ["python3", "-I", script, mode])
+
+      try do
+        assert ^expected = Antigravity.Catalog.probe(conn, root)
+      after
+        Tightbeam.Acp.Conn.close(conn)
+      end
+    end
   end
 
   test "catalog offers only canonical ACP options and does not borrow effort tiers" do
