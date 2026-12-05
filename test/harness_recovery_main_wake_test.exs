@@ -1,6 +1,38 @@
 defmodule Tightbeam.HarnessRecoveryMainWakeTest do
   use Tightbeam.TestCase, async: false
 
+  # Once armed, refuses before it begins the first per-row recovery
+  # transaction that follows a running-turn read returning rows.
+  defmodule ArmedRecoveryRefusal do
+    use GenServer
+    def start_link({db, test}), do: GenServer.start_link(__MODULE__, {db, test})
+    def init({db, test}), do: {:ok, %{db: db, test: test, armed: false, ready: false}}
+    def handle_call(:arm, _from, state), do: {:reply, :ok, %{state | armed: true}}
+
+    def handle_call({:query, sql, _params} = request, _from, state) do
+      reply = GenServer.call(state.db, request, :infinity)
+
+      ready? =
+        state.ready or
+          (state.armed and match?({:ok, [_ | _]}, reply) and
+             String.starts_with?(
+               sql,
+               "SELECT seq, sessionKey FROM turns WHERE status = 'running'"
+             ))
+
+      {:reply, reply, %{state | ready: ready?}}
+    end
+
+    def handle_call({:transaction_then, _prepare, _after, opts}, _from, %{ready: true} = state)
+        when is_list(opts) do
+      send(state.test, :recovery_refused)
+      {:reply, {:error, %Tightbeam.DB.Overloaded{}}, %{state | armed: false, ready: false}}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
   alias Tightbeam.{
     DB,
     EventLog,
@@ -918,6 +950,7 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
 
     _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1000)
+
     assert [%{delivery_wake_id: carrier}] =
              NoticeBatcher.source_refs(ctx.db, "w_ordinary_recovery_sibling")
 
@@ -1657,6 +1690,47 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     assert notice.attempts == 1
     assert notice.turn_seq == seq
     assert Wakes.get(ctx.db, "harness-recovery:hold-restart:owner-a:2") == nil
+  end
+
+  test "a refused startup repair keeps its startup intent through an ordinary reconcile", ctx do
+    proxy = start_supervised!({ArmedRecoveryRefusal, {ctx.db, self()}})
+    start_recovery_notice_manager!(proxy)
+    %{seq: seq} = claim_interrupted_recovery_notice!(ctx)
+    :ok = GenServer.call(proxy, :arm)
+
+    # The restarted manager's startup repair is refused before its recovery
+    # begins: the turn is still running and the startup retry is pending.
+    manager = Process.whereis(LaneManager)
+    Process.exit(manager, :kill)
+    assert_receive :recovery_refused, 30_000
+    restarted = Process.whereis(LaneManager)
+    assert restarted != manager
+
+    assert eventually(fn ->
+             match?(
+               %{mode: :startup},
+               :sys.get_state(restarted).repair_retries[ctx.main.session_key]
+             )
+           end)
+
+    # An ordinary reconcile before that retry fires recovers the turn with the
+    # startup intent, so the abandoned notice gets its replacement attempt.
+    :ok = LaneManager.reconcile(restarted)
+    assert_receive {:recovered_notice, ^seq, "failed_unknown"}, 30_000
+
+    retried = notice!(ctx.db, "hold-restart", "owner-a")
+    assert retried.state == "attempting"
+    assert retried.attempts == 2
+    assert Wakes.get(ctx.db, "harness-recovery:hold-restart:owner-a:2").state == "pending"
+    assert eventually(fn -> :sys.get_state(restarted).repair_retries == %{} end)
+  end
+
+  defp eventually(fun, attempts \\ 500) do
+    cond do
+      fun.() -> true
+      attempts == 0 -> false
+      true -> Process.sleep(20) && eventually(fun, attempts - 1)
+    end
   end
 
   defp start_recovery_notice_manager!(db) do

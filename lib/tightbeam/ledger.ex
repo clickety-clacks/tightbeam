@@ -1643,7 +1643,8 @@ defmodule Tightbeam.Ledger do
       "sessionKey = ?1 AND (owner IS NULL OR owner <> ?2)",
       [session_key, replacement_owner],
       Keyword.get(opts, :retry_interrupted, false),
-      Keyword.get(opts, :publish_to)
+      Keyword.get(opts, :publish_to),
+      Keyword.get(opts, :raise_refusal, false)
     )
   end
 
@@ -1655,7 +1656,8 @@ defmodule Tightbeam.Ledger do
          predicate,
          predicate_params,
          retry_interrupted_notices?,
-         publish_to \\ nil
+         publish_to \\ nil,
+         raise_refusal? \\ false
        ) do
     {:ok, rows} = DB.query(db, recover_running_rows_sql(predicate), predicate_params)
 
@@ -1664,6 +1666,12 @@ defmodule Tightbeam.Ledger do
         recover_running_turn(db, "seq = ?1", [seq], retry_interrupted_notices?, publish_to)
       rescue
         error ->
+          # A caller that retries (the lane repair) asks for the failure to be
+          # raised rather than read as "nothing to recover": a refusal or a
+          # rollback leaves the turn running, and a lost reply after a commit
+          # is found settled on the next attempt.
+          if raise_refusal?, do: reraise(error, __STACKTRACE__)
+
           Logger.warning(
             "turn #{seq} recovery unresolved: #{Tightbeam.ErrorDiagnostic.log_summary(:error, error)}"
           )
