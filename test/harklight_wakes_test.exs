@@ -9798,6 +9798,7 @@ defmodule Tightbeam.HarklightWakesTest do
              )
 
     assert reason =~ "Harklight refused the operation (HTTP 403, error forbidden)."
+    assert reason =~ "Harklight refused this send as forbidden for sender ID app:agent/codex."
     assert reason =~ "Granted sender IDs for this connection: app:tightbeam/, app:lab/."
     refute reason =~ "has sent as successfully"
     refute reason =~ "cannot list"

@@ -61,40 +61,49 @@ defmodule Tightbeam.HarklightSend do
          db
        )
        when is_binary(sender) do
-    if String.contains?(reason, @granted_senders) do
-      result
-    else
-      accepted =
-        case DB.query(
-               db,
-               """
-               SELECT DISTINCT senderId FROM harklight_send_operations
-               WHERE state='bound' AND host=?1 AND senderId IS NOT NULL AND senderId<>?2
-               ORDER BY senderId
-               """,
-               [Placement.local_host_name(), sender]
-             ) do
-          {:ok, rows} -> Enum.map(rows, &hd/1)
-          _ -> []
-        end
-
-      known =
-        case accepted do
-          [] ->
-            "No send from this connection has been accepted yet, so Tightbeam cannot " <>
-              "list the sender IDs it may use."
-
-          ids ->
-            "Sender IDs this connection has sent as successfully: " <>
-              Enum.join(ids, ", ") <> "."
-        end
-
-      %{
+    cond do
+      String.contains?(reason, @granted_senders) and
+          String.contains?(reason, "Sender ID used: ") ->
         result
-        | reason:
-            "Harklight refused this send as forbidden for sender ID #{sender}. " <>
-              known <> " " <> reason
-      }
+
+      String.contains?(reason, @granted_senders) ->
+        %{
+          result
+          | reason: "Harklight refused this send as forbidden for sender ID #{sender}. " <> reason
+        }
+
+      true ->
+        accepted =
+          case DB.query(
+                 db,
+                 """
+                 SELECT DISTINCT senderId FROM harklight_send_operations
+                 WHERE state='bound' AND host=?1 AND senderId IS NOT NULL AND senderId<>?2
+                 ORDER BY senderId
+                 """,
+                 [Placement.local_host_name(), sender]
+               ) do
+            {:ok, rows} -> Enum.map(rows, &hd/1)
+            _ -> []
+          end
+
+        known =
+          case accepted do
+            [] ->
+              "No send from this connection has been accepted yet, so Tightbeam cannot " <>
+                "list the sender IDs it may use."
+
+            ids ->
+              "Sender IDs this connection has sent as successfully: " <>
+                Enum.join(ids, ", ") <> "."
+          end
+
+        %{
+          result
+          | reason:
+              "Harklight refused this send as forbidden for sender ID #{sender}. " <>
+                known <> " " <> reason
+        }
     end
   end
 
@@ -1950,9 +1959,9 @@ defmodule Tightbeam.HarklightSend do
     end
   end
 
-  # Agents from 0.2.13 describe a refusal in structured fields: the Server's
+  # Current Agent builds describe a refusal in structured fields: the Server's
   # message, its reason code, the refused sender and the connection's granted
-  # senders. Older Agents print the granted senders on a separate line instead.
+  # senders. Agent 0.2.13 prints the granted senders on a separate line instead.
   # Name everything that is present, so the sending agent sees what failed.
   defp refused_reason(%{"status" => status} = frame, output) when is_integer(status) do
     message = present(frame["message"]) || "Harklight refused the operation."
