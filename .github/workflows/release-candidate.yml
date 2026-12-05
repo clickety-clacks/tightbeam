@@ -11,8 +11,16 @@ on:
         required: true
         type: string
       candidate_sha:
-        description: "Exact 40-hex branch head"
+        description: "Exact 40-hex candidate commit (branch head for normal runs)"
         required: true
+        type: string
+      recovery_run_id:
+        description: "Prior failed candidate run to resume (leave empty for a normal full-suite run)"
+        required: false
+        type: string
+      recovery_tests:
+        description: 'Release owner judged isolated flakes: JSON platform-to-tests map, e.g. {"darwin-aarch64":["test/example_test.exs:42"]}'
+        required: false
         type: string
       darwin_test_runner:
         description: "Runner for the full Darwin test. self-hosted-tb-macos requires a manual run from the exact candidate branch head."
@@ -25,9 +33,47 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  recover:
+    if: github.event_name == 'workflow_dispatch' && inputs.recovery_run_id != ''
+    runs-on: [self-hosted, tb-linux]
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PRIOR_RUN_ID: ${{ inputs.recovery_run_id }}
+      CANDIDATE_BRANCH: ${{ inputs.candidate_branch }}
+      CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+      RECOVERY_TESTS: ${{ inputs.recovery_tests }}
+    steps:
+      # This dispatch only requests a rerun. The original candidate workflow,
+      # commit and runner routing perform tests, packaging and proof.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify all failures and prepare the targeted request
+        id: request
+        run: |
+          python3 scripts/recover_candidate_tests.py prepare \
+            --prior-run-id "$PRIOR_RUN_ID" \
+            --candidate-branch "$CANDIDATE_BRANCH" \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --tests "$RECOVERY_TESTS" \
+            --output "$RUNNER_TEMP/request.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.request.outputs.artifact_name }}
+          path: ${{ runner.temp }}/request.json
+          retention-days: 90
+          if-no-files-found: error
+      - name: Resume only failed jobs and their dependents in the original candidate run
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$PRIOR_RUN_ID/rerun-failed-jobs"
+
   metadata:
+    if: github.event_name != 'workflow_dispatch' || inputs.recovery_run_id == ''
     runs-on: [self-hosted, tb-linux]
     outputs:
       candidate_branch: ${{ steps.candidate.outputs.branch }}
@@ -246,31 +292,58 @@ jobs:
           printf 'DD36_DARWIN_DIAGNOSTIC_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
           python3 scripts/collect_darwin_diagnostic.py prepare "$directory" "$CANDIDATE_SHA"
 
+      - name: Resolve an attempt-specific targeted rerun request
+        id: recovery
+        if: github.run_attempt > 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          python3 scripts/recover_candidate_tests.py resolve \
+            --platform '${{ matrix.platform }}' \
+            --output "$RUNNER_TEMP/candidate-test-recovery.json"
+
       - name: Run authoritative gates
         id: gates
         env:
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
         run: |
-          if [ "$RUNNER_OS" = macOS ]; then
-            set +e
-            scripts/verify_mix.sh > "$DD36_DARWIN_DIAGNOSTIC_DIR/full.log" 2>&1
-            status=$?
-            printf '%s\n' "$status" > "$DD36_DARWIN_DIAGNOSTIC_DIR/exit.txt"
-            cat "$DD36_DARWIN_DIAGNOSTIC_DIR/full.log"
-            [ "$status" -eq 0 ] || exit "$status"
-            set -e
+          if [ '${{ steps.recovery.outputs.targeted }}' = true ]; then
+            python3 scripts/recover_candidate_tests.py execute \
+              --request "$RUNNER_TEMP/candidate-test-recovery.json" \
+              --platform '${{ matrix.platform }}' \
+              --output "$RUNNER_TEMP/targeted-test-result"
           else
-            scripts/verify_mix.sh
+            if [ "$RUNNER_OS" = macOS ]; then
+              set +e
+              scripts/verify_mix.sh > "$DD36_DARWIN_DIAGNOSTIC_DIR/full.log" 2>&1
+              status=$?
+              printf '%s\n' "$status" > "$DD36_DARWIN_DIAGNOSTIC_DIR/exit.txt"
+              cat "$DD36_DARWIN_DIAGNOSTIC_DIR/full.log"
+              [ "$status" -eq 0 ] || exit "$status"
+              set -e
+            else
+              scripts/verify_mix.sh
+            fi
+            (cd cli && cargo test)
           fi
-          (cd cli && cargo test)
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.recovery.outputs.targeted == 'true'
+        with:
+          name: targeted-test-result-${{ needs.metadata.outputs.candidate_sha }}-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/targeted-test-result/
+          retention-days: 90
+          if-no-files-found: error
 
       - name: Collect bounded Darwin failure evidence
-        if: failure() && runner.os == 'macOS' && steps.gates.outcome == 'failure'
+        if: failure() && runner.os == 'macOS' && steps.gates.outcome == 'failure' && steps.recovery.outputs.targeted != 'true'
         env:
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
         run: python3 scripts/collect_darwin_diagnostic.py collect "$DD36_DARWIN_DIAGNOSTIC_DIR" "$CANDIDATE_SHA"
       - uses: actions/upload-artifact@v4
-        if: failure() && runner.os == 'macOS' && steps.gates.outcome == 'failure'
+        if: failure() && runner.os == 'macOS' && steps.gates.outcome == 'failure' && steps.recovery.outputs.targeted != 'true'
         with:
           name: darwin-failure-${{ needs.metadata.outputs.candidate_sha }}
           retention-days: 1
