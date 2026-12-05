@@ -1,0 +1,6 @@
+  1) test a database owner kill is recorded once by a surviving observer (Tightbeam.DBErrorDiagnosticsTest)
+##[error]     test/db_error_diagnostics_test.exs:53
+     Assertion failed, no matching message after 5000ms
+Finished in 6714.1 seconds (203.5s async, 6510.6s sync)
+9 doctests, 6079 tests, 1 failure, 11 skipped (4 excluded)
+##[error]Process completed with exit code 2.

@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Request and execute targeted tests in an original release-candidate run."""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from zipfile import ZipFile
+
+WORKFLOW = '.github/workflows/release-candidate.yml'
+PLATFORMS = ('linux-x86_64', 'darwin-aarch64')
+SELECTOR = re.compile(r'test/[A-Za-z0-9_./-]+\.exs:[1-9][0-9]*')
+GATE = 'Run authoritative gates'
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def api(path, method='GET'):
+    return subprocess.check_output(['gh', 'api', '--method', method, path])
+
+
+def api_json(path):
+    return json.loads(api(path))
+
+
+def pages(path, field):
+    rows = []
+    page = 1
+    while True:
+        batch = api_json(f'{path}{"&" if "?" in path else "?"}per_page=100&page={page}')[field]
+        rows.extend(batch)
+        if len(batch) < 100:
+            return rows
+        page += 1
+
+
+def write_json(path, value):
+    Path(path).write_text(json.dumps(value, sort_keys=True, indent=2) + '\n')
+
+
+def selectors(value):
+    require(isinstance(value, list) and value, 'each failed platform needs specific file:line tests')
+    require(all(isinstance(s, str) and SELECTOR.fullmatch(s) and '..' not in s.split('/')
+                for s in value), 'tests must be test/*.exs:line selectors')
+    require(len(value) == len(set(value)), 'duplicate test selectors')
+    return sorted(value)
+
+
+def failed_tests(log):
+    # The Actions step log is timestamped and may contain ANSI colour sequences.
+    text = re.sub(r'\x1b\[[0-9;]*m', '', log)
+    text = re.sub(r'^\ufeff?\d{4}-\d\d-\d\dT\S+Z ', '', text, flags=re.M)
+    require(re.findall(r'^##\[error\]Process completed with exit code (\d+)\.$', text, re.M) == ['2'],
+            'the gate did not end with an ordinary ExUnit test failure (exit 2)')
+    summaries = re.findall(r'^(?:\d+ doctests?, )?\d+ tests?, (\d+) failures?(?:,.*)?$', text, re.M)
+    require(len(summaries) == 1 and int(summaries[0]) > 0 and
+            re.search(r'^Finished in .+ seconds ', text, re.M),
+            'missing completed ExUnit suite: compile errors and crashes cannot be recovered')
+    failures = re.findall(r'^  (\d+)\) (?:test|doctest) [^\n]+\n(?:##\[error\])?\s*(test/[^\s:]+\.exs:[1-9][0-9]*)\s*$',
+                          text, re.M)
+    count = int(summaries[0])
+    require([int(n) for n, _ in failures] == list(range(1, count + 1)),
+            'failure list is incomplete or contains a non-test failure')
+    return selectors([selector for _, selector in failures])
+
+
+def validate(run, jobs, logs, requested, repository, branch, sha):
+    require(run['path'] == WORKFLOW and run['repository']['full_name'] == repository,
+            'prior run is not this repository release-candidate workflow')
+    require(run['status'] == 'completed' and run['conclusion'] == 'failure',
+            'prior run must be a completed failed candidate')
+    require(run['head_sha'] == sha and run['head_branch'] == branch,
+            'prior run must have the exact candidate commit and branch')
+    require(isinstance(requested, dict) and requested and set(requested) <= set(PLATFORMS),
+            'recovery_tests must map failed platforms to file:line test lists')
+    requested = {platform: selectors(tests) for platform, tests in requested.items()}
+    by_name = {job['name']: job for job in jobs}
+    require(len(by_name) == len(jobs), 'ambiguous jobs in prior attempt')
+    require(by_name.get('metadata', {}).get('conclusion') == 'success', 'prior metadata must have passed')
+    for job in jobs:
+        require(job['status'] == 'completed', 'every prior job must be completed')
+        if job['name'] not in [f'test {p}' for p in PLATFORMS]:
+            require(job['conclusion'] in ('success', 'skipped'),
+                    f'non-test job did not pass: {job["name"]}')
+    failed = {}
+    passed = []
+    for platform in PLATFORMS:
+        job = by_name.get(f'test {platform}', {})
+        require(job.get('head_sha') == sha, f'{platform} job commit differs from candidate')
+        if job.get('conclusion') == 'success':
+            passed.append({'platform': platform, 'job_id': job['id']})
+            continue
+        require(job.get('conclusion') == 'failure', f'{platform} did not pass or fail as a test')
+        bad_steps = [step for step in job['steps'] if step['conclusion'] not in ('success', 'skipped')]
+        require(len(bad_steps) == 1 and bad_steps[0]['name'] == GATE,
+                f'{platform} has a setup, compile, cleanup or other non-test failure')
+        tests = failed_tests(logs[platform])
+        require(requested.get(platform) == tests, f'{platform}: named tests differ from all actual failures')
+        labels = job['labels']
+        if platform == 'linux-x86_64':
+            require('tb-linux' in labels, 'prior Linux job was not on the expected platform')
+            runner = ['self-hosted', 'tb-linux']
+        elif 'tb-macos' in labels:
+            runner = ['self-hosted', 'tb-macos']
+        else:
+            require('macos-latest' in labels, 'prior Darwin job was not on the expected platform')
+            runner = ['macos-latest']
+        failed[platform] = {'tests': tests, 'job_id': job['id'], 'runner': runner,
+                            'gate_log_sha256': hashlib.sha256(logs[platform].encode()).hexdigest()}
+    require(set(requested) == set(failed), 'name every failed platform, and no passed platform')
+    return {'source_sha': sha, 'candidate_branch': branch, 'repository': repository,
+            'prior_run_id': str(run['id']), 'prior_attempt': run['run_attempt'],
+            'target_attempt': run['run_attempt'] + 1, 'failed': failed, 'reused': passed}
+
+
+def name(run_id, attempt):
+    return f'candidate-test-recovery-{run_id}-{attempt}'
+
+
+def prepare(args):
+    repo = os.environ['GITHUB_REPOSITORY']
+    require(re.fullmatch(r'[0-9]+', args.prior_run_id), 'prior_run_id must be a run number')
+    require(re.fullmatch(r'[0-9a-f]{40}', args.candidate_sha), 'candidate SHA must be exact 40-hex')
+    run = api_json(f'repos/{repo}/actions/runs/{args.prior_run_id}')
+    # Reruns use the original workflow and helper, preserving exact-head proofs.
+    workflow = subprocess.check_output(['git', 'show', f'{args.candidate_sha}:{WORKFLOW}'], text=True)
+    require('scripts/recover_candidate_tests.py execute' in workflow,
+            'prior candidate predates targeted recovery; its original workflow cannot consume a request')
+    attempt_path = f'repos/{repo}/actions/runs/{args.prior_run_id}/attempts/{run["run_attempt"]}'
+    jobs = pages(attempt_path + '/jobs', 'jobs')
+    archive = ZipFile(io.BytesIO(api(attempt_path + '/logs')))
+    logs = {}
+    for job in jobs:
+        if job['name'].startswith('test ') and job['conclusion'] == 'failure':
+            platform = job['name'][len('test '):]
+            gates = [s for s in job['steps'] if s['name'] == GATE]
+            require(len(gates) == 1, 'failed job did not reach authoritative gates')
+            path = f'{job["name"]}/{gates[0]["number"]}_{GATE}.txt'
+            logs[platform] = archive.read(path).decode('utf-8-sig')
+    plan = validate(run, jobs, logs, json.loads(args.tests), repo, args.candidate_branch, args.candidate_sha)
+    plan['request_run_id'] = os.environ['GITHUB_RUN_ID']
+    plan['request_workflow_sha'] = os.environ['GITHUB_WORKFLOW_SHA']
+    write_json(args.output, plan)
+    with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+        out.write(f'artifact_name={name(args.prior_run_id, plan["target_attempt"])}\n')
+    summarize(plan, 'Requested; waiting for targeted tests in the original candidate run')
+
+
+def resolve(args):
+    repo = os.environ['GITHUB_REPOSITORY']
+    run_id = os.environ['GITHUB_RUN_ID']
+    attempt = int(os.environ['GITHUB_RUN_ATTEMPT'])
+    artifacts = pages(f'repos/{repo}/actions/artifacts?name={name(run_id, attempt)}', 'artifacts')
+    if not artifacts:
+        return  # An ordinary rerun retains its existing full-suite behavior.
+    require(len(artifacts) == 1, 'ambiguous targeted recovery request')
+    artifact = artifacts[0]
+    archive = ZipFile(io.BytesIO(api(f'repos/{repo}/actions/artifacts/{artifact["id"]}/zip')))
+    plan = json.loads(archive.read('request.json'))
+    require(plan['repository'] == repo and plan['prior_run_id'] == run_id and
+            plan['target_attempt'] == attempt and plan['source_sha'] == os.environ['CANDIDATE_SHA'],
+            'recovery request does not match this exact candidate attempt')
+    require(str(artifact['workflow_run']['id']) == plan['request_run_id'],
+            'recovery request run differs from artifact run')
+    platform = args.platform
+    require(platform in plan['failed'], 'recovery request does not cover this failed platform')
+    entry = plan['failed'][platform]
+    selectors(entry['tests'])
+    expected_os = 'macOS' if platform == 'darwin-aarch64' else 'Linux'
+    expected_environment = 'self-hosted' if 'self-hosted' in entry['runner'] else 'github-hosted'
+    expected_arch = 'ARM64' if platform == 'darwin-aarch64' else 'X64'
+    require(os.environ['RUNNER_OS'] == expected_os and os.environ['RUNNER_ARCH'] == expected_arch and
+            os.environ['RUNNER_ENVIRONMENT'] == expected_environment,
+            'targeted recovery must use the same platform and runner placement')
+    write_json(args.output, plan)
+    with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+        out.write('targeted=true\n')
+
+
+def execute(args):
+    plan = json.loads(Path(args.request).read_text())
+    require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == plan['source_sha'],
+            'targeted checkout differs from original candidate')
+    tests = selectors(plan['failed'][args.platform]['tests'])
+    report = dict(plan, platform=args.platform, result='running', tests=tests)
+    Path(args.output).mkdir(parents=True, exist_ok=True)
+    write_json(Path(args.output) / 'result.json', report)
+    # argv preserves each validated selector; no flags or shell fragments are accepted.
+    with open(Path(args.output) / 'targeted.log', 'w') as log:
+        mix = subprocess.call(['scripts/verify_mix.sh', *tests], stdout=log, stderr=subprocess.STDOUT)
+    print((Path(args.output) / 'targeted.log').read_text(), end='')
+    report['mix_exit'] = mix
+    # The original gate stops after a failed Mix suite. Complete its unrun Rust
+    # gate here; never rerun the passed platform or the complete Mix suite.
+    cargo = None
+    if mix == 0:
+        cargo = subprocess.call(['cargo', 'test'], cwd='cli')
+    report['cargo_exit'] = cargo
+    report['result'] = 'passed' if mix == 0 and cargo == 0 else 'failed'
+    write_json(Path(args.output) / 'result.json', report)
+    summarize(report, report['result'])
+    return 0 if report['result'] == 'passed' else 1
+
+
+def summarize(plan, result):
+    lines = [f'## Targeted candidate recovery: {result}',
+             f'Candidate commit: `{plan["source_sha"]}`',
+             f'Prior run: {plan["prior_run_id"]}, attempt {plan["prior_attempt"]}',
+             f'Recovery request run: {plan["request_run_id"]}',
+             f'Target attempt: {plan["target_attempt"]}']
+    for platform, entry in plan['failed'].items():
+        lines.append(f'- {platform} ({", ".join(entry["runner"])}): {", ".join(entry["tests"])}')
+    for entry in plan['reused']:
+        lines.append(f'- Reused passed {entry["platform"]} job {entry["job_id"]}')
+    text = '\n'.join(lines) + '\n'
+    print(text)
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+            out.write(text)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    command = commands.add_parser('prepare')
+    command.add_argument('--prior-run-id', required=True)
+    command.add_argument('--candidate-branch', required=True)
+    command.add_argument('--candidate-sha', required=True)
+    command.add_argument('--tests', required=True)
+    command.add_argument('--output', required=True)
+    command.set_defaults(run=prepare)
+    command = commands.add_parser('resolve')
+    command.add_argument('--platform', choices=PLATFORMS, required=True)
+    command.add_argument('--output', required=True)
+    command.set_defaults(run=resolve)
+    command = commands.add_parser('execute')
+    command.add_argument('--request', required=True)
+    command.add_argument('--platform', choices=PLATFORMS, required=True)
+    command.add_argument('--output', required=True)
+    command.set_defaults(run=execute)
+    args = parser.parse_args()
+    try:
+        return args.run(args) or 0
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+        print(f'candidate test recovery: {error}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
