@@ -19,6 +19,7 @@ MANIFEST = ROOT / 'scripts/verify_release_candidate_manifest.py'
 STAGE = ROOT / 'scripts/verify_release_candidate_stage.py'
 LINUX = 'linux-x86_64'
 DARWIN = 'darwin-aarch64'
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / 'scripts'))
 import verify_candidate_ci as candidate_ci
 
