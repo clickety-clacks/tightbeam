@@ -218,6 +218,9 @@ jobs:
       - name: Verify Enzo GitHub observations
         run: python3 test/enzo_github_watch_test.py
 
+      - name: Verify Discord sentinel watcher
+        run: python3 test/sentinel_discord_watcher_test.py
+
       - name: Shipped assets contain no internal identifiers
         run: python3 scripts/verify_shipped_privacy.py
 
