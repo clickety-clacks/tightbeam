@@ -47,8 +47,54 @@ defmodule Tightbeam.HarklightSend do
         do: Map.put_new(result, :sender_id, call.params.sender_id),
         else: result
 
-    unchanged_targets(result, call.params[:supersedes])
+    result
+    |> explain_forbidden_sender(db)
+    |> unchanged_targets(call.params[:supersedes])
   end
+
+  # Harklight answers a sender this connection may not use with a bare 403
+  # forbidden. Name the sender ID that was refused and the sender IDs this
+  # connection has had accepted, so the agent can see what to change. Harklight's
+  # own reason, when it gives one, stays in the text that follows.
+  defp explain_forbidden_sender(
+         %{outcome: "refused", code: "forbidden", sender_id: sender, reason: reason} = result,
+         db
+       )
+       when is_binary(sender) do
+    accepted =
+      case DB.query(
+             db,
+             """
+             SELECT DISTINCT senderId FROM harklight_send_operations
+             WHERE state='bound' AND host=?1 AND senderId IS NOT NULL AND senderId<>?2
+             ORDER BY senderId
+             """,
+             [Placement.local_host_name(), sender]
+           ) do
+        {:ok, rows} -> Enum.map(rows, &hd/1)
+        _ -> []
+      end
+
+    known =
+      case accepted do
+        [] ->
+          "No send from this connection has been accepted yet, so Tightbeam cannot " <>
+            "list the sender IDs it may use."
+
+        ids ->
+          "Sender IDs this connection has sent as successfully: " <> Enum.join(ids, ", ") <> "."
+      end
+
+    %{
+      result
+      | reason:
+          "Harklight refused this send as forbidden for sender ID #{sender}. " <>
+            "A connection may send only as the sender IDs it is granted. " <>
+            known <> " " <> reason
+    }
+  end
+
+  defp explain_forbidden_sender(result, _db), do: result
 
   # A superseded target whose own send is unresolved (outcome unknown) cannot be
   # acted on yet. It is dropped from the request and reported per target, like
@@ -1876,7 +1922,8 @@ defmodule Tightbeam.HarklightSend do
         if operation_matches and key_matches,
           do:
             {:error, frame["error"] || "harklight_refused",
-             frame_reason(frame, "Harklight refused the operation."), "refused"},
+             frame_reason(frame, with_refusal_detail("Harklight refused the operation.", frame)),
+             "refused"},
           else:
             {:error, "harklight_result_unconfirmed", "The returned operation did not match.",
              "outcome_unknown"}
@@ -1898,6 +1945,26 @@ defmodule Tightbeam.HarklightSend do
       id when is_binary(id) and id != "" -> "#{reason} Harklight request ID: #{id}."
       _ -> reason
     end
+  end
+
+  # The Agent reports what Harklight refused as structured fields, not prose.
+  # Name them, so the agent sees which status, error and field failed instead
+  # of a bare refusal.
+  defp with_refusal_detail(fallback, frame) do
+    detail =
+      [
+        {"HTTP", frame["status"]},
+        {"error", frame["error"]},
+        {"field", frame["field"]}
+      ]
+      |> Enum.filter(fn {_label, value} ->
+        is_integer(value) or (is_binary(value) and value != "")
+      end)
+      |> Enum.map_join(", ", fn {label, value} -> "#{label} #{value}" end)
+
+    if detail == "",
+      do: fallback,
+      else: String.trim_trailing(fallback, ".") <> " (#{detail})."
   end
 
   defp operation_names(args) do
