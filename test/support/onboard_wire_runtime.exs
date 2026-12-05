@@ -513,8 +513,19 @@ defmodule OnboardWireRuntime do
 
     {:ok, coordinator} = CoordinatorStub.start_link({checkout, self()})
 
-    {:ok, manager} =
-      LaneManager.start_link(Keyword.put(opts, :on_terminal, fn _key, _seq -> :ok end))
+    parent = self()
+    run_turn = Keyword.fetch!(opts, :runner)
+
+    lane_opts =
+      Keyword.merge(opts,
+        on_terminal: fn _key, _seq -> :ok end,
+        runner: fn turn ->
+          send(parent, {:fixture_claim, turn.message_id, turn[:account_id], turn[:account_slot]})
+          run_turn.(turn)
+        end
+      )
+
+    {:ok, manager} = LaneManager.start_link(lane_opts)
 
     try do
       for {provider, harness, first, second} <- accounts do
@@ -636,10 +647,21 @@ defmodule OnboardWireRuntime do
                    "config"
                  )
 
+        assert "off" == Org.get_setting(db, "account-switching:#{harness}")
+
+        assert %{"accountId" => ^serving, "revision" => revision} =
+                 ProviderAccounts.serving(db, harness, machine)
+
         disabled = enqueue_fixture_prompt(db, key, "ACCOUNT_ALL_OUT")
         :ok = LaneManager.ensure_lane(manager, key)
+
+        assert_receive {:fixture_claim, ^disabled, claimed_account, claimed_slot}, 5_000
+        assert {claimed_account, claimed_slot} == {serving, serving}
+
         await_turn!(db, disabled, serving, "failed")
-        assert %{"accountId" => ^serving} = ProviderAccounts.serving(db, harness, machine)
+
+        assert %{"accountId" => ^serving, "revision" => ^revision} =
+                 ProviderAccounts.serving(db, harness, machine)
         assert {:ok, [[^serving, "failed"]]} =
                  DB.query(db, "SELECT accountId,status FROM turns WHERE messageId=?1", [disabled])
       end
