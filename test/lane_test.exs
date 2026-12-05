@@ -77,6 +77,11 @@ defmodule Tightbeam.LaneTest do
 
     def handle_call(:phase, _from, state), do: {:reply, state.phase, state}
 
+    # Recovery has no remaining options after follow-up normalization, so it
+    # uses the three-element request; claims retain rollback_receipt options.
+    def handle_call({:transaction_then, prepare, after_commit}, from, state),
+      do: handle_call({:transaction_then, prepare, after_commit, []}, from, state)
+
     # Commit the first claim, then fail its transaction before the lane hears
     # that it committed: the lane must reconcile a claim it never ran. In
     # `:lose_recovery_reply` mode the recovery that follows commits, and its
@@ -91,6 +96,10 @@ defmodule Tightbeam.LaneTest do
       proxy = self()
 
       injected = fn txn ->
+        failed_unknown_before =
+          if phase == :recovery,
+            do: DB.Txn.q(txn, "SELECT count(*) FROM turns WHERE status='failed_unknown'")
+
         result = prepare.(txn)
 
         case phase do
@@ -103,8 +112,11 @@ defmodule Tightbeam.LaneTest do
             end
 
           :recovery ->
-            if DB.Txn.q(txn, "SELECT count(*) FROM turns WHERE status='failed_unknown'") != [[0]],
-              do: send(proxy, {:injected, :recovery})
+            # Only a transaction that terminalizes a running turn is recovery;
+            # a later claim must not satisfy the lost-recovery-reply injection.
+            if DB.Txn.q(txn, "SELECT count(*) FROM turns WHERE status='failed_unknown'") !=
+                 failed_unknown_before,
+               do: send(proxy, {:injected, :recovery})
         end
 
         result
