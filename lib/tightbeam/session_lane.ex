@@ -742,15 +742,26 @@ defmodule Tightbeam.SessionLane do
   defp reap_abandoned(state, opts) do
     # A managed lane's recovery hands its turns to the lane manager at commit,
     # so a reply lost after the commit cannot leave them unpublished.
-    seqs =
-      Ledger.recover_running_for_session(
-        state.db,
-        state.session_key,
-        state.lane_owner <> ":recovery",
-        Keyword.put(opts, :publish_to, state.lane_manager)
-      )
+    opts =
+      opts |> Keyword.put(:publish_to, state.lane_manager) |> Keyword.put(:raise_refusal, true)
 
-    {{:ok, seqs}, maybe_start(state)}
+    try do
+      seqs =
+        Ledger.recover_running_for_session(
+          state.db,
+          state.session_key,
+          state.lane_owner <> ":recovery",
+          opts
+        )
+
+      {{:ok, seqs}, maybe_start(state)}
+    rescue
+      # The recovery did not settle the turn: report it so the repair is retried.
+      error ->
+        if DB.overload_error?(error),
+          do: {{:error, %DB.Overloaded{}}, state},
+          else: {{:error, error}, state}
+    end
   end
 
   defp release_recovered_task(state) do
