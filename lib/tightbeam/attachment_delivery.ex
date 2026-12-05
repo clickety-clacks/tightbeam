@@ -83,12 +83,15 @@ defmodule Tightbeam.AttachmentDelivery do
     end
   rescue
     error ->
-      Logger.warning(
-        "Attachment delivery assessment failed: #{ErrorDiagnostic.log_summary(:error, error)}"
-      )
+      Logger.warning("Attachment delivery assessment failed: #{assessment_error_summary(error)}")
 
       {:error, %{code: "assessment-unavailable", message: @assessment_unavailable_message}}
   end
+
+  defp assessment_error_summary(%MatchError{term: {:error, %MatchError{} = cause}}),
+    do: ErrorDiagnostic.safe_log_summary(cause)
+
+  defp assessment_error_summary(error), do: ErrorDiagnostic.log_summary(:error, error)
 
   @doc false
   def unknown_assessments(asset_ids) do
