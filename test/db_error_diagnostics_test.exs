@@ -54,6 +54,12 @@ defmodule Tightbeam.DBErrorDiagnosticsTest do
       owner = start_observed_owner()
       worker = :sys.get_state(owner).retry
       worker_monitor = Process.monitor(worker)
+      # The monitor request goes from this test to the worker, but the exit
+      # that kills the worker comes from the owner over their link. The BEAM
+      # orders signals only per sender, so the worker can die before it handles
+      # the monitor, which then reports :noproc. A call into the worker is
+      # answered after the earlier monitor request, so on return it is in place.
+      _ = :sys.get_state(worker)
       Process.exit(owner, unquote(signal))
 
       assert_receive {:DOWN, ^worker_monitor, :process, ^worker, unquote(reason)}, 5_000
