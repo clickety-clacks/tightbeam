@@ -5697,6 +5697,25 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert assignment_capture_events(ctx.db, blocked.id) == []
   end
 
+  test "startup retired-holder repair retains the canonical assignment occurrence", ctx do
+    enable_assignment_capture(ctx)
+    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "Repair retired holder", nil)
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey='holder'")
+
+    assert :ok = Tightbeam.Supervision.close_retired_holder_assignments(ctx.db)
+    assert {:ok, [["closed", "revoked"]]} =
+             DB.query(ctx.db, "SELECT state,outcome FROM assignments WHERE id=?1", [card.id])
+
+    assert [terminal] = terminal_assignment_events(ctx.db, card.id)
+    assert String.starts_with?(terminal, "assignment:assignment_revocation:")
+    assert assignment_capture_events(ctx.db, card.id) == []
+
+    assert :ok = Tightbeam.Supervision.close_retired_holder_assignments(ctx.db)
+    assert terminal_assignment_events(ctx.db, card.id) == [terminal]
+  end
+
   @tag persistent_db: true
   test "raw assignment change isolates a failed candidate and recovers with capture off", ctx do
     {:ok, card} = disp_assign(ctx, {:user, "carla"}, "Raw assignment transition", nil)
