@@ -3074,6 +3074,25 @@ defmodule Tightbeam.Schema do
   @doc false
   def install_wake_messages_v1(db), do: install_wake_storage_objects(db, @wake_message_objects)
 
+  @cron_wake_job_objects [
+    {"table", "cron_wake_jobs",
+     """
+     CREATE TABLE IF NOT EXISTS cron_wake_jobs (
+       wakeId TEXT NOT NULL PRIMARY KEY REFERENCES wakes(wakeId) ON DELETE CASCADE,
+       schedule TEXT NOT NULL,
+       nextDueAt INTEGER NOT NULL
+     );
+     """},
+    {"index", "cron_wake_jobs_due",
+     """
+     CREATE INDEX IF NOT EXISTS cron_wake_jobs_due
+       ON cron_wake_jobs(nextDueAt, wakeId);
+     """}
+  ]
+
+  @doc false
+  def install_cron_wake_jobs_v1(db), do: install_wake_storage_objects(db, @cron_wake_job_objects)
+
   @wake_holder_activity_sql """
   CREATE INDEX IF NOT EXISTS wakes_holder_activity
     ON wakes(sessionKey, assignmentId,

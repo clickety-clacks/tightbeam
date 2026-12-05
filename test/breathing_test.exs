@@ -1,7 +1,7 @@
 defmodule Tightbeam.BreathingTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{Breathing, DB}
+  alias Tightbeam.{Breathing, DB, Wakes}
 
   setup do
     db = :"breathing_db_#{System.unique_integer([:positive])}"
@@ -87,6 +87,28 @@ defmodule Tightbeam.BreathingTest do
 
     assert %{breathing: false, reason: "no_current_path"} =
              Breathing.query(db, "assignment", "asg_active")
+  end
+
+  test "breathing reports the earlier compact recurring deadline", %{db: db} do
+    insert_wake!(db, "later-wake", "active", due_at: 200)
+
+    :ok =
+      DB.execute(db, """
+      INSERT INTO wakes (wakeId,sessionKey,origin,consumer,prompt,dueAt,createdAt)
+      VALUES ('recurring-wake','active','process:clock','cron','Scheduled work',#{Wakes.no_deadline()},1);
+      INSERT INTO cron_wake_jobs (wakeId,schedule,nextDueAt)
+      VALUES ('recurring-wake','*/30 * * * *',100);
+      """)
+
+    assert %{
+             breathing: true,
+             reason: "pending_wake",
+             evidence: %{wake: %{wakeId: "recurring-wake", dueAt: 100}}
+           } =
+             Breathing.handle(db, %{
+               principal: {:session, "active"},
+               params: %{target_kind: "session", target_id: "active"}
+             })
   end
 
   test "A10-A12 and A20: work-item composition is ordered and deterministic", %{db: db} do

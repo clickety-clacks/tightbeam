@@ -4,8 +4,10 @@ defmodule Tightbeam.JobTraceTest do
 
   alias Tightbeam.{
     Assignments,
+    CronWake,
     DB,
     Org,
+    Wakes,
     WorkItems
   }
 
@@ -84,6 +86,48 @@ defmodule Tightbeam.JobTraceTest do
       """)
 
     %{db: db}
+  end
+
+  test "trace reports claimed recurring deadlines for inline and compact roots", %{db: db} do
+    at = 1_700_000_000_000
+    placeholder = Wakes.no_deadline()
+
+    :ok =
+      DB.execute(db, """
+      INSERT INTO wakes
+        (wakeId,sessionKey,origin,consumer,prompt,dueAt,createdAt,assignmentId,work_item_id)
+      VALUES
+        ('cron-inline','holder','process:clock','cron','Scheduled work',#{at},1,'asg_direct',NULL),
+        ('cron-linked','holder','process:clock','cron','Scheduled work',#{placeholder},1,'asg_direct',NULL),
+        ('cron-item','holder','process:clock','cron','Scheduled work',#{placeholder},1,NULL,'wi_trace');
+
+      INSERT INTO cron_wake_schedules (wakeId,schedule) VALUES ('cron-inline','*/30 * * * *');
+      INSERT INTO cron_wake_jobs (wakeId,schedule,nextDueAt)
+      VALUES ('cron-linked','*/30 * * * *',#{at}), ('cron-item','*/30 * * * *',#{at});
+      """)
+
+    assert :ok = CronWake.fire_due(db, at)
+    next = CronWake.next_at("*/30 * * * *", at)
+
+    expected = %{
+      "cron-inline" => "asg_direct",
+      "cron-linked" => "asg_direct",
+      "cron-item" => nil
+    }
+
+    timeline = trace(db, {:user, "owner"}, "wi_trace").timeline
+
+    schedules =
+      for %{type: "wake_scheduled", id: id} = entry <- timeline,
+          Map.has_key?(expected, id),
+          into: %{},
+          do: {id, {entry.assignmentId, entry.dueAt}}
+
+    assert schedules == Map.new(expected, fn {id, assignment} -> {id, {assignment, next}} end)
+
+    for id <- Map.keys(expected) do
+      assert Enum.any?(timeline, &match?(%{type: "wake_fired", id: ^id, at: ^at}, &1))
+    end
   end
 
   test "proofs 3-5: exact trace schema, review join, wake fact, authorization, and commit refs",
