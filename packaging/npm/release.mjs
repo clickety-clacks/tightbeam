@@ -11,10 +11,11 @@ export function releaseIdentity(tag) {
   return { version, build, npmVersion: version + '-build.' + build };
 }
 
-export function archives(tag, checksums) {
+export function archives(tag, checksums, selected = Object.keys(platforms)) {
   const { version } = releaseIdentity(tag);
   const entries = checksums.trim().split(/\r?\n/);
-  return Object.fromEntries(Object.entries(platforms).map(([key, platform]) => {
+  return Object.fromEntries(selected.map(key => {
+    const platform = platforms[key];
     const prefix = ['tightbeam', version.replaceAll('.', '\\.'), platform].join('-');
     const pattern = new RegExp('^([a-f0-9]{64}) [ *](' + prefix + '-[a-f0-9]{7}\\.tgz)$');
     const matches = entries.map(line => pattern.exec(line)).filter(Boolean);
