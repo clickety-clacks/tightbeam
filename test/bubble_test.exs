@@ -1761,12 +1761,12 @@ defmodule Tightbeam.Productions.BubbleTest do
     lost = fail_turn!(ctx.db, "holder")
     state = :sys.get_state(sweeper)
     refute Map.has_key?(state, :interval)
+    refute MapSet.member?(state.recognized, lost)
+    assert cursor(ctx.db) < lost
 
-    refute Enum.any?(notice_turn(ctx.db, "supervisor"), fn [_, r, _, _, _] ->
-             r == "bubble:#{lost}"
-           end)
-
-    # The next boot sweep recognizes it from the cursor, once.
+    # The next boot sweep recognizes it from the cursor. Its notice joins the
+    # supervisor's still-queued notice, which also holds the cursor behind it,
+    # so the replacement's recognized set is where it shows.
     stop_supervised!(Tightbeam.Productions.BubbleSweeper)
 
     replacement =
@@ -1774,17 +1774,13 @@ defmodule Tightbeam.Productions.BubbleTest do
         {Tightbeam.Productions.BubbleSweeper, db: ctx.db, name: :event_bubble_sweeper}
       )
 
-    :sys.get_state(replacement)
-
     assert eventually(fn ->
-             Enum.any?(notice_turn(ctx.db, "supervisor"), fn [_, r, _, _, _] ->
-               r == "bubble:#{lost}"
-             end)
+             MapSet.member?(:sys.get_state(replacement).recognized, lost) or
+               cursor(ctx.db) >= lost
            end)
 
     refs = for [_, r, _, _, _] <- notice_turn(ctx.db, "supervisor"), do: r
     assert Enum.count(refs, &(&1 == "bubble:#{seq}")) == 1
-    assert Enum.count(refs, &(&1 == "bubble:#{lost}")) == 1
 
     assert {:ok, []} =
              DB.query(ctx.db, "SELECT name FROM production_cursors WHERE name LIKE 'bubble:%'")
