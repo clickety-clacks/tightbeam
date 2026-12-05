@@ -1,12 +1,15 @@
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { archives, releaseIdentity, releaseUrl } from './npm/release.mjs';
+import { archives, platforms as supportedPlatforms, releaseIdentity, releaseUrl } from './npm/release.mjs';
 
-const [tag, checksumFile, output] = process.argv.slice(2);
+const [tag, checksumFile, output, platform = "all"] = process.argv.slice(2);
 const { version, build, npmVersion } = releaseIdentity(tag);
-const platforms = archives(tag, await readFile(checksumFile, 'utf8'));
+const selected = Object.keys(supportedPlatforms).filter(key => platform === 'all' || supportedPlatforms[key] === platform);
+if (!selected.length) throw new Error('Unsupported candidate platform: ' + platform);
+const platforms = archives(tag, await readFile(checksumFile, 'utf8'), selected);
 
 function resource(name, platform) {
+  if (!platforms[platform]) return '';
   const { name: archive, sha256 } = platforms[platform];
   return [
     '  on_' + name + ' do',

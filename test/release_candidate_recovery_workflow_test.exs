@@ -26,7 +26,7 @@ defmodule Tightbeam.ReleaseCandidateRecoveryWorkflowTest do
     assert normal =~ "github.event_name != 'workflow_dispatch' || inputs.recovery_run_id == ''"
     assert normal =~ ~s([ "$CANDIDATE_SHA" = "$GITHUB_SHA" ])
     assert normal =~ "package:\n    needs: [metadata, test]"
-    assert normal =~ "proof:\n    needs: [metadata, package]\n    if: ${{ success() }}"
+    assert normal =~ "proof-linux:\n    needs: [metadata, package]\n    if: ${{ success() }}"
     assert normal =~ "scripts/recover_candidate_tests.py execute"
     assert normal =~ "scripts/verify_mix.sh >"
     assert normal =~ "(cd cli && cargo test)"

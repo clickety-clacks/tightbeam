@@ -52,15 +52,21 @@ Do not build a release candidate until all three gates hold.
    instead; the workflow accepts that choice only for a manual run of `main`
    dispatched from this repository's `main`, and fails otherwise.
 3. The workflow checks that the dispatched SHA is the current `main` tip, runs
-   the full Linux and macOS release test gates, builds both native packages,
-   verifies the candidate evidence, and uploads the proof artifact
-   `release-candidate-proof-<sha>`. It contains the canonical manifest,
-   `SHA256SUMS`, raw package files and supporting build evidence. For `main`,
-   it also uploads `release-candidate-stage-<sha>` with selector-ready package
+   the full Linux release test gate, builds the Linux package, verifies its
+   evidence, and uploads `release-candidate-proof-<sha>-linux-x86_64` with the
+   canonical manifest, `SHA256SUMS`, package and supporting build evidence.
+   For the first install from `main`, use
+   `release-candidate-stage-<sha>-linux-x86_64` after the Linux test, package,
+   proof and installer setup jobs pass; they do not wait for Darwin.
+   The stage contains selector-ready package
    names and the identical package bytes, candidate manifest,
    `release-provenance.json`, and `SHA256SUMS`. The candidate provenance has a
    top-level `workflow` URL and binds the candidate run, workflow SHA, source
-   commit, planned release tag and proof-manifest hash.
+   commit, planned release tag and proof-manifest hash. The macOS test,
+   package and proof jobs run independently when a runner is available.
+   Once both platforms pass, the unsuffixed `release-candidate-proof-<sha>`
+   and `release-candidate-stage-<sha>` artifacts contain both platforms for
+   later publication.
 4. Treat the candidate as unpublished. The tag in candidate provenance is
    metadata for the later publication step; this workflow creates no Git tag
    or GitHub Release.

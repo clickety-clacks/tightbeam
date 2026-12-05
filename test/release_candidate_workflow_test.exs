@@ -290,6 +290,7 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     stage_root = Path.join(fixture.root, "candidate-stage")
     build = git!(fixture.repo, ["rev-list", "--count", fixture.f2])
     tag = "v1.0.0+#{build}"
+
     record = %{
       "format" => "tightbeam-release-provenance/v1",
       "repository" => "clickety-clacks/tightbeam",
@@ -367,20 +368,26 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert failed_query != 0
   end
 
-  test "workflow publishes final proof only behind all test and package jobs" do
+  test "platform proofs follow their own gates and complete proof still requires both" do
     workflow = File.read!(@workflow)
-    [before_proof, proof_job] = String.split(workflow, "\n  proof:\n", parts: 2)
-
     assert workflow =~ "package:\n    needs: [metadata, test]"
-    assert workflow =~ "proof:\n    needs: [metadata, package]\n    if: ${{ success() }}"
-    refute before_proof =~ "release-candidate-proof-"
-    assert proof_job =~ "release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}"
-    assert proof_job =~ "verify_release_candidate_stage.py create"
-    assert proof_job =~ "release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}"
+    assert workflow =~ "package-darwin:\n    needs: [metadata, test-darwin]"
+    assert workflow =~ "proof-linux:\n    needs: [metadata, package]\n    if: ${{ success() }}"
+    assert workflow =~ "proof-darwin:\n    needs: [metadata, package-darwin]"
+    assert workflow =~ "proof:\n    needs: [metadata, proof-linux, proof-darwin]"
+    assert workflow =~ "release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}"
+    assert workflow =~ "verify_release_candidate_stage.py create"
+    assert workflow =~ "release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}"
+    assert workflow =~ ~s(--platform "$PROOF_PLATFORM")
+    assert workflow =~ "Unsuffixed complete artifacts still require both platform proofs."
+  end
 
-    assert workflow =~
-             "Neither candidate artifact exists unless metadata, both test jobs, " <>
-               "and both package jobs passed."
+  test "platform proof and staging verifier contracts execute" do
+    {output, status} =
+      command("python3", [Path.join(__DIR__, "release_candidate_platform_test.py")])
+
+    assert status == 0, output
+    assert output =~ "OK"
   end
 
   test "manifest verifier accepts complete exact evidence", evidence do
@@ -403,6 +410,33 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert {"", 0} = create_manifest(fixture)
     assert {"", 0} = verify_manifest(fixture)
     assert File.read!(fixture.manifest) =~ ~s("candidate_ref":"refs/heads/main")
+  end
+
+  test "Linux proof stages real package bytes without Darwin evidence", evidence do
+    fixture = proof_fixture!(evidence, "main")
+    fixture = Map.put(fixture, :workflow_sha, fixture.f2)
+    File.rm!(fixture.darwin_toolchain)
+
+    File.rm!(
+      Path.join(fixture.evidence, "packages/darwin-aarch64/tightbeam-1.0.0-darwin-aarch64.tgz")
+    )
+
+    assert {"", 0} = create_manifest(fixture, "linux-x86_64")
+    assert {"", 0} = verify_manifest(fixture, platform: "linux-x86_64")
+    manifest = JSON.decode!(File.read!(fixture.manifest))
+    assert manifest["platforms"] == ["linux-x86_64"]
+    assert Enum.map(manifest["packages"], & &1["platform"]) == ["linux-x86_64"]
+    assert Enum.map(manifest["toolchains"], & &1["platform"]) == ["linux-x86_64"]
+    stage_root = Path.join(fixture.root, "linux-stage")
+    build = git!(fixture.repo, ["rev-list", "--count", fixture.f2])
+    tag = "v1.0.0+#{build}"
+    platform = ["--platform", "linux-x86_64"]
+    assert {"", 0} = stage_command(fixture, stage_root, "create", tag, platform)
+    assert {"", 0} = stage_command(fixture, stage_root, "verify", tag, platform)
+    [package] = Path.wildcard(Path.join(stage_root, "*.tgz"))
+    assert File.read!(package) == File.read!(fixture.package)
+    {_, status} = verify_manifest(fixture)
+    assert status != 0
   end
 
   test "main candidate staging preserves the package bytes for install", evidence do
@@ -609,10 +643,12 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     })
   end
 
-  defp create_manifest(fixture) do
+  defp create_manifest(fixture, platform \\ "all") do
     command("python3", [
       @verifier,
       "create",
+      "--platform",
+      platform,
       "--candidate-input",
       fixture.candidate_input,
       "--evidence-root",
@@ -628,10 +664,13 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
 
   defp verify_manifest(fixture, options \\ []) do
     source = Keyword.get(options, :expected_source_sha, fixture.f2)
+    platform = Keyword.get(options, :platform, "all")
 
     command("python3", [
       @verifier,
       "verify",
+      "--platform",
+      platform,
       "--manifest",
       fixture.manifest,
       "--evidence-root",

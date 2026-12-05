@@ -72,7 +72,7 @@ def git(root: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def expected_values(args: argparse.Namespace) -> dict[str, str]:
+def expected_values(args: argparse.Namespace) -> dict[str, Any]:
     if args.repository != REPOSITORY:
         refuse(f"unsupported candidate repository {args.repository}")
     for name, value in (("source SHA", args.source_sha), ("workflow SHA", args.workflow_sha)):
@@ -102,6 +102,7 @@ def expected_values(args: argparse.Namespace) -> dict[str, str]:
     if not server_url.startswith("https://"):
         refuse("workflow server URL must use HTTPS")
     return {
+        "platforms": PLATFORMS if args.platform == "all" else (args.platform,),
         "repository": args.repository,
         "candidate_ref": args.expected_ref,
         "run_id": args.run_id,
@@ -113,7 +114,7 @@ def expected_values(args: argparse.Namespace) -> dict[str, str]:
     }
 
 
-def verify_embedded_provenance(path: Path, expected: dict[str, str]) -> None:
+def verify_embedded_provenance(path: Path, expected: dict[str, Any]) -> None:
     record = {
         "format": "tightbeam-release-provenance/v1",
         "repository": expected["repository"],
@@ -138,10 +139,16 @@ def verify_embedded_provenance(path: Path, expected: dict[str, str]) -> None:
         ):
             refuse(f"{path.name}: embedded release provenance does not match the exact release")
 
-def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[str, str]) -> dict[str, Path]:
-    if set(proof) != PROOF_KEYS:
+def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[str, Any]) -> dict[str, Path]:
+    platforms = expected["platforms"]
+    complete = platforms == PLATFORMS
+    keys = PROOF_KEYS if complete else PROOF_KEYS | {"platforms"}
+    if set(proof) != keys:
         refuse("candidate proof has an unexpected schema")
-    if proof["schema"] != "tightbeam-release-candidate-proof/v1":
+    schema = "tightbeam-release-candidate-proof/v1" if complete else "tightbeam-release-candidate-proof/v2"
+    if not complete and proof["platforms"] != list(platforms):
+        refuse("candidate proof platform scope mismatch")
+    if proof["schema"] != schema:
         refuse("candidate proof has the wrong schema")
     if proof["repository"] != expected["repository"]:
         refuse("candidate proof repository mismatch")
@@ -153,10 +160,10 @@ def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[st
     if proof["workflow_sha"] != proof["source_sha"]:
         refuse("candidate proof workflow SHA does not match its source SHA")
     rows = proof["packages"]
-    if not isinstance(rows, list) or len(rows) != len(PLATFORMS):
-        refuse("candidate proof must name both platform packages")
+    if not isinstance(rows, list) or len(rows) != len(platforms):
+        refuse("candidate proof must name every required platform package")
     packages: dict[str, Path] = {}
-    for row, platform in zip(rows, PLATFORMS, strict=True):
+    for row, platform in zip(rows, platforms, strict=True):
         if not isinstance(row, dict) or set(row) != {"path", "platform", "sha256"}:
             refuse("candidate proof package row has the wrong fields")
         relative = Path(row["path"])
@@ -175,7 +182,7 @@ def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[st
     return packages
 
 
-def provenance_value(expected: dict[str, str], proof_sha: str, package_names: list[str]) -> dict[str, Any]:
+def provenance_value(expected: dict[str, Any], proof_sha: str, package_names: list[str]) -> dict[str, Any]:
     return {
         "format": "tightbeam-release-candidate-provenance/v1",
         "repository": expected["repository"],
@@ -193,17 +200,17 @@ def provenance_value(expected: dict[str, str], proof_sha: str, package_names: li
     }
 
 
-def expected_stage_files(stage_root: Path, proof_path: Path, packages: dict[str, Path], expected: dict[str, str]) -> dict[str, str]:
+def expected_stage_files(stage_root: Path, proof_path: Path, packages: dict[str, Path], expected: dict[str, Any]) -> dict[str, str]:
     if not proof_path.is_file():
         refuse("candidate proof manifest is missing")
     proof_sha = digest(proof_path)
     names = [
         f"tightbeam-{expected['version']}-{platform}-{expected['source_sha'][:7]}.tgz"
-        for platform in PLATFORMS
+        for platform in expected["platforms"]
     ]
     provenance = provenance_value(expected, proof_sha, names)
     expected_files: dict[str, str] = {}
-    for platform, name in zip(PLATFORMS, names, strict=True):
+    for platform, name in zip(expected["platforms"], names, strict=True):
         package_path = stage_root / name
         if not package_path.is_file() or digest(package_path) != digest(packages[platform]):
             refuse(f"staged candidate package differs from its proof bytes: {platform}")
@@ -229,7 +236,7 @@ def expected_stage_files(stage_root: Path, proof_path: Path, packages: dict[str,
     return expected_files
 
 
-def create(args: argparse.Namespace, expected: dict[str, str], proof_path: Path,
+def create(args: argparse.Namespace, expected: dict[str, Any], proof_path: Path,
            packages: dict[str, Path]) -> None:
     stage_root = args.stage_root
     if stage_root.exists():
@@ -237,7 +244,7 @@ def create(args: argparse.Namespace, expected: dict[str, str], proof_path: Path,
     stage_root.mkdir(parents=True)
     names = []
     try:
-        for platform in PLATFORMS:
+        for platform in expected["platforms"]:
             name = f"tightbeam-{expected['version']}-{platform}-{expected['source_sha'][:7]}.tgz"
             names.append(name)
             shutil.copyfile(packages[platform], stage_root / name)
@@ -273,6 +280,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--release-tag", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--require-embedded-provenance", action="store_true")
+    parser.add_argument("--platform", choices=("all", *PLATFORMS), default="all")
     return parser.parse_args()
 
 
