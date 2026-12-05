@@ -9249,6 +9249,9 @@ defmodule Tightbeam.Gateway do
         # sender's election and inhibits batching without discarding the class.
         class: p[:class],
         replacement_assignment_id: replacement_assignment_id,
+        compact_trigger:
+          match?({kind, _} when kind in [:session, :user], call.principal) and
+            (is_integer(p[:at]) or is_integer(p[:after_ms]) or is_binary(condition_kind)),
         sender_scheduled:
           not is_nil(p[:at]) or not is_nil(p[:after_ms]) or
             not is_nil(replacement_assignment_id),

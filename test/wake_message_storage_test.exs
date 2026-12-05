@@ -31,6 +31,64 @@ defmodule Tightbeam.WakeMessageStorageTest do
     %{db: db, db_opts: db_opts}
   end
 
+  test "a compact trigger commits atomically and delivers after reopening with the switch off",
+       %{db: db, db_opts: db_opts} do
+    seed_recipients(db)
+    Application.put_env(:tightbeam, :compact_wake_writes, true)
+
+    input = %{
+      wake_id: "compact-timer",
+      session_key: "recipient",
+      origin: "process:test",
+      prompt: "Scheduled notice",
+      due_at: 1,
+      compact_trigger: true
+    }
+
+    :ok =
+      DB.execute(db, """
+      CREATE TRIGGER refuse_companion BEFORE INSERT ON wake_triggers
+      BEGIN SELECT RAISE(ABORT, 'companion refused'); END
+      """)
+
+    assert {:error, %DB.Error{message: message}} =
+             DB.transaction(db, &Wakes.schedule_in_txn(&1, input))
+
+    assert message =~ "companion refused"
+
+    assert {:ok, [[0, 0]]} =
+             DB.query(db, """
+             SELECT (SELECT COUNT(*) FROM wakes WHERE wakeId='compact-timer'),
+                    (SELECT COUNT(*) FROM wake_triggers WHERE wakeId='compact-timer')
+             """)
+
+    :ok = DB.execute(db, "DROP TRIGGER refuse_companion")
+    assert %{wake_id: "compact-timer", due_at: 1} = Wakes.schedule(db, input)
+
+    assert {:ok, [[1]]} =
+             DB.query(db, "SELECT dueAt FROM wake_triggers WHERE wakeId='compact-timer'")
+
+    Application.put_env(:tightbeam, :compact_wake_writes, false)
+    stop_supervised!(DB)
+    db = start_supervised!({DB, db_opts})
+    :ok = Schema.ensure_all(db)
+
+    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
+    lane = __MODULE__.Lane
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
+    opts = [conn_registry: registry, lane_manager: lane]
+
+    assert [carrier] = NoticeBatcher.recover(db, 1, opts, "recipient")
+    assert [%{wake_id: "compact-timer"}] = Wakes.digest_members(db, carrier)
+    assert {:ok, turn} = Ledger.claim_next(db, "recipient", "test")
+    assert turn.wake_id == carrier
+    assert turn.prompt =~ "Scheduled notice"
+    assert :ok = Ledger.finish(db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+    assert [] = NoticeBatcher.recover(db, 1, opts, "recipient")
+    assert %{state: "fired", delivered_turn_seq: seq} = Wakes.get(db, "compact-timer")
+    assert seq == turn.seq
+  end
+
   test "ordinary retry commits its linked payload and lineage together, then delivers with the flag off",
        %{db: db, db_opts: db_opts} do
     seed_recipients(db)

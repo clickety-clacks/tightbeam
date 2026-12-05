@@ -204,6 +204,13 @@ defmodule Tightbeam.NoticeTransition do
   defp statement(:create_source_with_assignment_item),
     do: statement(:create_source) <> assignment_item_returning()
 
+  defp statement(:create_trigger) do
+    columns = Enum.join(["wakeId" | @trigger_columns], ",")
+    parameters = Enum.map_join(1..(length(@trigger_columns) + 1), ",", &"?#{&1}")
+
+    "INSERT INTO wake_triggers(#{columns}) VALUES (#{parameters})"
+  end
+
   defp statement(:create_retry) do
     """
     INSERT INTO wakes
