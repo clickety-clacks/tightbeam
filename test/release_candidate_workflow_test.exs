@@ -74,7 +74,7 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert manifest == String.trim(manifest) <> "\n"
   end
 
-  test "main candidates are accepted only at the fetched main tip" do
+  test "main candidates may select a fetched main ancestor" do
     fixture = git_fixture!()
     git!(fixture.repo, ["push", "origin", "#{fixture.f2}:refs/heads/main"])
     git!(fixture.repo, ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"])
@@ -87,11 +87,10 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert manifest =~ ~s("candidate_ref":"refs/heads/main")
     assert manifest =~ ~s("source_sha":"#{fixture.f2}")
 
-    {stale, status} =
+    {earlier, 0} =
       command("sh", [@script, "--check", "main", fixture.base, fixture.f1], cd: fixture.repo)
 
-    assert status != 0
-    assert stale =~ "is not the fetched main tip"
+    assert earlier =~ ~s("source_sha":"#{fixture.f1}")
   end
 
   test "preparation refuses dirty trees before it creates a branch" do
@@ -255,7 +254,7 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert workflow =~ "|| 'macos-latest' }}"
 
     ci_workflow = File.read!(@ci_workflow)
-    assert ci_workflow =~ ~s(branches: ["0.1.*"])
+    assert ci_workflow =~ ~s(branches: [main, "0.1.*"])
 
     assert ci_workflow =~
              "if: github.event_name != 'merge_group' && (startsWith(github.ref, 'refs/heads/0.1.') || startsWith(github.ref, 'refs/tags/v'))"

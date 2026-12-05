@@ -145,7 +145,8 @@ jobs:
           test "$(jq -r '.id | tostring' "$run_json")" = "$CANDIDATE_RUN_ID"
           test "$(jq -r '.event' "$run_json")" = workflow_dispatch
           test "$(jq -r '.head_branch' "$run_json")" = main
-          test "$(jq -r '.head_sha' "$run_json")" = "$CANDIDATE_SHA"
+          candidate_workflow_sha=$(jq -er '.head_sha' "$run_json")
+          printf 'CANDIDATE_WORKFLOW_SHA=%s\n' "$candidate_workflow_sha" >> "$GITHUB_ENV"
           test "$(jq -r '.status' "$run_json")" = completed
           test "$(jq -r '.conclusion' "$run_json")" = success
           workflow_id=$(jq -er '.workflow_id | tostring' "$run_json")
@@ -167,6 +168,8 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Verify candidate proof and package checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -174,14 +177,23 @@ jobs:
             cd candidate-evidence
             sha256sum --check SHA256SUMS
           )
-          jq -e --arg repository "$GITHUB_REPOSITORY" --arg run "$CANDIDATE_RUN_ID" --arg sha "$CANDIDATE_SHA" '
+          jq -e --arg repository "$GITHUB_REPOSITORY" --arg run "$CANDIDATE_RUN_ID" --arg sha "$CANDIDATE_SHA" --arg workflow "$CANDIDATE_WORKFLOW_SHA" '
             .repository == $repository
             and .run_id == $run
             and .candidate_ref == "refs/heads/main"
             and .source_sha == $sha
-            and .workflow_sha == $sha
+            and .workflow_sha == $workflow
           ' candidate-evidence/release-candidate-manifest.json > /dev/null
-          python3 scripts/verify_release_candidate_manifest.py verify --manifest candidate-evidence/release-candidate-manifest.json --evidence-root candidate-evidence --repository-root . --expected-repository "$GITHUB_REPOSITORY" --expected-ref refs/heads/main --expected-source-sha "$CANDIDATE_SHA" --expected-workflow-sha "$CANDIDATE_SHA"
+          ci_run_id=$(jq -r '.ci_run_id // ""' candidate-evidence/release-candidate-manifest.json)
+          if [ -n "$ci_run_id" ]; then
+            python3 scripts/verify_candidate_ci.py verify \
+              --repository "$GITHUB_REPOSITORY" --sha "$CANDIDATE_SHA" \
+              --run-id "$ci_run_id" --output "$RUNNER_TEMP/verified-ci-run.json"
+          else
+            test "$CANDIDATE_WORKFLOW_SHA" = "$CANDIDATE_SHA"
+          fi
+          printf 'CANDIDATE_CI_RUN_ID=%s\n' "$ci_run_id" >> "$GITHUB_ENV"
+          python3 scripts/verify_release_candidate_manifest.py verify --manifest candidate-evidence/release-candidate-manifest.json --evidence-root candidate-evidence --repository-root . --expected-repository "$GITHUB_REPOSITORY" --expected-ref refs/heads/main --expected-source-sha "$CANDIDATE_SHA" --expected-workflow-sha "$CANDIDATE_WORKFLOW_SHA"
 
       - name: Verify selector-ready candidate staging artifact
         shell: bash
@@ -192,7 +204,10 @@ jobs:
             sha256sum --check SHA256SUMS
           )
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' cli/Cargo.toml)
+          set --
+          if [ -n "$CANDIDATE_CI_RUN_ID" ]; then set -- --ci-run-id "$CANDIDATE_CI_RUN_ID"; fi
           python3 scripts/verify_release_candidate_stage.py verify \
+            "$@" \
             --proof-manifest candidate-evidence/release-candidate-manifest.json \
             --evidence-root candidate-evidence \
             --stage-root candidate-stage \
@@ -201,7 +216,7 @@ jobs:
             --server-url "$GITHUB_SERVER_URL" \
             --run-id "$CANDIDATE_RUN_ID" \
             --source-sha "$CANDIDATE_SHA" \
-            --workflow-sha "$CANDIDATE_SHA" \
+            --workflow-sha "$CANDIDATE_WORKFLOW_SHA" \
             --release-tag "$RELEASE_TAG" \
             --version "$version" \
             --require-embedded-provenance
@@ -250,19 +265,19 @@ jobs:
             candidate_workflow=$(jq -er '.candidate.workflow' "$GITHUB_WORKSPACE/candidate-stage/release-provenance.json")
             candidate_workflow_sha=$(jq -er '.candidate.workflow_sha' "$GITHUB_WORKSPACE/candidate-stage/release-provenance.json")
             publication_workflow="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            jq -n --arg repository "$GITHUB_REPOSITORY" --arg tag "$RELEASE_TAG" --arg commit "$CANDIDATE_SHA" --arg candidate_run "$CANDIDATE_RUN_ID" --arg candidate_workflow "$candidate_workflow" --arg candidate_workflow_sha "$candidate_workflow_sha" --arg manifest_sha "$manifest_sha" --arg install_approval_sha "$INSTALL_APPROVED_SHA" --arg soak_outcome "$SOAK_OUTCOME" --arg soak_sha "$SOAKED_SHA" --arg publication_run "$GITHUB_RUN_ID" --arg publication_workflow "$publication_workflow" --arg darwin "$darwin" --arg linux "$linux" '
+            jq -n --arg repository "$GITHUB_REPOSITORY" --arg tag "$RELEASE_TAG" --arg commit "$CANDIDATE_SHA" --arg candidate_run "$CANDIDATE_RUN_ID" --arg candidate_workflow "$candidate_workflow" --arg candidate_workflow_sha "$candidate_workflow_sha" --arg ci_run "$CANDIDATE_CI_RUN_ID" --arg manifest_sha "$manifest_sha" --arg install_approval_sha "$INSTALL_APPROVED_SHA" --arg soak_outcome "$SOAK_OUTCOME" --arg soak_sha "$SOAKED_SHA" --arg publication_run "$GITHUB_RUN_ID" --arg publication_workflow "$publication_workflow" --arg darwin "$darwin" --arg linux "$linux" '
               {
                 format: "tightbeam-release-provenance/v1",
                 repository: $repository,
                 tag: $tag,
                 commit: $commit,
                 workflow: $publication_workflow,
-                candidate: {
+                candidate: ({
                   run_id: $candidate_run,
                   workflow: $candidate_workflow,
                   workflow_sha: $candidate_workflow_sha,
                   proof_manifest_sha256: $manifest_sha
-                },
+                } + (if $ci_run == "" then {} else {ci_run_id: $ci_run} end)),
                 install_approval: {approved_source_sha: $install_approval_sha},
                 soak: {outcome: $soak_outcome, source_sha: $soak_sha},
                 publication: {run_id: $publication_run, workflow: $publication_workflow},

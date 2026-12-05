@@ -152,6 +152,9 @@ def create(args: argparse.Namespace) -> None:
         proof["platforms"] = list(platforms)
     proof["workflow_sha"] = workflow_sha
     proof["run_id"] = args.run_id
+    if args.ci_run_id:
+        proof["ci_run_id"] = args.ci_run_id
+        verify_ci_evidence(proof, args.evidence_root)
     proof["packages"] = evidence_entries(args.evidence_root, "packages", platforms)
     proof["toolchains"] = evidence_entries(args.evidence_root, "toolchains", platforms)
     args.output.write_bytes(canonical_bytes(proof))
@@ -213,6 +216,9 @@ def verify(args: argparse.Namespace) -> None:
     value = load_canonical(args.manifest)
     platforms = selected_platforms(args.platform)
     expected_keys = PROOF_KEYS if args.platform == "all" else PROOF_KEYS | {"platforms"}
+    if "ci_run_id" in value:
+        expected_keys = expected_keys | {"ci_run_id"}
+        verify_ci_evidence(value, args.evidence_root)
     exact_keys(value, expected_keys, "manifest")
     if args.platform != "all" and value["platforms"] != list(platforms):
         refuse("manifest: platform scope mismatch")
@@ -239,6 +245,20 @@ def verify(args: argparse.Namespace) -> None:
     verify_evidence(value, args.evidence_root, "toolchains", platforms)
 
 
+def verify_ci_evidence(value: dict[str, Any], root: Path) -> None:
+    run_id = value["ci_run_id"]
+    if not isinstance(run_id, str) or not run_id.isdigit():
+        refuse("manifest: CI run ID must contain decimal digits only")
+    receipt = load_canonical(root / "ci-run.json")
+    if (receipt.get("schema") != "tightbeam-candidate-ci/v1"
+            or receipt.get("ci_run_id") != run_id
+            or receipt.get("repository") != value["repository"]
+            or receipt.get("source_sha") != value["source_sha"]
+            or value["candidate_ref"] != "refs/heads/main"
+            or [job.get("name") for job in receipt.get("jobs", [])] != ["linux", "macos"]):
+        refuse("manifest: CI evidence does not bind both suites to this exact main source and run")
+
+
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser()
     commands = top.add_subparsers(dest="command", required=True)
@@ -247,6 +267,7 @@ def parser() -> argparse.ArgumentParser:
     create_parser.add_argument("--evidence-root", type=Path, required=True)
     create_parser.add_argument("--workflow-sha", required=True)
     create_parser.add_argument("--run-id", required=True)
+    create_parser.add_argument("--ci-run-id", default="")
     create_parser.add_argument("--output", type=Path, required=True)
     create_parser.add_argument("--platform", choices=("all", *PLATFORMS), default="all")
     create_parser.set_defaults(run=create)
