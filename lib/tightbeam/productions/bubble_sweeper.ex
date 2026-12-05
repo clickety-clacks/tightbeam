@@ -59,10 +59,18 @@ defmodule Tightbeam.Productions.BubbleSweeper do
 
   @impl true
   def handle_cast({:recognize, seq}, state) do
-    # A turn already waiting on a retry keeps that one retry and its backoff.
-    if Map.has_key?(Map.get(state, :retries, %{}), seq),
+    # A turn already waiting on a retry, from a signal or from the boot sweep,
+    # keeps that one retry and its backoff.
+    if retry_pending?(state, seq),
       do: {:noreply, state},
       else: {:noreply, attempt(state, seq)}
+  end
+
+  defp retry_pending?(state, seq) do
+    due = Map.get(Map.get(state, :row_retry_at, %{}), seq)
+
+    Map.has_key?(Map.get(state, :retries, %{}), seq) or
+      (is_integer(due) and due > System.system_time(:millisecond))
   end
 
   # A failed or refused cast-path recognition retries itself with backoff,
@@ -136,7 +144,11 @@ defmodule Tightbeam.Productions.BubbleSweeper do
     attempt = Map.get(retries, seq, 0)
     delay = min(1_000 * Integer.pow(2, attempt), 30_000)
     Process.send_after(self(), {:retry_recognize, seq}, delay)
-    Map.put(state, :retries, Map.put(retries, seq, attempt + 1))
+
+    # The signal path now owns this turn's retry; the boot sweep leaves it out.
+    state
+    |> Map.put(:retries, Map.put(retries, seq, attempt + 1))
+    |> Map.update(:row_retry_at, %{}, &Map.delete(&1, seq))
   end
 
   defp clear_retry(state, seq),
@@ -256,7 +268,8 @@ defmodule Tightbeam.Productions.BubbleSweeper do
   defp excluded(state, true) do
     now = System.system_time(:millisecond)
     waiting = for {seq, due} <- Map.get(state, :row_retry_at, %{}), due > now, do: seq
-    MapSet.to_list(state.recognized) ++ waiting
+    signalled = Map.keys(Map.get(state, :retries, %{}))
+    MapSet.to_list(state.recognized) ++ waiting ++ signalled
   end
 
   defp settle_row(state, seq) do

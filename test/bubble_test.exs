@@ -110,6 +110,7 @@ defmodule Tightbeam.Productions.BubbleTest do
       do: {:ok, %{db: db, fail_seq: fail_seq, reads: %{}, refuse_advance: false}}
 
     def handle_call(:reads, _from, state), do: {:reply, state.reads, state}
+    def handle_call({:fail_seq, seq}, _from, state), do: {:reply, :ok, %{state | fail_seq: seq}}
 
     def handle_call({:refuse_advance, on}, _from, state),
       do: {:reply, :ok, %{state | refuse_advance: on}}
@@ -2159,6 +2160,60 @@ defmodule Tightbeam.Productions.BubbleTest do
     # No turn was recognized again while the cursor waited.
     reads = GenServer.call(proxy, :reads)
     assert Enum.all?(later, &(length(reads[&1]) == 1))
+  end
+
+  test "a turn the boot sweep delayed is not retried early by its terminal signal", ctx do
+    [row] = insert_turns!(ctx.db, ctx.main.session_key, 1, "delivered")
+    proxy = start_supervised!({BubbleRowProbe, {ctx.db, row}})
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper, db: proxy, name: :boot_first_bubble_sweeper}
+      )
+
+    # The boot sweep's read failed and delayed the turn.
+    assert eventually(fn -> Map.has_key?(:sys.get_state(sweeper).row_retry_at, row) end)
+
+    # The terminal signal during that delay does not try again.
+    Tightbeam.Productions.BubbleSweeper.recognize(sweeper, row)
+    state = :sys.get_state(sweeper)
+    assert length(GenServer.call(proxy, :reads)[row]) == 1
+    assert state.failures[row] == 1
+    refute Map.has_key?(state.retries, row)
+
+    # The boot sweep's own retry, when due, recognizes it once.
+    assert eventually(fn -> cursor(ctx.db) == row end)
+    assert length(GenServer.call(proxy, :reads)[row]) == 2
+    assert :sys.get_state(sweeper).failures == %{}
+  end
+
+  test "a turn its signal is retrying is left out of the boot sweep", ctx do
+    proxy = start_supervised!({BubbleRowProbe, {ctx.db, nil}})
+
+    sweeper =
+      start_supervised!(
+        {Tightbeam.Productions.BubbleSweeper, db: proxy, name: :signal_first_bubble_sweeper}
+      )
+
+    :sys.get_state(sweeper)
+    [row] = insert_turns!(ctx.db, ctx.main.session_key, 1, "delivered")
+    :ok = GenServer.call(proxy, {:fail_seq, row})
+
+    # The signal's read failed and armed its retry.
+    Tightbeam.Productions.BubbleSweeper.recognize(sweeper, row)
+    assert :sys.get_state(sweeper).retries[row] == 1
+
+    # A boot pass during that delay leaves the turn to the signal's retry.
+    send(sweeper, :boot_sweep)
+    state = :sys.get_state(sweeper)
+    assert length(GenServer.call(proxy, :reads)[row]) == 1
+    assert state.failures[row] == 1
+
+    assert eventually(fn -> cursor(ctx.db) == row end)
+    assert length(GenServer.call(proxy, :reads)[row]) == 2
+    state = :sys.get_state(sweeper)
+    assert state.failures == %{}
+    assert state.retries == %{}
   end
 
   test "the substrate may not assert work-blocked; agents may not file the alert kinds", ctx do
