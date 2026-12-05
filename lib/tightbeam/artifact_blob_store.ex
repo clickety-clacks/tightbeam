@@ -524,7 +524,7 @@ defmodule Tightbeam.ArtifactBlobStore do
 
         {:error, cause} = error ->
           Logger.warning(
-            "Artifact store full notice persistence failed (#{ErrorDiagnostic.log_summary(:error, cause)}); will retry on refusal"
+            "Artifact store full notice persistence failed (#{notice_error_summary(cause)}); will retry on refusal"
           )
 
           error
@@ -532,19 +532,38 @@ defmodule Tightbeam.ArtifactBlobStore do
     rescue
       cause ->
         Logger.warning(
-          "Artifact store full notice persistence raised (#{ErrorDiagnostic.log_summary(:error, cause)}); will retry on refusal"
+          "Artifact store full notice persistence raised (#{notice_error_summary(cause)}); will retry on refusal"
         )
 
         {:error, :notice_failed}
     catch
       kind, cause ->
         Logger.warning(
-          "Artifact store full notice persistence #{ErrorDiagnostic.log_summary(kind, cause)}; will retry on refusal"
+          "Artifact store full notice persistence #{notice_caught_summary(kind, cause)}; will retry on refusal"
         )
 
         {:error, :notice_failed}
     end
   end
+
+  defp notice_error_summary(%MatchError{} = cause), do: ErrorDiagnostic.safe_log_summary(cause)
+
+  defp notice_error_summary(%Tightbeam.DB.Error{} = cause),
+    do: ErrorDiagnostic.safe_log_summary(cause)
+
+  defp notice_error_summary(cause), do: Tightbeam.DB.audit_failure_summary(cause)
+
+  defp notice_caught_summary(
+         :exit,
+         {{%{__exception__: true} = cause, stack}, {GenServer, :call, _}}
+       )
+       when is_list(stack),
+       do: "exit #{notice_error_summary(cause)}"
+
+  defp notice_caught_summary(:exit, {cause, {GenServer, :call, _}}),
+    do: ErrorDiagnostic.log_summary(:exit, cause)
+
+  defp notice_caught_summary(kind, cause), do: ErrorDiagnostic.log_summary(kind, cause)
 
   defp pin(entry, digest), do: %{custody: "pinned", sha256: digest, size: entry.size}
 

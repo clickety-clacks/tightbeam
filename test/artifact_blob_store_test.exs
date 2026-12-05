@@ -143,6 +143,55 @@ defmodule Tightbeam.ArtifactBlobStoreTest do
     assert {:ok, %{used_bytes: 0}} = Store.capacity(store)
   end
 
+  test "notice loading logs a safe SQLite prepare category", ctx do
+    %{opts: opts} = notice_fixture(ctx)
+    assert :ok = stop_supervised(:durable_notice_store)
+
+    fresh_db =
+      start_supervised!({Tightbeam.DB, path: ":memory:", name: nil}, id: :fresh_notice_db)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        store =
+          start_supervised!({Store, Keyword.put(opts, :db, fresh_db)}, id: :durable_notice_store)
+
+        assert {:ok, %{used_bytes: 0}} = Store.capacity(store)
+      end)
+
+    assert log =~ "Artifact store full notice persistence failed (MatchError: no such table)"
+    refute log =~ "org_settings"
+  end
+
+  test "capture refusal survives an in-flight database owner shutdown", ctx do
+    %{db: db, store: store} = notice_fixture(ctx)
+    assert :ok = :sys.suspend(db)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        caller = Task.async(fn -> refuse_record(db, store) end)
+        await_notice_call(db, store, 100)
+        assert :ok = :sys.terminate(db, {:shutdown, "private-db-owner-detail"})
+        assert %{code: "artifact_store_full"} = Task.await(caller)
+      end)
+
+    assert log =~ "Artifact store full notice persistence exit shutdown: process shut down"
+    refute log =~ "private-db-owner-detail"
+    assert Process.alive?(store)
+    assert {:ok, %{used_bytes: 0}} = Store.capacity(store)
+  end
+
+  defp await_notice_call(_db, _store, 0),
+    do: flunk("notice transaction did not reach the DB owner")
+
+  defp await_notice_call(db, store, attempts) do
+    {:messages, messages} = Process.info(db, :messages)
+
+    unless Enum.any?(messages, &match?({:"$gen_call", {^store, _}, {:transaction, _}}, &1)) do
+      Process.sleep(10)
+      await_notice_call(db, store, attempts - 1)
+    end
+  end
+
   defp notice_fixture(ctx) do
     db =
       start_supervised!({Tightbeam.DB, path: ":memory:", name: :durable_notice_db},
