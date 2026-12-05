@@ -1985,6 +1985,7 @@ defmodule Tightbeam.LaneTest do
     Process.register(self(), scheduler)
     calls = :atomics.new(1, [])
     seq = enqueue!(ctx.db, "k1", "crash before mark")
+    manager = :"mgr_#{System.unique_integer([:positive])}"
 
     start_supervised!(
       {LaneManager,
@@ -2008,7 +2009,7 @@ defmodule Tightbeam.LaneTest do
            send(parent, {:republished_terminal, session_key, terminal_seq})
          end
        end,
-       name: :"mgr_#{System.unique_integer([:positive])}"}
+       name: manager}
     )
 
     assert_receive {:lane_notified, lane, "k1", ^seq}, 5_000
@@ -2038,7 +2039,11 @@ defmodule Tightbeam.LaneTest do
              )
            end)
 
+    # The manager answers only after its DOWN pass, so a row that pass would
+    # have republished for another session has been sent by now.
+    _ = :sys.get_state(manager)
     refute_received {:frame, ^other, _}
+    refute_received {:republished_terminal, "k2", _}
 
     assert {:ok, [[nil]]} =
              DB.query(ctx.db, "SELECT publishedAt FROM turns WHERE seq=?1", [other])
