@@ -60,13 +60,18 @@ def failed_tests(log):
     text = re.sub(r'^\ufeff?\d{4}-\d\d-\d\dT\S+Z ', '', text, flags=re.M)
     require(re.findall(r'^##\[error\]Process completed with exit code (\d+)\.$', text, re.M) == ['2'],
             'the gate did not end with an ordinary ExUnit test failure (exit 2)')
-    summaries = re.findall(r'^(?:\d+ doctests?, )?\d+ tests?, (\d+) failures?(?:,.*)?$', text, re.M)
-    require(len(summaries) == 1 and int(summaries[0]) > 0 and
+    summaries = re.findall(r'^(?:\d+ doctests?, )?\d+ tests?, (\d+) failures?([^\n]*)$', text, re.M)
+    require(len(summaries) == 1 and int(summaries[0][0]) > 0 and
             re.search(r'^Finished in .+ seconds ', text, re.M),
             'missing completed ExUnit suite: compile errors and crashes cannot be recovered')
+    require(re.fullmatch(r'(?:, \d+ skipped)?(?: \(\d+ excluded\))?', summaries[0][1]) is not None,
+            'ExUnit summary contains invalid or unsupported results; only skipped and excluded are recoverable')
+    entries = re.findall(r'^  \d+\) ([^\n]+)$', text, re.M)
+    require(all(re.match(r'(?:test|doctest) ', entry) for entry in entries),
+            'module or setup_all failure cannot be recovered with named tests')
     failures = re.findall(r'^  (\d+)\) (?:test|doctest) [^\n]+\n(?:##\[error\])?\s*(test/[^\s:]+\.exs:[1-9][0-9]*)\s*$',
                           text, re.M)
-    count = int(summaries[0])
+    count = int(summaries[0][0])
     require([int(n) for n, _ in failures] == list(range(1, count + 1)),
             'failure list is incomplete or contains a non-test failure')
     return selectors([selector for _, selector in failures])

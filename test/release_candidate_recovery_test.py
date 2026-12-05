@@ -114,6 +114,36 @@ class RecoveryTest(unittest.TestCase):
             with self.subTest(log=log), self.assertRaises(ValueError):
                 recovery.failed_tests(log)
 
+    def test_invalid_summary_counts_block_even_with_a_complete_named_failure(self):
+        for suffix in (', 12 invalid, 11 skipped (4 excluded)', ', 1 invalid', ', 0 invalid', ', 2 unknown'):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                data = fixtures()
+                data[2]['darwin-aarch64'] = LOG.replace(', 11 skipped (4 excluded)', suffix)
+                self.validate(data)
+
+    def test_only_skipped_and_excluded_summary_suffixes_are_recoverable(self):
+        for suffix in ('', ', 11 skipped', ' (4 excluded)', ', 11 skipped (4 excluded)'):
+            with self.subTest(suffix=suffix):
+                log = LOG.replace(', 11 skipped (4 excluded)', suffix)
+                self.assertEqual(recovery.failed_tests(log), [TEST])
+
+    def test_module_failure_entries_block_without_relying_on_summary_counts(self):
+        for entry in ('  2) OtherModuleTest: failure on setup_all callback, all tests have been invalidated',
+                      '  1) OtherModuleTest: failure on setup_all callback, all tests have been invalidated',
+                      '  2) OtherModuleTest: failure on module callback'):
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                log = LOG.replace('Finished in', entry + '\nFinished in')
+                recovery.failed_tests(log)
+
+    def test_flaky_test_plus_invalid_module_cannot_generate_a_recovery_request(self):
+        data = fixtures()
+        log = LOG.replace('Finished in',
+                          '  2) OtherModuleTest: failure on setup_all callback, all tests have been invalidated\n'
+                          '     ** (RuntimeError) setup failed\nFinished in')
+        data[2]['darwin-aarch64'] = log.replace('1 failure,', '1 failure, 12 invalid,')
+        with self.assertRaises(ValueError):
+            self.validate(data)
+
     def test_any_other_failed_job_or_step_and_incomplete_platform_block(self):
         changes = [('job', 'failure'), ('job', 'cancelled'), ('step', 'failure'), ('step', 'cancelled'),
                    ('platform', 'cancelled'), ('platform', 'skipped')]
