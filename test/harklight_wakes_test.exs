@@ -9725,6 +9725,213 @@ defmodule Tightbeam.HarklightWakesTest do
     assert reason =~ "already settled as refused"
   end
 
+  test "a forbidden send names the refused sender ID and the sender IDs this connection used", %{
+    db: db,
+    call: call
+  } do
+    params = fn sender ->
+      %{
+        call
+        | params: %{
+            harklight_session: @handle,
+            message_type: "request",
+            reply: true,
+            sender_id: sender,
+            title: "Briefing"
+          }
+      }
+    end
+
+    assert %{outcome: "committed"} =
+             HarklightSend.send_request(db, params.("app:tightbeam/accepted"),
+               runner: lifecycle_runner(db)
+             )
+
+    accepted = lifecycle_runner(db)
+
+    forbidden = fn
+      ["send", "--execute", "--op-id", op] ->
+        {JSON.encode!(%{
+           kind: "refused",
+           operation: "send",
+           op_id: op,
+           status: 403,
+           error: "forbidden",
+           request_id: "forbidden-request"
+         }), 2}
+
+      args ->
+        accepted.(args)
+    end
+
+    assert %{outcome: "refused", code: "forbidden", sender_id: "app:agent/codex", reason: reason} =
+             HarklightSend.send_request(db, params.("app:agent/codex"), runner: forbidden)
+
+    assert reason =~ "Harklight refused this send as forbidden for sender ID app:agent/codex."
+
+    assert reason =~
+             ~r/Sender IDs this connection has sent as successfully: [^.]*app:tightbeam\/accepted/
+
+    assert reason =~ "Harklight refused the operation (HTTP 403, error forbidden)."
+    assert reason =~ "Harklight request ID: forbidden-request."
+  end
+
+  test "a sender refusal names Harklight's message, reason, sender and granted senders", %{
+    db: db,
+    call: call
+  } do
+    assert %{outcome: "committed"} =
+             HarklightSend.send_request(
+               db,
+               %{
+                 call
+                 | params: %{
+                     harklight_session: @handle,
+                     message_type: "request",
+                     reply: true,
+                     sender_id: "app:tightbeam/accepted",
+                     title: "Briefing"
+                   }
+               },
+               runner: lifecycle_runner(db)
+             )
+
+    accepted = lifecycle_runner(db)
+
+    refused = fn
+      ["send", "--execute", "--op-id", op] ->
+        {JSON.encode!(%{
+           kind: "refused",
+           operation: "send",
+           op_id: op,
+           status: 403,
+           error: "forbidden",
+           field: "sender_id",
+           reason: "sender_not_granted",
+           message: "This connection is not granted sender ID \"app:agent/codex\".",
+           sender_id: "app:agent/codex",
+           granted_senders: ["app:tightbeam/"],
+           request_id: "grant-request"
+         }), 2}
+
+      args ->
+        accepted.(args)
+    end
+
+    assert %{outcome: "refused", code: "forbidden", reason: reason} =
+             HarklightSend.send_request(
+               db,
+               %{
+                 call
+                 | params: %{
+                     harklight_session: @handle,
+                     message_type: "request",
+                     reply: true,
+                     sender_id: "app:agent/codex",
+                     title: "Briefing"
+                   }
+               },
+               runner: refused
+             )
+
+    assert reason =~
+             "This connection is not granted sender ID \"app:agent/codex\" " <>
+               "(HTTP 403, error forbidden, reason sender_not_granted, field sender_id)."
+
+    assert reason =~ "Sender ID used: app:agent/codex."
+    assert reason =~ "Granted sender IDs for this connection: app:tightbeam/."
+    assert reason =~ "Harklight request ID: grant-request."
+    refute reason =~ "has sent as successfully"
+  end
+
+  test "an older Agent's granted sender line is named in a forbidden refusal", %{
+    db: db,
+    call: call
+  } do
+    accepted = lifecycle_runner(db)
+
+    refused = fn
+      ["send", "--execute", "--op-id", op] ->
+        frame =
+          JSON.encode!(%{
+            kind: "refused",
+            operation: "send",
+            op_id: op,
+            status: 403,
+            error: "forbidden"
+          })
+
+        {"Sender ID \"app:agent/codex\" was refused. Granted sender IDs: app:tightbeam/, app:lab/\n" <>
+           frame, 2}
+
+      args ->
+        accepted.(args)
+    end
+
+    assert %{outcome: "refused", code: "forbidden", reason: reason} =
+             HarklightSend.send_request(
+               db,
+               %{
+                 call
+                 | params: %{
+                     harklight_session: @handle,
+                     message_type: "request",
+                     reply: true,
+                     sender_id: "app:agent/codex",
+                     title: "Briefing"
+                   }
+               },
+               runner: refused
+             )
+
+    assert reason =~ "Harklight refused the operation (HTTP 403, error forbidden)."
+    assert reason =~ "Harklight refused this send as forbidden for sender ID app:agent/codex."
+    assert reason =~ "Granted sender IDs for this connection: app:tightbeam/, app:lab/."
+    refute reason =~ "has sent as successfully"
+    refute reason =~ "cannot list"
+  end
+
+  test "a forbidden send with no accepted sender says none can be listed", %{db: db, call: call} do
+    # Accepted sends from another host are not this connection's.
+    {:ok, _} =
+      DB.query(db, "UPDATE harklight_send_operations SET host='another-host' WHERE state='bound'")
+
+    accepted = lifecycle_runner(db)
+
+    forbidden = fn
+      ["send", "--execute", "--op-id", op] ->
+        {JSON.encode!(%{
+           kind: "refused",
+           operation: "send",
+           op_id: op,
+           status: 403,
+           error: "forbidden"
+         }), 2}
+
+      args ->
+        accepted.(args)
+    end
+
+    assert %{outcome: "refused", code: "forbidden", reason: reason} =
+             HarklightSend.send_request(
+               db,
+               %{
+                 call
+                 | params: %{
+                     harklight_session: @handle,
+                     message_type: "request",
+                     reply: true,
+                     sender_id: "app:agent/codex",
+                     title: "Briefing"
+                   }
+               },
+               runner: forbidden
+             )
+
+    assert reason =~ "for sender ID app:agent/codex."
+    assert reason =~ "No send from this connection has been accepted yet"
+  end
+
   test "cross-session retract settles the original uncertain operation", %{
     db: db,
     call: call,
