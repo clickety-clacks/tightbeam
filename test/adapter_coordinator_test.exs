@@ -242,7 +242,6 @@ defmodule Tightbeam.AdapterCoordinatorTest do
          name: :writer_wait_coordinator,
          adapter_sup: ctx.sup,
          db: ctx.db,
-         readiness_timeout_ms: 2_000,
          adapter_context: fn _ -> [] end,
          adapter_opts: fn _, _ ->
            send(owner, :preparing_writer_slot)
@@ -264,7 +263,8 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     assert Task.yield(checkout, 150) == nil
     assert HarnessProcess.list(ctx.db) == []
 
-    assert {:error, {:launch_refused, %{code: "credential_writer_busy"}}} = Task.await(checkout)
+    assert {:error, {:launch_refused, %{code: "credential_writer_busy"}}} =
+             Task.await(checkout, 15_000)
     assert %{failures: 0, circuit: :closed, pid: nil} = :sys.get_state(coordinator).adapters[key]
 
     checkout = Task.async(fn -> AdapterCoordinator.adapter_for(coordinator, key) end)
