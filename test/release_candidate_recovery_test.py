@@ -34,6 +34,17 @@ CARGO_LOG = f'''2026-12-05T07:25:17.0000000Z test {CARGO_TEST} ... FAILED
 2026-12-05T07:25:31.8995258Z \x1b[1m\x1b[91merror\x1b[0m: test failed, to rerun pass `--bin tightbeam`
 2026-12-05T07:25:31.9340323Z ##[error]Process completed with exit code 101.
 '''
+CARGO_PASS = f'''running 1 test
+test {CARGO_TEST} ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 673 filtered out; finished in 0.01s
+'''
+
+
+def passing_call(argv, **kwargs):
+    if argv[0] == 'cargo' and '--exact' in argv:
+        kwargs['stdout'].write(CARGO_PASS)
+    return 0
 
 
 def fixtures():
@@ -278,8 +289,11 @@ class RecoveryTest(unittest.TestCase):
                     recovery.write_json(request, plan)
                     args = type('Args', (), {'request': str(request), 'platform': 'darwin-aarch64',
                                              'output': str(Path(directory) / 'result')})()
+                    def cargo_call(argv, **kwargs):
+                        passing_call(argv, **kwargs)
+                        return cargo_status
                     with patch.object(recovery.subprocess, 'check_output', return_value=SHA + '\n'), \
-                         patch.object(recovery.subprocess, 'call', return_value=cargo_status) as call:
+                         patch.object(recovery.subprocess, 'call', side_effect=cargo_call) as call:
                         status = recovery.execute(args)
                     self.assertEqual(call.call_count, 1)
                     self.assertEqual(call.call_args.args[0], ['cargo', 'test', *target, CARGO_TEST, '--', '--exact'])
@@ -301,11 +315,38 @@ class RecoveryTest(unittest.TestCase):
             args = type('Args', (), {'request': str(request), 'platform': 'darwin-aarch64',
                                      'output': str(Path(directory) / 'result')})()
             with patch.object(recovery.subprocess, 'check_output', return_value=SHA + '\n'), \
-                 patch.object(recovery.subprocess, 'call', return_value=0) as call:
+                 patch.object(recovery.subprocess, 'call', side_effect=passing_call) as call:
                 self.assertEqual(recovery.execute(args), 0)
             self.assertEqual([entry.args[0] for entry in call.call_args_list],
                              [['scripts/verify_mix.sh', TEST],
                               ['cargo', 'test', '--bin', 'tightbeam', CARGO_TEST, '--', '--exact']])
+
+    def test_cargo_exit_zero_without_the_exact_test_running_and_passing_fails_recovery(self):
+        for output in ('',
+                       CARGO_PASS.replace('1 passed', '0 passed'),
+                       CARGO_PASS.replace(CARGO_TEST, CARGO_TEST + '_other'),
+                       CARGO_PASS.replace(' ... ok', ' ... ignored'),
+                       f'test {CARGO_TEST} ... ok\n'):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as directory:
+                data = fixtures()
+                data[2]['darwin-aarch64'] = CARGO_LOG
+                data[3]['darwin-aarch64'] = [CARGO_TEST]
+                plan = self.validate(data)
+                plan.update(request_run_id='456')
+                request = Path(directory) / 'request.json'
+                recovery.write_json(request, plan)
+                args = type('Args', (), {'request': str(request), 'platform': 'darwin-aarch64',
+                                         'output': str(Path(directory) / 'result')})()
+                def cargo_call(argv, **kwargs):
+                    kwargs['stdout'].write(output)
+                    return 0
+                with patch.object(recovery.subprocess, 'check_output', return_value=SHA + '\n'), \
+                     patch.object(recovery.subprocess, 'call', side_effect=cargo_call):
+                    self.assertEqual(recovery.execute(args), 1)
+                result = json.loads((Path(args.output) / 'result.json').read_text())
+                self.assertEqual(result['cargo_exit'], 0)
+                self.assertEqual(result['result'], 'failed')
+                self.assertEqual(result['cargo_test_evidence'], {CARGO_TEST: False})
 
     def test_original_run_and_attempt_choose_the_request_after_main_moves(self):
         plan = self.validate()

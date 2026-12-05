@@ -56,10 +56,14 @@ def selectors(value):
     return sorted(value)
 
 
-def gate_failures(log):
+def log_text(log):
     # The Actions step log is timestamped and may contain ANSI colour sequences.
     text = re.sub(r'\x1b\[[0-9;]*m', '', log)
-    text = re.sub(r'^\ufeff?\d{4}-\d\d-\d\dT\S+Z ', '', text, flags=re.M)
+    return re.sub(r'^\ufeff?\d{4}-\d\d-\d\dT\S+Z ', '', text, flags=re.M)
+
+
+def gate_failures(log):
+    text = log_text(log)
     exits = re.findall(r'^##\[error\]Process completed with exit code (\d+)\.$', text, re.M)
     cargo = 'test result: FAILED.' in text
     require(exits == (['101'] if cargo else ['2']),
@@ -115,6 +119,13 @@ def exunit_failures(text, allow_passed=False):
 
 def failed_tests(log):
     return gate_failures(log)['tests']
+
+
+def cargo_test_passed(log, test):
+    text = log_text(log)
+    return bool(re.search(r'^test ' + re.escape(test) + r' \.\.\. ok$', text, re.M) and
+                re.search(r'^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                          r'\d+ filtered out; finished in .+$', text, re.M))
 
 
 def validate(run, jobs, logs, requested, repository, branch, sha):
@@ -246,7 +257,8 @@ def execute(args):
     mix = None
     cargo = None
     cargo_results = {}
-    with open(Path(args.output) / 'targeted.log', 'w') as log:
+    cargo_evidence = {}
+    with open(Path(args.output) / 'targeted.log', 'w+') as log:
         if mix_tests:
             mix = subprocess.call(['scripts/verify_mix.sh', *mix_tests], stdout=log, stderr=subprocess.STDOUT)
         if mix in (None, 0):
@@ -255,8 +267,14 @@ def execute(args):
                     target = plan['failed'][args.platform]['cargo_targets'][test]
                     require(re.fullmatch(r'--(?:bin|test) [\w-]+|--lib', ' '.join(target)),
                             'unsupported cargo test target')
+                    log.flush()
+                    start = log.tell()
                     cargo_results[test] = subprocess.call(['cargo', 'test', *target, test, '--', '--exact'],
                                                           cwd='cli', stdout=log, stderr=subprocess.STDOUT)
+                    log.seek(start)
+                    cargo_evidence[test] = cargo_test_passed(log.read(), test)
+                    if not cargo_evidence[test]:
+                        log.write(f'Recovery did not observe the exact test run and pass: {test}\n')
                 cargo = next((status for status in cargo_results.values() if status != 0), 0)
             else:
                 # A failed Mix gate stopped before Cargo; finish that unrun gate.
@@ -265,7 +283,8 @@ def execute(args):
     report['mix_exit'] = mix
     report['cargo_exit'] = cargo
     report['cargo_tests'] = cargo_results
-    report['result'] = 'passed' if mix in (None, 0) and cargo == 0 else 'failed'
+    report['cargo_test_evidence'] = cargo_evidence
+    report['result'] = 'passed' if mix in (None, 0) and cargo == 0 and all(cargo_evidence.values()) else 'failed'
     write_json(Path(args.output) / 'result.json', report)
     summarize(report, report['result'])
     return 0 if report['result'] == 'passed' else 1
