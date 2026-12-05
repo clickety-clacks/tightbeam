@@ -3649,6 +3649,13 @@ mod tests {
             return;
         }
 
+        // Removing a directory as a file has an OS-specific kind and message.
+        let probe = TemporaryFile::create("cleanup-diagnostic-probe", "", b"fixture").unwrap();
+        fs::remove_file(&probe.path).unwrap();
+        fs::create_dir(&probe.path).unwrap();
+        let expected_error = fs::remove_file(&probe.path).unwrap_err();
+        fs::remove_dir(&probe.path).unwrap();
+
         let result = ProcessCommand::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -3660,7 +3667,13 @@ mod tests {
             .unwrap();
         assert!(result.status.success(), "{result:?}");
         let stderr = String::from_utf8(result.stderr).unwrap();
-        assert!(stderr.contains("Could not remove temporary release file (IsADirectory:"));
+        assert!(
+            stderr.contains(&format!(
+                "Could not remove temporary release file ({:?}: {expected_error})",
+                expected_error.kind()
+            )),
+            "{stderr}"
+        );
         assert!(!stderr.contains("private-cleanup-path"));
     }
 
