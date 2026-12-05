@@ -208,6 +208,10 @@ class Watcher:
         self.token = token
         self.bot = None
         self.bot_roles = set()
+        # Requests already posted that are still open. A once subscription leaves
+        # demand when its reply event is recorded; one that stays (a standing
+        # subscription) is posted only once.
+        self.posted = set()
 
     def dispatch(self, kind, data):
         if kind == "READY":
@@ -260,6 +264,7 @@ class Watcher:
         if not isinstance(demand, list):
             raise WatcherError("sentinel demand returned no demand list")
 
+        requests = []
         for entry in demand:
             if not isinstance(entry, dict) or entry.get("kind") != EVENT + "reply":
                 continue
@@ -271,7 +276,13 @@ class Watcher:
             reply_to = only(wanted, "reply_to") if "reply_to" in wanted else ""
             if not channel or text is None or reply_to is None:
                 continue
-            self.reply(channel, reply_to, text)
+            requests.append((channel, reply_to, text))
+
+        self.posted &= set(requests)
+        for request in requests:
+            if request not in self.posted:
+                self.reply(*request)
+                self.posted.add(request)
 
     def reply(self, channel, reply_to, text):
         body = {"content": text}
@@ -287,6 +298,8 @@ class Watcher:
             post("reply", "reply-refused:" + uuid.uuid4().hex,
                  details + [("message", ""), ("error", refusal.reason())])
             return
+        # If recording the outcome fails, the request stays open and a restarted
+        # watcher posts it again.
         message = posted.get("id") if isinstance(posted, dict) else None
         if not isinstance(message, str):
             raise WatcherError("Discord accepted a message without returning its ID")
@@ -297,7 +310,12 @@ class Watcher:
         if not isinstance(gateway, dict) or not isinstance(gateway.get("url"), str):
             raise WatcherError("Discord returned no gateway URL")
         connection = WebSocket(gateway["url"] + "/?v=10&encoding=json")
+        try:
+            self.listen(connection)
+        finally:
+            connection.socket.close()
 
+    def listen(self, connection):
         hello = json.loads(connection.receive(60) or "null")
         if not isinstance(hello, dict) or hello.get("op") != 10:
             raise WatcherError("Discord gateway sent no hello")

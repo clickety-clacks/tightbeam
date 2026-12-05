@@ -399,6 +399,24 @@ class DiscordWatcherTest(unittest.TestCase):
         for argv in self.posted():
             self.assertNotIn(TOKEN, json.dumps(argv))
 
+    def test_a_request_still_in_demand_is_posted_once(self):
+        request = {"kind": "sentinels/discord/reply",
+                   "filter": {"channel": [CHANNEL], "text": ["Good morning."]}}
+        watcher = load().Watcher(TOKEN)
+        sent = []
+        watcher.reply = lambda *args: sent.append(args)
+        with unittest.mock.patch.dict(os.environ, self.env):
+            self.demand.write_text(json.dumps({"demand": [request]}))
+            watcher.replies()
+            watcher.replies()
+            self.assertEqual(sent, [(CHANNEL, "", "Good morning.")])
+            # Once fulfilled it leaves demand; the same request later is new.
+            self.demand.write_text(json.dumps({"demand": []}))
+            watcher.replies()
+            self.demand.write_text(json.dumps({"demand": [request]}))
+            watcher.replies()
+        self.assertEqual(sent, [(CHANNEL, "", "Good morning.")] * 2)
+
     def test_failed_event_post_ends_the_watcher(self):
         dispatches = [
             ("READY", {"user": {"id": BOT, "username": "watcher"}, "session_id": "s"}),

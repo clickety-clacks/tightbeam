@@ -32,7 +32,7 @@ requires = ["DISCORD_BOT_TOKEN"]
 
 [[sentinels.events]]
 name = "message"
-description = "A message someone posted in a channel the bot can see, in any server the bot has joined."
+description = "A default or reply message someone posted in a channel the bot can see, in any server the bot has joined, including the bot's own replies. Joins, pins and other system messages are not posted."
 details = [
   { name = "guild", description = "ID of the Discord server." },
   { name = "channel", description = "ID of the channel or thread." },
@@ -56,7 +56,7 @@ details = [
 
 [[sentinels.events]]
 name = "reply"
-description = "The outcome of a message the bot was asked to post. To post one, subscribe once: tightbeam sentinel subscribe --event sentinels/discord/reply --mode once --where channel=<channel> --where reply_to=<message> --where text=<reply>. Omit reply_to to post without answering a message. The watcher posts the text as the bot and this event wakes the subscriber with the result."
+description = "The outcome of a message the bot was asked to post. To post one, subscribe once: tightbeam sentinel subscribe --event sentinels/discord/reply --mode once --where channel=<channel> --where reply_to=<message> --where text=<reply>. Omit reply_to to post without answering a message. Use --mode once: a standing subscription is posted only once and never fulfilled. The watcher posts the text as the bot and this event wakes the subscriber with the result."
 details = [
   { name = "channel", description = "ID of the channel the text was posted to." },
   { name = "reply_to", description = "ID of the message answered, or empty." },
