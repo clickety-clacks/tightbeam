@@ -90,7 +90,7 @@ defmodule Tightbeam.SessionLane do
   end
 
   @doc "Reap running turns left by a dead lane."
-  @spec reap_abandoned(String.t()) :: {:ok, [integer()]} | :active | :no_lane
+  @spec reap_abandoned(String.t()) :: {:ok, [integer()]} | {:error, term()} | :active | :no_lane
   def reap_abandoned(session_key) do
     case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
       [{pid, _}] -> GenServer.call(pid, :reap_abandoned, :infinity)
