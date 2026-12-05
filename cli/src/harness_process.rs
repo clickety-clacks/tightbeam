@@ -1255,7 +1255,7 @@ mod freeze_reap_tests {
     fn freeze_wait_accepts_finished_processes_before_comparing_identity() {
         for state in ["X", "Z"] {
             let stat =
-                format!("4242 (sleep) {state} 0 -1 -1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 31415926");
+                format!("4242 (sleep) {state} 0 -1 -1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 31415926");
             let current = parse_proc_stat(4242, &stat).unwrap();
             assert!(current.zombie);
             assert_eq!(current.pgid, -1);
@@ -1272,7 +1272,7 @@ mod freeze_reap_tests {
     fn freeze_wait_still_rejects_changed_live_instances() {
         let current = parse_proc_stat(
             4242,
-            "4242 (sleep) T 1 4242 4242 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 31415926",
+            "4242 (sleep) T 1 4242 4242 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 31415926",
         )
         .unwrap();
         for change_start_time in [false, true] {
