@@ -18,6 +18,7 @@ defmodule Tightbeam.LaneManager do
     :terminal_publisher,
     :on_terminal,
     :before_turn,
+    wake_scheduler: Tightbeam.WakeScheduler,
     park_recovery: nil,
     lanes: %{},
     reaping: %{},
@@ -27,7 +28,7 @@ defmodule Tightbeam.LaneManager do
   @doc """
   Start the reconciler. Required opts: `:lane_sup` (the lane
   DynamicSupervisor), `:task_sup`, `:runner` (passed through to lanes).
-  Optional: `:db`, `:interval` (scan period, ms), `:name`.
+  Optional: `:db`, `:interval` (scan period, ms), `:name`, `:wake_scheduler`.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts),
@@ -97,6 +98,7 @@ defmodule Tightbeam.LaneManager do
       terminal_publisher: Keyword.get(opts, :terminal_publisher, fn _ -> :ok end),
       on_terminal: Keyword.get(opts, :on_terminal, fn _, _ -> :ok end),
       before_turn: Keyword.get(opts, :before_turn, fn _ -> :ok end),
+      wake_scheduler: Keyword.get(opts, :wake_scheduler, Tightbeam.WakeScheduler),
       provider_accounts_enabled: Keyword.get(opts, :provider_accounts_enabled, false),
       interval: Keyword.get(opts, :interval, 180_000)
     }
@@ -303,10 +305,15 @@ defmodule Tightbeam.LaneManager do
       # to the WIRE, not just the ledger: without frames, a client whose turn
       # died with the gateway keeps a stuck typing indicator forever.
       for %{seq: seq} = row <- Ledger.unpublished_terminals(state.db),
-          not detect or System.system_time(:millisecond) - row.ended_at >= 10_000 do
+          not detect or System.system_time(:millisecond) - row.ended_at >= 10_000,
+          not lane_publishing?(seq),
+          unpublished?(state.db, seq) do
+        # Same notification as the lane's own publish, before the mark, so a
+        # crash before publishedAt is set repeats all of it.
         state.terminal_publisher.(row)
-        Ledger.mark_published(state.db, seq)
+        Tightbeam.Wakes.recipient_ready(state.wake_scheduler, row.session_key)
         state.on_terminal.(row.session_key, seq)
+        Ledger.mark_published(state.db, seq)
 
         if detect,
           do:
@@ -317,6 +324,29 @@ defmodule Tightbeam.LaneManager do
             )
       end
     end)
+  end
+
+  # A live lane registers a terminal it is committing and publishing before the
+  # commit and releases it after the mark, so a row read here as unpublished is
+  # either that lane's, or re-read as published once the lane has finished.
+  defp lane_publishing?(seq) do
+    Process.whereis(Tightbeam.LaneRegistry) != nil and
+      Enum.any?(
+        Registry.lookup(Tightbeam.LaneRegistry, {:publishing, seq}),
+        fn {pid, _} -> Process.alive?(pid) end
+      )
+  end
+
+  defp unpublished?(db, seq) do
+    case DB.query(db, "SELECT publishedAt FROM turns WHERE seq=?1", [seq]) do
+      {:ok, rows} ->
+        rows == [[nil]]
+
+      # Not an answer. Raise the refusal: an overload defers the pass and the
+      # row stays owed to the next one.
+      {:error, error} ->
+        raise error
+    end
   end
 
   defp repair_lane(state, session_key, mode \\ :manual) do
@@ -376,6 +406,7 @@ defmodule Tightbeam.LaneManager do
       runner: state.runner,
       terminal_publisher: state.terminal_publisher,
       on_terminal: state.on_terminal,
+      wake_scheduler: state.wake_scheduler,
       provider_accounts_enabled: state.provider_accounts_enabled,
       before_turn: state.before_turn
     ] ++ extra
