@@ -15,6 +15,12 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
 
   @secret "secret-token-7f3a9c"
 
+  # Rows are written out of the retry worker's reach. A committed row arms the
+  # worker for its due time, so a row written due could be replayed before the
+  # test finishes setting it up, or before `retry_now/1` runs the one pass the
+  # test asserts on. `retry_now/1` makes every unflagged row due in that pass.
+  @parked 9_999_999_999_999
+
   defmodule LogTap do
     @moduledoc false
     # An Erlang logger handler runs in the process that logs, so a line the
@@ -127,7 +133,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
     {:ok, _} =
       DB.query(
         ctx.db,
-        "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES('not-bytes',2,42,0)"
+        "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES('not-bytes',2,42,#{@parked})"
       )
 
     other = owe_data(ctx, "after-not-bytes")
@@ -279,7 +285,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
     {:ok, _} =
       DB.query(
         ctx.db,
-        "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES('bad-shape',2,'{\"kind\":1}',0), ('bad-syntax',2,'{not json',0)"
+        "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES('bad-shape',2,'{\"kind\":1}',#{@parked}), ('bad-syntax',2,'{not json',#{@parked})"
       )
 
     retry_now(ctx)
@@ -334,7 +340,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
         ctx.db,
         &Recognition.record(&1, fn _txn, _r -> raise "x" end, :owed, [],
           id: "row-#{secret}",
-          next_at: 0
+          next_at: @parked
         )
       )
 
@@ -345,7 +351,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
         ctx.db,
         &Recognition.record(&1, fn _txn, _r -> raise "x" end, :owed, [],
           id: "#{secret}:0123456789abcdef0123456789abcdef",
-          next_at: 0
+          next_at: @parked
         )
       )
 
@@ -358,7 +364,10 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       {:ok, %Recognition.Pending{id: ^id}} =
         DB.transaction(
           ctx.db,
-          &Recognition.record(&1, fn _txn, _r -> raise "x" end, :owed, [], id: id, next_at: 0)
+          &Recognition.record(&1, fn _txn, _r -> raise "x" end, :owed, [],
+            id: id,
+            next_at: @parked
+          )
         )
     end
 
@@ -411,8 +420,8 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
       {:ok, _} =
         DB.query(
           ctx.db,
-          "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,2,?2,0)",
-          [id, {:blob, payload}]
+          "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,2,?2,?3)",
+          [id, {:blob, payload}, @parked]
         )
     end
 
@@ -444,14 +453,10 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
         insert_row(ctx, id, 2, %{"unbuildable" => %{"class" => class, "code" => code}})
       end
 
-      # Each pass starts at least one row before its time budget runs out:
-      # one pass per row reaches them all, and no failed row is made due again.
-      :ok = DB.execute(ctx.db, "UPDATE pending_recognition SET nextAt=0")
-
-      for _row <- 1..5 do
-        send(ctx.retry, :retry)
-        :sys.get_state(ctx.retry, 30_000)
-      end
+      # One pass per row, with only that row due: a row already attempted is
+      # never in a later pass.
+      for id <- ~w(unknown-class unknown-code genuine invalid-sequence compound),
+          do: retry_only(ctx, id)
 
       codes =
         Map.new(~w(unknown-class unknown-code genuine invalid-sequence compound), fn id ->
@@ -690,7 +695,7 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
   defp owe_data(ctx, mark) do
     {:ok, %Recognition.Pending{id: id}} =
       DB.transaction(ctx.db, fn txn ->
-        Recognition.record(txn, Script, %{mark: mark}, [], next_at: 0)
+        Recognition.record(txn, Script, %{mark: mark}, [], next_at: @parked)
       end)
 
     id
@@ -699,7 +704,9 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
   defp owe_run(ctx, mark) do
     {:ok, %Recognition.Pending{id: id}} =
       DB.transaction(ctx.db, fn txn ->
-        Recognition.record(txn, Tightbeam.RecognitionScriptRunKind, %{mark: mark}, [], next_at: 0)
+        Recognition.record(txn, Tightbeam.RecognitionScriptRunKind, %{mark: mark}, [],
+          next_at: @parked
+        )
       end)
 
     id
@@ -707,16 +714,39 @@ defmodule Tightbeam.RecognitionFailureRecordTest do
 
   defp owe_closure(ctx, callback) do
     {:ok, %Recognition.Pending{id: id}} =
-      DB.transaction(ctx.db, &Recognition.record(&1, callback, :owed, [], next_at: 0))
+      DB.transaction(ctx.db, &Recognition.record(&1, callback, :owed, [], next_at: @parked))
 
     id
   end
 
-  # Run every due row once, in the worker, and wait for the pass to end.
+  # Run every unflagged row once, in the worker, and wait for the pass to end.
   defp retry_now(ctx) do
     :ok = DB.execute(ctx.db, "UPDATE pending_recognition SET nextAt=0 WHERE flagged=0")
-    send(ctx.retry, :retry)
-    :sys.get_state(ctx.retry, 30_000)
+    pass(ctx)
+  end
+
+  # Run one row once, then keep it out of every later pass.
+  defp retry_only(ctx, id) do
+    :ok = DB.execute(ctx.db, "UPDATE pending_recognition SET nextAt=0 WHERE id='#{id}'")
+    pass(ctx)
+    :ok = DB.execute(ctx.db, "UPDATE pending_recognition SET nextAt=#{@parked} WHERE id='#{id}'")
+  end
+
+  # The worker's own retry pass and the disarming of the timer it arms after
+  # it (a second away for a first failure), as one step inside the worker. No
+  # pass of the worker's own can run in between, however long the test waits
+  # before or after.
+  defp pass(ctx) do
+    :sys.replace_state(
+      ctx.retry,
+      fn state ->
+        {:noreply, %{timer: timer} = state} = Recognition.handle_info(:retry, state)
+        if timer, do: Process.cancel_timer(timer)
+        %{state | timer: nil, due_at: nil}
+      end,
+      30_000
+    )
+
     :ok
   end
 
