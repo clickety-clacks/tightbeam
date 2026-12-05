@@ -158,6 +158,34 @@ defmodule Tightbeam.EventDrivenSchedulerTest do
     )
   end
 
+  defp eventually(fun, attempts \\ 250) do
+    cond do
+      fun.() -> true
+      attempts == 0 -> false
+      true -> Process.sleep(20) && eventually(fun, attempts - 1)
+    end
+  end
+
+  defp delivered_turn(db, wake_id) do
+    {:ok, [[seq]]} = DB.query(db, "SELECT deliveredTurnSeq FROM wakes WHERE wakeId=?1", [wake_id])
+    seq
+  end
+
+  defp turns_for(db, session_key) do
+    {:ok, rows} =
+      DB.query(db, "SELECT seq FROM turns WHERE sessionKey=?1 ORDER BY seq", [session_key])
+
+    Enum.map(rows, &hd/1)
+  end
+
+  # The batch carrier's delivered turn, when the notice was batched.
+  defp source_turns(db, wake_id) do
+    for %{delivery_wake_id: carrier} <- NoticeBatcher.source_refs(db, wake_id),
+        is_binary(carrier),
+        seq = delivered_turn(db, carrier),
+        do: seq
+  end
+
   defp busy(db) do
     {:ok, _} =
       Ledger.enqueue(db, %{
@@ -171,30 +199,81 @@ defmodule Tightbeam.EventDrivenSchedulerTest do
     turn
   end
 
-  test "a condition fact whose filer dies before its nudge still fires the wake from its commit",
-       ctx do
-    scheduler(ctx)
-    # Only the fact can fire this wake: its fallback deadline is far away.
-    pending = wake(ctx.db, 4_102_444_800_000, %{condition_kind: "ready", condition_after_id: 0})
-    _ = :sys.get_state(Tightbeam.WakeScheduler)
-    refute_received {:delivered, _, _}
+  for follow_up_rows <- [false, true] do
+    describe "a committed condition fact, follow-up data rows #{follow_up_rows}" do
+      setup do
+        previous = Application.fetch_env(:tightbeam, :follow_up_data_rows)
+        Application.put_env(:tightbeam, :follow_up_data_rows, unquote(follow_up_rows))
 
-    # The filer commits the fact and exits before any post-commit nudge.
-    {filer, ref} =
-      spawn_monitor(fn ->
-        {:ok, %{fact_id: fact_id}} =
-          DB.transaction(ctx.db, fn txn ->
-            Tightbeam.ConditionFacts.file_in_txn(txn, %{kind: "ready", origin: "user:owner"})
+        on_exit(fn ->
+          case previous do
+            {:ok, value} -> Application.put_env(:tightbeam, :follow_up_data_rows, value)
+            :error -> Application.delete_env(:tightbeam, :follow_up_data_rows)
+          end
+        end)
+      end
+
+      test "is evaluated from its commit when its filer dies before the nudge", ctx do
+        scheduler(ctx, fact_hold_ms: 200)
+        # Only the fact can fire this wake: its fallback deadline is far away.
+        pending =
+          wake(ctx.db, 4_102_444_800_000, %{condition_kind: "ready", condition_after_id: 0})
+
+        _ = :sys.get_state(Tightbeam.WakeScheduler)
+
+        # The production filing path, whose nudge is lost: it is addressed to a
+        # scheduler that is not running, and the filer then exits.
+        {filer, ref} =
+          spawn_monitor(fn ->
+            %{fact_id: fact_id} =
+              Tightbeam.ConditionFacts.file(ctx.db, :no_running_scheduler, %{
+                kind: "ready",
+                origin: "user:owner"
+              })
+
+            exit({:filer_gone, fact_id})
           end)
 
-        exit({:filer_gone_before_nudge, fact_id})
-      end)
+        assert_receive {:DOWN, ^ref, :process, ^filer, {:filer_gone, fact_id}}
+        assert eventually(fn -> delivered_turn(ctx.db, pending.wake_id) != nil end)
+        seq = delivered_turn(ctx.db, pending.wake_id)
+        assert turns_for(ctx.db, "recipient") == [seq]
+        assert source_turns(ctx.db, pending.wake_id) in [[], [seq]]
 
-    assert_receive {:DOWN, ^ref, :process, ^filer, {:filer_gone_before_nudge, _fact_id}}
-    wake_id = pending.wake_id
-    assert_receive {:delivered, ^wake_id, _at}, 5_000
-    _ = :sys.get_state(Tightbeam.WakeScheduler)
-    refute_received {:delivered, _, _}
+        # Evaluating it again, by a nudge and by a repeated handoff, delivers
+        # nothing more.
+        :ok = Wakes.fire_matching(Tightbeam.WakeScheduler, fact_id)
+        GenServer.cast(Tightbeam.WakeScheduler, {:fact_committed, fact_id})
+        Process.sleep(400)
+        _ = :sys.get_state(Tightbeam.WakeScheduler)
+        assert delivered_turn(ctx.db, pending.wake_id) == seq
+        assert turns_for(ctx.db, "recipient") == [seq]
+      end
+
+      test "waits for a live filer's nudge, which cancels the hold", ctx do
+        scheduler(ctx, fact_hold_ms: 200)
+
+        pending =
+          wake(ctx.db, 4_102_444_800_000, %{condition_kind: "ready", condition_after_id: 0})
+
+        _ = :sys.get_state(Tightbeam.WakeScheduler)
+
+        %{fact_id: _fact_id} =
+          Tightbeam.ConditionFacts.file(ctx.db, Tightbeam.WakeScheduler, %{
+            kind: "ready",
+            origin: "user:owner"
+          })
+
+        # The filer's own nudge came first and released the commit's hold.
+        assert :sys.get_state(Tightbeam.WakeScheduler).committed_facts == %{}
+        assert eventually(fn -> delivered_turn(ctx.db, pending.wake_id) != nil end)
+        seq = delivered_turn(ctx.db, pending.wake_id)
+
+        Process.sleep(400)
+        _ = :sys.get_state(Tightbeam.WakeScheduler)
+        assert turns_for(ctx.db, "recipient") == [seq]
+      end
+    end
   end
 
   test "condition delivery overload defers the pass without advancing either cursor", ctx do

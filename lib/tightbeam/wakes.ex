@@ -7079,12 +7079,13 @@ defmodule Tightbeam.Wakes do
   @doc false
   # A committed condition fact reaches the scheduler even if its filer dies
   # before its own post-commit nudge: the handoff rides the fact's COMMIT. The
-  # filer's nudge still runs (and reaches an injected scheduler); evaluating a
-  # fact twice fires nothing twice, and delivery is deduped by turns.wakeId.
-  # An ownerless transaction (a migration) has no outbox and skips it.
+  # scheduler holds it for one DB call timeout, so a live filer still
+  # recognizes, publishes and nudges first (its errors stay its own); that
+  # nudge cancels the hold. Only a fact nobody nudged is evaluated when the
+  # hold expires. An ownerless transaction (a migration) has no outbox.
   def condition_fact_committed_in_txn(%Txn{outbox: token, outbox_owner: owner} = txn, fact_id)
       when is_reference(token) and owner == self() and is_integer(fact_id),
-      do: Txn.handoff(txn, Tightbeam.WakeScheduler, {:fire_matching, fact_id})
+      do: Txn.handoff(txn, Tightbeam.WakeScheduler, {:fact_committed, fact_id})
 
   def condition_fact_committed_in_txn(%Txn{}, _fact_id), do: :ok
 
@@ -7188,7 +7189,9 @@ defmodule Tightbeam.Wakes do
       scanned_through: -1,
       batch: Keyword.get(opts, :batch, 100),
       delivery_opts: Keyword.get(opts, :delivery_opts, []),
-      internal_consumers: Keyword.get(opts, :internal_consumers, %{})
+      internal_consumers: Keyword.get(opts, :internal_consumers, %{}),
+      committed_facts: %{},
+      fact_hold_ms: Keyword.get(opts, :fact_hold_ms, DB.call_timeout())
     }
 
     if state.identity_staleness_check do
@@ -7220,11 +7223,13 @@ defmodule Tightbeam.Wakes do
   # Evaluate the committed fact(s) eagerly, then reply. The delivery pass runs
   # as the next message, so a fact filer never waits on a full scheduler pass.
   def handle_call({:fire_matching, fact_id}, _from, state) do
+    state = release_committed_facts(state, [fact_id])
     eager_step(state, fact_id)
     {:reply, :ok, queue_due(state)}
   end
 
   def handle_call({:fire_matching_seq, fact_ids}, _from, state) do
+    state = release_committed_facts(state, fact_ids)
     drain_seq(state, fact_ids)
     {:reply, :ok, queue_due(state)}
   end
@@ -7234,10 +7239,19 @@ defmodule Tightbeam.Wakes do
     {:noreply, queue_due(state)}
   end
 
-  # A condition fact's commit handoff: the same evaluation as the filer's nudge.
-  def handle_cast({:fire_matching, fact_id}, state) do
-    eager_step(state, fact_id)
-    {:noreply, queue_due(state)}
+  # A condition fact's commit handoff: hold it until its filer has had one DB
+  # call timeout to nudge. Its nudge cancels the hold; otherwise the hold
+  # expires into the same evaluation the nudge would have made.
+  def handle_cast({:fact_committed, fact_id}, state) do
+    held = Map.get(state, :committed_facts, %{})
+
+    if Map.has_key?(held, fact_id) do
+      {:noreply, state}
+    else
+      hold_ms = Map.get(state, :fact_hold_ms, DB.call_timeout())
+      timer = Process.send_after(self(), {:committed_fact_unnudged, fact_id}, hold_ms)
+      {:noreply, Map.put(state, :committed_facts, Map.put(held, fact_id, timer))}
+    end
   end
 
   def handle_cast({:schedule_changed, due_at}, state) do
@@ -7359,9 +7373,24 @@ defmodule Tightbeam.Wakes do
     {:noreply, state}
   end
 
+  # Nobody nudged this committed fact within its hold: evaluate it now.
+  def handle_info({:committed_fact_unnudged, fact_id}, state) do
+    state = Map.update(state, :committed_facts, %{}, &Map.delete(&1, fact_id))
+    DB.background_pass(fn -> eager_step(state, fact_id) end)
+    {:noreply, queue_due(state)}
+  end
+
   def handle_info({:fire_matching_seq, fact_ids}, state) do
     DB.background_pass(fn -> drain_seq(state, fact_ids) end)
     {:noreply, state}
+  end
+
+  defp release_committed_facts(state, fact_ids) do
+    held = Map.get(state, :committed_facts, %{})
+
+    {released, kept} = Map.split(held, List.wrap(fact_ids))
+    Enum.each(released, fn {_fact_id, timer} -> Process.cancel_timer(timer) end)
+    Map.put(state, :committed_facts, kept)
   end
 
   # One eager batch for one fact; saturation re-queues the same fact.
