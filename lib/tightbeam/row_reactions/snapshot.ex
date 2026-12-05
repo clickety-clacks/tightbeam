@@ -293,9 +293,18 @@ defmodule Tightbeam.RowReactions.Snapshot do
     }
   end
 
-  def current(txn, %{"kind" => kind, "after" => after_event}, _recorded)
+  def current(txn, %{"kind" => kind, "after" => after_event} = event, _recorded)
       when kind in ["assignment_start", "assignment_state_change"] do
-    context = assignment_context(txn, after_event["assignment"]["id"])
+    caller =
+      case event do
+        %{"kind" => "assignment_state_change", "principal" => %{"kind" => "session", "id" => id}} ->
+          id
+
+        _ ->
+          nil
+      end
+
+    context = assignment_context(txn, after_event["assignment"]["id"], caller)
 
     %{
       "assignment" => context.assignment,
@@ -410,7 +419,7 @@ defmodule Tightbeam.RowReactions.Snapshot do
     end
   end
 
-  def assignment_context(txn, id) do
+  def assignment_context(txn, id, caller \\ nil) do
     assignment = assignment(txn, id)
     work_item = assignment && work_item(txn, assignment["workItemId"])
 
@@ -440,7 +449,8 @@ defmodule Tightbeam.RowReactions.Snapshot do
         assignment && assignment["currentOpenerSessionKey"],
         assignment && assignment["openedBySession"],
         personal,
-        process_recipient && process_recipient["sessionKey"]
+        process_recipient && process_recipient["sessionKey"],
+        caller
       ]
       |> Enum.filter(&is_binary/1)
 

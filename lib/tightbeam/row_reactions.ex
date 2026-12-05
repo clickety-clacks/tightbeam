@@ -1112,6 +1112,10 @@ defmodule Tightbeam.RowReactions do
           after_row = event["after"] || %{}
           Enum.filter([after_row["openedBySession"], after_row["holderKey"]], &is_binary/1)
 
+        "assignment_state_change" ->
+          row = get_in(event, ["after", "assignment"]) || %{}
+          Enum.filter([row["openedBySession"], row["holderKey"]], &is_binary/1)
+
         "wake_delivery" ->
           after_row = event["after"] || %{}
           Enum.filter([after_row["creatorSessionKey"]], &is_binary/1)

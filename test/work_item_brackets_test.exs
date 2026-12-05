@@ -5813,6 +5813,173 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert assignment_capture_events(ctx.db, writer_off.id) == []
   end
 
+  for subtree <- [false, true] do
+    @capture_scope_subtree subtree
+    test "raw assignment rules use caller and record ownership with subtree_rules=#{subtree}",
+         ctx do
+      Application.put_env(:tightbeam, :subtree_rules, @capture_scope_subtree)
+      on_exit(fn -> Application.delete_env(:tightbeam, :subtree_rules) end)
+
+      bundle = Path.join(ctx.law_base, "identity/kungfu/capture-scope")
+      File.mkdir_p!(Path.join(bundle, "archetypes"))
+      File.mkdir_p!(Path.join(bundle, "rules"))
+      File.write!(Path.join(bundle, "installed.toml"), """
+      name = "capture-scope"
+      paths = ["kungfu/capture-scope/archetypes/worker.toml", "kungfu/capture-scope/rules/change.toml"]
+      """)
+
+      File.write!(
+        Path.join(bundle, "archetypes/worker.toml"),
+        ~s(name = "worker"\nskills = []\nwhere = ["*"]\n)
+      )
+
+      File.write!(Path.join(bundle, "rules/change.toml"), """
+      [[reaction]]
+      name = "assignment-scope"
+      family = "assignment-scope"
+      archetypes = ["capture-scope.worker"]
+      events = ["assignment_state_change"]
+      when = true
+
+      [[reaction.effects]]
+      slot = "cancel"
+      kind = "cancel_notice"
+      when = true
+      value = { wake_id = "w_capture_scope_missing" }
+      """)
+
+      Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+      assert Enum.any?(Rules.effective_snapshot().reactions, &(&1.owner == {:kungfu, "capture-scope"}))
+
+      for key <- ["assignment-opener", "eligible-caller", "foreign-caller", "foreign-holder"],
+          do: session(ctx.db, key, "carla")
+
+      for key <- ["assignment-opener", "eligible-caller", "holder"] do
+        assert {:ok, []} =
+                 DB.query(ctx.db, "UPDATE sessions SET archetype='capture-scope.worker' WHERE sessionKey=?1", [key])
+      end
+
+      enable_assignment_capture(ctx)
+
+      for {holder, principal_kind, principal_ref, expected} <- [
+            {"holder", "session", "session:eligible-caller", 1},
+            {"holder", "session", "session:foreign-caller", 0},
+            {"holder", "user", "user:carla", 1},
+            {"foreign-holder", "user", "user:carla", 0}
+          ] do
+        {:ok, card} =
+          disp_assign(ctx, {:session, "assignment-opener"}, holder, "Scope fixture", nil)
+
+        envelope = %{request_id: "req_assignment_scope", principal_kind: principal_kind, principal_ref: principal_ref}
+
+        assert {:ok, []} =
+                 Tightbeam.RequestContext.bind(envelope, fn ->
+                   DB.transaction(ctx.db, &raw_assignment_close(&1, card.id))
+                 end)
+
+        assert [event] = assignment_capture_events(ctx.db, card.id)
+
+        assert {:ok, [[^expected]]} =
+                 DB.query(
+                   ctx.db,
+                   "SELECT count(*) FROM row_reaction_actions WHERE eventId=?1 AND slot='cancel'",
+                   [event["id"]]
+                 )
+      end
+    end
+  end
+
+  @tag persistent_db: true
+  test "writer-off retries tied assignment transitions in their durable insertion order", ctx do
+    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "Tied transitions", nil)
+
+    File.write!(Path.join(ctx.law_base, "identity/rules/assignment-order.toml"), """
+    [[reaction]]
+    name = "assignment-order"
+    family = "assignment-order"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["assignment_state_change"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "cancel"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = { op = "if", args = [{ op = "eq", args = [{ ref = "event.sourceAfter.state" }, "closed"] }, "w_order_close", "w_order_reopen"] } }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    refute Tightbeam.FeatureFlags.read(:row_reaction_work_item_state_capture)
+
+    # Use fixed source IDs and one timestamp to force the old ID sort to
+    # reverse the pair. The managed-trigger tests cover physical staging.
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               raw_assignment_close(txn, card.id)
+               assignment_order_event(txn, card.id, "z_first", "open", "closed")
+
+               Txn.q(
+                 txn,
+                 """
+                 UPDATE assignments SET state='open',outcome=NULL,closedAt=NULL,closedByUser=NULL
+                 WHERE id=?1
+                 """,
+                 [card.id]
+               )
+
+               assignment_order_event(txn, card.id, "a_second", "closed", "open")
+               :ok
+             end)
+
+    assert {:ok, [[2]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM row_reaction_actions WHERE family='assignment-order' AND status='pending'")
+
+    stop_supervised!(DB)
+    start_supervised!({DB, ctx.db_opts})
+    :ok = Tightbeam.Schema.ensure_all(ctx.db)
+
+    assert :ok =
+             DB.execute(ctx.db, """
+             CREATE TEMP TABLE assignment_retry_order (seq INTEGER PRIMARY KEY, eventId TEXT);
+             CREATE TEMP TRIGGER assignment_retry_accepted
+             AFTER UPDATE OF status ON main.row_reaction_actions
+             WHEN OLD.status='pending' AND NEW.status='accepted' AND NEW.family='assignment-order'
+             BEGIN INSERT INTO assignment_retry_order(eventId) VALUES(NEW.eventId); END;
+             """)
+
+    for wake_id <- ["w_order_close", "w_order_reopen"] do
+      Wakes.schedule(ctx.db, %{
+        wake_id: wake_id,
+        session_key: "holder",
+        owner_user_id: "carla",
+        origin: "process:tightbeam",
+        prompt: "Target now available",
+        due_at: 4_102_444_800_000,
+        sender_scheduled: true
+      })
+    end
+
+    for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
+
+    assert {:ok, [[first], [second]]} =
+             DB.query(ctx.db, "SELECT eventId FROM temp.assignment_retry_order ORDER BY seq")
+
+    assert String.ends_with?(first, ":z_first")
+    assert String.ends_with?(second, ":a_second")
+  end
+
+  defp assignment_order_event(txn, id, occurrence, before_state, after_state) do
+    Tightbeam.RowReactions.observe_assignment_state_in_txn(txn, id, %{
+      kind: "row_capture",
+      id: occurrence,
+      at: 1_000,
+      principal: {:process, "tightbeam"},
+      before: %{"state" => before_state},
+      after: %{"state" => after_state}
+    })
+  end
+
   defp enable_assignment_capture(ctx) do
     Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
     on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)

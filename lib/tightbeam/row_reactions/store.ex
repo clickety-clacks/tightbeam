@@ -646,10 +646,15 @@ defmodule Tightbeam.RowReactions.Store do
   end
 
   def pending_events(txn) do
+    # Assignment captures are inserted in writer order. Within a clock tie,
+    # replay those occurrences in that order while keeping legacy ID ordering.
     Txn.q(txn, """
     SELECT DISTINCT e.event,e.facts FROM row_reaction_actions a INDEXED BY row_reaction_pending
     JOIN row_reaction_events e ON e.org=a.org AND e.eventId=a.eventId
-    WHERE a.status='pending' ORDER BY e.admittedAt,e.eventId
+    WHERE a.status='pending'
+    ORDER BY e.admittedAt,
+      CASE WHEN json_extract(e.event,'$.kind')='assignment_state_change' THEN e.rowid END,
+      e.eventId
     """)
     |> Enum.map(fn [event, facts] -> {JSON.decode!(event), JSON.decode!(facts)} end)
   end
