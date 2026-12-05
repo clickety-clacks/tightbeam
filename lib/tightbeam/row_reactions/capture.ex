@@ -13,15 +13,10 @@ defmodule Tightbeam.RowReactions.Capture do
   def install(db) do
     if FeatureFlags.read(:row_reaction_work_item_state_capture) do
       case DB.transaction(db, fn txn ->
-             {"work_item.state", descriptor} =
-               Enum.find(RuleFactCatalog.capture_descriptors(), fn {path, _} ->
-                 path == "work_item.state"
-               end)
-
              :ok =
                Txn.exec(
                  txn,
-                 "CREATE TEMP TABLE IF NOT EXISTS #{@stage} (seq INTEGER PRIMARY KEY, workItemId TEXT NOT NULL, beforeState TEXT, afterState TEXT NOT NULL, sourceEventId TEXT)"
+                 "CREATE TEMP TABLE IF NOT EXISTS #{@stage} (seq INTEGER PRIMARY KEY, factPath TEXT NOT NULL, rowId TEXT NOT NULL, beforeState TEXT, afterState TEXT NOT NULL, sourceEventId TEXT)"
                )
 
              :ok =
@@ -30,34 +25,10 @@ defmodule Tightbeam.RowReactions.Capture do
                  "CREATE TEMP TABLE IF NOT EXISTS #{@gate} (active INTEGER PRIMARY KEY CHECK(active=1))"
                )
 
-             :ok =
-               Txn.exec(
-                 txn,
-                 """
-                   CREATE TEMP TRIGGER IF NOT EXISTS capture_work_item_state_update
-                   AFTER UPDATE OF #{descriptor.after} ON main.#{descriptor.table}
-                   WHEN OLD.#{descriptor.before} IS NOT NEW.#{descriptor.after}
-                     AND EXISTS(SELECT 1 FROM #{@gate})
-                   BEGIN
-                     INSERT INTO #{@stage}(workItemId,beforeState,afterState)
-                     VALUES(NEW.#{hd(descriptor.key_parts)},OLD.#{descriptor.before},NEW.#{descriptor.after});
-                   END
-                 """
-               )
-
-             :ok =
-               Txn.exec(
-                 txn,
-                 """
-                   CREATE TEMP TRIGGER IF NOT EXISTS capture_work_item_state_insert
-                   AFTER INSERT ON main.#{descriptor.table}
-                   WHEN EXISTS(SELECT 1 FROM #{@gate})
-                   BEGIN
-                     INSERT INTO #{@stage}(workItemId,afterState)
-                     VALUES(NEW.#{hd(descriptor.key_parts)},NEW.#{descriptor.after});
-                   END
-                 """
-               )
+             for {path, descriptor} <- RuleFactCatalog.capture_descriptors() do
+               install_update_trigger(txn, path, descriptor)
+               if path == "work_item.state", do: install_work_item_insert_trigger(txn, descriptor)
+             end
 
              :ok
            end) do
@@ -67,6 +38,39 @@ defmodule Tightbeam.RowReactions.Capture do
     else
       :ok
     end
+  end
+
+  defp install_update_trigger(txn, path, descriptor) do
+    :ok =
+      Txn.exec(
+        txn,
+        """
+        CREATE TEMP TRIGGER IF NOT EXISTS capture_#{descriptor.table}_#{descriptor.after}_update
+        AFTER UPDATE OF #{descriptor.after} ON main.#{descriptor.table}
+        WHEN OLD.#{descriptor.before} IS NOT NEW.#{descriptor.after}
+          AND EXISTS(SELECT 1 FROM #{@gate})
+        BEGIN
+          INSERT INTO #{@stage}(factPath,rowId,beforeState,afterState)
+          VALUES('#{path}',NEW.#{hd(descriptor.key_parts)},OLD.#{descriptor.before},NEW.#{descriptor.after});
+        END
+        """
+      )
+  end
+
+  defp install_work_item_insert_trigger(txn, descriptor) do
+    :ok =
+      Txn.exec(
+        txn,
+        """
+        CREATE TEMP TRIGGER IF NOT EXISTS capture_work_item_state_insert
+        AFTER INSERT ON main.#{descriptor.table}
+        WHEN EXISTS(SELECT 1 FROM #{@gate})
+        BEGIN
+          INSERT INTO #{@stage}(factPath,rowId,afterState)
+          VALUES('work_item.state',NEW.#{hd(descriptor.key_parts)},NEW.#{descriptor.after});
+        END
+        """
+      )
   end
 
   # The marker is inserted only after a managed BEGIN and removed before its
@@ -85,7 +89,7 @@ defmodule Tightbeam.RowReactions.Capture do
          source[:kind] == "work_item_transition" and stage_ready?(txn) do
       case Txn.q(
              txn,
-             "SELECT seq,beforeState,afterState FROM temp.#{@stage} WHERE workItemId=?1 AND beforeState IS NOT NULL AND sourceEventId IS NULL ORDER BY seq DESC LIMIT 1",
+             "SELECT seq,beforeState,afterState FROM temp.#{@stage} WHERE factPath='work_item.state' AND rowId=?1 AND beforeState IS NOT NULL AND sourceEventId IS NULL ORDER BY seq DESC LIMIT 1",
              [id]
            ) do
         [[seq, before_state, after_state]] ->
@@ -114,38 +118,34 @@ defmodule Tightbeam.RowReactions.Capture do
       rows =
         Txn.q(
           txn,
-          "SELECT seq,workItemId,beforeState,afterState,sourceEventId FROM temp.#{@stage} ORDER BY seq"
+          "SELECT seq,factPath,rowId,beforeState,afterState,sourceEventId FROM temp.#{@stage} ORDER BY seq"
         )
 
       rows
-      |> Enum.filter(fn [_seq, _id, _before, _after, source_id] -> is_nil(source_id) end)
+      |> Enum.filter(fn [_seq, _path, _id, _before, _after, source_id] -> is_nil(source_id) end)
       |> Enum.group_by(fn
-        [seq, id, nil | _] -> {id, seq}
-        [_seq, id | _] -> {id, :updates}
+        [seq, path, id, nil | _] -> {path, id, seq}
+        [_seq, path, id | _] -> {path, id, :updates}
       end)
       |> Enum.sort_by(fn {_id, changes} -> hd(hd(changes)) end)
-      |> Enum.each(fn {{id, _group}, changes} ->
-        [_seq, _id, before_state | _] = hd(changes)
-        [_seq, _id, _before, after_state | _] = List.last(changes)
+      |> Enum.each(fn {{path, id, _group}, changes} ->
+        [_seq, _path, _id, before_state | _] = hd(changes)
+        [_seq, _path, _id, _before, after_state | _] = List.last(changes)
 
         if before_state != after_state do
           occurrence = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
 
-          RowReactions.observe_work_item_in_txn(
-            txn,
-            id,
-            if(is_nil(before_state), do: "state_created", else: "state_captured"),
-            %{
-              kind: "row_capture",
-              id: occurrence,
-              requestId: envelope && envelope[:request_id],
-              at: System.system_time(:millisecond),
-              principal: source_principal(envelope),
-              before: if(before_state, do: %{"state" => before_state}),
-              after: %{"state" => after_state}
-            },
-            %{}
-          )
+          source = %{
+            kind: "row_capture",
+            id: occurrence,
+            requestId: envelope && envelope[:request_id],
+            at: System.system_time(:millisecond),
+            principal: source_principal(envelope),
+            before: if(before_state, do: %{"state" => before_state}),
+            after: %{"state" => after_state}
+          }
+
+          observe_in_txn(txn, path, id, source)
         end
       end)
 
@@ -154,6 +154,11 @@ defmodule Tightbeam.RowReactions.Capture do
     end
 
     :ok
+  end
+
+  defp observe_in_txn(txn, "work_item.state", id, source) do
+    operation = if is_nil(source.before), do: "state_created", else: "state_captured"
+    RowReactions.observe_work_item_in_txn(txn, id, operation, source, %{})
   end
 
   defp stage_ready?(txn) do
