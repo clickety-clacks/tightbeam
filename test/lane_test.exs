@@ -116,7 +116,7 @@ defmodule Tightbeam.LaneTest do
             # a later claim must not satisfy the lost-recovery-reply injection.
             if DB.Txn.q(txn, "SELECT count(*) FROM turns WHERE status='failed_unknown'") !=
                  failed_unknown_before,
-              do: send(proxy, {:injected, :recovery})
+               do: send(proxy, {:injected, :recovery})
         end
 
         result
