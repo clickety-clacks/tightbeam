@@ -617,21 +617,27 @@ impl HarnessTarget {
     }
 
     fn confirm_leader_gone(&self) -> Result<(), String> {
-        match read_process(self.pgid) {
-            Ok(leader) if leader.zombie => Ok(()),
+        self.confirm_leader_gone_with(read_process)
+    }
+
+    fn confirm_leader_gone_with(
+        &self,
+        read: impl FnOnce(libc::pid_t) -> io::Result<Process>,
+    ) -> Result<(), String> {
+        match read(self.pgid) {
             Ok(leader) if leader.start_time != self.leader_start_time => Err(format!(
                 "process group {} no longer matches its session leader (pid reuse)",
                 self.pgid
             )),
+            Ok(leader) if leader.zombie => Ok(()),
             Ok(leader) if leader.pgid != self.pgid => Err(format!(
                 "process group {} no longer matches its session leader (now in group {})",
                 self.pgid, leader.pgid
             )),
-            Ok(leader) if !leader.zombie => Err(format!(
+            Ok(_) => Err(format!(
                 "harness session leader {} is still live during credential cleanup",
                 self.pgid
             )),
-            Ok(_) => Ok(()),
             Err(error) if process_read_target_gone(&error) => Ok(()),
             Err(error) => Err(format!(
                 "harness session leader {} could not be verified: {error}",
@@ -1265,6 +1271,35 @@ mod freeze_reap_tests {
                 start_time: current.start_time,
             };
             assert_eq!(wait_for_stopped_with(&instance, |_| Ok(current)), Ok(false));
+        }
+    }
+
+    #[test]
+    fn leader_confirmation_accepts_reaping_but_rejects_reused_zombies() {
+        for state in ["X", "Z"] {
+            let current = parse_proc_stat(
+                4242,
+                &format!("4242 (sleep) {state} 0 -1 -1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 31415926"),
+            )
+            .unwrap();
+            assert!(current.zombie);
+            assert_eq!(current.pgid, -1);
+            let mut target = HarnessTarget {
+                pgid: current.pid,
+                identity_path: String::new(),
+                boot_identity: String::new(),
+                launch_id: String::new(),
+                leader_start_time: current.start_time,
+            };
+            assert_eq!(target.confirm_leader_gone_with(|_| Ok(current)), Ok(()));
+            target.leader_start_time.seconds += 1;
+            let error = target
+                .confirm_leader_gone_with(|_| Ok(current))
+                .unwrap_err();
+            assert_eq!(
+                error,
+                "process group 4242 no longer matches its session leader (pid reuse)"
+            );
         }
     }
 
