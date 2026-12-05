@@ -2062,7 +2062,7 @@ defmodule Tightbeam.LaneTest do
     assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
     assert_receive {:recovered_terminal, "k1", ^seq}
     assert eventually(fn -> is_integer(published_at(ctx.db, seq)) end)
-    assert GenServer.call(proxy, :phase) == :reply_lost
+    assert eventually(fn -> GenServer.call(proxy, :phase) == :reply_lost end)
     refute_receive {:recovered_terminal, "k1", ^seq}, 200
   end
 
