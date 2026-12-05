@@ -12,6 +12,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from recover_candidate_tests import targeted_selectors  # noqa: E402
+
 PLATFORMS = ("darwin-aarch64", "linux-x86_64")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 DIGEST_RE = re.compile(r"[0-9a-f]{64}")
@@ -25,6 +28,8 @@ INPUT_KEYS = {
 }
 PROOF_KEYS = INPUT_KEYS | {"packages", "run_id", "toolchains", "workflow_sha"}
 CI_PROOF_KEYS = {"ci_run_id", "ci_run_attempt", "ci_jobs"}
+# test_mode=targeted main candidates record exactly which tests ran.
+TARGETED_PROOF_KEYS = {"test_mode", "targeted_tests"}
 EVIDENCE_KEYS = {"path", "platform", "sha256"}
 
 
@@ -159,6 +164,10 @@ def create(args: argparse.Namespace) -> None:
         proof["ci_run_attempt"] = receipt["ci_run_attempt"]
         proof["ci_jobs"] = receipt["jobs"]
         verify_ci_evidence(proof, args.evidence_root)
+    if args.targeted_tests:
+        proof["test_mode"] = "targeted"
+        proof["targeted_tests"] = load_canonical(args.targeted_tests)
+        verify_targeted(proof)
     proof["packages"] = evidence_entries(args.evidence_root, "packages", platforms)
     proof["toolchains"] = evidence_entries(args.evidence_root, "toolchains", platforms)
     args.output.write_bytes(canonical_bytes(proof))
@@ -223,6 +232,9 @@ def verify(args: argparse.Namespace) -> None:
     if "ci_run_id" in value:
         expected_keys = expected_keys | CI_PROOF_KEYS
         verify_ci_evidence(value, args.evidence_root)
+    if "test_mode" in value:
+        expected_keys = expected_keys | TARGETED_PROOF_KEYS
+        verify_targeted(value)
     exact_keys(value, expected_keys, "manifest")
     if args.platform != "all" and value["platforms"] != list(platforms):
         refuse("manifest: platform scope mismatch")
@@ -247,6 +259,22 @@ def verify(args: argparse.Namespace) -> None:
     verify_graph(value, args.repository_root)
     verify_evidence(value, args.evidence_root, "packages", platforms)
     verify_evidence(value, args.evidence_root, "toolchains", platforms)
+
+
+def verify_targeted(value: dict[str, Any]) -> None:
+    # Targeted tests run on Linux only, for a main candidate dispatched at its
+    # exact head; they never replace main CI evidence.
+    tests = value.get("targeted_tests")
+    try:
+        valid = targeted_selectors(tests) == tests
+    except ValueError:
+        valid = False
+    if (value.get("test_mode") != "targeted"
+            or not valid
+            or value.get("candidate_ref") != "refs/heads/main"
+            or "ci_run_id" in value
+            or value.get("platforms") != ["linux-x86_64"]):
+        refuse("manifest: targeted mode must record canonical Linux selectors for a main candidate")
 
 
 def verify_ci_evidence(value: dict[str, Any], root: Path) -> None:
@@ -276,6 +304,7 @@ def parser() -> argparse.ArgumentParser:
     create_parser.add_argument("--workflow-sha", required=True)
     create_parser.add_argument("--run-id", required=True)
     create_parser.add_argument("--ci-run-id", default="")
+    create_parser.add_argument("--targeted-tests", type=Path)
     create_parser.add_argument("--output", type=Path, required=True)
     create_parser.add_argument("--platform", choices=("all", *PLATFORMS), default="all")
     create_parser.set_defaults(run=create)

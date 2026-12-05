@@ -411,6 +411,62 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert File.read!(fixture.manifest) =~ ~s("candidate_ref":"refs/heads/main")
   end
 
+  test "targeted mode runs only validated Linux selectors and skips Darwin" do
+    workflow = File.read!(@workflow)
+    assert workflow =~ "options: [ci, full, targeted]"
+    assert workflow =~ "targeted_tests:"
+    assert workflow =~ ~s(if [ "$TEST_MODE" = full ] || [ "$TEST_MODE" = targeted ]; then)
+    assert workflow =~ "targeted_tests applies only to test_mode=targeted main candidates"
+
+    assert workflow =~
+             "if: (needs.metadata.outputs.test_mode == 'full' || needs.metadata.outputs.test_mode == 'targeted')"
+
+    assert workflow =~ "scripts/recover_candidate_tests.py targeted-execute"
+
+    # Darwin tests stay full-only, so their package and proofs skip in targeted mode.
+    assert workflow =~
+             "test-darwin:\n    needs: metadata\n    if: needs.metadata.outputs.test_mode == 'full'"
+
+    assert workflow =~ "--targeted-tests evidence/targeted-tests.json"
+  end
+
+  test "a targeted Linux proof records its mode and selectors", evidence do
+    fixture = proof_fixture!(evidence, "main")
+    fixture = Map.put(fixture, :workflow_sha, fixture.f2)
+    selection = Path.join(fixture.evidence, "targeted-tests.json")
+    File.write!(selection, ~s({"linux-x86_64":["test/db_observation_test.exs:45"]}\n))
+
+    assert {"", 0} = create_manifest(fixture, "linux-x86_64", ["--targeted-tests", selection])
+    assert {"", 0} = verify_manifest(fixture, platform: "linux-x86_64")
+    manifest = JSON.decode!(File.read!(fixture.manifest))
+    assert manifest["test_mode"] == "targeted"
+    assert manifest["targeted_tests"] == %{"linux-x86_64" => ["test/db_observation_test.exs:45"]}
+
+    stage_root = Path.join(fixture.root, "targeted-stage")
+    build = git!(fixture.repo, ["rev-list", "--count", fixture.f2])
+    platform = ["--platform", "linux-x86_64"]
+    assert {"", 0} = stage_command(fixture, stage_root, "create", "v1.0.0+#{build}", platform)
+
+    # A complete proof never carries a targeted selection.
+    {_, status} = create_manifest(fixture, "all", ["--targeted-tests", selection])
+    assert status != 0
+  end
+
+  test "a targeted proof is refused for a release branch or with Darwin selectors", evidence do
+    fixture = proof_fixture!(evidence)
+    selection = Path.join(fixture.evidence, "targeted-tests.json")
+    File.write!(selection, ~s({"linux-x86_64":["test/db_observation_test.exs:45"]}\n))
+    {output, status} = create_manifest(fixture, "linux-x86_64", ["--targeted-tests", selection])
+    assert status != 0
+    assert output =~ "targeted mode must record canonical Linux selectors for a main candidate"
+
+    fixture = proof_fixture!(evidence, "main")
+    selection = Path.join(fixture.evidence, "targeted-tests.json")
+    File.write!(selection, ~s({"darwin-aarch64":["test/db_observation_test.exs:45"]}\n))
+    {_, status} = create_manifest(fixture, "linux-x86_64", ["--targeted-tests", selection])
+    assert status != 0
+  end
+
   test "Linux proof stages real package bytes without Darwin evidence", evidence do
     fixture = proof_fixture!(evidence, "main")
     fixture = Map.put(fixture, :workflow_sha, fixture.f2)
@@ -642,7 +698,7 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     })
   end
 
-  defp create_manifest(fixture, platform \\ "all") do
+  defp create_manifest(fixture, platform \\ "all", extra \\ []) do
     command("python3", [
       @verifier,
       "create",
@@ -658,6 +714,7 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
       "12345",
       "--output",
       fixture.manifest
+      | extra
     ])
   end
 
