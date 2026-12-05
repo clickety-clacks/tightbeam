@@ -15,6 +15,7 @@ defmodule Tightbeam.HarklightSend do
     Placement
   }
 
+  @granted_senders "Granted sender IDs for this connection: "
   @uuid4 ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/i
   @decision_request_id ~r/\Adr_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/i
 
@@ -52,46 +53,49 @@ defmodule Tightbeam.HarklightSend do
     |> unchanged_targets(call.params[:supersedes])
   end
 
-  # Harklight answers a sender this connection may not use with a bare 403
-  # forbidden. Name the sender ID that was refused and the sender IDs this
-  # connection has had accepted, so the agent can see what to change. Harklight's
-  # own reason, when it gives one, stays in the text that follows.
+  # When neither the refusal nor the Agent names the connection's granted
+  # senders, the sender IDs this connection has had accepted are the best
+  # guide Tightbeam has to what it can send as.
   defp explain_forbidden_sender(
          %{outcome: "refused", code: "forbidden", sender_id: sender, reason: reason} = result,
          db
        )
        when is_binary(sender) do
-    accepted =
-      case DB.query(
-             db,
-             """
-             SELECT DISTINCT senderId FROM harklight_send_operations
-             WHERE state='bound' AND host=?1 AND senderId IS NOT NULL AND senderId<>?2
-             ORDER BY senderId
-             """,
-             [Placement.local_host_name(), sender]
-           ) do
-        {:ok, rows} -> Enum.map(rows, &hd/1)
-        _ -> []
-      end
-
-    known =
-      case accepted do
-        [] ->
-          "No send from this connection has been accepted yet, so Tightbeam cannot " <>
-            "list the sender IDs it may use."
-
-        ids ->
-          "Sender IDs this connection has sent as successfully: " <> Enum.join(ids, ", ") <> "."
-      end
-
-    %{
+    if String.contains?(reason, @granted_senders) do
       result
-      | reason:
-          "Harklight refused this send as forbidden for sender ID #{sender}. " <>
-            "A connection may send only as the sender IDs it is granted. " <>
-            known <> " " <> reason
-    }
+    else
+      accepted =
+        case DB.query(
+               db,
+               """
+               SELECT DISTINCT senderId FROM harklight_send_operations
+               WHERE state='bound' AND host=?1 AND senderId IS NOT NULL AND senderId<>?2
+               ORDER BY senderId
+               """,
+               [Placement.local_host_name(), sender]
+             ) do
+          {:ok, rows} -> Enum.map(rows, &hd/1)
+          _ -> []
+        end
+
+      known =
+        case accepted do
+          [] ->
+            "No send from this connection has been accepted yet, so Tightbeam cannot " <>
+              "list the sender IDs it may use."
+
+          ids ->
+            "Sender IDs this connection has sent as successfully: " <>
+              Enum.join(ids, ", ") <> "."
+        end
+
+      %{
+        result
+        | reason:
+            "Harklight refused this send as forbidden for sender ID #{sender}. " <>
+              known <> " " <> reason
+      }
+    end
   end
 
   defp explain_forbidden_sender(result, _db), do: result
@@ -1921,8 +1925,7 @@ defmodule Tightbeam.HarklightSend do
 
         if operation_matches and key_matches,
           do:
-            {:error, frame["error"] || "harklight_refused",
-             frame_reason(frame, with_refusal_detail("Harklight refused the operation.", frame)),
+            {:error, frame["error"] || "harklight_refused", refused_reason(frame, output),
              "refused"},
           else:
             {:error, "harklight_result_unconfirmed", "The returned operation did not match.",
@@ -1947,25 +1950,62 @@ defmodule Tightbeam.HarklightSend do
     end
   end
 
-  # The Agent reports what Harklight refused as structured fields, not prose.
-  # Name them, so the agent sees which status, error and field failed instead
-  # of a bare refusal.
-  defp with_refusal_detail(fallback, frame) do
+  # Agents from 0.2.13 describe a refusal in structured fields: the Server's
+  # message, its reason code, the refused sender and the connection's granted
+  # senders. Older Agents print the granted senders on a separate line instead.
+  # Name everything that is present, so the sending agent sees what failed.
+  defp refused_reason(%{"status" => status} = frame, output) when is_integer(status) do
+    message = present(frame["message"]) || "Harklight refused the operation."
+
     detail =
       [
-        {"HTTP", frame["status"]},
+        {"HTTP", status},
         {"error", frame["error"]},
+        {"reason", frame["reason"]},
         {"field", frame["field"]}
       ]
-      |> Enum.filter(fn {_label, value} ->
-        is_integer(value) or (is_binary(value) and value != "")
-      end)
+      |> Enum.filter(fn {_label, value} -> is_integer(value) or present(value) end)
       |> Enum.map_join(", ", fn {label, value} -> "#{label} #{value}" end)
 
-    if detail == "",
-      do: fallback,
-      else: String.trim_trailing(fallback, ".") <> " (#{detail})."
+    text = String.trim_trailing(message, ".") <> " (#{detail})." <> sender_detail(frame, output)
+
+    case frame["request_id"] do
+      id when is_binary(id) and id != "" -> "#{text} Harklight request ID: #{id}."
+      _ -> text
+    end
   end
+
+  defp refused_reason(frame, _output), do: frame_reason(frame, "Harklight refused the operation.")
+
+  defp sender_detail(frame, output) do
+    sender = present(frame["sender_id"])
+
+    granted =
+      case frame["granted_senders"] do
+        list when is_list(list) -> Enum.filter(list, &is_binary/1)
+        _ -> granted_from_output(output)
+      end
+
+    used = if sender, do: " Sender ID used: #{sender}.", else: ""
+
+    case granted do
+      nil -> used
+      [] -> used <> " " <> @granted_senders <> "(none)."
+      ids -> used <> " " <> @granted_senders <> Enum.join(ids, ", ") <> "."
+    end
+  end
+
+  defp granted_from_output(output) do
+    case Regex.run(~r/Granted sender IDs: ([^\n]+)/, output) do
+      [_, "(none)"] -> []
+      [_, "(unavailable" <> _] -> nil
+      [_, ids] -> ids |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
+      nil -> nil
+    end
+  end
+
+  defp present(value) when is_binary(value) and value != "", do: value
+  defp present(_value), do: nil
 
   defp operation_names(args) do
     case hd(args) do
