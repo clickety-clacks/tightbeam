@@ -115,17 +115,22 @@ defmodule Tightbeam.Productions.BubbleSweeper do
   # does not wait for the next signal or sweep.
   defp advance_cursor_or_defer(state) do
     case DB.background_pass(fn -> {:advanced, advance_cursor(state)} end, :deferred) do
-      {:advanced, state} -> Map.put(state, :advance_retry, nil)
+      {:advanced, state} -> state
       :deferred -> retry_advance_later(state)
     end
   end
 
-  defp retry_advance_later(%{advance_retry: attempt} = state) when is_integer(attempt),
-    do: state
+  # One owed cursor advance has one live retry. Its token makes any timer
+  # from an earlier, since-settled retry inert.
+  defp retry_advance_later(%{advance_retry: %{}} = state), do: state
 
-  defp retry_advance_later(state) do
-    Process.send_after(self(), :retry_advance, 1_000)
-    Map.put(state, :advance_retry, 1)
+  defp retry_advance_later(state), do: arm_advance_retry(state, 1)
+
+  defp arm_advance_retry(state, attempt) do
+    token = make_ref()
+    delay = min(1_000 * Integer.pow(2, attempt - 1), 30_000)
+    Process.send_after(self(), {:retry_advance, token}, delay)
+    Map.put(state, :advance_retry, %{token: token, attempt: attempt})
   end
 
   defp retry_later(state, seq) do
@@ -148,18 +153,18 @@ defmodule Tightbeam.Productions.BubbleSweeper do
   @impl true
   def handle_info({:retry_recognize, seq}, state), do: {:noreply, attempt(state, seq)}
 
-  def handle_info(:retry_advance, state) do
-    attempt = Map.get(state, :advance_retry) || 1
-
+  def handle_info(
+        {:retry_advance, token},
+        %{advance_retry: %{token: token, attempt: attempt}} = state
+      ) do
     case DB.background_pass(fn -> {:advanced, advance_cursor(state)} end, :deferred) do
-      {:advanced, state} ->
-        {:noreply, Map.put(state, :advance_retry, nil)}
-
-      :deferred ->
-        Process.send_after(self(), :retry_advance, min(1_000 * Integer.pow(2, attempt), 30_000))
-        {:noreply, Map.put(state, :advance_retry, attempt + 1)}
+      {:advanced, state} -> {:noreply, state}
+      :deferred -> {:noreply, arm_advance_retry(state, attempt + 1)}
     end
   end
+
+  # A timer from a retry that an intervening advance already settled.
+  def handle_info({:retry_advance, _stale}, state), do: {:noreply, state}
 
   def handle_info(:tick, state) do
     {_count, state} = sweep(state)
@@ -261,12 +266,31 @@ defmodule Tightbeam.Productions.BubbleSweeper do
         )
     end
 
+    # A completed advance settles any owed cursor retry.
     %{
       state
       | recognized: MapSet.reject(state.recognized, &(&1 <= last)),
         missed: MapSet.reject(state.missed, &(&1 <= last))
     }
+    |> Map.put(:advance_retry, nil)
   end
+
+  # An aggregated outcome is an overload only when each of its parts either
+  # succeeded or was only refused admission. Any genuine failure counts.
+  defp overload_only?(%DB.Overloaded{}), do: true
+  defp overload_only?({:error, inner}), do: overload_only?(inner)
+  defp overload_only?({:source_actions_unavailable, inner}), do: overload_only?(inner)
+
+  defp overload_only?({first, second}),
+    do: settled?(first) and settled?(second) and (overload_only?(first) or overload_only?(second))
+
+  defp overload_only?([_ | _] = parts),
+    do: Enum.all?(parts, &settled?/1) and Enum.any?(parts, &overload_only?/1)
+
+  defp overload_only?(other), do: DB.overload_error?(other)
+
+  defp settled?(:ok), do: true
+  defp settled?(part), do: overload_only?(part)
 
   defp read_cursor(db) do
     case DB.query(db, "SELECT seq FROM production_cursors WHERE name = ?1", [@cursor_name]) do
@@ -278,8 +302,11 @@ defmodule Tightbeam.Productions.BubbleSweeper do
 
   defp recognize_one(db, seq) do
     case Bubble.recognize_terminal(db, seq) do
-      {:error, error} -> {:error, error}
-      _ -> :ok
+      {:error, error} ->
+        if overload_only?(error), do: {:error, %DB.Overloaded{}}, else: {:error, error}
+
+      _ ->
+        :ok
     end
   rescue
     error in DB.Overloaded ->
