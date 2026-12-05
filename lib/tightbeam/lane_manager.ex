@@ -22,6 +22,7 @@ defmodule Tightbeam.LaneManager do
     park_recovery: nil,
     lanes: %{},
     reaping: %{},
+    repair_retries: %{},
     provider_accounts_enabled: false
   ]
 
@@ -251,14 +252,37 @@ defmodule Tightbeam.LaneManager do
 
   def handle_info({ref, result}, state) when is_map_key(state.reaping, ref) do
     Process.demonitor(ref, [:flush])
+    {key, mode} = Map.fetch!(state.reaping, ref)
+    state = %{state | reaping: Map.delete(state.reaping, ref)}
 
     case result do
-      {:ok, [_ | _]} -> republish_terminals(state)
-      {:error, reason} -> log_failure("lane repair task failed", "error", reason)
-      _ -> :ok
-    end
+      {:error, reason} ->
+        log_failure("lane repair task failed", "error", reason)
+        {:noreply, retry_repair_later(state, key, mode)}
 
-    {:noreply, %{state | reaping: Map.delete(state.reaping, ref)}}
+      # The lane could not be reached; the session's work is still owed.
+      :no_lane ->
+        if owed_work?(state, key),
+          do: {:noreply, retry_repair_later(state, key, mode)},
+          else: {:noreply, clear_repair_retry(state, key)}
+
+      outcome ->
+        if match?({:ok, [_ | _]}, outcome), do: republish_terminals(state)
+        {:noreply, settle_repair_retry(state, key, mode)}
+    end
+  end
+
+  # A failed repair is retried for its session with backoff, with the intent it
+  # was started with. Only the current retry's timer acts.
+  def handle_info({:retry_repair, key, token}, state) do
+    case Map.get(Map.get(state, :repair_retries, %{}), key) do
+      %{token: ^token, mode: mode} = retry ->
+        retries = Map.put(state.repair_retries, key, %{retry | token: nil})
+        {:noreply, repair_lane(%{state | repair_retries: retries}, key, mode)}
+
+      _stale ->
+        {:noreply, state}
+    end
   end
 
   def handle_info({:DOWN, ref, :process, pid, reason}, state) do
@@ -272,11 +296,17 @@ defmodule Tightbeam.LaneManager do
         {:noreply, repair_lane(state, key)}
 
       _ ->
-        if reason != :normal and Map.has_key?(state.reaping, ref) do
-          log_failure("lane repair task exited", "exit", reason)
-        end
+        case Map.pop(state.reaping, ref) do
+          {nil, _reaping} ->
+            {:noreply, state}
 
-        {:noreply, %{state | reaping: Map.delete(state.reaping, ref)}}
+          {{key, mode}, reaping} when reason != :normal ->
+            log_failure("lane repair task exited", "exit", reason)
+            {:noreply, retry_repair_later(%{state | reaping: reaping}, key, mode)}
+
+          {_key, reaping} ->
+            {:noreply, %{state | reaping: reaping}}
+        end
     end
   end
 
@@ -395,27 +425,100 @@ defmodule Tightbeam.LaneManager do
   end
 
   defp repair_lane(state, session_key, mode \\ :manual) do
-    ensure(state, session_key)
+    # A pending startup obligation is met by whichever repair runs next: the
+    # repair that recovers an interrupted turn must carry the startup intent.
+    mode =
+      case Map.get(state.repair_retries, session_key) do
+        %{mode: :startup} -> :startup
+        _ -> mode
+      end
 
-    if Enum.any?(state.reaping, fn {_ref, key} -> key == session_key end) do
-      state
-    else
-      task =
-        Task.Supervisor.async_nolink(state.task_sup, fn ->
-          SessionLane.repair(session_key, mode == :scheduled, retry_interrupted: mode == :startup)
-        end)
+    cond do
+      Enum.any?(state.reaping, fn {_ref, {key, _mode}} -> key == session_key end) ->
+        state
 
-      %{state | reaping: Map.put(state.reaping, task.ref, session_key)}
+      # A refused start is retried for this session with this intent.
+      match?({:error, _}, ensure(state, session_key)) ->
+        retry_repair_later(state, session_key, mode)
+
+      true ->
+        task =
+          Task.Supervisor.async_nolink(state.task_sup, fn ->
+            SessionLane.repair(session_key, mode == :scheduled,
+              retry_interrupted: mode == :startup,
+              report_refusal: true
+            )
+          end)
+
+        %{state | reaping: Map.put(state.reaping, task.ref, {session_key, mode})}
+    end
+  end
+
+  # One pending retry per session. A failure while a retry timer is pending
+  # keeps that timer, raising the intent to a startup repair if this one was.
+  defp retry_repair_later(state, key, mode) do
+    retries = Map.get(state, :repair_retries, %{})
+
+    case Map.get(retries, key) do
+      %{token: token} = retry when is_reference(token) ->
+        mode = if mode == :startup, do: :startup, else: retry.mode
+        Map.put(state, :repair_retries, Map.put(retries, key, %{retry | mode: mode}))
+
+      retry ->
+        attempt = if retry, do: retry.attempt, else: 0
+        mode = if retry && retry.mode == :startup, do: :startup, else: mode
+        token = make_ref()
+        delay = min(1_000 * Integer.pow(2, attempt), 30_000)
+        Process.send_after(self(), {:retry_repair, key, token}, delay)
+        entry = %{token: token, attempt: attempt + 1, mode: mode}
+        Map.put(state, :repair_retries, Map.put(retries, key, entry))
+    end
+  end
+
+  # Queued or running turns, or accepted runtime changes, still need the lane.
+  defp owed_work?(state, key) do
+    case DB.query(
+           state.db,
+           "SELECT 1 FROM turns WHERE sessionKey=?1 AND status IN ('queued','running') LIMIT 1",
+           [key]
+         ) do
+      {:ok, []} -> Tightbeam.RuntimeChanges.pending(state.db, key) != []
+      {:ok, _rows} -> true
+      {:error, reason} -> owed_unknown(reason)
+    end
+  rescue
+    error -> owed_unknown(error)
+  end
+
+  # Unreadable owed work is treated as owed, and the cause is kept.
+  defp owed_unknown(reason) do
+    log_failure("could not read a session's owed work", "error", reason)
+    true
+  end
+
+  defp clear_repair_retry(state, key),
+    do: Map.update(state, :repair_retries, %{}, &Map.delete(&1, key))
+
+  # A successful repair settles the pending retry unless that retry carries a
+  # startup obligation this repair did not meet; that retry still runs.
+  defp settle_repair_retry(state, key, mode) do
+    case Map.get(Map.get(state, :repair_retries, %{}), key) do
+      %{mode: :startup} when mode != :startup -> state
+      _ -> clear_repair_retry(state, key)
     end
   end
 
   defp ensure(state, session_key) do
-    case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
-      [{pid, _}] ->
-        if not Process.alive?(pid), do: start_lane(state, session_key)
+    result =
+      case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
+        [{pid, _}] -> if Process.alive?(pid), do: :ok, else: start_lane(state, session_key)
+        [] -> start_lane(state, session_key)
+      end
 
-      [] ->
-        start_lane(state, session_key)
+    case result do
+      {:error, {:already_started, _pid}} -> :ok
+      {:error, _reason} = error -> error
+      _started -> :ok
     end
   end
 

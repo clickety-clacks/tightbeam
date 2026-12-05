@@ -154,6 +154,109 @@ defmodule Tightbeam.LaneTest do
       do: {:reply, GenServer.call(db, request, :infinity), db}
   end
 
+  # Refuses its first `fail` repairs, then repairs; reports each call, its
+  # options and its time.
+  defmodule FlakyRepairLane do
+    use GenServer, restart: :temporary
+
+    def start_link({test, fail, hold}), do: GenServer.start_link(__MODULE__, {test, fail, hold})
+    def start_link({test, fail}), do: start_link({test, fail, nil})
+    def start_link(test), do: start_link({test, 1, nil})
+
+    def init({test, fail, hold}) do
+      {:ok, _} = Registry.register(Tightbeam.LaneRegistry, "k1", nil)
+      {:ok, %{test: test, fail: fail, hold: hold, held: nil, calls: 0}}
+    end
+
+    def handle_call({:repair, _detect, opts}, from, state) do
+      calls = state.calls + 1
+      send(state.test, {:repair_call, calls, System.monotonic_time(:millisecond)})
+      send(state.test, {:repair_opts, calls, opts})
+      reply = if calls <= state.fail, do: {:error, :transient_repair_refusal}, else: {:ok, []}
+
+      # The `hold`th call stays in flight until the test releases it.
+      if calls == state.hold do
+        send(state.test, {:repair_held, calls, opts})
+        {:noreply, %{state | calls: calls, held: {from, reply}}}
+      else
+        {:reply, reply, %{state | calls: calls}}
+      end
+    end
+
+    def handle_info(:release, %{held: {from, reply}} = state) do
+      GenServer.reply(from, reply)
+      {:noreply, %{state | held: nil}}
+    end
+  end
+
+  # Fails (by default refuses, before it begins) the first per-row recovery
+  # transaction that follows a running-turn recovery read; reports it.
+  defmodule RecoveryRefusalDB do
+    use GenServer
+    def start_link({db, test}), do: start_link({db, test, %DB.Overloaded{}})
+    def start_link({db, test, error}), do: GenServer.start_link(__MODULE__, {db, test, error})
+
+    def init({db, test, error}),
+      do: {:ok, %{db: db, test: test, error: error, armed: nil, used: false}}
+
+    # Arms on the recovery's running-rows read and refuses that same caller's
+    # next transaction, which is the per-turn recovery. The transaction comes
+    # without options when follow-up data rows are off.
+    def handle_call({:query, sql, _params} = request, {caller, _}, state) do
+      reply = GenServer.call(state.db, request, :infinity)
+
+      armed =
+        if state.armed == nil and not state.used and match?({:ok, [_ | _]}, reply) and
+             String.starts_with?(
+               sql,
+               "SELECT seq, sessionKey FROM turns WHERE status = 'running'"
+             ),
+           do: caller,
+           else: state.armed
+
+      {:reply, reply, %{state | armed: armed}}
+    end
+
+    def handle_call({:transaction_then, prepare, after_commit}, from, state),
+      do: handle_call({:transaction_then, prepare, after_commit, []}, from, state)
+
+    # :rollback runs the recovery and then rolls it back inside the transaction.
+    def handle_call(
+          {:transaction_then, prepare, after_commit, opts},
+          {caller, _},
+          %{armed: caller} = state
+        )
+        when is_list(opts) and is_pid(caller) do
+      send(state.test, :recovery_refused)
+      state = %{state | armed: nil, used: true}
+
+      case state.error do
+        :rollback ->
+          rolled_back = fn txn ->
+            _ = prepare.(txn)
+            raise "forced recovery rollback"
+          end
+
+          {:reply, forward(state.db, rolled_back, after_commit, opts), state}
+
+        error ->
+          {:reply, {:error, error}, state}
+      end
+    end
+
+    def handle_call({:transaction_then, prepare, after_commit, opts}, _from, state),
+      do: {:reply, forward(state.db, prepare, after_commit, opts), state}
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+
+    defp forward(db, prepare, after_commit, []),
+      do: GenServer.call(db, {:transaction_then, prepare, after_commit}, :infinity)
+
+    defp forward(db, prepare, after_commit, opts),
+      do: GenServer.call(db, {:transaction_then, prepare, after_commit, opts}, :infinity)
+  end
+
   defmodule FailingRepairLane do
     use GenServer, restart: :temporary
 
@@ -880,6 +983,247 @@ defmodule Tightbeam.LaneTest do
     assert Process.alive?(manager)
   end
 
+  test "a failed lane repair is retried for its session with backoff, without another pass",
+       ctx do
+    capture_manager_diagnostics()
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         db: ctx.db,
+         lane_sup: ctx.lane_sup,
+         task_sup: ctx.task_sup,
+         interval: 3_600_000,
+         name: :flaky_repair_manager,
+         runner: fn _ -> {:ok, %{text: "done"}} end}
+      )
+
+    _lane = start_supervised!({FlakyRepairLane, self()})
+    _seq = enqueue!(ctx.db, "k1", "owed work")
+
+    # One scheduled pass finds the session and its repair is refused.
+    send(manager, :tick)
+    assert_receive {:repair_call, 1, first}, 5_000
+    assert_receive {:manager_diagnostic, "lane repair task failed: error " <> _}, 5_000
+
+    # The manager retries that session on its own, after its backoff.
+    assert_receive {:repair_call, 2, second}, 5_000
+    assert second - first >= 900
+    assert eventually(fn -> Map.get(:sys.get_state(manager), :repair_retries, %{}) == %{} end)
+    refute_receive {:repair_call, 3, _}, 1_500
+  end
+
+  test "a repair whose lane start is refused is retried until the turn runs", ctx do
+    parent = self()
+    sup = :"late_lane_sup_#{System.unique_integer([:positive])}"
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         db: ctx.db,
+         lane_sup: sup,
+         task_sup: ctx.task_sup,
+         interval: 3_600_000,
+         name: :late_supervisor_manager,
+         runner: fn turn ->
+           send(parent, {:ran, turn.seq})
+           {:ok, %{text: "done"}}
+         end}
+      )
+
+    seq = enqueue!(ctx.db, "k1", "owed while the supervisor is down")
+
+    # A pass repairs the session while the lane supervisor is unavailable.
+    ExUnit.CaptureLog.capture_log(fn ->
+      send(manager, :tick)
+      assert %{"k1" => %{attempt: 1}} = :sys.get_state(manager).repair_retries
+    end)
+
+    refute_received {:ran, _}
+    start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: sup}, id: :late_lane_sup)
+
+    # The retry starts the lane; the turn runs with no further nudge or pass.
+    assert_receive {:ran, ^seq}, 5_000
+    assert eventually(fn -> :sys.get_state(manager).repair_retries == %{} end)
+  end
+
+  test "a repair recovery refused before it commits is retried and recovers the turn", ctx do
+    parent = self()
+    capture_manager_diagnostics()
+    seq = enqueue!(ctx.db, "k1", "abandoned")
+    assert {:ok, %{seq: ^seq}} = Ledger.claim_next(ctx.db, "k1", "dead-owner")
+    proxy = start_supervised!({RecoveryRefusalDB, {ctx.db, parent}})
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         db: proxy,
+         lane_sup: ctx.lane_sup,
+         task_sup: ctx.task_sup,
+         interval: 3_600_000,
+         terminal_publisher: fn row -> send(parent, {:frame, row.seq, row.status}) end,
+         name: :refused_recovery_manager,
+         runner: fn _ -> {:ok, %{}} end}
+      )
+
+    # The startup repair's recovery is refused before it begins: still running.
+    assert_receive :recovery_refused, 5_000
+    assert_receive {:manager_diagnostic, "lane repair task failed: error " <> _}, 5_000
+
+    assert {:ok, [["running"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+
+    # The manager's retry recovers that exact turn, with no other nudge or pass.
+    assert_receive {:frame, ^seq, "failed_unknown"}, 5_000
+
+    assert {:ok, [["failed_unknown"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+
+    assert eventually(fn -> :sys.get_state(manager).repair_retries == %{} end)
+  end
+
+  test "a failed startup repair is retried with its startup intent", ctx do
+    capture_manager_diagnostics()
+    _lane = start_supervised!({FlakyRepairLane, {self(), 1}})
+    _seq = enqueue!(ctx.db, "k1", "owed at startup")
+
+    start_supervised!(
+      {LaneManager,
+       db: ctx.db,
+       lane_sup: ctx.lane_sup,
+       task_sup: ctx.task_sup,
+       interval: 3_600_000,
+       name: :startup_intent_manager,
+       runner: fn _ -> {:ok, %{text: "done"}} end}
+    )
+
+    assert_receive {:repair_opts, 1, first}, 5_000
+    assert first[:retry_interrupted] == true
+    assert_receive {:repair_opts, 2, retried}, 5_000
+    assert retried[:retry_interrupted] == true
+  end
+
+  test "one pending repair retry per session survives an intervening pass and a stale timer",
+       ctx do
+    capture_manager_diagnostics()
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         db: ctx.db,
+         lane_sup: ctx.lane_sup,
+         task_sup: ctx.task_sup,
+         interval: 3_600_000,
+         name: :coalesced_repair_manager,
+         runner: fn _ -> {:ok, %{text: "done"}} end}
+      )
+
+    _lane = start_supervised!({FlakyRepairLane, {self(), 2}})
+    _seq = enqueue!(ctx.db, "k1", "owed work")
+
+    send(manager, :tick)
+    assert_receive {:repair_call, 1, first}, 5_000
+
+    assert eventually(fn ->
+             match?(
+               %{"k1" => %{token: t}} when is_reference(t),
+               :sys.get_state(manager).repair_retries
+             )
+           end)
+
+    %{"k1" => %{token: pending}} = :sys.get_state(manager).repair_retries
+
+    # An intervening pass repairs and fails again inside the backoff: the one
+    # pending retry keeps its timer.
+    :ok = LaneManager.reconcile(manager)
+    assert_receive {:repair_call, 2, _}, 5_000
+    assert eventually(fn -> map_size(:sys.get_state(manager).reaping) == 0 end)
+    assert %{"k1" => %{token: ^pending}} = :sys.get_state(manager).repair_retries
+
+    # A timer that is not the current one does nothing.
+    send(manager, {:retry_repair, "k1", make_ref()})
+    :sys.get_state(manager)
+    refute_received {:repair_call, 3, _}
+
+    # The pending retry fires once, after its backoff, and repairs.
+    assert_receive {:repair_call, 3, third}, 5_000
+    assert third - first >= 900
+    assert eventually(fn -> :sys.get_state(manager).repair_retries == %{} end)
+    refute_receive {:repair_call, 4, _}, 1_500
+  end
+
+  test "a repair recovery that rolls back is retried and recovers the turn", ctx do
+    parent = self()
+    capture_manager_diagnostics()
+    seq = enqueue!(ctx.db, "k1", "abandoned")
+    assert {:ok, %{seq: ^seq}} = Ledger.claim_next(ctx.db, "k1", "dead-owner")
+
+    proxy =
+      start_supervised!({RecoveryRefusalDB, {ctx.db, parent, :rollback}})
+
+    start_supervised!(
+      {LaneManager,
+       db: proxy,
+       lane_sup: ctx.lane_sup,
+       task_sup: ctx.task_sup,
+       interval: 3_600_000,
+       terminal_publisher: fn row -> send(parent, {:frame, row.seq, row.status}) end,
+       name: :rolled_back_recovery_manager,
+       runner: fn _ -> {:ok, %{}} end}
+    )
+
+    # The recovery's UPDATE ran and was rolled back: reported, not repaired.
+    assert_receive :recovery_refused, 5_000
+    assert_receive {:manager_diagnostic, "lane repair task failed: error " <> _}, 5_000
+    assert {:ok, [["running"]]} = DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+
+    assert_receive {:frame, ^seq, "failed_unknown"}, 5_000
+  end
+
+  test "an ordinary repair promoted to a pending startup retry settles it once", ctx do
+    capture_manager_diagnostics()
+    lane = start_supervised!({FlakyRepairLane, {self(), 1, 2}})
+    _seq = enqueue!(ctx.db, "k1", "owed at startup")
+
+    manager =
+      start_supervised!(
+        {LaneManager,
+         db: ctx.db,
+         lane_sup: ctx.lane_sup,
+         task_sup: ctx.task_sup,
+         interval: 3_600_000,
+         name: :startup_obligation_manager,
+         runner: fn _ -> {:ok, %{text: "done"}} end}
+      )
+
+    # The startup repair fails, leaving a pending startup retry.
+    assert_receive {:repair_opts, 1, first}, 5_000
+    assert first[:retry_interrupted] == true
+
+    assert eventually(fn ->
+             match?(
+               %{"k1" => %{mode: :startup, token: t}} when is_reference(t),
+               :sys.get_state(manager).repair_retries
+             )
+           end)
+
+    %{"k1" => %{token: token}} = :sys.get_state(manager).repair_retries
+
+    # An ordinary reconcile repairs next: it carries the startup intent.
+    :ok = LaneManager.reconcile(manager)
+    assert_receive {:repair_held, 2, held}, 5_000
+    assert held[:retry_interrupted] == true
+
+    # The current retry's timer arrives while that repair is in flight.
+    send(manager, {:retry_repair, "k1", token})
+    :sys.get_state(manager)
+
+    # The promoted repair succeeds and settles the obligation; nothing repeats.
+    send(lane, :release)
+    assert eventually(fn -> :sys.get_state(manager).repair_retries == %{} end)
+    refute_receive {:repair_call, 3, _}, 1_500
+  end
+
   defp capture_manager_diagnostics do
     id = :lane_manager_failure_diagnostics
     :ok = :logger.add_handler(id, ManagerDiagnostics, %{level: :error, config: %{test: self()}})
@@ -1046,7 +1390,10 @@ defmodule Tightbeam.LaneTest do
     assert elapsed < 250_000
     assert [{other_lane, _}] = Registry.lookup(Tightbeam.LaneRegistry, "k2")
     assert Process.alive?(other_lane)
-    assert Enum.count(:sys.get_state(manager).reaping, fn {_, key} -> key == "k1" end) == 1
+
+    assert Enum.count(:sys.get_state(manager).reaping, fn {_, {key, _mode}} -> key == "k1" end) ==
+             1
+
     send(lane, :release_boundary)
 
     assert eventually(fn ->
