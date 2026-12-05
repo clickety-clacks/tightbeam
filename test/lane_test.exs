@@ -62,16 +62,22 @@ defmodule Tightbeam.LaneTest do
 
     def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
-    def init(opts),
-      do:
-        {:ok, %{db: Keyword.fetch!(opts, :db), mode: Keyword.fetch!(opts, :mode), phase: :claim}}
+    def init(opts) do
+      {:ok,
+       %{
+         db: Keyword.fetch!(opts, :db),
+         mode: Keyword.fetch!(opts, :mode),
+         phase: Keyword.get(opts, :phase, :claim)
+       }}
+    end
 
     def handle_call(:phase, _from, state), do: {:reply, state.phase, state}
 
     # Commit the first claim, then fail its transaction before the lane hears
     # that it committed: the lane must reconcile a claim it never ran. In
     # `:lose_recovery_reply` mode the recovery that follows commits, and its
-    # caller is answered with an error instead of the result.
+    # caller is answered with an error instead of the result. Starting in
+    # phase `:recovery` loses the first recovery's reply with no claim.
     def handle_call(
           {:transaction_then, prepare, after_commit, opts},
           _from,
@@ -1979,6 +1985,44 @@ defmodule Tightbeam.LaneTest do
     assert status == "failed_unknown"
   end
 
+  test "a lane repair whose recovery reply is lost after its commit is still published", ctx do
+    parent = self()
+    scheduler = :"wake_scheduler_#{System.unique_integer([:positive])}"
+    Process.register(self(), scheduler)
+    seq = enqueue!(ctx.db, "k1", "interrupted")
+    assert {:ok, %{seq: ^seq}} = Ledger.claim_next(ctx.db, "k1", "dead-owner")
+
+    proxy =
+      start_supervised!(
+        {UnconfirmedLaneClaimDB, db: ctx.db, mode: :lose_recovery_reply, phase: :recovery}
+      )
+
+    start_supervised!(
+      {LaneManager,
+       db: proxy,
+       lane_sup: ctx.lane_sup,
+       task_sup: ctx.task_sup,
+       wake_scheduler: scheduler,
+       runner: fn _ -> {:ok, %{}} end,
+       interval: 60_000,
+       terminal_publisher: fn row -> send(parent, {:recovered_frame, row.seq, row.status}) end,
+       on_terminal: fn session_key, terminal_seq ->
+         send(parent, {:recovered_terminal, session_key, terminal_seq})
+       end,
+       name: :"mgr_#{System.unique_integer([:positive])}"}
+    )
+
+    # The repair's recovery committed, but the lane heard an error and its
+    # result names no turn, so the repair-result handler publishes nothing.
+    # The handoff rode the commit.
+    assert_receive {:recovered_frame, ^seq, "failed_unknown"}, 5_000
+    assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
+    assert_receive {:recovered_terminal, "k1", ^seq}
+    assert eventually(fn -> is_integer(published_at(ctx.db, seq)) end)
+    assert GenServer.call(proxy, :phase) == :reply_lost
+    refute_receive {:recovered_terminal, "k1", ^seq}, 200
+  end
+
   test "a lane that dies after its terminal notification, before the published mark, has the whole notification repeated",
        ctx do
     parent = self()
@@ -2548,15 +2592,17 @@ defmodule Tightbeam.LaneTest do
 
     assert_receive {:notified, ^lane, "k1", ^seq}
 
-    assert {:ok, [["canceled", nil]]} =
-             DB.query(ctx.db, "SELECT status,publishedAt FROM turns WHERE seq=?1", [seq])
+    assert {:ok, [["canceled"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
 
     # The lane survived the refusal and no longer holds the turn.
     assert Process.alive?(lane)
     assert Registry.lookup(Tightbeam.LaneRegistry, {:publishing, seq}) == []
 
-    :ok = LaneManager.reconcile(manager)
-    assert_receive {:frame, ^manager, ^seq, "canceled"}
+    # The caller was told the stop was refused, so it publishes nothing. The
+    # lane hands the turn to its manager, which publishes it with no
+    # reconcile and no scheduled pass.
+    assert_receive {:frame, ^manager, ^seq, "canceled"}, 5_000
     assert_receive {:notified, ^manager, "k1", ^seq}
     assert eventually(fn -> is_integer(published_at(ctx.db, seq)) end)
 

@@ -354,12 +354,22 @@ defmodule Tightbeam.SessionLane do
 
   defp cancel_running_turn(state, audit) do
     # A cancel has a caller to answer, so it keeps the ordinary refusal.
-    DB.refusable(fn ->
-      DB.background_pass(
-        fn -> cancel_turn(state, audit) end,
-        {:reply, {:error, %DB.Overloaded{}}, state}
-      )
-    end)
+    reply =
+      DB.refusable(fn ->
+        DB.background_pass(
+          fn -> cancel_turn(state, audit) end,
+          {:reply, {:error, %DB.Overloaded{}}, state}
+        )
+      end)
+
+    # The refusal may follow the cancel's commit, and its caller publishes only
+    # a cancel it was told succeeded. The lane manager publishes the turn if it
+    # ended and nothing if it did not.
+    with {:reply, {:error, %DB.Overloaded{}}, _state} <- reply,
+         manager when manager != nil <- state.lane_manager,
+         do: GenServer.cast(manager, {:publish_terminals, [state.current_seq]})
+
+    reply
   end
 
   # Assignment stops leave the published mark to the gateway caller, so the
@@ -730,12 +740,14 @@ defmodule Tightbeam.SessionLane do
   end
 
   defp reap_abandoned(state, opts) do
+    # A managed lane's recovery hands its turns to the lane manager at commit,
+    # so a reply lost after the commit cannot leave them unpublished.
     seqs =
       Ledger.recover_running_for_session(
         state.db,
         state.session_key,
         state.lane_owner <> ":recovery",
-        opts
+        Keyword.put(opts, :publish_to, state.lane_manager)
       )
 
     {{:ok, seqs}, maybe_start(state)}
