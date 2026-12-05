@@ -11,6 +11,7 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
     ProviderAccounts,
     Schema
   }
+
   alias Tightbeam.Capacity.{Collector, Refresh, Service, Store}
 
   @moduletag :tmp_dir
@@ -86,6 +87,21 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
     refute_receive {:renewal, _, _, _}
   end
 
+  test "an expired read logs only fixed renewal diagnostics and retains usage", ctx do
+    output = "Claude renewal: supervision failed\nClaude renewal: private-writer-output\n"
+    server = start_service(ctx, fn -> :ok end, {output, 1})
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{status: "stale", sample: %{plan: "pro"}, error: %{code: "CREDENTIAL_EXPIRED"}} =
+                 Refresh.read(server, ctx.id, :wait)
+      end)
+
+    assert log =~ "Claude renewal: supervision failed"
+    refute log =~ "private-writer-output"
+    assert_receive {:renewal, _, _, _}
+  end
+
   test "an unresolved adapter prevents native renewal", ctx do
     HarnessProcess.prepare_launch(
       [
@@ -150,7 +166,7 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
              )
   end
 
-  defp start_service(ctx, before_read \\ fn -> :ok end) do
+  defp start_service(ctx, before_read \\ fn -> :ok end, renewal_result \\ {"", 0}) do
     test = self()
 
     start_supervised!(
@@ -192,9 +208,10 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
            ] ->
              assert %{error: %{code: "CREDENTIAL_EXPIRED"}} = Store.entry(ctx.db, ctx.id)
              File.mkdir_p!(Path.dirname(receipt))
-             File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
+             {_output, status} = renewal_result
+             File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t#{status}\n")
              send(test, {:renewal, ctx.id, home, lock})
-             {"", 0}
+             renewal_result
          end
        }}
     )

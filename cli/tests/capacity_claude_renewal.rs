@@ -40,6 +40,20 @@ printf 'private stderr\n' >&2
     assert!(!direct.status.success());
     assert!(!home.join("marker").exists());
 
+    let invalid = Command::new(cli)
+        .args(renewal)
+        .arg(&home)
+        .arg(&vendor)
+        .env("TIGHTBEAM_ACCOUNT_WRITER_FD", "private-descriptor")
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), direct.status.code());
+    assert!(invalid.stdout.is_empty());
+    let invalid_stderr = String::from_utf8(invalid.stderr).unwrap();
+    assert!(invalid_stderr.contains("Claude renewal: invalid writer descriptor"));
+    assert!(!invalid_stderr.contains("private-descriptor"));
+    assert!(!home.join("marker").exists());
+
     let receipt = home.join("lease.done");
     let locked = Command::new(cli)
         .arg("harness-exec")
@@ -65,5 +79,25 @@ printf 'private stderr\n' >&2
         fs::read_to_string(receipt).unwrap(),
         "tightbeam-account-writer-v1\tsynthetic-lease\t0\n"
     );
+
+    let failed = Command::new(cli)
+        .arg("harness-exec")
+        .arg(home.join("failed.identity"))
+        .args(["synthetic-failure", "--writer-lock"])
+        .arg(home.join("lease.lock"))
+        .arg("--writer-receipt")
+        .arg(home.join("failed.done"))
+        .args(["--", cli])
+        .args(renewal)
+        .arg(&home)
+        .arg(home.join("private-missing-binary"))
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    let failed_stderr = String::from_utf8(failed.stderr).unwrap();
+    assert!(failed_stderr.contains("Claude renewal: supervision failed"));
+    assert!(failed_stderr.contains("Claude credential renewal did not complete"));
+    assert!(!failed_stderr.contains("private-missing-binary"));
     fs::remove_dir_all(root).unwrap();
 }
