@@ -21,7 +21,7 @@ lib/tightbeam/acp/conn.ex	antigravity	true = callback_policy in [:legacy, :refus
 lib/tightbeam/acp/conn.ex	antigravity	when is_binary(method) and policy in [:antigravity, :antigravity_managed, :refuse_unhandled] do
 lib/tightbeam/application.ex	antigravity	defp onboarded_harness?(_base_dir, :antigravity), do: false
 lib/tightbeam/gateway.ex	antigravity	%{harness: "antigravity", identity_guidance_digest: digest} -> digest
-lib/tightbeam/gateway.ex	antigravity	def admit_turn_route(_db, %{harness: "antigravity"} = session, turn) do
+lib/tightbeam/gateway.ex	antigravity	def admit_turn_route(_db, %{harness: "antigravity"} = session, _turn) do
 lib/tightbeam/gateway.ex	antigravity	defp check_credential(config, :antigravity, machine) do
 lib/tightbeam/gateway.ex	antigravity	defp credential_kind(_host, :antigravity),
 lib/tightbeam/gateway.ex	antigravity	defp host_move_ready(config, db, %{harness: "antigravity"} = session, host) do

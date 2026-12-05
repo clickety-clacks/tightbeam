@@ -366,36 +366,6 @@ defmodule Tightbeam.Harness.AntigravityTest do
     assert :ok = Antigravity.project_identity(home, cwd, "third identity", opts)
   end
 
-  test "direct classification is bound to the current durable turn" do
-    direct = %{
-      origin: "user:fixture-owner",
-      trigger_source: "human",
-      direct_device_post: true,
-      wake_id: nil,
-      assignment_id: nil,
-      job_ref: nil,
-      request_ref: nil
-    }
-
-    assert {:error, {:antigravity_unavailable, :interactive}} = Antigravity.admit_live(direct)
-
-    for change <- [
-          %{direct_device_post: false},
-          %{wake_id: "wake"},
-          %{assignment_id: "assignment"},
-          %{job_ref: "job"},
-          %{request_ref: "request"},
-          %{trigger_source: "batch"},
-          %{trigger_source: "other"},
-          %{origin: "agent:fixture-delegate"}
-        ] do
-      assert {:error, {:antigravity_unavailable, :background}} =
-               Antigravity.admit_live(Map.merge(direct, change))
-    end
-
-    assert :background = Antigravity.profile(Map.delete(direct, :wake_id))
-  end
-
   test "reads only the advertised initialize capabilities" do
     initialize = %{
       "protocolVersion" => 1,
@@ -416,6 +386,47 @@ defmodule Tightbeam.Harness.AntigravityTest do
              Antigravity.capabilities(%{"protocolVersion" => 2})
   end
 
+  test "catalog probe names why a signed-out or empty session yields no models" do
+    root =
+      Path.join(System.tmp_dir!(), "antigravity-catalog-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+    script = Path.join(root, "adapter.py")
+
+    File.write!(script, """
+    import json, sys
+    mode = sys.argv[1]
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if "id" not in msg:
+            continue
+        method, reply = msg["method"], {"jsonrpc": "2.0", "id": msg["id"]}
+        if method == "initialize":
+            reply["result"] = {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"close": {}}}}
+        elif method == "session/new" and mode == "signed-out":
+            reply["error"] = {"code": -32000, "message": "Authentication required"}
+        elif method == "session/new":
+            reply["result"] = {"sessionId": "s1", "configOptions": []}
+        else:
+            reply["result"] = {}
+        print(json.dumps(reply), flush=True)
+    """)
+
+    for {mode, expected} <- [
+          {"signed-out", {:error, {:needs_onboarding, :antigravity_sign_in_required}}},
+          {"empty", {:error, {:antigravity_catalog_unavailable, :no_listed_models}}}
+        ] do
+      {:ok, conn} = Tightbeam.Acp.Conn.start_link(cmd: ["python3", "-I", script, mode])
+
+      try do
+        assert ^expected = Antigravity.Catalog.probe(conn, root)
+      after
+        Tightbeam.Acp.Conn.close(conn)
+      end
+    end
+  end
+
   test "catalog offers only canonical ACP options and does not borrow effort tiers" do
     session = %{
       "configOptions" => [
@@ -430,7 +441,8 @@ defmodule Tightbeam.Harness.AntigravityTest do
             %{"value" => "opaque-hyphenated", "name" => "opaque-hyphenated"}
           ]
         },
-        %{"id" => "effort", "options" => [%{"value" => "low"}, %{"value" => "high"}]}
+        %{"id" => "effort", "options" => [%{"value" => "max"}]},
+        %{"id" => "thought_level", "options" => [%{"value" => "low"}, %{"value" => "high"}]}
       ]
     }
 
@@ -438,6 +450,23 @@ defmodule Tightbeam.Harness.AntigravityTest do
              %{family: "gemini-test-one", efforts: ["low", "high"], provider: :antigravity},
              %{family: "gemini-test-two", efforts: [], provider: :antigravity},
              %{family: "claude-test-one", efforts: [], provider: :antigravity}
+           ] = Tightbeam.Acp.Adapter.antigravity_catalog_entries(session)
+
+    # Each model's offered thinking levels appear in the session model list as
+    # `<model>-<level>`, the shape a signed-in Antigravity session returns.
+    session =
+      Map.put(session, "models", %{
+        "availableModels" => [
+          %{"modelId" => "gemini-test-two-low", "name" => "Second fixture (Low)"},
+          %{"modelId" => "claude-test-one-high", "name" => "Third fixture (High)"},
+          %{"modelId" => "claude-test-one-max", "name" => "Third fixture (Max)"}
+        ]
+      })
+
+    assert [
+             %{family: "gemini-test-one", efforts: ["low", "high"]},
+             %{family: "gemini-test-two", efforts: ["low"]},
+             %{family: "claude-test-one", efforts: ["high"]}
            ] = Tightbeam.Acp.Adapter.antigravity_catalog_entries(session)
   end
 
