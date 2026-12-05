@@ -305,6 +305,47 @@ defmodule Tightbeam.WaitLinksTest do
            )
   end
 
+  test "assignment wait links read a trigger stored in a companion row", ctx do
+    {:ok, _} = Ledger.claim_next(ctx.db, ctx.admin_session.session_key, "test")
+
+    reply =
+      gw(ctx, ctx.admin_session.session_key, %{
+        after_turn: true,
+        assignment_id: ctx.assignment.id,
+        wait_reason: "Continue after this turn"
+      })
+
+    assert {:ok, []} =
+             DB.transaction(ctx.db, fn txn ->
+               [] =
+                 Tightbeam.DB.Txn.q(
+                   txn,
+                   """
+                   INSERT INTO wake_triggers(wakeId,dueAt,waitMode,originatingTurnSeq)
+                   SELECT wakeId,dueAt,waitMode,originatingTurnSeq FROM wakes WHERE wakeId=?1
+                   """,
+                   [reply.wake_id]
+                 )
+
+               Tightbeam.DB.Txn.q(
+                 txn,
+                 """
+                 UPDATE wakes SET dueAt=createdAt,waitMode=NULL,originatingTurnSeq=NULL WHERE wakeId=?1
+                 """,
+                 [reply.wake_id]
+               )
+             end)
+
+    for suffix <- ["", "&includeEnded=true"] do
+      assert Enum.any?(
+               links(ctx, "assignments", ctx.assignment.id, suffix)["items"],
+               &(&1["wakeId"] == reply.wake_id && &1["kind"] == "after-turn")
+             )
+    end
+
+    assert item(ctx)["waiting"]["agent"]
+  end
+
   test "operator question follows the user and publishes indicator changes", ctx do
     before = item(ctx)
     key = ctx.admin_session.session_key

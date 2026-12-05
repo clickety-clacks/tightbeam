@@ -1,15 +1,21 @@
 defmodule Tightbeam.CoordinatorWakeCountTest do
   use Tightbeam.TestCase, async: false
-  alias Tightbeam.{DB, Devices, Escalation, Schema, WakeMessages}
+  alias Tightbeam.{DB, Devices, Escalation, Schema, WakeMessages, WakeStore}
 
   # Check the plan for the coordinator count. The production read is tested below.
   @source File.read!(Path.expand("../lib/tightbeam/escalation.ex", __DIR__))
-  @sql @source
-       |> String.split("%{raiser_id: @coordinator_raiser} = request,")
-       |> List.last()
-       |> String.split("\"\"\"")
-       |> Enum.at(1)
-       |> String.replace(~S(#{prompt_sql}), WakeMessages.prompt_sql())
+  @query_template @source
+                  |> String.split("%{raiser_id: @coordinator_raiser} = request,")
+                  |> List.last()
+                  |> String.split("\"\"\"")
+                  |> Enum.at(1)
+                  |> String.replace(~S(#{prompt_sql}), WakeMessages.prompt_sql())
+  @candidate_expression ~S|#{WakeStore.condition_candidates_sql("?1", "?2", layout)}|
+  @sql String.replace(
+         @query_template,
+         @candidate_expression,
+         WakeStore.condition_candidates_sql("?1", "?2")
+       )
   @params ["decision-terminal", "request", "notification"]
 
   test "coordinator count seeks existing index across every stored state" do
@@ -50,10 +56,22 @@ defmodule Tightbeam.CoordinatorWakeCountTest do
              VALUES('other-origin','synthetic','other','notification',0,'pending',0,'decision-terminal','request')
              """)
 
-    old_sql = String.replace(@sql, "AND state IN ('pending','fired','canceled')", "")
+    old_sql =
+      String.replace(
+        @query_template,
+        @candidate_expression,
+        "SELECT wakeId FROM wakes WHERE conditionKind=?1 AND conditionScope=?2"
+      )
+
     assert {:ok, old_plan} = DB.query(db, "EXPLAIN QUERY PLAN " <> old_sql, @params)
     assert Enum.any?(old_plan, &(List.last(&1) == "SCAN wakes"))
     assert {:ok, [[6]]} = DB.query(db, old_sql, @params)
+
+    :ok =
+      DB.execute(db, """
+      INSERT INTO wake_triggers(wakeId, dueAt, conditionKind, conditionScope)
+        VALUES ('pendingplain', 1, 'decision-terminal', 'request');
+      """)
 
     # Re-opening/upgrading an existing database needs no new index or data rewrite.
     for _ <- 1..2 do
@@ -64,7 +82,12 @@ defmodule Tightbeam.CoordinatorWakeCountTest do
 
       assert Enum.any?(
                plan,
-               &String.contains?(List.last(&1), "SEARCH wakes USING INDEX wakes_condition")
+               &String.contains?(List.last(&1), "SEARCH w USING INDEX wakes_condition")
+             )
+
+      assert Enum.any?(
+               plan,
+               &String.contains?(List.last(&1), "SEARCH t USING INDEX wake_triggers_condition")
              )
 
       assert Enum.any?(
@@ -114,7 +137,17 @@ defmodule Tightbeam.CoordinatorWakeCountTest do
                db,
                """
                INSERT INTO wakes(wakeId,sessionKey,origin,prompt,dueAt,state,createdAt,conditionKind,conditionScope)
-               VALUES('linked','synthetic','process:tightbeam','unrelated prompt',0,'pending',0,'escalation-ruled',?1)
+               VALUES('linked','synthetic','process:tightbeam','unrelated prompt',0,'pending',0,NULL,NULL)
+               """,
+               []
+             )
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               INSERT INTO wake_triggers(wakeId,dueAt,conditionKind,conditionScope)
+               VALUES('linked',0,'escalation-ruled',?1)
                """,
                [id]
              )

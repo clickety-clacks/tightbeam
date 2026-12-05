@@ -1,12 +1,35 @@
 defmodule Tightbeam.WakeTriggerStorageTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, Schema, Wakes}
+  alias Tightbeam.{DB, NoticeTransition, Schema, Wakes, WakeStore}
+  alias Tightbeam.DB.Txn
 
   setup do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = Schema.ensure_all(db)
     %{db: db}
+  end
+
+  test "boot installs the holder activity index without changing the schema stamp", %{db: db} do
+    assert {:ok, [[stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
+    assert :ok = DB.execute(db, "DROP INDEX wakes_holder_activity")
+    assert :ok = Schema.ensure_all(db)
+
+    index_sql = "SELECT sql FROM sqlite_schema WHERE name='wakes_holder_activity'"
+    assert {:ok, [[canonical]]} = DB.query(db, index_sql)
+    assert :ok = Schema.install_wake_holder_activity_v1(db)
+    assert {:ok, [[^canonical]]} = DB.query(db, index_sql)
+    assert {:ok, [[^stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
+
+    assert :ok =
+             DB.execute(db, """
+             DROP INDEX wakes_holder_activity;
+             CREATE INDEX wakes_holder_activity ON wakes(sessionKey);
+             """)
+
+    assert {:ok, [[incompatible]]} = DB.query(db, index_sql)
+    assert {:error, %Schema.ShapeError{}} = Schema.install_wake_holder_activity_v1(db)
+    assert {:ok, [[^incompatible]]} = DB.query(db, index_sql)
   end
 
   test "a partial trigger install rolls back, then boot installs it idempotently", %{db: db} do
@@ -74,6 +97,93 @@ defmodule Tightbeam.WakeTriggerStorageTest do
     assert {:ok, ^before} = storage_objects(db)
   end
 
+  test "trigger presence selects all companion fields and preserves inline wakes", %{db: db} do
+    attrs = %{
+      session_key: "storage-recipient",
+      origin: "user:sender",
+      prompt: "Wake",
+      due_at: 20,
+      condition_kind: "inline-fact",
+      condition_scope: "inline-scope"
+    }
+
+    inline = Wakes.schedule(db, Map.put(attrs, :wake_id, "inline"))
+    compact = Wakes.schedule(db, Map.merge(attrs, %{wake_id: "compact", due_at: 30}))
+
+    assert {:ok, [before]} =
+             DB.query(db, "SELECT * FROM wakes WHERE wakeId=?1", [compact.wake_id])
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               INSERT INTO wake_triggers
+                 (wakeId, dueAt, originatingTurnSeq, recognitionAt, recognitionPath,
+                  recognitionEvidence, recognitionTransition)
+               VALUES (?1, 10, 42, 8, 'after-turn', '{"label":"fixture"}', '{"domain":"turn"}')
+               """,
+               [compact.wake_id]
+             )
+
+    assert %{
+             due_at: 10,
+             condition_kind: nil,
+             condition_scope: nil,
+             condition_after_id: nil,
+             originating_turn_seq: 42,
+             recognition_at: 8,
+             recognition_path: "after-turn",
+             recognition_evidence: %{"label" => "fixture"},
+             recognition_transition: %{"domain" => "turn"}
+           } = Wakes.get(db, compact.wake_id)
+
+    assert %{due_at: 20, condition_kind: "inline-fact", condition_scope: "inline-scope"} =
+             Wakes.get(db, inline.wake_id)
+
+    assert [{"compact", 10}, {"inline", 20}] =
+             Enum.map(Wakes.list_pending(db), &{&1.wake_id, &1.due_at})
+
+    assert {:ok, plan} =
+             DB.query(db, "EXPLAIN QUERY PLAN " <> WakeStore.select_sql() <> " WHERE wakeId=?1", [
+               compact.wake_id
+             ])
+
+    assert Enum.any?(plan, &(List.last(&1) =~ "SEARCH trigger_row USING INDEX"))
+
+    assert {:ok, [^before]} =
+             DB.query(db, "SELECT * FROM wakes WHERE wakeId=?1", [compact.wake_id])
+  end
+
+  test "mixed condition candidates preserve cursor, filing order and fallback limit", %{db: db} do
+    :ok =
+      DB.execute(db, """
+      INSERT INTO condition_facts(id,ts,kind,scope,origin)
+        VALUES (1,0,'ready','fixture','user:sender'),(2,0,'ready','fixture','user:sender');
+      INSERT INTO wakes(wakeId,sessionKey,origin,prompt,dueAt,createdAt,conditionKind,conditionAfterId)
+        VALUES ('compact','fixture','user:sender','notice',253402300799000,0,NULL,NULL),
+               ('inline','fixture','user:sender','notice',1,0,'ready',0),
+               ('overridden','fixture','user:sender','notice',1,0,'ready',0);
+      INSERT INTO wake_triggers(wakeId,dueAt,conditionKind,conditionAfterId)
+        VALUES ('compact',1,'ready',1),('overridden',1,NULL,NULL);
+      """)
+
+    assert {:ok,
+            [
+              ["C", "inline", 1, "fixture", _],
+              ["C", "compact", 2, "fixture", _],
+              ["C", "inline", 2, "fixture", _]
+            ]} = DB.query(db, WakeStore.fact_matches_sql("f.id>?1 AND f.id<=?2"), [0, 2])
+
+    assert {:ok, [["compact"], ["inline"]]} =
+             DB.query(db, WakeStore.fact_matches_sql("f.id=?1", :mixed, :wake_ids), [2])
+
+    assert {:ok, [["F", "compact", nil, nil, _], ["F", "inline", nil, nil, _]]} =
+             DB.query(db, WakeStore.fallback_candidates_sql(), [1, 2])
+
+    assert {:ok, [["F", "compact", nil, nil, _]]} =
+             DB.query(db, WakeStore.fallback_candidates_sql(), [1, 1])
+  end
+
   test "a differing CHECK literal refuses the install and rolls back its indexes", %{db: db} do
     assert {:ok, [["table", "wake_triggers", canonical] | _]} = storage_objects(db)
     incompatible = String.replace(canonical, "'dependency'", "'DEPENDENCY'")
@@ -91,6 +201,94 @@ defmodule Tightbeam.WakeTriggerStorageTest do
     assert length(indexes) == 2
     assert :ok = Schema.install_wake_triggers_v1(db)
     assert {:ok, [["table", "wake_triggers", ^canonical] | ^indexes]} = storage_objects(db)
+  end
+
+  test "ready destinations and sources respect effective deadlines and condition gates", %{db: db} do
+    :ok =
+      DB.execute(db, """
+      INSERT INTO wakes(wakeId,sessionKey,origin,prompt,dueAt,createdAt)
+        VALUES ('inline','second','user:sender','notice',2,0),
+               ('compact','first','user:sender','notice',253402300799000,0),
+               ('same-target','first','user:sender','notice',2,0),
+               ('gated','third','user:sender','notice',253402300799000,0),
+               ('future','fourth','user:sender','notice',1,0);
+      INSERT INTO wake_triggers(wakeId,dueAt,conditionKind)
+        VALUES ('compact',1,NULL),('gated',1,'waiting'),('future',3,NULL);
+      """)
+
+    assert {:ok, [["first", nil, 1, nil, nil, nil], ["second", nil, 1, nil, nil, nil]]} =
+             DB.query(db, Wakes.due_prompt_recipients_sql(), [2])
+
+    assert {:ok, ["inline", "compact", "same-target"]} =
+             DB.transaction(db, &WakeStore.ready_source_ids_in_txn(&1, 2, nil))
+
+    assert {:ok, ["compact", "same-target"]} =
+             DB.transaction(db, &WakeStore.ready_source_ids_in_txn(&1, 2, "first"))
+  end
+
+  test "existing compact triggers keep their layout across guarded edits and restore inline",
+       %{db: db} do
+    :ok =
+      DB.execute(db, """
+      INSERT INTO wakes(wakeId,sessionKey,origin,prompt,dueAt,createdAt)
+        VALUES ('compact','fixture','user:sender','notice',253402300799000,0);
+      INSERT INTO wake_triggers(wakeId,dueAt,conditionKind,conditionAfterId)
+        VALUES ('compact',10,'ready',2);
+      """)
+
+    assert {:ok, 1} =
+             DB.transaction(db, fn txn ->
+               NoticeTransition.apply_in_txn(txn, :reschedule_source, [
+                 "compact",
+                 "fixture",
+                 "Revised",
+                 20
+               ])
+
+               Txn.changes(txn)
+             end)
+
+    assert {:ok, 1} =
+             DB.transaction(db, fn txn ->
+               NoticeTransition.apply_in_txn(txn, {:recognize_condition, :staged}, [
+                 "compact",
+                 12,
+                 "condition",
+                 ~s({"fact":3})
+               ])
+
+               Txn.changes(txn)
+             end)
+
+    assert {:ok, [[253_402_300_799_000, nil]]} =
+             DB.query(db, "SELECT dueAt,recognitionEvidence FROM wakes WHERE wakeId='compact'")
+
+    assert %{due_at: 20, fired_at: 12, recognition_evidence: %{"fact" => 3}} =
+             Wakes.get(db, "compact")
+
+    assert {:ok, 0} =
+             DB.transaction(db, fn txn ->
+               NoticeTransition.apply_in_txn(txn, {:recognize_condition, :staged}, [
+                 "compact",
+                 13,
+                 "condition",
+                 ~s({"fact":4})
+               ])
+
+               Txn.changes(txn)
+             end)
+
+    assert %{recognition_evidence: %{"fact" => 3}} = Wakes.get(db, "compact")
+
+    assert {:ok, []} =
+             DB.transaction(db, fn txn ->
+               NoticeTransition.apply_in_txn(txn, :restore_source, ["compact", "restored", 25])
+             end)
+
+    assert %{due_at: 25, condition_kind: "ready", condition_after_id: 2} =
+             Wakes.get(db, "restored")
+
+    assert {:ok, []} = DB.query(db, "SELECT wakeId FROM wake_triggers WHERE wakeId='restored'")
   end
 
   test "fused keywords and non-SQLite whitespace refuse the install", %{db: db} do

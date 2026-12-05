@@ -1,7 +1,7 @@
 defmodule Tightbeam.HolderProd do
   @moduledoc false
 
-  alias Tightbeam.{DB, HolderProdConfig, Wakes}
+  alias Tightbeam.{DB, HolderProdConfig, Wakes, WakeStore, WakeTriggers}
   alias Tightbeam.DB.Txn
 
   @hour_ms 60 * 60 * 1_000
@@ -230,10 +230,7 @@ defmodule Tightbeam.HolderProd do
     SELECT holderKey, MIN(ownSince) AS activitySince FROM own_starts GROUP BY holderKey
   ), holder_wakes AS MATERIALIZED (
     SELECT h.holderKey,
-           (SELECT #{@wake_time} FROM wakes INDEXED BY holder_prod_quiet_wake
-            WHERE sessionKey=h.holderKey AND assignmentId IS NULL AND #{@quiet_wake}
-              AND #{@wake_time}>h.activitySince
-            ORDER BY #{@wake_time} DESC LIMIT 1) AS wakeSince,
+           /* holder_quiet_wake */ AS wakeSince,
            (SELECT t.endedAt FROM turns t
             WHERE t.sessionKey=h.holderKey AND t.startedAt IS NOT NULL
               AND t.endedAt>h.activitySince AND #{@ordinary_turn}
@@ -242,12 +239,13 @@ defmodule Tightbeam.HolderProd do
   ), pending_wakes AS MATERIALIZED (
     SELECT w.sessionKey, w.assignmentId, COUNT(*) AS count, MIN(w.wakeId) AS wakeId
     FROM holders h CROSS JOIN wakes w INDEXED BY holder_prod_pending_wake
+    /* pending_trigger_join */
     WHERE w.sessionKey=h.holderKey AND #{@pending_prompt} /* pending_assignment_filter */
-      AND NOT #{@work_item_only_wait}
+      AND NOT /* work_item_only_wait */
       AND (w.creatorSessionKey=h.holderKey OR
            (w.assignmentId IS NOT NULL AND
-             (w.firedAt IS NOT NULL OR w.recognitionAt IS NOT NULL OR
-              (w.waitMode IS NULL AND w.conditionKind IS NULL AND w.dueAt<=?3))))
+             (w.firedAt IS NOT NULL OR /* recognition_at */ IS NOT NULL OR
+              (/* wait_mode */ IS NULL AND /* condition_kind */ IS NULL AND /* due_at */<=?3))))
     GROUP BY w.sessionKey, w.assignmentId
   ), quiet_starts AS MATERIALIZED (
     SELECT a.*,
@@ -262,10 +260,7 @@ defmodule Tightbeam.HolderProd do
                          AND t.startedAt IS NULL AND t.endedAt>a.ownSince AND #{@ordinary_turn}
                        ORDER BY t.endedAt DESC LIMIT 1), 0),
              COALESCE(h.wakeSince, 0),
-             COALESCE((SELECT #{@wake_time} FROM wakes INDEXED BY holder_prod_quiet_wake
-                       WHERE sessionKey=a.holderKey AND assignmentId=a.id AND #{@quiet_wake}
-                         AND #{@wake_time}>a.ownSince
-                       ORDER BY #{@wake_time} DESC LIMIT 1), 0)
+             COALESCE(/* assignment_quiet_wake */, 0)
            ) AS quietSince
     FROM own_starts a
     JOIN holder_wakes h ON h.holderKey=a.holderKey
@@ -600,15 +595,84 @@ defmodule Tightbeam.HolderProd do
     end
   end
 
-  @single_candidate @candidates
-                    |> String.replace("/* assignment_filter */", "AND a.id=?1")
-                    |> String.replace(
-                      "/* pending_assignment_filter */",
-                      "AND (w.assignmentId=?1 OR w.assignmentId IS NULL)"
-                    )
+  defp candidate_sql(layout, assignment_id) do
+    trigger = if layout == :mixed, do: "t"
+    pending_join = if trigger, do: "LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId", else: ""
+
+    query =
+      @candidates
+      |> String.replace("/* pending_trigger_join */", pending_join)
+      |> String.replace(
+        "/* work_item_only_wait */",
+        trigger_predicate(@work_item_only_wait, trigger)
+      )
+      |> String.replace(
+        "/* recognition_at */",
+        WakeTriggers.field_sql("w", trigger, "recognitionAt")
+      )
+      |> String.replace("/* wait_mode */", WakeTriggers.field_sql("w", trigger, "waitMode"))
+      |> String.replace(
+        "/* condition_kind */",
+        WakeTriggers.field_sql("w", trigger, "conditionKind")
+      )
+      |> String.replace("/* due_at */", WakeTriggers.field_sql("w", trigger, "dueAt"))
+      |> String.replace(
+        "/* holder_quiet_wake */",
+        quiet_wake_sql(
+          layout,
+          "w.sessionKey=h.holderKey AND w.assignmentId IS NULL",
+          "h.activitySince"
+        )
+      )
+      |> String.replace(
+        "/* assignment_quiet_wake */",
+        quiet_wake_sql(
+          layout,
+          "w.assignmentId=a.id AND w.sessionKey=a.holderKey",
+          "a.ownSince"
+        )
+      )
+
+    if is_nil(assignment_id) do
+      query
+    else
+      query
+      |> String.replace("/* assignment_filter */", "AND a.id=?1")
+      |> String.replace(
+        "/* pending_assignment_filter */",
+        "AND (w.assignmentId=?1 OR w.assignmentId IS NULL)"
+      )
+    end
+  end
+
+  @doc false
+  def quiet_wake_sql(:inline, scope, after_at) do
+    """
+    (SELECT #{@wake_time} FROM wakes w INDEXED BY holder_prod_quiet_wake
+     WHERE #{scope} AND #{@quiet_wake} AND #{@wake_time}>#{after_at}
+     ORDER BY #{@wake_time} DESC LIMIT 1)
+    """
+  end
+
+  def quiet_wake_sql(:mixed, scope, after_at) do
+    """
+    (SELECT #{@wake_time} FROM wakes w INDEXED BY wakes_holder_activity
+     LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
+     WHERE #{scope} AND #{trigger_predicate(@quiet_wake, "t")} AND #{@wake_time}>#{after_at}
+     ORDER BY #{@wake_time} DESC LIMIT 1)
+    """
+  end
+
+  defp trigger_predicate(sql, nil), do: sql
+
+  defp trigger_predicate(sql, trigger) do
+    Regex.replace(~r/\b(?:waitMode|conditionKind|dueAt)\b/, sql, fn column ->
+      WakeTriggers.field_sql("w", trigger, column)
+    end)
+  end
 
   defp candidates(txn, assignment_id, at, report_only) do
-    query = if is_nil(assignment_id), do: @candidates, else: @single_candidate
+    query = candidate_sql(WakeStore.trigger_layout_in_txn(txn), assignment_id)
 
     txn
     |> Txn.q(query, [

@@ -10,7 +10,8 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
     Id,
     Org,
     Placement,
-    Wakes
+    Wakes,
+    WakeTriggers
   }
 
   alias Tightbeam.DB.Txn
@@ -743,6 +744,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
 
   defp urgent_work(txn, owner, held) do
     keys = JSON.encode!(Enum.map(held, & &1.key))
+    due_at = WakeTriggers.field_sql("w", "trigger_row", "dueAt")
 
     work =
       Txn.q(
@@ -750,13 +752,15 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         """
         WITH held_sessions AS (SELECT value AS sessionKey FROM json_each(?1)),
         sources AS (
-          SELECT w.wakeId,w.assignmentId,w.work_item_id,w.dueAt,w.createdAt,w.ownerUserId,NULL AS requestRef
+          SELECT w.wakeId,w.assignmentId,w.work_item_id,#{due_at} AS dueAt,w.createdAt,w.ownerUserId,NULL AS requestRef
           FROM wakes w JOIN held_sessions h ON h.sessionKey=w.sessionKey
+          LEFT JOIN wake_triggers trigger_row ON trigger_row.wakeId=w.wakeId
           WHERE w.state='pending' AND w.consumer='prompt'
           UNION
-          SELECT w.wakeId,COALESCE(w.assignmentId,t.assignmentId),w.work_item_id,w.dueAt,w.createdAt,w.ownerUserId,t.requestRef
+          SELECT w.wakeId,COALESCE(w.assignmentId,t.assignmentId),w.work_item_id,#{due_at},w.createdAt,w.ownerUserId,t.requestRef
           FROM held_sessions h JOIN turns t ON t.sessionKey=h.sessionKey AND t.status='queued'
           JOIN wakes w ON w.deliveredTurnSeq=t.seq OR w.wakeId=t.wakeId
+          LEFT JOIN wake_triggers trigger_row ON trigger_row.wakeId=w.wakeId
         )
         SELECT item.title, MIN(COALESCE(d.deadlineAt,CASE WHEN s.dueAt>s.createdAt THEN s.dueAt END))
         FROM sources s

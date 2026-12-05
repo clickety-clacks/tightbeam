@@ -7,7 +7,8 @@ defmodule Tightbeam.RowReactions.Snapshot do
     HarnessProcess,
     Org,
     SessionReparent,
-    Wakes
+    Wakes,
+    WakeStore
   }
 
   alias Tightbeam.DB.Txn
@@ -486,11 +487,11 @@ defmodule Tightbeam.RowReactions.Snapshot do
     Txn.q(
       txn,
       """
-      SELECT sessionKey,ownerUserId FROM wakes
-      WHERE conditionKind='escalation-ruled' AND conditionScope=?1
-        AND state IN ('pending','fired','canceled')
-        AND origin='process:tightbeam' AND sessionKey IS NOT NULL
-      ORDER BY rowid
+      WITH candidates AS (#{WakeStore.condition_candidates_sql("'escalation-ruled'", "?1")})
+      SELECT wakes.sessionKey,wakes.ownerUserId FROM candidates
+      JOIN wakes ON wakes.wakeId=candidates.wakeId
+      WHERE wakes.origin='process:tightbeam' AND wakes.sessionKey IS NOT NULL
+      ORDER BY candidates.rid
       """,
       [id]
     )
