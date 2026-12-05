@@ -8615,24 +8615,30 @@ defmodule Tightbeam.Wakes do
     end
   end
 
+  @doc false
+  # The due candidates are the outer loop. Without the unary plus the planner
+  # can drive the pass from `deliveredTurnSeq IS NULL` through
+  # wakes_delivered_turn instead, reading every wake ever left undelivered
+  # (hundreds of thousands of rows) on the database owner each pass.
+  def miss_candidates_sql do
+    due_at = WakeTriggers.field_sql("wakes", "trigger_row", "dueAt")
+
+    WakeStore.select_sql() <>
+      """
+      WHERE wakes.wakeId IN (#{WakeStore.due_candidate_ids_sql()})
+        AND #{due_at}<?1 AND consumer='prompt'
+        AND #{prompt_eligibility_sql("trigger_row")}
+        AND +deliveredTurnSeq IS NULL
+      ORDER BY dueAt,wakes.rowid
+      """
+  end
+
   defp detect_misses(state) do
     at = now()
-    due_at = WakeTriggers.field_sql("wakes", "trigger_row", "dueAt")
 
     candidates =
       transaction!(state.db, fn txn ->
-        Txn.q(
-          txn,
-          WakeStore.select_sql() <>
-            """
-            WHERE wakes.wakeId IN (#{WakeStore.due_candidate_ids_sql()})
-              AND #{due_at}<?1 AND consumer='prompt'
-              AND #{prompt_eligibility_sql("trigger_row")}
-              AND deliveredTurnSeq IS NULL
-            ORDER BY dueAt,wakes.rowid
-            """,
-          [at - @miss_lateness_ms]
-        )
+        Txn.q(txn, miss_candidates_sql(), [at - @miss_lateness_ms])
         |> Enum.flat_map(fn row ->
           try do
             wake = WakeStore.decode(row)
