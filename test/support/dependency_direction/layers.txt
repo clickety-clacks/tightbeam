@@ -16,6 +16,7 @@ kernel Tightbeam.Schema
 kernel Tightbeam.Schema.RouteIdentifiers
 kernel Tightbeam.SessionStore
 kernel Tightbeam.WakeMessages
+kernel Tightbeam.WakeTriggers
 core Tightbeam
 core Tightbeam.AttachmentDelivery
 core Tightbeam.BuildStamp
