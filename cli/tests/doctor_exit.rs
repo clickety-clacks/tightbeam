@@ -17,7 +17,7 @@ fn test_root(subject: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("tightbeam-doctor-{subject}-{unique}"))
 }
 
-fn bank_captured_hollow_anthropic(base_dir: &std::path::Path) {
+fn bank_synthetic_anthropic(base_dir: &std::path::Path) {
     let store = base_dir.join("auth").join("claude");
     fs::create_dir_all(store.join(".tightbeam")).unwrap();
     fs::write(
@@ -30,8 +30,7 @@ fn bank_captured_hollow_anthropic(base_dir: &std::path::Path) {
         .unwrap(),
     )
     .unwrap();
-    // Captured from the real hollow Claude credential that caused the incident. Keep the
-    // surrounding vendor fields so this exercises the banked response shape, not a toy object.
+    // Even an unusable vendor record remains opaque to doctor.
     let captured = serde_json::json!({
         "claudeAiOauth": {
             "accessToken": "",
@@ -81,7 +80,7 @@ fn doctor_exits_nonzero_when_no_registered_harness_cli_is_runnable() {
 }
 
 #[test]
-fn doctor_reports_banked_oauth_corruption_after_ps_failure() {
+fn doctor_reports_claude_managed_login_after_ps_failure() {
     let root = test_root("corrupt");
     let path = root.join("path");
     let base_dir = root.join("org");
@@ -90,7 +89,7 @@ fn doctor_reports_banked_oauth_corruption_after_ps_failure() {
     executable(&path.join("codex"), "#!/bin/sh\nexit 0\n");
     executable(&path.join("uname"), "#!/bin/sh\nprintf 'test-host\\n'\n");
     executable(&path.join("ps"), "#!/bin/sh\nexit 1\n");
-    bank_captured_hollow_anthropic(&base_dir);
+    bank_synthetic_anthropic(&base_dir);
 
     let output = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
         .args(["doctor", "--json", "--base-dir", base_dir.to_str().unwrap()])
@@ -98,22 +97,14 @@ fn doctor_reports_banked_oauth_corruption_after_ps_failure() {
         .output()
         .unwrap();
 
-    assert!(
-        !output.status.success(),
-        "a corrupt credential passed doctor"
-    );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         report["credential_health"]["anthropic"]["status"],
-        "corrupt"
+        "managed_by_harness"
     );
     assert_eq!(
         report["credential_health"]["anthropic"]["corrupt_fields"],
-        serde_json::json!([
-            "claudeAiOauth.accessToken",
-            "claudeAiOauth.refreshToken",
-            "claudeAiOauth.expiresAt"
-        ])
+        serde_json::json!([])
     );
     if cfg!(target_os = "macos") {
         let notes = report["epistemics"]["notes"].as_array().unwrap();
@@ -125,7 +116,6 @@ fn doctor_reports_banked_oauth_corruption_after_ps_failure() {
         );
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("banked OAuth credential for anthropic is CORRUPT"));
     assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST-NOT-LEAK"));
     assert!(!stderr.contains("MUST-NOT-LEAK"));
 
@@ -145,7 +135,7 @@ fn doctor_reports_ps_enumeration_timeout_as_structured_data_and_fails() {
     // Never answers within the probe's enumeration budget, however fast the host is.
     // `exec` makes the probe's kill reach the sleeping process itself.
     executable(&path.join("ps"), "#!/bin/sh\nexec /bin/sleep 30\n");
-    bank_captured_hollow_anthropic(&base_dir);
+    bank_synthetic_anthropic(&base_dir);
 
     let output = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
         .args(["doctor", "--json", "--base-dir", base_dir.to_str().unwrap()])
@@ -158,7 +148,7 @@ fn doctor_reports_ps_enumeration_timeout_as_structured_data_and_fails() {
         .unwrap_or_else(|error| panic!("doctor printed no report ({error}): {output:?}"));
     assert_eq!(
         report["credential_health"]["anthropic"]["status"],
-        "corrupt"
+        "managed_by_harness"
     );
     let notes = report["epistemics"]["notes"].as_array().unwrap();
     assert!(
@@ -167,10 +157,8 @@ fn doctor_reports_ps_enumeration_timeout_as_structured_data_and_fails() {
             .any(|note| note == "probe: ps enumeration timed out"),
         "notes: {notes:?}"
     );
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("banked OAuth credential for anthropic is CORRUPT")
-    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("MUST-NOT-LEAK"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("MUST-NOT-LEAK"));
 
     fs::remove_dir_all(root).unwrap();
 }

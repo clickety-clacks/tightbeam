@@ -1,6 +1,8 @@
 defmodule Tightbeam.AdapterCoordinatorTest do
   use Tightbeam.TestCase, async: false
 
+  alias Tightbeam.Acp.Adapter
+
   alias Tightbeam.{
     AdapterCoordinator,
     CommandEdge,
@@ -86,10 +88,139 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     %{db: db, sup: sup, test_dir: test_dir}
   end
 
+  for {provider, harness} <- [anthropic: :claude, openai: :codex] do
+    test "#{provider} banked credential verification does not self-fence on a running adapter",
+         ctx do
+      host = Tightbeam.Placement.local_host_name()
+      key = {unquote(harness), "shared", host}
+      path = Path.join(ctx.test_dir, "verify-live.js")
+      File.write!(path, @fake)
+
+      coordinator =
+        start_supervised!(
+          {AdapterCoordinator,
+           db: ctx.db,
+           adapter_sup: ctx.sup,
+           name: :credential_verify_live,
+           adapter_context: fn _ -> [credential_kind: :subscription] end,
+           adapter_opts: fn _, _ ->
+             [
+               harness: unquote(harness),
+               cmd: [System.find_executable("node"), path],
+               home: ctx.test_dir,
+               cwd: ctx.test_dir,
+               process_identity_dir: ctx.test_dir,
+               process_helper: @process_helper
+             ]
+           end}
+        )
+
+      assert {:ok, pid, generation} = AdapterCoordinator.adapter_for(coordinator, key)
+      assert HarnessProcess.fenced?(ctx.db, key)
+
+      config = %{
+        base_dir: ctx.test_dir,
+        db: ctx.db,
+        account_credential_transport: fn _, _ -> {:ok, %{status: 200}} end
+      }
+
+      assert :ok =
+               Tightbeam.Credentials.verify_banked_credential(
+                 config,
+                 unquote(provider),
+                 host,
+                 :subscription
+               )
+
+      assert Process.alive?(pid)
+      assert {:ok, ^pid, ^generation} = AdapterCoordinator.adapter_for(coordinator, key)
+      assert length(HarnessProcess.list(ctx.db)) == 1
+    end
+  end
+
   test "all public checkout APIs wait for the live adapter instead of expiring" do
     source = File.read!("lib/tightbeam/adapter_coordinator.ex")
     assert source =~ "@adapter_readiness_timeout :infinity"
     assert length(Regex.scan(~r/GenServer\.call\([^\n]+:infinity\)/, source)) >= 3
+  end
+
+  test "a route park interrupts an in-flight prompt and closes every account adapter", ctx do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(ctx.db)
+    :ok = HarnessProcess.ensure_route_park_schema(ctx.db)
+    path = Path.join(ctx.test_dir, "fake-acp.js")
+
+    File.write!(
+      path,
+      @fake <>
+        ~S"""
+        const fs = require("node:fs");
+        const path = require("node:path");
+        rl.on("line", (line) => {
+          const m = JSON.parse(line);
+          if (m.method === "session/new") send({ id: m.id, result: { sessionId: "parked" } });
+          if (m.method === "session/set_mode") send({ id: m.id, result: {} });
+          if (m.method === "session/prompt") {
+            fs.writeFileSync(path.join(__dirname, "prompt-received"), "received");
+          }
+        });
+        """
+    )
+
+    coordinator =
+      start_supervised!(
+        {AdapterCoordinator,
+         adapter_sup: ctx.sup,
+         adapter_context: fn _ -> [] end,
+         adapter_opts: fn _, _ ->
+           [
+             harness: :claude,
+             cmd: [System.find_executable("node"), path],
+             home: ctx.test_dir,
+             cwd: ctx.test_dir,
+             process_identity_dir: ctx.test_dir,
+             process_helper: @process_helper
+           ]
+         end,
+         db: ctx.db,
+         name: AdapterCoordinator}
+      )
+
+    shared = {:claude, "shared", "route-fixture"}
+    other = {:claude, "acct_fixture", "route-fixture"}
+    elsewhere = {:claude, "shared", "different-fixture"}
+    assert {:ok, first, _} = AdapterCoordinator.adapter_for(coordinator, shared)
+    assert {:ok, second, _} = AdapterCoordinator.adapter_for(coordinator, other)
+    assert {:ok, separate, _} = AdapterCoordinator.adapter_for(coordinator, elsewhere)
+    assert Enum.count(HarnessProcess.list(ctx.db), &is_nil(&1.resolved_at)) == 3
+
+    assert {:ok, sid} = Adapter.new_session(first, nil, ctx.test_dir, [], "")
+
+    prompt =
+      Task.async(fn ->
+        Adapter.prompt(first, sid, "wait for the route park", timeout: :infinity)
+      end)
+
+    assert wait_until(fn -> File.exists?(Path.join(ctx.test_dir, "prompt-received")) end, 1_000)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, &HarnessProcess.begin_route_park_in_txn(&1, shared))
+
+    assert {:error, _reason} = Task.await(prompt)
+    assert eventually(fn -> not Process.alive?(first) and not Process.alive?(second) end)
+
+    assert eventually(fn ->
+             HarnessProcess.unresolved_route_keys(ctx.db, :claude, "route-fixture") == []
+           end)
+
+    assert Process.alive?(separate)
+
+    assert {:error, {:park_fenced, "claude:shared@route-fixture"}} =
+             AdapterCoordinator.adapter_for(coordinator, other)
+
+    assert {:ok, []} = HarnessProcess.reconcile_failed_parks(ctx.db)
+
+    assert {:ok, [["claude:shared@route-fixture"]]} =
+             DB.query(ctx.db, "SELECT adapterKey FROM harness_park_fences")
   end
 
   test "credential writer contention defers readiness without changing adapter health", ctx do

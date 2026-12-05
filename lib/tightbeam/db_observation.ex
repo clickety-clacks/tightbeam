@@ -342,6 +342,9 @@ defmodule Tightbeam.DBObservation do
   def audit_active?, do: is_map(get_in(Process.get(@key, %{}), [:dispatch_audit]))
 
   @doc false
+  def envelope, do: get_in(Process.get(@key, %{}), [:envelope])
+
+  @doc false
   # Remembers the id of the audit row a handler wrote in its own transaction,
   # so the dispatcher completes that row instead of writing a second one.
   def audit_recorded(verb, event_id) do
@@ -387,6 +390,9 @@ defmodule Tightbeam.DBObservation do
     Process.put(@key, %{
       dispatch_audit: Map.get(envelope, :dispatch_audit),
       dispatch_audited: false,
+      envelope: envelope,
+      sql_count: 0,
+      top_sql: [],
       sql: 0,
       sql_observed: false,
       callback: 0,
@@ -447,7 +453,18 @@ defmodule Tightbeam.DBObservation do
   # The full exception and stack stay only in this call's ephemeral state.
   # Matching the observed raise, not an arbitrary exception message, lets
   # Txn.exec retain its public MatchError while reporting the real SQLite class.
-  def sqlite(fun) do
+  # Only a digest leaves this seam. Neither SQL text nor bind values are retained.
+  # Whitespace normalization makes formatting-only edits keep the same label.
+  @doc false
+  def statement_id(sql) do
+    normalized = sql |> String.replace(~r/\s+/, " ") |> String.trim()
+
+    "sql_" <>
+      (:crypto.hash(:sha256, normalized) |> binary_part(0, 8) |> Base.encode16(case: :lower))
+  end
+
+  def sqlite(sql, fun) do
+    identity = if Process.get(@key), do: statement_id(sql)
     started = System.monotonic_time()
 
     try do
@@ -469,9 +486,22 @@ defmodule Tightbeam.DBObservation do
       duration = System.monotonic_time() - started
 
       update(fn state ->
+        span = %{
+          statement_id: identity,
+          duration_ms: ms(duration),
+          in_callback: state.in_callback
+        }
+
+        emit(state.envelope, Map.merge(span, %{event: "db_sql_completed"}))
+
+        # Compare native durations so sub-millisecond statements sort correctly.
+        top = Enum.take(Enum.sort_by([{duration, span} | state.top_sql], &elem(&1, 0), :desc), 5)
+
         %{
           state
-          | sql: state.sql + duration,
+          | sql_count: state.sql_count + 1,
+            top_sql: top,
+            sql: state.sql + duration,
             sql_observed: true,
             callback_sql_observed: state.callback_sql_observed or state.in_callback,
             callback_sql: state.callback_sql + if(state.in_callback, do: duration, else: 0)
@@ -566,6 +596,17 @@ defmodule Tightbeam.DBObservation do
       sqlite_busy_budget_ms: if(state.sql_observed, do: state.sqlite_budget),
       result_class: class
     }
+
+    timing =
+      if envelope.operation == "db.transaction" and
+           timing.total_ms - timing.queue_ms >= 1_000 do
+        Map.merge(timing, %{
+          sql_count: state.sql_count,
+          top_sql: Enum.map(state.top_sql, &elem(&1, 1))
+        })
+      else
+        timing
+      end
 
     emit(envelope, Map.merge(timing, %{event: "db_server_completed", cause: cause(class)}))
     timing

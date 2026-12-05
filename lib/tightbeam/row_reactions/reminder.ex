@@ -46,11 +46,11 @@ defmodule Tightbeam.RowReactions.Reminder do
   # Facts a reminder may name, by the kind of work its event concerns. A fact
   # `x.y` is read from the event's snapshot at `facts.x.y`, both when the event
   # is admitted and again just before each notice is delivered.
-  @work_item_facts ~w(work_item.title work_item.state work_item.artifact_titles work_item.artifact_kinds)
-  @assignment_facts ~w(assignment.effect_kind assignment.is_review assignment.notes assignment.verdicts) ++
-                      @work_item_facts
-  @list_facts ~w(assignment.notes assignment.verdicts work_item.artifact_titles work_item.artifact_kinds)
-  @people_facts ~w(holder opener delivery_owner)
+  # Derived from the rule-fact catalog's reminder family (priv/rule_facts.json).
+  @work_item_facts Tightbeam.RuleFactCatalog.reminder_facts("work_item")
+  @assignment_facts Tightbeam.RuleFactCatalog.reminder_facts("assignment")
+  @list_facts Tightbeam.RuleFactCatalog.reminder_tagged("list")
+  @people_facts Tightbeam.RuleFactCatalog.reminder_tagged("people")
 
   @targets %{
     assignment: ~w(holder opener delivery_owner anchor),

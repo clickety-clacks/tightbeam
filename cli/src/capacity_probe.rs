@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+mod claude_renewal;
 #[cfg(test)]
 mod native;
 
@@ -20,6 +21,12 @@ const CLAUDE_BETA: &str = "oauth-2025-04-20";
 type ProbeResult = Result<Value, Value>;
 
 pub(crate) fn probe(args: &[String]) -> Result<i32, String> {
+    if let [mode, home, binary] = args {
+        if mode == "--renew-claude" {
+            return claude_renewal::run(home.as_ref(), binary.as_ref());
+        }
+    }
+
     let [provider, path] = args else {
         return Err("usage: tightbeam capacity-probe <provider> <credential-path>".to_owned());
     };
@@ -865,8 +872,7 @@ mod tests {
                 write!(stream, "HTTP/1.1 {response}").unwrap();
             }
         });
-        let dir =
-            std::env::temp_dir().join(format!("claude-capacity-read-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("claude-capacity-read-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join(".credentials.json");
         let mut credentials = json!({"claudeAiOauth":{

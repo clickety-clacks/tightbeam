@@ -33,6 +33,37 @@ defmodule Tightbeam.HolderProdTest do
   @quiet 30 * 60 * 1_000
   @assignment "asg_fixture"
 
+  test "mixed trigger layout does not change agent suppression or quiet activity", ctx do
+    assert %{quietSince: original} = HolderProd.evidence(ctx.db, @assignment, "holder")
+    at = System.system_time(:millisecond)
+
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO wakes(wakeId,sessionKey,creatorSessionKey,origin,assignmentId,prompt,dueAt,createdAt)
+      VALUES ('mixed-agent-wait','other','holder','session:holder',?1,'Waiting',?2,?3)
+      """,
+      [@assignment, at + @quiet, at]
+    )
+
+    sql!(ctx.db, "INSERT INTO wake_triggers(wakeId,dueAt) VALUES ('mixed-agent-wait',?1)", [
+      at + 2 * @quiet
+    ])
+
+    refute HolderProd.evidence(ctx.db, @assignment, "holder")
+
+    sql!(ctx.db, "UPDATE wakes SET state='fired',firedAt=?1 WHERE wakeId='mixed-agent-wait'", [at])
+
+    assert %{quietSince: ^at} = HolderProd.evidence(ctx.db, @assignment, "holder")
+    assert at >= original
+
+    sql!(ctx.db, "UPDATE wake_triggers SET dueAt=?1 WHERE wakeId='mixed-agent-wait'", [
+      at + 3 * @quiet
+    ])
+
+    assert %{quietSince: ^at} = HolderProd.evidence(ctx.db, @assignment, "holder")
+  end
+
   defmodule LaneStub do
     use GenServer
 

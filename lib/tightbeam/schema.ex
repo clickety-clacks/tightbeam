@@ -2761,13 +2761,17 @@ defmodule Tightbeam.Schema do
   ]
   @holder_prod_upgrade_phase :holder_prod_agent_pending_storage
   @recognition_upgrade_phase :recognition_data_format
+  @harklight_briefing_upgrade_phase :harklight_briefing_storage
   @command_execution_upgrade_phase :command_execution_storage
   @harness_process_upgrade_phase :harness_process_storage
+  @wake_storage_upgrade_phase :wake_storage
   @upgrade_registry Tightbeam.Schema.UpgradeRegistry.assemble!(@legacy_upgrade_edges, [
                       @recognition_upgrade_phase,
                       @holder_prod_upgrade_phase,
+                      @harklight_briefing_upgrade_phase,
                       @command_execution_upgrade_phase,
-                      @harness_process_upgrade_phase
+                      @harness_process_upgrade_phase,
+                      @wake_storage_upgrade_phase
                     ])
 
   @doc false
@@ -2945,6 +2949,50 @@ defmodule Tightbeam.Schema do
     )
   end
 
+  @doc false
+  def apply_binding_key_upgrade(db) do
+    marker = "harklight-briefing-binding-key/v1"
+
+    case DB.migration_transaction(db, :harklight_briefing_binding_key, [], [], fn txn ->
+           case Txn.q(
+                  txn,
+                  "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1",
+                  [marker]
+                ) do
+             [[1]] ->
+               :ok
+
+             [] ->
+               :ok =
+                 Txn.exec(
+                   txn,
+                   "ALTER TABLE harklight_decision_briefings ADD COLUMN bindingKey TEXT NOT NULL DEFAULT 'legacy'"
+                 )
+
+               :ok =
+                 Txn.exec(txn, """
+                 CREATE UNIQUE INDEX harklight_decision_briefings_binding
+                   ON harklight_decision_briefings(requestId,bindingKey)
+                 """)
+
+               Txn.q(
+                 txn,
+                 """
+                 INSERT INTO supervision_liveness_migrations
+                   (migrationId,appliedAt,affectedRows,cause,principal)
+                 VALUES(?1,?2,0,'release_upgrade','process:tightbeam')
+                 """,
+                 [marker, System.system_time(:millisecond)]
+               )
+
+               :ok
+           end
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> raise error
+    end
+  end
+
   defp ensure_harness_process_storage(db) do
     run_storage_steps(db, @harness_process_upgrade_phase, __MODULE__)
   end
@@ -2965,6 +3013,172 @@ defmodule Tightbeam.Schema do
       {:error, error} ->
         {:error, error}
     end
+  end
+
+  @wake_message_objects [
+    {"table", "wake_messages",
+     """
+     CREATE TABLE IF NOT EXISTS wake_messages (
+       messageId INTEGER PRIMARY KEY,
+       prompt TEXT NOT NULL
+     );
+     """},
+    {"table", "wake_message_links",
+     """
+     CREATE TABLE IF NOT EXISTS wake_message_links (
+       wakeId TEXT NOT NULL PRIMARY KEY REFERENCES wakes(wakeId) ON DELETE CASCADE,
+       messageId INTEGER NOT NULL REFERENCES wake_messages(messageId)
+     );
+     """},
+    {"index", "wake_message_links_message",
+     """
+     CREATE INDEX IF NOT EXISTS wake_message_links_message
+       ON wake_message_links (messageId);
+     """}
+  ]
+
+  @wake_trigger_objects [
+    {"table", "wake_triggers",
+     """
+     CREATE TABLE IF NOT EXISTS wake_triggers (
+       wakeId TEXT NOT NULL PRIMARY KEY REFERENCES wakes(wakeId) ON DELETE CASCADE,
+       dueAt INTEGER NOT NULL,
+       conditionKind TEXT, conditionScope TEXT, conditionAfterId INTEGER,
+       waitMode TEXT CHECK (waitMode IN ('dependency','after-turn')),
+       predicate TEXT,
+       resolverKind TEXT CHECK (resolverKind IN ('assignment','decision_request')),
+       resolverId TEXT, resolverHolder TEXT, resolverAddressee TEXT,
+       originatingTurnSeq INTEGER,
+       recognitionAt INTEGER,
+       recognitionPath TEXT CHECK (recognitionPath IN ('success','reconsideration','fallback','after-turn')),
+       recognitionReason TEXT CHECK (recognitionReason IN ('resolver-terminal','verification-challenged','verification-terminal')),
+       recognitionEvidence TEXT, recognitionDisposition TEXT, recognitionTransition TEXT
+     );
+     """},
+    {"index", "wake_triggers_due",
+     """
+     CREATE INDEX IF NOT EXISTS wake_triggers_due
+       ON wake_triggers(dueAt, wakeId) WHERE dueAt < 253402300799000;
+     """},
+    {"index", "wake_triggers_condition",
+     """
+     CREATE INDEX IF NOT EXISTS wake_triggers_condition
+       ON wake_triggers(conditionKind, conditionScope, conditionAfterId, wakeId)
+       WHERE conditionKind IS NOT NULL;
+     """}
+  ]
+
+  @doc false
+  def install_wake_triggers_v1(db), do: install_wake_storage_objects(db, @wake_trigger_objects)
+
+  @doc false
+  def install_wake_messages_v1(db), do: install_wake_storage_objects(db, @wake_message_objects)
+
+  @wake_holder_activity_sql """
+  CREATE INDEX IF NOT EXISTS wakes_holder_activity
+    ON wakes(sessionKey, assignmentId,
+             MAX(createdAt, COALESCE(firedAt,0), COALESCE(canceledAt,0)) DESC)
+    WHERE state IN ('fired','canceled') AND consumer='prompt' AND digest=0;
+  """
+  @wake_holder_activity_retired "wake-holder-activity-retired/v1"
+
+  # Keep the historical transition but never build its now-unused index.
+  # A predecessor binary still recreates it on rollback; validate and remove
+  # that exact index again on the next forward boot.
+  @doc false
+  def install_wake_holder_activity_v1(db) do
+    case DB.transaction(db, &verify_wake_holder_activity_in_txn/1) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  defp verify_wake_holder_activity_in_txn(txn) do
+    case Txn.q(txn, "SELECT sql FROM sqlite_schema WHERE name='wakes_holder_activity'") do
+      [] ->
+        :ok
+
+      [[actual]] ->
+        unless normalize_wake_storage_sql(actual) ==
+                 normalize_wake_storage_sql(@wake_holder_activity_sql),
+               do: incompatible_wake_storage_object!("wakes_holder_activity")
+    end
+
+    :ok
+  end
+
+  @doc false
+  def retire_wake_holder_activity_v1(db) do
+    case DB.transaction(db, fn txn ->
+           :ok = verify_wake_holder_activity_in_txn(txn)
+           :ok = Txn.exec(txn, "DROP INDEX IF EXISTS wakes_holder_activity")
+
+           if Txn.q(txn, "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1", [
+                @wake_holder_activity_retired
+              ]) == [] do
+             Txn.q(
+               txn,
+               """
+               INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal)
+               VALUES(?1,?2,0,'release_upgrade','process:tightbeam')
+               """,
+               [@wake_holder_activity_retired, System.system_time(:millisecond)]
+             )
+           end
+
+           :ok
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  defp install_wake_storage_objects(db, objects) do
+    case DB.transaction(db, fn txn ->
+           ddl = Enum.map_join(objects, fn {_type, _name, sql} -> sql end)
+           :ok = Txn.exec(txn, ddl)
+
+           Enum.each(objects, fn {type, name, expected} ->
+             case Txn.q(txn, "SELECT sql FROM sqlite_schema WHERE type=?1 AND name=?2", [
+                    type,
+                    name
+                  ]) do
+               [[actual]] when is_binary(actual) ->
+                 unless normalize_wake_storage_sql(actual) == normalize_wake_storage_sql(expected),
+                   do: incompatible_wake_storage_object!(name)
+
+               _ ->
+                 incompatible_wake_storage_object!(name)
+             end
+           end)
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  defp normalize_wake_storage_sql(sql) do
+    # Keep token boundaries and quoted bytes, skipping only SQLite's ASCII
+    # whitespace. Stored CREATE statements omit IF NOT EXISTS and the final ;.
+    tokens =
+      ~r/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[A-Za-z0-9_$\x80-\xFF]+|<=|>=|<>|!=|==|[^ \t\n\f\r]/
+      |> Regex.scan(sql, capture: :first)
+      |> Enum.map(fn [token] ->
+        if String.starts_with?(token, ["'", "\"", "`", "["]),
+          do: token,
+          else: String.downcase(token, :ascii)
+      end)
+
+    tokens = if List.last(tokens) == ";", do: List.delete_at(tokens, -1), else: tokens
+
+    case tokens do
+      ["create", object, "if", "not", "exists" | rest] -> ["create", object | rest]
+      _ -> tokens
+    end
+  end
+
+  defp incompatible_wake_storage_object!(name) do
+    raise ShapeError, message: "incompatible_wake_storage: unexpected definition of #{name}"
   end
 
   defp run_storage_steps(db, phase, owner) do
@@ -3044,13 +3258,43 @@ defmodule Tightbeam.Schema do
     end)
   end
 
-  @spec ensure_all(DB.server()) :: :ok
-  def ensure_all(db) do
+  defp ensure_account_selection_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS account_turn_limit_attempts (
+      failedTurnSeq INTEGER PRIMARY KEY REFERENCES turns(seq),
+      standingId TEXT NOT NULL,
+      redeliveryTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
+    );
+    CREATE TABLE IF NOT EXISTS account_recovery_due (
+      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+      requestedAt INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS account_fence_probe_runs (
+      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+      token TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS account_login_failures (
+      failureId TEXT PRIMARY KEY,
+      accountId TEXT NOT NULL REFERENCES provider_accounts(id),
+      signedInAt INTEGER,
+      observedAt INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS account_reset_trials (
+      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+      firstTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
+    );
+    """)
+  end
+
+  @spec ensure_all(DB.server(), keyword()) :: :ok
+  def ensure_all(db, opts \\ []) do
     # All delegates receive this boot-only context, including queries, module
     # DDL, later migrations and final marker publication. Runtime handles and
     # SQLite busy_timeout are unaffected.
     db = DB.migration_context(db)
-    provider_accounts_enabled = Tightbeam.ProviderAccounts.enabled?()
+
+    provider_accounts_enabled =
+      Keyword.get_lazy(opts, :provider_accounts_enabled, &Tightbeam.ProviderAccounts.enabled?/0)
 
     unless provider_accounts_enabled do
       :ok = Tightbeam.AccountWriter.assert_opt_out_safe!(db)
@@ -3228,6 +3472,9 @@ defmodule Tightbeam.Schema do
 
     :ok = Tightbeam.Recognition.ensure_schema(db)
 
+    :ok =
+      run_storage_steps(db, @harklight_briefing_upgrade_phase, __MODULE__)
+
     # Built last: the notice source payload migration above rebuilds
     # notice_batch_members, which drops any index created on the old table.
     # Building it here keeps a refused migration's schema untouched and makes
@@ -3275,11 +3522,17 @@ defmodule Tightbeam.Schema do
     :ok = ensure_command_execution_storage(db)
     :ok = Tightbeam.RateLimitReset.ensure_schema(db)
     :ok = Tightbeam.Wakes.ensure_terminal_retry_schema(db)
+    :ok = run_storage_steps(db, @wake_storage_upgrade_phase, __MODULE__)
 
     if provider_accounts_enabled do
       :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
       :ok = Tightbeam.AccountWriter.ensure_schema(db)
       :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
+      :ok = Tightbeam.ProviderAccounts.ensure_pointer_schema(db)
+      :ok = Tightbeam.HarnessHealth.ModelRateLimit.ensure_account_schema(db)
+      :ok = ensure_account_selection_schema(db)
+      :ok = Tightbeam.CoordinatorHoldDecisions.ensure_account_schema(db)
+      :ok = Tightbeam.HarnessProcess.ensure_route_park_schema(db)
     end
 
     # Keep the historical work-item shape until predecessor migrations succeed.

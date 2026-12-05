@@ -1094,7 +1094,7 @@ fn log_websocket_error(operation: &str, error: &WebSocketError) {
     }
 }
 
-fn websocket_error_detail(error: &WebSocketError) -> Option<String> {
+pub(crate) fn websocket_error_detail(error: &WebSocketError) -> Option<String> {
     let detail = match error {
         WebSocketError::ConnectionClosed => return None,
         WebSocketError::Io(reason) => {

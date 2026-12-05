@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""Reject a commit that removes a public rule fact from Tightbeam.Rules."""
+"""Reject a commit that removes a public rule fact from Tightbeam.Rules.
 
+The public rule facts are the "rule" family of the rule-fact catalog
+(priv/rule_facts.json). Revisions from before the catalog declared them in the
+@facts map of lib/tightbeam/rules.ex, which is read for those revisions.
+"""
+
+import json
 import re
 import subprocess
 import sys
@@ -8,6 +14,7 @@ from pathlib import Path
 
 
 SOURCE = Path("lib/tightbeam/rules.ex")
+CATALOG = Path("priv/rule_facts.json")
 COMPATIBILITY_BASELINE = "6c13efcbe9e1ae247b8aa7e91a374015c74dc947"
 LAST_SHIPPED_SOURCE = "e28880d6a2980c4ca5a7a983a707f83d504da960"
 # This fact existed only in unshipped 0.1.9 candidates. It encoded engineering
@@ -17,6 +24,11 @@ UNSHIPPED_WITHDRAWN_FACTS = {
 }
 FACTS = re.compile(r'@facts %\{\n(.*?)\n  \}', re.DOTALL)
 FACT_NAME = re.compile(r'^\s*"([^"]+)"\s*=>', re.MULTILINE)
+
+
+def catalog_fact_names(catalog: str) -> set[str]:
+    facts = json.loads(catalog)["facts"]
+    return {fact["path"] for fact in facts if fact["family"] == "rule"}
 
 
 def fact_names(source: str) -> set[str]:
@@ -48,6 +60,7 @@ def history_refs() -> list[str]:
             f"{COMPATIBILITY_BASELINE}^..HEAD",
             "--",
             str(SOURCE),
+            str(CATALOG),
         ],
         text=True,
         stderr=subprocess.PIPE,
@@ -57,10 +70,31 @@ def history_refs() -> list[str]:
     return refs
 
 
-def source_at(ref: str) -> str:
+def source_at(ref: str, path: Path = SOURCE) -> str:
     return subprocess.check_output(
-        ["git", "show", f"{ref}:{SOURCE}"], text=True, stderr=subprocess.PIPE
+        ["git", "show", f"{ref}:{path}"], text=True, stderr=subprocess.PIPE
     )
+
+
+def has_catalog(ref: str) -> bool:
+    return subprocess.run(
+        ["git", "cat-file", "-e", f"{ref}:{CATALOG}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode == 0
+
+
+def names_at(ref: str) -> set[str]:
+    if has_catalog(ref):
+        return catalog_fact_names(source_at(ref, CATALOG))
+    return fact_names(source_at(ref))
+
+
+def current_names() -> set[str]:
+    if CATALOG.exists():
+        return catalog_fact_names(CATALOG.read_text())
+    return fact_names(SOURCE.read_text())
 
 
 def ancestor_of(ref: str, ancestor_tip: str) -> bool:
@@ -75,7 +109,7 @@ def ancestor_of(ref: str, ancestor_tip: str) -> bool:
 def main() -> int:
     try:
         history = history_refs()
-        historical_facts = {ref: fact_names(source_at(ref)) for ref in history}
+        historical_facts = {ref: names_at(ref) for ref in history}
         previous = set().union(*historical_facts.values())
     except (subprocess.CalledProcessError, ValueError) as error:
         print(
@@ -84,8 +118,8 @@ def main() -> int:
         )
         return 1
 
-    current = fact_names(SOURCE.read_text())
-    shipped = fact_names(source_at(LAST_SHIPPED_SOURCE))
+    current = current_names()
+    shipped = names_at(LAST_SHIPPED_SOURCE)
     withdrawn = {
         fact
         for fact, withdrawal_parent in UNSHIPPED_WITHDRAWN_FACTS.items()

@@ -134,6 +134,113 @@ defmodule Tightbeam.NoticeRecoveryCleanupTest do
              DB.query(db, "SELECT controllerState FROM supervision_liveness_sidecar")
   end
 
+  for delivery <- [:direct, :carrier] do
+    @tag delivery: delivery
+    test "turn-end recovery settles a compact continuation delivered by #{delivery}", %{
+      db: db,
+      delivery: delivery
+    } do
+      :ok =
+        DB.execute(db, """
+        INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt)
+        VALUES ('assignment','Test assignment','recipient','owner',1);
+        """)
+
+      wake =
+        source(db, "recipient", %{
+          assignment_id: "assignment",
+          obligation_ref: "assignment",
+          creator_session_key: "recipient",
+          wait_mode: "after-turn"
+        })
+
+      delivered_wake =
+        case delivery do
+          :direct -> wake
+          :carrier -> source(db, "recipient")
+        end
+
+      assert {:ok, []} =
+               DB.query(
+                 db,
+                 """
+                 INSERT INTO supervision_liveness_sidecar(wakeId,assignmentId,controllerOrigin,controllerState)
+                 VALUES (?1,'assignment','holder_continuation','pending')
+                 """,
+                 [wake.wake_id]
+               )
+
+      assert {:ok, []} =
+               DB.query(
+                 db,
+                 """
+                 INSERT INTO turns(seq,sessionKey,messageId,wakeId,origin,prompt,status,createdAt)
+                 VALUES (1,'recipient','message',?1,'process:test','Delivered','delivered',1)
+                 """,
+                 [delivered_wake.wake_id]
+               )
+
+      if delivery == :carrier do
+        assert {:ok, []} =
+                 DB.query(
+                   db,
+                   """
+                   INSERT INTO notice_batches
+                     (batchId,recipientAddress,sessionKey,visibilityScope,policyRevision,state,
+                      dueAt,openedAt,sealedAt,deliveryToken,envelope,deliveryWakeId)
+                   VALUES ('batch','session:recipient','recipient','scope','r1','delivered',
+                           1,1,1,'token','envelope',?1)
+                   """,
+                   [delivered_wake.wake_id]
+                 )
+
+        assert {:ok, []} =
+                 DB.query(
+                   db,
+                   """
+                   INSERT INTO notice_batch_members
+                     (memberId,batchId,sourceWakeId,policyRef,recipientAddress,visibilityScope,
+                      publicationSeq,policyRevision,senderPrincipal,cause,class,payload,
+                      renderedBytes,state,addedAt)
+                   VALUES ('member','batch',?1,'policy','session:recipient','scope',
+                           1,'r1','process:test','test','fyi','payload',7,'included',1)
+                   """,
+                   [wake.wake_id]
+                 )
+      end
+
+      assert {:ok, []} =
+               DB.transaction(db, fn txn ->
+                 DB.Txn.q(
+                   txn,
+                   """
+                   INSERT INTO wake_triggers(wakeId,dueAt,waitMode,recognitionPath)
+                   SELECT wakeId,dueAt,waitMode,'after-turn' FROM wakes WHERE wakeId=?1
+                   """,
+                   [wake.wake_id]
+                 )
+
+                 DB.Txn.q(
+                   txn,
+                   """
+                   UPDATE wakes SET state='fired',firedAt=1,deliveredTurnSeq=1,waitMode=NULL
+                   WHERE wakeId=?1
+                   """,
+                   [wake.wake_id]
+                 )
+               end)
+
+      assert {:ok, [["pending"]]} =
+               DB.query(db, "SELECT controllerState FROM supervision_liveness_sidecar")
+
+      assert :ok = Wakes.reconcile_turn_delivered_sources(db, 1)
+      assert :ok = Wakes.reconcile_turn_delivered_sources(db, 1)
+
+      assert {:ok, [["settled"]]} =
+               DB.query(db, "SELECT controllerState FROM supervision_liveness_sidecar")
+    end
+  end
+
   defp source(db, recipient, overrides \\ %{}) do
     Wakes.schedule(
       db,

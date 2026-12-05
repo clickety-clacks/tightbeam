@@ -22,6 +22,107 @@ defmodule Tightbeam.RowReactions.Notice do
   def operational_rule?(name, "running_turn"), do: name in @stretch_rules
   def operational_rule?(_name, _domain), do: false
 
+  def compatibility_rule?(name, call, domain) do
+    name not in @review_rules and not operational_rule?(name, domain) and
+      is_nil(filing_rule_notice_request_id(call))
+  end
+
+  def filing_rule_notice_request_id(%{
+        transition: %{
+          domain: "condition_fact",
+          bindings: %{conditionKind: "decision-request-filed", decisionRequestId: request_id}
+        },
+        params: %{decision_request_id: request_id}
+      })
+      when is_binary(request_id),
+      do: request_id
+
+  def filing_rule_notice_request_id(_call), do: nil
+
+  # The event and its accepted emissions commit together. The presence check
+  # runs before election and only for an ordinary persisted follow-up.
+  def settled_occurrence?(txn, ["recognition", _, nil, _] = source, position, transition) do
+    owner = transition[:owner_user_id] || transition["owner_user_id"]
+    event_id = compatibility_event_id(source ++ [position])
+
+    if is_binary(owner) do
+      Store.event(txn, owner, event_id) != nil
+    else
+      Txn.q(txn, "SELECT 1 FROM row_reaction_events WHERE eventId=?1 LIMIT 1", [event_id]) != []
+    end
+  end
+
+  def settled_occurrence?(_txn, _source, _position, _transition), do: false
+
+  def notice_occurrence(%Txn{notice_occurrence: {id, attempt, passes}}) do
+    :ok = :counters.add(passes, 1, 1)
+    ["recognition", id, attempt, :counters.get(passes, 1)]
+  end
+
+  def notice_occurrence(%Txn{}), do: ["evaluation", Tightbeam.Id.uuid4()]
+
+  def schedule_compatibility_rule_in_txn(txn, name, call, resolved, input, occurrence) do
+    {source, position, emission} = occurrence
+    wake_id = rule_wake_id(name, resolved)
+
+    if is_nil(wake_id) or
+         Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1 AND origin=?2", [wake_id, input.origin]) ==
+           [] do
+      with_rule_output_savepoint(txn, fn ->
+        # The compatibility family completes at scheduling. The wake and its
+        # accepted receipt are visible together, including to older readers.
+        input = Map.put(input, :wake_id, wake_id || "w_" <> Tightbeam.Id.uuid4())
+        wake = Wakes.schedule_in_txn(txn, input)
+
+        event =
+          compatibility_event(
+            call,
+            source,
+            position,
+            wake.owner_user_id,
+            input.due_at
+          )
+
+        Store.record_compatibility_notice(
+          txn,
+          event,
+          name,
+          resolved.rule_provenance,
+          emission,
+          input,
+          wake
+        )
+
+        wake
+      end)
+    end
+  end
+
+  defp compatibility_event(call, source, position, owner, at) do
+    transition = Map.get(call, :transition) || %{}
+    occurrence = source ++ [position]
+
+    %{
+      "id" => compatibility_event_id(occurrence),
+      "org" => Map.get(call, :predicate_owner_user_id) || owner || "legacy-unscoped",
+      "kind" => "generic_rule_notice",
+      "at" => at,
+      "occurrence" => occurrence,
+      "edge" => Atom.to_string(Map.get(call, :edge, :verb)),
+      "verb" => call.verb,
+      "principal" => transition[:principal] || transition["principal"] || Map.get(call, :origin),
+      "source" => %{
+        "kind" => transition[:domain] || transition["domain"] || "command",
+        "id" => transition[:row_id] || transition["row_id"] || Enum.at(source, 1)
+      }
+    }
+  end
+
+  defp compatibility_event_id(occurrence) do
+    digest = :crypto.hash(:sha256, JSON.encode!(occurrence)) |> Base.encode16(case: :lower)
+    "generic-rule-notice:" <> digest
+  end
+
   def schedule_filing_rule_in_txn(txn, request_id, rule_name, transition, input) do
     wake_id = rule_wake_id([rule_name, request_id])
 
@@ -160,7 +261,7 @@ defmodule Tightbeam.RowReactions.Notice do
   defp with_rule_output_savepoint(txn, produce) do
     handoffs = Txn.handoff_checkpoint(txn)
     transitions = DB.take_row_commits(txn)
-    DB.record_row_commits_ahead(txn, transitions)
+    Enum.each(transitions, &DB.record_row_commit(txn, &1))
     :ok = Txn.exec(txn, "SAVEPOINT schedule_rule_notice")
 
     try do
@@ -173,7 +274,7 @@ defmodule Tightbeam.RowReactions.Notice do
         :ok = Txn.exec(txn, "RELEASE schedule_rule_notice")
         :ok = Txn.restore_handoffs(txn, handoffs)
         DB.take_row_commits(txn)
-        DB.record_row_commits_ahead(txn, transitions)
+        Enum.each(transitions, &DB.record_row_commit(txn, &1))
         reraise error, __STACKTRACE__
     end
   end

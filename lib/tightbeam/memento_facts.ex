@@ -7,10 +7,12 @@ defmodule Tightbeam.MementoFacts do
     "latest_holder_verdict" => "holder"
   }
 
-  def type("call.comparison_value"), do: :string
-  def type("call.has_comparison_value"), do: :bool
+  # The fixed memento facts and their types, from the rule-fact catalog's
+  # memento family (priv/rule_facts.json); parameterized memento names resolve
+  # from their declarations below.
+  @fixed Tightbeam.RuleFactCatalog.memento_types()
 
-  def type("call.memento_names"), do: {:list, :string}
+  def type(fact) when is_map_key(@fixed, fact), do: Map.fetch!(@fixed, fact)
 
   def type(fact) when is_binary(fact) do
     case String.split(fact, ".", parts: 3) do
@@ -28,10 +30,8 @@ defmodule Tightbeam.MementoFacts do
 
   def type(_), do: nil
 
-  defp selector_type(_, property) when property in ~w(present has_judgment_kind), do: :bool
-  defp selector_type(_, "judgment_kind"), do: :string
-  defp selector_type("latest_linked_review", "independent"), do: :bool
-
+  # The fixed selector properties are typed by the catalog (@fixed above); a
+  # dotted property names a configured attest memento.
   defp selector_type(_, property) do
     case String.split(property, ".", parts: 2) do
       [operator, name] -> declared_type("attest", operator, name)

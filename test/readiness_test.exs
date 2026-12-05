@@ -106,6 +106,20 @@ defmodule Tightbeam.ReadinessTest do
     assert Enum.any?(lines, &(&1 =~ "serving"))
   end
 
+  test "Claude can start with a configured subscription and no API catalog", ctx do
+    install_adapter!(ctx.base, Harness.Claude)
+    catalog = catalog!(%{"claude" => {[], {:unavailable, :subscription_catalog_unavailable}}})
+
+    summary = Readiness.summary(ctx.config, catalog)
+    assert summary.runnable?
+    [first | _] = lines = Readiness.render(summary, ctx.config)
+    assert first =~ "READY:"
+    refute Enum.any?(lines, &String.contains?(&1, "every turn will fail"))
+
+    assert %{credential: :configured, model: :selectable, runnable?: true} =
+             Enum.find(summary.harnesses, &(&1.harness == "claude"))
+  end
+
   test "a fully ready install says READY and adds ONLY the mandated pre-expiry advisory", ctx do
     for module <- Harness.all(), do: install_adapter!(ctx.base, module)
     catalog = catalog!(Map.new(Harness.all(), &{&1.wire_name(), live("m")}))

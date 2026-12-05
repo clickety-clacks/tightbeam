@@ -20,6 +20,14 @@ defmodule Tightbeam.GatewayCrashPathsTest do
         end
       end)
 
+    known_models = inspect(Tightbeam.KnownModels)
+    assert known_models in documented
+
+    documented =
+      if Tightbeam.FeatureFlags.known_models?(),
+        do: documented,
+        else: List.delete(documented, known_models)
+
     runtime = Tightbeam.Application.runtime_child([])
     assert documented == modules ++ [inspect(runtime.id)]
   end

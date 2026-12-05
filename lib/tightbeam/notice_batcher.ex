@@ -19,6 +19,7 @@ defmodule Tightbeam.NoticeBatcher do
     Harness,
     Org,
     SubmissionSize,
+    WakeMessages,
     WakeStore,
     Wakes
   }
@@ -1544,7 +1545,7 @@ defmodule Tightbeam.NoticeBatcher do
     |> Enum.flat_map(fn source_wake_id ->
       case Txn.q(
              txn,
-             "SELECT origin,prompt,createdAt FROM wakes WHERE wakeId=?1 AND sourceClientIdentity IS NOT NULL",
+             "SELECT origin,#{WakeMessages.prompt_sql()},createdAt FROM wakes WHERE wakeId=?1 AND sourceClientIdentity IS NOT NULL",
              [source_wake_id]
            ) do
         [[origin, prompt, created_at]] when is_binary(origin) ->

@@ -1,25 +1,162 @@
 defmodule Tightbeam.WakeStore do
   @moduledoc false
 
-  alias Tightbeam.{DB, RetiredEffortWakes}
+  alias Tightbeam.{DB, RetiredEffortWakes, WakeMessages, WakeTriggers}
   alias Tightbeam.DB.Txn
+
+  @columns ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt
+    reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy
+    creatorSessionKey rumination work_item_id assignmentId canceledAt targetGate class
+    classElection deliveryRule digest summon ownerUserId obligationRef waitMode predicate
+    resolverKind resolverId resolverHolder resolverAddressee necessity verificationAssignmentId
+    verificationHolderKey selectedPolicyName verificationState verificationAttestId
+    verificationNoticeWakeId originatingTurnSeq recognitionAt recognitionPath recognitionReason
+    recognitionEvidence recognitionDisposition recognitionTransition deliveredTurnSeq)
+
+  @trigger_columns WakeTriggers.columns()
 
   def get(db, wake_id) do
     {:ok, rows} = DB.query(db, select_sql() <> " WHERE wakeId = ?1", [wake_id])
     decode_lookup(rows)
   end
 
-  def get_in_txn(%Txn{} = txn, wake_id) do
+  def get_in_txn(%Txn{} = txn, wake_id, layout \\ :mixed) do
     txn
-    |> Txn.q(select_sql() <> " WHERE wakeId=?1", [wake_id])
+    |> Txn.q(select_sql("", layout) <> " WHERE wakeId=?1", [wake_id])
     |> decode_lookup()
   end
 
   defp decode_lookup([row]), do: decode(row)
   defp decode_lookup([]), do: nil
 
-  def select_sql(extra_columns \\ "") do
-    "SELECT wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state, createdAt, firedAt, reresolve, reresolveSeed, reresolveRung, conditionKind, conditionScope, conditionAfterId, firedBy, creatorSessionKey, rumination, work_item_id, assignmentId, canceledAt, targetGate, class, classElection, deliveryRule, digest, summon, ownerUserId, obligationRef, waitMode, predicate, resolverKind, resolverId, resolverHolder, resolverAddressee, necessity, verificationAssignmentId, verificationHolderKey, selectedPolicyName, verificationState, verificationAttestId, verificationNoticeWakeId, originatingTurnSeq, recognitionAt, recognitionPath, recognitionReason, recognitionEvidence, recognitionDisposition, recognitionTransition, deliveredTurnSeq,(SELECT reason FROM wake_wait_reasons WHERE wakeId=wakes.wakeId)#{extra_columns} FROM wakes"
+  def select_sql(extra_columns \\ "", layout \\ :mixed) do
+    trigger = if layout == :mixed, do: "trigger_row"
+    columns = Enum.map_join(@columns, ", ", &project_column(&1, trigger))
+    join = if trigger, do: "LEFT JOIN wake_triggers AS trigger_row USING (wakeId)", else: ""
+
+    """
+    SELECT #{columns},
+           (SELECT reason FROM wake_wait_reasons WHERE wakeId=wakes.wakeId)#{extra_columns}
+    FROM wakes #{join}
+    """
+  end
+
+  defp project_column("prompt", _trigger), do: WakeMessages.prompt_sql()
+
+  # The companion owns the entire trigger, including nullable fields.
+  defp project_column(column, trigger) when column in @trigger_columns,
+    do: "#{WakeTriggers.field_sql("wakes", trigger, column)} AS #{column}"
+
+  defp project_column(column, _trigger), do: "wakes.#{column}"
+
+  def trigger_layout_in_txn(%Txn{} = txn) do
+    case Txn.q(txn, "SELECT 1 FROM wake_triggers LIMIT 1") do
+      [] -> :inline
+      [[1]] -> :mixed
+    end
+  end
+
+  # Both branches can seek their own condition index. The predecessor census
+  # runs before companion storage exists and uses only the inline selection.
+  def condition_candidates_sql(kind, scope, layout \\ :mixed) do
+    inline = """
+    SELECT w.wakeId, w.rowid AS rid, w.dueAt, w.conditionAfterId
+    FROM wakes w INDEXED BY wakes_condition
+    WHERE w.state IN ('pending','fired','canceled')
+      AND w.conditionKind=#{kind} AND w.conditionScope=#{scope}
+    """
+
+    case layout do
+      :inline ->
+        inline
+
+      :mixed ->
+        inline <>
+          """
+            AND NOT EXISTS (SELECT 1 FROM wake_triggers t WHERE t.wakeId=w.wakeId)
+          UNION ALL
+          SELECT w.wakeId, w.rowid AS rid, t.dueAt, t.conditionAfterId
+          FROM wake_triggers t INDEXED BY wake_triggers_condition
+          CROSS JOIN wakes w ON w.wakeId=t.wakeId
+          WHERE t.conditionKind=#{kind} AND t.conditionScope=#{scope}
+            AND w.state IN ('pending','fired','canceled')
+          """
+    end
+  end
+
+  def fact_matches_sql(fact_filter, layout \\ :mixed, result \\ :candidates) do
+    candidates = "'C' AS branch, w.wakeId, f.id AS factId, f.scope, w.rowid AS rid"
+    columns = if layout == :inline and result == :wake_ids, do: "w.wakeId", else: candidates
+    join = if layout == :mixed, do: "CROSS JOIN", else: "JOIN"
+
+    inline = """
+    SELECT #{columns}
+    FROM condition_facts f
+    #{join} wakes w INDEXED BY wakes_condition ON w.conditionKind=f.kind
+    WHERE #{fact_filter} AND w.state='pending' AND w.firedAt IS NULL
+      AND f.id>w.conditionAfterId
+    """
+
+    mixed = """
+    AND NOT EXISTS (SELECT 1 FROM wake_triggers t WHERE t.wakeId=w.wakeId)
+    UNION ALL
+      SELECT #{columns}
+    FROM condition_facts f
+    CROSS JOIN wake_triggers t INDEXED BY wake_triggers_condition ON t.conditionKind=f.kind
+    CROSS JOIN wakes w ON w.wakeId=t.wakeId
+    WHERE #{fact_filter} AND w.state='pending' AND w.firedAt IS NULL
+      AND f.id>t.conditionAfterId
+    """
+
+    case {layout, result} do
+      {:inline, :wake_ids} -> inline <> " ORDER BY f.id,w.rowid"
+      {:inline, :candidates} -> inline <> " ORDER BY factId,rid"
+      {:mixed, :wake_ids} -> "SELECT wakeId FROM (#{inline <> mixed}) ORDER BY factId,rid"
+      {:mixed, :candidates} -> inline <> mixed <> " ORDER BY factId,rid"
+    end
+  end
+
+  @no_deadline 253_402_300_799_000
+
+  defp compact_deadline_possible_sql do
+    # Put the time parameter before the partial-index predicate so SQLite
+    # uses the actual deadline as the upper bound of the seek.
+    """
+    (?1>=#{@no_deadline} OR EXISTS (
+      SELECT 1 FROM wake_triggers INDEXED BY wake_triggers_due
+      WHERE dueAt<=?1 AND dueAt<#{@no_deadline}
+    ))
+    """
+  end
+
+  def fallback_candidates_sql do
+    # Enumerate pending identities in filing order so the shared limit can
+    # stop either format without sorting past trigger history.
+    """
+    SELECT 'F' AS branch, w.wakeId, NULL AS factId, NULL AS scope, w.rowid AS rid
+    FROM wakes w LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
+    WHERE w.rowid IN (
+      SELECT rowid FROM wakes INDEXED BY wakes_due
+      WHERE state='pending' AND dueAt<=CASE
+        WHEN #{compact_deadline_possible_sql()} THEN 9223372036854775807 ELSE ?1 END
+    )
+      AND w.firedAt IS NULL
+      AND ((t.wakeId IS NULL AND w.dueAt<=?1 AND w.conditionKind IS NOT NULL)
+        OR (t.wakeId IS NOT NULL AND t.dueAt<=?1 AND t.conditionKind IS NOT NULL))
+    ORDER BY rid LIMIT ?2
+    """
+  end
+
+  def due_candidate_ids_sql do
+    """
+    SELECT w.wakeId FROM wakes w INDEXED BY wakes_due
+    WHERE w.state='pending' AND w.dueAt<=?1
+      AND NOT EXISTS (SELECT 1 FROM wake_triggers t WHERE t.wakeId=w.wakeId)
+    UNION ALL
+    SELECT w.wakeId FROM wakes w INDEXED BY wakes_due
+    CROSS JOIN wake_triggers t ON t.wakeId=w.wakeId
+    WHERE #{compact_deadline_possible_sql()} AND w.state='pending' AND t.dueAt<=?1
+    """
   end
 
   def decode([
@@ -132,12 +269,13 @@ defmodule Tightbeam.WakeStore do
     }
   end
 
-  def prompt_eligibility_sql(wake) do
+  def prompt_eligibility_sql(wake, trigger \\ nil) do
     """
     #{wake}.digest=0 AND COALESCE(#{wake}.deliveryRule,'')<>'turn-boundary-digest r1'
     AND #{RetiredEffortWakes.retired_prompt_sql(:exclude, wake)}
-    AND (#{wake}.conditionKind IS NULL OR #{wake}.firedAt IS NOT NULL)
-    AND (#{wake}.waitMode IS NULL OR #{wake}.recognitionAt IS NOT NULL)
+    AND (#{WakeTriggers.field_sql(wake, trigger, "conditionKind")} IS NULL OR #{wake}.firedAt IS NOT NULL)
+    AND (#{WakeTriggers.field_sql(wake, trigger, "waitMode")} IS NULL OR
+         #{WakeTriggers.field_sql(wake, trigger, "recognitionAt")} IS NOT NULL)
     """
   end
 
@@ -163,16 +301,20 @@ defmodule Tightbeam.WakeStore do
 
   # Every ready source in the org (`:all`), or only those that can resolve to
   # one recipient (`:recipient`, parameter ?2).
-  defp ready_sources_sql(scope) when scope in [:all, :recipient] do
+  defp ready_sources_sql(scope, layout) when scope in [:all, :recipient] do
     candidates = if scope == :recipient, do: @recipient_candidates_sql, else: ""
+    trigger = if layout == :mixed, do: "t"
+    join = if trigger, do: "LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId", else: ""
+    due_at = WakeTriggers.field_sql("w", trigger, "dueAt")
+    recognition_at = WakeTriggers.field_sql("w", trigger, "recognitionAt")
 
     """
-      SELECT w.wakeId FROM wakes w
+      SELECT w.wakeId FROM wakes w #{join}
       WHERE w.state='pending' AND w.consumer='prompt'
         #{candidates}
-        AND #{prompt_eligibility_sql("w")}
-        AND (w.dueAt<=?1 OR w.firedAt IS NOT NULL OR w.recognitionAt IS NOT NULL)
-        AND (w.dueAt<=?1 OR NOT EXISTS (
+        AND (#{due_at}<=?1 OR w.firedAt IS NOT NULL OR #{recognition_at} IS NOT NULL)
+        AND #{prompt_eligibility_sql("w", trigger)}
+        AND (#{due_at}<=?1 OR NOT EXISTS (
           SELECT 1 FROM wake_retry_attempts r WHERE r.wakeId=w.wakeId))
         AND NOT EXISTS (SELECT 1 FROM notice_batch_members m
           WHERE m.sourceWakeId=w.wakeId AND m.state IN ('active','included'))
@@ -185,10 +327,12 @@ defmodule Tightbeam.WakeStore do
   end
 
   def ready_source_ids_in_txn(%Txn{} = txn, at, recipient) do
+    layout = trigger_layout_in_txn(txn)
+
     {sql, params} =
       if is_nil(recipient),
-        do: {ready_sources_sql(:all), [at]},
-        else: {ready_sources_sql(:recipient), [at, recipient]}
+        do: {ready_sources_sql(:all, layout), [at]},
+        else: {ready_sources_sql(:recipient, layout), [at, recipient]}
 
     txn
     |> Txn.q(sql, params)

@@ -844,6 +844,79 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
                )
     end
 
+    test "saved generic notices keep the keyed wake boundary across the flag and revisions",
+         ctx do
+      item = "wi-saved-notice-revision"
+      seed_work_item!(ctx.db, item, "member", nil)
+
+      definition = """
+      [[rule]]
+      name = "saved-notice"
+      verb = "work-item-close"
+      edges = ["row-commit"]
+      effect = "notice"
+      text = "Observe a close"
+      archetypes = ["*"]
+      deny_when = [{ fact = "work_item.state", op = "eq", value = "closed" }]
+
+      [rule.notice]
+      target_session = "{anchor_session}"
+      prompt = "Closed {work_item_id}."
+      idempotency_key = "close:{work_item_id}"
+      """
+
+      save = fn definition ->
+        assert %{rules: [%{revision: revision}]} =
+                 saved_call(ctx, "rule-set", "lead", %{role: "team:alpha", toml: definition})
+
+        revision
+      end
+
+      dispose = fn verb, state ->
+        assert %{ok: true, workItem: %{state: ^state}} =
+                 Tightbeam.WorkItems.__handle__(ctx.db, verb, user_call(verb, item))
+      end
+
+      first = save.(definition)
+      dispose.("work-item-close", "closed")
+      dispose.("work-item-reopen", "open")
+      dispose.("work-item-close", "closed")
+      dispose.("work-item-reopen", "open")
+
+      Application.put_env(:tightbeam, :subtree_rules, false)
+      dispose.("work-item-close", "closed")
+      dispose.("work-item-reopen", "open")
+
+      query = """
+      SELECT wakeId, sessionKey, origin, prompt, dueAt
+      FROM wakes WHERE origin LIKE 'remedy:saved:team:alpha/saved-notice@%' ORDER BY rowid
+      """
+
+      assert {:ok, [[_, "lead", _, "Closed wi-saved-notice-revision.", due] = original]} =
+               DB.query(ctx.db, query)
+
+      Application.put_env(:tightbeam, :subtree_rules, true)
+
+      second =
+        save.(String.replace(definition, "Closed {work_item_id}.", "Finished {work_item_id}."))
+
+      assert first != second
+      dispose.("work-item-close", "closed")
+
+      assert {:ok, [^original, [_, "lead", _, "Finished wi-saved-notice-revision.", after_edit]]} =
+               result = DB.query(ctx.db, query)
+
+      assert after_edit >= due
+
+      for {[id, target, origin, _, _], revision} <-
+            Enum.zip(elem(result, 1), [first, second]) do
+        name = "saved:team:alpha/saved-notice@#{revision}"
+        digest = :crypto.hash(:sha256, [name, <<0>>, target, <<0>>, "close:#{item}"])
+        assert id == "w_rule_" <> Base.encode16(digest, case: :lower)
+        assert origin == "remedy:#{name}"
+      end
+    end
+
     test "saves atomically, applies immediately, and keeps revision history", ctx do
       seed_work_item!(ctx.db, "wi-member", "member", nil)
       seed_work_item!(ctx.db, "wi-outsider", "outsider", nil)

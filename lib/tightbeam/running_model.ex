@@ -18,20 +18,24 @@ defmodule Tightbeam.RunningModel do
   can start (nothing is loaded yet), then asks live adapters, if this is a
   restart of the writer alone, to report again. A report is accepted only while
   its harness session is still the session's current pointer on the adapter's
-  own harness and host.
+  own harness, host and account slot.
   """
   use GenServer
   require Logger
 
-  alias Tightbeam.{AdapterCoordinator, DB, Org}
+  alias Tightbeam.{AccountPointerResidency, AdapterCoordinator, DB, Org}
 
   @retry_cap_ms 5_000
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: opts[:name])
 
   @doc "An adapter's report for one harness session: `%{id:, label:}` or nil."
-  def report(server, key, generation, sid, report),
-    do: cast(server, {:report, key, generation, sid, report})
+  def report(server, key, generation, sid, report, observed_at \\ observation_stamp()),
+    do: cast(server, {:report, key, generation, sid, report, observed_at})
+
+  @doc false
+  # The residency cutoff is persisted and must remain comparable across gateway restarts.
+  def observation_stamp, do: System.system_time(:microsecond)
 
   @doc "The adapter for `key` is gone: every model it was reporting is unknown."
   def adapter_gone(server, key), do: cast(server, {:adapter_gone, key})
@@ -83,27 +87,29 @@ defmodule Tightbeam.RunningModel do
   # and lets a new pointer pick up a report already held. It is replaced by the
   # next report, dropped on unload (a nil report) and with its adapter.
   @impl true
-  def handle_cast({:report, key, generation, sid, report}, state) do
+  def handle_cast({:report, key, generation, sid, report, observed_at}, state) do
+    observation = {report, observed_at}
+
     case state.pending[{key, sid}] do
-      {held, _report} when held > generation ->
+      {held, _observation} when held > generation ->
         {:noreply, state}
 
       _ ->
         pending =
           if report,
-            do: Map.put(state.pending, {key, sid}, {generation, report}),
+            do: Map.put(state.pending, {key, sid}, {generation, observation}),
             else: Map.delete(state.pending, {key, sid})
 
         state = %{state | pending: pending, seq: state.seq + 1}
-        {:noreply, deliver(state, key, sid, report, nil)}
+        {:noreply, deliver(state, key, sid, observation, nil)}
     end
   end
 
   def handle_cast({:pointer_recorded, session_key, sid}, state) do
     state =
       Enum.reduce(state.pending, state, fn
-        {{key, ^sid}, {_generation, report}}, state ->
-          deliver(%{state | seq: state.seq + 1}, key, sid, report, session_key)
+        {{key, ^sid}, {_generation, observation}}, state ->
+          deliver(%{state | seq: state.seq + 1}, key, sid, observation, session_key)
 
         _other, state ->
           state
@@ -129,7 +135,7 @@ defmodule Tightbeam.RunningModel do
     # A nil report (an unload or refusal) is real work to retry, so ask for the key.
     case Map.fetch(state.retry_reports, {key, sid}) do
       :error -> {:noreply, state}
-      {:ok, report} -> {:noreply, deliver(state, key, sid, report, nil)}
+      {:ok, observation} -> {:noreply, deliver(state, key, sid, observation, nil)}
     end
   end
 
@@ -144,8 +150,8 @@ defmodule Tightbeam.RunningModel do
 
   # Store a report. Success settles it; a failure keeps the latest report for this
   # session id and tries again, since an idle session may never report again.
-  defp deliver(state, key, sid, report, only_session_key) do
-    case apply_report(state, key, sid, report, only_session_key) do
+  defp deliver(state, key, sid, {report, observed_at} = observation, only_session_key) do
+    case apply_report(state, key, sid, report, observed_at, only_session_key) do
       {:ok, outcomes} ->
         # Only a report that was stored or confirmed counts as newer than a loss;
         # one dropped as stale left the old value standing.
@@ -167,21 +173,21 @@ defmodule Tightbeam.RunningModel do
         }
 
       :error ->
-        state = %{state | retry_reports: Map.put(state.retry_reports, {key, sid}, report)}
+        state = %{state | retry_reports: Map.put(state.retry_reports, {key, sid}, observation)}
         schedule(state, {:report, key, sid}, {:retry_report, key, sid})
     end
   end
 
   # Clear what an adapter's loss left behind, but only values older than the loss:
   # one stored since by a newer adapter is a valid report and stays.
-  defp clear_lost(state, key, loss_seq) do
+  defp clear_lost(state, {harness, _slot, host} = key, loss_seq) do
     result =
       try do
         state.db
         |> running_sessions()
-        |> Enum.filter(&(Tightbeam.Gateway.adapter_key(&1) == key))
+        |> Enum.filter(&match?({^harness, _, ^host}, Tightbeam.Gateway.adapter_key(&1)))
         |> Enum.filter(&(Map.get(state.written, &1.session_key, 0) <= loss_seq))
-        |> Enum.map(&clear_ok?(state, &1.session_key))
+        |> Enum.map(&clear_ok?(state, &1.session_key, key))
         |> Enum.all?()
       rescue
         error -> log_failure(error) && false
@@ -215,7 +221,7 @@ defmodule Tightbeam.RunningModel do
     %{state | attempts: Map.put(state.attempts, attempt_key, attempt + 1)}
   end
 
-  defp apply_report(state, key, sid, report, only_session_key) do
+  defp apply_report(state, key, sid, report, observed_at, only_session_key) do
     {:ok, rows} =
       DB.query(
         state.db,
@@ -231,11 +237,11 @@ defmodule Tightbeam.RunningModel do
     outcomes =
       Enum.map(session_keys, fn session_key ->
         current? = fn txn, session ->
-          Tightbeam.Gateway.adapter_key(session) == key and
-            match?(
-              %{harness_session_id: ^sid},
-              Org.current_pointer_snapshot_in_txn(txn, session.session_key)
-            )
+          pointer = Org.current_pointer_snapshot_in_txn(txn, session.session_key)
+          {key_at_pointer, report_after} = model_route(txn, session, pointer)
+
+          match?(%{harness_session_id: ^sid}, pointer) and key_at_pointer == key and
+            (is_nil(report_after) or observed_at > report_after)
         end
 
         {session_key, state.set.(state.db, session_key, report, current?)}
@@ -250,11 +256,24 @@ defmodule Tightbeam.RunningModel do
 
   defp clear(state, session_key), do: state.set.(state.db, session_key, nil, fn _, _ -> true end)
 
-  defp clear_ok?(state, session_key) do
-    clear(state, session_key)
+  defp clear_ok?(state, session_key, key) do
+    state.set.(state.db, session_key, nil, fn txn, session ->
+      pointer = Org.current_pointer_snapshot_in_txn(txn, session.session_key)
+      match?({^key, _report_after}, model_route(txn, session, pointer))
+    end)
+
     true
   rescue
     error -> log_failure(error) && false
+  end
+
+  defp model_route(txn, session, pointer) do
+    {harness, _, host} = key = Tightbeam.Gateway.adapter_key(session)
+
+    case AccountPointerResidency.pointer_model_scope_in_txn(txn, pointer) do
+      {"shared", report_after} -> {key, report_after}
+      {account_slot, report_after} -> {{harness, account_slot, host}, report_after}
+    end
   end
 
   defp running_sessions(db) do

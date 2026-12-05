@@ -593,6 +593,121 @@ defmodule Tightbeam.ConditionFactsTest do
     end
   end
 
+  for data_rows <- [false, true] do
+    @generic_notice_data_rows data_rows
+
+    test "interrupted condition delivery preserves generic notice retry multiplicity with data rows #{data_rows}",
+         ctx do
+      alias Tightbeam.FollowUpReplay
+      FollowUpReplay.data_rows!(@generic_notice_data_rows)
+
+      base_dir =
+        Path.join(System.tmp_dir!(), "condition-notices-#{System.unique_integer([:positive])}")
+
+      rules_dir = Path.join(base_dir, "identity/rules")
+      File.mkdir_p!(rules_dir)
+
+      on_exit(fn ->
+        Rules.load!(Path.join(base_dir, "unloaded"), [])
+        File.rm_rf!(base_dir)
+      end)
+
+      target = ctx.session.session_key
+
+      toml =
+        for {name, key} <- [
+              {"condition-observe", ""},
+              {"condition-keyed", ~s(idempotency_key = "deploy")}
+            ],
+            into: "" do
+          """
+          [[rule]]
+          name = "#{name}"
+          verb = "condition"
+          edges = ["row-commit"]
+          effect = "notice"
+          text = "Observe a deploy fact"
+          archetypes = ["*"]
+          deny_when = [{ fact = "condition_fact.kind", op = "eq", value = "deploy-succeeded" }]
+
+          [rule.notice]
+          target_session = "#{target}"
+          prompt = "Deploy observed."
+          #{key}
+          """
+        end
+
+      File.write!(Path.join(rules_dir, "notice.toml"), toml)
+      assert [_, _] = Rules.load!(base_dir, ["condition"])
+      :ok = Wakes.activate_wait_recognition(ctx.db)
+
+      scope = "generic-notice-retry"
+      waiting = direct_condition_wake(ctx, "deploy-succeeded", scope)
+      nudges = start_supervised!({FactNudgeSpy, self()}, id: :notice_nudges)
+      proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db})
+
+      {%{fact_id: _}, _log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          ConditionFacts.file(proxy, nudges, %{
+            kind: "deploy-succeeded",
+            scope: scope,
+            origin: "process:ci",
+            owner_user_id: ctx.session.owner_user_id
+          })
+        end)
+
+      query =
+        "SELECT wakeId FROM wakes WHERE origin IN ('remedy:condition-observe','remedy:condition-keyed')"
+
+      assert {:ok, []} = DB.query(ctx.db, query)
+      assert [[_, _, 0, 0]] = FollowUpReplay.pending(ctx.db)
+
+      registry = refuse_publication!()
+      replay_pass(ctx.db)
+      assert [[_, _, 1, 0]] = FollowUpReplay.pending(ctx.db)
+      assert {:ok, [[_], [_]]} = DB.query(ctx.db, query)
+      restore_publication!(registry)
+
+      assert {:ok, [[unkeyed_id]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT wakeId FROM wakes WHERE origin='remedy:condition-observe'"
+               )
+
+      assert {:ok, [[keyed_id]]} =
+               DB.query(ctx.db, "SELECT wakeId FROM wakes WHERE origin='remedy:condition-keyed'")
+
+      assert keyed_id ==
+               "w_rule_" <>
+                 Base.encode16(
+                   :crypto.hash(:sha256, ["condition-keyed", <<0>>, target, <<0>>, "deploy"]),
+                   case: :lower
+                 )
+
+      keyed = Wakes.get(ctx.db, keyed_id)
+      first = Wakes.get(ctx.db, unkeyed_id)
+      replay_pass(ctx.db)
+      assert FollowUpReplay.pending(ctx.db) == []
+      assert Wakes.get(ctx.db, keyed_id) == keyed
+      assert Wakes.get(ctx.db, unkeyed_id) == first
+
+      assert {:ok, [[second_id, ^target, "Deploy observed.", second_due]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT wakeId,sessionKey,prompt,dueAt FROM wakes
+                 WHERE origin='remedy:condition-observe' AND wakeId<>?1
+                 """,
+                 [unkeyed_id]
+               )
+
+      assert second_id != unkeyed_id
+      assert second_due >= first.due_at
+      assert {:ok, [[_], [_], [_]]} = DB.query(ctx.db, query)
+      assert turn_count(ctx.db, waiting.wake_id) == 1
+    end
+  end
+
   defp replay_pass(db) do
     retry = :sys.get_state(GenServer.whereis(db)).retry
     :ok = DB.execute(db, "UPDATE pending_recognition SET nextAt=0 WHERE flagged=0")

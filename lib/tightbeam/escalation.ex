@@ -9,7 +9,7 @@ defmodule Tightbeam.Escalation do
   batch must fail closed if any CAS loses; earlier winners stay consumed.
   """
 
-  alias Tightbeam.{ConditionFacts, DB, EventLog, Org, RecordFyis, Wakes}
+  alias Tightbeam.{ConditionFacts, DB, EventLog, Org, RecordFyis, Wakes, WakeStore}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.{Hub, Publisher}
 
@@ -116,6 +116,22 @@ defmodule Tightbeam.Escalation do
 
   @doc false
   def file_coordinator_hold_in_txn(txn, owner, episode, question, choices, at) do
+    file_capacity_decision_in_txn(
+      txn,
+      owner,
+      "coordinator-hold:" <> episode,
+      question,
+      choices,
+      at
+    )
+  end
+
+  @doc false
+  def file_account_outage_in_txn(txn, owner, episode, question, choices, at) do
+    file_capacity_decision_in_txn(txn, owner, "account-outage:" <> episode, question, choices, at)
+  end
+
+  defp file_capacity_decision_in_txn(txn, owner, action_key, question, choices, at) do
     ask = %{
       assignment_id: nil,
       work_item_id: nil,
@@ -131,7 +147,7 @@ defmodule Tightbeam.Escalation do
       nil,
       owner,
       @coordinator_raiser,
-      "coordinator-hold:" <> episode,
+      action_key,
       ask,
       at: at
     )
@@ -139,15 +155,36 @@ defmodule Tightbeam.Escalation do
 
   @doc false
   def withdraw_coordinator_hold_in_txn(txn, id) do
+    withdraw_capacity_decision_in_txn(
+      txn,
+      id,
+      "coordinator-hold:",
+      "A Tightbeam coordinator can act again."
+    )
+  end
+
+  @doc false
+  def withdraw_account_outage_in_txn(txn, id) do
+    withdraw_capacity_decision_in_txn(
+      txn,
+      id,
+      "account-outage:",
+      "The reported Tightbeam account outage ended."
+    )
+  end
+
+  defp withdraw_capacity_decision_in_txn(txn, id, prefix, reason) do
     case request_in_txn_optional(txn, id) do
-      %{raiser_id: @coordinator_raiser, kind: "operator", status: "open"} ->
-        operator_withdraw_in_txn(
-          txn,
-          %{principal: {:process, "tightbeam/coordinator-hold"}, origin: @coordinator_raiser},
-          id,
-          "A Tightbeam coordinator can act again.",
-          []
-        )
+      %{raiser_id: @coordinator_raiser, kind: "operator", status: "open", action_key: key} ->
+        if String.starts_with?(key, prefix) do
+          operator_withdraw_in_txn(
+            txn,
+            %{principal: {:process, "tightbeam/coordinator-hold"}, origin: @coordinator_raiser},
+            id,
+            reason,
+            []
+          )
+        end
 
       _ ->
         :ok
@@ -1160,9 +1197,11 @@ defmodule Tightbeam.Escalation do
           case Txn.q(
                  txn,
                  """
-                 SELECT wakeId FROM wakes WHERE conditionKind=?1 AND conditionScope=?2
-                   AND sessionKey=?3 AND origin='process:tightbeam' AND prompt=?4
-                   AND state='pending'
+                 WITH candidates AS (#{WakeStore.condition_candidates_sql("?1", "?2")})
+                 SELECT wakes.wakeId FROM candidates c
+                 CROSS JOIN wakes ON wakes.wakeId=c.wakeId
+                 WHERE sessionKey=?3 AND origin='process:tightbeam'
+                   AND #{Tightbeam.WakeMessages.prompt_sql()}=?4 AND state='pending'
                  """,
                  [@terminal_condition_kind, request_id, holder, terminal_notification(request_id)]
                ) do
@@ -2451,6 +2490,85 @@ defmodule Tightbeam.Escalation do
     end
   end
 
+  @doc "Read one owner-scoped page of open coordinator holds for reconnect reconciliation."
+  def coordinator_catchup(db, %{principal: {kind, id}} = call)
+      when kind in [:user, :session] and is_binary(id) do
+    params = call.params
+    limit = Map.get(params, :limit, 50)
+
+    with true <- Map.keys(params) -- [:limit, :page_cursor] == [],
+         true <- is_integer(limit) and limit in 1..100,
+         {:ok, boundary_sql, boundary_params} <-
+           coordinator_catchup_boundary(params[:page_cursor]) do
+      case DB.transaction(db, fn txn ->
+             owner =
+               case kind do
+                 :user ->
+                   id
+
+                 :session ->
+                   case Txn.q(txn, "SELECT ownerUserId FROM sessions WHERE sessionKey=?1", [id]) do
+                     [[owner]] -> owner
+                     [] -> nil
+                   end
+               end
+
+             rows =
+               Txn.q(
+                 txn,
+                 """
+                 SELECT #{@request_columns}
+                 FROM decision_requests
+                 WHERE kind='operator' AND raiserId=? AND ownerUserId=? AND status='open'
+                 """ <> boundary_sql <> " ORDER BY raisedAt, id LIMIT ?",
+                 [@coordinator_raiser, owner] ++ boundary_params ++ [limit + 1]
+               )
+
+             {page, overflow} = Enum.split(rows, limit)
+             parsed = Enum.map(page, &request_from_row/1)
+
+             result =
+               terminal_project_requests_in_txn(
+                 txn,
+                 parsed,
+                 :coordinator_catchup,
+                 observer_principal(call)
+               )
+
+             result = if is_list(result), do: %{decision_requests: result}, else: result
+
+             cursor =
+               if overflow != [] do
+                 last = List.last(parsed)
+                 %{raised_at: last.raised_at, request_id: last.id}
+               end
+
+             Map.put(result, :next_cursor, cursor)
+           end) do
+        {:ok, result} -> result
+        {:error, error} -> raise error
+      end
+    else
+      _ ->
+        error(
+          "invalid",
+          "catch-up requires limit 1..100 and an optional raisedAt/requestId cursor"
+        )
+    end
+  end
+
+  def coordinator_catchup(_db, _call),
+    do: error("forbidden", "catch-up requires an authenticated user or session")
+
+  defp coordinator_catchup_boundary(nil), do: {:ok, "", []}
+
+  defp coordinator_catchup_boundary(%{"raisedAt" => raised_at, "requestId" => id} = cursor)
+       when map_size(cursor) == 2 and is_integer(raised_at) and is_binary(id) and id != "" do
+    {:ok, " AND (raisedAt, id) > (?, ?)", [raised_at, id]}
+  end
+
+  defp coordinator_catchup_boundary(_cursor), do: :error
+
   @doc """
   Fetch one visible decision request including its halted-call context.
   """
@@ -3446,9 +3564,10 @@ defmodule Tightbeam.Escalation do
     txn
     |> Txn.q(
       """
-      SELECT sessionKey FROM wakes
-      WHERE conditionKind = 'escalation-ruled' AND conditionScope = ?1
-        AND origin = 'process:tightbeam' AND targetRole IS NULL
+      WITH candidates AS (#{WakeStore.condition_candidates_sql("'escalation-ruled'", "?1")})
+      SELECT wakes.sessionKey FROM candidates
+      JOIN wakes ON wakes.wakeId=candidates.wakeId
+      WHERE wakes.origin = 'process:tightbeam' AND wakes.targetRole IS NULL
       """,
       [request_id]
     )
@@ -4254,7 +4373,10 @@ defmodule Tightbeam.Escalation do
 
   defp terminal_project_rows_in_txn(txn, rows, surface, observer_principal) do
     parsed = Enum.map(rows, &request_from_row/1)
+    terminal_project_requests_in_txn(txn, parsed, surface, observer_principal)
+  end
 
+  defp terminal_project_requests_in_txn(txn, parsed, surface, observer_principal) do
     invalid =
       parsed
       |> Enum.filter(&(&1.kind == "operator" and &1.status in ["ruled", "consumed"]))
@@ -4265,11 +4387,21 @@ defmodule Tightbeam.Escalation do
       record_integrity_evidence_in_txn(txn, request.id, validation, surface, observer_principal)
     end)
 
+    invalid =
+      if surface == :coordinator_catchup do
+        for request <- parsed,
+            fields = coordinator_catchup_fields(request),
+            fields != [],
+            do: {request, %{failures: fields}}
+      else
+        invalid
+      end
+
     case {surface, invalid} do
       {_, []} ->
         project_readable_decision_rows_in_txn(txn, parsed, surface)
 
-      {:list, invalid} ->
+      {listing, invalid} when listing in [:list, :coordinator_catchup] ->
         omissions =
           Enum.map(invalid, fn {request, validation} ->
             %{request_id: request.id, fields: validation.failures}
@@ -4290,6 +4422,20 @@ defmodule Tightbeam.Escalation do
     end
   end
 
+  defp coordinator_catchup_fields(request) do
+    options = terminal_operator_options_shape(request.options)
+
+    for {field, valid?} <- [
+          {"question", non_blank?(request.question)},
+          {"options",
+           options["nonempty"] and options["labelsNonblankStrings"] and options["labelsDistinct"]},
+          {"context", is_map(request.context)},
+          {"rowVersion", is_integer(request.row_version) and request.row_version > 0}
+        ],
+        not valid?,
+        do: field
+  end
+
   defp project_readable_decision_rows_in_txn(txn, parsed, surface) do
     assignment_work_items = assignment_work_items_in_txn(txn, parsed)
 
@@ -4303,10 +4449,17 @@ defmodule Tightbeam.Escalation do
     Enum.map(parsed, fn
       %{kind: "operator"} = request ->
         projection =
-          request
-          |> operator_projection(surface)
-          |> with_project_attribution(request, assignment_work_items)
-          |> with_coordinator_details(txn, request)
+          if surface == :coordinator_catchup do
+            request
+            |> operator_projection(:list)
+            |> Map.put(:source_version, request.row_version)
+            |> with_project_attribution(request, assignment_work_items)
+          else
+            request
+            |> operator_projection(surface)
+            |> with_project_attribution(request, assignment_work_items)
+            |> with_coordinator_details(txn, request)
+          end
 
         projection =
           if surface == :detail,
@@ -4336,18 +4489,30 @@ defmodule Tightbeam.Escalation do
         request.status == "withdrawn" ->
           Map.put(projection, :withdrawn_reason, request.withdrawn_reason)
 
-        request.context["retryStatus"] ->
-          context =
-            Map.put(
-              request.context,
-              "retryResults",
-              Tightbeam.CoordinatorHoldDecisions.retry_results_in_txn(txn, request.id)
-            )
-
-          Map.put(projection, :context, context)
-
         true ->
-          projection
+          outages = Tightbeam.CoordinatorHoldDecisions.account_context_in_txn(txn, request)
+
+          context =
+            if request.context["retryStatus"] do
+              Map.put(
+                request.context,
+                "retryResults",
+                Tightbeam.CoordinatorHoldDecisions.retry_results_in_txn(txn, request.id)
+              )
+            else
+              request.context
+            end
+
+          cond do
+            outages != [] ->
+              Map.put(projection, :context, Map.put(context, "accountOutages", outages))
+
+            context != request.context ->
+              Map.put(projection, :context, context)
+
+            true ->
+              projection
+          end
       end
     else
       projection
@@ -4582,9 +4747,13 @@ defmodule Tightbeam.Escalation do
       end
 
     notification_count =
-      if epoch == :post_activation,
-        do: terminal_notification_count_in_txn(txn, request, custody_history?),
-        else: 0
+      if epoch == :post_activation do
+        # The predecessor census runs before the companion tables are installed.
+        layout = if is_nil(event_counts), do: :mixed, else: :inline
+        terminal_notification_count_in_txn(txn, request, custody_history?, layout)
+      else
+        0
+      end
 
     process_request? = coordinator_request?(request)
 
@@ -4848,15 +5017,19 @@ defmodule Tightbeam.Escalation do
   defp terminal_notification_count_in_txn(
          txn,
          %{raiser_id: @coordinator_raiser} = request,
-         _custody_history?
+         _custody_history?,
+         layout
        ) do
+    prompt_sql = terminal_prompt_sql(layout)
+
     [[count]] =
       Txn.q(
         txn,
         """
-        SELECT COUNT(*) FROM wakes
-        WHERE origin='process:tightbeam' AND conditionKind=?1 AND conditionScope=?2
-          AND prompt IN (?3, '[woke: fact ' || ?1 || '/' || ?2 || ']' || char(10) || char(10) || ?3)
+        WITH candidates AS (#{WakeStore.condition_candidates_sql("?1", "?2", layout)})
+        SELECT COUNT(*) FROM candidates JOIN wakes ON wakes.wakeId=candidates.wakeId
+        WHERE origin='process:tightbeam'
+          AND #{prompt_sql} IN (?3, '[woke: fact ' || ?1 || '/' || ?2 || ']' || char(10) || char(10) || ?3)
         """,
         [@terminal_condition_kind, request.id, terminal_notification(request.id)]
       )
@@ -4864,29 +5037,30 @@ defmodule Tightbeam.Escalation do
     count
   end
 
-  defp terminal_notification_count_in_txn(txn, request, custody_history?) do
+  defp terminal_notification_count_in_txn(txn, request, custody_history?, layout) do
     {settlement_due_at, deadline_relative_due_at} = terminal_notification_due_at_contract(request)
+    prompt_sql = terminal_prompt_sql(layout)
 
     [[count]] =
       Txn.q(
         txn,
         """
-        SELECT COUNT(*) FROM wakes
+        WITH candidates AS (#{WakeStore.condition_candidates_sql("?3", "?4", layout)})
+        SELECT COUNT(*) FROM candidates JOIN wakes ON wakes.wakeId=candidates.wakeId
         WHERE targetRole IS NULL AND origin = 'process:tightbeam'
-          AND prompt IN (
+          AND #{prompt_sql} IN (
                 ?2,
                 '[woke: fact ' || ?3 || '/' || ?4 || ']' || char(10) || char(10) || ?2
               )
-          AND consumer = 'prompt' AND conditionKind = ?3
-          AND conditionScope = ?4 AND conditionAfterId < ?5
-          AND dueAt IN (?6, ?9) AND targetGate = 0
+          AND consumer = 'prompt' AND candidates.conditionAfterId < ?5
+          AND candidates.dueAt IN (?6, ?9) AND targetGate = 0
           AND reresolve IS NULL AND reresolveSeed IS NULL AND reresolveRung IS NULL
           AND ((?7 IS NULL AND creatorSessionKey IS NULL) OR creatorSessionKey = ?7)
           AND ((state = 'pending' AND firedAt IS NULL AND firedBy IS NULL) OR
                (state = 'pending' AND firedAt IS NOT NULL AND firedBy = 'condition') OR
                (state = 'fired' AND firedAt IS NOT NULL AND firedBy = 'condition'))
           AND ((?8 = 0 AND (sessionKey = ?1 OR
-                (state = 'fired' AND wakeId IN (SELECT value FROM json_each(?10)))))
+                (state = 'fired' AND wakes.wakeId IN (SELECT value FROM json_each(?10)))))
                OR (?8 = 1 AND sessionKey != ?1))
         """,
         [
@@ -4904,7 +5078,7 @@ defmodule Tightbeam.Escalation do
           # validate historical custody using the current schema contract.
           JSON.encode!(
             if(custody_history?,
-              do: terminal_historical_notification_ids_in_txn(txn, request),
+              do: terminal_historical_notification_ids_in_txn(txn, request, layout),
               else: []
             )
           )
@@ -4914,16 +5088,21 @@ defmodule Tightbeam.Escalation do
     count
   end
 
+  defp terminal_prompt_sql(:inline), do: "wakes.prompt"
+  defp terminal_prompt_sql(:mixed), do: Tightbeam.WakeMessages.prompt_sql()
+
   # A delivered notice is immutable history. A later custody transfer changes
   # the accountable raiser, not the recipient who actually received that notice.
   # Accept that historical recipient only through the recorded decision moves.
-  defp terminal_historical_notification_ids_in_txn(txn, request) do
+  defp terminal_historical_notification_ids_in_txn(txn, request, layout) do
     Txn.q(
       txn,
       """
+      WITH candidates AS (#{WakeStore.condition_candidates_sql("?1", "?2", layout)})
       SELECT w.wakeId,w.sessionKey,t.createdAt
-      FROM wakes w JOIN turns t ON t.seq=w.deliveredTurnSeq
-      WHERE w.conditionKind=?1 AND w.conditionScope=?2 AND w.state='fired'
+      FROM candidates JOIN wakes w ON w.wakeId=candidates.wakeId
+      JOIN turns t ON t.seq=w.deliveredTurnSeq
+      WHERE w.state='fired'
         AND w.firedAt IS NOT NULL AND t.sessionKey=w.sessionKey
         AND w.sessionKey!=?3
       """,

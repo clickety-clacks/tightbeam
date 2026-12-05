@@ -42,17 +42,17 @@ defmodule Tightbeam.GatewayTest do
     effects = Tightbeam.Gateway.handler_effects(%{db: :registry_test_unused})
 
     expected =
-      ~w(post wake condition facts-read fact-demand fact-producer-claim fact-producers artifact-record artifact-get artifacts rule waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request approve-device deny-device revoke-device host-env-set host-env-list host-env-unset host-toolchain-set register-host update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list identity-apply kungfu-scaffold onboard promote-user add-user config holder-prod-report harness-processes role-create role-bind role-rm role-list work-item-create work-item-handoff work-item-get work-item-trace transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail assign dispatch attest attests check-attest assignment-get revoke-assignment reopen-assignment repair-assignment resume-claim assignments inspect cancel critical spawn tune session-reparent session-custody-transfer assignment-opener-accept session-po-set retire assignment-commitref-correct)
+      ~w(post wake condition facts-read fact-demand fact-producer-claim fact-producers artifact-record artifact-get artifacts rule waive revoke-waiver withdraw operator-ask operator-rule operator-withdraw decision-requests decision-request decision-requests-catchup approve-device deny-device revoke-device host-env-set host-env-list host-env-unset host-toolchain-set register-host update-clients identity-edit identity-status identity-relearn identity-repoint learn unlearn kungfu-list identity-apply kungfu-scaffold onboard promote-user add-user config holder-prod-report harness-processes role-create role-bind role-rm role-list work-item-create work-item-handoff work-item-get work-item-trace transcript attend execution-map execution-map-select toplines topline topline-create topline-update topline-close topline-reopen topline-link-work topline-unlink-work topline-concern-create topline-concern-link-work topline-concern-unlink-work topline-work-leave-unlinked topline-placement-list work-item-list work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail assign dispatch attest attests check-attest assignment-get revoke-assignment reopen-assignment repair-assignment resume-claim assignments inspect cancel critical spawn tune session-reparent session-custody-transfer assignment-opener-accept session-po-set retire assignment-commitref-correct)
 
     expected = expected ++ ~w(assess_attachments)
 
-    expected = expected ++ ~w(breathing)
+    expected = expected ++ ~w(accounts breathing)
 
     expected =
       expected ++
         ~w(ask answer return read-marker-set read-marker-clear artifact-content-fetch workspace-cleanup)
 
-    expected = expected ++ ~w(artifact-content-capacity artifact-content-promote)
+    expected = expected ++ ~w(artifact-content-capacity artifact-content-promote artifact-content-tombstone)
 
     expected =
       expected ++
@@ -212,6 +212,7 @@ defmodule Tightbeam.GatewayTest do
     {:main_session_seed, "lib/tightbeam/wire/socket.ex", "Org.create_in_txn"},
     {:tour_guide_seed, "lib/tightbeam/first_run_tour.ex", "Org.create_in_txn"},
     {:typed_spawn, "lib/tightbeam/gateway.ex", "Org.create_in_txn"},
+    {:account_switching_setting, "lib/tightbeam/account_selection.ex", "Org.put_setting_in_txn"},
     {:default_setting, "lib/tightbeam/gateway.ex", "Org.put_setting_in_txn"},
     {:identity_repoint, "lib/tightbeam/gateway.ex", "Org.repoint_archetype_in_txn"}
   ]
@@ -4895,6 +4896,40 @@ defmodule Tightbeam.GatewayTest do
              Gateway.session_status("k1", ctx.db).capabilities.setReasoning
   end
 
+  test "retired Claude subscription effort tiers are shown with Known Models off", ctx do
+    start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
+    previous = Application.fetch_env(:tightbeam, :known_models)
+    Application.delete_env(:tightbeam, :known_models)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
+        :error -> Application.delete_env(:tightbeam, :known_models)
+      end
+    end)
+
+    Archetypes.load!(role_test_base("retired-claude-effort"))
+    model = Model.new("claude-haiku-5-5")
+    Org.append_pointer(ctx.db, "k1", "retired-effort-runtime", "created")
+    adapter = start_supervised!({TuneAdapterStub, {self(), current_model: model}})
+    start_supervised!({CoordinatorStub, {adapter, self()}})
+
+    degrade_host_catalog("testhost", "claude", :refresh_failed)
+    assert %{supported: false} = Gateway.session_status("k1", ctx.db).capabilities.setReasoning
+
+    degrade_host_catalog("testhost", "claude", :subscription_catalog_unavailable)
+
+    assert %{supported: true, options: options} =
+             Gateway.session_status("k1", ctx.db).capabilities.setReasoning
+
+    assert Enum.map(options, & &1.value) == ["low", "medium", "high", "xhigh", "max"]
+
+    put_host_catalog("testhost", "claude", [{"claude-haiku-5-5", ["low"]}])
+
+    assert %{options: [%{value: "low"}]} =
+             Gateway.session_status("k1", ctx.db).capabilities.setReasoning
+  end
+
   test "an exact Claude id reaches the local client despite remote effort restrictions", ctx do
     base_dir = role_test_base("claude-exact-model-remote-effort")
     Archetypes.load!(base_dir)
@@ -4952,6 +4987,36 @@ defmodule Tightbeam.GatewayTest do
     # ...and never regresses to the bare inspected health term, which named
     # neither the provider, the host, nor the fix (sat-e2e mac-0726a S2).
     refute message =~ "for codex on host testhost: {:unavailable,"
+  end
+
+  test "Claude spawn checks the harness credential when the subscription catalog is absent", ctx do
+    base_dir = role_test_base("claude-no-subscription-catalog")
+    Archetypes.load!(base_dir)
+    owner = self()
+    empty_catalog(:subscription_catalog_unavailable)
+
+    config =
+      gateway_config(base_dir, ctx.db, 0)
+      |> Map.put(:credential_status, fn provider, host ->
+        send(owner, {:checked_credential, provider, host})
+        {:needs_onboarding, :missing}
+      end)
+
+    assert %{message: message} =
+             Gateway.handlers(config)["spawn"].(%{
+               origin: "user:fixture-operator",
+               session_key: nil,
+               params: %{
+                 display_name: "Claude credential check",
+                 idempotency_key: "claude-missing-credential-model",
+                 harness: "claude",
+                 model: "future-claude-model"
+               }
+             })
+
+    assert_receive {:checked_credential, :anthropic, "testhost"}
+    assert message =~ "no credential"
+    refute message =~ "model catalog"
   end
 
   @tag cold_gateway: true, gateway_refusal: true, tmp_dir: true
@@ -7130,6 +7195,80 @@ defmodule Tightbeam.GatewayTest do
              })
 
     assert Org.get_setting(ctx.db, "default-priority") == "6"
+  end
+
+  test "enabling automatic account switching returns a non-blocking warning for each harness",
+       ctx do
+    base_dir = role_test_base("account-switching-warning")
+    base_config = gateway_config(base_dir, ctx.db, 0)
+    :ok = Tightbeam.Schema.ensure_all(ctx.db, provider_accounts_enabled: true)
+    config = Gateway.handlers(Map.put(base_config, :provider_accounts_enabled, true))["config"]
+
+    actor = "account-switching-fixture-admin"
+    Devices.add_user(ctx.db, actor, true)
+
+    hub = Tightbeam.Firehose.Hub
+    start_supervised!({hub, name: hub})
+
+    :ok =
+      hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: actor, is_admin: true})
+
+    call = fn action, params ->
+      config.(%{
+        origin: "user:#{actor}",
+        params: Map.merge(%{action: action, setting: "account-switching"}, params)
+      })
+    end
+
+    disabled_config =
+      Gateway.handlers(Map.put(base_config, :provider_accounts_enabled, false))["config"]
+
+    assert %{code: "provider_accounts_disabled"} =
+             disabled_config.(%{
+               origin: "user:#{actor}",
+               params: %{action: "set", setting: "account-switching", value: "on"}
+             })
+
+    assert Org.get_setting(ctx.db, "account-switching:claude") == nil
+    assert Org.get_setting(ctx.db, "account-switching:codex") == nil
+
+    assert %{value: %{"claude" => "off", "codex" => "off"}} = call.("get", %{})
+
+    assert %{
+             value: %{"claude" => "on", "codex" => "on"},
+             warnings: [
+               %{code: "provider_agreement", message: claude},
+               %{code: "provider_agreement", message: codex}
+             ]
+           } = call.("set", %{value: "on"})
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "config.updated",
+                      "payload" => %{"key" => "account-switching:claude", "value" => "on"}
+                    }}
+
+    :ok = hub.delivered(hub, self())
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "config.updated",
+                      "payload" => %{"key" => "account-switching:codex", "value" => "on"}
+                    }}
+
+    :ok = hub.delivered(hub, self())
+
+    assert claude =~ "agreement with the Claude provider"
+    assert codex =~ "agreement with the Codex provider"
+    assert claude =~ "switching between accounts"
+    assert codex =~ "switching between accounts"
+    refute Map.has_key?(call.("set", %{value: "on"}), :warnings)
+
+    assert %{value: %{"claude" => "off"}} = disabled =
+             call.("set", %{value: "off", harness: "claude"})
+
+    refute Map.has_key?(disabled, :warnings)
+    assert %{value: %{"claude" => "off", "codex" => "on"}} = call.("get", %{})
   end
 
   test "spawn readiness denial creates no session, role, or idempotency row", ctx do
@@ -13433,6 +13572,87 @@ defmodule Tightbeam.GatewayTest do
              )
   end
 
+  test "REST human post and attachment assessment allow an ordinary user in another owner's session",
+       ctx do
+    Devices.add_user(ctx.db, "guest-user", false)
+    Devices.set_user_admin(ctx.db, "guest-user", false)
+    submitter = %{"identity" => "guest-user", "displayName" => "Guest"}
+
+    body = %{
+      verb: "post",
+      asUser: "guest-user",
+      sessionKey: "k1",
+      params: %{
+        clientMessageId: "c_guest_rest",
+        deviceId: "chat_guest",
+        content: "guest message",
+        submitter: submitter
+      }
+    }
+
+    response = rest_post(ctx, "tbc_test", body)
+    assert response.status == 200, response.resp_body
+    message_id = JSON.decode!(response.resp_body)["result"]["messageId"]
+
+    assert %{sender: "user:guest-user", submitter: ^submitter} =
+             Projection.get(ctx.db, message_id)
+
+    assert {:ok, [["user:guest-user", "[from Guest]\n\nguest message"]]} =
+             DB.query(ctx.db, "SELECT origin,prompt FROM turns WHERE messageId=?1", [message_id])
+
+    assessment =
+      rest_post(ctx, "tbc_test", %{
+        verb: "assess_attachments",
+        asUser: "guest-user",
+        sessionKey: "k1",
+        params: %{clientMessageId: "c_guest_assess", assetIds: []}
+      })
+
+    assert assessment.status == 200, assessment.resp_body
+
+    assert %{"result" => %{"sessionKey" => "k1", "attachments" => []}} =
+             JSON.decode!(assessment.resp_body)
+  end
+
+  test "human posts without a submitter name a non-owner and preserve the owner's label", ctx do
+    Devices.add_user(ctx.db, "guest-user", false)
+    Devices.set_user_admin(ctx.db, "guest-user", false)
+
+    owner_session = Org.get(ctx.db, "k1")
+
+    Org.create(ctx.db, %{
+      owner_session
+      | session_key: "owner-identity",
+        display_name: "Owner identity"
+    })
+
+    for {user, label, client_id, session_key} <- [
+          {"guest-user", "guest-user", "c_guest_without_submitter", "k1"},
+          {ctx.device.user_id, "You", "c_owner_without_submitter", "owner-identity"}
+        ] do
+      body = %{
+        verb: "post",
+        asUser: user,
+        sessionKey: session_key,
+        params: %{clientMessageId: client_id, deviceId: "chat_identity", content: "hello"}
+      }
+
+      response = rest_post(ctx, "tbc_test", body)
+      assert response.status == 200, response.resp_body
+      message_id = JSON.decode!(response.resp_body)["result"]["messageId"]
+      assert Projection.get(ctx.db, message_id).sender == "user:#{user}"
+
+      assert {:ok, [[prompt]]} =
+               DB.query(ctx.db, "SELECT prompt FROM turns WHERE messageId=?1", [message_id])
+
+      assert prompt == "[from #{label}]\n\nhello"
+
+      retry = rest_post(ctx, "tbc_test", body)
+      assert retry.status == 200
+      assert JSON.decode!(retry.resp_body)["result"]["messageId"] == message_id
+    end
+  end
+
   test "REST human post records an attributed message and turn and returns the same IDs on retry",
        ctx do
     # Main #751 validates attachment assets and its own tests cover them; this
@@ -15156,9 +15376,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert Archetypes.get("agentic-engineering.coder") == nil
     refute Rails.statutes?()
-    # Only the substrate's inert briefing template rule remains after unlearn.
-    assert [%{name: "harklight-decision-request-briefing", owner: :substrate}] =
-             :persistent_term.get(Rules, [])
+    assert :persistent_term.get(Rules, []) == []
   end
 
   test "kungfu list reports shipped bundles and their offer metadata",
@@ -15181,24 +15399,16 @@ defmodule Tightbeam.GatewayTest do
              root_archetype: "default"
            } = Enum.find(bundles, &(&1.name == "sentinels"))
 
-    assert %{
-             purpose: briefing_purpose,
-             phrases: [],
-             root_archetype: "harklight-decision-briefings.orchestrator"
-           } = Enum.find(bundles, &(&1.name == "harklight-decision-briefings"))
-
     assert %{root_archetype: "uncle-enzo.exec"} = Enum.find(bundles, &(&1.name == "uncle-enzo"))
 
     assert Enum.sort(Enum.map(bundles, & &1.name)) == [
              "agentic-engineering",
-             "harklight-decision-briefings",
              "sentinels",
              "uncle-enzo"
            ]
 
     assert purpose =~ "turn product ideas and bug reports into shipped software"
     assert "I want my code reviewed before it merges." in phrases
-    assert briefing_purpose =~ "configurable investigator"
 
     # The point of phrases is DISCRIMINATION: a phrase another domain's bundle could
     # honestly claim buys nothing. This one could only be a software-engineering bundle.
@@ -17436,7 +17646,7 @@ defmodule Tightbeam.GatewayTest do
   end
 
   @tag cold_gateway: true, gateway_credential_runtime: true, tmp_dir: true
-  test "provider onboarding starts every matching harness and aggregates runtime failures", ctx do
+  test "provider onboarding verifies read-only without starting a runtime", ctx do
     Tightbeam.GuardRuntimeFixture.run!(
       ctx.tmp_dir,
       "live_base_gateway_credential_runtime.exs",

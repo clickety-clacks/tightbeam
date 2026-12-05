@@ -51,7 +51,8 @@ defmodule Tightbeam.StateResourceContract do
       only: [only_fields: 3, required_fields: 3, strings: 2, optional: 5, short_name?: 1]
 
     @version 1
-    @resource_fields ~w(itemName aliases admin serializer primaryRefs primaryRef rebuild classes d1Read)
+    @resource_fields ~w(itemName aliases admin fields wireCategories serializer primaryRefs primaryRef rebuild classes d1Read)
+    @wire_categories ~w(strings integers booleans nullable)
     @d1_fields ~w(key route filters order)
     @class_fields ~w(op verbs direct snapshotOnly rebuild)
     @rebuild_fields ~w(query visibility versionSource)
@@ -98,19 +99,73 @@ defmodule Tightbeam.StateResourceContract do
            {:ok, aliases} <- aliases(Map.get(spec, "aliases", []), "#{name}.aliases"),
            {:ok, d1} <- d1_read(Map.get(spec, "d1Read"), "#{name}.d1Read"),
            {:ok, change} <- change(spec, name),
-           {:ok, admin} <- admin(Map.fetch(spec, "admin"), change, name) do
+           {:ok, admin} <- admin(Map.fetch(spec, "admin"), change, name),
+           {:ok, fields, categories} <- wire_shape(spec, name) do
         {:ok,
          Map.merge(change, %{
            name: name,
            item_name: spec["itemName"],
            aliases: aliases,
            admin: admin,
+           fields: fields,
+           wire_categories: categories,
            d1_read: d1
          })}
       end
     end
 
     defp resource(name, _spec), do: {:error, "#{name}: expected an object"}
+
+    # A resource's public item shape: its field order on the wire and the JSON
+    # type categories of its fields, declared together or not at all.
+    defp wire_shape(%{"fields" => fields, "wireCategories" => categories}, name) do
+      with {:ok, fields} <- strings(fields, "#{name}.fields"),
+           :ok <- if(fields == [], do: {:error, "#{name}.fields: name at least one"}, else: :ok),
+           :ok <- each(fields, &field_name(&1, "#{name}.fields")),
+           {:ok, categories} <- wire_categories(categories, "#{name}.wireCategories") do
+        {:ok, fields, categories}
+      end
+    end
+
+    defp wire_shape(%{"fields" => _}, name),
+      do: {:error, "#{name}: fields without wireCategories"}
+
+    defp wire_shape(%{"wireCategories" => _}, name),
+      do: {:error, "#{name}: wireCategories without fields"}
+
+    defp wire_shape(_spec, _name), do: {:ok, nil, nil}
+
+    defp wire_categories(spec, path) when is_map(spec) do
+      with :ok <- only_fields(spec, @wire_categories, path),
+           :ok <- required_fields(spec, @wire_categories, path),
+           {:ok, parsed} <- wire_category_lists(spec, path),
+           :ok <- typed_once(parsed, path) do
+        {:ok, parsed}
+      end
+    end
+
+    defp wire_categories(_spec, path), do: {:error, "#{path}: expected an object"}
+
+    defp wire_category_lists(spec, path) do
+      Enum.reduce_while(@wire_categories, {:ok, %{}}, fn category, {:ok, acc} ->
+        category_path = "#{path}.#{category}"
+
+        with {:ok, names} <- strings(spec[category], category_path),
+             :ok <- each(names, &field_name(&1, category_path)) do
+          {:cont, {:ok, Map.put(acc, String.to_atom(category), names)}}
+        else
+          error -> {:halt, error}
+        end
+      end)
+    end
+
+    # A field has at most one JSON type.
+    defp typed_once(%{strings: strings, integers: integers, booleans: booleans}, path) do
+      case (strings ++ integers ++ booleans) -- Enum.uniq(strings ++ integers ++ booleans) do
+        [] -> :ok
+        repeated -> {:error, "#{path}: #{Enum.join(Enum.uniq(repeated), ", ")} has two types"}
+      end
+    end
 
     # Only true is written, and only on a resource published on the change stream.
     defp admin(:error, _change, _name), do: {:ok, false}
@@ -534,6 +589,36 @@ defmodule Tightbeam.StateResourceContract do
   @spec resource_classes(String.t(), map()) :: [String.t()]
   def resource_classes(resource, resources \\ @resources) do
     resources |> Map.fetch!(resource) |> Map.fetch!(:classes) |> Map.keys() |> Enum.sort()
+  end
+
+  @doc """
+  `Tightbeam.StateResources`' field order: each declared item name to its
+  public fields in wire order.
+  """
+  @spec item_field_order(map()) :: %{String.t() => [String.t()]}
+  def item_field_order(resources \\ @resources) do
+    for %{item_name: item, fields: [_ | _] = fields} <- Map.values(resources),
+        into: %{},
+        do: {item, fields}
+  end
+
+  @doc "The field order of the `admin` resources, by item name."
+  @spec admin_field_order(map()) :: %{String.t() => [String.t()]}
+  def admin_field_order(resources \\ @resources) do
+    for %{admin: true, item_name: item, fields: [_ | _] = fields} <- Map.values(resources),
+        into: %{},
+        do: {item, fields}
+  end
+
+  @doc """
+  `Tightbeam.StateResources`' wire categories: each declared item name to its
+  `strings`, `integers`, `booleans` and `nullable` field lists.
+  """
+  @spec item_wire_categories(map()) :: %{String.t() => map()}
+  def item_wire_categories(resources \\ @resources) do
+    for %{item_name: item, wire_categories: %{} = categories} <- Map.values(resources),
+        into: %{},
+        do: {item, categories}
   end
 
   @doc "The read model's alias table: each alias to the item name it spells."

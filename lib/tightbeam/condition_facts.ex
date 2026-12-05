@@ -672,6 +672,32 @@ defmodule Tightbeam.ConditionFacts do
 
   defp notify_scheduler(_scheduler, _result), do: :ok
 
+  @doc false
+  def filing_transition_in_txn(txn, owner_user_id, request_id) do
+    case Txn.q(
+           txn,
+           """
+           SELECT id,payload FROM condition_facts
+           WHERE kind='decision-request-filed' AND ownerUserId=?1 AND scope=?2
+           """,
+           [owner_user_id, request_id]
+         ) do
+      [[id, payload]] ->
+        condition_transition(
+          %{
+            kind: "decision-request-filed",
+            scope: request_id,
+            fact_id: id,
+            payload: JSON.decode!(payload)
+          },
+          owner_user_id
+        )
+
+      [] ->
+        nil
+    end
+  end
+
   defp condition_transition(fact, owner_user_id) do
     bindings = %{
       conditionKind: fact.kind,

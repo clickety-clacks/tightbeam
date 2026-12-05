@@ -685,6 +685,7 @@ defmodule Tightbeam.DB do
       when is_function(prepare, 1) and (is_function(after_commit) or is_atom(after_commit)) do
     {prepare, after_commit, opts} =
       owner_adapter!(:transaction_followups).follow_up(prepare, after_commit, opts)
+
     startup? = match?(%Migration{}, server) or Process.get(@startup_wait_key)
     deadline = if startup?, do: nil, else: System.monotonic_time(:millisecond) + call_timeout()
 
@@ -761,6 +762,8 @@ defmodule Tightbeam.DB do
             outbox: reference() | nil,
             outbox_owner: pid() | nil,
             query_trace: term(),
+            notice_occurrence: {String.t(), String.t() | nil, reference()} | nil,
+            settled_notice_occurrence?: boolean(),
             fenced_archetypes: MapSet.t(),
             deadline: integer() | :infinity
           }
@@ -769,6 +772,8 @@ defmodule Tightbeam.DB do
       :outbox,
       :outbox_owner,
       :query_trace,
+      :notice_occurrence,
+      settled_notice_occurrence?: false,
       fenced_archetypes: MapSet.new(),
       deadline: :infinity
     ]
@@ -1516,6 +1521,9 @@ defmodule Tightbeam.DB do
         execute_sql!(conn, "BEGIN IMMEDIATE")
 
         try do
+          if Application.get_env(:tightbeam, :row_reaction_work_item_state_capture, false),
+            do: owner_adapter!(:row_capture).begin_in_txn(txn)
+
           Process.put(@commit_phase_key, :callback)
 
           changes_before =
@@ -1527,6 +1535,11 @@ defmodule Tightbeam.DB do
             changes_after = Txn.q(txn, "SELECT total_changes()")
             DBObservation.audit_in_txn(txn, changes_after != changes_before)
           end
+
+          # The capture owner is composed above DB. Its TEMP staging belongs to
+          # this transaction and must settle before the source COMMIT.
+          if Application.get_env(:tightbeam, :row_reaction_work_item_state_capture, false),
+            do: owner_adapter!(:row_capture).drain_in_txn(txn, DBObservation.envelope())
 
           Process.put(@commit_phase_key, :before_commit)
           Txn.ensure_before_deadline(txn)
@@ -1723,15 +1736,15 @@ defmodule Tightbeam.DB do
 
   @doc false
   def run_query(conn, sql, params) do
-    DBObservation.sqlite(fn -> run_query_measured(conn, sql, params) end)
+    DBObservation.sqlite(sql, fn -> run_query_measured(conn, sql, params) end)
   end
 
   @doc false
-  def execute_sql(conn, sql), do: DBObservation.sqlite(fn -> Sqlite3.execute(conn, sql) end)
+  def execute_sql(conn, sql), do: DBObservation.sqlite(sql, fn -> Sqlite3.execute(conn, sql) end)
 
   @doc false
   def execute_sql!(conn, sql),
-    do: DBObservation.sqlite(fn -> :ok = Sqlite3.execute(conn, sql) end)
+    do: DBObservation.sqlite(sql, fn -> :ok = Sqlite3.execute(conn, sql) end)
 
   defp run_query_measured(conn, sql, params) do
     {stmt, cached?} = prepare_statement(conn, sql)

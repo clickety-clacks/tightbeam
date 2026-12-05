@@ -331,6 +331,41 @@ defmodule Tightbeam.Recognition do
     :ok
   end
 
+  defp due_in_txn(txn, due_at) do
+    if pid = :persistent_term.get({__MODULE__, self()}, nil),
+      do: Txn.handoff(txn, pid, {:due, due_at})
+
+    :ok
+  end
+
+  @doc false
+  # A domain reconciliation may make a previously flagged work pointer
+  # eligible again. Keep its attempts and failure record; only a caller that
+  # owns the exact registered kind may make that one pointer due again.
+  def rearm_flagged_in_txn(txn, id, kind) when is_binary(id) and is_binary(kind) do
+    case Txn.q(txn, "SELECT version,payload,flagged FROM pending_recognition WHERE id=?1", [id]) do
+      [[2, payload, 1]] ->
+        case JSON.decode(payload) do
+          {:ok, %{"kind" => ^kind}} ->
+            Txn.q(
+              txn,
+              "UPDATE pending_recognition SET flagged=0,nextAt=?2 WHERE id=?1 AND flagged=1",
+              [id, now()]
+            )
+
+            if Txn.changes(txn) == 1, do: nudge_in_txn(txn)
+
+          _ ->
+            :ok
+        end
+
+      _ ->
+        :ok
+    end
+
+    :ok
+  end
+
   @doc false
   def fulfill_fact_in_txn(txn, kind, scope) when is_binary(kind) and is_binary(scope) do
     Txn.q(
@@ -437,25 +472,27 @@ defmodule Tightbeam.Recognition do
   defp insert_in_txn(txn, version, payload, opts) do
     id = Keyword.get_lazy(opts, :id, &Tightbeam.Id.uuid4/0)
 
+    next_at =
+      Keyword.get_lazy(opts, :next_at, fn ->
+        now() +
+          case txn.deadline do
+            :infinity -> DB.call_timeout()
+            deadline -> max(0, deadline - System.monotonic_time(:millisecond))
+          end
+      end)
+
     Txn.q(
       txn,
       "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",
-      [
-        id,
-        version,
-        {:blob, payload},
-        Keyword.get_lazy(opts, :next_at, fn ->
-          now() +
-            case txn.deadline do
-              :infinity -> DB.call_timeout()
-              deadline -> max(0, deadline - System.monotonic_time(:millisecond))
-            end
-        end)
-      ]
+      [id, version, {:blob, payload}, next_at]
     )
 
     inserted? = Txn.changes(txn) == 1
-    if Keyword.has_key?(opts, :id), do: nudge_in_txn(txn)
+
+    # The writer tells the worker when the new row first falls due, at commit.
+    # A caller that dies before its inline attempt then still gets its retry,
+    # and arming that timer needs no database read.
+    if Keyword.has_key?(opts, :id), do: nudge_in_txn(txn), else: due_in_txn(txn, next_at)
     {id, inserted?}
   end
 
@@ -606,7 +643,11 @@ defmodule Tightbeam.Recognition do
       transaction = fn txn ->
         [[1]] = Txn.q(txn, "SELECT 1 FROM pending_recognition WHERE id=?1", [pending.id])
         Enum.each(pending.transitions, &DB.record_row_commit(txn, &1))
-        result = recognized_result!(call_callback!(callback, txn, pending.result), pending.result)
+        effect_txn = notice_transaction(txn, pending.id, not clear)
+
+        result =
+          recognized_result!(call_callback!(callback, effect_txn, pending.result), pending.result)
+
         # Clear the durable intent atomically with recognition's changes.
         if clear do
           Txn.q(txn, "DELETE FROM pending_recognition_waits WHERE recognitionId=?1", [pending.id])
@@ -681,13 +722,24 @@ defmodule Tightbeam.Recognition do
     safely(fn ->
       transaction = fn txn ->
         [[1]] = Txn.q(txn, "SELECT 1 FROM pending_recognition WHERE id=?1", [id])
-        settle_in_txn(txn, id, replay!(module, txn, version, facts), mode)
+
+        effect_txn =
+          notice_transaction(txn, id, module == Tightbeam.Recognition.ConditionFactRecognition)
+
+        settle_in_txn(txn, id, replay!(module, effect_txn, version, facts), mode)
       end
 
       if deadline,
         do: DB.transaction_until(db, transaction, deadline),
         else: DB.transaction(db, transaction)
     end)
+  end
+
+  # A condition-delivery retry can commit notices and leave the work pointer
+  # owed. The next committed evaluation is a fresh unkeyed occurrence.
+  defp notice_transaction(txn, id, per_attempt?) do
+    attempt = if per_attempt?, do: Tightbeam.Id.uuid4()
+    %{txn | notice_occurrence: {id, attempt, :counters.new(1, [])}}
   end
 
   # A handler that commits its own effects runs outside any transaction, under
@@ -908,6 +960,17 @@ defmodule Tightbeam.Recognition do
   def handle_cast(:activate, state), do: {:noreply, state}
 
   def handle_cast(:reschedule, state), do: {:noreply, schedule_retry(state)}
+
+  # A committed row's first due time moves the timer earlier, without a read.
+  # Before activation, activation reads the earliest due time instead.
+  def handle_cast({:due, due_at}, %{ready: true, due_at: current} = state)
+      when is_nil(current) or due_at < current do
+    if state.timer, do: Process.cancel_timer(state.timer)
+    timer = Process.send_after(self(), {:retry, due_at}, max(0, due_at - now()))
+    {:noreply, %{state | timer: timer, due_at: due_at}}
+  end
+
+  def handle_cast({:due, _due_at}, state), do: {:noreply, state}
 
   @impl true
   def handle_info(:reschedule, state), do: {:noreply, schedule_retry(state)}

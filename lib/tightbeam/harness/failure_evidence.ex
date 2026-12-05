@@ -29,7 +29,7 @@ defmodule Tightbeam.Harness.FailureEvidence do
     adapter_retry? = Map.get(provider, :adapter_retry?, false)
     detail = evidence_text(reason)
 
-    %{
+    assessment = %{
       class: class,
       detail: detail,
       observed_at: context.observed_at,
@@ -39,6 +39,10 @@ defmodule Tightbeam.Harness.FailureEvidence do
       scope: failure_scope(context, class, authoritative?, detail, reason),
       replay_class: replay_class(context, class, adapter_retry?, reason, original)
     }
+
+    if Map.get(provider, :account_quota?, false),
+      do: Map.put(assessment, :account_quota?, true),
+      else: assessment
   end
 
   defp replay_class(%{origin: :compactor}, _, _, _, _), do: nil

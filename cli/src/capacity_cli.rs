@@ -1,7 +1,8 @@
 use crate::args::{CapacityAction, Identity};
 use crate::dispatch::{self, Endpoint};
 use crate::session_connect::{
-    ReadSelection, encode_path, is_org_credential, set_read_timeout, websocket_url,
+    ReadSelection, encode_path, is_org_credential, set_read_timeout, websocket_error_detail,
+    websocket_url,
 };
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -21,15 +22,30 @@ fn read_json(
     endpoint: &Endpoint,
     selection: &ReadSelection,
     path: &str,
+    warnings: &mut impl Write,
 ) -> Result<Value, ReadError> {
     let path = selection.request_path(path);
     let request = dispatch::gateway_request("GET", endpoint, &path, Some(Duration::from_secs(15)));
     let response = match request.call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-        Err(ureq::Error::Transport(_)) => return Err(ReadError::Transport),
+        Err(ureq::Error::Transport(error)) => {
+            drop(writeln!(
+                warnings,
+                "Capacity request transport failed ({:?})",
+                error.kind()
+            ));
+            return Err(ReadError::Transport);
+        }
     };
     let status = response.status();
-    let body = response.into_string().map_err(|_| ReadError::Transport)?;
+    let body = response.into_string().map_err(|error| {
+        drop(writeln!(
+            warnings,
+            "Capacity response read failed ({:?})",
+            error.kind()
+        ));
+        ReadError::Transport
+    })?;
     let parsed = serde_json::from_str::<Value>(&body);
     if !(200..300).contains(&status) {
         return Err(ReadError::Http {
@@ -37,7 +53,14 @@ fn read_json(
             body: parsed.unwrap_or(Value::Null),
         });
     }
-    parsed.map_err(|_| ReadError::InvalidJson)
+    parsed.map_err(|error| {
+        drop(writeln!(
+            warnings,
+            "Capacity response decode failed ({:?})",
+            error.classify()
+        ));
+        ReadError::InvalidJson
+    })
 }
 
 impl std::fmt::Display for ReadError {
@@ -113,7 +136,8 @@ pub(crate) fn run_capacity(
             emit(&format_capacity(action, body, json))
         });
     }
-    let body = read_json(endpoint, &selection, &path).map_err(|error| error.to_string())?;
+    let body = read_json(endpoint, &selection, &path, &mut io::stderr())
+        .map_err(|error| error.to_string())?;
     emit(&format_capacity(action, &body, json))
 }
 
@@ -136,21 +160,43 @@ enum WatchError {
     Stop(String),
 }
 
-fn next_frame(socket: &mut Socket) -> Result<Value, WatchError> {
+fn watch_socket_failure(
+    warnings: &mut impl Write,
+    operation: &str,
+    error: tungstenite::Error,
+) -> WatchError {
+    if let Some(detail) = websocket_error_detail(&error) {
+        drop(writeln!(
+            warnings,
+            "Capacity watch {operation} failed {detail}"
+        ));
+    }
+    WatchError::Reconnect
+}
+
+fn next_frame(socket: &mut Socket, warnings: &mut impl Write) -> Result<Value, WatchError> {
     loop {
         match socket.read() {
             Ok(Message::Text(text)) => {
-                return serde_json::from_str(&text).map_err(|_| WatchError::Reconnect);
+                return serde_json::from_str(&text).map_err(|error| {
+                    drop(writeln!(
+                        warnings,
+                        "Capacity watch frame decode failed ({:?})",
+                        error.classify()
+                    ));
+                    WatchError::Reconnect
+                });
             }
-            Ok(Message::Ping(_)) => socket.flush().map_err(|_| WatchError::Reconnect)?,
+            Ok(Message::Ping(_)) => socket
+                .flush()
+                .map_err(|error| watch_socket_failure(warnings, "pong flush", error))?,
             Ok(Message::Close(Some(frame))) if u16::from(frame.code) == 1008 => {
                 return Err(WatchError::Stop(
                     "Firehose authorization was revoked".into(),
                 ));
             }
-            Ok(Message::Close(_) | Message::Binary(_)) | Err(_) => {
-                return Err(WatchError::Reconnect);
-            }
+            Ok(Message::Close(_) | Message::Binary(_)) => return Err(WatchError::Reconnect),
+            Err(error) => return Err(watch_socket_failure(warnings, "frame read", error)),
             Ok(_) => {}
         }
     }
@@ -160,6 +206,7 @@ fn open_watch(
     endpoint: &Endpoint,
     selection: &ReadSelection,
     account: Option<&str>,
+    warnings: &mut impl Write,
 ) -> Result<Socket, WatchError> {
     let url = websocket_url(&endpoint.base, PROTOCOL);
     let (mut socket, _) = tungstenite::connect(url.as_str()).map_err(|error| {
@@ -176,14 +223,19 @@ fn open_watch(
         }
         WatchError::Reconnect
     })?;
-    set_read_timeout(socket.get_mut(), Some(Duration::from_secs(45)))
-        .map_err(|_| WatchError::Reconnect)?;
+    set_read_timeout(socket.get_mut(), Some(Duration::from_secs(45))).map_err(|error| {
+        watch_socket_failure(
+            warnings,
+            "read timeout setup",
+            tungstenite::Error::Io(error),
+        )
+    })?;
     socket
         .send(Message::Text(
             selection.auth_frame(&endpoint.token).to_string(),
         ))
-        .map_err(|_| WatchError::Reconnect)?;
-    let auth = next_frame(&mut socket)?;
+        .map_err(|error| watch_socket_failure(warnings, "auth send", error))?;
+    let auth = next_frame(&mut socket, warnings)?;
     if auth["type"] != "auth_result" || auth["success"] != true || auth["isAdmin"] != true {
         return Err(WatchError::Stop(
             "capacity watch requires an administrator credential".into(),
@@ -202,9 +254,9 @@ fn open_watch(
             })
             .to_string(),
         ))
-        .map_err(|_| WatchError::Reconnect)?;
+        .map_err(|error| watch_socket_failure(warnings, "subscription send", error))?;
     loop {
-        let frame = next_frame(&mut socket)?;
+        let frame = next_frame(&mut socket, warnings)?;
         match frame["type"].as_str() {
             Some("subscription_ready") if frame["subscriptionId"] == SUBSCRIPTION_ID => {
                 return Ok(socket);
@@ -235,31 +287,35 @@ fn watch(
     account: Option<&str>,
     mut output: impl FnMut(&Value) -> Result<(), String>,
 ) -> Result<(), String> {
+    let mut warnings = io::stderr();
     let mut backoff = Duration::from_millis(250);
     loop {
         let cycle = (|| {
-            let mut socket = open_watch(endpoint, selection, account)?;
+            let mut socket = open_watch(endpoint, selection, account, &mut warnings)?;
             let mut seq = 0_u64;
             loop {
                 // The socket is already subscribed. Arrivals during the read stay
                 // queued on that connection and are handled after its snapshot.
-                let body = read_json(endpoint, selection, path).map_err(|error| match error {
-                    ReadError::Transport => WatchError::Reconnect,
-                    ReadError::Http {
-                        status: 500..=599,
-                        ref body,
-                    } if body.pointer("/error/code").and_then(Value::as_str)
-                        != Some("CAPACITY_DISABLED") =>
-                    {
-                        WatchError::Reconnect
-                    }
-                    error => WatchError::Stop(error.to_string()),
-                })?;
+                let body =
+                    read_json(endpoint, selection, path, &mut io::stderr()).map_err(|error| {
+                        match error {
+                            ReadError::Transport => WatchError::Reconnect,
+                            ReadError::Http {
+                                status: 500..=599,
+                                ref body,
+                            } if body.pointer("/error/code").and_then(Value::as_str)
+                                != Some("CAPACITY_DISABLED") =>
+                            {
+                                WatchError::Reconnect
+                            }
+                            error => WatchError::Stop(error.to_string()),
+                        }
+                    })?;
                 output(&body).map_err(WatchError::Stop)?;
                 backoff = Duration::from_millis(250);
 
                 loop {
-                    let frame = next_frame(&mut socket)?;
+                    let frame = next_frame(&mut socket, &mut warnings)?;
                     match frame["type"].as_str() {
                         Some("reload_required") => return Err(WatchError::Reconnect),
                         Some("heartbeat") if frame["seq"].as_u64() != Some(seq) => {
@@ -644,6 +700,46 @@ mod tests {
     }
 
     #[test]
+    fn capacity_watch_keeps_reconnects_and_logs_only_safe_frame_causes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            socket
+                .send(Message::Text("[private-frame-marker]".into()))
+                .unwrap();
+            socket.close(None).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            drop(tungstenite::accept(stream).unwrap());
+        });
+
+        let (mut socket, _) = tungstenite::connect(url.as_str()).unwrap();
+        let mut warnings = Vec::new();
+        assert!(matches!(
+            next_frame(&mut socket, &mut warnings),
+            Err(WatchError::Reconnect)
+        ));
+        assert!(matches!(
+            next_frame(&mut socket, &mut warnings),
+            Err(WatchError::Reconnect)
+        ));
+        let (mut socket, _) = tungstenite::connect(url.as_str()).unwrap();
+        assert!(matches!(
+            next_frame(&mut socket, &mut warnings),
+            Err(WatchError::Reconnect)
+        ));
+        server.join().unwrap();
+        assert_eq!(
+            String::from_utf8(warnings).unwrap(),
+            concat!(
+                "Capacity watch frame decode failed (Syntax)\n",
+                "Capacity watch frame read failed (Protocol): WebSocket protocol error\n",
+            )
+        );
+    }
+
+    #[test]
     fn capacity_rest_uses_gateway_auth_and_preserves_body_and_error() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = Endpoint {
@@ -652,12 +748,15 @@ mod tests {
             origin: Origin::Named,
         };
         let server = std::thread::spawn(move || {
-            for (status, payload) in [
-                ("200 OK", CAPACITY),
+            for (status, payload, missing_bytes) in [
+                ("200 OK", CAPACITY, 0),
                 (
                     "403 Forbidden",
                     r#"{"error":{"code":"forbidden","message":"not visible"}}"#,
+                    0,
                 ),
+                ("200 OK", "[private-response-marker]", 0),
+                ("200 OK", "private-response-marker", 6),
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let request: Vec<_> = BufReader::new(&socket)
@@ -681,24 +780,56 @@ mod tests {
                 write!(
                     socket,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                    payload.len(),
+                    payload.len() + missing_bytes,
                 ).unwrap();
             }
         });
         let selection =
             ReadSelection::for_invocation(&endpoint, &Identity::User("read selector".into()));
         let fixture: Value = serde_json::from_str(CAPACITY).unwrap();
+        let mut warnings = Vec::new();
         assert_eq!(
-            read_json(&endpoint, &selection, "/fixture?mode=test"),
+            read_json(&endpoint, &selection, "/fixture?mode=test", &mut warnings),
             Ok(fixture),
         );
         assert_eq!(
-            read_json(&endpoint, &selection, "/fixture?mode=test"),
+            read_json(&endpoint, &selection, "/fixture?mode=test", &mut warnings),
             Err(ReadError::Http {
                 status: 403,
                 body: serde_json::json!({"error":{"code":"forbidden","message":"not visible"}}),
             }),
         );
+        assert!(warnings.is_empty());
+        assert_eq!(
+            read_json(&endpoint, &selection, "/fixture?mode=test", &mut warnings),
+            Err(ReadError::InvalidJson),
+        );
+        assert_eq!(
+            read_json(&endpoint, &selection, "/fixture?mode=test", &mut warnings),
+            Err(ReadError::Transport),
+        );
         server.join().unwrap();
+
+        let invalid_endpoint = Endpoint {
+            base: "http://[private-endpoint-marker".into(),
+            ..endpoint
+        };
+        assert_eq!(
+            read_json(
+                &invalid_endpoint,
+                &selection,
+                "/fixture?mode=test",
+                &mut warnings
+            ),
+            Err(ReadError::Transport),
+        );
+        assert_eq!(
+            String::from_utf8(warnings).unwrap(),
+            concat!(
+                "Capacity response decode failed (Syntax)\n",
+                "Capacity response read failed (UnexpectedEof)\n",
+                "Capacity request transport failed (InvalidUrl)\n",
+            )
+        );
     }
 }

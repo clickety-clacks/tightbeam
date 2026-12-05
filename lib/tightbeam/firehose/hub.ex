@@ -379,6 +379,10 @@ defmodule Tightbeam.Firehose.Hub do
   defp deliver_notice(%{mode: :pending} = socket, _, _, _), do: socket
   defp deliver_notice(%{overflowed: true} = socket, _, _, _), do: socket
 
+  defp deliver_notice(%{mode: :all} = socket, _, %{"class" => class}, _)
+       when class in ~w(breathing.changed assignment.changed),
+       do: socket
+
   defp deliver_notice(socket, pid, notice, archetypes) do
     if revoked?(notice, socket) do
       send(pid, :firehose_revoked)
@@ -566,11 +570,20 @@ defmodule Tightbeam.Firehose.Hub do
             classes,
             &(is_binary(&1) and String.starts_with?(notice["class"] || "", &1))
           ))) and
+      scoped_observation?(notice["class"], filters) and
       Enum.all?(
         ~w(sessionKey workItemId origin principal accountId),
         &(is_nil(filters[&1]) or filters[&1] == refs[&1])
       ) and archetype_matches?(archetypes, notice, filters)
   end
+
+  defp scoped_observation?(class, filters)
+       when class in ~w(breathing.changed assignment.changed) do
+    is_list(filters["classes"]) and
+      (is_binary(filters["workItemId"]) or is_binary(filters["sessionKey"]))
+  end
+
+  defp scoped_observation?(_class, _filters), do: true
 
   defp archetype_matches?(archetypes, notice, filters) do
     case filters["archetype"] do

@@ -153,99 +153,16 @@ defmodule Tightbeam.Rules do
   )
   @embedded_fields ~w(subject prompt display idempotency_key)
   @whole_fields ~w(target_role target_session reviews work_item name harness model effort context archetype host after at)
-  @verdict_facts ~w(
-    assignment.verdicts
-    assignment.independent_verdict_kinds
-    assignment.qualifying_review_verdict_kinds
-    assignment.qualifying_verification_verdict_kinds
-    work_item.verdict_kinds
-  )
-  @linked_review_facts ~w(
-    assignment.independent_verdict_kinds
-    assignment.qualifying_review_verdict_kinds
-  )
+  # Subsets of the public facts, derived from the rule-fact catalog's tags
+  # (priv/rule_facts.json).
+  @verdict_facts Tightbeam.RuleFactCatalog.tagged("verdict")
+  @linked_review_facts Tightbeam.RuleFactCatalog.tagged("linked_review")
   @name_re ~r/^[a-z0-9][a-z0-9-]*$/
-  @facts %{
-    "caller.origin_class" => :string,
-    "caller.user" => :string,
-    "caller.is_admin" => :bool,
-    "caller.roles" => {:list, :string},
-    "caller.delivery_responsibility" => :string,
-    "target.owner" => :string,
-    "target.archetype" => :string,
-    "target.host" => :string,
-    "target.kind" => :string,
-    "target.state" => :string,
-    "target.delivery_responsibility" => :string,
-    "spawn.archetype" => :string,
-    "spawn.itemless_ephemeral_caller_qualified" => :bool,
-    "org.live_sessions_owned_by_caller" => :int,
-    "caller.verb_count_24h" => :int,
-    "attest.kind" => :string,
-    "call.file_effect_manifest.valid" => :bool,
-    "assignment.verdicts" => {:list, :string},
-    "assignment.is_producing_card" => :bool,
-    "assignment.effect_kind" => :string,
-    "assignment.declared_files_present" => :bool,
-    "assignment.state" => :string,
-    "assignment.outcome" => :string,
-    "assignment.holder_noted_verdict_kinds" => {:list, :string},
-    "assignment.independent_verdict_kinds" => {:list, :string},
-    "assignment.qualifying_review_verdict_kinds" => {:list, :string},
-    "assignment.qualifying_verification_verdict_kinds" => {:list, :string},
-    "assignment.artifact_kinds" => {:list, :string},
-    "assignment.holder_archetype" => :string,
-    "assignment.caller_is_holder" => :bool,
-    "work_item.is_bug" => :bool,
-    "work_item.state" => :string,
-    "work_item.has_topline" => :bool,
-    "work_item.has_spec_ref" => :bool,
-    "work_item.verdict_kinds" => {:list, :string},
-    "work_item.reference_state" => :string,
-    "work_item.has_delivery_owner" => :bool,
-    "work_item.delivery_owner_ref" => :string,
-    "work_item.delivery_owner_state" => :string,
-    "assignment.review_verdict_count" => :int,
-    "assignment.prior_completed_fix_count" => :int,
-    "work_item.review_verdict_count" => :int,
-    "work_item.changes_requested_count" => :int,
-    "work_item.fourth_round_kind" => :string,
-    "turn.queued_count" => :int,
-    "turn.oldest_age_ms" => :int,
-    "turn.caller_queued_count" => :int,
-    "turn.backlogged" => :bool,
-    "turn.backlog_episode_id" => :string,
-    "turn.caller_threshold_seq" => :int,
-    "session.working_without_open_assignment" => :bool,
-    "session.unassigned_stretch_id" => :string,
-    "assign.is_linked_review" => :bool,
-    "assign.effect_kind" => :string,
-    "assign.declared_files_overlap_open" => :bool,
-    "assign.delegates_delivery" => :bool,
-    "decision_request.status" => :string,
-    "decision_request.addressed_principal" => :string,
-    "artifact.present" => :bool,
-    "artifact.content_sha256" => :string,
-    "review.qualifying_verdict_kinds" => {:list, :string},
-    "condition_fact.matches" => :bool,
-    "condition_fact.kind" => :string,
-    "wait.obligation_matches" => :bool,
-    "wait.admitted" => :bool,
-    "wait.after_turn_eligible" => :bool,
-    "wait.coverage_valid" => :bool,
-    "wait.continuation_state" => :string,
-    "wait.recognized" => :bool,
-    "wait.declaration_complete" => :bool,
-    "wait.verification_accountable" => :bool,
-    "wait.verification_state" => :string,
-    "resolver.open" => :bool,
-    "resolver.owed_by_other" => :bool,
-    "wake.has_obligation" => :bool,
-    "wake.registrant_is_holder" => :bool,
-    "wake.registrant_is_ancestor" => :bool,
-    "verifier.open" => :bool,
-    "verifier.holder_is_other" => :bool
-  }
+  # The public rule facts and their types, derived from the rule-fact catalog
+  # (priv/rule_facts.json); each fact's value is computed by compute_fact.
+  @facts Tightbeam.RuleFactCatalog.rule_fact_types()
+  # The facts read from the wait context rather than computed here.
+  @wait_context_facts Tightbeam.RuleFactCatalog.sourced("wait_context")
   @operators ~w(eq ne gt gte lt lte in not_in)
   # Admitted only while role-scoped rules are switched on.
   @subtree_operators ~w(contains)
@@ -349,12 +266,8 @@ defmodule Tightbeam.Rules do
 
   @doc false
   def work_item_review_verdict_count_sql, do: @work_item_review_verdict_count_sql
-  @artifact_facts ~w(artifact.present artifact.content_sha256 review.qualifying_verdict_kinds)
-  @archetype_facts MapSet.new([
-                     "spawn.archetype",
-                     "target.archetype",
-                     "assignment.holder_archetype"
-                   ])
+  @artifact_facts Tightbeam.RuleFactCatalog.tagged("artifact")
+  @archetype_facts MapSet.new(Tightbeam.RuleFactCatalog.tagged("archetype"))
   @type condition :: %{fact: String.t(), op: String.t(), value: term()}
   @type rule :: %{
           name: String.t(),
@@ -628,11 +541,15 @@ defmodule Tightbeam.Rules do
   end
 
   @doc false
-  def reaction_plans(db, event, facts) do
-    reactions = Map.get(effective_snapshot(), :reactions, [])
-    saved = Tightbeam.SavedRules.compiled(db, "reaction")
-    Tightbeam.RowReactions.Plan.evaluate(reactions ++ saved, event, facts)
+  def reaction_plans(db, event, facts, audience_overrides \\ %{}) do
+    Tightbeam.RowReactions.Plan.evaluate(reaction_rails(db), event, facts, audience_overrides)
   end
+
+  @doc false
+  def reaction_rails(db),
+    do:
+      Map.get(effective_snapshot(), :reactions, []) ++
+        Tightbeam.SavedRules.compiled(db, "reaction")
 
   @doc false
   def reaction_family_loaded?(family) when is_binary(family) do
@@ -909,12 +826,7 @@ defmodule Tightbeam.Rules do
   earlier stores this and resolves it with `row_commit_remedy/3` when it runs.
   """
   @spec remedy_selector(map()) :: map()
-  def remedy_selector(%{owner: owner, name: name} = rule) do
-    case saved_rule_identity(rule) do
-      {role, saved_name} -> %{"source" => "saved", "role" => role, "name" => saved_name}
-      nil -> %{"source" => "identity", "owner" => owner_label(owner), "name" => name}
-    end
-  end
+  defdelegate remedy_selector(rule), to: RuleRuntime, as: :source_selector
 
   @doc """
   The installed row-commit remedy statute a selector names, if it covers the
@@ -933,34 +845,23 @@ defmodule Tightbeam.Rules do
     Enum.find(candidates, &(remedy_for?(&1, verb) and remedy_selector(&1) == selector))
   end
 
-  # `compile_saved!/6` places a saved rule at
-  # identity/saved-rules/<role>/<url-safe base64 of its name>.toml.
-  defp saved_rule_identity(%{source: source, base_dir: base_dir})
-       when is_binary(source) and is_binary(base_dir) do
-    saved_dir = Path.join([base_dir, "identity", "saved-rules"]) <> "/"
-
-    with true <- String.starts_with?(source, saved_dir),
-         relative = String.replace_prefix(source, saved_dir, ""),
-         role when role not in [".", ""] <- Path.dirname(relative),
-         {:ok, name} <- Base.url_decode64(Path.basename(relative, ".toml"), padding: false) do
-      {role, name}
-    else
-      _ -> nil
-    end
-  end
-
-  defp saved_rule_identity(_rule), do: nil
-
   defp remedy_for?(rule, verb),
     do: verb in rule.verbs and "row-commit" in rule.edges and rule.effect == "remedy"
-
-  defp owner_label(:substrate), do: "substrate"
-  defp owner_label({:kungfu, bundle}) when is_binary(bundle), do: "kungfu:" <> bundle
 
   @doc "Resolve a validated notice against the same transaction snapshot as its rule."
   @spec resolve_notice_in_txn(DB.Txn.t(), map(), map()) :: {:ok, map()} | {:error, term()}
   def resolve_notice_in_txn(%DB.Txn{} = txn, rule, call) do
-    RailRemedy.resolve_notice(txn, rule.notice, notice_bindings(txn, call, rule))
+    case RailRemedy.resolve_notice(txn, rule.notice, notice_bindings(txn, call, rule)) do
+      {:ok, resolved} ->
+        {:ok,
+         Map.put(resolved, :rule_provenance, %{
+           "source" => RuleRuntime.source_selector(rule),
+           "revision" => rule[:notice_revision] || rule.identity_manifest_sha
+         })}
+
+      error ->
+        error
+    end
   end
 
   defp normalize_predicate_conditions(conditions) when is_list(conditions) do
@@ -1226,7 +1127,9 @@ defmodule Tightbeam.Rules do
     |> Enum.filter(fn rule ->
       verb in rule.verbs and "row-commit" in rule.edges and
         rule.effect in ["notice", "remedy"] and
-        row_domain_candidate?(rule, domain)
+        row_domain_candidate?(rule, domain) and
+        not (txn.settled_notice_occurrence? and rule.effect == "notice" and
+               Notice.compatibility_rule?(rule.name, call, domain))
     end)
     |> Enum.flat_map(fn rule ->
       try do
@@ -2373,7 +2276,7 @@ defmodule Tightbeam.Rules do
         rule =
           validate_rule!(path, 1, definition, verbs, base_dir, snapshot.revision, :substrate, [])
 
-        %{rule | name: "#{name}@#{revision || hash}"}
+        Map.merge(rule, %{name: "#{name}@#{revision || hash}", notice_revision: revision || hash})
 
       kind when kind in ["reaction", "reminder"] ->
         family = "#{name}@#{revision || hash}"
@@ -4434,10 +4337,7 @@ defmodule Tightbeam.Rules do
   end
 
   defp compute_fact(fact, _db, call, cache)
-       when fact in ~w(wait.obligation_matches wait.admitted wait.after_turn_eligible
-                      wait.coverage_valid wait.continuation_state wait.recognized
-                      wait.declaration_complete wait.verification_accountable
-                      wait.verification_state resolver.open resolver.owed_by_other) do
+       when fact in @wait_context_facts do
     # Only the bound, checked wake snapshot supplies these facts. Missing context
     # remains nil (including for ne), never an invented negative observation.
     {get_in(call, [:policy_context, :wait_facts, fact]), cache}

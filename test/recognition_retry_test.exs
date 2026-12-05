@@ -21,12 +21,12 @@ defmodule Tightbeam.RecognitionRetryTest do
     def init({db, parent}), do: {:ok, %{db: db, parent: parent, refused: false}}
 
     def handle_call({:query, "SELECT MIN(nextAt)" <> _, _}, _from, %{refused: false} = state) do
-      send(state.parent, {:deadline_query_failed, System.monotonic_time(:millisecond)})
+      send(state.parent, :deadline_query_failed)
       {:reply, {:error, %DB.Overloaded{}}, %{state | refused: true}}
     end
 
     def handle_call({:query, "SELECT MIN(nextAt)" <> _, _} = request, _from, state) do
-      send(state.parent, {:deadline_query_retried, System.monotonic_time(:millisecond)})
+      send(state.parent, :deadline_query_retried)
       {:reply, GenServer.call(state.db, request), state}
     end
 
@@ -220,14 +220,6 @@ defmodule Tightbeam.RecognitionRetryTest do
     # This case isolates the inline deadline. Automatic retry has its own cases.
     GenServer.stop(retry)
     parent = self()
-    old = Application.get_env(:tightbeam, :db_call_timeout_ms)
-    Application.put_env(:tightbeam, :db_call_timeout_ms, 500)
-
-    on_exit(fn ->
-      if old,
-        do: Application.put_env(:tightbeam, :db_call_timeout_ms, old),
-        else: Application.delete_env(:tightbeam, :db_call_timeout_ms)
-    end)
 
     assert {:ok, :committed} =
              DB.transaction_then(
@@ -235,19 +227,30 @@ defmodule Tightbeam.RecognitionRetryTest do
                fn txn ->
                  Txn.q(txn, "INSERT INTO recognized_rows VALUES(1)")
                  send(parent, {:primary_deadline, txn.deadline})
-                 Process.sleep(100)
                  :committed
                end,
                fn txn, _ ->
                  send(parent, {:recognition_deadline, txn.deadline})
-                 Process.sleep(600)
                  Txn.q(txn, "INSERT INTO recognized_rows VALUES(2)")
+
+                 # Expire the handle explicitly after a write. This exercises the
+                 # real deadline guard and rollback without racing the DB caller.
+                 expired = %{txn | deadline: System.monotonic_time(:millisecond) - 1}
+
+                 try do
+                   Txn.q(expired, "INSERT INTO recognized_rows VALUES(3)")
+                 rescue
+                   error in DB.DeadlineExceeded ->
+                     send(parent, :recognition_deadline_exceeded)
+                     reraise error, __STACKTRACE__
+                 end
                end
              )
 
-    assert_receive {:primary_deadline, primary_deadline}
-    assert_receive {:recognition_deadline, recognition_deadline}
+    assert_received {:primary_deadline, primary_deadline}
+    assert_received {:recognition_deadline, recognition_deadline}
     assert recognition_deadline <= primary_deadline
+    assert_received :recognition_deadline_exceeded
     assert {:ok, [[1]]} = DB.query(db, "SELECT id FROM recognized_rows")
     assert {:ok, [[0]]} = DB.query(db, "SELECT flagged FROM pending_recognition")
   end
@@ -329,7 +332,7 @@ defmodule Tightbeam.RecognitionRetryTest do
         pending =
           Tightbeam.Recognition.record(
             txn,
-            fn _ -> send(parent, {:query_retried, System.monotonic_time(:millisecond)}) end,
+            fn _ -> send(parent, :query_retried) end,
             :value,
             [],
             []
@@ -339,61 +342,34 @@ defmodule Tightbeam.RecognitionRetryTest do
       end)
 
     proxy = start_supervised!({ScheduleRefusal, {db, parent}})
-    :sys.replace_state(retry, &%{&1 | db: proxy})
 
-    # A private trace session observes the real timer call in this worker only;
-    # it neither changes other tests' tracing nor requires us to run before expiry.
-    trace = :trace.session_create(:recognition_retry_timer, self(), [])
-    :trace.function(trace, {:erlang, :send_after, 3}, [{:_, [], [{:return_trace}]}], [])
-    :trace.process(trace, retry, true, [:call, :receive])
+    # Run the actual worker callbacks with timer delivery controlled by the
+    # fixture. The database, failed query and recognition transaction stay real.
+    alias Tightbeam.ClockedRecognition
+    alias Tightbeam.RecognitionTestTimers
+    RecognitionTestTimers.reset()
+    state = %{db: proxy, ready: true, timer: nil, due_at: nil}
 
-    on_exit(fn ->
-      :trace.session_destroy(trace)
-      if Process.alive?(retry), do: :sys.replace_state(retry, &%{&1 | db: db}, :infinity)
-    end)
+    {:noreply, failed} = ClockedRecognition.handle_cast(:reschedule, state)
+    assert_received :deadline_query_failed
+    assert [{1_000, :reschedule}] = RecognitionTestTimers.pending()
+    assert failed.timer == nil
+    assert {:ok, [[0]]} = DB.query(db, "SELECT attempts FROM pending_recognition")
 
-    GenServer.cast(retry, :reschedule)
+    :reschedule = RecognitionTestTimers.fire_next()
+    {:noreply, scheduled} = ClockedRecognition.handle_info(:reschedule, failed)
+    assert_received :deadline_query_retried
+    assert [{0, {:retry, 0}}] = RecognitionTestTimers.pending()
+    assert is_reference(scheduled.timer)
+    assert scheduled.due_at == 0
 
-    # Observation is bounded by ExUnit's test timeout. "Within a second" is the
-    # interval the worker arms on failure, read from its real send_after call;
-    # elapsed wall time between processes only measures host scheduling load.
-    failed_at = receive do: ({:deadline_query_failed, at} -> at)
-
-    interval =
-      receive do
-        {:trace, ^retry, :call, {:erlang, :send_after, [interval, ^retry, :reschedule]}} ->
-          interval
-      end
-
-    assert interval == 1_000
-
-    timer =
-      receive do
-        {:trace, ^retry, :return_from, {:erlang, :send_after, 3}, timer} -> timer
-      end
-
-    assert is_reference(timer)
-    # The armed timer, not some other wake-up, drives the second attempt.
-    receive do: ({:trace, ^retry, :receive, :reschedule} -> :ok)
-    retried_at = receive do: ({:deadline_query_retried, at} -> at)
-    assert retried_at >= failed_at
-
-    # The retried deadline query finds the already-due row and arms its retry
-    # immediately, so recognition adds no delay beyond the one-second backoff.
-    due_interval =
-      receive do
-        {:trace, ^retry, :call, {:erlang, :send_after, [interval, ^retry, {:retry, 0}]}} ->
-          interval
-      end
-
-    assert due_interval == 0
-    receive do: ({:trace, ^retry, :receive, {:retry, 0}} -> :ok)
-    recognized_at = receive do: ({:query_retried, at} -> at)
-    assert recognized_at >= retried_at
-
-    :sys.get_state(retry, :infinity)
+    {:retry, 0} = message = RecognitionTestTimers.fire_next()
+    {:noreply, finished} = ClockedRecognition.handle_info(message, scheduled)
+    assert_received :query_retried
+    assert RecognitionTestTimers.pending() == []
+    assert finished.timer == nil
+    assert finished.due_at == nil
     assert {:ok, []} = DB.query(db, "SELECT id FROM pending_recognition")
-    :sys.replace_state(retry, &%{&1 | db: db}, :infinity)
   end
 
   test "successful inline recognition does not request timer recomputation", %{
@@ -450,6 +426,86 @@ defmodule Tightbeam.RecognitionRetryTest do
 
     assert {:ok, []} =
              DB.query(db, "SELECT id FROM pending_recognition WHERE id=?1", [pending.id])
+  end
+
+  test "a caller that exits during its commit still gets its follow-up at the row's due time",
+       %{db: db, retry: retry} do
+    parent = self()
+    previous = Application.fetch_env(:tightbeam, :db_call_timeout_ms)
+    Application.put_env(:tightbeam, :db_call_timeout_ms, 1_000)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :db_call_timeout_ms, value)
+        :error -> Application.delete_env(:tightbeam, :db_call_timeout_ms)
+      end
+    end)
+
+    :sys.get_state(retry)
+    :erlang.trace(retry, true, [:receive])
+
+    caller =
+      spawn(fn ->
+        DB.transaction_then(
+          db,
+          fn _txn ->
+            send(parent, {:committing, self()})
+            receive do: (:commit -> :value)
+          end,
+          fn _ -> send(parent, :recognized) end
+        )
+
+        send(parent, :caller_returned)
+      end)
+
+    assert_receive {:committing, writer}
+    ref = Process.monitor(caller)
+    Process.exit(caller, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^caller, :killed}
+    send(writer, :commit)
+
+    # The writer hands the new row's due time to the worker at commit.
+    assert_receive {:trace, ^retry, :receive, {:"$gen_cast", {:due, due_at}}}, 5_000
+    :erlang.trace(retry, false, [:receive])
+    assert {:ok, [[id, ^due_at]]} = DB.query(db, "SELECT id, nextAt FROM pending_recognition")
+
+    # No inline attempt and no consistency check: the worker's timer replays it.
+    assert_receive :recognized, 5_000
+    refute_received :caller_returned
+    :sys.get_state(retry)
+    assert {:ok, []} = DB.query(db, "SELECT id FROM pending_recognition WHERE id=?1", [id])
+  end
+
+  test "a committed due time arms the worker only when it is earlier, without a read", %{
+    db: db,
+    retry: retry
+  } do
+    now = System.system_time(:millisecond)
+    later = now + 60_000
+    earlier = now + 30_000
+    :erlang.trace(db, true, [:receive])
+
+    GenServer.cast(retry, {:due, later})
+    assert %{due_at: ^later, timer: later_timer} = :sys.get_state(retry)
+    assert is_integer(Process.read_timer(later_timer))
+
+    # A later due time leaves the armed timer alone.
+    GenServer.cast(retry, {:due, later + 1})
+    assert %{due_at: ^later, timer: ^later_timer} = :sys.get_state(retry)
+
+    # An earlier one replaces it with a shorter live timer.
+    GenServer.cast(retry, {:due, earlier})
+    assert %{due_at: ^earlier, timer: earlier_timer} = :sys.get_state(retry)
+    assert earlier_timer != later_timer
+    assert Process.read_timer(later_timer) == false
+    remaining = Process.read_timer(earlier_timer)
+    assert is_integer(remaining) and remaining <= earlier - now and remaining > 20_000
+
+    # Every trace message the database received so far is in the mailbox.
+    trace_ref = :erlang.trace_delivered(db)
+    assert_receive {:trace_delivered, ^db, ^trace_ref}
+    refute_received {:trace, ^db, :receive, {:"$gen_call", _, _}}
+    :erlang.trace(db, false, [:receive])
   end
 
   test "the consistency check repairs and counts a suppressed retry signal", %{

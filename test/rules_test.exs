@@ -2292,6 +2292,418 @@ defmodule Tightbeam.RulesTest do
     assert Enum.any?(Wakes.list_pending(ctx.db), &(&1.prompt == "post observed"))
   end
 
+  for enabled <- [false, true] do
+    @generic_notice_subtree_rules enabled
+
+    test "generic notices preserve verb, turn-end and row-commit elections with subtree rules #{enabled}",
+         ctx do
+      set_notice_test_flag(:subtree_rules, @generic_notice_subtree_rules)
+      holder = engineering_session(ctx.db, "generic-notice-holder", "carla", archetype: "coder")
+      recipient = engineering_session(ctx.db, "generic-notice-recipient", "carla")
+      opened = assignment(ctx, holder.session_key, {:user, "carla"})
+
+      assert %{name: "notice-recipient"} =
+               Roles.create!(ctx.db, "notice-recipient", "carla", recipient.session_key)
+
+      put_raw(ctx, """
+      [[rule]]
+      name = "generic-attest-observation"
+      verb = "attest"
+      edges = ["verb", "turn-end", "row-commit"]
+      effect = "notice"
+      text = "Observe a progress report"
+      deny_when = [{ fact = "assignment.review_verdict_count", op = "eq", value = 0 }]
+
+      [rule.notice]
+      target_session = "#{recipient.session_key}"
+      prompt = "Observed {assignment_id}."
+
+      [[rule]]
+      name = "generic-keyed-attest"
+      verb = "attest"
+      edges = ["verb", "turn-end", "row-commit"]
+      effect = "notice"
+      text = "Observe a progress report once per recipient"
+      deny_when = [{ fact = "assignment.review_verdict_count", op = "eq", value = 0 }]
+
+      [rule.notice]
+      target_role = "notice-recipient"
+      prompt = "Keyed {assignment_id}."
+      idempotency_key = "progress:{assignment_id}"
+      """)
+
+      Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+      :ok = Wakes.activate_wait_recognition(ctx.db)
+
+      call =
+        p3_call("attest", {:session, holder.session_key}, %{
+          assignment_id: opened.id,
+          kind: "progress",
+          note: "The same report"
+        })
+
+      before = System.system_time(:millisecond)
+      assert {:ok, %{attest: %{id: first}}} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
+      assert {:ok, %{attest: %{id: second}}} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
+      assert first != second
+
+      deny = """
+      [[rule]]
+      name = "refuse-generic-attest"
+      verb = "attest"
+      edges = ["verb", "turn-end"]
+      text = "Refuse this report"
+      deny_when = [{ fact = "attest.kind", op = "eq", value = "progress" }]
+      """
+
+      put_raw(ctx, deny, "zz-refusal.toml")
+      Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+
+      assert {:error, %{code: "rule_denied", edge: "verb"}} =
+               Dispatch.dispatch(ctx.db, ctx.handlers, call)
+
+      assert {:error, %{code: "rule_denied", edge: "turn-end"}} =
+               Dispatch.dispatch(ctx.db, ctx.handlers, Map.put(call, :edge, :turn_end))
+
+      after_dispatch = System.system_time(:millisecond)
+
+      assert {:ok, [[2]]} =
+               DB.query(ctx.db, "SELECT COUNT(*) FROM attests WHERE assignmentId=?1", [
+                 opened.id
+               ])
+
+      unkeyed =
+        for wake <- Wakes.list_pending(ctx.db),
+            wake.origin == "remedy:generic-attest-observation",
+            do: wake
+
+      assert length(unkeyed) == 6
+      assert length(Enum.uniq_by(unkeyed, & &1.wake_id)) == 6
+
+      for wake <- unkeyed do
+        assert_notice_wake_contract(
+          wake,
+          recipient.session_key,
+          opened.id,
+          nil,
+          before,
+          after_dispatch
+        )
+
+        assert wake.prompt == "Observed #{opened.id}."
+      end
+
+      unkeyed_ids = MapSet.new(unkeyed, & &1.wake_id)
+
+      edges =
+        for event <- EventLog.lifecycle_events(ctx.db),
+            event.kind == "rule_notice",
+            MapSet.member?(unkeyed_ids, event.subject),
+            do: JSON.decode!(event.detail)["edge"]
+
+      assert edges == ["verb", "row-commit", "verb", "row-commit", "verb", "turn-end"]
+
+      keyed_id =
+        historical_review_wake_id(
+          "generic-keyed-attest",
+          recipient.session_key,
+          "progress:#{opened.id}"
+        )
+
+      assert notice_count(ctx.db, "remedy:generic-keyed-attest") == 1
+      keyed = Wakes.get(ctx.db, keyed_id)
+
+      assert_notice_wake_contract(
+        keyed,
+        recipient.session_key,
+        opened.id,
+        nil,
+        before,
+        after_dispatch
+      )
+
+      assert keyed.target_role == "notice-recipient"
+      assert keyed.prompt == "Keyed #{opened.id}."
+
+      assert :ok = Roles.bind(ctx.db, "notice-recipient", holder.session_key)
+
+      assert {:error, %{code: "rule_denied", edge: "verb"}} =
+               Dispatch.dispatch(ctx.db, ctx.handlers, call)
+
+      rebound_id =
+        historical_review_wake_id(
+          "generic-keyed-attest",
+          holder.session_key,
+          "progress:#{opened.id}"
+        )
+
+      assert %{session_key: target, target_role: "notice-recipient"} =
+               Wakes.get(ctx.db, rebound_id)
+
+      assert target == holder.session_key
+      assert Wakes.get(ctx.db, keyed_id) == keyed
+      assert notice_count(ctx.db, "remedy:generic-keyed-attest") == 2
+    end
+  end
+
+  test "a generic row-commit observation can emit for multiple sender candidates", ctx do
+    set_notice_test_flag(:follow_up_data_rows, true)
+    holder = engineering_session(ctx.db, "candidate-holder", "carla", archetype: "coder")
+
+    senders =
+      for key <- ["candidate-first", "candidate-second"],
+          do: engineering_session(ctx.db, key, "carla", archetype: "coder")
+
+    enqueue = fn origin, id ->
+      assert {:ok, seq} =
+               Ledger.enqueue(ctx.db, %{
+                 session_key: holder.session_key,
+                 origin: origin,
+                 message_id: id,
+                 prompt: "Queued work"
+               })
+
+      seq
+    end
+
+    for sender <- senders, index <- 1..3 do
+      enqueue.("session:#{sender.session_key}", "#{sender.session_key}-#{index}")
+    end
+
+    for index <- 1..13, do: enqueue.("process:seed", "candidate-seed-#{index}")
+
+    put_raw(ctx, """
+    [[rule]]
+    name = "queue-candidate-notice"
+    verb = "post"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "Observe a sender with queued work"
+    deny_when = [
+      { fact = "turn.backlogged", op = "eq", value = true },
+      { fact = "turn.caller_queued_count", op = "gte", value = 3 },
+    ]
+
+    [rule.notice]
+    target_session = "{caller_session_key}"
+    prompt = "Queued by {caller_origin}."
+    """)
+
+    Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+    :ok = Wakes.activate_wait_recognition(ctx.db)
+
+    {trigger, stored} =
+      commit_operational_notice(ctx.db, :retry, fn ->
+        enqueue.("process:seed", "candidate-crossing")
+      end)
+
+    assert notice_count(ctx.db, "remedy:queue-candidate-notice") == 0
+    finish_operational_follow_up(ctx.db, stored, "queued_turn", trigger, nil, "queued")
+    origin = "remedy:queue-candidate-notice"
+    assert notice_count(ctx.db, origin) == 2
+
+    first_wakes =
+      Map.new(senders, fn sender ->
+        key = sender.session_key
+        prompt = "Queued by session:#{key}."
+
+        assert [wake] =
+                 Enum.filter(
+                   Wakes.list_pending(ctx.db),
+                   &(&1.origin == origin and &1.session_key == key)
+                 )
+
+        assert wake.prompt == prompt
+        assert wake.creator_session_key == key
+        {key, wake}
+      end)
+
+    enqueue.("process:seed", "candidate-same-episode")
+    assert notice_count(ctx.db, origin) == 4
+
+    for {key, first} <- first_wakes do
+      assert Wakes.get(ctx.db, first.wake_id) == first
+
+      assert [second] =
+               Enum.filter(Wakes.list_pending(ctx.db), fn wake ->
+                 wake.origin == origin and wake.session_key == key and
+                   wake.wake_id != first.wake_id
+               end)
+
+      assert second.prompt == first.prompt
+      assert second.creator_session_key == key
+      assert second.due_at >= first.due_at
+    end
+  end
+
+  test "stored generic keyed follow-up preserves a predecessor wake before and after delivery",
+       ctx do
+    set_notice_test_flag(:follow_up_data_rows, true)
+    holder = engineering_session(ctx.db, "predecessor-queue", "carla", archetype: "coder")
+    recipient = engineering_session(ctx.db, "predecessor-recipient", "carla")
+    name = "predecessor-queue-observation"
+    origin = "remedy:#{name}"
+
+    put_raw(ctx, """
+    [[rule]]
+    name = "#{name}"
+    verb = "post"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "Observe the first queued turn"
+    deny_when = [{ fact = "turn.queued_count", op = "eq", value = 1 }]
+
+    [rule.notice]
+    target_session = "#{recipient.session_key}"
+    prompt = "Current wording."
+    idempotency_key = "first:{session_key}"
+    """)
+
+    Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+    :ok = Wakes.activate_wait_recognition(ctx.db)
+
+    {{:ok, seq}, stored} =
+      commit_operational_notice(ctx.db, :retry, fn ->
+        Ledger.enqueue(ctx.db, %{
+          session_key: holder.session_key,
+          origin: "process:seed",
+          message_id: "predecessor-source",
+          prompt: "First queued turn"
+        })
+      end)
+
+    assert notice_count(ctx.db, origin) == 0
+
+    id = historical_review_wake_id(name, recipient.session_key, "first:#{holder.session_key}")
+    due = System.system_time(:millisecond) - 60_000
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: id,
+      session_key: recipient.session_key,
+      origin: origin,
+      prompt: "Predecessor wording.",
+      due_at: due,
+      summon: true
+    })
+
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM row_reaction_actions")
+    assert %{wake_id: ^id, due_at: ^due, state: "pending"} = prior = Wakes.get(ctx.db, id)
+
+    finish_operational_follow_up(ctx.db, stored, "queued_turn", seq, nil, "queued")
+    assert Wakes.get(ctx.db, id) == prior
+
+    scheduler = start_rule_notice_scheduler(ctx.db)
+    assert :ok = Wakes.fire_due(scheduler)
+    _ = Tightbeam.NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 60_000)
+    assert_single_rule_notice_delivery(ctx.db, prior)
+
+    replay_operational_notice(ctx.db, stored, nil)
+    assert :ok = Wakes.fire_due(scheduler)
+    assert_single_rule_notice_delivery(ctx.db, prior)
+
+    refute Enum.any?(EventLog.lifecycle_events(ctx.db), fn event ->
+             event.kind == "rule_notice_failed" and event.subject == name
+           end)
+  end
+
+  test "generic row-commit wake and accepted action commit together after interruption", ctx do
+    set_notice_test_flag(:follow_up_data_rows, true)
+    holder = engineering_session(ctx.db, "atomic-notice-holder", "carla", archetype: "coder")
+    name = "observe-atomic-queue"
+
+    put_raw(ctx, """
+    [[rule]]
+    name = "#{name}"
+    verb = "post"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "Observe the queued turn"
+    deny_when = [{ fact = "turn.queued_count", op = "eq", value = 1 }]
+
+    [rule.notice]
+    target_session = "#{holder.session_key}"
+    prompt = "Queued turn observed."
+    """)
+
+    Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+    :ok = Wakes.activate_wait_recognition(ctx.db)
+
+    {{:ok, seq}, {pending_id, payload} = pending} =
+      commit_operational_notice(ctx.db, :retry, fn ->
+        Ledger.enqueue(ctx.db, %{
+          session_key: holder.session_key,
+          origin: "process:seed",
+          message_id: "atomic-notice-source",
+          prompt: "Queued work"
+        })
+      end)
+
+    assert notice_count(ctx.db, "remedy:#{name}") == 0
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM row_reaction_actions")
+
+    finish_operational_follow_up(ctx.db, pending, "queued_turn", seq, nil, "queued")
+    assert [%{wake_id: wake_id, due_at: due_at} = wake] = Wakes.list_pending(ctx.db)
+
+    query = """
+    SELECT a.status,a.plan,a.result,e.event
+    FROM row_reaction_actions a JOIN row_reaction_events e ON e.org=a.org AND e.eventId=a.eventId
+    """
+
+    assert {:ok, [["accepted", plan, result, event]]} = recorded = DB.query(ctx.db, query)
+
+    assert %{
+             "rule" => ^name,
+             "kind" => "schedule_notice",
+             "provenance" => %{"source" => %{"source" => "identity", "name" => ^name}}
+           } = JSON.decode!(plan)
+
+    assert %{"scheduled_wake_id" => ^wake_id, "due_at" => ^due_at} = JSON.decode!(result)
+
+    assert %{
+             "kind" => "generic_rule_notice",
+             "occurrence" => ["recognition", ^pending_id, nil, 1, 0],
+             "source" => %{"kind" => "queued_turn", "id" => ^seq}
+           } = JSON.decode!(event)
+
+    replay_operational_notice(ctx.db, pending, nil)
+    assert DB.query(ctx.db, query) == recorded
+    assert Wakes.list_pending(ctx.db) == [wake]
+
+    # The saved occurrence already has its full emission set. A newly
+    # matching family does not get to elect another notice from that source.
+    recipient = engineering_session(ctx.db, "later-notice-recipient", "carla")
+    original = File.read!(Path.join([ctx.base_dir, "identity", "rules", "rule.toml"]))
+
+    later =
+      original
+      |> String.replace(name, "observe-later-queue")
+      |> String.replace(holder.session_key, recipient.session_key)
+
+    put_raw(ctx, later, "later.toml")
+    Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
+
+    transitions =
+      payload
+      |> JSON.decode!()
+      |> get_in(["facts", "transitions"])
+      |> Tightbeam.Recognition.TransitionCodec.decode!()
+
+    assert {:ok, effects} =
+             DB.transaction(ctx.db, &Rules.row_commit_effects_in_txn(&1, transitions))
+
+    assert Enum.sort(for {:notice, rule, _, _} <- effects, do: rule.name) ==
+             Enum.sort([name, "observe-later-queue"])
+
+    replay_operational_notice(ctx.db, pending, nil)
+    assert DB.query(ctx.db, query) == recorded
+    assert Wakes.list_pending(ctx.db) == [wake]
+
+    refute Enum.any?(EventLog.lifecycle_events(ctx.db), fn event ->
+             event.kind == "rule_notice_failed" and
+               event.subject in [name, "observe-later-queue"]
+           end)
+  end
+
   test "a filing fact selects its addressed principal and routes an exact request notice", ctx do
     assert {:ok, _} =
              DB.query(ctx.db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('carla',0,1)")
@@ -4401,8 +4813,11 @@ defmodule Tightbeam.RulesTest do
                )
 
       db_pid = Process.whereis(ctx.db)
-      legacy_scheduler = {Wakes, :schedule_legacy_rule_notice_in_txn, 3}
-      assert 1 == :erlang.trace_pattern(legacy_scheduler, true, [:local])
+
+      compatibility_producer =
+        {Tightbeam.RowReactions.Notice, :schedule_compatibility_rule_in_txn, 6}
+
+      assert 1 == :erlang.trace_pattern(compatibility_producer, true, [:local])
       assert 1 == :erlang.trace(db_pid, true, [:call, {:tracer, self()}])
 
       try do
@@ -4434,10 +4849,12 @@ defmodule Tightbeam.RulesTest do
 
         ref = :erlang.trace_delivered(db_pid)
         assert_receive {:trace_delivered, ^db_pid, ^ref}
-        refute_received {:trace, ^db_pid, :call, {Wakes, :schedule_legacy_rule_notice_in_txn, _}}
+
+        refute_received {:trace, ^db_pid, :call,
+                         {Tightbeam.RowReactions.Notice, :schedule_compatibility_rule_in_txn, _}}
       after
         :erlang.trace(db_pid, false, [:call])
-        :erlang.trace_pattern(legacy_scheduler, false, [:local])
+        :erlang.trace_pattern(compatibility_producer, false, [:local])
       end
 
       assert {:ok, [[^opener_key, 1], [sender_key, 1], [^opener_key, 1]]} =

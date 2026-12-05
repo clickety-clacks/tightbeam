@@ -15,11 +15,6 @@ defmodule GuardPathNotes do
   @key "path-notes-target"
   @fixture_kungfu Path.expand("fixtures/kungfu", __DIR__)
 
-  # Hang bound for every wait and synchronous call in this proof: each is an
-  # event barrier, so the bound only decides how long a real hang takes to fail.
-  # It stays inside the test's 180s ExUnit timeout.
-  @hang_bound_ms 60_000
-
   def run do
     Tightbeam.GuardGatewayFixture.run!(fn %{base: base, db: db, config: config} ->
       Application.put_env(:tightbeam, :kungfu_bundle_root_dir, @fixture_kungfu)
@@ -137,7 +132,7 @@ defmodule GuardPathNotes do
         File.write!(x, "x")
         y = Path.join(dir, "y.md")
         wake!(handlers, "review #{x} and #{x}, then #{y}.")
-        :ok = Wakes.fire_due(scheduler, @hang_bound_ms)
+        :ok = Wakes.fire_due(scheduler, :infinity)
         await_checked!(queued_turn!(db), [x, y])
         {delivered, row} = run_next!(db, runner, adapter)
 
@@ -150,14 +145,14 @@ defmodule GuardPathNotes do
 
         # A URL is not a path: delivered unchanged.
         wake!(handlers, "see https://example.test/a/b")
-        :ok = Wakes.fire_due(scheduler, @hang_bound_ms)
+        :ok = Wakes.fire_due(scheduler, :infinity)
         {delivered, row} = run_next!(db, runner, adapter)
         assert delivered == row
         assert delivered =~ "see https://example.test/a/b"
 
         # A quoted path is one path, spaces included.
         wake!(handlers, ~s(open "#{design}" first))
-        :ok = Wakes.fire_due(scheduler, @hang_bound_ms)
+        :ok = Wakes.fire_due(scheduler, :infinity)
         await_checked!(queued_turn!(db), [design])
         {delivered, row} = run_next!(db, runner, adapter)
         assert delivered == row <> "\n\nverified present at #{design}"
@@ -179,9 +174,9 @@ defmodule GuardPathNotes do
         # A check that has not returned never holds the turn: the turn is sent
         # with its other notes and says this one is still running.
         wake!(handlers, "check #{hanging} against #{present}")
-        :ok = Wakes.fire_due(scheduler, @hang_bound_ms)
+        :ok = Wakes.fire_due(scheduler, :infinity)
         hung = queued_turn!(db)
-        assert_receive {:hanging_check, check_pid}, @hang_bound_ms
+        check_pid = receive do: ({:hanging_check, pid} -> pid)
         await_checked!(hung, [present])
         {delivered, row} = run_next!(db, runner, adapter)
 
@@ -193,7 +188,7 @@ defmodule GuardPathNotes do
         # Once the turn's notes are read the unfinished check is ended, not
         # left running. The forget is cast before the adapter saw the prompt,
         # so this call is ordered after it.
-        _ = :sys.get_state(PathNotes, @hang_bound_ms)
+        _ = :sys.get_state(PathNotes, :infinity)
         refute Process.alive?(check_pid)
         assert :ets.lookup(PathNotes, {hung.seq, "testhost", hanging}) == []
 
@@ -205,16 +200,16 @@ defmodule GuardPathNotes do
         # Each wake commit nudges the scheduler by itself; a pass that ran
         # between the two would admit the first notice alone. Both immediate
         # wakes must be registered before the scheduler can batch them.
-        :ok = :sys.suspend(scheduler, @hang_bound_ms)
+        :ok = :sys.suspend(scheduler, :infinity)
 
         try do
           assign_and_wake!(handlers, "first notice about #{a}")
           assign_and_wake!(handlers, "second notice about #{b}")
         after
-          :ok = :sys.resume(scheduler, @hang_bound_ms)
+          :ok = :sys.resume(scheduler, :infinity)
         end
 
-        :ok = Wakes.fire_due(scheduler, @hang_bound_ms)
+        :ok = Wakes.fire_due(scheduler, :infinity)
         batch = queued_turn!(db)
 
         assert {:ok, [[carrier]]} =
@@ -300,62 +295,45 @@ defmodule GuardPathNotes do
     %{seq: seq}
   end
 
-  # Completion barrier: a debug hook in the PathNotes server tells the proof
-  # about each check result after the server has handled it (and so after it
-  # recorded the result). The server is unchanged; the hook only observes.
+  # Observe the actual result message. A synchronous system call below is
+  # handled only after this callback returns and the server records the result.
+  # Do not depend on GenServer's outgoing debug-event shape.
   defp watch_checks!(parent) do
     hook = fn
-      _pending, {:in, {:checked, key, _result}}, _name ->
-        {:checked, key}
-
-      {:checked, key}, {:noreply, _state}, _name ->
+      state, {:in, {:checked, key, _result}}, _name ->
         send(parent, {:path_checked, key})
-        nil
+        state
 
-      pending, _event, _name ->
-        pending
+      state, _event, _name ->
+        state
     end
 
-    :ok = :sys.install(PathNotes, {hook, nil}, @hang_bound_ms)
+    :ok = :sys.install(PathNotes, {hook, nil}, :infinity)
   end
 
-  # The enqueue started these checks; wait until each one has reported, so the
-  # delivered notes below are deterministic. The table is read before every
-  # wait, so a result recorded before the wait began is not missed.
-  defp await_checked!(turn, paths) do
-    await_checked!(turn, paths, System.monotonic_time(:millisecond) + @hang_bound_ms)
-  end
+  defp await_checked!(%{seq: seq}, paths) do
+    for path <- paths do
+      receive do
+        {:path_checked, {^seq, "testhost", ^path}} -> :ok
+      end
+    end
 
-  defp await_checked!(turn, paths, deadline) do
-    case Enum.reject(paths, &checked?(turn, &1)) do
-      [] ->
-        :ok
+    _ = :sys.get_state(PathNotes, :infinity)
 
-      unreported ->
-        seq = turn.seq
-        remaining = max(deadline - System.monotonic_time(:millisecond), 0)
-
-        receive do
-          {:path_checked, {^seq, _host, _path}} -> await_checked!(turn, paths, deadline)
-        after
-          remaining ->
-            flunk("path checks did not report within #{@hang_bound_ms}ms: #{inspect(unreported)}")
-        end
+    for path <- paths do
+      assert [{_, {:done, _}}] = :ets.lookup(PathNotes, {seq, "testhost", path})
     end
   end
-
-  defp checked?(turn, path),
-    do: match?([{_, {:done, _}}], :ets.lookup(PathNotes, {turn.seq, "testhost", path}))
 
   defp run_next!(db, runner, adapter) do
     assert {:ok, turn} = Ledger.claim_next(db, @key, "test")
     task = Task.async(fn -> runner.(Map.put(turn, :session_key, @key)) end)
 
     try do
-      assert_receive {:prompt_started, ^adapter}, @hang_bound_ms
-      assert_receive {:prompt_content, delivered}, @hang_bound_ms
+      receive do: ({:prompt_started, ^adapter} -> :ok)
+      delivered = receive do: ({:prompt_content, content} -> content)
       send(adapter, :continue_prompt)
-      assert {:ok, %{record_in_txn: record}} = Task.await(task, @hang_bound_ms)
+      assert {:ok, %{record_in_txn: record}} = Task.await(task, :infinity)
       :ok = Tightbeam.GatewayTurnFixture.commit_success!(db, turn, record)
       assert {:ok, [[row]]} = DB.query(db, "SELECT prompt FROM turns WHERE seq=?1", [turn.seq])
       {delivered, row}

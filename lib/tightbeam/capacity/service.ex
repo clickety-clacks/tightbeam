@@ -5,6 +5,8 @@ defmodule Tightbeam.Capacity.Service do
   alias Tightbeam.Capacity.{Collector, ReadPolicy, Refresh, Store, View}
   alias Tightbeam.Harness.{CapacityProbe, Support}
 
+  @claude_provider to_string(Tightbeam.Harness.Claude.credential_provider())
+
   def start_link(config) do
     db = config.db
 
@@ -130,15 +132,40 @@ defmodule Tightbeam.Capacity.Service do
         case Collector.record(config.db, account, outcome, attempted_at, max(attempted_at, now()),
                hub: Tightbeam.Firehose.Hub
              ) do
-          {:ok, _, current} -> {:ok, current}
-          :superseded -> {:error, %{code: "CREDENTIAL_CHANGED"}}
-          error -> error
+          {:ok, _, current} ->
+            maybe_renew_claude(config, account, outcome)
+            {:ok, current}
+
+          :superseded ->
+            {:error, %{code: "CREDENTIAL_CHANGED"}}
+
+          error ->
+            error
         end
 
       _ ->
         {:error, %{code: "ACCOUNT_NOT_FOUND"}}
     end
   end
+
+  defp maybe_renew_claude(
+         %{provider_accounts_enabled: true} = config,
+         %{"provider" => @claude_provider, "loginState" => "signed_in"} = account,
+         {:error, %{code: "CREDENTIAL_EXPIRED"}}
+       ) do
+    Credentials.with_idle_account_writer(config, account, fn %{target: target, home: home} ->
+      case ProviderAccounts.get(config.db, account["id"]) do
+        %{"loginState" => "signed_in"} ->
+          executable = Path.join(probe_bin_dir(target), "tightbeam")
+          CapacityProbe.claude_renewal_argv(executable, home)
+
+        _ ->
+          {:error, :account_writer_target_changed}
+      end
+    end)
+  end
+
+  defp maybe_renew_claude(_, _, _), do: :ok
 
   defp read_only(config, %{"provider" => provider} = account) do
     case Credentials.account_target(config, account) do
