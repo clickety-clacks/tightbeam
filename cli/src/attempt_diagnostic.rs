@@ -84,7 +84,15 @@ pub(crate) enum Action {
 pub(crate) enum ReceiptAvailability {
     NotApplicable,
     Recorded,
-    Unavailable,
+    /// Carries why the receipt sink failed, when it is known: a fixed step
+    /// name and the OS error kind. Never a path, OS message or record.
+    Unavailable(Option<ReceiptFailure>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReceiptFailure {
+    pub step: &'static str,
+    pub kind: Option<std::io::ErrorKind>,
 }
 
 #[derive(Clone, Copy)]
@@ -246,7 +254,7 @@ pub(crate) mod test_fixtures {
                     effect_state: EffectState::Unknown,
                     action: Action::RetrySameIdempotencyKey,
                 }),
-                receipt: ReceiptAvailability::Unavailable,
+                receipt: ReceiptAvailability::Unavailable(None),
             }
         }
 
@@ -256,8 +264,13 @@ pub(crate) mod test_fixtures {
                 operation: TransportOperation("cli.tune"),
                 listener_generation: None,
                 diagnostic: None,
-                receipt: ReceiptAvailability::Unavailable,
+                receipt: ReceiptAvailability::Unavailable(None),
             }
+        }
+
+        pub(crate) fn with_receipt(mut self, receipt: ReceiptAvailability) -> Self {
+            self.receipt = receipt;
+            self
         }
 
         pub(crate) fn render(&self) -> AttemptRender<'_> {
