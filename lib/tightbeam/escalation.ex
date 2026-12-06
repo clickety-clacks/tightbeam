@@ -5088,6 +5088,24 @@ defmodule Tightbeam.Escalation do
     count
   end
 
+  @doc false
+  # Delivered notices for one request (?1 kind, ?2 request id) whose recipient
+  # is not ?3. CROSS JOIN pins the join order to start from the request's few
+  # condition candidates. Left to choose, SQLite starts from every fired wake
+  # and reads each one's turn, once per ruled request in a listing.
+  def terminal_historical_notifications_sql(layout) do
+    """
+    WITH candidates AS (#{WakeStore.condition_candidates_sql("?1", "?2", layout)})
+    SELECT w.wakeId,w.sessionKey,t.createdAt
+    FROM candidates
+    CROSS JOIN wakes w ON w.wakeId=candidates.wakeId
+    CROSS JOIN turns t ON t.seq=w.deliveredTurnSeq
+    WHERE w.state='fired'
+      AND w.firedAt IS NOT NULL AND t.sessionKey=w.sessionKey
+      AND w.sessionKey!=?3
+    """
+  end
+
   defp terminal_prompt_sql(:inline), do: "wakes.prompt"
   defp terminal_prompt_sql(:mixed), do: Tightbeam.WakeMessages.prompt_sql()
 
@@ -5097,15 +5115,7 @@ defmodule Tightbeam.Escalation do
   defp terminal_historical_notification_ids_in_txn(txn, request, layout) do
     Txn.q(
       txn,
-      """
-      WITH candidates AS (#{WakeStore.condition_candidates_sql("?1", "?2", layout)})
-      SELECT w.wakeId,w.sessionKey,t.createdAt
-      FROM candidates JOIN wakes w ON w.wakeId=candidates.wakeId
-      JOIN turns t ON t.seq=w.deliveredTurnSeq
-      WHERE w.state='fired'
-        AND w.firedAt IS NOT NULL AND t.sessionKey=w.sessionKey
-        AND w.sessionKey!=?3
-      """,
+      terminal_historical_notifications_sql(layout),
       [@terminal_condition_kind, request.id, request.current_raiser_session_key]
     )
     |> Enum.filter(fn [_id, recipient, delivered_at] ->

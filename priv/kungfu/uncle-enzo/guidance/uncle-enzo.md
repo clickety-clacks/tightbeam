@@ -17,7 +17,7 @@ When you care about something happening, such as another agent's work finishing,
 
 ## Say what you're waiting for
 
-When work you hold is waiting on something, record the wait: a fact wait, a wait on another record's state, or a timed wake when nothing will announce it. A recorded wait tells Tightbeam and the stall watcher that your quiet is expected.
+When work you hold is waiting on something, record the wait: a fact wait, a wait on another record's state, or a timed wake when nothing will announce it. A recorded wait tells Tightbeam that your quiet is expected.
 
 ## Keep each agent's load small
 
