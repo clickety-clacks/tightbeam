@@ -2075,17 +2075,20 @@ defmodule Tightbeam.GatewayTest do
     assert attachment_only_label =~ "diagram.png"
     assert Base.decode64!(attachment_only_data) == image_bytes
 
-    legacy_prompt =
-      Gateway.turn_prompt_content(
-        ctx.db,
-        %{seq: -1, message_id: attachment_only.id, prompt: ""},
-        session,
-        "pi",
-        ctx.catalog_base
-      )
+    assert [
+             %{type: "text", text: pi_label},
+             %{type: "image", mimeType: "image/png", data: pi_data}
+           ] =
+             Gateway.turn_prompt_content(
+               ctx.db,
+               %{seq: -1, message_id: attachment_only.id, prompt: ""},
+               session,
+               "pi",
+               ctx.catalog_base
+             )
 
-    assert is_binary(legacy_prompt)
-    assert legacy_prompt =~ "diagram.png"
+    assert pi_label =~ "diagram.png"
+    assert Base.decode64!(pi_data) == image_bytes
 
     assert {:ok, [[1]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM turns WHERE wakeId=?1", [carrier_id])
@@ -18322,8 +18325,8 @@ defmodule Tightbeam.GatewayTest do
                "attachments" => [
                  %{
                    "assetId" => ^zip_id,
-                   "assessment" => "will-not-deliver",
-                   "reason" => %{"code" => "unsupported-delivery"}
+                   "assessment" => "will-deliver",
+                   "reason" => nil
                  }
                ]
              }
@@ -18632,7 +18635,7 @@ defmodule Tightbeam.GatewayTest do
     end)
   end
 
-  test "Antigravity sessions receive inline images and original files", ctx do
+  test "Antigravity sessions receive inline images and original files by default", ctx do
     owner = ctx.device.user_id
     :ok = Tightbeam.Ephemeral.migrate(ctx.db)
 

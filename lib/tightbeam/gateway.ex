@@ -3952,7 +3952,7 @@ defmodule Tightbeam.Gateway do
       label = "#{base_label} (#{mime_type}, #{asset.size} bytes): "
 
       if mime_type in ["image/jpeg", "image/png"] do
-        prepare_inline_image(config, session, message, label, asset, mime_type, asset_id)
+        prepare_inline_image(config, message, label, asset, mime_type, asset_id)
       else
         prepare_original_file(config, session, message, label, asset, filename, asset_id, index)
       end
@@ -3973,34 +3973,47 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp prepare_inline_image(config, session, message, label, asset, mime_type, asset_id) do
-    cond do
-      not Harness.inline_attachments?(session.harness) ->
+  defp prepare_inline_image(config, message, label, asset, mime_type, asset_id) do
+    source = Assets.file_path(config.base_dir, asset_id)
+    limit = AttachmentDelivery.max_deliverable_bytes()
+
+    case File.stat(source) do
+      {:ok, %{size: size}} when size > limit ->
         attachment_entry(
           message,
-          label <> "image content blocks are not enabled for this harness; bytes were not sent.",
+          label <> "unavailable: this file exceeds the delivery limit.",
           nil,
           asset_id,
           "not-delivered",
-          %{code: "unsupported-delivery", message: "This file will not reach the agent."}
+          %{code: "over-limit", message: "This file exceeds the delivery limit."}
         )
 
-      true ->
-        source = Assets.file_path(config.base_dir, asset_id)
-        limit = AttachmentDelivery.max_deliverable_bytes()
+      {:ok, %{size: size}} when size != asset.size ->
+        attachment_entry(
+          message,
+          label <> "unavailable: the stored attachment bytes could not be verified.",
+          nil,
+          asset_id,
+          "unknown",
+          %{
+            code: "assessment-unavailable",
+            message: AttachmentDelivery.assessment_unavailable_message()
+          }
+        )
 
-        case File.stat(source) do
-          {:ok, %{size: size}} when size > limit ->
+      {:ok, %{size: size}} ->
+        case File.read(source) do
+          {:ok, bytes} when byte_size(bytes) == size ->
             attachment_entry(
               message,
-              label <> "unavailable: this file exceeds the delivery limit.",
-              nil,
+              label <> "included inline.",
+              %{type: "image", data: Base.encode64(bytes), mimeType: mime_type},
               asset_id,
-              "not-delivered",
-              %{code: "over-limit", message: "This file exceeds the delivery limit."}
+              "delivered",
+              nil
             )
 
-          {:ok, %{size: size}} when size != asset.size ->
+          _ ->
             attachment_entry(
               message,
               label <> "unavailable: the stored attachment bytes could not be verified.",
@@ -4012,59 +4025,33 @@ defmodule Tightbeam.Gateway do
                 message: AttachmentDelivery.assessment_unavailable_message()
               }
             )
-
-          {:ok, %{size: size}} ->
-            case File.read(source) do
-              {:ok, bytes} when byte_size(bytes) == size ->
-                attachment_entry(
-                  message,
-                  label <> "included inline.",
-                  %{type: "image", data: Base.encode64(bytes), mimeType: mime_type},
-                  asset_id,
-                  "delivered",
-                  nil
-                )
-
-              _ ->
-                attachment_entry(
-                  message,
-                  label <> "unavailable: the stored attachment bytes could not be verified.",
-                  nil,
-                  asset_id,
-                  "unknown",
-                  %{
-                    code: "assessment-unavailable",
-                    message: AttachmentDelivery.assessment_unavailable_message()
-                  }
-                )
-            end
-
-          {:error, :enoent} ->
-            attachment_entry(
-              message,
-              label <> "unavailable: the stored attachment bytes could not be read.",
-              nil,
-              asset_id,
-              "not-delivered",
-              %{
-                code: "attachment-unavailable",
-                message: "The stored attachment bytes are unavailable."
-              }
-            )
-
-          {:error, _reason} ->
-            attachment_entry(
-              message,
-              label <> "unavailable: the stored attachment bytes could not be read.",
-              nil,
-              asset_id,
-              "unknown",
-              %{
-                code: "assessment-unavailable",
-                message: AttachmentDelivery.assessment_unavailable_message()
-              }
-            )
         end
+
+      {:error, :enoent} ->
+        attachment_entry(
+          message,
+          label <> "unavailable: the stored attachment bytes could not be read.",
+          nil,
+          asset_id,
+          "not-delivered",
+          %{
+            code: "attachment-unavailable",
+            message: "The stored attachment bytes are unavailable."
+          }
+        )
+
+      {:error, _reason} ->
+        attachment_entry(
+          message,
+          label <> "unavailable: the stored attachment bytes could not be read.",
+          nil,
+          asset_id,
+          "unknown",
+          %{
+            code: "assessment-unavailable",
+            message: AttachmentDelivery.assessment_unavailable_message()
+          }
+        )
     end
   end
 
@@ -4072,18 +4059,8 @@ defmodule Tightbeam.Gateway do
     source = Assets.file_path(config.base_dir, asset_id)
     limit = AttachmentDelivery.max_deliverable_bytes()
 
-    case {Harness.original_file_attachments?(session.harness), File.stat(source)} do
-      {false, _stat} ->
-        attachment_entry(
-          message,
-          label <> "original-file delivery is not enabled for this harness; bytes were not sent.",
-          nil,
-          asset_id,
-          "not-delivered",
-          %{code: "unsupported-delivery", message: "This file will not reach the agent."}
-        )
-
-      {true, {:ok, %{size: size}}} when size <= limit and size == asset.size ->
+    case File.stat(source) do
+      {:ok, %{size: size}} when size <= limit and size == asset.size ->
         case Placement.deliver_attachment(config, session, message.id, source, index, filename) do
           {:ok, agent_path, _sha256} ->
             attachment_entry(
@@ -4110,7 +4087,7 @@ defmodule Tightbeam.Gateway do
             )
         end
 
-      {true, {:ok, %{size: size}}} when size > limit ->
+      {:ok, %{size: size}} when size > limit ->
         attachment_entry(
           message,
           label <> "unavailable: this file exceeds the delivery limit.",
@@ -4120,7 +4097,7 @@ defmodule Tightbeam.Gateway do
           %{code: "over-limit", message: "This file exceeds the delivery limit."}
         )
 
-      {true, {:ok, _stat}} ->
+      {:ok, _stat} ->
         attachment_entry(
           message,
           label <> "unavailable: the stored attachment bytes could not be verified.",
@@ -4133,7 +4110,7 @@ defmodule Tightbeam.Gateway do
           }
         )
 
-      {true, {:error, :enoent}} ->
+      {:error, :enoent} ->
         attachment_entry(
           message,
           label <> "unavailable: the stored attachment bytes could not be read.",
@@ -4146,7 +4123,7 @@ defmodule Tightbeam.Gateway do
           }
         )
 
-      {true, {:error, _reason}} ->
+      {:error, _reason} ->
         attachment_entry(
           message,
           label <> "unavailable: the stored attachment bytes could not be read.",
