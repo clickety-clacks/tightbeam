@@ -4,6 +4,7 @@ kernel Tightbeam.DB
 kernel Tightbeam.DB.CaptureStage
 kernel Tightbeam.DB.Reader
 kernel Tightbeam.DBObservation
+kernel Tightbeam.DBOwnerWatchdog
 kernel Tightbeam.ErrorDiagnostic
 kernel Tightbeam.EventLog
 kernel Tightbeam.Id

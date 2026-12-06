@@ -112,18 +112,27 @@ defmodule Tightbeam.Harness.AntigravityTest do
   end
 
   @tag :tmp_dir
-  test "target identity projection checks the bound workspace and current digest", %{
+  test "removing the old identity hook keeps native hooks on local and remote hosts", %{
     tmp_dir: root
   } do
     alias Tightbeam.Harness.Antigravity.Target
 
-    home = Path.join(root, "native")
-    cwd = Path.join(root, "workspace")
-    config = Path.join([home, ".gemini", "antigravity-cli"])
-    File.mkdir_p!(config)
-    File.mkdir!(cwd)
+    hooks_path = fn cwd -> Path.join([cwd, ".agents", "hooks.json"]) end
+    native = %{"native-fixture" => %{"PreInvocation" => []}}
+    legacy = %{"tightbeam-identity" => %{"PreInvocation" => [%{"type" => "command"}]}}
 
-    for directory <- [home, Path.dirname(config), config], do: File.chmod!(directory, 0o700)
+    mixed = Path.join(root, "mixed")
+    File.mkdir_p!(Path.dirname(hooks_path.(mixed)))
+    File.write!(hooks_path.(mixed), JSON.encode!(Map.merge(native, legacy)))
+
+    assert :ok = Antigravity.discard_identity_hook(nil, mixed)
+    assert JSON.decode!(File.read!(hooks_path.(mixed))) == native
+    assert :ok = Antigravity.discard_identity_hook(nil, mixed)
+    assert JSON.decode!(File.read!(hooks_path.(mixed))) == native
+
+    owned_only = Path.join(root, "owned-only")
+    File.mkdir_p!(Path.dirname(hooks_path.(owned_only)))
+    File.write!(hooks_path.(owned_only), JSON.encode!(legacy))
 
     destination = "fixture@worker"
 
@@ -132,66 +141,16 @@ defmodule Tightbeam.Harness.AntigravityTest do
       System.cmd("/bin/sh", ["-c", "exec " <> Enum.join(command, " ")])
     end
 
-    guidance = "fixture identity"
+    assert {:ok, %{}} =
+             Target.run(destination, "discard_identity_hook", %{cwd: owned_only}, run)
 
-    request = %{
-      home: home,
-      cwd: cwd,
-      guidance: guidance,
-      digest: Antigravity.identity_digest(guidance),
-      hook: Antigravity.identity_hook_source()
-    }
+    refute File.exists?(hooks_path.(owned_only))
+    assert File.dir?(Path.dirname(hooks_path.(owned_only)))
 
-    assert {:ok, %{}} = Target.run(destination, "project", request, run)
-    assert {:ok, %{}} = Target.run(destination, "check", request, run)
-
-    stale = %{request | digest: Antigravity.identity_digest("stale identity")}
-    assert {:error, :unverified_antigravity_target} = Target.run(destination, "check", stale, run)
-
-    other = %{request | cwd: root}
-    assert {:error, :unverified_antigravity_target} = Target.run(destination, "check", other, run)
-  end
-
-  @tag :tmp_dir
-  test "streamed identity supports large guidance and rebinds a copied managed hook", %{
-    tmp_dir: root
-  } do
-    alias Tightbeam.Harness.Antigravity.Target
-
-    home = Path.join(root, "native")
-    source = Path.join(root, "source")
-    destination = Path.join(root, "destination")
-    config = Path.join([home, ".gemini", "antigravity-cli"])
-    File.mkdir_p!(config)
-
-    for directory <- [home, Path.dirname(config), config], do: File.chmod!(directory, 0o700)
-    File.mkdir_p!(Path.join(source, ".agents"))
-
-    hook_path = Path.join([source, ".agents", "hooks.json"])
-    unrelated = %{"unrelated" => %{"PreInvocation" => []}}
-    File.write!(hook_path, JSON.encode!(unrelated))
-    guidance = String.duplicate("fixture guidance ", 12_000)
-
-    request = %{
-      home: home,
-      cwd: source,
-      guidance: guidance,
-      digest: Antigravity.identity_digest(guidance),
-      hook: Antigravity.identity_hook_source()
-    }
-
-    assert {:ok, %{}} = Target.stream(nil, "project", request)
-    assert {:ok, %{}} = Target.stream(nil, "check", Map.delete(request, :guidance))
-    File.cp_r!(source, destination)
-
-    move = %{home: home, source: source, cwd: destination, hook: request.hook}
-    assert {:ok, %{}} = Target.stream(nil, "discard_moved_hook", move)
-
-    assert JSON.decode!(File.read!(Path.join([destination, ".agents", "hooks.json"]))) ==
-             unrelated
-
-    assert {:ok, %{}} = Target.stream(nil, "project", %{request | cwd: destination})
-    assert {:ok, %{}} = Target.stream(nil, "check", %{request | cwd: destination})
+    untouched = Path.join(root, "untouched")
+    File.mkdir!(untouched)
+    assert :ok = Antigravity.discard_identity_hook(nil, untouched)
+    refute File.exists?(Path.join(untouched, ".agents"))
   end
 
   @tag :tmp_dir
@@ -299,71 +258,41 @@ defmodule Tightbeam.Harness.AntigravityTest do
              Antigravity.interactive_cli_launch("/fixture/agy", "/fixture/home")
   end
 
-  @tag :tmp_dir
-  test "managed identity refresh preserves native hooks and rejects a foreign reserved hook",
-       %{tmp_dir: root} do
-    cwd = Path.join(root, "workspace")
-    home = Path.join(root, "home")
-    agents = Path.join(cwd, ".agents")
-    hooks_path = Path.join(agents, "hooks.json")
-    native = %{"native-fixture" => %{"PreInvocation" => []}}
-    File.mkdir!(home)
-    File.chmod!(home, 0o700)
-    File.mkdir_p!(agents)
-    File.write!(hooks_path, JSON.encode!(native))
+  test "agy launches read the sign-in token from file storage, not the OS keyring" do
+    argv =
+      Antigravity.satellite_command(%{
+        destination: "fixture@worker",
+        binary: "/fixture/agy",
+        home: "/fixture/home",
+        cli_bin: nil
+      })
 
-    python = System.find_executable("python3")
-    assert is_binary(python)
-    opts = [python: python]
-    wiring = %{Antigravity.identity_wiring(home, cwd) | python: python}
+    request =
+      argv
+      |> List.last()
+      |> String.slice(1..-2//1)
+      |> String.replace("'\\''", "'")
+      |> JSON.decode!()
 
-    assert :ok = Antigravity.project_identity(home, cwd, "first identity", opts)
-    first = Antigravity.identity_digest("first identity")
-    second = Antigravity.identity_digest("second identity")
-    assert :ok = Antigravity.check_identity_wiring(cwd, wiring, first)
+    assert request["environment"]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "true"
+    assert request["environment"]["HOME"] == "/fixture/home"
+  end
 
-    assert :ok = Antigravity.project_identity(home, cwd, "second identity", opts)
-    assert :ok = Antigravity.check_identity_wiring(cwd, wiring, second)
+  test "served identity travels as the ACP system prompt append" do
+    guidance = "fixture identity"
 
-    assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.check_identity_wiring(cwd, wiring, first)
+    assert %{guidance: ^guidance, meta: meta} = Antigravity.session_config(%{cwd: "/w"}, guidance)
+    assert meta == %{antigravity: %{systemPrompt: %{append: guidance}}}
 
-    current = JSON.decode!(File.read!(hooks_path))
-    assert Map.drop(current, ["tightbeam-identity"]) == native
-    forged = Map.put(native, "tightbeam-identity", %{"PreInvocation" => []})
-    File.write!(hooks_path, JSON.encode!(forged))
+    assert Tightbeam.Harness.session_load_meta(Antigravity, %{cwd: "/w"}, guidance) == meta
 
-    assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.project_identity(home, cwd, "third identity", opts)
+    %{guidance: rendered, meta: rendered_meta} =
+      Antigravity.session_config(%{identity: true}, guidance)
 
-    assert JSON.decode!(File.read!(hooks_path)) == forged
-    assert File.read!(wiring.identity) == "second identity"
-
-    File.rm!(hooks_path)
-    assert :ok = File.ln_s(wiring.identity, hooks_path)
-
-    assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.project_identity(home, cwd, "third identity", opts)
-
-    assert File.read_link!(hooks_path) == wiring.identity
-    assert File.read!(wiring.identity) == "second identity"
-
-    File.rm!(hooks_path)
-    File.write!(hooks_path, JSON.encode!(native))
-
-    for {name, source} <- [{"failed", "exit 9"}, {"nonmap", "echo '[]'"}] do
-      definition = Path.join(root, name)
-      File.write!(definition, "#!/bin/sh\n#{source}\n")
-      File.chmod!(definition, 0o700)
-
-      assert {:error, :antigravity_identity_hook_unverified} =
-               Antigravity.project_identity(home, cwd, "third identity", python: definition)
-
-      assert JSON.decode!(File.read!(hooks_path)) == native
-      assert File.read!(wiring.identity) == "second identity"
-    end
-
-    assert :ok = Antigravity.project_identity(home, cwd, "third identity", opts)
+    assert rendered =~ "Antigravity system prompt"
+    assert String.ends_with?(rendered, "\n\n" <> guidance)
+    assert rendered_meta == %{antigravity: %{systemPrompt: %{append: rendered}}}
+    assert Antigravity.session_config(%{identity: true}, rendered).guidance == rendered
   end
 
   test "reads only the advertised initialize capabilities" do
@@ -489,71 +418,6 @@ defmodule Tightbeam.Harness.AntigravityTest do
     assert File.read!(Path.join(root, "native/SKILL.md")) == "native"
     assert File.read!(Path.join(root, "tightbeam__fixture/SKILL.md")) == "owned"
     refute File.exists?(Path.join(root, "tightbeam__retired"))
-  end
-
-  test "launch refuses absent or changed identity wiring and preserves native hooks" do
-    root =
-      Path.join(System.tmp_dir!(), "antigravity-identity-#{System.unique_integer([:positive])}")
-
-    on_exit(fn -> File.rm_rf!(root) end)
-    python = System.find_executable("python3")
-    wrapper = Path.join(root, "pre_invocation.py")
-    identity = Path.join(root, "identity")
-    hooks = Path.join(root, ".agents/hooks.json")
-    File.mkdir_p!(Path.dirname(hooks))
-    File.write!(wrapper, Antigravity.identity_hook_source())
-
-    wiring = %{python: python, wrapper: wrapper, identity: identity}
-    guidance = "fixture identity"
-    digest = Antigravity.identity_digest(guidance)
-    File.write!(identity, guidance)
-
-    assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.check_identity_wiring(root, wiring, digest)
-
-    {body, 0} =
-      System.cmd(python, ["-I", wrapper, "definition", python, root, identity, digest])
-
-    native = %{"native" => %{"enabled" => false}}
-    configured = Map.merge(native, JSON.decode!(body))
-    File.write!(hooks, JSON.encode!(configured))
-
-    assert :ok = Antigravity.check_identity_wiring(root, wiring, digest)
-    assert JSON.decode!(File.read!(hooks)) == configured
-
-    invoke = fn ->
-      request = JSON.encode!(%{hookEventName: "PreInvocation", cwd: root})
-
-      {result, 0} =
-        System.cmd("/bin/sh", [
-          "-c",
-          ~S/printf '%s' "$1" | "$2" -I "$3" invoke "$4" "$5" "$6"/,
-          "hook-fixture",
-          request,
-          python,
-          wrapper,
-          root,
-          identity,
-          digest
-        ])
-
-      JSON.decode!(result)
-    end
-
-    assert %{"injectSteps" => [%{"systemMessage" => %{"systemMessage" => ^guidance}}]} =
-             invoke.()
-
-    File.write!(identity, "stale guidance")
-    assert %{"terminationBehavior" => "terminate"} = invoke.()
-
-    assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.check_identity_wiring(root, wiring, digest)
-
-    File.write!(identity, guidance)
-    File.write!(hooks, JSON.encode!(put_in(configured, ["tightbeam-identity", "enabled"], false)))
-
-    assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.check_identity_wiring(root, wiring, digest)
   end
 
   test "runtime discovery refuses relative paths and changed executable bytes" do

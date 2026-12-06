@@ -4420,13 +4420,7 @@ defmodule Tightbeam.Gateway do
                    progress:
                      progress_fun(db, turn.session_key, session.owner_user_id, correlation),
                    session_key: turn.session_key,
-                   turn_seq: turn.seq,
-                   served_identity_digest: fn ->
-                     case Org.get(db, turn.session_key) do
-                       %{harness: "antigravity", identity_guidance_digest: digest} -> digest
-                       _ -> nil
-                     end
-                   end
+                   turn_seq: turn.seq
                  ),
                  active_session
                ) do
@@ -12389,12 +12383,8 @@ defmodule Tightbeam.Gateway do
   defp move_session_workdir(config, %{harness: "antigravity"} = session, host)
        when session.host != host do
     with {:ok, destination} <- Placement.account_target(config, host) do
-      verify_copy = fn source_path, destination_path ->
-        Tightbeam.Harness.Antigravity.discard_moved_identity_hook(
-          destination,
-          source_path,
-          destination_path
-        )
+      verify_copy = fn _source_path, destination_path ->
+        Tightbeam.Harness.Antigravity.discard_moved_identity_hook(destination, destination_path)
       end
 
       Placement.move_workdir(config, session.session_key, session.host, host, verify_copy)
