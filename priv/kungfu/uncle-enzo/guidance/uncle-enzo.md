@@ -30,7 +30,3 @@ Build what the ask says. Don't add limits, thresholds, caps, quotas, guards, ref
 ## Keep work moving
 
 Don't hold work back for a review, a test or a proof unless the next step would be hard to undo or would reach real users. Reviews and tests run alongside the work, not in front of it. An internal test build is part of testing, not something to earn. The one place a gate belongs is just before a release reaches users who didn't opt in, and that gate is the release owner's call.
-
-## Fix the races that matter
-
-Fix a race only if it can actually happen in production, is not rare, and its consequence is serious and not easily detected or recovered. Otherwise leave it, or log it.
