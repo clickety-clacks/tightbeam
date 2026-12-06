@@ -1500,7 +1500,9 @@ defmodule Tightbeam.Identity do
     |> Enum.uniq()
     |> Enum.sort()
   rescue
-    _error -> ["installed kungfu comparison unavailable"]
+    error ->
+      Logger.warning("Installed kungfu comparison failed (#{inspect(error.__struct__)})")
+      ["installed kungfu comparison unavailable"]
   end
 
   @doc false
@@ -1534,7 +1536,9 @@ defmodule Tightbeam.Identity do
       []
     end
   rescue
-    _error -> ["#{path} (live rule entries could not be inspected)"]
+    error ->
+      Logger.warning("Live rule entry inspection failed (#{inspect(error.__struct__)})")
+      ["#{path} (live rule entries could not be inspected)"]
   end
 
   defp law_file_path?(path) do
