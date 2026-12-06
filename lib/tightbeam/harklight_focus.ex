@@ -5,9 +5,10 @@ defmodule Tightbeam.HarklightFocus do
   An agent reads what the user is looking at with `harklight-focus`, or
   subscribes its session to focus changes for 30 minutes with
   `harklight-focus-subscribe`. Focus is never sent to a session that did not
-  subscribe. While at least one subscription is unexpired this process runs one
-  `harklight-agent focus --follow` and wakes each subscriber when the focus
-  changes. The flag `harklight_focus_optin` gates all of it.
+  subscribe. This process runs one `harklight-agent focus --follow`, keeps the
+  latest focus and when it changed in memory, and wakes each unexpired
+  subscriber when the focus changes. The flag `harklight_focus_optin` gates all
+  of it.
   """
 
   use GenServer
@@ -49,37 +50,73 @@ defmodule Tightbeam.HarklightFocus do
     }
   end
 
-  @doc "Runs `harklight-agent focus` once and returns its focus."
+  @doc """
+  Returns what the user is looking at now and when it last changed. The
+  watcher's follower supplies the latest focus, kept in memory only. Before the
+  follower has reported, `harklight-agent focus` is run once instead and
+  `changedAt` is nil.
+  """
   def read(_call, opts \\ []) do
-    with true <- enabled?() || disabled(),
-         {:ok, run} <- HarklightAgent.runner(opts, "harklight_cli_missing") do
-      case run.(["focus"]) do
-        {output, 0} ->
-          case JSON.decode(String.trim(output)) do
-            {:ok, focus} when is_map(focus) ->
-              %{focus: focus}
-
-            _ ->
-              %{
-                code: "harklight_focus_invalid_output",
-                message: "harklight-agent focus did not print a JSON object."
-              }
-          end
-
-        {output, status} ->
-          %{
-            code: "harklight_focus_failed",
-            message: "harklight-agent focus exited with status #{status}: #{String.trim(output)}"
-          }
+    with true <- enabled?() || disabled() do
+      case latest() do
+        {:ok, focus, changed_at} -> %{focus: focus, changed_at: changed_at}
+        :none -> read_once(opts)
       end
-    else
-      {:error, "harklight_cli_missing"} ->
-        %{code: "harklight_cli_missing", message: "harklight-agent is not installed."}
-
-      %{code: _} = refusal ->
-        refusal
     end
   end
+
+  defp latest do
+    case Process.whereis(__MODULE__) do
+      nil -> :none
+      pid -> GenServer.call(pid, :latest)
+    end
+  catch
+    :exit, _ -> :none
+  end
+
+  defp read_once(opts) do
+    case HarklightAgent.runner(opts, "harklight_cli_missing") do
+      {:ok, run} ->
+        case run.(["focus"]) do
+          {output, 0} ->
+            case JSON.decode(String.trim(output)) do
+              {:ok, decoded} when is_map(decoded) ->
+                case focus_value(decoded) do
+                  nil -> invalid_output()
+                  focus -> %{focus: focus, changed_at: nil}
+                end
+
+              _ ->
+                invalid_output()
+            end
+
+          {output, status} ->
+            %{
+              code: "harklight_focus_failed",
+              message: "harklight-agent focus exited with status #{status}: #{String.trim(output)}"
+            }
+        end
+
+      {:error, "harklight_cli_missing"} ->
+        %{code: "harklight_cli_missing", message: "harklight-agent is not installed."}
+    end
+  end
+
+  defp invalid_output do
+    %{
+      code: "harklight_focus_invalid_output",
+      message: "harklight-agent focus did not print a focus JSON object."
+    }
+  end
+
+  # `focus` prints {"clients": [...]}; `focus --follow` prints
+  # {"kind":"focus","data":{"focus":{"clients": [...]}}} per change.
+  @doc false
+  def focus_value(%{"kind" => "focus", "data" => %{"focus" => focus}}) when is_map(focus),
+    do: focus
+
+  def focus_value(%{"clients" => clients} = focus) when is_list(clients), do: focus
+  def focus_value(_decoded), do: nil
 
   @doc """
   Subscribes the calling session to focus changes for 30 minutes. Subscribing
@@ -106,7 +143,6 @@ defmodule Tightbeam.HarklightFocus do
         {:ok, :ok} =
           DB.transaction(db, &subscribe_in_txn(&1, call, session_key, now, expires_at))
 
-        subscriptions_changed()
         %{subscribed: true, expires_at: expires_at}
     end
   end
@@ -177,13 +213,6 @@ defmodule Tightbeam.HarklightFocus do
     end
   end
 
-  defp subscriptions_changed do
-    case Process.whereis(__MODULE__) do
-      nil -> :ok
-      pid -> send(pid, :refresh)
-    end
-  end
-
   ## Watcher
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -197,28 +226,30 @@ defmodule Tightbeam.HarklightFocus do
       child_opts:
         Keyword.get(opts, :child_opts, Application.get_env(:tightbeam, :harklight_child_opts, [])),
       restart_delays: Keyword.get(opts, :restart_delays, @restart_delays),
+      now: Keyword.get(opts, :now, fn -> System.system_time(:millisecond) end),
       port: nil,
       buffer: "",
       last: nil,
+      changed_at: nil,
       attempt: 0,
-      restart: nil,
-      expiry: nil
+      restart: nil
     }
 
-    {:ok, state, {:continue, :refresh}}
+    {:ok, state, {:continue, :start}}
   end
 
   @impl true
-  def handle_continue(:refresh, state), do: {:noreply, refresh(state)}
+  def handle_continue(:start, state), do: {:noreply, ensure_port(state)}
 
   @impl true
-  def handle_info(:refresh, state), do: {:noreply, refresh(state)}
+  def handle_call(:latest, _from, %{last: nil} = state), do: {:reply, :none, state}
 
-  def handle_info({:expiry_due, ref}, %{expiry: {_, ref}} = state),
-    do: {:noreply, refresh(%{state | expiry: nil})}
+  def handle_call(:latest, _from, state),
+    do: {:reply, {:ok, state.last, state.changed_at}, state}
 
+  @impl true
   def handle_info({:restart_due, ref}, %{restart: {_, ref}} = state),
-    do: {:noreply, refresh(%{state | restart: nil})}
+    do: {:noreply, ensure_port(%{state | restart: nil})}
 
   def handle_info({port, {:data, bytes}}, %{port: port} = state) do
     {lines, rest} = split_lines(state.buffer <> bytes)
@@ -238,44 +269,9 @@ defmodule Tightbeam.HarklightFocus do
   @impl true
   def terminate(_reason, state), do: stop_port(state)
 
-  # A follower that ends while subscribers remain is restarted after a delay.
-  defp follower_ended(state) do
-    %{state | port: nil, buffer: ""}
-    |> schedule_restart()
-    |> refresh()
-  end
-
-  # Runs the follower while any subscription is unexpired and arms one timer
-  # for the earliest expiry.
-  defp refresh(state) do
-    now = System.system_time(:millisecond)
-    state = cancel_expiry(state)
-
-    case earliest_expiry(state.db, now) do
-      nil ->
-        state |> stop_port() |> cancel_restart() |> Map.merge(%{last: nil, attempt: 0})
-
-      earliest ->
-        ref = make_ref()
-        timer = Process.send_after(self(), {:expiry_due, ref}, max(earliest - now, 0) + 1)
-        ensure_port(%{state | expiry: {timer, ref}})
-    end
-  end
-
-  defp earliest_expiry(db, now) do
-    case DB.query(
-           db,
-           "SELECT MIN(expiresAt) FROM harklight_focus_subscriptions WHERE expiresAt>?1",
-           [now]
-         ) do
-      {:ok, [[earliest]]} ->
-        earliest
-
-      {:error, reason} ->
-        Logger.warning("Harklight focus subscriptions unreadable: #{inspect(reason)}")
-        nil
-    end
-  end
+  # The one follower runs for as long as the watcher does; one that ends is
+  # restarted after a delay.
+  defp follower_ended(state), do: schedule_restart(%{state | port: nil, buffer: ""})
 
   defp ensure_port(%{port: port} = state) when is_port(port), do: state
   defp ensure_port(%{restart: {_, _}} = state), do: state
@@ -331,96 +327,86 @@ defmodule Tightbeam.HarklightFocus do
 
   defp stop_port(state), do: state
 
-  defp cancel_expiry(%{expiry: {timer, _}} = state) do
-    Process.cancel_timer(timer)
-    %{state | expiry: nil}
-  end
-
-  defp cancel_expiry(state), do: state
-
-  defp cancel_restart(%{restart: {timer, _}} = state) do
-    Process.cancel_timer(timer)
-    %{state | restart: nil}
-  end
-
-  defp cancel_restart(state), do: state
-
   defp split_lines(bytes) do
     parts = String.split(bytes, "\n")
     {Enum.drop(parts, -1), List.last(parts)}
   end
 
+  # The latest focus lives in memory only. A changed value is delivered to
+  # unexpired subscribers; with none, nothing touches the database.
   defp focus_line(line, state) do
     line = String.trim(line)
 
-    case JSON.decode(line) do
-      {:ok, focus} when is_map(focus) ->
-        state = %{state | attempt: 0}
-        if focus == state.last, do: state, else: deliver(state, focus, line)
+    with {:ok, decoded} when is_map(decoded) <- JSON.decode(line),
+         focus when is_map(focus) <- focus_value(decoded) do
+      state = %{state | attempt: 0}
 
+      if focus == state.last do
+        state
+      else
+        now = state.now.()
+        deliver(state.db, focus, now)
+        %{state | last: focus, changed_at: now}
+      end
+    else
       _ ->
-        if line != "", do: Logger.debug("Harklight focus follower printed a non-JSON line")
+        if line != "", do: Logger.debug("Harklight focus follower printed an unrecognized line")
         state
     end
   end
 
-  # One transaction wakes every unexpired subscriber.
-  defp deliver(state, focus, line) do
-    now = System.system_time(:millisecond)
-    prompt = prompt(focus, line)
+  defp deliver(db, focus, now) do
+    case DB.query(
+           db,
+           "SELECT sessionKey FROM harklight_focus_subscriptions WHERE expiresAt>?1 ORDER BY sessionKey",
+           [now]
+         ) do
+      {:ok, []} ->
+        :ok
 
-    result =
-      DB.transaction(state.db, fn txn ->
-        for [session_key] <-
-              Txn.q(
-                txn,
-                "SELECT sessionKey FROM harklight_focus_subscriptions WHERE expiresAt>?1 ORDER BY sessionKey",
-                [now]
-              ) do
-          wake =
-            Wakes.schedule_in_txn(txn, %{
-              session_key: session_key,
-              origin: "process:tightbeam",
-              class: "fyi",
-              due_at: now,
-              prompt: prompt
-            })
+      {:ok, rows} ->
+        prompt = prompt(focus)
 
-          Wakes.publish_change_in_txn(txn, "wake.scheduled", wake.wake_id)
-        end
-      end)
+        # One transaction wakes every unexpired subscriber.
+        result =
+          DB.transaction(db, fn txn ->
+            for [session_key] <- rows do
+              wake =
+                Wakes.schedule_in_txn(txn, %{
+                  session_key: session_key,
+                  origin: "process:tightbeam",
+                  class: "fyi",
+                  due_at: now,
+                  prompt: prompt
+                })
 
-    case result do
-      {:ok, _} ->
-        %{state | last: focus}
+              Wakes.publish_change_in_txn(txn, "wake.scheduled", wake.wake_id)
+            end
+          end)
+
+        with {:error, reason} <- result,
+             do: Logger.warning("Harklight focus update not delivered: #{inspect(reason)}")
 
       {:error, reason} ->
-        Logger.warning("Harklight focus update not delivered: #{inspect(reason)}")
-        state
+        Logger.warning("Harklight focus subscriptions unreadable: #{inspect(reason)}")
     end
   end
 
   @doc false
-  def prompt(focus, line) do
+  def prompt(focus) do
     "Harklight focus changed (you subscribed with `tightbeam harklight-focus-subscribe`): " <>
-      summary(focus) <> "\n\nFocus JSON: " <> line
+      summary(focus) <> "\n\nFocus JSON: " <> JSON.encode!(focus)
   end
 
   defp summary(focus) do
     case clients(focus) do
-      [] ->
-        "no Harklight client is reporting focus."
-
-      clients ->
-        Enum.map_join(clients, "; ", &client_summary/1) <> "."
+      [] -> "no Harklight client is reporting focus."
+      clients -> Enum.map_join(clients, "; ", &client_summary/1) <> "."
     end
   end
 
   defp clients(%{"clients" => clients}) when is_list(clients), do: Enum.filter(clients, &is_map/1)
-  defp clients(%{"focus" => focus}) when is_map(focus), do: clients(focus)
-  defp clients(%{"data" => data}) when is_map(data), do: clients(data)
   defp clients(_focus), do: []
-
   defp client_summary(client) do
     device = client["device_name"] || client["device_id"] || "a device"
 

@@ -1169,7 +1169,7 @@ COMMANDS:
       Retry the bounded listener start for unavailable unanswered conversations.
       Use --session to resume a paused feed from its last saved checkpoint.
   harklight-focus
-      Show what the user is looking at in Harklight right now, as reported by harklight-agent focus.
+      Show what the user is looking at in Harklight right now and when it last changed.
   harklight-focus-subscribe
       Receive a wake each time the user's Harklight focus changes, for 30 minutes.
       Run it again to restart the 30 minutes. Usually run at the user's request.

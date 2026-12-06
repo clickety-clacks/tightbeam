@@ -5,6 +5,8 @@ defmodule Tightbeam.HarklightFocusTest do
 
   @focus_a ~s({"clients":[{"connected":true,"device_id":"device-a","device_name":"Phone","in_front":true,"item_id":"i1","reported_at_ms":1,"screen":"chat","visible_entry_id":"e1"}]})
   @focus_b ~s({"clients":[{"connected":true,"device_id":"device-a","device_name":"Phone","in_front":true,"item_id":"i2","reported_at_ms":2,"screen":"chat","visible_entry_id":"e7"}]})
+  @follow_a ~s({"data":{"focus":#{@focus_a}},"kind":"focus"})
+  @follow_b ~s({"data":{"focus":#{@focus_b}},"kind":"focus"})
   @wait_ms 30_000
 
   setup tags do
@@ -94,6 +96,9 @@ defmodule Tightbeam.HarklightFocusTest do
   defp focus_wakes(db, session_key),
     do: Enum.filter(wakes(db, session_key), &(&1.prompt =~ "Focus JSON: "))
 
+  defp focus_json(prompt),
+    do: prompt |> String.split("Focus JSON: ") |> List.last() |> JSON.decode!()
+
   defp expiry_wakes(db, session_key),
     do: Enum.filter(wakes(db, session_key), &(&1.prompt =~ "subscription ended"))
 
@@ -177,17 +182,52 @@ defmodule Tightbeam.HarklightFocusTest do
              HarklightFocus.child_spec_if_enabled(db: :example)
   end
 
-  test "harklight-focus returns the agent's current focus and writes nothing", ctx do
+  test "before the follower reports, harklight-focus reads the agent once and writes nothing",
+       ctx do
     fake_agent!("exit 0")
     assert table?(ctx.db)
 
-    assert %{focus: %{"clients" => [client]}} =
+    assert %{focus: %{"clients" => [client]}, changed_at: nil} =
              ctx.handlers["harklight-focus"].(call(ctx.subscriber.session_key, "harklight-focus"))
 
     assert client["device_name"] == "Phone"
     assert client["visible_entry_id"] == "e1"
     assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT count(*) FROM harklight_focus_subscriptions")
     assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT count(*) FROM wakes")
+  end
+
+  test "the follower runs without subscribers; harklight-focus answers from memory with when it changed",
+       ctx do
+    gate = gate!()
+
+    executable =
+      fake_agent!("""
+      printf '%s\\n' '#{@follow_a}' '#{@follow_a}'
+      while [ ! -f '#{gate}' ]; do sleep 0.05; done
+      printf '%s\\n' '#{@follow_a}' '#{@follow_b}'
+      while :; do sleep 1; done
+      """)
+
+    {:ok, clock} = Agent.start_link(fn -> 1_000 end)
+    now = fn -> Agent.get_and_update(clock, &{&1, &1 + 1_000}) end
+    read = fn -> ctx.handlers["harklight-focus"].(call(ctx.bystander.session_key, "x")) end
+
+    watcher = start_supervised!({HarklightFocus, db: ctx.db, now: now})
+    assert eventually(fn -> :sys.get_state(watcher).last == JSON.decode!(@focus_a) end)
+    assert follows(executable) == 1
+
+    # The repeated value did not move the change time.
+    assert %{focus: focus, changed_at: 1_000} = read.()
+    assert focus == JSON.decode!(@focus_a)
+
+    File.write!(gate, "")
+    assert eventually(fn -> :sys.get_state(watcher).last == JSON.decode!(@focus_b) end)
+    assert %{focus: focus, changed_at: 2_000} = read.()
+    assert focus == JSON.decode!(@focus_b)
+
+    # Nothing was written for focus itself.
+    assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT count(*) FROM wakes")
+    assert follows(executable) == 1
   end
 
   test "subscribing records the session and its expiry message; subscribing again replaces it",
@@ -255,9 +295,9 @@ defmodule Tightbeam.HarklightFocusTest do
 
     executable =
       fake_agent!("""
-      printf '%s\\n' '#{@focus_a}'
+      printf '%s\\n' '#{@follow_a}'
       while [ ! -f '#{gate}' ]; do sleep 0.05; done
-      printf '%s\\n' '#{@focus_a}' 'not json' '#{@focus_b}'
+      printf '%s\\n' '#{@follow_a}' 'not json' '#{@follow_b}'
       while :; do sleep 1; done
       """)
 
@@ -275,13 +315,13 @@ defmodule Tightbeam.HarklightFocusTest do
              focus_wakes(ctx.db, key)
 
     assert first =~ "Phone: in front, screen chat, item i1, entry e1."
-    assert first =~ "Focus JSON: " <> @focus_a
+    assert focus_json(first) == JSON.decode!(@focus_a)
 
     File.write!(gate, "")
     assert eventually(fn -> length(focus_wakes(ctx.db, key)) == 2 end)
     assert [_, %{prompt: second}] = focus_wakes(ctx.db, key)
     assert second =~ "item i2, entry e7."
-    assert second =~ "Focus JSON: " <> @focus_b
+    assert focus_json(second) == JSON.decode!(@focus_b)
 
     # The repeated focus and the non-JSON line were not delivered.
     assert :sys.get_state(watcher).last == JSON.decode!(@focus_b)
@@ -290,19 +330,16 @@ defmodule Tightbeam.HarklightFocusTest do
     assert follows(executable) == 1
   end
 
-  test "expiry stops the follower and delivery; the expiry message is due", ctx do
+  test "an expired subscription gets no more focus; the follower keeps running", ctx do
     gate = gate!()
 
     executable =
       fake_agent!("""
-      printf '%s\\n' '#{@focus_a}'
+      printf '%s\\n' '#{@follow_a}'
       while [ ! -f '#{gate}' ]; do sleep 0.05; done
-      printf '%s\\n' '#{@focus_b}'
+      printf '%s\\n' '#{@follow_b}'
       while :; do sleep 1; done
       """)
-
-    watcher = start_supervised!({HarklightFocus, db: ctx.db})
-    assert %{port: nil} = :sys.get_state(watcher)
 
     key = ctx.subscriber.session_key
     # Subscribed long enough ago that the 30 minutes end shortly.
@@ -311,34 +348,26 @@ defmodule Tightbeam.HarklightFocusTest do
     assert %{subscribed: true, expires_at: expires_at} =
              HarklightFocus.subscribe(ctx.db, call(key, "harklight-focus-subscribe"), now: now)
 
+    watcher = start_supervised!({HarklightFocus, db: ctx.db})
     assert eventually(fn -> length(focus_wakes(ctx.db, key)) == 1 end)
-    assert follows(executable) == 1
 
     assert eventually(fn -> System.system_time(:millisecond) > expires_at end)
-    assert eventually(fn -> :sys.get_state(watcher).port == nil end)
-    assert %{expiry: nil, restart: nil} = :sys.get_state(watcher)
-
-    # A later focus is not delivered: the follower is gone.
     File.write!(gate, "")
-    Process.sleep(300)
+    assert eventually(fn -> :sys.get_state(watcher).last == JSON.decode!(@focus_b) end)
+
+    # The change after expiry was not delivered, and the follower still runs.
     assert length(focus_wakes(ctx.db, key)) == 1
+    assert is_port(:sys.get_state(watcher).port)
+    assert follows(executable) == 1
 
     assert [%{state: "pending", due_at: ^expires_at, prompt: prompt}] =
              expiry_wakes(ctx.db, key)
 
-    assert expires_at <= System.system_time(:millisecond)
     assert prompt =~ "run `tightbeam harklight-focus-subscribe` again"
-
-    # Subscribing again starts a new follower.
-    assert %{subscribed: true} =
-             ctx.handlers["harklight-focus-subscribe"].(call(key, "harklight-focus-subscribe"))
-
-    assert eventually(fn -> follows(executable) == 2 end)
-    assert eventually(fn -> is_port(:sys.get_state(watcher).port) end)
   end
 
-  test "a follower that exits while subscribed is restarted after its delay", ctx do
-    executable = fake_agent!("printf '%s\\n' '#{@focus_a}'")
+  test "a follower that exits is restarted after its delay", ctx do
+    executable = fake_agent!("printf '%s\\n' '#{@follow_a}'")
     key = ctx.subscriber.session_key
 
     assert %{subscribed: true} =
