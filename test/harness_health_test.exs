@@ -55,14 +55,14 @@ defmodule Tightbeam.HarnessHealthTest do
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
 
-    main_session = Org.personal_session_key("flynn")
+    main_session = Org.personal_session_key("carla")
 
     Org.create(db, %{
       session_key: main_session,
       display_name: "Main",
       kind: "main",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "codex",
@@ -77,8 +77,8 @@ defmodule Tightbeam.HarnessHealthTest do
         Org.create(db, %{
           session_key: session_key,
           display_name: "Harness health #{index}",
-          owner_user_id: "flynn",
-          origin: "user:flynn",
+          owner_user_id: "carla",
+          origin: "user:carla",
           archetype: "coder",
           host: "testhost",
           harness: "claude",
@@ -107,8 +107,8 @@ defmodule Tightbeam.HarnessHealthTest do
     Org.create(db, %{
       session_key: outside_session,
       display_name: "Healthy harness member",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "coder",
       host: "lab1",
       harness: "claude",
@@ -128,6 +128,27 @@ defmodule Tightbeam.HarnessHealthTest do
              )
 
     %{db: db, main_session: main_session, sessions: sessions, outside_session: outside_session}
+  end
+
+  test "legacy recovery can start before any provider-account tables exist" do
+    db = :legacy_account_recovery_db
+    start_supervised!(Supervisor.child_spec({DB, path: ":memory:", name: db}, id: db))
+    :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: false)
+
+    assert {:ok, []} =
+             DB.query(db, """
+             SELECT name FROM sqlite_schema
+             WHERE name IN ('account_recovery_due', 'account_fence_probe_runs', 'account_outage_episodes')
+             """)
+
+    scheduler =
+      start_supervised!(
+        {Tightbeam.HarnessHealth.RecoveryScheduler,
+         db: db, name: :fixture_legacy_recovery_scheduler}
+      )
+
+    assert is_map(:sys.get_state(scheduler))
+    assert is_nil(Tightbeam.HarnessHealth.RecoverySchedule.next_due_at(db))
   end
 
   test "inference needs two distinct sessions in the bounded window", ctx do
@@ -314,8 +335,8 @@ defmodule Tightbeam.HarnessHealthTest do
     Org.create(ctx.db, %{
       session_key: source_session,
       display_name: "Validity boundary",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "coder",
       host: "test-host",
       harness: "claude",
@@ -420,14 +441,14 @@ defmodule Tightbeam.HarnessHealthTest do
                  session_key: ctx.outside_session,
                  role: "user",
                  content: "other work #{index}",
-                 sender: "user:flynn"
+                 sender: "user:carla"
                })
 
       assert {:ok, seq} =
                Ledger.enqueue(ctx.db, %{
                  session_key: ctx.outside_session,
                  message_id: message.id,
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  prompt: message.content
                })
 
@@ -478,14 +499,14 @@ defmodule Tightbeam.HarnessHealthTest do
                  session_key: ctx.outside_session,
                  role: "user",
                  content: "false witness #{expected_seq}",
-                 sender: "user:flynn"
+                 sender: "user:carla"
                })
 
       assert {:ok, seq} =
                Ledger.enqueue(ctx.db, %{
                  session_key: ctx.outside_session,
                  message_id: message.id,
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  prompt: message.content
                })
 
@@ -1030,12 +1051,12 @@ defmodule Tightbeam.HarnessHealthTest do
                [opened.id]
              )
 
-    assert ConditionFacts.standing?(ctx.db, "user-alerted", "flynn")
+    assert ConditionFacts.standing?(ctx.db, "user-alerted", "carla")
 
     assert {:ok, [[1]]} =
              DB.query(
                ctx.db,
-               "SELECT COUNT(*) FROM condition_facts WHERE kind='user-alerted' AND scope='flynn'"
+               "SELECT COUNT(*) FROM condition_facts WHERE kind='user-alerted' AND scope='carla'"
              )
 
     assert {:duplicate, _} =
@@ -1062,7 +1083,7 @@ defmodule Tightbeam.HarnessHealthTest do
     assert {:ok, [[1]]} =
              DB.query(
                ctx.db,
-               "SELECT COUNT(*) FROM condition_facts WHERE kind='user-alerted' AND scope='flynn'"
+               "SELECT COUNT(*) FROM condition_facts WHERE kind='user-alerted' AND scope='carla'"
              )
   end
 
@@ -1310,21 +1331,21 @@ defmodule Tightbeam.HarnessHealthTest do
     assert {:ok, []} =
              DB.query(
                ctx.db,
-               "INSERT INTO work_items(id,title,specRefName,specRefSha256,ownerUserId,createdByUser,createdAt) VALUES(?1,'public promotion','tightbeam-specs/public-promotion.md',?2,'flynn','flynn',?3)",
+               "INSERT INTO work_items(id,title,specRefName,specRefSha256,ownerUserId,createdByUser,createdAt) VALUES(?1,'public promotion','tightbeam-specs/public-promotion.md',?2,'carla','carla',?3)",
                [work_item_id, spec_sha, at]
              )
 
     assert {:ok, []} =
              DB.query(
                ctx.db,
-               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,workItemId) VALUES(?1,'candidate',?2,'flynn',?3,'open',?4)",
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,workItemId) VALUES(?1,'candidate',?2,'carla',?3,'open',?4)",
                [candidate_id, member.session, at, work_item_id]
              )
 
     assert {:ok, []} =
              DB.query(
                ctx.db,
-               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,workItemId,reviewsAssignmentId) VALUES(?1,'independent review',?2,'flynn',?3,'open',?4,?5)",
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,workItemId,reviewsAssignmentId) VALUES(?1,'independent review',?2,'carla',?3,'open',?4,?5)",
                [review_id, ctx.outside_session, at, work_item_id, candidate_id]
              )
 
@@ -1382,7 +1403,7 @@ defmodule Tightbeam.HarnessHealthTest do
 
     assert %{code: "invalid_promotion_close", message: "invalid_promotion_close"} =
              handlers["harness-health-close-promotion"].(%{
-               principal: {:user, "flynn"},
+               principal: {:user, "carla"},
                params:
                  Map.merge(close_params, %{
                    named_class: "auth-dead",
@@ -1394,7 +1415,7 @@ defmodule Tightbeam.HarnessHealthTest do
     # unrelated spec as the review artifact still refuses.
     assert %{code: "invalid_promotion_close", message: "invalid_promotion_close"} =
              handlers["harness-health-close-promotion"].(%{
-               principal: {:user, "flynn"},
+               principal: {:user, "carla"},
                params:
                  Map.merge(close_params, %{
                    review_artifact_id: unrelated_spec_id,
@@ -1404,7 +1425,7 @@ defmodule Tightbeam.HarnessHealthTest do
 
     assert %{code: "invalid_promotion_close", message: "invalid_promotion_close"} =
              handlers["harness-health-close-promotion"].(%{
-               principal: {:user, "flynn"},
+               principal: {:user, "carla"},
                params:
                  Map.merge(close_params, %{
                    spec_artifact_id: "art_public_promotion_missing_spec",
@@ -1428,7 +1449,7 @@ defmodule Tightbeam.HarnessHealthTest do
                } = closed
            } =
              handlers["harness-health-close-promotion"].(%{
-               principal: {:user, "flynn"},
+               principal: {:user, "carla"},
                params: close_params
              })
 
@@ -1436,7 +1457,7 @@ defmodule Tightbeam.HarnessHealthTest do
 
     assert %{ok: true, promotion: duplicate} =
              handlers["harness-health-close-promotion"].(%{
-               principal: {:user, "flynn"},
+               principal: {:user, "carla"},
                params: close_params
              })
 
@@ -1447,7 +1468,7 @@ defmodule Tightbeam.HarnessHealthTest do
 
     assert %{code: "idempotency_conflict", message: "idempotency_conflict"} =
              handlers["harness-health-close-promotion"].(%{
-               principal: {:user, "flynn"},
+               principal: {:user, "carla"},
                params: %{close_params | candidate_commit: second_candidate_commit}
              })
 
@@ -1462,7 +1483,7 @@ defmodule Tightbeam.HarnessHealthTest do
     # hash changed returns the closed promotion and states the new mismatch.
     assert %{ok: true, promotion: %{state: "closed", fyi: [line]}} =
              handlers["harness-health-close-promotion"].(%{
-               principal: {:user, "flynn"},
+               principal: {:user, "carla"},
                params: %{close_params | idempotency_key: "public-promotion-mutated-report"}
              })
 
@@ -1545,14 +1566,14 @@ defmodule Tightbeam.HarnessHealthTest do
     assert {:ok, []} =
              DB.query(
                ctx.db,
-               "INSERT INTO work_items(id,title,specRefName,specRefSha256,ownerUserId,createdByUser,createdAt) VALUES(?1,'recurring fyi','specs/x.md',?2,'flynn','flynn',?3)",
+               "INSERT INTO work_items(id,title,specRefName,specRefSha256,ownerUserId,createdByUser,createdAt) VALUES(?1,'recurring fyi','specs/x.md',?2,'carla','carla',?3)",
                [work_item_id, bound_sha, at]
              )
 
     assert {:ok, []} =
              DB.query(
                ctx.db,
-               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,workItemId) VALUES(?1,'candidate',?2,'flynn',?3,'open',?4)",
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,workItemId) VALUES(?1,'candidate',?2,'carla',?3,'open',?4)",
                [candidate_id, member.session, at, work_item_id]
              )
 
@@ -1561,7 +1582,7 @@ defmodule Tightbeam.HarnessHealthTest do
     assert {:ok, []} =
              DB.query(
                ctx.db,
-               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,workItemId,reviewsAssignmentId) VALUES(?1,'self review',?2,'flynn',?3,'open',?4,?5)",
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,state,workItemId,reviewsAssignmentId) VALUES(?1,'self review',?2,'carla',?3,'open',?4,?5)",
                [review_id, member.session, at, work_item_id, candidate_id]
              )
 
@@ -1879,8 +1900,8 @@ defmodule Tightbeam.HarnessHealthTest do
     Org.create(ctx.db, %{
       session_key: late_session,
       display_name: "Late affected worker",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "coder",
       host: quiet_host,
       harness: "claude",
@@ -1954,9 +1975,9 @@ defmodule Tightbeam.HarnessHealthTest do
       end
 
     alias Tightbeam.Firehose.Hub
-    :ok = DB.execute(ctx.db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('flynn',0,1)")
+    :ok = DB.execute(ctx.db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('carla',0,1)")
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     before_sessions = Map.new(running, fn {key, _, _, _} -> {key, Org.get(ctx.db, key)} end)
 
@@ -3925,7 +3946,7 @@ defmodule Tightbeam.HarnessHealthTest do
     assert exact.reviewNotice.pointer.incidentId == opened.id
     assert is_integer(exact.reviewNotice.pointer.routeOrdinal)
     refute Map.has_key?(ordinary, :reviewNotice)
-    assert {:ok, _} = HarnessHealth.read_other_evidence(ctx.db, opened.id, {:user, "flynn"})
+    assert {:ok, _} = HarnessHealth.read_other_evidence(ctx.db, opened.id, {:user, "carla"})
 
     assert {:ok, same_owner_evidence} =
              HarnessHealth.read_other_evidence(ctx.db, opened.id, {:session, ctx.outside_session})
@@ -4115,8 +4136,8 @@ defmodule Tightbeam.HarnessHealthTest do
     Org.create(ctx.db, %{
       session_key: second_session,
       display_name: "Codex recovery two",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "coder",
       host: "testhost",
       harness: "codex",

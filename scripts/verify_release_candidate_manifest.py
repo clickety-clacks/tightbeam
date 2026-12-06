@@ -12,6 +12,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from recover_candidate_tests import targeted_selectors  # noqa: E402
+
 PLATFORMS = ("darwin-aarch64", "linux-x86_64")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 DIGEST_RE = re.compile(r"[0-9a-f]{64}")
@@ -24,6 +27,9 @@ INPUT_KEYS = {
     "source_sha",
 }
 PROOF_KEYS = INPUT_KEYS | {"packages", "run_id", "toolchains", "workflow_sha"}
+CI_PROOF_KEYS = {"ci_run_id", "ci_run_attempt", "ci_jobs"}
+# test_mode=targeted main candidates record exactly which tests ran.
+TARGETED_PROOF_KEYS = {"test_mode", "targeted_tests"}
 EVIDENCE_KEYS = {"path", "platform", "sha256"}
 
 
@@ -106,9 +112,13 @@ def validate_input(value: dict[str, Any]) -> None:
         refuse("candidate input: protected base and source must differ")
 
 
-def evidence_entries(root: Path, kind: str) -> list[dict[str, str]]:
+def selected_platforms(platform: str) -> tuple[str, ...]:
+    return PLATFORMS if platform == "all" else (platform,)
+
+
+def evidence_entries(root: Path, kind: str, platforms: tuple[str, ...] = PLATFORMS) -> list[dict[str, str]]:
     entries = []
-    for platform in PLATFORMS:
+    for platform in platforms:
         if kind == "packages":
             directory = root / "packages" / platform
             matches = sorted(directory.glob("tightbeam-*.tgz")) if directory.is_dir() else []
@@ -142,11 +152,24 @@ def create(args: argparse.Namespace) -> None:
     if not args.run_id.isdigit():
         refuse("run_id must contain decimal digits only")
     proof = dict(candidate)
-    proof["schema"] = "tightbeam-release-candidate-proof/v1"
+    platforms = selected_platforms(args.platform)
+    proof["schema"] = "tightbeam-release-candidate-proof/v1" if args.platform == "all" else "tightbeam-release-candidate-proof/v2"
+    if args.platform != "all":
+        proof["platforms"] = list(platforms)
     proof["workflow_sha"] = workflow_sha
     proof["run_id"] = args.run_id
-    proof["packages"] = evidence_entries(args.evidence_root, "packages")
-    proof["toolchains"] = evidence_entries(args.evidence_root, "toolchains")
+    if args.ci_run_id:
+        proof["ci_run_id"] = args.ci_run_id
+        receipt = load_canonical(args.evidence_root / "ci-run.json")
+        proof["ci_run_attempt"] = receipt["ci_run_attempt"]
+        proof["ci_jobs"] = receipt["jobs"]
+        verify_ci_evidence(proof, args.evidence_root)
+    if args.targeted_tests:
+        proof["test_mode"] = "targeted"
+        proof["targeted_tests"] = load_canonical(args.targeted_tests)
+        verify_targeted(proof)
+    proof["packages"] = evidence_entries(args.evidence_root, "packages", platforms)
+    proof["toolchains"] = evidence_entries(args.evidence_root, "toolchains", platforms)
     args.output.write_bytes(canonical_bytes(proof))
 
 
@@ -170,11 +193,11 @@ def verify_graph(value: dict[str, Any], root: Path) -> None:
         refuse("manifest: reviewed features do not equal the exact ordered Git range")
 
 
-def verify_evidence(value: dict[str, Any], root: Path, kind: str) -> None:
+def verify_evidence(value: dict[str, Any], root: Path, kind: str, platforms: tuple[str, ...] = PLATFORMS) -> None:
     rows = value[kind]
-    if not isinstance(rows, list) or len(rows) != len(PLATFORMS):
-        refuse(f"manifest: {kind} must contain exactly both supported platforms")
-    if [row.get("platform") for row in rows if isinstance(row, dict)] != list(PLATFORMS):
+    if not isinstance(rows, list) or len(rows) != len(platforms):
+        refuse(f"manifest: {kind} must contain exactly the required platforms")
+    if [row.get("platform") for row in rows if isinstance(row, dict)] != list(platforms):
         refuse(f"manifest: {kind} platform order or membership is wrong")
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
@@ -204,11 +227,22 @@ def verify_evidence(value: dict[str, Any], root: Path, kind: str) -> None:
 
 def verify(args: argparse.Namespace) -> None:
     value = load_canonical(args.manifest)
-    exact_keys(value, PROOF_KEYS, "manifest")
+    platforms = selected_platforms(args.platform)
+    expected_keys = PROOF_KEYS if args.platform == "all" else PROOF_KEYS | {"platforms"}
+    if "ci_run_id" in value:
+        expected_keys = expected_keys | CI_PROOF_KEYS
+        verify_ci_evidence(value, args.evidence_root)
+    if "test_mode" in value:
+        expected_keys = expected_keys | TARGETED_PROOF_KEYS
+        verify_targeted(value)
+    exact_keys(value, expected_keys, "manifest")
+    if args.platform != "all" and value["platforms"] != list(platforms):
+        refuse("manifest: platform scope mismatch")
     input_value = {key: value[key] for key in INPUT_KEYS}
     input_value["schema"] = "tightbeam-release-candidate-input/v1"
     validate_input(input_value)
-    if value["schema"] != "tightbeam-release-candidate-proof/v1":
+    schema = "tightbeam-release-candidate-proof/v1" if args.platform == "all" else "tightbeam-release-candidate-proof/v2"
+    if value["schema"] != schema:
         refuse("manifest: wrong schema")
     exact_sha(value["workflow_sha"], "manifest workflow_sha")
     if not isinstance(value["run_id"], str) or not value["run_id"].isdigit():
@@ -223,8 +257,42 @@ def verify(args: argparse.Namespace) -> None:
         if value[field] != wanted:
             refuse(f"manifest: {field} mismatch; expected {wanted}, found {value[field]}")
     verify_graph(value, args.repository_root)
-    verify_evidence(value, args.evidence_root, "packages")
-    verify_evidence(value, args.evidence_root, "toolchains")
+    verify_evidence(value, args.evidence_root, "packages", platforms)
+    verify_evidence(value, args.evidence_root, "toolchains", platforms)
+
+
+def verify_targeted(value: dict[str, Any]) -> None:
+    # Targeted tests run on Linux only, for a main candidate dispatched at its
+    # exact head; they never replace main CI evidence.
+    tests = value.get("targeted_tests")
+    try:
+        valid = targeted_selectors(tests) == tests
+    except ValueError:
+        valid = False
+    if (value.get("test_mode") != "targeted"
+            or not valid
+            or value.get("candidate_ref") != "refs/heads/main"
+            or "ci_run_id" in value
+            or value.get("platforms") != ["linux-x86_64"]):
+        refuse("manifest: targeted mode must record canonical Linux selectors for a main candidate")
+
+
+def verify_ci_evidence(value: dict[str, Any], root: Path) -> None:
+    run_id = value["ci_run_id"]
+    if not isinstance(run_id, str) or not run_id.isdigit():
+        refuse("manifest: CI run ID must contain decimal digits only")
+    receipt = load_canonical(root / "ci-run.json")
+    if (receipt.get("schema") != "tightbeam-candidate-ci/v1"
+            or receipt.get("ci_run_id") != run_id
+            or receipt.get("repository") != value["repository"]
+            or receipt.get("source_sha") != value["source_sha"]
+            or not isinstance(value.get("ci_run_attempt"), str)
+            or not value["ci_run_attempt"].isdigit()
+            or receipt.get("ci_run_attempt") != value["ci_run_attempt"]
+            or receipt.get("jobs") != value.get("ci_jobs")
+            or value["candidate_ref"] != "refs/heads/main"
+            or [job.get("name") for job in receipt.get("jobs", [])] != ["linux", "macos"]):
+        refuse("manifest: CI evidence does not bind both suite jobs to this exact main source, run and attempt")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -235,7 +303,10 @@ def parser() -> argparse.ArgumentParser:
     create_parser.add_argument("--evidence-root", type=Path, required=True)
     create_parser.add_argument("--workflow-sha", required=True)
     create_parser.add_argument("--run-id", required=True)
+    create_parser.add_argument("--ci-run-id", default="")
+    create_parser.add_argument("--targeted-tests", type=Path)
     create_parser.add_argument("--output", type=Path, required=True)
+    create_parser.add_argument("--platform", choices=("all", *PLATFORMS), default="all")
     create_parser.set_defaults(run=create)
     verify_parser = commands.add_parser("verify")
     verify_parser.add_argument("--manifest", type=Path, required=True)
@@ -245,6 +316,7 @@ def parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--expected-ref", required=True)
     verify_parser.add_argument("--expected-source-sha", required=True)
     verify_parser.add_argument("--expected-workflow-sha", required=True)
+    verify_parser.add_argument("--platform", choices=("all", *PLATFORMS), default="all")
     verify_parser.set_defaults(run=verify)
     return top
 

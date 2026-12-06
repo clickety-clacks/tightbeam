@@ -211,7 +211,6 @@ defmodule Tightbeam.IdentityTest do
                "guidance/operating-model.md",
                "rails/github-auth.toml",
                "rails/tightbeam-probe.toml",
-               "rules/harklight-decision-request-briefing.toml",
                "rules/harness-health-recovery.toml",
                "rules/harness-recovery-main-wake.toml",
                "rules/row-reaction-handoff.toml",
@@ -258,14 +257,6 @@ defmodule Tightbeam.IdentityTest do
                  "I want to know a change was actually tested, not just claimed."
                ],
                root_archetype: "agentic-engineering.orchestrator",
-               primary: false
-             },
-             %{
-               name: "harklight-decision-briefings",
-               purpose:
-                 "An example template to configure, not a built-in conversion: Tightbeam ships only the decision-request-filed rule hook. It routes decision requests through a configurable investigator, preserves its Harklight conversation, and reconciles staged catchup without duplicate briefings. A filed decision request is already a proper ask; a Harklight briefing is optional and a refused briefing send does not block it.",
-               phrases: [],
-               root_archetype: "harklight-decision-briefings.orchestrator",
                primary: false
              },
              %{
@@ -1176,6 +1167,66 @@ defmodule Tightbeam.IdentityTest do
     refute deleted_path in receipt["paths"]
   end
 
+  test "upgrade drops the historical rule and keeps a modified rule with both placeholders",
+       ctx do
+    assert :initialized = Identity.init!(ctx.base)
+    dir = Path.join(ctx.base, "identity")
+    obsolete = "rules/harklight-decision-request-briefing.toml"
+    modified = "rules/briefings.toml"
+
+    placeholder =
+      File.read!(Path.join(__DIR__, "fixtures/identity/obsolete-briefing-placeholder.toml"))
+
+    customized = String.replace(placeholder, "before presenting it.", "with local context.")
+
+    File.write!(Path.join(dir, obsolete), "# Local formatting comment\n" <> placeholder)
+    File.write!(Path.join(dir, modified), customized)
+    git!(dir, ["add", "--", obsolete, modified])
+    git!(dir, ["commit", "-m", "fixture: historic seed and customized rule"], "operator")
+    git!(dir, ["update-ref", "refs/heads/tightbeam/live", "main"])
+
+    assert :ok = Identity.remove_obsolete_briefing_placeholder!(ctx.base)
+    rev = Identity.live_revision!(ctx.base)
+
+    assert git!(dir, ["ls-tree", rev, "--", obsolete]) == ""
+    assert git!(dir, ["show", "#{rev}:#{modified}"]) == String.trim_trailing(customized)
+    assert :ok = Identity.remove_obsolete_briefing_placeholder!(ctx.base)
+    assert Identity.live_revision!(ctx.base) == rev
+  end
+
+  test "upgrade leaves a configured rule at the former seed path untouched", ctx do
+    assert :initialized = Identity.init!(ctx.base)
+    dir = Path.join(ctx.base, "identity")
+    path = "rules/harklight-decision-request-briefing.toml"
+
+    configured = """
+    [[rule]]
+    name = "harklight-decision-request-briefing"
+    verb = "condition"
+    edges = ["row-commit"]
+    effect = "notice"
+    text = "route an organization decision"
+    archetypes = ["*"]
+    deny_when = [
+      { fact = "condition_fact.kind", op = "eq", value = "decision-request-filed" },
+      { fact = "decision_request.addressed_principal", op = "eq", value = "user:fixture-owner" }
+    ]
+    [rule.notice]
+    target_role = "fixture-briefing"
+    prompt = "Investigate {decision_request_id}"
+    """
+
+    File.write!(Path.join(dir, path), configured)
+    git!(dir, ["add", "--", path])
+    git!(dir, ["commit", "-m", "fixture: configured former seed rule"], "operator")
+    git!(dir, ["update-ref", "refs/heads/tightbeam/live", "main"])
+    before = Identity.live_revision!(ctx.base)
+
+    assert :ok = Identity.remove_obsolete_briefing_placeholder!(ctx.base)
+    assert Identity.live_revision!(ctx.base) == before
+    assert File.read!(Path.join(dir, path)) == configured
+  end
+
   test "relearn preserves an org deletion when product bytes are unchanged", ctx do
     path = "guidance/product-optional.md"
     File.write!(Path.join(ctx.source, path), "optional product guidance")
@@ -1710,8 +1761,11 @@ defmodule Tightbeam.IdentityTest do
         assert [] = Gateway.load_law!(%{base_dir: ctx.base}, ["post"])
       end)
 
-    assert log =~ "invalid.toml"
-    assert log =~ "missing or blank verb"
+    assert log =~ "rule entry validation unavailable"
+
+    assert Enum.any?(Tightbeam.Rules.status().unavailable_verbs, fn refusal ->
+             refusal.file == "rules/invalid.toml" and refusal.reason =~ "missing or blank verb"
+           end)
 
     assert {:deny, %{code: "rule_unavailable"}} =
              Tightbeam.Rules.evaluate(nil, %{verb: "post", origin: "user:test", params: %{}})
@@ -1727,8 +1781,11 @@ defmodule Tightbeam.IdentityTest do
         assert [] = Gateway.load_law!(%{base_dir: ctx.base}, ["post"])
       end)
 
-    assert log =~ "invalid.toml"
-    assert log =~ "missing or blank verb"
+    assert log =~ "rule entry validation unavailable"
+
+    assert Enum.any?(Tightbeam.Rules.status().unavailable_verbs, fn refusal ->
+             refusal.file == "rules/invalid.toml" and refusal.reason =~ "missing or blank verb"
+           end)
 
     assert {:deny, %{code: "rule_unavailable"}} =
              Tightbeam.Rules.evaluate(nil, %{verb: "post", origin: "user:test", params: %{}})
@@ -2061,7 +2118,6 @@ defmodule Tightbeam.IdentityTest do
       "guidance/operating-manual.md",
       "rails/github-auth.toml",
       "rails/tightbeam-probe.toml",
-      "rules/harklight-decision-request-briefing.toml",
       "rules/harness-health-recovery.toml",
       "rules/harness-recovery-main-wake.toml",
       "rules/row-reaction-handoff.toml",

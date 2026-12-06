@@ -4,9 +4,10 @@ defmodule Tightbeam.Assignments do
   require Logger
 
   alias Tightbeam.DB
-  alias Tightbeam.DB.Txn
+  alias Tightbeam.DB.{CaptureStage, Txn}
 
   alias Tightbeam.{
+    AggregateList,
     AttestEvidence,
     ConditionFacts,
     Dispatch,
@@ -556,7 +557,7 @@ defmodule Tightbeam.Assignments do
     :ok
   end
 
-  @doc "Close every open assignment held by a retiring session and record why."
+  @doc "Revoke open assignments held by a retiring session, except those with a standing blocker."
   @spec interrupt_for_retire_in_txn(Txn.t(), String.t(), String.t(), String.t()) :: [map()]
   def interrupt_for_retire_in_txn(%Txn{} = txn, session_key, owner_user_id, principal)
       when is_binary(principal) and principal != "" do
@@ -584,94 +585,25 @@ defmodule Tightbeam.Assignments do
       end)
 
     Enum.each(assignments, fn %{assignment_id: assignment_id, work_item_id: work_item_id} ->
-      reaction_before = Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
-      ts = now()
-
-      reopening_id = current_reopening_id(txn, assignment_id)
-
       {revoked_by_user, revoked_by_session, revoked_by_process} =
-        retirement_provenance_actor(txn, principal, owner_user_id)
+        actor = retirement_provenance_actor(txn, principal, owner_user_id)
 
-      revocation_id = id("rev_")
+      coverage_principal =
+        cond do
+          is_binary(revoked_by_user) -> {:user, revoked_by_user}
+          is_binary(revoked_by_session) -> {:session, revoked_by_session}
+          is_binary(revoked_by_process) -> {:process, revoked_by_process}
+          true -> {:process, principal}
+        end
 
-      Txn.q(
-        txn,
-        """
-        INSERT INTO assignment_revocations
-          (id, assignmentId, revokedAt, revokedByUser, revokedBySession, revokedByProcess, reason)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'holder session retired')
-        """,
-        [
-          revocation_id,
-          assignment_id,
-          ts,
-          revoked_by_user,
-          revoked_by_session,
-          revoked_by_process
-        ]
-      )
-
-      Txn.q(
-        txn,
-        """
-        INSERT INTO assignment_revocation_generations
-          (revocationId, assignmentId, reopeningId)
-        VALUES (?1, ?2, ?3)
-        """,
-        [revocation_id, assignment_id, reopening_id]
-      )
-
-      Txn.q(
-        txn,
-        """
-        UPDATE assignments SET state='closed', outcome='revoked', closedAt=?2,
-          closedByUser=?3, closedBySession=?4, closedByProcess=?5
-        WHERE id=?1 AND state='open'
-        """,
-        [assignment_id, ts, revoked_by_user, revoked_by_session, revoked_by_process]
-      )
-
-      if Txn.changes(txn) != 1, do: raise(TransitionRace)
-
-      Txn.q(
-        txn,
-        "INSERT INTO assignment_interruptions (assignmentId, sessionKey, reason, ts) VALUES (?1, ?2, 'interrupted-by-retire', ?3)",
-        [assignment_id, session_key, ts]
-      )
-
-      # Incomplete notice cancellation must see the real remaining-work bracket.
-      # Both the bracket and notice still roll back with this terminal transition.
-      Tightbeam.WorkItems.arm_slate_in_txn(txn, work_item_id, %{
-        kind: "revocation",
-        id: revocation_id,
-        at: ts,
-        principal:
-          cond do
-            is_binary(revoked_by_user) -> {:user, revoked_by_user}
-            is_binary(revoked_by_session) -> {:session, revoked_by_session}
-            is_binary(revoked_by_process) -> {:process, revoked_by_process}
-            true -> {:process, principal}
-          end,
-        before: reaction_before,
-        after: Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
+      revoke_open_assignment_in_txn(txn, assignment_id, work_item_id, %{
+        actor: actor,
+        reason: "holder session retired",
+        coverage: %{principal: coverage_principal, retiring_session: session_key},
+        requester: "tightbeam:retirement",
+        settle_blocker_as: nil,
+        retirement: {session_key, "[assignment interrupted by retire: #{assignment_id}]"}
       })
-
-      admit_revocation_notice!(txn, assignment_id, revocation_id, reaction_before)
-
-      append_substrate(txn, session_key, "[assignment interrupted by retire: #{assignment_id}]")
-
-      liveness_trigger = disposition_liveness_trigger!(txn, work_item_id)
-
-      disposition =
-        assignment_disposition_command(
-          assignment_id,
-          "tightbeam:retirement",
-          liveness_trigger
-        )
-
-      RailRemedy.dispose_assignment_in_txn(txn, assignment_id, disposition)
-
-      Supervision.assignment_closed_in_txn(txn, assignment_id)
 
       DB.record_row_commit(txn, %{
         verb: "retire",
@@ -685,6 +617,20 @@ defmodule Tightbeam.Assignments do
           outcome: %{old: nil, new: "revoked"}
         }
       })
+
+      Tightbeam.Firehose.Publisher.assignment_changed_in_txn(
+        txn,
+        assignment_id,
+        work_item_id,
+        session_key
+      )
+
+      Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+        txn,
+        assignment_id,
+        work_item_id,
+        session_key
+      )
     end)
 
     assignments
@@ -1064,8 +1010,14 @@ defmodule Tightbeam.Assignments do
     count
   end
 
-  @doc "List assignments using optional holder_key, holder_role, and state filters."
-  @spec list(DB.server(), map()) :: [map()]
+  @doc """
+  List assignments using optional holder_key, holder_role, and state filters.
+
+  Returns a partial response with omission metadata when a selected row cannot
+  be enriched.
+  """
+  @spec list(DB.server(), map()) ::
+          [map()] | %{assignments: [map()], partial: true, omissions: [map()]}
   def list(db, filters) do
     state = Map.get(filters, :state, "open")
     holder_key = Map.get(filters, :holder_key)
@@ -1103,21 +1055,35 @@ defmodule Tightbeam.Assignments do
       )
 
     files = Enum.group_by(file_rows, &hd/1, &List.last/1)
-    corrections = Tightbeam.AssignmentCommitRefCorrections.list_many(db, ids)
+    corrections = Tightbeam.AssignmentCommitRefCorrections.list_many_for_aggregate(db, ids)
     fyis = RecordFyis.list_many(db, "assignment", ids)
 
-    Enum.map(assignments, fn assignment ->
-      assignment
-      |> Map.put(:files, Map.get(files, assignment.id, []))
-      |> Map.put(:commitRefCorrections, Map.get(corrections, assignment.id, []))
-      |> then(&Mementos.attach(db, "assignment", &1))
-      |> then(fn assignment ->
-        case Map.get(fyis, assignment.id) do
-          nil -> assignment
-          fyi -> Map.put(assignment, :fyi, fyi)
-        end
-      end)
+    assignments
+    |> AggregateList.project(:assignment_id, fn assignment ->
+      mementos = Mementos.attach_for_list(db, "assignment", assignment)
+      refs = Map.get(corrections, assignment.id, [])
+      failures = for {:error, field} <- [mementos | refs], uniq: true, do: field
+
+      case {mementos, failures} do
+        {{:ok, assignment}, []} ->
+          assignment =
+            assignment
+            |> Map.put(:files, Map.get(files, assignment.id, []))
+            |> Map.put(:commitRefCorrections, Enum.map(refs, fn {:ok, ref} -> ref end))
+
+          case Map.get(fyis, assignment.id) do
+            nil -> {:ok, assignment}
+            fyi -> {:ok, Map.put(assignment, :fyi, fyi)}
+          end
+
+        {_, fields} ->
+          {:omit, fields}
+      end
     end)
+    |> case do
+      {items, []} -> items
+      partial -> AggregateList.response(partial, :assignments)
+    end
   end
 
   @doc "Return distinct verdict kinds filed against an assignment."
@@ -1833,7 +1799,7 @@ defmodule Tightbeam.Assignments do
                   prompt = "[assignment: #{assignment.id}]\n\n" <> call.params.brief
 
                   delivery =
-                    Tightbeam.Gateway.deliver_prompt_in_txn(
+                    Tightbeam.Delivery.deliver_prompt_in_txn(
                       txn,
                       assignment.holderKey,
                       call.origin,
@@ -1930,18 +1896,18 @@ defmodule Tightbeam.Assignments do
               result
             end)
           end,
-          &opened_assignment_commits(&1, &2, call, verb)
+          &opened_assignment_commits(&1, &2, call, verb, &3)
         )
 
       case result do
         {:accepted_in_txn, event_id, {:created, assignment, delivery, effects}} ->
-          close_memento_effects(db, call, effects)
+          Dispatch.close_rule_effects(db, effects)
           assignment = finalize_created_assignment(call, assignment, delivery)
 
           {:accepted_in_txn, event_id, %{assignment: assignment}}
 
         {:created, assignment, delivery, effects} ->
-          close_memento_effects(db, call, effects)
+          Dispatch.close_rule_effects(db, effects)
           finalize_created_assignment(call, assignment, delivery)
 
         {:replayed, assignment} ->
@@ -2097,10 +2063,10 @@ defmodule Tightbeam.Assignments do
               result
             end)
           end,
-          &attest_commits(&1, &2, call)
+          &attest_commits(&1, &2, call, &3)
         )
 
-      close_memento_effects(db, call, Map.get(result, :memento_close_effects, []))
+      Dispatch.close_rule_effects(db, Map.get(result, :memento_close_effects, []))
       result = Map.delete(result, :memento_close_effects)
 
       result =
@@ -2129,16 +2095,6 @@ defmodule Tightbeam.Assignments do
       memento_refusal(error)
   end
 
-  defp close_memento_effects(_db, _call, []), do: :ok
-
-  defp close_memento_effects(db, call, effects) do
-    Dispatch.close_rule_effects(
-      db,
-      call[:rule_effect_handlers] || Tightbeam.Gateway.handlers(%{db: db}),
-      effects
-    )
-  end
-
   defp memento_refusal(error),
     do: error.admission || error.details || %{code: error.code, message: error.message}
 
@@ -2161,7 +2117,7 @@ defmodule Tightbeam.Assignments do
 
             result
           end,
-          &revocation_commits(&1, &2, call)
+          &revocation_commits(&1, &2, call, &3)
         )
 
       if not Map.has_key?(result, :code) and not Map.get(result, :revocation_replayed, false) and
@@ -2201,7 +2157,7 @@ defmodule Tightbeam.Assignments do
 
             result
           end,
-          fn txn, _result -> DB.take_row_commits(txn) end
+          fn txn, _result, _owner -> DB.take_row_commits(txn) end
         )
 
       if not Map.has_key?(result, :code) and match?({:ok, _}, from) do
@@ -2273,9 +2229,10 @@ defmodule Tightbeam.Assignments do
           nil -> %{holder_key: call.session_key}
         end
 
-      %{
-        assignments: list(db, Map.put(holder_filter, :state, call.params[:state] || "open"))
-      }
+      case list(db, Map.put(holder_filter, :state, call.params[:state] || "open")) do
+        %{partial: true} = partial -> partial
+        items -> %{assignments: items}
+      end
     end
   end
 
@@ -2497,6 +2454,72 @@ defmodule Tightbeam.Assignments do
       ]) == [[1]]
   end
 
+  @doc false
+  def ensure_delivery_owner_card_in_txn(
+        txn,
+        item,
+        %{params: %{assignment_id: assignment_id}}
+      ) do
+    case Txn.q(
+           txn,
+           "SELECT id FROM assignments WHERE id=?1 AND workItemId=?2 AND holderKey=?3 AND state='open'",
+           [assignment_id, item.id, item.deliveryOwnerSessionKey]
+         ) do
+      [[id]] -> {:existing, id}
+      [] -> {:error, "the named assignment must be open on this item and held by the new owner"}
+    end
+  end
+
+  def ensure_delivery_owner_card_in_txn(txn, %{state: "open"} = item, handoff) do
+    owner = item.deliveryOwnerSessionKey
+
+    case Txn.q(
+           txn,
+           """
+           SELECT id FROM assignments
+           WHERE workItemId=?1 AND holderKey=?2 AND state='open'
+           ORDER BY openedAt, id LIMIT 1
+           """,
+           [item.id, owner]
+         ) do
+      [[id]] ->
+        {:existing, id}
+
+      [] ->
+        call = %{
+          verb: "assign",
+          principal: handoff.principal,
+          origin: handoff.origin,
+          session_key: owner,
+          role_fallback: false,
+          params: %{
+            work_item_id: item.id,
+            owner_user_id: item.ownerUserId,
+            subject: "Coordinate delivery: " <> item.title,
+            effect_kind: "coordination"
+          }
+        }
+
+        case create_assignment(txn, call, nil, nil, [], "assign") do
+          %{id: id} = assignment ->
+            Tightbeam.WorkItemWaits.inherit_for_handoff_in_txn(txn, item.id, id)
+            accept_assignment_in_txn({:created, assignment, nil, []}, txn, call)
+
+            Tightbeam.Firehose.Publisher.assignment_opened_in_txn(txn, assignment)
+
+            {:created, id}
+
+          %{code: _} = error ->
+            {:error, error.message}
+        end
+    end
+  rescue
+    error in DB.Error ->
+      {:error, "could not open the coordination card: #{Exception.message(error)}"}
+  end
+
+  def ensure_delivery_owner_card_in_txn(_txn, _item, _handoff), do: {:none, nil}
+
   defp create_assignment(txn, call, owner, key, files, verb) do
     case Txn.q(
            txn,
@@ -2694,6 +2717,13 @@ defmodule Tightbeam.Assignments do
             else: assignment
 
         append_assignment_marker(txn, assignment, :opened)
+
+        Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+          txn,
+          assignment.id,
+          assignment.workItemId,
+          assignment.holderKey
+        )
 
         if succeeds_assignment_id do
           ConditionFacts.file_in_txn(txn, %{
@@ -3335,66 +3365,106 @@ defmodule Tightbeam.Assignments do
     close_completed_assignment_in_txn(txn, call, assignment, attest)
   end
 
-  defp close_completed_assignment_in_txn(txn, call, assignment, attest) do
-    reaction_before = Tightbeam.RowReactions.Snapshot.assignment(txn, assignment.id)
+  defp close_assignment_row_in_txn(txn, assignment_id, item_id, close) do
+    position = CaptureStage.position_in_txn(txn)
 
     Txn.q(
       txn,
       """
-      UPDATE assignments SET state = 'closed', outcome = 'completed', closedAt = ?2,
-        closedBySession = ?3, closedByUser = ?5, closingAttestId = ?4
-      WHERE id = ?1 AND state = 'open'
+      UPDATE assignments SET state='closed', outcome=?2, closedAt=?3,
+        closedByUser=?4, closedBySession=?5, closedByProcess=?6, closingAttestId=?7
+      WHERE id=?1 AND state='open'
       """,
-      [assignment.id, attest.ts, attest.bySession, attest.id, attest.byUser]
+      [
+        assignment_id,
+        close.outcome,
+        close.at,
+        close[:by_user],
+        close[:by_session],
+        close[:by_process],
+        close[:closing_attest]
+      ]
     )
 
     if Txn.changes(txn) != 1, do: raise(TransitionRace)
-    closed_assignment = fetch_assignment!(txn, assignment.id)
 
-    Tightbeam.WorkItems.arm_slate_in_txn(txn, closed_assignment.workItemId, %{
-      kind: "attest",
-      id: attest.id,
+    stage =
+      CaptureStage.match_update_in_txn(txn, "assignment.state", position, assignment_id, "open", "closed")
+
+    source =
+      Map.put(
+        close.source,
+        :after,
+        Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
+      )
+
+    Tightbeam.WorkItems.observe_coverage_in_txn(txn, item_id, source)
+    stage
+  end
+
+  defp close_assignment_in_txn(txn, assignment_id, work_item_id, close, after_row_close) do
+    reaction_before = Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
+    close = put_in(close.source[:before], reaction_before)
+
+    # Notice admission sees the closed row and coverage, before disposals run.
+    stage = close_assignment_row_in_txn(txn, assignment_id, work_item_id, close)
+    result = after_row_close.(reaction_before, stage)
+    liveness_trigger = disposition_liveness_trigger!(txn, work_item_id)
+
+    if close.blocker_disposition do
+      {actor, kind} = close.blocker_disposition
+
+      settle_cannot_proceed_by_disposition_in_txn(
+        txn,
+        assignment_id,
+        actor,
+        close.at,
+        %{kind: kind, id: close.source.id},
+        liveness_trigger
+      )
+    end
+
+    disposition =
+      assignment_disposition_command(assignment_id, close.requester, liveness_trigger)
+
+    RailRemedy.dispose_assignment_in_txn(txn, assignment_id, disposition)
+    Supervision.assignment_closed_in_txn(txn, assignment_id)
+
+    result
+  end
+
+  defp close_completed_assignment_in_txn(txn, call, assignment, attest) do
+    close = %{
+      outcome: "completed",
       at: attest.ts,
-      principal: call.principal,
-      before: reaction_before,
-      after: Tightbeam.RowReactions.Snapshot.assignment(txn, assignment.id)
-    })
+      by_session: attest.bySession,
+      by_user: attest.byUser,
+      closing_attest: attest.id,
+      requester: "tightbeam:assignments",
+      blocker_disposition: {principal_id(call.principal), "completion_attest"},
+      source: %{kind: "attest", id: attest.id, at: attest.ts, principal: call.principal}
+    }
 
-    case Wakes.admit_terminal_notification_in_txn(txn, assignment.id, reaction_before) do
+    closed_assignment =
+      close_assignment_in_txn(txn, assignment.id, assignment.workItemId, close, fn before, stage ->
+        closed_assignment = fetch_assignment!(txn, assignment.id)
+        admit_completion_notice!(txn, assignment.id, before, stage)
+        closed_assignment
+      end)
+
+    append_attest_marker(txn, attest)
+    append_assignment_marker(txn, closed_assignment, :closed)
+    %{assignment: closed_assignment, attest: attest}
+  end
+
+  defp admit_completion_notice!(txn, assignment_id, reaction_before, stage) do
+    case Wakes.admit_terminal_notification_in_txn(txn, assignment_id, reaction_before, stage) do
       {:ok, _wake} ->
-        # The elected terminal handoff owns this transition's notification.
-        # Explicit command and intervention output keep their separate paths.
         :ok
 
       {:error, refusal} ->
         raise TerminalNotificationRefused, code: refusal.code, message: refusal.message
     end
-
-    liveness_trigger = disposition_liveness_trigger!(txn, closed_assignment.workItemId)
-
-    settle_cannot_proceed_by_disposition_in_txn(
-      txn,
-      assignment.id,
-      principal_id(call.principal),
-      attest.ts,
-      %{kind: "completion_attest", id: attest.id},
-      liveness_trigger
-    )
-
-    disposition =
-      assignment_disposition_command(
-        assignment.id,
-        "tightbeam:assignments",
-        liveness_trigger
-      )
-
-    RailRemedy.dispose_assignment_in_txn(txn, assignment.id, disposition)
-
-    Supervision.assignment_closed_in_txn(txn, assignment.id)
-
-    append_attest_marker(txn, attest)
-    append_assignment_marker(txn, closed_assignment, :closed)
-    %{assignment: closed_assignment, attest: attest}
   end
 
   defp cannot_proceed_in_txn(txn, call, assignment, attest) do
@@ -3841,7 +3911,7 @@ defmodule Tightbeam.Assignments do
             })
           )
 
-        apply_reopen(txn, reopen_call, producer)
+        apply_reopen(txn, reopen_call, producer, :review)
       else
         producer
       end
@@ -4131,15 +4201,31 @@ defmodule Tightbeam.Assignments do
               # Release and disposition each use a state-qualified CAS. The
               # winner settles the standing row; the other route observes the
               # committed state and contributes no duplicate settlement.
-              revoke_open_assignment_in_txn(txn, call, assignment_id)
+              revoke_explicitly_in_txn(txn, call, assignment)
             end
         end
     end
   end
 
-  defp revoke_open_assignment_in_txn(txn, call, assignment_id) do
-    reaction_before = Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
-    {closed_user, closed_session} = opener(call.principal)
+  defp revoke_explicitly_in_txn(txn, call, assignment) do
+    {by_user, by_session} = opener(call.principal)
+
+    revoked_assignment =
+      revoke_open_assignment_in_txn(txn, assignment.id, assignment.workItemId, %{
+        actor: {by_user, by_session, nil},
+        reason: call.params[:reason],
+        coverage: %{principal: call.principal},
+        requester: "tightbeam:assignments",
+        settle_blocker_as: principal_id(call.principal),
+        retirement: nil
+      })
+
+    append_assignment_marker(txn, revoked_assignment, :revoked)
+    revoked_assignment
+  end
+
+  defp revoke_open_assignment_in_txn(txn, assignment_id, work_item_id, options) do
+    {by_user, by_session, by_process} = options.actor
     closed_at = now()
     revocation_id = id("rev_")
     reopening_id = current_reopening_id(txn, assignment_id)
@@ -4148,17 +4234,10 @@ defmodule Tightbeam.Assignments do
       txn,
       """
       INSERT INTO assignment_revocations
-        (id, assignmentId, revokedAt, revokedByUser, revokedBySession, reason)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        (id, assignmentId, revokedAt, revokedByUser, revokedBySession, revokedByProcess, reason)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
       """,
-      [
-        revocation_id,
-        assignment_id,
-        closed_at,
-        closed_user,
-        closed_session,
-        call.params[:reason]
-      ]
+      [revocation_id, assignment_id, closed_at, by_user, by_session, by_process, options.reason]
     )
 
     Txn.q(
@@ -4171,53 +4250,45 @@ defmodule Tightbeam.Assignments do
       [revocation_id, assignment_id, reopening_id]
     )
 
-    Txn.q(
-      txn,
-      """
-      UPDATE assignments SET state = 'closed', outcome = 'revoked', closedAt = ?2,
-        closedByUser = ?3, closedBySession = ?4
-      WHERE id = ?1 AND state = 'open'
-      """,
-      [assignment_id, closed_at, closed_user, closed_session]
-    )
-
-    if Txn.changes(txn) != 1, do: raise(TransitionRace)
-    revoked_assignment = fetch_assignment!(txn, assignment_id)
-
-    Tightbeam.WorkItems.arm_slate_in_txn(txn, revoked_assignment.workItemId, %{
-      kind: "revocation",
-      id: revocation_id,
+    close = %{
+      outcome: "revoked",
       at: closed_at,
-      principal: call.principal,
-      before: reaction_before,
-      after: Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
-    })
+      by_user: by_user,
+      by_session: by_session,
+      by_process: by_process,
+      requester: options.requester,
+      blocker_disposition: options.settle_blocker_as && {options.settle_blocker_as, "revocation"},
+      source: Map.merge(options.coverage, %{kind: "revocation", id: revocation_id, at: closed_at})
+    }
 
-    admit_revocation_notice!(txn, assignment_id, revocation_id, reaction_before)
-    liveness_trigger = disposition_liveness_trigger!(txn, revoked_assignment.workItemId)
+    close_assignment_in_txn(txn, assignment_id, work_item_id, close, fn before, stage ->
+      revoked_assignment =
+        case options.retirement do
+          {session_key, _marker} ->
+            Txn.q(
+              txn,
+              """
+              INSERT INTO assignment_interruptions (assignmentId, sessionKey, reason, ts)
+              VALUES (?1, ?2, 'interrupted-by-retire', ?3)
+              """,
+              [assignment_id, session_key, closed_at]
+            )
 
-    settle_cannot_proceed_by_disposition_in_txn(
-      txn,
-      assignment_id,
-      principal_id(call.principal),
-      closed_at,
-      %{kind: "revocation", id: revocation_id},
-      liveness_trigger
-    )
+            nil
 
-    disposition =
-      assignment_disposition_command(
-        assignment_id,
-        "tightbeam:assignments",
-        liveness_trigger
-      )
+          nil ->
+            fetch_assignment!(txn, assignment_id)
+        end
 
-    RailRemedy.dispose_assignment_in_txn(txn, assignment_id, disposition)
+      admit_revocation_notice!(txn, assignment_id, revocation_id, before, stage)
 
-    Supervision.assignment_closed_in_txn(txn, assignment_id)
+      if options.retirement do
+        {session_key, marker} = options.retirement
+        append_substrate(txn, session_key, marker)
+      end
 
-    append_assignment_marker(txn, revoked_assignment, :revoked)
-    revoked_assignment
+      revoked_assignment
+    end)
   end
 
   @doc false
@@ -4494,12 +4565,13 @@ defmodule Tightbeam.Assignments do
     end
   end
 
-  defp admit_revocation_notice!(txn, assignment_id, revocation_id, reaction_before) do
+  defp admit_revocation_notice!(txn, assignment_id, revocation_id, reaction_before, stage) do
     case Wakes.admit_terminal_revocation_in_txn(
            txn,
            assignment_id,
            revocation_id,
-           reaction_before
+           reaction_before,
+           stage
          ) do
       {:ok, _wake} ->
         :ok
@@ -4525,13 +4597,13 @@ defmodule Tightbeam.Assignments do
             with :ok <- lawful_closed_shape(assignment),
                  :ok <- reopen_holder_active(txn, assignment),
                  :ok <- reopen_work_item_open(txn, assignment) do
-              apply_reopen(txn, call, assignment)
+              apply_reopen(txn, call, assignment, :explicit)
             end
         end
     end
   end
 
-  defp apply_reopen(txn, call, assignment) do
+  defp apply_reopen(txn, call, assignment, source) do
     assignment_id = assignment.id
     reopened_at = now()
     {reopened_user, reopened_session} = opener(call.principal)
@@ -4559,6 +4631,8 @@ defmodule Tightbeam.Assignments do
       ]
     )
 
+    position = CaptureStage.position_in_txn(txn)
+
     Txn.q(
       txn,
       """
@@ -4570,9 +4644,42 @@ defmodule Tightbeam.Assignments do
     )
 
     if Txn.changes(txn) != 1, do: raise(TransitionRace)
+    stage =
+      CaptureStage.match_update_in_txn(txn, "assignment.state", position, assignment_id, "closed", "open")
+
+    # This ledger row represents the closed-to-open transition even without
+    # a work item or a publication subscriber.
+    if stage do
+      reopening = current_reopening_id(txn, assignment_id)
+      true = is_integer(reopening)
+
+      CaptureStage.consume_in_txn(
+        txn,
+        "assignment.state",
+        stage,
+        "#{assignment_id}:reopen:#{reopening}"
+      )
+    end
+
     reopened = fetch_assignment!(txn, assignment_id)
 
+    canonical =
+      if source == :review and reopened.workItemId,
+        do: Tightbeam.Firehose.Publisher.canonical_reopen(txn, reopened.id)
+
     if reopened.workItemId do
+      after_snapshot =
+        case canonical do
+          {_, snapshot} ->
+            Tightbeam.RowReactions.Snapshot.reopened_assignment(
+              snapshot,
+              reopened.currentOpenerSessionKey
+            )
+
+          nil ->
+            Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
+        end
+
       bracket_trigger = optional_liveness_trigger(txn, {:work_item, reopened.workItemId})
 
       bracket_outcome = %{
@@ -4593,7 +4700,7 @@ defmodule Tightbeam.Assignments do
           at: reopened_at,
           generation: "#{assignment_id}:reopen:#{current_reopening_id(txn, assignment_id)}",
           before: assignment,
-          after: Tightbeam.RowReactions.Snapshot.assignment(txn, assignment_id)
+          after: after_snapshot
         },
         outcome: bracket_outcome
       })
@@ -4613,6 +4720,17 @@ defmodule Tightbeam.Assignments do
         state: %{old: "closed", new: "open"},
         outcome: %{old: assignment.outcome, new: nil}
       })
+    )
+
+    if canonical do
+      Tightbeam.Firehose.Publisher.assignment_reopened_in_txn(txn, canonical, reopened.holderKey, call)
+    end
+
+    Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+      txn,
+      reopened.id,
+      reopened.workItemId,
+      reopened.holderKey
     )
 
     reopened
@@ -5725,7 +5843,7 @@ defmodule Tightbeam.Assignments do
     end
   end
 
-  defp opened_assignment_commits(txn, result, call, verb) do
+  defp opened_assignment_commits(txn, result, call, verb, owner) do
     assignment =
       case result do
         {:created, assignment, _delivery, _effects} -> assignment
@@ -5734,16 +5852,25 @@ defmodule Tightbeam.Assignments do
       end
 
     if assignment do
-      [assignment_transition(txn, assignment, call, verb, %{state: %{old: nil, new: "open"}})]
+      [
+        assignment_transition(
+          txn,
+          assignment,
+          call,
+          verb,
+          %{state: %{old: nil, new: "open"}},
+          owner
+        )
+      ]
     else
       []
     end
   end
 
-  defp attest_commits(_txn, %{replayed: true}, _call), do: []
+  defp attest_commits(_txn, %{replayed: true}, _call, _owner), do: []
 
-  defp attest_commits(txn, %{assignment: assignment, attest: attest}, call) do
-    owner = assignment_owner_in_txn(txn, assignment.id)
+  defp attest_commits(txn, %{assignment: assignment, attest: attest}, call, owner_in_txn) do
+    owner = owner_in_txn.(txn, assignment.id)
 
     attest_transition = %{
       verb: "attest",
@@ -5765,37 +5892,52 @@ defmodule Tightbeam.Assignments do
     if assignment.state == "closed" do
       [
         attest_transition,
-        assignment_transition(txn, assignment, call, "attest", %{
-          state: %{old: "open", new: "closed"},
-          outcome: %{old: nil, new: assignment.outcome}
-        })
+        assignment_transition(
+          txn,
+          assignment,
+          call,
+          "attest",
+          %{state: %{old: "open", new: "closed"}, outcome: %{old: nil, new: assignment.outcome}},
+          owner_in_txn
+        )
       ]
     else
       [attest_transition]
     end
   end
 
-  defp attest_commits(_txn, _result, _call), do: []
+  defp attest_commits(_txn, _result, _call, _owner), do: []
 
-  defp revocation_commits(_txn, %{revocation_replayed: true}, _call), do: []
+  defp revocation_commits(_txn, %{revocation_replayed: true}, _call, _owner), do: []
 
-  defp revocation_commits(txn, %{id: _id} = assignment, call) do
+  defp revocation_commits(txn, %{id: _id} = assignment, call, owner) do
     [
-      assignment_transition(txn, assignment, call, "revoke-assignment", %{
-        state: %{old: "open", new: "closed"},
-        outcome: %{old: nil, new: "revoked"}
-      })
+      assignment_transition(
+        txn,
+        assignment,
+        call,
+        "revoke-assignment",
+        %{state: %{old: "open", new: "closed"}, outcome: %{old: nil, new: "revoked"}},
+        owner
+      )
     ]
   end
 
-  defp revocation_commits(_txn, _result, _call), do: []
+  defp revocation_commits(_txn, _result, _call, _owner), do: []
 
-  defp assignment_transition(txn, assignment, call, verb, fields) do
+  defp assignment_transition(
+         txn,
+         assignment,
+         call,
+         verb,
+         fields,
+         owner_in_txn \\ &assignment_owner_in_txn/2
+       ) do
     %{
       verb: verb,
       domain: "assignment",
       row_id: assignment.id,
-      owner_user_id: assignment_owner_in_txn(txn, assignment.id),
+      owner_user_id: owner_in_txn.(txn, assignment.id),
       principal: row_commit_principal_id(call.principal),
       bindings: %{assignmentId: assignment.id, workItemId: assignment.workItemId},
       fields: fields
@@ -5812,6 +5954,25 @@ defmodule Tightbeam.Assignments do
     end
   end
 
+  # Inside the commit, for a follow-up stored as data: a holder that no longer
+  # exists defers the owner to replay instead of refusing the command.
+  defp owner_or_deferred_in_txn(txn, assignment_id) do
+    case Txn.q(
+           txn,
+           "SELECT s.ownerUserId FROM assignments a JOIN sessions s ON s.sessionKey=a.holderKey WHERE a.id=?1",
+           [assignment_id]
+         ) do
+      [[owner]] -> owner
+      [] -> %{deferred: "assignment-holder-owner", assignment_id: assignment_id}
+    end
+  end
+
+  @doc false
+  # The owner a deferred `assignment-holder-owner` names, looked up at replay
+  # exactly as the closure looked it up after the commit: it fails while the
+  # holder is missing.
+  def holder_owner_in_txn(txn, assignment_id), do: assignment_owner_in_txn(txn, assignment_id)
+
   defp revision_binding(call) do
     case {call.params[:artifact_id], call.params[:content_sha256]} do
       {id, hash} when is_binary(id) and is_binary(hash) -> %{artifactId: id, contentSha256: hash}
@@ -5819,11 +5980,28 @@ defmodule Tightbeam.Assignments do
     end
   end
 
+  # Stored as data, the transitions are built inside the commit, from the
+  # same result, instead of after it.
+  # `transitions` builds the commit's transitions given an owner lookup. After
+  # the commit (the closure) a missing holder fails the lookup, as it always
+  # has; inside the commit (data) it defers the owner to replay.
   defp transaction_with_row_commits(db, fun, transitions) do
-    case DB.transaction_then(db, fun, fn txn, result ->
-           Tightbeam.Wakes.row_commit_in_txn(txn, transitions.(txn, result))
-           result
-         end) do
+    case DB.transaction_then(
+           db,
+           fun,
+           fn txn, result ->
+             Tightbeam.Wakes.row_commit_in_txn(
+               txn,
+               transitions.(txn, result, &assignment_owner_in_txn/2)
+             )
+
+             result
+           end,
+           data_kind: "row-commit-effects",
+           data_transitions: fn txn, result ->
+             {result, transitions.(txn, result, &owner_or_deferred_in_txn/2)}
+           end
+         ) do
       {:ok, result} -> result
       {:error, error} -> raise error
     end

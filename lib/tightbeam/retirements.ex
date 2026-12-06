@@ -298,11 +298,7 @@ defmodule Tightbeam.Retirements do
   end
 
   defp current_parent(txn, key) do
-    case Txn.q(
-           txn,
-           "SELECT #{Org.current_parent_sql("s")} FROM sessions s WHERE s.sessionKey=?1",
-           [key]
-         ) do
+    case Tightbeam.SessionStore.current_parent_rows_in_txn(txn, key) do
       [[parent]] -> parent
       [] -> nil
     end

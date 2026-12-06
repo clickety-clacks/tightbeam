@@ -69,25 +69,29 @@ if [[ $PURPOSE == candidate-soak || -f "$DIR/release-candidate-manifest.json" ]]
   CANDIDATE_RUN=$(value '.candidate.run_id')
   CANDIDATE_WORKFLOW=$(value '.candidate.workflow')
   CANDIDATE_WORKFLOW_SHA=$(value '.candidate.workflow_sha')
+  CANDIDATE_CI_RUN_ID=$(value '.candidate.ci_run_id // ""')
   CANDIDATE_PROOF_SHA=$(value '.candidate.proof_manifest_sha256')
   [[ $(/usr/bin/sha256sum "$DIR/release-candidate-manifest.json" | /usr/bin/awk '{print $1}') == "$CANDIDATE_PROOF_SHA" ]] || fail 'candidate proof manifest hash mismatch'
-  /usr/bin/jq -e --arg source "$NEW_SOURCE" --arg run "$CANDIDATE_RUN" --arg workflow_sha "$CANDIDATE_WORKFLOW_SHA" --arg package_sha "$NEW_PACKAGE_SHA" --arg version "$NEW_VERSION" '
-    .schema == "tightbeam-release-candidate-proof/v1"
+  /usr/bin/jq -e --arg source "$NEW_SOURCE" --arg run "$CANDIDATE_RUN" --arg workflow_sha "$CANDIDATE_WORKFLOW_SHA" --arg ci_run "${CANDIDATE_CI_RUN_ID:-}" --arg package_sha "$NEW_PACKAGE_SHA" --arg version "$NEW_VERSION" --arg purpose "$PURPOSE" '
+    (.schema == "tightbeam-release-candidate-proof/v1"
+     or ($purpose == "candidate-soak" and .schema == "tightbeam-release-candidate-proof/v2" and .platforms == ["linux-x86_64"]))
     and .repository == "clickety-clacks/tightbeam"
     and .candidate_ref == "refs/heads/main"
     and .run_id == $run
     and .source_sha == $source
     and .workflow_sha == $workflow_sha
-    and $workflow_sha == $source
+    and (.ci_run_id // "") == $ci_run
+    and (if $ci_run == "" then $workflow_sha == $source else ($ci_run | test("^[0-9]+$")) end)
     and ([.packages[] | select(.platform == "linux-x86_64" and .sha256 == $package_sha and .path == ("packages/linux-x86_64/tightbeam-" + $version + "-linux-x86_64.tgz"))] | length) == 1
   ' "$DIR/release-candidate-manifest.json" >/dev/null || fail 'candidate proof manifest identity mismatch'
-  /usr/bin/jq -e --arg tag "$NEW_TAG" --arg source "$NEW_SOURCE" --arg run "$CANDIDATE_RUN" --arg candidate_workflow "$CANDIDATE_WORKFLOW" --arg workflow_sha "$CANDIDATE_WORKFLOW_SHA" --arg proof_sha "$CANDIDATE_PROOF_SHA" --arg purpose "$PURPOSE" '
+  /usr/bin/jq -e --arg tag "$NEW_TAG" --arg source "$NEW_SOURCE" --arg run "$CANDIDATE_RUN" --arg candidate_workflow "$CANDIDATE_WORKFLOW" --arg workflow_sha "$CANDIDATE_WORKFLOW_SHA" --arg ci_run "$CANDIDATE_CI_RUN_ID" --arg proof_sha "$CANDIDATE_PROOF_SHA" --arg purpose "$PURPOSE" '
     .repository == "clickety-clacks/tightbeam"
     and .tag == $tag
     and .commit == $source
     and .candidate.run_id == $run
     and .candidate.workflow == $candidate_workflow
     and .candidate.workflow_sha == $workflow_sha
+    and (.candidate.ci_run_id // "") == $ci_run
     and .candidate.proof_manifest_sha256 == $proof_sha
     and (.candidate.workflow | type == "string" and length > 0)
     and ($purpose != "candidate-soak" or (.format == "tightbeam-release-candidate-provenance/v1" and .workflow == .candidate.workflow))

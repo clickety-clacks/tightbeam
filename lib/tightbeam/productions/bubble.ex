@@ -368,7 +368,7 @@ defmodule Tightbeam.Productions.Bubble do
 
     try do
       delivery =
-        Gateway.deliver_prompt_in_txn(
+        Tightbeam.Delivery.deliver_prompt_in_txn(
           txn,
           recipient,
           "process:tightbeam",
@@ -680,7 +680,9 @@ defmodule Tightbeam.Productions.Bubble do
             {published, Enum.flat_map(facts, &ConditionFacts.recognize_in_txn(txn, &1))}
           end,
           fallback: fn {published, _facts} -> {published, []} end,
-          retry_deliveries: true
+          retry_deliveries: true,
+          data_kind: "condition-fact-recognition",
+          data_transitions: fn _txn, {published, facts} -> {{published, []}, [], facts} end
         )
 
       ConditionFacts.complete_deliveries(db, deliveries)
@@ -966,11 +968,7 @@ defmodule Tightbeam.Productions.Bubble do
     do: :exhausted
 
   defp next_active_ancestor(db, session_key, hops) do
-    case DB.query(
-           db,
-           "SELECT #{Tightbeam.Org.current_parent_sql("sessions")} FROM sessions WHERE sessionKey = ?1",
-           [session_key]
-         ) do
+    case Tightbeam.SessionStore.query_current_parent(db, session_key) do
       {:ok, [[parent]]} when is_binary(parent) ->
         case DB.query(db, "SELECT state FROM sessions WHERE sessionKey = ?1", [parent]) do
           {:ok, [["active"]]} -> {:ok, parent}
@@ -1010,7 +1008,9 @@ defmodule Tightbeam.Productions.Bubble do
              {fact, ConditionFacts.recognize_in_txn(txn, fact.fact_id)}
            end,
            fallback: fn fact -> {fact, []} end,
-           retry_deliveries: true
+           retry_deliveries: true,
+           data_kind: "condition-fact-recognition",
+           data_transitions: fn _txn, fact -> {{fact, []}, [], [fact.fact_id]} end
          ) do
       {:ok, {%{fact_id: _}, deliveries}} ->
         ConditionFacts.complete_deliveries(db, deliveries)

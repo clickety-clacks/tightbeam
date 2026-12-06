@@ -7,6 +7,7 @@ defmodule Tightbeam.NoticeBatcherFixture.LaneStub do
   def handle_call({:ensure_lane, _session}, _from, state), do: {:reply, :ok, state}
   @impl true
   def handle_cast({:ensure_lane, _session}, state), do: {:noreply, state}
+  def handle_cast({:publish_terminals, _seqs}, state), do: {:noreply, state}
 end
 
 defmodule Tightbeam.NoticeBatcherFixture do
@@ -281,7 +282,7 @@ defmodule Tightbeam.NoticeBatcherFixture do
     user =
       Wakes.schedule(db, %{
         session_key: "agent:recipient",
-        origin: "user:mike",
+        origin: "user:nora",
         prompt: "human message",
         due_at: 0,
         class: "fyi"
@@ -990,7 +991,7 @@ defmodule Tightbeam.NoticeBatcherFixture do
     user =
       Wakes.schedule(db, %{
         session_key: "agent:recipient",
-        origin: "user:mike",
+        origin: "user:nora",
         prompt: "human note",
         due_at: 0,
         class: "fyi"
@@ -1037,7 +1038,7 @@ defmodule Tightbeam.NoticeBatcherFixture do
     assert carrier.prompt =~ "source=#{alarm.wake_id}"
     assert carrier.prompt =~ "class=algedonic"
     assert carrier.prompt =~ "source=#{user.wake_id}"
-    assert carrier.prompt =~ "sender=user:mike"
+    assert carrier.prompt =~ "sender=user:nora"
     assert carrier.prompt =~ "class=information"
 
     assert source_ids(db, carrier_id) == [

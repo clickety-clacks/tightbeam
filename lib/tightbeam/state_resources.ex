@@ -6,7 +6,7 @@ defmodule Tightbeam.StateResources do
   Storage-secret field names are impossible to emit from this seam.
   """
 
-  @fields ~w(name purpose phrases rootArchetype installedRevision status documents rowVersion)
+  @fields Map.fetch!(Tightbeam.StateResourceContract.item_field_order(), "kungfu")
   @aliases %{
     root_archetype: "rootArchetype",
     installed_revision: "installedRevision",
@@ -18,46 +18,72 @@ defmodule Tightbeam.StateResources do
   @running_turn_scan_limit 4_096
   @max_wire_turn_seq 9_007_199_254_740_991
 
-  @session_select """
-  SELECT sessions.sessionKey, sessions.displayName, sessions.kind, sessions.orderIndex,
-         sessions.isBuiltIn, sessions.adopted, sessions.ownerUserId, sessions.origin,
-         sessions.spawnedBy, sessions.handle, sessions.archetype, sessions.overrides,
-         sessions.identityName, sessions.identityRevision, sessions.harness,
-         sessions.provider, sessions.model, sessions.thinkingLevel, sessions.modelContext,
-         sessions.host, sessions.clearedThroughSeq, sessions.state, sessions.createdAt,
-         sessions.updatedAt, sessions.mechanicalStatus, sessions.updatedAt,
-         sessions.runningModelId, sessions.runningModelLabel, sessions.runningModelHarness,
-         #{Tightbeam.Org.topology_parent_sql("sessions")},
-         (SELECT fyi FROM record_fyis
-          WHERE recordKind = 'session' AND recordId = sessions.sessionKey)
-  FROM sessions
-  """
+  defp session_select(source) do
+    {columns, joins} =
+      if account_projection_storage?(source) do
+        {"latest_claim.accountId, latest_account.label",
+         """
+          LEFT JOIN turns AS latest_claim ON latest_claim.seq = (
+            SELECT recent.seq FROM turns AS recent
+            WHERE recent.sessionKey = sessions.sessionKey AND recent.startedAt IS NOT NULL
+            ORDER BY recent.seq DESC LIMIT 1
+          )
+          LEFT JOIN provider_accounts AS latest_account ON latest_account.id = latest_claim.accountId
+         """}
+      else
+        {"NULL, NULL", ""}
+      end
 
-  @turn_select """
-  SELECT t.seq, t.sessionKey, t.messageId, t.wakeId, t.origin, t.prompt,
-         t.roleRef, t.roleFallback, t.assignmentId, t.jobRef, t.model, t.thinkingLevel,
-         t.modelContext, t.harness, t.replyAttention, t.status, t.owner,
-         t.adapterGen, t.requestRef, t.error, t.createdAt, t.startedAt,
-         t.endedAt, t.publishedAt,
-         CASE
-           WHEN t.triggerSource IN ('batch','human','agent','process','other') THEN t.triggerSource
-           WHEN t.triggerSource IS NOT NULL AND t.origin LIKE 'user:%' THEN 'human'
-           WHEN t.triggerSource IS NOT NULL THEN t.triggerSource
-           WHEN EXISTS (
-             SELECT 1 FROM wakes AS carrier
-             WHERE carrier.wakeId=t.wakeId AND carrier.digest=1
-           ) THEN NULL
-           WHEN t.origin LIKE 'user:%' THEN 'human'
-           WHEN t.origin LIKE 'agent:%' THEN 'agent'
-           WHEN t.origin LIKE 'process:%' THEN 'process'
-           WHEN t.origin IS NULL THEN NULL
-           ELSE 'other'
-         END,
-         t.batchMemberCount,
-         #{Tightbeam.HarnessHealth.Hold.turn_columns_sql()}
-  FROM turns AS t
-  #{Tightbeam.HarnessHealth.Hold.turn_join_sql()}
-  """
+    """
+    SELECT sessions.sessionKey, sessions.displayName, sessions.kind, sessions.orderIndex,
+           sessions.isBuiltIn, sessions.adopted, sessions.ownerUserId, sessions.origin,
+           sessions.spawnedBy, sessions.handle, sessions.archetype, sessions.overrides,
+           sessions.identityName, sessions.identityRevision, sessions.harness,
+           sessions.provider, sessions.model, sessions.thinkingLevel, sessions.modelContext,
+           sessions.host, sessions.clearedThroughSeq, sessions.state, sessions.createdAt,
+           sessions.updatedAt, sessions.mechanicalStatus, sessions.updatedAt,
+           sessions.runningModelId, sessions.runningModelLabel, sessions.runningModelHarness,
+           #{Tightbeam.Org.topology_parent_sql("sessions")},
+           (SELECT fyi FROM record_fyis
+            WHERE recordKind = 'session' AND recordId = sessions.sessionKey),
+           #{columns}
+    FROM sessions
+    #{joins}
+    """
+  end
+
+  defp turn_select(source, projection \\ :record) do
+    assignment_column =
+      if projection == :firehose,
+        do: ", (SELECT a.workItemId FROM assignments a WHERE a.id=t.assignmentId)",
+        else: ""
+
+    """
+    SELECT t.seq, t.sessionKey, t.messageId, t.wakeId, t.origin, t.prompt,
+           t.roleRef, t.roleFallback, t.assignmentId, t.jobRef, t.model, t.thinkingLevel,
+           t.modelContext, t.harness, t.replyAttention, t.status, t.owner,
+           t.adapterGen, t.requestRef, t.error, t.createdAt, t.startedAt,
+           t.endedAt, t.publishedAt,
+           CASE
+             WHEN t.triggerSource IN ('batch','human','agent','process','other') THEN t.triggerSource
+             WHEN t.triggerSource IS NOT NULL AND t.origin LIKE 'user:%' THEN 'human'
+             WHEN t.triggerSource IS NOT NULL THEN t.triggerSource
+             WHEN EXISTS (
+               SELECT 1 FROM wakes AS carrier
+               WHERE carrier.wakeId=t.wakeId AND carrier.digest=1
+             ) THEN NULL
+             WHEN t.origin LIKE 'user:%' THEN 'human'
+             WHEN t.origin LIKE 'agent:%' THEN 'agent'
+             WHEN t.origin LIKE 'process:%' THEN 'process'
+             WHEN t.origin IS NULL THEN NULL
+             ELSE 'other'
+           END,
+           t.batchMemberCount, #{turn_account_columns(source)},
+           #{Tightbeam.HarnessHealth.Hold.turn_columns_sql()}#{assignment_column}
+    FROM turns AS t
+    #{Tightbeam.HarnessHealth.Hold.turn_join_sql()}
+    """
+  end
 
   @assignment_select """
   SELECT a.id, a.subject, a.holderKey, a.holderRole, a.holderFallback,
@@ -96,7 +122,11 @@ defmodule Tightbeam.StateResources do
            ) THEN 'open'
            ELSE 'active'
          END,
-         (SELECT fyi FROM record_fyis WHERE recordKind = 'assignment' AND recordId = a.id)
+         (SELECT fyi FROM record_fyis WHERE recordKind = 'assignment' AND recordId = a.id),
+         MAX(a.openedAt, COALESCE(a.closedAt, 0), COALESCE(
+           (SELECT MAX(MAX(reopening.ts, reopening.priorClosedAt))
+            FROM assignment_reopenings reopening WHERE reopening.assignmentId = a.id), 0
+         ))
   FROM assignments AS a
   LEFT JOIN work_items AS wi ON wi.id = a.workItemId
   """
@@ -106,128 +136,171 @@ defmodule Tightbeam.StateResources do
   LEFT JOIN work_items AS wi ON wi.id = a.workItemId
   """
 
-  @message_select """
-  SELECT m.seq, m.id, m.sessionKey, m.role, m.messageType, m.content,
-         m.markerKind, m.markerFrom, m.markerTo,
-         m.timestamp,
-         CASE WHEN NULLIF(m.sender, '') IS NULL AND m.role='user' THEN COALESCE(
-           NULLIF(CASE WHEN t.messageId=m.id THEN t.origin END, ''),
-           NULLIF((
-             SELECT source.origin
-             FROM wakes AS source INDEXED BY notice_source_client_identity
-             WHERE m.deviceId IS NOT NULL AND m.clientMessageId IS NOT NULL
-               AND source.sourceClientIdentity IS NOT NULL
-               AND json_extract(source.sourceClientIdentity,'$.targetSessionKey')=+m.sessionKey
-               AND json_extract(source.sourceClientIdentity,'$.deviceId')=+m.deviceId
-               AND json_extract(source.sourceClientIdentity,'$.clientMessageId')=+m.clientMessageId
-           ), ''),
-           'user:' || session_owner.ownerUserId
-         ) ELSE m.sender END,
-         m.submitter, m.deviceId, m.clientMessageId,
-         m.replyToMessageId, m.replyToClientMessageId, m.llmVisibleMessageId,
-         m.attachments, m.attentionTier,
-         t.seq, t.assignmentId, t.jobRef, t.harness, t.model,
-         t.thinkingLevel, t.modelContext,
-         CASE WHEN m.id=t.messageId AND t.isBatchCarrier=1 THEN 1 ELSE 0 END,
-         CASE
-           WHEN t.seq IS NULL THEN NULL
-           WHEN EXISTS (
-             SELECT 1 FROM messages AS human
-             WHERE human.id=t.messageId AND human.sessionKey=t.sessionKey
-               AND human.role='user'
-               AND COALESCE(NULLIF(human.sender, ''), NULLIF(t.origin, ''))='user:' || session_owner.ownerUserId
-           ) OR EXISTS (
-             SELECT 1
-             FROM wakes AS batch_source INDEXED BY wakes_delivered_turn
-             JOIN messages AS human INDEXED BY messages_client_dedupe
-               ON human.sessionKey=json_extract(batch_source.sourceClientIdentity,'$.targetSessionKey')
-              AND human.deviceId=json_extract(batch_source.sourceClientIdentity,'$.deviceId')
-              AND human.clientMessageId=json_extract(batch_source.sourceClientIdentity,'$.clientMessageId')
-             WHERE batch_source.deliveredTurnSeq=t.seq
-               AND batch_source.sourceClientIdentity IS NOT NULL
-               AND human.sessionKey=t.sessionKey
-               AND human.deviceId IS NOT NULL
-               AND human.clientMessageId IS NOT NULL
-               AND human.role='user'
-               AND COALESCE(NULLIF(human.sender, ''), NULLIF(batch_source.origin, ''))='user:' || session_owner.ownerUserId
-           ) THEN 1
-           WHEN t.triggerSource='batch' AND t.batchMemberCount = (
-             SELECT COUNT(*) FROM wakes AS batch_source INDEXED BY wakes_delivered_turn
-             WHERE batch_source.deliveredTurnSeq=t.seq AND batch_source.wakeId IS NOT t.wakeId
-           ) AND NOT EXISTS (
-             SELECT 1 FROM wakes AS batch_source INDEXED BY wakes_delivered_turn
-             WHERE batch_source.deliveredTurnSeq=t.seq
-               AND batch_source.wakeId IS NOT t.wakeId
-               AND batch_source.origin='user:' || session_owner.ownerUserId
-           ) THEN 0
-           WHEN t.triggerSource='batch' THEN NULL
-           WHEN EXISTS (
-             SELECT 1 FROM messages AS trigger_message
-             WHERE trigger_message.id=t.messageId AND trigger_message.sessionKey=t.sessionKey
-               AND trigger_message.role='user'
-               AND COALESCE(NULLIF(trigger_message.sender, ''), NULLIF(t.origin, '')) LIKE 'user:%'
-           ) THEN 0
-           WHEN EXISTS (
-             SELECT 1 FROM wakes AS carrier
-             WHERE carrier.wakeId=t.wakeId AND carrier.digest=1
-           ) THEN NULL
-           WHEN t.origin LIKE 'agent:%' OR t.origin LIKE 'process:%' THEN 0
-           ELSE NULL
-         END,
-         COALESCE((
-           SELECT json_group_array(json_object(
-             'assetId', latest.assetId,
-             'outcome', latest.outcome,
-             'reason', json(latest.reason)
-           ))
-           FROM message_attachment_delivery_results AS latest
-           WHERE latest.messageId=m.id
-             AND latest.seq=(
-               SELECT MAX(previous.seq)
-               FROM message_attachment_delivery_results AS previous
-               WHERE previous.messageId=latest.messageId
-                 AND previous.assetId=latest.assetId
-             )
-         ), '[]'),
-         (SELECT COUNT(*) FROM message_attachment_delivery_results AS delivery_count
-           WHERE delivery_count.messageId=m.id),
-         COALESCE((
-           SELECT json_group_array(event_id)
-           FROM (
-             SELECT DISTINCT event_id
+  defp message_select(source) do
+    """
+    SELECT m.seq, m.id, m.sessionKey, m.role, m.messageType, m.content,
+           m.markerKind, m.markerFrom, m.markerTo,
+           m.timestamp,
+           CASE WHEN NULLIF(m.sender, '') IS NULL AND m.role='user' THEN COALESCE(
+             NULLIF(CASE WHEN t.messageId=m.id THEN t.origin END, ''),
+             NULLIF((
+               SELECT source.origin
+               FROM wakes AS source INDEXED BY notice_source_client_identity
+               WHERE m.deviceId IS NOT NULL AND m.clientMessageId IS NOT NULL
+                 AND source.sourceClientIdentity IS NOT NULL
+                 AND json_extract(source.sourceClientIdentity,'$.targetSessionKey')=+m.sessionKey
+                 AND json_extract(source.sourceClientIdentity,'$.deviceId')=+m.deviceId
+                 AND json_extract(source.sourceClientIdentity,'$.clientMessageId')=+m.clientMessageId
+             ), ''),
+             'user:' || session_owner.ownerUserId
+           ) ELSE m.sender END,
+           m.submitter, m.deviceId, m.clientMessageId,
+           m.replyToMessageId, m.replyToClientMessageId, m.llmVisibleMessageId,
+           m.attachments, m.attentionTier,
+           t.seq, t.assignmentId, t.jobRef, t.harness, t.model,
+           t.thinkingLevel, t.modelContext, #{turn_account_columns(source)},
+           CASE WHEN m.id=t.messageId AND t.isBatchCarrier=1 THEN 1 ELSE 0 END,
+           CASE
+             WHEN t.seq IS NULL THEN NULL
+             WHEN EXISTS (
+               SELECT 1 FROM messages AS human
+               WHERE human.id=t.messageId AND human.sessionKey=t.sessionKey
+                 AND human.role='user'
+                 AND COALESCE(NULLIF(human.sender, ''), NULLIF(t.origin, ''))='user:' || session_owner.ownerUserId
+             ) OR EXISTS (
+               SELECT 1
+               FROM wakes AS batch_source INDEXED BY wakes_delivered_turn
+               JOIN messages AS human INDEXED BY messages_client_dedupe
+                 ON human.sessionKey=json_extract(batch_source.sourceClientIdentity,'$.targetSessionKey')
+                AND human.deviceId=json_extract(batch_source.sourceClientIdentity,'$.deviceId')
+                AND human.clientMessageId=json_extract(batch_source.sourceClientIdentity,'$.clientMessageId')
+               WHERE batch_source.deliveredTurnSeq=t.seq
+                 AND batch_source.sourceClientIdentity IS NOT NULL
+                 AND human.sessionKey=t.sessionKey
+                 AND human.deviceId IS NOT NULL
+                 AND human.clientMessageId IS NOT NULL
+                 AND human.role='user'
+                 AND COALESCE(NULLIF(human.sender, ''), NULLIF(batch_source.origin, ''))='user:' || session_owner.ownerUserId
+             ) THEN 1
+             WHEN t.triggerSource='batch' AND t.batchMemberCount = (
+               SELECT COUNT(*) FROM wakes AS batch_source INDEXED BY wakes_delivered_turn
+               WHERE batch_source.deliveredTurnSeq=t.seq AND batch_source.wakeId IS NOT t.wakeId
+             ) AND NOT EXISTS (
+               SELECT 1 FROM wakes AS batch_source INDEXED BY wakes_delivered_turn
+               WHERE batch_source.deliveredTurnSeq=t.seq
+                 AND batch_source.wakeId IS NOT t.wakeId
+                 AND batch_source.origin='user:' || session_owner.ownerUserId
+             ) THEN 0
+             WHEN t.triggerSource='batch' THEN NULL
+             WHEN EXISTS (
+               SELECT 1 FROM messages AS trigger_message
+               WHERE trigger_message.id=t.messageId AND trigger_message.sessionKey=t.sessionKey
+                 AND trigger_message.role='user'
+                 AND COALESCE(NULLIF(trigger_message.sender, ''), NULLIF(t.origin, '')) LIKE 'user:%'
+             ) THEN 0
+             WHEN EXISTS (
+               SELECT 1 FROM wakes AS carrier
+               WHERE carrier.wakeId=t.wakeId AND carrier.digest=1
+             ) THEN NULL
+             WHEN t.origin LIKE 'agent:%' OR t.origin LIKE 'process:%' THEN 0
+             ELSE NULL
+           END,
+           COALESCE((
+             SELECT json_group_array(json_object(
+               'assetId', latest.assetId,
+               'outcome', latest.outcome,
+               'reason', json(latest.reason)
+             ))
+             FROM message_attachment_delivery_results AS latest
+             WHERE latest.messageId=m.id
+               AND latest.seq=(
+                 SELECT MAX(previous.seq)
+                 FROM message_attachment_delivery_results AS previous
+                 WHERE previous.messageId=latest.messageId
+                   AND previous.assetId=latest.assetId
+               )
+           ), '[]'),
+           (SELECT COUNT(*) FROM message_attachment_delivery_results AS delivery_count
+             WHERE delivery_count.messageId=m.id),
+           COALESCE((
+             SELECT json_group_array(event_id)
              FROM (
-               SELECT direct_id.value AS event_id
-               FROM json_each(COALESCE(m.recordEventIds, '[]')) AS direct_id
-               UNION ALL
-               SELECT wake_id.value AS event_id
-               FROM wakes AS notice_wake
-               CROSS JOIN json_each(COALESCE(notice_wake.recordEventIds, '[]')) AS wake_id
-               WHERE notice_wake.wakeId = t.wakeId
+               SELECT DISTINCT event_id
+               FROM (
+                 SELECT direct_id.value AS event_id
+                 FROM json_each(COALESCE(m.recordEventIds, '[]')) AS direct_id
+                 UNION ALL
+                 SELECT wake_id.value AS event_id
+                 FROM wakes AS notice_wake
+                 CROSS JOIN json_each(COALESCE(notice_wake.recordEventIds, '[]')) AS wake_id
+                 WHERE notice_wake.wakeId = t.wakeId
+               )
+               ORDER BY event_id
              )
-             ORDER BY event_id
-           )
-         ), '[]') AS recordEventIds
-  FROM messages AS m
-  LEFT JOIN turns AS t
-    ON t.seq IN (
-      SELECT direct.seq
-      FROM turns AS direct
-      WHERE direct.messageId = CASE m.role WHEN 'user' THEN m.id ELSE m.replyToMessageId END
-      UNION
-      SELECT source.deliveredTurnSeq
-      FROM wakes AS source INDEXED BY notice_source_client_identity
-      WHERE m.role='user' AND m.deviceId IS NOT NULL AND m.clientMessageId IS NOT NULL
-        AND source.sourceClientIdentity IS NOT NULL
-        AND json_extract(source.sourceClientIdentity,'$.targetSessionKey')=+m.sessionKey
-        AND json_extract(source.sourceClientIdentity,'$.deviceId')=+m.deviceId
-        AND json_extract(source.sourceClientIdentity,'$.clientMessageId')=+m.clientMessageId
-        AND source.deliveredTurnSeq IS NOT NULL
-    )
-   AND NOT EXISTS (
-     SELECT 1 FROM turn_repair_attempts AS r WHERE r.attemptSeq = t.seq
-   )
-  LEFT JOIN sessions AS session_owner ON session_owner.sessionKey=m.sessionKey
-  """
+           ), '[]') AS recordEventIds
+    FROM messages AS m
+    LEFT JOIN turns AS t
+      ON t.seq IN (
+        -- Keep original direct owners. Repairs copy the same message ID and the
+        -- final anti-join removes their exact attempt links.
+        SELECT direct.seq
+        FROM turns AS direct
+        WHERE direct.messageId = CASE m.role WHEN 'user' THEN m.id ELSE m.replyToMessageId END
+          AND NOT EXISTS (
+            SELECT 1
+            FROM health_redelivery_attempts AS health
+            JOIN turns AS original ON original.seq = health.sourceTurnSeq
+              AND original.sessionKey = health.sessionKey
+              AND original.messageId = health.sourceMessageId
+            WHERE health.sessionKey = m.sessionKey
+              AND health.sourceMessageId = direct.messageId
+              AND direct.sessionKey = health.sessionKey
+              AND direct.seq > health.sourceTurnSeq
+              AND (
+                direct.seq IN (health.redeliveryTurnSeq, health.cycleReleaseTurnSeq)
+                OR (
+                  -- Re-arming clears the direct pointer after an adapter refusal.
+                  -- Require the copied enqueue fields and that turn's refusal.
+                  direct.status = 'failed'
+                  AND direct.createdAt >= health.createdAt
+                  AND (
+                    direct.seq < COALESCE(health.cycleReleaseTurnSeq, health.redeliveryTurnSeq)
+                    OR (health.cycleReleaseTurnSeq IS NULL AND health.redeliveryTurnSeq IS NULL)
+                  )
+                  AND direct.wakeId IS NULL
+                  AND direct.origin = health.origin
+                  AND direct.prompt = health.prompt
+                  AND direct.roleRef IS health.roleRef
+                  AND direct.roleFallback = health.roleFallback
+                  AND direct.assignmentId IS health.assignmentId
+                  AND direct.jobRef IS health.jobRef
+                  AND direct.requestRef IS health.requestRef
+                  AND EXISTS (
+                    SELECT 1 FROM harness_health_observations AS refusal
+                    WHERE refusal.correlationId = 'harness-turn:' || direct.seq || ':adapter_unavailable'
+                      AND refusal.sessionKey = direct.sessionKey
+                      AND refusal.evidenceKind = 'terminal-failure'
+                  )
+                )
+              )
+          )
+        UNION
+        SELECT source.deliveredTurnSeq
+        FROM wakes AS source INDEXED BY notice_source_client_identity
+        WHERE m.role='user' AND m.deviceId IS NOT NULL AND m.clientMessageId IS NOT NULL
+          AND source.sourceClientIdentity IS NOT NULL
+          AND json_extract(source.sourceClientIdentity,'$.targetSessionKey')=+m.sessionKey
+          AND json_extract(source.sourceClientIdentity,'$.deviceId')=+m.deviceId
+          AND json_extract(source.sourceClientIdentity,'$.clientMessageId')=+m.clientMessageId
+          AND source.deliveredTurnSeq IS NOT NULL
+      )
+     AND NOT EXISTS (
+       SELECT 1 FROM turn_repair_attempts AS r WHERE r.attemptSeq = t.seq
+     )
+    LEFT JOIN sessions AS session_owner ON session_owner.sessionKey=m.sessionKey
+    """
+  end
+
 
   @read_marker_select """
   SELECT userId, scopeKey, marker, updatedAt
@@ -253,252 +326,29 @@ defmodule Tightbeam.StateResources do
   alias Tightbeam.DB.Txn
   alias Tightbeam.Keyset
 
-  @admin_field_order %{
-    "config" => ~w(key value updatedAt rowVersion),
-    "host environment" => ~w(host harness name value valuePresent updatedAt rowVersion),
-    "hosts" => ~w(host rowVersion),
-    "users" => ~w(userId isAdmin createdAt rowVersion),
-    "identity" => ~w(name liveRevision state sessionRevisions staleness conflicts rowVersion),
-    "kungfu" =>
-      ~w(name purpose phrases rootArchetype installedRevision status documents rowVersion)
-  }
+  # The admin resources' field order, derived from the same declaration.
+  @admin_field_order Tightbeam.StateResourceContract.admin_field_order()
 
-  @item_field_order %{
-    "provider accounts" =>
-      ~w(id host provider harness label kind slot loginState loginReason identityKey identityReason enabled signedInAt updatedAt rowVersion),
-    "account serving" => ~w(harness host accountId revision reason sinceAt previousAccountId),
-    "account limits" =>
-      ~w(id accountId identityKey scope observedAt lastObservedAt resetAt resetSource standingId evidenceKind evidenceTurnSeq clearedAt clearCause),
-    "work items" =>
-      ~w(id title specRefName specRefSha256 isBug ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq createdContextKnown createdAt priority holders started attestCounts verdictCounts effectiveCommitRefs landings waiting running rowVersion),
-    "assignments" =>
-      ~w(id subject holderKey holderRole holderFallback openedByUser openedBySession openedAt state outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider files effectKind derivedStatus fyi rowVersion),
-    "attests" =>
-      ~w(id assignmentId kind verdictKind note bySession byUser producer producerCommand byHarness byProvider commitRefs fyi ts rowVersion),
-    "wakes" =>
-      ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey rumination workItemId assignmentId canceledAt targetGate class classElection deliveryRule digest summon deliveryStatus rowVersion),
-    "turns" =>
-      ~w(seq sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness replyAttention status owner adapterGen requestRef error createdAt startedAt endedAt publishedAt triggerSource batchMemberCount holdSince holdIncidentId holdFailureClass holdRelease rowVersion),
-    "decision requests" =>
-      ~w(id kind raiserId raiserSessionKey ownerUserId assignmentId expecterSessionKey expecterUserId lineageRung effortGeneration deadlineWakeId raisedAt deadlineAt statuteName question options context status decision rationale ruledBy ruledAt consumedAt withdrawnBy withdrawnReason withdrawnAt askedOfRole answer answeredBy answeredAt rowVersion),
-    "sessions" =>
-      ~w(sessionKey displayName kind orderIndex isBuiltIn adopted ownerUserId origin spawnedBy topologyParent handle archetype overrides identityName identityRevision harness provider model thinkingLevel modelContext host clearedThroughSeq state createdAt updatedAt mechanicalStatus runningModel capabilities fyi rowVersion),
-    "roles" => ~w(name boundSessionKey ownerUserId createdAt updatedAt rowVersion),
-    "users" => ~w(userId isAdmin createdAt rowVersion),
-    "devices" => ~w(deviceId userId claimedName status platform model createdAt rowVersion),
-    "harness processes" => ~w(id host harness pid state createdAt resolvedAt),
-    "artifacts" =>
-      ~w(artifactId kind title description createdBySession createdByProcess workItemId parentSession originPath contentSha256 recordedMessageId recordedTurnEvidence state home createdAt updatedAt rowVersion),
-    "read markers" => ~w(userId scopeKey marker updatedAt rowVersion),
-    "transcript messages" =>
-      ~w(id seq sessionKey role messageType marker content at sender submitter deviceId clientMessageId replyToMessageId replyToClientMessageId llmVisibleMessageId attachments recordEventIds attentionTier turnSeq turnIncludesHuman isBatchCarrier assignmentId jobRef harness provider model effort context rowVersion),
-    "tool calls" =>
-      ~w(id seq sessionKey turnSeq afterMessageSeq harnessToolCallId title kind toolName status rawInput rawOutput content truncated startedAt endedAt rowVersion),
-    "turn events" =>
-      ~w(id sessionKey turnSeq turnEventSeq kind messageId toolCallId content toolCall rowVersion),
-    "condition facts" => ~w(id ts kind scope origin rowVersion),
-    "critical state" =>
-      ~w(sessionKey reason startedAt expiresAt hardDeadline updatedAt rowVersion),
-    "config" => ~w(key value updatedAt rowVersion),
-    "host environment" => ~w(host harness name value valuePresent updatedAt rowVersion),
-    "hosts" => ~w(host rowVersion),
-    "identity" => ~w(name liveRevision state sessionRevisions staleness conflicts rowVersion),
-    "kungfu" =>
-      ~w(name purpose phrases rootArchetype installedRevision status documents rowVersion)
-  }
+  # Each public item's field order on the wire, derived from the state
+  # resource declaration (priv/state_resources.json).
+  @item_field_order Tightbeam.StateResourceContract.item_field_order()
 
-  @item_resource_aliases %{
-    "work-items" => "work items",
-    "decision-requests" => "decision requests",
-    "read-markers" => "read markers",
-    "messages" => "transcript messages",
-    "turn-events" => "turn events",
-    "condition-facts" => "condition facts",
-    "critical-state" => "critical state"
-  }
+  # Every item name this module's serializers and field helpers use must have a
+  # declared field order; checked when this module compiles.
+  use Tightbeam.StateResourceContract.ItemNameCheck
+
+  # Derived from the state resource declaration (priv/state_resources.json).
+  @item_resource_aliases Tightbeam.StateResourceContract.item_resource_aliases()
+
+  case Tightbeam.StateResourceContract.check_item_names(Map.keys(@item_field_order)) do
+    :ok -> :ok
+    {:error, reason} -> raise CompileError, description: "priv/state_resources.json: #{reason}"
+  end
 
   # The normative R7/R7a value schema. Field order remains owned by
   # @item_field_order; these categories own JSON type and nullability.
-  @item_wire_categories %{
-    "provider accounts" => %{
-      strings:
-        ~w(id host provider harness label kind slot loginState loginReason identityKey identityReason),
-      integers: ~w(signedInAt updatedAt rowVersion),
-      booleans: ~w(enabled),
-      nullable: ~w(identityKey identityReason signedInAt)
-    },
-    "account serving" => %{
-      strings: ~w(harness host accountId reason previousAccountId),
-      integers: ~w(revision sinceAt),
-      booleans: [],
-      nullable: ~w(accountId previousAccountId)
-    },
-    "account limits" => %{
-      strings: ~w(id accountId identityKey scope resetSource standingId evidenceKind clearCause),
-      integers: ~w(observedAt lastObservedAt resetAt evidenceTurnSeq clearedAt),
-      booleans: [],
-      nullable: ~w(identityKey resetAt evidenceTurnSeq clearedAt clearCause)
-    },
-    "work items" => %{
-      strings:
-        ~w(id title specRefName specRefSha256 ownerUserId state failReason routingWakeId slateWakeId createdByUser createdBySession),
-      integers: ~w(createdInTurnSeq createdAt priority rowVersion),
-      booleans: ~w(isBug createdContextKnown started running),
-      nullable:
-        ~w(specRefName specRefSha256 ownerUserId failReason routingWakeId slateWakeId createdByUser createdBySession createdInTurnSeq)
-    },
-    "assignments" => %{
-      strings:
-        ~w(id subject holderKey holderRole openedByUser openedBySession state outcome closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider effectKind derivedStatus),
-      integers: ~w(openedAt closedAt rowVersion),
-      booleans: ~w(holderFallback),
-      nullable:
-        ~w(holderRole openedByUser openedBySession outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider)
-    },
-    "attests" => %{
-      strings:
-        ~w(id assignmentId kind verdictKind note bySession byUser producer producerCommand byHarness byProvider),
-      integers: ~w(ts rowVersion),
-      booleans: [],
-      nullable:
-        ~w(verdictKind note bySession byUser producer producerCommand byHarness byProvider commitRefs)
-    },
-    "wakes" => %{
-      strings:
-        ~w(wakeId sessionKey targetRole origin prompt consumer state reresolve reresolveSeed conditionKind conditionScope firedBy creatorSessionKey workItemId assignmentId class classElection deliveryRule deliveryStatus waitReason),
-      integers:
-        ~w(dueAt createdAt firedAt reresolveRung conditionAfterId canceledAt targetGate rowVersion),
-      booleans: ~w(rumination digest summon),
-      nullable:
-        ~w(targetRole prompt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey workItemId assignmentId canceledAt class classElection deliveryRule deliveryStatus)
-    },
-    "turns" => %{
-      strings:
-        ~w(sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness status owner requestRef error triggerSource holdIncidentId holdFailureClass holdRelease),
-      integers:
-        ~w(seq replyAttention adapterGen createdAt startedAt endedAt publishedAt batchMemberCount holdSince rowVersion),
-      booleans: [],
-      nullable:
-        ~w(messageId wakeId roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness owner adapterGen requestRef error startedAt endedAt publishedAt triggerSource batchMemberCount holdIncidentId holdFailureClass)
-    },
-    "decision requests" => %{
-      strings:
-        ~w(id kind raiserId raiserSessionKey ownerUserId assignmentId expecterSessionKey expecterUserId deadlineWakeId statuteName question status decision rationale ruledBy withdrawnBy withdrawnReason askedOfRole answer answeredBy returnedBy returnReason),
-      integers:
-        ~w(lineageRung effortGeneration raisedAt deadlineAt ruledAt consumedAt withdrawnAt answeredAt returnedAt rowVersion),
-      booleans: [],
-      nullable:
-        ~w(raiserId raiserSessionKey ownerUserId assignmentId expecterSessionKey expecterUserId deadlineWakeId statuteName decision rationale ruledBy ruledAt consumedAt withdrawnBy withdrawnReason withdrawnAt askedOfRole answer answeredBy answeredAt returnedBy returnReason returnedAt deadlineAt context)
-    },
-    "sessions" => %{
-      strings:
-        ~w(sessionKey displayName kind ownerUserId origin spawnedBy topologyParent handle archetype identityName identityRevision harness provider model thinkingLevel modelContext host state mechanicalStatus),
-      integers: ~w(orderIndex clearedThroughSeq createdAt updatedAt rowVersion),
-      booleans: ~w(isBuiltIn adopted),
-      nullable:
-        ~w(ownerUserId spawnedBy topologyParent handle identityName identityRevision provider model thinkingLevel modelContext host clearedThroughSeq overrides runningModel)
-    },
-    "roles" => %{
-      strings: ~w(name boundSessionKey ownerUserId),
-      integers: ~w(createdAt updatedAt rowVersion),
-      booleans: [],
-      nullable: ~w(boundSessionKey ownerUserId)
-    },
-    "users" => %{
-      strings: ~w(userId),
-      integers: ~w(createdAt rowVersion),
-      booleans: ~w(isAdmin),
-      nullable: []
-    },
-    "devices" => %{
-      strings: ~w(deviceId userId claimedName status platform model),
-      integers: ~w(createdAt rowVersion),
-      booleans: [],
-      nullable: ~w(claimedName platform model)
-    },
-    "harness processes" => %{
-      strings: ~w(id host harness),
-      integers: ~w(pid createdAt resolvedAt),
-      booleans: [],
-      nullable: ~w(pid resolvedAt)
-    },
-    "artifacts" => %{
-      strings:
-        ~w(artifactId kind title description createdBySession createdByProcess workItemId parentSession originPath contentSha256 recordedMessageId recordedTurnEvidence state home),
-      integers: ~w(createdAt updatedAt rowVersion),
-      booleans: [],
-      nullable:
-        ~w(description createdBySession createdByProcess parentSession contentSha256 recordedMessageId home)
-    },
-    "read markers" => %{
-      strings: ~w(userId scopeKey),
-      integers: ~w(updatedAt rowVersion),
-      booleans: [],
-      nullable: ~w(marker)
-    },
-    "transcript messages" => %{
-      strings:
-        ~w(id sessionKey role messageType content sender deviceId clientMessageId replyToMessageId replyToClientMessageId llmVisibleMessageId assignmentId jobRef harness provider model effort),
-      integers: ~w(seq at attentionTier turnSeq rowVersion),
-      booleans: ~w(turnIncludesHuman isBatchCarrier),
-      nullable:
-        ~w(sender deviceId clientMessageId replyToMessageId replyToClientMessageId assignmentId jobRef harness provider model effort turnSeq context)
-    },
-    "tool calls" => %{
-      strings: ~w(id sessionKey harnessToolCallId title kind toolName status),
-      integers: ~w(seq turnSeq afterMessageSeq startedAt endedAt rowVersion),
-      booleans: [],
-      nullable: ~w(toolName rawInput rawOutput content endedAt)
-    },
-    "turn events" => %{
-      strings: ~w(id sessionKey kind messageId toolCallId),
-      integers: ~w(turnSeq turnEventSeq rowVersion),
-      booleans: [],
-      nullable: ~w(messageId toolCallId content toolCall)
-    },
-    "condition facts" => %{
-      strings: ~w(kind scope origin),
-      integers: ~w(id ts rowVersion),
-      booleans: [],
-      nullable: ~w(scope)
-    },
-    "critical state" => %{
-      strings: ~w(sessionKey reason),
-      integers: ~w(startedAt expiresAt hardDeadline updatedAt rowVersion),
-      booleans: [],
-      nullable: []
-    },
-    "config" => %{
-      strings: ~w(key value),
-      integers: ~w(updatedAt rowVersion),
-      booleans: [],
-      nullable: ~w(value)
-    },
-    "host environment" => %{
-      strings: ~w(host harness name value),
-      integers: ~w(updatedAt rowVersion),
-      booleans: ~w(valuePresent),
-      nullable: ~w(value)
-    },
-    "hosts" => %{
-      strings: ~w(host),
-      integers: ~w(rowVersion),
-      booleans: [],
-      nullable: []
-    },
-    "identity" => %{
-      strings: ~w(name liveRevision state),
-      integers: ~w(rowVersion),
-      booleans: [],
-      nullable: []
-    },
-    "kungfu" => %{
-      strings: ~w(name purpose rootArchetype installedRevision status),
-      integers: ~w(rowVersion),
-      booleans: [],
-      nullable: ~w(installedRevision)
-    }
-  }
+  @item_wire_categories Tightbeam.StateResourceContract.item_wire_categories()
+  @condition_fact_fields Map.fetch!(@item_field_order, "condition facts")
 
   @item_complex_types %{
     {"wakes", "waitOn"} => :json,
@@ -612,7 +462,7 @@ defmodule Tightbeam.StateResources do
                  CASE WHEN p.workItemId IS NULL THEN
                    CAST(COALESCE((SELECT value FROM org_settings WHERE key='default-priority'),'4') AS INTEGER)
                  ELSE p.priority END,
-                 COALESCE(v.rowVersion, wi.createdAt)
+                 COALESCE(v.rowVersion, wi.createdAt), wi.closeReason
           FROM work_items AS wi
           LEFT JOIN work_item_versions AS v ON v.workItemId = wi.id
           LEFT JOIN work_item_priorities AS p ON p.workItemId = wi.id
@@ -701,7 +551,7 @@ defmodule Tightbeam.StateResources do
            CASE WHEN p.workItemId IS NULL THEN
              CAST(COALESCE((SELECT value FROM org_settings WHERE key='default-priority'),'4') AS INTEGER)
            ELSE p.priority END,
-           COALESCE(v.rowVersion, wi.createdAt)
+           COALESCE(v.rowVersion, wi.createdAt), wi.closeReason
     FROM #{source}
     LEFT JOIN work_item_versions AS v ON v.workItemId = wi.id
     LEFT JOIN work_item_priorities AS p ON p.workItemId = wi.id
@@ -991,7 +841,7 @@ defmodule Tightbeam.StateResources do
     case observed_query(
            db,
            principal,
-           @session_select <>
+           session_select(db) <>
              """
               WHERE sessions.sessionKey = ?1 AND (
                 ?2 = 1 OR
@@ -1017,7 +867,7 @@ defmodule Tightbeam.StateResources do
     observed_query(
       db,
       principal,
-      @session_select <>
+      session_select(db) <>
         """
          WHERE (
            ?1 = 1 OR
@@ -1077,7 +927,7 @@ defmodule Tightbeam.StateResources do
 
            Keyset.page(
              query,
-             @session_select,
+             session_select(txn),
              "sessions",
              where,
              params,
@@ -1110,7 +960,7 @@ defmodule Tightbeam.StateResources do
   defp sessions_page_filter(where, params, _archetypes), do: {where, params}
 
   def query_session(db, id) when is_binary(id) do
-    case query(db, @session_select <> " WHERE sessions.sessionKey = ?1", [id]) do
+    case query(db, session_select(db) <> " WHERE sessions.sessionKey = ?1", [id]) do
       [row] -> session_query_row(row)
       [] -> nil
     end
@@ -1120,7 +970,7 @@ defmodule Tightbeam.StateResources do
   def query_messages_for_session(source, session_key) do
     with_read_transaction(source, fn txn ->
       txn
-      |> query(@message_select <> " WHERE m.sessionKey = ?1 ORDER BY m.seq ASC", [session_key])
+      |> query(message_select(txn) <> " WHERE m.sessionKey = ?1 ORDER BY m.seq ASC", [session_key])
       |> Enum.map(&message_row/1)
       |> with_replaced_wake_record_events(txn)
     end)
@@ -1133,7 +983,7 @@ defmodule Tightbeam.StateResources do
 
       Keyset.page(
         query,
-        @message_select,
+        message_select(txn),
         "messages AS m",
         "m.sessionKey = ?",
         [session_key],
@@ -1289,19 +1139,19 @@ defmodule Tightbeam.StateResources do
   @doc "Return the complete turn projection for one session."
   def query_turns_for_session(source, session_key) do
     source
-    |> query(@turn_select <> " WHERE t.sessionKey = ?1 ORDER BY t.seq ASC", [session_key])
+    |> query(turn_select(source) <> " WHERE t.sessionKey = ?1 ORDER BY t.seq ASC", [session_key])
     |> Enum.map(&turn_row/1)
   end
 
-  @doc "Return the queued and running turns for one session."
+  @doc "Return active Firehose turns with their item association separate from the payload."
   def query_active_turns_for_session(source, session_key) do
     source
     |> query(
-      @turn_select <>
+      turn_select(source, :firehose) <>
         " WHERE t.sessionKey = ?1 AND t.status IN ('queued','running') ORDER BY t.seq ASC",
       [session_key]
     )
-    |> Enum.map(&turn_row/1)
+    |> Enum.map(&firehose_turn_row/1)
   end
 
   @doc "Return one bounded page of a session's turn history."
@@ -1311,7 +1161,7 @@ defmodule Tightbeam.StateResources do
 
       Keyset.page(
         query,
-        @turn_select,
+        turn_select(txn),
         "turns AS t",
         "t.sessionKey = ?",
         [session_key],
@@ -1350,7 +1200,7 @@ defmodule Tightbeam.StateResources do
       page =
         Keyset.page(
           query,
-          @turn_select,
+          turn_select(txn),
           "turns AS t",
           where,
           params,
@@ -1396,7 +1246,9 @@ defmodule Tightbeam.StateResources do
          running_model_label,
          running_model_harness,
          topology_parent,
-         fyi
+         fyi,
+         account_id,
+         account_label
        ]) do
     %{
       session_key: session_key,
@@ -1431,6 +1283,7 @@ defmodule Tightbeam.StateResources do
           %{id: running_model_id, label: running_model_label, harness: running_model_harness},
       fyi: record_fyi(fyi)
     }
+    |> put_turn_account(account_id, account_label)
   end
 
   def query_role(db, %{key: id, principal: principal}) do
@@ -1636,11 +1489,10 @@ defmodule Tightbeam.StateResources do
     end
   end
 
-  # This is the same pinned relationship the transcript reader uses: the user
-  # message owns its original turn and an assistant message points back to it.
-  # A repair attempt keeps that visible message identity, so its attempt row is
-  # not another transcript owner. Refuse other duplicate associations instead
-  # of selecting a row by timing or count.
+  # The user message owns its original turn and an assistant reply points
+  # back to it. Health redelivery retains the source even after re-arming.
+  # Assignment repair lineage leads from that source to the original turn.
+  # Distinct direct and wake/client associations still require one owner.
   def query_message(source, %{key: {session_key, id}, principal: principal}) do
     detail_selection(source, "transcript messages", principal, fn txn ->
       case query_message(txn, id) do
@@ -1652,7 +1504,7 @@ defmodule Tightbeam.StateResources do
 
   def query_message(source, id) do
     with_read_transaction(source, fn txn ->
-      case query(txn, @message_select <> " WHERE m.id = ?1", [id]) do
+      case query(txn, message_select(txn) <> " WHERE m.id = ?1", [id]) do
         [row] -> [message_row(row)] |> with_replaced_wake_record_events(txn) |> hd()
         [] -> nil
         _rows -> raise ArgumentError, "transcript message resolves to more than one turn"
@@ -1662,7 +1514,7 @@ defmodule Tightbeam.StateResources do
 
   @doc false
   def message_query_plan(source, id) do
-    query(source, "EXPLAIN QUERY PLAN " <> @message_select <> " WHERE m.id = ?1", [id])
+    query(source, "EXPLAIN QUERY PLAN " <> message_select(source) <> " WHERE m.id = ?1", [id])
   end
 
   def query_device(db, %{key: id, principal: principal}) do
@@ -1693,7 +1545,11 @@ defmodule Tightbeam.StateResources do
       [[row_key, value, updated_at, row_version]] ->
         %{
           key: row_key,
-          value: if(row_key == "default-archetype", do: value, else: nil),
+          value:
+            if(row_key in ~w(default-archetype account-switching:claude account-switching:codex),
+              do: value,
+              else: nil
+            ),
           updated_at: updated_at,
           row_version: row_version
         }
@@ -1983,7 +1839,7 @@ defmodule Tightbeam.StateResources do
     {:ok, rows} =
       Tightbeam.DB.query(
         db,
-        @turn_select <>
+        turn_select(db) <>
           """
           LEFT JOIN messages AS m ON m.id = t.messageId
           WHERE t.sessionKey = ?1 AND (t.messageId = ?2 OR m.clientMessageId = ?2)
@@ -1999,10 +1855,22 @@ defmodule Tightbeam.StateResources do
   end
 
   def query_turn_in_txn(txn, seq) do
-    case Tightbeam.DB.Txn.q(txn, @turn_select <> " WHERE t.seq = ?1", [seq]) do
+    case Tightbeam.DB.Txn.q(txn, turn_select(txn) <> " WHERE t.seq = ?1", [seq]) do
       [row] -> turn_row(row)
       [] -> nil
     end
+  end
+
+  def query_firehose_turn_in_txn(txn, seq) do
+    case Tightbeam.DB.Txn.q(txn, turn_select(txn, :firehose) <> " WHERE t.seq = ?1", [seq]) do
+      [row] -> firehose_turn_row(row)
+      [] -> nil
+    end
+  end
+
+  defp firehose_turn_row(row) do
+    {assignment_item, columns} = List.pop_at(row, -1)
+    {turn_row(columns), assignment_item}
   end
 
   def query_turn_by_seq(db, %{key: seq, principal: principal}) do
@@ -2161,7 +2029,8 @@ defmodule Tightbeam.StateResources do
          created_context_known,
          created_at,
          priority,
-         row_version
+         row_version,
+         close_reason
        ]) do
     %{
       id: id,
@@ -2172,6 +2041,7 @@ defmodule Tightbeam.StateResources do
       owner_user_id: owner_user_id,
       state: state,
       fail_reason: fail_reason,
+      close_reason: close_reason,
       routing_wake_id: routing_wake_id,
       slate_wake_id: slate_wake_id,
       created_by_user: created_by_user,
@@ -2209,7 +2079,8 @@ defmodule Tightbeam.StateResources do
          files,
          effect_kind,
          derived_status,
-         fyi
+         fyi,
+         row_version
        ]) do
     %{
       id: id,
@@ -2236,7 +2107,8 @@ defmodule Tightbeam.StateResources do
       files: JSON.decode!(files),
       effect_kind: effect_kind,
       derived_status: derived_status,
-      fyi: record_fyi(fyi)
+      fyi: record_fyi(fyi),
+      row_version: row_version
     }
   end
 
@@ -2376,43 +2248,41 @@ defmodule Tightbeam.StateResources do
     harness_registry = registered_harness_names()
     set_harness = set_harness_capability(row, harness_registry)
 
-    exact!(
-      "sessions",
-      %{
-        "sessionKey" => session_wire_value!(row, :session_key, "sessionKey"),
-        "displayName" => session_wire_value!(row, :display_name, "displayName"),
-        "kind" => session_wire_value!(row, :kind, "kind"),
-        "orderIndex" => session_wire_value!(row, :order_index, "orderIndex"),
-        "isBuiltIn" => session_wire_value!(row, :is_built_in, "isBuiltIn"),
-        "adopted" => session_wire_value!(row, :adopted, "adopted"),
-        "ownerUserId" => session_wire_value!(row, :owner_user_id, "ownerUserId"),
-        "origin" => session_wire_value!(row, :origin, "origin"),
-        "spawnedBy" => session_wire_value!(row, :spawned_by, "spawnedBy"),
-        "topologyParent" => session_wire_value!(row, :topology_parent, "topologyParent"),
-        "handle" => session_wire_value!(row, :handle, "handle"),
-        "archetype" => session_wire_value!(row, :archetype, "archetype"),
-        "overrides" => session_wire_value!(row, :overrides, "overrides"),
-        "identityName" => session_wire_value!(row, :identity_name, "identityName"),
-        "identityRevision" => session_wire_value!(row, :identity_revision, "identityRevision"),
-        "harness" => session_wire_value!(row, :harness, "harness"),
-        "provider" => session_wire_value!(row, :provider, "provider"),
-        "model" => session_wire_value!(row, :model, "model"),
-        "thinkingLevel" => session_wire_value!(row, :thinking_level, "thinkingLevel"),
-        "modelContext" => session_wire_value!(row, :model_context, "modelContext"),
-        "host" => session_wire_value!(row, :host, "host"),
-        "clearedThroughSeq" =>
-          session_wire_value!(row, :cleared_through_seq, "clearedThroughSeq"),
-        "state" => session_wire_value!(row, :state, "state"),
-        "createdAt" => session_wire_value!(row, :created_at, "createdAt"),
-        "updatedAt" => session_wire_value!(row, :updated_at, "updatedAt"),
-        "mechanicalStatus" => session_wire_value!(row, :mechanical_status, "mechanicalStatus"),
-        "runningModel" => session_wire_value!(row, :running_model, "runningModel"),
-        "capabilities" => %{"setHarness" => set_harness},
-        # Rows read from the sessions table carry their stored FYI lines.
-        "fyi" => value(row, :fyi) || [],
-        "rowVersion" => session_wire_value!(row, :row_version, "rowVersion")
-      }
-    )
+    item = %{
+      "sessionKey" => session_wire_value!(row, :session_key, "sessionKey"),
+      "displayName" => session_wire_value!(row, :display_name, "displayName"),
+      "kind" => session_wire_value!(row, :kind, "kind"),
+      "orderIndex" => session_wire_value!(row, :order_index, "orderIndex"),
+      "isBuiltIn" => session_wire_value!(row, :is_built_in, "isBuiltIn"),
+      "adopted" => session_wire_value!(row, :adopted, "adopted"),
+      "ownerUserId" => session_wire_value!(row, :owner_user_id, "ownerUserId"),
+      "origin" => session_wire_value!(row, :origin, "origin"),
+      "spawnedBy" => session_wire_value!(row, :spawned_by, "spawnedBy"),
+      "topologyParent" => session_wire_value!(row, :topology_parent, "topologyParent"),
+      "handle" => session_wire_value!(row, :handle, "handle"),
+      "archetype" => session_wire_value!(row, :archetype, "archetype"),
+      "overrides" => session_wire_value!(row, :overrides, "overrides"),
+      "identityName" => session_wire_value!(row, :identity_name, "identityName"),
+      "identityRevision" => session_wire_value!(row, :identity_revision, "identityRevision"),
+      "harness" => session_wire_value!(row, :harness, "harness"),
+      "provider" => session_wire_value!(row, :provider, "provider"),
+      "model" => session_wire_value!(row, :model, "model"),
+      "thinkingLevel" => session_wire_value!(row, :thinking_level, "thinkingLevel"),
+      "modelContext" => session_wire_value!(row, :model_context, "modelContext"),
+      "host" => session_wire_value!(row, :host, "host"),
+      "clearedThroughSeq" => session_wire_value!(row, :cleared_through_seq, "clearedThroughSeq"),
+      "state" => session_wire_value!(row, :state, "state"),
+      "createdAt" => session_wire_value!(row, :created_at, "createdAt"),
+      "updatedAt" => session_wire_value!(row, :updated_at, "updatedAt"),
+      "mechanicalStatus" => session_wire_value!(row, :mechanical_status, "mechanicalStatus"),
+      "runningModel" => session_wire_value!(row, :running_model, "runningModel"),
+      "capabilities" => %{"setHarness" => set_harness},
+      # Rows read from the sessions table carry their stored FYI lines.
+      "fyi" => value(row, :fyi) || [],
+      "rowVersion" => session_wire_value!(row, :row_version, "rowVersion")
+    }
+
+    exact!("sessions", put_wire_account(item, row))
   end
 
   @doc false
@@ -2533,7 +2403,7 @@ defmodule Tightbeam.StateResources do
         do: item,
         else: Map.put(item, "turnIncludesHuman", required_boolean!(row, :turn_includes_human))
 
-    exact!("transcript messages", item)
+    exact!("transcript messages", put_wire_account(item, row))
   end
 
   defp message_record_event_ids!(row) do
@@ -2588,11 +2458,23 @@ defmodule Tightbeam.StateResources do
       "rowVersion" => required_integer!(row, :row_version)
     }
 
+    item =
+      case value(row, :account_id) do
+        nil ->
+          item
+
+        id ->
+          Map.merge(item, %{
+            "accountId" => required_wire_string!(id, "accountId"),
+            "accountLabel" => required_wire_string!(value(row, :account_label), "accountLabel")
+          })
+      end
+
     exact!("turn events", item)
   end
 
   def condition_fact(row) do
-    fields = ~w(id ts kind scope origin rowVersion)
+    fields = @condition_fact_fields
 
     if Enum.all?(Map.keys(row), &is_binary/1) do
       exact_item_keys!("condition-facts notice", row, fields)
@@ -2890,13 +2772,26 @@ defmodule Tightbeam.StateResources do
         do: fields,
         else: List.delete(fields, "batchMemberCount")
 
+    fields =
+      if Map.has_key?(item, "accountId"),
+        do: fields,
+        else: fields -- ~w(accountId accountLabel)
+
     # Present only on a queued turn read behind a standing park fence.
     if Map.has_key?(item, "holdSince"),
       do: fields,
       else: fields -- ~w(holdSince holdIncidentId holdFailureClass holdRelease)
   end
 
+  defp conditional_fields!("turn events", fields, item) do
+    if Map.has_key?(item, "accountId"), do: fields, else: fields -- ~w(accountId accountLabel)
+  end
+
+  defp conditional_fields!("sessions", fields, item), do: account_fields(fields, item)
+
   defp conditional_fields!("transcript messages", fields, item) do
+    fields = account_fields(fields, item)
+
     fields =
       if Map.has_key?(item, "turnIncludesHuman"),
         do: fields,
@@ -2934,6 +2829,23 @@ defmodule Tightbeam.StateResources do
     do: fields ++ ["activeTurnSeqs"]
 
   defp conditional_fields!(_resource, fields, _item), do: fields
+
+  defp account_fields(fields, item) do
+    if Map.has_key?(item, "accountId"), do: fields, else: fields -- ~w(accountId accountLabel)
+  end
+
+  defp put_wire_account(item, row) do
+    case value(row, :account_id) do
+      nil ->
+        item
+
+      id ->
+        Map.merge(item, %{
+          "accountId" => required_wire_string!(id, "accountId"),
+          "accountLabel" => required_wire_string!(value(row, :account_label), "accountLabel")
+        })
+    end
+  end
 
   defp exact_item_keys!(resource, item, fields) do
     unless Enum.sort(Map.keys(item)) == Enum.sort(fields) do
@@ -3619,6 +3531,8 @@ defmodule Tightbeam.StateResources do
          published_at,
          trigger_source,
          batch_member_count,
+         account_id,
+         account_label,
          hold_since,
          hold_incident_id,
          hold_failure_class
@@ -3651,8 +3565,14 @@ defmodule Tightbeam.StateResources do
       trigger_source: trigger_source,
       batch_member_count: batch_member_count
     }
+    |> put_turn_account(account_id, account_label)
     |> put_turn_hold(hold_since, hold_incident_id, hold_failure_class)
   end
+
+  defp put_turn_account(row, nil, _label), do: row
+
+  defp put_turn_account(row, id, label),
+    do: Map.merge(row, %{account_id: id, account_label: label})
 
   # A queued turn behind a standing park fence says so. The fields exist only
   # while held; the release wording is shared with the repair refusal.
@@ -3694,6 +3614,8 @@ defmodule Tightbeam.StateResources do
          model,
          effort,
          context,
+         account_id,
+         account_label,
          is_batch_carrier,
          turn_includes_human,
          delivery_results,
@@ -3746,6 +3668,7 @@ defmodule Tightbeam.StateResources do
       row_version:
         max(seq, at) + if(is_integer(turn_seq), do: turn_seq, else: 0) + delivery_result_count
     }
+    |> put_turn_account(account_id, account_label)
   end
 
   defp project_attachment_delivery(attachments, encoded_results) do
@@ -4032,7 +3955,7 @@ defmodule Tightbeam.StateResources do
       expected = item_fields(resource)
 
       expected =
-        if resource == "wakes", do: conditional_fields!(resource, expected, row), else: expected
+        if resource in ["wakes", "sessions"], do: conditional_fields!(resource, expected, row), else: expected
 
       unless Enum.sort(keys) == Enum.sort(expected) do
         raise ArgumentError, "#{resource} public item has an extra or missing field"
@@ -4202,6 +4125,19 @@ defmodule Tightbeam.StateResources do
       [head | tail] -> head <> Enum.map_join(tail, &String.capitalize/1)
       [] -> ""
     end
+  end
+
+  defp turn_account_columns(source) do
+    if account_projection_storage?(source) do
+      "t.accountId, (SELECT account.label FROM provider_accounts AS account WHERE account.id = t.accountId)"
+    else
+      "NULL, NULL"
+    end
+  end
+
+  defp account_projection_storage?(source) do
+    query(source, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_accounts'", []) ==
+      [[1]]
   end
 
   defp query(%Txn{} = txn, sql, params), do: Txn.q(txn, sql, params)

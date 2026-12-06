@@ -99,7 +99,6 @@ defmodule Tightbeam.ArchetypesTest do
 
     assert Path.wildcard(Path.join(identity_dir, "rules/*.toml")) ==
              [
-               Path.join(identity_dir, "rules/harklight-decision-request-briefing.toml"),
                Path.join(identity_dir, "rules/harness-health-recovery.toml"),
                Path.join(identity_dir, "rules/harness-recovery-main-wake.toml"),
                Path.join(identity_dir, "rules/row-reaction-handoff.toml"),
@@ -343,7 +342,7 @@ defmodule Tightbeam.ArchetypesTest do
     end
 
     Identity.init!(ctx.base_dir)
-    assert {:ok, _revision} = learn!(ctx.base_dir, "agentic-engineering", "user:flynn")
+    assert {:ok, _revision} = learn!(ctx.base_dir, "agentic-engineering", "user:carla")
     revision = Identity.live_revision!(ctx.base_dir)
 
     for role <- ~w(product-owner orchestrator), harness <- [:codex, :claude] do
@@ -365,7 +364,7 @@ defmodule Tightbeam.ArchetypesTest do
     Identity.init!(ctx.base_dir)
 
     assert {:ok, _revision} =
-             learn!(ctx.base_dir, "agentic-engineering", "user:flynn")
+             learn!(ctx.base_dir, "agentic-engineering", "user:carla")
 
     loaded = Archetypes.load!(ctx.base_dir)
 
@@ -575,7 +574,7 @@ defmodule Tightbeam.ArchetypesTest do
     Identity.init!(ctx.base_dir)
 
     assert {:ok, _revision} =
-             learn!(ctx.base_dir, "agentic-engineering", "user:flynn")
+             learn!(ctx.base_dir, "agentic-engineering", "user:carla")
 
     revision = Identity.live_revision!(ctx.base_dir)
 
@@ -610,7 +609,7 @@ defmodule Tightbeam.ArchetypesTest do
     Identity.init!(ctx.base_dir)
 
     assert {:ok, _revision} =
-             learn!(ctx.base_dir, "agentic-engineering", "user:flynn")
+             learn!(ctx.base_dir, "agentic-engineering", "user:carla")
 
     revision = Identity.live_revision!(ctx.base_dir)
 
@@ -644,7 +643,7 @@ defmodule Tightbeam.ArchetypesTest do
     Identity.init!(ctx.base_dir)
 
     assert {:ok, _revision} =
-             learn!(ctx.base_dir, "agentic-engineering", "user:flynn")
+             learn!(ctx.base_dir, "agentic-engineering", "user:carla")
 
     loaded = Archetypes.load!(ctx.base_dir)
     revision = Identity.live_revision!(ctx.base_dir)
@@ -680,7 +679,7 @@ defmodule Tightbeam.ArchetypesTest do
     Identity.init!(ctx.base_dir)
 
     assert {:ok, _revision} =
-             learn!(ctx.base_dir, "agentic-engineering", "user:flynn")
+             learn!(ctx.base_dir, "agentic-engineering", "user:carla")
 
     loaded = Archetypes.load!(ctx.base_dir)
     revision = Identity.live_revision!(ctx.base_dir)
@@ -741,7 +740,7 @@ defmodule Tightbeam.ArchetypesTest do
   test "kungfu scaffold rejects every invalid name class before identity mutation", ctx do
     for name <- ["", "-demo", "Demo", "demo_name", "demo--name", "demo-"] do
       assert_raise ArgumentError, ~r/invalid kungfu name/, fn ->
-        scaffold_kungfu!(ctx.base_dir, name, "A useful capability.", "user:flynn")
+        scaffold_kungfu!(ctx.base_dir, name, "A useful capability.", "user:carla")
       end
 
       refute File.exists?(Path.join(ctx.base_dir, "identity/.git"))
@@ -751,7 +750,7 @@ defmodule Tightbeam.ArchetypesTest do
   test "kungfu scaffold requires purpose before identity mutation", ctx do
     for purpose <- [nil, "", "  "] do
       assert_raise ArgumentError, "kungfu purpose is required", fn ->
-        scaffold_kungfu!(ctx.base_dir, "demo", purpose, "user:flynn")
+        scaffold_kungfu!(ctx.base_dir, "demo", purpose, "user:carla")
       end
 
       refute File.exists?(Path.join(ctx.base_dir, "identity/.git"))
@@ -778,7 +777,7 @@ defmodule Tightbeam.ArchetypesTest do
                        base_dir,
                        name,
                        "A useful capability.",
-                       "user:flynn"
+                       "user:carla"
                      )
                    end
 
@@ -797,7 +796,7 @@ defmodule Tightbeam.ArchetypesTest do
         ctx.base_dir,
         "demo",
         ~s(Help teams turn "ideas" into shipped work.\nKeep it accountable.),
-        "user:flynn"
+        "user:carla"
       )
 
     identity_dir = Path.join(ctx.base_dir, "identity")
@@ -808,7 +807,7 @@ defmodule Tightbeam.ArchetypesTest do
              git!(identity_dir, ["rev-parse", "tightbeam/live"])
 
     assert git!(identity_dir, ["log", "-1", "--format=%s|%an"]) ==
-             "kungfu-scaffold: demo|user:flynn"
+             "kungfu-scaffold: demo|user:carla"
 
     scaffold_manifest =
       identity_dir
@@ -923,7 +922,7 @@ defmodule Tightbeam.ArchetypesTest do
 
   test "the engineering bundle resolves current defaults", ctx do
     Identity.init!(ctx.base_dir)
-    assert {:ok, _revision} = learn!(ctx.base_dir, "agentic-engineering", "user:flynn")
+    assert {:ok, _revision} = learn!(ctx.base_dir, "agentic-engineering", "user:carla")
     loaded = Archetypes.load!(ctx.base_dir)
 
     for {role, harness, family, effort, preferences} <- [

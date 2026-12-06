@@ -65,8 +65,8 @@ defmodule Tightbeam.Acp.Adapter do
     :on_subagent_event,
     :on_running_model,
     :launch_identity_status,
-    :identity_hooks,
     :managed_antigravity_identity,
+    :antigravity_destination,
     identity_sessions: %{},
     permission_origins: %{},
     reopen_method: {:ok, "session/load"},
@@ -487,6 +487,8 @@ defmodule Tightbeam.Acp.Adapter do
       boot(opts, stderr_path, offset)
     rescue
       error ->
+        Logger.warning("ACP adapter boot failed (#{inspect(error.__struct__)}): boot raised")
+
         {:stop,
          adapter_failure_reason(
            {:boot_failed, Exception.message(error)},
@@ -502,20 +504,18 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp preserve_native_policy!(:antigravity, opts) do
     with policy when policy in [:error, {:ok, :native}] <- Keyword.fetch(opts, :session_policy),
-         true <- managed_antigravity_identity?(opts) or valid_identity_hooks?(opts[:identity_hooks]),
          false <- Keyword.has_key?(opts, :probe_cwd) do
       true
     else
       _ ->
         raise ArgumentError,
-              "Antigravity launch requires native policy and workspace identity wiring"
+              "Antigravity launch requires native policy"
     end
   end
 
   defp preserve_native_policy!(_harness, opts), do: opts[:session_policy] == :native
 
   defp managed_antigravity_identity?(opts), do: Keyword.has_key?(opts, :antigravity_cli)
-  defp valid_identity_hooks?(hooks), do: is_map(hooks) and map_size(hooks) > 0
 
   defp callback_policy(:antigravity, true, opts) do
     if managed_antigravity_identity?(opts), do: :antigravity_managed, else: :antigravity
@@ -526,6 +526,15 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp launch_command!(:antigravity, opts) do
     case Keyword.fetch(opts, :antigravity_cli) do
+      {:ok, %{destination: destination} = config} when is_binary(destination) ->
+        db = Keyword.get(opts, :db, DB)
+        expected = Antigravity.satellite_command(config)
+
+        case HarnessProcess.verify_satellite_launch(db, opts, "antigravity", expected, destination) do
+          {:ok, command} -> {command, []}
+          {:error, reason} -> raise ArgumentError, "Antigravity CLI launch refused: #{reason}"
+        end
+
       {:ok, %{binary: binary, home: home, cli_bin: cli_bin}} ->
         with {:ok, launch} <- Antigravity.interactive_cli_launch(binary, home, cli_bin),
              {:ok, command} <- checked_managed_command(opts, launch[:cmd]) do
@@ -586,8 +595,9 @@ defmodule Tightbeam.Acp.Adapter do
       case Keyword.fetch(opts, :harness_process_launch_id) do
         {:ok, launch_id} ->
           db = Keyword.get(opts, :db, Tightbeam.DB)
+          runner = Keyword.get(opts, :harness_process_runner)
 
-          case Tightbeam.HarnessProcess.capture_identity(db, launch_id, 5_000, conn) do
+          case Tightbeam.HarnessProcess.capture_identity(db, launch_id, 5_000, conn, runner) do
             :ok ->
               :ok
 
@@ -597,7 +607,7 @@ defmodule Tightbeam.Acp.Adapter do
               {:ok, _task} =
                 Task.start_link(fn ->
                   Process.sleep(250)
-                  result = capture_launch_identity(db, launch_id, conn, 500)
+                  result = capture_launch_identity(db, launch_id, conn, runner, 500)
                   send(parent, {:launch_identity_result, launch_id, result})
                 end)
 
@@ -628,8 +638,8 @@ defmodule Tightbeam.Acp.Adapter do
       conn: conn,
       preset: preset,
       preserve_native_policy: preserve_native_policy,
-      identity_hooks: opts[:identity_hooks],
       managed_antigravity_identity: get_in(opts, [:antigravity_cli, :home]),
+      antigravity_destination: get_in(opts, [:antigravity_cli, :destination]),
       harness: harness,
       cwd: Keyword.fetch!(opts, :cwd),
       stderr_path: stderr_path,
@@ -681,11 +691,11 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
-  defp capture_launch_identity(db, launch_id, conn, delay_ms) do
-    case Tightbeam.HarnessProcess.capture_identity(db, launch_id, 5_000, conn) do
+  defp capture_launch_identity(db, launch_id, conn, runner, delay_ms) do
+    case Tightbeam.HarnessProcess.capture_identity(db, launch_id, 5_000, conn, runner) do
       {:pending, _reason} ->
         Process.sleep(delay_ms)
-        capture_launch_identity(db, launch_id, conn, min(delay_ms * 2, 5_000))
+        capture_launch_identity(db, launch_id, conn, runner, min(delay_ms * 2, 5_000))
 
       answer ->
         answer
@@ -1195,70 +1205,40 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
-  defp session_identity(%{harness: :antigravity, managed_antigravity_identity: home}, cwd, guidance)
-       when is_binary(home) and is_binary(guidance) do
-    with :ok <- Antigravity.project_identity(home, cwd, guidance), do: {:ok, cwd}
+  # Identity reaches Antigravity as the ACP system prompt on session/new and
+  # session/load. A workspace may still carry the PreInvocation identity hook
+  # an earlier version wrote; it is removed so a stale copy is not injected.
+  defp session_identity(%{harness: :antigravity, managed_antigravity_identity: home} = state, cwd)
+       when is_binary(home) do
+    case Antigravity.discard_identity_hook(state.antigravity_destination, cwd) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Antigravity identity hook cleanup failed for #{cwd}: #{inspect(reason)}")
+    end
+
+    cwd
   end
 
-  defp session_identity(%{harness: :antigravity} = state, cwd, guidance)
-       when is_binary(guidance) do
-    digest = Antigravity.identity_digest(guidance)
+  defp session_identity(%{harness: :antigravity}, cwd), do: cwd
 
-    with :ok <- Antigravity.check_identity_wiring(cwd, state.identity_hooks[cwd], digest),
-         do: {:ok, cwd}
-  end
-
-  defp session_identity(%{harness: :antigravity}, _cwd, _guidance),
-    do: {:error, :antigravity_identity_hook_unverified}
-
-  defp session_identity(_state, _cwd, _guidance), do: {:ok, nil}
+  defp session_identity(_state, _cwd), do: nil
 
   defp remember_identity(state, _sid, nil), do: state
   defp remember_identity(state, sid, binding), do: put_in(state.identity_sessions[sid], binding)
 
-  defp verify_prompt_identity(%{harness: :antigravity} = state, sid, opts) do
-    with cwd when is_binary(cwd) <- state.identity_sessions[sid],
-         current when is_function(current, 0) <- opts[:served_identity_digest],
-         digest when is_binary(digest) <- read_identity_digest(current) do
-      Antigravity.check_identity_wiring(cwd, antigravity_identity_wiring(state, cwd), digest)
-    else
-      _ -> {:error, :antigravity_identity_hook_unverified}
-    end
-  rescue
-    _ -> {:error, :antigravity_identity_hook_unverified}
-  end
-
-  defp verify_prompt_identity(_state, _sid, _opts), do: :ok
-
-  defp antigravity_identity_wiring(%{managed_antigravity_identity: home}, cwd)
-       when is_binary(home),
-       do: Antigravity.identity_wiring(home, cwd)
-
-  defp antigravity_identity_wiring(state, cwd), do: state.identity_hooks[cwd]
-
-  defp read_identity_digest(current) do
-    current.()
-  catch
-    :exit, _reason -> nil
-  end
-
   defp new_session_reply(state, model, cwd, mcp_servers, guidance, timeout, report_cleanup?) do
-    case session_identity(state, cwd, guidance) do
-      {:ok, identity} ->
-        new_verified_session_reply(
-          state,
-          model,
-          cwd,
-          mcp_servers,
-          guidance,
-          timeout,
-          report_cleanup?,
-          identity
-        )
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-    end
+    new_verified_session_reply(
+      state,
+      model,
+      cwd,
+      mcp_servers,
+      guidance,
+      timeout,
+      report_cleanup?,
+      session_identity(state, cwd)
+    )
   end
 
   defp new_verified_session_reply(
@@ -1364,7 +1344,7 @@ defmodule Tightbeam.Acp.Adapter do
 
     with {:ok, method} <- state.reopen_method,
          :ok <- project_guidance(state, sid, guidance),
-         {:ok, identity} <- session_identity(state, cwd, guidance) do
+         identity = session_identity(state, cwd) do
       case Conn.request(
              state.conn,
              method,
@@ -1431,8 +1411,6 @@ defmodule Tightbeam.Acp.Adapter do
       {:error, error} -> {:reply, {:error, error}, state}
     end
   end
-
-  defp session_load_meta(%{harness: :antigravity}, _cwd, _guidance), do: %{}
 
   defp session_load_meta(state, cwd, guidance) do
     Harness.session_load_meta(state.harness, %{cwd: cwd}, guidance)
@@ -1568,14 +1546,7 @@ defmodule Tightbeam.Acp.Adapter do
         next_prompt(state, sid)
 
       true ->
-        case verify_prompt_identity(state, sid, opts) do
-          :ok ->
-            dispatch_prompt(state, sid, text, opts, from)
-
-          {:error, reason} ->
-            GenServer.reply(from, {:error, {:acp_request_not_dispatched, reason}})
-            next_prompt(state, sid)
-        end
+        dispatch_prompt(state, sid, text, opts, from)
     end
   end
 
@@ -2950,13 +2921,29 @@ defmodule Tightbeam.Acp.Adapter do
           []
       end
 
+    # The thinking-level option describes only the selected model. The session's
+    # model list names each model's offered levels as `<model>-<level>`.
+    variants =
+      case result["models"] do
+        %{"availableModels" => models} when is_list(models) ->
+          for %{"modelId" => id} <- models, is_binary(id), into: MapSet.new(), do: id
+
+        _ ->
+          MapSet.new()
+      end
+
     for %{"value" => value} = option <- model_option_entries(result),
         %Model{} = model <- [public_option_model(preset, option)] do
+      offered =
+        if value == selected,
+          do: efforts,
+          else: Enum.filter(efforts, &MapSet.member?(variants, "#{value}-#{&1}"))
+
       %{
         family: model.family,
         context: model.context,
         display_name: option["name"] || model.family,
-        efforts: if(value == selected, do: Enum.uniq(efforts), else: []),
+        efforts: Enum.uniq(offered),
         max_input_tokens: nil,
         capabilities: %{},
         provider: :antigravity

@@ -22,8 +22,8 @@ defmodule Tightbeam.TerminalDecisionRequestIdIntegrityTest do
     scheduler = :"terminal_request_id_scheduler_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = ensure_all_schemas(db)
-    ensure_main_session(db, "flynn")
-    raiser = session(db, "raiser", "flynn")
+    ensure_main_session(db, "carla")
+    raiser = session(db, "raiser", "carla")
     start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
@@ -107,7 +107,7 @@ defmodule Tightbeam.TerminalDecisionRequestIdIntegrityTest do
     owner_call = owner_operator_rule(corrupt_id, %{})
 
     detail = Escalation.get(ctx.db, owner_call, corrupt_id)
-    listed = Escalation.list(ctx.db, owner_call, "ruled", owner_user_id: "flynn")
+    listed = Escalation.list(ctx.db, owner_call, "ruled", owner_user_id: "carla")
 
     replay =
       Escalation.operator_rule(
@@ -164,8 +164,8 @@ defmodule Tightbeam.TerminalDecisionRequestIdIntegrityTest do
   defp owner_operator_rule(id, params) do
     %{
       verb: "operator-rule",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       transport_session_key: "agent:raiser:app",
       params: Map.put(params, :request, id)
     }

@@ -53,8 +53,8 @@ defmodule SettlementGatewayWriter do
         Org.create(db, %{
           session_key: "writer",
           display_name: "Writer",
-          owner_user_id: "flynn",
-          origin: "user:flynn",
+          owner_user_id: "carla",
+          origin: "user:carla",
           archetype: "default",
           host: "testhost",
           harness: "fixture",
@@ -72,7 +72,7 @@ defmodule SettlementGatewayWriter do
         runner = Keyword.fetch!(opts, :runner)
 
         assert :appended =
-                 Gateway.deliver_prompt("writer", "user:flynn", "RECOVERY_HOLD_A",
+                 Gateway.deliver_prompt("writer", "user:carla", "RECOVERY_HOLD_A",
                    db: db,
                    conn_registry: Tightbeam.ConnRegistry,
                    lane_manager: doorbell
@@ -176,8 +176,8 @@ defmodule SettlementGatewayWriter do
         Org.create(db, %{
           session_key: key,
           display_name: key,
-          owner_user_id: "flynn",
-          origin: "user:flynn",
+          owner_user_id: "carla",
+          origin: "user:carla",
           archetype: "default",
           host: "testhost",
           harness: "claude",

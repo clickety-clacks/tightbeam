@@ -239,15 +239,42 @@ fn read_process_table() -> Result<Vec<Process>, String> {
 /// `)` in the line is the one unambiguous landmark, so everything is read relative to it.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_proc_stat(pid: libc::pid_t, stat: &str) -> Option<Process> {
+    parse_proc_stat_with_diagnostics(pid, stat, &mut io::stderr())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_with_diagnostics(
+    pid: libc::pid_t,
+    stat: &str,
+    stderr: &mut impl io::Write,
+) -> Option<Process> {
+    fn field<T: std::str::FromStr<Err = std::num::ParseIntError>>(
+        value: &str,
+        label: &str,
+        stderr: &mut impl io::Write,
+    ) -> Option<T> {
+        match value.parse() {
+            Ok(parsed) => Some(parsed),
+            Err(cause) => {
+                let _ = writeln!(
+                    stderr,
+                    "process identity: invalid stat {label} ({:?})",
+                    cause.kind()
+                );
+                None
+            }
+        }
+    }
+
     let tail = &stat[stat.rfind(')')? + 1..];
     let fields: Vec<_> = tail.split_ascii_whitespace().collect();
     let state = *fields.first()?;
     Some(Process {
         pid,
-        ppid: fields.get(1)?.parse().ok()?,
-        pgid: fields.get(2)?.parse().ok()?,
+        ppid: field(fields.get(1)?, "parent PID", stderr)?,
+        pgid: field(fields.get(2)?, "process group", stderr)?,
         start_time: ProcessStartTime {
-            seconds: fields.get(19)?.parse().ok()?,
+            seconds: field(fields.get(19)?, "start time", stderr)?,
             microseconds: 0,
         },
         stopped: matches!(state, "T" | "t"),
@@ -327,6 +354,24 @@ pub(crate) fn read_process(_: libc::pid_t) -> io::Result<Process> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_process_fields_keep_the_fallback_and_omit_stat_content() {
+        for (index, label) in [(1, "parent PID"), (2, "process group"), (19, "start time")] {
+            let mut fields = vec!["1"; 20];
+            fields[index] = "private-stat-value";
+            let stat = format!("1 (private-process-name) {}", fields.join(" "));
+            let mut warning = Vec::new();
+            assert_eq!(
+                parse_proc_stat_with_diagnostics(1, &stat, &mut warning),
+                None
+            );
+            assert_eq!(
+                String::from_utf8(warning).unwrap(),
+                format!("process identity: invalid stat {label} (InvalidDigit)\n")
+            );
+        }
+    }
 
     fn process(pid: libc::pid_t, ppid: libc::pid_t, pgid: libc::pid_t) -> Process {
         Process {

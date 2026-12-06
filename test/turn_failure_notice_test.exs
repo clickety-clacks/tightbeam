@@ -32,9 +32,9 @@ defmodule Tightbeam.TurnFailureNoticeTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     {:ok, _} =
-      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 1, 1)")
+      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1)")
 
-    main = session(db, Org.personal_session_key("flynn"), nil, true)
+    main = session(db, Org.personal_session_key("carla"), nil, true)
     lane = session(db, "agent:lane", main.session_key)
     reviewer = session(db, "agent:reviewer", lane.session_key)
     assignment = assignment!(db, "asg_review", reviewer.session_key, lane.session_key)
@@ -206,7 +206,6 @@ defmodule Tightbeam.TurnFailureNoticeTest do
     assert retried.origin == origin
     assert retried.trigger_source == "human"
     refute retried.direct_device_post
-    assert :background = Tightbeam.Harness.Antigravity.profile(retried)
   end
 
   test "health redelivery of a failed batch carrier retains its notice identity", ctx do
@@ -546,8 +545,8 @@ defmodule Tightbeam.TurnFailureNoticeTest do
       session_key: key,
       display_name: key,
       kind: if(built_in?, do: "main", else: "custom"),
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       harness: "claude",
       provider: "anthropic",

@@ -131,15 +131,16 @@ defmodule Tightbeam.RowReactionsReminderTest do
 
       log = ExUnit.CaptureLog.capture_log(fn -> assert [] = load(ctx) end)
 
-      assert log =~ "rule file #{reminder} unavailable: #{reminder}: unknown root keys: reminder"
-      assert log =~ "rule file #{unknown} unavailable: #{unknown}: unknown root keys: bogus"
+      assert length(Regex.scan(~r/rule file load unavailable: ArgumentError/, log)) == 2
+      refute log =~ reminder
+      refute log =~ unknown
       assert Rules.reaction_plans(completed_event(), facts()) == []
     end
 
     test "a file mixing a reaction and a reminder is refused, not half-loaded", ctx do
       put_file(ctx, "mixed.toml", @plain <> "\n" <> plain_reaction())
       log = ExUnit.CaptureLog.capture_log(fn -> assert [] = load(ctx) end)
-      assert log =~ "unknown root keys: reminder"
+      assert log =~ "rule file load unavailable: ArgumentError: invalid argument"
     end
 
     test "an ordinary reaction file loads and plans as before", ctx do
@@ -592,9 +593,11 @@ scope = { subtree_of = "role:partner:litigation" })
 
       for {contents, reason} <- cases do
         path = put_file(ctx, "invalid.toml", contents)
-        log = ExUnit.CaptureLog.capture_log(fn -> assert [] = load(ctx) end)
-        assert log =~ "#{path}: ", "#{reason}: #{log}"
-        assert log =~ reason, "expected #{inspect(reason)} in #{log}"
+        log = ExUnit.CaptureLog.capture_log(fn -> assert [] = load(ctx, ["post"]) end)
+        assert log =~ "rule file load unavailable"
+        assert %{unavailable_verbs: [%{reason: recorded_reason}]} = Rules.status()
+        assert recorded_reason =~ "#{path}: "
+        assert recorded_reason =~ reason
       end
     end
 
@@ -617,8 +620,10 @@ scope = { subtree_of = "role:partner:litigation" })
 
       for {contents, reason} <- cases do
         put_file(ctx, "invalid.toml", contents)
-        log = ExUnit.CaptureLog.capture_log(fn -> assert [] = load(ctx) end)
-        assert log =~ reason, "expected #{inspect(reason)} in #{log}"
+        log = ExUnit.CaptureLog.capture_log(fn -> assert [] = load(ctx, ["post"]) end)
+        assert log =~ "rule file load unavailable"
+        assert %{unavailable_verbs: [%{reason: recorded_reason}]} = Rules.status()
+        assert recorded_reason =~ reason
       end
     end
 
@@ -648,8 +653,8 @@ scope = { subtree_of = "role:partner:litigation" })
   end
 
   # Rule loading returns statutes; reactions are read from the live snapshot.
-  defp load(ctx) do
-    Rules.load!(ctx.base, [])
+  defp load(ctx, verbs \\ []) do
+    Rules.load!(ctx.base, verbs)
     Map.get(Rules.effective_snapshot(), :reactions, [])
   end
 

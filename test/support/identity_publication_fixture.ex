@@ -141,7 +141,7 @@ defmodule Tightbeam.IdentityPublicationFixture do
       marker = File.read!(Path.join(base, "build-owner.json"))
       assert :initialized = Identity.init!(base)
       Archetypes.load!(base)
-      Devices.add_user(db, "flynn", true)
+      Devices.add_user(db, "carla", true)
       scenario(scenario, %{base_dir: base, db: db})
 
       if scenario == 9,
@@ -160,7 +160,7 @@ defmodule Tightbeam.IdentityPublicationFixture do
 
     for {suffix, move_first?} <- [{"before", false}, {"after", true}] do
       key = "identity-crash-#{suffix}"
-      invocation = keyed_invocation("user:flynn", "identity-edit", key)
+      invocation = keyed_invocation("user:carla", "identity-edit", key)
 
       candidate =
         Identity.edit!(
@@ -168,7 +168,7 @@ defmodule Tightbeam.IdentityPublicationFixture do
           "default",
           :guidance,
           "# recovered #{suffix}\n",
-          "user:flynn"
+          "user:carla"
         )
 
       assert {:ok, %{state: "pending"}} =
@@ -176,7 +176,7 @@ defmodule Tightbeam.IdentityPublicationFixture do
                  ctx.db,
                  invocation,
                  candidate,
-                 "user:flynn"
+                 "user:carla"
                )
 
       if move_first?,
@@ -184,8 +184,8 @@ defmodule Tightbeam.IdentityPublicationFixture do
 
       call = %{
         verb: "identity-edit",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{
           archetype: "default",
@@ -260,14 +260,14 @@ defmodule Tightbeam.IdentityPublicationFixture do
     handler = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})["identity-edit"]
     invocation = "identity-pending-conflict"
     identity_dir = Path.join(ctx.base_dir, "identity")
-    candidate = Identity.edit!(ctx.base_dir, "default", :guidance, "candidate\n", "user:flynn")
+    candidate = Identity.edit!(ctx.base_dir, "default", :guidance, "candidate\n", "user:carla")
 
     assert {:ok, %{state: "pending"}} =
              AdminProjection.begin_identity_publication(
                ctx.db,
                invocation,
                candidate,
-               "user:flynn"
+               "user:carla"
              )
 
     divergent =
@@ -313,29 +313,29 @@ defmodule Tightbeam.IdentityPublicationFixture do
   end
 
   defp scenario(3, ctx) do
-    assert {:ok, learned} = Identity.learn!(ctx.base_dir, "agentic-engineering", "user:flynn")
+    assert {:ok, learned} = Identity.learn!(ctx.base_dir, "agentic-engineering", "user:carla")
     assert {:ok, _revision} = Identity.publish_live!(ctx.base_dir, learned)
     Archetypes.load!(ctx.base_dir)
 
     handlers = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})
     key = "unlearn-late-reference"
-    invocation = keyed_invocation("user:flynn", "unlearn", key)
-    candidate = Identity.unlearn!(ctx.base_dir, "agentic-engineering", "user:flynn")
+    invocation = keyed_invocation("user:carla", "unlearn", key)
+    candidate = Identity.unlearn!(ctx.base_dir, "agentic-engineering", "user:carla")
 
     assert {:ok, %{state: "pending"}} =
              AdminProjection.begin_identity_publication(
                ctx.db,
                invocation,
                candidate,
-               "user:flynn"
+               "user:carla"
              )
 
     session =
       Org.create(ctx.db, %{
         session_key: "agent:late-coder",
         display_name: "Late coder",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "agentic-engineering.coder",
         host: "testhost",
         harness: "codex",
@@ -345,8 +345,8 @@ defmodule Tightbeam.IdentityPublicationFixture do
 
     call = %{
       verb: "unlearn",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{name: "agentic-engineering", idempotency_key: key}
     }
@@ -523,7 +523,7 @@ defmodule Tightbeam.IdentityPublicationFixture do
   end
 
   defp prepare_learned_unlearn_bundle!(ctx) do
-    assert {:ok, learned} = Identity.learn!(ctx.base_dir, "agentic-engineering", "user:flynn")
+    assert {:ok, learned} = Identity.learn!(ctx.base_dir, "agentic-engineering", "user:carla")
     assert {:ok, _revision} = Identity.publish_live!(ctx.base_dir, learned)
     Archetypes.load!(ctx.base_dir)
   end
@@ -532,15 +532,15 @@ defmodule Tightbeam.IdentityPublicationFixture do
     do: Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})
 
   defp begin_pending_unlearn!(ctx, key) do
-    candidate = Identity.unlearn!(ctx.base_dir, "agentic-engineering", "user:flynn")
-    invocation = keyed_invocation("user:flynn", "unlearn", key)
+    candidate = Identity.unlearn!(ctx.base_dir, "agentic-engineering", "user:carla")
+    invocation = keyed_invocation("user:carla", "unlearn", key)
 
     assert {:ok, %{state: "pending"}} =
              AdminProjection.begin_identity_publication(
                ctx.db,
                invocation,
                candidate,
-               "user:flynn"
+               "user:carla"
              )
 
     assert {:ok, _revision} = Identity.publish_live!(ctx.base_dir, candidate)
@@ -570,9 +570,9 @@ defmodule Tightbeam.IdentityPublicationFixture do
                    (host, harness, name, value, setBy, setAt)
                  VALUES
                    ('testhost', 'sentinel:agentic-engineering/runner', 'TOKEN',
-                    'TARGET', 'user:flynn', ?1),
+                    'TARGET', 'user:carla', ?1),
                    ('testhost', 'sentinel:agentic-engineering-extra/runner', 'TOKEN',
-                    'FOREIGN', 'user:flynn', ?1)
+                    'FOREIGN', 'user:carla', ?1)
                  """,
                  [now]
                )
@@ -584,8 +584,8 @@ defmodule Tightbeam.IdentityPublicationFixture do
   defp unlearn_call(key) do
     %{
       verb: "unlearn",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{name: "agentic-engineering", idempotency_key: key}
     }
@@ -706,7 +706,7 @@ defmodule Tightbeam.IdentityPublicationFixture do
         invocation,
         live,
         String.duplicate("a", 64),
-        "user:flynn",
+        "user:carla",
         "missing_fragment",
         %{
           code: "identity_include_invalid",
@@ -761,7 +761,7 @@ defmodule Tightbeam.IdentityPublicationFixture do
             invocation,
             live,
             fingerprint,
-            "user:flynn",
+            "user:carla",
             "missing_fragment",
             %{
               code: "identity_include_invalid",
@@ -798,11 +798,11 @@ defmodule Tightbeam.IdentityPublicationFixture do
       )
 
     key = "identity-public-denial-redaction"
-    invocation = keyed_invocation("user:flynn", "identity-edit", key)
+    invocation = keyed_invocation("user:carla", "identity-edit", key)
     secret_path = "api_key=synthetic-public-secret.md"
 
     first =
-      post_identity_dispatch(router, cli_token, "flynn", %{
+      post_identity_dispatch(router, cli_token, "carla", %{
         "archetype" => "default",
         "manifest" => true,
         "content" => default_manifest_with_include!(ctx, secret_path),
@@ -831,7 +831,7 @@ defmodule Tightbeam.IdentityPublicationFixture do
     refute JSON.encode!(marker.denial_diagnostic) =~ "synthetic-public-secret"
 
     replay =
-      post_identity_dispatch(router, cli_token, "flynn", %{
+      post_identity_dispatch(router, cli_token, "carla", %{
         "archetype" => "default",
         "content" => "# valid after denial\n",
         "idempotencyKey" => key
@@ -858,8 +858,8 @@ defmodule Tightbeam.IdentityPublicationFixture do
   defp identity_call(params, invocation_id) do
     %{
       verb: "identity-edit",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: params,
       invocation_id: invocation_id

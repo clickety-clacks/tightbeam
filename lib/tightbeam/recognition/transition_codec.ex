@@ -16,6 +16,15 @@ defmodule Tightbeam.Recognition.TransitionCodec do
   @spec decode!([map()]) :: [map()]
   def decode!(transitions) when is_list(transitions), do: Enum.map(transitions, &decode_map!/1)
 
+  @doc "Encode one atom-keyed map of plain data under the same rules."
+  @spec encode_map!(map()) :: map()
+  def encode_map!(map), do: map!(map)
+
+  @doc "Decode one map written by `encode_map!/1`."
+  @spec decode_map!(map()) :: map()
+  def decode_map!(map) when is_map(map),
+    do: Map.new(map, fn {key, value} -> {String.to_existing_atom(key), decode_value!(value)} end)
+
   defp map!(%_{} = struct),
     do: raise(ArgumentError, "transition holds a struct: #{inspect(struct.__struct__)}")
 
@@ -44,9 +53,6 @@ defmodule Tightbeam.Recognition.TransitionCodec do
 
   defp value!(value),
     do: raise(ArgumentError, "transition holds a value that is not plain data: #{inspect(value)}")
-
-  defp decode_map!(map) when is_map(map),
-    do: Map.new(map, fn {key, value} -> {String.to_existing_atom(key), decode_value!(value)} end)
 
   defp decode_value!(value) when is_list(value), do: Enum.map(value, &decode_value!/1)
   defp decode_value!(value) when is_map(value), do: decode_map!(value)

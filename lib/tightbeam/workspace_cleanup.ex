@@ -3,7 +3,7 @@ defmodule Tightbeam.WorkspaceCleanup do
   use GenServer
   require Logger
 
-  alias Tightbeam.{ArtifactOrigins, DB, EventLog}
+  alias Tightbeam.{ArtifactOrigins, DB, ErrorDiagnostic, EventLog}
   alias Tightbeam.DB.Txn
 
   @ssh_opts [
@@ -80,7 +80,7 @@ defmodule Tightbeam.WorkspaceCleanup do
         end
       rescue
         error ->
-          Logger.warning("workspace cleanup deferred: #{Exception.message(error)}")
+          Logger.warning("workspace cleanup drain deferred (#{cleanup_error_class(error)})")
           60_000
       catch
         kind, error ->
@@ -202,7 +202,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   rescue
     error ->
-      Logger.warning("archive relocation deferred: #{Exception.message(error)}")
+      Logger.warning("archive relocation deferred (#{cleanup_error_class(error)})")
       {300_000, failures, backoff}
   catch
     kind, error ->
@@ -229,21 +229,35 @@ defmodule Tightbeam.WorkspaceCleanup do
 
     case run_bounded(runner, ["sh", "-c", script], script, "", @default_runner_timeout_ms) do
       {_, 0} ->
-        :ok
+        repoint_relocated_entry(db, old, target)
 
       {_, 3} ->
-        throw({:archive_missing, old, target})
+        Logger.warning("archive relocation skipped: source and target are missing (exit 3)")
+
+        :missing
 
       {:runner_timeout, timeout_ms} ->
-        raise "archive move timed out after #{timeout_ms}ms"
+        Logger.warning("archive move timed out after #{timeout_ms}ms")
+        :retry
 
-      {:runner_exception, detail} ->
-        raise "archive move runner failed: #{detail}"
+      {:runner_exception, _detail} ->
+        :retry
 
       {output, status} when is_binary(output) and is_integer(status) ->
-        raise "archive move exited with status #{status}: #{String.trim(output)}"
+        Logger.warning("archive move exited with status #{status}")
+        :retry
     end
+  rescue
+    error ->
+      Logger.warning("archive relocation deferred (#{cleanup_error_class(error)})")
+      :retry
+  catch
+    kind, reason ->
+      Logger.warning("archive relocation deferred (#{kind}: #{cleanup_exit_class(reason)})")
+      :retry
+  end
 
+  defp repoint_relocated_entry(db, old, target) do
     {:ok, missing} =
       DB.transaction(db, fn txn ->
         missing =
@@ -289,18 +303,6 @@ defmodule Tightbeam.WorkspaceCleanup do
           do: :missing,
           else: :retry
     end
-  rescue
-    error ->
-      Logger.warning("archive relocation deferred for #{entry}: #{Exception.message(error)}")
-      :retry
-  catch
-    {:archive_missing, old, target} ->
-      Logger.warning("archive relocation skipped: source #{old} and target #{target} are missing")
-      :missing
-
-    kind, error ->
-      Logger.warning("archive relocation deferred for #{entry}: #{kind}: #{inspect(error)}")
-      :retry
   end
 
   defp archive_name(key), do: Base.url_encode64(key, padding: false)
@@ -312,7 +314,9 @@ defmodule Tightbeam.WorkspaceCleanup do
     hosts = Tightbeam.Placement.hosts(config.base_dir, db)
     archive_destination(Map.fetch!(hosts, session.host), session.session_key)
   rescue
-    _ -> nil
+    error ->
+      Logger.warning("Workspace archive projection failed (#{inspect(error.__struct__)})")
+      nil
   end
 
   defp archive_limits(config) do
@@ -378,7 +382,7 @@ defmodule Tightbeam.WorkspaceCleanup do
   def process_session(config, db, key) do
     previous = stored_report(db, key)
 
-    report =
+    {report, cause_logged?} =
       try do
         session = Tightbeam.Org.get(db, key)
         hosts = Tightbeam.Placement.hosts(config.base_dir, db)
@@ -400,7 +404,7 @@ defmodule Tightbeam.WorkspaceCleanup do
             [key, destination]
           )
 
-        reap(db,
+        reap_with_logged_failure(db,
           session_key: key,
           host_name: session.host,
           host: host,
@@ -414,10 +418,15 @@ defmodule Tightbeam.WorkspaceCleanup do
             Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms)
         )
       rescue
-        error -> failed_report([session_key: key], "cleanup_failed", Exception.message(error))
+        error ->
+          Logger.warning("workspace cleanup incomplete (#{cleanup_error_class(error)})")
+          {failed_report([session_key: key], "cleanup_failed", Exception.message(error)), true}
       catch
         kind, error ->
-          failed_report([session_key: key], "cleanup_failed", "#{kind}: #{inspect(error)}")
+          Logger.warning("workspace cleanup incomplete (#{kind})")
+
+          {failed_report([session_key: key], "cleanup_failed", "#{kind}: #{inspect(error)}"),
+           true}
       end
 
     {:ok, retry_outcome} =
@@ -432,8 +441,10 @@ defmodule Tightbeam.WorkspaceCleanup do
       )
     end
 
-    if report.status != "completed",
-      do: Logger.warning("workspace cleanup incomplete #{key}: #{inspect(report.blockers)}")
+    if report.status != "completed" and not cause_logged? do
+      causes = report.blockers |> Enum.map(&cleanup_blocker_cause/1) |> Enum.uniq()
+      Logger.warning("workspace cleanup incomplete (#{Enum.join(causes, ", ")})")
+    end
 
     report
   end
@@ -529,37 +540,47 @@ defmodule Tightbeam.WorkspaceCleanup do
         end)
     }
   rescue
-    error -> %{unavailable: Exception.message(error)}
+    error ->
+      Logger.warning("workspace cleanup health lookup failed (#{cleanup_error_class(error)})")
+      %{unavailable: Exception.message(error)}
   catch
     kind, error -> %{unavailable: "#{kind}: #{inspect(error)}"}
   end
 
   @doc false
   def reap(db, opts) do
+    {report, _cause_logged?} = reap_with_logged_failure(db, opts)
+    report
+  end
+
+  defp reap_with_logged_failure(db, opts) do
     session_key = Keyword.fetch!(opts, :session_key)
 
-    report =
+    {report, cause_logged?} =
       try do
         case DB.transaction(db, fn txn -> cleanup_plan_in_txn(txn, opts) end) do
           {:ok, {:ok, plan}} ->
             run_cleanup_plan(db, plan, opts)
 
           {:ok, {:error, blocker}} ->
-            blocked_report(opts, blocker)
+            {blocked_report(opts, blocker), false}
 
           {:error, reason} ->
-            failed_report(opts, "cleanup_plan_failed", inspect(reason))
+            error = Exception.normalize(:error, reason)
+            Logger.warning("workspace cleanup planning failed (#{cleanup_error_class(error)})")
+            {failed_report(opts, "cleanup_plan_failed", inspect(reason)), true}
         end
       rescue
         error ->
-          failed_report(opts, "cleanup_plan_failed", Exception.message(error))
+          Logger.warning("workspace cleanup planning failed (#{cleanup_error_class(error)})")
+          {failed_report(opts, "cleanup_plan_failed", Exception.message(error)), true}
       catch
         kind, reason ->
-          failed_report(opts, "cleanup_plan_failed", "#{kind}: #{inspect(reason)}")
+          Logger.warning("workspace cleanup planning failed (#{kind})")
+          {failed_report(opts, "cleanup_plan_failed", "#{kind}: #{inspect(reason)}"), true}
       end
-      |> Map.put_new(:session_key, session_key)
 
-    record_report(db, report)
+    {record_report(db, Map.put_new(report, :session_key, session_key)), cause_logged?}
   end
 
   @doc false
@@ -584,7 +605,13 @@ defmodule Tightbeam.WorkspaceCleanup do
 
       System.cmd("sh", ["-c", command], stderr_to_stdout: true)
     after
-      File.rm(manifest)
+      case File.rm(manifest) do
+        result when result in [:ok, {:error, :enoent}] ->
+          :ok
+
+        {:error, reason} ->
+          Logger.warning("Workspace cleanup manifest removal failed (#{reason})")
+      end
     end
   end
 
@@ -638,22 +665,24 @@ defmodule Tightbeam.WorkspaceCleanup do
             end)
         end
 
-        Map.merge(execution, %{
-          session_key: plan.session_key,
-          host: plan.host_name,
-          workspace: plan.workspace,
-          preserved_artifacts: plan.keep.artifacts
-        })
+        {Map.merge(execution, %{
+           session_key: plan.session_key,
+           host: plan.host_name,
+           workspace: plan.workspace,
+           preserved_artifacts: plan.keep.artifacts
+         }), false}
 
       {:error, blocker} ->
-        blocked_report(opts, blocker)
+        {blocked_report(opts, blocker), false}
     end
   rescue
     error ->
-      failed_report(opts, "cleanup_failed", Exception.message(error))
+      Logger.warning("workspace cleanup execution failed (#{cleanup_error_class(error)})")
+      {failed_report(opts, "cleanup_failed", Exception.message(error)), true}
   catch
     kind, reason ->
-      failed_report(opts, "cleanup_failed", "#{kind}: #{inspect(reason)}")
+      Logger.warning("workspace cleanup execution failed (#{kind})")
+      {failed_report(opts, "cleanup_failed", "#{kind}: #{inspect(reason)}"), true}
   end
 
   defp blocked_report(opts, blocker) do
@@ -723,12 +752,17 @@ defmodule Tightbeam.WorkspaceCleanup do
   end
 
   defp stored_report(db, key) do
-    with {:ok, [[json]]} when is_binary(json) <-
-           DB.query(db, "SELECT report FROM retired_workspace_cleanup WHERE sessionKey=?1", [key]),
-         {:ok, %{} = report} <- JSON.decode(json) do
-      report
-    else
-      _ -> %{}
+    case DB.query(db, "SELECT report FROM retired_workspace_cleanup WHERE sessionKey=?1", [key]) do
+      {:ok, [[report]]} ->
+        decoded_report(report)
+
+      {:error, reason} ->
+        cause = ErrorDiagnostic.safe_log_summary({:error, reason})
+        Logger.warning("Workspace cleanup report lookup failed (#{cause})")
+        %{}
+
+      _ ->
+        %{}
     end
   end
 
@@ -780,18 +814,33 @@ defmodule Tightbeam.WorkspaceCleanup do
                  true
                ) do
           if execution.result_confirmed and
-               Enum.all?(execution.blockers, &(&1.reason == "artifact_missing")),
-             do:
-               {:ok, execution.losses, execution.unrecorded, session.host,
-                archive_destination(host, key)},
-             else: {:unavailable, inspect(Enum.map(execution.blockers, & &1.reason))}
+               Enum.all?(execution.blockers, &(&1.reason == "artifact_missing")) do
+            {:ok, execution.losses, execution.unrecorded, session.host,
+             archive_destination(host, key)}
+          else
+            Enum.each(execution.blockers, fn
+              %{reason: "cleanup_command_failed", exit: status} ->
+                Logger.warning("workspace cleanup preview command failed (exit #{status})")
+
+              %{reason: "cleanup_runner_timeout", detail: timeout_ms}
+              when is_integer(timeout_ms) ->
+                Logger.warning("workspace cleanup preview timed out after #{timeout_ms}ms")
+
+              _blocker ->
+                :ok
+            end)
+
+            {:unavailable, inspect(Enum.map(execution.blockers, & &1.reason))}
+          end
         else
           {:ok, {:error, blocker}} -> {:unavailable, inspect(blocker)}
           {:error, blocker} -> {:unavailable, inspect(blocker)}
           other -> {:unavailable, inspect(other)}
         end
       rescue
-        error -> {:unavailable, Exception.message(error)}
+        error ->
+          Logger.warning("workspace cleanup preview failed (#{cleanup_error_class(error)})")
+          {:unavailable, Exception.message(error)}
       catch
         kind, reason -> {:unavailable, "#{kind}: #{inspect(reason)}"}
       end
@@ -897,6 +946,10 @@ defmodule Tightbeam.WorkspaceCleanup do
           next_attempt_at: if(stuck?, do: nil, else: next_at)
         }
 
+      {:error, reason} ->
+        Logger.warning("workspace cleanup status lookup failed (#{cleanup_error_class(reason)})")
+        nil
+
       _ ->
         nil
     end
@@ -927,7 +980,9 @@ defmodule Tightbeam.WorkspaceCleanup do
       |> Map.merge(%{session_key: key, display_name: name, workdir_host: host})
     end)
   rescue
-    error -> {:error, Exception.message(error)}
+    error ->
+      Logger.warning("workspace cleanup status list failed (#{cleanup_error_class(error)})")
+      {:error, Exception.message(error)}
   end
 
   @doc "Requeues an unfinished cleanup. All cleanup safeguards run again."
@@ -978,6 +1033,7 @@ defmodule Tightbeam.WorkspaceCleanup do
         %{code: "cleanup_not_found", message: "no retired workspace cleanup row for session"}
 
       {:error, error} ->
+        Logger.warning("workspace cleanup retry failed (#{cleanup_error_class(error)})")
         %{code: "cleanup_retry_failed", message: Exception.message(error)}
     end
   end
@@ -1049,12 +1105,25 @@ defmodule Tightbeam.WorkspaceCleanup do
 
   defp decoded_report(raw) when is_binary(raw) do
     case JSON.decode(raw) do
-      {:ok, %{} = report} -> report
-      _ -> %{}
+      {:ok, %{} = report} ->
+        report
+
+      {:ok, _other} ->
+        Logger.warning("Workspace cleanup report is not a JSON object")
+        %{}
+
+      {:error, reason} ->
+        Logger.warning("Workspace cleanup report decoding failed (#{report_json_error(reason)})")
+        %{}
     end
   end
 
   defp decoded_report(_raw), do: %{}
+
+  defp report_json_error({:unexpected_end, _offset}), do: :unexpected_end
+  defp report_json_error({:invalid_byte, _offset, _byte}), do: :invalid_byte
+  defp report_json_error({:unexpected_sequence, _offset, _bytes}), do: :unexpected_sequence
+  defp report_json_error(_reason), do: :invalid_json
 
   defp recorded_archive?(_db, nil), do: false
 
@@ -1162,13 +1231,59 @@ defmodule Tightbeam.WorkspaceCleanup do
     report
   rescue
     error ->
-      Logger.warning("workspace cleanup audit failed: #{Exception.message(error)}")
+      Logger.warning("workspace cleanup audit failed (#{cleanup_error_class(error)})")
       report
   catch
     kind, reason ->
       Logger.warning("workspace cleanup audit failed: #{kind}: #{inspect(reason)}")
       report
   end
+
+  defp cleanup_blocker_cause(%{reason: "cleanup_command_failed", exit: status})
+       when is_integer(status),
+       do: "cleanup_command_failed/exit #{status}"
+
+  defp cleanup_blocker_cause(%{reason: "cleanup_runner_timeout", detail: timeout_ms})
+       when is_integer(timeout_ms),
+       do: "cleanup_runner_timeout/#{timeout_ms}ms"
+
+  defp cleanup_blocker_cause(%{reason: reason})
+       when reason in ~w(
+         archive_move_failed artifact_missing artifact_parent_not_directory
+         artifact_path_spelling_mismatch artifact_path_unrepresentable cleanup_incomplete
+         cleanup_result_unconfirmed cleanup_runner_failed cleanup_runner_result_invalid
+         cleanup_runner_timeout_invalid directory_remove_failed directory_unavailable
+         entry_changed entry_remove_failed mount_boundary retirement_host_unavailable
+         retirement_route_changed route_changed symlink_route uncaptured_work
+         unrecorded_inventory_unavailable unsupported_newline_path workspace_path_invalid
+         workspace_path_unrepresentable workspace_remove_failed workspace_unavailable
+       ),
+       do: reason
+
+  defp cleanup_blocker_cause(_blocker), do: "unclassified blocker"
+
+  defp cleanup_error_class(%MatchError{term: {:error, error}}) when is_exception(error),
+    do: cleanup_error_class(error)
+
+  defp cleanup_error_class(%MatchError{term: result}),
+    do: Tightbeam.DBObservation.sqlite_class(result) || "MatchError"
+
+  defp cleanup_error_class(%File.Error{reason: reason}) when is_atom(reason),
+    do: Atom.to_string(reason)
+
+  defp cleanup_error_class(error) when is_exception(error), do: inspect(error.__struct__)
+
+  defp cleanup_error_class(reason), do: cleanup_error_class(Exception.normalize(:error, reason))
+
+  defp cleanup_exit_class({reason, {GenServer, :call, _}}), do: cleanup_exit_class(reason)
+
+  defp cleanup_exit_class({error, _stacktrace}) when is_exception(error),
+    do: cleanup_error_class(error)
+
+  defp cleanup_exit_class(reason) when reason in [:noproc, :timeout, :shutdown, :killed, :normal],
+    do: Atom.to_string(reason)
+
+  defp cleanup_exit_class(_), do: "unclassified reason"
 
   defp current_route(txn, session_key, host_name, requested_workspace, opts) do
     {session_host, session_state} =
@@ -1377,11 +1492,8 @@ defmodule Tightbeam.WorkspaceCleanup do
         if is_nil(invocation) do
           {:error, %{reason: "retirement_host_unavailable"}}
         else
-          runner =
-            runner ||
-              Application.get_env(:tightbeam, :workspace_cleanup_runner, &system_runner/3)
-
-          response = run_bounded(runner, invocation, script, manifest, timeout_ms)
+          response =
+            run_bounded(runner || (&system_runner/3), invocation, script, manifest, timeout_ms)
 
           {:ok, execution_report(response)}
         end
@@ -1394,9 +1506,13 @@ defmodule Tightbeam.WorkspaceCleanup do
         try do
           {:runner_result, runner.(invocation, script, manifest)}
         rescue
-          error -> {:runner_exception, Exception.message(error)}
+          error ->
+            Logger.warning("Workspace cleanup runner failed (#{inspect(error.__struct__)})")
+            {:runner_exception, Exception.message(error)}
         catch
-          kind, reason -> {:runner_exception, "#{kind}: #{inspect(reason)}"}
+          kind, reason ->
+            Logger.warning("Workspace cleanup runner failed (#{kind})")
+            {:runner_exception, "#{kind}: #{inspect(reason)}"}
         end
       end)
 
@@ -1408,10 +1524,24 @@ defmodule Tightbeam.WorkspaceCleanup do
         {:runner_exception, detail}
 
       {:exit, reason} ->
+        Logger.warning("Workspace cleanup runner exited (#{cleanup_exit_class(reason)})")
         {:runner_exception, inspect(reason)}
 
       nil ->
-        _ = Task.shutdown(task, :brutal_kill)
+        case Task.shutdown(task, :brutal_kill) do
+          {:exit, reason} when reason not in [:normal, :shutdown, :killed] ->
+            Logger.warning(
+              "Workspace cleanup runner exited after deadline (#{cleanup_exit_class(reason)})"
+            )
+
+          {:ok, {:runner_result, {output, status}}}
+          when is_binary(output) and is_integer(status) and status != 0 ->
+            Logger.warning("Workspace cleanup command failed after deadline (exit #{status})")
+
+          _ ->
+            :ok
+        end
+
         {:runner_timeout, timeout_ms}
     end
   end

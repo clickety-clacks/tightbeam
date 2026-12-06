@@ -25,21 +25,21 @@ defmodule Tightbeam.Firehose.SessionRegistryA6Test do
     {:ok, _} =
       DB.query(
         db,
-        "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('flynn',1,1)"
+        "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('carla',1,1)"
       )
 
     register_hosts(db, %{
       "testhost" => %{ssh: nil, base_dir: System.tmp_dir!(), cli_bin: nil}
     })
 
-    main = create_session(db, Org.personal_session_key("flynn"), "Main", kind: "main")
+    main = create_session(db, Org.personal_session_key("carla"), "Main", kind: "main")
     worker = create_session(db, "a6-worker", "A6 worker", spawned_by: main.session_key)
 
     :ok =
       Hub.register(Hub, self(), %{
         mode: :subscribed,
         db: db,
-        user_id: "flynn",
+        user_id: "carla",
         is_admin: false
       })
 
@@ -143,7 +143,7 @@ defmodule Tightbeam.Firehose.SessionRegistryA6Test do
                ctx.db,
                "session.harness_changed",
                %{"sessionKey" => ctx.worker.session_key},
-               "flynn",
+               "carla",
                false
              )
 
@@ -221,7 +221,7 @@ defmodule Tightbeam.Firehose.SessionRegistryA6Test do
                ctx.db,
                "session.harness_changed",
                %{"sessionKey" => ctx.worker.session_key},
-               "flynn",
+               "carla",
                false
              )
 
@@ -230,14 +230,14 @@ defmodule Tightbeam.Firehose.SessionRegistryA6Test do
 
   test "PO association leaves canonical session notices and row versions unchanged", ctx do
     po = create_session(ctx.db, "a6-po", "A6 PO")
-    Roles.create!(ctx.db, "product-owner:a6", "flynn", po.session_key)
+    Roles.create!(ctx.db, "product-owner:a6", "carla", po.session_key)
     before = canonical_session(ctx.db, ctx.worker.session_key)
 
     result =
       Gateway.handlers(%{db: ctx.db})["session-po-set"].(%{
         verb: "session-po-set",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{
           session_key: ctx.worker.session_key,
@@ -268,7 +268,7 @@ defmodule Tightbeam.Firehose.SessionRegistryA6Test do
         is_admin: true
       })
 
-    retired = Org.retire(ctx.db, ctx.worker.session_key, "user:flynn", 1_000)
+    retired = Org.retire(ctx.db, ctx.worker.session_key, "user:carla", 1_000)
     retirement = receive_notice()
     assert retirement["class"] == "session.retired"
     assert retirement["payload"] == StateResources.session(retired)
@@ -302,7 +302,7 @@ defmodule Tightbeam.Firehose.SessionRegistryA6Test do
       Hub.register(Hub, self(), %{
         mode: :subscribed,
         db: ctx.db,
-        user_id: "flynn",
+        user_id: "carla",
         is_admin: false
       })
 
@@ -349,7 +349,7 @@ defmodule Tightbeam.Firehose.SessionRegistryA6Test do
       Hub.register(Hub, self(), %{
         mode: :subscribed,
         db: ctx.db,
-        user_id: "flynn",
+        user_id: "carla",
         is_admin: false
       })
 
@@ -404,7 +404,7 @@ defmodule Tightbeam.Firehose.SessionRegistryA6Test do
         Projection.append(ctx.db, %{
           session_key: ctx.worker.session_key,
           role: "user",
-          sender: "user:flynn",
+          sender: "user:carla",
           content: content
         })
     end
@@ -506,8 +506,8 @@ defmodule Tightbeam.Firehose.SessionRegistryA6Test do
       kind: Keyword.get(opts, :kind, "custom"),
       is_built_in: Keyword.get(opts, :kind) == "main",
       adopted: true,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       spawned_by: Keyword.get(opts, :spawned_by),
       archetype: "default",
       host: "testhost",

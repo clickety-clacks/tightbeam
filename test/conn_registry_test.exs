@@ -62,8 +62,8 @@ defmodule Tightbeam.ConnRegistryTest do
   } do
     {:ok, _, _} =
       ConnRegistry.register(reg, %{
-        pid: :flynn,
-        user_id: "flynn",
+        pid: :carla,
+        user_id: "carla",
         device_id: "d1",
         is_admin: true,
         subscriptions: MapSet.new(["chat"])
@@ -71,22 +71,22 @@ defmodule Tightbeam.ConnRegistryTest do
 
     {:ok, _, _} =
       ConnRegistry.register(reg, %{
-        pid: :mike,
-        user_id: "mike",
+        pid: :nora,
+        user_id: "nora",
         device_id: "d2",
         is_admin: false,
         subscriptions: MapSet.new(["chat"])
       })
 
-    :ok = ConnRegistry.broadcast(reg, "mike", %{t: "typing"}, d)
-    # mike (owner) gets it; flynn (admin) gets NOTHING — not one byte of
+    :ok = ConnRegistry.broadcast(reg, "nora", %{t: "typing"}, d)
+    # nora (owner) gets it; carla (admin) gets NOTHING — not one byte of
     # another user's content reaches an admin device.
-    assert_received {:sent, :mike, %{t: "typing"}}
-    refute_received {:sent, :flynn, _}
+    assert_received {:sent, :nora, %{t: "typing"}}
+    refute_received {:sent, :carla, _}
 
-    :ok = ConnRegistry.publish_message(reg, "k1", "mike", 1, %{t: "message"}, d)
-    assert_received {:sent, :mike, %{t: "message"}}
-    refute_received {:sent, :flynn, _}
+    :ok = ConnRegistry.publish_message(reg, "k1", "nora", 1, %{t: "message"}, d)
+    assert_received {:sent, :nora, %{t: "message"}}
+    refute_received {:sent, :carla, _}
   end
 
   test "publish_message delivers unconditionally — no filter, no watermark", %{

@@ -13,38 +13,14 @@ defmodule Tightbeam.CredentialsTest do
   end
 
   defp credential_runner(opts) do
-    home =
-      Tightbeam.Homes.home_path(
-        Keyword.fetch!(opts, :base_dir),
-        Keyword.fetch!(opts, :machine),
-        :claude
-      )
-
-    warm = ["env", "CLAUDE_CONFIG_DIR=#{home}", "claude", "-p", "ok", "--model", "sonnet"]
-
-    remote_warm =
-      ["ssh" | Tightbeam.Harness.Support.ssh_opts()] ++
-        [
-          Keyword.get(opts, :ssh),
-          Enum.map_join(warm, " ", &Tightbeam.Harness.Support.shell_quote/1)
-        ]
-
-    owner = self()
     delegate = Keyword.get(opts, :sh)
 
     fn argv ->
-      cond do
-        argv == warm or (Keyword.get(opts, :ssh) != nil and argv == remote_warm) ->
-          send(owner, {:synthetic_credential_warm, home})
-          {"", 0}
+      refute Enum.any?(argv, &String.contains?(&1, "CLAUDE_CONFIG_DIR")),
+             "credential onboarding must not run a Claude warm prompt"
 
-        true ->
-          refute Enum.any?(argv, &String.contains?(&1, "CLAUDE_CONFIG_DIR")),
-                 "unexpected vendor warm command must not reach the fixture shell"
-
-          assert is_function(delegate, 1), "unexpected command without a synthetic runner"
-          delegate.(argv)
-      end
+      assert is_function(delegate, 1), "unexpected command without a synthetic runner"
+      delegate.(argv)
     end
   end
 
@@ -71,7 +47,7 @@ defmodule Tightbeam.CredentialsTest do
     Application.put_env(:tightbeam, :provider_accounts_enabled, true)
     db = start_supervised!({DB, path: ":memory:", name: :native_opt_out_db})
     :ok = Schema.ensure_all(db)
-    host = "fixture-host"
+    host = Tightbeam.Placement.local_host_name()
     status = start_supervised!({Agent, fn -> {"", 1} end})
 
     server =
@@ -96,7 +72,11 @@ defmodule Tightbeam.CredentialsTest do
        }), 0}
     end)
 
-    assert :ok = Credentials.finish_native_claude_onboard(%{}, lease, server)
+    assert :ok = Credentials.finish_native_claude_onboard(
+               %{db: db, base_dir: base, provider_accounts_enabled: true},
+               lease,
+               server
+             )
     assert ProviderAccounts.committed_claude_home(db, host, "shared") == %{epoch: lease, path: home}
 
     legacy = Path.join([Homes.home_path(base, host, :claude), ".tightbeam", "credential.json"])
@@ -113,39 +93,559 @@ defmodule Tightbeam.CredentialsTest do
     refute File.exists?(legacy)
   end
 
+  test "credential redaction includes each account home but keeps metadata paths distinct", %{
+    base: base
+  } do
+    host = "fixture-host"
+    slot = "acct_" <> Tightbeam.Id.uuid4()
+    shared = Credentials.credential_path(base, host, :openai)
+    additional = Credentials.credential_path(base, host, :openai, slot)
+    other_provider = Credentials.credential_path(base, host, :anthropic, slot)
+
+    for path <- [shared, additional, other_provider] do
+      File.mkdir_p!(Path.dirname(path))
+      File.write!(path, "synthetic")
+    end
+
+    assert Credentials.credential_path(base, host, :openai, "shared") == shared
+
+    assert Credentials.metadata_path(base, host, :openai, slot) ==
+             Path.join([Path.dirname(additional), ".tightbeam", "credential.json"])
+
+    assert MapSet.new(Credentials.credential_secret_paths(base)) ==
+             MapSet.new([shared, additional, other_provider])
+  end
+
+  test "native Claude preparation isolates a new home and cancellation preserves the old login",
+       %{base: base} do
+    host = "fixture-host"
+    server =
+      start_supervised!(
+        {Credentials, name: :native_claude_fixture, machine: host, base_dir: base}
+      )
+    canonical = Tightbeam.Homes.home_path(base, host, :claude)
+    old_path = Credentials.credential_path(base, host, :anthropic)
+    File.mkdir_p!(canonical)
+    File.write!(old_path, "prior synthetic login")
+
+    assert {:ok, path, lease, "/fixture/claude"} =
+             Credentials.begin_native_claude_onboard(server, "/fixture/claude")
+    assert path == Tightbeam.Homes.claude_epoch_home(canonical, lease)
+    assert File.read_link!(Path.join(path, "projects")) == Path.join(canonical, "projects")
+    assert File.ls!(path) == ["projects"]
+    assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o700
+
+    prepared_credential = Path.join(path, ".credentials.json")
+    File.write!(prepared_credential, "pending synthetic login")
+    assert prepared_credential in Credentials.credential_secret_paths(base)
+
+    assert {:error, :native_login_finish_required} =
+             Credentials.finish_onboard(:anthropic, :subscription, lease, server)
+
+    assert :ok = Credentials.cancel_onboard(:anthropic, lease, nil, server, :native_cli)
+    refute File.exists?(path)
+    assert File.read!(old_path) == "prior synthetic login"
+    assert File.dir?(Path.join(canonical, "projects"))
+  end
+
+  test "a native shared login commits without a file and a failed re-sign keeps its home",
+       %{base: base} do
+    alias Tightbeam.Homes
+    host = "fixture-host"
+    status = start_supervised!({Agent, fn -> {"", 1} end})
+
+    server =
+      start_supervised!(
+        {Credentials,
+         name: :native_claude_finish_fixture,
+         machine: host,
+         base_dir: base,
+         sh: fn argv ->
+           assert Enum.any?(argv, &String.contains?(&1, "'auth' 'status' '--json'"))
+           Agent.get(status, & &1)
+         end}
+      )
+
+    canonical = Homes.home_path(base, host, :claude)
+    metadata = Credentials.metadata_path(base, host, :anthropic, "shared")
+
+    assert {:ok, first, lease, "/fixture/claude"} =
+             Credentials.begin_native_claude_onboard(server, "/fixture/claude")
+    assert {:error, :native_claude_login_not_ready} =
+             Credentials.finish_native_claude_onboard(%{}, lease, server)
+
+    refute File.exists?(metadata)
+
+    ready = fn path ->
+      {JSON.encode!(%{
+         "loggedIn" => true,
+         "authMethod" => "claude.ai",
+         "apiProvider" => "firstParty",
+         "configDirectory" => path
+       }), 0}
+    end
+
+    Agent.update(status, fn _ -> ready.(first) end)
+    assert :ok = Credentials.finish_native_claude_onboard(%{}, lease, server)
+    assert File.dir?(first)
+    refute File.exists?(Path.join(first, ".credentials.json"))
+    assert Credentials.kind(:anthropic, server) == :subscription
+    assert Credentials.status(:anthropic, server) == :onboarded
+
+    committed = File.read!(metadata)
+    assert %{"nativeHome" => %{"epoch" => ^lease, "path" => ^first}} = JSON.decode!(committed)
+
+    assert {:ok, second, second_lease, "/fixture/claude"} =
+             Credentials.begin_native_claude_onboard(server, "/fixture/claude")
+    assert second != first
+    assert Homes.claude_epoch_home(canonical, second_lease) == second
+
+    assert {:error, :native_claude_login_not_ready} =
+             Credentials.finish_native_claude_onboard(%{}, second_lease, server)
+
+    assert {:error, :onboarding_lease_superseded} =
+             Credentials.cancel_onboard(:anthropic, second_lease, server)
+
+    assert :ok =
+             Credentials.cancel_onboard(:anthropic, second_lease, nil, server, :native_cli)
+
+    assert File.read!(metadata) == committed
+    assert File.dir?(first)
+    refute File.exists?(second)
+  end
+
+  test "native managed finish publishes the leased path without moving it", %{base: base} do
+    alias Tightbeam.{DB, Placement, ProviderAccounts, Schema}
+
+    db = start_supervised!({DB, path: ":memory:", name: :native_claude_account_db})
+    :ok = Schema.ensure_all(db, provider_accounts_enabled: true)
+    host = Placement.local_host_name()
+    config = %{db: db, base_dir: base, provider_accounts_enabled: true}
+    status = start_supervised!({Agent, fn -> nil end})
+
+    server =
+      start_supervised!(
+        {Credentials,
+         name: :native_claude_account_fixture,
+         machine: host,
+         base_dir: base,
+         provider_accounts_db: db,
+         sh: fn _argv -> Agent.get(status, & &1) end}
+      )
+
+    {:ok, %{"id" => id, "slot" => slot} = account} =
+      ProviderAccounts.onboarding_target(db, host, "anthropic", "claude", "new", "Native")
+
+    assert {:ok, home, lease, "/fixture/claude"} =
+             Credentials.begin_account_onboard(
+               :anthropic,
+               account,
+               server,
+               {:native_cli, "/fixture/claude"}
+             )
+
+    assert ProviderAccounts.committed_claude_home(db, host, slot) == nil
+
+    Agent.update(status, fn _ ->
+      {JSON.encode!(%{
+         "loggedIn" => true,
+         "authMethod" => "claude.ai",
+         "apiProvider" => "firstParty",
+         "configDirectory" => home,
+         "email" => nil,
+         "orgId" => nil
+       }), 0}
+    end)
+
+    assert {:error, :onboarding_lease_superseded} =
+             Credentials.finish_account_onboard(:anthropic, id, lease, config, server)
+
+    assert {:ok, %{identity_unverified: true}} =
+             Credentials.finish_account_onboard(
+               :anthropic,
+               id,
+               lease,
+               config,
+               server,
+               :native_cli
+             )
+
+    assert ProviderAccounts.committed_claude_home(db, host, slot) == %{epoch: lease, path: home}
+    assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, id)
+    assert File.dir?(home)
+    refute File.exists?(Path.join(home, ".credentials.json"))
+    assert {:error, :native_claude_logout_required} =
+             Credentials.remove_account(config, id, true)
+
+    assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, id)
+    assert File.dir?(home)
+    assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM account_writer_leases")
+  end
+
+  test "account staging is bound to its selected slot and cannot consume a legacy lease", %{
+    base: base
+  } do
+    host = "fixture-host"
+
+    server =
+      start_supervised!(
+        {Credentials, name: :account_stage_fixture, machine: host, base_dir: base}
+      )
+
+    account = fn ->
+      id = "acct_" <> Tightbeam.Id.uuid4()
+
+      %{
+        "id" => id,
+        "host" => host,
+        "provider" => "openai",
+        "kind" => "subscription",
+        "slot" => id
+      }
+    end
+
+    first = account.()
+    second = account.()
+    first_id = first["id"]
+    second_id = second["id"]
+    assert {:ok, shared_path, shared_lease} = Credentials.begin_onboard(:openai, server)
+
+    assert {:ok, first_path, first_lease} =
+             Credentials.begin_account_onboard(:openai, first, server)
+
+    assert {:ok, second_path, second_lease} =
+             Credentials.begin_account_onboard(:openai, second, server)
+
+    assert length(Enum.uniq([shared_path, first_path, second_path])) == 3
+
+    assert {:error, :onboarding_lease_superseded} =
+             Credentials.account_onboarding_stage(:openai, second_id, first_lease, server)
+
+    assert {:error, :onboarding_lease_superseded} =
+             Credentials.cancel_account_onboard(:openai, first_id, shared_lease, server)
+
+    assert {:ok, %{path: ^second_path, slot: ^second_id}} =
+             Credentials.account_onboarding_stage(:openai, second_id, second_lease, server)
+
+    assert :ok = Credentials.cancel_account_onboard(:openai, first_id, first_lease, server)
+    refute File.exists?(first_path)
+    assert File.dir?(shared_path)
+    assert File.dir?(second_path)
+    assert :ok = Credentials.cancel_account_onboard(:openai, second_id, second_lease, server)
+    assert :ok = Credentials.cancel_onboard(:openai, shared_lease, server)
+  end
+
+  test "account finish holds its slot through publication and refuses a changed identity", %{
+    base: base
+  } do
+    alias Tightbeam.{AccountWriter, DB, Placement, ProviderAccounts, Schema}
+
+    db = start_supervised!({DB, path: ":memory:", name: :account_finish_fixture})
+    assert :ok = Schema.ensure_all(db)
+    assert :ok = ProviderAccounts.ensure_schema(db)
+    assert :ok = Tightbeam.AccountWriter.ensure_schema(db)
+    host = Placement.local_host_name()
+
+    assert {:ok, account} =
+             ProviderAccounts.onboarding_target(db, host, "openai", "codex", "new", "Second")
+
+    id = account["id"]
+    key = "codex:#{id}@#{host}"
+    parent = self()
+    identity_key = start_supervised!({Agent, fn -> "fixture-key" end})
+
+    assert :ok =
+             DB.execute(db, """
+             CREATE TRIGGER fixture_signed_in_requires_writer
+             BEFORE UPDATE OF loginState ON provider_accounts
+             WHEN NEW.loginState='signed_in' AND NOT EXISTS (
+               SELECT 1 FROM account_writer_replacements replacement
+               JOIN account_writer_leases lease ON lease.leaseId=replacement.leaseId
+               WHERE lease.adapterKey=NEW.harness || ':' || NEW.slot || '@' || NEW.host
+             )
+             BEGIN SELECT RAISE(ABORT, 'signed in outside replacement lease'); END;
+             """)
+
+    sh = fn
+      ["sh", "-c", script] ->
+        assert script =~ "account-identity"
+
+        {JSON.encode!(%{
+           "stagedSha256" => "fixture-digest",
+           "identityKey" => Agent.get(identity_key, & &1),
+           "identityReason" => nil
+         }), 0}
+
+      [
+        _helper,
+        "harness-exec",
+        _identity,
+        lease,
+        "--writer-lock",
+        _lock,
+        "--writer-receipt",
+        receipt,
+        "--",
+        _native,
+        "account-promote",
+        "openai",
+        source,
+        destination,
+        "fixture-digest"
+      ] ->
+        assert AccountWriter.replacing?(db, key)
+        refute AccountWriter.replacing?(db, "codex:shared@#{host}")
+        File.cp!(source, destination)
+        File.mkdir_p!(Path.dirname(receipt))
+        File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
+        send(parent, {:promoted, destination})
+        {"", 0}
+
+      [
+        _helper,
+        "harness-exec",
+        _identity,
+        lease,
+        "--writer-lock",
+        _lock,
+        "--writer-receipt",
+        receipt,
+        "--",
+        "/bin/rm",
+        "-f",
+        "--",
+        destination
+      ] ->
+        assert {:ok, {:error, :credential_writer_active}} = AccountWriter.reserve(db, key)
+        File.rm!(destination)
+        File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
+        send(parent, {:deleted, destination})
+        {"", 0}
+
+      ["cat", receipt] ->
+        case File.read(receipt) do
+          {:ok, bytes} -> {bytes, 0}
+          {:error, :enoent} -> {"", 1}
+        end
+    end
+
+    server =
+      start_supervised!(
+        {Credentials,
+         name: :finish_account_fixture, machine: host, base_dir: base, provider_accounts_db: db}
+      )
+
+    assert {:ok, staging, lease} = Credentials.begin_account_onboard(:openai, account, server)
+    File.write!(Path.join(staging, "auth.json"), "synthetic")
+
+    config = %{
+      base_dir: base,
+      db: db,
+      sh: sh,
+      capacity_account_changed: fn ^id, event ->
+        assert {:ok, []} =
+                 DB.query(db, "SELECT 1 FROM account_writer_leases WHERE adapterKey=?1", [key])
+
+        row = ProviderAccounts.get(db, id)
+        assert row["loginState"] == if(event == :removed, do: "removed", else: "signed_in")
+        send(parent, {:capacity_changed, id, event})
+        :ok
+      end
+    }
+
+    assert {:ok, %{identity_unverified: false}} =
+             Credentials.finish_account_onboard(:openai, id, lease, config, server)
+
+    destination = Credentials.credential_path(base, host, :openai, id)
+    assert_receive {:promoted, ^destination}
+    assert_receive {:capacity_changed, ^id, :signed_in}
+    assert File.read!(destination) == "synthetic"
+    refute File.exists?(Credentials.credential_path(base, host, :openai))
+
+    assert %{"identityKey" => "fixture-key", "loginState" => "signed_in", "enabled" => true} =
+             ProviderAccounts.get(db, id)
+
+    refute AccountWriter.replacing?(db, key)
+
+    assert {:error, :onboarding_lease_superseded} =
+             Credentials.finish_account_onboard(:openai, id, lease, config, server)
+
+    assert {:ok, staging, lease} = Credentials.begin_account_onboard(:openai, account, server)
+    File.write!(Path.join(staging, "auth.json"), "re-signed synthetic credential")
+    assert {:ok, _} = Credentials.finish_account_onboard(:openai, id, lease, config, server)
+    assert_receive {:promoted, ^destination}
+    assert_receive {:capacity_changed, ^id, :resigned_same_identity}
+
+    Agent.update(identity_key, fn _ -> nil end)
+    assert {:ok, staging, lease} = Credentials.begin_account_onboard(:openai, account, server)
+    File.write!(Path.join(staging, "auth.json"), "re-signed synthetic credential")
+
+    assert {:ok, %{identity_unverified: true}} =
+             Credentials.finish_account_onboard(:openai, id, lease, config, server)
+
+    assert_receive {:promoted, ^destination}
+    assert_receive {:capacity_changed, ^id, :signed_in}
+
+    assert {:ok, staging, lease} = Credentials.begin_account_onboard(:openai, account, server)
+    File.write!(Path.join(staging, "auth.json"), "different synthetic credential")
+    Agent.update(identity_key, fn _ -> "different-key" end)
+
+    assert {:error, :account_identity_changed} =
+             Credentials.finish_account_onboard(:openai, id, lease, config, server)
+
+    refute_receive {:promoted, _}
+    refute_received {:capacity_changed, _, _}
+    refute AccountWriter.replacing?(db, key)
+    assert File.read!(destination) == "re-signed synthetic credential"
+
+    assert %{"identityKey" => "fixture-key", "loginState" => "signed_in"} =
+             ProviderAccounts.get(db, id)
+
+    shared = Credentials.credential_path(base, host, :openai)
+    File.write!(shared, "synthetic shared")
+
+    assert {:ok, :ok} = Credentials.remove_account(config, id, false)
+    assert_receive {:capacity_changed, ^id, :removed}
+    assert File.read!(destination) == "re-signed synthetic credential"
+
+    assert {:ok, :ok} = Credentials.remove_account(config, id, true)
+    assert_receive {:deleted, ^destination}
+    assert_receive {:capacity_changed, ^id, :removed}
+    refute File.exists?(destination)
+    assert File.read!(shared) == "synthetic shared"
+  end
+
+  test "implicit sign-in changes credential kind under the shared slot writer lease", %{
+    base: base
+  } do
+    alias Tightbeam.{AccountWriter, DB, Placement, ProviderAccounts, Schema}
+
+    db = start_supervised!({DB, path: ":memory:", name: :implicit_shared_writer})
+    assert :ok = Schema.ensure_all(db, provider_accounts_enabled: true)
+    host = Placement.local_host_name()
+
+    assert {:ok, :ok} =
+             ProviderAccounts.record_existing_shared(
+               db,
+               host,
+               :openai,
+               :codex,
+               :subscription,
+               "signed_in",
+               "ok",
+               1
+             )
+
+    id = ProviderAccounts.shared_id(db, :codex, host)
+    key = "codex:shared@#{host}"
+    destination = Credentials.credential_path(base, host, :openai)
+    File.mkdir_p!(Path.dirname(destination))
+    File.write!(destination, "synthetic old")
+    owner = self()
+
+    sh = fn
+      ["sh", "-c", script] ->
+        assert script =~ "account-identity"
+
+        identity =
+          if script =~ "--api-key",
+            do: %{"identityKey" => nil, "identityReason" => "not_exposed_by_provider"},
+            else: %{"identityKey" => "fixture-key", "identityReason" => nil}
+
+        {JSON.encode!(Map.put(identity, "stagedSha256", "fixture-digest")), 0}
+
+      [
+        _,
+        "harness-exec",
+        _,
+        lease,
+        "--writer-lock",
+        _,
+        "--writer-receipt",
+        receipt,
+        "--",
+        _,
+        "account-promote",
+        "openai",
+        source,
+        ^destination,
+        "fixture-digest" | kind_args
+      ] ->
+        assert AccountWriter.replacing?(db, key)
+        assert %{"loginState" => "unknown"} = ProviderAccounts.get(db, id)
+        assert kind_args in [[], ["--api-key"]]
+        File.cp!(source, destination)
+        File.mkdir_p!(Path.dirname(receipt))
+        File.write!(receipt, "tightbeam-account-writer-v1\t#{lease}\t0\n")
+        send(owner, :promoted_shared)
+        {"", 0}
+
+      ["cat", receipt] ->
+        case File.read(receipt) do
+          {:ok, bytes} -> {bytes, 0}
+          {:error, :enoent} -> {"absent", 1}
+        end
+    end
+
+    config = %{base_dir: base, db: db, sh: sh}
+
+    server =
+      start_supervised!(
+        {Credentials,
+         name: :implicit_shared_writer_credentials,
+         machine: host,
+         base_dir: base,
+         provider_accounts_db: db,
+         account_writer_config: config,
+         on_credential_present: fn provider ->
+           send(owner, {:present, provider})
+           :ok
+         end}
+      )
+
+    assert {:ok, {:ok, writer}} = AccountWriter.reserve(db, key)
+    assert {:ok, stage, lease} = Credentials.begin_onboard(:openai, server)
+    File.write!(Path.join(stage, "auth.json"), "synthetic retired attempt")
+
+    assert {:error, :credential_writer_active} =
+             Credentials.finish_onboard(:openai, :api_key, lease, server)
+
+    assert File.read!(destination) == "synthetic old"
+    refute_received :promoted_shared
+    assert {:ok, true} = AccountWriter.settle(db, key, writer)
+
+    for {kind, identity} <- [api_key: nil, subscription: "fixture-key"] do
+      bytes = "synthetic #{kind}"
+      assert {:ok, stage, lease} = Credentials.begin_onboard(:openai, server)
+      File.write!(Path.join(stage, "auth.json"), bytes)
+      assert :ok = Credentials.finish_onboard(:openai, kind, lease, server)
+      assert_receive :promoted_shared
+      assert_receive {:present, :openai}
+      assert File.read!(destination) == bytes
+
+      assert %{"kind" => kind_name, "onboarded" => true} =
+               Credentials.metadata_path(base, host, :openai, "shared")
+               |> File.read!()
+               |> JSON.decode!()
+
+      assert kind_name == to_string(kind)
+
+      assert %{
+               "id" => ^id,
+               "slot" => "shared",
+               "kind" => ^kind_name,
+               "identityKey" => ^identity,
+               "loginState" => "signed_in"
+             } =
+               ProviderAccounts.for_slot(db, host, :codex, "shared")
+
+      refute AccountWriter.replacing?(db, key)
+    end
+  end
+
   test "Cursor onboarding commands require the API-key ceremony" do
     assert Credentials.onboard_command(:cursor) ==
              "tightbeam onboard cursor --api-key"
-  end
-
-  test "credential fixture isolates exact local and remote warm commands", ctx do
-    owner = self()
-
-    delegate = fn argv ->
-      send(owner, {:delegated, argv})
-      {"fixture", 0}
-    end
-
-    for ssh <- [nil, "worker"] do
-      runner = credential_runner(base_dir: ctx.base, machine: "worker", ssh: ssh, sh: delegate)
-      home = Tightbeam.Homes.home_path(ctx.base, "worker", :claude)
-      target = %{host_config: %{ssh: ssh}, sh: runner}
-      assert :ok = Tightbeam.Harness.Claude.warm_home(target, home)
-      assert_receive {:synthetic_credential_warm, ^home}
-      refute_receive {:delegated, _}
-      assert {"fixture", 0} = runner.(["fixture-filesystem-operation"])
-      assert_receive {:delegated, ["fixture-filesystem-operation"]}
-
-      assert_raise ExUnit.AssertionError, fn ->
-        runner.(["env", "CLAUDE_CONFIG_DIR=#{home}", "claude", "-p", "unexpected"])
-      end
-
-      assert_raise ExUnit.AssertionError, fn ->
-        runner.(["ssh", "worker", "env CLAUDE_CONFIG_DIR=#{home} claude -p unexpected"])
-      end
-
-      refute_receive {:delegated, _}
-    end
   end
 
   test "onboard_command names a CLI-valid recovery for every provider" do
@@ -1097,7 +1597,7 @@ defmodule Tightbeam.CredentialsTest do
     assert Credentials.status(:openai, server) == :onboarded
   end
 
-  test "an established Claude subscription terminalizes a provider-confirmed auth failure", ctx do
+  test "an ambiguous Claude subscription status leaves the established login alone", ctx do
     owner = self()
 
     park_receiver =
@@ -1114,7 +1614,7 @@ defmodule Tightbeam.CredentialsTest do
         name: nil,
         base_dir: ctx.base,
         machine: "lab1",
-        sh: fn _ -> {JSON.encode!(%{status: 401}), 0} end,
+        sh: fn _ -> flunk("subscription status must not fetch liveness") end,
         park_edge: Tightbeam.CommandEdge.request_to(park_receiver)
       )
 
@@ -1138,15 +1638,15 @@ defmodule Tightbeam.CredentialsTest do
       ~s({"claudeAiOauth":{"accessToken":"established-access","refreshToken":"fixture"}})
     )
 
-    assert :ok =
+    assert {:error, {:auth_status_unconfirmed, :subscription_auth_confirmed_by_turn}} =
              Credentials.mark_terminal(
                :anthropic,
                %{"authStatus" => %{"kind" => "none"}},
                server
              )
 
-    assert_receive :claude_credential_parked
-    assert Credentials.status(:anthropic, server) == {:needs_onboarding, :revoked}
+    refute_received :claude_credential_parked
+    assert Credentials.status(:anthropic, server) == :onboarded
   end
 
   test "Claude no-subscription is a stable unsupported status", ctx do
@@ -1586,7 +2086,7 @@ defmodule Tightbeam.CredentialsTest do
 
       # The operator's credential stays where they put it: the substrate holds no
       # opinion about a vendor login, and reverting one silently resumes spend on
-      # an account the operator believes is disconnected (Mike, 2026-08-14).
+      # an account the operator believes is disconnected (the operator, 2026-08-14).
       assert File.read!(Path.join([ctx.base, "homes", "lab1", "codex", "auth.json"])) ==
                ~S({"token":"candidate"})
 
@@ -2327,7 +2827,6 @@ defmodule Tightbeam.CredentialsTest do
     assert File.read!(entry) == @healthy_vendor_record
     assert File.lstat!(entry).type == :regular
     refute File.exists?(Path.join(base, "auth"))
-    refute_receive {:synthetic_credential_warm, _}
   end
 
   defp start_supervised_credentials(opts) do
@@ -2344,8 +2843,6 @@ defmodule Tightbeam.CredentialsTest do
     assert {:ok, staging, lease_id} = Credentials.begin_onboard(:anthropic, server)
     File.write!(Path.join(staging, ".credentials.json"), bytes)
     assert :ok = Credentials.finish_onboard(:anthropic, kind, lease_id, server)
-    home = Tightbeam.Homes.home_path(base, "lab1", :claude)
-    assert_receive {:synthetic_credential_warm, ^home}
     entry = Credentials.credential_path(base, "lab1", :anthropic)
     assert File.read!(entry) == String.trim(bytes) <> "\n"
     assert File.lstat!(entry).type == :regular

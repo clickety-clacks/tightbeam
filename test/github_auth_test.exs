@@ -1,5 +1,5 @@
 defmodule Tightbeam.GithubAuthTest do
-  use ExUnit.Case, async: true
+  use Tightbeam.TestCase, async: false
 
   alias Tightbeam.GithubAuth
 
@@ -9,6 +9,73 @@ defmodule Tightbeam.GithubAuthTest do
 
   test "env pins GH_CONFIG_DIR unconditionally" do
     assert GithubAuth.env("/base") == [{"GH_CONFIG_DIR", "/base/auth/github/gh"}]
+  end
+
+  @tag :tmp_dir
+  test "protocol lookup keeps stdout separate from optional command stderr", ctx do
+    git = Path.join(ctx.tmp_dir, "git")
+    File.write!(git, "#!/bin/sh\nexit 0\n")
+    File.chmod!(git, 0o700)
+
+    for {status, protocol} <- [{0, "https"}, {1, nil}, {23, nil}] do
+      gh = Path.join(ctx.tmp_dir, "gh")
+
+      File.write!(gh, """
+      #!/bin/sh
+      case "$1" in
+        auth) exit 0 ;;
+        api) printf 'fixture-account'; exit 0 ;;
+        config)
+          printf '#{protocol || "private-protocol-stdout"}'
+          printf '%s\n' '/private-protocol-stderr ghp_private_fixture' >&2
+          exit #{status}
+          ;;
+      esac
+      """)
+
+      File.chmod!(gh, 0o700)
+
+      assert {output, 0} = probe_in_subprocess(ctx.tmp_dir)
+      result = inspect({"fixture-account", protocol}) <> "\n"
+
+      if status == 23 do
+        assert output =~ result
+        assert output =~ "GitHub protocol lookup failed (exit 23)"
+      else
+        assert output == result
+      end
+
+      refute output =~ "private-protocol-stdout"
+      refute output =~ "/private-protocol-stderr"
+      refute output =~ "ghp_private_fixture"
+      refute output =~ ctx.tmp_dir
+    end
+
+    File.rm!(git)
+    assert {output, 0} = probe_in_subprocess(ctx.tmp_dir)
+    assert output =~ "GitHub probe command failed (enoent)"
+    assert output =~ inspect({:error, :unknown, "GitHub readiness probe could not run"})
+    refute output =~ "private-remote"
+    refute output =~ ctx.tmp_dir
+  end
+
+  defp probe_in_subprocess(path) do
+    probe = """
+    [path] = System.argv()
+    System.put_env("PATH", path)
+    Process.flag(:trap_exit, false)
+
+    case Tightbeam.GithubAuth.probe(path, "github.com", "https://github.com/private-remote/repo") do
+      {:ok, result} -> IO.inspect({result.account, result.git_protocol})
+      error -> IO.inspect(error)
+    end
+    """
+
+    System.cmd(
+      System.find_executable("elixir"),
+      ["-pa", to_string(:code.lib_dir(:tightbeam, :ebin)), "-e", probe, "--", path],
+      stderr_to_stdout: true
+    )
   end
 
   test "hostname recognizes github.com remotes in every git URL form" do

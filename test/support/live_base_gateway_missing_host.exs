@@ -8,8 +8,8 @@ defmodule GuardMissingHost do
       Org.create(db, %{
         session_key: "k1",
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -26,7 +26,7 @@ defmodule GuardMissingHost do
       {:ok, _ref, nil} =
         ConnRegistry.register(Tightbeam.ConnRegistry, %{
           pid: self(),
-          user_id: "flynn",
+          user_id: "carla",
           device_id: "placement-refusal",
           is_admin: false,
           subscriptions: MapSet.new(["chat"])
@@ -47,14 +47,14 @@ defmodule GuardMissingHost do
         )
 
       try do
-        Org.set_host(db, "k1", "eurisko")
+        Org.set_host(db, "k1", "worker1")
 
         expected =
-          "host eurisko is not configured for claude; run tightbeam assimilate <ssh-dest> " <>
-            "--name eurisko"
+          "host worker1 is not configured for claude; run tightbeam assimilate <ssh-dest> " <>
+            "--name worker1"
 
         assert :appended =
-                 Gateway.deliver_prompt("k1", "user:flynn", "try vanished host",
+                 Gateway.deliver_prompt("k1", "user:carla", "try vanished host",
                    db: db,
                    conn_registry: Tightbeam.ConnRegistry,
                    lane_manager: manager,

@@ -17,7 +17,7 @@ defmodule Tightbeam.ModelCatalogTest do
 
   @fixtures Path.join(__DIR__, "fixtures/model_catalog")
   @host "testhost"
-  @claude_secret "sk-ant-oat01-NEVER-ON-A-COMMAND-LINE"
+  @claude_secret "sk-ant-api03-NEVER-ON-A-COMMAND-LINE"
   @codex_secret "ey-codex-access-NEVER-ON-A-COMMAND-LINE"
 
   setup do
@@ -355,41 +355,7 @@ defmodule Tightbeam.ModelCatalogTest do
     refute Enum.any?(claude ++ codex, &(&1.context != nil))
   end
 
-  test "Claude catalog reads without renewal while the account writer is busy", ctx do
-    db =
-      start_supervised!(
-        Supervisor.child_spec({Tightbeam.DB, path: ":memory:", name: :catalog_writer_fixture},
-          id: :catalog_writer_fixture
-        )
-      )
-
-    :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Tightbeam.AccountWriter.ensure_schema(db)
-    register_hosts(db, %{"remote" => %{ssh: "fixture-host", base_dir: ctx.base_dir}})
-    assert {:ok, {:ok, _}} = Tightbeam.AccountWriter.reserve(db, "claude:shared@remote")
-
-    sh = fn command ->
-      if Enum.any?(command, &String.contains?(&1, "catalog-probe")) do
-        assert Enum.any?(command, &String.contains?(&1, "catalog-probe --read-only anthropic"))
-        {"fixture refusal\n401", 0}
-      else
-        {"no writer receipt", 1}
-      end
-    end
-
-    config = %{db: db, base_dir: ctx.base_dir, sh: sh}
-
-    assert {:error, :credential_writer_busy} =
-             Tightbeam.Harness.Claude.fetch_catalog(%{
-               base_dir: ctx.base_dir,
-               host_name: "remote",
-               host_config: %{ssh: "fixture-host"},
-               credential_kind: :subscription,
-               options: %{sh: sh, account_writer_config: config}
-             })
-  end
-
-  test "an expired local subscription uses catalog-probe on the initial catalog derivation",
+  test "an expired Claude subscription has no API catalog and leaves other harnesses ready",
        ctx do
     credential_path =
       Path.join([ctx.base_dir, "homes", @host, "claude", ".credentials.json"])
@@ -402,34 +368,16 @@ defmodule Tightbeam.ModelCatalogTest do
     parent = self()
 
     sh = fn command ->
-      if claude_probe?(command) do
-        send(parent, {:claude_probe, command})
-
-        body =
-          if Enum.any?(command, &String.contains?(&1, "/v1/models?limit=100")) do
-            fixture_body("claude_models.jsonc")
-          else
-            fixture_body("claude_model_detail.jsonc")
-          end
-
-        catalog_reply(body)
-      else
-        catalog_reply(ctx.codex_json)
-      end
+      if claude_probe?(command), do: send(parent, :unexpected_claude_catalog_probe)
+      catalog_reply(ctx.codex_json)
     end
 
-    # ModelCatalog's initial derive is the startup catalog read. The expired fixture
-    # takes the local subscription through the same renewal command used remotely.
     catalog = start_catalog(ctx, claude_fetch: nil, sh: sh)
-    await_fresh(catalog, "claude")
+    expected = {[], {:unavailable, :subscription_catalog_unavailable}}
+    await(fn -> ModelCatalog.get(@host, "claude", catalog) == expected end)
     await_fresh(catalog, "codex")
 
-    assert_receive {:claude_probe, ["sh", "-c", script]}
-    assert script =~ "catalog-probe anthropic subscription"
-    assert script =~ credential_path
-    assert script =~ "https://api.anthropic.com/v1/models?limit=100"
-    refute script =~ "expired-fixture"
-    refute script =~ "refresh-fixture"
+    refute_received :unexpected_claude_catalog_probe
   end
 
   test "an unavailable credential status never becomes missing or a fresh catalog", ctx do
@@ -893,6 +841,54 @@ defmodule Tightbeam.ModelCatalogTest do
     assert get_in(entry.capabilities, ["thinking", "supported"])
   end
 
+  test "shipped Claude metadata agrees with the captured catalog and public Haiku specs", ctx do
+    previous = Application.fetch_env(:tightbeam, :known_models)
+    Application.put_env(:tightbeam, :known_models, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
+        :error -> Application.delete_env(:tightbeam, :known_models)
+      end
+    end)
+
+    start_supervised!({Tightbeam.KnownModels, base_dir: ctx.base_dir})
+    # The retained capture predates Haiku 5.5. Add a synthetic row using the
+    # documented context window and efforts, without claiming account evidence.
+    haiku = %{
+      "id" => "claude-haiku-5-5",
+      "display_name" => "Claude Haiku 5.5",
+      "max_input_tokens" => 1_000_000,
+      "capabilities" => %{
+        "effort" =>
+          Map.new(~w(low medium high xhigh max), &{&1, %{"supported" => true}})
+          |> Map.put("supported", true)
+      }
+    }
+
+    capture = fixture_json("claude_models.jsonc")
+    body = JSON.encode!(Map.update!(capture, "data", &[haiku | &1]))
+    catalog = start_catalog(ctx, claude_fetch: fn _, _ -> {:ok, body} end)
+    await_fresh(catalog, "claude")
+
+    shipped = Application.app_dir(:tightbeam, "priv/known-models-v1.json")
+    {:ok, %{"claude" => models}} = shipped |> File.read!() |> Tightbeam.KnownModels.decode()
+
+    for {id, metadata} <- models do
+      model = Model.parse_ref(id)
+      assert Tightbeam.KnownModels.lookup("claude", model) == metadata
+
+      case ModelCatalog.entry(@host, "claude", model, catalog) do
+        {%{max_input_tokens: tokens, efforts: efforts}, :fresh} ->
+          assert %{"max_input_tokens" => ^tokens, "efforts" => shipped_efforts} = metadata
+          assert MapSet.new(shipped_efforts) == MapSet.new(efforts)
+
+        {nil, :fresh} ->
+          assert %{"max_input_tokens" => nil, "efforts" => nil} = metadata
+      end
+    end
+  end
+
   test "claude preserves every provider capability without imposing a tier allowlist", ctx do
     claude_json =
       JSON.encode!(%{
@@ -1167,7 +1163,10 @@ defmodule Tightbeam.ModelCatalogTest do
     await(fn ->
       match?(
         {:error,
-         %Unroutable{cause: :no_catalog, health: [{"claude", {:unavailable, :missing_token}}]}},
+         %Unroutable{
+           cause: :no_catalog,
+           health: [{"claude", {:unavailable, :subscription_catalog_unavailable}}]
+         }},
         ModelCatalog.route(@host, "claude", Model.new("anything"), missing)
       )
     end)
@@ -1448,13 +1447,13 @@ defmodule Tightbeam.ModelCatalogTest do
   # copy under `homes/<host>/claude` is the rotated one the vendor actually
   # wrote, and only it authenticates -- proving the recovered catalog came
   # from a real harvest-and-retry, not a lucky second read of the same file.
-  test "the current home credential avoids a stale legacy credential without harvest or retry",
+  test "the current home API key avoids a stale legacy credential without harvest or retry",
        ctx do
-    stale_store = ~s({"claudeAiOauth":{"accessToken":"fixture-token-STALE"}})
+    stale_store = "sk-ant-api03-STALE"
     File.mkdir_p!(Path.join([ctx.base_dir, "auth", "claude"]))
     File.write!(Path.join([ctx.base_dir, "auth", "claude", ".credentials.json"]), stale_store)
 
-    rotated_home = ~s({"claudeAiOauth":{"accessToken":"fixture-token-ROTATED"}})
+    rotated_home = "sk-ant-api03-ROTATED"
     home = Path.join([ctx.base_dir, "homes", @host, "claude"])
     File.mkdir_p!(home)
     File.write!(Path.join(home, ".credentials.json"), rotated_home)
@@ -1463,12 +1462,12 @@ defmodule Tightbeam.ModelCatalogTest do
 
     claude_fetch = fn
       "/v1/models?limit=100", headers ->
-        if bearer(headers) == "fixture-token-ROTATED" do
+        if List.keyfind(headers, ~c"x-api-key", 0) == {~c"x-api-key", ~c"sk-ant-api03-ROTATED"} do
           {:ok, claude_json}
         else
           {:error,
            {:http_status, 401,
-            ~s({"type":"error","error":{"type":"authentication_error","message":"OAuth access token has been revoked."}})}}
+            ~s({"type":"error","error":{"type":"authentication_error","message":"API key is invalid."}})}}
         end
 
       "/v1/models/claude-haiku-4-5-20251001", _headers ->
@@ -1477,7 +1476,9 @@ defmodule Tightbeam.ModelCatalogTest do
 
     log =
       capture_log(fn ->
-        catalog = start_catalog(ctx, claude_fetch: claude_fetch)
+        catalog =
+          start_catalog(ctx, claude_fetch: claude_fetch, credential_kind: fn _ -> :api_key end)
+
         await_fresh(catalog, "claude")
 
         assert {[_ | _], :fresh} = ModelCatalog.get(@host, "claude", catalog)
@@ -1583,12 +1584,7 @@ defmodule Tightbeam.ModelCatalogTest do
     assert Tightbeam.TerminalCredentialFailure.open?(ctx.db, @host, "claude")
   end
 
-  # The harvest reads the LOCAL filesystem, so the `ssh: nil` guard scopes it to
-  # a local probe: a remote host's credential lives on that host, and a 401 from
-  # its probe must fall through untouched rather than sweep this box's homes.
-  # Same rotation, same 401 body -- but the owning host is remote, so the store
-  # is left exactly as stale as it was.
-  test "a subscription 401 on a remote host is never harvested against the local store", ctx do
+  test "a remote Claude subscription leaves its login and legacy store untouched", ctx do
     remote_base = Path.join(ctx.base_dir, "remote-root")
     store = Path.join([remote_base, "auth", "claude", ".credentials.json"])
     File.mkdir_p!(Path.dirname(store))
@@ -1597,11 +1593,9 @@ defmodule Tightbeam.ModelCatalogTest do
 
     home = Path.join([remote_base, "homes", "sat", "claude"])
     File.mkdir_p!(home)
-
-    File.write!(
-      Path.join(home, ".credentials.json"),
-      ~s({"claudeAiOauth":{"accessToken":"fixture-token-ROTATED"}})
-    )
+    credential_path = Path.join(home, ".credentials.json")
+    credential = ~s({"claudeAiOauth":{"accessToken":"fixture-token-ROTATED"}})
+    File.write!(credential_path, credential)
 
     {:ok, _entry} =
       Placement.register_host(ctx.db, "sat", %{
@@ -1610,31 +1604,21 @@ defmodule Tightbeam.ModelCatalogTest do
         cli_bin: nil
       })
 
-    revoked =
-      ~s({"type":"error","error":{"type":"authentication_error","message":"OAuth access token has been revoked."}})
+    owner = self()
 
     sh = fn command ->
-      if claude_probe?(command),
-        do: catalog_reply(revoked, 401),
-        else: catalog_reply(JSON.encode!(%{models: []}))
+      if claude_probe?(command), do: send(owner, :unexpected_subscription_probe)
+      catalog_reply(JSON.encode!(%{models: []}))
     end
 
-    catalog = start_catalog(ctx, sh: sh)
+    catalog = start_catalog(ctx, sh: sh, claude_fetch: nil)
+    expected = {[], {:unavailable, :subscription_catalog_unavailable}}
+    await(fn -> ModelCatalog.get("sat", "claude", catalog) == expected end)
 
-    await(fn ->
-      match?(
-        {[], {:unavailable, {:terminal_credential_failure, _incident_id}}},
-        ModelCatalog.get("sat", "claude", catalog)
-      )
-    end)
-
+    refute_received :unexpected_subscription_probe
     assert File.read!(store) == stale_store
-    assert Tightbeam.TerminalCredentialFailure.open?(ctx.db, "sat", "claude")
-  end
-
-  defp bearer(headers) do
-    {~c"authorization", raw} = List.keyfind(headers, ~c"authorization", 0)
-    to_string(raw) |> String.replace_prefix("Bearer ", "")
+    assert File.read!(credential_path) == credential
+    refute Tightbeam.TerminalCredentialFailure.open?(ctx.db, "sat", "claude")
   end
 
   test "missing Credentials server fails catalog refresh closed", ctx do
@@ -2080,7 +2064,7 @@ defmodule Tightbeam.ModelCatalogTest do
 
       File.write!(
         Path.join([satellite_base, "homes", "satellite", "claude", ".credentials.json"]),
-        ~s({"claudeAiOauth":{"accessToken":"#{@claude_secret}"}})
+        @claude_secret
       )
 
       File.write!(
@@ -2122,7 +2106,15 @@ defmodule Tightbeam.ModelCatalogTest do
         end
       end
 
-      catalog = start_catalog(ctx, sh: sh)
+      catalog =
+        start_catalog(ctx,
+          sh: sh,
+          credential_kind: fn
+            :anthropic, "satellite" -> :api_key
+            _provider, _host -> :subscription
+          end
+        )
+
       await_fresh(catalog, "claude", "satellite")
       await_fresh(catalog, "claude")
 
@@ -2134,30 +2126,15 @@ defmodule Tightbeam.ModelCatalogTest do
       {local, :fresh} = ModelCatalog.get(@host, "claude", catalog)
       refute Enum.any?(local, &(&1.family == "satellite-only"))
 
-      # The eurisko method: the credential is read by the shell ON the owning
-      # host, so no byte of it is in the argv, and each script says so literally.
-      # The shell variable is `credential`, not `token`: this file holds whichever
-      # KIND the host was onboarded on.
       claude = probe_command!(:claude)
       claude_line = Enum.join(claude, " ")
       refute claude_line =~ @claude_secret
 
-      # A subscription credential is Claude Code's OAuth record, so the far host PARSES it
-      # rather than cat-ing it -- but the property this test exists for is unchanged and
-      # asserted above: the secret is captured into a shell variable on the owning host and
-      # never appears in any argv. `python3` is handed the PATH, not the token.
-      # The far host's own tightbeam binary reads the credential -- it is already installed
-      # there and already exec'd for `harness-group`. What this replaced was a `python3`
-      # one-liner parsing the vendor's JSON, which added a runtime dependency to every
-      # satellite and was a THIRD copy of an extraction that already existed twice.
-      #
-      # The property this test exists for is stronger now, not weaker: the secret never
-      # enters a shell variable at all. Only the PATH is on the command line, asserted here
-      # and by the `refute` above.
+      # Only the API-key file path crosses SSH. The satellite constructs the header.
       credential_file =
         Path.join([ctx.satellite_base, "homes", "satellite", "claude", ".credentials.json"])
 
-      assert claude_line =~ "catalog-probe anthropic subscription"
+      assert claude_line =~ "catalog-probe anthropic api_key"
       assert claude_line =~ credential_file
       refute claude_line =~ "python3"
       refute claude_line =~ "credential=$("
@@ -2197,7 +2174,14 @@ defmodule Tightbeam.ModelCatalogTest do
         end
       end
 
-      catalog = start_catalog(ctx, sh: sh)
+      catalog =
+        start_catalog(ctx,
+          sh: sh,
+          credential_kind: fn
+            :anthropic, "satellite" -> :api_key
+            _provider, _host -> :subscription
+          end
+        )
 
       expected =
         {[], {:unavailable, {:satellite_command_version_mismatch, "satellite", "catalog-probe"}}}
@@ -2500,7 +2484,15 @@ defmodule Tightbeam.ModelCatalogTest do
           else: catalog_reply(ctx.codex_json)
       end
 
-      catalog = start_catalog(ctx, sh: sh)
+      catalog =
+        start_catalog(ctx,
+          sh: sh,
+          credential_kind: fn
+            :anthropic, "satellite" -> :api_key
+            _provider, _host -> :subscription
+          end
+        )
+
       unreachable = {[], {:unavailable, {:probe_failed, 255, ""}}}
 
       # Wait for the VERDICT, not for the shape of one. `:not_derived` is itself an

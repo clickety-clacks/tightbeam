@@ -1,9 +1,14 @@
 //! Read subscription usage on the credential host. Only normalized capacity or fixed error
 //! codes cross stdout. This command neither refreshes nor writes a credential.
 
+use std::io::{self, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+mod claude_renewal;
+#[cfg(test)]
+mod native;
+
 use chrono::DateTime;
 use serde_json::{Value, json};
 
@@ -16,6 +21,12 @@ const CLAUDE_BETA: &str = "oauth-2025-04-20";
 type ProbeResult = Result<Value, Value>;
 
 pub(crate) fn probe(args: &[String]) -> Result<i32, String> {
+    if let [mode, home, binary] = args {
+        if mode == "--renew-claude" {
+            return claude_renewal::run(home.as_ref(), binary.as_ref());
+        }
+    }
+
     let [provider, path] = args else {
         return Err("usage: tightbeam capacity-probe <provider> <credential-path>".to_owned());
     };
@@ -32,7 +43,11 @@ pub(crate) fn probe(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn read(path: &str, usage: fn(&Value, &ureq::Agent) -> ProbeResult) -> ProbeResult {
+fn read(path: &str, usage: impl FnOnce(&Value, &ureq::Agent) -> ProbeResult) -> ProbeResult {
+    usage(&credential(path.as_ref())?, &usage_agent())
+}
+
+fn credential(path: &std::path::Path) -> ProbeResult {
     let raw = std::fs::read(path).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             error("CREDENTIAL_MISSING")
@@ -40,22 +55,28 @@ fn read(path: &str, usage: fn(&Value, &ureq::Agent) -> ProbeResult) -> ProbeResu
             error("CREDENTIAL_UNREADABLE")
         }
     })?;
-    let credential = serde_json::from_slice(&raw).map_err(|_| error("CREDENTIAL_REJECTED"))?;
-    let agent = ureq::AgentBuilder::new()
+    serde_json::from_slice(&raw).map_err(|cause| {
+        warn_parse(
+            &mut io::stderr().lock(),
+            "credential JSON",
+            cause.classify(),
+        );
+        error("CREDENTIAL_REJECTED")
+    })
+}
+
+fn usage_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(TIMEOUT)
-        .build();
-    usage(&credential, &agent)
+        .build()
 }
 
 fn codex_usage(credential: &Value, agent: &ureq::Agent) -> ProbeResult {
     let tokens = &credential["tokens"];
     let access = required_string(&tokens["access_token"])?;
     let account = required_string(&tokens["account_id"])?;
-    let expires = jwt_claims(access)
-        .and_then(|claims| claims["exp"].as_i64())
-        .and_then(|expiry| expiry.checked_mul(1000));
-    require_unexpired(expires)?;
+    require_unexpired(codex_expiry(&tokens["access_token"]))?;
 
     let payload = request(
         agent
@@ -67,6 +88,12 @@ fn codex_usage(credential: &Value, agent: &ureq::Agent) -> ProbeResult {
     let mut sample = normalize_codex(&payload, observed)?;
     sample["subscription"] = codex_subscription(tokens["id_token"].as_str(), observed);
     Ok(sample)
+}
+
+fn codex_expiry(access: &Value) -> Option<i64> {
+    jwt_claims(access.as_str()?)
+        .and_then(|claims| claims["exp"].as_i64())
+        .and_then(|expiry| expiry.checked_mul(1000))
 }
 
 fn claude_usage(credential: &Value, agent: &ureq::Agent) -> ProbeResult {
@@ -98,11 +125,6 @@ fn claude_usage_at(
     )?;
     let mut sample = normalize_claude(&payload, now_ms())?;
     let profile = request(agent.get(profile_url).set("Authorization", &auth));
-    if let Err(error) = &profile {
-        if error["code"] == "UPSTREAM_RATE_LIMITED" {
-            sample["profileHold"] = error.clone();
-        }
-    }
     let (status, status_reason) = match profile {
         Ok(profile) => match field(&profile, "subscription_status") {
             Ok(Some(Value::String(status)))
@@ -113,7 +135,29 @@ fn claude_usage_at(
             Ok(None) => ("unknown".into(), Some("not_exposed_by_provider")),
             _ => ("unknown".into(), Some("unrecognized_value")),
         },
-        Err(_) => ("unknown".into(), Some("read_failed")),
+        Err(error) if error["code"] == "UPSTREAM_RATE_LIMITED" => {
+            sample["profileHold"] = error;
+            ("unknown".into(), Some("read_failed"))
+        }
+        Err(error) => {
+            let (code, message) = match error["code"].as_str() {
+                Some("CREDENTIAL_REJECTED") => (
+                    "CREDENTIAL_REJECTED",
+                    "Profile request credentials were rejected",
+                ),
+                Some("UPSTREAM_CONTRACT_CHANGED") => (
+                    "UPSTREAM_CONTRACT_CHANGED",
+                    "Profile response could not be decoded",
+                ),
+                Some("UPSTREAM_TIMEOUT") => ("UPSTREAM_TIMEOUT", "Profile request timed out"),
+                _ => ("UPSTREAM_UNAVAILABLE", "Profile request failed"),
+            };
+            sample["diagnostics"]
+                .as_array_mut()
+                .expect("normalized usage has a diagnostics array")
+                .push(json!({"code": code, "message": message}));
+            ("unknown".into(), Some("read_failed"))
+        }
     };
     let (plan, plan_reason) = match &oauth["subscriptionType"] {
         Value::String(plan) if !plan.trim().is_empty() => (Some(plan), None),
@@ -149,13 +193,23 @@ fn require_unexpired(expiry: Option<i64>) -> Result<(), Value> {
 fn request(request: ureq::Request) -> ProbeResult {
     match request.call() {
         Ok(response) if response.status() / 100 == 2 => {
-            serde_json::from_reader(response.into_reader())
-                .map_err(|_| error("UPSTREAM_CONTRACT_CHANGED"))
+            serde_json::from_reader(response.into_reader()).map_err(|cause| {
+                warn_parse(
+                    &mut io::stderr().lock(),
+                    "upstream response JSON",
+                    cause.classify(),
+                );
+                error("UPSTREAM_CONTRACT_CHANGED")
+            })
         }
         Err(ureq::Error::Status(401 | 403, _)) => Err(error("CREDENTIAL_REJECTED")),
         Err(ureq::Error::Status(429, response)) => Err(json!({
             "code": "UPSTREAM_RATE_LIMITED",
-            "retryAfterSeconds": retry_after(response.header("Retry-After"), now_ms())
+            "retryAfterSeconds": retry_after(
+                response.header("Retry-After"),
+                now_ms(),
+                &mut io::stderr().lock()
+            )
         })),
         Err(ureq::Error::Transport(transport)) if transport.kind() == ureq::ErrorKind::Io => {
             if std::error::Error::source(&transport)
@@ -171,20 +225,38 @@ fn request(request: ureq::Request) -> ProbeResult {
     }
 }
 
-fn retry_after(header: Option<&str>, now: i64) -> i64 {
-    let header = header.unwrap_or_default().trim();
-    if header.bytes().all(|byte| byte.is_ascii_digit()) {
-        if let Ok(seconds) = header.parse::<i64>() {
-            return seconds.clamp(1, i64::MAX / 1000);
-        }
+fn retry_after(header: Option<&str>, now: i64, warnings: &mut impl Write) -> i64 {
+    let Some(header) = header.map(str::trim) else {
+        return 60;
+    };
+    if !header.is_empty() && header.bytes().all(|byte| byte.is_ascii_digit()) {
+        return match header.parse::<i64>() {
+            Ok(seconds) => seconds.clamp(1, i64::MAX / 1000),
+            Err(cause) => {
+                warn_parse(warnings, "Retry-After duration", cause.kind());
+                60
+            }
+        };
     }
 
-    DateTime::parse_from_rfc2822(header)
-        .ok()
-        .map(|date| date.timestamp_millis().saturating_sub(now))
-        .filter(|delay| *delay > 0)
-        .map(|delay| (delay - 1) / 1000 + 1)
-        .unwrap_or(60)
+    match DateTime::parse_from_rfc2822(header) {
+        Ok(date) => {
+            let delay = date.timestamp_millis().saturating_sub(now);
+            if delay > 0 {
+                (delay - 1) / 1000 + 1
+            } else {
+                60
+            }
+        }
+        Err(cause) => {
+            warn_parse(warnings, "Retry-After date", cause.kind());
+            60
+        }
+    }
+}
+
+fn warn_parse(warnings: &mut impl Write, field: &str, category: impl std::fmt::Debug) {
+    let _ = writeln!(warnings, "capacity probe: invalid {field} ({category:?})");
 }
 
 fn error(code: &str) -> Value {
@@ -239,11 +311,15 @@ fn field(document: &Value, name: &str) -> Result<Option<Value>, ()> {
     Ok(found.cloned())
 }
 
-fn provider_time(value: &Value) -> Option<i64> {
+fn provider_time(value: &Value, warnings: &mut impl Write) -> Option<i64> {
     if let Some(string) = value.as_str() {
-        return DateTime::parse_from_rfc3339(string)
-            .ok()
-            .map(|date| date.timestamp_millis());
+        return match DateTime::parse_from_rfc3339(string) {
+            Ok(date) => Some(date.timestamp_millis()),
+            Err(cause) => {
+                warn_parse(warnings, "provider timestamp", cause.kind());
+                None
+            }
+        };
     }
     if let Some(integer) = value.as_i64() {
         return if integer.unsigned_abs() > 100_000_000_000 {
@@ -256,24 +332,34 @@ fn provider_time(value: &Value) -> Option<i64> {
 }
 
 fn codex_subscription(identity: Option<&str>, observed: i64) -> Value {
+    codex_subscription_with_warnings(identity, observed, &mut io::stderr().lock())
+}
+
+fn codex_subscription_with_warnings(
+    identity: Option<&str>,
+    observed: i64,
+    warnings: &mut impl Write,
+) -> Value {
     let claims = identity.and_then(jwt_claims);
     let statement_at = claims
         .as_ref()
         .and_then(|claims| {
             ["chatgpt_subscription_last_checked", "iat"]
                 .into_iter()
-                .find_map(|name| {
-                    field(claims, name)
-                        .ok()
-                        .flatten()
+                .find_map(|name| match field(claims, name) {
+                    Ok(value) => value
                         .as_ref()
-                        .and_then(provider_time)
+                        .and_then(|value| provider_time(value, warnings)),
+                    Err(()) => {
+                        warn_parse(warnings, "provider statement time", "duplicate field");
+                        None
+                    }
                 })
         })
         .unwrap_or(observed);
     let period_end = match &claims {
         Some(claims) => match field(claims, "chatgpt_subscription_active_until") {
-            Ok(Some(value)) => provider_time(&value).ok_or("unrecognized_value"),
+            Ok(Some(value)) => provider_time(&value, warnings).ok_or("unrecognized_value"),
             Ok(None) => Err("not_exposed_by_provider"),
             Err(()) => Err("unrecognized_value"),
         },
@@ -353,15 +439,17 @@ fn codex_window(
             return None;
         }
     }
-    let reset = if let Some(reset) = value["reset_at"].as_i64() {
-        Some(reset.checked_mul(1000)?)
-    } else if let Some(delay) = value["reset_after_seconds"].as_i64() {
-        Some(observed.checked_add(delay.checked_mul(1000)?)?)
+    let reset = match value["reset_at"].as_i64() {
+        Some(seconds) => Some(seconds.checked_mul(1000)?),
+        None => None,
+    };
+    let reset_after = if reset.is_none() {
+        value["reset_after_seconds"].as_i64()
     } else {
         None
     };
     let model = additional.then_some(name);
-    window(
+    let mut normalized = window(
         id,
         name,
         if additional { "model" } else { "account" },
@@ -369,13 +457,90 @@ fn codex_window(
         &value["used_percent"],
         reset,
         value["limit_window_seconds"].as_i64(),
-    )
+    )?;
+
+    if let Some(delay) = reset_after {
+        observed.checked_add(delay.checked_mul(1000)?)?;
+        normalized["resetAfterSeconds"] = json!(delay);
+    }
+    Some(normalized)
 }
 
 const CODEX_WINDOWS: [(&str, &str, &str); 2] = [
     ("primary_window", "primary", "Primary"),
     ("secondary_window", "secondary", "Secondary"),
 ];
+
+// Convert the app-server's bounded, on-host reply into the same window mapping
+// as the read-only endpoint. The caller can fall back to HTTPS if the version
+// cannot describe a bucket without inventing an ID or plan.
+fn normalize_codex_app_server(doc: &Value, account: &Value, observed: i64) -> ProbeResult {
+    let main = doc["rateLimits"]
+        .as_object()
+        .ok_or_else(|| error("UPSTREAM_CONTRACT_CHANGED"))?;
+    let plan = main
+        .get("planType")
+        .and_then(Value::as_str)
+        .or_else(|| account["account"]["planType"].as_str());
+    let mut additional = Vec::new();
+
+    if let Some(buckets) = doc["rateLimitsByLimitId"].as_object() {
+        let primary_id = main
+            .get("limitId")
+            .and_then(Value::as_str)
+            .unwrap_or("codex");
+        for (id, bucket) in buckets {
+            if id != primary_id {
+                let name = bucket["limitName"]
+                    .as_str()
+                    .filter(|name| !slug(name).is_empty())
+                    .ok_or_else(|| error("UPSTREAM_CONTRACT_CHANGED"))?;
+                additional.push(
+                    json!({ "limit_name": name, "rate_limit": native_codex_windows(bucket)? }),
+                );
+            }
+        }
+    }
+
+    normalize_codex(
+        &json!({
+            "plan_type": plan,
+            "rate_limit": native_codex_windows(&doc["rateLimits"])?,
+            "additional_rate_limits": additional
+        }),
+        observed,
+    )
+}
+
+fn native_codex_windows(bucket: &Value) -> ProbeResult {
+    let mut windows = serde_json::Map::new();
+    for (source, target) in [
+        ("primary", "primary_window"),
+        ("secondary", "secondary_window"),
+    ] {
+        let window = &bucket[source];
+        if !window.is_null() {
+            let seconds = match &window["windowDurationMins"] {
+                Value::Null => None,
+                minutes => Some(
+                    minutes
+                        .as_i64()
+                        .and_then(|value| value.checked_mul(60))
+                        .ok_or_else(|| error("UPSTREAM_CONTRACT_CHANGED"))?,
+                ),
+            };
+            windows.insert(
+                target.into(),
+                json!({
+                    "used_percent": window["usedPercent"],
+                    "reset_at": window["resetsAt"],
+                    "limit_window_seconds": seconds
+                }),
+            );
+        }
+    }
+    Ok(Value::Object(windows))
+}
 
 fn normalize_codex(doc: &Value, observed: i64) -> ProbeResult {
     if !doc.is_object() || (!doc["plan_type"].is_null() && !doc["plan_type"].is_string()) {
@@ -593,13 +758,37 @@ mod tests {
         assert_eq!(
             sample["windows"],
             json!([
-                {"id":"primary","name":"Primary","scope":"account","model":null,"usedPercent":42.0,"resetsAt":61000,"windowSeconds":18000},
+                {"id":"primary","name":"Primary","scope":"account","model":null,"usedPercent":42.0,"resetsAt":null,"resetAfterSeconds":60,"windowSeconds":18000},
                 {"id":"additional:gpt-extra:primary","name":"GPT Extra Primary","scope":"model","model":"GPT Extra","usedPercent":20.0,"resetsAt":20000,"windowSeconds":null},
                 {"id":"additional:gpt-extra","name":"GPT Extra","scope":"model","model":"GPT Extra","usedPercent":15.0,"resetsAt":null,"windowSeconds":null}
             ])
         );
         assert_eq!(sample["diagnostics"].as_array().unwrap().len(), 2);
         assert!(!sample.to_string().contains("upstream-private-id"));
+    }
+
+    #[test]
+    fn codex_app_server_shares_http_window_ids_and_units() {
+        let primary = json!({"usedPercent":42, "windowDurationMins":300, "resetsAt":1795538965});
+        let result = json!({
+            "rateLimits":{"limitId":"codex", "primary":primary},
+            "rateLimitsByLimitId":{
+                "codex":{"limitId":"codex", "primary":primary},
+                "metered":{"limitId":"metered", "limitName":"GPT Extra",
+                           "secondary":{"usedPercent":65, "windowDurationMins":10080, "resetsAt":null}}
+            }
+        });
+        let account = json!({"account":{"planType":"pro", "email":"private-fixture"}});
+        let sample = normalize_codex_app_server(&result, &account, 1000).unwrap();
+        assert_eq!(sample["plan"], "pro");
+        assert_eq!(
+            sample["windows"],
+            json!([
+                {"id":"primary", "name":"Primary", "scope":"account", "model":null, "usedPercent":42.0, "windowSeconds":18000, "resetsAt":1795538965000i64},
+                {"id":"additional:gpt-extra:secondary", "name":"GPT Extra Secondary", "scope":"model", "model":"GPT Extra", "usedPercent":65.0, "windowSeconds":604800, "resetsAt":null}
+            ])
+        );
+        assert!(!sample.to_string().contains("private-fixture"));
     }
 
     #[test]
@@ -631,7 +820,23 @@ mod tests {
     }
 
     #[test]
-    fn claude_profile_rate_limit_keeps_usage_and_retry_after() {
+    fn claude_profile_failures_keep_usage_and_safe_diagnostics() {
+        check_claude_profile_failure(
+            "429 Too Many Requests\r\nRetry-After: 3600\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            json!({"code":"UPSTREAM_RATE_LIMITED","retryAfterSeconds":3600}),
+            json!([]),
+        );
+        check_claude_profile_failure(
+            "200 OK\r\nConnection: close\r\nContent-Length: 15\r\n\r\nprivate-profile",
+            Value::Null,
+            json!([{
+                "code": "UPSTREAM_CONTRACT_CHANGED",
+                "message": "Profile response could not be decoded"
+            }]),
+        );
+    }
+
+    fn check_claude_profile_failure(response: &'static str, hold: Value, diagnostics: Value) {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
@@ -643,55 +848,129 @@ mod tests {
                     "/usage",
                     "200 OK\r\nConnection: close\r\nContent-Length: 32\r\n\r\n{\"five_hour\":{\"utilization\":42}}",
                 ),
-                (
-                    "/profile",
-                    "429 Too Many Requests\r\nRetry-After: 3600\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                ),
+                ("/profile", response),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+                let mut authorized = false;
                 loop {
                     line.clear();
                     if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
                         break;
                     }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            assert_eq!(value.trim(), "Bearer synthetic-capacity-access");
+                            authorized = true;
+                        }
+                    }
                 }
+                assert!(authorized);
                 write!(stream, "HTTP/1.1 {response}").unwrap();
             }
         });
-        let credentials = json!({"claudeAiOauth":{
-            "accessToken":"synthetic-access", "expiresAt":now_ms() + 60_000, "scopes":["user:profile"]
+        let dir = std::env::temp_dir().join(format!("claude-capacity-read-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(".credentials.json");
+        let mut credentials = json!({"claudeAiOauth":{
+            "accessToken":"synthetic-capacity-access",
+            "refreshToken":"synthetic-capacity-refresh",
+            "expiresAt":now_ms() + 60_000,
+            "scopes":["user:profile"]
         }});
-        let agent = ureq::AgentBuilder::new().timeout(TIMEOUT).build();
-        let sample = claude_usage_at(
-            &credentials,
-            &agent,
-            &format!("{base}/usage"),
-            &format!("{base}/profile"),
-        )
-        .unwrap();
+        let bytes = serde_json::to_vec(&credentials).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let collect = |credential: &Value, agent: &ureq::Agent| {
+            claude_usage_at(
+                credential,
+                agent,
+                &format!("{base}/usage"),
+                &format!("{base}/profile"),
+            )
+        };
+        let sample = read(path.to_str().unwrap(), collect).unwrap();
         server.join().unwrap();
 
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(!sample.to_string().contains("synthetic-capacity-"));
         assert_eq!(sample["windows"][0]["usedPercent"], 42.0);
         assert_eq!(sample["subscription"]["statusReason"], "read_failed");
+        assert_eq!(sample["profileHold"], hold);
+        assert_eq!(sample["diagnostics"], diagnostics);
+        assert!(!sample.to_string().contains("private-profile"));
+        assert!(!sample.to_string().contains("synthetic-access"));
+        credentials["claudeAiOauth"]["expiresAt"] = json!(1);
+        let bytes = serde_json::to_vec(&credentials).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
         assert_eq!(
-            sample["profileHold"],
-            json!({"code":"UPSTREAM_RATE_LIMITED","retryAfterSeconds":3600})
+            read(path.to_str().unwrap(), collect),
+            Err(error("CREDENTIAL_EXPIRED"))
         );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn retry_after_is_honored_for_duration_and_http_date() {
-        assert_eq!(retry_after(Some("0"), 0), 1);
-        assert_eq!(retry_after(Some("97"), 0), 97);
+        let mut warnings = Vec::new();
+        assert_eq!(retry_after(None, 0, &mut warnings), 60);
+        assert_eq!(retry_after(Some("0"), 0, &mut warnings), 1);
+        assert_eq!(retry_after(Some("97"), 0, &mut warnings), 97);
         assert_eq!(
-            retry_after(Some("Thu, 01 Jan 1970 00:02:00 GMT"), 60_001),
+            retry_after(Some("Thu, 01 Jan 1970 00:02:00 GMT"), 60_001, &mut warnings),
             60
         );
-        assert_eq!(retry_after(Some("invalid"), 0), 60);
+        assert!(warnings.is_empty());
+
+        assert_eq!(
+            retry_after(Some("private-invalid-retry-after"), 0, &mut warnings),
+            60
+        );
+        assert_eq!(
+            retry_after(Some("9999999999999999999999"), 0, &mut warnings),
+            60
+        );
+        assert_eq!(
+            String::from_utf8(warnings).unwrap(),
+            concat!(
+                "capacity probe: invalid Retry-After date (Invalid)\n",
+                "capacity probe: invalid Retry-After duration (PosOverflow)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn invalid_and_conflicting_statement_times_keep_the_existing_fallback() {
+        let mut warnings = Vec::new();
+        assert_eq!(
+            provider_time(&json!("1970-01-01T00:00:05Z"), &mut warnings),
+            Some(5_000)
+        );
+        assert!(warnings.is_empty());
+
+        let payload = json!({
+            "chatgpt_subscription_active_until": "private-invalid-statement-time",
+            "chatgpt_subscription_last_checked": 10,
+            "private_account": { "chatgpt_subscription_last_checked": 20 },
+            "iat": 5
+        });
+        let claims = URL_SAFE_NO_PAD.encode(payload.to_string());
+        let identity = format!("ignored.{claims}.ignored");
+        let subscription = codex_subscription_with_warnings(Some(&identity), 99, &mut warnings);
+        assert_eq!(subscription["observedAt"], 5_000);
+        assert_eq!(subscription["periodEndUnknownReason"], "unrecognized_value");
+        assert_eq!(
+            String::from_utf8(warnings).unwrap(),
+            concat!(
+                "capacity probe: invalid provider statement time (\"duplicate field\")\n",
+                "capacity probe: invalid provider timestamp (Invalid)\n",
+            )
+        );
     }
 
     fn check_pinned_lachesis_usage_fixtures() {

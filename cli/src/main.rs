@@ -1,7 +1,9 @@
-mod anthropic_oauth;
+mod account_identity;
+mod accounts_cli;
 mod args;
 mod attempt_diagnostic;
 mod base_dir;
+mod capacity_cli;
 mod capacity_probe;
 mod catalog_probe;
 mod ceremonies;
@@ -143,6 +145,22 @@ fn main() {
         }
     }
 
+    if args.first().is_some_and(|arg| arg == "account-promote") {
+        if let Err(error) = account_identity::promote(&args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args.first().is_some_and(|arg| arg == "account-identity") {
+        if let Err(error) = account_identity::inspect(&args[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.first().is_some_and(|arg| arg == "catalog-probe") {
         match catalog_probe::probe(&args[1..]) {
             Ok(status) => std::process::exit(status),
@@ -267,7 +285,13 @@ fn main() {
         }
     }
 
-    match args::parse(args) {
+    let (parsed, ignored_flags) = args::parse_with_ignored_flags(args);
+    // A flag the command never read changes nothing. Say so on stderr only, so
+    // stdout and the exit status stay exactly as they were.
+    for flag in ignored_flags {
+        eprintln!("tightbeam: warning: --{flag} was ignored; this command does not read it");
+    }
+    match parsed {
         Ok(args::Command::Help) => {
             println!(
                 "{}",

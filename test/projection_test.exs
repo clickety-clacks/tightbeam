@@ -212,7 +212,7 @@ defmodule Tightbeam.ProjectionTest do
       {%{role: "user", sender: "agent:reviewer"}, "agent"},
       {%{role: "user", sender: "process:cron"}, "substrate"},
       {%{role: "user", sender: "remedy:lease"}, "substrate"},
-      {%{role: "user", sender: "user:flynn"}, nil}
+      {%{role: "user", sender: "user:carla"}, nil}
     ]
 
     Enum.each(rows, fn {attrs, expected} ->

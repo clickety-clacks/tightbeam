@@ -27,49 +27,12 @@ defmodule Tightbeam.RuleRuntime do
 
   # Admission and recognition share this complete ad hoc wait vocabulary. The
   # broader loaded-rule fact registry does not confer a wait transition contract.
-  @predicate_transition_contracts %{
-    "work_item.state" => %{kind: :row, domains: ["work_item"], binding: "workItemId"},
-    "assignment.state" => %{kind: :row, domains: ["assignment"], binding: "assignmentId"},
-    "assignment.outcome" => %{kind: :row, domains: ["assignment"], binding: "assignmentId"},
-    "decision_request.status" => %{
-      kind: :row,
-      domains: ["decision_request"],
-      binding: "decisionRequestId"
-    },
-    "artifact.present" => %{kind: :artifact, domains: ["artifact"], binding: "artifact"},
-    "artifact.content_sha256" => %{
-      kind: :artifact,
-      domains: ["artifact"],
-      binding: "artifact"
-    },
-    "review.qualifying_verdict_kinds" => %{
-      kind: :artifact,
-      domains: ["artifact", "attest"],
-      binding: "artifact"
-    },
-    "condition_fact.matches" => %{kind: :condition_fact, domains: ["condition_fact"]}
-  }
+  @predicate_transition_contracts Tightbeam.RuleFactCatalog.transition_contracts()
 
   # These facts are available only while inspecting the corresponding durable
   # row-commit transition. They are intentionally not ad-hoc wait predicates:
   # the event carries the session and caller binding needed to compute them.
-  @row_commit_fact_domains %{
-    "condition_fact.kind" => ["condition_fact"],
-    "decision_request.addressed_principal" => ["condition_fact"],
-    "turn.queued_count" => ["queued_turn"],
-    "turn.oldest_age_ms" => ["queued_turn"],
-    "turn.caller_queued_count" => ["queued_turn"],
-    "turn.backlogged" => ["queued_turn"],
-    "turn.backlog_episode_id" => ["queued_turn"],
-    "turn.caller_threshold_seq" => ["queued_turn"],
-    "session.working_without_open_assignment" => ["running_turn"],
-    "session.unassigned_stretch_id" => ["running_turn"],
-    "work_item.fourth_round_kind" => ["assignment", "attest"],
-    "work_item.changes_requested_count" => ["attest"],
-    "work_item.review_verdict_count" => ["attest"],
-    "assignment.review_verdict_count" => ["assignment", "attest"],
-    "assignment.prior_completed_fix_count" => ["assignment"]
-  }
+  @row_commit_fact_domains Tightbeam.RuleFactCatalog.row_commit_domains()
 
   @type callbacks :: %{
           row_commit_effects: (DB.Txn.t(), [map()] | map() -> [tuple()]),
@@ -97,6 +60,36 @@ defmodule Tightbeam.RuleRuntime do
 
     :ok
   end
+
+  @doc "Identify an installed or saved rule by its source and name."
+  @spec source_selector(map()) :: map()
+  def source_selector(%{owner: owner, name: name} = rule) do
+    case saved_rule_identity(rule) do
+      {role, saved_name} -> %{"source" => "saved", "role" => role, "name" => saved_name}
+      nil -> %{"source" => "identity", "owner" => owner_label(owner), "name" => name}
+    end
+  end
+
+  # `compile_saved!/6` places a saved rule at
+  # identity/saved-rules/<role>/<url-safe base64 of its name>.toml.
+  defp saved_rule_identity(%{source: source, base_dir: base_dir})
+       when is_binary(source) and is_binary(base_dir) do
+    saved_dir = Path.join([base_dir, "identity", "saved-rules"]) <> "/"
+
+    with true <- String.starts_with?(source, saved_dir),
+         relative = String.replace_prefix(source, saved_dir, ""),
+         role when role not in [".", ""] <- Path.dirname(relative),
+         {:ok, name} <- Base.url_decode64(Path.basename(relative, ".toml"), padding: false) do
+      {role, name}
+    else
+      _ -> nil
+    end
+  end
+
+  defp saved_rule_identity(_rule), do: nil
+
+  defp owner_label(:substrate), do: "substrate"
+  defp owner_label({:kungfu, bundle}) when is_binary(bundle), do: "kungfu:" <> bundle
 
   @doc false
   @spec loaded?() :: boolean()
@@ -167,6 +160,18 @@ defmodule Tightbeam.RuleRuntime do
       %{select_policy: select} -> select.(txn, purpose, context)
       nil -> raise "row rule recognition is not loaded"
     end
+  end
+
+  @doc """
+  Owe a matched filing remedy as a follow-up row. With follow-up data rows
+  switched on it is written as data; otherwise as the closure row it has
+  always been.
+  """
+  @spec enqueue_remedy_in_txn(DB.Txn.t(), map(), map()) :: :ok
+  def enqueue_remedy_in_txn(%DB.Txn{} = txn, rule, call) do
+    if Tightbeam.FeatureFlags.follow_up_data_rows?(),
+      do: Tightbeam.FilingRemedy.Data.enqueue_in_txn(txn, rule, call),
+      else: Tightbeam.FilingRemedy.enqueue_in_txn(txn, rule, call)
   end
 
   defp callbacks, do: :persistent_term.get(@persist_key, nil)

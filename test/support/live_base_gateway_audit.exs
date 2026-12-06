@@ -7,8 +7,8 @@ Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config} ->
   Org.create(db, %{
     session_key: "k1",
     display_name: "k1",
-    owner_user_id: "flynn",
-    origin: "user:flynn",
+    owner_user_id: "carla",
+    origin: "user:carla",
     archetype: "default",
     host: "testhost",
     harness: "claude",
@@ -19,8 +19,8 @@ Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config} ->
   create_work_item = fn title ->
     WorkItems.__handle__(db, "work-item-create", %{
       verb: "work-item-create",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{title: title}
     })
@@ -36,8 +36,8 @@ Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config} ->
       INSERT INTO assignments
         (id, subject, holderKey, openedByUser, openedAt, workItemId)
       VALUES
-        ('asg_audit_target', 'target', 'k1', 'flynn', 1, '#{first_item.id}'),
-        ('asg_audit_conflict', 'conflict', 'k1', 'flynn', 2, '#{second_item.id}');
+        ('asg_audit_target', 'target', 'k1', 'carla', 1, '#{first_item.id}'),
+        ('asg_audit_conflict', 'conflict', 'k1', 'carla', 2, '#{second_item.id}');
       UPDATE assignments
       SET reviewsAssignmentId = 'asg_audit_target'
       WHERE id = 'asg_audit_conflict';
@@ -45,8 +45,8 @@ Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config} ->
       INSERT INTO assignments
         (id, subject, holderKey, openedByUser, openedAt)
       VALUES
-        ('asg_cycle_a', 'cycle a', 'k1', 'flynn', 3),
-        ('asg_cycle_b', 'cycle b', 'k1', 'flynn', 4);
+        ('asg_cycle_a', 'cycle a', 'k1', 'carla', 3),
+        ('asg_cycle_b', 'cycle b', 'k1', 'carla', 4);
       UPDATE assignments SET reviewsAssignmentId = 'asg_cycle_b' WHERE id = 'asg_cycle_a';
       UPDATE assignments SET reviewsAssignmentId = 'asg_cycle_a' WHERE id = 'asg_cycle_b';
       """

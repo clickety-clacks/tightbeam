@@ -27,6 +27,7 @@ const COMMAND_FIELDS: &[&str] = &[
     "effects",
     "params",
     "exactlyOne",
+    "strict",
 ];
 const REQUIRED_COMMAND_FIELDS: &[&str] = &["surface", "callers", "target", "effects", "params"];
 const PARAM_FIELDS: &[&str] = &[
@@ -91,6 +92,8 @@ pub(crate) struct CommandSpec {
     pub effects: Vec<String>,
     pub params: BTreeMap<String, ParamSpec>,
     pub exactly_one: Vec<Vec<String>>,
+    /// Refuses parameters (and CLI flags) it does not describe.
+    pub strict: bool,
 }
 
 /// Every described command, by wire verb, from the description this CLI was
@@ -166,6 +169,11 @@ fn command(verb: &str, spec: &Value) -> Result<CommandSpec, String> {
     let effects = strings(&spec["effects"], &format!("{verb}.effects"))?;
     let params = params(&spec["params"], surface, verb)?;
     let exactly_one = exactly_one(spec.get("exactlyOne"), &params, verb)?;
+    let strict = match spec.get("strict") {
+        None => false,
+        Some(Value::Bool(strict)) => *strict,
+        Some(_) => return Err(format!("{verb}.strict: expected a boolean")),
+    };
 
     Ok(CommandSpec {
         verb: verb.to_owned(),
@@ -175,6 +183,7 @@ fn command(verb: &str, spec: &Value) -> Result<CommandSpec, String> {
         effects,
         params,
         exactly_one,
+        strict,
     })
 }
 
@@ -246,7 +255,7 @@ fn strings(value: &Value, path: &str) -> Result<Vec<String>, String> {
 
 fn callers(value: &Value, verb: &str) -> Result<Vec<Caller>, String> {
     let path = format!("{verb}.callers");
-    let values = strings(value, &path).map_err(|_| format!("{path}: expected a non-empty list"))?;
+    let values = strings(value, &path)?;
     if values.is_empty() {
         return Err(format!("{path}: expected a non-empty list"));
     }
@@ -319,11 +328,35 @@ fn params(
             .filter_map(|param| param.positional.map(|index| index.to_string())),
         &format!("{verb}.params: positional"),
     )?;
+    positions(&parsed, verb)?;
     distinct(
         parsed.keys().map(|wire| router_key(wire)),
         &format!("{verb}.params: underscored name"),
     )?;
     Ok(parsed)
+}
+
+/// Positions run 1, 2, 3 with no gap, and a required one never follows an
+/// optional one, so the CLI can tell which positional word is which.
+fn positions(params: &BTreeMap<String, ParamSpec>, verb: &str) -> Result<(), String> {
+    let mut positional: Vec<&ParamSpec> = params
+        .values()
+        .filter(|param| param.positional.is_some())
+        .collect();
+    positional.sort_by_key(|param| param.positional);
+    for (index, param) in positional.iter().enumerate() {
+        if param.positional != Some(index + 1) {
+            return Err(format!(
+                "{verb}.params: positions must run 1, 2, 3 with no gap"
+            ));
+        }
+        if param.required && index > 0 && !positional[index - 1].required {
+            return Err(format!(
+                "{verb}.params: a required position cannot follow an optional one"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn distinct(values: impl Iterator<Item = String>, path: &str) -> Result<(), String> {
@@ -397,6 +430,9 @@ fn param(wire: &str, spec: &Value, surface: Surface, path: &str) -> Result<Param
     let cli_spelling = flag.is_some() || positional.is_some();
     if cli_spelling && flag.is_some() && positional.is_some() {
         return Err(format!("{path}: flag and positional are exclusive"));
+    }
+    if param_type == ParamType::Boolean && positional.is_some() {
+        return Err(format!("{path}: a boolean is a flag, never a position"));
     }
     if substrate_only && (cli_spelling || required == Some(true)) {
         return Err(format!(
@@ -514,7 +550,7 @@ fn exactly_one(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::args::{self, BOOLEAN_FLAGS};
+    use crate::args;
     use crate::dispatch::build_request;
 
     fn valid() -> Value {
@@ -545,12 +581,33 @@ mod tests {
     }
 
     #[test]
+    fn invalid_caller_lists_keep_the_specific_validation_error() {
+        for (callers, expected) in [
+            (serde_json::json!(["session", "session"]), "repeated value"),
+            (
+                serde_json::json!(["session", false]),
+                "expected a list of strings",
+            ),
+            (serde_json::json!([]), "expected a non-empty list"),
+        ] {
+            let mut document = valid();
+            document["commands"]["example-verb"]["callers"] = callers;
+            assert_eq!(
+                parse_value(&document).unwrap_err(),
+                format!("example-verb.callers: {expected}")
+            );
+        }
+    }
+
+    #[test]
     fn packaged_description_parses_and_describes_harklight_retry() {
         let command = &commands()["harklight-retry"];
         assert_eq!(command.surface, Surface::Cli);
         assert_eq!(command.callers, vec![Caller::Session, Caller::Organization]);
         assert_eq!(command.target, TargetSpec::None);
         assert!(command.effects.is_empty());
+        // An existing command stays lenient until it is explicitly switched.
+        assert!(!command.strict);
         assert_eq!(
             command.exactly_one,
             vec![vec!["all", "messageId", "handle"]]
@@ -679,6 +736,10 @@ mod tests {
                 |d| d["commands"]["example-verb"]["surface"] = "server-only".into(),
                 "server-only command has no CLI",
             ),
+            (
+                |d| d["commands"]["example-verb"]["strict"] = "yes".into(),
+                "example-verb.strict: expected a boolean",
+            ),
         ];
         for (change, reason) in cases {
             let mut document = valid();
@@ -701,13 +762,19 @@ mod tests {
         .unwrap();
         for case in fixture["cases"].as_array().unwrap() {
             let mut document = fixture["base"].clone();
-            if let Some(path) = case.get("set").and_then(Value::as_array) {
+            for set in case
+                .get("sets")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let path = set["path"].as_array().unwrap();
                 let (last, parents) = path.split_last().unwrap();
                 let mut target = &mut document;
                 for key in parents {
                     target = &mut target[key.as_str().unwrap()];
                 }
-                target[last.as_str().unwrap()] = case["value"].clone();
+                target[last.as_str().unwrap()] = set["value"].clone();
             }
             assert_eq!(
                 parse_value(&document).is_ok(),
@@ -747,6 +814,14 @@ mod tests {
         }
     }
 
+    fn sample_param(command: &CommandSpec, param: &ParamSpec) -> Value {
+        if command.verb == "accounts" && param.wire == "action" {
+            "verify".into()
+        } else {
+            sample_wire(param.param_type)
+        }
+    }
+
     /// The argv a caller types for `chosen`, built only from the description.
     fn described_argv(command: &CommandSpec, chosen: &[&ParamSpec]) -> Vec<String> {
         let mut positional: Vec<&ParamSpec> = chosen
@@ -755,12 +830,12 @@ mod tests {
             .filter(|param| param.positional.is_some())
             .collect();
         positional.sort_by_key(|param| param.positional);
+        // Flags first, so a presence flag is followed by a positional when there is
+        // one: the tokenizer must not take that word as the flag's value.
         let mut argv = vec![command.verb.clone()];
-        argv.extend(
-            positional
-                .iter()
-                .map(|param| sample_arg(param.param_type).to_owned()),
-        );
+        if command.verb == "decision-requests-catchup" {
+            argv.extend(["--as-user".to_owned(), "contract".to_owned()]);
+        }
         for param in chosen {
             if let Some(flag) = &param.flag {
                 argv.push(format!("--{flag}"));
@@ -769,6 +844,12 @@ mod tests {
                 }
             }
         }
+        argv.extend(
+            positional
+                .iter()
+                .map(|param| sample_param(command, param).as_str().map(str::to_owned)
+                    .unwrap_or_else(|| sample_arg(param.param_type).to_owned())),
+        );
         argv
     }
 
@@ -801,15 +882,6 @@ mod tests {
                 .values()
                 .filter(|param| !param.substrate_only)
                 .collect();
-            for param in &callable {
-                if param.param_type == ParamType::Boolean {
-                    let flag = param.flag.as_deref().expect("boolean parameters are flags");
-                    assert!(
-                        BOOLEAN_FLAGS.contains(&flag),
-                        "{verb}: --{flag} must be a presence flag"
-                    );
-                }
-            }
             let required: Vec<&ParamSpec> = callable
                 .iter()
                 .copied()
@@ -836,7 +908,7 @@ mod tests {
                 assert_eq!(body["verb"], Value::from(verb.as_str()), "{argv:?}");
                 let expected: Map<String, Value> = chosen
                     .iter()
-                    .map(|param| (param.wire.clone(), sample_wire(param.param_type)))
+                    .map(|param| (param.wire.clone(), sample_param(command, param)))
                     .collect();
                 assert_eq!(body["params"], Value::Object(expected), "{argv:?}");
                 for field in TARGET_KINDS {
@@ -846,15 +918,24 @@ mod tests {
                     );
                 }
 
-                for (flag, field) in [
-                    ("--as-process", "asProcess"),
-                    ("--as-user", "asUser"),
-                    ("--as", "as"),
-                ] {
-                    let mut with_identity = argv.clone();
-                    with_identity.extend([flag.to_owned(), "contract".to_owned()]);
-                    let body = emitted(with_identity).unwrap();
-                    assert_eq!(body[field], Value::from("contract"), "{verb} {flag}");
+                if verb == "decision-requests-catchup" {
+                    assert_eq!(body["asUser"], "contract");
+                    for flag in ["--as-process", "--as"] {
+                        let mut with_identity = argv.clone();
+                        with_identity.extend([flag.to_owned(), "contract".to_owned()]);
+                        assert!(emitted(with_identity).is_err(), "{verb} accepted {flag}");
+                    }
+                } else {
+                    for (flag, field) in [
+                        ("--as-process", "asProcess"),
+                        ("--as-user", "asUser"),
+                        ("--as", "as"),
+                    ] {
+                        let mut with_identity = argv.clone();
+                        with_identity.extend([flag.to_owned(), "contract".to_owned()]);
+                        let body = emitted(with_identity).unwrap();
+                        assert_eq!(body[field], Value::from("contract"), "{verb} {flag}");
+                    }
                 }
 
                 let mut mistyped = argv.clone();

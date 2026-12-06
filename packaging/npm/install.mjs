@@ -19,7 +19,7 @@ async function download(url, request) {
 export async function install({ tag, platform, home, request = fetch }) {
   const checksums = await download(releaseUrl(tag, 'SHA256SUMS'), request)
     .then(response => response.text());
-  const { name, sha256 } = archives(tag, checksums)[platform];
+  const { name, sha256 } = archives(tag, checksums, [platform])[platform];
   const root = join(home, '.local', 'share', 'tightbeam-install');
   await mkdir(root, { recursive: true });
   const stage = await mkdtemp(join(root, '.download-'));

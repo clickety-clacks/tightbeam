@@ -16,6 +16,41 @@ defmodule Tightbeam.Schema.RouteIdentifiersScopeTest do
     refute source =~ "PRAGMA foreign_key_check"
   end
 
+  test "replacement creation failure records its class while keeping the refusal and rows" do
+    db = route_rebuild_database()
+    assert :ok = DB.execute(db, "CREATE TABLE sessions_route_identifiers_v1 (collision TEXT)")
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert_raise ShapeError, ~r/could not create the sessions replacement/, fn ->
+          RouteIdentifiers.upgrade(db)
+        end
+      end)
+
+    assert log =~ "route identifier replacement creation failed for sessions: MatchError"
+    refute log =~ "fixture-secret-913221"
+    assert {:ok, [["fixture-secret-913221"]]} = DB.query(db, "SELECT sessionKey FROM sessions")
+    assert {:ok, [[0]]} = DB.query(db, "PRAGMA legacy_alter_table")
+    assert {:ok, [[1]]} = DB.query(db, "PRAGMA foreign_keys")
+  end
+
+  test "an unexpected rebuild error records its class without changing the refusal" do
+    db = route_rebuild_database(", computed TEXT GENERATED ALWAYS AS (sessionKey) VIRTUAL")
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert_raise ShapeError, ~r/table rebuild rolled back/, fn ->
+          RouteIdentifiers.upgrade(db)
+        end
+      end)
+
+    assert log =~ "route identifier table rebuild rolled back: MatchError"
+    refute log =~ "fixture-secret-913221"
+    assert {:ok, [["fixture-secret-913221"]]} = DB.query(db, "SELECT sessionKey FROM sessions")
+    assert {:ok, [[0]]} = DB.query(db, "PRAGMA legacy_alter_table")
+    assert {:ok, [[1]]} = DB.query(db, "PRAGMA foreign_keys")
+  end
+
   test "unrelated violations do not block and new rebuilt-table violations roll back" do
     {:ok, db} = DB.start_link(path: ":memory:", name: nil, guard_inputs: [])
 
@@ -64,5 +99,28 @@ defmodule Tightbeam.Schema.RouteIdentifiersScopeTest do
     after
       GenServer.stop(db)
     end
+  end
+
+  defp route_rebuild_database(extra_column \\ "") do
+    db = start_supervised!({DB, path: ":memory:", name: nil, guard_inputs: []})
+
+    assert :ok =
+             DB.execute(db, """
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE sessions (
+               sessionKey TEXT PRIMARY KEY,
+               harness TEXT CHECK(harness IN ('fixture')),
+               provider TEXT CHECK(provider IN ('fixture'))
+               #{extra_column}
+             );
+             CREATE TABLE subagent_markers (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               harness TEXT CHECK(harness IN ('fixture'))
+             );
+             INSERT INTO sessions (sessionKey, harness, provider)
+             VALUES ('fixture-secret-913221', 'fixture', 'fixture');
+             """)
+
+    db
   end
 end

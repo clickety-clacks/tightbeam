@@ -17,7 +17,7 @@ defmodule Tightbeam.AssignmentOpenerAcceptance do
   effect returns the current readback.
   """
 
-  alias Tightbeam.{DB, EventLog, Org, Wakes}
+  alias Tightbeam.{DB, EventLog, Wakes}
   alias Tightbeam.DB.Txn
 
   defmodule Refusal do
@@ -263,11 +263,7 @@ defmodule Tightbeam.AssignmentOpenerAcceptance do
 
   defp accountable?(txn, {:session, caller}, _assignment, opener, item, _owner) do
     match?(%{delivery_owner: ^caller}, item) or
-      Txn.q(
-        txn,
-        "SELECT #{Org.current_parent_sql("s")} FROM sessions s WHERE s.sessionKey=?1",
-        [opener.session_key]
-      ) == [[caller]]
+      Tightbeam.SessionStore.current_parent_rows_in_txn(txn, opener.session_key) == [[caller]]
   end
 
   defp accountable?(_txn, _principal, _assignment, _opener, _item, _owner), do: false

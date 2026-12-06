@@ -81,6 +81,28 @@ fn setup_declines_and_dry_run_leave_the_plan_unapplied() {
         assert!(!mutation.exists());
     }
 
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    for (enabled, expect_native) in [("false", false), ("true", true)] {
+        let result = Command::new(env!("CARGO_BIN_EXE_tightbeam"))
+            .args(["setup", "--mode", "quick", "--dry-run"])
+            .env("HOME", &temporary)
+            .env("PATH", &path)
+            .env("TIGHTBEAM_BASE_DIR", &base)
+            .env("SETUP_TEST_MUTATION", &mutation)
+            .env("TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", enabled)
+            .env_remove("TIGHTBEAM_ANTIGRAVITY_CLI")
+            .env_remove("TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout).contains("Run tightbeam onboard antigravity"),
+            expect_native,
+        );
+        assert!(!base.exists());
+        assert!(!mutation.exists());
+    }
+
     executable(&bin.join("pi"), "#!/bin/sh\nexit 0\n");
     for (endpoint, selected, other) in [
         (None, "opencode-go", "local-openai"),

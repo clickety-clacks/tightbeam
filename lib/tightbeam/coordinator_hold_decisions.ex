@@ -10,7 +10,8 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
     Id,
     Org,
     Placement,
-    Wakes
+    Wakes,
+    WakeTriggers
   }
 
   alias Tightbeam.DB.Txn
@@ -42,9 +43,26 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
     cycleId TEXT NOT NULL,
     PRIMARY KEY(requestId,holdId)
   );
+
+  """
+
+  @account_ddl """
+  CREATE TABLE IF NOT EXISTS account_outage_episodes (
+    id TEXT PRIMARY KEY,
+    ownerUserId TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    openedAt INTEGER NOT NULL,
+    closedAt INTEGER,
+    detailJson TEXT NOT NULL,
+    requestId TEXT REFERENCES decision_requests(id),
+    filedAt INTEGER
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS account_outage_episode_open
+    ON account_outage_episodes(ownerUserId,harness) WHERE closedAt IS NULL;
   """
 
   def ensure_schema(db), do: DB.execute(db, @ddl)
+  def ensure_account_schema(db), do: DB.execute(db, @account_ddl)
 
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
@@ -54,7 +72,13 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
 
   @impl true
   def init(opts) do
-    state = %{db: Keyword.fetch!(opts, :db), clock: Keyword.get(opts, :clock, &now/0), timer: nil}
+    state = %{
+      db: Keyword.fetch!(opts, :db),
+      clock: Keyword.get(opts, :clock, &now/0),
+      accounts_enabled: Keyword.get(opts, :provider_accounts_enabled, false),
+      timer: nil
+    }
+
     {:ok, state, {:continue, :reconcile}}
   end
 
@@ -74,7 +98,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
     if state.timer, do: Process.cancel_timer(state.timer)
 
     timer =
-      case DB.owed_work(fn -> reconcile(state.db, state.clock) end) do
+      case DB.owed_work(fn -> reconcile(state.db, state.clock, state.accounts_enabled) end) do
         nil -> nil
         due_at -> :erlang.start_timer(max(0, due_at - state.clock.()), self(), :reconcile)
       end
@@ -83,12 +107,14 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
   end
 
   @doc false
-  def reconcile(db, clock) do
+  def reconcile(db, clock, accounts_enabled \\ false) do
     case DB.transaction_then(
            db,
            fn txn ->
              Txn.q(txn, "SELECT userId FROM users WHERE isAdmin=1 ORDER BY createdAt,userId")
-             |> Enum.map(fn [owner] -> reconcile_owner(txn, owner, clock) end)
+             |> Enum.map(fn [owner] ->
+               reconcile_owner(txn, owner, clock.(), accounts_enabled)
+             end)
              |> Enum.reject(&is_nil/1)
              |> Enum.min(fn -> nil end)
            end,
@@ -96,14 +122,37 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
              # Filing is committed before any elected rule evaluates its consequence.
              Wakes.row_commit_in_txn(txn, [])
              due_at
-           end
+           end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, due_at} -> due_at
       {:error, error} -> raise error
     end
   end
 
-  defp reconcile_owner(txn, owner, clock) do
+  defp reconcile_owner(txn, owner, at, accounts_enabled) do
+    if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
+      outages = if accounts_enabled, do: Tightbeam.AccountSelectionReads.outages_in_txn(txn, owner, Placement.local_host_name(), at), else: %{}
+      refresh_account_episodes(txn, owner, outages, at)
+
+      coordinator_due =
+        reconcile_coordinator(
+          txn,
+          owner,
+          at,
+          accounts_enabled,
+          open_capacity_request(txn, owner, "account-outage:")
+        )
+
+      account_due = reconcile_account_requests(txn, owner, at)
+
+      [coordinator_due, account_due] |> Enum.reject(&is_nil/1) |> Enum.min(fn -> nil end)
+    else
+      reconcile_coordinator(txn, owner, at, false, nil)
+    end
+  end
+
+  defp reconcile_coordinator(txn, owner, at, accounts_enabled, account_request) do
     episode =
       case Txn.q(
              txn,
@@ -114,7 +163,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         [] -> nil
       end
 
-    sessions = active_sessions(txn, owner)
+    sessions = active_sessions(txn, owner, if(accounts_enabled, do: at))
     coordinators = Enum.filter(sessions, & &1.coordinator)
 
     case coordinators do
@@ -122,10 +171,10 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         nil
 
       coordinators ->
-        at = clock.()
-
         if Enum.all?(coordinators, &held?/1) do
-          reserve_and_file(txn, owner, episode, sessions, coordinators, at)
+          if account_request == nil do
+            reserve_and_file(txn, owner, episode, sessions, coordinators, at)
+          end
         else
           if episode do
             {id, request_id} = episode
@@ -137,6 +186,219 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
           nil
         end
     end
+  end
+
+  defp refresh_account_episodes(txn, owner, outages, at) do
+    open =
+      Txn.q(
+        txn,
+        "SELECT id,harness,requestId FROM account_outage_episodes WHERE ownerUserId=?1 AND closedAt IS NULL",
+        [owner]
+      )
+
+    for [id, harness, _request] <- open, not Map.has_key?(outages, harness) do
+      Txn.q(txn, "UPDATE account_outage_episodes SET closedAt=?2 WHERE id=?1", [id, at])
+    end
+
+    for {harness, accounts} <- outages do
+      Txn.q(
+        txn,
+        """
+        INSERT INTO account_outage_episodes(id,ownerUserId,harness,openedAt,detailJson)
+        VALUES (?1,?2,?3,?4,?5)
+        ON CONFLICT(ownerUserId,harness) WHERE closedAt IS NULL DO UPDATE SET detailJson=excluded.detailJson
+        WHERE detailJson!=excluded.detailJson
+        """,
+        [Id.ulid(), owner, harness, at, JSON.encode!(accounts)]
+      )
+    end
+
+    open
+    |> Enum.flat_map(fn
+      [_, harness, request] when is_binary(request) ->
+        if Map.has_key?(outages, harness), do: [], else: [request]
+
+      _ ->
+        []
+    end)
+    |> Enum.uniq()
+    |> Enum.each(fn request ->
+      if Txn.q(
+           txn,
+           "SELECT 1 FROM account_outage_episodes WHERE requestId=?1 AND closedAt IS NULL LIMIT 1",
+           [
+             request
+           ]
+         ) == [] do
+        Escalation.withdraw_account_outage_in_txn(txn, request)
+      end
+    end)
+  end
+
+  defp reconcile_account_requests(txn, owner, at) do
+    case Txn.q(
+           txn,
+           """
+           SELECT id FROM account_outage_episodes
+           WHERE ownerUserId=?1 AND closedAt IS NULL AND requestId IS NULL
+           ORDER BY openedAt,id
+           """,
+           [owner]
+         ) do
+      [] ->
+        nil
+
+      [[episode] | _] ->
+        cond do
+          request = open_capacity_request(txn, owner, "account-outage:") ->
+            link_account_episodes(txn, owner, request)
+            nil
+
+          open_capacity_request(txn, owner, "coordinator-hold:") ->
+            nil
+
+          true ->
+            file_account_request(txn, owner, episode, at)
+        end
+    end
+  end
+
+  defp file_account_request(txn, owner, episode, at) do
+    [[due_at]] = Txn.q(txn, "SELECT MAX(filedAt)+?1 FROM account_outage_episodes", [@interval])
+
+    if due_at && due_at > at do
+      due_at
+    else
+      outages = active_account_context(txn, owner)
+      retryable = account_outage_incidents(txn, outages) != []
+      choices = if retryable, do: [@wait, @retry], else: [@wait]
+
+      request =
+        Escalation.file_account_outage_in_txn(
+          txn,
+          owner,
+          episode,
+          account_question(outages, retryable),
+          choices,
+          at
+        )
+
+      link_account_episodes(txn, owner, request.id)
+      Txn.q(txn, "UPDATE account_outage_episodes SET filedAt=?2 WHERE id=?1", [episode, at])
+      nil
+    end
+  end
+
+  defp link_account_episodes(txn, owner, request) do
+    Txn.q(
+      txn,
+      """
+      UPDATE account_outage_episodes SET requestId=?2
+      WHERE ownerUserId=?1 AND closedAt IS NULL AND requestId IS NULL
+      """,
+      [owner, request]
+    )
+  end
+
+  defp open_capacity_request(txn, owner, prefix) do
+    case Txn.q(
+           txn,
+           """
+           SELECT id FROM decision_requests
+           WHERE ownerUserId=?1 AND status='open' AND raiserId='process:tightbeam/coordinator-hold'
+             AND actionKey LIKE ?2
+           ORDER BY raisedAt,id LIMIT 1
+           """,
+           [owner, prefix <> "%"]
+         ) do
+      [[id]] -> id
+      [] -> nil
+    end
+  end
+
+  def account_context_in_txn(txn, %{action_key: "account-outage:" <> _, id: id}) do
+    if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
+      Txn.q(
+        txn,
+        "SELECT harness,detailJson FROM account_outage_episodes WHERE requestId=?1 ORDER BY harness",
+        [id]
+      )
+      |> decode_account_context()
+    else
+      []
+    end
+  end
+
+  def account_context_in_txn(txn, %{status: "open"} = request),
+    do: active_account_context(txn, request.owner_user_id)
+
+  def account_context_in_txn(_txn, _request), do: []
+
+  defp active_account_context(txn, owner) do
+    if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
+      Txn.q(
+        txn,
+        """
+        SELECT harness,detailJson FROM account_outage_episodes
+        WHERE ownerUserId=?1 AND closedAt IS NULL ORDER BY harness
+        """,
+        [owner]
+      )
+      |> decode_account_context()
+    else
+      []
+    end
+  end
+
+  defp decode_account_context(rows) do
+    Enum.map(rows, fn [harness, details] ->
+      %{"harness" => harness, "accounts" => JSON.decode!(details)}
+    end)
+  end
+
+  defp account_question(outages, retryable) do
+    harnesses = Enum.map_join(outages, ", ", & &1["harness"])
+
+    wait =
+      "Wait. Work resumes when Tightbeam confirms an account can run again. " <>
+        "Accounts rejected by the provider need a new sign-in. Usage limits need to reset before a check can pass."
+
+    retry =
+      if retryable do
+        "Capacity is restored, retry now. Tightbeam will check the signed-in accounts on held routes and show each result here."
+      end
+
+    [
+      "Tightbeam has no usable accounts for #{harnesses}.",
+      wait,
+      retry,
+      "What would you like Tightbeam to do?"
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join("\n")
+  end
+
+  defp account_outage_incidents(txn, outages) do
+    routes =
+      for %{"harness" => harness, "accounts" => accounts} <- outages,
+          %{"host" => host, "loginState" => "signed_in"} <- accounts,
+          uniq: true,
+          do: {harness, host}
+
+    for {harness, host} <- routes,
+        [id] <-
+          Txn.q(
+            txn,
+            """
+            SELECT incident.id FROM harness_health_incidents incident
+            JOIN harness_park_fences fence ON fence.adapterKey=incident.harness || ':shared@' || incident.host
+            WHERE incident.harness=?1 AND incident.host=?2 AND incident.state='open'
+              AND incident.failureClass='rate-limit-dead'
+            """,
+            [harness, host]
+          ),
+        RecoverySchedule.retryable_hold_in_txn?(txn, id),
+        do: id
   end
 
   defp reserve_and_file(txn, owner, nil, sessions, coordinators, at) do
@@ -188,27 +450,38 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
     sessions = active_sessions(txn, request.owner_user_id)
     coordinators = Enum.filter(sessions, & &1.coordinator)
 
-    results =
+    outage_incidents =
+      txn
+      |> active_account_context(request.owner_user_id)
+      |> then(&account_outage_incidents(txn, &1))
+
+    coordinator_incidents =
       if coordinators != [] and Enum.all?(coordinators, &held?/1) do
-        for incident <- retryable_incidents(txn, Enum.filter(sessions, &held?/1)) do
-          case RecoverySchedule.retry_now_in_txn(txn, incident, at, :coordinator) do
-            {status, cycle} when status in [:ok, :already_running] ->
-              Txn.q(
-                txn,
-                "INSERT INTO coordinator_outage_retries(requestId,holdId,cycleId) VALUES(?1,?2,?3)",
-                [request.id, incident, cycle]
-              )
-
-              if status == :ok, do: Txn.handoff(txn, RecoveryScheduler, :refresh)
-
-              "Tightbeam will show the provider check here. To try again later, run #{@retry_command}."
-
-            {:error, reason} ->
-              reason
-          end
-        end
+        retryable_incidents(txn, Enum.filter(sessions, &held?/1))
       else
         []
+      end
+
+    results =
+      for incident <- Enum.uniq(coordinator_incidents ++ outage_incidents) do
+        caller = if incident in outage_incidents, do: :account_outage, else: :coordinator
+
+        case RecoverySchedule.retry_now_in_txn(txn, incident, at, caller) do
+          {status, cycle} when status in [:ok, :already_running] ->
+            Txn.q(
+              txn,
+              "INSERT INTO coordinator_outage_retries(requestId,holdId,cycleId) VALUES(?1,?2,?3)",
+              [request.id, incident, cycle]
+            )
+
+            if status == :ok or caller == :account_outage,
+              do: Txn.handoff(txn, RecoveryScheduler, :refresh)
+
+            "Tightbeam will show the provider check here. To try again later, run #{@retry_command}."
+
+          {:error, reason} ->
+            reason
+        end
       end
 
     summary =
@@ -231,20 +504,39 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
 
   @doc false
   def retry_results_in_txn(txn, id) do
+    {account_columns, account_join} =
+      if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
+        {
+          "json_extract(c.routeJson,'$.accountId'),account.label",
+          "LEFT JOIN provider_accounts account ON account.id=json_extract(c.routeJson,'$.accountId')"
+        }
+      else
+        {"NULL,NULL", ""}
+      end
+
     Txn.q(
       txn,
       """
-      SELECT c.harness,CASE WHEN c.host=?2 THEN c.host ELSE h.name END,c.outcome,c.errorExcerpt
+      SELECT c.harness,CASE WHEN c.host=?2 THEN c.host ELSE h.name END,c.outcome,c.errorExcerpt,
+             #{account_columns}
         FROM coordinator_outage_retries r
         JOIN harness_health_recovery_checks c ON c.holdId=r.holdId AND c.cycleId=r.cycleId
         LEFT JOIN hosts h ON h.name=c.host
+        #{account_join}
         WHERE r.requestId=?1
         ORDER BY c.harness,h.name,c.routeKey,c.holdId
       """,
       [id, Placement.local_host_name()]
     )
-    |> Enum.map(fn [harness, host, outcome, excerpt] ->
-      %{"harness" => harness, "host" => host, "outcome" => outcome, "providerResponse" => excerpt}
+    |> Enum.map(fn [harness, host, outcome, excerpt, id, label] ->
+      result = %{
+        "harness" => harness,
+        "host" => host,
+        "outcome" => outcome,
+        "providerResponse" => excerpt
+      }
+
+      if id, do: Map.merge(result, %{"accountId" => id, "accountLabel" => label}), else: result
     end)
   end
 
@@ -258,8 +550,19 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
 
   defp held?(session), do: session.sources != []
 
-  defp active_sessions(txn, owner) do
+  defp active_sessions(txn, owner, manual_at \\ nil) do
     catalog = Archetypes.all()
+
+    {serving_join, scope_join, scope_filter} =
+      if Tightbeam.ModelLimitReads.account_schema?(txn) do
+        {
+          "LEFT JOIN account_serving serving ON serving.harness=s.harness AND serving.host=s.host",
+          "LEFT JOIN harness_model_rate_limit_accounts scope ON scope.limitId=held.id",
+          "AND (scope.accountId IS NULL OR scope.accountId=serving.accountId)"
+        }
+      else
+        {"", "", ""}
+      end
 
     Txn.q(
       txn,
@@ -274,10 +577,13 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         FROM sessions s
         LEFT JOIN hosts h ON h.name=s.host
         LEFT JOIN harness_park_fences p ON p.adapterKey=s.harness || ':shared@' || s.host
+        #{serving_join}
         LEFT JOIN harness_model_rate_limits m ON m.id=(
           SELECT held.id FROM harness_model_rate_limits held
+          #{scope_join}
           WHERE held.harness=s.harness AND held.host=s.host AND held.model=s.model
             AND held.releasedAt IS NULL
+            #{scope_filter}
           ORDER BY held.observedAt DESC,held.id DESC LIMIT 1
         )
         WHERE s.ownerUserId=?1 AND s.state='active'
@@ -316,6 +622,10 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         sources: sources,
         incident_id: incident_id,
         model_reset: Tightbeam.Harness.legacy_reset_deadline(harness, cause, observed_at),
+        manual_account:
+          if(manual_at && parked_at,
+            do: Tightbeam.AccountSelectionReads.manual_alternative_in_txn(txn, harness, host, manual_at)
+          ),
         coordinator: coordinator_label(owner, key, Map.get(catalog, archetype))
       }
     end)
@@ -368,7 +678,12 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
               " These holds cannot be retried here."
           end
 
-        "#{label} has #{length(sessions)} held. #{reset}#{coverage}"
+        manual =
+          sessions
+          |> Enum.find_value(& &1.manual_account)
+          |> Tightbeam.AccountSelectionReads.manual_use_guidance()
+
+        "#{label} has #{length(sessions)} held. #{reset}#{coverage}#{manual}"
       end)
 
     choices =
@@ -429,6 +744,7 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
 
   defp urgent_work(txn, owner, held) do
     keys = JSON.encode!(Enum.map(held, & &1.key))
+    due_at = WakeTriggers.field_sql("w", "trigger_row", "dueAt")
 
     work =
       Txn.q(
@@ -436,13 +752,15 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         """
         WITH held_sessions AS (SELECT value AS sessionKey FROM json_each(?1)),
         sources AS (
-          SELECT w.wakeId,w.assignmentId,w.work_item_id,w.dueAt,w.createdAt,w.ownerUserId,NULL AS requestRef
+          SELECT w.wakeId,w.assignmentId,w.work_item_id,#{due_at} AS dueAt,w.createdAt,w.ownerUserId,NULL AS requestRef
           FROM wakes w JOIN held_sessions h ON h.sessionKey=w.sessionKey
+          LEFT JOIN wake_triggers trigger_row ON trigger_row.wakeId=w.wakeId
           WHERE w.state='pending' AND w.consumer='prompt'
           UNION
-          SELECT w.wakeId,COALESCE(w.assignmentId,t.assignmentId),w.work_item_id,w.dueAt,w.createdAt,w.ownerUserId,t.requestRef
+          SELECT w.wakeId,COALESCE(w.assignmentId,t.assignmentId),w.work_item_id,#{due_at},w.createdAt,w.ownerUserId,t.requestRef
           FROM held_sessions h JOIN turns t ON t.sessionKey=h.sessionKey AND t.status='queued'
           JOIN wakes w ON w.deliveredTurnSeq=t.seq OR w.wakeId=t.wakeId
+          LEFT JOIN wake_triggers trigger_row ON trigger_row.wakeId=w.wakeId
         )
         SELECT item.title, MIN(COALESCE(d.deadlineAt,CASE WHEN s.dueAt>s.createdAt THEN s.dueAt END))
         FROM sources s

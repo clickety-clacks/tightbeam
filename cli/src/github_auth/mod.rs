@@ -78,7 +78,7 @@ mod test_support {
     use std::process::Output;
     use std::sync::Mutex;
 
-    use super::bank::Gh;
+    use super::bank::{Gh, ProbeError};
 
     pub(super) struct FakeGh {
         present: bool,
@@ -136,7 +136,7 @@ mod test_support {
             self.present.then(|| PathBuf::from("/usr/bin/gh"))
         }
 
-        fn output(&self, args: &[&str]) -> Result<Output, String> {
+        fn output(&self, args: &[&str]) -> Result<Output, ProbeError> {
             let (expected, output) = self
                 .outputs
                 .lock()

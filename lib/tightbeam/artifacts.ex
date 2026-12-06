@@ -456,25 +456,16 @@ defmodule Tightbeam.Artifacts do
                fn txn, result ->
                  case result do
                    {:created, artifact} ->
-                     [[owner]] =
-                       Txn.q(txn, "SELECT ownerUserId FROM work_items WHERE id=?1", [work_item_id])
-
-                     commit_principal = created_by_process || "session:#{session_key}"
-
-                     Tightbeam.Wakes.row_commit_in_txn(txn, %{
-                       verb: "artifact-record",
-                       domain: "artifact",
-                       row_id: artifact_id,
-                       owner_user_id: owner,
-                       principal: commit_principal,
-                       bindings: %{
-                         artifact: %{
-                           artifactId: artifact_id,
-                           contentSha256: artifact.content_sha256
-                         }
-                       },
-                       fields: %{present: %{old: false, new: true}}
-                     })
+                     Tightbeam.Wakes.row_commit_in_txn(
+                       txn,
+                       record_transition_in_txn(
+                         txn,
+                         artifact,
+                         work_item_id,
+                         created_by_process,
+                         session_key
+                       )
+                     )
 
                      artifact
 
@@ -485,6 +476,23 @@ defmodule Tightbeam.Artifacts do
                fallback: fn
                  {:created, artifact} -> artifact
                  error -> error
+               end,
+               data_kind: "row-commit-effects",
+               data_transitions: fn
+                 txn, {:created, artifact} ->
+                   {artifact,
+                    [
+                      record_transition_in_txn(
+                        txn,
+                        artifact,
+                        work_item_id,
+                        created_by_process,
+                        session_key
+                      )
+                    ]}
+
+                 _txn, error ->
+                   {error, []}
                end
              ) do
           # The row still lands on the weaker class; when that class came from
@@ -812,11 +820,7 @@ defmodule Tightbeam.Artifacts do
   end
 
   defp parent_session(db, session_key) do
-    case DB.query(
-           db,
-           "SELECT #{Tightbeam.Org.current_parent_sql("sessions")} FROM sessions WHERE sessionKey = ?1",
-           [session_key]
-         ) do
+    case Tightbeam.SessionStore.query_current_parent(db, session_key) do
       {:ok, [[parent]]} -> parent
       {:ok, []} -> nil
     end
@@ -889,4 +893,25 @@ defmodule Tightbeam.Artifacts do
   else
     defp now, do: System.system_time(:millisecond)
   end
+
+  # The row change an artifact record makes, for the row-commit reactions.
+  defp record_transition_in_txn(txn, artifact, work_item_id, created_by_process, session_key) do
+    [[owner]] = Txn.q(txn, "SELECT ownerUserId FROM work_items WHERE id=?1", [work_item_id])
+
+    %{
+      verb: "artifact-record",
+      domain: "artifact",
+      row_id: artifact.artifact_id,
+      owner_user_id: owner,
+      principal: created_by_process || "session:#{session_key}",
+      bindings: %{
+        artifact: %{
+          artifactId: artifact.artifact_id,
+          contentSha256: artifact.content_sha256
+        }
+      },
+      fields: %{present: %{old: false, new: true}}
+    }
+  end
+
 end

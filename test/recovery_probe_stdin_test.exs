@@ -241,7 +241,7 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
 
     bundle = fake_cli!(package, "bundled-claude", @claude_help, [], version)
 
-    File.write!(Path.join(package, "dist/acp-agent.js"), """
+    File.write!(Path.join(package, "dist/claude-cli.js"), """
     export function claudeCliPath() {
       return #{JSON.encode!(bundle)};
     }

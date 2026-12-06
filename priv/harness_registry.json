@@ -64,6 +64,12 @@
     "cli_binary": "agy",
     "process_markers": ["agy acp"],
     "satellite": false,
-    "enabled": false
+    "enabled": false,
+    "setup_order": 50,
+    "providers": [
+      {"id": "antigravity", "command": "antigravity", "ceremony": "antigravity-native-login",
+       "setup": {"subscription": true, "native": true, "enable_env": "TIGHTBEAM_ANTIGRAVITY_INTERACTIVE",
+                 "platforms": ["darwin-arm64", "linux-x64", "linux-arm64"]}}
+    ]
   }
 ]

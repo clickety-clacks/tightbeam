@@ -14,6 +14,7 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
+
 REPOSITORY = "clickety-clacks/tightbeam"
 PLATFORMS = ("darwin-aarch64", "linux-x86_64")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -31,6 +32,8 @@ PROOF_KEYS = {
     "toolchains",
     "workflow_sha",
 }
+CI_PROOF_KEYS = {"ci_run_id", "ci_run_attempt", "ci_jobs"}
+TARGETED_PROOF_KEYS = {"test_mode", "targeted_tests"}
 
 
 class Refusal(ValueError):
@@ -72,13 +75,21 @@ def git(root: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def expected_values(args: argparse.Namespace) -> dict[str, str]:
+def expected_values(args: argparse.Namespace) -> dict[str, Any]:
     if args.repository != REPOSITORY:
         refuse(f"unsupported candidate repository {args.repository}")
     for name, value in (("source SHA", args.source_sha), ("workflow SHA", args.workflow_sha)):
         if SHA_RE.fullmatch(value) is None:
             refuse(f"{name} must be exact lower-case 40-hex")
-    if args.source_sha != args.workflow_sha:
+    if args.expected_ref != "refs/heads/main" and not (
+        args.expected_ref.startswith("refs/heads/release-candidate/")
+        and args.expected_ref != "refs/heads/release-candidate/"
+        and git(args.repository_root, "check-ref-format", args.expected_ref) == ""
+    ):
+        refuse("selector staging requires main or a release-candidate branch ref")
+    if args.ci_run_id and (not args.ci_run_id.isdigit() or args.expected_ref != "refs/heads/main"):
+        refuse("CI reuse requires a decimal CI run ID and a main candidate")
+    if not args.ci_run_id and args.source_sha != args.workflow_sha:
         refuse("main candidate workflow SHA must equal the candidate source SHA")
     if not args.run_id.isdigit():
         refuse("candidate run ID must contain decimal digits only")
@@ -96,23 +107,29 @@ def expected_values(args: argparse.Namespace) -> dict[str, str]:
     if not server_url.startswith("https://"):
         refuse("workflow server URL must use HTTPS")
     return {
+        "platforms": PLATFORMS if args.platform == "all" else (args.platform,),
         "repository": args.repository,
+        "candidate_ref": args.expected_ref,
         "run_id": args.run_id,
         "source_sha": args.source_sha,
         "workflow_sha": args.workflow_sha,
+        "ci_run_id": args.ci_run_id,
         "release_tag": args.release_tag,
         "version": args.version,
         "workflow_url": f"{server_url}/{args.repository}/actions/runs/{args.run_id}",
     }
 
 
-def verify_embedded_provenance(path: Path, expected: dict[str, str]) -> None:
+def verify_embedded_provenance(path: Path, expected: dict[str, Any]) -> None:
     record = {
         "format": "tightbeam-release-provenance/v1",
         "repository": expected["repository"],
         "tag": expected["release_tag"],
         "commit": expected["source_sha"],
     }
+    if expected["candidate_ref"] != "refs/heads/main":
+        record["candidate_ref"] = expected["candidate_ref"]
+        record["protected_base_sha"] = expected["protected_base_sha"]
     with tarfile.open(path, "r:gz") as archive:
         members = [member for member in archive if member.name == "tightbeam/release-provenance.json"]
         if len(members) != 1 or not members[0].isfile():
@@ -128,25 +145,48 @@ def verify_embedded_provenance(path: Path, expected: dict[str, str]) -> None:
         ):
             refuse(f"{path.name}: embedded release provenance does not match the exact release")
 
-def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[str, str]) -> dict[str, Path]:
-    if set(proof) != PROOF_KEYS:
+def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[str, Any]) -> dict[str, Path]:
+    platforms = expected["platforms"]
+    complete = platforms == PLATFORMS
+    keys = PROOF_KEYS if complete else PROOF_KEYS | {"platforms"}
+    if expected["ci_run_id"]:
+        keys = keys | CI_PROOF_KEYS
+    if "test_mode" in proof:
+        # The manifest verifier has already bound the targeted selectors.
+        if proof["test_mode"] != "targeted" or expected["ci_run_id"]:
+            refuse("candidate proof has an unexpected test mode")
+        keys = keys | TARGETED_PROOF_KEYS
+    if set(proof) != keys:
         refuse("candidate proof has an unexpected schema")
-    if proof["schema"] != "tightbeam-release-candidate-proof/v1":
+    if expected["ci_run_id"]:
+        receipt = read_json(evidence_root / "ci-run.json", "CI evidence")
+        if receipt != {
+            "schema": "tightbeam-candidate-ci/v1", "repository": expected["repository"],
+            "source_sha": expected["source_sha"], "ci_run_id": expected["ci_run_id"],
+            "ci_run_attempt": proof["ci_run_attempt"], "jobs": proof["ci_jobs"],
+        }:
+            refuse("candidate proof differs from its archived CI attempt and job identities")
+    schema = "tightbeam-release-candidate-proof/v1" if complete else "tightbeam-release-candidate-proof/v2"
+    if not complete and proof["platforms"] != list(platforms):
+        refuse("candidate proof platform scope mismatch")
+    if proof["schema"] != schema:
         refuse("candidate proof has the wrong schema")
     if proof["repository"] != expected["repository"]:
         refuse("candidate proof repository mismatch")
-    if proof["candidate_ref"] != "refs/heads/main":
-        refuse("selector staging is available only for main candidates")
+    if proof["candidate_ref"] != expected["candidate_ref"]:
+        refuse("candidate proof ref does not match the selected candidate ref")
     for field in ("source_sha", "workflow_sha", "run_id"):
         if str(proof[field]) != expected[field]:
             refuse(f"candidate proof {field} mismatch")
-    if proof["workflow_sha"] != proof["source_sha"]:
+    if proof.get("ci_run_id", "") != expected["ci_run_id"]:
+        refuse("candidate proof CI run ID mismatch")
+    if not expected["ci_run_id"] and proof["workflow_sha"] != proof["source_sha"]:
         refuse("candidate proof workflow SHA does not match its source SHA")
     rows = proof["packages"]
-    if not isinstance(rows, list) or len(rows) != len(PLATFORMS):
-        refuse("candidate proof must name both platform packages")
+    if not isinstance(rows, list) or len(rows) != len(platforms):
+        refuse("candidate proof must name every required platform package")
     packages: dict[str, Path] = {}
-    for row, platform in zip(rows, PLATFORMS, strict=True):
+    for row, platform in zip(rows, platforms, strict=True):
         if not isinstance(row, dict) or set(row) != {"path", "platform", "sha256"}:
             refuse("candidate proof package row has the wrong fields")
         relative = Path(row["path"])
@@ -165,8 +205,8 @@ def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[st
     return packages
 
 
-def provenance_value(expected: dict[str, str], proof_sha: str, package_names: list[str]) -> dict[str, Any]:
-    return {
+def provenance_value(expected: dict[str, Any], proof_sha: str, package_names: list[str]) -> dict[str, Any]:
+    value = {
         "format": "tightbeam-release-candidate-provenance/v1",
         "repository": expected["repository"],
         "tag": expected["release_tag"],
@@ -181,19 +221,22 @@ def provenance_value(expected: dict[str, str], proof_sha: str, package_names: li
         "assets": package_names + ["release-candidate-manifest.json"],
         "checksums": "SHA256SUMS",
     }
+    if expected["ci_run_id"]:
+        value["candidate"]["ci_run_id"] = expected["ci_run_id"]
+    return value
 
 
-def expected_stage_files(stage_root: Path, proof_path: Path, packages: dict[str, Path], expected: dict[str, str]) -> dict[str, str]:
+def expected_stage_files(stage_root: Path, proof_path: Path, packages: dict[str, Path], expected: dict[str, Any]) -> dict[str, str]:
     if not proof_path.is_file():
         refuse("candidate proof manifest is missing")
     proof_sha = digest(proof_path)
     names = [
         f"tightbeam-{expected['version']}-{platform}-{expected['source_sha'][:7]}.tgz"
-        for platform in PLATFORMS
+        for platform in expected["platforms"]
     ]
     provenance = provenance_value(expected, proof_sha, names)
     expected_files: dict[str, str] = {}
-    for platform, name in zip(PLATFORMS, names, strict=True):
+    for platform, name in zip(expected["platforms"], names, strict=True):
         package_path = stage_root / name
         if not package_path.is_file() or digest(package_path) != digest(packages[platform]):
             refuse(f"staged candidate package differs from its proof bytes: {platform}")
@@ -219,7 +262,7 @@ def expected_stage_files(stage_root: Path, proof_path: Path, packages: dict[str,
     return expected_files
 
 
-def create(args: argparse.Namespace, expected: dict[str, str], proof_path: Path,
+def create(args: argparse.Namespace, expected: dict[str, Any], proof_path: Path,
            packages: dict[str, Path]) -> None:
     stage_root = args.stage_root
     if stage_root.exists():
@@ -227,7 +270,7 @@ def create(args: argparse.Namespace, expected: dict[str, str], proof_path: Path,
     stage_root.mkdir(parents=True)
     names = []
     try:
-        for platform in PLATFORMS:
+        for platform in expected["platforms"]:
             name = f"tightbeam-{expected['version']}-{platform}-{expected['source_sha'][:7]}.tgz"
             names.append(name)
             shutil.copyfile(packages[platform], stage_root / name)
@@ -257,11 +300,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repository", required=True)
     parser.add_argument("--server-url", required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--ci-run-id", default="")
+    parser.add_argument("--expected-ref", default="refs/heads/main")
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--workflow-sha", required=True)
     parser.add_argument("--release-tag", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--require-embedded-provenance", action="store_true")
+    parser.add_argument("--platform", choices=("all", *PLATFORMS), default="all")
     return parser.parse_args()
 
 
@@ -274,6 +320,12 @@ def main() -> int:
         if proof_path.read_bytes() != canonical_bytes(proof):
             refuse("candidate proof is not canonical JSON")
         packages = proof_packages(proof, args.evidence_root, expected)
+        if expected["candidate_ref"] != "refs/heads/main":
+            base = proof["protected_base_sha"]
+            if not isinstance(base, str) or SHA_RE.fullmatch(base) is None:
+                refuse("candidate proof has an invalid protected base SHA")
+            git(args.repository_root, "merge-base", "--is-ancestor", base, args.source_sha)
+            expected["protected_base_sha"] = base
         if args.require_embedded_provenance:
             for package in packages.values():
                 verify_embedded_provenance(package, expected)

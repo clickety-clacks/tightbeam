@@ -28,6 +28,18 @@ defmodule Tightbeam.Harness.Support do
 
   def local?(target), do: target.host_config.ssh == nil
 
+  @doc false
+  def adapter_patch_detail(detail, label, :applied),
+    do: detail <> "; #{label} adapter patch applied"
+
+  def adapter_patch_detail(detail, label, :already_present),
+    do: detail <> "; #{label} adapter patch already present"
+
+  def adapter_patch_detail(detail, label, :unsupported_version),
+    do: detail <> "; #{label} adapter patch skipped (unsupported version)"
+
+  def adapter_patch_detail(detail, _label, _result), do: detail
+
   def system_cmd([command | args]), do: System.cmd(command, args, stderr_to_stdout: true)
 
   # For probes whose STDOUT is the answer: ssh chatters on stderr even when it
@@ -218,6 +230,25 @@ defmodule Tightbeam.Harness.Support do
     end
   end
 
+  defp decode_credential_transport(%{response: :credential_recheck}, output) do
+    case JSON.decode(output) do
+      {:ok, %{"verification" => "expired", "refreshable" => true}} ->
+        {:ok, %{verification: :credential_expired, refreshable: true}}
+
+      {:ok, %{"verification" => "expiry_unknown", "refreshable" => true}} ->
+        {:ok, %{verification: :credential_expiry_unknown, refreshable: true}}
+
+      {:ok, %{"verification" => "expired"}} ->
+        {:ok, %{verification: :credential_expired}}
+
+      {:ok, %{"verification" => "expiry_unknown"}} ->
+        {:ok, %{verification: :credential_expiry_unknown}}
+
+      _ ->
+        decode_credential_transport(%{}, output)
+    end
+  end
+
   defp decode_credential_transport(_request, output) do
     case JSON.decode(output) do
       {:ok, decoded} ->
@@ -238,6 +269,12 @@ defmodule Tightbeam.Harness.Support do
     timeout_ms = Keyword.get(opts, :timeout_ms, @credential_live_timeout_ms)
 
     case bounded_call(fn -> transport.(target, request) end, timeout_ms) do
+      {:ok, {:ok, %{verification: reason, refreshable: true}}} ->
+        {:unknown, {reason, :refresh_token_present}}
+
+      {:ok, {:ok, %{verification: reason}}} ->
+        {:unknown, reason}
+
       {:ok, {:ok, %{status: status}}} when status in 200..299 ->
         :live
 
@@ -720,16 +757,16 @@ defmodule Tightbeam.Harness.Support do
   end
 
   defp expected_adapter_npm(module, profile, locality, presence) do
-    detail =
-      case {locality, presence} do
-        {:local, :present} -> "adapters present"
-        {:local, :absent} -> "deployed adapters"
-        {:remote, :present} -> "adapters present" <> profile.remote_patch_detail
-        {:remote, :absent} -> "deployed adapters" <> profile.remote_patch_detail
+    detail = if presence == :present, do: "adapters present", else: "deployed adapters"
+
+    patch_detail =
+      case locality do
+        :local -> Map.get(profile, :local_patch_detail, "")
+        :remote -> profile.remote_patch_detail
       end
 
     %{
-      result: {:ok, detail},
+      result: {:ok, detail <> patch_detail},
       install_contribution: expected_install_contribution(module, locality, presence),
       bundle: profile.patched,
       mode: 0o751
@@ -970,11 +1007,7 @@ defmodule Tightbeam.Harness.Support do
         "/vector/home",
         transport: transport,
         timeout_ms: timeout_ms,
-        # The five liveness cases are about the RESULT MAPPING (live/dead/
-        # unknown/bounded/cleaned-up), which is kind-independent, so they run on
-        # one kind. The api-key routes are exercised where their oracle is a
-        # recorded vendor response, in credential_kinds_test.exs.
-        credential_kind: :subscription
+        credential_kind: Map.get(profile, :credential_live_kind, :subscription)
       )
 
     elapsed = System.monotonic_time(:millisecond) - started

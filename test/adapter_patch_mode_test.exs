@@ -26,7 +26,7 @@ defmodule Tightbeam.AdapterPatchModeTest do
     File.chmod!(bundle, 0o755)
     binary_path = Path.join(bin_dir, "smoke-acp")
 
-    assert :ok =
+    assert :applied =
              AdapterPatch.ensure!(
                binary_path,
                "smoke-acp",
@@ -51,7 +51,7 @@ defmodule Tightbeam.AdapterPatchModeTest do
     File.write!(Path.join(package_dir, "package.json"), ~s({"version":"9.9.9"}))
     File.write!(bundle, "BEFORE\n")
 
-    assert :ok =
+    assert :unsupported_version =
              AdapterPatch.ensure!(
                Path.join([root, "node_modules", ".bin", "smoke-acp"]),
                "smoke-acp",
@@ -77,7 +77,7 @@ defmodule Tightbeam.AdapterPatchModeTest do
     replacements = [{"BEFORE", "AFTER", global: true}]
     File.write!(bundle, "AFTER\nBEFORE\n")
 
-    assert :ok =
+    assert :applied =
              AdapterPatch.ensure!(
                binary,
                "smoke-acp",
@@ -89,7 +89,7 @@ defmodule Tightbeam.AdapterPatchModeTest do
 
     assert File.read!(bundle) == "AFTER\nAFTER\n"
 
-    assert :ok =
+    assert :already_present =
              AdapterPatch.ensure!(binary, "smoke-acp", "index.js", "1.0.0", replacements, "smoke")
 
     assert File.read!(bundle) == "AFTER\nAFTER\n"
@@ -106,9 +106,14 @@ defmodule Tightbeam.AdapterPatchModeTest do
         version: "1.0.0"
       )
 
-    assert {_output, 0} = System.cmd(System.find_executable("node"), ["-e", script])
+    assert {"tightbeam adapter patch: applied\n", 0} =
+             System.cmd(System.find_executable("node"), ["-e", script])
+
     assert File.read!(bundle) == "AFTER\nAFTER\n"
-    assert {_output, 0} = System.cmd(System.find_executable("node"), ["-e", script])
+
+    assert {"tightbeam adapter patch: already present\n", 0} =
+             System.cmd(System.find_executable("node"), ["-e", script])
+
     assert File.read!(bundle) == "AFTER\nAFTER\n"
   end
 end

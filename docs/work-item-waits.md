@@ -73,3 +73,8 @@ update. The durable `wait_ended` observation resumes the applicable family's
 existing initial-bracket expressions; the slate reminder uses its triage
 horizon rather than duplicating the immediate resolution prompt. This change
 is intended for the release after 0.1.17.
+
+A delivery-owner handoff can open a coordination card while the item has a
+standing wait. That card inherits the wait, so holder reminders begin after
+the wait ends. Other cards on the same item follow their ordinary reminder
+schedule. The wait resolution wake goes to the accountable recipient.

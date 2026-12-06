@@ -56,7 +56,7 @@ defmodule Tightbeam.RestReadConnectionsTest do
     :ok = ensure_all_schemas(db)
 
     {:paired, device} =
-      Devices.pair(db, %{device_id: "d1", claimed_name: "Flynn", platform: nil, model: nil})
+      Devices.pair(db, %{device_id: "d1", claimed_name: "Carla", platform: nil, model: nil})
 
     session =
       Org.create(db, %{

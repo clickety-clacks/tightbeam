@@ -39,9 +39,28 @@ use std::path::{Path, PathBuf};
 
 /// Resolve `base_dir` from the process environment.
 pub fn resolve() -> PathBuf {
-    #[allow(deprecated)]
-    let home = std::env::home_dir().unwrap_or_default();
+    let home = home_dir();
     resolve_with(&|name| std::env::var(name).ok(), &home)
+}
+
+/// Resolve the same directory and report any configured value that cannot be decoded.
+pub(crate) fn resolve_reporting_invalid_env(report: impl Fn(&str)) -> PathBuf {
+    resolve_with(
+        &|name| match std::env::var(name) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                report(name);
+                None
+            }
+        },
+        &home_dir(),
+    )
+}
+
+#[allow(deprecated)]
+fn home_dir() -> PathBuf {
+    std::env::home_dir().unwrap_or_default()
 }
 
 /// Resolve `base_dir` against an injected environment — the testable form, and

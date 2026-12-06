@@ -35,6 +35,9 @@ defmodule Tightbeam.RecognitionScriptKind do
       "await" -> {:await_fact, "test-fact", mark}
       "defer" -> {:defer_until, defer_until}
       "raise" -> raise "scripted replay failure"
+      # Failures that carry the row's own facts in their message or reason.
+      "raise-facts" -> raise "scripted replay failure for #{mark}"
+      "exit-facts" -> exit({:shutdown, mark})
       "unknown" -> :not_an_outcome
     end
   end

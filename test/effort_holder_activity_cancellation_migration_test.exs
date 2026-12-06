@@ -9,14 +9,14 @@ defmodule Tightbeam.EffortHolderActivityCancellationMigrationTest do
     assert :ok = Schema.ensure_all(db)
 
     assert :ok =
-             DB.execute(db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('flynn',1,1)")
+             DB.execute(db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('carla',1,1)")
 
     session_key = "effort-activity-migration-holder"
 
     Org.create(db, %{
       session_key: session_key,
       display_name: "Effort activity migration holder",
-      owner_user_id: "flynn",
+      owner_user_id: "carla",
       origin: "agent:#{session_key}",
       archetype: "default",
       host: "testhost",

@@ -102,13 +102,18 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
       """)
 
       log = ExUnit.CaptureLog.capture_log(fn -> load!(ctx.base_dir) end)
-      assert log =~ "unknown keys: scope"
-      assert log =~ "unknown keys: roles"
+      assert log =~ "rule entry validation unavailable"
 
       assert %{unavailable_verbs: unavailable} = Rules.status()
 
-      assert Enum.map(unavailable, & &1.verb) |> Enum.sort() ==
-               ["work-item-close", "work-item-reopen"]
+      assert [
+               %{verb: "work-item-close", reason: scope},
+               %{verb: "work-item-reopen", reason: roles}
+             ] =
+               unavailable
+
+      assert scope =~ "unknown keys: scope"
+      assert roles =~ "unknown keys: roles"
     end
 
     test "an org rule without archetypes still warns and still applies to no agent", ctx do
@@ -128,7 +133,9 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
     test "{anchor_session} is not a binding token", ctx do
       write_org_rules!(ctx.base_dir, notice_rule(""))
       log = ExUnit.CaptureLog.capture_log(fn -> load!(ctx.base_dir) end)
-      assert log =~ "unknown binding token {anchor_session}"
+      assert log =~ "rule entry validation unavailable"
+      assert %{unavailable_verbs: [%{reason: reason}]} = Rules.status()
+      assert reason =~ "unknown binding token {anchor_session}"
     end
 
     test "loaded rules carry no subtree fields", ctx do
@@ -393,8 +400,10 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
       """)
 
       log = ExUnit.CaptureLog.capture_log(fn -> load!(ctx.base_dir) end)
-      assert log =~ ~s(scope must be a table with only subtree_of = "role:<name>")
-      assert log =~ ~s(roles entry "review:*:*")
+      assert log =~ "rule entry validation unavailable"
+      reasons = Enum.map_join(Rules.status().unavailable_verbs, "\n", & &1.reason)
+      assert reasons =~ ~s(scope must be a table with only subtree_of = "role:<name>")
+      assert reasons =~ ~s(roles entry "review:*:*")
     end
   end
 
@@ -519,7 +528,9 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
       """)
 
       log = ExUnit.CaptureLog.capture_log(fn -> load!(ctx.base_dir) end)
-      assert log =~ "may name only its own archetypes"
+      assert log =~ "rule entry validation unavailable"
+      assert %{unavailable_verbs: [%{reason: reason}]} = Rules.status()
+      assert reason =~ "may name only its own archetypes"
     end
 
     test "a refused kungfu rule closes its verb for its types and named role holders only",
@@ -831,6 +842,79 @@ defmodule Tightbeam.SubtreeRulesScopeTest do
                  "SELECT sessionKey,prompt,state,summon FROM wakes WHERE origin=?1",
                  ["remedy:saved:team:alpha/saved-close-notice@#{revision}"]
                )
+    end
+
+    test "saved generic notices keep the keyed wake boundary across the flag and revisions",
+         ctx do
+      item = "wi-saved-notice-revision"
+      seed_work_item!(ctx.db, item, "member", nil)
+
+      definition = """
+      [[rule]]
+      name = "saved-notice"
+      verb = "work-item-close"
+      edges = ["row-commit"]
+      effect = "notice"
+      text = "Observe a close"
+      archetypes = ["*"]
+      deny_when = [{ fact = "work_item.state", op = "eq", value = "closed" }]
+
+      [rule.notice]
+      target_session = "{anchor_session}"
+      prompt = "Closed {work_item_id}."
+      idempotency_key = "close:{work_item_id}"
+      """
+
+      save = fn definition ->
+        assert %{rules: [%{revision: revision}]} =
+                 saved_call(ctx, "rule-set", "lead", %{role: "team:alpha", toml: definition})
+
+        revision
+      end
+
+      dispose = fn verb, state ->
+        assert %{ok: true, workItem: %{state: ^state}} =
+                 Tightbeam.WorkItems.__handle__(ctx.db, verb, user_call(verb, item))
+      end
+
+      first = save.(definition)
+      dispose.("work-item-close", "closed")
+      dispose.("work-item-reopen", "open")
+      dispose.("work-item-close", "closed")
+      dispose.("work-item-reopen", "open")
+
+      Application.put_env(:tightbeam, :subtree_rules, false)
+      dispose.("work-item-close", "closed")
+      dispose.("work-item-reopen", "open")
+
+      query = """
+      SELECT wakeId, sessionKey, origin, prompt, dueAt
+      FROM wakes WHERE origin LIKE 'remedy:saved:team:alpha/saved-notice@%' ORDER BY rowid
+      """
+
+      assert {:ok, [[_, "lead", _, "Closed wi-saved-notice-revision.", due] = original]} =
+               DB.query(ctx.db, query)
+
+      Application.put_env(:tightbeam, :subtree_rules, true)
+
+      second =
+        save.(String.replace(definition, "Closed {work_item_id}.", "Finished {work_item_id}."))
+
+      assert first != second
+      dispose.("work-item-close", "closed")
+
+      assert {:ok, [^original, [_, "lead", _, "Finished wi-saved-notice-revision.", after_edit]]} =
+               result = DB.query(ctx.db, query)
+
+      assert after_edit >= due
+
+      for {[id, target, origin, _, _], revision} <-
+            Enum.zip(elem(result, 1), [first, second]) do
+        name = "saved:team:alpha/saved-notice@#{revision}"
+        digest = :crypto.hash(:sha256, [name, <<0>>, target, <<0>>, "close:#{item}"])
+        assert id == "w_rule_" <> Base.encode16(digest, case: :lower)
+        assert origin == "remedy:#{name}"
+      end
     end
 
     test "saves atomically, applies immediately, and keeps revision history", ctx do

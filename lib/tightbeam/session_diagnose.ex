@@ -1,6 +1,7 @@
 defmodule Tightbeam.SessionDiagnose do
   @moduledoc false
   import Plug.Conn
+  require Logger
 
   @max_body 1024
   @max_response 4096
@@ -31,9 +32,13 @@ defmodule Tightbeam.SessionDiagnose do
       _ -> reply(conn, 400, %{error: %{code: "invalid_diagnostic_request"}})
     end
   rescue
-    _ -> reply(conn, 503, %{error: %{code: "diagnostic_unavailable"}})
+    error ->
+      Logger.warning("Session diagnostic request failed (#{inspect(error.__struct__)})")
+      reply(conn, 503, %{error: %{code: "diagnostic_unavailable"}})
   catch
-    _, _ -> reply(conn, 503, %{error: %{code: "diagnostic_unavailable"}})
+    kind, reason ->
+      Logger.warning("Session diagnostic request failed (#{caught_class(kind, reason)})")
+      reply(conn, 503, %{error: %{code: "diagnostic_unavailable"}})
   end
 
   @doc false
@@ -54,9 +59,19 @@ defmodule Tightbeam.SessionDiagnose do
               try do
                 {:ok, fun.()}
               rescue
-                _ -> :unavailable
+                error ->
+                  Logger.warning(
+                    "Session diagnostic snapshot failed (#{inspect(error.__struct__)})"
+                  )
+
+                  :unavailable
               catch
-                _, _ -> :unavailable
+                kind, reason ->
+                  Logger.warning(
+                    "Session diagnostic snapshot failed (#{caught_class(kind, reason)})"
+                  )
+
+                  :unavailable
               end
 
             send(guardian, {tag, result})
@@ -65,9 +80,14 @@ defmodule Tightbeam.SessionDiagnose do
         # This deadline and caller monitor survive request-process termination.
         # Only our metadata helper is terminated, never an observed process.
         receive do
-          {^tag, result} -> send(reply_alias, {tag, result})
-          {:DOWN, ^worker_monitor, :process, ^worker, _} -> :ok
-          {:DOWN, ^caller_monitor, :process, ^parent, _} -> Process.exit(worker, :kill)
+          {^tag, result} ->
+            send(reply_alias, {tag, result})
+
+          {:DOWN, ^worker_monitor, :process, ^worker, reason} ->
+            log_abnormal_stop("snapshot worker", reason)
+
+          {:DOWN, ^caller_monitor, :process, ^parent, _} ->
+            Process.exit(worker, :kill)
         after
           remaining_ms(deadline) -> Process.exit(worker, :kill)
         end
@@ -78,10 +98,14 @@ defmodule Tightbeam.SessionDiagnose do
         {^tag, result} ->
           result
 
-        {:DOWN, ^monitor, :process, ^guardian, _} ->
+        {:DOWN, ^monitor, :process, ^guardian, reason} ->
           # The guardian exits after terminating a worker at the deadline. A
           # late DOWN must keep timeout semantics if it beats receive's timeout.
-          if System.monotonic_time(:millisecond) >= deadline, do: :timeout, else: :unavailable
+          result =
+            if System.monotonic_time(:millisecond) >= deadline, do: :timeout, else: :unavailable
+
+          log_abnormal_stop("snapshot guardian", reason)
+          result
       after
         remaining_ms(deadline) -> :timeout
       end
@@ -102,6 +126,21 @@ defmodule Tightbeam.SessionDiagnose do
   defp remaining_ms(deadline) do
     max(deadline - System.monotonic_time(:millisecond), 0)
   end
+
+  defp log_abnormal_stop(_operation, :normal), do: :ok
+
+  defp log_abnormal_stop(operation, reason) do
+    Logger.warning("Session diagnostic #{operation} stopped (#{caught_class(:exit, reason)})")
+  end
+
+  defp caught_class(:exit, {reason, {GenServer, :call, _}}), do: caught_class(:exit, reason)
+
+  defp caught_class(:exit, reason)
+       when reason in [:killed, :noproc, :timeout, :normal, :shutdown],
+       do: "exit/#{reason}"
+
+  defp caught_class(:exit, {:shutdown, _}), do: "exit/shutdown"
+  defp caught_class(kind, _reason), do: kind
 
   defp compatible(conn) do
     version =
@@ -238,7 +277,12 @@ defmodule Tightbeam.SessionDiagnose do
         %{status: "unavailable"}
     end
   catch
-    :exit, _ -> %{status: "unavailable_busy_or_exited"}
+    :exit, {reason, {GenServer, :call, _}} when reason in [:noproc, :timeout] ->
+      %{status: "unavailable_busy_or_exited"}
+
+    :exit, reason ->
+      Logger.warning("Session diagnostic lane snapshot failed (#{caught_class(:exit, reason)})")
+      %{status: "unavailable_busy_or_exited"}
   end
 
   def process_metadata(name) when is_atom(name) and not is_nil(name),

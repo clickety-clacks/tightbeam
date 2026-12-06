@@ -29,20 +29,19 @@ defmodule Tightbeam.Placement do
      agents learn the law by hitting it.
 
   2. `adapter_opts/2` — build Acp.Adapter start opts for a placement key
-     {harness, "shared", host}; Pi also uses one session-keyed worker key:
-     {pi, "pi-session:" <> sessionKey, host}.
+     {harness, "shared", host}. A harness may also allocate session-scoped worker keys.
      - local: exactly the previous behavior (local binary path, local home
        from Homes.project, env in the local Port).
      - remote: cmd is SSH-WRAPPED — ["ssh", dest, "exec", "env", "K=V"...,
        binary] — because a remote process ignores the local Port env, ALL
-       agent env (harness home var, TIGHTBEAM_URL, PATH with the
+       agent env (harness home var, PATH with the
        remote cli_bin) is embedded in the remote command line. The home var
        points at the REMOTE home path (remote base_dir). stderr_path stays
        LOCAL and unchanged: the Conn's `sh -c '... 2>>log'` wraps the ssh
        client, so remote stderr rides the ssh connection into the local log.
-       The advertised URL (config :tightbeam, :advertised_url) is used for
-       TIGHTBEAM_URL — never 127.0.0.1 — so the session-file-aware CLI reaches
-       the gateway over the network; the org token is never placed in remote env.
+       The CLI uses the advertised URL and session credential from each session's
+       marker. The launcher leaves explicit endpoint settings unset; the org token
+       is never placed in remote env.
 
   3. `deliver_home/3` — materialize the generic `{harness, machine}` home on
      the session's host. Regeneration owns only the rails artifact, projection
@@ -105,36 +104,11 @@ defmodule Tightbeam.Placement do
           optional(:toolchain_dirs) => [String.t()]
         }
 
-  @typedoc "Adapter key. `shared` is placement-scoped; Pi also has private session keys."
+  @typedoc "Adapter key. `shared` is placement-scoped; harnesses may also have private session keys."
   @type adapter_key :: {harness :: atom(), archetype :: String.t(), host :: String.t()}
-
-  @pi_session_identity_prefix "pi-session:"
-
-  @doc false
-  def pi_session_adapter_key(session_key, host) when is_binary(session_key) and is_binary(host),
-    do: {:pi, @pi_session_identity_prefix <> session_key, host}
-
-  @doc false
-  def pi_session_adapter?({:pi, @pi_session_identity_prefix <> _session_key, _host}), do: true
-  def pi_session_adapter?(_key), do: false
-
-  @doc false
-  def pi_session_key({:pi, @pi_session_identity_prefix <> session_key, _host}),
-    do: {:ok, session_key}
-
-  def pi_session_key(_key), do: :error
 
   @doc false
   def placement_adapter_key({harness, _identity, host}), do: {harness, "shared", host}
-
-  @doc false
-  def pi_private_home(%{base_dir: base_dir}, "shared") do
-    Path.join([base_dir, "work", "pi-readiness-home"])
-  end
-
-  def pi_private_home(%{base_dir: _base_dir} = host, @pi_session_identity_prefix <> session_key) do
-    Path.join([host_workdir_path(host, session_key), ".tightbeam", "pi-home"])
-  end
 
   @hosts_ddl """
   CREATE TABLE IF NOT EXISTS hosts (
@@ -1207,7 +1181,11 @@ defmodule Tightbeam.Placement do
   """
   @spec move_workdir(map(), String.t(), String.t(), String.t()) ::
           :ok | {:error, String.t()}
-  def move_workdir(config, session_key, old_host_name, new_host_name) do
+  def move_workdir(config, session_key, old_host_name, new_host_name),
+    do: move_workdir(config, session_key, old_host_name, new_host_name, nil)
+
+  @doc false
+  def move_workdir(config, session_key, old_host_name, new_host_name, after_copy) do
     try do
       configured_hosts = hosts_for(config)
       old_host = Map.fetch!(configured_hosts, old_host_name)
@@ -1216,66 +1194,74 @@ defmodule Tightbeam.Placement do
       destination = host_workdir_path(new_host, session_key)
       sh = Map.get(config, :sh) || (&system_cmd/1)
 
-      if source != destination do
-        move_workdir(sh, config.base_dir, old_host, source, new_host, destination)
-      end
+      different_host = not is_nil(after_copy) and old_host.ssh != new_host.ssh
 
-      :ok
+      if source != destination or different_host do
+        copy_workdir(sh, config.base_dir, old_host, source, new_host, destination, after_copy)
+
+        with :ok <- verify_copied_workdir(after_copy, source, destination) do
+          case old_host.ssh do
+            nil -> ensure_local_token_absent!(source)
+            ssh -> ensure_remote_token_absent!(sh, ssh, source)
+          end
+        end
+      else
+        :ok
+      end
     rescue
       error -> {:error, Exception.message(error)}
     end
   end
 
-  defp move_workdir(_sh, _base_dir, %{ssh: nil}, source, %{ssh: nil}, destination) do
+  defp copy_workdir(_sh, _base_dir, %{ssh: nil}, source, %{ssh: nil}, destination, after_copy) do
     if File.dir?(source) do
       File.mkdir_p!(Path.dirname(destination))
-      File.cp_r!(source, destination)
-    end
+      if after_copy do
+        File.mkdir_p!(destination)
 
-    ensure_local_token_absent!(source)
+        for entry <- File.ls!(source), entry != ".tightbeam-session" do
+          File.cp_r!(Path.join(source, entry), Path.join(destination, entry))
+        end
+      else
+        File.cp_r!(source, destination)
+      end
+    end
   end
 
-  defp move_workdir(sh, _base_dir, %{ssh: nil}, source, %{ssh: destination_host}, destination) do
+  defp copy_workdir(sh, _base_dir, %{ssh: nil}, source, %{ssh: destination_host}, destination, after_copy) do
     if File.dir?(source) do
       run!(sh, ["ssh" | @ssh_opts] ++ [destination_host, "mkdir", "-p", destination])
 
-      run!(sh, [
-        "rsync",
-        "-a",
+      run!(sh, rsync_args(after_copy) ++ [
         "-e",
         Enum.join(["ssh" | @ssh_opts], " "),
         source <> "/",
         "#{destination_host}:#{destination}/"
       ])
     end
-
-    ensure_local_token_absent!(source)
   end
 
-  defp move_workdir(sh, _base_dir, %{ssh: source_host}, source, %{ssh: nil}, destination) do
+  defp copy_workdir(sh, _base_dir, %{ssh: source_host}, source, %{ssh: nil}, destination, after_copy) do
     if remote_dir?(sh, source_host, source) do
       File.mkdir_p!(destination)
 
-      run!(sh, [
-        "rsync",
-        "-a",
+      run!(sh, rsync_args(after_copy) ++ [
         "-e",
         Enum.join(["ssh" | @ssh_opts], " "),
         "#{source_host}:#{source}/",
         destination <> "/"
       ])
     end
-
-    ensure_remote_token_absent!(sh, source_host, source)
   end
 
-  defp move_workdir(
+  defp copy_workdir(
          sh,
          base_dir,
          %{ssh: source_host},
          source,
          %{ssh: destination_host},
-         destination
+         destination,
+         after_copy
        ) do
     if remote_dir?(sh, source_host, source) do
       digest = Path.basename(source)
@@ -1283,9 +1269,7 @@ defmodule Tightbeam.Placement do
       File.mkdir_p!(stage)
 
       try do
-        run!(sh, [
-          "rsync",
-          "-a",
+        run!(sh, rsync_args(after_copy) ++ [
           "-e",
           Enum.join(["ssh" | @ssh_opts], " "),
           "#{source_host}:#{source}/",
@@ -1294,9 +1278,7 @@ defmodule Tightbeam.Placement do
 
         run!(sh, ["ssh" | @ssh_opts] ++ [destination_host, "mkdir", "-p", destination])
 
-        run!(sh, [
-          "rsync",
-          "-a",
+        run!(sh, rsync_args(after_copy) ++ [
           "-e",
           Enum.join(["ssh" | @ssh_opts], " "),
           stage <> "/",
@@ -1306,9 +1288,13 @@ defmodule Tightbeam.Placement do
         File.rm_rf!(stage)
       end
     end
-
-    ensure_remote_token_absent!(sh, source_host, source)
   end
+
+  defp rsync_args(nil), do: ["rsync", "-a"]
+  defp rsync_args(_after_copy), do: ["rsync", "-a", "--exclude=/.tightbeam-session"]
+
+  defp verify_copied_workdir(nil, _source, _destination), do: :ok
+  defp verify_copied_workdir(after_copy, source, destination), do: after_copy.(source, destination)
 
   defp ensure_local_token_absent!(source) do
     case File.rm(Path.join(source, ".tightbeam-session")) do
@@ -1404,10 +1390,11 @@ defmodule Tightbeam.Placement do
 
     target = harness_target(config, host, host_config, sh)
 
-    projected_home = Credentials.resolved_home(config, target, module.id(), "shared")
+    projected_home = Credentials.resolved_home(config, target, module.id(), account_slot(identity_name))
 
-    with {:ok, _} <- cursor_locality_before_kind(module, target, projected_home),
-         kind = credential_kind(config, module.credential_provider(), host, module.wire_name()),
+    with :ok <- account_login_ready(config, host, module, account_slot(identity_name)),
+         {:ok, _} <- cursor_locality_before_kind(module, target, projected_home),
+         kind = launch_credential_kind(config, module, host, identity_name),
          {:ok, checked_opts} <-
            Harness.preflight_launch(module, target, projected_home, credential_kind: kind) do
       build_adapter_opts(
@@ -1438,7 +1425,12 @@ defmodule Tightbeam.Placement do
          sh
        ) do
     ensure_toolchain_dirs!(host, host_config, sh)
-    lineage = "tb1-" <> Base.url_encode64("#{harness}@#{host}", padding: false)
+    slot = account_slot(identity_name)
+
+    lineage_key =
+      if slot == "shared", do: "#{harness}@#{host}", else: "#{harness}:#{slot}@#{host}"
+
+    lineage = "tb1-" <> Base.url_encode64(lineage_key, padding: false)
 
     deliver_opts =
       [resolved_home: projected_home]
@@ -1472,7 +1464,6 @@ defmodule Tightbeam.Placement do
         [
           "TIGHTBEAM_HOME=#{host_config.base_dir}",
           "TIGHTBEAM_MACHINE=#{host}",
-          "TIGHTBEAM_URL=#{Application.fetch_env!(:tightbeam, :advertised_url)}",
           "PATH=#{path}",
           "TIGHTBEAM_LINEAGE=#{lineage}",
           # Unconditional on satellites: existence of the banked dir cannot be
@@ -1513,14 +1504,7 @@ defmodule Tightbeam.Placement do
       end)
       |> Kernel.++(checked_opts)
 
-    launch_opts =
-      if harness == :pi do
-        launch_opts
-        |> Keyword.put(:pi_private_home, pi_private_home(host_config, identity_name))
-        |> Keyword.put(:statutes, identity_name == "shared" and Rails.statutes?())
-      else
-        launch_opts
-      end
+    launch_opts = Harness.runtime_launch_opts(module, launch_opts, host_config, identity_name)
 
     process_identity_dir =
       if harness == :cursor and is_nil(host_config.ssh),
@@ -1535,7 +1519,7 @@ defmodule Tightbeam.Placement do
       process_ssh: host_config.ssh,
       process_identity_dir: process_identity_dir,
       process_helper: Path.join(host_config[:cli_bin] || config.cli_bin, "tightbeam"),
-      on_auth_event: auth_event_handler(config, host, module),
+      on_auth_event: auth_event_handler(config, host, module, slot),
       on_subagent_event: subagent_event_handler(config, host, module),
       env: []
     ]
@@ -1556,7 +1540,7 @@ defmodule Tightbeam.Placement do
     base =
       if Map.get(config, :provider_accounts_enabled, false) and
            function_exported?(module, :conversation_directory, 0) do
-        slot_home = Homes.home_path(host_config.base_dir, host, harness)
+        slot_home = Homes.home_path(host_config.base_dir, host, harness, slot)
 
         base
         |> Keyword.put(:account_writer_lock, Homes.account_writer_lock(slot_home))
@@ -1675,25 +1659,44 @@ defmodule Tightbeam.Placement do
   lifecycle read must complete before the Adapter process is started.
   """
   @spec adapter_context(map(), adapter_key()) :: keyword()
-  def adapter_context(config, {harness, _identity_name, host}) do
+  def adapter_context(config, {harness, identity_name, host}) do
     module = Harness.module!(harness)
 
-    [
-      credential_kind:
-        credential_kind(
-          config,
-          adapter_credential_providers(module),
-          host,
-          module.wire_name()
-        )
-    ]
+    [credential_kind: adapter_slot_kind(config, module, host, identity_name)]
   end
 
-  defp adapter_credential_providers(module) do
-    if module.id() == :pi,
-      do: [:opencode_go, :local_openai],
-      else: [module.credential_provider()]
+  defp launch_credential_kind(config, module, host, "acct_" <> _ = id),
+    do: adapter_slot_kind(config, module, host, id)
+
+  defp launch_credential_kind(config, module, host, _identity_name),
+    do: credential_kind(config, module.credential_provider(), host, module.wire_name())
+
+  defp adapter_slot_kind(%{provider_accounts_enabled: true} = config, module, host, "acct_" <> _ = id) do
+    account = Tightbeam.ProviderAccountRows.get(Map.get(config, :db, DB), id)
+    harness = module.wire_name()
+
+    case account do
+      %{
+        "host" => ^host,
+        "harness" => ^harness,
+        "slot" => ^id,
+        "kind" => "subscription",
+        "loginState" => "signed_in"
+      } ->
+        :subscription
+
+      _ ->
+        :none
+    end
   end
+
+  defp adapter_slot_kind(_config, _module, _host, "acct_" <> _), do: :none
+
+  defp adapter_slot_kind(config, module, host, _identity_name),
+    do: credential_kind(config, Harness.runtime_credential_providers(module), host, module.wire_name())
+
+  defp account_slot("acct_" <> _ = slot), do: slot
+  defp account_slot(_identity_name), do: "shared"
 
   @doc "Derive the stored name for a normalized overridden identity."
   @spec identity_name(map(), Archetypes.t(), map() | nil, atom()) :: String.t()
@@ -1851,13 +1854,59 @@ defmodule Tightbeam.Placement do
     end
   end
 
-  defp auth_event_handler(config, host, module) do
+  defp account_login_ready(config, host, module, slot) do
+    case managed_account(config, host, module, slot) do
+      %{"loginState" => "needs_sign_in", "loginReason" => "rejected_by_provider"} ->
+        {:error, %{code: "account_login_unusable", message: "Sign in to this account again."}}
+
+      %{"loginState" => "unknown", "loginReason" => "never_verified"} ->
+        {:error, %{code: "account_login_unusable", message: "Sign in to this account again."}}
+
+      %{"loginState" => "removed"} ->
+        {:error, %{code: "account_removed", message: "This account has been removed."}}
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp account_subscription(config, host, module, slot) do
+    case managed_account(config, host, module, slot) do
+      %{"kind" => "subscription"} = account -> account
+      _ -> nil
+    end
+  end
+
+  defp managed_account(config, host, module, slot) do
+    if Map.get(config, :provider_accounts_enabled, false) and
+         function_exported?(module, :conversation_directory, 0) do
+      Tightbeam.ProviderAccountRows.for_slot(Map.get(config, :db, DB), host, module.id(), slot)
+    end
+  end
+
+  defp auth_event_handler(config, host, module, slot) do
     db = Map.get(config, :db, DB)
+    account = account_subscription(config, host, module, slot)
 
     fn classification, event ->
       if classification == :terminal do
         Task.Supervisor.start_child(Tightbeam.TurnTaskSupervisor, fn ->
-          persist_terminal_auth_event(db, host, module, event)
+          case account do
+            %{"loginState" => "signed_in"} ->
+              if Tightbeam.Credentials.account_login_rejected?(config, account) do
+                HarnessHealth.confirm_account_login_unusable(
+                  db,
+                  account["id"],
+                  account["signedInAt"]
+                )
+              end
+
+            nil when slot == "shared" ->
+              persist_terminal_auth_event(db, host, module, event)
+
+            _ ->
+              :ok
+          end
         end)
 
         :ok
@@ -2014,7 +2063,7 @@ defmodule Tightbeam.Placement do
     home
   end
 
-  defp deliver_home_with_metadata(config, {harness, _identity_name, host}, opts) do
+  defp deliver_home_with_metadata(config, {harness, identity_name, host}, opts) do
     host_config = Map.fetch!(hosts_for(config), host)
     module = Harness.module!(harness)
 
@@ -2062,16 +2111,18 @@ defmodule Tightbeam.Placement do
       sh_out: sh_out
     }
 
+    slot = account_slot(identity_name)
+
     home =
       Keyword.get_lazy(opts, :resolved_home, fn ->
-        Credentials.resolved_home(config, target, harness, "shared")
+        Credentials.resolved_home(config, target, harness, slot)
       end)
 
     result =
-      if home == Homes.home_path(host_config.base_dir, host, harness) do
+      if slot == "shared" and home == Homes.home_path(host_config.base_dir, host, harness) do
         module.reconcile_home(target, home, desired)
       else
-        Homes.project_account(target, desired, "shared", home)
+        Homes.project_account(target, desired, slot, home)
       end
 
     cursor_rails_sha256 =

@@ -1,21 +1,45 @@
 defmodule Tightbeam.Harness.Antigravity.Rails do
   @moduledoc false
 
+  require Logger
+
+  alias Tightbeam.Harness.Antigravity.Target
   alias Tightbeam.Harness.Support
 
-  def allow?(call, cwd, home, cli_bin) do
+  def allow?(call, cwd, home, cli_bin, destination \\ nil) do
     tools = rail_tools(call)
 
     entries =
-      Enum.filter(Tightbeam.Rails.antigravity_gate_entries(), fn %{"matcher" => matcher} ->
+      Enum.flat_map(Tightbeam.Rails.antigravity_gate_entries(), fn %{"matcher" => matcher} = entry ->
         case Regex.compile(matcher) do
-          {:ok, pattern} -> tools == [] or Enum.any?(tools, &Regex.match?(pattern, &1))
-          {:error, _} -> true
+          {:ok, pattern} ->
+            if tools == [] or Enum.any?(tools, &Regex.match?(pattern, &1)),
+              do: [{true, entry}],
+              else: []
+
+          {:error, {description, offset}} ->
+            Logger.warning(
+              "Antigravity rail matcher is invalid at byte #{offset} (#{matcher_error_class(description)})"
+            )
+
+            [{false, entry}]
         end
       end)
 
-    entries == [] or allowed_by_rails?(entries, call, cwd, home, cli_bin)
+    entries == [] or allowed_by_rails?(entries, call, cwd, home, cli_bin, destination)
   end
+
+  defp matcher_error_class(~c"missing closing parenthesis"), do: :unclosed_group
+
+  defp matcher_error_class(~c"missing terminating ] for character class"),
+    do: :unclosed_character_class
+
+  defp matcher_error_class(~c"unmatched closing parenthesis"), do: :unexpected_group_end
+
+  defp matcher_error_class(~c"quantifier does not follow a repeatable item"),
+    do: :unexpected_quantifier
+
+  defp matcher_error_class(_description), do: :invalid_pattern
 
   defp rail_tools(call) do
     [
@@ -35,18 +59,15 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
   defp rail_tool("grep_search", :name), do: "Grep"
   defp rail_tool(_value, _field), do: nil
 
-  defp allowed_by_rails?(entries, call, cwd, home, cli_bin) do
+  defp allowed_by_rails?(entries, call, cwd, home, cli_bin, destination) do
     with {:ok, tool, input} <- rail_input(call, cwd),
          true <- Enum.all?(rail_tools(call), &(&1 == tool)),
          true <- is_binary(cli_bin) and Path.type(cli_bin) == :absolute,
          true <- is_binary(home) and Path.type(home) == :absolute do
       request = JSON.encode!(%{"tool_name" => tool, "tool_input" => input, "cwd" => cwd})
 
-      Enum.all?(entries, fn %{"matcher" => matcher, "hooks" => [%{"command" => command}]} ->
-        case Regex.compile(matcher) do
-          {:ok, _pattern} -> run_gate(command, request, cwd, home, cli_bin)
-          {:error, _} -> false
-        end
+      Enum.all?(entries, fn {valid?, %{"hooks" => [%{"command" => command}]}} ->
+        valid? and run_gate(command, request, cwd, home, cli_bin, destination)
       end)
     else
       _ -> false
@@ -112,7 +133,20 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
     end
   end
 
-  defp run_gate(command, request, cwd, home, cli_bin) do
+  defp run_gate(command, request, cwd, home, cli_bin, destination)
+       when is_binary(destination) do
+    request = %{
+      command: command,
+      input: request,
+      cwd: cwd,
+      home: home,
+      environment: %{"PATH" => "#{cli_bin}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME" => home}
+    }
+
+    match?({:ok, %{"allowed" => true}}, Target.stream(destination, "rail", request))
+  end
+
+  defp run_gate(command, request, cwd, home, cli_bin, nil) do
     path = Path.join(home, ".rail-request-#{System.unique_integer([:positive])}")
 
     case File.write(path, request, [:exclusive]) do
@@ -136,10 +170,17 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
 
           match?({:ok, {_output, 0}}, Support.bounded_run(run, argv, 3_000))
         after
-          File.rm(path)
+          case File.rm(path) do
+            {:error, reason} when reason != :enoent ->
+              Logger.warning("Antigravity rail request cleanup failed (#{reason})")
+
+            _ ->
+              :ok
+          end
         end
 
-      {:error, _} ->
+      {:error, reason} ->
+        Logger.warning("Antigravity rail request write failed (#{reason})")
         false
     end
   end

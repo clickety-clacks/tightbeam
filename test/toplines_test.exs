@@ -11,7 +11,7 @@ defmodule Tightbeam.ToplinesTest do
     :ok =
       DB.execute(
         db,
-        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn',0,1),('kay',0,1),('root',1,1)"
+        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla',0,1),('kay',0,1),('root',1,1)"
       )
 
     :ok = Toplines.ensure_schema(db)
@@ -21,12 +21,12 @@ defmodule Tightbeam.ToplinesTest do
   test "Firehose topline create link unlink publish once with tenant visibility", ctx do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
-    work_item!(ctx.db, "wi_firehose", "flynn")
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
+    work_item!(ctx.db, "wi_firehose", "carla")
 
     create =
       Map.put(
-        call({:user, "flynn"}, %{title: "Firehose", idempotency_key: "fh-create"}, 100),
+        call({:user, "carla"}, %{title: "Firehose", idempotency_key: "fh-create"}, 100),
         :firehose_hub,
         hub
       )
@@ -42,7 +42,7 @@ defmodule Tightbeam.ToplinesTest do
     link =
       Map.put(
         call(
-          {:user, "flynn"},
+          {:user, "carla"},
           %{
             topline_id: created.topline.id,
             work_item_id: "wi_firehose",
@@ -69,7 +69,7 @@ defmodule Tightbeam.ToplinesTest do
     unlink =
       Map.put(
         call(
-          {:user, "flynn"},
+          {:user, "carla"},
           %{membership_id: linked.membership.id, reason: "split", idempotency_key: "fh-unlink"},
           120
         ),
@@ -111,13 +111,13 @@ defmodule Tightbeam.ToplinesTest do
 
   test "create canonicalizes the title, attributes the actor, and reads by owner visibility",
        ctx do
-    session!(ctx.db, "s_flynn", "flynn")
+    session!(ctx.db, "s_carla", "carla")
 
     created =
       Toplines.create(
         ctx.db,
         call(
-          {:user, "flynn"},
+          {:user, "carla"},
           %{title: "\u3000Cafe\u0301\u00A0", idempotency_key: "create-1"},
           10
         )
@@ -126,10 +126,10 @@ defmodule Tightbeam.ToplinesTest do
     assert %{
              topline: %{
                id: "tl_" <> _,
-               ownerUserId: "flynn",
+               ownerUserId: "carla",
                title: "Café",
                state: "open",
-               createdActor: %{kind: "user", ref: "flynn"},
+               createdActor: %{kind: "user", ref: "carla"},
                createdAt: created_at,
                updatedAt: created_at,
                closedAt: nil,
@@ -141,12 +141,12 @@ defmodule Tightbeam.ToplinesTest do
     assert is_integer(created_at)
 
     id = created.topline.id
-    assert %{toplines: [%{id: ^id}]} = Toplines.list(ctx.db, read_call({:user, "flynn"}))
+    assert %{toplines: [%{id: ^id}]} = Toplines.list(ctx.db, read_call({:user, "carla"}))
     assert %{toplines: []} = Toplines.list(ctx.db, read_call({:user, "kay"}))
     assert %{toplines: [%{id: ^id}]} = Toplines.list(ctx.db, read_call({:user, "root"}))
 
     assert %{topline: %{id: ^id, workMemberships: [], concerns: []}} =
-             Toplines.get(ctx.db, read_call({:session, "s_flynn"}, %{topline_id: id}))
+             Toplines.get(ctx.db, read_call({:session, "s_carla"}, %{topline_id: id}))
 
     assert Toplines.get(ctx.db, read_call({:user, "kay"}, %{topline_id: id})) ==
              Toplines.get(ctx.db, read_call({:user, "kay"}, %{topline_id: "tl_missing"}))
@@ -157,16 +157,16 @@ defmodule Tightbeam.ToplinesTest do
     session_created =
       Toplines.create(
         ctx.db,
-        call({:session, "s_flynn"}, %{title: "Session intent", idempotency_key: "create-2"}, 11)
+        call({:session, "s_carla"}, %{title: "Session intent", idempotency_key: "create-2"}, 11)
       )
 
-    assert session_created.topline.createdActor == %{kind: "session", ref: "s_flynn"}
+    assert session_created.topline.createdActor == %{kind: "session", ref: "s_carla"}
   end
 
   test "membership episodes retain reasons, attribution, history, and keyed replay", ctx do
-    work_item!(ctx.db, "wi_release", "flynn")
+    work_item!(ctx.db, "wi_release", "carla")
 
-    create_call = call({:user, "flynn"}, %{title: "Release", idempotency_key: "create"}, 100)
+    create_call = call({:user, "carla"}, %{title: "Release", idempotency_key: "create"}, 100)
     first_create = Toplines.create(ctx.db, create_call)
     assert first_create == Toplines.create(ctx.db, create_call)
     topline_id = first_create.topline.id
@@ -174,12 +174,12 @@ defmodule Tightbeam.ToplinesTest do
     assert %{code: "idempotency_conflict"} =
              Toplines.create(
                ctx.db,
-               call({:user, "flynn"}, %{title: "Other", idempotency_key: "create"}, 101)
+               call({:user, "carla"}, %{title: "Other", idempotency_key: "create"}, 101)
              )
 
     link_call =
       call(
-        {:user, "flynn"},
+        {:user, "carla"},
         %{
           topline_id: topline_id,
           work_item_id: "wi_release",
@@ -200,7 +200,7 @@ defmodule Tightbeam.ToplinesTest do
 
     assert linked.resolvedPlacementId == nil
     assert linked.membership.linkReason == "  groups the Cafe\u0301 release  "
-    assert linked.membership.linkedActor == %{kind: "user", ref: "flynn"}
+    assert linked.membership.linkedActor == %{kind: "user", ref: "carla"}
     assert is_integer(linked.membership.linkedAt)
     membership_id = linked.membership.id
 
@@ -212,7 +212,7 @@ defmodule Tightbeam.ToplinesTest do
 
     unlink_call =
       call(
-        {:user, "flynn"},
+        {:user, "carla"},
         %{membership_id: membership_id, reason: "work split", idempotency_key: "unlink"},
         120
       )
@@ -222,7 +222,7 @@ defmodule Tightbeam.ToplinesTest do
     assert ended.untaggedConcernIds == []
     assert ended.openedPlacement == nil
     assert ended.membership.unlinkReason == "work split"
-    assert ended.membership.unlinkedActor == %{kind: "user", ref: "flynn"}
+    assert ended.membership.unlinkedActor == %{kind: "user", ref: "carla"}
     assert is_integer(ended.membership.unlinkedAt)
     assert ended.membership.unlinkedAt >= linked.membership.linkedAt
 
@@ -235,7 +235,7 @@ defmodule Tightbeam.ToplinesTest do
     assert %{topline: %{workMemberships: [], history: history, updatedAt: updated_at}} =
              Toplines.get(
                ctx.db,
-               read_call({:user, "flynn"}, %{topline_id: topline_id, history: true})
+               read_call({:user, "carla"}, %{topline_id: topline_id, history: true})
              )
 
     assert updated_at == ended.membership.unlinkedAt
@@ -285,18 +285,18 @@ defmodule Tightbeam.ToplinesTest do
   end
 
   test "AC10 concurrent active-pair links commit once and append one event", ctx do
-    work_item!(ctx.db, "wi_race", "flynn")
+    work_item!(ctx.db, "wi_race", "carla")
 
     topline =
       Toplines.create(
         ctx.db,
-        call({:user, "flynn"}, %{title: "Race", idempotency_key: "race-create"}, 10)
+        call({:user, "carla"}, %{title: "Race", idempotency_key: "race-create"}, 10)
       ).topline
 
     calls =
       for key <- ["race-link-a", "race-link-b"] do
         call(
-          {:user, "flynn"},
+          {:user, "carla"},
           %{
             topline_id: topline.id,
             work_item_id: "wi_race",
@@ -327,18 +327,18 @@ defmodule Tightbeam.ToplinesTest do
   end
 
   test "AC59 concurrent Concern tags commit once and append one event", ctx do
-    work_item!(ctx.db, "wi_reference_race", "flynn")
+    work_item!(ctx.db, "wi_reference_race", "carla")
 
     topline =
       Toplines.create(
         ctx.db,
-        call({:user, "flynn"}, %{title: "Reference race", idempotency_key: "race-create"}, 20)
+        call({:user, "carla"}, %{title: "Reference race", idempotency_key: "race-create"}, 20)
       ).topline
 
     Toplines.link_work(
       ctx.db,
       call(
-        {:user, "flynn"},
+        {:user, "carla"},
         %{
           topline_id: topline.id,
           work_item_id: "wi_reference_race",
@@ -353,7 +353,7 @@ defmodule Tightbeam.ToplinesTest do
       Toplines.create_concern(
         ctx.db,
         call(
-          {:user, "flynn"},
+          {:user, "carla"},
           %{topline_id: topline.id, title: "Risk", idempotency_key: "race-concern"},
           22
         )
@@ -362,7 +362,7 @@ defmodule Tightbeam.ToplinesTest do
     calls =
       for key <- ["race-reference-a", "race-reference-b"] do
         call(
-          {:user, "flynn"},
+          {:user, "carla"},
           %{
             concern_id: concern.id,
             work_item_id: "wi_reference_race",
@@ -396,7 +396,7 @@ defmodule Tightbeam.ToplinesTest do
     created =
       Toplines.create(
         ctx.db,
-        call({:user, "flynn"}, %{title: " Cafe\u0301 ", idempotency_key: "create"}, 10)
+        call({:user, "carla"}, %{title: " Cafe\u0301 ", idempotency_key: "create"}, 10)
       )
 
     id = created.topline.id
@@ -405,7 +405,7 @@ defmodule Tightbeam.ToplinesTest do
              Toplines.update(
                ctx.db,
                call(
-                 {:user, "flynn"},
+                 {:user, "carla"},
                  %{
                    topline_id: id,
                    title: "\u00a0Café\u3000",
@@ -420,7 +420,7 @@ defmodule Tightbeam.ToplinesTest do
       Toplines.update(
         ctx.db,
         call(
-          {:user, "flynn"},
+          {:user, "carla"},
           %{topline_id: id, title: "Ship", reason: "rename", idempotency_key: "rename"},
           12
         )
@@ -432,7 +432,7 @@ defmodule Tightbeam.ToplinesTest do
     closed =
       Toplines.close(
         ctx.db,
-        call({:user, "flynn"}, %{topline_id: id, reason: "done", idempotency_key: "close"}, 13)
+        call({:user, "carla"}, %{topline_id: id, reason: "done", idempotency_key: "close"}, 13)
       )
 
     assert closed.topline.state == "closed"
@@ -442,7 +442,7 @@ defmodule Tightbeam.ToplinesTest do
              Toplines.update(
                ctx.db,
                call(
-                 {:user, "flynn"},
+                 {:user, "carla"},
                  %{topline_id: id, title: "Ship", reason: "same", idempotency_key: "closed-same"},
                  14
                )
@@ -452,7 +452,7 @@ defmodule Tightbeam.ToplinesTest do
              Toplines.update(
                ctx.db,
                call(
-                 {:user, "flynn"},
+                 {:user, "carla"},
                  %{
                    topline_id: id,
                    title: "Other",
@@ -466,7 +466,7 @@ defmodule Tightbeam.ToplinesTest do
     reopened =
       Toplines.reopen(
         ctx.db,
-        call({:user, "flynn"}, %{topline_id: id, reason: "again", idempotency_key: "reopen"}, 16)
+        call({:user, "carla"}, %{topline_id: id, reason: "again", idempotency_key: "reopen"}, 16)
       )
 
     assert reopened.topline.state == "open"
@@ -476,14 +476,14 @@ defmodule Tightbeam.ToplinesTest do
              Toplines.reopen(
                ctx.db,
                call(
-                 {:user, "flynn"},
+                 {:user, "carla"},
                  %{topline_id: id, reason: "again", idempotency_key: "reopen-twice"},
                  17
                )
              )
 
     assert %{topline: %{history: history}} =
-             Toplines.get(ctx.db, read_call({:user, "flynn"}, %{topline_id: id, history: true}))
+             Toplines.get(ctx.db, read_call({:user, "carla"}, %{topline_id: id, history: true}))
 
     assert Enum.map(history, &{&1.seq, &1.kind}) == [
              {1, "topline_created"},
@@ -496,20 +496,20 @@ defmodule Tightbeam.ToplinesTest do
   end
 
   test "Concern definitions are immutable tags and membership unlink cleans current tags", ctx do
-    work_item!(ctx.db, "wi_concern", "flynn")
-    session!(ctx.db, "s_flynn", "flynn")
+    work_item!(ctx.db, "wi_concern", "carla")
+    session!(ctx.db, "s_carla", "carla")
 
     topline =
       Toplines.create(
         ctx.db,
-        call({:user, "flynn"}, %{title: "Intent", idempotency_key: "create"}, 20)
+        call({:user, "carla"}, %{title: "Intent", idempotency_key: "create"}, 20)
       ).topline
 
     membership =
       Toplines.link_work(
         ctx.db,
         call(
-          {:user, "flynn"},
+          {:user, "carla"},
           %{
             topline_id: topline.id,
             work_item_id: "wi_concern",
@@ -525,7 +525,7 @@ defmodule Tightbeam.ToplinesTest do
         Toplines.create_concern(
           ctx.db,
           call(
-            {:session, "s_flynn"},
+            {:session, "s_carla"},
             %{topline_id: topline.id, title: title, idempotency_key: key},
             22
           )
@@ -535,7 +535,7 @@ defmodule Tightbeam.ToplinesTest do
     for {concern, key} <- Enum.zip(concerns, ["tag-risk", "tag-privacy"]) do
       request =
         call(
-          {:user, "flynn"},
+          {:user, "carla"},
           %{
             concern_id: concern.id,
             work_item_id: "wi_concern",
@@ -553,7 +553,7 @@ defmodule Tightbeam.ToplinesTest do
     assert %{topline: %{concerns: projected, history: history}} =
              Toplines.get(
                ctx.db,
-               read_call({:user, "flynn"}, %{topline_id: topline.id, history: true})
+               read_call({:user, "carla"}, %{topline_id: topline.id, history: true})
              )
 
     assert Map.new(projected, &{&1.title, &1.workItemIds}) == %{
@@ -564,13 +564,13 @@ defmodule Tightbeam.ToplinesTest do
     assert Enum.take(Enum.map(history, & &1.kind), -2) ==
              ["concern_work_tagged", "concern_work_tagged"]
 
-    work_item!(ctx.db, "wi_unlinked", "flynn")
+    work_item!(ctx.db, "wi_unlinked", "carla")
 
     assert %{code: "topline_mismatch"} =
              Toplines.link_concern_work(
                ctx.db,
                call(
-                 {:user, "flynn"},
+                 {:user, "carla"},
                  %{
                    concern_id: hd(concerns).id,
                    work_item_id: "wi_unlinked",
@@ -594,7 +594,7 @@ defmodule Tightbeam.ToplinesTest do
     Toplines.close(
       ctx.db,
       call(
-        {:user, "flynn"},
+        {:user, "carla"},
         %{topline_id: topline.id, reason: "pause", idempotency_key: "close"},
         25
       )
@@ -602,7 +602,7 @@ defmodule Tightbeam.ToplinesTest do
 
     untag_request =
       call(
-        {:user, "flynn"},
+        {:user, "carla"},
         %{
           concern_id: hd(concerns).id,
           work_item_id: "wi_concern",
@@ -624,7 +624,7 @@ defmodule Tightbeam.ToplinesTest do
              Toplines.link_concern_work(
                ctx.db,
                call(
-                 {:user, "flynn"},
+                 {:user, "carla"},
                  %{
                    concern_id: hd(concerns).id,
                    work_item_id: "wi_concern",
@@ -639,7 +639,7 @@ defmodule Tightbeam.ToplinesTest do
       Toplines.unlink_work(
         ctx.db,
         call(
-          {:user, "flynn"},
+          {:user, "carla"},
           %{membership_id: membership.id, reason: "split", idempotency_key: "unlink"},
           27
         )
@@ -651,7 +651,7 @@ defmodule Tightbeam.ToplinesTest do
     assert %{topline: %{concerns: cleaned, history: cleaned_history}} =
              Toplines.get(
                ctx.db,
-               read_call({:user, "flynn"}, %{topline_id: topline.id, history: true})
+               read_call({:user, "carla"}, %{topline_id: topline.id, history: true})
              )
 
     assert Enum.all?(cleaned, &(&1.workItemIds == []))
@@ -662,19 +662,19 @@ defmodule Tightbeam.ToplinesTest do
     open =
       Toplines.create(
         ctx.db,
-        call({:user, "flynn"}, %{title: "Open", idempotency_key: "open"}, 30)
+        call({:user, "carla"}, %{title: "Open", idempotency_key: "open"}, 30)
       ).topline
 
     closed =
       Toplines.create(
         ctx.db,
-        call({:user, "flynn"}, %{title: "Closed", idempotency_key: "closed"}, 31)
+        call({:user, "carla"}, %{title: "Closed", idempotency_key: "closed"}, 31)
       ).topline
 
     Toplines.close(
       ctx.db,
       call(
-        {:user, "flynn"},
+        {:user, "carla"},
         %{topline_id: closed.id, reason: "done", idempotency_key: "close"},
         32
       )
@@ -683,7 +683,7 @@ defmodule Tightbeam.ToplinesTest do
     assert [] = Toplines.query_public(ctx.db, %{principal: {:user, "kay"}, state: nil})
 
     assert [%{topline: %{id: id}} = queried] =
-             Toplines.query_public(ctx.db, %{principal: {:user, "flynn"}, state: ["open"]})
+             Toplines.query_public(ctx.db, %{principal: {:user, "carla"}, state: ["open"]})
 
     assert id == open.id
     item = Toplines.public_item(queried)
@@ -709,19 +709,19 @@ defmodule Tightbeam.ToplinesTest do
 
   test "public dependency digest uses the exact ordered integer Work Item rowVersion vector",
        ctx do
-    work_item!(ctx.db, "wi_dependency", "flynn")
+    work_item!(ctx.db, "wi_dependency", "carla")
 
     topline =
       Toplines.create(
         ctx.db,
-        call({:user, "flynn"}, %{title: "Dependency", idempotency_key: "dependency-create"}, 40)
+        call({:user, "carla"}, %{title: "Dependency", idempotency_key: "dependency-create"}, 40)
       ).topline
 
     membership =
       Toplines.link_work(
         ctx.db,
         call(
-          {:user, "flynn"},
+          {:user, "carla"},
           %{
             topline_id: topline.id,
             work_item_id: "wi_dependency",
@@ -747,14 +747,14 @@ defmodule Tightbeam.ToplinesTest do
       |> Base.encode16(case: :lower)
 
     assert [%{topline: queried} = composed] =
-             Toplines.query_public(ctx.db, %{principal: {:user, "flynn"}, state: ["open"]})
+             Toplines.query_public(ctx.db, %{principal: {:user, "carla"}, state: ["open"]})
 
     assert queried.id == topline.id
     assert Toplines.public_item(composed).dependencyVersion == expected_digest
   end
 
   test "Work Item mutation advances its rowVersion and the composed dependency digest", ctx do
-    work_item!(ctx.db, "wi_mutation", "flynn")
+    work_item!(ctx.db, "wi_mutation", "carla")
 
     :ok =
       DB.execute(
@@ -765,13 +765,13 @@ defmodule Tightbeam.ToplinesTest do
     topline =
       Toplines.create(
         ctx.db,
-        call({:user, "flynn"}, %{title: "Mutation", idempotency_key: "mutation-create"}, 42)
+        call({:user, "carla"}, %{title: "Mutation", idempotency_key: "mutation-create"}, 42)
       ).topline
 
     Toplines.link_work(
       ctx.db,
       call(
-        {:user, "flynn"},
+        {:user, "carla"},
         %{
           topline_id: topline.id,
           work_item_id: "wi_mutation",
@@ -782,7 +782,7 @@ defmodule Tightbeam.ToplinesTest do
       )
     )
 
-    [before] = Toplines.query_public(ctx.db, %{principal: {:user, "flynn"}, state: ["open"]})
+    [before] = Toplines.query_public(ctx.db, %{principal: {:user, "carla"}, state: ["open"]})
     before_item = Toplines.public_item(before)
     assert [%{workItemTitle: "Work wi_mutation"}] = before_item.workMemberships
 
@@ -790,13 +790,13 @@ defmodule Tightbeam.ToplinesTest do
       WorkItems.__handle__(
         ctx.db,
         "work-item-update",
-        call({:user, "flynn"}, %{work_item_id: "wi_mutation", title: "After"}, 44)
+        call({:user, "carla"}, %{work_item_id: "wi_mutation", title: "After"}, 44)
       )
 
     assert updated.rowVersion == 9_000_000_000_000_001
 
     [after_update] =
-      Toplines.query_public(ctx.db, %{principal: {:user, "flynn"}, state: ["open"]})
+      Toplines.query_public(ctx.db, %{principal: {:user, "carla"}, state: ["open"]})
 
     after_item = Toplines.public_item(after_update)
     assert [%{workItemTitle: "After"}] = after_item.workMemberships
@@ -806,20 +806,20 @@ defmodule Tightbeam.ToplinesTest do
       WorkItems.__handle__(
         ctx.db,
         "work-item-update",
-        call({:user, "flynn"}, %{work_item_id: "wi_mutation", title: "After"}, 45)
+        call({:user, "carla"}, %{work_item_id: "wi_mutation", title: "After"}, 45)
       )
 
     assert unchanged.rowVersion == updated.rowVersion
 
     [after_noop] =
-      Toplines.query_public(ctx.db, %{principal: {:user, "flynn"}, state: ["open"]})
+      Toplines.query_public(ctx.db, %{principal: {:user, "carla"}, state: ["open"]})
 
     assert Toplines.public_item(after_noop).dependencyVersion == after_item.dependencyVersion
   end
 
   test "the frozen in-transaction placement seam stores one pending episode and resolution",
        ctx do
-    work_item!(ctx.db, "wi_place", "flynn")
+    work_item!(ctx.db, "wi_place", "carla")
 
     :ok =
       DB.execute(
@@ -827,7 +827,7 @@ defmodule Tightbeam.ToplinesTest do
         """
         INSERT INTO wakes
           (wakeId, sessionKey, origin, prompt, consumer, dueAt, state, createdAt)
-        VALUES ('w_place', 'agent:main:clawline:flynn:main', 'process:tightbeam',
+        VALUES ('w_place', 'agent:main:clawline:carla:main', 'process:tightbeam',
                 'Choose placement', 'prompt', 40, 'pending', 40)
         """
       )
@@ -837,12 +837,12 @@ defmodule Tightbeam.ToplinesTest do
         Toplines.open_placement_in_txn(txn, %{
           id: "tlp_one",
           work_item_id: "wi_place",
-          owner_user_id: "flynn",
+          owner_user_id: "carla",
           cause: "created",
           cause_ref: "wi_place",
           source_causal_event_seq: nil,
           actor_kind: "user",
-          actor_ref: "flynn",
+          actor_ref: "carla",
           at: 40,
           prompt_wake_id: "w_place"
         })
@@ -853,9 +853,9 @@ defmodule Tightbeam.ToplinesTest do
              causeRef: "wi_place",
              dueAt: 40,
              id: "tlp_one",
-             openedActor: %{kind: "user", ref: "flynn"},
+             openedActor: %{kind: "user", ref: "carla"},
              openedAt: 40,
-             ownerUserId: "flynn",
+             ownerUserId: "carla",
              promptWake: %{id: "w_place", state: "pending"},
              resolutionActor: nil,
              resolutionReason: nil,
@@ -871,7 +871,7 @@ defmodule Tightbeam.ToplinesTest do
           work_item_id: "wi_place",
           state: "left_unlinked",
           actor_kind: "user",
-          actor_ref: "flynn",
+          actor_ref: "carla",
           reason: "deliberate",
           at: 41,
           resolution_causal_event_seq: nil
@@ -879,7 +879,7 @@ defmodule Tightbeam.ToplinesTest do
       end)
 
     assert resolved.state == "left_unlinked"
-    assert resolved.resolutionActor == %{kind: "user", ref: "flynn"}
+    assert resolved.resolutionActor == %{kind: "user", ref: "carla"}
     assert resolved.resolutionReason == "deliberate"
     assert resolved.resolvedAt == 41
 
@@ -889,7 +889,7 @@ defmodule Tightbeam.ToplinesTest do
                  work_item_id: "wi_place",
                  state: "left_unlinked",
                  actor_kind: "user",
-                 actor_ref: "flynn",
+                 actor_ref: "carla",
                  reason: "again",
                  at: 42,
                  resolution_causal_event_seq: nil
@@ -899,7 +899,7 @@ defmodule Tightbeam.ToplinesTest do
 
   test "leave-unlinked resolves the caller's pending placement idempotently and lists resolved placements",
        ctx do
-    work_item!(ctx.db, "wi_leave", "flynn")
+    work_item!(ctx.db, "wi_leave", "carla")
 
     :ok =
       DB.execute(
@@ -907,7 +907,7 @@ defmodule Tightbeam.ToplinesTest do
         """
         INSERT INTO wakes
           (wakeId, sessionKey, origin, prompt, consumer, dueAt, state, createdAt)
-        VALUES ('w_leave', 'agent:main:clawline:flynn:main', 'process:tightbeam',
+        VALUES ('w_leave', 'agent:main:clawline:carla:main', 'process:tightbeam',
                 'Choose placement', 'prompt', 40, 'pending', 40)
         """
       )
@@ -917,12 +917,12 @@ defmodule Tightbeam.ToplinesTest do
         Toplines.open_placement_in_txn(txn, %{
           id: "tlp_leave",
           work_item_id: "wi_leave",
-          owner_user_id: "flynn",
+          owner_user_id: "carla",
           cause: "created",
           cause_ref: "wi_leave",
           source_causal_event_seq: nil,
           actor_kind: "user",
-          actor_ref: "flynn",
+          actor_ref: "carla",
           at: 40,
           prompt_wake_id: "w_leave"
         })
@@ -931,23 +931,23 @@ defmodule Tightbeam.ToplinesTest do
     request = %{work_item_id: "wi_leave", reason: "not now", idempotency_key: "leave-1"}
 
     assert %{placement: %{id: "tlp_leave", state: "left_unlinked", resolutionReason: "not now"}} =
-             Toplines.leave_unlinked(ctx.db, call({:user, "flynn"}, request, 41))
+             Toplines.leave_unlinked(ctx.db, call({:user, "carla"}, request, 41))
 
     assert %{placement: %{id: "tlp_leave", state: "left_unlinked"}} =
-             Toplines.leave_unlinked(ctx.db, call({:user, "flynn"}, request, 42))
+             Toplines.leave_unlinked(ctx.db, call({:user, "carla"}, request, 42))
 
     assert %{code: "placement_not_pending"} =
              Toplines.leave_unlinked(
                ctx.db,
-               call({:user, "flynn"}, %{request | idempotency_key: "leave-2"}, 43)
+               call({:user, "carla"}, %{request | idempotency_key: "leave-2"}, 43)
              )
 
-    assert %{placements: []} = Toplines.list_placements(ctx.db, read_call({:user, "flynn"}))
+    assert %{placements: []} = Toplines.list_placements(ctx.db, read_call({:user, "carla"}))
 
     assert %{placements: [%{id: "tlp_leave", state: "left_unlinked"}]} =
              Toplines.list_placements(
                ctx.db,
-               read_call({:user, "flynn"}, %{state: "resolved"})
+               read_call({:user, "carla"}, %{state: "resolved"})
              )
 
     assert %{placements: []} =
@@ -969,14 +969,14 @@ defmodule Tightbeam.ToplinesTest do
           {"a\0b", "a\0b"}
         ] do
       key = "unicode-#{System.unique_integer([:positive])}"
-      created = Toplines.create(db, call({:user, "flynn"}, %{title: input, idempotency_key: key}))
+      created = Toplines.create(db, call({:user, "carla"}, %{title: input, idempotency_key: key}))
       assert created.topline.title == expected
       id = created.topline.id
 
       concern =
         Toplines.create_concern(
           db,
-          call({:user, "flynn"}, %{
+          call({:user, "carla"}, %{
             topline_id: id,
             title: input,
             idempotency_key: key <> "-concern"
@@ -987,13 +987,13 @@ defmodule Tightbeam.ToplinesTest do
 
       for invalid <- [nil, 1, "", "\u00a0\u3000", <<255>>, String.duplicate("💩", 2_001)] do
         params = %{title: invalid, idempotency_key: key <> "-invalid"}
-        assert %{code: "invalid_message"} = Toplines.create(db, call({:user, "flynn"}, params))
+        assert %{code: "invalid_message"} = Toplines.create(db, call({:user, "carla"}, params))
 
         assert %{code: "invalid_message"} =
                  Toplines.update(
                    db,
                    call(
-                     {:user, "flynn"},
+                     {:user, "carla"},
                      Map.merge(params, %{topline_id: id, reason: "rename"})
                    )
                  )
@@ -1002,29 +1002,29 @@ defmodule Tightbeam.ToplinesTest do
                  Toplines.create_concern(
                    db,
                    call(
-                     {:user, "flynn"},
+                     {:user, "carla"},
                      Map.put(params, :topline_id, id)
                    )
                  )
       end
 
-      assert Toplines.get(db, read_call({:user, "flynn"}, %{topline_id: id})).topline.title ==
+      assert Toplines.get(db, read_call({:user, "carla"}, %{topline_id: id})).topline.title ==
                expected
     end
   end
 
   test "invalid, invisible, cross-owner, duplicate, and ownerless creates refuse without writes",
        ctx do
-    work_item!(ctx.db, "wi_mine", "flynn")
+    work_item!(ctx.db, "wi_mine", "carla")
     work_item!(ctx.db, "wi_theirs", "kay")
 
     assert %{code: "invalid_message"} =
-             Toplines.create(ctx.db, call({:user, "flynn"}, %{title: " ", idempotency_key: "k"}))
+             Toplines.create(ctx.db, call({:user, "carla"}, %{title: " ", idempotency_key: "k"}))
 
     assert %{code: "invalid_message"} =
              Toplines.create(
                ctx.db,
-               call({:user, "flynn"}, %{title: "Valid", idempotency_key: " ", extra: true})
+               call({:user, "carla"}, %{title: "Valid", idempotency_key: " ", extra: true})
              )
 
     assert %{code: "owner_required"} =
@@ -1039,7 +1039,7 @@ defmodule Tightbeam.ToplinesTest do
     topline =
       Toplines.create(
         ctx.db,
-        call({:user, "flynn"}, %{title: "Mine", idempotency_key: "mine"})
+        call({:user, "carla"}, %{title: "Mine", idempotency_key: "mine"})
       ).topline
 
     invisible = %{
@@ -1050,12 +1050,12 @@ defmodule Tightbeam.ToplinesTest do
     }
 
     assert %{code: "not_found"} =
-             Toplines.link_work(ctx.db, call({:user, "flynn"}, invisible))
+             Toplines.link_work(ctx.db, call({:user, "carla"}, invisible))
 
     assert %{code: "invalid_message"} =
              Toplines.link_work(
                ctx.db,
-               call({:user, "flynn"}, %{invisible | work_item_id: "wi_mine", reason: ""})
+               call({:user, "carla"}, %{invisible | work_item_id: "wi_mine", reason: ""})
              )
 
     assert {:ok, [[1]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM toplines")
@@ -1080,7 +1080,7 @@ defmodule Tightbeam.ToplinesTest do
     assert_raise DB.Error, fn ->
       Toplines.create(
         ctx.db,
-        call({:user, "flynn"}, %{title: "Rolled back", idempotency_key: "rollback"}, 50)
+        call({:user, "carla"}, %{title: "Rolled back", idempotency_key: "rollback"}, 50)
       )
     end
 
@@ -1090,10 +1090,10 @@ defmodule Tightbeam.ToplinesTest do
   end
 
   test "compatibility delegates preserve Execution Map response bytes", ctx do
-    work_item!(ctx.db, "wi_map", "flynn")
+    work_item!(ctx.db, "wi_map", "carla")
 
-    roster_call = read_call({:user, "flynn"}) |> Map.put(:now, 9_000_000)
-    detail_call = read_call({:user, "flynn"}, %{under: "wi_map"}) |> Map.put(:now, 9_000_000)
+    roster_call = read_call({:user, "carla"}) |> Map.put(:now, 9_000_000)
+    detail_call = read_call({:user, "carla"}, %{under: "wi_map"}) |> Map.put(:now, 9_000_000)
 
     assert JSON.encode!(Toplines.roster(ctx.db, roster_call)) ==
              JSON.encode!(ExecutionMap.roster(ctx.db, roster_call))

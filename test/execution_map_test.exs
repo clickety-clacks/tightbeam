@@ -74,7 +74,7 @@ defmodule Tightbeam.ExecutionMapTest do
     :ok =
       DB.execute(
         db,
-        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('sample-user',0,1),('flynn',0,1),('kay',0,1),('root',1,1)"
+        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('sample-user',0,1),('carla',0,1),('kay',0,1),('root',1,1)"
       )
 
     # The epoch is stamped once at table creation, so a test that needs a known

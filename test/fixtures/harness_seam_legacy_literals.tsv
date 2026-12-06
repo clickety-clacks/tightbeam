@@ -1,0 +1,62 @@
+lib/mix/tasks/tightbeam.doctor.ex	antigravity	def local_credential_state(_base_dir, :antigravity), do: :native_unverified
+lib/tightbeam/acp/adapter.ex	antigravity	case HarnessProcess.verify_direct_launch(db, opts, "antigravity", expected) do
+lib/tightbeam/acp/adapter.ex	antigravity	case HarnessProcess.verify_satellite_launch(db, opts, "antigravity", expected, destination) do
+lib/tightbeam/acp/adapter.ex	antigravity	defp adapter_harness(:antigravity), do: Antigravity
+lib/tightbeam/acp/adapter.ex	antigravity	defp antigravity_permission_grants(%{harness: :antigravity}, opts),
+lib/tightbeam/acp/adapter.ex	antigravity	defp callback_policy(:antigravity, true, opts) do
+lib/tightbeam/acp/adapter.ex	antigravity	defp launch_command!(:antigravity, opts) do
+lib/tightbeam/acp/adapter.ex	antigravity	defp preserve_native_policy!(:antigravity, opts) do
+lib/tightbeam/acp/adapter.ex	antigravity	defp record_tool_call(%{harness: :antigravity} = state, _sid, _update), do: state
+lib/tightbeam/acp/adapter.ex	antigravity	defp session_identity(%{harness: :antigravity, managed_antigravity_identity: home} = state, cwd)
+lib/tightbeam/acp/adapter.ex	antigravity	defp session_identity(%{harness: :antigravity}, cwd), do: cwd
+lib/tightbeam/acp/adapter.ex	antigravity	defp submission_harness(:antigravity), do: nil
+lib/tightbeam/acp/adapter.ex	antigravity	if managed_antigravity_identity?(opts), do: :antigravity_managed, else: :antigravity
+lib/tightbeam/acp/adapter.ex	antigravity	provider: :antigravity
+lib/tightbeam/acp/conn.ex	antigravity	%{callback_policy: :antigravity} = state
+lib/tightbeam/acp/conn.ex	antigravity	true = callback_policy in [:legacy, :refuse_unhandled, :antigravity, :antigravity_managed]
+lib/tightbeam/acp/conn.ex	antigravity	when is_binary(method) and policy in [:antigravity, :antigravity_managed, :refuse_unhandled] do
+lib/tightbeam/application.ex	antigravity	defp onboarded_harness?(_base_dir, :antigravity), do: false
+lib/tightbeam/gateway.ex	antigravity	def admit_turn_route(_db, %{harness: "antigravity"} = session, _turn) do
+lib/tightbeam/gateway.ex	antigravity	defp check_credential(config, :antigravity, machine) do
+lib/tightbeam/gateway.ex	antigravity	defp credential_kind(_host, :antigravity),
+lib/tightbeam/gateway.ex	antigravity	defp host_move_ready(config, db, %{harness: "antigravity"} = session, host) do
+lib/tightbeam/gateway.ex	antigravity	defp move_session_workdir(config, %{harness: "antigravity"} = session, host)
+lib/tightbeam/gateway.ex	antigravity	else: check_credential(config, :antigravity, host)
+lib/tightbeam/gateway.ex	antigravity	{:error, Placement.unknown_host_denial(machine, "antigravity")}
+lib/tightbeam/gateway.ex	antigravity	{:error, _reason} when harness == :antigravity ->
+lib/tightbeam/gateway.ex	cursor	identity_apply_step(config, db, sessions, params[:cursor], limit)
+lib/tightbeam/harness_process.ex	cursor	defp run_group_command(%{ssh: nil, harness: "cursor"} = row, timeout_ms),
+lib/tightbeam/harness_process.ex	cursor	defp run_tracked_group_command(%{ssh: nil, harness: "cursor"} = row, timeout_ms),
+lib/tightbeam/harness_process.ex	cursor	if row.harness == "cursor" do
+lib/tightbeam/harness_process.ex	cursor	{{:cursor, _preset, _host}, true},
+lib/tightbeam/harness_process.ex	cursor	{{:cursor, _preset, _host}, true},
+lib/tightbeam/harness_switch_context.ex	cursor	(harness.id() != :cursor or host == Placement.local_host_name()),
+lib/tightbeam/homes.ex	cursor	if module.id() == :cursor,
+lib/tightbeam/ledger.ex	antigravity	elem(selected_mind, 3) == "antigravity" and
+lib/tightbeam/mementos.ex	cursor	cursor = decode_cursor!(Keyword.get(opts, :cursor), kind, id, name)
+lib/tightbeam/mementos.ex	cursor	opts = [name: name, cursor: call.params[:cursor], limit: call.params[:limit] || 100]
+lib/tightbeam/pi_provider.ex	pi	home = Tightbeam.Homes.home_path(state.base_dir, machine, :pi)
+lib/tightbeam/pi_provider/opencode_go.ex	pi	"x-opencode-client": "pi",
+lib/tightbeam/placement.ex	antigravity	defp credential_kind(_config, [:antigravity], _host, "antigravity"),
+lib/tightbeam/placement.ex	antigravity	defp credential_kind(_config, [:antigravity], _host, "antigravity"),
+lib/tightbeam/placement.ex	cursor	if harness == :cursor and is_nil(host_config.ssh),
+lib/tightbeam/placement.ex	cursor	if harness == :cursor and not is_nil(host_config.ssh) do
+lib/tightbeam/placement.ex	cursor	if harness == :cursor do
+lib/tightbeam/placement.ex	cursor	if harness == :cursor do
+lib/tightbeam/placement.ex	cursor	if harness == :cursor,
+lib/tightbeam/rails.ex	antigravity	|> Enum.filter(&enabled_for_harness?(&1, :antigravity))
+lib/tightbeam/readiness.ex	cursor	defp adapter_line(%{harness: "cursor", adapter: {:missing, path}}) do
+lib/tightbeam/spinup.ex	cursor	store = Credentials.store_dir(host.base_dir, :cursor)
+lib/tightbeam/terminal_credential_failure.ex	cursor	defp onboarding_provider(_harness, "cursor"), do: :cursor
+lib/tightbeam/terminal_credential_failure.ex	cursor	defp onboarding_provider(_harness, "cursor"), do: :cursor
+lib/tightbeam/terminal_credential_failure.ex	pi	defp credential_fact_provider("pi", "opencode_go"), do: "opencode_go"
+lib/tightbeam/terminal_credential_failure.ex	pi	defp credential_fact_provider("pi", _named_local_provider), do: "local_openai"
+lib/tightbeam/terminal_credential_failure.ex	pi	defp onboarding_provider("pi", "opencode_go"), do: :opencode_go
+lib/tightbeam/terminal_credential_failure.ex	pi	defp onboarding_provider("pi", _named_local_provider), do: :local_openai
+lib/tightbeam/terminal_credential_failure.ex	pi	if harness == "pi" and provider != "opencode_go" do
+lib/tightbeam/wait_links.ex	cursor	{:ok, boundary} <- decode_cursor(query["cursor"], kind, id, ended) do
+lib/tightbeam/wire/payloads.ex	cursor	"cursor" => Map.fetch!(event, :cursor),
+lib/tightbeam/wire/payloads.ex	cursor	"cursor" => Map.fetch!(event, :cursor),
+lib/tightbeam/wire/payloads.ex	cursor	"cursor" => Map.fetch!(event, :cursor),
+lib/tightbeam/wire/payloads.ex	cursor	"cursor" => Map.fetch!(event, :cursor),
+lib/tightbeam/wire/router.ex	cursor	json(conn, 200, %{"work" => result.work, "cursor" => result.cursor, "page" => page})

@@ -10,8 +10,8 @@ defmodule GuardCredentialRuntime do
       Org.create(db, %{
         session_key: "k1",
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -19,9 +19,23 @@ defmodule GuardCredentialRuntime do
         model: Model.new("claude-fable-5")
       })
 
+      parent = self()
+      {:ok, response} = Agent.start_link(fn -> 200 end)
+
       config =
         Map.merge(config, %{
           port: 0,
+          account_credential_transport: fn target, request ->
+            assert target.host_name == "testhost"
+            assert request.response == :credential_recheck
+            assert ["node", "--no-warnings", "-e", script, path] = request.command
+            assert script =~ "https://chatgpt.com/backend-api/wham/accounts/check"
+            assert path == Credentials.credential_path(config.base_dir, "testhost", :openai)
+            assert File.read!(path) == ~S({"token":"replacement"})
+            status = Agent.get(response, & &1)
+            send(parent, {:credential_verification, status})
+            {:ok, %{status: status}}
+          end,
           sh: fn _ -> flunk("unexpected credential shell or warm") end,
           sh_out: fn _ -> flunk("unexpected credential byte probe") end
         })
@@ -31,17 +45,21 @@ defmodule GuardCredentialRuntime do
       %{start: {Credentials, :start_link, [credential_opts]}} =
         Enum.find(children, &match?(%{id: {Credentials, "testhost"}}, &1))
 
-      prove(credential_opts)
+      try do
+        prove(credential_opts, response)
+      after
+        Agent.stop(response)
+      end
     end)
   end
 
-  defp prove(credential_opts) do
+  defp prove(credential_opts, response) do
     parent = self()
 
     start_result = fn
       {:codex, "shared", "testhost"} = key ->
         send(parent, {:runtime_start, key})
-        {:error, :codex_failed}
+        {:error, :unexpected_runtime_start}
 
       {:fixture, "shared", "testhost"} = key ->
         send(parent, {:runtime_start, key})
@@ -62,16 +80,23 @@ defmodule GuardCredentialRuntime do
     {:ok, server} = Credentials.start_link(opts)
 
     try do
-      assert {:error,
-              {:provider_runtime_start_failed,
-               %{
-                 started: [],
-                 failed: [%{harness: "codex", reason: :codex_failed}]
-               }}} = Credentials.onboard(:openai, server)
+      assert :ok = Credentials.onboard(:openai, server)
+      assert_receive {:credential_verification, 200}
+      assert Credentials.status(:openai, server) == :onboarded
+      refute_receive {:runtime_start, _}
 
-      assert_receive {:runtime_start, {:codex, "shared", "testhost"}}
-      refute_receive {:runtime_start, {:fixture, "shared", "testhost"}}
-      refute Credentials.status(:openai, server) == :onboarded
+      Agent.update(response, fn _ -> 401 end)
+
+      assert {:error, {:credential_rejected, {:http_status, 401}}} =
+               Credentials.onboard(:openai, server)
+
+      assert_receive {:credential_verification, 401}
+
+      assert {:needs_onboarding, {:present_but_unverified, cause}} =
+               Credentials.status(:openai, server)
+
+      assert cause["finish"] =~ "credential_rejected"
+      refute_receive {:runtime_start, _}
 
       fixture_opts =
         credential_opts

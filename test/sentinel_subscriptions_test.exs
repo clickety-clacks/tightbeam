@@ -133,14 +133,14 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
 
   test "filters match exact values, empty filters match all, and event keys deduplicate posts",
        ctx do
-    first = subscribe(ctx, "sub-a", ["channel=!a:x", "channel=!b:x", "who=@mike:x"])
-    same_set = subscribe(ctx, "sub-a", ["who=@mike:x", "channel=!b:x", "channel=!a:x"])
-    second = subscribe(ctx, "sub-b", ["channel=!b:x", "channel=!a:x", "who=@mike:x"])
+    first = subscribe(ctx, "sub-a", ["channel=!a:x", "channel=!b:x", "who=@nora:x"])
+    same_set = subscribe(ctx, "sub-a", ["who=@nora:x", "channel=!b:x", "channel=!a:x"])
+    second = subscribe(ctx, "sub-b", ["channel=!b:x", "channel=!a:x", "who=@nora:x"])
     any = subscribe(ctx, "sub-any", [])
     bob = subscribe(ctx, "sub-bob", ["channel=!a:x", "who=@bob:x"])
 
     assert first.id == same_set.id
-    assert first.filter == %{"channel" => ["!a:x", "!b:x"], "who" => ["@mike:x"]}
+    assert first.filter == %{"channel" => ["!a:x", "!b:x"], "who" => ["@nora:x"]}
     assert any.filter == %{}
 
     listed =
@@ -152,13 +152,13 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
     assert listed_first.id == first.id
     assert listed_first.filter == first.filter
 
-    event_before_subscribe = post(ctx, "before-subscribe", "!a:x", "@mike:x")
+    event_before_subscribe = post(ctx, "before-subscribe", "!a:x", "@nora:x")
     late = subscribe(ctx, "sub-late", ["channel=!a:x"])
     assert late.id
     assert wakes_for(ctx.db, event_before_subscribe.event.fact_id, "sub-late") == []
 
-    first_post = post(ctx, "event-one", "!a:x", "@mike:x")
-    duplicate = post(ctx, "event-one", "!a:x", "@mike:x")
+    first_post = post(ctx, "event-one", "!a:x", "@nora:x")
+    duplicate = post(ctx, "event-one", "!a:x", "@nora:x")
     assert first_post.event.fact_id == duplicate.event.fact_id
 
     assert Enum.sort(wake_sessions(ctx.db, first_post.event.fact_id)) ==
@@ -171,7 +171,7 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
 
     assert JSON.decode!(encoded_payload) == %{
              "channel" => "!a:x",
-             "who" => "@mike:x"
+             "who" => "@nora:x"
            }
 
     prompt = wake_for(ctx.db, first_post.event.fact_id, "sub-a").prompt
@@ -179,17 +179,17 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
     assert prompt =~ first.id
     assert prompt =~ "tightbeam sentinel unsubscribe #{first.id}"
     assert prompt =~ "channel:\n!a:x"
-    assert prompt =~ "who:\n@mike:x"
+    assert prompt =~ "who:\n@nora:x"
 
     bob_post = post(ctx, "event-bob", "!a:x", "@bob:x")
 
     assert Enum.sort(wake_sessions(ctx.db, bob_post.event.fact_id)) ==
              Enum.sort(["sub-any", "sub-bob", "sub-late"])
 
-    other_channel = post(ctx, "event-other", "!c:x", "@mike:x")
+    other_channel = post(ctx, "event-other", "!c:x", "@nora:x")
     assert wake_sessions(ctx.db, other_channel.event.fact_id) == ["sub-any"]
 
-    case_channel = post(ctx, "event-case", "!A:x", "@mike:x")
+    case_channel = post(ctx, "event-case", "!A:x", "@nora:x")
     assert wake_sessions(ctx.db, case_channel.event.fact_id) == ["sub-any"]
 
     assert count(ctx.db, "condition_facts", "kind=?1", [SentinelSubscriptions.event_kind(@event)]) ==
@@ -217,12 +217,12 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
     assert missing =~ "who"
 
     assert %{code: "invalid", message: unknown_detail} =
-             post_values(ctx, "unknown-detail", ["channel=!a:x", "who=@mike:x", "body=hi"])
+             post_values(ctx, "unknown-detail", ["channel=!a:x", "who=@nora:x", "body=hi"])
 
     assert unknown_detail =~ "body"
 
     assert %{code: "invalid", message: repeated_detail} =
-             post_values(ctx, "repeated-detail", ["channel=!a:x", "channel=!b:x", "who=@mike:x"])
+             post_values(ctx, "repeated-detail", ["channel=!a:x", "channel=!b:x", "who=@nora:x"])
 
     assert repeated_detail =~ "channel"
 
@@ -259,8 +259,8 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
 
   test "overlapping subscriptions keep one wake until the last original match ends", ctx do
     channel_sub = subscribe(ctx, "sub-a", ["channel=!a:x"])
-    person_sub = subscribe(ctx, "sub-a", ["who=@mike:x"])
-    posted = post(ctx, "overlap-event", "!a:x", "@mike:x")
+    person_sub = subscribe(ctx, "sub-a", ["who=@nora:x"])
+    posted = post(ctx, "overlap-event", "!a:x", "@nora:x")
     wake = wake_for(ctx.db, posted.event.fact_id, "sub-a")
 
     assert count(ctx.db, "sentinel_subscription_wake_matches", "wakeId=?1", [wake.wake_id]) == 2
@@ -274,15 +274,15 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
     assert Tightbeam.Wakes.get(ctx.db, wake.wake_id).state == "canceled"
 
     refute_delivered(ctx.db, wake.wake_id)
-    after_cancel = post(ctx, "after-overlap", "!a:x", "@mike:x")
+    after_cancel = post(ctx, "after-overlap", "!a:x", "@nora:x")
     assert wake_sessions(ctx.db, after_cancel.event.fact_id) == []
   end
 
   test "a later subscription does not keep an earlier wake alive", ctx do
     earlier = subscribe(ctx, "sub-late", ["channel=!a:x"])
-    posted = post(ctx, "before-late-sub", "!a:x", "@mike:x")
+    posted = post(ctx, "before-late-sub", "!a:x", "@nora:x")
     wake = wake_for(ctx.db, posted.event.fact_id, "sub-late")
-    later = subscribe(ctx, "sub-late", ["who=@mike:x"])
+    later = subscribe(ctx, "sub-late", ["who=@nora:x"])
 
     assert later.id != earlier.id
     earlier_id = earlier.id
@@ -290,7 +290,7 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
     assert Tightbeam.Wakes.get(ctx.db, wake.wake_id).state == "canceled"
     refute_delivered(ctx.db, wake.wake_id)
 
-    after_cancel = post(ctx, "after-late-sub", "!a:x", "@mike:x")
+    after_cancel = post(ctx, "after-late-sub", "!a:x", "@nora:x")
     assert wake_sessions(ctx.db, after_cancel.event.fact_id) == ["sub-late"]
 
     assert {:ok, [[matched]]} =
@@ -316,9 +316,9 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
            end}
         ] do
       first = subscribe(ctx, session, ["channel=!a:x"], %{mode: "once", fallback_ms: 60_000})
-      second = subscribe(ctx, session, ["who=@mike:x"])
+      second = subscribe(ctx, session, ["who=@nora:x"])
       pending = subscribe(ctx, session, ["channel=other"], %{mode: "once", fallback_ms: 60_000})
-      posted = post(ctx, "retire-#{session}", "!a:x", "@mike:x")
+      posted = post(ctx, "retire-#{session}", "!a:x", "@nora:x")
       wake = wake_for(ctx.db, posted.event.fact_id, session)
 
       retire.(ctx.db)
@@ -337,7 +337,7 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
       assert wake_sessions(ctx.db, posted.event.fact_id) == [session]
       refute_delivered(ctx.db, wake.wake_id)
 
-      after_retire = post(ctx, "after-retire-#{session}", "!a:x", "@mike:x")
+      after_retire = post(ctx, "after-retire-#{session}", "!a:x", "@nora:x")
       assert wake_sessions(ctx.db, after_retire.event.fact_id) == []
       assert first.id != second.id
 
@@ -578,8 +578,8 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
     )
 
     env = [
-      {"TIGHTBEAM_URL", "http://127.0.0.1:#{port}"},
-      {"TIGHTBEAM_TOKEN", token},
+      {"TIGHTBEAM_URL", nil},
+      {"TIGHTBEAM_TOKEN", nil},
       {"TIGHTBEAM_BASE_DIR", ctx.base},
       {"TIGHTBEAM_AS_PROCESS", nil}
     ]
@@ -654,6 +654,7 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
     producer_env =
       env ++
         [
+          {"TIGHTBEAM_URL", "http://127.0.0.1:#{port}"},
           {"TIGHTBEAM_TOKEN", "route-fixture-token"},
           {"TIGHTBEAM_AS_PROCESS", "route-fixture"},
           {"PATH", bin <> ":" <> System.get_env("PATH")},

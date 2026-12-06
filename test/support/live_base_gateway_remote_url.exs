@@ -19,8 +19,8 @@ defmodule GuardRemoteUrl do
       Org.create(db, %{
         session_key: "k1",
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -36,7 +36,7 @@ defmodule GuardRemoteUrl do
       {:ok, _ref, nil} =
         ConnRegistry.register(exact_registry, %{
           pid: self(),
-          user_id: "flynn",
+          user_id: "carla",
           device_id: "remote-url",
           is_admin: false,
           subscriptions: MapSet.new(["chat"])
@@ -143,13 +143,13 @@ defmodule GuardRemoteUrl do
 
         assert %{ok: true, host: "worker"} =
                  Gateway.handlers(config)["tune"].(%{
-                   origin: "user:flynn",
+                   origin: "user:carla",
                    session_key: "k1",
                    params: %{setting: "set_host", host: "worker"}
                  })
 
         assert :appended =
-                 Gateway.deliver_prompt("k1", "user:flynn", "remote ping",
+                 Gateway.deliver_prompt("k1", "user:carla", "remote ping",
                    db: db,
                    conn_registry: exact_registry,
                    lane_manager: lane,

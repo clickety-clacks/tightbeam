@@ -288,7 +288,7 @@ defmodule Mix.Tasks.Tightbeam.Catalog.DiffTest do
       ## Working set (capsules)
 
       #{Enum.join(lines, "\n")}
-      - [Flynn: confirm the set — add/drop as needed]
+      - [the operator: confirm the set — add/drop as needed]
 
       ## Activity
 

@@ -2,6 +2,7 @@ defmodule Tightbeam.PeopleReadiness do
   @moduledoc "Transient readiness hints for the durable people-message outbox."
 
   use GenServer
+  require Logger
 
   alias Tightbeam.DB.Txn
 
@@ -54,7 +55,9 @@ defmodule Tightbeam.PeopleReadiness do
   defp subscribe(broker, ref) do
     GenServer.call(broker, {:subscribe, ref})
   catch
-    :exit, _reason -> :unavailable
+    :exit, reason ->
+      log_broker_exit("subscription", reason)
+      :unavailable
   end
 
   defp read_or_wait(broker, ref, deadline, read) do
@@ -66,8 +69,12 @@ defmodule Tightbeam.PeopleReadiness do
           empty
         else
           receive do
-            {:people_ready, ^ref} -> :recheck
-            {:DOWN, ^ref, :process, ^broker, _reason} -> unavailable()
+            {:people_ready, ^ref} ->
+              :recheck
+
+            {:DOWN, ^ref, :process, ^broker, reason} ->
+              log_broker_exit("wait", reason)
+              unavailable()
           after
             remaining -> empty
           end
@@ -77,6 +84,22 @@ defmodule Tightbeam.PeopleReadiness do
         result
     end
   end
+
+  defp log_broker_exit(operation, reason) do
+    if class = broker_exit_class(reason) do
+      Logger.warning("People readiness broker #{operation} failed (#{class})")
+    end
+  end
+
+  defp broker_exit_class({reason, {GenServer, :call, _args}}), do: broker_exit_class(reason)
+  defp broker_exit_class(reason) when reason in [:normal, :noproc, :shutdown], do: nil
+  defp broker_exit_class({:shutdown, _detail}), do: nil
+  defp broker_exit_class(reason) when reason in [:timeout, :killed, :noconnection], do: reason
+
+  defp broker_exit_class({error, stacktrace}) when is_exception(error) and is_list(stacktrace),
+    do: inspect(error.__struct__)
+
+  defp broker_exit_class(_reason), do: :unexpected_exit
 
   defp unavailable,
     do: %{code: "people_readiness_unavailable", message: "people queue readiness is restarting"}

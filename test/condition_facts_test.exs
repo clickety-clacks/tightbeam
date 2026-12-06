@@ -66,7 +66,7 @@ defmodule Tightbeam.ConditionFactsTest do
     {:ok, _} =
       DB.query(
         db,
-        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 0, 1)"
+        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 0, 1)"
       )
 
     Rules.load!(
@@ -78,8 +78,8 @@ defmodule Tightbeam.ConditionFactsTest do
       Org.create(db, %{
         session_key: "agent:condition:app",
         display_name: "Condition target",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -114,7 +114,7 @@ defmodule Tightbeam.ConditionFactsTest do
        ctx do
     attrs = %{
       session_key: ctx.session.session_key,
-      origin: "user:flynn",
+      origin: "user:carla",
       prompt: "ready",
       due_at: System.system_time(:millisecond) + 60_000,
       condition_kind: "isolation-ready",
@@ -136,7 +136,7 @@ defmodule Tightbeam.ConditionFactsTest do
                    [[id]] =
                      DB.Txn.q(
                        txn,
-                       "INSERT INTO condition_facts(ts,kind,origin) VALUES (1,'isolation-ready','user:flynn') RETURNING id"
+                       "INSERT INTO condition_facts(ts,kind,origin) VALUES (1,'isolation-ready','user:carla') RETURNING id"
                      )
 
                    Wakes.recognize_condition_fact_in_txn(txn, id)
@@ -165,13 +165,13 @@ defmodule Tightbeam.ConditionFactsTest do
   test "Firehose condition Dispatch files once and replays observation only", ctx do
     alias Tightbeam.{Dispatch, Firehose.Hub}
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
     handlers = Gateway.handlers(%{db: ctx.db, wake_scheduler: ctx.scheduler})
 
     call = %{
       verb: "condition",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{
         kind: "fixture-ready",
@@ -205,7 +205,7 @@ defmodule Tightbeam.ConditionFactsTest do
     assert {:ok, [[1]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM condition_facts WHERE kind='fixture-ready'")
 
-    assert {:ok, [["flynn"]]} =
+    assert {:ok, [["carla"]]} =
              DB.query(ctx.db, "SELECT ownerUserId FROM condition_facts WHERE id=?1", [
                fact.fact_id
              ])
@@ -216,24 +216,24 @@ defmodule Tightbeam.ConditionFactsTest do
   test "Firehose cancellation emits once and preserves rollback and authorization", ctx do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     wake =
       Wakes.schedule(ctx.db, %{
         session_key: ctx.session.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Cancel fixture",
         due_at: System.system_time(:millisecond) + 60_000
       })
 
     command = %{
       wake_id: wake.wake_id,
-      expected_origin: "user:flynn",
-      requester: %{kind: "user", id: "flynn"},
+      expected_origin: "user:carla",
+      requester: %{kind: "user", id: "carla"},
       reason_kind: "requester_withdrew",
       causal_source: %{
         kind: "verb_call",
-        accepted_event: %{origin: "user:flynn", session_key: nil, principal: {:user, "flynn"}}
+        accepted_event: %{origin: "user:carla", session_key: nil, principal: {:user, "carla"}}
       },
       outcome: %{kind: "no_replacement"}
     }
@@ -286,7 +286,7 @@ defmodule Tightbeam.ConditionFactsTest do
   test "Firehose condition publication keeps tenant matching and one queued delivery", ctx do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     assert {:ok, _} =
              DB.query(ctx.db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('other',0,1)")
@@ -311,8 +311,8 @@ defmodule Tightbeam.ConditionFactsTest do
       ConditionFacts.file(ctx.db, ctx.scheduler, %{
         kind: "deployment-ready",
         scope: "fixture",
-        origin: "user:flynn",
-        owner_user_id: "flynn"
+        origin: "user:carla",
+        owner_user_id: "carla"
       })
 
     assert is_integer(matched.fact_id)
@@ -387,6 +387,381 @@ defmodule Tightbeam.ConditionFactsTest do
     assert {:ok, []} = DB.query(ctx.db, "PRAGMA foreign_key_check")
   end
 
+  # A filing's follow-up recognizes the fact it filed; the durable turn
+  # commits with that, and the delivery (publication and lane nudge) follows.
+  # Stored as data and stopped after commit, it replays under a later build:
+  # the waiting wake fires and its delivery is made. The closure row from the
+  # same site is refused by that build.
+  test "a filing stopped after commit recognizes its fact and delivers under a later build",
+       ctx do
+    import ExUnit.CaptureLog
+    alias Tightbeam.FollowUpReplay
+    alias Tightbeam.Recognition.{ConditionFactRecognition, TransitionCodec}
+
+    # The caller's scheduler nudge is observed, not acted on, so only the
+    # follow-up fires the wake.
+    nudges = start_supervised!({FactNudgeSpy, self()}, id: :nudges)
+
+    file = fn server, scope ->
+      ConditionFacts.file(server, nudges, %{
+        kind: "deploy-succeeded",
+        scope: scope,
+        origin: "process:ci",
+        owner_user_id: ctx.session.owner_user_id
+      })
+    end
+
+    data_wake = direct_condition_wake(ctx, "deploy-succeeded", "prod")
+    closure_wake = direct_condition_wake(ctx, "deploy-succeeded", "canary")
+    {:ok, _} = DB.query(ctx.db, "DELETE FROM pending_recognition")
+
+    FollowUpReplay.data_rows!(true)
+    proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :data_filing)
+    {%{fact_id: data_fact}, _log} = with_log(fn -> file.(proxy, "prod") end)
+
+    FollowUpReplay.data_rows!(false)
+    closure_proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: :closure_filing)
+    {%{fact_id: closure_fact}, _log} = with_log(fn -> file.(closure_proxy, "canary") end)
+
+    # Both are owed; neither wake has fired or been delivered.
+    assert [[2, payload, 0, 0], [1, closure_payload, 0, 0]] =
+             owed = FollowUpReplay.pending(ctx.db)
+
+    refute payload =~ "Elixir."
+
+    assert %{
+             "kind" => "condition-fact-recognition",
+             "source" => source,
+             "facts" => %{"factIds" => [^data_fact], "transitions" => encoded}
+           } = JSON.decode!(payload)
+
+    assert source =~ "condition_fact:#{data_fact}"
+
+    assert [%{domain: "condition_fact", row_id: ^data_fact}] =
+             TransitionCodec.decode!(encoded)
+
+    md5 = ConditionFacts.module_info(:md5)
+
+    assert {ConditionFacts, ^md5, callback, %{fact_id: ^closure_fact}, [transition], true} =
+             :erlang.binary_to_term(closure_payload)
+
+    assert :erlang.fun_info(callback, :module) == {:module, ConditionFacts}
+    assert %{domain: "condition_fact", row_id: ^closure_fact} = transition
+    drain_lane_nudges()
+
+    FollowUpReplay.later_build!(
+      ConditionFacts,
+      FollowUpReplay.source_path("lib/tightbeam/condition_facts.ex")
+    )
+
+    FollowUpReplay.later_build!(
+      ConditionFactRecognition,
+      FollowUpReplay.source_path("lib/tightbeam/recognition/condition_fact_recognition.ex")
+    )
+
+    # Untouched through the rebuild.
+    assert FollowUpReplay.pending(ctx.db) == owed
+    assert Wakes.get(ctx.db, data_wake.wake_id).state == "pending"
+    assert Wakes.get(ctx.db, closure_wake.wake_id).state == "pending"
+
+    # Both due once, then one worker pass per row.
+    :ok = DB.execute(ctx.db, "UPDATE pending_recognition SET nextAt=0")
+    retry = :sys.get_state(GenServer.whereis(ctx.db)).retry
+
+    capture_log(fn ->
+      for _row <- 1..2 do
+        send(retry, :retry)
+        :sys.get_state(retry, 30_000)
+      end
+    end)
+
+    # The data row fired its wake and made its delivery, once.
+    assert %{state: "fired", fired_by: "condition"} = Wakes.get(ctx.db, data_wake.wake_id)
+    session_key = ctx.session.session_key
+    assert_received {:lane_nudged, ^session_key}
+    refute_received {:lane_nudged, _}
+    assert turn_count(ctx.db, data_wake.wake_id) == 1
+
+    # The closure row is refused by the later build; its wake still waits.
+    assert [[1, ^closure_payload, 1, 0]] = FollowUpReplay.pending(ctx.db)
+
+    assert {:ok, [["recognition", "build-changed"]]} =
+             DB.query(ctx.db, "SELECT errorClass,errorCode FROM pending_recognition_failures")
+
+    assert Wakes.get(ctx.db, closure_wake.wake_id).state == "pending"
+  end
+
+  # A filing whose inline delivery fails exits to its caller before the
+  # scheduler is nudged, under either setting: the caller makes the delivery,
+  # as it always has.
+  test "an inline delivery that fails reaches the caller before its nudge, under either setting",
+       ctx do
+    alias Tightbeam.FollowUpReplay
+
+    refuse_publication!()
+
+    for setting <- [false, true] do
+      scope = "inline-#{setting}"
+      wake = direct_condition_wake(ctx, "deploy-succeeded", scope)
+      FollowUpReplay.data_rows!(setting)
+      spy = start_supervised!({FactNudgeSpy, self()}, id: {:spy, setting})
+
+      assert {_reason, _} =
+               catch_exit(
+                 ConditionFacts.file(ctx.db, spy, %{
+                   kind: "deploy-succeeded",
+                   scope: scope,
+                   origin: "process:ci",
+                   owner_user_id: ctx.session.owner_user_id
+                 })
+               )
+
+      # The durable turn is committed and the row settled; the nudge never ran.
+      assert %{state: "fired"} = Wakes.get(ctx.db, wake.wake_id)
+      assert turn_count(ctx.db, wake.wake_id) == 1
+      assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM pending_recognition")
+      refute_received {:fire_matching, _}
+    end
+  end
+
+  # The guarantee: the direct turn, its receipt and the wake's firedAt commit
+  # together, once. Publishing and nudging the lane follow that commit and are
+  # best effort. Interrupted between the two, a replay finds the wake fired,
+  # recognizes nothing and settles the row: one turn, no duplicate.
+  test "a delivery interrupted after its turn commits leaves one turn and no duplicate, under either setting",
+       ctx do
+    alias Tightbeam.FollowUpReplay
+    nudges = start_supervised!({FactNudgeSpy, self()}, id: :interrupt_nudges)
+
+    for setting <- [false, true] do
+      scope = "interrupted-#{setting}"
+      wake = direct_condition_wake(ctx, "deploy-succeeded", scope)
+      {:ok, _} = DB.query(ctx.db, "DELETE FROM pending_recognition")
+      FollowUpReplay.data_rows!(setting)
+      proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db}, id: {:interrupt, setting})
+
+      {_filed, _log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          ConditionFacts.file(proxy, nudges, %{
+            kind: "deploy-succeeded",
+            scope: scope,
+            origin: "process:ci",
+            owner_user_id: ctx.session.owner_user_id
+          })
+        end)
+
+      assert [[_version, _payload, 0, 0]] = FollowUpReplay.pending(ctx.db)
+      assert Wakes.get(ctx.db, wake.wake_id).state == "pending"
+
+      # The replay commits the turn; its delivery is then interrupted.
+      registry = refuse_publication!()
+      drain_lane_nudges()
+      replay_pass(ctx.db)
+
+      assert {:ok, [[seq, "queued"]]} =
+               DB.query(ctx.db, "SELECT seq,status FROM turns WHERE wakeId=?1", [wake.wake_id])
+
+      fired = Wakes.get(ctx.db, wake.wake_id)
+      assert %{state: "fired", delivered_turn_seq: ^seq, fired_at: fired_at} = fired
+      assert is_integer(fired_at)
+      assert [[_, _, 1, 0]] = FollowUpReplay.pending(ctx.db)
+      refute_received {:lane_nudged, _}
+
+      # Recovered: nothing is recognized again, no delivery is made and the
+      # row settles. The wake and its single turn are unchanged.
+      restore_publication!(registry)
+      replay_pass(ctx.db)
+      assert FollowUpReplay.pending(ctx.db) == []
+
+      assert %{state: "fired", delivered_turn_seq: ^seq, fired_at: ^fired_at} =
+               Wakes.get(ctx.db, wake.wake_id)
+
+      assert {:ok, [[^seq, "queued"]]} =
+               DB.query(ctx.db, "SELECT seq,status FROM turns WHERE wakeId=?1", [wake.wake_id])
+
+      refute_received {:lane_nudged, _}
+
+      # The lane's recovery discovers that same turn and claims it once.
+      session_key = ctx.session.session_key
+
+      assert {:ok, %{seq: ^seq} = claimed} =
+               Ledger.claim_next(ctx.db, session_key, "interrupt-recovery")
+
+      refute match?({:ok, %{seq: ^seq}}, Ledger.claim_next(ctx.db, session_key, "again"))
+      :ok = Ledger.finish(ctx.db, seq, "delivered", nil, owner_lease: claimed.owner_lease)
+      assert turn_count(ctx.db, wake.wake_id) == 1
+    end
+  end
+
+  for data_rows <- [false, true] do
+    @generic_notice_data_rows data_rows
+
+    test "interrupted condition delivery preserves generic notice retry multiplicity with data rows #{data_rows}",
+         ctx do
+      alias Tightbeam.FollowUpReplay
+      FollowUpReplay.data_rows!(@generic_notice_data_rows)
+
+      base_dir =
+        Path.join(System.tmp_dir!(), "condition-notices-#{System.unique_integer([:positive])}")
+
+      rules_dir = Path.join(base_dir, "identity/rules")
+      File.mkdir_p!(rules_dir)
+
+      on_exit(fn ->
+        Rules.load!(Path.join(base_dir, "unloaded"), [])
+        File.rm_rf!(base_dir)
+      end)
+
+      target = ctx.session.session_key
+
+      toml =
+        for {name, key} <- [
+              {"condition-observe", ""},
+              {"condition-keyed", ~s(idempotency_key = "deploy")}
+            ],
+            into: "" do
+          """
+          [[rule]]
+          name = "#{name}"
+          verb = "condition"
+          edges = ["row-commit"]
+          effect = "notice"
+          text = "Observe a deploy fact"
+          archetypes = ["*"]
+          deny_when = [{ fact = "condition_fact.kind", op = "eq", value = "deploy-succeeded" }]
+
+          [rule.notice]
+          target_session = "#{target}"
+          prompt = "Deploy observed."
+          #{key}
+          """
+        end
+
+      File.write!(Path.join(rules_dir, "notice.toml"), toml)
+      assert [_, _] = Rules.load!(base_dir, ["condition"])
+      :ok = Wakes.activate_wait_recognition(ctx.db)
+
+      scope = "generic-notice-retry"
+      waiting = direct_condition_wake(ctx, "deploy-succeeded", scope)
+      nudges = start_supervised!({FactNudgeSpy, self()}, id: :notice_nudges)
+      proxy = start_supervised!({FollowUpReplay.EffectRefusal, ctx.db})
+
+      {%{fact_id: _}, _log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          ConditionFacts.file(proxy, nudges, %{
+            kind: "deploy-succeeded",
+            scope: scope,
+            origin: "process:ci",
+            owner_user_id: ctx.session.owner_user_id
+          })
+        end)
+
+      query =
+        "SELECT wakeId FROM wakes WHERE origin IN ('remedy:condition-observe','remedy:condition-keyed')"
+
+      assert {:ok, []} = DB.query(ctx.db, query)
+      assert [[_, _, 0, 0]] = FollowUpReplay.pending(ctx.db)
+
+      registry = refuse_publication!()
+      replay_pass(ctx.db)
+      assert [[_, _, 1, 0]] = FollowUpReplay.pending(ctx.db)
+      assert {:ok, [[_], [_]]} = DB.query(ctx.db, query)
+      restore_publication!(registry)
+
+      assert {:ok, [[unkeyed_id]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT wakeId FROM wakes WHERE origin='remedy:condition-observe'"
+               )
+
+      assert {:ok, [[keyed_id]]} =
+               DB.query(ctx.db, "SELECT wakeId FROM wakes WHERE origin='remedy:condition-keyed'")
+
+      assert keyed_id ==
+               "w_rule_" <>
+                 Base.encode16(
+                   :crypto.hash(:sha256, ["condition-keyed", <<0>>, target, <<0>>, "deploy"]),
+                   case: :lower
+                 )
+
+      keyed = Wakes.get(ctx.db, keyed_id)
+      first = Wakes.get(ctx.db, unkeyed_id)
+      replay_pass(ctx.db)
+      assert FollowUpReplay.pending(ctx.db) == []
+      assert Wakes.get(ctx.db, keyed_id) == keyed
+      assert Wakes.get(ctx.db, unkeyed_id) == first
+
+      assert {:ok, [[second_id, ^target, "Deploy observed.", second_due]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT wakeId,sessionKey,prompt,dueAt FROM wakes
+                 WHERE origin='remedy:condition-observe' AND wakeId<>?1
+                 """,
+                 [unkeyed_id]
+               )
+
+      assert second_id != unkeyed_id
+      assert second_due >= first.due_at
+      assert {:ok, [[_], [_], [_]]} = DB.query(ctx.db, query)
+      assert turn_count(ctx.db, waiting.wake_id) == 1
+    end
+  end
+
+  defp replay_pass(db) do
+    retry = :sys.get_state(GenServer.whereis(db)).retry
+    :ok = DB.execute(db, "UPDATE pending_recognition SET nextAt=0 WHERE flagged=0")
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      send(retry, :retry)
+      :sys.get_state(retry, 30_000)
+    end)
+  end
+
+  defp restore_publication!(registry) do
+    :ok = stop_supervised(registry)
+    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
+  end
+
+  # Publication through the connection registry fails for every call.
+  defmodule RefusingRegistry do
+    use GenServer
+    def start_link(name), do: GenServer.start_link(__MODULE__, :ok, name: name)
+    def init(:ok), do: {:ok, :ok}
+    def handle_call(_request, _from, state), do: {:stop, :publication_refused, state}
+    def handle_cast(_request, state), do: {:noreply, state}
+  end
+
+  defp refuse_publication! do
+    :ok = stop_supervised(ConnRegistry)
+    start_supervised!({RefusingRegistry, Tightbeam.ConnRegistry})
+    RefusingRegistry
+  end
+
+  defp drain_lane_nudges do
+    receive do
+      {:lane_nudged, _} -> drain_lane_nudges()
+    after
+      0 -> :ok
+    end
+  end
+
+  # A condition wake delivered straight to its session rather than through
+  # the notice batch: completing it publishes the message and nudges the lane.
+  defp direct_condition_wake(ctx, kind, scope) do
+    Wakes.schedule(ctx.db, %{
+      session_key: ctx.session.session_key,
+      origin: "agent:owner",
+      prompt: "re-adjudicate",
+      due_at: System.system_time(:millisecond) + 60_000,
+      condition_kind: kind,
+      condition_scope: scope,
+      creator_session_key: "agent:owner:app",
+      digest: true,
+      class: "fyi"
+    })
+  end
+
   test "condition wake uses an id cursor, fires once on a literal fact, and stays count-visible",
        ctx do
     preexisting =
@@ -394,7 +769,7 @@ defmodule Tightbeam.ConditionFactsTest do
         kind: "deploy-succeeded",
         scope: "prod",
         origin: "process:ci",
-        owner_user_id: "flynn"
+        owner_user_id: "carla"
       })
 
     wake = condition_wake(ctx, "deploy-succeeded", "prod")
@@ -407,7 +782,7 @@ defmodule Tightbeam.ConditionFactsTest do
         kind: "deploy-succeeded",
         scope: "staging",
         origin: "process:ci",
-        owner_user_id: "flynn"
+        owner_user_id: "carla"
       })
 
     assert mismatch.fact_id > preexisting.fact_id
@@ -419,7 +794,7 @@ defmodule Tightbeam.ConditionFactsTest do
         kind: "deploy-succeeded",
         scope: "prod",
         origin: "process:ci",
-        owner_user_id: "flynn"
+        owner_user_id: "carla"
       })
 
     assert %{state: "fired", fired_by: "condition"} = Wakes.get(ctx.db, wake.wake_id)
@@ -442,7 +817,7 @@ defmodule Tightbeam.ConditionFactsTest do
       kind: "deploy-succeeded",
       scope: "prod",
       origin: "process:ci",
-      owner_user_id: "flynn"
+      owner_user_id: "carla"
     })
 
     assert [
@@ -543,7 +918,7 @@ defmodule Tightbeam.ConditionFactsTest do
             kind: "older-kind",
             scope: "prod",
             origin: "process:ci",
-            owner_user_id: "flynn"
+            owner_user_id: "carla"
           })
 
         newer =
@@ -551,7 +926,7 @@ defmodule Tightbeam.ConditionFactsTest do
             kind: "newer-kind",
             scope: "prod",
             origin: "process:ci",
-            owner_user_id: "flynn"
+            owner_user_id: "carla"
           })
 
         {older, newer}
@@ -638,7 +1013,7 @@ defmodule Tightbeam.ConditionFactsTest do
                ConditionFacts.file(ctx.db, ctx.scheduler, %{
                  kind: kind,
                  scope: "asg_fixture",
-                 origin: "user:flynn"
+                 origin: "user:carla"
                })
     end
 
@@ -686,7 +1061,7 @@ defmodule Tightbeam.ConditionFactsTest do
     assert scoped_hint.example =~ "--when-scope 'prod east'"
 
     assert condition_handler.(%{
-             origin: "user:flynn",
+             origin: "user:carla",
              params: %{kind: "escalation-ruled"}
            }).code == "reserved_kind"
   end
@@ -880,7 +1255,7 @@ defmodule Tightbeam.ConditionFactsTest do
       ConditionFacts.file(ctx.db, ctx.scheduler, %{
         kind: "tour-given",
         scope: "agent:first:app",
-        origin: "user:flynn"
+        origin: "user:carla"
       })
 
     second =
@@ -899,7 +1274,7 @@ defmodule Tightbeam.ConditionFactsTest do
                ts: first.ts,
                kind: "tour-given",
                scope: "agent:first:app",
-               origin: "user:flynn"
+               origin: "user:carla"
              }
            }
 
@@ -920,7 +1295,7 @@ defmodule Tightbeam.ConditionFactsTest do
     ConditionFacts.file(ctx.db, ctx.scheduler, %{
       kind: "build-green",
       scope: "staging",
-      origin: "user:flynn"
+      origin: "user:carla"
     })
 
     # Wait for the delivery pass the condition nudge queued.
@@ -939,7 +1314,7 @@ defmodule Tightbeam.ConditionFactsTest do
     ConditionFacts.file(ctx.db, ctx.scheduler, %{
       kind: "release-ready",
       scope: "prod",
-      origin: "user:flynn"
+      origin: "user:carla"
     })
 
     # Wait for the delivery pass the condition nudge queued.
@@ -1009,7 +1384,7 @@ defmodule Tightbeam.ConditionFactsTest do
           kind: "seq-kind",
           scope: "a",
           origin: "process:ci",
-          owner_user_id: "flynn"
+          owner_user_id: "carla"
         })
       end)
 
@@ -1019,7 +1394,7 @@ defmodule Tightbeam.ConditionFactsTest do
           kind: "seq-kind",
           scope: "b",
           origin: "process:ci",
-          owner_user_id: "flynn"
+          owner_user_id: "carla"
         })
       end)
 
@@ -1072,7 +1447,7 @@ defmodule Tightbeam.ConditionFactsTest do
       kind: "batch-scope",
       scope: "wanted",
       origin: "process:ci",
-      owner_user_id: "flynn"
+      owner_user_id: "carla"
     })
 
     # Wait for the delivery pass the condition nudge queued.
@@ -1102,7 +1477,7 @@ defmodule Tightbeam.ConditionFactsTest do
     ConditionFacts.file(ctx.db, ctx.scheduler, %{
       kind: "tenant-scoped",
       scope: "same-scope",
-      origin: "user:flynn"
+      origin: "user:carla"
     })
 
     assert %{state: "fired", fired_by: "condition"} = Wakes.get(ctx.db, wake.wake_id)
@@ -1251,10 +1626,10 @@ defmodule Tightbeam.ConditionFactsTest do
         file.(%{
           kind: "fixture-nullable-owner",
           scope: "owned",
-          origin: "user:flynn"
+          origin: "user:carla"
         })
 
-      assert {:ok, [["flynn", "user:flynn"]]} =
+      assert {:ok, [["carla", "user:carla"]]} =
                DB.query(ctx.db, "SELECT ownerUserId, origin FROM condition_facts WHERE id=?1", [
                  owned_fact.fact_id
                ])
@@ -1326,7 +1701,7 @@ defmodule Tightbeam.ConditionFactsTest do
           kind: "recovery-scope",
           scope: "wanted",
           origin: "process:ci",
-          owner_user_id: "flynn"
+          owner_user_id: "carla"
         })
       end)
 
@@ -1542,7 +1917,7 @@ defmodule Tightbeam.ConditionFactsTest do
         due_at: System.system_time(:millisecond) + 60_000,
         condition_kind: "urgent-condition",
         condition_scope: nil,
-        owner_user_id: "flynn",
+        owner_user_id: "carla",
         creator_session_key: "agent:owner:app",
         class: "algedonic"
       })
@@ -1562,7 +1937,7 @@ defmodule Tightbeam.ConditionFactsTest do
       kind: "urgent-condition",
       scope: "prod",
       origin: "process:ci",
-      owner_user_id: "flynn"
+      owner_user_id: "carla"
     })
 
     staged = Wakes.get(ctx.db, wake.wake_id)
@@ -1580,7 +1955,7 @@ defmodule Tightbeam.ConditionFactsTest do
       kind: "urgent-condition",
       scope: "later",
       origin: "process:ci",
-      owner_user_id: "flynn"
+      owner_user_id: "carla"
     })
 
     assert Wakes.get(ctx.db, wake.wake_id).prompt == wake.prompt

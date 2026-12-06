@@ -20,8 +20,8 @@ defmodule GuardErrorMarkers do
       Org.create(db, %{
         session_key: "k1",
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -64,7 +64,7 @@ defmodule GuardErrorMarkers do
       {:ok, _ref, nil} =
         ConnRegistry.register(exact_registry, %{
           pid: self(),
-          user_id: "flynn",
+          user_id: "carla",
           device_id: "failed",
           is_admin: false,
           subscriptions: MapSet.new(["chat"])
@@ -88,7 +88,7 @@ defmodule GuardErrorMarkers do
         assert :appended =
                  Gateway.deliver_prompt(
                    "k1",
-                   "user:flynn",
+                   "user:carla",
                    prompt,
                    db: db,
                    conn_registry: exact_registry,

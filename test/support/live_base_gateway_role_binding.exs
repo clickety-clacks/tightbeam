@@ -21,8 +21,8 @@ Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config} ->
     Org.create(db, %{
       session_key: key,
       display_name: key,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       spawned_by: nil,
       archetype: "default",
       host: "testhost",
@@ -35,15 +35,15 @@ Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config} ->
   try do
     old = create_session.("agent:old")
     new = create_session.("agent:new")
-    Roles.create!(db, "reviewer", "flynn", old.session_key)
+    Roles.create!(db, "reviewer", "carla", old.session_key)
     handlers = Gateway.handlers(Map.put(config, :wake_scheduler, scheduler))
     wake_handler = handlers["wake"]
     future = System.system_time(:millisecond) + 60_000
 
     scheduled =
       wake_handler.(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: old.session_key,
         target_role: "reviewer",
         role_fallback: false,
@@ -106,8 +106,8 @@ Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config} ->
 
     deleted =
       wake_handler.(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: new.session_key,
         target_role: "reviewer",
         role_fallback: false,

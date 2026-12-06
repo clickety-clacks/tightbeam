@@ -19,49 +19,6 @@ defmodule Tightbeam.CommandExecutions do
     defexception [:message]
   end
 
-  @ddl """
-  CREATE TABLE IF NOT EXISTS command_executions (
-    executionId          TEXT PRIMARY KEY,
-    idempotencyKey       TEXT NOT NULL UNIQUE,
-    holderSessionKey     TEXT NOT NULL,
-    assignmentId         TEXT NOT NULL,
-    turnIntent           TEXT NOT NULL,
-    turnSeq              INTEGER,
-    host                 TEXT NOT NULL,
-    cwd                  TEXT NOT NULL,
-    commandJson          TEXT NOT NULL,
-    commandSha256        TEXT NOT NULL,
-    cause                TEXT NOT NULL,
-    principal            TEXT NOT NULL,
-    preparedPath         TEXT NOT NULL,
-    claimPath            TEXT NOT NULL,
-    launcherIdentityPath TEXT NOT NULL,
-    startedPath          TEXT NOT NULL,
-    stdoutPath           TEXT NOT NULL,
-    stderrPath           TEXT NOT NULL,
-    notStartedPath       TEXT NOT NULL,
-    terminalPath         TEXT NOT NULL,
-    state                TEXT NOT NULL CHECK (state IN
-                         ('prepared','not_started','started','finished','started_unknown')),
-    osPid                INTEGER,
-    processGroupId       INTEGER,
-    preparedAt           INTEGER NOT NULL,
-    startedAt            INTEGER,
-    finishedAt           INTEGER,
-    exitCode             INTEGER,
-    signal               INTEGER,
-    stdoutBytes          INTEGER,
-    stdoutSha256         TEXT,
-    stderrBytes          INTEGER,
-    stderrSha256         TEXT,
-    lastError            TEXT
-  );
-  CREATE INDEX IF NOT EXISTS command_executions_holder
-    ON command_executions (holderSessionKey, preparedAt DESC);
-  CREATE INDEX IF NOT EXISTS command_executions_assignment
-    ON command_executions (assignmentId, preparedAt DESC);
-  """
-
   @columns """
   executionId, idempotencyKey, holderSessionKey, assignmentId, turnIntent, turnSeq,
   host, cwd, commandJson, commandSha256, cause, principal, preparedPath, claimPath,
@@ -71,12 +28,11 @@ defmodule Tightbeam.CommandExecutions do
   """
 
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
-  def ensure_schema(db \\ DB), do: DB.execute(db, @ddl)
+  def ensure_schema(db \\ DB), do: Tightbeam.Schema.ensure_command_execution_storage(db)
 
   @doc "Prepare one single-use execution and its exact command receipt."
   @spec prepare(DB.server(), map()) :: map()
   def prepare(db \\ DB, attrs) do
-    :ok = ensure_schema(db)
     values = prepare_values(attrs)
 
     result =
@@ -166,8 +122,6 @@ defmodule Tightbeam.CommandExecutions do
   @doc "Read one execution row."
   @spec get!(DB.server(), String.t()) :: map()
   def get!(db \\ DB, execution_id) do
-    :ok = ensure_schema(db)
-
     case DB.query(
            db,
            "SELECT #{@columns} FROM command_executions WHERE executionId = ?1",
@@ -181,8 +135,6 @@ defmodule Tightbeam.CommandExecutions do
   @doc "List execution evidence newest first."
   @spec list(DB.server()) :: [map()]
   def list(db \\ DB) do
-    :ok = ensure_schema(db)
-
     {:ok, rows} =
       DB.query(db, "SELECT #{@columns} FROM command_executions ORDER BY preparedAt DESC")
 
@@ -223,8 +175,6 @@ defmodule Tightbeam.CommandExecutions do
   @doc "Reconcile every prepared or non-terminal execution at gateway boot."
   @spec reconcile(DB.server()) :: :ok
   def reconcile(db \\ DB) do
-    :ok = ensure_schema(db)
-
     unresolved(db)
     |> Enum.each(fn [id] ->
       try do

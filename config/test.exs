@@ -27,7 +27,8 @@ config :tightbeam, :test_suite_tmp, suite_tmp
 config :tightbeam, :port, 0
 
 config :tightbeam, :test_recognition_kinds, %{
-  "test-script" => Tightbeam.RecognitionScriptKind
+  "test-script" => Tightbeam.RecognitionScriptKind,
+  "test-script-run" => Tightbeam.RecognitionScriptRunKind
 }
 
 # Shipped bundles plus the agentic-engineering bundle that 0.1.16 and earlier

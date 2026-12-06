@@ -1,5 +1,5 @@
 import ExUnit.Assertions
-alias Tightbeam.{Boot, DB, HarklightWakes, Model, Org, Placement}
+alias Tightbeam.{Boot, DB, HarklightHoldReason, HarklightWakes, Model, Org, Placement}
 
 [payload, base, scenario, phase] = System.argv()
 true = Path.expand(payload) == Path.expand(Application.app_dir(:tightbeam))
@@ -76,11 +76,33 @@ if phase == "prepare" do
 
   agent = Path.join(bin, "harklight-agent")
 
+  partial =
+    JSON.encode!(%{
+      kind: "entry",
+      rev: 9,
+      data: %{
+        kind: "reply",
+        entry_id: "partial-catch-up",
+        item_id: "request",
+        request_revision: 1,
+        author: "person",
+        text: "Reply before catch-up"
+      }
+    })
+
   File.write!(agent, """
   #!/bin/sh
   if [ "$1" = --version ]; then echo 'harklight-agent 0.2.3'; exit 0; fi
   case "$*" in *--pending*) echo "error: unexpected argument '--pending' found" >&2; exit 2;; esac
+  if [ '#{scenario}' = 'crash-limit-partial-catch-up' ] && [ "$1" = messages ]; then
+    printf '%s\n' '{"messages":[]}'
+    exit 0
+  fi
   printf '%s\n' "$*" >> '#{calls_path}'
+  if [ '#{scenario}' = 'crash-limit-partial-catch-up' ] && [ ! -f '#{root}/resume' ]; then
+    printf '%s\n' '#{partial}'
+    exec sleep 300
+  fi
   if [ -f '#{root}/resume' ]; then
     printf '%s\n' '{"kind":"caught_up","rev":9}'
     exec sleep 300
@@ -161,6 +183,39 @@ if phase == "prepare" do
     )
 
   :ok = HarklightWakes.capture_feed(DB, handle, 8, [], :live)
+
+  if scenario == "crash-limit-partial-catch-up" do
+    marker = HarklightHoldReason.crash_limit_diagnostic()
+
+    assert {:ok, _} =
+             DB.transaction(DB, fn txn ->
+               DB.Txn.q(
+                 txn,
+                 "UPDATE harklight_wake_handles SET state='unavailable',lastError=?2 WHERE handle=?1",
+                 [handle, marker]
+               )
+
+               DB.Txn.q(txn, "INSERT INTO harklight_feed_stops(handle) VALUES(?1)", [handle])
+
+               DB.Txn.q(
+                 txn,
+                 "INSERT INTO harklight_wake_requests(handle,senderId,messageId) VALUES(?1,'sender','request')",
+                 [handle]
+               )
+             end)
+
+    Task.start_link(fn -> HarklightWakes.retry_command(DB, %{params: %{handle: handle}}) end)
+    await.(fn -> rows.(checkpoint) == [[9]] end)
+    assert calls.() == [expected]
+    assert held_rows.() == [[handle]]
+
+    assert rows.("SELECT state,lastError FROM harklight_wake_handles") == [
+             ["unavailable", marker]
+           ]
+
+    File.touch!(Path.join(root, "prepare-ready"))
+    Process.sleep(:infinity)
+  end
 
   if scenario == "clean" do
     :ok =
@@ -277,6 +332,29 @@ if phase == "prepare" do
       Process.sleep(:infinity)
   end
 else
+  if scenario == "crash-limit-partial-catch-up" do
+    session = "agent:fixture:feed"
+    call = %{session_key: session, transport_session_key: session, principal: {:session, session}}
+
+    assert %{outcome: "refused", code: "listener_owner_crash_limit"} =
+             HarklightWakes.restore_listener(DB, call, handle)
+
+    assert calls.() == [expected]
+    assert held_rows.() == [[handle]]
+    assert rows.(checkpoint) == [[9]]
+
+    assert %{counts: %{listening: 1}} =
+             HarklightWakes.retry_command(DB, %{params: %{handle: handle}})
+
+    assert calls.() == [expected, "listen --follow --session #{handle} --after 9"]
+    assert held_rows.() == []
+    assert rows.("SELECT state,lastError FROM harklight_wake_handles") == [["active", nil]]
+    assert rows.("SELECT count(*) FROM harklight_wake_entries") == [[1]]
+    :ok = Application.stop(:tightbeam)
+    File.touch!(Path.join(root, "restart-ready"))
+    System.halt(0)
+  end
+
   # Nobody retries: the replacement gateway resumes the committed checkpoint.
   if scenario == "journal-first" do
     HarklightWakes.activate(handle)

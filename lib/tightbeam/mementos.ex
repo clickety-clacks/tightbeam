@@ -4,8 +4,11 @@ defmodule Tightbeam.Mementos do
   the current table and never reconstruct a value from previous writes.
   """
 
+  require Logger
+
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
+  alias Tightbeam.ErrorDiagnostic
 
   @record_kinds ~w(work_item assignment attest)
   @name ~r/^[A-Za-z0-9][A-Za-z0-9_-]*$/
@@ -229,15 +232,13 @@ defmodule Tightbeam.Mementos do
           fn txn, value ->
             Tightbeam.Wakes.row_commit_in_txn(txn, [])
             value
-          end
+          end,
+          data_kind: "row-commit-effects"
         )
 
       case result do
         {:ok, {value, effects}} ->
-          handlers =
-            Map.get(original, :rule_effect_handlers) || Tightbeam.Gateway.handlers(%{db: db})
-
-          Tightbeam.Dispatch.close_rule_effects(db, handlers, effects)
+          Tightbeam.Dispatch.close_rule_effects(db, effects)
           value
 
         {:error, error} ->
@@ -495,6 +496,35 @@ defmodule Tightbeam.Mementos do
   end
 
   def current(db, kind, id) do
+    Map.new(current_rows(db, kind, id), fn [name, values] -> {name, JSON.decode!(values)} end)
+  end
+
+  @doc false
+  def attach_for_list(db, kind, %{id: id} = record) do
+    db
+    |> current_rows(kind, id)
+    |> Enum.reduce_while(%{}, fn [name, values], mementos ->
+      case JSON.decode(values) do
+        {:ok, decoded} ->
+          {:cont, Map.put(mementos, name, decoded)}
+
+        {:error, reason} ->
+          diagnostic = ErrorDiagnostic.json_decode(reason)
+
+          Logger.warning(
+            "Memento list decoding failed (#{Map.get(diagnostic, "error", "invalid_json")})"
+          )
+
+          {:halt, :invalid_json}
+      end
+    end)
+    |> case do
+      :invalid_json -> {:error, "mementos"}
+      mementos -> {:ok, Map.put(record, :mementos, mementos)}
+    end
+  end
+
+  defp current_rows(db, kind, id) do
     {:ok, rows} =
       query(
         db,
@@ -502,7 +532,7 @@ defmodule Tightbeam.Mementos do
         [kind, id]
       )
 
-    Map.new(rows, fn [name, values] -> {name, JSON.decode!(values)} end)
+    rows
   end
 
   @doc "Read one current list without consulting history."

@@ -1,5 +1,6 @@
 defmodule Tightbeam.RailScriptTest do
   use Tightbeam.TestCase, async: false
+  import ExUnit.CaptureLog
 
   setup do
     previous = Application.get_env(:tightbeam, :wait_links_enabled)
@@ -96,8 +97,8 @@ defmodule Tightbeam.RailScriptTest do
       Org.create(db, %{
         session_key: "rail-holder",
         display_name: "Rail holder",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -164,6 +165,133 @@ defmodule Tightbeam.RailScriptTest do
     assert %{"reason" => "script_error", "exit_class" => ^exit_class} = JSON.decode!(detail)
   end
 
+  for {params, prior} <- [
+        {%{}, "a refusal (script_error)"},
+        {42, "a failure (FunctionClauseError)"}
+      ] do
+    test "cleanup failure still raises and reports that it replaced #{prior}", ctx do
+      wrapper = Path.join([ctx.base_dir, "bin", "tightbeam"])
+
+      File.write!(wrapper, """
+      #!/bin/sh
+      IFS= read -r input
+      printf '%s\n' 'private-child-output' >&2
+      invocation_scratch=${HOME%/*}
+      scratch_root=${invocation_scratch%/*}
+      mv "$scratch_root" "$scratch_root-moved" || exit 1
+      ln -s "${scratch_root##*/}" "$scratch_root" || exit 1
+      exit 10
+      """)
+
+      log =
+        capture_log(fn ->
+          error =
+            assert_raise File.Error, fn ->
+              RailScript.run(
+                ctx.db,
+                ctx.base_dir,
+                rule("rail-pass"),
+                call(unquote(Macro.escape(params))),
+                nil
+              )
+            end
+
+          assert error.reason == :eloop
+        end)
+
+      assert log =~ "Rail wrapper stderr read failed (eloop)"
+      assert log =~ "Rail scratch cleanup failed (File.Error/eloop); replaced #{unquote(prior)}"
+      refute log =~ ctx.base_dir
+      refute log =~ "private-child-output"
+    end
+  end
+
+  test "audit failures are logged without changing the script verdict or episode degradation",
+       ctx do
+    assert :ok =
+             DB.execute(ctx.db, """
+             CREATE TABLE private_rail_audit (marker INTEGER UNIQUE);
+             INSERT INTO private_rail_audit VALUES (1);
+             CREATE TRIGGER refuse_rail_event
+             BEFORE INSERT ON lifecycle_events
+             WHEN NEW.kind IN ('rail_script', 'rail_episode_writer_unavailable')
+             BEGIN INSERT INTO private_rail_audit VALUES (1); END
+             """)
+
+    log =
+      capture_log(fn ->
+        assert {:ok, "pass", "returned"} =
+                 RailScript.run(ctx.db, ctx.base_dir, rule("rail-pass"), call(), nil)
+
+        assert is_nil(RailEpisodes.evaluating(ctx.db, "private-statute", :missing_rail_writer))
+      end)
+
+    cause = "error MatchError, caused by error Tightbeam.DB.Error: unique constraint failed"
+    assert log =~ "Rail outcome recording failed (#{cause})"
+    assert log =~ "Rail episode writer call failed (exit/noproc)"
+    assert log =~ "Rail episode unavailability recording failed (#{cause})"
+    refute log =~ "private-statute"
+    refute log =~ "private_rail_audit"
+  end
+
+  test "a crashing episode writer retains its safe exception cause and still degrades", ctx do
+    writer =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", _from, {:evaluating, _db, _statute}} ->
+            try do
+              raise DB.Error, message: "UNIQUE constraint failed: private_writer_table"
+            rescue
+              error -> exit({error, __STACKTRACE__})
+            end
+        end
+      end)
+
+    on_exit(fn -> Process.exit(writer, :kill) end)
+
+    log =
+      capture_log(fn ->
+        assert is_nil(RailEpisodes.evaluating(ctx.db, "private-writer-statute", writer))
+      end)
+
+    assert log =~
+             "Rail episode writer call failed (exit Tightbeam.DB.Error: unique constraint failed)"
+
+    refute log =~ "private_writer_table"
+    refute log =~ "private-writer-statute"
+    refute log =~ "rail_script_test.exs"
+  end
+
+  test "rail audits retain known shutdown reasons without exposing their data", ctx do
+    private = "private-rail-audit-failure"
+
+    exiting_writer = fn ->
+      db =
+        spawn(fn ->
+          receive do
+            {:"$gen_call", _from, _request} -> exit({:shutdown, private})
+          end
+        end)
+
+      on_exit(fn -> Process.exit(db, :kill) end)
+      db
+    end
+
+    log =
+      capture_log(fn ->
+        assert is_nil(RailEpisodes.evaluating(exiting_writer.(), private, :missing_rail_writer))
+
+        assert {:ok, "pass", "returned"} =
+                 RailScript.run(exiting_writer.(), ctx.base_dir, rule("rail-pass"), call(), nil)
+      end)
+
+    assert log =~
+             "Rail episode unavailability recording failed (exit shutdown: process shut down)"
+
+    assert log =~ "Rail outcome recording failed (exit shutdown: process shut down)"
+    refute log =~ private
+  end
+
   test "serializes a reserved remedy principal into script input", ctx do
     script = Path.join([ctx.base_dir, "identity", "rails", "scripts", "remedy-principal"])
 
@@ -185,7 +313,7 @@ defmodule Tightbeam.RailScriptTest do
       call()
       |> Map.put(
         :principal,
-        {:remedy, %{statute: "completion-needs-review", action: "assign", owner: "flynn"}}
+        {:remedy, %{statute: "completion-needs-review", action: "assign", owner: "carla"}}
       )
 
     assert {:ok, "pass", "returned"} =
@@ -451,6 +579,26 @@ defmodule Tightbeam.RailScriptTest do
     end
   end
 
+  test "unconfigured holder host fails closed and logs the placement refusal code", ctx do
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE sessions SET host = ?2 WHERE sessionKey = ?1", [
+               ctx.holder.session_key,
+               "private-unconfigured-host"
+             ])
+
+    log =
+      capture_log(fn ->
+        assert {:error, "script_error", "unreported"} =
+                 RailScript.run(ctx.db, ctx.base_dir, rule("rail-pass"), call(), %{
+                   holder_key: ctx.holder.session_key
+                 })
+      end)
+
+    assert log =~ "Rail script execution failed (Placement.Refusal/unknown_host)"
+    refute log =~ "private-unconfigured-host"
+    refute log =~ ctx.holder.session_key
+  end
+
   test "remote holder fails closed before ensuring its workdir", ctx do
     remote_base = Path.join(ctx.base_dir, "remote-host")
 
@@ -464,8 +612,8 @@ defmodule Tightbeam.RailScriptTest do
       Org.create(ctx.db, %{
         session_key: "remote-rail-holder",
         display_name: "Remote rail holder",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "remote-testhost",
         harness: "claude",
@@ -534,7 +682,8 @@ defmodule Tightbeam.RailScriptTest do
         end)
 
       assert log =~ "unavailable"
-      assert log =~ message
+      assert %{unavailable_verbs: [%{reason: reason}]} = Rules.status()
+      assert reason =~ message
       assert {:deny, %{code: "rule_unavailable"}} = Rules.evaluate(ctx.db, call())
     end
   end
@@ -643,8 +792,8 @@ defmodule Tightbeam.RailScriptTest do
              Escalation.rule(
                ctx.db,
                %{
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  params: %{request_id: id, decision: "allow"}
                },
                authorized: true
@@ -714,8 +863,8 @@ defmodule Tightbeam.RailScriptTest do
     assert denial.reason == "rule_denied"
     assert denial.script_exit_class == "returned"
     assert denial.ref == "w1"
-    assert denial.origin == "user:flynn"
-    assert denial.principal == "user:flynn"
+    assert denial.origin == "user:carla"
+    assert denial.principal == "user:carla"
   end
 
   test "every non-pass exit class denies dispatch with the named legibility payload", ctx do
@@ -752,7 +901,7 @@ defmodule Tightbeam.RailScriptTest do
     assert Enum.count(events, &(&1.kind == "decision_request_opened")) == 4
   end
 
-  # Flynn's ruling (§A3, 2026-07-29): "no sensor malfunction silently decides against
+  # the operator's ruling (§A3, 2026-07-29): "no sensor malfunction silently decides against
   # work." The two halves pull in opposite directions, so both are asserted: the denial
   # the caller receives is the one it received before the ruling, AND a decision request
   # now names the statute behind it.
@@ -1222,8 +1371,8 @@ defmodule Tightbeam.RailScriptTest do
              Escalation.rule(
                ctx.db,
                %{
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  params: %{request_id: id, decision: "allow"}
                },
                authorized: true
@@ -1409,8 +1558,8 @@ defmodule Tightbeam.RailScriptTest do
              Escalation.rule(
                ctx.db,
                %{
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  params: %{request_id: id, decision: "allow"}
                },
                authorized: true
@@ -1490,8 +1639,8 @@ defmodule Tightbeam.RailScriptTest do
       Escalation.rule(
         ctx.db,
         %{
-          origin: "user:flynn",
-          principal: {:user, "flynn"},
+          origin: "user:carla",
+          principal: {:user, "carla"},
           params: %{request_id: id, decision: "allow"}
         },
         authorized: true
@@ -1606,8 +1755,8 @@ defmodule Tightbeam.RailScriptTest do
              Escalation.rule(
                ctx.db,
                %{
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  params: %{request_id: id, decision: "allow"}
                },
                authorized: true
@@ -1780,8 +1929,8 @@ defmodule Tightbeam.RailScriptTest do
   defp call(params \\ %{}) do
     %{
       verb: "post",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: params
     }

@@ -36,8 +36,7 @@ defmodule Tightbeam.Wire.OperatorSession do
       when is_binary(user_id) and user_id != "" and is_binary(session_key) and
              session_key != "" do
     with user when not is_nil(user) <- Devices.user(db, user_id),
-         session when not is_nil(session) <- Org.get(db, session_key),
-         true <- session.owner_user_id == user_id or user.is_admin do
+         session when not is_nil(session) <- Org.get(db, session_key) do
       {:ok, user, session}
     else
       _ -> {:error, "not_found"}

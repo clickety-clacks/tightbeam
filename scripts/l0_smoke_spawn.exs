@@ -30,20 +30,20 @@ end)
 
 {:ok, _ref, nil} =
   ConnRegistry.register(Tightbeam.ConnRegistry, %{
-    pid: self(), user_id: "flynn", device_id: "d1", is_admin: true, subscriptions: MapSet.new(["chat"])
+    pid: self(), user_id: "carla", device_id: "d1", is_admin: true, subscriptions: MapSet.new(["chat"])
   })
 
 config = %{
   base_dir: scratch, cwd: "/tmp", port: 0,
   default_harness: :claude, default_model: Tightbeam.Model.new("claude-sonnet-5", effort: "medium"),
-  max_live_sessions_per_user: 50, wake_tick_ms: 1_000, db: db
+  max_live_sessions_per_user: 50, db: db
 }
 spawn_fn = Gateway.handlers(config)["spawn"]
 
 {:ok, [[sessions_before]]} = DB.query(db, "SELECT COUNT(*) FROM sessions")
 
 dead = spawn_fn.(%{
-  origin: "user:flynn", session_key: nil,
+  origin: "user:carla", session_key: nil,
   params: %{display_name: "SmokeDead", handle: "smoke-dead-#{System.unique_integer([:positive])}",
             idempotency_key: "smoke-dead-#{System.unique_integer([:positive])}",
             model: "claude-fable-5"}   # no effort for a with-efforts model: dead

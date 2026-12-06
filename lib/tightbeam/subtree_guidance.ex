@@ -174,9 +174,7 @@ defmodule Tightbeam.SubtreeGuidance do
     do: walk_up(source, session_key, 1, [])
 
   defp walk_up(source, key, distance, acc) do
-    sql = "SELECT #{Org.topology_parent_sql("s")} FROM sessions s WHERE s.sessionKey=?1"
-
-    case q(source, sql, [key]) do
+    case Tightbeam.SessionStore.topology_parent_rows(source, key) do
       [[parent]] when is_binary(parent) ->
         walk_up(source, parent, distance + 1, [{parent, distance} | acc])
 
@@ -268,7 +266,7 @@ defmodule Tightbeam.SubtreeGuidance do
   # Active descendants of the writer that have a harness session pointer.
   defp started_descendants(txn, writer_key) do
     rows =
-      Txn.q(txn, "SELECT s.sessionKey, s.state, #{Org.topology_parent_sql("s")} FROM sessions s")
+      Tightbeam.SessionStore.topology_rows_in_txn(txn)
 
     parents = Map.new(rows, fn [key, _state, parent] -> {key, parent} end)
 

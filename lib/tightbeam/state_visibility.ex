@@ -4,13 +4,12 @@ defmodule Tightbeam.StateVisibility do
   alias Tightbeam.{DB, Org}
   alias Tightbeam.DB.Txn
 
-  @admin_classes ~w(config.updated host_env.updated host.registered user.added user.promoted user.demoted identity.updated kungfu.updated)
+  # The admin resources' classes and the decision request classes are derived
+  # from the state resource declaration (priv/state_resources.json).
+  @admin_visibility Tightbeam.StateResourceContract.admin_visibility()
+  @admin_classes @admin_visibility |> Map.keys() |> Enum.sort()
   @topline_invalidation_classes ~w(topline.created topline_work_membership.linked topline_work_membership.unlinked)
-  @decision_request_classes ~w(
-    decision_request.opened decision_request.updated decision_request.answered
-    decision_request.returned decision_request.ruled decision_request.consumed
-    decision_request.withdrawn decision_request.superseded
-  )
+  @decision_request_classes Tightbeam.StateResourceContract.resource_classes("decision requests")
 
   @spec visible?(DB.server(), map(), map()) :: boolean()
   @spec visible?(DB.server(), map(), String.t(), boolean()) :: boolean()
@@ -79,6 +78,9 @@ defmodule Tightbeam.StateVisibility do
   def visible?(db, %{"class" => "subagent_marker.appended"} = notice, user_id, is_admin) do
     subagent_marker_visible?(db, notice, user_id, is_admin)
   end
+
+  def visible?(db, %{"class" => "capacity.changed"} = notice, user_id, is_admin),
+    do: capacity_visible?(db, notice, user_id, is_admin)
 
   def visible?(_db, _notice, _user_id, true), do: true
 
@@ -387,6 +389,9 @@ defmodule Tightbeam.StateVisibility do
   defp lower_first(<<first::utf8, rest::binary>>), do: String.downcase(<<first::utf8>>) <> rest
   defp lower_first(""), do: ""
 
+  @doc false
+  def capacity_visible?(_db, _notice, _user_id, is_admin), do: is_admin
+
   @doc "A Topline invalidation uses the committed Topline owner-or-admin grant."
   def topline_visible?(db, notice, user_id, is_admin) do
     topline_id = get_in(notice, ["refs", "toplineId"])
@@ -436,17 +441,11 @@ defmodule Tightbeam.StateVisibility do
     end
   end
 
-  defp admin_resource_visible?("config.updated", is_admin), do: config_visible?(is_admin)
-
-  defp admin_resource_visible?("host_env.updated", is_admin),
-    do: host_environment_visible?(is_admin)
-
-  defp admin_resource_visible?("host.registered", is_admin), do: host_visible?(is_admin)
-  defp admin_resource_visible?("user.added", is_admin), do: user_visible?(is_admin)
-  defp admin_resource_visible?("user.promoted", is_admin), do: user_visible?(is_admin)
-  defp admin_resource_visible?("user.demoted", is_admin), do: user_visible?(is_admin)
-  defp admin_resource_visible?("identity.updated", is_admin), do: identity_visible?(is_admin)
-  defp admin_resource_visible?("kungfu.updated", is_admin), do: kungfu_visible?(is_admin)
+  # One clause per admin class, generated from the same declaration as the
+  # @admin_classes guard, each calling its resource's visibility predicate.
+  for {class, predicate} <- @admin_visibility do
+    defp admin_resource_visible?(unquote(class), is_admin), do: unquote(predicate)(is_admin)
+  end
 
   defp direct_owner?(refs, payload, user_id) do
     Enum.any?(

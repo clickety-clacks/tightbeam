@@ -3,10 +3,10 @@ defmodule Tightbeam.Harness.ClaudeFoldedPrompt do
 
   alias Tightbeam.Harness.{AdapterPatch, Support}
 
-  @version "0.81.0"
+  @version "0.102.0"
   @package "claude-agent-acp"
   @bundle "acp-agent.js"
-  @result_anchor "const isAutonomousResult = message.origin != null && AUTONOMOUS_RESULT_ORIGINS.has(message.origin.kind);"
+  @result_anchor "const isAutonomousResult = startedByClaudeCode && !answersPendingPrompt(message);"
   @idle_anchor "// Turn-over is when a title may have landed or become"
   @helper_anchor "const findUnsettledTurn = (uuid) => (session.turnQueue ?? []).find((t) => t.promptUuid === uuid && !t.settled);"
 
@@ -88,9 +88,9 @@ defmodule Tightbeam.Harness.ClaudeFoldedPrompt do
 
     command = "node -e " <> Support.shell_quote(script)
 
-    case target.sh.(Support.catalog_probe_argv(target.host_config.ssh, command)) do
-      {_output, 0} -> {:ok, detail <> "; claude adapter patched"}
-      {output, _} -> {:error, %{code: "host_unready", message: String.trim(output)}}
-    end
+    target.host_config.ssh
+    |> Support.catalog_probe_argv(command)
+    |> then(target.sh)
+    |> AdapterPatch.remote_result(detail, "claude")
   end
 end

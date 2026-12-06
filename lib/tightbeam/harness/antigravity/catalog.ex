@@ -3,42 +3,83 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
 
   alias Tightbeam.Acp.{Adapter, Conn}
   alias Tightbeam.Harness.Antigravity
+  alias Tightbeam.Harness.Antigravity.Target
 
   @timeout 5_000
 
   def fetch(target) do
     with {:ok, launch} <- Antigravity.prepare_launch(target, nil, []),
-         workspace <- Path.join(launch[:antigravity_cli].home, "catalog-#{Tightbeam.Id.uuid4()}"),
-         :ok <- File.mkdir(workspace) do
+         config <- launch[:antigravity_cli],
+         workspace <- Path.join(config.home, "catalog-#{Tightbeam.Id.uuid4()}"),
+         :ok <- catalog_workspace(config, workspace, "catalog_create") do
       try do
-        with {:ok, conn} <- Conn.start_link(cmd: launch[:cmd], callback_policy: :refuse_unhandled) do
-          try do
-            probe(conn, workspace)
-          after
-            Conn.close(conn)
-          end
+        case Conn.start_link(cmd: launch[:cmd], callback_policy: :refuse_unhandled) do
+          {:ok, conn} ->
+            try do
+              probe(conn, workspace)
+            after
+              Conn.close(conn)
+            end
+
+          {:error, _reason} ->
+            unavailable(:adapter_start_failed)
         end
       after
-        File.rm_rf(workspace)
-      end
-    end
-  catch
-    :exit, _reason -> {:error, :antigravity_catalog_unavailable}
-  end
-
-  defp probe(conn, cwd) do
-    with {:ok, initialized} <- Conn.initialize(conn, timeout: @timeout),
-         {:ok, %{close: true}} <- Antigravity.capabilities(initialized),
-         {:ok, %{"sessionId" => sid} = result} when is_binary(sid) <-
-           Conn.request(conn, "session/new", %{cwd: cwd, mcpServers: []}, timeout: @timeout) do
-      with {:ok, _} <- Conn.request(conn, "session/close", %{sessionId: sid}, timeout: @timeout),
-           [_ | _] = entries <- Adapter.antigravity_catalog_entries(result) do
-        {:ok, entries}
-      else
-        _ -> {:error, :antigravity_catalog_unavailable}
+        catalog_workspace(config, workspace, "catalog_remove")
       end
     else
-      _ -> {:error, :antigravity_catalog_unavailable}
+      {:error, %{code: _}} = refusal -> refusal
+      _ -> unavailable(:catalog_workspace_failed)
+    end
+  catch
+    :exit, _reason -> unavailable(:adapter_exited)
+  end
+
+  defp unavailable(detail), do: {:error, {:antigravity_catalog_unavailable, detail}}
+
+  defp catalog_workspace(%{destination: destination, home: home}, workspace, operation)
+       when is_binary(destination) do
+    with {:ok, _} <- Target.run(destination, operation, %{home: home, workspace: workspace}),
+         do: :ok
+  end
+
+  defp catalog_workspace(_config, workspace, "catalog_create"), do: File.mkdir(workspace)
+  defp catalog_workspace(_config, workspace, "catalog_remove"), do: File.rm_rf(workspace)
+
+  @doc false
+  def probe(conn, cwd) do
+    with {:initialize, {:ok, initialized}} <-
+           {:initialize, Conn.initialize(conn, timeout: @timeout)},
+         {:close_capability, {:ok, %{close: true}}} <-
+           {:close_capability, Antigravity.capabilities(initialized)},
+         {:session_new, {:ok, %{"sessionId" => sid} = result}} when is_binary(sid) <-
+           {:session_new,
+            Conn.request(conn, "session/new", %{cwd: cwd, mcpServers: []},
+              timeout: @timeout,
+              diagnostic: true
+            )},
+         {:session_close, {:ok, _}} <-
+           {:session_close,
+            Conn.request(conn, "session/close", %{sessionId: sid}, timeout: @timeout)},
+         {:entries, [_ | _] = entries} <- {:entries, Adapter.antigravity_catalog_entries(result)} do
+      {:ok, entries}
+    else
+      # ACP reserves -32000 for authentication required: the native sign-in
+      # has not finished, so retry on the credential interval.
+      {:session_new, {:error, %{"code" => -32000}}} ->
+        {:error, {:needs_onboarding, :antigravity_sign_in_required}}
+
+      {:session_new, {:error, %{"code" => code}}} when is_integer(code) ->
+        unavailable({:session_new_failed, code})
+
+      {step, _result} ->
+        unavailable(step_failure(step))
     end
   end
+
+  defp step_failure(:initialize), do: :initialize_failed
+  defp step_failure(:close_capability), do: :session_close_unsupported
+  defp step_failure(:session_new), do: :session_new_failed
+  defp step_failure(:session_close), do: :session_close_failed
+  defp step_failure(:entries), do: :no_listed_models
 end

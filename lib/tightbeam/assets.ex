@@ -62,14 +62,16 @@ defmodule Tightbeam.Assets do
     }
 
     {:ok, []} =
-      DB.query(
-        db,
-        """
-        INSERT INTO assets (assetId, ownerUserId, mimeType, size, filename, createdAt)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-        """,
-        [asset_id, owner_user_id, mime_type, size, filename, row.created_at]
-      )
+      DB.transaction(db, fn txn ->
+        DB.Txn.q(
+          txn,
+          """
+          INSERT INTO assets (assetId, ownerUserId, mimeType, size, filename, createdAt)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+          """,
+          [asset_id, owner_user_id, mime_type, size, filename, row.created_at]
+        )
+      end)
 
     row
   end

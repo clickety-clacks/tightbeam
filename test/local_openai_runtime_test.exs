@@ -18,7 +18,16 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
       assert LocalOpenAi.parse_model_ids(~s({"models":[{"id":"spark"}]})) == []
       assert LocalOpenAi.parse_model_ids(~s({"data":[{"name":"spark"}]})) == []
       assert LocalOpenAi.parse_model_ids(~s({"data":[{"id":"   "}]})) == []
-      assert LocalOpenAi.parse_model_ids("not json") == []
+    end
+
+    test "malformed JSON retains its decoder cause while returning an empty list" do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert LocalOpenAi.parse_model_ids("!private-response") == []
+        end)
+
+      assert log =~ "Local OpenAI model catalog JSON decoding failed (invalid_byte)"
+      refute log =~ "private-response"
     end
   end
 
@@ -200,6 +209,48 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
     refute File.exists?(path)
   end
 
+  test "header cleanup failure is logged safely after a live local provider probe" do
+    owner = self()
+    secret = "TB_HEADER_CLEANUP_NEGATIVE_SENTINEL"
+
+    transport = fn _target, %{command: ["/bin/sh", "-c", script]} ->
+      assert [_, path] = Regex.run(~r/-H "@([^"]+)"/, script)
+      File.chmod!(Path.dirname(path), 0o500)
+      send(owner, {:sealed_header, path})
+      {:ok, %{status: 200, headers: %{}, body: @models_body}}
+    end
+
+    target = %{
+      host_config: %{ssh: nil},
+      find_executable: fn
+        "sh" -> "/bin/sh"
+        "curl" -> "/usr/bin/curl"
+      end
+    }
+
+    record = %{name: "keyed", endpoint: "https://keyed.example/v1", api_key: secret}
+
+    {status, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        LocalOpenAi.credential_live?(target, record, transport: transport)
+      end)
+
+    assert_receive {:sealed_header, path}
+    dir = Path.dirname(path)
+
+    on_exit(fn ->
+      File.chmod(dir, 0o700)
+      File.rm_rf(dir)
+    end)
+
+    assert status == :live
+    assert File.regular?(path)
+    assert {:error, reason, _path} = File.rm_rf(dir)
+    assert log =~ "Local OpenAI header cleanup failed (#{reason})"
+    refute log =~ dir
+    refute log =~ secret
+  end
+
   test "missing local and remote catalog tools return bounded unknown results" do
     local = %{
       host_config: %{ssh: nil},
@@ -284,6 +335,55 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
     assert commands != []
     assert Enum.all?(commands, &(inspect(&1) =~ "/usr/bin/ssh"))
     refute Enum.any?(commands, &(inspect(&1) =~ secret))
+  end
+
+  test "remote Node probes retain failure causes while trying the next candidate" do
+    secret = "private-probe-output"
+
+    target = %{
+      host_config: %{
+        ssh: "fixture@remote",
+        base_dir: "/fixture/remote-base",
+        toolchain_dirs: ["/fixture/absent", "/fixture/closed"]
+      },
+      find_executable: fn "ssh" -> "/usr/bin/ssh" end,
+      sh: fn command ->
+        joined = Enum.join(command, " ")
+
+        cond do
+          joined =~ "/bin/ls -1" ->
+            {"spark.json\n", 0}
+
+          joined =~ "/fixture/absent/node" ->
+            {"", 1}
+
+          joined =~ "/fixture/closed/node" ->
+            {:error, {:closed, secret}}
+
+          joined =~ "/usr/bin/node" ->
+            {secret, 255}
+
+          joined =~ "/bin/test -x" and joined =~ "/opt/homebrew/bin/node" ->
+            {"", 0}
+
+          joined =~ "/opt/homebrew/bin/node" and joined =~ "JSON.parse" ->
+            {~s({"name":"spark","type":"local-openai","endpoint":"https://spark.example/v1"}) <>
+               "\n__TIGHTBEAM_API_KEY_ABSENT__\n", 0}
+        end
+      end
+    }
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, [%{name: "spark"}]} = Providers.read_all_target(target)
+      end)
+
+    assert log =~ "Remote Node executable probe failed (transport closed: connection closed)"
+    assert log =~ "Remote Node executable probe failed (exit status 255)"
+    refute log =~ "probe failed (exit status 1)"
+    refute log =~ secret
+    refute log =~ "/fixture/"
+    refute log =~ "fixture@remote"
   end
 
   test "remote provider read refuses when the redaction parser is unavailable" do
@@ -512,6 +612,28 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
              })
   end
 
+  test "catalog fetch logs a decoder cause without exposing the response or changing the refusal" do
+    body = ~s({"private-response": [)
+    record = %{name: "lab", endpoint: "https://lab.example/v1", api_key: nil}
+
+    state = %{
+      host_config: %{ssh: nil},
+      find_executable: fn
+        "sh" -> "/bin/sh"
+        "curl" -> "/usr/bin/curl"
+      end,
+      options: %{sh: fn _command -> {body <> "\n200", 0} end}
+    }
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert LocalOpenAi.fetch_catalog(state, record) == {:error, {:malformed_catalog, "lab"}}
+      end)
+
+    assert log =~ "Local OpenAI model catalog JSON decoding failed (unexpected_end)"
+    refute log =~ "private-response"
+  end
+
   describe "fetch_pi_catalog/1" do
     test "preserves the opencode-go provider key on a sole catalog failure" do
       base =
@@ -540,6 +662,31 @@ defmodule Tightbeam.LocalOpenAiRuntimeTest do
               {:pi_catalog_provider_failed, :opencode_go,
                {:http_status, 401, ~s({"error":"fixture rejected"})}}} =
                PiProvider.fetch_pi_catalog(state)
+    end
+
+    test "OpenCode Go logs safe reasons for invalid catalog bodies with the existing refusal" do
+      for {body, reason} <- [
+            {"!private-catalog-data", :invalid_byte},
+            {~s(["private-catalog-data"]), :non_object},
+            {"{}", :empty_catalog}
+          ] do
+        state = %{
+          host_config: %{ssh: nil},
+          find_executable: fn
+            "sh" -> "/bin/sh"
+            "curl" -> "/usr/bin/curl"
+          end,
+          options: %{sh: fn _command -> {body <> "\n200", 0} end}
+        }
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            assert PiProvider.OpenCodeGo.fetch_catalog(state) == {:error, :malformed_catalog}
+          end)
+
+        assert log =~ "OpenCode Go model catalog is malformed (#{reason})"
+        refute log =~ "private-catalog-data"
+      end
     end
 
     test "preserves a named local provider key on a sole catalog failure" do

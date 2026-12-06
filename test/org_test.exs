@@ -42,8 +42,8 @@ defmodule Tightbeam.OrgTest do
     Map.merge(
       %{
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -55,12 +55,12 @@ defmodule Tightbeam.OrgTest do
   end
 
   test "create persists provenance, wire metadata, and boolean flags", %{db: db} do
-    key = Org.personal_session_key("flynn")
+    key = Org.personal_session_key("carla")
 
     session =
       Org.create(db, base(%{session_key: key, kind: "main", is_built_in: true, adopted: true}))
 
-    assert session.session_key == "agent:main:clawline:flynn:main"
+    assert session.session_key == "agent:main:clawline:carla:main"
 
     assert %{
              archetype: "default",
@@ -120,7 +120,7 @@ defmodule Tightbeam.OrgTest do
           identity_name: "default--fedcba9876543210"
         })
       )
-      |> then(&Org.retire(db, &1.session_key, "user:flynn", 1_000))
+      |> then(&Org.retire(db, &1.session_key, "user:carla", 1_000))
 
     assert retired.state == "retired"
     assert Org.active_by_identity_name(db, retired.identity_name) == nil
@@ -129,7 +129,7 @@ defmodule Tightbeam.OrgTest do
 
   test "custom keys use the TypeScript s_ suffix format", %{db: db} do
     session = Org.create(db, base())
-    assert session.session_key =~ ~r/^agent:main:clawline:flynn:main s_[0-9a-f]{8}$/
+    assert session.session_key =~ ~r/^agent:main:clawline:carla:main s_[0-9a-f]{8}$/
   end
 
   test "organization settings put and get through the KV seam", %{db: db} do
@@ -159,7 +159,7 @@ defmodule Tightbeam.OrgTest do
     assert Org.by_cli_token(db, first.cli_token).session_key == first.session_key
     assert Org.by_cli_token(db, "tbs_unknown") == nil
 
-    Org.retire(db, first.session_key, "user:flynn", 1_000)
+    Org.retire(db, first.session_key, "user:carla", 1_000)
     assert Org.by_cli_token(db, first.cli_token) == nil
 
     {:ok, [[index_sql]]} =
@@ -185,27 +185,27 @@ defmodule Tightbeam.OrgTest do
       })
     )
 
-    assert Enum.map(Org.list_for_user(db, "flynn", false), & &1.session_key) == ["k1", "k2"]
-    assert length(Org.list_for_user(db, "flynn", true)) == 3
+    assert Enum.map(Org.list_for_user(db, "carla", false), & &1.session_key) == ["k1", "k2"]
+    assert length(Org.list_for_user(db, "carla", true)) == 3
 
-    retired = Org.retire(db, "k1", "user:flynn", 1_000)
+    retired = Org.retire(db, "k1", "user:carla", 1_000)
     assert retired.state == "retired"
-    assert Enum.map(Org.list_for_user(db, "flynn", false), & &1.session_key) == ["k2"]
+    assert Enum.map(Org.list_for_user(db, "carla", false), & &1.session_key) == ["k2"]
 
     {:ok, [["retired"]]} = DB.query(db, "SELECT state FROM sessions WHERE sessionKey = 'k1'")
   end
 
   test "retirement readdresses direct notices and stores role replacements as ordinary addresses",
        %{db: db} do
-    main_key = Org.personal_session_key("flynn")
+    main_key = Org.personal_session_key("carla")
     Org.create(db, base(%{session_key: main_key, kind: "main", is_built_in: true}))
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
-    Roles.create!(db, "reviewer", "flynn", "retiring")
+    Roles.create!(db, "reviewer", "carla", "retiring")
 
     direct =
       Wakes.schedule(db, %{
         session_key: "retiring",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "direct",
         due_at: 9_000
       })
@@ -214,7 +214,7 @@ defmodule Tightbeam.OrgTest do
       Wakes.schedule(db, %{
         session_key: "retiring",
         target_role: "reviewer",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "role",
         due_at: 9_001
       })
@@ -222,7 +222,7 @@ defmodule Tightbeam.OrgTest do
     ungated =
       Wakes.schedule(db, %{
         session_key: "retiring",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "ungated",
         due_at: 9_002,
         target_gate: 0
@@ -253,7 +253,7 @@ defmodule Tightbeam.OrgTest do
                [role.wake_id]
              )
 
-    assert %{state: "retired"} = Org.retire(db, "retiring", "user:flynn", 1_000)
+    assert %{state: "retired"} = Org.retire(db, "retiring", "user:carla", 1_000)
 
     for wake <- [direct, ungated] do
       assert %{
@@ -323,7 +323,7 @@ defmodule Tightbeam.OrgTest do
     {:ok, [[wake_count]]} = DB.query(db, "SELECT count(*) FROM wakes")
     {:ok, [[cancellation_count]]} = DB.query(db, "SELECT count(*) FROM wake_cancellations")
 
-    assert %{state: "retired"} = Org.retire(db, "retiring", "user:flynn", 1_000)
+    assert %{state: "retired"} = Org.retire(db, "retiring", "user:carla", 1_000)
     assert {:ok, [[^wake_count]]} = DB.query(db, "SELECT count(*) FROM wakes")
 
     assert {:ok, [[^cancellation_count]]} =
@@ -333,17 +333,17 @@ defmodule Tightbeam.OrgTest do
   test "retirement before readiness preserves one delivery path on the replacement", %{
     db: db
   } do
-    main_key = Org.personal_session_key("flynn")
+    main_key = Org.personal_session_key("carla")
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
-    Roles.create!(db, "reviewer", "flynn", "retiring")
+    Roles.create!(db, "reviewer", "carla", "retiring")
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     assert {:ok, _} =
              DB.query(
                db,
-               "INSERT INTO turns(seq,sessionKey,messageId,origin,prompt,status,createdAt,startedAt) VALUES (1,?1,'busy-main','user:flynn','active turn','running',1,1)",
+               "INSERT INTO turns(seq,sessionKey,messageId,origin,prompt,status,createdAt,startedAt) VALUES (1,?1,'busy-main','user:carla','active turn','running',1,1)",
                [main_key]
              )
 
@@ -369,7 +369,7 @@ defmodule Tightbeam.OrgTest do
     assert NoticeBatcher.source_refs(db, original.wake_id) == []
     assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM notice_batches")
 
-    assert %{state: "retired"} = Org.retire(db, "retiring", "user:flynn", 1_000)
+    assert %{state: "retired"} = Org.retire(db, "retiring", "user:carla", 1_000)
 
     assert %{
              requester: "tightbeam:retirement",
@@ -434,10 +434,10 @@ defmodule Tightbeam.OrgTest do
   test "retirement preserves sealed historical bytes but regroups an unclaimed source", %{
     db: db
   } do
-    main_key = Org.personal_session_key("flynn")
+    main_key = Org.personal_session_key("carla")
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
-    Roles.create!(db, "reviewer", "flynn", "retiring")
+    Roles.create!(db, "reviewer", "carla", "retiring")
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
@@ -515,7 +515,7 @@ defmodule Tightbeam.OrgTest do
     assert sealed.delivery_wake_id == nil
     assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM turns")
 
-    assert %{state: "retired"} = Org.retire(db, "retiring", "user:flynn", 1_000)
+    assert %{state: "retired"} = Org.retire(db, "retiring", "user:carla", 1_000)
 
     assert %{
              requester: "tightbeam:retirement",
@@ -613,7 +613,7 @@ defmodule Tightbeam.OrgTest do
     history = admit_retirement_sources!(db, "retiring", admitted)
     assert history.batch.release_cause == "turn-boundary"
 
-    main_key = Org.personal_session_key("flynn")
+    main_key = Org.personal_session_key("carla")
     main_running = running_retirement_turn!(db, main_key)
 
     pending = [
@@ -646,7 +646,7 @@ defmodule Tightbeam.OrgTest do
                [first_pending.wake_id, attachment, identity]
              )
 
-    assert %{state: "retired"} = Org.retire(db, "retiring", "user:flynn", 1_000)
+    assert %{state: "retired"} = Org.retire(db, "retiring", "user:carla", 1_000)
     assert_immutable_retirement_chain(db, admitted, history)
 
     replacements =
@@ -805,7 +805,7 @@ defmodule Tightbeam.OrgTest do
   test "retirement after actual admission preserves the immutable carrier and turn", %{db: db} do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
-    Roles.create!(db, "reviewer", "flynn", "retiring")
+    Roles.create!(db, "reviewer", "carla", "retiring")
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
@@ -844,7 +844,7 @@ defmodule Tightbeam.OrgTest do
     members = NoticeBatcher.members(db, batch_id)
     carrier = Wakes.get(db, carrier_id)
 
-    assert %{state: "retired"} = Org.retire(db, "retiring", "user:flynn", 1_000)
+    assert %{state: "retired"} = Org.retire(db, "retiring", "user:carla", 1_000)
     assert NoticeBatcher.batch(db, batch_id) == committed
     assert NoticeBatcher.members(db, batch_id) == members
     assert Wakes.get(db, carrier_id) == carrier
@@ -867,7 +867,7 @@ defmodule Tightbeam.OrgTest do
   test "retirement after terminal carrier preserves the one fired delivery path", %{db: db} do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
-    Roles.create!(db, "reviewer", "flynn", "retiring")
+    Roles.create!(db, "reviewer", "carla", "retiring")
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
@@ -914,7 +914,7 @@ defmodule Tightbeam.OrgTest do
     assert Wakes.get(db, original.wake_id).state == "fired"
     assert Wakes.get(db, carrier_id).state == "fired"
 
-    assert %{state: "retired"} = Org.retire(db, "retiring", "user:flynn", 1_000)
+    assert %{state: "retired"} = Org.retire(db, "retiring", "user:carla", 1_000)
     assert NoticeBatcher.batch(db, batch_id) == committed
     assert NoticeBatcher.members(db, batch_id) == members
     assert Wakes.get(db, carrier_id) == carrier
@@ -937,7 +937,7 @@ defmodule Tightbeam.OrgTest do
     wake =
       Wakes.schedule(db, %{
         session_key: "retiring",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "still pending",
         due_at: 9_000
       })
@@ -985,14 +985,14 @@ defmodule Tightbeam.OrgTest do
     wake =
       Wakes.schedule(db, %{
         session_key: "retiring",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "cancel once",
         due_at: 9_000
       })
 
     results =
       for _ <- 1..2 do
-        Task.async(fn -> Org.retire(db, "retiring", "user:flynn", 1_000) end)
+        Task.async(fn -> Org.retire(db, "retiring", "user:carla", 1_000) end)
       end
       |> Task.await_many()
 
@@ -1012,25 +1012,25 @@ defmodule Tightbeam.OrgTest do
     db: db
   } do
     ensure_legacy_main(db)
-    main_key = Org.personal_session_key("flynn")
+    main_key = Org.personal_session_key("carla")
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
 
     :ok =
       DB.execute(
         db,
-        "INSERT INTO work_items (id,title,ownerUserId,state,createdByUser,createdContextKnown,createdAt) VALUES ('orphan','orphan','flynn','open','flynn',0,1)"
+        "INSERT INTO work_items (id,title,ownerUserId,state,createdByUser,createdContextKnown,createdAt) VALUES ('orphan','orphan','carla','open','carla',0,1)"
       )
 
     wake =
       Wakes.schedule(db, %{
         session_key: "retiring",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "linked",
         due_at: 9_000,
         work_item_id: "orphan"
       })
 
-    assert %{state: "retired"} = Org.retire(db, "retiring", "user:flynn", 1_000)
+    assert %{state: "retired"} = Org.retire(db, "retiring", "user:carla", 1_000)
 
     assert %{state: "pending", session_key: ^main_key, target_gate: 1, work_item_id: "orphan"} =
              Wakes.get(db, wake.wake_id)
@@ -1324,7 +1324,7 @@ defmodule Tightbeam.OrgTest do
   defp selected_retirement_source(db, prompt) do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
-    Roles.create!(db, "reviewer", "flynn", "retiring")
+    Roles.create!(db, "reviewer", "carla", "retiring")
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     running = running_retirement_turn!(db, "retiring")
@@ -1450,7 +1450,7 @@ defmodule Tightbeam.OrgTest do
   end
 
   defp ensure_legacy_main(db) do
-    key = Org.personal_session_key("flynn")
+    key = Org.personal_session_key("carla")
 
     Org.create(
       db,

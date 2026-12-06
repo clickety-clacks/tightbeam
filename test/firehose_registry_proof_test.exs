@@ -42,6 +42,15 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
   ]
 
   @r8b_inventory %{
+    "capacity.changed" => %{
+      class: "capacity.changed",
+      op: "observe",
+      ref_sets: [["accountId"]],
+      source: {Tightbeam.Capacity.Collector, :record},
+      version_source: "capacity_observations.completedAt",
+      occurred_at_source: "capacity_observations.completedAt",
+      visibility: :capacity_visible?
+    },
     "topline.created" => %{
       class: "topline.created",
       op: "observe",
@@ -84,10 +93,10 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
   }
 
   @filter_refs %{
-    "sessionKey" => "s_flynn",
+    "sessionKey" => "s_carla",
     "workItemId" => "wi_firehose",
-    "origin" => "user:flynn",
-    "principal" => "user:flynn"
+    "origin" => "user:carla",
+    "principal" => "user:carla"
   }
 
   setup do
@@ -103,12 +112,12 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
       DB.execute(
         db,
         "INSERT INTO users (userId, isAdmin, createdAt) VALUES " <>
-          "('flynn', 0, 1), ('kay', 0, 1), ('root', 1, 1)"
+          "('carla', 0, 1), ('kay', 0, 1), ('root', 1, 1)"
       )
 
-    session!(db, "s_flynn", "flynn")
-    work_item!(db, "wi_firehose", "flynn")
-    assignment!(db, "asg_firehose", "s_flynn", "wi_firehose")
+    session!(db, "s_carla", "carla")
+    work_item!(db, "wi_firehose", "carla")
+    assignment!(db, "asg_firehose", "s_carla", "wi_firehose")
     %{db: db, hub: hub}
   end
 
@@ -178,6 +187,9 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
         end),
         Enum.map(SubagentMarkers.firehose_sources(), fn {source, class} ->
           {{SubagentMarkers, source}, class}
+        end),
+        Enum.map(Tightbeam.Capacity.Collector.firehose_sources(), fn {source, class} ->
+          {{Tightbeam.Capacity.Collector, source}, class}
         end)
       ])
       |> Map.new()
@@ -202,7 +214,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
   test "A1 source commits emit one exact invalidation and replay, refusal, or duplicate emits none",
        ctx do
     :ok =
-      Hub.register(ctx.hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+      Hub.register(ctx.hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     create_call = topline_call(ctx, %{title: "Firehose", idempotency_key: "create"})
     created = Toplines.create(ctx.db, create_call)
@@ -289,7 +301,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
       "subagent_marker.appended",
       %{
         "markerId" => Integer.to_string(marker_id),
-        "sessionKey" => "s_flynn",
+        "sessionKey" => "s_carla",
         "assignmentId" => "asg_firehose",
         "workItemId" => "wi_firehose"
       },
@@ -309,10 +321,10 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     unresolved_notice =
       Publisher.source_invalidation_notice("subagent_marker.appended", unresolved_id, 701, %{
         "markerId" => Integer.to_string(unresolved_id),
-        "sessionKey" => "s_flynn"
+        "sessionKey" => "s_carla"
       })
 
-    refute StateVisibility.visible?(ctx.db, unresolved_notice, "flynn", false)
+    refute StateVisibility.visible?(ctx.db, unresolved_notice, "carla", false)
     refute StateVisibility.visible?(ctx.db, unresolved_notice, "root", true)
 
     assert_receive {:firehose_notice, delivered_notice}
@@ -320,7 +332,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     assert_source_notice(
       delivered_notice,
       "subagent_marker.appended",
-      %{"markerId" => Integer.to_string(unresolved_id), "sessionKey" => "s_flynn"},
+      %{"markerId" => Integer.to_string(unresolved_id), "sessionKey" => "s_carla"},
       unresolved_id,
       701
     )
@@ -328,7 +340,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
 
   test "maintenance rename close and reopen retain events without inventing invalidations", ctx do
     :ok =
-      Hub.register(ctx.hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+      Hub.register(ctx.hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     created =
       Toplines.create(
@@ -390,7 +402,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
 
   test "rolled-back marker source has neither durable row nor postcommit notice", ctx do
     :ok =
-      Hub.register(ctx.hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+      Hub.register(ctx.hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     assert {:error, %RuntimeError{message: "abort marker"}} =
              DB.transaction(ctx.db, fn txn ->
@@ -434,14 +446,14 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     assert_raise ArgumentError, ~r/refs do not match the registry/, fn ->
       Publisher.source_invalidation_notice("topline.created", 1, 2, %{
         "toplineId" => "tl_one",
-        "origin" => "user:flynn"
+        "origin" => "user:carla"
       })
     end
 
     assert_raise ArgumentError, ~r/refs do not match the registry/, fn ->
       Publisher.source_invalidation_notice("subagent_marker.appended", 1, 2, %{
         "markerId" => "1",
-        "sessionKey" => "s_flynn",
+        "sessionKey" => "s_carla",
         "assignmentId" => "asg_firehose"
       })
     end
@@ -451,18 +463,14 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     end
   end
 
-  test "increment independently closes exactly four real R8b source mappings" do
+  test "registered invalidations match the exact production source mappings" do
     assert Registry.invalidation_rows() == @r8b_inventory
 
     production =
-      Enum.concat(
-        Enum.map(Toplines.firehose_sources(), fn {source, class} ->
-          {{Toplines, source}, class}
-        end),
-        Enum.map(SubagentMarkers.firehose_sources(), fn {source, class} ->
-          {{SubagentMarkers, source}, class}
-        end)
-      )
+      [Toplines, SubagentMarkers, Tightbeam.Capacity.Collector]
+      |> Enum.flat_map(fn module ->
+        Enum.map(module.firehose_sources(), fn {source, class} -> {{module, source}, class} end)
+      end)
       |> Map.new()
 
     assert production == Map.new(@r8b_inventory, fn {class, row} -> {row.source, class} end)
@@ -492,12 +500,12 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     %{valid: notices, unresolved_marker: unresolved_marker} = visibility_notices(ctx)
 
     Enum.each(notices, fn notice ->
-      assert StateVisibility.visible?(ctx.db, notice, "flynn", false)
+      assert StateVisibility.visible?(ctx.db, notice, "carla", false)
       refute StateVisibility.visible?(ctx.db, notice, "kay", false)
       assert StateVisibility.visible?(ctx.db, notice, "root", true)
     end)
 
-    refute StateVisibility.visible?(ctx.db, unresolved_marker, "flynn", false)
+    refute StateVisibility.visible?(ctx.db, unresolved_marker, "carla", false)
     refute StateVisibility.visible?(ctx.db, unresolved_marker, "root", true)
 
     missing_topline =
@@ -537,7 +545,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
         Hub.register(ctx.hub, self(), %{
           mode: :filtered,
           db: ctx.db,
-          user_id: "flynn",
+          user_id: "carla",
           is_admin: false
         })
 
@@ -732,7 +740,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
         800,
         %{
           "markerId" => Integer.to_string(resolved_marker_id),
-          "sessionKey" => "s_flynn",
+          "sessionKey" => "s_carla",
           "assignmentId" => "asg_firehose",
           "workItemId" => "wi_firehose"
         }
@@ -746,7 +754,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
         801,
         %{
           "markerId" => Integer.to_string(unresolved_marker_id),
-          "sessionKey" => "s_flynn"
+          "sessionKey" => "s_carla"
         }
       )
 
@@ -756,7 +764,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
   defp topline_call(ctx, params) do
     %{
       verb: "test",
-      principal: {:user, "flynn"},
+      principal: {:user, "carla"},
       origin: "test",
       session_key: nil,
       params: params,
@@ -767,7 +775,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
   defp marker_input(ctx, source_event_ref, assignment_id, at) do
     %{
       kind: "subagent_start",
-      principal: "s_flynn",
+      principal: "s_carla",
       subagent_ref: "subagent:#{source_event_ref}",
       source_event_ref: source_event_ref,
       harness: :codex,
@@ -804,10 +812,10 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
   defp ref_value("toplineId"), do: "tl_firehose"
   defp ref_value("membershipId"), do: "tlm_firehose"
   defp ref_value("assignmentId"), do: "asg_firehose"
-  defp ref_value("sessionKey"), do: "s_flynn"
+  defp ref_value("sessionKey"), do: "s_carla"
   defp ref_value("workItemId"), do: "wi_firehose"
-  defp ref_value("origin"), do: "user:flynn"
-  defp ref_value("principal"), do: "user:flynn"
+  defp ref_value("origin"), do: "user:carla"
+  defp ref_value("principal"), do: "user:carla"
   defp ref_value(key), do: "#{key}-value"
 
   defp session!(db, key, owner) do
@@ -844,7 +852,7 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
                """
                INSERT INTO assignments
                  (id, subject, holderKey, openedByUser, openedAt, workItemId)
-               VALUES (?1, 'Firehose proof', ?2, 'flynn', 1, ?3)
+               VALUES (?1, 'Firehose proof', ?2, 'carla', 1, ?3)
                """,
                [id, holder, work_item_id]
              )

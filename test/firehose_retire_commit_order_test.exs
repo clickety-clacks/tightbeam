@@ -25,9 +25,9 @@ defmodule Tightbeam.Firehose.RetireCommitOrderTest do
     db = :firehose_critical_dispatch_db
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Schema.ensure_all(db)
-    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn',1,1)")
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla',1,1)")
     register_testhost(db)
-    worker = create_session(db, "critical-worker", Org.personal_session_key("flynn"))
+    worker = create_session(db, "critical-worker", Org.personal_session_key("carla"))
     handlers = Gateway.handlers(%{db: db, critical_lease_hard_cap_ms: 20_000})
 
     call = %{
@@ -70,8 +70,8 @@ defmodule Tightbeam.Firehose.RetireCommitOrderTest do
     assert {:error, _} =
              Dispatch.dispatch(db, handlers, %{
                call
-               | principal: {:user, "flynn"},
-                 origin: "user:flynn"
+               | principal: {:user, "carla"},
+                 origin: "user:carla"
              })
 
     assert Tightbeam.CriticalLeases.get(db, worker.session_key) == before
@@ -82,7 +82,7 @@ defmodule Tightbeam.Firehose.RetireCommitOrderTest do
     db = :firehose_deferred_retire_db
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    {:ok, _} = DB.query(db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('flynn', 1, 1)")
+    {:ok, _} = DB.query(db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
     register_testhost(db)
 
     root = create_session(db, "firehose-deferred-root", nil)
@@ -108,8 +108,8 @@ defmodule Tightbeam.Firehose.RetireCommitOrderTest do
 
     call = %{
       verb: "retire",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: root.session_key,
       params: %{}
     }
@@ -142,7 +142,7 @@ defmodule Tightbeam.Firehose.RetireCommitOrderTest do
     db = :firehose_subtree_retire_db
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    {:ok, _} = DB.query(db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('flynn', 1, 1)")
+    {:ok, _} = DB.query(db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
     register_testhost(db)
 
     root = create_session(db, "firehose-retired-root", nil)
@@ -158,8 +158,8 @@ defmodule Tightbeam.Firehose.RetireCommitOrderTest do
 
     call = %{
       verb: "retire",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: root.session_key,
       params: %{}
     }
@@ -193,8 +193,8 @@ defmodule Tightbeam.Firehose.RetireCommitOrderTest do
     Org.create(db, %{
       session_key: session_key,
       display_name: session_key,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       spawned_by: spawned_by,
       archetype: "default",
       host: "testhost",
@@ -218,13 +218,13 @@ defmodule Tightbeam.Firehose.RetireCommitOrderTest do
     })
 
     Org.create(db, %{
-      session_key: Org.personal_session_key("flynn"),
+      session_key: Org.personal_session_key("carla"),
       display_name: "Main",
       kind: "main",
       is_built_in: true,
       adopted: true,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",

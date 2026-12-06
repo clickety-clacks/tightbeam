@@ -39,7 +39,7 @@ defmodule Tightbeam.Wire.SeamTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     {:ok, _} =
-      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 0, 1)")
+      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 0, 1)")
 
     base_dir =
       Path.join(System.tmp_dir!(), "tightbeam-wire-seam-#{System.unique_integer([:positive])}")
@@ -100,7 +100,7 @@ defmodule Tightbeam.Wire.SeamTest do
     wake =
       Wakes.schedule(ctx.db, %{
         session_key: "wire-cancel",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "cancel through the wire",
         due_at: 1_000
       })
@@ -116,7 +116,7 @@ defmodule Tightbeam.Wire.SeamTest do
     assert ok!(
              dispatch_cli(ctx, "tbc_wire_seam", %{
                verb: "wake",
-               asUser: "flynn",
+               asUser: "carla",
                params: %{"cancelWakeId" => wake.wake_id}
              })
            ) == %{"canceled" => true}
@@ -139,7 +139,7 @@ defmodule Tightbeam.Wire.SeamTest do
     assert ok!(
              dispatch_cli(ctx, "tbc_wire_seam", %{
                verb: "wake",
-               asUser: "flynn",
+               asUser: "carla",
                params: %{"cancelWakeId" => wrong_origin.wake_id}
              })
            ) == %{"canceled" => false}
@@ -163,13 +163,13 @@ defmodule Tightbeam.Wire.SeamTest do
   end
 
   test "a holder withdraws its own dependency wake through the wire", ctx do
-    holder = create_session(ctx.db, "g23-holder", "flynn")
-    resolver = create_session(ctx.db, "g23-resolver", "flynn")
-    verifier = create_session(ctx.db, "g23-verifier", "flynn")
-    stranger = create_session(ctx.db, "g23-stranger", "flynn")
+    holder = create_session(ctx.db, "g23-holder", "carla")
+    resolver = create_session(ctx.db, "g23-resolver", "carla")
+    verifier = create_session(ctx.db, "g23-verifier", "carla")
+    stranger = create_session(ctx.db, "g23-stranger", "carla")
 
-    Roles.create!(ctx.db, "g23-holder-role", "flynn", holder.session_key)
-    Roles.create!(ctx.db, "g23-stranger-role", "flynn", stranger.session_key)
+    Roles.create!(ctx.db, "g23-holder-role", "carla", holder.session_key)
+    Roles.create!(ctx.db, "g23-stranger-role", "carla", stranger.session_key)
 
     rules_dir = Path.join(ctx.opts[:base_dir], "identity/rules")
     File.mkdir_p!(rules_dir)
@@ -329,15 +329,15 @@ defmodule Tightbeam.Wire.SeamTest do
   end
 
   test "authenticated session-po-set dispatch returns and inspects the exact association", ctx do
-    target = create_session(ctx.db, "po-target", "flynn")
-    po = create_session(ctx.db, "po-reader", "flynn")
-    Roles.create!(ctx.db, "product-owner:wire", "flynn", po.session_key)
+    target = create_session(ctx.db, "po-target", "carla")
+    po = create_session(ctx.db, "po-reader", "carla")
+    Roles.create!(ctx.db, "product-owner:wire", "carla", po.session_key)
 
     result =
       ok!(
         dispatch_cli(ctx, "tbc_wire_seam", %{
           verb: "session-po-set",
-          asUser: "flynn",
+          asUser: "carla",
           params: %{
             sessionKey: target.session_key,
             poRole: "product-owner:wire",
@@ -354,7 +354,7 @@ defmodule Tightbeam.Wire.SeamTest do
       ok!(
         dispatch_cli(ctx, "tbc_wire_seam", %{
           verb: "inspect",
-          asUser: "flynn"
+          asUser: "carla"
         })
       )
 
@@ -376,7 +376,7 @@ defmodule Tightbeam.Wire.SeamTest do
   end
 
   test "a session token supplies transport provenance independently of the asserted actor", ctx do
-    session = create_session(ctx.db, "transport-provenance", "flynn")
+    session = create_session(ctx.db, "transport-provenance", "carla")
 
     opts =
       Keyword.update!(ctx.opts, :handlers, fn handlers ->
@@ -395,7 +395,7 @@ defmodule Tightbeam.Wire.SeamTest do
       ok!(
         dispatch_cli(%{ctx | opts: opts}, "tbc_wire_seam", %{
           verb: "facts-read",
-          asUser: "flynn"
+          asUser: "carla"
         })
       )
 
@@ -408,10 +408,10 @@ defmodule Tightbeam.Wire.SeamTest do
       params: %{harklightSession: "new", senderId: "sender", title: "Question"}
     }
 
-    org = dispatch_cli(ctx, "tbc_wire_seam", Map.put(body, :asUser, "flynn"))
+    org = dispatch_cli(ctx, "tbc_wire_seam", Map.put(body, :asUser, "carla"))
     assert JSON.decode!(org.resp_body)["error"]["code"] == "harklight_origin_unavailable"
 
-    session = create_session(ctx.db, "send-origin", "flynn")
+    session = create_session(ctx.db, "send-origin", "carla")
     Org.set_host(ctx.db, session.session_key, Tightbeam.Placement.local_host_name())
     local = dispatch_cli(ctx, session.cli_token, %{body | params: %{}})
     assert JSON.decode!(local.resp_body)["error"]["code"] == "invalid_harklight_send"
@@ -474,7 +474,7 @@ defmodule Tightbeam.Wire.SeamTest do
       })
 
     opts = Keyword.put(ctx.opts, :handlers, handlers)
-    session = create_session(ctx.db, "wire-harklight", "flynn")
+    session = create_session(ctx.db, "wire-harklight", "carla")
     Org.set_host(ctx.db, session.session_key, Tightbeam.Placement.local_host_name())
 
     response =
@@ -664,12 +664,12 @@ defmodule Tightbeam.Wire.SeamTest do
   end
 
   test "assignment-stop-turn crosses dispatch and refuses a non-opener", ctx do
-    holder = create_session(ctx.db, "stop-holder", "flynn")
+    holder = create_session(ctx.db, "stop-holder", "carla")
 
     ok!(
       dispatch_cli(ctx, "tbc_wire_seam", %{
         verb: "assign",
-        asUser: "flynn",
+        asUser: "carla",
         sessionKey: holder.session_key,
         params: %{subject: "stop only by the opener"}
       })
@@ -692,13 +692,13 @@ defmodule Tightbeam.Wire.SeamTest do
   end
 
   test "assign --reviews lands the review link on the row", ctx do
-    producer = create_session(ctx.db, "producer", "flynn")
-    reviewer = create_session(ctx.db, "reviewer", "flynn")
+    producer = create_session(ctx.db, "producer", "carla")
+    reviewer = create_session(ctx.db, "reviewer", "carla")
 
     ok!(
       dispatch_cli(ctx, "tbc_wire_seam", %{
         verb: "assign",
-        asUser: "flynn",
+        asUser: "carla",
         sessionKey: producer.session_key,
         params: %{subject: "fix the seam"}
       })
@@ -709,7 +709,7 @@ defmodule Tightbeam.Wire.SeamTest do
     ok!(
       dispatch_cli(ctx, "tbc_wire_seam", %{
         verb: "assign",
-        asUser: "flynn",
+        asUser: "carla",
         sessionKey: reviewer.session_key,
         params: %{subject: "review the fix", reviews: produced}
       })
@@ -729,12 +729,12 @@ defmodule Tightbeam.Wire.SeamTest do
     # The handler's existing UnknownReviewTarget check is unreachable while the
     # param is dropped, so a typo'd id used to open an ordinary unlinked
     # assignment. Reaching the refusal is itself proof the id arrives.
-    reviewer = create_session(ctx.db, "reviewer", "flynn")
+    reviewer = create_session(ctx.db, "reviewer", "carla")
 
     response =
       dispatch_cli(ctx, "tbc_wire_seam", %{
         verb: "assign",
-        asUser: "flynn",
+        asUser: "carla",
         sessionKey: reviewer.session_key,
         params: %{subject: "review a ghost", reviews: "asg_never_existed"}
       })

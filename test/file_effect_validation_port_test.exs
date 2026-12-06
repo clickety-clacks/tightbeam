@@ -2,6 +2,7 @@ defmodule Tightbeam.FileEffectValidationPortTest do
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{
+    ArtifactBlobStore,
     ArtifactContent,
     AttestEvidence,
     DB,
@@ -106,6 +107,72 @@ defmodule Tightbeam.FileEffectValidationPortTest do
     assert result.after.sha256 == after_file.hash
     assert [%{scope: "disk-bytes", author: author}] = result.observation_authors
     assert author == ctx.holder
+  end
+
+  test "pinned evidence keeps the filesystem error in the log when its blob is missing", ctx do
+    root = Path.join(System.tmp_dir!(), "evidence-blobs-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    store =
+      start_supervised!(
+        {ArtifactBlobStore,
+         root: root, disk_space: fn _ -> {:ok, 2_000, 1_000} end, floor_bytes: 0, floor_percent: 0}
+      )
+
+    handlers =
+      Gateway.handlers(%{db: ctx.db, artifact_blob_store: store, artifact_blob_root: root})
+
+    %{id: id, hash: hash} = artifact = capture(%{ctx | handlers: handlers}, "pinned bytes")
+    assert {:ok, %{home: blob_path}} = ArtifactBlobStore.inspect_blob(root, hash, 0)
+    File.rm!(blob_path)
+
+    call =
+      proof_call(ctx, artifact, "unused")
+      |> Map.put(:artifact_evidence_config, %{artifact_blob_root: root})
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{artifact_evidence: %{^id => nil}} =
+                 Tightbeam.ArtifactEvidence.prepare(ctx.db, call)
+      end)
+
+    assert log =~ "Pinned artifact read failed (enoent): #{:file.format_error(:enoent)}"
+    refute log =~ root
+  end
+
+  test "verification identifies a tombstone instead of reporting corrupt captured bytes", ctx do
+    root =
+      Path.join(System.tmp_dir!(), "tombstoned-evidence-#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    store =
+      start_supervised!(
+        {ArtifactBlobStore,
+         root: root,
+         floor_bytes: 0,
+         floor_percent: 0,
+         disk_space: fn _ -> {:ok, 20_000, 10_000} end}
+      )
+
+    handlers =
+      Gateway.handlers(%{db: ctx.db, artifact_blob_store: store, artifact_blob_root: root})
+
+    artifact = capture(%{ctx | handlers: handlers}, "pinned evidence")
+
+    {:ok, metadata} =
+      ArtifactBlobStore.tombstone(store, artifact.hash, "fixture", "no longer retained")
+
+    call =
+      proof_call(ctx, artifact, "unused")
+      |> Map.put(:artifact_evidence_config, %{artifact_blob_root: root})
+
+    prepared = Tightbeam.ArtifactEvidence.prepare(ctx.db, call)
+    row = Tightbeam.Artifacts.get(ctx.db, artifact.id)
+    error = assert_raise Mementos.Refusal, fn -> Tightbeam.ArtifactEvidence.get(prepared, row) end
+    assert error.code == "artifact_tombstoned"
+    assert error.message == "tombstoned: no longer retained (fixture, #{metadata["when"]})"
+    refute error.message =~ "sha256"
   end
 
   test "wrong supporting hash and uncaptured bytes refuse with the failed relation", ctx do

@@ -1,5 +1,5 @@
 defmodule Tightbeam.Harness.AntigravityTest do
-  use ExUnit.Case, async: true
+  use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{DB, Harness, HarnessProcess}
   alias Tightbeam.Harness.Antigravity
@@ -8,6 +8,149 @@ defmodule Tightbeam.Harness.AntigravityTest do
     assert Antigravity in Harness.known()
     refute Antigravity in Harness.all()
     assert_raise ArgumentError, fn -> Harness.parse!("antigravity") end
+
+    target = %{
+      host_config: %{base_dir: "/unused", ssh: nil},
+      antigravity_provision: fn _, _ -> flunk("disabled Antigravity must not provision") end
+    }
+
+    assert {:error, %{code: "antigravity_interactive_disabled"}} =
+             Antigravity.native_onboarding(target)
+  end
+
+  @tag :tmp_dir
+  test "onboarding, runtime and probe use the owning host paths", %{tmp_dir: local} do
+    old = Application.get_env(:tightbeam, :antigravity_interactive)
+    Application.put_env(:tightbeam, :antigravity_interactive, true)
+
+    on_exit(fn ->
+      if is_nil(old),
+        do: Application.delete_env(:tightbeam, :antigravity_interactive),
+        else: Application.put_env(:tightbeam, :antigravity_interactive, old)
+    end)
+
+    paths = Antigravity.managed_paths("/fixture-target")
+    destination = "fixture@target"
+
+    target = %{
+      host_config: %{base_dir: "/fixture-target", ssh: destination},
+      base_dir: local,
+      antigravity_provision: fn ^destination, request ->
+        assert request.binary == paths.binary
+        assert request.home == paths.home
+        assert map_size(request.releases) == 3
+        {:ok, %{}}
+      end,
+      sh: fn argv ->
+        assert destination in argv
+        request = Enum.join(argv, " ")
+        assert request =~ paths.home
+        assert request =~ paths.binary
+        {~s({"version":"1.5.22"}), 0}
+      end
+    }
+
+    binary = paths.binary
+    home = paths.home
+
+    assert {:ok, %{status: "native_login", binary: ^binary, home: ^home}} =
+             Antigravity.native_onboarding(target)
+
+    assert {:ok, %{bin: ^binary, version: "1.5.22"}} = Antigravity.probe_cli(target)
+    assert {:ok, launch} = Antigravity.prepare_launch(target, local, [])
+    assert %{binary: ^binary, home: ^home} = launch[:antigravity_cli]
+  end
+
+  test "runtime pins distinguish Linux and Darwin execution architectures" do
+    assert Antigravity.runtime_platform({:unix, :darwin}, "aarch64-apple-darwin") ==
+             :darwin_arm64
+
+    assert Antigravity.runtime_platform({:unix, :linux}, "x86_64-pc-linux-gnu") == :linux_x86_64
+
+    assert Antigravity.runtime_platform({:unix, :linux}, "aarch64-unknown-linux-gnu") ==
+             :linux_arm64
+
+    assert Antigravity.runtime_platform({:unix, :darwin}, "x86_64-apple-darwin") == nil
+  end
+
+  @tag :tmp_dir
+  test "managed provisioning accepts a pinned archive and rejects a mismatched one", %{
+    tmp_dir: root
+  } do
+    alias Tightbeam.Harness.Antigravity.Target
+
+    paths = Antigravity.managed_paths(root)
+    archive = Path.join(root, "fixture.tgz")
+    source = Path.join(root, "archive-input")
+    File.mkdir!(source)
+    script = Path.join(source, "antigravity")
+    content = "#!/bin/sh\nexit 0\n"
+    File.write!(script, content)
+    {_, 0} = System.cmd("tar", ["-czf", archive, "-C", source, "antigravity"])
+
+    hash = fn algorithm, bytes ->
+      :crypto.hash(algorithm, bytes) |> Base.encode16(case: :lower)
+    end
+
+    {os, 0} = System.cmd("uname", ["-s"])
+    {cpu, 0} = System.cmd("uname", ["-m"])
+    cpu = String.trim(cpu)
+    cpu = if cpu == "aarch64", do: "arm64", else: cpu
+    platform = String.downcase(String.trim(os)) <> "_" <> cpu
+    binary_hash = hash.(:sha256, content)
+    pin = %{platform: platform, version: "1.5.22", args: ["acp"]}
+    release = Map.merge(pin, %{url: "file://" <> archive, sha256: binary_hash})
+    release = Map.put(release, :sha512, hash.(:sha512, File.read!(archive)))
+    request = Map.merge(paths, %{pins: %{binary_hash => pin}, releases: %{platform => release}})
+    wrong = put_in(request, [:releases, platform, :sha512], String.duplicate("0", 128))
+
+    assert {:error, :unverified_antigravity_target} = Target.provision(nil, wrong)
+    refute File.exists?(paths.binary)
+    assert {:ok, %{}} = Target.provision(nil, request)
+    assert File.read!(paths.binary) == content
+    assert {:ok, %{}} = Target.provision(nil, wrong)
+  end
+
+  @tag :tmp_dir
+  test "removing the old identity hook keeps native hooks on local and remote hosts", %{
+    tmp_dir: root
+  } do
+    alias Tightbeam.Harness.Antigravity.Target
+
+    hooks_path = fn cwd -> Path.join([cwd, ".agents", "hooks.json"]) end
+    native = %{"native-fixture" => %{"PreInvocation" => []}}
+    legacy = %{"tightbeam-identity" => %{"PreInvocation" => [%{"type" => "command"}]}}
+
+    mixed = Path.join(root, "mixed")
+    File.mkdir_p!(Path.dirname(hooks_path.(mixed)))
+    File.write!(hooks_path.(mixed), JSON.encode!(Map.merge(native, legacy)))
+
+    assert :ok = Antigravity.discard_identity_hook(nil, mixed)
+    assert JSON.decode!(File.read!(hooks_path.(mixed))) == native
+    assert :ok = Antigravity.discard_identity_hook(nil, mixed)
+    assert JSON.decode!(File.read!(hooks_path.(mixed))) == native
+
+    owned_only = Path.join(root, "owned-only")
+    File.mkdir_p!(Path.dirname(hooks_path.(owned_only)))
+    File.write!(hooks_path.(owned_only), JSON.encode!(legacy))
+
+    destination = "fixture@worker"
+
+    run = fn argv ->
+      [_destination, "exec" | command] = Enum.drop_while(argv, &(&1 != destination))
+      System.cmd("/bin/sh", ["-c", "exec " <> Enum.join(command, " ")])
+    end
+
+    assert {:ok, %{}} =
+             Target.run(destination, "discard_identity_hook", %{cwd: owned_only}, run)
+
+    refute File.exists?(hooks_path.(owned_only))
+    assert File.dir?(Path.dirname(hooks_path.(owned_only)))
+
+    untouched = Path.join(root, "untouched")
+    File.mkdir!(untouched)
+    assert :ok = Antigravity.discard_identity_hook(nil, untouched)
+    refute File.exists?(Path.join(untouched, ".agents"))
   end
 
   @tag :tmp_dir
@@ -115,99 +258,41 @@ defmodule Tightbeam.Harness.AntigravityTest do
              Antigravity.interactive_cli_launch("/fixture/agy", "/fixture/home")
   end
 
-  @tag :tmp_dir
-  test "managed identity refresh preserves native hooks and rejects a foreign reserved hook",
-       %{tmp_dir: root} do
-    cwd = Path.join(root, "workspace")
-    home = Path.join(root, "home")
-    agents = Path.join(cwd, ".agents")
-    hooks_path = Path.join(agents, "hooks.json")
-    native = %{"native-fixture" => %{"PreInvocation" => []}}
-    File.mkdir!(home)
-    File.chmod!(home, 0o700)
-    File.mkdir_p!(agents)
-    File.write!(hooks_path, JSON.encode!(native))
+  test "agy launches read the sign-in token from file storage, not the OS keyring" do
+    argv =
+      Antigravity.satellite_command(%{
+        destination: "fixture@worker",
+        binary: "/fixture/agy",
+        home: "/fixture/home",
+        cli_bin: nil
+      })
 
-    python = System.find_executable("python3")
-    assert is_binary(python)
-    opts = [python: python]
-    wiring = %{Antigravity.identity_wiring(home, cwd) | python: python}
+    request =
+      argv
+      |> List.last()
+      |> String.slice(1..-2//1)
+      |> String.replace("'\\''", "'")
+      |> JSON.decode!()
 
-    assert :ok = Antigravity.project_identity(home, cwd, "first identity", opts)
-    first = Antigravity.identity_digest("first identity")
-    second = Antigravity.identity_digest("second identity")
-    assert :ok = Antigravity.check_identity_wiring(cwd, wiring, first)
-
-    assert :ok = Antigravity.project_identity(home, cwd, "second identity", opts)
-    assert :ok = Antigravity.check_identity_wiring(cwd, wiring, second)
-    assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.check_identity_wiring(cwd, wiring, first)
-
-    current = JSON.decode!(File.read!(hooks_path))
-    assert Map.drop(current, ["tightbeam-identity"]) == native
-    forged = Map.put(native, "tightbeam-identity", %{"PreInvocation" => []})
-    File.write!(hooks_path, JSON.encode!(forged))
-
-    assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.project_identity(home, cwd, "third identity", opts)
-
-    assert JSON.decode!(File.read!(hooks_path)) == forged
-    assert File.read!(wiring.identity) == "second identity"
-
-    File.rm!(hooks_path)
-    assert :ok = File.ln_s(wiring.identity, hooks_path)
-    assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.project_identity(home, cwd, "third identity", opts)
-
-    assert File.read_link!(hooks_path) == wiring.identity
-    assert File.read!(wiring.identity) == "second identity"
-
-    File.rm!(hooks_path)
-    File.write!(hooks_path, JSON.encode!(native))
-
-    for {name, source} <- [{"failed", "exit 9"}, {"nonmap", "echo '[]'"}] do
-      definition = Path.join(root, name)
-      File.write!(definition, "#!/bin/sh\n#{source}\n")
-      File.chmod!(definition, 0o700)
-
-      assert {:error, :antigravity_identity_hook_unverified} =
-               Antigravity.project_identity(home, cwd, "third identity", python: definition)
-
-      assert JSON.decode!(File.read!(hooks_path)) == native
-      assert File.read!(wiring.identity) == "second identity"
-    end
-
-    assert :ok = Antigravity.project_identity(home, cwd, "third identity", opts)
+    assert request["environment"]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "true"
+    assert request["environment"]["HOME"] == "/fixture/home"
   end
 
-  test "direct classification is bound to the current durable turn" do
-    direct = %{
-      origin: "user:fixture-owner",
-      trigger_source: "human",
-      direct_device_post: true,
-      wake_id: nil,
-      assignment_id: nil,
-      job_ref: nil,
-      request_ref: nil
-    }
+  test "served identity travels as the ACP system prompt append" do
+    guidance = "fixture identity"
 
-    assert {:error, {:antigravity_unavailable, :interactive}} = Antigravity.admit_live(direct)
+    assert %{guidance: ^guidance, meta: meta} = Antigravity.session_config(%{cwd: "/w"}, guidance)
+    assert meta == %{antigravity: %{systemPrompt: %{append: guidance}}}
 
-    for change <- [
-          %{direct_device_post: false},
-          %{wake_id: "wake"},
-          %{assignment_id: "assignment"},
-          %{job_ref: "job"},
-          %{request_ref: "request"},
-          %{trigger_source: "batch"},
-          %{trigger_source: "other"},
-          %{origin: "agent:fixture-delegate"}
-        ] do
-      assert {:error, {:antigravity_unavailable, :background}} =
-               Antigravity.admit_live(Map.merge(direct, change))
-    end
+    assert Tightbeam.Harness.session_load_meta(Antigravity, %{cwd: "/w"}, guidance) == meta
 
-    assert :background = Antigravity.profile(Map.delete(direct, :wake_id))
+    %{guidance: rendered, meta: rendered_meta} =
+      Antigravity.session_config(%{identity: true}, guidance)
+
+    assert rendered =~ "Antigravity system prompt"
+    assert String.ends_with?(rendered, "\n\n" <> guidance)
+    assert rendered_meta == %{antigravity: %{systemPrompt: %{append: rendered}}}
+    assert Antigravity.session_config(%{identity: true}, rendered).guidance == rendered
   end
 
   test "reads only the advertised initialize capabilities" do
@@ -230,6 +315,47 @@ defmodule Tightbeam.Harness.AntigravityTest do
              Antigravity.capabilities(%{"protocolVersion" => 2})
   end
 
+  test "catalog probe names why a signed-out or empty session yields no models" do
+    root =
+      Path.join(System.tmp_dir!(), "antigravity-catalog-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+    script = Path.join(root, "adapter.py")
+
+    File.write!(script, """
+    import json, sys
+    mode = sys.argv[1]
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if "id" not in msg:
+            continue
+        method, reply = msg["method"], {"jsonrpc": "2.0", "id": msg["id"]}
+        if method == "initialize":
+            reply["result"] = {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"close": {}}}}
+        elif method == "session/new" and mode == "signed-out":
+            reply["error"] = {"code": -32000, "message": "Authentication required"}
+        elif method == "session/new":
+            reply["result"] = {"sessionId": "s1", "configOptions": []}
+        else:
+            reply["result"] = {}
+        print(json.dumps(reply), flush=True)
+    """)
+
+    for {mode, expected} <- [
+          {"signed-out", {:error, {:needs_onboarding, :antigravity_sign_in_required}}},
+          {"empty", {:error, {:antigravity_catalog_unavailable, :no_listed_models}}}
+        ] do
+      {:ok, conn} = Tightbeam.Acp.Conn.start_link(cmd: ["python3", "-I", script, mode])
+
+      try do
+        assert ^expected = Antigravity.Catalog.probe(conn, root)
+      after
+        Tightbeam.Acp.Conn.close(conn)
+      end
+    end
+  end
+
   test "catalog offers only canonical ACP options and does not borrow effort tiers" do
     session = %{
       "configOptions" => [
@@ -244,7 +370,8 @@ defmodule Tightbeam.Harness.AntigravityTest do
             %{"value" => "opaque-hyphenated", "name" => "opaque-hyphenated"}
           ]
         },
-        %{"id" => "effort", "options" => [%{"value" => "low"}, %{"value" => "high"}]}
+        %{"id" => "effort", "options" => [%{"value" => "max"}]},
+        %{"id" => "thought_level", "options" => [%{"value" => "low"}, %{"value" => "high"}]}
       ]
     }
 
@@ -252,6 +379,23 @@ defmodule Tightbeam.Harness.AntigravityTest do
              %{family: "gemini-test-one", efforts: ["low", "high"], provider: :antigravity},
              %{family: "gemini-test-two", efforts: [], provider: :antigravity},
              %{family: "claude-test-one", efforts: [], provider: :antigravity}
+           ] = Tightbeam.Acp.Adapter.antigravity_catalog_entries(session)
+
+    # Each model's offered thinking levels appear in the session model list as
+    # `<model>-<level>`, the shape a signed-in Antigravity session returns.
+    session =
+      Map.put(session, "models", %{
+        "availableModels" => [
+          %{"modelId" => "gemini-test-two-low", "name" => "Second fixture (Low)"},
+          %{"modelId" => "claude-test-one-high", "name" => "Third fixture (High)"},
+          %{"modelId" => "claude-test-one-max", "name" => "Third fixture (Max)"}
+        ]
+      })
+
+    assert [
+             %{family: "gemini-test-one", efforts: ["low", "high"]},
+             %{family: "gemini-test-two", efforts: ["low"]},
+             %{family: "claude-test-one", efforts: ["high"]}
            ] = Tightbeam.Acp.Adapter.antigravity_catalog_entries(session)
   end
 
@@ -274,71 +418,6 @@ defmodule Tightbeam.Harness.AntigravityTest do
     assert File.read!(Path.join(root, "native/SKILL.md")) == "native"
     assert File.read!(Path.join(root, "tightbeam__fixture/SKILL.md")) == "owned"
     refute File.exists?(Path.join(root, "tightbeam__retired"))
-  end
-
-  test "launch refuses absent or changed identity wiring and preserves native hooks" do
-    root =
-      Path.join(System.tmp_dir!(), "antigravity-identity-#{System.unique_integer([:positive])}")
-
-    on_exit(fn -> File.rm_rf!(root) end)
-    python = System.find_executable("python3")
-    wrapper = Path.join(root, "pre_invocation.py")
-    identity = Path.join(root, "identity")
-    hooks = Path.join(root, ".agents/hooks.json")
-    File.mkdir_p!(Path.dirname(hooks))
-    File.write!(wrapper, Antigravity.identity_hook_source())
-
-    wiring = %{python: python, wrapper: wrapper, identity: identity}
-    guidance = "fixture identity"
-    digest = Antigravity.identity_digest(guidance)
-    File.write!(identity, guidance)
-
-    assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.check_identity_wiring(root, wiring, digest)
-
-    {body, 0} =
-      System.cmd(python, ["-I", wrapper, "definition", python, root, identity, digest])
-
-    native = %{"native" => %{"enabled" => false}}
-    configured = Map.merge(native, JSON.decode!(body))
-    File.write!(hooks, JSON.encode!(configured))
-
-    assert :ok = Antigravity.check_identity_wiring(root, wiring, digest)
-    assert JSON.decode!(File.read!(hooks)) == configured
-
-    invoke = fn ->
-      request = JSON.encode!(%{hookEventName: "PreInvocation", cwd: root})
-
-      {result, 0} =
-        System.cmd("/bin/sh", [
-          "-c",
-          ~S/printf '%s' "$1" | "$2" -I "$3" invoke "$4" "$5" "$6"/,
-          "hook-fixture",
-          request,
-          python,
-          wrapper,
-          root,
-          identity,
-          digest
-        ])
-
-      JSON.decode!(result)
-    end
-
-    assert %{"injectSteps" => [%{"systemMessage" => %{"systemMessage" => ^guidance}}]} =
-             invoke.()
-
-    File.write!(identity, "stale guidance")
-    assert %{"terminationBehavior" => "terminate"} = invoke.()
-
-    assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.check_identity_wiring(root, wiring, digest)
-
-    File.write!(identity, guidance)
-    File.write!(hooks, JSON.encode!(put_in(configured, ["tightbeam-identity", "enabled"], false)))
-
-    assert {:error, :antigravity_identity_hook_unverified} =
-             Antigravity.check_identity_wiring(root, wiring, digest)
   end
 
   test "runtime discovery refuses relative paths and changed executable bytes" do

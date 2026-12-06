@@ -276,7 +276,7 @@ defmodule Tightbeam.ToplinesSchemaTest do
 
     :ok =
       DB.execute(db, """
-      INSERT INTO topline_concerns VALUES('tlc_orphan','tl_missing','Concern','user','mike',1)
+      INSERT INTO topline_concerns VALUES('tlc_orphan','tl_missing','Concern','user','nora',1)
       """)
 
     :ok = DB.execute(db, "PRAGMA foreign_keys=ON")
@@ -321,9 +321,9 @@ defmodule Tightbeam.ToplinesSchemaTest do
           jobRef TEXT,
           detail TEXT NOT NULL
         );
-        INSERT INTO users (userId) VALUES ('mike');
+        INSERT INTO users (userId) VALUES ('nora');
         INSERT INTO work_items (id, title, ownerUserId, state)
-          VALUES ('wi_one', 'Work', 'mike', 'open');
+          VALUES ('wi_one', 'Work', 'nora', 'open');
         """
       )
   end
@@ -341,7 +341,7 @@ defmodule Tightbeam.ToplinesSchemaTest do
       INSERT INTO toplines
         (id, ownerUserId, title, state, createdActorKind, createdActorRef,
          createdAt, updatedAt, closedAt)
-      VALUES (?1, 'mike', ?2, 'open', 'user', 'mike', 1, 1, NULL)
+      VALUES (?1, 'nora', ?2, 'open', 'user', 'nora', 1, 1, NULL)
       """,
       ["tl_#{System.unique_integer([:positive])}", title]
     )

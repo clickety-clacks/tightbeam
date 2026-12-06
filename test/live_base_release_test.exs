@@ -763,6 +763,25 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     end
   end
 
+  test "invalid provenance JSON keeps the refusal and logs only its safe cause", %{
+    root: root,
+    app: app
+  } do
+    path = Path.join(root, "release-provenance.json")
+    File.write!(path, "!private-provenance-payload")
+
+    log =
+      capture_log(fn ->
+        assert_raise LiveBaseRelease.Refusal, "release provenance refused: invalid JSON", fn ->
+          LiveBaseRelease.automatic_transition_candidate?(app)
+        end
+      end)
+
+    assert log =~ "Release provenance JSON decode failed (invalid_byte)"
+    refute log =~ "private-provenance-payload"
+    refute log =~ path
+  end
+
   test "automatic transition leaves a non-supported stamp to ordinary refusal", %{
     root: root,
     app: app

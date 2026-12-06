@@ -2,7 +2,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   @moduledoc false
   require Logger
 
-  alias Tightbeam.{DB, Id, Rules}
+  alias Tightbeam.{AccountSelection, DB, Id, Rules}
   alias Tightbeam.DB.Txn
   alias Tightbeam.HarnessHealth.RecoveryScheduler
   alias Tightbeam.RowReactions.Snapshot
@@ -19,6 +19,26 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   @classes ~w(auth-dead rate-limit-dead adapter_unavailable model_unavailable task_crash interrupted-outcome-unknown)
   @migration "harness-health-recovery-schedules/v1"
   @max_backoff_ms 3_600_000
+  @requested_accounts """
+  SELECT 1 FROM account_recovery_due due
+  JOIN provider_accounts account ON account.id=due.accountId
+  WHERE account.harness=incident.harness AND account.host=incident.host
+  """
+  @unchecked_accounts @requested_accounts <>
+                        """
+                        AND account.enabled=1 AND account.loginState='signed_in'
+                        AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
+                          AND NOT EXISTS (
+                            SELECT 1 FROM harness_health_recovery_checks check_row
+                            WHERE check_row.holdId=schedule.holdId AND check_row.cycleId=schedule.cycleId
+                              AND json_extract(check_row.routeJson,'$.accountId')=account.id
+                              AND json_extract(check_row.routeJson,'$.accountVersion')=account.rowVersion
+                              AND json_extract(check_row.routeJson,'$.servingRevision')=COALESCE((
+                                SELECT serving.revision FROM account_serving serving
+                                WHERE serving.harness=account.harness AND serving.host=account.host
+                              ),0)
+                          )
+                        """
 
   @ddl """
   CREATE TABLE harness_health_recovery_schedules (
@@ -157,9 +177,9 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
     result = DB.transaction(db, &retry_now_in_txn(&1, incident_id, now, :operator))
 
     case result do
-      {:ok, {:ok, cycle_id}} ->
+      {:ok, {status, cycle_id}} when status in [:ok, :already_running] ->
         RecoveryScheduler.refresh()
-        {:ok, cycle_id}
+        {status, cycle_id}
 
       {:ok, other} ->
         other
@@ -189,7 +209,8 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   end
 
   @doc false
-  def retry_now_in_txn(txn, incident_id, now, caller) when caller in [:operator, :coordinator] do
+  def retry_now_in_txn(txn, incident_id, now, caller)
+      when caller in [:operator, :coordinator, :account_outage] do
     case Snapshot.harness_health_hold(txn, incident_id) do
       %{
         "state" => "open",
@@ -205,25 +226,35 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
                "SELECT cycleId,status FROM harness_health_recovery_schedules WHERE holdId=?1",
                [incident_id]
              ) do
-          [[cycle_id, "pending"]] ->
+          [[cycle_id, status]] when status in ["pending", "due"] ->
+            if Tightbeam.AccountSelectionReads.recovery_storage?(txn) and
+                 (caller == :account_outage or
+                    (caller == :operator and
+                       Tightbeam.AccountSelectionReads.switching_enabled_in_txn?(txn, hold["harness"]) and
+                       Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold))) do
+              AccountSelection.request_fenced_route_probes_in_txn(
+                txn,
+                hold["harness"],
+                hold["host"],
+                now
+              )
+            end
+
             if caller == :operator do
               mark_operator_retry_in_txn(txn, incident_id, cycle_id, now)
             end
 
-            Txn.q(
-              txn,
-              "UPDATE harness_health_recovery_schedules SET dueAt=?2,updatedAt=?2 WHERE holdId=?1 AND cycleId=?3 AND status='pending'",
-              [incident_id, now, cycle_id]
-            )
+            if status == "pending" do
+              Txn.q(
+                txn,
+                "UPDATE harness_health_recovery_schedules SET dueAt=?2,updatedAt=?2 WHERE holdId=?1 AND cycleId=?3 AND status='pending'",
+                [incident_id, now, cycle_id]
+              )
 
-            {:ok, cycle_id}
-
-          [[cycle_id, "due"]] ->
-            if caller == :operator do
-              mark_operator_retry_in_txn(txn, incident_id, cycle_id, now)
+              {:ok, cycle_id}
+            else
+              {:already_running, cycle_id}
             end
-
-            {:already_running, cycle_id}
 
           _ ->
             {:error, "rate-limit recovery is not available for this incident"}
@@ -305,10 +336,27 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   end
 
   def next_due_at(db) do
-    case DB.query(
-           db,
-           "SELECT MIN(dueAt) FROM harness_health_recovery_schedules WHERE status='pending'"
-         ) do
+    sql =
+      if Tightbeam.AccountSelectionReads.recovery_storage?(db) do
+           """
+           SELECT MIN(schedule.dueAt)
+           FROM harness_health_recovery_schedules schedule
+           JOIN harness_health_incidents incident ON incident.id=schedule.holdId
+           WHERE schedule.status='pending' OR (schedule.status='due' AND (
+             EXISTS (#{@unchecked_accounts}) OR (
+               EXISTS (#{@requested_accounts}) AND NOT EXISTS (
+                 SELECT 1 FROM harness_health_recovery_checks check_row
+                 WHERE check_row.holdId=schedule.holdId AND check_row.cycleId=schedule.cycleId
+                   AND check_row.outcome='running'
+               )
+             )
+           ))
+           """
+      else
+        "SELECT MIN(dueAt) FROM harness_health_recovery_schedules WHERE status='pending'"
+      end
+
+    case DB.query(db, sql) do
       {:ok, [[nil]]} ->
         nil
 
@@ -320,6 +368,27 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
 
       {:error, error} ->
         raise error
+    end
+  end
+
+  def unchecked_requested_accounts_in_txn?(txn, hold_id, cycle_id) do
+    Tightbeam.AccountSelectionReads.recovery_storage?(txn) and
+      Txn.q(
+        txn,
+        """
+        SELECT 1 FROM harness_health_recovery_schedules schedule
+        JOIN harness_health_incidents incident ON incident.id=schedule.holdId
+        WHERE schedule.holdId=?1 AND schedule.cycleId=?2 AND schedule.status='due'
+          AND EXISTS (#{@unchecked_accounts})
+        """,
+        [hold_id, cycle_id]
+      ) == [[1]]
+  end
+
+  def probe_timeout_ms do
+    case policy() do
+      {:ok, settings, _digest} -> settings["timeout_ms"]
+      _ -> 30_000
     end
   end
 
@@ -376,6 +445,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
           case Snapshot.harness_health_hold(txn, hold_id) do
             %{"state" => "open"} = hold ->
               reconcile_hold_in_txn(txn, hold, source_event_id, now)
+              advance_account_probe_in_txn(txn, hold, now)
 
             _ ->
               :ok
@@ -388,6 +458,26 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
         :ok
     end
   end
+
+  defp advance_account_probe_in_txn(txn, %{"routesComplete" => true} = hold, now) do
+    if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
+      Txn.q(
+        txn,
+        """
+        UPDATE harness_health_recovery_schedules SET dueAt=MIN(dueAt,?2)
+        WHERE holdId=?1 AND status='pending' AND EXISTS (
+          SELECT 1 FROM account_recovery_due due JOIN provider_accounts account ON account.id=due.accountId
+          WHERE account.harness=?3 AND account.host=?4 AND account.enabled=1
+            AND account.loginState='signed_in'
+            AND (account.kind='subscription' OR (account.kind='api_key' AND account.slot='shared'))
+        )
+        """,
+        [hold["id"], now, hold["harness"], hold["host"]]
+      )
+    end
+  end
+
+  defp advance_account_probe_in_txn(_txn, _hold, _now), do: :ok
 
   @doc false
   def complete_cycle_in_txn(txn, hold_id, cycle_id, now) do
@@ -644,7 +734,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryScheduler do
   @moduledoc false
   use GenServer
 
-  alias Tightbeam.HarnessHealth.RecoverySchedule
+  alias Tightbeam.HarnessHealth.{FenceProbe, RecoverySchedule}
 
   def start_link(opts) do
     GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
@@ -664,6 +754,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryScheduler do
     task_sup = Keyword.get(opts, :task_sup)
     :ok = Tightbeam.HarnessHealth.RecoveryCheck.ensure_schema(db)
     :ok = Tightbeam.HarnessHealth.RecoveryCheck.recover_running(db)
+    :ok = FenceProbe.recover_running(db)
     :ok = RecoverySchedule.reconcile_open_holds(db)
     send(self(), :resume_due)
     {:ok, arm(%{db: db, base_dir: base_dir, task_sup: task_sup, timer: nil, token: nil})}
@@ -674,31 +765,37 @@ defmodule Tightbeam.HarnessHealth.RecoveryScheduler do
 
   @impl true
   def handle_info(:resume_due, state) do
-    resume_due(state)
+    resume_due(state, true)
     {:noreply, arm(state)}
   end
 
   @impl true
   def handle_info({:recovery_deadline, token}, %{token: token} = state) do
-    resume_due(state)
+    resume_due(state, false)
     {:noreply, arm(%{state | timer: nil, token: nil})}
   end
 
   def handle_info({:recovery_deadline, _stale_token}, state), do: {:noreply, state}
 
-  defp resume_due(%{base_dir: base_dir, task_sup: task_sup} = state)
+  defp resume_due(%{base_dir: base_dir, task_sup: task_sup} = state, boot?)
        when is_binary(base_dir) and not is_nil(task_sup) do
-    Tightbeam.HarnessHealth.RecoveryCheck.resume_due(state.db, base_dir, task_sup)
+    due_at = RecoverySchedule.next_due_at(state.db)
+
+    if boot? or (is_integer(due_at) and due_at <= System.system_time(:millisecond)) do
+      Tightbeam.HarnessHealth.RecoveryCheck.resume_due(state.db, base_dir, task_sup)
+    end
+
+    FenceProbe.start_due(state.db, base_dir, task_sup)
   end
 
-  defp resume_due(_state), do: :ok
+  defp resume_due(_state, _boot?), do: :ok
 
   defp arm(state) do
     if state.timer, do: Process.cancel_timer(state.timer)
     token = make_ref()
 
     timer =
-      case RecoverySchedule.next_due_at(state.db) do
+      case next_due_at(state) do
         nil ->
           nil
 
@@ -709,4 +806,13 @@ defmodule Tightbeam.HarnessHealth.RecoveryScheduler do
 
     %{state | timer: timer, token: if(timer, do: token, else: nil)}
   end
+
+  defp next_due_at(%{base_dir: base_dir, task_sup: task_sup, db: db})
+       when is_binary(base_dir) and not is_nil(task_sup) do
+    [RecoverySchedule.next_due_at(db), FenceProbe.next_due_at(db)]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.min(fn -> nil end)
+  end
+
+  defp next_due_at(state), do: RecoverySchedule.next_due_at(state.db)
 end

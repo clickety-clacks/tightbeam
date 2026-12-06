@@ -27,10 +27,10 @@ defmodule Tightbeam.WorkItemsTest do
     {:ok, _} =
       DB.query(
         db,
-        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 0, 1), ('other', 0, 1)"
+        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 0, 1), ('other', 0, 1)"
       )
 
-    holder = session(db, "holder", "flynn")
+    holder = session(db, "holder", "carla")
     other = session(db, "other-holder", "other")
     handlers = Gateway.handlers(%{db: db})
 
@@ -42,13 +42,89 @@ defmodule Tightbeam.WorkItemsTest do
     %{db: db, holder: holder, other: other, handlers: handlers}
   end
 
+  test "close reasons are atomic, immutable on retry and reset on reopen", ctx do
+    owner = {:user, "carla"}
+    item = create(ctx, owner, %{title: "Disposition reason"})
+
+    dispose = fn action, params ->
+      verb = "work-item-#{action}"
+
+      WorkItems.__handle__(
+        ctx.db,
+        verb,
+        call(verb, owner, Map.put(params, :work_item_id, item.id))
+      )
+    end
+
+    for reason <- ["", "failed", "Completed", 1, %{}] do
+      assert %{code: "invalid_close_reason"} = dispose.("close", %{reason: reason})
+    end
+
+    assert %{workItem: %{state: "closed", closeReason: "completed", rowVersion: version}} =
+             dispose.("close", %{reason: "completed"})
+
+    assert %{workItem: %{state: "closed", closeReason: "completed", rowVersion: ^version}} =
+             dispose.("close", %{reason: "canceled"})
+
+    assert %{workItems: [%{id: id, closeReason: "completed"}]} =
+             WorkItems.__handle__(ctx.db, "work-item-list", call("work-item-list", owner, %{}))
+
+    assert id == item.id
+    assert %{workItem: %{state: "open", closeReason: nil}} = dispose.("reopen", %{})
+
+    assert %{workItem: %{state: "closed", closeReason: "superseded"}} =
+             dispose.("close", %{reason: "superseded"})
+
+    assert %{workItem: %{state: "open", closeReason: nil}} = dispose.("reopen", %{})
+    assert %{workItem: %{state: "closed", closeReason: nil}} = dispose.("close", %{})
+
+    assert ["completed", nil, "superseded", nil, nil] ==
+             Enum.map(
+               Tightbeam.CausalEvents.for_job(ctx.db, item.id, []),
+               & &1.detail["closeReason"]
+             )
+  end
+
+  test "iceboxing and failure keep their separate reasons", ctx do
+    owner = {:user, "carla"}
+    item = create(ctx, owner, %{title: "Paused then failed"})
+
+    for {verb, state, reason} <- [
+          {"work-item-icebox", "iceboxed", "waiting on a decision"},
+          {"work-item-fail", "failed", "cannot proceed"}
+        ] do
+      assert %{workItem: %{state: ^state, failReason: ^reason, closeReason: nil}} =
+               WorkItems.__handle__(
+                 ctx.db,
+                 verb,
+                 call(verb, owner, %{work_item_id: item.id, reason: reason})
+               )
+    end
+  end
+
+  test "an older work item table upgrades without inferring outcomes", ctx do
+    owner = {:user, "carla"}
+    item = create(ctx, owner, %{title: "Previously closed"})
+    assert :ok = DB.execute(ctx.db, "ALTER TABLE work_items DROP COLUMN closeReason")
+    assert :ok = DB.execute(ctx.db, "UPDATE work_items SET state='closed'")
+    assert :ok = Tightbeam.Schema.ensure_all(ctx.db)
+    assert :ok = Tightbeam.Schema.ensure_all(ctx.db)
+
+    assert %{workItem: %{closeReason: nil, state: "closed"}} =
+             WorkItems.__handle__(
+               ctx.db,
+               "work-item-get",
+               call("work-item-get", owner, %{work_item_id: item.id})
+             )
+  end
+
   test "Firehose Gateway wake replay and cancel have one state notice", ctx do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     request =
-      call("wake", {:user, "flynn"}, %{
+      call("wake", {:user, "carla"}, %{
         prompt: "Synthetic wake",
         at: System.system_time(:millisecond) + 60_000,
         idempotency_key: "published-wake"
@@ -91,7 +167,7 @@ defmodule Tightbeam.WorkItemsTest do
   test "Firehose timer publication commits once and rolled-back handoff stays silent", ctx do
     alias Tightbeam.{Wakes, Firehose.Hub}
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
     parent = self()
     registry = :"registry_#{System.unique_integer([:positive])}"
     lane = :"lane_#{System.unique_integer([:positive])}"
@@ -113,7 +189,7 @@ defmodule Tightbeam.WorkItemsTest do
     wake =
       Wakes.schedule(ctx.db, %{
         session_key: ctx.holder.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Synthetic timer",
         due_at: System.system_time(:millisecond),
         sender_scheduled: true
@@ -163,7 +239,7 @@ defmodule Tightbeam.WorkItemsTest do
                     %{"class" => "session.updated", "payload" => session_payload}}
 
     assert session_payload["sessionKey"] == ctx.holder.session_key
-    assert session_payload["ownerUserId"] == "flynn"
+    assert session_payload["ownerUserId"] == "carla"
     assert session_payload["mechanicalStatus"] == "running"
     Hub.delivered(hub, self())
 
@@ -204,23 +280,26 @@ defmodule Tightbeam.WorkItemsTest do
   test "Firehose lifecycle publishes exact changed versions and observation-only noops", ctx do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: nil})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     Enum.each(["close", "fail"], fn terminal ->
-      item = create(ctx, {:user, "flynn"}, %{title: "Lifecycle item"})
+      item = create(ctx, {:user, "carla"}, %{title: "Lifecycle item"})
+
+      terminal_reason =
+        if terminal == "close", do: "completed", else: "explicit fixture disposition"
 
       Enum.reduce(
         [
           {"work-item-update", %{title: "Changed lifecycle"}, "work_item.updated"},
           {"work-item-icebox", %{reason: "paused for review"}, "work_item.iceboxed"},
           {"work-item-reopen", %{}, "work_item.reopened"},
-          {"work-item-#{terminal}", %{reason: "explicit fixture disposition"},
+          {"work-item-#{terminal}", %{reason: terminal_reason},
            "work_item.#{if terminal == "close", do: "closed", else: "failed"}"}
         ],
         item.rowVersion,
         fn {verb, params, class}, previous_version ->
           request =
-            call(verb, {:user, "flynn"}, Map.put(params, :work_item_id, item.id))
+            call(verb, {:user, "carla"}, Map.put(params, :work_item_id, item.id))
             |> Map.put(:firehose_hub, hub)
 
           assert {:ok, result} = Dispatch.dispatch(ctx.db, ctx.handlers, request)
@@ -230,6 +309,7 @@ defmodule Tightbeam.WorkItemsTest do
           Hub.delivered(hub, self())
           assert payload["id"] == item.id
           assert payload["rowVersion"] > previous_version
+          assert payload["closeReason"] == if(verb == "work-item-close", do: "completed")
 
           assert {:ok, [[version]]} =
                    DB.query(
@@ -271,10 +351,10 @@ defmodule Tightbeam.WorkItemsTest do
   test "Firehose Gateway routing creation publishes committed wake once", ctx do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     call =
-      create_call({:user, "flynn"}, %{
+      create_call({:user, "carla"}, %{
         title: "Gateway routed item",
         idempotency_key: "gateway-route"
       })
@@ -313,11 +393,11 @@ defmodule Tightbeam.WorkItemsTest do
   test "Firehose work-item creation commits routing once and replay is observation only", ctx do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: nil})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
     parent = self()
 
     call =
-      create_call({:user, "flynn"}, %{title: "Published item", idempotency_key: "firehose-item"})
+      create_call({:user, "carla"}, %{title: "Published item", idempotency_key: "firehose-item"})
       |> Map.merge(%{
         firehose_in_txn: true,
         firehose_hub: hub,
@@ -359,8 +439,8 @@ defmodule Tightbeam.WorkItemsTest do
 
   test "turn-end recognition rearms a delivered routing bracket after its callback is missed",
        ctx do
-    _main = ensure_main_session(ctx.db, "flynn")
-    item = create(ctx, {:user, "flynn"}, %{title: "Recover delivered routing bracket"})
+    _main = ensure_main_session(ctx.db, "carla")
+    item = create(ctx, {:user, "carla"}, %{title: "Recover delivered routing bracket"})
 
     assert {:ok, [[wake_id]]} =
              DB.query(ctx.db, "SELECT routingWakeId FROM work_items WHERE id=?1", [item.id])
@@ -412,10 +492,10 @@ defmodule Tightbeam.WorkItemsTest do
   test "Firehose work-item routing callback failure rolls back rows and notices", ctx do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: nil})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     call =
-      create_call({:user, "flynn"}, %{title: "Rolled back item", idempotency_key: "failed-item"})
+      create_call({:user, "carla"}, %{title: "Rolled back item", idempotency_key: "failed-item"})
       |> Map.merge(%{
         firehose_in_txn: true,
         firehose_hub: hub,
@@ -449,18 +529,18 @@ defmodule Tightbeam.WorkItemsTest do
       "INSERT INTO work_items (id, title, specRefName, specRefSha256, ownerUserId, state, createdByUser, createdBySession, createdAt) VALUES "
 
     for values <- [
-          "('wi_name','x','spec',NULL,'flynn','open','flynn',NULL,1)",
-          "('wi_sha','x',NULL,'#{@sha}','flynn','open','flynn',NULL,1)",
-          "('wi_blank','   ',NULL,NULL,'flynn','open','flynn',NULL,1)",
-          "('wi_upper','x','spec','#{String.upcase(@sha)}','flynn','open','flynn',NULL,1)",
-          "('wi_state','x',NULL,NULL,'flynn','bogus','flynn',NULL,1)"
+          "('wi_name','x','spec',NULL,'carla','open','carla',NULL,1)",
+          "('wi_sha','x',NULL,'#{@sha}','carla','open','carla',NULL,1)",
+          "('wi_blank','   ',NULL,NULL,'carla','open','carla',NULL,1)",
+          "('wi_upper','x','spec','#{String.upcase(@sha)}','carla','open','carla',NULL,1)",
+          "('wi_state','x',NULL,NULL,'carla','bogus','carla',NULL,1)"
         ] do
       assert {:error, %DB.Error{message: message}} = DB.query(db, base <> values)
       assert message =~ "CHECK constraint"
     end
 
     assert {:ok, []} =
-             DB.query(db, base <> "('wi_none','x',NULL,NULL,'flynn','open',NULL,NULL,1)")
+             DB.query(db, base <> "('wi_none','x',NULL,NULL,'carla','open',NULL,NULL,1)")
 
     assert {:ok, [[nil, nil]]} =
              DB.query(
@@ -472,10 +552,20 @@ defmodule Tightbeam.WorkItemsTest do
     assert {:error, %DB.Error{message: null_message}} =
              DB.query(
                db,
-               "INSERT INTO work_items (id, title, ownerUserId, createdByUser, createdAt) VALUES ('wi_noowner','x',NULL,'flynn',1)"
+               "INSERT INTO work_items (id, title, ownerUserId, createdByUser, createdAt) VALUES ('wi_noowner','x',NULL,'carla',1)"
              )
 
     assert null_message =~ "NOT NULL constraint failed: work_items.ownerUserId"
+
+    for {state, reason} <- [{"open", "completed"}, {"closed", "failed"}] do
+      assert {:error, %DB.Error{message: message}} =
+               DB.query(db, "UPDATE work_items SET state=?1,closeReason=?2 WHERE id='wi_none'", [
+                 state,
+                 reason
+               ])
+
+      assert message =~ "CHECK constraint"
+    end
 
     assert {:ok, columns} = DB.query(db, "PRAGMA table_info(work_items)")
 
@@ -495,7 +585,8 @@ defmodule Tightbeam.WorkItemsTest do
              "createdInTurnSeq",
              "createdContextKnown",
              "createdAt",
-             "deliveryOwnerSessionKey"
+             "deliveryOwnerSessionKey",
+             "closeReason"
            ]
 
     assert {:ok, assignment_columns} = DB.query(db, "PRAGMA table_info(assignments)")
@@ -535,7 +626,7 @@ defmodule Tightbeam.WorkItemsTest do
     assert %{code: "principal_required"} = create(ctx, nil, %{title: "x"})
 
     for title <- [nil, " ", String.duplicate("x", 2001)] do
-      assert %{code: "invalid_title"} = create(ctx, {:user, "flynn"}, %{title: title})
+      assert %{code: "invalid_title"} = create(ctx, {:user, "carla"}, %{title: title})
     end
 
     for params <- [
@@ -547,19 +638,19 @@ defmodule Tightbeam.WorkItemsTest do
           %{title: "x", spec_ref_name: "spec", spec_ref_sha256: "abc"},
           %{title: "x", spec_ref_name: "spec", spec_ref_sha256: String.duplicate("g", 64)}
         ] do
-      assert %{code: "invalid_spec_ref"} = create(ctx, {:user, "flynn"}, params)
+      assert %{code: "invalid_spec_ref"} = create(ctx, {:user, "carla"}, params)
     end
 
-    user = create(ctx, {:user, "flynn"}, %{title: "User item"})
+    user = create(ctx, {:user, "carla"}, %{title: "User item"})
     assert String.starts_with?(user.id, "wi_")
-    assert user.createdByUser == "flynn"
+    assert user.createdByUser == "carla"
     assert user.createdBySession == nil
     assert user.specRefName == nil
     assert user.specRefSha256 == nil
     refute user.isBug
 
     assert %{code: "invalid_is_bug"} =
-             create(ctx, {:user, "flynn"}, %{title: "Invalid bug", is_bug: "yes"})
+             create(ctx, {:user, "carla"}, %{title: "Invalid bug", is_bug: "yes"})
 
     session =
       create(ctx, {:session, "holder"}, %{
@@ -577,21 +668,21 @@ defmodule Tightbeam.WorkItemsTest do
 
     assert user.priority == 4
 
-    explicit = create(ctx, {:user, "flynn"}, %{title: "Urgent", priority: 7})
+    explicit = create(ctx, {:user, "carla"}, %{title: "Urgent", priority: 7})
     assert explicit.priority == 7
 
     for invalid <- [-1, 9, "4"] do
       assert %{code: "invalid_priority"} =
-               create(ctx, {:user, "flynn"}, %{title: "Invalid priority", priority: invalid})
+               create(ctx, {:user, "carla"}, %{title: "Invalid priority", priority: invalid})
     end
   end
 
-  test "handoff creates or binds an item and delivers its brief without opening an assignment",
+  test "handoff opens one coordination card for the delivery owner and delivers its brief",
        ctx do
     alias Tightbeam.Firehose.Hub
 
     hub = start_supervised!({Hub, name: nil})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     on_exit(fn -> Hub.unregister(hub, self()) end)
 
@@ -602,7 +693,7 @@ defmodule Tightbeam.WorkItemsTest do
              Dispatch.dispatch(
                ctx.db,
                ctx.handlers,
-               handoff_call({:user, "flynn"}, %{
+               handoff_call({:user, "carla"}, %{
                  title: "New handoff",
                  delivery_owner_session_key: owner,
                  brief: new_brief
@@ -613,29 +704,20 @@ defmodule Tightbeam.WorkItemsTest do
     assert new_item.deliveryOwnerSessionKey == owner
     assert new_item.title == "New handoff"
 
-    assert {:ok, [[new_routing, "pending"]]} =
-             DB.query(
-               ctx.db,
-               "SELECT wi.routingWakeId,w.state FROM work_items wi JOIN wakes w ON w.wakeId=wi.routingWakeId WHERE wi.id=?1",
-               [new_item.id]
-             )
-
-    assert is_binary(new_routing)
-
     created_notice =
       drain_firehose_notices(hub)
       |> Enum.find(&(&1["class"] == "work_item.created"))
 
     assert created_notice
     assert created_notice["payload"]["id"] == new_item.id
-    assert created_notice["payload"]["holders"] == []
-    assert created_notice["payload"]["started"] == false
+    assert created_notice["payload"]["holders"] == [owner]
+    assert created_notice["payload"]["started"] == true
     assert created_notice["payload"]["attestCounts"] == %{}
     assert created_notice["payload"]["verdictCounts"] == %{}
     assert created_notice["payload"]["effectiveCommitRefs"] == []
     assert created_notice["payload"]["landings"] == []
 
-    new_detail = get(ctx, {:user, "flynn"}, new_item.id).workItem
+    new_detail = get(ctx, {:user, "carla"}, new_item.id).workItem
     assert created_notice["payload"]["rowVersion"] == new_detail.rowVersion
     assert created_notice["payload"]["landings"] == new_detail.landings
 
@@ -648,10 +730,7 @@ defmodule Tightbeam.WorkItemsTest do
 
     assert new_prompt =~ new_brief
 
-    existing = create(ctx, {:user, "flynn"}, %{title: "Existing handoff"})
-
-    assert {:ok, [[existing_routing]]} =
-             DB.query(ctx.db, "SELECT routingWakeId FROM work_items WHERE id=?1", [existing.id])
+    existing = create(ctx, {:user, "carla"}, %{title: "Existing handoff"})
 
     existing_brief = "Take ownership of the existing item."
 
@@ -659,7 +738,7 @@ defmodule Tightbeam.WorkItemsTest do
              Dispatch.dispatch(
                ctx.db,
                ctx.handlers,
-               handoff_call({:user, "flynn"}, %{
+               handoff_call({:user, "carla"}, %{
                  work_item_id: existing.id,
                  delivery_owner_session_key: owner,
                  brief: existing_brief
@@ -671,27 +750,20 @@ defmodule Tightbeam.WorkItemsTest do
     assert existing_item.title == existing.title
     assert existing_item.deliveryOwnerSessionKey == owner
 
-    assert {:ok, [[^existing_routing, "pending"]]} =
-             DB.query(
-               ctx.db,
-               "SELECT wi.routingWakeId,w.state FROM work_items wi JOIN wakes w ON w.wakeId=wi.routingWakeId WHERE wi.id=?1",
-               [existing.id]
-             )
-
     updated_notice =
       drain_firehose_notices(hub)
       |> Enum.find(&(&1["class"] == "work_item.updated"))
 
     assert updated_notice
     assert updated_notice["payload"]["id"] == existing.id
-    assert updated_notice["payload"]["holders"] == []
-    assert updated_notice["payload"]["started"] == false
+    assert updated_notice["payload"]["holders"] == [owner]
+    assert updated_notice["payload"]["started"] == true
     assert updated_notice["payload"]["attestCounts"] == %{}
     assert updated_notice["payload"]["verdictCounts"] == %{}
     assert updated_notice["payload"]["effectiveCommitRefs"] == []
     assert updated_notice["payload"]["landings"] == []
 
-    existing_detail = get(ctx, {:user, "flynn"}, existing.id).workItem
+    existing_detail = get(ctx, {:user, "carla"}, existing.id).workItem
     assert updated_notice["payload"]["rowVersion"] == existing_detail.rowVersion
     assert updated_notice["payload"]["landings"] == existing_detail.landings
 
@@ -704,12 +776,87 @@ defmodule Tightbeam.WorkItemsTest do
 
     assert existing_prompt =~ existing_brief
 
-    assert {:ok, [[0]]} =
-             DB.query(
+    assert %{created: false, wakeScheduled: true} =
+             WorkItems.__handle__(
                ctx.db,
-               "SELECT COUNT(*) FROM assignments WHERE workItemId IN (?1, ?2)",
-               [new_item.id, existing.id]
+               "work-item-handoff",
+               handoff_call({:user, "carla"}, %{
+                 work_item_id: existing.id,
+                 delivery_owner_session_key: owner,
+                 brief: existing_brief
+               })
              )
+
+    for item <- [new_item, existing_item] do
+      assert {:ok, [[card_id, ^owner, "carla", "coordination"]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT a.id,a.holderKey,a.openedByUser,e.effectKind
+                 FROM assignments a JOIN assignment_effects e ON e.assignmentId=a.id
+                 WHERE a.workItemId=?1 AND a.state='open'
+                 """,
+                 [item.id]
+               )
+
+      assert {:ok, [[count]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT COUNT(*) FROM wakes WHERE work_item_id=?1 AND assignmentId=?2 AND prompt LIKE 'Delivery-owner handoff for work item %'",
+                 [item.id, card_id]
+               )
+
+      assert count >= 1
+    end
+  end
+
+  test "handoff validates a named card and skips cards for parked or closed work", ctx do
+    principal = {:user, "carla"}
+    owner = ctx.other.session_key
+    item = create(ctx, principal, %{title: "Use a named card"})
+    wrong = assign(ctx, ctx.holder.session_key, "Former holder", item.id)
+    right = assign(ctx, owner, "Existing work", item.id)
+    params = %{work_item_id: item.id, delivery_owner_session_key: owner, brief: "Take custody."}
+
+    assert %{code: "handoff_assignment_required"} =
+             WorkItems.__handle__(
+               ctx.db,
+               "work-item-handoff",
+               handoff_call(principal, Map.put(params, :assignment_id, wrong.id))
+             )
+
+    assert get(ctx, principal, item.id).workItem.deliveryOwnerSessionKey == nil
+
+    assert %{workItem: %{deliveryOwnerSessionKey: ^owner}} =
+             WorkItems.__handle__(
+               ctx.db,
+               "work-item-handoff",
+               handoff_call(principal, Map.put(params, :assignment_id, right.id))
+             )
+
+    assert {:ok, [[2]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+
+    for {verb, reason} <- [{"work-item-close", "canceled"}, {"work-item-icebox", "Parked"}] do
+      item = create(ctx, principal, %{title: "Park work"})
+
+      assert %{ok: true} =
+               WorkItems.__handle__(
+                 ctx.db,
+                 verb,
+                 call(verb, principal, %{work_item_id: item.id, reason: reason})
+               )
+
+      assert %{workItem: %{deliveryOwnerSessionKey: ^owner}} =
+               WorkItems.__handle__(
+                 ctx.db,
+                 "work-item-handoff",
+                 handoff_call(principal, %{params | work_item_id: item.id})
+               )
+
+      assert {:ok, [[0]]} =
+               DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [item.id])
+    end
   end
 
   test "handoff input refusals say which selector or field to correct", ctx do
@@ -719,7 +866,7 @@ defmodule Tightbeam.WorkItemsTest do
              WorkItems.__handle__(
                ctx.db,
                "work-item-handoff",
-               handoff_call({:user, "flynn"}, %{
+               handoff_call({:user, "carla"}, %{
                  delivery_owner_session_key: owner,
                  brief: "A complete brief."
                })
@@ -731,7 +878,7 @@ defmodule Tightbeam.WorkItemsTest do
              WorkItems.__handle__(
                ctx.db,
                "work-item-handoff",
-               handoff_call({:user, "flynn"}, %{
+               handoff_call({:user, "carla"}, %{
                  work_item_id: "  ",
                  delivery_owner_session_key: owner,
                  brief: "A complete brief."
@@ -744,7 +891,7 @@ defmodule Tightbeam.WorkItemsTest do
              WorkItems.__handle__(
                ctx.db,
                "work-item-handoff",
-               handoff_call({:user, "flynn"}, %{
+               handoff_call({:user, "carla"}, %{
                  title: "New item",
                  delivery_owner_session_key: owner,
                  brief: "   "
@@ -758,7 +905,7 @@ defmodule Tightbeam.WorkItemsTest do
 
   test "handoff refusals identify invalid owner input and required authority", ctx do
     invalid_owner =
-      handoff_call({:user, "flynn"}, %{
+      handoff_call({:user, "carla"}, %{
         title: "Invalid handoff",
         delivery_owner_session_key: "missing-office",
         brief: "A complete brief."
@@ -791,7 +938,7 @@ defmodule Tightbeam.WorkItemsTest do
     work_item_id = "wi_missing_handoff"
 
     request =
-      handoff_call({:user, "flynn"}, %{
+      handoff_call({:user, "carla"}, %{
         work_item_id: work_item_id,
         delivery_owner_session_key: ctx.holder.session_key,
         brief: "A complete brief."
@@ -805,10 +952,10 @@ defmodule Tightbeam.WorkItemsTest do
   end
 
   test "handoff wake failure rolls back both new and existing item state", ctx do
-    existing = create(ctx, {:user, "flynn"}, %{title: "Atomic existing handoff"})
+    existing = create(ctx, {:user, "carla"}, %{title: "Atomic existing handoff"})
 
     assert %{deliveryOwnerSessionKey: "holder"} =
-             update(ctx, {:user, "flynn"}, existing.id, %{
+             update(ctx, {:user, "carla"}, existing.id, %{
                delivery_owner_session_key: "holder"
              })
 
@@ -833,7 +980,7 @@ defmodule Tightbeam.WorkItemsTest do
              Dispatch.dispatch(
                ctx.db,
                ctx.handlers,
-               handoff_call({:user, "flynn"}, %{
+               handoff_call({:user, "carla"}, %{
                  title: "Rolled-back new handoff",
                  delivery_owner_session_key: ctx.other.session_key,
                  brief: "This handoff must leave no card or wake."
@@ -850,7 +997,7 @@ defmodule Tightbeam.WorkItemsTest do
              Dispatch.dispatch(
                ctx.db,
                ctx.handlers,
-               handoff_call({:user, "flynn"}, %{
+               handoff_call({:user, "carla"}, %{
                  work_item_id: existing.id,
                  delivery_owner_session_key: ctx.other.session_key,
                  brief: "This handoff must preserve the former owner."
@@ -865,6 +1012,11 @@ defmodule Tightbeam.WorkItemsTest do
              )
 
     assert {:ok, [[^wakes_before]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM wakes")
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM assignments WHERE workItemId=?1", [
+               existing.id
+             ])
   end
 
   test "Proof 1: an item created during a running turn carries that seq with known = 1; created with no running turn carries NULL with known = 1",
@@ -910,30 +1062,30 @@ defmodule Tightbeam.WorkItemsTest do
   test "update implements the complete PATCH matrix", ctx do
     assert %{code: "unknown_work_item"} = update(ctx, {:process, "cron"}, "missing", %{})
     assert %{code: "principal_required"} = update(ctx, nil, "missing", %{})
-    assert %{code: "unknown_work_item"} = update(ctx, {:user, "flynn"}, "missing", %{})
+    assert %{code: "unknown_work_item"} = update(ctx, {:user, "carla"}, "missing", %{})
 
-    unpinned = create(ctx, {:user, "flynn"}, %{title: "Original"})
-    assert %{code: "invalid_title"} = update(ctx, {:user, "flynn"}, unpinned.id, %{title: " "})
-
-    assert %{code: "invalid_spec_ref"} =
-             update(ctx, {:user, "flynn"}, unpinned.id, %{spec_ref_name: "spec.md"})
+    unpinned = create(ctx, {:user, "carla"}, %{title: "Original"})
+    assert %{code: "invalid_title"} = update(ctx, {:user, "carla"}, unpinned.id, %{title: " "})
 
     assert %{code: "invalid_spec_ref"} =
-             update(ctx, {:user, "flynn"}, unpinned.id, %{spec_ref_sha256: @sha})
+             update(ctx, {:user, "carla"}, unpinned.id, %{spec_ref_name: "spec.md"})
 
-    noop = update(ctx, {:user, "flynn"}, unpinned.id, %{})
+    assert %{code: "invalid_spec_ref"} =
+             update(ctx, {:user, "carla"}, unpinned.id, %{spec_ref_sha256: @sha})
+
+    noop = update(ctx, {:user, "carla"}, unpinned.id, %{})
     assert noop == unpinned
-    assert update(ctx, {:user, "flynn"}, unpinned.id, %{}) == noop
+    assert update(ctx, {:user, "carla"}, unpinned.id, %{}) == noop
 
     assert %{code: "invalid_is_bug"} =
-             update(ctx, {:user, "flynn"}, unpinned.id, %{is_bug: nil})
+             update(ctx, {:user, "carla"}, unpinned.id, %{is_bug: nil})
 
-    bug = update(ctx, {:user, "flynn"}, unpinned.id, %{is_bug: true})
+    bug = update(ctx, {:user, "carla"}, unpinned.id, %{is_bug: true})
     assert bug.isBug
-    refute update(ctx, {:user, "flynn"}, unpinned.id, %{is_bug: false}).isBug
+    refute update(ctx, {:user, "carla"}, unpinned.id, %{is_bug: false}).isBug
 
     pinned =
-      update(ctx, {:user, "flynn"}, unpinned.id, %{
+      update(ctx, {:user, "carla"}, unpinned.id, %{
         spec_ref_name: "spec.md",
         spec_ref_sha256: @sha
       })
@@ -942,27 +1094,27 @@ defmodule Tightbeam.WorkItemsTest do
     assert pinned.specRefName == "spec.md"
     assert pinned.specRefSha256 == @sha
 
-    repinned = update(ctx, {:user, "flynn"}, pinned.id, %{spec_ref_sha256: @sha2})
+    repinned = update(ctx, {:user, "carla"}, pinned.id, %{spec_ref_sha256: @sha2})
     assert repinned.specRefName == "spec.md"
     assert repinned.specRefSha256 == @sha2
 
-    titled = update(ctx, {:user, "flynn"}, pinned.id, %{title: "Retitled"})
+    titled = update(ctx, {:user, "carla"}, pinned.id, %{title: "Retitled"})
     assert titled.title == "Retitled"
     assert titled.specRefName == "spec.md"
     assert titled.specRefSha256 == @sha2
-    assert update(ctx, {:user, "flynn"}, pinned.id, %{title: "Retitled"}) == titled
+    assert update(ctx, {:user, "carla"}, pinned.id, %{title: "Retitled"}) == titled
 
-    reprioritized = update(ctx, {:user, "flynn"}, pinned.id, %{priority: 6})
+    reprioritized = update(ctx, {:user, "carla"}, pinned.id, %{priority: 6})
     assert reprioritized.priority == 6
 
     inherited = assign(ctx, "holder", "priority inheritance", pinned.id)
     assert inherited.priority == 6
 
     assert %{code: "invalid_priority"} =
-             update(ctx, {:user, "flynn"}, pinned.id, %{priority: 10})
+             update(ctx, {:user, "carla"}, pinned.id, %{priority: 10})
 
     combined =
-      update(ctx, {:user, "flynn"}, pinned.id, %{
+      update(ctx, {:user, "carla"}, pinned.id, %{
         title: "Combined",
         spec_ref_name: "combined.md",
         spec_ref_sha256: @sha,
@@ -975,12 +1127,12 @@ defmodule Tightbeam.WorkItemsTest do
     assert combined.priority == 3
 
     assert %{code: "invalid_spec_ref"} =
-             update(ctx, {:user, "flynn"}, pinned.id, %{
+             update(ctx, {:user, "carla"}, pinned.id, %{
                spec_ref_name: nil,
                spec_ref_sha256: @sha
              })
 
-    cleared = update(ctx, {:user, "flynn"}, pinned.id, %{spec_ref_name: nil})
+    cleared = update(ctx, {:user, "carla"}, pinned.id, %{spec_ref_name: nil})
     assert cleared.specRefName == nil
     assert cleared.specRefSha256 == nil
 
@@ -988,7 +1140,7 @@ defmodule Tightbeam.WorkItemsTest do
     # fires on a real metadata change and is silent on a no-op. observability-v1
     # OWNS this doorbell; work-item-v1 §Mutability flags the card-refresh need.
     change_call =
-      update_call({:user, "flynn"}, pinned.id, %{title: "Retitled again"})
+      update_call({:user, "carla"}, pinned.id, %{title: "Retitled again"})
       |> Map.put(:on_work_item_change, fn _, _ -> send(self(), :work_item_change) end)
 
     assert WorkItems.__handle__(ctx.db, "work-item-update", change_call).title ==
@@ -997,7 +1149,7 @@ defmodule Tightbeam.WorkItemsTest do
     assert_received :work_item_change
 
     noop_call =
-      update_call({:user, "flynn"}, pinned.id, %{title: "Retitled again"})
+      update_call({:user, "carla"}, pinned.id, %{title: "Retitled again"})
       |> Map.put(:on_work_item_change, fn _, _ -> send(self(), :work_item_change) end)
 
     assert WorkItems.__handle__(ctx.db, "work-item-update", noop_call).title ==
@@ -1008,7 +1160,7 @@ defmodule Tightbeam.WorkItemsTest do
 
   test "gateway serializes concurrent full re-pins without a torn governing-spec pair", ctx do
     item =
-      create(ctx, {:user, "flynn"}, %{
+      create(ctx, {:user, "carla"}, %{
         title: "Concurrent current-spec pin",
         spec_ref_name: "initial.md",
         spec_ref_sha256: @sha
@@ -1024,7 +1176,7 @@ defmodule Tightbeam.WorkItemsTest do
           receive do
             :apply_update ->
               ctx.handlers["work-item-update"].(
-                update_call({:user, "flynn"}, item.id, %{
+                update_call({:user, "carla"}, item.id, %{
                   spec_ref_name: name,
                   spec_ref_sha256: sha
                 })
@@ -1046,25 +1198,25 @@ defmodule Tightbeam.WorkItemsTest do
     returned = MapSet.new(results, &{&1.specRefName, &1.specRefSha256})
     assert returned == expected
 
-    current = get(ctx, {:user, "flynn"}, item.id).workItem
+    current = get(ctx, {:user, "carla"}, item.id).workItem
     assert MapSet.member?(expected, {current.specRefName, current.specRefSha256})
   end
 
   test "body sidecar preserves exact text, spec reference, attribution, and empty versus absent",
        ctx do
-    legacy = create(ctx, {:user, "flynn"}, %{title: "Legacy"})
+    legacy = create(ctx, {:user, "carla"}, %{title: "Legacy"})
 
     pinned =
-      create(ctx, {:user, "flynn"}, %{
+      create(ctx, {:user, "carla"}, %{
         title: "Body",
         spec_ref_name: "spec.md",
         spec_ref_sha256: @sha
       })
 
-    assert get(ctx, {:user, "flynn"}, legacy.id).workItem.body == nil
+    assert get(ctx, {:user, "carla"}, legacy.id).workItem.body == nil
 
     assert %{body: nil, bodyUpdatedByUser: nil, bodyUpdatedBySession: nil, bodyUpdatedAt: nil} =
-             get(ctx, {:user, "flynn"}, legacy.id).workItem
+             get(ctx, {:user, "carla"}, legacy.id).workItem
 
     text = "  Scope\n✓ \"ship\"\n"
 
@@ -1079,48 +1231,48 @@ defmodule Tightbeam.WorkItemsTest do
     assert updated.specRefSha256 == @sha
 
     max_body = String.duplicate("x", 65_536)
-    max_result = update(ctx, {:user, "flynn"}, pinned.id, %{body: max_body})
+    max_result = update(ctx, {:user, "carla"}, pinned.id, %{body: max_body})
     assert max_result.bodyUpdate.byteLength == 65_536
-    assert get(ctx, {:user, "flynn"}, pinned.id).workItem.body == max_body
+    assert get(ctx, {:user, "carla"}, pinned.id).workItem.body == max_body
 
     assert %{code: "invalid_body"} =
-             update(ctx, {:user, "flynn"}, pinned.id, %{body: String.duplicate("y", 65_537)})
+             update(ctx, {:user, "carla"}, pinned.id, %{body: String.duplicate("y", 65_537)})
 
-    assert get(ctx, {:user, "flynn"}, pinned.id).workItem.body == max_body
+    assert get(ctx, {:user, "carla"}, pinned.id).workItem.body == max_body
 
     assert %{code: "invalid_body"} =
-             update(ctx, {:user, "flynn"}, pinned.id, %{body: <<255>>})
+             update(ctx, {:user, "carla"}, pinned.id, %{body: <<255>>})
 
-    reapplied = update(ctx, {:user, "flynn"}, pinned.id, %{body: text})
-    detail = get(ctx, {:user, "flynn"}, pinned.id).workItem
+    reapplied = update(ctx, {:user, "carla"}, pinned.id, %{body: text})
+    detail = get(ctx, {:user, "carla"}, pinned.id).workItem
     assert detail.body == text
     assert detail.specRefName == "spec.md"
     assert detail.specRefSha256 == @sha
 
-    assert %{workItems: listed} = list(ctx, {:user, "flynn"})
+    assert %{workItems: listed} = list(ctx, {:user, "carla"})
     refute Enum.any?(listed, &Map.has_key?(&1, :body))
 
-    same = update(ctx, {:user, "flynn"}, pinned.id, %{body: text})
+    same = update(ctx, {:user, "carla"}, pinned.id, %{body: text})
     assert same.bodyUpdate.changed == false
     assert same.bodyUpdate.updatedAt == reapplied.bodyUpdate.updatedAt
 
-    empty = update(ctx, {:user, "flynn"}, pinned.id, %{body: ""})
+    empty = update(ctx, {:user, "carla"}, pinned.id, %{body: ""})
     assert empty.bodyUpdate.state == "present"
-    assert get(ctx, {:user, "flynn"}, pinned.id).workItem.body == ""
-    cleared = update(ctx, {:user, "flynn"}, pinned.id, %{clear_body: true})
+    assert get(ctx, {:user, "carla"}, pinned.id).workItem.body == ""
+    cleared = update(ctx, {:user, "carla"}, pinned.id, %{clear_body: true})
     assert cleared.bodyUpdate.state == "absent"
-    assert cleared.bodyUpdate.updatedByUser == "flynn"
-    assert get(ctx, {:user, "flynn"}, pinned.id).workItem.body == nil
+    assert cleared.bodyUpdate.updatedByUser == "carla"
+    assert get(ctx, {:user, "carla"}, pinned.id).workItem.body == nil
     assert cleared.workItem.specRefName == "spec.md"
     assert cleared.workItem.specRefSha256 == @sha
   end
 
   test "body updates leave every work-item lifecycle state and disposition reason unchanged",
        ctx do
-    open = create(ctx, {:user, "flynn"}, %{title: "Open body"})
-    iceboxed = create(ctx, {:user, "flynn"}, %{title: "Iceboxed body"})
-    closed = create(ctx, {:user, "flynn"}, %{title: "Closed body"})
-    failed = create(ctx, {:user, "flynn"}, %{title: "Failed body"})
+    open = create(ctx, {:user, "carla"}, %{title: "Open body"})
+    iceboxed = create(ctx, {:user, "carla"}, %{title: "Iceboxed body"})
+    closed = create(ctx, {:user, "carla"}, %{title: "Closed body"})
+    failed = create(ctx, {:user, "carla"}, %{title: "Failed body"})
 
     assert %{ok: true} =
              WorkItems.__handle__(
@@ -1136,14 +1288,14 @@ defmodule Tightbeam.WorkItemsTest do
              WorkItems.__handle__(
                ctx.db,
                "work-item-close",
-               call("work-item-close", {:user, "flynn"}, %{work_item_id: closed.id})
+               call("work-item-close", {:user, "carla"}, %{work_item_id: closed.id})
              )
 
     assert %{ok: true} =
              WorkItems.__handle__(
                ctx.db,
                "work-item-fail",
-               call("work-item-fail", {:user, "flynn"}, %{
+               call("work-item-fail", {:user, "carla"}, %{
                  work_item_id: failed.id,
                  reason: "body lifecycle fixture"
                })
@@ -1155,12 +1307,12 @@ defmodule Tightbeam.WorkItemsTest do
           {closed, "closed", nil},
           {failed, "failed", "body lifecycle fixture"}
         ] do
-      before = get(ctx, {:user, "flynn"}, item.id).workItem
+      before = get(ctx, {:user, "carla"}, item.id).workItem
       assert before.state == state
       assert before.failReason == fail_reason
 
       assert %{workItem: updated, bodyUpdate: %{state: "present"}} =
-               update(ctx, {:user, "flynn"}, item.id, %{body: "body for #{state}"})
+               update(ctx, {:user, "carla"}, item.id, %{body: "body for #{state}"})
 
       assert updated.state == state
       assert updated.failReason == fail_reason
@@ -1169,7 +1321,7 @@ defmodule Tightbeam.WorkItemsTest do
 
   test "raw metadata patches preserve the flat response and an existing body", ctx do
     item =
-      create(ctx, {:user, "flynn"}, %{
+      create(ctx, {:user, "carla"}, %{
         title: "Metadata with body",
         spec_ref_name: "before.md",
         spec_ref_sha256: @sha
@@ -1177,10 +1329,10 @@ defmodule Tightbeam.WorkItemsTest do
 
     body = "body-stays-byte-exact-✓"
     _ = update(ctx, {:session, ctx.holder.session_key}, item.id, %{body: body})
-    before = get(ctx, {:user, "flynn"}, item.id).workItem
+    before = get(ctx, {:user, "carla"}, item.id).workItem
 
     metadata_result =
-      update(ctx, {:user, "flynn"}, item.id, %{
+      update(ctx, {:user, "carla"}, item.id, %{
         title: "Updated metadata",
         is_bug: true,
         spec_ref_name: "after.md",
@@ -1191,7 +1343,7 @@ defmodule Tightbeam.WorkItemsTest do
     assert Enum.sort(Map.keys(metadata_result)) == Enum.sort(Map.keys(item))
     refute Map.has_key?(metadata_result, :body)
 
-    after_update = get(ctx, {:user, "flynn"}, item.id).workItem
+    after_update = get(ctx, {:user, "carla"}, item.id).workItem
     assert after_update.body == body
     assert after_update.bodyUpdatedBySession == ctx.holder.session_key
     assert after_update.bodyUpdatedByUser == nil
@@ -1204,11 +1356,11 @@ defmodule Tightbeam.WorkItemsTest do
   end
 
   test "body changes ring the metadata doorbell once and no-op body writes stay silent", ctx do
-    item = create(ctx, {:user, "flynn"}, %{title: "Doorbell"})
+    item = create(ctx, {:user, "carla"}, %{title: "Doorbell"})
     notify = fn _, _ -> send(self(), :body_change) end
 
     changed =
-      update_call({:user, "flynn"}, item.id, %{body: "body"})
+      update_call({:user, "carla"}, item.id, %{body: "body"})
       |> Map.put(:on_work_item_change, notify)
 
     assert %{bodyUpdate: %{changed: true}} =
@@ -1217,7 +1369,7 @@ defmodule Tightbeam.WorkItemsTest do
     assert_received :body_change
 
     noop =
-      update_call({:user, "flynn"}, item.id, %{body: "body"})
+      update_call({:user, "carla"}, item.id, %{body: "body"})
       |> Map.put(:on_work_item_change, notify)
 
     assert %{bodyUpdate: %{changed: false}} =
@@ -1227,14 +1379,14 @@ defmodule Tightbeam.WorkItemsTest do
   end
 
   test "dispatched body update and read return text while their audits stay content-free", ctx do
-    item = create(ctx, {:user, "flynn"}, %{title: "Audit detail"})
+    item = create(ctx, {:user, "carla"}, %{title: "Audit detail"})
     sentinel = "actual-work-item-body-secret-#{System.unique_integer([:positive])}"
 
     assert {:ok, %{workItem: updated, bodyUpdate: descriptor}} =
              Dispatch.dispatch(
                ctx.db,
                ctx.handlers,
-               update_call({:user, "flynn"}, item.id, %{body: sentinel})
+               update_call({:user, "carla"}, item.id, %{body: sentinel})
              )
 
     refute Map.has_key?(updated, :body)
@@ -1251,9 +1403,9 @@ defmodule Tightbeam.WorkItemsTest do
     assert update_payload =~ descriptor.sha256
 
     assert {:ok, %{workItem: %{body: ^sentinel} = detail}} =
-             Dispatch.dispatch(ctx.db, ctx.handlers, get_call({:user, "flynn"}, item.id))
+             Dispatch.dispatch(ctx.db, ctx.handlers, get_call({:user, "carla"}, item.id))
 
-    assert detail.bodyUpdatedByUser == "flynn"
+    assert detail.bodyUpdatedByUser == "carla"
 
     {:ok, [[get_payload]]} =
       DB.query(
@@ -1270,12 +1422,12 @@ defmodule Tightbeam.WorkItemsTest do
   end
 
   test "body updates remain serialized under concurrent writers", ctx do
-    item = create(ctx, {:user, "flynn"}, %{title: "Concurrent body"})
+    item = create(ctx, {:user, "carla"}, %{title: "Concurrent body"})
     parent = self()
 
     first =
       Task.async(fn ->
-        update_call({:user, "flynn"}, item.id, %{body: "first-body"})
+        update_call({:user, "carla"}, item.id, %{body: "first-body"})
         |> Map.put(:on_work_item_change, fn _, _ ->
           send(parent, :first_committed)
 
@@ -1290,7 +1442,7 @@ defmodule Tightbeam.WorkItemsTest do
 
     second =
       Task.async(fn ->
-        update_call({:user, "flynn"}, item.id, %{body: "second-body"})
+        update_call({:user, "carla"}, item.id, %{body: "second-body"})
         |> Map.put(:on_work_item_change, fn _, _ -> send(parent, :second_committed) end)
         |> then(&WorkItems.__handle__(ctx.db, "work-item-update", &1))
       end)
@@ -1299,19 +1451,19 @@ defmodule Tightbeam.WorkItemsTest do
     assert %{bodyUpdate: %{changed: true}} = Task.await(second)
     send(first.pid, :release_first)
     assert %{bodyUpdate: %{changed: true}} = Task.await(first)
-    assert get(ctx, {:user, "flynn"}, item.id).workItem.body == "second-body"
+    assert get(ctx, {:user, "carla"}, item.id).workItem.body == "second-body"
   end
 
   test "accepted dispositions never audit a body sentinel", ctx do
-    item = create(ctx, {:user, "flynn"}, %{title: "Disposition"})
+    item = create(ctx, {:user, "carla"}, %{title: "Disposition"})
     sentinel = "disposition-body-secret"
-    _ = update(ctx, {:user, "flynn"}, item.id, %{body: sentinel})
+    _ = update(ctx, {:user, "carla"}, item.id, %{body: sentinel})
 
     assert {:ok, %{ok: true, workItem: work_item}} =
              Dispatch.dispatch(
                ctx.db,
                ctx.handlers,
-               call("work-item-close", {:user, "flynn"}, %{work_item_id: item.id})
+               call("work-item-close", {:user, "carla"}, %{work_item_id: item.id})
              )
 
     refute Map.has_key?(work_item, :body)
@@ -1322,20 +1474,20 @@ defmodule Tightbeam.WorkItemsTest do
 
   test "body updates reject metadata combinations and invalid sizes", ctx do
     item =
-      create(ctx, {:user, "flynn"}, %{
+      create(ctx, {:user, "carla"}, %{
         title: "Body",
         spec_ref_name: "spec.md",
         spec_ref_sha256: @sha
       })
 
     assert %{code: "invalid_body_patch"} =
-             update(ctx, {:user, "flynn"}, item.id, %{body: "x", title: "Nope"})
+             update(ctx, {:user, "carla"}, item.id, %{body: "x", title: "Nope"})
 
     assert %{code: "invalid_body"} =
-             update(ctx, {:user, "flynn"}, item.id, %{body: String.duplicate("x", 65_537)})
+             update(ctx, {:user, "carla"}, item.id, %{body: String.duplicate("x", 65_537)})
 
-    assert get(ctx, {:user, "flynn"}, item.id).workItem.body == nil
-    assert get(ctx, {:user, "flynn"}, item.id).workItem.specRefSha256 == @sha
+    assert get(ctx, {:user, "carla"}, item.id).workItem.body == nil
+    assert get(ctx, {:user, "carla"}, item.id).workItem.specRefSha256 == @sha
   end
 
   test "get and list return deterministic eras, aspects, and ordering", ctx do
@@ -1345,10 +1497,10 @@ defmodule Tightbeam.WorkItemsTest do
     on_exit(fn -> File.rm_rf!(law_root) end)
     Tightbeam.TerminalReactionFixture.load!(law_root, Map.keys(ctx.handlers))
 
-    assert %{workItems: []} = list(ctx, {:user, "flynn"})
-    assert %{code: "unknown_work_item"} = get(ctx, {:user, "flynn"}, "missing")
+    assert %{workItems: []} = list(ctx, {:user, "carla"})
+    assert %{code: "unknown_work_item"} = get(ctx, {:user, "carla"}, "missing")
 
-    first = create(ctx, {:user, "flynn"}, %{title: "First"})
+    first = create(ctx, {:user, "carla"}, %{title: "First"})
     assert %{workItem: detail, assignments: []} = get(ctx, {:session, "holder"}, first.id)
 
     assert Map.drop(detail, [
@@ -1373,10 +1525,10 @@ defmodule Tightbeam.WorkItemsTest do
              ])
 
     assert detail.body == nil
-    second = create(ctx, {:user, "flynn"}, %{title: "Second"})
+    second = create(ctx, {:user, "carla"}, %{title: "Second"})
     {:ok, _} = DB.query(ctx.db, "UPDATE work_items SET createdAt = 99")
 
-    assert %{workItems: work_items} = list(ctx, {:user, "flynn"})
+    assert %{workItems: work_items} = list(ctx, {:user, "carla"})
     assert Enum.map(work_items, & &1.id) == Enum.sort([first.id, second.id], :desc)
 
     era = assign(ctx, "holder", "era", first.id)
@@ -1435,7 +1587,7 @@ defmodule Tightbeam.WorkItemsTest do
     {:ok, _} =
       DB.query(ctx.db, "UPDATE assignments SET openedAt = 123 WHERE workItemId = ?1", [first.id])
 
-    detail = get(ctx, {:user, "flynn"}, first.id)
+    detail = get(ctx, {:user, "carla"}, first.id)
 
     assert Enum.map(detail.assignments, & &1.id) ==
              Enum.sort([era.id, restaffed.id, aspect.id], :desc)
@@ -1446,7 +1598,7 @@ defmodule Tightbeam.WorkItemsTest do
     assert detail.workItem.started == true
 
     listed_item =
-      list(ctx, {:user, "flynn"}).workItems
+      list(ctx, {:user, "carla"}).workItems
       |> Enum.find(&(&1.id == first.id))
 
     assert listed_item.holders == detail.workItem.holders
@@ -1459,9 +1611,9 @@ defmodule Tightbeam.WorkItemsTest do
 
   test "detail and page reads summarize holders, started state, raw evidence, and effective commits",
        ctx do
-    item = create(ctx, {:user, "flynn"}, %{title: "Summary fields"})
+    item = create(ctx, {:user, "carla"}, %{title: "Summary fields"})
 
-    initial = get(ctx, {:user, "flynn"}, item.id).workItem
+    initial = get(ctx, {:user, "carla"}, item.id).workItem
     assert initial.holders == []
     assert initial.started == false
     assert initial.attestCounts == %{}
@@ -1500,7 +1652,7 @@ defmodule Tightbeam.WorkItemsTest do
     insert_attest_refs(ctx.db, first.id, "holder", [[ref_b], [ref_a]])
     insert_attest_refs(ctx.db, second.id, "other-holder", [[ref_c, ref_a]])
 
-    detail = get(ctx, {:user, "flynn"}, item.id).workItem
+    detail = get(ctx, {:user, "carla"}, item.id).workItem
     assert detail.holders == ["holder", "other-holder"]
     assert detail.started == true
     assert detail.attestCounts == %{"completion" => 3, "progress" => 2, "verdict" => 2}
@@ -1512,7 +1664,7 @@ defmodule Tightbeam.WorkItemsTest do
       StateResources.query_work_item_page(
         ctx.db,
         %{},
-        %{rest_principal: %{kind: "user", id: "flynn", is_admin: false}},
+        %{rest_principal: %{kind: "user", id: "carla", is_admin: false}},
         :earliest,
         10
       )
@@ -1529,7 +1681,7 @@ defmodule Tightbeam.WorkItemsTest do
     _ = Assignments.__handle__(ctx.db, "revoke-assignment", revoke_call(third.id))
     _ = Assignments.__handle__(ctx.db, "revoke-assignment", revoke_call(second.id))
 
-    closed = get(ctx, {:user, "flynn"}, item.id).workItem
+    closed = get(ctx, {:user, "carla"}, item.id).workItem
     assert closed.holders == []
     assert closed.started == true
     assert closed.attestCounts == detail.attestCounts
@@ -1541,7 +1693,7 @@ defmodule Tightbeam.WorkItemsTest do
       StateResources.query_work_item_page(
         ctx.db,
         %{},
-        %{rest_principal: %{kind: "user", id: "flynn", is_admin: false}},
+        %{rest_principal: %{kind: "user", id: "carla", is_admin: false}},
         :earliest,
         10
       )
@@ -1559,16 +1711,16 @@ defmodule Tightbeam.WorkItemsTest do
       hub = start_supervised!({Hub, name: nil})
 
       :ok =
-        Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+        Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
       merge_commit = String.duplicate("a", 40)
       head_commit = String.duplicate("b", 40)
       unrelated_commit = String.duplicate("c", 40)
 
-      merge_item = create(ctx, {:user, "flynn"}, %{title: "Merge commit association"})
-      head_item = create(ctx, {:user, "flynn"}, %{title: "Head commit association"})
-      late_item = create(ctx, {:user, "flynn"}, %{title: "Late commit association"})
-      unrelated_item = create(ctx, {:user, "flynn"}, %{title: "Unrelated commit"})
+      merge_item = create(ctx, {:user, "carla"}, %{title: "Merge commit association"})
+      head_item = create(ctx, {:user, "carla"}, %{title: "Head commit association"})
+      late_item = create(ctx, {:user, "carla"}, %{title: "Late commit association"})
+      unrelated_item = create(ctx, {:user, "carla"}, %{title: "Unrelated commit"})
 
       merge_assignment = assign(ctx, "holder", "merge", merge_item.id, "evidence")
       head_assignment = assign(ctx, "other-holder", "head", head_item.id, "evidence")
@@ -1600,7 +1752,7 @@ defmodule Tightbeam.WorkItemsTest do
 
       before =
         Map.new([merge_item.id, head_item.id, late_item.id, unrelated_item.id], fn id ->
-          {id, get(ctx, {:user, "flynn"}, id).workItem}
+          {id, get(ctx, {:user, "carla"}, id).workItem}
         end)
 
       assert Enum.all?(before, fn {_id, row} -> row.landings == [] end)
@@ -1620,8 +1772,8 @@ defmodule Tightbeam.WorkItemsTest do
 
       call = %{
         verb: "condition",
-        principal: {:user, "flynn"},
-        rest_principal: %{kind: "user", id: "flynn", is_admin: false},
+        principal: {:user, "carla"},
+        rest_principal: %{kind: "user", id: "carla", is_admin: false},
         params: %{kind: input.kind, scope: input.scope},
         firehose_in_txn: true,
         firehose_hub: hub
@@ -1652,7 +1804,7 @@ defmodule Tightbeam.WorkItemsTest do
 
       for item_id <- [merge_item.id, head_item.id] do
         previous = Map.fetch!(before, item_id)
-        detail = get(ctx, {:user, "flynn"}, item_id).workItem
+        detail = get(ctx, {:user, "carla"}, item_id).workItem
         [landing] = detail.landings
         assert Map.drop(landing, ["observedAt"]) == expected_landing
         assert landing["observedAt"] > 0
@@ -1685,7 +1837,7 @@ defmodule Tightbeam.WorkItemsTest do
       refute Enum.any?(replay_notices, &(&1["class"] == "work_item.updated"))
 
       for item_id <- [merge_item.id, head_item.id] do
-        detail = get(ctx, {:user, "flynn"}, item_id).workItem
+        detail = get(ctx, {:user, "carla"}, item_id).workItem
         assert detail.rowVersion == matched_versions[item_id]
       end
 
@@ -1693,13 +1845,13 @@ defmodule Tightbeam.WorkItemsTest do
         StateResources.query_work_item_page(
           ctx.db,
           %{},
-          %{rest_principal: %{kind: "user", id: "flynn", is_admin: false}},
+          %{rest_principal: %{kind: "user", id: "carla", is_admin: false}},
           :earliest,
           10
         )
 
       assert Enum.find(page.rows, &(&1.id == merge_item.id)).landings ==
-               get(ctx, {:user, "flynn"}, merge_item.id).workItem.landings
+               get(ctx, {:user, "carla"}, merge_item.id).workItem.landings
 
       late_call =
         call("attest", {:session, "holder"}, %{
@@ -1715,8 +1867,8 @@ defmodule Tightbeam.WorkItemsTest do
 
       late_notices = drain_firehose_notices(hub)
       late_update = Enum.find(late_notices, &(&1["class"] == "work_item.updated"))
-      late_detail = get(ctx, {:user, "flynn"}, late_item.id).workItem
-      head_detail = get(ctx, {:user, "flynn"}, head_item.id).workItem
+      late_detail = get(ctx, {:user, "carla"}, late_item.id).workItem
+      head_detail = get(ctx, {:user, "carla"}, head_item.id).workItem
 
       assert late_update["payload"]["landings"] == late_detail.landings
       assert late_update["payload"]["landings"] == head_detail.landings
@@ -1732,12 +1884,12 @@ defmodule Tightbeam.WorkItemsTest do
     alias Tightbeam.Firehose.Hub
 
     hub = start_supervised!({Hub, name: nil})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
-    item = create(ctx, {:user, "flynn"}, %{title: "Summary notices"})
-    before_version = get(ctx, {:user, "flynn"}, item.id).workItem.rowVersion
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
+    item = create(ctx, {:user, "carla"}, %{title: "Summary notices"})
+    before_version = get(ctx, {:user, "carla"}, item.id).workItem.rowVersion
 
     assignment_call =
-      call("assign", {:user, "flynn"}, %{
+      call("assign", {:user, "carla"}, %{
         subject: "Summary notice",
         work_item_id: item.id,
         effect_kind: "evidence"
@@ -1763,7 +1915,7 @@ defmodule Tightbeam.WorkItemsTest do
     assert assignment_update["payload"]["landings"] == []
     assert assignment_update["payload"]["rowVersion"] > before_version
 
-    detail = get(ctx, {:user, "flynn"}, item.id).workItem
+    detail = get(ctx, {:user, "carla"}, item.id).workItem
     assert assignment_update["payload"]["rowVersion"] == detail.rowVersion
     assert assignment_update["payload"]["holders"] == detail.holders
     assert assignment_update["payload"]["started"] == detail.started
@@ -1788,7 +1940,7 @@ defmodule Tightbeam.WorkItemsTest do
     assert attest_update["payload"]["attestCounts"] == %{"progress" => 1}
     assert attest_update["payload"]["rowVersion"] > assignment_update["payload"]["rowVersion"]
 
-    detail = get(ctx, {:user, "flynn"}, item.id).workItem
+    detail = get(ctx, {:user, "carla"}, item.id).workItem
     assert attest_update["payload"]["rowVersion"] == detail.rowVersion
     assert attest_update["payload"]["holders"] == detail.holders
     assert attest_update["payload"]["started"] == detail.started
@@ -1827,7 +1979,7 @@ defmodule Tightbeam.WorkItemsTest do
     assert completion_update["payload"]["rowVersion"] > attest_update["payload"]["rowVersion"]
 
     reopen_call =
-      call("reopen-assignment", {:user, "flynn"}, %{
+      call("reopen-assignment", {:user, "carla"}, %{
         assignment_id: assignment.id,
         reason: "Continue summarized work"
       })
@@ -1881,11 +2033,11 @@ defmodule Tightbeam.WorkItemsTest do
     alias Tightbeam.Firehose.Hub
 
     hub = start_supervised!({Hub, name: nil})
-    item = create(ctx, {:user, "flynn"}, %{title: "Retired holder summary"})
+    item = create(ctx, {:user, "carla"}, %{title: "Retired holder summary"})
     assignment = assign(ctx, "holder", "Retire this assignment", item.id)
-    before = get(ctx, {:user, "flynn"}, item.id).workItem
+    before = get(ctx, {:user, "carla"}, item.id).workItem
 
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     retirement_call =
       call("retire", {:session, "holder"}, %{idempotency_key: "retire-summary-holder"})
@@ -1907,13 +2059,13 @@ defmodule Tightbeam.WorkItemsTest do
     assert summary_update["payload"]["effectiveCommitRefs"] == []
     assert summary_update["payload"]["landings"] == []
 
-    after_retirement = get(ctx, {:user, "flynn"}, item.id).workItem
+    after_retirement = get(ctx, {:user, "carla"}, item.id).workItem
     assert summary_update["payload"]["rowVersion"] > before.rowVersion
     assert summary_update["payload"]["rowVersion"] == after_retirement.rowVersion
 
     assert %{state: "closed", outcome: "revoked"} =
              Assignments.__handle__(ctx.db, "assignment-get", %{
-               principal: {:user, "flynn"},
+               principal: {:user, "carla"},
                params: %{assignment_id: assignment.id}
              })
 
@@ -1921,14 +2073,14 @@ defmodule Tightbeam.WorkItemsTest do
   end
 
   test "work-item and assignment lifecycles are independent", ctx do
-    item = create(ctx, {:user, "flynn"}, %{title: "Independent"})
+    item = create(ctx, {:user, "carla"}, %{title: "Independent"})
     assignment = assign(ctx, "holder", "work", item.id)
 
     # Core item metadata is untouched by assignment closure; the summary and
     # row version reflect the changed assignment set.
-    before_item = get(ctx, {:user, "flynn"}, item.id).workItem
+    before_item = get(ctx, {:user, "carla"}, item.id).workItem
     _ = Assignments.__handle__(ctx.db, "revoke-assignment", revoke_call(assignment.id))
-    after_item = get(ctx, {:user, "flynn"}, item.id).workItem
+    after_item = get(ctx, {:user, "carla"}, item.id).workItem
 
     assert Map.take(after_item, [:id, :title, :specRefName, :specRefSha256, :ownerUserId, :state]) ==
              Map.take(before_item, [
@@ -1946,17 +2098,17 @@ defmodule Tightbeam.WorkItemsTest do
     assert after_item.rowVersion > before_item.rowVersion
 
     before_assignment = row(ctx.db, "SELECT * FROM assignments WHERE id = ?1", assignment.id)
-    _ = update(ctx, {:user, "flynn"}, item.id, %{title: "Changed"})
+    _ = update(ctx, {:user, "carla"}, item.id, %{title: "Changed"})
 
     assert row(ctx.db, "SELECT * FROM assignments WHERE id = ?1", assignment.id) ==
              before_assignment
   end
 
   test "all four verbs emit one event and statutes can deny create", ctx do
-    item = dispatch!(ctx, create_call({:user, "flynn"}, %{title: "Events"}))
-    dispatch!(ctx, update_call({:user, "flynn"}, item.id, %{title: "Updated"}))
-    dispatch!(ctx, get_call({:user, "flynn"}, item.id))
-    dispatch!(ctx, list_call({:user, "flynn"}))
+    item = dispatch!(ctx, create_call({:user, "carla"}, %{title: "Events"}))
+    dispatch!(ctx, update_call({:user, "carla"}, item.id, %{title: "Updated"}))
+    dispatch!(ctx, get_call({:user, "carla"}, item.id))
+    dispatch!(ctx, list_call({:user, "carla"}))
 
     assert {:ok, [[4]]} =
              DB.query(
@@ -2053,7 +2205,7 @@ defmodule Tightbeam.WorkItemsTest do
     params = if is_nil(effect_kind), do: params, else: Map.put(params, :effect_kind, effect_kind)
 
     assignment_call =
-      call("assign", {:user, "flynn"}, params)
+      call("assign", {:user, "carla"}, params)
       |> Map.merge(%{session_key: holder, target_role: nil, role_fallback: false})
 
     Assignments.__handle__(ctx.db, "assign", assignment_call)
@@ -2061,7 +2213,7 @@ defmodule Tightbeam.WorkItemsTest do
 
   defp revoke_call(id),
     do:
-      call("revoke-assignment", {:user, "flynn"}, %{
+      call("revoke-assignment", {:user, "carla"}, %{
         assignment_id: id,
         reason: "work item disposition"
       })

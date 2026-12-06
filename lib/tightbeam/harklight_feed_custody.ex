@@ -1,23 +1,30 @@
 defmodule Tightbeam.HarklightFeedCustody do
   @moduledoc false
+  require Logger
+
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
 
   # A launch row left by an earlier feed is taken over. The child's lifetime
   # lock, not this row, keeps two children from running at once.
   def arm_launch(db, handle, owner) do
-    case DB.query(
-           db,
-           """
-           INSERT INTO harklight_feed_launches(handle,owner) VALUES(?1,?2)
-           ON CONFLICT(handle) DO UPDATE SET owner=excluded.owner
-           RETURNING handle
-           """,
-           [handle, owner]
-         ) do
+    case DB.query(db, launch_sql(), [handle, owner]) do
       {:ok, [[^handle]]} -> :ok
       _ -> {:error, :feed_launch_unavailable}
     end
+  end
+
+  def arm_launch_in_txn(txn, handle, owner) do
+    [[^handle]] = Txn.q(txn, launch_sql(), [handle, owner])
+    :ok
+  end
+
+  defp launch_sql do
+    """
+    INSERT INTO harklight_feed_launches(handle,owner) VALUES(?1,?2)
+    ON CONFLICT(handle) DO UPDATE SET owner=excluded.owner
+    RETURNING handle
+    """
   end
 
   def launch_owner(db, handle) do
@@ -37,6 +44,13 @@ defmodule Tightbeam.HarklightFeedCustody do
 
   def release_launch_in_txn(txn, handle) do
     Txn.q(txn, "DELETE FROM harklight_feed_launches WHERE handle=?1", [handle])
+  end
+
+  def verify_launch_in_txn(txn, handle, token) do
+    case Txn.q(txn, "SELECT owner FROM harklight_feed_launches WHERE handle=?1", [handle]) do
+      [[^token]] -> :ok
+      _ -> raise "listener_fenced"
+    end
   end
 
   # Keep an observed failure outside the feed manager until its SQLite
@@ -84,9 +98,15 @@ defmodule Tightbeam.HarklightFeedCustody do
 
   defp read(directory, handle) do
     case File.read(path(directory, handle)) do
-      {:ok, bytes} -> decode(bytes)
-      {:error, :enoent} -> :clear
-      error -> error
+      {:ok, bytes} ->
+        decode(bytes)
+
+      {:error, :enoent} ->
+        :clear
+
+      {:error, reason} = error ->
+        Logger.warning("Harklight feed custody read failed (#{reason})")
+        error
     end
   end
 
@@ -97,10 +117,13 @@ defmodule Tightbeam.HarklightFeedCustody do
         {:ok, {status, observed_at, ended?}}
 
       _ ->
+        Logger.warning("Harklight feed custody decode failed (invalid_record_type)")
         {:error, :invalid_feed_custody}
     end
   rescue
-    ArgumentError -> {:error, :invalid_feed_custody}
+    ArgumentError ->
+      Logger.warning("Harklight feed custody decode failed (ArgumentError)")
+      {:error, :invalid_feed_custody}
   end
 
   defp write(directory, handle, {status, observed_at, ended?}) do
@@ -120,7 +143,19 @@ defmodule Tightbeam.HarklightFeedCustody do
         error -> error
       end
 
-    if result != :ok, do: File.rm(temporary)
+    if result != :ok do
+      case File.rm(temporary) do
+        :ok ->
+          :ok
+
+        {:error, :enoent} ->
+          :ok
+
+        {:error, reason} ->
+          Logger.warning("Harklight feed custody temporary cleanup failed (#{reason})")
+      end
+    end
+
     result
   end
 

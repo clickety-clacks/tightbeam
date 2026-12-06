@@ -1,24 +1,15 @@
 defmodule Tightbeam.Application do
   @moduledoc """
-  The supervision tree — the reliability posture in structure (port spec §
-  Process architecture). Ordering is `rest_for_one`: diagnostics precede the DB,
-  then everything that depends on it, so a DB restart deliberately restarts its
-  dependents rather than leaving them holding a dead connection.
-
-  Restart intensities are explicit and deliberate: the root tolerates few
-  restarts before escalating; the lane DynamicSupervisor tolerates many
-  (individual session lanes are cheap and independent). Adapter processes are
-  coordinator-managed (a later child), so their restart/backoff policy lives
-  in the coordinator, not here.
-
-  Skeleton note: this IS the production tree, not a prototype. The wire
-  (Bandit) and AdapterCoordinator are added as their modules land; the shape
-  and ownership do not change.
+  Starts the gateway's root supervisor and attaches its runtime subtree after
+  preflight. The root uses `:rest_for_one`: diagnostics start before the
+  database, and a database restart restarts the children that depend on it.
+  Runtime services use a separate `:one_for_one` supervisor.
   """
 
   use Application
 
   require Logger
+  alias Tightbeam.StartupPhase
 
   @impl true
   def start(_type, _args) do
@@ -26,6 +17,7 @@ defmodule Tightbeam.Application do
     :persistent_term.erase({__MODULE__, :draining})
     Tightbeam.AdapterHealthSnapshot.clear(Tightbeam.AdapterCoordinator)
     Tightbeam.SchedulerMisses.init()
+    Tightbeam.Wire.UnknownParams.init()
 
     if Application.get_env(:tightbeam, :autostart, true) do
       config = production_config()
@@ -44,7 +36,7 @@ defmodule Tightbeam.Application do
       #         gateway.ex:356: Tightbeam.Gateway.preflight/1
       #         application.ex:28: Tightbeam.Application.start/2
       #   * `Schema.ShapeError` is raised by `Schema.ensure_all/1` inside
-      #     `Boot.start_link/1`, a SUPERVISED CHILD. A child's raise never reaches the
+      #     `Boot.start_link/2`, a SUPERVISED CHILD. A child's raise never reaches the
       #     caller as an exception; `Supervisor.start_link/2` RETURNS
       #     {:error, {:shutdown, {:failed_to_start_child, Tightbeam.Boot, ...}}}.
       #
@@ -53,7 +45,7 @@ defmodule Tightbeam.Application do
       # with nothing requiring it, so the dead arms are deleted instead: neither state
       # arises on the fresh install this refusal is for. If a quiet refusal is ever
       # wanted for them, it needs its own authority and its own test.
-      case Tightbeam.Gateway.preflight(config) do
+      case StartupPhase.run(:preflight, fn -> Tightbeam.Gateway.preflight(config) end) do
         {:ok, installed} -> config |> apply_installed_defaults(installed) |> start_tree()
         {:error, {:no_harness_cli, message}} -> refuse(message)
       end
@@ -65,10 +57,13 @@ defmodule Tightbeam.Application do
 
   defp start_tree(config) do
     with {:ok, supervisor} <- Supervisor.start_link(children(config), root_opts()) do
+      {runtime_children, bind_owner} =
+        Tightbeam.Gateway.runtime_after_preflight(config, &capacity_children/1)
+
       {:ok, _pid} =
         Supervisor.start_child(
           supervisor,
-          runtime_child(Tightbeam.Gateway.children_after_preflight(config))
+          runtime_child(runtime_children, bind_owner)
         )
 
       # LAST, deliberately: Bandit's "Running ... (http)" has already been
@@ -81,6 +76,13 @@ defmodule Tightbeam.Application do
       {:ok, supervisor}
     end
   end
+
+  defp capacity_children(%{provider_accounts_enabled: true, db: db} = config) do
+    :ok = Tightbeam.Capacity.Store.ensure_schema(db)
+    [{Tightbeam.Capacity.Service, config}]
+  end
+
+  defp capacity_children(_config), do: []
 
   # AN EXPECTED REFUSAL IS NOT A CRASH.
   #
@@ -133,7 +135,7 @@ defmodule Tightbeam.Application do
       # needs the adapter only a spawn would have installed. Circular, and every
       # fresh install hit it — a production host twice, on both providers, surfacing as
       # `harness command could not be executed: No such file or directory`
-      # (Flynn, 2026-08-04). Boot printed the npm command as a "manual
+      # (the operator, 2026-08-04). Boot printed the npm command as a "manual
       # fallback"; the only change is that we run it instead of describing it.
       #
       # In the readiness task, not inline: a cold npm install is minutes and boot
@@ -174,42 +176,73 @@ defmodule Tightbeam.Application do
       {Tightbeam.Diagnostics,
        path: Path.join(base_dir, "diagnostics/db-gateway-v1.log"), name: Tightbeam.Diagnostics},
       # The database remains the first domain-state owner.
-      {Tightbeam.DB,
-       path: db_path,
-       name: Tightbeam.DB,
-       guard_inputs: Map.get(config, :guard_inputs, []),
-       payload_root: Application.app_dir(:tightbeam)},
+      database_child(db_path, config),
       # Schema + boot epoch as a transient one-shot after the DB is up.
       {Tightbeam.Boot, config},
       # Lane naming registry and the task supervisor for turn work.
       {Registry, keys: :unique, name: Tightbeam.LaneRegistry},
       {Task.Supervisor, name: Tightbeam.TurnTaskSupervisor},
+      if(Tightbeam.FeatureFlags.known_models?(),
+        do: {Tightbeam.KnownModels, base_dir: base_dir}
+      ),
       # Lanes: many cheap independent children -> generous restart intensity.
       {DynamicSupervisor,
        strategy: :one_for_one, name: Tightbeam.LaneSupervisor, max_restarts: 50, max_seconds: 10}
       # LaneManager (reconciler) is started once a runner is composed by the
       # gateway composition root; see Tightbeam.Gateway (E2).
     ]
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp database_child(path, config) do
+    opts = [
+      path: path,
+      name: Tightbeam.DB,
+      guard_inputs: Map.get(config, :guard_inputs, []),
+      payload_root: Application.app_dir(:tightbeam)
+    ]
+
+    Supervisor.child_spec({Tightbeam.DB, opts}, start: {__MODULE__, :start_database, [opts]})
+  end
+
+  @doc false
+  def start_database(opts) do
+    with {:ok, owner} = started <-
+           StartupPhase.run(:open_database, fn -> Tightbeam.DB.start_link(opts) end) do
+      Tightbeam.DBObservation.watch_owner(owner)
+      started
+    end
   end
 
   @doc false
   def runtime_child(children) do
     %{
       id: Tightbeam.RuntimeSupervisor,
-      start:
-        {Supervisor, :start_link,
-         [
-           children,
-           [
-             strategy: :one_for_one,
-             name: Tightbeam.RuntimeSupervisor,
-             max_restarts: 50,
-             max_seconds: 30
-           ]
-         ]},
+      start: {Supervisor, :start_link, [children, runtime_opts()]},
       type: :supervisor
     }
   end
+
+  @doc false
+  def runtime_child(children, bind_owner),
+    do: %{runtime_child(children) | start: {__MODULE__, :start_runtime, [children, bind_owner]}}
+
+  @doc false
+  def start_runtime(children, bind_owner) do
+    :ok = bind_owner.()
+
+    StartupPhase.run(:start_runtime_services, fn ->
+      Supervisor.start_link(children, runtime_opts())
+    end)
+  end
+
+  defp runtime_opts,
+    do: [
+      strategy: :one_for_one,
+      name: Tightbeam.RuntimeSupervisor,
+      max_restarts: 50,
+      max_seconds: 30
+    ]
 
   @doc "Root supervisor options — rest_for_one with a tight restart budget."
   @spec root_opts() :: keyword()
@@ -227,7 +260,7 @@ defmodule Tightbeam.Application do
   # `default_model` was the literal claude-sonnet-5, whatever harness that
   # implied. A codex-only machine therefore placed its first turn on a harness
   # it had never installed, with a model it cannot run, and refused naming a
-  # vendor the operator never chose (Flynn, 2026-08-04: "what if i'm a codex
+  # vendor the operator never chose (the operator, 2026-08-04: "what if i'm a codex
   # only user"). The first repair special-cased exactly one INSTALLED binary,
   # but a tester with BOTH CLIs on PATH and ONLY codex onboarded still fell to
   # registry-order claude + claude-sonnet-5 — a dead default whose first turn
@@ -288,22 +321,19 @@ defmodule Tightbeam.Application do
   end
 
   defp production_config do
-    wake_tick_ms = Application.get_env(:tightbeam, :wake_tick_ms, 1_000)
-
     %{
       base_dir: Tightbeam.BaseDir.configured(),
       guard_inputs: Application.get_env(:tightbeam, :live_base_guard, []),
       cwd: Application.get_env(:tightbeam, :cwd, File.cwd!()),
-      # 11373: the Expanse's 1373 colonized worlds, plus one for Earth (Flynn's
+      # 11373: the Expanse's 1373 colonized worlds, plus one for Earth (the operator's
       # port, agreed at project start). The code defaulted to 4321 long after the
       # convention settled, so a bare `tightbeam-gateway` boot landed on a port no
-      # client dials — Flynn's first clawline connect to a fresh production install
+      # client dials — the operator's first clawline connect to a fresh production install
       # failed exactly there (2026-08-04). The default IS the convention now.
       port: Application.get_env(:tightbeam, :port, 11_373),
       default_harness: Tightbeam.Harness.default().id(),
       default_model: Application.get_env(:tightbeam, :default_model),
       max_live_sessions_per_user: Application.get_env(:tightbeam, :max_live_sessions_per_user),
-      wake_tick_ms: wake_tick_ms,
       prod_limit: Application.get_env(:tightbeam, :prod_limit, 3),
       escalation_decision_deadline_ms:
         Application.get_env(:tightbeam, :escalation_decision_deadline_ms, 86_400_000),

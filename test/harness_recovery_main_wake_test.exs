@@ -1,6 +1,53 @@
 defmodule Tightbeam.HarnessRecoveryMainWakeTest do
   use Tightbeam.TestCase, async: false
 
+  # Once armed, refuses before it begins the first per-row recovery
+  # transaction that follows a running-turn read returning rows.
+  defmodule ArmedRecoveryRefusal do
+    use GenServer
+    def start_link({db, test}), do: GenServer.start_link(__MODULE__, {db, test})
+    def init({db, test}), do: {:ok, %{db: db, test: test, armed: false, ready: nil}}
+    def handle_call(:arm, _from, state), do: {:reply, :ok, %{state | armed: true}}
+
+    # Once armed, the next running-rows read marks its caller, whose next
+    # transaction (the per-turn recovery) is refused. The transaction comes
+    # without options when follow-up data rows are off.
+    def handle_call({:query, sql, _params} = request, {caller, _}, state) do
+      reply = GenServer.call(state.db, request, :infinity)
+
+      ready =
+        if state.ready == nil and state.armed and match?({:ok, [_ | _]}, reply) and
+             String.starts_with?(
+               sql,
+               "SELECT seq, sessionKey FROM turns WHERE status = 'running'"
+             ),
+           do: caller,
+           else: state.ready
+
+      {:reply, reply, %{state | ready: ready}}
+    end
+
+    def handle_call({:transaction_then, _prepare, _after}, {caller, _}, %{ready: caller} = state)
+        when is_pid(caller),
+        do: refuse(state)
+
+    def handle_call(
+          {:transaction_then, _prepare, _after, opts},
+          {caller, _},
+          %{ready: caller} = state
+        )
+        when is_list(opts) and is_pid(caller),
+        do: refuse(state)
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+
+    defp refuse(state) do
+      send(state.test, :recovery_refused)
+      {:reply, {:error, %Tightbeam.DB.Overloaded{}}, %{state | armed: false, ready: nil}}
+    end
+  end
+
   alias Tightbeam.{
     DB,
     EventLog,
@@ -11,6 +58,7 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     LaneManager,
     Ledger,
     Model,
+    NoticeBatcher,
     Org,
     Projection,
     Rules,
@@ -822,6 +870,120 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     assert notice!(ctx.db, hold.id, "owner-a").state == "attempting"
   end
 
+  test "an ordinary due notice delivers after a different rule fails with capture off", ctx do
+    previous = Application.get_env(:tightbeam, :row_reaction_work_item_state_capture)
+    Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, false)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture),
+        else: Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, previous)
+    end)
+
+    {_loaded, base} = load_seed_reactions!()
+    rule_path = Path.join([base, "identity", "rules", "harness-recovery-main-wake.toml"])
+    # The incident's review route can already have an admitted Main turn.
+    # Keep this sibling's recipient free so the assertion exercises delivery.
+    healthy_recipient = recovery_member!(ctx.db, "agent:wi3:healthy-sibling", "owner-a")
+
+    broken_recovery =
+      File.read!(rule_path)
+      |> String.replace(
+        "value.hold_id = { ref = \"event.source.id\" }",
+        "value.hold_id = { ref = \"event.after.missing_id\" }"
+      )
+
+    healthy_rule = """
+
+    [[reaction]]
+    name = "ordinary-recovery-sibling"
+    family = "ordinary-recovery-sibling"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["harness_health_hold"]
+    when = { op = "eq", args = [{ ref = "event.transition" }, "resolved"] }
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_ordinary_recovery_sibling", session_key = "#{healthy_recipient}", owner_user_id = "owner-a", origin = "process:tightbeam", prompt = "healthy recovery sibling", due_at = 4102444800000, on_unavailable = "schedule" }
+    """
+
+    File.write!(rule_path, broken_recovery <> healthy_rule)
+    reload_identity_rules!(base)
+
+    at = System.system_time(:millisecond)
+    member = recovery_member!(ctx.db, "agent:wi3:ordinary-sibling", "owner-a")
+    {hold, condition} = open_other_hold!(ctx.db, member, "ordinary-sibling", at)
+    resolve_other_hold!(ctx.db, hold, member, condition, at + 1, "ordinary-sibling")
+    assert_recovery_action_pending!(ctx.db, hold.id)
+    assert Wakes.get(ctx.db, "w_ordinary_recovery_sibling").state == "pending"
+
+    assert {:ok, [[before_attempts]]} =
+             DB.query(
+               ctx.db,
+               "SELECT attempts FROM row_reaction_actions WHERE eventId=?1 AND family='harness-recovery'",
+               ["harness-health-hold:#{hold.id}:resolved"]
+             )
+
+    failing_rule = """
+
+    [[reaction]]
+    name = "ordinary-recovery-failing-sibling"
+    family = "ordinary-recovery-failing-sibling"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["harness_health_hold"]
+    when = { ref = "event.after.state" }
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_ordinary_recovery_failing_sibling", session_key = "#{ctx.main.session_key}", owner_user_id = "owner-a", origin = "process:tightbeam", prompt = "must not elect", due_at = 1, on_unavailable = "schedule" }
+    """
+
+    File.write!(rule_path, broken_recovery <> healthy_rule <> failing_rule)
+    reload_identity_rules!(base)
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE wakes SET dueAt=1 WHERE wakeId=?1", [
+               "w_ordinary_recovery_sibling"
+             ])
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM turns WHERE sessionKey=?1 AND status IN ('queued','running')",
+               [healthy_recipient]
+             )
+
+    assert %{state: "pending", due_at: 1, session_key: ^healthy_recipient} =
+             Wakes.get(ctx.db, "w_ordinary_recovery_sibling")
+
+    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
+
+    _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1000)
+
+    assert [%{delivery_wake_id: carrier}] =
+             NoticeBatcher.source_refs(ctx.db, "w_ordinary_recovery_sibling")
+
+    assert {:ok, [[^healthy_recipient]]} =
+             DB.query(ctx.db, "SELECT sessionKey FROM turns WHERE wakeId=?1", [carrier])
+
+    assert {:ok, [["pending", error, attempts]]} =
+             DB.query(
+               ctx.db,
+               "SELECT status,lastError,attempts FROM row_reaction_actions WHERE eventId=?1 AND family='harness-recovery'",
+               ["harness-health-hold:#{hold.id}:resolved"]
+             )
+
+    assert error =~ "reaction condition must be boolean"
+    assert attempts > before_attempts
+    assert Wakes.get(ctx.db, "w_ordinary_recovery_failing_sibling") == nil
+  end
+
   test "other resolution delivers its distinct text without claiming a successful turn", ctx do
     {loaded, _base} = load_seed_reactions!()
     assert Enum.any?(loaded, &(&1.name == "harness-recovery-main-wake"))
@@ -1471,31 +1633,10 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
   end
 
   test "gateway startup settles an interrupted attempt and retries through LaneManager", ctx do
-    at = System.system_time(:millisecond)
-    prompt = "Recovery prompt"
-    release!(ctx.db, "hold-restart", "owner-a", prompt, [@route], at)
-    first = notice!(ctx.db, "hold-restart", "owner-a")
+    running = claim_interrupted_recovery_notice!(ctx)
 
-    assert {:ok, {:appended, _session_key, _message, _opts}} =
-             DB.transaction(ctx.db, fn txn ->
-               DB.Txn.q(
-                 txn,
-                 "UPDATE wakes SET state='fired',firedAt=?2 WHERE wakeId=?1 AND state='pending'",
-                 [first.wake_id, at]
-               )
-
-               Gateway.deliver_prompt_in_txn(
-                 txn,
-                 ctx.main.session_key,
-                 "process:tightbeam",
-                 prompt,
-                 wake_id: first.wake_id,
-                 sender: "process:tightbeam"
-               )
-             end)
-
-    assert {:ok, running} = Ledger.claim_next(ctx.db, ctx.main.session_key, "main-lane")
-    assert notice!(ctx.db, "hold-restart", "owner-a").turn_seq == running.seq
+    # In the gateway, Boot recovers interrupted turns before starting LaneManager.
+    assert [running.seq] == Ledger.recover_running(ctx.db)
 
     task_sup = String.to_atom("harness_recovery_tasks_#{System.unique_integer([:positive])}")
     lane_sup = String.to_atom("harness_recovery_lanes_#{System.unique_integer([:positive])}")
@@ -1527,6 +1668,135 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
 
     assert {:ok, [["failed_unknown"]]} =
              DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [running.seq])
+  end
+
+  test "a lone manager restart retries the abandoned Main notice", ctx do
+    start_recovery_notice_manager!(ctx.db)
+
+    %{seq: seq} = claim_interrupted_recovery_notice!(ctx)
+    assert notice!(ctx.db, "hold-restart", "owner-a").attempts == 1
+
+    manager = Process.whereis(LaneManager)
+    Process.exit(manager, :kill)
+
+    assert_receive {:recovered_notice, ^seq, "failed_unknown"}, 30_000
+    assert Process.whereis(LaneManager) != manager
+
+    retried = notice!(ctx.db, "hold-restart", "owner-a")
+    assert retried.state == "attempting"
+    assert retried.attempts == 2
+    assert retried.wake_id == "harness-recovery:hold-restart:owner-a:2"
+    assert retried.turn_seq == nil
+    assert Wakes.get(ctx.db, retried.wake_id).state == "pending"
+  end
+
+  test "an ordinary lane repair leaves the abandoned Main notice awaiting Main", ctx do
+    start_recovery_notice_manager!(ctx.db)
+    %{seq: seq} = claim_interrupted_recovery_notice!(ctx)
+
+    manager = Process.whereis(LaneManager)
+    :ok = LaneManager.reconcile(manager)
+
+    assert_receive {:recovered_notice, ^seq, "failed_unknown"}, 30_000
+    assert Process.whereis(LaneManager) == manager
+
+    notice = notice!(ctx.db, "hold-restart", "owner-a")
+    assert notice.state == "awaiting_main"
+    assert notice.attempts == 1
+    assert notice.turn_seq == seq
+    assert Wakes.get(ctx.db, "harness-recovery:hold-restart:owner-a:2") == nil
+  end
+
+  test "a refused startup repair keeps its startup intent through an ordinary reconcile", ctx do
+    proxy = start_supervised!({ArmedRecoveryRefusal, {ctx.db, self()}})
+    start_recovery_notice_manager!(proxy)
+    %{seq: seq} = claim_interrupted_recovery_notice!(ctx)
+    :ok = GenServer.call(proxy, :arm)
+
+    # The restarted manager's startup repair is refused before its recovery
+    # begins: the turn is still running and the startup retry is pending.
+    manager = Process.whereis(LaneManager)
+    Process.exit(manager, :kill)
+    assert_receive :recovery_refused, 30_000
+    restarted = Process.whereis(LaneManager)
+    assert restarted != manager
+
+    assert eventually(fn ->
+             match?(
+               %{mode: :startup},
+               :sys.get_state(restarted).repair_retries[ctx.main.session_key]
+             )
+           end)
+
+    # An ordinary reconcile before that retry fires recovers the turn with the
+    # startup intent, so the abandoned notice gets its replacement attempt.
+    :ok = LaneManager.reconcile(restarted)
+    assert_receive {:recovered_notice, ^seq, "failed_unknown"}, 30_000
+
+    retried = notice!(ctx.db, "hold-restart", "owner-a")
+    assert retried.state == "attempting"
+    assert retried.attempts == 2
+    assert Wakes.get(ctx.db, "harness-recovery:hold-restart:owner-a:2").state == "pending"
+    assert eventually(fn -> :sys.get_state(restarted).repair_retries == %{} end)
+  end
+
+  defp eventually(fun, attempts \\ 500) do
+    cond do
+      fun.() -> true
+      attempts == 0 -> false
+      true -> Process.sleep(20) && eventually(fun, attempts - 1)
+    end
+  end
+
+  defp start_recovery_notice_manager!(db) do
+    parent = self()
+    task_sup = start_supervised!({Task.Supervisor, name: :recovery_notice_tasks})
+
+    lane_sup =
+      start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: :recovery_notice_lanes})
+
+    start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
+
+    start_supervised!(
+      Tightbeam.Application.runtime_child([
+        {LaneManager,
+         db: db,
+         lane_sup: lane_sup,
+         task_sup: task_sup,
+         runner: fn _turn -> raise "abandoned work must not run again" end,
+         terminal_publisher: fn row -> send(parent, {:recovered_notice, row.seq, row.status}) end}
+      ])
+    )
+  end
+
+  defp claim_interrupted_recovery_notice!(ctx) do
+    at = System.system_time(:millisecond)
+    prompt = "Recovery prompt"
+    release!(ctx.db, "hold-restart", "owner-a", prompt, [@route], at)
+    first = notice!(ctx.db, "hold-restart", "owner-a")
+
+    assert {:ok, {:appended, _session_key, _message, _opts}} =
+             DB.transaction(ctx.db, fn txn ->
+               DB.Txn.q(
+                 txn,
+                 "UPDATE wakes SET state='fired',firedAt=?2 WHERE wakeId=?1 AND state='pending'",
+                 [first.wake_id, at]
+               )
+
+               Gateway.deliver_prompt_in_txn(
+                 txn,
+                 ctx.main.session_key,
+                 "process:tightbeam",
+                 prompt,
+                 wake_id: first.wake_id,
+                 sender: "process:tightbeam"
+               )
+             end)
+
+    assert {:ok, running} = Ledger.claim_next(ctx.db, ctx.main.session_key, "main-lane")
+    assert notice!(ctx.db, "hold-restart", "owner-a").turn_seq == running.seq
+
+    running
   end
 
   defp load_seed_reactions! do

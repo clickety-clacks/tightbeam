@@ -9,7 +9,7 @@ defmodule Tightbeam.Wire.ChangeSocket do
   require Logger
   @max_subscriptions 100
   @turn_classes ~w(turn.queued turn.started turn.ended)
-  @filter_keys ~w(classes sessionKey workItemId origin principal archetype)
+  @filter_keys ~w(classes sessionKey workItemId origin principal archetype accountId)
   defstruct phase: :unauthed,
             user_id: nil,
             device_id: nil,
@@ -58,7 +58,14 @@ defmodule Tightbeam.Wire.ChangeSocket do
     try do
       push(notice, state)
     rescue
-      ArgumentError -> {:stop, :normal, 1008, state}
+      error in ArgumentError ->
+        # Nothing from the frame reaches the log: a fixed phase and the
+        # exception class only.
+        Logger.warning(
+          "change feed notice not delivered phase=encode error=#{inspect(error.__struct__)}"
+        )
+
+        {:stop, :normal, 1008, state}
     end
   end
 
@@ -180,6 +187,7 @@ defmodule Tightbeam.Wire.ChangeSocket do
             mode: :filtered,
             user_id: device.user_id,
             device_id: device.device_id,
+            is_admin: device.is_admin,
             principal_kind: :user,
             principal_id: device.user_id
           })
@@ -224,6 +232,7 @@ defmodule Tightbeam.Wire.ChangeSocket do
         Hub.register(hub(state), self(), %{
           mode: :filtered,
           user_id: user.user_id,
+          is_admin: user.is_admin,
           principal_kind: :user,
           principal_id: user.user_id
         })
@@ -388,11 +397,11 @@ defmodule Tightbeam.Wire.ChangeSocket do
 
     if is_binary(session_key) do
       StateResources.query_active_turns_for_session(db(state), session_key)
-      |> Enum.flat_map(fn turn ->
+      |> Enum.flat_map(fn {turn, assignment_item} ->
         class = if turn.status == "queued", do: "turn.queued", else: "turn.started"
 
         try do
-          [Publisher.committed_notice(class, turn, %{"sessionKey" => session_key})]
+          [Publisher.committed_notice(class, turn, Publisher.turn_refs(turn, assignment_item))]
         rescue
           error ->
             Logger.error(

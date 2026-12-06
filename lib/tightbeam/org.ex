@@ -9,52 +9,33 @@ defmodule Tightbeam.Org do
   and append-only harness-session pointer chains.
   """
 
+  require Logger
+
   alias Tightbeam.{
     AdminProjection,
     DB,
     EventLog,
     Keyset,
     NoticeBatcher,
+    SessionStore,
     Supervision,
     TerminalCredentialFailure,
-    Wakes
+    Wakes,
+    WakeTriggers
   }
 
   alias Tightbeam.DB.Txn
 
   @doc "Current lineage parent, with immutable spawning provenance as the fallback."
   def current_parent(db, session_key) do
-    case DB.query(db, "SELECT #{current_parent_sql("s")} FROM sessions s WHERE s.sessionKey=?1", [
-           session_key
-         ]) do
+    case SessionStore.query_current_parent(db, session_key) do
       {:ok, [[parent]]} -> parent
       {:ok, []} -> nil
     end
   end
 
   @doc false
-  # SQL consumers (including recursive authority queries) use the same resolver.
-  # The alias is source-owned SQL, never caller input.
-  # Keep eventSeq order within each history; writers use createdAt strictly after
-  # both histories so their latest entries can be compared across the two tables.
-  def current_parent_sql(session_alias) do
-    key = "#{session_alias}.sessionKey"
-
-    "COALESCE((CASE WHEN EXISTS (" <>
-      "SELECT 1 FROM session_retirement_parent_moves rm " <>
-      "WHERE rm.childSessionKey=#{key}) THEN CASE WHEN " <>
-      "COALESCE((SELECT rp.createdAt FROM session_reparent_events rp " <>
-      "WHERE rp.childSessionKey=#{key} ORDER BY rp.eventSeq DESC LIMIT 1), -1) > " <>
-      "(SELECT rm.createdAt FROM session_retirement_parent_moves rm " <>
-      "WHERE rm.childSessionKey=#{key} ORDER BY rm.eventSeq DESC LIMIT 1) THEN " <>
-      "(SELECT rp.newCurrentParentSessionKey FROM session_reparent_events rp " <>
-      "WHERE rp.childSessionKey=#{key} ORDER BY rp.eventSeq DESC LIMIT 1) ELSE " <>
-      "(SELECT rm.newCurrentParentSessionKey FROM session_retirement_parent_moves rm " <>
-      "WHERE rm.childSessionKey=#{key} ORDER BY rm.eventSeq DESC LIMIT 1) END ELSE " <>
-      "(SELECT rp.newCurrentParentSessionKey FROM session_reparent_events rp " <>
-      "WHERE rp.childSessionKey=#{key} ORDER BY rp.eventSeq DESC LIMIT 1) END), " <>
-      "#{session_alias}.spawnedBy)"
-  end
+  defdelegate current_parent_sql(session_alias), to: SessionStore
 
   @doc false
   # Historical schema migrations keep the predecessor trigger byte shape; the
@@ -157,26 +138,14 @@ defmodule Tightbeam.Org do
   This projection never changes `spawned_by`, `owner_user_id`, or `current_parent`.
   """
   def topology_parent(db, session_key) do
-    case DB.query(
-           db,
-           "SELECT #{topology_parent_sql("s")} FROM sessions s WHERE s.sessionKey=?1",
-           [
-             session_key
-           ]
-         ) do
+    case SessionStore.query_topology_parent(db, session_key) do
       {:ok, [[parent]]} -> parent
       {:ok, []} -> nil
     end
   end
 
   @doc false
-  # Source-owned alias only, as with current_parent_sql/1. No duplicate stored edge.
-  def topology_parent_sql(session_alias) do
-    main = "('agent:main:clawline:' || #{session_alias}.ownerUserId || ':main')"
-
-    "CASE WHEN #{session_alias}.sessionKey = #{main} THEN NULL " <>
-      "ELSE COALESCE(#{current_parent_sql(session_alias)}, #{main}) END"
-  end
+  defdelegate topology_parent_sql(session_alias), to: SessionStore
 
   @type db :: GenServer.server()
 
@@ -297,127 +266,50 @@ defmodule Tightbeam.Org do
   @doc false
   def settings_ddl, do: @settings_ddl
 
-  @ddl """
-  CREATE TABLE IF NOT EXISTS sessions (
-    sessionKey    TEXT PRIMARY KEY,
-    displayName   TEXT NOT NULL,
-    kind          TEXT NOT NULL DEFAULT 'custom' CHECK (kind IN ('main','dm','custom')),
-    orderIndex    INTEGER NOT NULL DEFAULT 0,
-    isBuiltIn     INTEGER NOT NULL DEFAULT 0,
-    adopted       INTEGER NOT NULL DEFAULT 0,
-    ownerUserId   TEXT NOT NULL,
-    origin        TEXT NOT NULL,
-    spawnedBy     TEXT,
-    handle        TEXT UNIQUE,
-    archetype     TEXT NOT NULL,
-    overrides     TEXT,
-    identityName  TEXT,
-    identityRevision TEXT,
-    identityRenderContract TEXT,
-    identityGuidanceDigest TEXT,
-    cliToken      TEXT,
-    harness       TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
-    provider      TEXT NOT NULL CHECK (typeof(provider) = 'text' AND trim(provider, char(9,10,11,12,13,32)) <> ''),
-    model         TEXT NOT NULL,
-    thinkingLevel TEXT,
-    modelContext  TEXT,
-    host          TEXT NOT NULL DEFAULT 'local',
-    clearedThroughSeq INTEGER NOT NULL DEFAULT 0,
-    state         TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','retired')),
-    mechanicalStatus TEXT NOT NULL DEFAULT 'idle'
-                     CHECK (mechanicalStatus IN ('idle','running')),
-    createdAt     INTEGER NOT NULL,
-    updatedAt     INTEGER NOT NULL,
-    runningModelId    TEXT,
-    runningModelLabel TEXT,
-    runningModelHarness TEXT
-  );
-  CREATE INDEX IF NOT EXISTS sessions_owner ON sessions (ownerUserId, state);
-  CREATE TABLE IF NOT EXISTS harness_pointers (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    sessionKey       TEXT NOT NULL REFERENCES sessions(sessionKey),
-    harnessSessionId TEXT NOT NULL,
-    sourceSessionRef TEXT NOT NULL,
-    harness          TEXT NOT NULL,
-    machine          TEXT NOT NULL,
-    reason           TEXT NOT NULL CHECK (reason IN ('created','loaded','fallback')),
-    createdAt        INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS pointers_session ON harness_pointers (sessionKey, id);
-  #{@settings_ddl}
-  CREATE TABLE IF NOT EXISTS rail_scope_migrations (
-    migrationId TEXT PRIMARY KEY,
-    reportJson  TEXT NOT NULL,
-    completedAt INTEGER NOT NULL
-  );
-  """
+  @ddl SessionStore.current_ddl() <>
+         """
+         CREATE TABLE IF NOT EXISTS harness_pointers (
+           id               INTEGER PRIMARY KEY AUTOINCREMENT,
+           sessionKey       TEXT NOT NULL REFERENCES sessions(sessionKey),
+           harnessSessionId TEXT NOT NULL,
+           sourceSessionRef TEXT NOT NULL,
+           harness          TEXT NOT NULL,
+           machine          TEXT NOT NULL,
+           reason           TEXT NOT NULL CHECK (reason IN ('created','loaded','fallback')),
+           createdAt        INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS pointers_session ON harness_pointers (sessionKey, id);
+         #{@settings_ddl}
+         CREATE TABLE IF NOT EXISTS rail_scope_migrations (
+           migrationId TEXT PRIMARY KEY,
+           reportJson  TEXT NOT NULL,
+           completedAt INTEGER NOT NULL
+         );
+         """
 
   @spec ensure_schema(db()) :: :ok | {:error, term()}
-  @r1_ddl """
-  CREATE TABLE IF NOT EXISTS sessions (
-    sessionKey    TEXT PRIMARY KEY,
-    displayName   TEXT NOT NULL,
-    kind          TEXT NOT NULL DEFAULT 'custom' CHECK (kind IN ('main','dm','custom')),
-    orderIndex    INTEGER NOT NULL DEFAULT 0,
-    isBuiltIn     INTEGER NOT NULL DEFAULT 0,
-    adopted       INTEGER NOT NULL DEFAULT 0,
-    ownerUserId   TEXT NOT NULL,
-    origin        TEXT NOT NULL,
-    spawnedBy     TEXT,
-    handle        TEXT UNIQUE,
-    archetype     TEXT NOT NULL,
-    overrides     TEXT,
-    identityName  TEXT,
-    identityRevision TEXT,
-    identityRenderContract TEXT,
-    identityGuidanceDigest TEXT,
-    cliToken      TEXT,
-    harness       TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
-    provider      TEXT NOT NULL CHECK (typeof(provider) = 'text' AND trim(provider, char(9,10,11,12,13,32)) <> ''),
-    model         TEXT NOT NULL,
-    thinkingLevel TEXT,
-    modelContext  TEXT,
-    host          TEXT NOT NULL DEFAULT 'local',
-    clearedThroughSeq INTEGER NOT NULL DEFAULT 0,
-    state         TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','retired')),
-    createdAt     INTEGER NOT NULL,
-    updatedAt     INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS sessions_owner ON sessions (ownerUserId, state);
-  CREATE TABLE IF NOT EXISTS harness_pointers (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    sessionKey       TEXT NOT NULL REFERENCES sessions(sessionKey),
-    harnessSessionId TEXT NOT NULL,
-    sourceSessionRef TEXT NOT NULL,
-    harness          TEXT NOT NULL,
-    machine          TEXT NOT NULL,
-    reason           TEXT NOT NULL CHECK (reason IN ('created','loaded','fallback')),
-    createdAt        INTEGER NOT NULL
-  );
-  CREATE INDEX IF NOT EXISTS pointers_session ON harness_pointers (sessionKey, id);
-  #{@settings_ddl}
-  """
+  @r1_ddl SessionStore.r1_ddl() <>
+            """
+            CREATE TABLE IF NOT EXISTS harness_pointers (
+              id               INTEGER PRIMARY KEY AUTOINCREMENT,
+              sessionKey       TEXT NOT NULL REFERENCES sessions(sessionKey),
+              harnessSessionId TEXT NOT NULL,
+              sourceSessionRef TEXT NOT NULL,
+              harness          TEXT NOT NULL,
+              machine          TEXT NOT NULL,
+              reason           TEXT NOT NULL CHECK (reason IN ('created','loaded','fallback')),
+              createdAt        INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS pointers_session ON harness_pointers (sessionKey, id);
+            #{@settings_ddl}
+            """
 
   @doc false
   def ensure_r1_schema(db), do: ensure_schema_ddl(db, @r1_ddl)
 
-  @running_model_columns ~w(runningModelId runningModelLabel runningModelHarness)
-
-  # The published running model is additive and nullable, so a database opened
-  # from any predecessor gains the columns here without a new schema stamp, as
-  # messages.submitter did. Nothing is backfilled: null means "not reported".
   @doc false
-  def ensure_running_model_columns(db \\ Tightbeam.DB) do
-    {:ok, columns} = DB.query(db, "PRAGMA table_info(sessions)")
-    present = MapSet.new(columns, &Enum.at(&1, 1))
-
-    Enum.each(@running_model_columns, fn column ->
-      unless MapSet.member?(present, column),
-        do: :ok = DB.execute(db, "ALTER TABLE sessions ADD COLUMN #{column} TEXT")
-    end)
-
-    :ok
-  end
+  def ensure_running_model_columns(db \\ Tightbeam.DB),
+    do: SessionStore.ensure_running_model_columns(db)
 
   def ensure_schema(db \\ Tightbeam.DB), do: ensure_schema_ddl(db, @ddl)
 
@@ -425,7 +317,7 @@ defmodule Tightbeam.Org do
     result = DB.execute(db, schema_ddl)
 
     {:ok, _} =
-      DB.query(db, "CREATE UNIQUE INDEX IF NOT EXISTS sessions_cli_token ON sessions(cliToken)")
+      SessionStore.ensure_cli_token_index(db)
 
     :ok =
       DB.execute(
@@ -609,41 +501,30 @@ defmodule Tightbeam.Org do
     cli_token = session_token()
     %Model{} = model = Map.fetch!(input, :model)
 
-    Txn.q(
-      txn,
-      """
-        INSERT INTO sessions (sessionKey, displayName, kind, orderIndex, isBuiltIn, adopted,
-          ownerUserId, origin, spawnedBy, handle, archetype, overrides, identityName,
-          identityRevision, cliToken,
-          harness, provider, model, thinkingLevel, modelContext, host, state, createdAt, updatedAt)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-          ?15, ?16, ?17, ?18, ?19, ?20, ?21, 'active', ?22, ?22)
-      """,
-      [
-        session_key,
-        Map.fetch!(input, :display_name),
-        Map.get(input, :kind, "custom"),
-        Map.get(input, :order_index, 0),
-        if(Map.get(input, :is_built_in, false), do: 1, else: 0),
-        if(Map.get(input, :adopted, false), do: 1, else: 0),
-        Map.fetch!(input, :owner_user_id),
-        Map.fetch!(input, :origin),
-        Map.get(input, :spawned_by),
-        Map.get(input, :handle),
-        Map.fetch!(input, :archetype),
-        encode_overrides(Map.get(input, :overrides)),
-        Map.get(input, :identity_name, Map.fetch!(input, :archetype)),
-        Map.get(input, :identity_revision),
-        cli_token,
-        Map.fetch!(input, :harness),
-        Map.fetch!(input, :provider),
-        model.family,
-        model.effort,
-        model.context,
-        Map.fetch!(input, :host),
-        now
-      ]
-    )
+    SessionStore.insert_in_txn(txn, [
+      session_key,
+      Map.fetch!(input, :display_name),
+      Map.get(input, :kind, "custom"),
+      Map.get(input, :order_index, 0),
+      if(Map.get(input, :is_built_in, false), do: 1, else: 0),
+      if(Map.get(input, :adopted, false), do: 1, else: 0),
+      Map.fetch!(input, :owner_user_id),
+      Map.fetch!(input, :origin),
+      Map.get(input, :spawned_by),
+      Map.get(input, :handle),
+      Map.fetch!(input, :archetype),
+      encode_overrides(Map.get(input, :overrides)),
+      Map.get(input, :identity_name, Map.fetch!(input, :archetype)),
+      Map.get(input, :identity_revision),
+      cli_token,
+      Map.fetch!(input, :harness),
+      Map.fetch!(input, :provider),
+      model.family,
+      model.effort,
+      model.context,
+      Map.fetch!(input, :host),
+      now
+    ])
 
     session = must_get(txn, session_key)
     owner_user_id = Map.fetch!(input, :owner_user_id)
@@ -814,17 +695,53 @@ defmodule Tightbeam.Org do
            "SELECT sessionKey FROM sessions WHERE cliToken = ?1 AND state = 'active'",
            [token]
          ) do
-      {:ok, [[session_key]]} -> session_key
-      {:ok, []} -> nil
+      {:ok, [[session_key]]} ->
+        session_key
+
+      {:ok, []} ->
+        nil
+
       # A partial synthetic database may intentionally omit the session
       # catalog. It cannot establish a session principal, so let the caller
       # continue to the exact device-token lookup instead of crashing before
       # that authority can be checked.
-      {:error, _reason} -> nil
+      {:error, reason} ->
+        {kind, message} = session_token_lookup_failure(reason)
+        Logger.warning("active session token lookup failed (#{kind}): #{message}")
+        nil
     end
   end
 
   def active_session_key_by_cli_token(_db, _token), do: nil
+
+  # SQLite and exception messages can contain data. Only known database
+  # diagnostics and exception types from this read are safe to log.
+  defp session_token_lookup_failure(%MatchError{term: {:error, message}}),
+    do: {MatchError, session_token_sqlite_message(message)}
+
+  defp session_token_lookup_failure(%DB.Error{message: message}),
+    do: {DB.Error, session_token_sqlite_message(message)}
+
+  defp session_token_lookup_failure(%kind{} = error)
+       when kind in [DB.Overloaded, DB.DeadlineExceeded, DB.Timeout],
+       do: {kind, Exception.message(error)}
+
+  defp session_token_lookup_failure(%kind{}), do: {kind, "database read failed"}
+  defp session_token_lookup_failure(_), do: {:unknown, "database read failed"}
+
+  defp session_token_sqlite_message(message)
+       when message in [
+              "no such table: sessions",
+              "no such column: cliToken",
+              "database is locked",
+              "database table is locked",
+              "database disk image is malformed",
+              "disk I/O error",
+              "interrupted"
+            ],
+       do: message
+
+  defp session_token_sqlite_message(_), do: "SQLite read failed"
 
   @doc "Fetch a session by key, or nil."
   @spec get(db(), String.t()) :: session() | nil
@@ -878,16 +795,20 @@ defmodule Tightbeam.Org do
         [to_session(row)]
       rescue
         error in JSON.DecodeError ->
-          require Logger
-
           Logger.warning(
-            "session #{hd(row)} unavailable: invalid overrides: #{Exception.message(error)}"
+            "session #{hd(row)} unavailable: invalid overrides (#{JSON.DecodeError}): " <>
+              "#{overrides_decode_detail(error.message)} at byte offset #{error.offset}"
           )
 
           []
       end
     end)
   end
+
+  defp overrides_decode_detail("unexpected end of JSON binary" <> _), do: "unexpected end of JSON"
+  defp overrides_decode_detail("invalid byte " <> _), do: "invalid byte"
+  defp overrides_decode_detail("unexpected sequence " <> _), do: "unexpected sequence"
+  defp overrides_decode_detail(_), do: "invalid JSON"
 
   @doc "Return one bounded owner-only active-session page in the existing UI order."
   def list_for_user_page(db, user_id, boundary, limit) do
@@ -1087,29 +1008,19 @@ defmodule Tightbeam.Org do
       expected = expected_model || %Model{family: nil}
 
       mutate_session_in_txn(txn, session_key, fn ->
-        Txn.q(
-          txn,
-          """
-          UPDATE sessions SET model=?4, thinkingLevel=?7, modelContext=?8, harness=?5,
-            provider=?6, clearedThroughSeq=?11,
-            #{running_model_kept_while("harness = ?5")}
-          WHERE sessionKey=?1 AND model IS ?2 AND thinkingLevel IS ?9
-            AND modelContext IS ?10 AND harness=?3
-          """,
-          [
-            session_key,
-            expected.family,
-            expected_harness,
-            model.family,
-            harness,
-            provider,
-            model.effort,
-            model.context,
-            expected.effort,
-            expected.context,
-            cleared_through
-          ]
-        )
+        SessionStore.swap_model_in_txn(txn, [
+          session_key,
+          expected.family,
+          expected_harness,
+          model.family,
+          harness,
+          provider,
+          model.effort,
+          model.context,
+          expected.effort,
+          expected.context,
+          cleared_through
+        ])
 
         Txn.changes(txn)
       end)
@@ -1130,7 +1041,9 @@ defmodule Tightbeam.Org do
   """
   @spec set_host(db(), String.t(), String.t()) :: session()
   def set_host(db \\ Tightbeam.DB, session_key, host) do
-    update(db, session_key, "host = ?2, #{running_model_kept_while("host = ?2")}", [host])
+    update(db, session_key, "host = ?2, #{SessionStore.running_model_kept_while("host = ?2")}", [
+      host
+    ])
   end
 
   @doc false
@@ -1157,7 +1070,12 @@ defmodule Tightbeam.Org do
   @doc "Transaction-owned host recorder for workspace-motion compositions."
   @spec set_host_in_txn(Txn.t(), String.t(), String.t()) :: session()
   def set_host_in_txn(%Txn{} = txn, session_key, host) do
-    update_in_txn(txn, session_key, "host = ?2, #{running_model_kept_while("host = ?2")}", [host])
+    update_in_txn(
+      txn,
+      session_key,
+      "host = ?2, #{SessionStore.running_model_kept_while("host = ?2")}",
+      [host]
+    )
   end
 
   @doc "Replace the normalized overrides and their derived identity name together."
@@ -1236,7 +1154,8 @@ defmodule Tightbeam.Org do
              Tightbeam.Wakes.row_commit_in_txn(txn, [])
              session
            end,
-           fallback: fn session -> session end
+           fallback: fn session -> session end,
+           data_kind: "row-commit-effects"
          ) do
       {:ok, session} -> Map.put(session, :cli_token, token)
       {:error, error} -> raise error
@@ -1271,10 +1190,10 @@ defmodule Tightbeam.Org do
         session
 
       {"retired", :ephemeral} ->
-        apply_retirement_in_txn(txn, session_key, mode, opts)
+        apply_retirement_in_txn(txn, session_key, principal, mode, opts)
 
       {"active", mode} when mode in [:ordinary, :ephemeral] ->
-        apply_retirement_in_txn(txn, session_key, mode, opts)
+        apply_retirement_in_txn(txn, session_key, principal, mode, opts)
     end
   end
 
@@ -1292,56 +1211,43 @@ defmodule Tightbeam.Org do
     raise ArgumentError, "retirement requires a non-empty principal"
   end
 
-  defp apply_retirement_in_txn(txn, session_key, mode, opts) do
+  @doc false
+  def retire_member_in_txn(%Txn{} = txn, session_key, owner, principal, drain_reason) do
+    assignments =
+      Tightbeam.Assignments.interrupt_for_retire_in_txn(txn, session_key, owner, principal)
+
+    retire_in_txn(txn, session_key, principal,
+      defer_harklight: true,
+      defer_people_messages: true,
+      interrupted_work_items: Enum.map(assignments, & &1.work_item_id)
+    )
+
+    Tightbeam.Ledger.drain_queued_for_retire_in_txn(txn, session_key, drain_reason)
+    assignments
+  end
+
+  @doc false
+  def finish_retirement_group_in_txn(%Txn{} = txn, session_keys) do
+    Enum.each(session_keys, &retire_conversations_in_txn(txn, &1, []))
+  end
+
+  defp apply_retirement_in_txn(txn, session_key, principal, mode, opts) do
     retirement_epoch = now()
     Tightbeam.Retirements.retiring_in_txn(txn, [session_key])
 
     case mode do
       :ordinary ->
-        Txn.q(
-          txn,
-          """
-          UPDATE sessions
-          SET state = 'retired',
-              mechanicalStatus = CASE WHEN EXISTS (
-                SELECT 1 FROM turns
-                WHERE turns.sessionKey = sessions.sessionKey
-                  AND turns.status IN ('queued','running')
-              ) THEN 'running' ELSE 'idle' END,
-              runningModelId = NULL, runningModelLabel = NULL, runningModelHarness = NULL
-          WHERE sessionKey = ?1 AND state = 'active'
-          """,
-          [session_key]
-        )
+        SessionStore.retire_in_txn(txn, session_key)
 
       :ephemeral ->
-        Txn.q(
-          txn,
-          """
-          UPDATE sessions SET state='retired', mechanicalStatus='idle', updatedAt=MAX(updatedAt+1,?2),
-            runningModelId=NULL, runningModelLabel=NULL, runningModelHarness=NULL
-          WHERE sessionKey=?1 AND state='active'
-          """,
-          [session_key, now()]
-        )
+        SessionStore.retire_ephemeral_in_txn(txn, session_key, now())
     end
 
     retired? = Txn.changes(txn) == 1
     if mode == :ordinary and not retired?, do: raise("retirement state changed before commit")
     Tightbeam.Retirements.session_retired_in_txn(txn, session_key)
 
-    if retired? do
-      unless Keyword.get(opts, :defer_people_messages, false),
-        do: Tightbeam.PeopleMessages.retire_in_txn(txn, session_key)
-
-      unless Keyword.get(opts, :defer_harklight, false) do
-        Txn.handoff(
-          txn,
-          Tightbeam.HarklightWakes,
-          Tightbeam.HarklightWakes.retirement_handoff_in_txn(txn, session_key)
-        )
-      end
-    end
+    if retired?, do: retire_conversations_in_txn(txn, session_key, opts)
 
     Tightbeam.SentinelSubscriptions.end_session_in_txn(txn, session_key)
 
@@ -1365,9 +1271,44 @@ defmodule Tightbeam.Org do
 
     if retired? do
       Tightbeam.Escalation.withdraw_retiring_requests_in_txn(txn, session_key, retirement_epoch)
+
+      closed_items = Keyword.get(opts, :interrupted_work_items, [])
+
+      Txn.q(
+        txn,
+        "SELECT id FROM work_items WHERE deliveryOwnerSessionKey=?1 AND state='open' ORDER BY id",
+        [session_key]
+      )
+      |> Enum.each(fn [item_id] ->
+        unless item_id in closed_items do
+          Tightbeam.WorkItems.observe_coverage_in_txn(txn, item_id, %{
+            kind: "delivery_owner_retired",
+            id: session_key <> ":" <> Integer.to_string(retirement_epoch),
+            at: retirement_epoch,
+            old_session: session_key,
+            retiring_session: session_key,
+            actor: principal
+          })
+
+          Wakes.readdress_accountability_notices_in_txn(txn, item_id)
+        end
+      end)
     end
 
     session
+  end
+
+  defp retire_conversations_in_txn(txn, session_key, opts) do
+    unless Keyword.get(opts, :defer_people_messages, false),
+      do: Tightbeam.PeopleMessages.retire_in_txn(txn, session_key)
+
+    unless Keyword.get(opts, :defer_harklight, false) do
+      Txn.handoff(
+        txn,
+        Tightbeam.HarklightWakes,
+        Tightbeam.HarklightWakes.retirement_handoff_in_txn(txn, session_key)
+      )
+    end
   end
 
   # SN9: a pending notice to the retiring session is readdressed whatever its
@@ -1408,8 +1349,13 @@ defmodule Tightbeam.Org do
   end
 
   defp people_wake_exclusions do
+    condition_kind = WakeTriggers.field_sql("w", "t", "conditionKind")
+
     """
-    AND NOT EXISTS (SELECT 1 FROM people_events e WHERE e.wakeId=w.wakeId AND w.conditionKind IS NULL)
+    AND NOT EXISTS (
+      SELECT 1 FROM people_events e LEFT JOIN wake_triggers t ON t.wakeId=e.wakeId
+      WHERE e.wakeId=w.wakeId AND #{condition_kind} IS NULL
+    )
     AND NOT EXISTS (SELECT 1 FROM people_operations o WHERE o.wakeId=w.wakeId)
     """
   end
@@ -1727,17 +1673,7 @@ defmodule Tightbeam.Org do
              (allow_permanent? and (session.kind == "main" or session.is_built_in)) do
           result =
             mutate_session_in_txn(txn, session_key, fn ->
-              Txn.q(
-                txn,
-                """
-                UPDATE sessions
-                SET archetype = ?2, overrides = NULL, identityName = ?2,
-                    identityRevision = NULL, identityRenderContract = NULL,
-                    identityGuidanceDigest = NULL
-                WHERE sessionKey = ?1
-                """,
-                [session_key, archetype]
-              )
+              SessionStore.repoint_archetype_in_txn(txn, session_key, archetype)
 
               Txn.changes(txn)
             end)
@@ -1774,8 +1710,15 @@ defmodule Tightbeam.Org do
       {:ok, token, :clear} ->
         try do
           {:released, release.(prepare.())}
-        after
-          :ok = DB.end_reference_fence(db, token)
+        catch
+          kind, reason ->
+            stacktrace = __STACKTRACE__
+            end_release_fence(db, token, release_failure_class(kind, reason, stacktrace))
+            :erlang.raise(kind, reason, stacktrace)
+        else
+          {:released, result} = released ->
+            end_release_fence(db, token, release_result_class(result))
+            released
         end
 
       {:error, {:referenced, references}} ->
@@ -1785,6 +1728,41 @@ defmodule Tightbeam.Org do
         raise error
     end
   end
+
+  defp release_result_class({:marker_failed, _error}), do: :marker_failed
+  defp release_result_class({:denied, _marker, _error}), do: :denied
+  defp release_result_class(_), do: nil
+
+  defp end_release_fence(db, token, nil), do: :ok = DB.end_reference_fence(db, token)
+
+  defp end_release_fence(db, token, release_class) do
+    :ok = DB.end_reference_fence(db, token)
+  catch
+    kind, reason ->
+      stacktrace = __STACKTRACE__
+      require Logger
+
+      Logger.warning(
+        "release_archetypes: end_reference_fence failed " <>
+          "(cleanup=#{release_failure_class(kind, reason, stacktrace)}, release=#{release_class})"
+      )
+
+      :erlang.raise(kind, reason, stacktrace)
+  end
+
+  defp release_failure_class(:error, reason, stacktrace) do
+    case Exception.normalize(:error, reason, stacktrace) do
+      %{__exception__: true, __struct__: type} when is_atom(type) and type != ErlangError ->
+        if function_exported?(type, :exception, 1) and function_exported?(type, :message, 1),
+          do: type,
+          else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp release_failure_class(kind, _reason, _stacktrace), do: kind
 
   defp archetype_references_in_txn(txn, archetypes) do
     placeholders = Enum.map_join(archetypes, ",", fn _ -> "?" end)
@@ -1862,14 +1840,19 @@ defmodule Tightbeam.Org do
   """
   @spec append_pointer(db(), String.t(), String.t(), String.t()) :: pointer()
   def append_pointer(db \\ Tightbeam.DB, session_key, harness_session_id, reason) do
+    append_pointer(db, session_key, harness_session_id, reason, nil)
+  end
+
+  @doc false
+  def append_pointer(db, session_key, harness_session_id, reason, account_residency) do
     transaction!(db, fn txn ->
-      append_pointer_in_txn(txn, session_key, harness_session_id, reason)
+      append_pointer_in_txn(txn, session_key, harness_session_id, reason, account_residency)
     end)
   end
 
   @doc false
   @spec append_pointer_in_txn(Txn.t(), String.t(), String.t(), String.t()) :: pointer()
-  def append_pointer_in_txn(txn, session_key, harness_session_id, reason) do
+  def append_pointer_in_txn(txn, session_key, harness_session_id, reason, account_residency \\ nil) do
     session = must_get(txn, session_key)
     previous_pointer = current_pointer_snapshot_in_txn(txn, session_key)
     created_at = now()
@@ -1895,21 +1878,23 @@ defmodule Tightbeam.Org do
       ]
     )
 
-    # A different harness session is a different engine state (fork, reset, engine
-    # swap, resumed elsewhere): the old value no longer describes it. Empty it in
-    # this transaction; the writer restores a report it already holds for the new
-    # id when the handoff below arrives.
-    if previous_pointer && previous_pointer.harness_session_id != harness_session_id do
+    current_pointer = current_pointer_snapshot_in_txn(txn, session_key)
+
+    if account_residency do
+      :ok =
+        Tightbeam.AccountPointerResidency.bind_pointer_in_txn(txn, current_pointer.id, account_residency)
+    end
+
+    # Loading the same conversation on a different account is a different
+    # adapter residency. Bind and clear in one transaction before any model
+    # report can be applied to the new residency.
+    if previous_pointer &&
+         (previous_pointer.harness_session_id != harness_session_id ||
+            (not is_nil(session.running_model) &&
+               Tightbeam.AccountPointerResidency.pointer_model_scope_in_txn(txn, previous_pointer) !=
+                 Tightbeam.AccountPointerResidency.pointer_model_scope_in_txn(txn, current_pointer))) do
       mutate_session_in_txn(txn, session_key, fn ->
-        Txn.q(
-          txn,
-          """
-          UPDATE sessions
-          SET runningModelId=NULL, runningModelLabel=NULL, runningModelHarness=NULL
-          WHERE sessionKey=?1
-          """,
-          [session_key]
-        )
+        SessionStore.clear_running_model_in_txn(txn, session_key)
       end)
     end
 
@@ -2026,8 +2011,8 @@ defmodule Tightbeam.Org do
   @doc """
   The canonical personal-session key for a user (Clawline wire format).
 
-      iex> Tightbeam.Org.personal_session_key("flynn")
-      "agent:main:clawline:flynn:main"
+      iex> Tightbeam.Org.personal_session_key("carla")
+      "agent:main:clawline:carla:main"
   """
   @spec personal_session_key(String.t()) :: String.t()
   def personal_session_key(user_id), do: "agent:main:clawline:#{user_id}:main"
@@ -2046,7 +2031,7 @@ defmodule Tightbeam.Org do
 
   defp update_in_txn(txn, session_key, sets, values) do
     mutate_session_in_txn(txn, session_key, fn ->
-      Txn.q(txn, "UPDATE sessions SET #{sets} WHERE sessionKey = ?1", [session_key | values])
+      SessionStore.update_in_txn(txn, session_key, sets, values)
       Txn.changes(txn)
     end)
     |> then(fn {_outcome, session, _changes} -> session end)
@@ -2130,30 +2115,12 @@ defmodule Tightbeam.Org do
 
               {outcome, _session, _} =
                 mutate_session_in_txn(txn, session_key, fn ->
-                  Txn.q(
-                    txn,
-                    """
-                    UPDATE sessions
-                    SET runningModelId=?2, runningModelLabel=?3, runningModelHarness=?4
-                    WHERE sessionKey=?1
-                    """,
-                    [session_key, id, label, harness]
-                  )
+                  SessionStore.set_running_model_in_txn(txn, session_key, id, label, harness)
                 end)
 
               outcome
           end
       end
-    end)
-  end
-
-  # SET-clause fragment for statements that move a session to another harness or
-  # host: the reported model survives only when the move leaves that placement as
-  # it was (SQLite evaluates the right side against the row before the update), so
-  # the new placement and the emptied model commit as one row change.
-  defp running_model_kept_while(same_placement) do
-    Enum.map_join(@running_model_columns, ", ", fn column ->
-      "#{column} = CASE WHEN #{same_placement} THEN #{column} ELSE NULL END"
     end)
   end
 
@@ -2166,10 +2133,7 @@ defmodule Tightbeam.Org do
 
     next_version = max(occurred_at, current + 1)
 
-    Txn.q(txn, "UPDATE sessions SET updatedAt = ?2 WHERE sessionKey = ?1", [
-      session_key,
-      next_version
-    ])
+    SessionStore.stamp_in_txn(txn, session_key, next_version)
 
     must_get(txn, session_key)
   end

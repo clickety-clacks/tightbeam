@@ -12,7 +12,6 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     NoticeBatcher,
     Org,
     Rules,
-    SessionCustodyTransfer,
     Wakes,
     WorkItems
   }
@@ -30,14 +29,14 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
   end
 
   test "transferred opener and raiser duties route to the successor after transfer", ctx do
-    session(ctx.db, "successor", "flynn")
+    session(ctx.db, "successor", "carla")
     item = create_work_item(ctx, "transferred accountability")
 
     parent =
       handle(
         ctx,
         "assign",
-        assign_call({:user, "flynn"}, "notice-parent", "continuing parent work", item.id,
+        assign_call({:user, "carla"}, "notice-parent", "continuing parent work", item.id,
           effect_kind: "coordination"
         )
       )
@@ -76,8 +75,8 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     assert %{id: _} = direct
 
     assert %{"eventId" => _} =
-             SessionCustodyTransfer.handle(ctx.db, %{
-               principal: {:user, "flynn"},
+             Tightbeam.Gateway.handlers(%{db: ctx.db})["session-custody-transfer"].(%{
+               principal: {:user, "carla"},
                params: %{
                  from_session_key: "notice-parent",
                  to_session_key: "successor",
@@ -205,12 +204,12 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     {:ok, _} =
       DB.query(
         db,
-        "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('flynn',0,1),('other',0,1)"
+        "INSERT INTO users (userId,isAdmin,createdAt) VALUES ('carla',0,1),('other',0,1)"
       )
 
-    session(db, "notice-parent", "flynn")
-    session(db, "other-parent", "flynn")
-    session(db, "holder", "flynn")
+    session(db, "notice-parent", "carla")
+    session(db, "other-parent", "carla")
+    session(db, "holder", "carla")
     start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
     handlers = Gateway.handlers(%{db: db, wake_tick_ms: 60_000})
@@ -248,7 +247,7 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     [first] = await_pending_reminders(ctx.db, root.wake_id)
     assert String.starts_with?(first.condition_kind, "terminal-child-owner-action-")
     assert first.condition_scope == root.wake_id
-    assert first.owner_user_id == "flynn"
+    assert first.owner_user_id == "carla"
     assert first.session_key == "notice-parent"
     assert first.assignment_id == nil
     assert first.work_item_id == nil
@@ -494,8 +493,8 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
   test "a retired opener is routed to Main when the finish notice is stored", ctx do
     stop_supervised!(ctx.scheduler)
     item = create_work_item(ctx, "completion with retired opener")
-    personal = Org.personal_session_key("flynn")
-    session(ctx.db, personal, "flynn")
+    personal = Org.personal_session_key("carla")
+    session(ctx.db, personal, "carla")
 
     child_assignment =
       handle(
@@ -574,13 +573,13 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
   test "the accountable opener receives the initial notice and its successors stay with that root",
        ctx do
     {parent, child, root} = completed_child(ctx)
-    session(ctx.db, "deliv-owner", "flynn")
+    session(ctx.db, "deliv-owner", "carla")
 
     assert %{deliveryOwnerSessionKey: "deliv-owner"} =
              handle(
                ctx,
                "work-item-update",
-               call("work-item-update", {:user, "flynn"}, nil, %{
+               call("work-item-update", {:user, "carla"}, nil, %{
                  work_item_id: child.workItemId,
                  delivery_owner_session_key: "deliv-owner"
                })
@@ -929,7 +928,7 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
              handle(
                ctx,
                "work-item-update",
-               call("work-item-update", {:user, "flynn"}, nil, %{
+               call("work-item-update", {:user, "carla"}, nil, %{
                  work_item_id: delivered_root.work_item_id,
                  delivery_owner_session_key: "other-parent"
                })
@@ -1127,8 +1126,8 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
 
   test "the child's opener stops a reminder addressed to the delivery owner; an unrelated session cannot",
        ctx do
-    session(ctx.db, "deliv-owner", "flynn")
-    session(ctx.db, "third-session", "flynn")
+    session(ctx.db, "deliv-owner", "carla")
+    session(ctx.db, "third-session", "carla")
 
     item = create_work_item(ctx, "completion handoff with a delivery owner")
 
@@ -1136,7 +1135,7 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
              handle(
                ctx,
                "work-item-update",
-               call("work-item-update", {:user, "flynn"}, nil, %{
+               call("work-item-update", {:user, "carla"}, nil, %{
                  work_item_id: item.id,
                  delivery_owner_session_key: "deliv-owner"
                })
@@ -1300,7 +1299,7 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
       })
 
     other =
-      handle(ctx, "assign", assign_call({:user, "flynn"}, "notice-parent", "other work", nil))
+      handle(ctx, "assign", assign_call({:user, "carla"}, "notice-parent", "other work", nil))
 
     %{attest: attest} =
       handle(
@@ -1673,7 +1672,7 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
       Wakes.schedule(ctx.db, %{
         wake_id: "unknown-historical-output",
         session_key: "other-parent",
-        owner_user_id: "flynn",
+        owner_user_id: "carla",
         origin: "process:tightbeam",
         prompt: "Historical output with no provable source",
         due_at: System.system_time(:millisecond),
@@ -1722,7 +1721,7 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
       Wakes.schedule(ctx.db, %{
         wake_id: "post-watermark-legacy-notice",
         session_key: "other-parent",
-        owner_user_id: "flynn",
+        owner_user_id: "carla",
         origin: "process:tightbeam",
         prompt: "Legacy output written after the cutover watermark",
         due_at: System.system_time(:millisecond) + 3_600_000,
@@ -1797,7 +1796,7 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
       handle(
         ctx,
         "assign",
-        assign_call({:user, "flynn"}, "holder", "child", item.id, effect_kind: "coordination")
+        assign_call({:user, "carla"}, "holder", "child", item.id, effect_kind: "coordination")
       )
 
     assert %{assignment: %{state: "closed"}} =
@@ -1815,21 +1814,21 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     for _ <- 1..2, do: assert(:ok == Tightbeam.RowReactions.recover(ctx.db))
     assert [^failed] = terminal_notices(ctx.db)
 
-    personal = Org.personal_session_key("flynn")
-    session(ctx.db, personal, "flynn")
+    personal = Org.personal_session_key("carla")
+    session(ctx.db, personal, "carla")
 
     parent =
       handle(
         ctx,
         "assign",
-        assign_call({:user, "flynn"}, personal, "parent", item.id, effect_kind: "coordination")
+        assign_call({:user, "carla"}, personal, "parent", item.id, effect_kind: "coordination")
       )
 
     assert %{deliveryOwnerSessionKey: ^personal} =
              handle(
                ctx,
                "work-item-update",
-               call("work-item-update", {:user, "flynn"}, nil, %{
+               call("work-item-update", {:user, "carla"}, nil, %{
                  work_item_id: item.id,
                  delivery_owner_session_key: personal
                })
@@ -1924,7 +1923,7 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
       handle(
         ctx,
         "assign",
-        assign_call({:user, "flynn"}, "holder", "child", item.id, effect_kind: "coordination")
+        assign_call({:user, "carla"}, "holder", "child", item.id, effect_kind: "coordination")
       )
 
     assert %{assignment: %{state: "closed"}} =
@@ -2462,7 +2461,7 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     WorkItems.__handle__(
       ctx.db,
       "work-item-create",
-      call("work-item-create", {:user, "flynn"}, nil, %{title: title})
+      call("work-item-create", {:user, "carla"}, nil, %{title: title})
     )
   end
 

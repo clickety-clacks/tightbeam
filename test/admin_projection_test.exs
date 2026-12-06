@@ -32,11 +32,11 @@ defmodule Tightbeam.AdminProjectionTest do
       :ok = Schema.ensure_all(db)
       :ok = AdminProjection.bootstrap_served(db, base_dir)
 
-      Devices.add_user(db, "flynn", true)
+      Devices.add_user(db, "carla", true)
       Devices.add_user(db, "operator", false)
 
       start_supervised!({Hub, name: Hub})
-      :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
+      :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
 
       on_exit(fn -> File.rm_rf!(base_dir) end)
 
@@ -75,7 +75,7 @@ defmodule Tightbeam.AdminProjectionTest do
                      "prior-a",
                      "candidate-a",
                      String.duplicate("a", 64),
-                     "user:flynn"
+                     "user:carla"
                    ]
                  )
 
@@ -93,7 +93,7 @@ defmodule Tightbeam.AdminProjectionTest do
                      "old-denied",
                      "prior-d",
                      String.duplicate("d", 64),
-                     "user:flynn",
+                     "user:carla",
                      "missing_fragment",
                      "identity_include_invalid",
                      "legacy denial message"
@@ -131,7 +131,7 @@ defmodule Tightbeam.AdminProjectionTest do
           "new-denial",
           "prior-new-denial",
           String.duplicate("b", 64),
-          "user:flynn",
+          "user:carla",
           "missing_fragment",
           %{
             code: "identity_include_invalid",
@@ -174,7 +174,7 @@ defmodule Tightbeam.AdminProjectionTest do
                harness,
                "SAFE_ADMIN_TEST",
                "never-on-the-wire",
-               "user:flynn",
+               "user:carla",
                firehose_call("host-env-set", %{})
              )
 
@@ -410,7 +410,7 @@ defmodule Tightbeam.AdminProjectionTest do
                harness,
                "ROTATING_SECRET",
                "first-secret",
-               "user:flynn",
+               "user:carla",
                call
              )
 
@@ -426,7 +426,7 @@ defmodule Tightbeam.AdminProjectionTest do
                harness,
                "ROTATING_SECRET",
                "first-secret",
-               "user:flynn",
+               "user:carla",
                call
              )
 
@@ -483,7 +483,7 @@ defmodule Tightbeam.AdminProjectionTest do
                harness,
                "ROTATING_SECRET",
                "second-secret",
-               "user:flynn",
+               "user:carla",
                call
              )
 
@@ -615,7 +615,7 @@ defmodule Tightbeam.AdminProjectionTest do
                harness,
                "REBUILD_SECRET",
                "never rebuild this value",
-               "user:flynn",
+               "user:carla",
                firehose_call("host-env-set", %{})
              )
 
@@ -945,8 +945,8 @@ defmodule Tightbeam.AdminProjectionTest do
   defp firehose_call(verb, params) do
     %{
       verb: verb,
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: params,
       firehose_in_txn: true

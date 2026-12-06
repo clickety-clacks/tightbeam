@@ -1,11 +1,14 @@
 defmodule Tightbeam.AdapterCoordinatorTest do
   use Tightbeam.TestCase, async: false
 
+  alias Tightbeam.Acp.Adapter
+
   alias Tightbeam.{
     AdapterCoordinator,
     CommandEdge,
     DB,
     EventLog,
+    Harness,
     HarnessProcess,
     HarnessProcessCensus
   }
@@ -85,10 +88,191 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     %{db: db, sup: sup, test_dir: test_dir}
   end
 
+  for {provider, harness} <- [anthropic: :claude, openai: :codex] do
+    test "#{provider} banked credential verification does not self-fence on a running adapter",
+         ctx do
+      host = Tightbeam.Placement.local_host_name()
+      key = {unquote(harness), "shared", host}
+      path = Path.join(ctx.test_dir, "verify-live.js")
+      File.write!(path, @fake)
+
+      coordinator =
+        start_supervised!(
+          {AdapterCoordinator,
+           db: ctx.db,
+           adapter_sup: ctx.sup,
+           name: :credential_verify_live,
+           adapter_context: fn _ -> [credential_kind: :subscription] end,
+           adapter_opts: fn _, _ ->
+             [
+               harness: unquote(harness),
+               cmd: [System.find_executable("node"), path],
+               home: ctx.test_dir,
+               cwd: ctx.test_dir,
+               process_identity_dir: ctx.test_dir,
+               process_helper: @process_helper
+             ]
+           end}
+        )
+
+      assert {:ok, pid, generation} = AdapterCoordinator.adapter_for(coordinator, key)
+      assert HarnessProcess.fenced?(ctx.db, key)
+
+      config = %{
+        base_dir: ctx.test_dir,
+        db: ctx.db,
+        account_credential_transport: fn _, _ -> {:ok, %{status: 200}} end
+      }
+
+      assert :ok =
+               Tightbeam.Credentials.verify_banked_credential(
+                 config,
+                 unquote(provider),
+                 host,
+                 :subscription
+               )
+
+      assert Process.alive?(pid)
+      assert {:ok, ^pid, ^generation} = AdapterCoordinator.adapter_for(coordinator, key)
+      assert length(HarnessProcess.list(ctx.db)) == 1
+    end
+  end
+
   test "all public checkout APIs wait for the live adapter instead of expiring" do
     source = File.read!("lib/tightbeam/adapter_coordinator.ex")
     assert source =~ "@adapter_readiness_timeout :infinity"
     assert length(Regex.scan(~r/GenServer\.call\([^\n]+:infinity\)/, source)) >= 3
+  end
+
+  test "a route park interrupts an in-flight prompt and closes every account adapter", ctx do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(ctx.db)
+    :ok = HarnessProcess.ensure_route_park_schema(ctx.db)
+    path = Path.join(ctx.test_dir, "fake-acp.js")
+
+    File.write!(
+      path,
+      @fake <>
+        ~S"""
+        const fs = require("node:fs");
+        const path = require("node:path");
+        rl.on("line", (line) => {
+          const m = JSON.parse(line);
+          if (m.method === "session/new") send({ id: m.id, result: { sessionId: "parked" } });
+          if (m.method === "session/set_mode") send({ id: m.id, result: {} });
+          if (m.method === "session/prompt") {
+            fs.writeFileSync(path.join(__dirname, "prompt-received"), "received");
+          }
+        });
+        """
+    )
+
+    coordinator =
+      start_supervised!(
+        {AdapterCoordinator,
+         adapter_sup: ctx.sup,
+         adapter_context: fn _ -> [] end,
+         adapter_opts: fn _, _ ->
+           [
+             harness: :claude,
+             cmd: [System.find_executable("node"), path],
+             home: ctx.test_dir,
+             cwd: ctx.test_dir,
+             process_identity_dir: ctx.test_dir,
+             process_helper: @process_helper
+           ]
+         end,
+         db: ctx.db,
+         name: AdapterCoordinator}
+      )
+
+    shared = {:claude, "shared", "route-fixture"}
+    other = {:claude, "acct_fixture", "route-fixture"}
+    elsewhere = {:claude, "shared", "different-fixture"}
+    assert {:ok, first, _} = AdapterCoordinator.adapter_for(coordinator, shared)
+    assert {:ok, second, _} = AdapterCoordinator.adapter_for(coordinator, other)
+    assert {:ok, separate, _} = AdapterCoordinator.adapter_for(coordinator, elsewhere)
+    assert Enum.count(HarnessProcess.list(ctx.db), &is_nil(&1.resolved_at)) == 3
+
+    assert {:ok, sid} = Adapter.new_session(first, nil, ctx.test_dir, [], "")
+
+    prompt =
+      Task.async(fn ->
+        Adapter.prompt(first, sid, "wait for the route park", timeout: :infinity)
+      end)
+
+    assert wait_until(fn -> File.exists?(Path.join(ctx.test_dir, "prompt-received")) end, 1_000)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, &HarnessProcess.begin_route_park_in_txn(&1, shared))
+
+    assert {:error, _reason} = Task.await(prompt)
+    assert eventually(fn -> not Process.alive?(first) and not Process.alive?(second) end)
+
+    assert eventually(fn ->
+             HarnessProcess.unresolved_route_keys(ctx.db, :claude, "route-fixture") == []
+           end)
+
+    assert Process.alive?(separate)
+
+    assert {:error, {:park_fenced, "claude:shared@route-fixture"}} =
+             AdapterCoordinator.adapter_for(coordinator, other)
+
+    assert {:ok, []} = HarnessProcess.reconcile_failed_parks(ctx.db)
+
+    assert {:ok, [["claude:shared@route-fixture"]]} =
+             DB.query(ctx.db, "SELECT adapterKey FROM harness_park_fences")
+  end
+
+  test "credential writer contention defers readiness without changing adapter health", ctx do
+    alias Tightbeam.AccountWriter
+    :ok = AccountWriter.ensure_schema(ctx.db)
+    key = {:claude, "shared", "writer-fixture"}
+    key_name = "claude:shared@writer-fixture"
+    assert {:ok, {:ok, lease}} = AccountWriter.reserve(ctx.db, key_name)
+
+    path = Path.join(ctx.test_dir, "fake-acp.js")
+    lock = Tightbeam.Homes.account_writer_lock(ctx.test_dir)
+    File.write!(path, @fake)
+    File.mkdir_p!(Path.dirname(lock))
+    owner = self()
+
+    coordinator =
+      start_supervised!(
+        {AdapterCoordinator,
+         name: :writer_wait_coordinator,
+         adapter_sup: ctx.sup,
+         db: ctx.db,
+         readiness_timeout_ms: 2_000,
+         adapter_context: fn _ -> [] end,
+         adapter_opts: fn _, _ ->
+           send(owner, :preparing_writer_slot)
+
+           [
+             harness: :claude,
+             cmd: [System.find_executable("node"), path],
+             home: ctx.test_dir,
+             cwd: ctx.test_dir,
+             process_identity_dir: ctx.test_dir,
+             process_helper: @process_helper,
+             account_writer_lock: lock
+           ]
+         end}
+      )
+
+    checkout = Task.async(fn -> AdapterCoordinator.adapter_for(coordinator, key) end)
+    assert_receive :preparing_writer_slot
+    assert Task.yield(checkout, 150) == nil
+    assert HarnessProcess.list(ctx.db) == []
+
+    assert {:error, {:launch_refused, %{code: "credential_writer_busy"}}} = Task.await(checkout)
+    assert %{failures: 0, circuit: :closed, pid: nil} = :sys.get_state(coordinator).adapters[key]
+
+    checkout = Task.async(fn -> AdapterCoordinator.adapter_for(coordinator, key) end)
+    assert_receive :preparing_writer_slot
+    assert Task.yield(checkout, 150) == nil
+    assert {:ok, true} = AccountWriter.settle(ctx.db, key_name, lease)
+    assert {:ok, _pid, _generation} = Task.await(checkout)
+    assert [_single_launch] = HarnessProcess.list(ctx.db)
   end
 
   test "gateway turn checkout reuses an ordinary live adapter while initialize is pending", ctx do
@@ -433,6 +617,20 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     script = Path.join(ctx.test_dir, "shutdown_delayed_park.js")
     File.write!(script, @fake)
 
+    parent = self()
+
+    runner = fn executable, args, _timeout ->
+      if List.first(args) == "harness-group" do
+        send(parent, {:park_waiting, self()})
+
+        receive do
+          :finish_park -> :ok
+        end
+      end
+
+      System.cmd(executable, args, stderr_to_stdout: true)
+    end
+
     coordinator =
       start_supervised!(
         {AdapterCoordinator,
@@ -449,6 +647,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
            ]
          end,
          db: ctx.db,
+         harness_process_runner: runner,
          name: :shutdown_delayed_park_coordinator}
       )
 
@@ -458,31 +657,6 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     assert wait_until(fn ->
              match?([%{state: "running"}], HarnessProcess.list(ctx.db))
            end)
-
-    parent = self()
-    previous_runner = Application.get_env(:tightbeam, :harness_process_command_runner_for_test)
-
-    Application.put_env(:tightbeam, :harness_process_command_runner_for_test, fn executable,
-                                                                                 args,
-                                                                                 _timeout ->
-      if List.first(args) == "harness-group" do
-        send(parent, {:park_waiting, self()})
-
-        receive do
-          :finish_park -> :ok
-        end
-      end
-
-      System.cmd(executable, args, stderr_to_stdout: true)
-    end)
-
-    on_exit(fn ->
-      if previous_runner do
-        Application.put_env(:tightbeam, :harness_process_command_runner_for_test, previous_runner)
-      else
-        Application.delete_env(:tightbeam, :harness_process_command_runner_for_test)
-      end
-    end)
 
     stopper = Task.async(fn -> GenServer.stop(coordinator, :shutdown, :infinity) end)
     assert_receive {:park_waiting, park_task}, 10_000
@@ -509,33 +683,14 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     script = Path.join(ctx.test_dir, "supervised_cursor_cleanup.js")
     File.write!(script, @fake)
 
-    previous_runner =
-      Application.get_env(:tightbeam, :harness_process_command_runner_for_test)
-
-    Application.put_env(
-      :tightbeam,
-      :harness_process_command_runner_for_test,
-      fn executable, args, timeout ->
-        if executable == "/usr/bin/sudo" do
-          send(parent, {:cleanup_command, executable, args, timeout})
-          {"", 0}
-        else
-          System.cmd(executable, args, stderr_to_stdout: true)
-        end
-      end
-    )
-
-    on_exit(fn ->
-      if previous_runner do
-        Application.put_env(
-          :tightbeam,
-          :harness_process_command_runner_for_test,
-          previous_runner
-        )
+    runner = fn executable, args, timeout ->
+      if executable == "/usr/bin/sudo" do
+        send(parent, {:cleanup_command, executable, args, timeout})
+        {"", 0}
       else
-        Application.delete_env(:tightbeam, :harness_process_command_runner_for_test)
+        System.cmd(executable, args, stderr_to_stdout: true)
       end
-    end)
+    end
 
     {:ok, owner} =
       Supervisor.start_link(
@@ -554,6 +709,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
              ]
            end,
            db: ctx.db,
+           harness_process_runner: runner,
            name: name}
         ],
         strategy: :one_for_one
@@ -2679,8 +2835,8 @@ defmodule Tightbeam.AdapterCoordinatorTest do
 
   test "a slow adapter close leaves other keys available for checkout", ctx do
     coordinator = start_fake_coordinator(ctx, :independent_close_coordinator, :pi)
-    key_a = Tightbeam.Placement.pi_session_adapter_key("first", "testhost")
-    key_b = Tightbeam.Placement.pi_session_adapter_key("second", "testhost")
+    key_a = Harness.session_adapter_key(Harness.Pi, "first", "testhost")
+    key_b = Harness.session_adapter_key(Harness.Pi, "second", "testhost")
 
     assert {:ok, adapter_a, 1} = AdapterCoordinator.adapter_for(coordinator, key_a)
     await_ready!(coordinator, key_a)
@@ -2735,9 +2891,9 @@ defmodule Tightbeam.AdapterCoordinatorTest do
   test "shared Pi close starts each worker close and holds new worker checkout", ctx do
     coordinator = start_fake_coordinator(ctx, :shared_pi_close_coordinator, :pi)
     parent = {:pi, "shared", "testhost"}
-    first = Tightbeam.Placement.pi_session_adapter_key("first", "testhost")
-    second = Tightbeam.Placement.pi_session_adapter_key("second", "testhost")
-    fresh = Tightbeam.Placement.pi_session_adapter_key("fresh", "testhost")
+    first = Harness.session_adapter_key(Harness.Pi, "first", "testhost")
+    second = Harness.session_adapter_key(Harness.Pi, "second", "testhost")
+    fresh = Harness.session_adapter_key(Harness.Pi, "fresh", "testhost")
 
     assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, first)
     assert {:ok, other, 1} = AdapterCoordinator.adapter_for(coordinator, second)
@@ -2765,8 +2921,8 @@ defmodule Tightbeam.AdapterCoordinatorTest do
   test "a deferred shared Pi close waits for a newly admitted child's close", ctx do
     coordinator = start_fake_coordinator(ctx, :deferred_pi_close_coordinator, :pi)
     parent = {:pi, "shared", "testhost"}
-    first = Tightbeam.Placement.pi_session_adapter_key("first", "testhost")
-    fresh = Tightbeam.Placement.pi_session_adapter_key("fresh", "testhost")
+    first = Harness.session_adapter_key(Harness.Pi, "first", "testhost")
+    fresh = Harness.session_adapter_key(Harness.Pi, "fresh", "testhost")
     fresh_name = AdapterCoordinator.key_name(fresh)
 
     assert {:ok, adapter, 1} = AdapterCoordinator.adapter_for(coordinator, first)
@@ -2904,7 +3060,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
          adapter_sup: ctx.sup,
          adapter_context: fn _ -> [] end,
          adapter_opts: fn key, _ ->
-           {:ok, session_key} = Tightbeam.Placement.pi_session_key(key)
+           {:session, session_key} = Harness.adapter_key_scope(key)
            child_pid_file = Path.join(ctx.test_dir, session_key <> ".child-pid")
 
            [
@@ -2922,8 +3078,8 @@ defmodule Tightbeam.AdapterCoordinatorTest do
          name: :pi_session_process_group_coordinator}
       )
 
-    key_a = Tightbeam.Placement.pi_session_adapter_key("session-a", "testhost")
-    key_b = Tightbeam.Placement.pi_session_adapter_key("session-b", "testhost")
+    key_a = Harness.session_adapter_key(Harness.Pi, "session-a", "testhost")
+    key_b = Harness.session_adapter_key(Harness.Pi, "session-b", "testhost")
 
     assert {:ok, adapter_a, 1} = AdapterCoordinator.adapter_for(coordinator, key_a)
     assert {:ok, adapter_b, 1} = AdapterCoordinator.adapter_for(coordinator, key_b)
@@ -3406,7 +3562,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
       start_fake_coordinator(ctx, :pi_readiness_only_coordinator, :pi)
 
     placement_key = {:pi, "shared", "testhost"}
-    worker_key = Tightbeam.Placement.pi_session_adapter_key(session_row_key, "testhost")
+    worker_key = Harness.session_adapter_key(Harness.Pi, session_row_key, "testhost")
 
     assert {:ok, readiness_adapter, 1} =
              AdapterCoordinator.adapter_for(coordinator, placement_key)
@@ -3428,8 +3584,8 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     File.write!(path, @fake)
 
     placement_key = {:pi, "shared", "testhost"}
-    worker_key = Tightbeam.Placement.pi_session_adapter_key("session-a", "testhost")
-    blocked_worker_key = Tightbeam.Placement.pi_session_adapter_key("session-b", "testhost")
+    worker_key = Harness.session_adapter_key(Harness.Pi, "session-a", "testhost")
+    blocked_worker_key = Harness.session_adapter_key(Harness.Pi, "session-b", "testhost")
 
     coordinator =
       start_supervised!(
@@ -3496,15 +3652,15 @@ defmodule Tightbeam.AdapterCoordinatorTest do
   end
 
   defp seed_session!(db, opts \\ []) do
-    :ok = DB.execute(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn',0,1)")
-    session_key = "agent:main:clawline:flynn:main"
+    :ok = DB.execute(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla',0,1)")
+    session_key = "agent:main:clawline:carla:main"
 
     Tightbeam.Org.create(db, %{
       session_key: session_key,
       display_name: "Main",
       kind: "main",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: Keyword.get(opts, :harness, "claude"),
@@ -3520,7 +3676,7 @@ defmodule Tightbeam.AdapterCoordinatorTest do
       Tightbeam.Ledger.enqueue(db, %{
         session_key: session_key,
         message_id: "m_#{System.unique_integer([:positive])}",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "do the thing"
       })
 

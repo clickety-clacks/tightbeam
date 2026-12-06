@@ -45,24 +45,24 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     start_supervised!({Hub, name: Hub})
 
     Devices.add_user(db, "admin", true)
-    Devices.add_user(db, "flynn", false)
+    Devices.add_user(db, "carla", false)
     Devices.add_user(db, "other", false)
     Devices.add_user(db, "outsider", false)
     Devices.add_user(db, "docs", false)
 
-    flynn_device = approved_device(db, "d2-flynn-device", "Flynn", "flynn")
+    carla_device = approved_device(db, "d2-carla-device", "Carla", "carla")
     outsider_device = approved_device(db, "d2-outsider-device", "Outsider", "outsider")
     admin_device = approved_device(db, "d2-admin-device", "Admin", "admin")
 
-    flynn_session = ensure_main_session(db, "flynn")
+    carla_session = ensure_main_session(db, "carla")
     other_session = ensure_main_session(db, "other")
     admin_session = ensure_main_session(db, "admin")
     docs_session = ensure_main_session(db, "docs")
 
-    work_item = create_work_item(db, "flynn", "D2 artifact and attest reads")
-    assignment = create_assignment(db, "flynn", flynn_session, work_item, "visible assignment")
+    work_item = create_work_item(db, "carla", "D2 artifact and attest reads")
+    assignment = create_assignment(db, "carla", carla_session, work_item, "visible assignment")
 
-    artifact = record_artifact(db, flynn_session, work_item, "report", "Visible report")
+    artifact = record_artifact(db, carla_session, work_item, "report", "Visible report")
 
     artifact_doc =
       record_artifact(
@@ -77,7 +77,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     other_work_item = create_work_item(db, "other", "Other owner's item")
 
     other_work_item_artifact =
-      record_artifact(db, flynn_session, other_work_item, "data", "Creator-only artifact")
+      record_artifact(db, carla_session, other_work_item, "data", "Creator-only artifact")
 
     admin_work_item = create_work_item(db, "admin", "Administrator-owned item")
 
@@ -88,15 +88,15 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
       create_assignment(db, "other", other_session, other_work_item, "hidden assignment")
 
     second_assignment =
-      create_assignment(db, "flynn", flynn_session, work_item, "second visible assignment")
+      create_assignment(db, "carla", carla_session, work_item, "second visible assignment")
 
     wake =
       Wakes.schedule(db, %{
-        session_key: flynn_session.session_key,
-        origin: "user:flynn",
+        session_key: carla_session.session_key,
+        origin: "user:carla",
         prompt: "D2 test wake",
         due_at: System.system_time(:millisecond) + 60_000,
-        creator_session_key: flynn_session.session_key,
+        creator_session_key: carla_session.session_key,
         work_item_id: work_item.id,
         assignment_id: assignment.id
       })
@@ -115,10 +115,10 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     %{
       db: db,
       opts: opts,
-      token: flynn_device.token,
+      token: carla_device.token,
       outsider_token: outsider_device.token,
       admin_token: admin_device.token,
-      flynn_session: flynn_session,
+      carla_session: carla_session,
       other_session: other_session,
       admin_session: admin_session,
       docs_session: docs_session,
@@ -160,7 +160,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     filtered =
       get(
         ctx,
-        "/api/artifacts?workItemId=#{ctx.work_item.id}&createdBySession=#{ctx.flynn_session.session_key}&createdBySession=#{ctx.docs_session.session_key}&kind=report&kind=doc&state=in-workspace&state=released"
+        "/api/artifacts?workItemId=#{ctx.work_item.id}&createdBySession=#{ctx.carla_session.session_key}&createdBySession=#{ctx.docs_session.session_key}&kind=report&kind=doc&state=in-workspace&state=released"
       )
 
     assert filtered.status == 200, filtered.resp_body
@@ -220,7 +220,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
         ctx,
         "/api/artifacts?workItemId=#{ctx.work_item.id}&limit=1&after=" <>
           URI.encode_www_form(cursor),
-        ctx.flynn_session.cli_token
+        ctx.carla_session.cli_token
       )
 
     assert same_owner_session.status == 200
@@ -239,7 +239,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
         ctx,
         "/api/artifacts?workItemId=#{ctx.work_item.id}&limit=1&after=" <>
           URI.encode_www_form(malformed_payload),
-        ctx.flynn_session.cli_token
+        ctx.carla_session.cli_token
       )
 
     assert_error(malformed_cross_principal, 400, "artifacts", "invalid_cursor")
@@ -251,7 +251,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     assert_error(unlisted_filter, 400, "artifacts", "invalid_filter")
 
     visible_to_creator =
-      get(ctx, "/api/artifacts?workItemId=#{ctx.other_work_item.id}", ctx.flynn_session.cli_token)
+      get(ctx, "/api/artifacts?workItemId=#{ctx.other_work_item.id}", ctx.carla_session.cli_token)
 
     assert Enum.map(JSON.decode!(visible_to_creator.resp_body)["items"], & &1["artifactId"]) == [
              ctx.other_work_item_artifact.artifact_id
@@ -293,7 +293,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
       verdict_kind: "reviewed-clean",
       note: "closed public verdict",
       by_session: nil,
-      by_user: "flynn",
+      by_user: "carla",
       producer: "test-producer",
       producer_command: "test-verify",
       by_harness: "codex",
@@ -317,7 +317,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     verdict = get(ctx, base <> "?kind=verdict&verdictKind=reviewed-clean&byUser=absent")
     assert JSON.decode!(verdict.resp_body)["items"] == []
 
-    verdict = get(ctx, base <> "?kind=verdict&verdictKind=reviewed-clean&byUser=flynn")
+    verdict = get(ctx, base <> "?kind=verdict&verdictKind=reviewed-clean&byUser=carla")
     [verdict_item] = JSON.decode!(verdict.resp_body)["items"]
     assert Enum.sort(Map.keys(verdict_item)) == Enum.sort(@attest_fields)
     assert verdict_item["rowVersion"] == 1003
@@ -330,7 +330,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     refute Map.has_key?(verdict_item, "contentSha256")
     refute Map.has_key?(verdict_item, "waitId")
 
-    by_session = get(ctx, base <> "?bySession=#{ctx.flynn_session.session_key}")
+    by_session = get(ctx, base <> "?bySession=#{ctx.carla_session.session_key}")
 
     assert Enum.map(JSON.decode!(by_session.resp_body)["items"], & &1["id"]) == [
              "att_d2_001",
@@ -372,7 +372,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
       get(
         ctx,
         base <> "?limit=2&before=" <> URI.encode_www_form(page["page"]["oldestCursor"]),
-        ctx.flynn_session.cli_token
+        ctx.carla_session.cli_token
       )
 
     assert same_owner_session.status == 200
@@ -400,10 +400,10 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
 
   test "artifact pagination uses the default and clamped limits and survives deleted tuple neighbors",
        ctx do
-    work_item = create_work_item(ctx.db, "flynn", "artifact pagination")
+    work_item = create_work_item(ctx.db, "carla", "artifact pagination")
     prefix = "art_collection_page_"
     ids = page_ids(prefix, 0, 503)
-    insert_artifact_rows(ctx, work_item.id, ctx.flynn_session.session_key, ids, 12_000)
+    insert_artifact_rows(ctx, work_item.id, ctx.carla_session.session_key, ids, 12_000)
 
     default_page = get(ctx, "/api/artifacts?workItemId=#{work_item.id}&tail=false")
     assert length(JSON.decode!(default_page.resp_body)["items"]) == 50
@@ -481,7 +481,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
 
   test "artifact cursors reject changed filters and resources and omit a newly hidden boundary",
        ctx do
-    work_item = create_work_item(ctx.db, "flynn", "artifact cursor precedence")
+    work_item = create_work_item(ctx.db, "carla", "artifact cursor precedence")
     ids = page_ids("art_collection_cursor_", 0, 3)
     insert_artifact_rows(ctx, work_item.id, ctx.docs_session.session_key, ids, 13_000)
 
@@ -518,7 +518,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
         ctx,
         "/api/artifacts?workItemId=#{work_item.id}&kind=report&after=" <>
           URI.encode_www_form(cursor),
-        ctx.flynn_session.cli_token
+        ctx.carla_session.cli_token
       )
 
     assert same_owner_session.status == 200
@@ -565,7 +565,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
 
     path = "/api/artifacts?workItemId=#{work_item.id}"
 
-    session_read = get(ctx, path, ctx.flynn_session.cli_token)
+    session_read = get(ctx, path, ctx.carla_session.cli_token)
     owner_user_read = get(ctx, path)
 
     assert Enum.map(JSON.decode!(session_read.resp_body)["items"], & &1["artifactId"]) == [
@@ -577,8 +577,8 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
 
   test "assignment-attest pagination uses the default and clamped limits across deleted tuple neighbors",
        ctx do
-    work_item = create_work_item(ctx.db, "flynn", "attest pagination")
-    assignment = create_assignment(ctx.db, "flynn", ctx.flynn_session, work_item, "paged attests")
+    work_item = create_work_item(ctx.db, "carla", "attest pagination")
+    assignment = create_assignment(ctx.db, "carla", ctx.carla_session, work_item, "paged attests")
     prefix = "att_collection_page_"
     ids = page_ids(prefix, 0, 503)
     insert_attest_rows(ctx, assignment.id, ids, 14_000)
@@ -666,7 +666,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     assert owner_session_key == ctx.docs_session.session_key
 
     holder_assignment =
-      create_assignment(ctx.db, "other", ctx.flynn_session, work_item, "session holder")
+      create_assignment(ctx.db, "other", ctx.carla_session, work_item, "session holder")
 
     opener_assignment =
       create_session_opened_assignment(
@@ -684,7 +684,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
       get(
         ctx,
         "/api/assignments/#{holder_assignment.id}/attests",
-        ctx.flynn_session.cli_token
+        ctx.carla_session.cli_token
       )
 
     opener_read =
@@ -720,7 +720,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
   test "collections use the shared query, visibility and item serializers",
        ctx do
     artifact_path =
-      "/api/artifacts?workItemId=#{ctx.work_item.id}&createdBySession=#{ctx.flynn_session.session_key}"
+      "/api/artifacts?workItemId=#{ctx.work_item.id}&createdBySession=#{ctx.carla_session.session_key}"
 
     {artifact_collection, artifact_events} = traced_get(ctx, artifact_path)
     artifact = JSON.decode!(artifact_collection.resp_body)["items"] |> hd()
@@ -942,7 +942,6 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
 
   test "collection routing reuses the shared cursor and public serialization seams" do
     router = File.read!("lib/tightbeam/wire/router.ex")
-    resources = File.read!("lib/tightbeam/state_resources.ex")
 
     assert router =~ "d1_boundary(request, principal, spec, conn)"
     assert router =~ "StateResources.query_artifact"
@@ -950,8 +949,13 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
     assert router =~ "StateResources.artifact(row)"
     assert router =~ "StateResources.attest(row)"
     assert router =~ "d1_collection_envelope(spec, items, page)"
-    assert resources =~ "\"artifacts\" =>"
-    assert resources =~ "\"attests\" =>"
+    # Their public field order is declared in the state resource declaration,
+    # and StateResources' own serializers project them through it.
+    order = Tightbeam.StateResourceContract.item_field_order()
+    assert Map.has_key?(order, "artifacts")
+    assert Map.has_key?(order, "attests")
+    assert "artifacts" in Tightbeam.StateResources.__item_names__()
+    assert "attests" in Tightbeam.StateResources.__item_names__()
     refute router =~ "defp artifact_item"
     refute router =~ "defp attest_item"
     refute router =~ "defp d2_cursor"
@@ -1054,7 +1058,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
                  Txn.q(
                    txn,
                    "INSERT INTO attests (id, assignmentId, kind, bySession, ts) VALUES (?1, ?2, 'progress', ?3, ?4)",
-                   [id, assignment_id, ctx.flynn_session.session_key, ts]
+                   [id, assignment_id, ctx.carla_session.session_key, ts]
                  )
                end)
 
@@ -1145,7 +1149,7 @@ defmodule Tightbeam.RestReadPlaneD2ConformanceTest do
 
   defp insert_attest(ctx, id, assignment_id, ts, kind, attrs) do
     verdict_kind = attrs[:verdict_kind]
-    by_session = Map.get(attrs, :by_session, ctx.flynn_session.session_key)
+    by_session = Map.get(attrs, :by_session, ctx.carla_session.session_key)
     by_user = attrs[:by_user]
     commit_refs = if attrs[:commit_refs], do: JSON.encode!(attrs[:commit_refs]), else: nil
 

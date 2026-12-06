@@ -6,6 +6,7 @@
 
 use serde_json::{Value, json};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Each shipped external-agent skill: its directory name and its SKILL.md bytes.
@@ -174,16 +175,22 @@ fn install(selected: &[&str], targets: &[Target]) -> Result<Value, String> {
                 .expect("selected skills are shipped");
             let directory = target.skills_dir.join(name);
             let path = directory.join("SKILL.md");
-            let previous = fs::read_to_string(&path)
-                .ok()
-                .map(|text| stamped_version(&text).map(str::to_owned));
+            let previous = match fs::read_to_string(&path) {
+                Ok(text) => Some(stamped_version(&text).map(str::to_owned)),
+                Err(error) => {
+                    report_skill_io_failure("read previous skill", &error);
+                    None
+                }
+            };
             fs::create_dir_all(&directory)
                 .map_err(|error| format!("skill install: {}: {error}", directory.display()))?;
             let staged = directory.join(format!(".SKILL.md.{}", std::process::id()));
             fs::write(&staged, bytes)
                 .and_then(|()| fs::rename(&staged, &path))
                 .map_err(|error| {
-                    let _ = fs::remove_file(&staged);
+                    if let Err(cleanup) = fs::remove_file(&staged) {
+                        report_skill_io_failure("remove staged skill", &cleanup);
+                    }
                     format!("skill install: {}: {error}", path.display())
                 })?;
             installed.push(json!({
@@ -201,6 +208,21 @@ fn install(selected: &[&str], targets: &[Target]) -> Result<Value, String> {
         "installed": installed,
         "next": "Start a fresh agent session so it loads the installed skills.",
     }))
+}
+
+fn report_skill_io_failure(operation: &str, error: &io::Error) {
+    let kind = error.kind();
+    if kind == io::ErrorKind::NotFound {
+        return;
+    }
+    let safe = match error.raw_os_error() {
+        Some(errno) => io::Error::from_raw_os_error(errno),
+        None => io::Error::from(kind),
+    };
+    drop(writeln!(
+        io::stderr().lock(),
+        "Could not {operation} ({kind:?}): {safe}"
+    ));
 }
 
 #[cfg(test)]
@@ -270,6 +292,41 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_previous_skill_reports_safe_cause_and_still_installs() {
+        const INNER: &str = "TIGHTBEAM_TEST_PREVIOUS_SKILL_INNER";
+        if std::env::var_os(INNER).is_some() {
+            let root = scratch("private-skill-path");
+            let directory = root.join("tightbeam-cli");
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("SKILL.md"), b"private-skill-bytes\xff").unwrap();
+            let target = Target {
+                label: "dir".to_owned(),
+                skills_dir: root.clone(),
+            };
+            let output = install(&["tightbeam-cli"], &[target]).unwrap();
+            assert_eq!(output["installed"][0]["replaced"], false);
+            assert!(fs::read_to_string(directory.join("SKILL.md")).is_ok());
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
+
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "skills::tests::unreadable_previous_skill_reports_safe_cause_and_still_installs",
+                "--nocapture",
+            ])
+            .env(INNER, "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(stderr.contains("Could not read previous skill (InvalidData):"));
+        assert!(!stderr.contains("private-skill-path"));
+        assert!(!stderr.contains("private-skill-bytes"));
     }
 
     #[test]

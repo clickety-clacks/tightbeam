@@ -8,7 +8,7 @@ name: ci
 
 on:
   push:
-    branches: ["0.1.*"]
+    branches: [main, "0.1.*"]
     tags: ["v*.*.*"]
   pull_request:
   # The merge queue tests each group head, the tip about to exist, under the
@@ -39,14 +39,16 @@ permissions:
   contents: read
 
 # A new push to a pull request cancels that pull request's older run, so the
-# runners only spend time on the head under review. Every other event gets a
-# group of its own and is never cancelled.
+# runners only spend time on the head under review. Main pushes likewise keep
+# only the newest commit running. Other events have independent groups.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'ci-main' || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 env:
-  CI_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name != 'workflow_dispatch' && github.sha || inputs.candidate_sha }}
+  # On pull_request, github.sha pins the synthetic merge for this run.
+  CI_SOURCE_SHA: ${{ github.event_name != 'workflow_dispatch' && github.sha || inputs.candidate_sha }}
+  PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
 
 jobs:
   pr-mac-scope:
@@ -68,8 +70,6 @@ jobs:
       - name: Classify exact PR change set
         id: classify
         if: steps.scope-checkout.outcome == 'success'
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -77,16 +77,16 @@ jobs:
           classifier=$(mktemp "$RUNNER_TEMP/tightbeam-mac-scope.XXXXXX")
           trap 'rm -f "$classifier"' EXIT
           # A PR cannot make its own classifier decide that it is inert.
-          if [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
-             [[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
-             git fetch --no-tags origin "$PR_BASE_SHA" &&
-             git show "$PR_BASE_SHA:scripts/ci_pr_mac_scope.py" > "$classifier" &&
+          if [[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             tested_base=$(git rev-parse --verify HEAD^1) &&
+             git show "$tested_base:scripts/ci_pr_mac_scope.py" > "$classifier" &&
              cmp -s "$classifier" scripts/ci_pr_mac_scope.py &&
-             [[ "$(python3 -I "$classifier" "$PR_BASE_SHA" "$CI_SOURCE_SHA")" == inert ]]; then
+             [[ "$(python3 -I "$classifier" "$tested_base" "$CI_SOURCE_SHA")" == inert ]]; then
             scope=inert
           fi
           echo "scope=$scope" >> "$GITHUB_OUTPUT"
-          printf 'Mac PR scope for `%s`: **%s**.\n' "$CI_SOURCE_SHA" "$scope" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Mac PR scope for head `%s` at merge `%s`: **%s**.\n' \
+            "$PR_HEAD_SHA" "$CI_SOURCE_SHA" "$scope" >> "$GITHUB_STEP_SUMMARY"
 
   pr-mac-smoke:
     name: ${{ github.event_name == 'pull_request' && 'macos' || 'macOS PR smoke' }}
@@ -96,17 +96,43 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        id: source-checkout
         with:
           ref: ${{ env.CI_SOURCE_SHA }}
+          fetch-depth: 2
           persist-credentials: false
 
-      - name: Verify exact native source
+      - &report-pr-checkout-failure
+        name: Report unavailable PR merge commit
+        if: failure() && github.event_name == 'pull_request' && steps.source-checkout.outcome == 'failure'
+        shell: bash
+        run: echo "::error::Could not check out PR merge commit $CI_SOURCE_SHA. Resolve any merge conflicts and check the PR again."
+
+      - &verify-pr-merge
+        name: Verify and record PR merge commit
+        if: github.event_name == 'pull_request'
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test "$(git rev-parse HEAD)" = "$CI_SOURCE_SHA"
-          test "$(uname -sm)" = 'Darwin arm64'
+          tested_sha=$(git rev-parse HEAD)
+          # The event base can lag behind the base GitHub actually merged.
+          read -r tested_base tested_head extra <<< "$(git show -s --format=%P HEAD)"
+          if [[ ! "$GITHUB_REF" =~ ^refs/pull/[0-9]+/merge$ ||
+                "$tested_sha" != "$CI_SOURCE_SHA" ||
+                ! "$tested_base" =~ ^[0-9a-f]{40}$ ||
+                ! "$tested_head" =~ ^[0-9a-f]{40}$ ||
+                "$tested_head" != "$PR_HEAD_SHA" ||
+                -n "$extra" ]]; then
+            echo "::error::Expected a two-parent GitHub PR merge commit with the reviewed PR head as its second parent."
+            exit 1
+          fi
+          printf -- '- PR head SHA: %s\n- Tested merge SHA: %s\n- Tested base SHA: %s\n' \
+            "$PR_HEAD_SHA" "$tested_sha" "$tested_base" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify native architecture
+        shell: bash
+        run: test "$(uname -sm)" = 'Darwin arm64'
 
       - uses: erlef/setup-beam@v1
         with:
@@ -135,8 +161,8 @@ jobs:
           cargo build --locked --release --manifest-path cli/Cargo.toml
           export PATH="$PWD/priv/harness_cli:$PWD/cli/target/release:$PATH"
           MIX_ENV=test mix deps.get
-          scripts/verify_mix.sh test/application_test.exs test/containment_test.exs
-          cargo test --locked --manifest-path cli/Cargo.toml --test doctor_exit --test harness_group_authority
+          scripts/verify_mix.sh test/application_test.exs test/containment_test.exs test/known_models_package_test.exs
+          cargo test --locked --manifest-path cli/Cargo.toml
 
   test:
     if: github.event_name != 'workflow_dispatch' || inputs.docs_validation != 'on'
@@ -145,9 +171,9 @@ jobs:
       matrix:
         name: ${{ github.event_name == 'pull_request' && fromJSON('["linux"]') || fromJSON('["linux", "macos"]') }}
     name: ${{ matrix.name }}
-    # PRs keep full Linux. Group heads, legacy pushes/tags and manual gates
-    # retain both full suites. No PR job can select a persistent runner.
-    runs-on: ${{ matrix.name == 'linux' && 'ubuntu-24.04' || (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && fromJSON('["self-hosted", "tb-macos"]') || 'macos-latest' }}
+    # Main push suites and PRs use hosted runners. Legacy push and manual
+    # runner placement stays unchanged.
+    runs-on: ${{ matrix.name == 'linux' && 'ubuntu-24.04' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'macos-latest' || (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && fromJSON('["self-hosted", "tb-macos"]') || 'macos-latest' }}
     steps:
       - name: Validate exact source SHA
         shell: bash
@@ -155,11 +181,15 @@ jobs:
           [[ "$CI_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
 
       - uses: actions/checkout@v4
+        id: source-checkout
         with:
           ref: ${{ env.CI_SOURCE_SHA }}
           # The public-rule compatibility gate scans every rule-fact revision
           # since its ratified baseline and refuses incomplete history.
           fetch-depth: 0
+
+      - *report-pr-checkout-failure
+      - *verify-pr-merge
 
       - name: Verify exact checkout
         shell: bash
@@ -324,6 +354,8 @@ jobs:
         run: mix compile
 
       - name: mix test
+        env:
+          DEPENDENCY_DIRECTION_PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: scripts/verify_mix.sh
 
       - uses: actions/setup-node@v4

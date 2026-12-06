@@ -8,8 +8,8 @@ Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config} ->
     Org.create(db, %{
       session_key: "agent:batch-recipient",
       display_name: "agent:batch-recipient",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       spawned_by: nil,
       archetype: "default",
       host: "testhost",
@@ -18,13 +18,13 @@ Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config} ->
       model: Model.new("fable")
     })
 
-  Roles.create!(db, "batch-recipient", "flynn", recipient.session_key)
+  Roles.create!(db, "batch-recipient", "carla", recipient.session_key)
 
   assert {:ok, seq} =
            Ledger.enqueue(db, %{
              session_key: recipient.session_key,
              message_id: "role-removal-busy",
-             origin: "user:flynn",
+             origin: "user:carla",
              prompt: "already running"
            })
 

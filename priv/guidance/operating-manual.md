@@ -59,8 +59,10 @@ A coordinator can join later:
 tightbeam work-item-handoff --work-item "$WI" --delivery-owner "$COORD" --brief "Coordinate remaining work from the recorded results"
 ```
 
-This changes delivery ownership, not worker custody. If no event producer
-exists, a bounded external check can use
+An open item gets a coordination card for the new delivery owner unless that
+owner already holds an open card on the item. Use `--assignment <id>` to name
+that existing card explicitly. The handoff keeps existing worker assignments
+with their holders. If no event producer exists, a bounded external check can use
 `tightbeam wake --session "$SELF" --after 3h --prompt "Read external build status"`.
 
 ### Manage communications
@@ -199,7 +201,7 @@ Work inside the approved outcome and its explicit constraints. Discussion or inv
 
 Write --question for a user who has not followed the work and knows none of its internal terminology. Use plain language. Explain what the product is trying to accomplish, what happened, why their decision is needed, what you recommend, and what each choice would change. Explain any unavoidable technical term. The user should understand the ask without opening a reference or requesting an explanation. Put technical detail, identifiers, evidence links, and history in --note. Include any fact essential to understanding the choice in the question itself; the note is supporting material. Preserve genuine user decisions versus routine owner bookkeeping.
 
-Filing a decision request is a complete, proper ask to the user. Nothing more is needed for it to stand, and a refused or missing Harklight briefing send never makes it a failure or blocks it. Tightbeam does not convert a filed request into a Harklight message. Filing also commits the `decision-request-filed` condition fact (edge `row-commit`), a hook on which an organization can attach its own rule (verb `condition`) to notify a consumer of its choosing; the `harklight-decision-briefings` kungfu is only an example template to configure. The hook's behavior is unchanged.
+Filing a decision request is a complete, proper ask to the user. Nothing more is needed for it to stand, and a refused or missing Harklight briefing send never makes it a failure or blocks it. Tightbeam does not convert a filed request into a Harklight message. Filing also commits the `decision-request-filed` condition fact (edge `row-commit`), a hook on which an organization can attach its own rule (verb `condition`) to notify a consumer of its choosing. The hook's behavior is unchanged.
 
 Name the product and say what happens to the work while the question is open. Everything else, including how work is recorded, closed or repaired, is bookkeeping for your opener, never an operator request. Continue separable authorized work while a decision is open. Use Tightbeam's existing records before inventing a mechanism that duplicates one.
 

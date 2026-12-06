@@ -1,7 +1,16 @@
 defmodule Tightbeam.RunningModelTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{AdapterCoordinator, DB, Gateway, Model, Org, RunningModel, StateResources}
+  alias Tightbeam.{
+    AdapterCoordinator,
+    DB,
+    Gateway,
+    Model,
+    Org,
+    ProviderAccounts,
+    RunningModel,
+    StateResources
+  }
   alias Tightbeam.Firehose.Hub
 
   @fake ~S"""
@@ -17,7 +26,7 @@ defmodule Tightbeam.RunningModelTest do
     start_supervised!({Hub, name: Hub})
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
     writer = start_supervised!({RunningModel, db: db, name: RunningModel})
     _ = :sys.get_state(writer)
     _ = drain_notices()
@@ -129,6 +138,58 @@ defmodule Tightbeam.RunningModelTest do
              drain_notices()
   end
 
+  test "account rebind clears the model and accepts only a report from the new residency", ctx do
+    :ok = Tightbeam.Schema.ensure_all(ctx.db, provider_accounts_enabled: true)
+    {:ok, %{"id" => first}} =
+      ProviderAccounts.onboarding_target(ctx.db, ctx.session.host, "anthropic", "claude", "new", "First")
+
+    {:ok, %{"id" => second}} =
+      ProviderAccounts.onboarding_target(ctx.db, ctx.session.host, "anthropic", "claude", "new", "Second")
+
+    sid = "sid-1"
+    first_key = {:claude, first, ctx.session.host}
+    second_key = {:claude, second, ctx.session.host}
+    sonnet = %{id: "sonnet", label: nil}
+    opus = %{id: "opus", label: nil}
+
+    Org.append_pointer(ctx.db, "s1", sid, "loaded", {first, RunningModel.observation_stamp()})
+    RunningModel.report(ctx.writer, first_key, 1, sid, sonnet)
+    _ = :sys.get_state(ctx.writer)
+    assert %{id: "sonnet"} = Org.get(ctx.db, "s1").running_model
+    _ = drain_notices()
+
+    next_residency = RunningModel.observation_stamp()
+    Org.append_pointer(ctx.db, "s1", sid, "loaded", {second, next_residency})
+    _ = :sys.get_state(ctx.writer)
+    assert Org.get(ctx.db, "s1").running_model == nil
+    assert [%{"payload" => %{"runningModel" => nil}}] = drain_notices()
+
+    RunningModel.report(ctx.writer, first_key, 1, sid, sonnet)
+    _ = :sys.get_state(ctx.writer)
+    assert Org.get(ctx.db, "s1").running_model == nil
+
+    RunningModel.report(ctx.writer, second_key, 1, sid, opus)
+    RunningModel.adapter_gone(ctx.writer, first_key)
+    _ = :sys.get_state(ctx.writer)
+    assert %{id: "opus"} = Org.get(ctx.db, "s1").running_model
+
+    # When an earlier slot is used again, even a delayed report from the
+    # right adapter generation predates the new load of this conversation.
+    previous_load = RunningModel.observation_stamp()
+    Org.append_pointer(ctx.db, "s1", sid, "loaded", {first, RunningModel.observation_stamp()})
+    RunningModel.report(ctx.writer, first_key, 2, sid, sonnet, previous_load)
+    _ = :sys.get_state(ctx.writer)
+    assert Org.get(ctx.db, "s1").running_model == nil
+
+    RunningModel.report(ctx.writer, first_key, 2, sid, sonnet)
+    _ = :sys.get_state(ctx.writer)
+    assert %{id: "sonnet"} = Org.get(ctx.db, "s1").running_model
+
+    RunningModel.adapter_gone(ctx.writer, first_key)
+    _ = :sys.get_state(ctx.writer)
+    assert Org.get(ctx.db, "s1").running_model == nil
+  end
+
   test "a harness swap clears the model in the swap's own change until the new one reports",
        ctx do
     report(ctx, "sid-1", %{id: "sonnet", label: nil})
@@ -156,7 +217,7 @@ defmodule Tightbeam.RunningModelTest do
     report(ctx, "sid-1", %{id: "sonnet", label: nil})
     _ = drain_notices()
 
-    Org.retire(ctx.db, "s1", "user:flynn")
+    Org.retire(ctx.db, "s1", "user:carla")
     assert Org.get(ctx.db, "s1").running_model == nil
     assert {nil, nil} = running_model_field(ctx.db)
     assert %{state: "retired", running_model: nil} = Org.get(ctx.db, "s1")
@@ -438,7 +499,12 @@ defmodule Tightbeam.RunningModelTest do
       assert is_function(:sys.get_state(adapter).on_running_model, 2)
 
       report = %{id: "sonnet", label: nil}
-      cast = &GenServer.cast(ctx.coordinator, {:running_model, ctx.key, &1, &2, "sid", report})
+      cast = fn generation, pid ->
+        GenServer.cast(
+          ctx.coordinator,
+          {:running_model, ctx.key, generation, pid, "sid", report, RunningModel.observation_stamp()}
+        )
+      end
 
       # The adapter's own hook, run inside the adapter process the way a report is.
       :sys.replace_state(adapter, fn state ->
@@ -446,13 +512,14 @@ defmodule Tightbeam.RunningModelTest do
         state
       end)
 
-      assert_receive {:"$gen_cast", {:report, key, 1, "sid", ^report}} when key == ctx.key
+      assert_receive {:"$gen_cast", {:report, key, 1, "sid", ^report, _observed_at}}
+                     when key == ctx.key
 
       # An old generation, and a process that is not the held adapter.
       cast.(2, adapter)
       cast.(1, self())
       _ = :sys.get_state(ctx.coordinator)
-      refute_received {:"$gen_cast", {:report, _key, _generation, _sid, _report}}
+      refute_received {:"$gen_cast", {:report, _key, _generation, _sid, _report, _observed_at}}
 
       monitor = Process.monitor(adapter)
       Process.exit(adapter, :kill)
@@ -462,7 +529,7 @@ defmodule Tightbeam.RunningModelTest do
       # The dead adapter's late report is dropped.
       cast.(1, adapter)
       _ = :sys.get_state(ctx.coordinator)
-      refute_received {:"$gen_cast", {:report, _key, _generation, _sid, _report}}
+      refute_received {:"$gen_cast", {:report, _key, _generation, _sid, _report, _observed_at}}
     end
   end
 
@@ -518,8 +585,8 @@ defmodule Tightbeam.RunningModelTest do
     Org.create(db, %{
       session_key: key,
       display_name: key,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: harness,

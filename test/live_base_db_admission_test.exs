@@ -68,11 +68,24 @@ defmodule Tightbeam.LiveBaseDBAdmissionTest do
 
     assert status == 0, output
 
+    # The cold runtime scrubs inherited settings, then calls the CLI from this
+    # checkout beneath a synthetic ancestor. It must still bootstrap its own DB.
+    File.write!(
+      Path.join(tmp, ".tightbeam-session"),
+      ~s({"url":"http://127.0.0.1:1","token":"synthetic-ancestor"})
+    )
+
+    checkout = Path.join(tmp, "checkout")
+    runtime_tmp = Path.join(tmp, "runtime")
+    File.mkdir_p!(checkout)
+    File.mkdir_p!(runtime_tmp)
+
     Tightbeam.GuardRuntimeFixture.run!(
-      tmp,
+      runtime_tmp,
       "live_base_provisioned_runtime.exs",
       "provisioned-gateway-bootstrap: ok",
-      args: [Path.join(target, "release/tightbeam")]
+      args: [Path.join(target, "release/tightbeam")],
+      cd: checkout
     )
   end
 
@@ -85,9 +98,14 @@ defmodule Tightbeam.LiveBaseDBAdmissionTest do
     config = %{base_dir: base, guard_inputs: []}
     children = Tightbeam.Application.children(config)
 
-    assert [{Tightbeam.Diagnostics, diagnostics}, {DB, options}, {Tightbeam.Boot, ^config} | _] =
+    assert [
+             {Tightbeam.Diagnostics, diagnostics},
+             %{id: DB} = database,
+             {Tightbeam.Boot, ^config} | _
+           ] =
              children
 
+    assert %{start: {Tightbeam.Application, :start_database, [options]}} = database
     assert diagnostics[:path] == Path.join(base, "diagnostics/db-gateway-v1.log")
     assert options[:guard_inputs] == config.guard_inputs
     refute File.exists?(base)

@@ -53,3 +53,4 @@ After either install, we recommend learning [Uncle Enzo](docs/AGENTS-AND-SETTING
 - [Existing installations and upgrades](docs/UPGRADE.md)
 - [Architecture](docs/ARCHITECTURE.md) and [adding a machine](docs/SATELLITE.md)
 - [Developing Tightbeam](docs/DEVELOPMENT.md)
+- [Provider capacity and live updates](docs/accounts-capacity.md)

@@ -40,16 +40,16 @@ defmodule Tightbeam.StaleTurnSettlementTest do
     :ok =
       DB.execute(db, """
       INSERT INTO users (userId,isAdmin,createdAt)
-      VALUES ('mike',1,1),('other-admin',1,1),
+      VALUES ('nora',1,1),('other-admin',1,1),
              ('reader',0,1);
 
       INSERT INTO sessions
         (sessionKey,displayName,ownerUserId,origin,spawnedBy,archetype,
          harness,provider,model,thinkingLevel,host,createdAt,updatedAt)
       VALUES
-        ('k1','K1','mike','user:mike','k1','default','claude','anthropic',
+        ('k1','K1','nora','user:nora','k1','default','claude','anthropic',
          'claude-sonnet-5','medium','testhost',1,1),
-        ('k2','K2','mike','user:mike','k1','default','claude','anthropic',
+        ('k2','K2','nora','user:nora','k1','default','claude','anthropic',
          'claude-sonnet-5','medium','testhost',2,2);
       """)
 
@@ -65,12 +65,15 @@ defmodule Tightbeam.StaleTurnSettlementTest do
     start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: adapter_sup})
 
     owner = self()
+    scheduler = :"stale_wake_scheduler_#{nonce}"
+    Process.register(owner, scheduler)
 
     start_supervised!(
       {LaneManager,
        db: db,
        lane_sup: lane_sup,
        task_sup: task_sup,
+       wake_scheduler: scheduler,
        runner: fn turn ->
          send(owner, {:runner_started, turn.seq})
 
@@ -116,6 +119,39 @@ defmodule Tightbeam.StaleTurnSettlementTest do
     %{db: db, base: base, handlers: handlers, adapter: adapter}
   end
 
+  test "account-backed stale turns refuse settlement even with matching route generations", ctx do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(ctx.db)
+
+    {:ok, account} =
+      Tightbeam.ProviderAccounts.onboarding_target(
+        ctx.db,
+        "testhost",
+        "anthropic",
+        "claude",
+        "new",
+        "Private"
+      )
+
+    id = account["id"]
+
+    assert {:ok, _private_adapter, 1} =
+             AdapterCoordinator.adapter_for(
+               Tightbeam.AdapterCoordinator,
+               {:claude, id, "testhost"}
+             )
+
+    target = stale_turn!(ctx.db, "k1", "private route", 42)
+    assert {:ok, _} = DB.query(ctx.db, "UPDATE turns SET accountId=?2 WHERE seq=?1", [target, id])
+    before = mutation_snapshot(ctx.db, target)
+    call = settle_call("k1", target, "cancel", "request absent", "private-account-refusal")
+
+    assert {:error, %{code: "turn_status_ambiguous", message: message}} =
+             Dispatch.dispatch(ctx.db, ctx.handlers, call)
+
+    assert message =~ "account-backed"
+    assert mutation_snapshot(ctx.db, target) == before
+  end
+
   test "authorized cancel is atomic, replay-safe, private, and releases queued work", ctx do
     target = stale_turn!(ctx.db, "k1", "phantom", 42)
     successor = enqueue!(ctx.db, "k1", "successor")
@@ -131,6 +167,7 @@ defmodule Tightbeam.StaleTurnSettlementTest do
             }} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
 
     assert_receive {:terminal_published, %{status: "canceled", session_key: "k1"}}
+    assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
     assert_receive {:terminal_callback, "k1", ^target}
     assert_receive {:runner_started, ^successor}
     assert eventually(fn -> turn_status(ctx.db, successor) == "delivered" end)
@@ -161,9 +198,9 @@ defmodule Tightbeam.StaleTurnSettlementTest do
       )
 
     assert [
-             ["verb", accepted, "user:mike"],
-             ["verb", replay, "user:mike"],
-             ["denied", denied, "user:mike"]
+             ["verb", accepted, "user:nora"],
+             ["verb", replay, "user:nora"],
+             ["denied", denied, "user:nora"]
            ] = rows
 
     for payload <- [accepted, replay, denied] do
@@ -179,7 +216,7 @@ defmodule Tightbeam.StaleTurnSettlementTest do
     assert {:ok, %{status: "canceled", won: true}} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
     assert %{principal: "session:k1"} = request_for_session(call)
     assert Tightbeam.Idempotency.settlement(ctx.db, "session:k1", "session-key")
-    refute Tightbeam.Idempotency.settlement(ctx.db, "user:mike", "session-key")
+    refute Tightbeam.Idempotency.settlement(ctx.db, "user:nora", "session-key")
   end
 
   defp request_for_session(call) do
@@ -239,7 +276,7 @@ defmodule Tightbeam.StaleTurnSettlementTest do
 
     assert terminal_truth(ctx.db, target) == {"failed", "provider request absent", 1, 1}
     assert Tightbeam.Idempotency.settlement(ctx.db, "process:automation", "process-key")
-    refute Tightbeam.Idempotency.settlement(ctx.db, "user:mike", "process-key")
+    refute Tightbeam.Idempotency.settlement(ctx.db, "user:nora", "process-key")
   end
 
   test "lane-live, provider-live, and uncorrelatable targets are zero-mutation refusals", ctx do
@@ -692,14 +729,14 @@ defmodule Tightbeam.StaleTurnSettlementTest do
       Ledger.enqueue(db, %{
         session_key: session_key,
         message_id: "m_#{System.unique_integer([:positive])}",
-        origin: "user:mike",
+        origin: "user:nora",
         prompt: prompt
       })
 
     seq
   end
 
-  defp settle_call(session_key, turn_seq, outcome, reason, key, principal \\ {:user, "mike"}) do
+  defp settle_call(session_key, turn_seq, outcome, reason, key, principal \\ {:user, "nora"}) do
     %{
       verb: "settle-turn",
       origin: principal_origin(principal),
@@ -725,7 +762,7 @@ defmodule Tightbeam.StaleTurnSettlementTest do
           reason: reason,
           idempotency_key: key
         },
-        {:user, "mike"}
+        {:user, "nora"}
       )
 
     request

@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::attempt_diagnostic::command_context::CommandContext;
 
-use crate::args::{Command, Identity, Target, ToplineSelection, TuneControl};
+use crate::args::{AccountAction, Command, Identity, Target, ToplineSelection, TuneControl};
 use crate::attempt_diagnostic::{
     Action, AttemptCause, AttemptRender, DiagnosticCode, DiagnosticOperation, EffectKind,
     EffectState, FailureDiagnostic, FailurePresentation, GatewayAccepted, ReceiptAvailability,
@@ -220,8 +220,33 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         | Command::GithubAuthCheck { .. }
         | Command::UpdateClients { .. }
         | Command::Assimilate(_)
-        | Command::SessionConnect { .. } => {
+        | Command::SessionConnect { .. }
+        | Command::DecisionWatch { .. }
+        | Command::Capacity { .. } => {
             Err("command does not dispatch through /agent/dispatch".to_owned())
+        }
+        Command::Accounts {
+            identity, action, ..
+        } => {
+            let (action, account, label) = match action {
+                AccountAction::Use(account) => ("use", account, None),
+                AccountAction::Rename { account, label } => ("rename", account, Some(label)),
+                AccountAction::Enable(account) => ("enable", account, None),
+                AccountAction::Disable(account) => ("disable", account, None),
+                AccountAction::Remove(account) => ("remove", account, None),
+                AccountAction::Verify(account) => ("verify", account, None),
+                AccountAction::List | AccountAction::Show(_) => {
+                    return Err("account reads use REST".into());
+                }
+            };
+            let mut params = vec![
+                string_field("action", action),
+                string_field("accountId", account),
+            ];
+            if let Some(label) = label {
+                params.push(string_field("label", label));
+            }
+            Ok(request(identity, "accounts", vec![], params))
         }
         Command::Wake {
             identity,
@@ -519,6 +544,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vec![],
             vec![string_field("incidentId", incident_id)],
         )),
+        Command::ArtifactContentTombstone {
+            identity,
+            sha256,
+            reason,
+        } => Ok(request(
+            identity,
+            "artifact-content-tombstone",
+            vec![],
+            vec![
+                string_field("sha256", sha256),
+                string_field("reason", reason),
+            ],
+        )),
         Command::ArtifactContentFetch {
             identity,
             artifact_id,
@@ -624,6 +662,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             vendor_session_id,
             supersedes,
             decision_request_id,
+            filing_wake_id,
             progress,
             progress_stage,
             progress_note,
@@ -670,6 +709,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = decision_request_id {
                 params.push(string_field("decisionRequestId", value));
+            }
+            if let Some(value) = filing_wake_id {
+                params.push(string_field("filingWakeId", value));
             }
             if let Some(value) = progress {
                 params.push(format!("\"progress\":{value}"));
@@ -854,6 +896,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             };
             Ok(request(identity, "harklight-retry", vec![], params))
         }
+        Command::Described {
+            identity,
+            verb,
+            params,
+        } => Ok(request(
+            identity,
+            verb,
+            vec![],
+            params
+                .iter()
+                .map(|(wire, value)| format!("{}:{value}", quoted(wire)))
+                .collect(),
+        )),
         // Not a verb and not on /agent/dispatch: it changes no domain state, it
         // tells the gateway to look at this session's running turn NOW, while the
         // command it observed has not run yet.
@@ -1335,6 +1390,25 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 string_field("reason", reason),
             ],
         )),
+        Command::DecisionRequestsCatchup {
+            identity,
+            limit,
+            cursor,
+        } => {
+            let mut params = Vec::new();
+            if let Some(limit) = limit {
+                params.push(format!("\"limit\":{limit}"));
+            }
+            if let Some(cursor) = cursor {
+                params.push(format!("\"cursor\":{cursor}"));
+            }
+            Ok(request(
+                identity,
+                "decision-requests-catchup",
+                vec![],
+                params,
+            ))
+        }
         Command::DecisionRequests { identity, status } => {
             let mut params = Vec::new();
             if let Some(value) = status {
@@ -1342,11 +1416,18 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "decision-requests", vec![], params))
         }
-        Command::HarklightBriefingsCatchup { identity, limit } => {
-            let params = limit
-                .map(|value| format!("\"limit\":{value}"))
-                .into_iter()
-                .collect();
+        Command::HarklightBriefingsCatchup {
+            identity,
+            limit,
+            rule,
+        } => {
+            let mut params = Vec::new();
+            if let Some(value) = limit {
+                params.push(format!("\"limit\":{value}"));
+            }
+            if let Some(name) = rule {
+                params.push(string_field("rule", name));
+            }
             Ok(request(
                 identity,
                 "harklight-briefings-catchup",
@@ -1515,6 +1596,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             work_item_id,
             title,
             delivery_owner,
+            assignment_id,
             brief,
         } => {
             let mut params = Vec::new();
@@ -1528,6 +1610,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 params.push(string_field("title", value));
             }
             params.push(string_field("deliveryOwnerSessionKey", delivery_owner));
+            if let Some(value) = assignment_id {
+                params.push(string_field("assignmentId", value));
+            }
             params.push(string_field("brief", brief));
             Ok(request(identity, "work-item-handoff", vec![], params))
         }
@@ -1805,12 +1890,14 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         Command::WorkItemClose {
             identity,
             work_item_id,
-        } => Ok(request(
-            identity,
-            "work-item-close",
-            vec![],
-            vec![string_field("workItemId", work_item_id)],
-        )),
+            reason,
+        } => {
+            let mut params = vec![string_field("workItemId", work_item_id)];
+            if let Some(value) = reason {
+                params.push(string_field("reason", value));
+            }
+            Ok(request(identity, "work-item-close", vec![], params))
+        }
         Command::WorkItemFail {
             identity,
             work_item_id,
@@ -2251,11 +2338,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             identity,
             provider,
             owner_user_id,
+            account,
+            label,
             ..
         } => {
             let mut params = vec![string_field("provider", provider)];
             if let Some(owner) = owner_user_id {
                 params.push(string_field("ownerUserId", owner));
+            }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
+            if let Some(label) = label {
+                params.push(string_field("label", label));
             }
             Ok(request(identity, "onboard", vec![], params))
         }
@@ -2272,19 +2367,25 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 format!("\"isAdmin\":{admin}"),
             ],
         )),
-        Command::ConfigGet { identity, setting } => Ok(request(
+        Command::ConfigGet {
             identity,
-            "config",
-            vec![],
-            vec![
+            setting,
+            harness,
+        } => {
+            let mut params = vec![
                 string_field("action", "get"),
                 string_field("setting", setting),
-            ],
-        )),
+            ];
+            if let Some(harness) = harness {
+                params.push(string_field("harness", harness));
+            }
+            Ok(request(identity, "config", vec![], params))
+        }
         Command::ConfigSet {
             identity,
             setting,
             value,
+            harness,
         } => {
             let encoded_value = if matches!(
                 setting.as_str(),
@@ -2294,16 +2395,15 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             } else {
                 string_field("value", value)
             };
-            Ok(request(
-                identity,
-                "config",
-                vec![],
-                vec![
-                    string_field("action", "set"),
-                    string_field("setting", setting),
-                    encoded_value,
-                ],
-            ))
+            let mut params = vec![
+                string_field("action", "set"),
+                string_field("setting", setting),
+                encoded_value,
+            ];
+            if let Some(harness) = harness {
+                params.push(string_field("harness", harness));
+            }
+            Ok(request(identity, "config", vec![], params))
         }
         Command::HolderProdReport {
             identity,
@@ -2507,26 +2607,50 @@ fn discover_with<F>(get_env: F, cwd: &Path, home_dir: &Path) -> Result<Endpoint,
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(endpoint) = discover_session_from(cwd)? {
+    if let Some(endpoint) = explicit_endpoint_with(&get_env)? {
         return Ok(endpoint);
     }
 
-    let url = get_env("TIGHTBEAM_URL").filter(|value| !value.is_empty());
-    let token = get_env("TIGHTBEAM_TOKEN").filter(|value| !value.is_empty());
-    if let (Some(base), Some(token)) = (url, token) {
-        return Ok(Endpoint {
-            base,
-            token,
-            origin: Origin::Named,
-        });
+    let session_root = get_env("TIGHTBEAM_SESSION_DISCOVERY_ROOT").map(PathBuf::from);
+    if let Some(endpoint) = discover_session_with_root(cwd, session_root.as_deref())? {
+        return Ok(endpoint);
     }
 
     let path = gateway_config_path(&get_env, home_dir);
     endpoint_from_gateway_file(&path)
 }
 
+fn explicit_endpoint_with<F>(get_env: F) -> Result<Option<Endpoint>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let url = get_env("TIGHTBEAM_URL").filter(|value| !value.is_empty());
+    let token = get_env("TIGHTBEAM_TOKEN").filter(|value| !value.is_empty());
+    match (url, token) {
+        (Some(base), Some(token)) => Ok(Some(Endpoint {
+            base,
+            token,
+            origin: Origin::Named,
+        })),
+        (None, None) => Ok(None),
+        _ => Err(
+            "explicit gateway settings require both TIGHTBEAM_URL and TIGHTBEAM_TOKEN".to_owned(),
+        ),
+    }
+}
+
 fn discover_session_from(cwd: &Path) -> Result<Option<Endpoint>, String> {
+    let root = std::env::var_os("TIGHTBEAM_SESSION_DISCOVERY_ROOT").map(PathBuf::from);
+    discover_session_with_root(cwd, root.as_deref())
+}
+
+fn discover_session_with_root(cwd: &Path, root: Option<&Path>) -> Result<Option<Endpoint>, String> {
     for directory in cwd.ancestors() {
+        // A test run may live under a real session. Never search outside its root,
+        // including when a child changes cwd to a temporary directory elsewhere.
+        if root.is_some_and(|root| !directory.starts_with(root)) {
+            break;
+        }
         let path = directory.join(".tightbeam-session");
         if !path.exists() {
             continue;
@@ -4275,6 +4399,10 @@ fn redact_tokens(text: &str) -> String {
 }
 
 pub fn run(command: Command) -> Result<(), String> {
+    if let Command::DecisionWatch { owner } = command {
+        return crate::session_connect::run_decision_watch(owner);
+    }
+
     if let Command::SessionConnect {
         identity,
         session_key,
@@ -4303,7 +4431,11 @@ pub fn run(command: Command) -> Result<(), String> {
         move || {
             if session_identity {
                 let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-                discover_session_from(&cwd)?.ok_or_else(|| identity_required(&cwd))
+                if let Some(endpoint) = explicit_endpoint_with(|name| std::env::var(name).ok())? {
+                    Ok(endpoint)
+                } else {
+                    discover_session_from(&cwd)?.ok_or_else(|| identity_required(&cwd))
+                }
             } else {
                 discover()
             }
@@ -4336,6 +4468,16 @@ where
         Command::Help | Command::CommandHelp(_) => {
             unreachable!("help is handled before dispatch")
         }
+        Command::Accounts {
+            action: action @ (AccountAction::List | AccountAction::Show(_)),
+            identity,
+            json,
+        } => crate::accounts_cli::run_accounts(&discover_endpoint()?, &identity, &action, json),
+        Command::Capacity {
+            identity,
+            action,
+            json,
+        } => crate::capacity_cli::run_capacity(&discover_endpoint()?, &identity, &action, json),
         Command::IdentityCurrent => print_current_session_identity(),
         Command::Doctor {
             identity,
@@ -4397,7 +4539,7 @@ where
         }
         Command::UpdateClients { identity } => crate::ceremonies::update_clients(&identity),
         Command::Assimilate(args) => crate::ceremonies::assimilate(args),
-        Command::SessionConnect { .. } => {
+        Command::SessionConnect { .. } | Command::DecisionWatch { .. } => {
             unreachable!("session-connect is routed before the shared dispatcher")
         }
         Command::GithubAuthCheck { text_template } => {
@@ -4413,6 +4555,8 @@ where
             provider_name: local_provider_name,
             hostname,
             remote,
+            account,
+            label,
         } => {
             if provider == "github" {
                 return crate::github_auth::onboard(
@@ -4422,6 +4566,7 @@ where
             }
             let endpoint = discover_endpoint()?;
             require_session_endpoint(&identity, &endpoint)?;
+            let selected_account = std::cell::RefCell::new(account.clone());
             crate::ceremonies::onboard(
                 &identity,
                 &provider,
@@ -4432,15 +4577,46 @@ where
                 &endpoint,
                 |endpoint, request, deadline| {
                     let mut request = request.clone();
+                    if owner_user_id.is_none() && account.is_none() {
+                        return send_request(endpoint, &request, deadline);
+                    }
+
+                    let mut body: serde_json::Value = serde_json::from_str(&request.body_json)
+                        .expect("onboarding requests contain JSON");
+                    if body["verb"] != "onboard" {
+                        return send_request(endpoint, &request, deadline);
+                    }
+                    let begin = body["params"]["phase"] == "begin";
                     if let Some(owner) = &owner_user_id {
-                        let mut body: serde_json::Value = serde_json::from_str(&request.body_json)
-                            .expect("onboarding requests contain JSON");
-                        if body["verb"] == "onboard" {
-                            body["params"]["ownerUserId"] = owner.clone().into();
-                            request.body_json = body.to_string();
+                        body["params"]["ownerUserId"] = owner.clone().into();
+                    }
+                    if let Some(id) = selected_account.borrow().as_ref() {
+                        body["params"]["account"] = id.clone().into();
+                    }
+                    if begin {
+                        if let Some(label) = &label {
+                            body["params"]["label"] = label.clone().into();
                         }
                     }
-                    send_request(endpoint, &request, deadline)
+                    request.body_json = body.to_string();
+                    let result = send_request(endpoint, &request, deadline)?;
+                    if begin && account.is_some() {
+                        let id = result
+                            .as_ref()
+                            .and_then(|value| value["accountId"].as_str())
+                            .filter(|id| id.starts_with("acct_"))
+                            .ok_or("gateway did not bind the sign-in lease to an account")?;
+                        if account
+                            .as_deref()
+                            .is_some_and(|selector| selector != "new" && selector != id)
+                        {
+                            return Err(
+                                "gateway returned a different account for sign-in".to_owned()
+                            );
+                        }
+                        selected_account.replace(Some(id.to_owned()));
+                    }
+                    Ok(result)
                 },
                 load_harnesses,
             )
@@ -4523,7 +4699,9 @@ where
             let request = build_request(&command)?;
             let mut command_failure = None;
             if let Some(result) = send_request(&endpoint, &request, None)? {
-                if matches!(command, Command::Wake { .. }) {
+                if matches!(command, Command::Wake { .. })
+                    || matches!(&command, Command::ConfigSet { setting, .. } if setting == "account-switching")
+                {
                     if let Some(warnings) = result.get("warnings").and_then(Value::as_array) {
                         for warning in warnings {
                             if let Some(message) = warning.get("message").and_then(Value::as_str) {
@@ -4573,6 +4751,9 @@ fn add_user_target_is_local(endpoint: &Endpoint) -> bool {
 }
 
 fn requires_session_discovery(command: &Command) -> bool {
+    if matches!(command, Command::Capacity { .. }) {
+        return false;
+    }
     if matches!(command, Command::ToolCallObserved) {
         return true;
     }
@@ -4688,6 +4869,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::HarnessHealthEvidenceOther { identity, .. }
         | Command::HarnessHealthRetry { identity, .. }
         | Command::ArtifactRecord { identity, .. }
+        | Command::ArtifactContentTombstone { identity, .. }
         | Command::ArtifactContentFetch { identity, .. }
         | Command::ArtifactContentPromote { identity, .. }
         | Command::ArtifactContentCapacity { identity, .. }
@@ -4706,6 +4888,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::HarklightResult { identity, .. }
         | Command::HarklightFollow { identity, .. }
         | Command::HarklightRetry { identity, .. }
+        | Command::Described { identity, .. }
         | Command::Spawn { identity, .. }
         | Command::List { identity }
         | Command::RoleBind { identity, .. }
@@ -4716,6 +4899,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::SessionCustodyTransfer { identity, .. }
         | Command::SessionPoSet { identity, .. }
         | Command::SessionRename { identity, .. }
+        | Command::Capacity { identity, .. }
         | Command::SessionConnect { identity, .. }
         | Command::Assign { identity, .. }
         | Command::Dispatch { identity, .. }
@@ -4728,6 +4912,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::SavedRuleShow { identity, .. }
         | Command::OperatorRule { identity, .. }
         | Command::OperatorWithdraw { identity, .. }
+        | Command::DecisionRequestsCatchup { identity, .. }
         | Command::DecisionRequests { identity, .. }
         | Command::DecisionRequest { identity, .. }
         | Command::AssignmentStopTurn { identity, .. }
@@ -4777,6 +4962,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::Unlearn { identity, .. }
         | Command::KungfuList { identity }
         | Command::IdentityApply { identity, .. }
+        | Command::Accounts { identity, .. }
         | Command::Onboard { identity, .. }
         | Command::AddUser { identity, .. }
         | Command::HolderProdReport { identity, .. }
@@ -4808,6 +4994,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::Doctor { .. }
         | Command::ToolCallObserved
         | Command::GithubAuthCheck { .. }
+        | Command::DecisionWatch { .. }
         | Command::UpdateClients { .. }
         | Command::Assimilate(_) => None,
     }
@@ -4848,11 +5035,22 @@ fn print_current_session_identity() -> Result<(), String> {
 }
 
 fn current_session_key_from(cwd: &Path) -> Result<String, String> {
+    let root = std::env::var_os("TIGHTBEAM_SESSION_DISCOVERY_ROOT").map(PathBuf::from);
     for directory in cwd.ancestors() {
+        if root
+            .as_deref()
+            .is_some_and(|root| !directory.starts_with(root))
+        {
+            break;
+        }
         let path = directory.join(".tightbeam-session");
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => {
+            Err(error) => {
+                eprintln!(
+                    "Session marker inspection failed ({:?}): {error}",
+                    error.kind()
+                );
                 return Err(format!(
                     "session identity unavailable: cannot inspect marker '{}'",
                     path.display()
@@ -4862,9 +5060,17 @@ fn current_session_key_from(cwd: &Path) -> Result<String, String> {
         }
         // An existing but unreadable/broken nearest marker must never fall back
         // to another session's ancestor. Errors omit both bytes and parser excerpts.
-        let encoded = fs::read_to_string(&path)
-            .map_err(|_| format!("malformed session marker '{}': unreadable", path.display()))?;
-        let config: Value = serde_json::from_str(&encoded).map_err(|_| {
+        let encoded = fs::read_to_string(&path).map_err(|error| {
+            eprintln!("Session marker read failed ({:?}): {error}", error.kind());
+            format!("malformed session marker '{}': unreadable", path.display())
+        })?;
+        let config: Value = serde_json::from_str(&encoded).map_err(|error| {
+            eprintln!(
+                "Session marker JSON decode failed ({:?}): invalid JSON at line {}, column {}",
+                error.classify(),
+                error.line(),
+                error.column()
+            );
             format!(
                 "malformed session marker '{}': invalid JSON",
                 path.display()
@@ -4898,9 +5104,9 @@ mod tests {
                 "--wait-reason",
                 "Waiting for decision",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for decision","decisionRequestId":"dr_2"}}"#
+            r#"{"asUser":"carla","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for decision","decisionRequestId":"dr_2"}}"#
         );
         assert_eq!(
             body(&[
@@ -4915,13 +5121,13 @@ mod tests {
                 "--wait-reason",
                 "Waiting for review",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for review","afterMs":10800000,"conditionKind":"dependency-ready","conditionScope":"release-1"}}"#
+            r#"{"asUser":"carla","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for review","afterMs":10800000,"conditionKind":"dependency-ready","conditionScope":"release-1"}}"#
         );
         assert_eq!(
-            body(&["work-item-wait-withdraw", "wi_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"work-item-wait-withdraw","params":{"workItemId":"wi_1"}}"#
+            body(&["work-item-wait-withdraw", "wi_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"work-item-wait-withdraw","params":{"workItemId":"wi_1"}}"#
         );
     }
 
@@ -5124,6 +5330,33 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn account_switching_config_passes_selected_harness() {
+        let parse =
+            |args: &str| crate::args::parse(args.split_whitespace().map(str::to_owned).collect());
+
+        for (args, expected) in [
+            (
+                "config get account-switching",
+                serde_json::json!({"action": "get", "setting": "account-switching"}),
+            ),
+            (
+                "config set account-switching on --harness claude",
+                serde_json::json!({
+                    "action": "set", "setting": "account-switching", "value": "on", "harness": "claude"
+                }),
+            ),
+        ] {
+            let request = build_request(&parse(args).unwrap()).unwrap();
+            let body: Value = serde_json::from_str(&request.body_json).unwrap();
+            assert_eq!(body["verb"], "config");
+            assert_eq!(body["params"], expected);
+        }
+
+        assert!(parse("config set account-switching off --harness cursor").is_err());
+        assert!(parse("config set account-switching maybe").is_err());
     }
 
     #[test]
@@ -5383,6 +5616,49 @@ mod tests {
     }
 
     #[test]
+    fn progress_send_keeps_type_kind_and_answer_controls() {
+        let base = [
+            "harklight-send",
+            "--session",
+            "new",
+            "--sender-id",
+            "sender",
+            "--title",
+            "Question",
+            "--progress",
+            "42",
+            "--progress-stage",
+            " Review ",
+            "--type",
+            "request",
+            "--kind",
+            "progress",
+        ];
+        let choices = [
+            base.as_slice(),
+            &["--choices-json", r#"["Proceed"]"#, "--reply"],
+        ]
+        .concat();
+        let answer_ui = [base.as_slice(), &["--answer-ui", "cover.json"]].concat();
+
+        for args in [&choices, &answer_ui] {
+            let request: Value = serde_json::from_str(&body(args)).unwrap();
+            assert_eq!(request["verb"], "harklight-send");
+            let params = &request["params"];
+            assert_eq!(params["messageType"], "request");
+            assert_eq!(params["messageKind"], "progress");
+            assert_eq!(params["progress"], 42);
+            assert_eq!(params["progressStage"], " Review ");
+            if args == &choices {
+                assert_eq!(params["choices"], serde_json::json!(["Proceed"]));
+                assert_eq!(params["reply"], true);
+            } else {
+                assert_eq!(params["answerUi"], "cover.json");
+            }
+        }
+    }
+
+    #[test]
     fn fyi_send_builds_seen_only_request_without_caller_origin() {
         let request: Value = serde_json::from_str(&body(&[
             "harklight-send",
@@ -5501,12 +5777,29 @@ mod tests {
             ],
         ] {
             let mut argv = argv;
-            argv.extend(["--owner", "flynn", "--as-process", "automation"]);
+            argv.extend(["--owner", "carla", "--as-process", "automation"]);
             let request: serde_json::Value = serde_json::from_str(&body(&argv)).unwrap();
             assert_eq!(request["asProcess"], "automation");
-            assert_eq!(request["params"]["ownerUserId"], "flynn");
+            assert_eq!(request["params"]["ownerUserId"], "carla");
             assert!(request.get("asUser").is_none());
         }
+    }
+
+    #[test]
+    fn tombstone_sends_sha_reason_and_identity() {
+        let request = build_request(&parse(&[
+            "artifact-content-tombstone",
+            "hash",
+            "--reason",
+            "unused",
+            "--as-user",
+            "carla",
+        ]))
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap(),
+            serde_json::json!({"verb":"artifact-content-tombstone", "asUser":"carla", "params":{"sha256":"hash", "reason":"unused"}})
+        );
     }
 
     #[test]
@@ -5515,7 +5808,7 @@ mod tests {
             "artifact-content-fetch",
             "art_fixture",
             "--as-user",
-            "flynn",
+            "carla",
         ]))
         .unwrap();
         assert_eq!(request.path, "/agent/dispatch");
@@ -5523,7 +5816,7 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap(),
             serde_json::json!({
                 "verb": "artifact-content-fetch",
-                "asUser": "flynn",
+                "asUser": "carla",
                 "params": {"artifactId": "art_fixture"}
             })
         );
@@ -5789,9 +6082,9 @@ mod tests {
                 "--adapter-key",
                 "claude:shared@worker",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"harness-process-settle","params":{"launchId":"launch-one","adapterKey":"claude:shared@worker"}}"#
+            r#"{"asUser":"carla","verb":"harness-process-settle","params":{"launchId":"launch-one","adapterKey":"claude:shared@worker"}}"#
         );
     }
 
@@ -5810,8 +6103,8 @@ mod tests {
     #[test]
     fn builds_harness_process_list_request() {
         assert_eq!(
-            body(&["harness-process", "list", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"harness-processes","params":{}}"#
+            body(&["harness-process", "list", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"harness-processes","params":{}}"#
         );
     }
 
@@ -5872,8 +6165,8 @@ mod tests {
     #[test]
     fn add_user_builds_the_ordinary_authenticated_gateway_request() {
         assert_eq!(
-            body(&["add-user", "guest", "--admin", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"add-user","params":{"userId":"guest","isAdmin":true}}"#
+            body(&["add-user", "guest", "--admin", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"add-user","params":{"userId":"guest","isAdmin":true}}"#
         );
     }
 
@@ -5888,7 +6181,7 @@ mod tests {
         let retry_call = parse(&["harklight-retry", "--all"]);
         assert!(requires_session_discovery(&retry_call));
 
-        let explicit_user = parse(&["add-user", "guest", "--as-user", "flynn"]);
+        let explicit_user = parse(&["add-user", "guest", "--as-user", "carla"]);
         assert!(!requires_session_discovery(&explicit_user));
     }
 
@@ -6213,9 +6506,9 @@ mod tests {
                 "--prompt",
                 "go",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"wake","role":"reviewer","params":{"prompt":"go"}}"#
+            r#"{"asUser":"carla","verb":"wake","role":"reviewer","params":{"prompt":"go"}}"#
         );
 
         assert_eq!(
@@ -6251,7 +6544,7 @@ mod tests {
             body(&[
                 "wake",
                 "--user",
-                "mike",
+                "nora",
                 "--prompt",
                 "go",
                 "--at",
@@ -6259,35 +6552,35 @@ mod tests {
                 "--as-process",
                 "cron"
             ]),
-            r#"{"asProcess":"cron","verb":"wake","userId":"mike","params":{"prompt":"go","at":123}}"#
+            r#"{"asProcess":"cron","verb":"wake","userId":"nora","params":{"prompt":"go","at":123}}"#
         );
         assert_eq!(
             body(&[
                 "wake",
                 "--user",
-                "mike",
+                "nora",
                 "--prompt",
                 "go",
                 "--at",
                 "+1",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"wake","userId":"mike","params":{"prompt":"go","at":1}}"#
+            r#"{"asUser":"carla","verb":"wake","userId":"nora","params":{"prompt":"go","at":1}}"#
         );
         assert_eq!(
             body(&[
                 "wake",
                 "--user",
-                "mike",
+                "nora",
                 "--prompt",
                 "go",
                 "--at",
                 "0x10",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"wake","userId":"mike","params":{"prompt":"go","at":16}}"#
+            r#"{"asUser":"carla","verb":"wake","userId":"nora","params":{"prompt":"go","at":16}}"#
         );
         assert_eq!(
             body(&[
@@ -6446,9 +6739,9 @@ mod tests {
                 "--key",
                 "k1",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"spawn","params":{"displayName":"Reviewer","idempotencyKey":"k1","archetype":"worker","harness":"codex","model":"gpt","effort":"high","context":"1m","handle":"reviewer","host":"lab1"}}"#
+            r#"{"asUser":"carla","verb":"spawn","params":{"displayName":"Reviewer","idempotencyKey":"k1","archetype":"worker","harness":"codex","model":"gpt","effort":"high","context":"1m","handle":"reviewer","host":"lab1"}}"#
         );
 
         // A flag NAMED but left empty is a real selection — "the vendor's
@@ -6472,9 +6765,9 @@ mod tests {
                 "--key",
                 "k1",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"spawn","params":{"displayName":"Reviewer","idempotencyKey":"k1","archetype":"worker","harness":"codex","model":"gpt","context":null}}"#
+            r#"{"asUser":"carla","verb":"spawn","params":{"displayName":"Reviewer","idempotencyKey":"k1","archetype":"worker","harness":"codex","model":"gpt","context":null}}"#
         );
 
         assert_eq!(
@@ -6508,12 +6801,12 @@ mod tests {
                 "--key",
                 "k1",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"spawn","params":{"displayName":"Reviewer","idempotencyKey":"k1","archetype":"worker","harness":"codex","model":"gpt"}}"#
+            r#"{"asUser":"carla","verb":"spawn","params":{"displayName":"Reviewer","idempotencyKey":"k1","archetype":"worker","harness":"codex","model":"gpt"}}"#
         );
         let command = Command::IdentityEdit {
-            identity: Identity::User("flynn".to_owned()),
+            identity: Identity::User("carla".to_owned()),
             idempotency_key: "identity-edit-1".to_owned(),
             archetype: "coder".to_owned(),
             manifest: false,
@@ -6523,7 +6816,7 @@ mod tests {
         };
         assert_eq!(
             build_request(&command).unwrap().body_json,
-            r#"{"asUser":"flynn","verb":"identity-edit","params":{"idempotencyKey":"identity-edit-1","archetype":"coder","manifest":false,"remove":false,"skill":"swift","content":"line one\nline two"}}"#
+            r#"{"asUser":"carla","verb":"identity-edit","params":{"idempotencyKey":"identity-edit-1","archetype":"coder","manifest":false,"remove":false,"skill":"swift","content":"line one\nline two"}}"#
         );
     }
 
@@ -6557,9 +6850,9 @@ mod tests {
                 "--session",
                 "agent:writer:app",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"artifacts","params":{"workItemId":"wi_1","sessionKey":"agent:writer:app"}}"#
+            r#"{"asUser":"carla","verb":"artifacts","params":{"workItemId":"wi_1","sessionKey":"agent:writer:app"}}"#
         );
     }
 
@@ -6609,9 +6902,9 @@ mod tests {
                 "--files",
                 "[\"lib/a.ex\",\"test/a_test.exs\"]",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"assign","role":"builder","params":{"subject":"ship","idempotencyKey":"idem","workItemId":"wi_1","reviews":"asg_parent","effectKind":"policy","files":["lib/a.ex","test/a_test.exs"]}}"#
+            r#"{"asUser":"carla","verb":"assign","role":"builder","params":{"subject":"ship","idempotencyKey":"idem","workItemId":"wi_1","reviews":"asg_parent","effectKind":"policy","files":["lib/a.ex","test/a_test.exs"]}}"#
         );
         assert_eq!(
             body(&[
@@ -6631,9 +6924,9 @@ mod tests {
                 "--key",
                 "idem",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"dispatch","sessionKey":"agent:builder","params":{"subject":"ship","brief":"Please ship it.","workItemId":"wi_1","effectKind":"release","workdirRoot":"checkout","idempotencyKey":"idem"}}"#
+            r#"{"asUser":"carla","verb":"dispatch","sessionKey":"agent:builder","params":{"subject":"ship","brief":"Please ship it.","workItemId":"wi_1","effectKind":"release","workdirRoot":"checkout","idempotencyKey":"idem"}}"#
         );
 
         assert_eq!(
@@ -6707,9 +7000,9 @@ mod tests {
                 "--rationale",
                 "ship 013 first",
                 "--as-user",
-                "mike",
+                "nora",
             ]),
-            r#"{"asUser":"mike","verb":"operator-rule","params":{"request":"dr_1","decision":"accept","rationale":"ship 013 first"}}"#
+            r#"{"asUser":"nora","verb":"operator-rule","params":{"request":"dr_1","decision":"accept","rationale":"ship 013 first"}}"#
         );
         assert_eq!(
             body(&[
@@ -6804,9 +7097,9 @@ mod tests {
                 "--state",
                 "all",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"assignments","sessionKey":"s1","params":{"state":"all"}}"#
+            r#"{"asUser":"carla","verb":"assignments","sessionKey":"s1","params":{"state":"all"}}"#
         );
     }
 
@@ -6819,9 +7112,9 @@ mod tests {
                 "--fact-id",
                 "42",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"assignment-get","params":{"assignmentId":"assignment-example","factId":42}}"#
+            r#"{"asUser":"carla","verb":"assignment-get","params":{"assignmentId":"assignment-example","factId":42}}"#
         );
         assert_eq!(
             body(&["assignment-get", "assignment-example"]),
@@ -6872,9 +7165,9 @@ mod tests {
                 "--verdict",
                 "verified",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"attest","params":{"assignmentId":"asg_1","kind":"verdict","verdictKind":"verified"}}"#
+            r#"{"asUser":"carla","verb":"attest","params":{"assignmentId":"asg_1","kind":"verdict","verdictKind":"verified"}}"#
         );
         assert_eq!(
             body(&["attests", "asg_1", "--as", "reviewer"]),
@@ -6923,9 +7216,9 @@ mod tests {
                 "--brief",
                 "Take delivery.",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-handoff","params":{"title":"Ship","deliveryOwnerSessionKey":"agent:owner","brief":"Take delivery."}}"#
+            r#"{"asUser":"carla","verb":"work-item-handoff","params":{"title":"Ship","deliveryOwnerSessionKey":"agent:owner","brief":"Take delivery."}}"#
         );
         assert_eq!(
             body(&[
@@ -6952,15 +7245,15 @@ mod tests {
                 "--spec-sha256",
                 &sha,
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
             format!(
-                r#"{{"asUser":"flynn","verb":"work-item-create","params":{{"title":"Ship","specRefName":"spec.md","specRefSha256":"{sha}"}}}}"#
+                r#"{{"asUser":"carla","verb":"work-item-create","params":{{"title":"Ship","specRefName":"spec.md","specRefSha256":"{sha}"}}}}"#
             )
         );
         assert_eq!(
-            body(&["work-item-get", "wi_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"work-item-get","params":{"workItemId":"wi_1"}}"#
+            body(&["work-item-get", "wi_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"work-item-get","params":{"workItemId":"wi_1"}}"#
         );
         assert_eq!(
             body(&[
@@ -6969,9 +7262,9 @@ mod tests {
                 "--body",
                 "  Scope\n✓ \"ship\"\n",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-update","params":{"workItemId":"wi_1","body":"  Scope\n✓ \"ship\"\n"}}"#
+            r#"{"asUser":"carla","verb":"work-item-update","params":{"workItemId":"wi_1","body":"  Scope\n✓ \"ship\"\n"}}"#
         );
         assert_eq!(
             body(&["work-item-update", "wi_1", "--body=--clear-body"]),
@@ -6987,8 +7280,8 @@ mod tests {
         );
 
         assert_eq!(
-            body(&["work-item-update", "wi_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"work-item-update","params":{"workItemId":"wi_1"}}"#
+            body(&["work-item-update", "wi_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"work-item-update","params":{"workItemId":"wi_1"}}"#
         );
         assert_eq!(
             body(&[
@@ -6999,10 +7292,10 @@ mod tests {
                 "--spec-sha256",
                 &sha,
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
             format!(
-                r#"{{"asUser":"flynn","verb":"work-item-update","params":{{"workItemId":"wi_1","title":"Retitled","specRefSha256":"{sha}"}}}}"#
+                r#"{{"asUser":"carla","verb":"work-item-update","params":{{"workItemId":"wi_1","title":"Retitled","specRefSha256":"{sha}"}}}}"#
             )
         );
         assert_eq!(
@@ -7018,10 +7311,10 @@ mod tests {
                 "--priority",
                 "7",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
             format!(
-                r#"{{"asUser":"flynn","verb":"work-item-update","params":{{"workItemId":"wi_1","title":"Together","specRefName":"governing.md","specRefSha256":"{sha}","priority":7}}}}"#
+                r#"{{"asUser":"carla","verb":"work-item-update","params":{{"workItemId":"wi_1","title":"Together","specRefName":"governing.md","specRefSha256":"{sha}","priority":7}}}}"#
             )
         );
         assert_eq!(
@@ -7033,10 +7326,10 @@ mod tests {
                 "--spec-sha256",
                 class_a_sha,
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
             format!(
-                r#"{{"asUser":"flynn","verb":"work-item-update","params":{{"workItemId":"wi_6d418db1-26b4-4ad0-9886-86e757e93342","specRefName":"patrol-failure-classification-and-escalation-v1.md","specRefSha256":"{class_a_sha}"}}}}"#
+                r#"{{"asUser":"carla","verb":"work-item-update","params":{{"workItemId":"wi_6d418db1-26b4-4ad0-9886-86e757e93342","specRefName":"patrol-failure-classification-and-escalation-v1.md","specRefSha256":"{class_a_sha}"}}}}"#
             )
         );
         assert_eq!(
@@ -7045,13 +7338,13 @@ mod tests {
                 "wi_1",
                 "--clear-spec-ref",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-update","params":{"workItemId":"wi_1","specRefName":null,"specRefSha256":null}}"#
+            r#"{"asUser":"carla","verb":"work-item-update","params":{"workItemId":"wi_1","specRefName":null,"specRefSha256":null}}"#
         );
         assert_eq!(
-            body(&["work-item-trace", "wi_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"work-item-trace","params":{"workItemId":"wi_1"}}"#
+            body(&["work-item-trace", "wi_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"work-item-trace","params":{"workItemId":"wi_1"}}"#
         );
         assert_eq!(
             body(&[
@@ -7061,9 +7354,9 @@ mod tests {
                 "--key",
                 "k1",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-create","params":{"title":"Ship","idempotencyKey":"k1"}}"#
+            r#"{"asUser":"carla","verb":"work-item-create","params":{"title":"Ship","idempotencyKey":"k1"}}"#
         );
         assert_eq!(
             body(&[
@@ -7073,9 +7366,9 @@ mod tests {
                 "--priority",
                 "7",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-create","params":{"title":"Urgent","priority":7}}"#
+            r#"{"asUser":"carla","verb":"work-item-create","params":{"title":"Urgent","priority":7}}"#
         );
         assert_eq!(
             body(&[
@@ -7084,9 +7377,9 @@ mod tests {
                 "--priority",
                 "2",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-update","params":{"workItemId":"wi_1","priority":2}}"#
+            r#"{"asUser":"carla","verb":"work-item-update","params":{"workItemId":"wi_1","priority":2}}"#
         );
         assert_eq!(
             body(&[
@@ -7096,9 +7389,9 @@ mod tests {
                 "--priority",
                 "1",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-update","params":{"workItemId":"wi_1","specRefName":null,"specRefSha256":null,"priority":1}}"#
+            r#"{"asUser":"carla","verb":"work-item-update","params":{"workItemId":"wi_1","specRefName":null,"specRefSha256":null,"priority":1}}"#
         );
         assert_eq!(
             body(&[
@@ -7112,12 +7405,16 @@ mod tests {
             r#"{"asUser":"fixture-user","verb":"work-item-icebox","params":{"workItemId":"wi_1","reason":"waiting on a decision"}}"#
         );
         assert_eq!(
-            body(&["work-item-reopen", "wi_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"work-item-reopen","params":{"workItemId":"wi_1"}}"#
+            body(&["work-item-reopen", "wi_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"work-item-reopen","params":{"workItemId":"wi_1"}}"#
         );
         assert_eq!(
-            body(&["work-item-close", "wi_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"work-item-close","params":{"workItemId":"wi_1"}}"#
+            body(&["work-item-close", "wi_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"work-item-close","params":{"workItemId":"wi_1"}}"#
+        );
+        assert_eq!(
+            body(&["work-item-close", "wi_1", "--reason", "superseded"]),
+            r#"{"verb":"work-item-close","params":{"workItemId":"wi_1","reason":"superseded"}}"#
         );
         assert_eq!(
             body(&[
@@ -7126,9 +7423,9 @@ mod tests {
                 "--reason",
                 "cannot repro",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"work-item-fail","params":{"workItemId":"wi_1","reason":"cannot repro"}}"#
+            r#"{"asUser":"carla","verb":"work-item-fail","params":{"workItemId":"wi_1","reason":"cannot repro"}}"#
         );
     }
 
@@ -7136,12 +7433,12 @@ mod tests {
     fn builds_byte_exact_durable_topline_bodies() {
         for (argv, expected) in [
             (
-                &["toplines", "--state", "open", "--as-user", "flynn"][..],
-                r#"{"asUser":"flynn","verb":"toplines","params":{"state":"open"}}"#,
+                &["toplines", "--state", "open", "--as-user", "carla"][..],
+                r#"{"asUser":"carla","verb":"toplines","params":{"state":"open"}}"#,
             ),
             (
-                &["topline", "tl_1", "--history", "--as-user", "flynn"][..],
-                r#"{"asUser":"flynn","verb":"topline","params":{"toplineId":"tl_1","history":true}}"#,
+                &["topline", "tl_1", "--history", "--as-user", "carla"][..],
+                r#"{"asUser":"carla","verb":"topline","params":{"toplineId":"tl_1","history":true}}"#,
             ),
             (
                 &[
@@ -7152,9 +7449,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-work-leave-unlinked","params":{"workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-work-leave-unlinked","params":{"workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7162,9 +7459,9 @@ mod tests {
                     "--state",
                     "resolved",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-placement-list","params":{"state":"resolved"}}"#,
+                r#"{"asUser":"carla","verb":"topline-placement-list","params":{"state":"resolved"}}"#,
             ),
             (
                 &[
@@ -7174,9 +7471,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-create","params":{"title":"Ship","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-create","params":{"title":"Ship","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7189,9 +7486,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-update","params":{"toplineId":"tl_1","title":"Ship","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-update","params":{"toplineId":"tl_1","title":"Ship","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7202,9 +7499,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-close","params":{"toplineId":"tl_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-close","params":{"toplineId":"tl_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7215,9 +7512,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-reopen","params":{"toplineId":"tl_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-reopen","params":{"toplineId":"tl_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7229,9 +7526,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-link-work","params":{"toplineId":"tl_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-link-work","params":{"toplineId":"tl_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7242,9 +7539,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-unlink-work","params":{"membershipId":"tlm_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-unlink-work","params":{"membershipId":"tlm_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7255,9 +7552,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-concern-create","params":{"toplineId":"tl_1","title":"Risk","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-concern-create","params":{"toplineId":"tl_1","title":"Risk","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7269,9 +7566,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-concern-link-work","params":{"concernId":"tlc_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-concern-link-work","params":{"concernId":"tlc_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
             (
                 &[
@@ -7283,9 +7580,9 @@ mod tests {
                     "--key",
                     "k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"topline-concern-unlink-work","params":{"concernId":"tlc_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
+                r#"{"asUser":"carla","verb":"topline-concern-unlink-work","params":{"concernId":"tlc_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
             ),
         ] {
             assert_eq!(body(argv), expected);
@@ -7295,8 +7592,8 @@ mod tests {
     #[test]
     fn builds_byte_exact_config_bodies() {
         assert_eq!(
-            body(&["config", "get", "default-archetype", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"config","params":{"action":"get","setting":"default-archetype"}}"#
+            body(&["config", "get", "default-archetype", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"config","params":{"action":"get","setting":"default-archetype"}}"#
         );
         assert_eq!(
             body(&[
@@ -7305,13 +7602,13 @@ mod tests {
                 "default-archetype",
                 "coder",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"config","params":{"action":"set","setting":"default-archetype","value":"coder"}}"#
+            r#"{"asUser":"carla","verb":"config","params":{"action":"set","setting":"default-archetype","value":"coder"}}"#
         );
         assert_eq!(
-            body(&["config", "get", "default-priority", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"config","params":{"action":"get","setting":"default-priority"}}"#
+            body(&["config", "get", "default-priority", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"config","params":{"action":"get","setting":"default-priority"}}"#
         );
         assert_eq!(
             body(&[
@@ -7320,9 +7617,9 @@ mod tests {
                 "default-priority",
                 "6",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"config","params":{"action":"set","setting":"default-priority","value":6}}"#
+            r#"{"asUser":"carla","verb":"config","params":{"action":"set","setting":"default-priority","value":6}}"#
         );
     }
 
@@ -7349,9 +7646,9 @@ mod tests {
                 "--harness",
                 "claude",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"host-env-list","params":{"host":"node-a","harness":"claude"}}"#
+            r#"{"asUser":"carla","verb":"host-env-list","params":{"host":"node-a","harness":"claude"}}"#
         );
         assert_eq!(
             body(&[
@@ -7362,9 +7659,9 @@ mod tests {
                 "claude",
                 "EXAMPLE_OVERLAY_VAR",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"host-env-unset","params":{"host":"node-a","harness":"claude","name":"EXAMPLE_OVERLAY_VAR"}}"#
+            r#"{"asUser":"carla","verb":"host-env-unset","params":{"host":"node-a","harness":"claude","name":"EXAMPLE_OVERLAY_VAR"}}"#
         );
     }
 
@@ -7377,9 +7674,9 @@ mod tests {
                 "example-bundle/watch",
                 "EXAMPLE_SETTING=example",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"host-env-set","params":{"sentinel":"example-bundle/watch","name":"EXAMPLE_SETTING","value":"example"}}"#
+            r#"{"asUser":"carla","verb":"host-env-set","params":{"sentinel":"example-bundle/watch","name":"EXAMPLE_SETTING","value":"example"}}"#
         );
         assert_eq!(
             body(&[
@@ -7389,9 +7686,9 @@ mod tests {
                 "--sentinel",
                 "watch",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"host-env-list","params":{"sentinel":"watch","host":"example-host"}}"#
+            r#"{"asUser":"carla","verb":"host-env-list","params":{"sentinel":"watch","host":"example-host"}}"#
         );
         assert_eq!(
             body(&[
@@ -7400,13 +7697,13 @@ mod tests {
                 "watch",
                 "EXAMPLE_SETTING",
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"host-env-unset","params":{"sentinel":"watch","name":"EXAMPLE_SETTING"}}"#
+            r#"{"asUser":"carla","verb":"host-env-unset","params":{"sentinel":"watch","name":"EXAMPLE_SETTING"}}"#
         );
         assert_eq!(
-            body(&["sentinel", "enable", "watch", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"sentinel-enable","params":{"name":"watch"}}"#
+            body(&["sentinel", "enable", "watch", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"sentinel-enable","params":{"name":"watch"}}"#
         );
         assert_eq!(
             body(&[
@@ -7414,17 +7711,17 @@ mod tests {
                 "disable",
                 "example-bundle/watch",
                 "--as-user",
-                "flynn"
+                "carla"
             ]),
-            r#"{"asUser":"flynn","verb":"sentinel-disable","params":{"name":"example-bundle/watch"}}"#
+            r#"{"asUser":"carla","verb":"sentinel-disable","params":{"name":"example-bundle/watch"}}"#
         );
         assert_eq!(
-            body(&["sentinel", "list", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"sentinel-list","params":{}}"#
+            body(&["sentinel", "list", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"sentinel-list","params":{}}"#
         );
         assert_eq!(
-            body(&["sentinel", "events", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"sentinel-events","params":{}}"#
+            body(&["sentinel", "events", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"sentinel-events","params":{}}"#
         );
         assert_eq!(
             body(&[
@@ -7452,23 +7749,23 @@ mod tests {
                 "--where",
                 "channel=!a:x",
                 "--where",
-                "who=@mike:x",
+                "who=@nora:x",
                 "--as",
                 "reader",
             ]),
-            r#"{"as":"reader","verb":"sentinel-subscribe","params":{"event":"sample/demo/ping","where":["channel=!a:x","who=@mike:x"],"mode":"standing"}}"#
+            r#"{"as":"reader","verb":"sentinel-subscribe","params":{"event":"sample/demo/ping","where":["channel=!a:x","who=@nora:x"],"mode":"standing"}}"#
         );
         assert_eq!(
-            body(&["sentinel", "subscriptions", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"sentinel-subscriptions","params":{}}"#
+            body(&["sentinel", "subscriptions", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"sentinel-subscriptions","params":{}}"#
         );
         assert_eq!(
-            body(&["sentinel", "unsubscribe", "sub_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"sentinel-unsubscribe","params":{"subscriptionId":"sub_1"}}"#
+            body(&["sentinel", "unsubscribe", "sub_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"sentinel-unsubscribe","params":{"subscriptionId":"sub_1"}}"#
         );
         assert_eq!(
-            body(&["kungfu", "setup", "example-bundle", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"kungfu-setup","params":{"name":"example-bundle"}}"#
+            body(&["kungfu", "setup", "example-bundle", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"kungfu-setup","params":{"name":"example-bundle"}}"#
         );
     }
 
@@ -7482,16 +7779,16 @@ mod tests {
                 "--dirs",
                 r#"["/tools/one","/tools/two"]"#,
                 "--as-user",
-                "flynn",
+                "carla",
             ]),
-            r#"{"asUser":"flynn","verb":"host-toolchain-set","params":{"host":"node-a","dirs":["/tools/one","/tools/two"]}}"#
+            r#"{"asUser":"carla","verb":"host-toolchain-set","params":{"host":"node-a","dirs":["/tools/one","/tools/two"]}}"#
         );
     }
 
     #[test]
     fn onboarding_phase_names_the_machine_without_transporting_credentials() {
         let request = build_onboard_phase_request(
-            &Identity::User("flynn".to_owned()),
+            &Identity::User("carla".to_owned()),
             "openai",
             "begin",
             "subscription",
@@ -7503,7 +7800,7 @@ mod tests {
 
         assert_eq!(
             request.body_json,
-            r#"{"asUser":"flynn","verb":"onboard","params":{"provider":"openai","phase":"begin","kind":"subscription","machine":"work-1"}}"#
+            r#"{"asUser":"carla","verb":"onboard","params":{"provider":"openai","phase":"begin","kind":"subscription","machine":"work-1"}}"#
         );
         assert!(!request.body_json.contains("auth.json"));
         assert!(!request.body_json.contains("token"));
@@ -7512,7 +7809,7 @@ mod tests {
         // new. The key itself is staged on the host being onboarded and never
         // crosses the wire, exactly as the subscription credential never does.
         let keyed = build_onboard_phase_request(
-            &Identity::User("flynn".to_owned()),
+            &Identity::User("carla".to_owned()),
             "anthropic",
             "finish",
             "apiKey",
@@ -7524,12 +7821,12 @@ mod tests {
 
         assert_eq!(
             keyed.body_json,
-            r#"{"asUser":"flynn","verb":"onboard","params":{"provider":"anthropic","phase":"finish","kind":"apiKey","machine":"work-1","leaseId":"lease-7"}}"#
+            r#"{"asUser":"carla","verb":"onboard","params":{"provider":"anthropic","phase":"finish","kind":"apiKey","machine":"work-1","leaseId":"lease-7"}}"#
         );
         assert!(!keyed.body_json.contains("sk-"));
 
         let daemon = build_onboard_phase_request(
-            &Identity::User("flynn".to_owned()),
+            &Identity::User("carla".to_owned()),
             "opencode-go",
             "begin",
             "apiKey",
@@ -7541,7 +7838,7 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&daemon.body_json).unwrap(),
             serde_json::json!({
-                "asUser": "flynn",
+                "asUser": "carla",
                 "verb": "onboard",
                 "params": {
                     "provider": "opencode-go",
@@ -7569,9 +7866,9 @@ mod tests {
                     "--key",
                     "retire-k",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"retire","sessionKey":"agent:r","params":{"idempotencyKey":"retire-k"}}"#,
+                r#"{"asUser":"carla","verb":"retire","sessionKey":"agent:r","params":{"idempotencyKey":"retire-k"}}"#,
             ),
             (
                 &[
@@ -7580,9 +7877,9 @@ mod tests {
                     "agent:r",
                     "--keep-open-descendants",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"retire","sessionKey":"agent:r","params":{"keepOpenDescendants":true}}"#,
+                r#"{"asUser":"carla","verb":"retire","sessionKey":"agent:r","params":{"keepOpenDescendants":true}}"#,
             ),
             (
                 &[
@@ -7591,9 +7888,9 @@ mod tests {
                     "agent:r",
                     "--acknowledge-loss",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"retire","sessionKey":"agent:r","params":{"acknowledgeLoss":true}}"#,
+                r#"{"asUser":"carla","verb":"retire","sessionKey":"agent:r","params":{"acknowledgeLoss":true}}"#,
             ),
             (
                 &[
@@ -7602,9 +7899,9 @@ mod tests {
                     "agent:r",
                     "--dry-run",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"retire","sessionKey":"agent:r","params":{"dryRun":true}}"#,
+                r#"{"asUser":"carla","verb":"retire","sessionKey":"agent:r","params":{"dryRun":true}}"#,
             ),
             (
                 &[
@@ -7614,21 +7911,21 @@ mod tests {
                     "--session",
                     "agent:successor",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"role-bind","params":{"name":"product-office","sessionKey":"agent:successor"}}"#,
+                r#"{"asUser":"carla","verb":"role-bind","params":{"name":"product-office","sessionKey":"agent:successor"}}"#,
             ),
             (
                 &["cancel-wake", "wake-1", "--as-process", "cron"][..],
                 r#"{"asProcess":"cron","verb":"wake","params":{"cancelWakeId":"wake-1"}}"#,
             ),
             (
-                &["identity", "status", "--as-user", "flynn"][..],
-                r#"{"asUser":"flynn","verb":"identity-status","params":{}}"#,
+                &["identity", "status", "--as-user", "carla"][..],
+                r#"{"asUser":"carla","verb":"identity-status","params":{}}"#,
             ),
             (
-                &["identity", "apply", "agent:coder:app", "--as-user", "flynn"][..],
-                r#"{"asUser":"flynn","verb":"identity-apply","params":{"all":false,"sessionKey":"agent:coder:app"}}"#,
+                &["identity", "apply", "agent:coder:app", "--as-user", "carla"][..],
+                r#"{"asUser":"carla","verb":"identity-apply","params":{"all":false,"sessionKey":"agent:coder:app"}}"#,
             ),
             (
                 &[
@@ -7637,13 +7934,13 @@ mod tests {
                     "agent:retired",
                     "default",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"identity-repoint","sessionKey":"agent:retired","params":{"archetype":"default"}}"#,
+                r#"{"asUser":"carla","verb":"identity-repoint","sessionKey":"agent:retired","params":{"archetype":"default"}}"#,
             ),
             (
-                &["kungfu", "list", "--as-user", "flynn"][..],
-                r#"{"asUser":"flynn","verb":"kungfu-list","params":{}}"#,
+                &["kungfu", "list", "--as-user", "carla"][..],
+                r#"{"asUser":"carla","verb":"kungfu-list","params":{}}"#,
             ),
             (
                 &[
@@ -7652,9 +7949,9 @@ mod tests {
                     "--key",
                     "learn-1",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"learn","params":{"idempotencyKey":"learn-1","name":"agentic-engineering"}}"#,
+                r#"{"asUser":"carla","verb":"learn","params":{"idempotencyKey":"learn-1","name":"agentic-engineering"}}"#,
             ),
             (
                 &[
@@ -7663,9 +7960,9 @@ mod tests {
                     "--key",
                     "unlearn-1",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"unlearn","params":{"idempotencyKey":"unlearn-1","name":"agentic-engineering"}}"#,
+                r#"{"asUser":"carla","verb":"unlearn","params":{"idempotencyKey":"unlearn-1","name":"agentic-engineering"}}"#,
             ),
             (
                 &[
@@ -7675,9 +7972,9 @@ mod tests {
                     "--key",
                     "relearn-1",
                     "--as-user",
-                    "flynn",
+                    "carla",
                 ][..],
-                r#"{"asUser":"flynn","verb":"identity-relearn","params":{"idempotencyKey":"relearn-1","action":"resolve"}}"#,
+                r#"{"asUser":"carla","verb":"identity-relearn","params":{"idempotencyKey":"relearn-1","action":"resolve"}}"#,
             ),
         ] {
             assert_eq!(body(args), expected);
@@ -7750,11 +8047,10 @@ mod tests {
         ] {
             assert_eq!(
                 discover_with(|name| incomplete.get(name).cloned(), &root, &root),
-                Ok(Endpoint {
-                    base: "http://127.0.0.1:4321".to_owned(),
-                    token: "configured".to_owned(),
-                    origin: Origin::Provisioned,
-                })
+                Err(
+                    "explicit gateway settings require both TIGHTBEAM_URL and TIGHTBEAM_TOKEN"
+                        .to_owned()
+                )
             );
         }
 
@@ -7922,7 +8218,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_walks_up_to_the_nearest_session_file_before_env_or_gateway() {
+    fn explicit_endpoint_precedes_sessions_and_sessions_precede_gateway() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -7958,8 +8254,21 @@ mod tests {
                 configured.display().to_string(),
             ),
         ]);
+        let expected = Endpoint {
+            base: "https://env-gateway".to_owned(),
+            token: "env-token".to_owned(),
+            origin: Origin::Named,
+        };
         assert_eq!(
             discover_with(|name| env.get(name).cloned(), &cwd, &root),
+            Ok(expected.clone())
+        );
+        let session_env = HashMap::from([(
+            "TIGHTBEAM_HOME".to_owned(),
+            configured.display().to_string(),
+        )]);
+        assert_eq!(
+            discover_with(|name| session_env.get(name).cloned(), &cwd, &root),
             Ok(Endpoint {
                 base: "https://nearest-session".to_owned(),
                 token: "nearest-token".to_owned(),
@@ -7967,8 +8276,49 @@ mod tests {
             })
         );
 
+        for marker in [
+            r#"{"url":"https://nearest-session","token":"nearest-token"}"#,
+            "{",
+        ] {
+            fs::write(ancestor.join("work").join(".tightbeam-session"), marker).unwrap();
+            for variable in ["TIGHTBEAM_URL", "TIGHTBEAM_TOKEN"] {
+                let partial = HashMap::from([(variable.to_owned(), "explicit".to_owned())]);
+                assert_eq!(
+                    discover_with(|name| partial.get(name).cloned(), &cwd, &root),
+                    Err(
+                        "explicit gateway settings require both TIGHTBEAM_URL and TIGHTBEAM_TOKEN"
+                            .to_owned()
+                    )
+                );
+            }
+        }
+
         fs::write(ancestor.join("work").join(".tightbeam-session"), "{").unwrap();
-        let error = discover_with(|name| env.get(name).cloned(), &cwd, &root).unwrap_err();
+        assert_eq!(
+            discover_with(|name| env.get(name).cloned(), &cwd, &root),
+            Ok(expected)
+        );
+        let bounded_env = HashMap::from([
+            (
+                "TIGHTBEAM_HOME".to_owned(),
+                configured.display().to_string(),
+            ),
+            (
+                "TIGHTBEAM_SESSION_DISCOVERY_ROOT".to_owned(),
+                cwd.display().to_string(),
+            ),
+        ]);
+        for directory in [&cwd, &configured] {
+            assert_eq!(
+                discover_with(|name| bounded_env.get(name).cloned(), directory, &root),
+                Ok(Endpoint {
+                    base: "http://127.0.0.1:4321".to_owned(),
+                    token: "configured".to_owned(),
+                    origin: Origin::Provisioned
+                })
+            );
+        }
+        let error = discover_with(|name| session_env.get(name).cloned(), &cwd, &root).unwrap_err();
         assert!(error.starts_with("malformed session file"));
         assert!(
             error.contains(
@@ -8037,7 +8387,7 @@ mod tests {
         let bodies = RefCell::new(Vec::new());
         run_with(
             Command::IdentityApply {
-                identity: Identity::User("flynn".to_owned()),
+                identity: Identity::User("carla".to_owned()),
                 session_key: None,
                 all: true,
             },
@@ -8074,8 +8424,8 @@ mod tests {
         assert_eq!(
             *bodies.borrow(),
             vec![
-                r#"{"asUser":"flynn","verb":"identity-apply","params":{"all":true,"limit":100}}"#,
-                r#"{"asUser":"flynn","verb":"identity-apply","params":{"all":true,"limit":100,"cursor":"next-step"}}"#,
+                r#"{"asUser":"carla","verb":"identity-apply","params":{"all":true,"limit":100}}"#,
+                r#"{"asUser":"carla","verb":"identity-apply","params":{"all":true,"limit":100,"cursor":"next-step"}}"#,
             ]
         );
     }
@@ -8166,8 +8516,8 @@ mod tests {
         let catalog_calls = RefCell::new(Vec::new());
         let result = run_with(
             Command::Onboard {
-                identity: Identity::User("flynn".to_owned()),
-                owner_user_id: Some("flynn".to_owned()),
+                identity: Identity::User("carla".to_owned()),
+                owner_user_id: Some("carla".to_owned()),
                 provider: "openai".to_owned(),
                 api_key: false,
                 daemon_credential: false,
@@ -8175,6 +8525,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             },
             || {
                 discoveries.set(discoveries.get() + 1);
@@ -8186,7 +8538,7 @@ mod tests {
             },
             |endpoint, request, deadline| {
                 let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
-                assert_eq!(body["params"]["ownerUserId"], "flynn");
+                assert_eq!(body["params"]["ownerUserId"], "carla");
                 let phase = if request.body_json.contains(r#""phase":"begin""#) {
                     "begin"
                 } else if request.body_json.contains(r#""phase":"finish""#) {
@@ -8283,7 +8635,7 @@ mod tests {
         let phases = RefCell::new(Vec::new());
         let result = run_with(
             Command::Onboard {
-                identity: Identity::User("flynn".to_owned()),
+                identity: Identity::User("carla".to_owned()),
                 owner_user_id: None,
                 provider: "openai".to_owned(),
                 api_key: false,
@@ -8292,6 +8644,8 @@ mod tests {
                 provider_name: None,
                 hostname: None,
                 remote: None,
+                account: None,
+                label: None,
             },
             || {
                 Ok(Endpoint {
@@ -8382,7 +8736,7 @@ mod tests {
             origin: Origin::Provisioned,
         };
         let request = build_onboard_phase_request(
-            &Identity::User("flynn".to_owned()),
+            &Identity::User("carla".to_owned()),
             "openai",
             "finish",
             "subscription",
@@ -9707,8 +10061,8 @@ mod tests {
     #[test]
     fn breathing_serializes_typed_non_session_target_params() {
         assert_eq!(
-            body(&["breathing", "assignment", "asg_1", "--as-user", "flynn"]),
-            r#"{"asUser":"flynn","verb":"breathing","params":{"targetKind":"assignment","targetId":"asg_1"}}"#
+            body(&["breathing", "assignment", "asg_1", "--as-user", "carla"]),
+            r#"{"asUser":"carla","verb":"breathing","params":{"targetKind":"assignment","targetId":"asg_1"}}"#
         );
     }
 }
@@ -9738,7 +10092,7 @@ mod session_diagnose_tests {
             "--session",
             "seat",
             "--as-user",
-            "mike",
+            "nora",
             "--json",
         ])
         .unwrap();
@@ -9748,7 +10102,7 @@ mod session_diagnose_tests {
         assert!(request.receipt_base_override.is_none());
         assert_eq!(
             serde_json::from_str::<Value>(&request.body_json).unwrap(),
-            serde_json::json!({"asUser":"mike", "sessionKey":"seat"})
+            serde_json::json!({"asUser":"nora", "sessionKey":"seat"})
         );
         for (flag, field) in [("--as", "as"), ("--as-process", "asProcess")] {
             let parsed =
@@ -9766,13 +10120,13 @@ mod session_diagnose_tests {
             serde_json::json!({"sessionKey":"seat"})
         );
         for args in [
-            vec!["session-diagnose", "--as-user", "mike"],
+            vec!["session-diagnose", "--as-user", "nora"],
             vec![
                 "session-diagnose",
                 "--session",
                 "seat",
                 "--as-user",
-                "mike",
+                "nora",
                 "--all",
             ],
         ] {
@@ -9877,7 +10231,7 @@ mod session_diagnose_tests {
         for (status, body, expected) in [(200, "x".repeat(4097), "diagnostic_response_limit"),
             (503, r#"{"error":{"code":"CANARY_AUTH_SQL_229693e2","message":"CANARY_AUTH_SQL_229693e2"}}"#.to_owned(), "diagnostic_response_invalid")] {
             let (endpoint, worker) = fixture(status, body, Duration::ZERO);
-            let request = build_request(&command(&["session-diagnose", "--session", "seat", "--as-user", "mike"]).unwrap()).unwrap();
+            let request = build_request(&command(&["session-diagnose", "--session", "seat", "--as-user", "nora"]).unwrap()).unwrap();
             assert_eq!(send_to(&endpoint, &request).unwrap_err(), expected);
             let io = worker.join().expect("fixture thread panicked").expect(
                 "fixture must consume the complete request and write the complete response",
@@ -9915,7 +10269,7 @@ mod session_diagnose_tests {
             Duration::from_millis(2400),
         );
         let request = build_request(
-            &command(&["session-diagnose", "--session", "seat", "--as-user", "mike"]).unwrap(),
+            &command(&["session-diagnose", "--session", "seat", "--as-user", "nora"]).unwrap(),
         )
         .unwrap();
         let started = Instant::now();

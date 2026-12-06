@@ -20,10 +20,10 @@ defmodule Tightbeam.CheckTierTest do
     {:ok, _} =
       DB.query(
         db,
-        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 1, 1), ('other', 0, 1)"
+        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1), ('other', 0, 1)"
       )
 
-    holder = session(db, "holder", "flynn", "coder")
+    holder = session(db, "holder", "carla", "coder")
     reviewer = session(db, "reviewer", "other", "reviewer")
     base_dir = Path.join(System.tmp_dir!(), "check-tier-#{System.unique_integer([:positive])}")
     File.mkdir_p!(Path.join(base_dir, "identity/rules"))
@@ -41,7 +41,7 @@ defmodule Tightbeam.CheckTierTest do
       ["bad1", assignment.id, "verdict", nil, nil, "reviewer", nil, 1],
       ["bad3", assignment.id, "verdict", "tests-passed", nil, "reviewer", "other", 1],
       ["bad4", assignment.id, "progress", "tests-passed", nil, "holder", nil, 1],
-      ["bad5", assignment.id, "progress", nil, nil, "holder", "flynn", 1]
+      ["bad5", assignment.id, "progress", nil, nil, "holder", "carla", 1]
     ]
 
     Enum.each(invalid, fn params ->
@@ -104,9 +104,9 @@ defmodule Tightbeam.CheckTierTest do
     assert progress.attest.byUser == nil
     assert progress.attest.bySession == "holder"
 
-    user_progress = attest(ctx, {:user, "flynn"}, assignment.id, "progress")
+    user_progress = attest(ctx, {:user, "carla"}, assignment.id, "progress")
     assert user_progress.attest.verdictKind == nil
-    assert user_progress.attest.byUser == "flynn"
+    assert user_progress.attest.byUser == "carla"
     assert user_progress.attest.bySession == nil
 
     process_progress = attest(ctx, {:process, "test-process"}, assignment.id, "progress")
@@ -119,7 +119,7 @@ defmodule Tightbeam.CheckTierTest do
        ctx do
     assignment = assign(ctx)
 
-    for principal <- [{:session, "reviewer"}, {:session, "holder"}, {:user, "flynn"}] do
+    for principal <- [{:session, "reviewer"}, {:session, "holder"}, {:user, "carla"}] do
       result = verdict(ctx, principal, assignment.id, "tests-passed")
       assert result.assignment.state == "open"
       assert result.attest.verdictKind == "tests-passed"
@@ -222,7 +222,7 @@ defmodule Tightbeam.CheckTierTest do
   test "attests query authorizes principals and orders every kind by ts then id", ctx do
     assignment = assign(ctx)
     first = attest(ctx, {:session, "holder"}, assignment.id, "progress")
-    second = verdict(ctx, {:user, "flynn"}, assignment.id, "reviewed")
+    second = verdict(ctx, {:user, "carla"}, assignment.id, "reviewed")
 
     {:ok, _} =
       DB.query(ctx.db, "UPDATE attests SET ts = 7 WHERE assignmentId = ?1", [assignment.id])
@@ -231,10 +231,10 @@ defmodule Tightbeam.CheckTierTest do
     assert %{attests: rows} = query_attests(ctx, {:session, "reviewer"}, assignment.id)
     assert Enum.map(rows, & &1.id) == expected
     assert Enum.all?(rows, &Map.has_key?(&1, :verdictKind))
-    assert %{attests: [_ | _]} = query_attests(ctx, {:user, "flynn"}, assignment.id)
+    assert %{attests: [_ | _]} = query_attests(ctx, {:user, "carla"}, assignment.id)
     assert %{attests: ^rows} = query_attests(ctx, {:process, "cron"}, assignment.id)
     assert %{code: "principal_required"} = query_attests(ctx, nil, assignment.id)
-    assert %{code: "unknown_assignment"} = query_attests(ctx, {:user, "flynn"}, "missing")
+    assert %{code: "unknown_assignment"} = query_attests(ctx, {:user, "carla"}, "missing")
   end
 
   test "assignment facts distinguish unknown from empty and gate completion end to end", ctx do
@@ -283,7 +283,7 @@ defmodule Tightbeam.CheckTierTest do
              Dispatch.dispatch(
                ctx.db,
                ctx.handlers,
-               call("attest", {:user, "flynn"}, %{
+               call("attest", {:user, "carla"}, %{
                  assignment_id: assignment.id,
                  kind: "verdict",
                  verdict_kind: "tests-passed"
@@ -320,7 +320,7 @@ defmodule Tightbeam.CheckTierTest do
       {"assignment.caller_is_holder", "eq", false,
        call("attest", {:session, "reviewer"}, %{assignment_id: assignment.id}), true},
       {"assignment.caller_is_holder", "eq", false,
-       call("attest", {:user, "flynn"}, %{assignment_id: assignment.id}), true},
+       call("attest", {:user, "carla"}, %{assignment_id: assignment.id}), true},
       {"assignment.caller_is_holder", "eq", false,
        call("attest", {:process, "cron"}, %{assignment_id: assignment.id}), true},
       {"assignment.caller_is_holder", "eq", false,
@@ -341,7 +341,7 @@ defmodule Tightbeam.CheckTierTest do
     assert :ok = Rules.evaluate(ctx.db, without_principal)
 
     verdict(ctx, {:session, "reviewer"}, assignment.id, "reviewed")
-    verdict(ctx, {:user, "flynn"}, assignment.id, "reviewed")
+    verdict(ctx, {:user, "carla"}, assignment.id, "reviewed")
     assert Assignments.verdict_kinds(ctx.db, assignment.id) == ["reviewed"]
   end
 
@@ -409,11 +409,11 @@ defmodule Tightbeam.CheckTierTest do
                })
              )
 
-    assert {:ok, %{attest: %{byUser: "flynn"}}} =
+    assert {:ok, %{attest: %{byUser: "carla"}}} =
              Dispatch.dispatch(
                ctx.db,
                ctx.handlers,
-               call("attest", {:user, "flynn"}, %{
+               call("attest", {:user, "carla"}, %{
                  assignment_id: assignment.id,
                  kind: "verdict",
                  verdict_kind: "reviewed"
@@ -422,13 +422,13 @@ defmodule Tightbeam.CheckTierTest do
   end
 
   test "archetype-scoped completion gate is inert for other archetypes", ctx do
-    session(ctx.db, "writer", "flynn", "writer")
+    session(ctx.db, "writer", "carla", "writer")
 
     assignment =
       Assignments.__handle__(
         ctx.db,
         "assign",
-        call("assign", {:user, "flynn"}, %{
+        call("assign", {:user, "carla"}, %{
           subject: "writing",
           idempotency_key: nil,
           effect_kind: "coordination"
@@ -478,7 +478,7 @@ defmodule Tightbeam.CheckTierTest do
     Assignments.__handle__(
       ctx.db,
       "assign",
-      call("assign", {:user, "flynn"}, %{
+      call("assign", {:user, "carla"}, %{
         subject: subject,
         idempotency_key: nil,
         effect_kind: "coordination"
@@ -503,7 +503,7 @@ defmodule Tightbeam.CheckTierTest do
     Assignments.__handle__(
       ctx.db,
       "revoke-assignment",
-      call("revoke-assignment", {:user, "flynn"}, %{
+      call("revoke-assignment", {:user, "carla"}, %{
         assignment_id: assignment_id,
         reason: "tier disposition"
       })
@@ -608,10 +608,11 @@ defmodule Tightbeam.CheckTierTest do
         assert [] = Rules.load!(ctx.base_dir, ["attest"])
       end)
 
-    assert log =~ expected
     assert log =~ "unavailable"
+    assert %{unavailable_verbs: [%{reason: reason}]} = Rules.status()
+    assert reason =~ expected
 
     assert {:deny, %{code: "rule_unavailable"}} =
-             Rules.evaluate(ctx.db, call("attest", {:user, "flynn"}, %{}))
+             Rules.evaluate(ctx.db, call("attest", {:user, "carla"}, %{}))
   end
 end

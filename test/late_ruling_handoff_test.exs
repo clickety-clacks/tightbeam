@@ -15,7 +15,7 @@ defmodule Tightbeam.LateRulingHandoffTest do
   end
 
   defp assert_marker_recognition(ctx, [same, other], kind, scope) do
-    assert {:ok, [[fact_id, "flynn"]]} =
+    assert {:ok, [[fact_id, "carla"]]} =
              Tightbeam.DB.query(
                ctx.db,
                "SELECT id,ownerUserId FROM condition_facts WHERE kind=?1 AND scope=?2 AND origin='process:tightbeam'",
@@ -103,9 +103,9 @@ defmodule Tightbeam.LateRulingHandoffTest do
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
 
-    insert_user!(db, "flynn")
+    insert_user!(db, "carla")
 
-    ensure_main_session(db, "flynn")
+    ensure_main_session(db, "carla")
     start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
@@ -117,9 +117,9 @@ defmodule Tightbeam.LateRulingHandoffTest do
       }
     })
 
-    opener = session(db, "agent:opener:test", "flynn")
-    raiser = session(db, "agent:raiser:test", "flynn")
-    replacement_holder = session(db, "agent:replacement:test", "flynn")
+    opener = session(db, "agent:opener:test", "carla")
+    raiser = session(db, "agent:raiser:test", "carla")
+    replacement_holder = session(db, "agent:replacement:test", "carla")
 
     deliver = fn wake ->
       {:ok, delivery} =
@@ -228,8 +228,8 @@ defmodule Tightbeam.LateRulingHandoffTest do
                ctx.db,
                %{
                  verb: "operator-rule",
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  transport_session_key: ctx.raiser.session_key,
                  params: %{request: @incident_request_id, decision: "accept"}
                },
@@ -271,7 +271,7 @@ defmodule Tightbeam.LateRulingHandoffTest do
     assert session_key == ctx.opener.session_key
     refute session_key == ctx.raiser.session_key
 
-    independent = session(ctx.db, "agent:independent:test", "flynn")
+    independent = session(ctx.db, "agent:independent:test", "carla")
 
     replacement_item = work_item(ctx.db, ctx.opener.session_key, "replacement item")
 
@@ -336,8 +336,8 @@ defmodule Tightbeam.LateRulingHandoffTest do
 
     receipt_call = %{
       verb: "attest",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       params: %{
         assignment_id: source.id,
         kind: "verdict",
@@ -423,7 +423,7 @@ defmodule Tightbeam.LateRulingHandoffTest do
     on_exit(fn -> File.rm_rf!(rule_root) end)
     Tightbeam.TerminalReactionFixture.load!(rule_root, [])
 
-    retired_opener = session(ctx.db, "agent:retired-opener:test", "flynn")
+    retired_opener = session(ctx.db, "agent:retired-opener:test", "carla")
     source_item = work_item(ctx.db, retired_opener.session_key, "source item")
 
     source =
@@ -453,15 +453,15 @@ defmodule Tightbeam.LateRulingHandoffTest do
              })
 
     assert %{state: "retired"} =
-             Org.retire(ctx.db, retired_opener.session_key, "user:flynn", 1_000)
+             Org.retire(ctx.db, retired_opener.session_key, "user:carla", 1_000)
 
     assert %{status: "ruled"} =
              Escalation.operator_rule(
                ctx.db,
                %{
                  verb: "operator-rule",
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  transport_session_key: ctx.raiser.session_key,
                  params: %{request: request.id, decision: "accept"}
                },
@@ -475,13 +475,13 @@ defmodule Tightbeam.LateRulingHandoffTest do
                [request.id]
              )
 
-    assert personal == Org.personal_session_key("flynn")
+    assert personal == Org.personal_session_key("carla")
 
     receipt =
       Assignments.__handle__(ctx.db, "attest", %{
         verb: "attest",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         params: %{
           assignment_id: source.id,
           kind: "verdict",
@@ -594,17 +594,17 @@ defmodule Tightbeam.LateRulingHandoffTest do
 
     assert mutation_counts(ctx.db) == before_successor_refusals
 
-    Org.retire(ctx.db, ctx.raiser.session_key, "user:flynn", 1_000)
-    Org.retire(ctx.db, ctx.opener.session_key, "user:flynn", 1_000)
-    Org.retire(ctx.db, Org.personal_session_key("flynn"), "user:flynn", 1_000)
+    Org.retire(ctx.db, ctx.raiser.session_key, "user:carla", 1_000)
+    Org.retire(ctx.db, ctx.opener.session_key, "user:carla", 1_000)
+    Org.retire(ctx.db, Org.personal_session_key("carla"), "user:carla", 1_000)
 
     before_ruling = mutation_counts(ctx.db)
 
     assert %{code: "late_ruling_recipient_unavailable"} =
              Escalation.operator_rule(ctx.db, %{
                verb: "operator-rule",
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                transport_session_key: ctx.raiser.session_key,
                params: %{request: request.id, decision: "accept"}
              })
@@ -646,15 +646,15 @@ defmodule Tightbeam.LateRulingHandoffTest do
                params: %{assignment_id: source.id, reason: "route the late ruling"}
              })
 
-    Org.retire(ctx.db, ctx.raiser.session_key, "user:flynn", 1_000)
+    Org.retire(ctx.db, ctx.raiser.session_key, "user:carla", 1_000)
 
     assert %{status: "ruled"} =
              Escalation.operator_rule(
                ctx.db,
                %{
                  verb: "operator-rule",
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  transport_session_key: ctx.raiser.session_key,
                  params: %{request: request.id, decision: "accept"}
                },
@@ -724,8 +724,8 @@ defmodule Tightbeam.LateRulingHandoffTest do
 
     action_receipt =
       receipt
-      |> Map.put(:origin, "user:flynn")
-      |> Map.put(:principal, {:user, "flynn"})
+      |> Map.put(:origin, "user:carla")
+      |> Map.put(:principal, {:user, "carla"})
       |> put_in([:params, :note], "operational-action: reloaded the affected session")
 
     assert %{attest: first} = Assignments.__handle__(ctx.db, "attest", action_receipt)

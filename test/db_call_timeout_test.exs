@@ -405,7 +405,7 @@ defmodule Tightbeam.DBCallTimeoutTest do
     {elapsed, result} =
       elapsed_ms(fn ->
         Gateway.handlers(%{db: db})["work-item-list"].(%{
-          principal: {:user, "flynn"},
+          principal: {:user, "carla"},
           params: %{}
         })
       end)

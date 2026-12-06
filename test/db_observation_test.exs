@@ -18,6 +18,174 @@ defmodule Tightbeam.DBObservationTest do
     %{db: db}
   end
 
+  test "SQL spans expose stable identities without SQL text or parameters", %{db: db} do
+    sql = "SELECT ? AS private_statement_sentinel"
+
+    assert {:ok, [["private_parameter_sentinel"]]} =
+             DB.query(db, sql, ["private_parameter_sentinel"])
+
+    assert_receive {:diagnostic, %{event: "db_sql_completed"} = span}
+    assert span.statement_id == DBObservation.statement_id(sql)
+    assert span.statement_id =~ ~r/\Asql_[0-9a-f]{16}\z/
+
+    assert span.statement_id ==
+             DBObservation.statement_id("  SELECT   ? AS private_statement_sentinel\n")
+
+    refute span.statement_id == DBObservation.statement_id("SELECT ?")
+    assert is_integer(span.duration_ms)
+    refute span.in_callback
+
+    assert_receive {:diagnostic, %{event: "db_server_completed", db_call_id: id}}
+    assert span.db_call_id == id
+    records = inspect(Diagnostics.records())
+    refute records =~ "private_statement_sentinel"
+    refute records =~ "private_parameter_sentinel"
+  end
+
+  test "a slow owner statement logs its SQL text and calling code without bound values", %{
+    db: db
+  } do
+    Application.put_env(:tightbeam, :slow_owner_statement_ms, 0)
+    on_exit(fn -> Application.delete_env(:tightbeam, :slow_owner_statement_ms) end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, [["private_parameter_sentinel"]]} =
+                 DB.transaction(db, fn txn ->
+                   DB.Txn.q(txn, "SELECT ?1 AS slow_owner_probe", ["private_parameter_sentinel"])
+                 end)
+      end)
+
+    assert log =~ ~r/database owner statement took \d+ms; caller=Tightbeam\.DBObservationTest\./
+    assert log =~ "operation=db.transaction sql=SELECT ?1 AS slow_owner_probe"
+    refute log =~ "private_parameter_sentinel"
+
+    Application.put_env(:tightbeam, :slow_owner_statement_ms, 60_000)
+
+    quiet =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, _} = DB.transaction(db, fn txn -> DB.Txn.q(txn, "SELECT 1", []) end)
+      end)
+
+    refute quiet =~ "database owner statement took"
+  end
+
+  test "a statement still holding the owner is reported while it runs" do
+    Application.put_env(:tightbeam, :db_owner_watchdog_threshold_ms, 50)
+    Application.put_env(:tightbeam, :db_owner_watchdog_interval_ms, 20)
+
+    on_exit(fn ->
+      Application.delete_env(:tightbeam, :db_owner_watchdog_threshold_ms)
+      Application.delete_env(:tightbeam, :db_owner_watchdog_interval_ms)
+    end)
+
+    # A fresh owner, so its watchdog starts with the short interval.
+    db = start_supervised!({DB, path: ":memory:", name: nil}, id: :watched_owner)
+
+    sql =
+      "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<?1) SELECT count(*) FROM c"
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, [[5_000_000]]} =
+                 DB.transaction(db, fn txn -> DB.Txn.q(txn, sql, [5_000_000]) end)
+      end)
+
+    assert log =~
+             ~r/database owner statement still running after \d+ms; caller=Tightbeam\.DBObservationTest\./
+
+    assert log =~ "operation=db.transaction sql=WITH RECURSIVE c(x)"
+    refute log =~ "5000000"
+
+    quiet =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, _} = DB.transaction(db, fn txn -> DB.Txn.q(txn, "SELECT 1", []) end)
+        Process.sleep(100)
+      end)
+
+    refute quiet =~ "still running"
+  end
+
+  test "slow transactions retain only the five longest spans with callback attribution", %{db: db} do
+    alias Tightbeam.{ClockedDBObservation, DBObservationTestClock}
+
+    envelope = %{
+      operation: "db.transaction",
+      request_id: "int_scripted_span_clock",
+      enqueued_monotonic: 0
+    }
+
+    assert {:ok, :done} =
+             DB.transaction(db, fn txn ->
+               DBObservationTestClock.reset()
+               assert [[7]] = DB.Txn.q(txn, "SELECT ?", [7])
+
+               assert {:reply, {:ok, _timing}, nil} =
+                        ClockedDBObservation.server(envelope, 5_000, fn ->
+                          ClockedDBObservation.sqlite("BEGIN", fn -> :ok end)
+
+                          ClockedDBObservation.callback(fn ->
+                            ClockedDBObservation.sqlite("SELECT ?", fn ->
+                              assert [[7]] = DB.Txn.q(txn, "SELECT ?", [7])
+                            end)
+
+                            # Deliberately unsorted: exercise insertion, sorting and eviction.
+                            for duration <- [30, 10, 50, 1_010, 20, 40] do
+                              ClockedDBObservation.sqlite("SELECT span_#{duration}", fn ->
+                                DBObservationTestClock.advance(duration)
+                              end)
+                            end
+                          end)
+
+                          ClockedDBObservation.sqlite("COMMIT", fn -> :ok end)
+                          {:reply, :ok, nil}
+                        end)
+
+               assert {:reply, {{:ok, [[1]]}, _timing}, nil} =
+                        ClockedDBObservation.server(envelope, 5_000, fn ->
+                          {:reply, {:ok, DB.Txn.q(txn, "SELECT 1")}, nil}
+                        end)
+
+               :done
+             end)
+
+    assert_receive {:diagnostic,
+                    %{event: "db_server_completed", request_id: "int_scripted_span_clock"} =
+                      record}
+
+    assert record.sql_count == 9
+    assert length(record.top_sql) == 5
+
+    assert Enum.map(record.top_sql, & &1.statement_id) ==
+             Enum.map([1_010, 50, 40, 30, 20], &DBObservation.statement_id("SELECT span_#{&1}"))
+
+    assert Enum.all?(record.top_sql, & &1.in_callback)
+
+    assert Enum.map(record.top_sql, & &1.duration_ms) == [1_010, 50, 40, 30, 20]
+
+    assert_receive {:diagnostic,
+                    %{event: "db_server_completed", request_id: "int_scripted_span_clock"} = next}
+
+    refute Map.has_key?(next, :top_sql)
+  end
+
+  test "failed SQL spans preserve rollback and carry the same statement identity", %{db: db} do
+    sql = "SELECT * FROM missing_private_table"
+    assert {:error, %MatchError{}} = DB.transaction(db, &DB.Txn.q(&1, sql))
+    records = Diagnostics.records()
+    span = Enum.find(records, &(&1.event == "db_sql_completed" and &1.in_callback))
+    assert span.statement_id == DBObservation.statement_id(sql)
+
+    assert Enum.any?(
+             records,
+             &(&1.event == "db_sql_completed" and
+                 &1.statement_id == DBObservation.statement_id("ROLLBACK"))
+           )
+
+    refute inspect(records) =~ "missing_private_table"
+    assert {:ok, [[1]]} = DB.query(db, "SELECT 1")
+  end
+
   test "ordinary calls retain actual 30000/5000 budgets", %{db: db} do
     Application.delete_env(:tightbeam, :db_call_timeout_ms)
     assert {:ok, [[5000]]} = DB.query(db, "PRAGMA busy_timeout")
@@ -132,7 +300,10 @@ defmodule Tightbeam.DBObservationTest do
 
     events =
       for _ <- 1..6 do
-        assert_receive {:diagnostic, %{operation: "db.transaction"} = event}, 1_000
+        assert_receive {:diagnostic, %{operation: "db.transaction", event: kind} = event}
+                       when kind in ["db_server_completed", "db_caller_completed"],
+                       1_000
+
         event
       end
 
@@ -577,7 +748,7 @@ defmodule Tightbeam.DBObservationTest do
         assert_raise DB.Timeout, fn ->
           DB.transaction(db, fn txn ->
             assert [[1]] = DB.Txn.q(txn, "SELECT 1")
-            send(parent, {:inside_callback, self()})
+            send(parent, {:inside_callback, self(), System.monotonic_time()})
 
             receive do
               :release_callback -> :ok
@@ -586,14 +757,19 @@ defmodule Tightbeam.DBObservationTest do
         end
       end)
 
-    assert_receive {:inside_callback, ^db}, 1_000
+    assert_receive {:inside_callback, ^db, stall_started}, 1_000
     failure = Task.await(task, 2_000)
+
+    # The caller's timeout includes time before the callback starts.
+    stall_ms =
+      System.convert_time_unit(System.monotonic_time() - stall_started, :native, :millisecond)
+
     send(db, :release_callback)
     id = failure.db_call_id
     assert_receive {:diagnostic, %{event: "db_server_completed", db_call_id: ^id} = record}, 1_000
     assert record.queue_ms < 100
-    assert record.callback_ms >= 100
-    assert record.callback_outside_sql_ms >= 90
+    assert record.callback_ms >= stall_ms
+    assert record.callback_outside_sql_ms >= stall_ms
     assert record.execute_ms >= record.callback_sql_ms
     assert abs(record.callback_ms - record.callback_sql_ms - record.callback_outside_sql_ms) <= 1
     assert Diagnostics.classify_db_timeout(Diagnostics.records(), id) == "db_execute_overrun"

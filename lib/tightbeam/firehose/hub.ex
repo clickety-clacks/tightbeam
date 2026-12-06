@@ -13,6 +13,7 @@ defmodule Tightbeam.Firehose.Hub do
     defstruct monitor: nil,
               mode: :pending,
               user_id: nil,
+              is_admin: false,
               device_id: nil,
               principal_kind: nil,
               principal_id: nil,
@@ -128,6 +129,7 @@ defmodule Tightbeam.Firehose.Hub do
           Map.take(opts, [
             :mode,
             :user_id,
+            :is_admin,
             :device_id,
             :principal_kind,
             :principal_id,
@@ -246,6 +248,26 @@ defmodule Tightbeam.Firehose.Hub do
   def handle_cast({:publish, notice}, state),
     do: {:noreply, fanout(state, notice)}
 
+  def handle_cast({:publish_scoped, _, _}, %{shutting_down: true} = state), do: {:noreply, state}
+
+  def handle_cast({:publish_scoped, %{"class" => class} = notice, audience}, state) do
+    sockets =
+      Map.new(state.sockets, fn {pid, socket} ->
+        principal = {socket.principal_kind, socket.principal_id}
+
+        owner_principal = {:owner, socket.user_id}
+
+        if principal in audience or
+             (socket.principal_kind in [:user, :session] and owner_principal in audience) do
+          {pid, deliver_matching_notice(socket, pid, notice, state.archetypes, class)}
+        else
+          {pid, socket}
+        end
+      end)
+
+    {:noreply, %{state | sockets: sockets}}
+  end
+
   def handle_cast({:publish_all, notices}, state),
     do: {:noreply, Enum.reduce(notices, state, &fanout(&2, &1))}
 
@@ -346,8 +368,20 @@ defmodule Tightbeam.Firehose.Hub do
 
   defp track_archetype(state, _session_key, _archetype), do: state
 
+  defp deliver_notice(
+         %{mode: :filtered, is_admin: false} = socket,
+         _pid,
+         %{"class" => "capacity.changed"},
+         _archetypes
+       ),
+       do: socket
+
   defp deliver_notice(%{mode: :pending} = socket, _, _, _), do: socket
   defp deliver_notice(%{overflowed: true} = socket, _, _, _), do: socket
+
+  defp deliver_notice(%{mode: :all} = socket, _, %{"class" => class}, _)
+       when class in ~w(breathing.changed assignment.changed),
+       do: socket
 
   defp deliver_notice(socket, pid, notice, archetypes) do
     if revoked?(notice, socket) do
@@ -358,15 +392,28 @@ defmodule Tightbeam.Firehose.Hub do
     end
   end
 
-  defp deliver_matching_notice(socket, pid, notice, archetypes) do
+  defp deliver_matching_notice(socket, pid, notice, archetypes, exact_class \\ nil)
+
+  defp deliver_matching_notice(%{overflowed: true} = socket, _, _, _, _), do: socket
+
+  defp deliver_matching_notice(socket, pid, notice, archetypes, exact_class) do
+    subscribed = fn {_id, filters} ->
+      is_nil(exact_class) or exact_class in List.wrap(filters["classes"])
+    end
+
+    subscriptions =
+      if exact_class, do: Map.filter(socket.subscriptions, subscribed), else: socket.subscriptions
+
     pending_subscriptions =
       socket.pending_subscriptions
-      |> Enum.filter(fn {_id, filters} -> matches?(notice, filters, archetypes) end)
+      |> Enum.filter(fn {id, filters} ->
+        subscribed.({id, filters}) and matches?(notice, filters, archetypes)
+      end)
 
     frames =
-      if socket.mode == :all,
+      if socket.mode == :all and is_nil(exact_class),
         do: [notice],
-        else: matching_frames(notice, socket.subscriptions, socket.seq, archetypes)
+        else: matching_frames(notice, subscriptions, socket.seq, archetypes)
 
     if (frames == [] and pending_subscriptions == []) or secret_payload?(notice["payload"]) do
       socket
@@ -380,7 +427,7 @@ defmodule Tightbeam.Firehose.Hub do
         socket
       else
         seq =
-          if frames == [] or socket.mode == :all,
+          if frames == [] or (socket.mode == :all and is_nil(exact_class)),
             do: socket.seq,
             else: List.last(frames)["seq"]
 
@@ -523,11 +570,20 @@ defmodule Tightbeam.Firehose.Hub do
             classes,
             &(is_binary(&1) and String.starts_with?(notice["class"] || "", &1))
           ))) and
+      scoped_observation?(notice["class"], filters) and
       Enum.all?(
-        ~w(sessionKey workItemId origin principal),
+        ~w(sessionKey workItemId origin principal accountId),
         &(is_nil(filters[&1]) or filters[&1] == refs[&1])
       ) and archetype_matches?(archetypes, notice, filters)
   end
+
+  defp scoped_observation?(class, filters)
+       when class in ~w(breathing.changed assignment.changed) do
+    is_list(filters["classes"]) and
+      (is_binary(filters["workItemId"]) or is_binary(filters["sessionKey"]))
+  end
+
+  defp scoped_observation?(_class, _filters), do: true
 
   defp archetype_matches?(archetypes, notice, filters) do
     case filters["archetype"] do

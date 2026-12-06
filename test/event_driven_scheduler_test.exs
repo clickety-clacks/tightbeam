@@ -218,18 +218,16 @@ defmodule Tightbeam.EventDrivenSchedulerTest do
       assert {:ok, _} =
                DB.query(ctx.db, "UPDATE wakes SET #{column}='{' WHERE wakeId=?1", [bad.wake_id])
 
-      log =
-        capture_log(fn ->
-          pid = scheduler(ctx)
-          assert :ok = Wakes.fire_due(pid)
-          assert_receive {:delivered, id, _}, 1_000
-          assert id == good.wake_id
-          assert Process.alive?(pid)
-          assert :ok = Wakes.fire_due(pid)
-        end)
+      pid = scheduler(ctx)
 
-      assert length(Regex.scan(~r/#{bad.wake_id}/, log)) == 1
-      assert log =~ "deferred"
+      for _attempt <- 1..2 do
+        log = capture_log(fn -> assert :ok = Wakes.fire_due(pid, 30_000) end)
+        assert log =~ "wake due delivery deferred for #{bad.wake_id}: JSON.DecodeError"
+      end
+
+      good_id = good.wake_id
+      assert_received {:delivered, ^good_id, _}
+      assert Process.alive?(pid)
 
       assert {:ok, [["pending", "{"]]} =
                DB.query(ctx.db, "SELECT state,#{column} FROM wakes WHERE wakeId=?1", [bad.wake_id])

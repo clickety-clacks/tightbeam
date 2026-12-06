@@ -39,7 +39,8 @@ defmodule Tightbeam.Diagnostics do
     operation caller effect_kind principal_kind principal_ref queue_ms execute_ms callback_ms
     callback_sql_ms callback_outside_sql_ms total_ms elapsed_ms timeout_source budget_ms
     sqlite_timeout_source sqlite_busy_budget_ms result_class cause response_state http_status
-    gateway_accepted effect_state action listener_generation prior_listener_generation)a
+    gateway_accepted effect_state action listener_generation prior_listener_generation
+    statement_id duration_ms in_callback sql_count top_sql)a
 
   @empty_health %{
     write_failures: 0,
@@ -267,18 +268,10 @@ defmodule Tightbeam.Diagnostics do
     :dropped
   end
 
-  # R6: the fallback carries neither the rejected record nor the raw error, and
-  # the observed domain result does not change.
-  defp record_write_failure(state) do
-    IO.puts(
-      :stderr,
-      JSON.encode!(%{
-        schema_version: "db-gateway-v1",
-        event: "diagnostic_sink_unavailable",
-        actor: "process:tightbeam",
-        observed_at_ms: System.system_time(:millisecond)
-      })
-    )
+  # Keep only the filesystem class and its system message in the fallback.
+  # The rejected record, filesystem path and observed result stay out of it.
+  defp record_write_failure(state, operation, reason) do
+    emit_sink_failure(operation, reason)
 
     if state.health do
       :atomics.add(state.health, @write_failures, 1)
@@ -286,6 +279,26 @@ defmodule Tightbeam.Diagnostics do
     end
 
     state
+  end
+
+  defp emit_sink_failure(operation, reason) do
+    {cause, message} =
+      if is_atom(reason),
+        do: {Atom.to_string(reason), to_string(:file.format_error(reason))},
+        else: {"filesystem_error", "filesystem operation failed"}
+
+    IO.puts(
+      :stderr,
+      JSON.encode!(%{
+        schema_version: "db-gateway-v1",
+        event: "diagnostic_sink_unavailable",
+        actor: "process:tightbeam",
+        observed_at_ms: System.system_time(:millisecond),
+        operation: operation,
+        cause: cause,
+        message: message
+      })
+    )
   end
 
   # The ref is published once per VM so a producer's read stays a plain lookup.
@@ -356,7 +369,7 @@ defmodule Tightbeam.Diagnostics do
       # The counters are deliberately left alone. They describe the active
       # file, which was not rotated, and zeroing them here would let the
       # writer append past both bounds while reporting that it had not.
-      {:error, _reason} -> {:error, record_write_failure(state)}
+      {:error, reason} -> {:error, record_write_failure(state, "rotate", reason)}
     end
   end
 
@@ -370,10 +383,13 @@ defmodule Tightbeam.Diagnostics do
       source = if index == 1, do: path, else: path <> ".#{index - 1}"
       destination = path <> ".#{index}"
 
-      cond do
-        not File.exists?(source) -> {:cont, :ok}
-        File.rename(source, destination) == :ok -> {:cont, :ok}
-        true -> {:halt, {:error, :rename_failed}}
+      if File.exists?(source) do
+        case File.rename(source, destination) do
+          :ok -> {:cont, :ok}
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      else
+        {:cont, :ok}
       end
     end)
   end
@@ -383,7 +399,7 @@ defmodule Tightbeam.Diagnostics do
       :ok -> %{state | bytes: state.bytes + bytes, count: state.count + 1}
       # A failed append may have written a prefix. Re-measure before another
       # append so an accepted JSON record never becomes part of a torn line.
-      {:error, _reason} -> record_write_failure(%{state | prepared: false})
+      {:error, reason} -> record_write_failure(%{state | prepared: false}, "append", reason)
     end
   end
 
@@ -422,7 +438,7 @@ defmodule Tightbeam.Diagnostics do
          {:ok, {bytes, count, complete_tail}} <- occupancy(path) do
       {:ok, %{state | prepared: true, bytes: bytes, count: count, complete_tail: complete_tail}}
     else
-      {:error, _reason} -> {:error, record_write_failure(state)}
+      {:error, reason} -> {:error, record_write_failure(state, "prepare", reason)}
     end
   end
 
@@ -456,7 +472,10 @@ defmodule Tightbeam.Diagnostics do
         try do
           newlines(io, 0, true)
         after
-          File.close(io)
+          case File.close(io) do
+            :ok -> :ok
+            {:error, reason} -> emit_sink_failure("close", reason)
+          end
         end
 
       {:error, _reason} = error ->

@@ -25,7 +25,7 @@ defmodule Tightbeam.CredentialPresentWaitTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     {:ok, _} =
-      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 0, 1)")
+      DB.query(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 0, 1)")
 
     Rules.load!(
       Path.join(System.tmp_dir!(), "credential-wait-rules-#{System.unique_integer([:positive])}"),
@@ -36,8 +36,8 @@ defmodule Tightbeam.CredentialPresentWaitTest do
       Org.create(db, %{
         session_key: "agent:waiter:app",
         display_name: "Waiter",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",

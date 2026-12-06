@@ -1,5 +1,6 @@
 defmodule Tightbeam.LiveBaseRelease do
   @moduledoc false
+  require Logger
 
   @format "tightbeam-release-provenance/v1"
   @repository "clickety-clacks/tightbeam"
@@ -89,16 +90,30 @@ defmodule Tightbeam.LiveBaseRelease do
   end
 
   defp decode_provenance(path, expected_version) do
-    value = path |> File.read!() |> JSON.decode!()
-
-    if is_map(value) and Enum.sort(Map.keys(value)) == ["commit", "format", "repository", "tag"] do
-      validate_provenance(value, expected_version)
+    with {:ok, bytes} <- File.read(path),
+         {:ok, value} <- JSON.decode(bytes) do
+      if is_map(value) and Enum.sort(Map.keys(value)) == ["commit", "format", "repository", "tag"] do
+        validate_provenance(value, expected_version)
+      else
+        {:error, "release provenance refused: expected exact format/repository/tag/commit fields"}
+      end
     else
-      {:error, "release provenance refused: expected exact format/repository/tag/commit fields"}
+      {:error, reason} when is_atom(reason) -> provenance_failure("read", reason)
+      {:error, reason} -> provenance_failure("JSON decode", json_error_code(reason))
     end
   rescue
-    _ -> {:error, "release provenance refused: invalid JSON"}
+    error -> provenance_failure("validation", inspect(error.__struct__))
   end
+
+  defp provenance_failure(operation, cause) do
+    Logger.warning("Release provenance #{operation} failed (#{cause})")
+    {:error, "release provenance refused: invalid JSON"}
+  end
+
+  defp json_error_code({:unexpected_end, _offset}), do: :unexpected_end
+  defp json_error_code({:invalid_byte, _offset, _byte}), do: :invalid_byte
+  defp json_error_code({:unexpected_sequence, _offset, _bytes}), do: :unexpected_sequence
+  defp json_error_code(_reason), do: :invalid_json
 
   defp validate_provenance(
          %{"format" => @format, "repository" => @repository, "tag" => tag, "commit" => commit},

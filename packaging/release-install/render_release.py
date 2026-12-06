@@ -211,18 +211,24 @@ def verify_candidate_proof(data, assets, provenance, candidate_artifact=False):
     proof = json.loads(proof_bytes)
     require(proof_bytes == (json.dumps(proof, sort_keys=True, separators=(",", ":")) + "\n").encode(),
             "candidate proof manifest is not canonical JSON")
-    require(proof.get("schema") == "tightbeam-release-candidate-proof/v1" and
+    single_linux = (data["purpose"] == "candidate-soak" and
+                    proof.get("schema") == "tightbeam-release-candidate-proof/v2" and
+                    proof.get("platforms") == ["linux-x86_64"])
+    require((proof.get("schema") == "tightbeam-release-candidate-proof/v1" or single_linux) and
             proof.get("repository") == "clickety-clacks/tightbeam" and
             proof.get("candidate_ref") == "refs/heads/main" and
             proof.get("run_id") == run_id and
             proof.get("source_sha") == release["source_commit"] and
-            proof.get("workflow_sha") == workflow_sha == release["source_commit"],
+            proof.get("workflow_sha") == workflow_sha and
+            (workflow_sha == release["source_commit"] or
+             (type(proof.get("ci_run_id")) is str and proof["ci_run_id"].isdigit() and
+              proof["ci_run_id"] == candidate.get("ci_run_id"))),
             "candidate proof does not bind this main run and exact source commit")
 
     packages = proof.get("packages")
-    require(type(packages) is list and len(packages) == 2,
-            "candidate proof must contain both platform packages")
-    expected_platforms = ("darwin-aarch64", "linux-x86_64")
+    expected_platforms = ("linux-x86_64",) if single_linux else ("darwin-aarch64", "linux-x86_64")
+    require(type(packages) is list and len(packages) == len(expected_platforms),
+            "candidate proof must contain every required platform package")
     selected_digest = None
     for row, platform in zip(packages, expected_platforms):
         require(type(row) is dict and row.get("platform") == platform and
@@ -247,12 +253,18 @@ def verify_candidate_proof(data, assets, provenance, candidate_artifact=False):
     require(f"{release['package_sha256']}  {release['package']}" in checksum_lines and
             f"{proof_sha}  release-candidate-manifest.json" in checksum_lines,
             "candidate SHA256SUMS does not bind the package and proof manifest")
-    return {
+    result = {
         "run_id": run_id,
         "workflow": workflow,
         "workflow_sha": workflow_sha,
         "proof_manifest_sha256": proof_sha,
     }
+    if "ci_run_id" in proof:
+        require(type(proof["ci_run_id"]) is str and proof["ci_run_id"].isdigit() and
+                proof["ci_run_id"] == candidate.get("ci_run_id"),
+                "candidate CI run differs from proof provenance")
+        result["ci_run_id"] = proof["ci_run_id"]
+    return result
 
 
 def main():

@@ -3,6 +3,7 @@ defmodule Tightbeam.HarklightAgentActions do
 
   alias Tightbeam.{
     DB,
+    HarklightAgent,
     HarklightFailures,
     HarklightLifecycle,
     HarklightMessageView,
@@ -21,7 +22,9 @@ defmodule Tightbeam.HarklightAgentActions do
          {:ok, rows} <- delivered_entries(db, call, handle, nil) do
       output =
         rows
-        |> Enum.map(fn [_wake, _turn, _request, line] -> HarklightMessageView.delivered_line(line) end)
+        |> Enum.map(fn [_wake, _turn, _request, line] ->
+          HarklightMessageView.delivered_line(line)
+        end)
         |> Enum.uniq()
         |> Enum.join("\n")
 
@@ -88,8 +91,7 @@ defmodule Tightbeam.HarklightAgentActions do
          body
        )
        when is_binary(item) and is_binary(entry) do
-    {:ok, {:reply, item, entry, body},
-     ["reply", "--item-id", item, "--in-reply-to", entry, "--body", body]}
+    {:ok, {:reply, item, entry, body}, HarklightAgent.reply_args(item, entry, body)}
   end
 
   defp action(
@@ -100,7 +102,7 @@ defmodule Tightbeam.HarklightAgentActions do
        when is_binary(item) do
     case terminal do
       %{"state" => "answered", "at_ms" => at} when is_integer(at) ->
-        {:ok, {:result, item, at, status}, ["result", "--item-id", item, "--status", status]}
+        {:ok, {:result, item, at, status}, HarklightAgent.result_args(item, status)}
 
       _ ->
         {:error, "harklight_action_unsupported"}
@@ -115,7 +117,7 @@ defmodule Tightbeam.HarklightAgentActions do
 
     with true <- is_binary(session) and call[:principal] == {:session, session},
          true <- call[:transport_session_key] == session,
-         %{state: "active", host: ^host} <- Org.get(db, session),
+         %{state: "active"} <- Org.get(db, session),
          :ok <- allowed_params(call.params, allowed),
          {:ok, handle} <- required_text(call.params[:handle]) do
       case DB.query(
@@ -132,9 +134,15 @@ defmodule Tightbeam.HarklightAgentActions do
              """,
              [handle, host, session]
            ) do
-        {:ok, [[1]]} -> {:ok, handle}
-        {:ok, []} -> {:error, "harklight_origin_mismatch"}
-        {:error, _} -> {:error, "harklight_origin_unavailable"}
+        {:ok, [[1]]} ->
+          {:ok, handle}
+
+        {:ok, []} ->
+          {:error, "harklight_origin_mismatch"}
+
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("action origin lookup", reason)
+          {:error, "harklight_origin_unavailable"}
       end
     else
       {:error, code} -> {:error, code}
@@ -169,8 +177,12 @@ defmodule Tightbeam.HarklightAgentActions do
            """,
            [handle, call.session_key, event]
          ) do
-      {:ok, rows} -> {:ok, rows}
-      {:error, _} -> {:error, "harklight_event_unavailable"}
+      {:ok, rows} ->
+        {:ok, rows}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("action delivered entry lookup", reason)
+        {:error, "harklight_event_unavailable"}
     end
   end
 
@@ -183,7 +195,7 @@ defmodule Tightbeam.HarklightAgentActions do
   end
 
   defp run_operation(db, call, runner, command, target, argv, handle, event, op_id) do
-    args = argv ++ ["--op-id", op_id]
+    args = HarklightAgent.operation_args(argv, op_id)
 
     input = %{
       "operation_kind" => "action",
@@ -216,17 +228,36 @@ defmodule Tightbeam.HarklightAgentActions do
 
       {:ok, [[session, host, payload]]} when session == call.session_key ->
         with true <- host == Placement.local_host_name(),
-             {:ok, saved} when is_map(saved) <- JSON.decode(payload),
-             {journal, ^input} when is_binary(journal) <- Map.pop(saved, "journal_id") do
+             {:ok, %{"journal_id" => journal} = saved} when is_binary(journal) <-
+               JSON.decode(payload),
+             ^input <- Map.delete(saved, "journal_id") do
           {:ok, journal}
         else
-          _ -> {:error, "harklight_send_mismatch"}
+          {:error, error} ->
+            HarklightFailures.log_local_failure(
+              "action saved journal decoding",
+              HarklightFailures.local_class(error)
+            )
+
+            {:error, "harklight_send_mismatch"}
+
+          {:ok, _} ->
+            HarklightFailures.log_local_failure(
+              "action saved journal decoding",
+              "unexpected payload shape"
+            )
+
+            {:error, "harklight_send_mismatch"}
+
+          _ ->
+            {:error, "harklight_send_mismatch"}
         end
 
       {:ok, _} ->
         {:error, "harklight_send_mismatch"}
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("action saved journal lookup", reason)
         {:error, "harklight_action_unavailable"}
     end
   end
@@ -247,7 +278,8 @@ defmodule Tightbeam.HarklightAgentActions do
       {:ok, []} ->
         {:ok, nil}
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("action cached result lookup", reason)
         {:error, "harklight_action_unavailable"}
     end
   end
@@ -287,7 +319,9 @@ defmodule Tightbeam.HarklightAgentActions do
       {:ok, _} ->
         result
 
-      {:error, _} ->
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("action result persistence", reason)
+
         failure(
           result.command,
           "harklight_action_unavailable",

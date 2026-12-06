@@ -147,17 +147,17 @@ defmodule Tightbeam.Wire.RequestObservation do
   defp timeout(_), do: nil
 
   defp overloaded?(%Plug.Conn.WrapperError{reason: reason}), do: overloaded?(reason)
-  defp overloaded?(error), do: DB.overload_error?(error)
+
+  defp overloaded?(error) do
+    DB.overload_error?(error) or
+      (DB.transient_error?(error) and not RequestContext.db_effect_possible?())
+  end
 
   # The database owner refused a call this request needed. Nothing is wrong with
   # the request: say so, instead of letting the refusal surface as a bare 500.
   defp overloaded_response(conn) do
-    # The route template, never the concrete path: no identifier reaches the log.
-    operation =
-      case conn.private[:plug_route] do
-        {template, _dispatch} -> OperationRegistry.http(conn.method, template)
-        _ -> OperationRegistry.http(conn.method, nil)
-      end
+    # The route's declared name, never the concrete path: no identifier reaches the log.
+    operation = OperationRegistry.http(conn)
 
     Logger.warning("#{operation} refused: database overloaded")
 
@@ -195,11 +195,7 @@ defmodule Tightbeam.Wire.RequestObservation do
     context = RequestContext.capture()
     failure = observation.timeout
 
-    operation =
-      case observation.conn.private[:plug_route] do
-        {template, _dispatch} -> OperationRegistry.http(observation.conn.method, template)
-        _ -> OperationRegistry.http(observation.conn.method, nil)
-      end
+    operation = OperationRegistry.http(observation.conn)
 
     Diagnostics.emit(%{
       event: "http_response_terminal",

@@ -31,7 +31,25 @@ defmodule Tightbeam.ExecutionSafetyIsolationTest do
     write_tool!(fake_bin, "mix", "exit 0")
     write_tool!(fake_bin, "elixir", concurrent_elixir_fixture())
 
-    wrapper = Path.expand("../scripts/verify_mix.sh", __DIR__)
+    # Run the actual wrapper beneath a synthetic session, as a worker checkout does.
+    test_root = Path.join(fixture_dir, "repo")
+    scripts = Path.join(test_root, "scripts")
+    File.mkdir_p!(scripts)
+
+    File.write!(
+      Path.join(fixture_dir, ".tightbeam-session"),
+      ~s({"url":"http://127.0.0.1:1","token":"synthetic-ancestor"})
+    )
+
+    source_root = Path.expand("..", __DIR__)
+    File.cp!(Path.join(source_root, ".tool-versions"), Path.join(test_root, ".tool-versions"))
+
+    for name <- ["verify_mix.sh", "production-identity-env"] do
+      File.cp!(Path.join([source_root, "scripts", name]), Path.join(scripts, name))
+    end
+
+    wrapper = Path.join(scripts, "verify_mix.sh")
+    File.chmod!(wrapper, 0o755)
 
     env = [
       {"PATH", fake_bin <> ":/usr/bin:/bin"},
@@ -39,6 +57,7 @@ defmodule Tightbeam.ExecutionSafetyIsolationTest do
       {"LC_ALL", nil},
       {"LC_CTYPE", nil},
       {"GATE_STARTED_FILE", started_file},
+      {"TEST_CLI", Path.join(source_root, "cli/target/release/tightbeam")},
       {"TIGHTBEAM_BASE_DIR", "/sentinel/prod/base"},
       {"TIGHTBEAM_ADVERTISED_URL", "https://prod.invalid"},
       {"TIGHTBEAM_FUTURE_PRODUCTION_INPUT", "must-be-scrubbed"},
@@ -56,6 +75,7 @@ defmodule Tightbeam.ExecutionSafetyIsolationTest do
         fn _ ->
           System.cmd(wrapper, ["--execution-safety-fixture"],
             env: env,
+            cd: test_root,
             stderr_to_stdout: true
           )
         end,
@@ -76,13 +96,19 @@ defmodule Tightbeam.ExecutionSafetyIsolationTest do
 
     for {capture, node} <- Enum.zip(captures, nodes) do
       assert capture =~ "RUNS_OVERLAPPED=2\n"
+      assert capture =~ "ANCESTOR_SESSION_IGNORED=1\n"
+      assert capture =~ "TIGHTBEAM_URL=http://127.0.0.1:0\n"
+      assert capture =~ "TIGHTBEAM_TOKEN=source-test-only\n"
+      assert capture =~ "TIGHTBEAM_SESSION_DISCOVERY_ROOT=/"
+      assert capture =~ "TIGHTBEAM_BASE_DIR=/"
+      assert capture =~ "/base\n"
       assert capture =~ "CHILD_RUN_NODE=#{node}\n"
       assert capture =~ "TIGHTBEAM_GATE_NODE=#{node}\n"
       assert capture =~ "TIGHTBEAM_PORT=0\n"
       assert capture =~ "Authoritative Mix gate: node=#{node} port=0\n"
 
       for production_name <- [
-            "TIGHTBEAM_BASE_DIR=",
+            "TIGHTBEAM_BASE_DIR=/sentinel/prod/base",
             "TIGHTBEAM_ADVERTISED_URL=",
             "TIGHTBEAM_FUTURE_PRODUCTION_INPUT=",
             "TIGHTBEAM_PORT=#{@production_port}",
@@ -156,6 +182,17 @@ defmodule Tightbeam.ExecutionSafetyIsolationTest do
     done
     [ "$started" -ge 2 ] || exit 80
 
+    # Remove the explicit endpoint too: the discovery boundary alone must stop
+    # the CLI from reading the ancestor's synthetic credential.
+    if output=$(env -u TIGHTBEAM_URL -u TIGHTBEAM_TOKEN "$TEST_CLI" list --as-user fixture 2>&1); then
+      printf 'unexpected CLI success: %s\\n' "$output"
+      exit 81
+    fi
+    case "$output" in
+      *"ENOENT:"*"$TIGHTBEAM_BASE_DIR/gateway.json"*) ;;
+      *) printf 'unexpected CLI discovery: %s\\n' "$output"; exit 82 ;;
+    esac
+    printf 'ANCESTOR_SESSION_IGNORED=1\\n'
     printf 'RUNS_OVERLAPPED=2\\n'
     printf 'CHILD_RUN_NODE=%s\\n' "$TIGHTBEAM_GATE_NODE"
     env | sort

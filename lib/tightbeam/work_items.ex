@@ -13,6 +13,7 @@ defmodule Tightbeam.WorkItems do
   """
 
   alias Tightbeam.{
+    AggregateList,
     CausalEvents,
     DB,
     Dispatch,
@@ -38,6 +39,15 @@ defmodule Tightbeam.WorkItems do
     @impl true
     def message(%__MODULE__{wake_id: wake_id}),
       do: "typed routing-bracket cancellation refused for #{wake_id}"
+  end
+
+  @close_reasons ~w(completed canceled superseded)
+  @close_reason_column "closeReason TEXT CHECK (closeReason IS NULL OR " <>
+                         "(state = 'closed' AND closeReason IN ('completed', 'canceled', 'superseded')))"
+
+  defmodule HandoffCardRequired do
+    @moduledoc false
+    defexception [:message]
   end
 
   @ddl """
@@ -82,6 +92,25 @@ defmodule Tightbeam.WorkItems do
          :ok <- Tightbeam.WorkItemWaits.ensure_schema(db) do
       :ok
     end
+  end
+
+  @doc false
+  def ensure_close_reason_schema(db) do
+    case DB.transaction(db, &ensure_close_reason_in_txn/1) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> raise error
+    end
+  end
+
+  defp ensure_close_reason_in_txn(txn) do
+    unless Enum.any?(Txn.q(txn, "PRAGMA table_info(work_items)"), fn
+             [_, "closeReason" | _] -> true
+             _ -> false
+           end) do
+      Txn.q(txn, "ALTER TABLE work_items ADD COLUMN #{@close_reason_column}")
+    end
+
+    :ok
   end
 
   @doc false
@@ -188,13 +217,7 @@ defmodule Tightbeam.WorkItems do
         # metadata doorbell (constitution §2: the owner is nagged about their
         # unassigned item). A keyed replay created nothing, so it stays silent.
         {:created, item, routing_wake, effects} ->
-          if effects != [],
-            do:
-              Dispatch.close_rule_effects(
-                db,
-                call[:rule_effect_handlers] || Tightbeam.Gateway.handlers(%{db: db}),
-                effects
-              )
+          Dispatch.close_rule_effects(db, effects)
 
           best_effort(fn -> on_change(call).(item.id, "metadata") end)
 
@@ -279,7 +302,7 @@ defmodule Tightbeam.WorkItems do
     end
   end
 
-  ## Handoff — item/owner change and owner wake commit as one operation
+  ## Handoff — item, owner card and brief commit as one operation
 
   defp handoff_result(db, call) do
     params = call.params
@@ -303,12 +326,37 @@ defmodule Tightbeam.WorkItems do
             {:error, error} ->
               {:refused, error}
 
-            {:ok, item, created?, changed?, routing_wake} ->
+            {:ok, item, created?, routing_wake} ->
+              owner = params.delivery_owner_session_key
+
+              {item, {card_state, card_id}, owner_changed?} =
+                write_delivery_owner_in_txn(
+                  txn,
+                  item,
+                  owner,
+                  owner_change_event("delivery_owner_handoff", call.principal),
+                  fn updated ->
+                    case Tightbeam.Assignments.ensure_delivery_owner_card_in_txn(
+                           txn,
+                           updated,
+                           call
+                         ) do
+                      {:error, message} -> raise HandoffCardRequired, message: message
+                      result -> result
+                    end
+                  end
+                )
+
+              changed? = owner_changed? or card_state == :created
+
+              if changed? and not created?, do: stamp_version_in_txn(txn, item.id, now())
+              item = fetch_in_txn(txn, item.id)
+
               if created? or changed? do
                 on_handoff_in_txn(call).(txn, item, created?)
               end
 
-              wake = schedule_handoff_wake_in_txn(txn, call, item)
+              wake = schedule_handoff_wake_in_txn(txn, call, item, card_id)
 
               if is_map(wake) and is_binary(wake[:wake_id]) do
                 Publisher.committed_in_txn(
@@ -346,6 +394,13 @@ defmodule Tightbeam.WorkItems do
           }
       end
     end
+  rescue
+    error in HandoffCardRequired ->
+      error(
+        "handoff_assignment_required",
+        Exception.message(error) <>
+          "; supply --assignment with an open card on this item held by the new delivery owner"
+      )
   end
 
   defp handoff_refusal(%{code: "unknown_work_item"} = error), do: error
@@ -380,10 +435,8 @@ defmodule Tightbeam.WorkItems do
     if is_nil(item) do
       {:error, unknown(call.params[:work_item_id])}
     else
-      case update_metadata_in_txn(txn, item, %{
-             delivery_owner_session_key: call.params[:delivery_owner_session_key]
-           }) do
-        {:updated, updated, changed?} -> {:ok, updated, false, changed?, nil}
+      case valid_delivery_owner(txn, call.params) do
+        :ok -> {:ok, item, false, nil}
         error -> {:error, error}
       end
     end
@@ -432,18 +485,16 @@ defmodule Tightbeam.WorkItems do
       publish_work_item_filed_record_event_in_txn(txn, id)
       put_priority_in_txn(txn, id, priority)
       stamp_version_in_txn(txn, id, created_at)
-      item = fetch_in_txn(txn, id)
-      item = apply_updates(txn, item, delivery_owner_update(params))
       routing_wake = arm_routing_in_txn(txn, id, call.principal, created_at)
       if routing_wake, do: on_routing_wake_scheduled_in_txn(call).(txn, routing_wake)
 
-      {:ok, fetch_in_txn(txn, id), true, true, routing_wake}
+      {:ok, fetch_in_txn(txn, id), true, routing_wake}
     else
       error -> {:error, error}
     end
   end
 
-  defp schedule_handoff_wake_in_txn(txn, call, item) do
+  defp schedule_handoff_wake_in_txn(txn, call, item, card_id) do
     {_user, handing_off_session} = creator(call.principal)
 
     Wakes.schedule_in_txn(txn, %{
@@ -457,7 +508,8 @@ defmodule Tightbeam.WorkItems do
           call.params.brief,
       due_at: now(),
       sender_scheduled: true,
-      work_item_id: item.id
+      work_item_id: item.id,
+      assignment_id: card_id
     })
   end
 
@@ -473,6 +525,7 @@ defmodule Tightbeam.WorkItems do
          :ok <- valid_handoff_reference(params, mode),
          :ok <- valid_handoff_owner_reference(params[:delivery_owner_session_key]),
          :ok <- valid_handoff_brief(params[:brief]),
+         :ok <- valid_handoff_assignment(params, mode),
          :ok <- valid_handoff_item_fields(params, mode) do
       {:ok, mode}
     else
@@ -513,6 +566,15 @@ defmodule Tightbeam.WorkItems do
 
   defp valid_handoff_brief(_brief),
     do: error("invalid_handoff_brief", "brief must be valid non-blank UTF-8 text")
+
+  defp valid_handoff_assignment(params, _mode) when not is_map_key(params, :assignment_id),
+    do: :ok
+
+  defp valid_handoff_assignment(%{assignment_id: id}, :existing) when is_binary(id) and id != "",
+    do: :ok
+
+  defp valid_handoff_assignment(_params, _mode),
+    do: error("invalid_handoff", "--assignment requires an existing work item and assignment ID")
 
   defp valid_handoff_item_fields(params, :existing) do
     creation_fields = [:spec_ref_name, :spec_ref_sha256, :is_bug, :priority]
@@ -584,11 +646,17 @@ defmodule Tightbeam.WorkItems do
          :ok <- valid_delivery_owner(txn, params) do
       priority = if Map.has_key?(params, :priority), do: params.priority, else: item.priority
 
-      updates =
-        patch_updates(params, title, spec_ref_name, spec_ref_sha256, is_bug) ++
-          delivery_owner_update(params)
-
+      updates = patch_updates(params, title, spec_ref_name, spec_ref_sha256, is_bug)
       apply_updates(txn, item, updates)
+
+      if Map.has_key?(params, :delivery_owner_session_key) do
+        write_delivery_owner_in_txn(
+          txn,
+          item,
+          params.delivery_owner_session_key,
+          owner_change_event("delivery_owner_change", params[:principal])
+        )
+      end
 
       if priority != item.priority do
         put_priority_in_txn(txn, item.id, priority)
@@ -596,10 +664,6 @@ defmodule Tightbeam.WorkItems do
 
       updated = fetch_in_txn(txn, item.id)
       changed? = metadata(item) != metadata(updated)
-
-      if item.deliveryOwnerSessionKey != updated.deliveryOwnerSessionKey do
-        Wakes.readdress_accountability_notices_in_txn(txn, item.id)
-      end
 
       if changed?, do: stamp_version_in_txn(txn, item.id, now())
       {:updated, fetch_in_txn(txn, item.id), changed?}
@@ -703,10 +767,44 @@ defmodule Tightbeam.WorkItems do
     updates ++ spec_updates
   end
 
-  defp delivery_owner_update(params) do
-    if Map.has_key?(params, :delivery_owner_session_key),
-      do: [{"deliveryOwnerSessionKey", params[:delivery_owner_session_key]}],
-      else: []
+  defp owner_change_event(kind, principal) do
+    %{kind: kind, id: Tightbeam.Id.uuid4(), at: now(), principal: principal}
+  end
+
+  defp write_delivery_owner_in_txn(txn, item, owner, event, finish \\ fn _ -> nil end) do
+    changed? = item.deliveryOwnerSessionKey != owner
+
+    if changed? do
+      Txn.q(txn, "UPDATE work_items SET deliveryOwnerSessionKey=?2 WHERE id=?1", [item.id, owner])
+    end
+
+    updated = fetch_in_txn(txn, item.id)
+    result = finish.(updated)
+
+    if changed?, do: observe_owner_change_in_txn(txn, item, owner, event)
+    {updated, result, changed?}
+  end
+
+  @doc false
+  def transfer_delivery_owner_in_txn(txn, item_id, source, target, event) do
+    case fetch_in_txn(txn, item_id) do
+      %{state: "open", deliveryOwnerSessionKey: ^source} = item ->
+        write_delivery_owner_in_txn(txn, item, target, event)
+        :ok
+
+      _ ->
+        raise "selected work item changed during custody transfer"
+    end
+  end
+
+  defp observe_owner_change_in_txn(txn, item, receiver, event) do
+    observe_coverage_in_txn(
+      txn,
+      item.id,
+      Map.merge(event, %{receiver: receiver, old_session: item.deliveryOwnerSessionKey})
+    )
+
+    Wakes.readdress_accountability_notices_in_txn(txn, item.id)
   end
 
   defp valid_delivery_owner(_txn, params)
@@ -790,7 +888,7 @@ defmodule Tightbeam.WorkItems do
 
   defp dispose_result(db, call, verb) do
     with :ok <- principal_allowed(call.principal),
-         :ok <- valid_icebox_reason(verb, call.params[:reason]),
+         :ok <- valid_disposition_reason(verb, call.params[:reason]),
          :ok <- ensure_body_schema_for_use(db) do
       id = call.params[:work_item_id]
       reason = call.params[:reason]
@@ -875,7 +973,7 @@ defmodule Tightbeam.WorkItems do
             stamp_version_in_txn(txn, id, now())
             disposed = fetch_in_txn(txn, id)
 
-            # The item keeps its CURRENT state only, and reopen nulls failReason;
+            # The item keeps its CURRENT disposition, and reopen clears both reasons;
             # work_item_events is a bare doorbell (kind is 'metadata' or
             # 'composition'), so it records that something changed, never from
             # what to what. jobRef IS the work-item id here, and a disposition
@@ -889,7 +987,8 @@ defmodule Tightbeam.WorkItems do
                 workItemId: id,
                 fromState: item.state,
                 toState: target,
-                failReason: disposed.failReason
+                failReason: disposed.failReason,
+                closeReason: disposed.closeReason
               }
             })
 
@@ -936,7 +1035,12 @@ defmodule Tightbeam.WorkItems do
   end
 
   defp apply_disposition(txn, item, :reopen, "open", _reason) do
-    Txn.q(txn, "UPDATE work_items SET state = 'open', failReason = NULL WHERE id = ?1", [item.id])
+    Txn.q(
+      txn,
+      "UPDATE work_items SET state = 'open', failReason = NULL, closeReason = NULL WHERE id = ?1",
+      [item.id]
+    )
+
     :ok
   end
 
@@ -944,24 +1048,30 @@ defmodule Tightbeam.WorkItems do
     # icebox/close/fail all cancel BOTH brackets (after a last-close a slate
     # wake may exist, so every disposition must cancel bracket 2 too).
     fail_reason = if verb in [:icebox, :fail], do: reason, else: nil
+    close_reason = if verb == :close, do: reason, else: nil
 
     Txn.q(
       txn,
-      "UPDATE work_items SET state = ?2, failReason = ?3 WHERE id = ?1",
-      [item.id, target, fail_reason]
+      "UPDATE work_items SET state = ?2, failReason = ?3, closeReason = ?4 WHERE id = ?1",
+      [item.id, target, fail_reason, close_reason]
     )
   end
 
-  defp valid_icebox_reason(:icebox, reason) when is_binary(reason) do
+  defp valid_disposition_reason(:icebox, reason) when is_binary(reason) do
     if String.valid?(reason) and String.trim(reason) != "",
       do: :ok,
       else: error("missing_reason", "work-item-icebox requires a non-empty reason")
   end
 
-  defp valid_icebox_reason(:icebox, _reason),
+  defp valid_disposition_reason(:icebox, _reason),
     do: error("missing_reason", "work-item-icebox requires a non-empty reason")
 
-  defp valid_icebox_reason(_verb, _reason), do: :ok
+  defp valid_disposition_reason(:close, reason) when reason in [nil | @close_reasons], do: :ok
+
+  defp valid_disposition_reason(:close, _reason),
+    do: error("invalid_close_reason", "close reason must be completed, canceled, or superseded")
+
+  defp valid_disposition_reason(_verb, _reason), do: :ok
 
   defp target_state(:icebox), do: "iceboxed"
   defp target_state(:reopen), do: "open"
@@ -969,7 +1079,7 @@ defmodule Tightbeam.WorkItems do
   defp target_state(:fail), do: "failed"
 
   defp transition_allowed?("open", "iceboxed"), do: true
-  defp transition_allowed?("iceboxed", "open"), do: true
+  defp transition_allowed?(from, "open") when from in ["iceboxed", "closed"], do: true
   defp transition_allowed?(from, "closed") when from in ["open", "iceboxed"], do: true
   defp transition_allowed?(from, "failed") when from in ["open", "iceboxed"], do: true
   defp transition_allowed?(_from, _target), do: false
@@ -1035,20 +1145,25 @@ defmodule Tightbeam.WorkItems do
   end
 
   @doc false
-  def arm_slate_in_txn(txn, work_item_id, source \\ nil)
+  def observe_coverage_in_txn(%Txn{} = txn, work_item_id, source)
+      when is_binary(work_item_id) do
+    operation =
+      if source.kind in ["attest", "revocation"],
+        do: "assignment_closed",
+        else: "coverage_changed"
 
-  def arm_slate_in_txn(%Txn{} = txn, work_item_id, source) when is_binary(work_item_id) do
-    observe_item(
-      txn,
-      work_item_id,
-      "assignment_closed",
-      source || %{kind: "observation", id: Tightbeam.Id.uuid4()}
-    )
+    observe_item(txn, work_item_id, operation, source)
+
+    Tightbeam.WorkItemWaits.readdress_item_in_txn(txn, work_item_id, %{
+      "receiver" => source[:receiver],
+      "old_session" => source[:old_session] || get_in(source, [:after, "holderKey"]),
+      "retiring_session" => source[:retiring_session]
+    })
 
     :ok
   end
 
-  def arm_slate_in_txn(_txn, nil, _source), do: :ok
+  def observe_coverage_in_txn(_txn, nil, _source), do: :ok
 
   @doc false
   def rearm_on_fire_in_txn(%Txn{} = txn, wake_id, %{work_item_id: item_id})
@@ -1070,7 +1185,21 @@ defmodule Tightbeam.WorkItems do
             principal: {:process, "tightbeam"},
             at: event["at"],
             before: event["before"],
-            after: event["after"]
+            after:
+              if(Tightbeam.RowReactions.work_item_followthrough_enabled?(),
+                do:
+                  Map.put(
+                    event["after"],
+                    "followThrough",
+                    Tightbeam.RowReactions.work_item_delivery_context(
+                      txn,
+                      wake_id,
+                      item_id
+                    )
+                  ),
+                else: event["after"]
+              ),
+            receiver: get_in(event, ["delivery", "sessionKey"])
           },
           nil,
           wake_id
@@ -1584,9 +1713,14 @@ defmodule Tightbeam.WorkItems do
           |> Enum.map(&public_summary/1)
         end)
 
-      %{
-        workItems: Enum.map(items, &Mementos.attach(db, "work_item", &1))
-      }
+      items
+      |> AggregateList.project(:work_item_id, fn item ->
+        case Mementos.attach_for_list(db, "work_item", item) do
+          {:ok, _} = projected -> projected
+          {:error, field} -> {:omit, [field]}
+        end
+      end)
+      |> AggregateList.response(:workItems)
     end
   end
 
@@ -1768,11 +1902,19 @@ defmodule Tightbeam.WorkItems do
   defp principal_label({:remedy, %{statute: statute}}), do: "remedy:#{statute}"
   defp principal_label({:process, process}), do: "process:#{process}"
 
+  # Stored as data, the transitions are built inside the commit, from the
+  # same result, instead of after it.
   defp transaction_with_row_commits(db, fun, transitions \\ fn _txn, _result -> [] end) do
-    case DB.transaction_then(db, fun, fn txn, result ->
-           Tightbeam.Wakes.row_commit_in_txn(txn, transitions.(txn, result))
-           result
-         end) do
+    case DB.transaction_then(
+           db,
+           fun,
+           fn txn, result ->
+             Tightbeam.Wakes.row_commit_in_txn(txn, transitions.(txn, result))
+             result
+           end,
+           data_kind: "row-commit-effects",
+           data_transitions: fn txn, result -> {result, transitions.(txn, result)} end
+         ) do
       {:ok, result} -> result
       {:error, error} -> raise error
     end
@@ -1808,7 +1950,7 @@ defmodule Tightbeam.WorkItems do
   # The wake-id columns are INTERNAL substrate truth — never surfaced in a
   # response object (§Response shapes).
   defp columns do
-    "id, title, specRefName, specRefSha256, isBug, ownerUserId, deliveryOwnerSessionKey, state, failReason, " <>
+    "id, title, specRefName, specRefSha256, isBug, ownerUserId, deliveryOwnerSessionKey, state, failReason, closeReason, " <>
       "routingWakeId, slateWakeId, createdByUser, createdBySession, createdAt, " <>
       "COALESCE((SELECT rowVersion FROM work_item_versions WHERE workItemId = work_items.id), createdAt), " <>
       "COALESCE((SELECT priority FROM work_item_priorities p WHERE p.workItemId=work_items.id), " <>
@@ -1829,6 +1971,7 @@ defmodule Tightbeam.WorkItems do
          delivery_owner_session_key,
          state,
          fail_reason,
+         close_reason,
          routing_wake_id,
          slate_wake_id,
          user,
@@ -1851,6 +1994,7 @@ defmodule Tightbeam.WorkItems do
       deliveryOwnerSessionKey: delivery_owner_session_key,
       state: state,
       failReason: fail_reason,
+      closeReason: close_reason,
       routingWakeId: routing_wake_id,
       slateWakeId: slate_wake_id,
       createdByUser: user,

@@ -1,4 +1,5 @@
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use super::gh_config_dir;
 
 pub(super) trait Gh {
     fn which_gh(&self) -> Option<PathBuf>;
-    fn output(&self, args: &[&str]) -> Result<Output, String>;
+    fn output(&self, args: &[&str]) -> Result<Output, ProbeError>;
     fn status(&self, args: &[&str]) -> Result<std::process::ExitStatus, String>;
     fn git_ls_remote(&self, remote: &str) -> Result<Output, String>;
     fn git_remote_url(&self, _name: &str) -> Result<Option<String>, String> {
@@ -208,21 +209,42 @@ impl RealGh {
 /// flow that legitimately takes minutes.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+#[derive(Debug)]
+pub(super) enum ProbeError {
+    Spawn(io::Error),
+    Read(io::Error),
+    Wait(io::Error),
+    Timeout,
+}
+
+impl ProbeError {
+    pub(super) fn safe_summary(&self) -> String {
+        let (phase, cause) = match self {
+            Self::Spawn(error) => ("could not launch command", error),
+            Self::Read(error) => ("could not read command output", error),
+            Self::Wait(error) => ("could not wait for command", error),
+            Self::Timeout => return "command timed out".to_owned(),
+        };
+        format!("{phase} ({:?})", cause.kind())
+    }
+
+    pub(super) fn command_message(&self, what: &str) -> String {
+        match self {
+            Self::Spawn(error) => format!("failed to run {what}: {error}"),
+            Self::Read(error) => format!("failed reading {what} output: {error}"),
+            Self::Wait(error) => format!("failed waiting for {what}: {error}"),
+            Self::Timeout => format!("{what} timed out after {}s", PROBE_TIMEOUT.as_secs()),
+        }
+    }
+}
+
 impl Gh for RealGh {
     fn which_gh(&self) -> Option<PathBuf> {
         crate::preflight::on_path("gh", &std::env::var("PATH").unwrap_or_default())
     }
 
-    fn output(&self, args: &[&str]) -> Result<Output, String> {
-        let child = self
-            .command("gh")
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("failed to run gh {}: {error}", args.join(" ")))?;
-        wait_bounded(child, &format!("gh {}", args.join(" ")))
+    fn output(&self, args: &[&str]) -> Result<Output, ProbeError> {
+        run_probe(self.command("gh").args(args))
     }
 
     fn status(&self, args: &[&str]) -> Result<std::process::ExitStatus, String> {
@@ -233,15 +255,8 @@ impl Gh for RealGh {
     }
 
     fn git_ls_remote(&self, remote: &str) -> Result<Output, String> {
-        let child = self
-            .command("git")
-            .args(["ls-remote", remote, "HEAD"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("failed to run git ls-remote: {error}"))?;
-        wait_bounded(child, "git ls-remote")
+        run_probe(self.command("git").args(["ls-remote", remote, "HEAD"]))
+            .map_err(|error| error.command_message("git ls-remote"))
     }
 
     fn git_remote_url(&self, name: &str) -> Result<Option<String>, String> {
@@ -353,25 +368,28 @@ fn restrict_banked_tree(path: &Path, layout: BankLayout, depth: usize) -> Result
 // exit before draining the pipes cannot deadlock on a full pipe buffer in
 // practice; a pathological child that fills the buffer just gets killed at the
 // deadline like any other hang.
-fn wait_bounded(mut child: std::process::Child, what: &str) -> Result<Output, String> {
+fn run_probe(command: &mut Command) -> Result<Output, ProbeError> {
+    use std::process::Stdio;
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(ProbeError::Spawn)?;
     let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|error| format!("failed reading {what} output: {error}"));
+                return child.wait_with_output().map_err(ProbeError::Read);
             }
             Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "{what} timed out after {}s",
-                    PROBE_TIMEOUT.as_secs()
-                ));
+                return Err(ProbeError::Timeout);
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(error) => return Err(format!("failed waiting for {what}: {error}")),
+            Err(error) => return Err(ProbeError::Wait(error)),
         }
     }
 }
@@ -380,6 +398,32 @@ fn wait_bounded(mut child: std::process::Child, what: &str) -> Result<Output, St
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn probe_spawn_keeps_missing_and_non_executable_commands_distinct() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "private-probe-command-{}-{nonce}",
+            std::process::id()
+        ));
+        let missing = run_probe(&mut Command::new(&path)).unwrap_err();
+        fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let denied = run_probe(&mut Command::new(&path)).unwrap_err();
+        fs::remove_file(path).unwrap();
+
+        assert_eq!(
+            missing.safe_summary(),
+            "could not launch command (NotFound)"
+        );
+        assert_eq!(
+            denied.safe_summary(),
+            "could not launch command (PermissionDenied)"
+        );
+    }
 
     #[test]
     fn banking_into_creates_restricted_config_dir() {

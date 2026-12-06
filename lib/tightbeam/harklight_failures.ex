@@ -3,7 +3,7 @@ defmodule Tightbeam.HarklightFailures do
 
   require Logger
 
-  alias Tightbeam.{DB, ErrorDiagnostic}
+  alias Tightbeam.{DB, DBObservation, ErrorDiagnostic}
 
   @request_id ~S/(?:None|Some\(("(?:[^"\\]|\\.)*")\))/
   @debug_option ~S/(?:None|Some\("(?:[^"\\]|\\.)*"\))/
@@ -25,6 +25,53 @@ defmodule Tightbeam.HarklightFailures do
     );
     """)
   end
+
+  def log_db_failure(step, error), do: log_local_failure(step, db_diagnostic_class(error))
+
+  defp db_diagnostic_class(%DB.Error{message: message}),
+    do: sqlite_diagnostic_class({:error, message})
+
+  defp db_diagnostic_class(%MatchError{term: {:error, cause}}) when is_exception(cause),
+    do: db_diagnostic_class(cause)
+
+  defp db_diagnostic_class(%MatchError{term: term} = error),
+    do: sqlite_diagnostic_class(term) || local_class(error)
+
+  defp db_diagnostic_class(error), do: local_class(error)
+
+  defp sqlite_diagnostic_class({:error, "no such table: " <> _}), do: "sqlite_missing_table"
+  defp sqlite_diagnostic_class({:error, "no such column: " <> _}), do: "sqlite_missing_column"
+  defp sqlite_diagnostic_class({:error, "malformed JSON"}), do: "sqlite_malformed_json"
+  defp sqlite_diagnostic_class(result), do: DBObservation.sqlite_class(result)
+
+  def log_local_failure(step, class) do
+    Logger.warning("Harklight #{step} failed (#{class}).")
+  end
+
+  def local_class(%ErlangError{original: reason}) do
+    if cause = runner_cause(reason), do: "ErlangError, #{cause}", else: "ErlangError"
+  end
+
+  def local_class({:invalid_byte, _offset, _byte}), do: "json_invalid_byte"
+  def local_class({:unexpected_end, _offset}), do: "json_unexpected_end"
+  def local_class({:unexpected_sequence, _offset, _bytes}), do: "json_unexpected_sequence"
+
+  def local_class(reason) do
+    runner_cause(reason) || term_class(reason)
+  end
+
+  defp runner_cause({reason, _context}) when is_atom(reason), do: runner_cause(reason)
+
+  defp runner_cause(reason)
+       when reason in [:enoent, :eacces, :eperm, :enotdir, :timeout, :noproc],
+       do: Atom.to_string(reason)
+
+  defp runner_cause(_reason), do: nil
+
+  defp term_class(%module{}), do: inspect(module)
+  defp term_class(reason) when is_atom(reason), do: "atom error"
+  defp term_class(reason) when is_tuple(reason), do: "tuple error"
+  defp term_class(_reason), do: "unclassified error"
 
   def operation_pause(db, op_id) do
     DB.refusable(fn ->
@@ -55,8 +102,12 @@ defmodule Tightbeam.HarklightFailures do
 
         unless match?({:internal_error, _, _}, result) do
           case DB.query(db, "DELETE FROM harklight_operation_guards WHERE opId=?1", [op_id]) do
-            {:ok, _} -> :ok
-            {:error, _} -> Logger.error(guard_diagnostic(op_id))
+            {:ok, _} ->
+              :ok
+
+            {:error, reason} ->
+              log_db_failure("operation guard removal", reason)
+              Logger.error(guard_diagnostic(op_id))
           end
         end
 
@@ -68,7 +119,8 @@ defmodule Tightbeam.HarklightFailures do
       {:ok, []} ->
         {:error, "harklight_recovery_held"}
 
-      {:error, _} ->
+      {:error, reason} ->
+        log_db_failure("operation guard acquisition", reason)
         {:error, "harklight_recovery_guard_unavailable"}
     end
   end
@@ -84,7 +136,9 @@ defmodule Tightbeam.HarklightFailures do
       :ok ->
         {:paused, diagnostic}
 
-      {:error, _} ->
+      {:error, error} ->
+        log_db_failure("recovery pause persistence", error)
+
         reason =
           "#{diagnostic} Tightbeam could not record the recovery pause. The attempt guard requires explicit settlement."
 

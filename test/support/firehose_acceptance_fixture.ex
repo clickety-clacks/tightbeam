@@ -12,7 +12,7 @@ defmodule Tightbeam.FirehoseAcceptanceFixture do
     {:paired, device} =
       Tightbeam.Devices.pair(db, %{
         device_id: "a4-inventory",
-        claimed_name: "Flynn",
+        claimed_name: "Carla",
         platform: nil,
         model: nil
       })

@@ -17,7 +17,10 @@ defmodule Tightbeam.Wakes do
   between — never reorder this legacy path. Condition/fallback wakes instead
   use a single CAS-gated transaction that atomically marks and enqueues.
 
-  States: pending → fired | canceled. Every new cancellation is one typed,
+  Wake rows store pending, fired or canceled. A pending row can also be
+  staged or carry delivery evidence. Batching may reopen fired rows, and
+  batch membership can seal a source without changing its wake row.
+  Every new cancellation is one typed,
   attributed transition. Public callers retain the scheduling-origin guard;
   the closed substrate process set uses the same mutation seam without it.
   """
@@ -29,17 +32,23 @@ defmodule Tightbeam.Wakes do
     ConditionFacts,
     DB,
     Escalation,
+    ErrorDiagnostic,
     EventLog,
     Gateway,
     Keyset,
     Ledger,
     NoticeBatcher,
     NoticeProgress,
+    RetiredEffortWakes,
     RuleRuntime,
     Supervision,
+    WakeMessages,
+    WakeStore,
+    WakeTriggers,
     WorkItems
   }
 
+  alias Tightbeam.NoticeTransition
   alias Tightbeam.DB.Txn
 
   defmodule RuleEvaluationUnavailable do
@@ -800,17 +809,17 @@ defmodule Tightbeam.Wakes do
   This is admission only: replay never resets delivery state or changes the recipient.
   The caller must roll back its terminal transition on an error result.
   """
-  def admit_terminal_notification_in_txn(%Txn{} = txn, assignment_id, before \\ nil) do
+  def admit_terminal_notification_in_txn(%Txn{} = txn, assignment_id, before \\ nil, stage \\ nil) do
     with {:ok, event} <- terminal_event_in_txn(txn, assignment_id) do
-      Tightbeam.RowReactions.terminal_in_txn(txn, event, before)
+      Tightbeam.RowReactions.terminal_in_txn(txn, event, before, stage)
     end
   end
 
   @doc false
-  def admit_terminal_revocation_in_txn(%Txn{} = txn, assignment_id, revocation_id, before \\ nil)
+  def admit_terminal_revocation_in_txn(%Txn{} = txn, assignment_id, revocation_id, before \\ nil, stage \\ nil)
       when is_binary(revocation_id) do
     with {:ok, event} <- terminal_revocation_event_in_txn(txn, assignment_id, revocation_id) do
-      Tightbeam.RowReactions.terminal_in_txn(txn, event, before)
+      Tightbeam.RowReactions.terminal_in_txn(txn, event, before, stage)
     end
   end
 
@@ -872,6 +881,10 @@ defmodule Tightbeam.Wakes do
         :ok
 
       {:error, error} ->
+        Logger.warning(
+          "delivered source turn lookup failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
+
         {:error, error}
     end
   end
@@ -879,12 +892,15 @@ defmodule Tightbeam.Wakes do
   @doc false
   def source_reconciliation_query({:delivery, recipient_session_key, delivered_wake_id})
       when is_binary(recipient_session_key) and is_binary(delivered_wake_id) do
+    direct_wait_mode = WakeTriggers.field_sql("wakes", "t", "waitMode")
+    carried_wait_mode = WakeTriggers.field_sql("w", "t", "waitMode")
+
     direct_sql = """
-    SELECT rowid,wakeId,
+    SELECT wakes.rowid,wakes.wakeId,
       CASE WHEN #{NoticeProgress.sql("wakes", :has_receipt)} THEN 'delivered' ELSE 'delivery-failed' END
-    FROM wakes
-    WHERE wakeId=?1 AND sessionKey=?2
-      AND ((waitMode IS NOT NULL AND EXISTS (
+    FROM wakes LEFT JOIN wake_triggers t ON t.wakeId=wakes.wakeId
+    WHERE wakes.wakeId=?1 AND sessionKey=?2
+      AND ((#{direct_wait_mode} IS NOT NULL AND EXISTS (
         SELECT 1 FROM supervision_liveness_sidecar s
         WHERE s.wakeId=wakes.wakeId AND s.controllerOrigin='holder_continuation'
           AND s.controllerState='pending'
@@ -902,9 +918,10 @@ defmodule Tightbeam.Wakes do
     FROM notice_batches b
     JOIN notice_batch_members m ON m.batchId=b.batchId
     JOIN wakes w ON w.wakeId=m.sourceWakeId
+    LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
     WHERE b.deliveryWakeId=?1 AND b.state='delivered' AND m.state='included'
       AND w.sessionKey=?2 AND #{NoticeProgress.sql("w", :has_receipt)}
-      AND ((w.waitMode IS NOT NULL AND EXISTS (
+      AND ((#{carried_wait_mode} IS NOT NULL AND EXISTS (
         SELECT 1 FROM supervision_liveness_sidecar s
         WHERE s.wakeId=w.wakeId AND s.controllerOrigin='holder_continuation'
           AND s.controllerState='pending'
@@ -1004,21 +1021,35 @@ defmodule Tightbeam.Wakes do
       {:ok, effects}
     rescue
       error ->
-        :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
-        :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
+        rollback_source_reconciliation_in_txn(txn, error)
 
         Logger.warning(
-          "notice source action deferred for #{wake_id}: #{Exception.message(error)}"
+          "notice source action deferred: #{ErrorDiagnostic.safe_log_summary(error)}"
         )
 
         {:error, error}
     catch
       kind, reason ->
-        :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
-        :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
-        Logger.warning("notice source action deferred for #{wake_id}: #{inspect({kind, reason})}")
+        rollback_source_reconciliation_in_txn(txn, {kind, reason})
+
+        Logger.warning(
+          "notice source action deferred: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
+        )
+
         {:error, {kind, reason}}
     end
+  end
+
+  defp rollback_source_reconciliation_in_txn(txn, original_failure) do
+    :ok = Txn.exec(txn, "ROLLBACK TO reconcile_notice_source")
+    :ok = Txn.exec(txn, "RELEASE reconcile_notice_source")
+  rescue
+    cleanup_error ->
+      Logger.warning(
+        "notice source action cleanup failed: #{ErrorDiagnostic.safe_log_summary(cleanup_error)}. Source action failed: #{ErrorDiagnostic.safe_log_summary(original_failure)}"
+      )
+
+      reraise cleanup_error, __STACKTRACE__
   end
 
   defp reconcile_terminal_action_delivery_in_txn(txn, wake),
@@ -1091,16 +1122,30 @@ defmodule Tightbeam.Wakes do
       when state in ["pending", "fired"] ->
         fired_at = wake.fired_at || now()
 
-        Txn.q(
-          txn,
-          "UPDATE wakes SET state='pending',firedAt=COALESCE(firedAt,?2) WHERE wakeId=?1 AND state IN ('pending','fired')",
-          [wake_id, fired_at]
-        )
+        action =
+          if state == "fired" and is_binary(wake.assignment_id),
+            do: :stage_for_batch_with_assignment_item,
+            else: :stage_for_batch
+
+        rows = NoticeTransition.apply_in_txn(txn, action, [wake_id, fired_at])
 
         if Txn.changes(txn) == 1 do
           source = %{wake | state: "pending", fired_at: fired_at}
           NoticeBatcher.record_policy_in_txn(txn, source)
           if state == "fired", do: schedule_changed_in_txn(txn, :wake_ready)
+
+          case rows do
+            [[item]] ->
+              Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+                txn,
+                wake.assignment_id,
+                item,
+                wake.session_key
+              )
+
+            [] ->
+              :ok
+          end
 
           {:ok, source}
         else
@@ -1594,21 +1639,7 @@ defmodule Tightbeam.Wakes do
   """
   @spec schedule_in_txn(Txn.t(), map()) :: wake()
   def schedule_in_txn(%Txn{} = txn, input) do
-    input =
-      case Map.get(input, :cron) do
-        nil ->
-          input
-
-        schedule ->
-          if Enum.any?([:condition_kind, :wait_mode], &Map.get(input, &1)),
-            do: raise(ArgumentError, "cron cannot be combined with another trigger")
-
-          Map.merge(input, %{
-            consumer: "cron",
-            classify: true,
-            due_at: Tightbeam.CronWake.next_at(schedule, now())
-          })
-      end
+    input = Tightbeam.CronWake.elect_root(input, &now/0)
 
     condition_kind = Map.get(input, :condition_kind)
 
@@ -1703,73 +1734,21 @@ defmodule Tightbeam.Wakes do
           wake
       end
 
-    Txn.q(
-      txn,
-      """
-        INSERT INTO wakes
-          (wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state, createdAt, firedAt,
-           reresolve, reresolveSeed, reresolveRung, conditionKind, conditionScope,
-           conditionAfterId, firedBy, creatorSessionKey, rumination, work_item_id, assignmentId,
-           targetGate, class, classElection, deliveryRule, digest, summon,
-           ownerUserId, obligationRef, waitMode, predicate, resolverKind, resolverId,
-           resolverHolder, resolverAddressee, necessity, verificationAssignmentId,
-           verificationHolderKey, selectedPolicyName, verificationState, verificationAttestId,
-           verificationNoticeWakeId, originatingTurnSeq, recognitionAt, recognitionPath,
-           recognitionReason, recognitionEvidence, recognitionDisposition, recognitionTransition)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, NULL, ?9, ?10, ?11,
-                ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37,
-                ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)
-      """,
-      [
-        wake.wake_id,
-        wake.session_key,
-        wake.target_role,
-        wake.origin,
-        wake.prompt,
-        wake.consumer,
-        wake.due_at,
-        wake.created_at,
-        wake.reresolve,
-        wake.reresolve_seed,
-        wake.reresolve_rung,
-        wake.condition_kind,
-        wake.condition_scope,
-        wake.condition_after_id,
-        wake.creator_session_key,
-        if(wake.rumination, do: 1, else: 0),
-        wake.work_item_id,
-        wake.assignment_id,
-        wake.target_gate,
-        wake.class,
-        wake.class_election,
-        wake.delivery_rule,
-        if(wake.digest, do: 1, else: 0),
-        if(wake.summon, do: 1, else: 0),
-        wake.owner_user_id,
-        wake.obligation_ref,
-        wake.wait_mode,
-        encode_optional(wake.predicate),
-        wake.resolver_kind,
-        wake.resolver_id,
-        wake.resolver_holder,
-        wake.resolver_addressee,
-        wake.necessity,
-        wake.verification_assignment_id,
-        wake.verification_holder_key,
-        wake.selected_policy_name,
-        wake.verification_state,
-        wake.verification_attest_id,
-        wake.verification_notice_wake_id,
-        wake.originating_turn_seq,
-        wake.recognition_at,
-        wake.recognition_path,
-        wake.recognition_reason,
-        encode_optional(wake.recognition_evidence),
-        wake.recognition_disposition,
-        encode_optional(wake.recognition_transition)
-      ]
-    )
+    action =
+      if is_binary(wake.assignment_id) and not Map.has_key?(input, :known_assignment_item),
+        do: :create_source_with_assignment_item,
+        else: :create_source
+
+    rows =
+      if input[:compact_trigger] == true and wake.consumer == "prompt" and not wake.digest and
+           is_nil(dated_assignment_id) and Tightbeam.FeatureFlags.compact_wake_writes?() do
+        {inline, trigger} = WakeTriggers.split_for_write(wake, no_deadline())
+        rows = insert_source_in_txn(txn, action, inline)
+        NoticeTransition.apply_in_txn(txn, :create_trigger, trigger)
+        rows
+      else
+        insert_source_in_txn(txn, action, wake)
+      end
 
     if dated_continuation? do
       admit_continuation_in_txn(txn, wake)
@@ -1782,12 +1761,7 @@ defmodule Tightbeam.Wakes do
       ])
     end
 
-    if schedule = Map.get(input, :cron) do
-      Txn.q(txn, "INSERT INTO cron_wake_schedules(wakeId,schedule) VALUES(?1,?2)", [
-        wake.wake_id,
-        schedule
-      ])
-    end
+    Tightbeam.CronWake.store_schedule_in_txn(txn, wake.wake_id, Map.get(input, :cron))
 
     if is_binary(Map.get(input, :replacement_assignment_id)) do
       Tightbeam.QueuedMessageSuppression.record_replacement_request_in_txn(
@@ -1853,16 +1827,78 @@ defmodule Tightbeam.Wakes do
     unless input[:wait_link_excluded],
       do: Tightbeam.WaitLinks.publish_wake_change_in_txn(txn, wake)
 
-    wake
+    assignment_item =
+      case rows do
+        [[item]] -> item
+        [] -> input[:known_assignment_item]
+      end
+
+    Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+      txn,
+      wake.assignment_id,
+      assignment_item,
+      wake.session_key
+    )
+
+    if input[:firehose_capture_item] == true and is_binary(assignment_item),
+      do: Map.put(wake, :firehose_assignment_item, assignment_item),
+      else: wake
+  end
+
+  defp insert_source_in_txn(txn, action, wake) do
+    NoticeTransition.apply_in_txn(txn, action, [
+      wake.wake_id,
+      wake.session_key,
+      wake.target_role,
+      wake.origin,
+      wake.prompt,
+      wake.consumer,
+      wake.due_at,
+      wake.created_at,
+      wake.reresolve,
+      wake.reresolve_seed,
+      wake.reresolve_rung,
+      wake.condition_kind,
+      wake.condition_scope,
+      wake.condition_after_id,
+      wake.creator_session_key,
+      if(wake.rumination, do: 1, else: 0),
+      wake.work_item_id,
+      wake.assignment_id,
+      wake.target_gate,
+      wake.class,
+      wake.class_election,
+      wake.delivery_rule,
+      if(wake.digest, do: 1, else: 0),
+      if(wake.summon, do: 1, else: 0),
+      wake.owner_user_id,
+      wake.obligation_ref,
+      wake.wait_mode,
+      encode_optional(wake.predicate),
+      wake.resolver_kind,
+      wake.resolver_id,
+      wake.resolver_holder,
+      wake.resolver_addressee,
+      wake.necessity,
+      wake.verification_assignment_id,
+      wake.verification_holder_key,
+      wake.selected_policy_name,
+      wake.verification_state,
+      wake.verification_attest_id,
+      wake.verification_notice_wake_id,
+      wake.originating_turn_seq,
+      wake.recognition_at,
+      wake.recognition_path,
+      wake.recognition_reason,
+      encode_optional(wake.recognition_evidence),
+      wake.recognition_disposition,
+      encode_optional(wake.recognition_transition)
+    ])
   end
 
   @doc false
   def consume_internal_in_txn(%Txn{} = txn, wake_id) when is_binary(wake_id) do
-    Txn.q(
-      txn,
-      "UPDATE wakes SET state='fired',firedAt=?2 WHERE wakeId=?1 AND state='pending' AND consumer!='prompt'",
-      [wake_id, now()]
-    )
+    NoticeTransition.apply_in_txn(txn, :consume_internal, [wake_id, now()])
 
     if Txn.changes(txn) == 1 do
       publish_change_in_txn(txn, "wake.fired", wake_id)
@@ -1918,6 +1954,7 @@ defmodule Tightbeam.Wakes do
           txn,
           Map.merge(input, %{
             obligation_ref: input.work_item_id,
+            compact_trigger: true,
             wait_mode: "dependency",
             predicate: evaluation.canonical,
             resolver_kind: resolver.kind,
@@ -1986,6 +2023,8 @@ defmodule Tightbeam.Wakes do
             replacement_assignment_id: input[:replacement_assignment_id],
             owner_user_id: obligation.owner_user_id,
             obligation_ref: obligation.id,
+            known_assignment_item: obligation.work_item_id,
+            firehose_capture_item: input[:firehose_capture_item],
             wait_mode: "after-turn",
             wait_reason: input[:wait_reason],
             originating_turn_seq: turn_seq,
@@ -2035,6 +2074,8 @@ defmodule Tightbeam.Wakes do
           replacement_assignment_id: input[:replacement_assignment_id],
           owner_user_id: obligation.owner_user_id,
           obligation_ref: obligation.id,
+          known_assignment_item: obligation.work_item_id,
+          firehose_capture_item: input[:firehose_capture_item],
           wait_mode: "dependency",
           wait_reason: input[:wait_reason],
           predicate: evaluation.canonical,
@@ -2046,6 +2087,7 @@ defmodule Tightbeam.Wakes do
         })
 
       wake = recognize_from_snapshot_in_txn(txn, wake, evaluation, resolver, nil)
+
       admit_continuation_in_txn(txn, wake)
     end
   end
@@ -2143,8 +2185,8 @@ defmodule Tightbeam.Wakes do
 
   @doc false
   def rebind_not_dispatched_continuation_in_txn(%Txn{} = txn, source, successor, turn) do
-    old = wait_in_txn(txn, source)
-    next = wait_in_txn(txn, successor)
+    old = WakeStore.get_in_txn(txn, source)
+    next = WakeStore.get_in_txn(txn, successor)
     facts = continuation_facts_in_txn(txn, old, old.assignment_id)
     mutable = [:wake_id, :state, :due_at, :canceled_at]
 
@@ -2250,14 +2292,20 @@ defmodule Tightbeam.Wakes do
     case Txn.q(
            txn,
            """
-           SELECT a.id,a.state,a.holderKey,s.ownerUserId
+           SELECT a.id,a.state,a.holderKey,s.ownerUserId,a.workItemId
            FROM assignments a JOIN sessions s ON s.sessionKey=a.holderKey
            WHERE a.id=?1
            """,
            [input[:assignment_id]]
          ) do
-      [[id, "open", holder_key, owner_user_id]] ->
-        {:ok, %{id: id, holder_key: holder_key, owner_user_id: owner_user_id}}
+      [[id, "open", holder_key, owner_user_id, work_item_id]] ->
+        {:ok,
+         %{
+           id: id,
+           holder_key: holder_key,
+           owner_user_id: owner_user_id,
+           work_item_id: work_item_id
+         }}
 
       _ ->
         wait_error("unknown_assignment", "unknown open covered assignment")
@@ -2453,13 +2501,9 @@ defmodule Tightbeam.Wakes do
   end
 
   defp log_wake_deferral(wake_id, operation, error) do
-    key = {__MODULE__, :deferred_wake_ids}
-    logged = Process.get(key, MapSet.new())
-
-    unless MapSet.member?(logged, wake_id) do
-      Process.put(key, MapSet.put(logged, wake_id))
-      Logger.warning("wake #{wake_id} #{operation} deferred: #{Exception.message(error)}")
-    end
+    Logger.warning(
+      "wake #{operation} deferred for #{wake_id}: #{ErrorDiagnostic.safe_log_summary(error)}"
+    )
   end
 
   defp recognize_wake_in_savepoint(txn, wake_id, recognize) do
@@ -2479,6 +2523,10 @@ defmodule Tightbeam.Wakes do
   end
 
   defp recognize_wait_transitions_in_txn(txn, transitions) do
+    predicate = WakeTriggers.field_sql("w", "t", "predicate")
+    resolver_kind = WakeTriggers.field_sql("w", "t", "resolverKind")
+    resolver_id = WakeTriggers.field_sql("w", "t", "resolverId")
+
     unowned_fact? = fn transition ->
       is_map(transition) and transition[:domain] == "condition_fact" and
         is_nil(transition[:owner_user_id])
@@ -2494,7 +2542,10 @@ defmodule Tightbeam.Wakes do
       if Enum.any?(transitions, unowned_fact?) do
         Txn.q(
           txn,
-          "SELECT DISTINCT ownerUserId FROM wakes WHERE state='pending' AND waitMode='dependency' AND recognitionAt IS NULL"
+          """
+          SELECT DISTINCT w.ownerUserId FROM wakes w LEFT JOIN wake_triggers t USING (wakeId)
+          WHERE w.state='pending' AND #{unrecognized_dependency_sql()}
+          """
         )
         |> Enum.map(fn [owner] -> owner end)
       else
@@ -2507,10 +2558,12 @@ defmodule Tightbeam.Wakes do
       Txn.q(
         txn,
         """
-        SELECT wakeId,predicate,resolverKind,resolverId,verificationAssignmentId,verificationState FROM wakes
-        WHERE state='pending' AND waitMode='dependency' AND recognitionAt IS NULL
-          AND ownerUserId=?1
-        ORDER BY rowid
+        SELECT w.wakeId, #{predicate}, #{resolver_kind}, #{resolver_id},
+               w.verificationAssignmentId, w.verificationState
+        FROM wakes w LEFT JOIN wake_triggers t USING (wakeId)
+        WHERE w.state='pending' AND #{unrecognized_dependency_sql()}
+          AND w.ownerUserId=?1
+        ORDER BY w.rowid
         """,
         [owner_user_id]
       )
@@ -2549,7 +2602,7 @@ defmodule Tightbeam.Wakes do
             Enum.find(owner_transitions, &verification_terminal_transition?(wake, &1))
 
           if predicate_transition || resolver_transition || verification_transition do
-            wake = wait_in_txn(txn, wake_id)
+            wake = WakeStore.get_in_txn(txn, wake_id)
             evaluation = evaluate_wait_predicate_in_txn(txn, wake)
             resolver = resolver_for_wake_in_txn(txn, wake)
 
@@ -2702,14 +2755,17 @@ defmodule Tightbeam.Wakes do
 
   @doc false
   def pending_fact_wait_in_txn?(txn, session_key, fact) do
+    condition_kind = WakeTriggers.field_sql("w", "t", "conditionKind")
+    wait_mode = WakeTriggers.field_sql("w", "t", "waitMode")
+
     Txn.q(
       txn,
       """
-      SELECT wakeId FROM wakes
-      WHERE state='pending' AND consumer='prompt'
-        AND (conditionKind=?2 OR waitMode='dependency')
-        AND ((targetRole IS NULL AND sessionKey=?1)
-          OR targetRole IN (SELECT name FROM roles WHERE boundSessionKey=?1))
+      SELECT w.wakeId FROM wakes w LEFT JOIN wake_triggers t USING (wakeId)
+      WHERE w.state='pending' AND w.consumer='prompt'
+        AND (#{condition_kind}=?2 OR #{wait_mode}='dependency')
+        AND ((w.targetRole IS NULL AND w.sessionKey=?1)
+          OR w.targetRole IN (SELECT name FROM roles WHERE boundSessionKey=?1))
       """,
       [session_key, fact.kind]
     )
@@ -2806,14 +2862,9 @@ defmodule Tightbeam.Wakes do
       artifact_revision: evaluation[:artifact_revision]
     }
 
-    Txn.q(
+    NoticeTransition.apply_in_txn(
       txn,
-      """
-      UPDATE wakes
-      SET recognitionAt=?2,recognitionPath=?3,recognitionReason=?4,
-          recognitionEvidence=?5,recognitionDisposition=?6,recognitionTransition=?7
-      WHERE wakeId=?1 AND state='pending' AND recognitionAt IS NULL
-      """,
+      :record_wait_recognition,
       [
         wake.wake_id,
         recognized_at,
@@ -2847,7 +2898,7 @@ defmodule Tightbeam.Wakes do
           recognition_transition: recognition_transition
       }
     else
-      wait_in_txn(txn, wake.wake_id)
+      WakeStore.get_in_txn(txn, wake.wake_id)
     end
   end
 
@@ -3008,7 +3059,7 @@ defmodule Tightbeam.Wakes do
     if Txn.changes(txn) != 1,
       do: raise(DB.Error, message: "wait verification challenge race")
 
-    wake = wait_in_txn(txn, attrs.wait_id)
+    wake = WakeStore.get_in_txn(txn, attrs.wait_id)
 
     if wake && is_nil(wake.recognition_path) do
       resolver = resolver_for_wake_in_txn(txn, wake)
@@ -3032,13 +3083,6 @@ defmodule Tightbeam.Wakes do
     :ok
   end
 
-  defp wait_in_txn(txn, wake_id) do
-    case Txn.q(txn, select_wake_sql() <> " WHERE wakeId=?1", [wake_id]) do
-      [row] -> to_wake(row)
-      [] -> nil
-    end
-  end
-
   @doc "Evaluate committed business-row transitions and record matching rule notices."
   @spec row_commit_in_txn(Txn.t(), [map()] | map()) :: :ok
   def row_commit_in_txn(%Txn{} = txn, transitions) do
@@ -3050,12 +3094,30 @@ defmodule Tightbeam.Wakes do
     end
 
     if wait_recognition_ready?(txn) do
-      txn
-      |> RuleRuntime.row_commit_effects_in_txn(transitions)
+      occurrence = Tightbeam.RowReactions.Notice.notice_occurrence(txn)
+
+      transitions
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {transition, position} ->
+        settled? =
+          Tightbeam.RowReactions.Notice.settled_occurrence?(txn, occurrence, position, transition)
+
+        %{txn | settled_notice_occurrence?: settled?}
+        |> RuleRuntime.row_commit_effects_in_txn(transition)
+        |> Enum.with_index(fn effect, slot -> {effect, position, slot} end)
+      end)
       |> Enum.each(fn
-        {:notice, rule, call, evidence} ->
+        {{effect, rule, call, evidence}, position, slot}
+        when effect in [:notice, :reaction_notice] ->
           try do
-            deliver_rule_notice_in_txn(txn, rule, call, evidence)
+            deliver_rule_notice_in_txn(
+              txn,
+              rule,
+              call,
+              evidence,
+              effect,
+              {occurrence, position, slot}
+            )
           rescue
             error ->
               EventLog.lifecycle_in_txn(
@@ -3066,10 +3128,10 @@ defmodule Tightbeam.Wakes do
               )
           end
 
-        {:remedy, rule, call, _evidence} ->
-          Tightbeam.FilingRemedy.enqueue_in_txn(txn, rule, call)
+        {{:remedy, rule, call, _evidence}, _position, _slot} ->
+          RuleRuntime.enqueue_remedy_in_txn(txn, rule, call)
 
-        {:error, rule, message} ->
+        {{:error, rule, message}, _position, _slot} ->
           EventLog.lifecycle_in_txn(txn, "rule_effect_failed", rule.name, message)
       end)
 
@@ -3088,19 +3150,32 @@ defmodule Tightbeam.Wakes do
   @doc "Execute an actor-owned rule notice without changing the governed decision."
   @spec deliver_rule_notice(DB.server(), map(), map(), list()) :: :ok
   def deliver_rule_notice(db, rule, call, evidence) do
-    case DB.transaction(db, &deliver_rule_notice_in_txn(&1, rule, call, evidence)) do
+    case DB.transaction(db, fn txn ->
+           occurrence = Tightbeam.RowReactions.Notice.notice_occurrence(txn)
+           deliver_rule_notice_in_txn(txn, rule, call, evidence, :notice, {occurrence, 0, 0})
+         end) do
       {:ok, :ok} ->
         :ok
 
       {:error, error} ->
-        _ = EventLog.lifecycle(db, "rule_notice_failed", rule.name, Exception.message(error))
+        detail = ErrorDiagnostic.safe_log_summary(error)
+        Logger.warning("rule notice delivery failed: #{detail}")
+        _ = EventLog.lifecycle(db, "rule_notice_failed", rule.name, detail)
         :ok
     end
   rescue
-    _error -> :ok
+    error ->
+      Logger.warning("rule notice execution failed: #{lifecycle_error_summary(error)}")
+      :ok
   end
 
-  defp deliver_rule_notice_in_txn(txn, rule, call, evidence) do
+  @doc false
+  def deliver_rule_notice_in_txn_for_catchup(txn, rule, call, evidence) do
+    occurrence = Tightbeam.RowReactions.Notice.notice_occurrence(txn)
+    deliver_rule_notice_in_txn(txn, rule, call, evidence, :notice, {occurrence, 0, 0})
+  end
+
+  defp deliver_rule_notice_in_txn(txn, rule, call, evidence, effect, occurrence) do
     case RuleRuntime.resolve_notice_in_txn(txn, rule, call) do
       {:ok, resolved} ->
         input = %{
@@ -3116,19 +3191,15 @@ defmodule Tightbeam.Wakes do
         }
 
         wake =
-          case filing_rule_notice_request_id(call) do
-            nil ->
-              schedule_legacy_rule_notice_in_txn(txn, rule_notice_wake_id(rule, resolved), input)
-
-            request_id ->
-              Tightbeam.RowReactions.Notice.schedule_filing_rule_in_txn(
-                txn,
-                request_id,
-                rule.name,
-                call.transition,
-                input
-              )
-          end
+          schedule_matched_rule_notice_in_txn(
+            txn,
+            effect,
+            rule,
+            call,
+            resolved,
+            input,
+            occurrence
+          )
 
         if wake do
           EventLog.lifecycle_in_txn(
@@ -3148,7 +3219,12 @@ defmodule Tightbeam.Wakes do
         :ok
 
       {:error, reason} ->
-        case request_unowned_agent_stretch_decision_in_txn(txn, rule, call, evidence) do
+        case Tightbeam.RowReactions.Notice.request_unowned_stretch_in_txn(
+               txn,
+               rule.name,
+               call,
+               evidence
+             ) do
           :handled ->
             :ok
 
@@ -3158,85 +3234,66 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  defp request_unowned_agent_stretch_decision_in_txn(
+  defp schedule_matched_rule_notice_in_txn(
          txn,
+         :reaction_notice,
          %{name: name},
          call,
-         evidence
-       )
-       when name in [
-              "ac6a-unassigned-agent-turn",
-              "agentic-engineering.ac6a-unassigned-agent-turn"
-            ] do
-    session_key = Map.get(call.params, :session_key)
-    caller_origin = Map.get(call.params, :caller_origin)
+         resolved,
+         input,
+         _occurrence
+       ) do
+    Tightbeam.RowReactions.Notice.schedule_operational_rule_in_txn(
+      txn,
+      name,
+      call,
+      resolved,
+      input
+    )
+  end
 
-    stretch_id =
-      case List.keyfind(evidence, "session.unassigned_stretch_id", 0) do
-        {"session.unassigned_stretch_id", value} -> value
-        nil -> nil
-      end
+  defp schedule_matched_rule_notice_in_txn(
+         txn,
+         :notice,
+         %{name: name} = rule,
+         call,
+         resolved,
+         input,
+         occurrence
+       ) do
+    case Tightbeam.RowReactions.Notice.filing_rule_notice_request_id(call) do
+      nil ->
+        case Tightbeam.RowReactions.Notice.schedule_review_rule_in_txn(
+               txn,
+               name,
+               call,
+               resolved,
+               input
+             ) do
+          :not_applicable ->
+            Tightbeam.RowReactions.Notice.schedule_compatibility_rule_in_txn(
+              txn,
+              name,
+              call,
+              resolved,
+              input,
+              occurrence
+            )
 
-    if is_binary(session_key) and is_binary(caller_origin) and is_binary(stretch_id) and
-         stretch_id != "" do
-      case Escalation.request_unowned_agent_stretch_in_txn(
-             txn,
-             session_key,
-             caller_origin,
-             stretch_id
-           ) do
-        %{code: code, message: message} ->
-          EventLog.lifecycle_in_txn(
-            txn,
-            "rule_notice_failed",
-            name,
-            "operator decision request failed (#{code}): #{message}"
-          )
+          {:handled, wake} ->
+            wake
+        end
 
-        _request ->
-          :ok
-      end
-
-      :handled
-    else
-      :not_applicable
+      request_id ->
+        Tightbeam.RowReactions.Notice.schedule_filing_rule_in_txn(
+          txn,
+          request_id,
+          name,
+          call.transition,
+          Map.put(input, :filing_rule, RuleRuntime.source_selector(rule))
+        )
     end
   end
-
-  defp request_unowned_agent_stretch_decision_in_txn(_txn, _rule, _call, _evidence),
-    do: :not_applicable
-
-  defp filing_rule_notice_request_id(%{
-         transition: %{
-           domain: "condition_fact",
-           bindings: %{conditionKind: "decision-request-filed", decisionRequestId: request_id}
-         },
-         params: %{decision_request_id: request_id}
-       })
-       when is_binary(request_id),
-       do: request_id
-
-  defp filing_rule_notice_request_id(_call), do: nil
-
-  defp schedule_legacy_rule_notice_in_txn(txn, nil, input), do: schedule_in_txn(txn, input)
-
-  defp schedule_legacy_rule_notice_in_txn(txn, wake_id, input) do
-    if Txn.q(txn, "SELECT 1 FROM wakes WHERE wakeId=?1 AND origin=?2", [wake_id, input.origin]) ==
-         [] do
-      schedule_in_txn(txn, Map.put(input, :wake_id, wake_id))
-    end
-  end
-
-  defp rule_notice_wake_id(rule, %{bound_session: session_key, idempotency_key: key})
-       when is_binary(session_key) and is_binary(key) do
-    digest =
-      :crypto.hash(:sha256, rule.name <> "\0" <> session_key <> "\0" <> key)
-      |> Base.encode16(case: :lower)
-
-    "w_rule_" <> digest
-  end
-
-  defp rule_notice_wake_id(_rule, _resolved), do: nil
 
   defp principal_session({:session, session_key}), do: session_key
   defp principal_session(_principal), do: nil
@@ -3538,6 +3595,70 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
+  def rearm_account_redelivery_in_txn(%Txn{} = txn, failed_turn_seq, failure_class) do
+    # Only the failure of this source's prior redelivery can make it pending again.
+    Txn.q(
+      txn,
+      """
+      UPDATE health_redelivery_attempts AS source
+      SET sourceTurnSeq=?1, sourceWakeId=failed.wakeId, failureClass=?2,
+          restorationTurnSeq=NULL, redeliveryTurnSeq=NULL,
+          cycleReleaseCorrelation=NULL, cycleReleaseTurnSeq=NULL
+      FROM turns AS failed
+      WHERE failed.seq=?1 AND failed.status='failed'
+        AND source.sessionKey=failed.sessionKey AND source.sourceMessageId=failed.messageId
+        AND source.parentSessionKey IS NULL
+        AND (source.redeliveryTurnSeq=?1 OR source.cycleReleaseTurnSeq=?1)
+      """,
+      [failed_turn_seq, failure_class]
+    )
+
+    :ok
+  end
+
+  def redeliver_account_switch_in_txn(%Txn{} = txn, failed_turn_seq) do
+    case Txn.q(
+           txn,
+           """
+           SELECT source.idempotencyKey,source.sessionKey,source.sourceMessageId,
+                  source.sourceTurnSeq,source.sourceWakeId,source.origin,source.prompt,
+                  source.roleRef,source.roleFallback,source.assignmentId,source.jobRef,
+                  source.requestRef,source.cycleReleaseCorrelation,serving.accountId
+           FROM health_redelivery_attempts source
+           JOIN account_turn_limit_attempts attempt ON attempt.failedTurnSeq=source.sourceTurnSeq
+           JOIN account_serving serving
+             ON serving.harness=source.sourceHarness AND serving.host=source.sourceHost
+           WHERE source.sourceTurnSeq=?1 AND source.redeliveryTurnSeq IS NULL
+             AND source.parentSessionKey IS NULL AND source.cycleReleaseCorrelation IS NULL
+             AND source.cycleReleaseTurnSeq IS NULL AND serving.accountId IS NOT NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM wake_retry_attempts retry
+               WHERE retry.sourceTurnSeq=?1 AND retry.retryWakeId IS NOT NULL
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM account_turn_limit_attempts earlier
+               JOIN turns failed ON failed.seq=earlier.failedTurnSeq
+               WHERE earlier.standingId=attempt.standingId
+                 AND earlier.redeliveryTurnSeq IS NOT NULL
+                 AND failed.sessionKey=source.sessionKey AND failed.messageId=source.sourceMessageId
+             )
+           """,
+           [failed_turn_seq]
+         ) do
+      [row] ->
+        {account_id, source} = List.pop_at(row, -1)
+
+        if Tightbeam.AccountSelectionReads.untried_in_pass?(txn, failed_turn_seq, account_id) do
+          redeliver_health_source_in_txn(txn, source, {:account_switch, failed_turn_seq})
+        else
+          0
+        end
+
+      [] ->
+        0
+    end
+  end
+
   @spec redeliver_pending_health_intents_in_txn(Txn.t(), map(), map()) :: non_neg_integer()
   def redeliver_pending_health_intents_in_txn(%Txn{} = txn, session, turn)
       when is_map(session) and is_map(turn) do
@@ -3549,6 +3670,35 @@ defmodule Tightbeam.Wakes do
       # A session that has moved to another route can still consume its own
       # pending prompt on its next normal turn. Keep other sessions gated on
       # recovery of the source route; this does not resolve that shared incident.
+      model_hold_filter =
+        if Tightbeam.ModelLimitReads.account_schema?(txn) do
+          """
+          AND NOT EXISTS (
+            SELECT 1 FROM harness_model_rate_limits held
+            LEFT JOIN harness_model_rate_limit_accounts scope ON scope.limitId=held.id
+            JOIN sessions target ON target.sessionKey=a.sessionKey
+            LEFT JOIN account_serving serving ON serving.harness=target.harness AND serving.host=target.host
+            WHERE held.turnSeq=a.sourceTurnSeq AND held.releasedAt IS NULL
+              AND (
+                (scope.accountId IS NULL AND a.sessionKey!=?3)
+                OR (
+                  scope.accountId=serving.accountId
+                  AND (a.sessionKey!=?3 OR target.model=held.model)
+                )
+              )
+          )
+          """
+        else
+          """
+          AND (
+            a.sessionKey=?3 OR NOT EXISTS (
+              SELECT 1 FROM harness_model_rate_limits held
+              WHERE held.turnSeq=a.sourceTurnSeq AND held.releasedAt IS NULL
+            )
+          )
+          """
+        end
+
       Txn.q(
         txn,
         """
@@ -3575,15 +3725,7 @@ defmodule Tightbeam.Wakes do
                 AND incident.state='open'
             )
           )
-          -- Another model answering is no evidence for a model-scoped limit;
-          -- only that model's own success (which releases it) or the source
-          -- session itself, for example after a retune, redelivers.
-          AND (
-            a.sessionKey=?3 OR NOT EXISTS (
-              SELECT 1 FROM harness_model_rate_limits held
-              WHERE held.turnSeq=a.sourceTurnSeq AND held.releasedAt IS NULL
-            )
-          )
+          #{model_hold_filter}
           AND NOT EXISTS (
             SELECT 1 FROM wake_retry_attempts retry
             WHERE retry.sourceTurnSeq=a.sourceTurnSeq AND retry.retryWakeId IS NOT NULL
@@ -3671,6 +3813,25 @@ defmodule Tightbeam.Wakes do
          failure_class,
          allow_failed_redelivery \\ false
        ) do
+    auth_scope =
+      if failure_class == "auth-dead" and Tightbeam.AccountSelectionReads.recovery_storage?(txn) do
+        """
+        AND (
+          NOT EXISTS (
+            SELECT 1 FROM harness_health_observations scope
+            JOIN account_login_failures failure ON failure.failureId=scope.correlationId
+            WHERE scope.incidentId=?1
+          ) OR EXISTS (
+            SELECT 1 FROM account_turn_limit_attempts attempt
+            JOIN account_login_failures failure ON failure.failureId=attempt.standingId
+            WHERE attempt.failedTurnSeq=observed.seq AND a.sourceTurnSeq=observed.seq
+          )
+        )
+        """
+      else
+        ""
+      end
+
     Txn.q(
       txn,
       """
@@ -3689,6 +3850,7 @@ defmodule Tightbeam.Wakes do
         AND observed.status='failed'
         AND observed.messageId IS NOT NULL
         AND a.failureClass=?2
+        #{auth_scope}
         AND (
           a.redeliveryTurnSeq IS NULL OR
           (?3=1 AND a.redeliveryTurnSeq=observed.seq)
@@ -3731,6 +3893,7 @@ defmodule Tightbeam.Wakes do
          marker
        )
        when (is_integer(marker) and is_nil(cycle_release_correlation)) or
+              (marker == {:account_switch, source_turn_seq} and is_nil(cycle_release_correlation)) or
               (is_tuple(marker) and tuple_size(marker) == 2 and elem(marker, 0) == :cycle_release and
                  is_binary(elem(marker, 1)) and elem(marker, 1) == cycle_release_correlation) do
     if health_redelivery_assignment_open_in_txn?(txn, assignment_id) and
@@ -3764,6 +3927,20 @@ defmodule Tightbeam.Wakes do
 
           if Txn.changes(txn) != 1,
             do: raise("health redelivery attempt lost its enqueue")
+
+          if marker == {:account_switch, source_turn_seq} do
+            Txn.q(
+              txn,
+              """
+              UPDATE account_turn_limit_attempts SET redeliveryTurnSeq=?2
+              WHERE failedTurnSeq=?1 AND redeliveryTurnSeq IS NULL
+              """,
+              [source_turn_seq, redelivery_turn_seq]
+            )
+
+            if Txn.changes(txn) != 1,
+              do: raise("account limit attempt lost its redelivery")
+          end
 
           Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, session_key})
           1
@@ -3809,6 +3986,24 @@ defmodule Tightbeam.Wakes do
   defp mark_health_redelivery_enqueued_in_txn(
          txn,
          idempotency_key,
+         {:account_switch, failed_turn_seq},
+         nil,
+         redelivery_turn_seq
+       ) do
+    # The existing claim requires a causal turn for each redelivery. Here the
+    # failed turn changed the serving account and is the trigger for this claim.
+    mark_health_redelivery_enqueued_in_txn(
+      txn,
+      idempotency_key,
+      failed_turn_seq,
+      nil,
+      redelivery_turn_seq
+    )
+  end
+
+  defp mark_health_redelivery_enqueued_in_txn(
+         txn,
+         idempotency_key,
          restoration_turn_seq,
          cycle_release_correlation,
          redelivery_turn_seq
@@ -3837,10 +4032,8 @@ defmodule Tightbeam.Wakes do
   end
 
   defp preserve_wake_terminal_in_txn(txn, turn, wake_id, failure_class) do
-    case Txn.q(txn, select_wake_sql() <> " WHERE wakeId=?1", [wake_id]) do
-      [row] ->
-        wake = to_wake(row)
-
+    case WakeStore.get_in_txn(txn, wake_id) do
+      %{} = wake ->
         cond do
           retry_attempt?(txn, wake_id) and turn.status == "delivered" ->
             settle_retry_attempt_in_txn(txn, wake_id, turn.seq, "acted", turn.ended_at)
@@ -3858,7 +4051,7 @@ defmodule Tightbeam.Wakes do
             :not_retryable
         end
 
-      [] ->
+      nil ->
         :not_wake
     end
   end
@@ -3874,9 +4067,9 @@ defmodule Tightbeam.Wakes do
   end
 
   defp schedule_retry_in_txn(txn, wake, turn, cause \\ "rate-limit-dead") do
-    {root_wake_id, attempt} = retry_identity_in_txn(txn, wake.wake_id)
+    {root_wake_id, attempt, _, _} = WakeStore.retry_lineage_in_txn(txn, wake.wake_id)
     next_attempt = attempt + 1
-    retry_wake_id = retry_wake_id(root_wake_id, next_attempt)
+    retry_wake_id = WakeStore.retry_wake_id(root_wake_id, next_attempt)
     observed_at = turn.ended_at || now()
 
     Txn.q(
@@ -3923,7 +4116,7 @@ defmodule Tightbeam.Wakes do
             retry_wake_id
           )
 
-          publish_change_in_txn(txn, "wake.scheduled", retry_wake_id)
+          publish_change_in_txn(txn, "wake.scheduled", retry_wake_id, invalidate_breathing: true)
           schedule_changed_in_txn(txn, {:schedule_changed, due_at})
         else
           insert_retry_wake_in_txn(txn, wake, turn.prompt, retry_wake_id, due_at, observed_at)
@@ -3969,16 +4162,16 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def undelivered_notice_in_txn?(txn, id) do
+  def undelivered_notice_in_txn?(txn, id, opts \\ []) do
     Txn.q(
       txn,
       """
       SELECT 1 FROM wakes w JOIN wake_cancellations c ON c.wakeId=w.wakeId
       WHERE w.wakeId=?1 AND w.state='canceled' AND w.deliveredTurnSeq IS NULL
-        AND c.reasonKind='target_unresolvable'
+        AND (c.reasonKind='target_unresolvable' OR (?2=1 AND c.reasonKind='consumer_unavailable'))
         AND EXISTS (SELECT 1 FROM lifecycle_events e WHERE e.kind='wake_undeliverable' AND e.subject=w.wakeId)
       """,
-      [id]
+      [id, if(Keyword.get(opts, :consumer_unavailable, false), do: 1, else: 0)]
     ) == [[1]]
   end
 
@@ -3986,12 +4179,17 @@ defmodule Tightbeam.Wakes do
   # a timer. The caller owns the incomplete intent and elects this attempt's
   # recipient and deadline in the same transaction.
   @doc false
-  def retry_undelivered_notice_in_txn(txn, previous_id, input, at) do
-    unless undelivered_notice_in_txn?(txn, previous_id),
+  def retry_undelivered_notice_in_txn(txn, previous_id, input, at, opts \\ []) do
+    unless undelivered_notice_in_txn?(txn, previous_id, opts),
       do: raise(ArgumentError, "notice has no undelivered attempt to resume")
 
-    {root, attempt} = retry_identity_in_txn(txn, previous_id)
-    id = retry_wake_id(root, attempt + 1)
+    {root, attempt, _, _} = WakeStore.retry_lineage_in_txn(txn, previous_id)
+    id = WakeStore.retry_wake_id(root, attempt + 1)
+
+    input =
+      if Keyword.get(opts, :paced, false),
+        do: Map.update!(input, :due_at, &max(&1, at + retry_delay_ms(attempt + 1))),
+        else: input
 
     Txn.q(
       txn,
@@ -4030,63 +4228,42 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  defp retry_identity_in_txn(txn, wake_id) do
-    case Txn.q(
-           txn,
-           "SELECT rootWakeId, attempt FROM wake_retry_attempts WHERE wakeId=?1",
-           [wake_id]
-         ) do
-      [[root_wake_id, attempt]] -> {root_wake_id, attempt}
-      [] -> {wake_id, 0}
-    end
-  end
-
-  defp retry_wake_id(root_wake_id, attempt) do
-    digest = :crypto.hash(:sha256, "#{root_wake_id}:#{attempt}")
-    "wr_" <> Base.encode16(digest, case: :lower)
-  end
-
   defp retry_delay_ms(attempt) do
     multiplier = Integer.pow(2, min(attempt - 1, 10))
     min(@retry_base_ms * multiplier, @retry_ceiling_ms)
   end
 
   defp insert_retry_wake_in_txn(txn, wake, prompt, retry_wake_id, due_at, created_at) do
-    Txn.q(
-      txn,
-      """
-      INSERT INTO wakes
-        (wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state,
-         createdAt, firedAt, reresolve, reresolveSeed, reresolveRung,
-         conditionKind, conditionScope, conditionAfterId, firedBy,
-         creatorSessionKey, rumination, work_item_id, assignmentId, canceledAt,
-         targetGate, class, classElection, deliveryRule, digest, summon)
-      VALUES (?1, ?2, ?3, ?4, ?5, 'prompt', ?6, 'pending', ?7, NULL,
-              ?8, ?9, ?10, NULL, NULL, NULL, NULL, ?11, ?12, ?13, ?14, NULL,
-              ?15, ?16, ?17, ?18, 0, ?19)
-      """,
-      [
-        retry_wake_id,
-        wake.session_key,
-        wake.target_role,
-        wake.origin,
-        prompt,
-        due_at,
-        created_at,
-        wake.reresolve,
-        wake.reresolve_seed,
-        wake.reresolve_rung,
-        wake.creator_session_key,
-        if(wake.rumination, do: 1, else: 0),
-        wake.work_item_id,
-        wake.assignment_id,
-        wake.target_gate,
-        wake.class,
-        wake.class_election,
-        wake.delivery_rule,
-        if(wake.summon, do: 1, else: 0)
-      ]
-    )
+    compact? = Tightbeam.FeatureFlags.compact_wake_writes?()
+
+    inline_prompt =
+      if compact?,
+        do: "This wake requires a Tightbeam release that reads linked wake messages.",
+        else: prompt
+
+    NoticeTransition.apply_in_txn(txn, :create_retry, [
+      retry_wake_id,
+      wake.session_key,
+      wake.target_role,
+      wake.origin,
+      inline_prompt,
+      due_at,
+      created_at,
+      wake.reresolve,
+      wake.reresolve_seed,
+      wake.reresolve_rung,
+      wake.creator_session_key,
+      if(wake.rumination, do: 1, else: 0),
+      wake.work_item_id,
+      wake.assignment_id,
+      wake.target_gate,
+      wake.class,
+      wake.class_election,
+      wake.delivery_rule,
+      if(wake.summon, do: 1, else: 0)
+    ])
+
+    if compact?, do: WakeMessages.link_retry_in_txn(txn, wake.wake_id, retry_wake_id, prompt)
 
     Tightbeam.QueuedMessageSuppression.copy_replacement_request_in_txn(
       txn,
@@ -4098,7 +4275,7 @@ defmodule Tightbeam.Wakes do
 
     Tightbeam.QueuedMessageSuppression.copy_prod_request_in_txn(txn, wake.wake_id, retry_wake_id)
 
-    publish_change_in_txn(txn, "wake.scheduled", retry_wake_id)
+    publish_change_in_txn(txn, "wake.scheduled", retry_wake_id, invalidate_breathing: true)
     schedule_changed_in_txn(txn, {:schedule_changed, due_at})
   end
 
@@ -4198,7 +4375,7 @@ defmodule Tightbeam.Wakes do
     if batchable_delivery?(wake) do
       target_gate = if wake.target_gate == 0, do: nil, else: wake
 
-      case Gateway.delivery_target(txn, wake.session_key, target_gate) do
+      case Tightbeam.Delivery.delivery_target(txn, wake.session_key, target_gate) do
         {target, _role_ref, _role_fallback} -> Ledger.enqueueable_in_txn?(txn, target)
         nil -> false
       end
@@ -4428,6 +4605,8 @@ defmodule Tightbeam.Wakes do
     :ok
   end
 
+  @assignment_item_column ", (SELECT a.workItemId FROM assignments a WHERE a.id=wakes.assignmentId)"
+
   @doc false
   @spec retarget_in_txn(Txn.t(), String.t(), String.t()) :: wake() | :error
   def retarget_in_txn(%Txn{} = txn, wake_id, replacement_target)
@@ -4452,49 +4631,36 @@ defmodule Tightbeam.Wakes do
              [replacement_target]
            ),
          [row] <-
-           Txn.q(txn, select_wake_sql() <> " WHERE wakeId=?1 AND state='pending'", [wake_id]) do
-      source = to_wake(row)
+           Txn.q(txn, WakeStore.select_sql() <> " WHERE wakeId=?1 AND state='pending'", [wake_id]) do
+      source = WakeStore.decode(row)
       {delivery_rule, due_at} = retarget_delivery(source, created_at)
 
-      Txn.q(
-        txn,
-        """
-        INSERT INTO wakes
-          (wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state,
-           createdAt, firedAt, reresolve, reresolveSeed, reresolveRung,
-           conditionKind, conditionScope, conditionAfterId, firedBy,
-           creatorSessionKey, rumination, work_item_id, assignmentId,
-           targetGate, class, classElection, deliveryRule, digest, summon)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, NULL, ?9, ?10, ?11,
-                ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
-        """,
-        [
-          replacement_id,
-          replacement_target,
-          if(ordinary_address?, do: nil, else: source.target_role),
-          source.origin,
-          source.prompt,
-          source.consumer,
-          due_at,
-          created_at,
-          if(ordinary_address?, do: nil, else: source.reresolve),
-          if(ordinary_address?, do: nil, else: source.reresolve_seed),
-          if(ordinary_address?, do: nil, else: source.reresolve_rung),
-          source.condition_kind,
-          source.condition_scope,
-          source.condition_after_id,
-          source.creator_session_key,
-          if(source.rumination, do: 1, else: 0),
-          source.work_item_id,
-          source.assignment_id,
-          if(ordinary_address?, do: 1, else: source.target_gate),
-          source.class,
-          source.class_election,
-          delivery_rule,
-          if(source.digest, do: 1, else: 0),
-          if(source.summon, do: 1, else: 0)
-        ]
-      )
+      NoticeTransition.apply_in_txn(txn, :create_retarget, [
+        replacement_id,
+        replacement_target,
+        if(ordinary_address?, do: nil, else: source.target_role),
+        source.origin,
+        source.prompt,
+        source.consumer,
+        due_at,
+        created_at,
+        if(ordinary_address?, do: nil, else: source.reresolve),
+        if(ordinary_address?, do: nil, else: source.reresolve_seed),
+        if(ordinary_address?, do: nil, else: source.reresolve_rung),
+        source.condition_kind,
+        source.condition_scope,
+        source.condition_after_id,
+        source.creator_session_key,
+        if(source.rumination, do: 1, else: 0),
+        source.work_item_id,
+        source.assignment_id,
+        if(ordinary_address?, do: 1, else: source.target_gate),
+        source.class,
+        source.class_election,
+        delivery_rule,
+        if(source.digest, do: 1, else: 0),
+        if(source.summon, do: 1, else: 0)
+      ])
 
       if Txn.changes(txn) == 1 do
         # Retarget preserves the source payload and authored provenance. Client
@@ -4522,8 +4688,21 @@ defmodule Tightbeam.Wakes do
         Tightbeam.QueuedMessageSuppression.copy_prod_request_in_txn(txn, wake_id, replacement_id)
         copy_wait_reason_in_txn(txn, wake_id, replacement_id)
 
-        [row] = Txn.q(txn, select_wake_sql() <> " WHERE wakeId=?1", [replacement_id])
-        wake = to_wake(row)
+        [row] =
+          Txn.q(txn, WakeStore.select_sql(@assignment_item_column) <> " WHERE wakeId=?1", [
+            replacement_id
+          ])
+
+        {assignment_item, columns} = List.pop_at(row, -1)
+        wake = WakeStore.decode(columns)
+
+        Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+          txn,
+          wake.assignment_id,
+          assignment_item,
+          wake.session_key
+        )
+
         schedule_changed_in_txn(txn, {:schedule_changed, wake.due_at})
         wake
       else
@@ -4804,16 +4983,27 @@ defmodule Tightbeam.Wakes do
 
   defp capture_clock(clock) do
     case clock.() do
-      value when is_integer(value) and value >= 0 -> {:ok, value}
-      _ -> :error
+      value when is_integer(value) and value >= 0 ->
+        {:ok, value}
+
+      _ ->
+        Logger.warning("wake cancellation clock failed: invalid timestamp")
+        :error
     end
   end
 
   defp pending_wake(txn, %{wake_id: wake_id}) when is_binary(wake_id) do
+    condition_kind = WakeTriggers.field_sql("w", "t", "conditionKind")
+
     rows =
       Txn.q(
         txn,
-        "SELECT wakeId, origin, state, conditionKind, work_item_id, assignmentId, consumer, obligationRef, creatorSessionKey, sessionKey FROM wakes WHERE wakeId=?1",
+        """
+        SELECT w.wakeId,w.origin,w.state,#{condition_kind},w.work_item_id,w.assignmentId,
+               w.consumer,w.obligationRef,w.creatorSessionKey,w.sessionKey
+        FROM wakes w LEFT JOIN wake_triggers t USING (wakeId)
+        WHERE w.wakeId=?1
+        """,
         [wake_id]
       )
 
@@ -4839,11 +5029,12 @@ defmodule Tightbeam.Wakes do
           Txn.q(
             txn,
             """
-            SELECT w.wakeId, w.origin, w.state, w.conditionKind, w.work_item_id,
+            SELECT w.wakeId, w.origin, w.state, #{condition_kind}, w.work_item_id,
                    w.assignmentId, w.consumer, w.obligationRef, w.creatorSessionKey,
                    w.sessionKey
             FROM wake_retry_attempts r
             JOIN wakes w ON w.wakeId=r.wakeId
+            LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
             WHERE r.rootWakeId=?1 AND r.outcome='pending' AND w.state='pending'
             ORDER BY r.attempt DESC LIMIT 1
             """,
@@ -5457,9 +5648,15 @@ defmodule Tightbeam.Wakes do
     do: replacement_matches(txn, replacement_id, primary, nil, nil)
 
   defp replacement_matches(txn, replacement_id, primary, requester_id, source_wake_id) do
+    condition_kind = WakeTriggers.field_sql("w", "t", "conditionKind")
+
     case Txn.q(
            txn,
-           "SELECT wakeId, origin, state, conditionKind, work_item_id, assignmentId, digest FROM wakes WHERE wakeId=?1",
+           """
+           SELECT w.wakeId,w.origin,w.state,#{condition_kind},w.work_item_id,w.assignmentId,w.digest
+           FROM wakes w LEFT JOIN wake_triggers t USING (wakeId)
+           WHERE w.wakeId=?1
+           """,
            [replacement_id]
          ) do
       [[^replacement_id, origin, state, condition_kind, work_item_id, assignment_id, digest]] ->
@@ -5612,7 +5809,7 @@ defmodule Tightbeam.Wakes do
            SELECT 1
            FROM work_items wi
            JOIN wakes w ON w.wakeId=wi.routingWakeId OR w.wakeId=wi.slateWakeId
-           WHERE wi.id=?1 AND w.state='pending'
+           WHERE wi.id=?1 AND w.state='pending' LIMIT 1
            """,
            [id]
          ) do
@@ -5668,11 +5865,7 @@ defmodule Tightbeam.Wakes do
       ]
     )
 
-    Txn.q(
-      txn,
-      "UPDATE wakes SET state='canceled', canceledAt=?2 WHERE wakeId=?1 AND state='pending'",
-      [wake.wake_id, canceled_at]
-    )
+    NoticeTransition.apply_in_txn(txn, :cancel_source, [wake.wake_id, canceled_at])
 
     if Txn.changes(txn) == 1 do
       Txn.q(
@@ -5719,17 +5912,12 @@ defmodule Tightbeam.Wakes do
 
   @spec get(db(), String.t()) :: wake() | nil
   def get(db \\ Tightbeam.DB, wake_id) do
-    {:ok, rows} = DB.query(db, select_wake_sql() <> " WHERE wakeId = ?1", [wake_id])
-
-    case rows do
-      [row] -> to_wake(row)
-      [] -> nil
-    end
+    WakeStore.get(db, wake_id)
   end
 
   @doc false
   @spec get_in_txn(Txn.t(), String.t()) :: wake() | nil
-  def get_in_txn(%Txn{} = txn, wake_id), do: wait_in_txn(txn, wake_id)
+  def get_in_txn(%Txn{} = txn, wake_id), do: WakeStore.get_in_txn(txn, wake_id)
 
   @doc "Project the carrier's recorded delivery status without changing wake admission state."
   def delivery_projection_in_txn(%Txn{} = txn, wake_id) when is_binary(wake_id) do
@@ -5737,7 +5925,7 @@ defmodule Tightbeam.Wakes do
     # conditional on finding the wake would disclose its existence in the trace.
     carrier_columns = delivery_projection_columns()
 
-    case Txn.q(txn, select_wake_sql(carrier_columns) <> " WHERE wakeId=?1", [wake_id]) do
+    case Txn.q(txn, WakeStore.select_sql(carrier_columns) <> " WHERE wakeId=?1", [wake_id]) do
       [] ->
         nil
 
@@ -5757,7 +5945,7 @@ defmodule Tightbeam.Wakes do
 
   defp wake_with_delivery_projection(row) do
     {wake_columns, [status, created_at, started_at, ended_at, excluded]} = Enum.split(row, -5)
-    wake = to_wake(wake_columns)
+    wake = WakeStore.decode(wake_columns)
 
     # Keep the existing maximum-durable-timestamp version convention, now
     # including the row from which this additive projection is derived.
@@ -6036,7 +6224,9 @@ defmodule Tightbeam.Wakes do
     # attribution alone also occurs on ordinary wakes, whose sender stays owed.
     dispatch? =
       is_binary(assignment_id) and
-        case Txn.q(txn, "SELECT prompt FROM wakes WHERE wakeId=?1", [wake_id]) do
+        case Txn.q(txn, "SELECT #{WakeMessages.prompt_sql()} FROM wakes WHERE wakeId=?1", [
+               wake_id
+             ]) do
           [[prompt]] -> dispatch_brief?(prompt, assignment_id)
           _ -> false
         end
@@ -6128,11 +6318,11 @@ defmodule Tightbeam.Wakes do
     {:ok, rows} =
       DB.query(
         db,
-        select_wake_sql() <>
+        WakeStore.select_sql() <>
           " WHERE state = 'pending' AND consumer = 'prompt' ORDER BY dueAt ASC"
       )
 
-    Enum.map(rows, &to_wake/1)
+    Enum.map(rows, &WakeStore.decode/1)
   end
 
   @doc "All wakes targeting one session, in stable creation order."
@@ -6141,16 +6331,16 @@ defmodule Tightbeam.Wakes do
     {:ok, rows} =
       DB.query(
         db,
-        select_wake_sql() <> " WHERE sessionKey = ?1 ORDER BY createdAt ASC, wakeId ASC",
+        WakeStore.select_sql() <> " WHERE sessionKey = ?1 ORDER BY createdAt ASC, wakeId ASC",
         [session_key]
       )
 
-    Enum.map(rows, &to_wake/1)
+    Enum.map(rows, &WakeStore.decode/1)
   end
 
   @doc "Return one bounded page of wakes targeting a session in stable creation order."
   def list_for_session_page(db, session_key, boundary, limit) do
-    select_from = select_wake_sql(delivery_projection_columns())
+    select_from = WakeStore.select_sql(delivery_projection_columns())
 
     case DB.transaction(db, fn txn ->
            query = fn sql, params -> Txn.q(txn, sql, params) end
@@ -6264,8 +6454,7 @@ defmodule Tightbeam.Wakes do
         FROM wakes
         WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
           AND deliveryRule = ?1
-          AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-          AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+          AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
         """,
         [@legacy_digest_rule]
       )
@@ -6297,9 +6486,21 @@ defmodule Tightbeam.Wakes do
   defp safe_materialize_digest(db, group_key, at) do
     materialize_digest(db, group_key, at)
   rescue
-    error -> file_materialization_failure(db, group_key, Exception.message(error))
+    error ->
+      file_materialization_failure(
+        db,
+        group_key,
+        Exception.message(error),
+        ErrorDiagnostic.safe_log_summary(error)
+      )
   catch
-    kind, reason -> file_materialization_failure(db, group_key, inspect({kind, reason}))
+    kind, reason ->
+      file_materialization_failure(
+        db,
+        group_key,
+        inspect({kind, reason}),
+        ErrorDiagnostic.safe_log_summary({kind, reason})
+      )
   end
 
   # SIGNED LIKE THE SUCCESS PATH (Sol xhigh review, finding 3 — §8
@@ -6308,10 +6509,10 @@ defmodule Tightbeam.Wakes do
   # needs to know which reflex to inhibit — `@digest_rule` names the batcher
   # revision that was attempting this materialization when it failed, not
   # just where and why.
-  defp file_materialization_failure(db, group_key, detail) do
+  defp file_materialization_failure(db, group_key, detail, diagnostic) do
     label = group_label(group_key)
     record = "rule=#{@legacy_digest_rule} target=#{label} reason=#{detail}"
-    Logger.error("wake digest materialization failed for #{label}: #{detail}")
+    Logger.error("wake digest materialization failed: #{diagnostic}")
     best_effort_lifecycle(db, "wake_digest_materialization_failed", label, record)
     nil
   end
@@ -6336,13 +6537,12 @@ defmodule Tightbeam.Wakes do
     Txn.q(
       txn,
       """
-      SELECT wakeId, prompt, origin, creatorSessionKey, createdAt, dueAt,
+      SELECT wakeId, #{WakeMessages.prompt_sql()}, origin, creatorSessionKey, createdAt, dueAt,
              work_item_id, assignmentId
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
         AND deliveryRule = ?1 AND targetRole = ?2 AND class = ?3
-        AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-        AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
       ORDER BY createdAt ASC, rowid ASC
       """,
       [@legacy_digest_rule, role, class]
@@ -6353,13 +6553,12 @@ defmodule Tightbeam.Wakes do
     Txn.q(
       txn,
       """
-      SELECT wakeId, prompt, origin, creatorSessionKey, createdAt, dueAt,
+      SELECT wakeId, #{WakeMessages.prompt_sql()}, origin, creatorSessionKey, createdAt, dueAt,
              work_item_id, assignmentId
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
         AND deliveryRule = ?1 AND targetRole IS NULL AND sessionKey = ?2 AND class = ?3
-        AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-        AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
+        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
       ORDER BY createdAt ASC, rowid ASC
       """,
       [@legacy_digest_rule, session_key, class]
@@ -6414,7 +6613,7 @@ defmodule Tightbeam.Wakes do
   # THE TARGET WHOSE BOUNDARY GOVERNS THIS GROUP (O2). A session-addressed
   # group's target is fixed. A role-addressed group's target is whoever the
   # role resolves to RIGHT NOW, re-read every materialization pass through
-  # the SAME txn-safe resolution `Gateway.delivery_target/3` already uses for
+  # the SAME txn-safe resolution `Tightbeam.Delivery.delivery_target/3` already uses for
   # an ordinary role-addressed wake at fire time — so a rebind between ticks
   # changes whose turns release the digest early, exactly as it changes who
   # receives it. An unresolvable role reports no boundary; the ceiling still
@@ -6423,7 +6622,7 @@ defmodule Tightbeam.Wakes do
   defp group_boundary(txn, {:session, session_key, _class}), do: latest_turn_end(txn, session_key)
 
   defp group_boundary(txn, {:role, role, _class}) do
-    case Gateway.delivery_target(txn, nil, %{target_role: role}) do
+    case Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: role}) do
       {session_key, _role, _fallback} -> latest_turn_end(txn, session_key)
       nil -> nil
     end
@@ -6558,7 +6757,7 @@ defmodule Tightbeam.Wakes do
 
   defp carrier_shape(txn, {:role, role, class}) do
     session_key =
-      case Gateway.delivery_target(txn, nil, %{target_role: role}) do
+      case Tightbeam.Delivery.delivery_target(txn, nil, %{target_role: role}) do
         {resolved, _role, _fallback} -> resolved
         nil -> "role:#{role}"
       end
@@ -6649,7 +6848,7 @@ defmodule Tightbeam.Wakes do
         DB.query(
           db,
           """
-          SELECT w.wakeId, w.prompt, w.class, w.classElection, w.createdAt
+          SELECT w.wakeId, #{WakeMessages.prompt_sql("w")}, w.class, w.classElection, w.createdAt
           FROM wake_cancellations c
           JOIN wakes w ON w.wakeId = c.wakeId
           WHERE c.replacementWakeId = ?1 AND c.reasonKind = 'superseded'
@@ -6900,7 +7099,18 @@ defmodule Tightbeam.Wakes do
         :ok
     end
   catch
-    :exit, _reason -> :ok
+    :exit, :noproc ->
+      :ok
+
+    :exit, {:noproc, _call} ->
+      :ok
+
+    :exit, reason ->
+      Logger.warning(
+        "notice outcome nudge failed: #{ErrorDiagnostic.safe_log_summary({:exit, reason})}"
+      )
+
+      :ok
   end
 
   def delivery_outcome_committed(_db, _recipient_session_key, _wake_id), do: :ok
@@ -6922,29 +7132,24 @@ defmodule Tightbeam.Wakes do
   @doc false
   @spec recognize_condition_fact_in_txn(Txn.t(), pos_integer()) :: [term()]
   def recognize_condition_fact_in_txn(%Txn{} = txn, fact_id) do
+    layout = WakeStore.trigger_layout_in_txn(txn)
+
     Txn.q(
       txn,
-      """
-      SELECT w.wakeId
-      FROM condition_facts f
-      JOIN wakes w INDEXED BY wakes_condition ON w.conditionKind=f.kind
-      WHERE f.id=?1 AND w.state='pending' AND w.firedAt IS NULL
-        AND f.id>w.conditionAfterId
-      ORDER BY w.rowid
-      """,
+      WakeStore.fact_matches_sql("f.id=?1", layout, :wake_ids),
       [fact_id]
     )
     |> Enum.flat_map(fn [wake_id] ->
       recognize_wake_in_savepoint(txn, wake_id, fn ->
-        case Txn.q(txn, select_wake_sql() <> " WHERE wakeId=?1", [wake_id]) do
-          [row] ->
-            case fire_in_txn(txn, to_wake(row), fact_id) do
+        case WakeStore.get_in_txn(txn, wake_id, layout) do
+          %{} = wake ->
+            case fire_in_txn(txn, wake, fact_id) do
               {:fired, :staged} -> [{:condition_batch_ready, wake_id}]
               {:fired, delivery} -> [delivery]
               :noop -> []
             end
 
-          [] ->
+          nil ->
             []
         end
       end)
@@ -7056,7 +7261,24 @@ defmodule Tightbeam.Wakes do
     cancel_retired_effort_wakes(state.db)
     # Release pre-crash, unclaimed memberships once. Later drains are driven
     # only by recipient readiness and due events.
-    NoticeBatcher.recover(state.db, now(), state.delivery_opts)
+    try do
+      NoticeBatcher.recover(state.db, now(), state.delivery_opts)
+    rescue
+      error ->
+        Logger.warning(
+          "notice startup recovery failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+        )
+
+        reraise error, __STACKTRACE__
+    catch
+      kind, reason ->
+        Logger.warning(
+          "notice startup recovery failed: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
+        )
+
+        :erlang.raise(kind, reason, __STACKTRACE__)
+    end
+
     # Follow-through missed across a restart is repaired by the turn-end
     # sweeper from each finished turn's delivered records.
     {:noreply, state}
@@ -7067,10 +7289,18 @@ defmodule Tightbeam.Wakes do
       DB.background_pass(fn -> Tightbeam.Schema.backfill_wake_delivery(state.db) end, :overloaded)
 
     case result do
-      :overloaded -> Process.send_after(self(), :backfill_wake_delivery, 5_000)
-      :more -> Process.send_after(self(), :backfill_wake_delivery, 100)
-      {:error, _error} -> Process.send_after(self(), :backfill_wake_delivery, 5_000)
-      :done -> :ok
+      :overloaded ->
+        Process.send_after(self(), :backfill_wake_delivery, 5_000)
+
+      :more ->
+        Process.send_after(self(), :backfill_wake_delivery, 100)
+
+      {:error, error} ->
+        Logger.warning("wake delivery backfill retry: #{ErrorDiagnostic.safe_log_summary(error)}")
+        Process.send_after(self(), :backfill_wake_delivery, 5_000)
+
+      :done ->
+        :ok
     end
 
     {:noreply, state}
@@ -7149,15 +7379,13 @@ defmodule Tightbeam.Wakes do
     end)
   end
 
-  defp prompt_eligibility_sql do
+  defp prompt_eligibility_sql(trigger) do
+    originating_turn = WakeTriggers.field_sql("wakes", trigger, "originatingTurnSeq")
+
     """
-    digest=0 AND COALESCE(deliveryRule,'')<>'turn-boundary-digest r1'
-    AND COALESCE(obligationRef,'') NOT LIKE 'effort-holder-prod:%'
-    AND COALESCE(prompt,'') NOT LIKE 'Effort check-in % expired after 24 hours%'
-    AND (conditionKind IS NULL OR firedAt IS NOT NULL)
-    AND (waitMode IS NULL OR recognitionAt IS NOT NULL)
-    AND (originatingTurnSeq IS NULL OR EXISTS (
-      SELECT 1 FROM turns origin_turn WHERE origin_turn.seq=wakes.originatingTurnSeq
+    #{WakeStore.prompt_eligibility_sql("wakes", trigger)}
+    AND (#{originating_turn} IS NULL OR EXISTS (
+      SELECT 1 FROM turns origin_turn WHERE origin_turn.seq=#{originating_turn}
         AND origin_turn.status IN ('delivered','canceled','failed','failed_unknown')
     ))
     """
@@ -7165,19 +7393,49 @@ defmodule Tightbeam.Wakes do
 
   # Group only due routing destinations before resolving them. Busy recipients
   # wait for their lane's readiness signal without preparing their sources.
+  @doc false
+  def due_prompt_recipients_sql(layout \\ :mixed)
+
+  def due_prompt_recipients_sql(:inline) do
+    """
+    SELECT DISTINCT sessionKey,targetRole,targetGate,reresolve,reresolveSeed,reresolveRung
+    FROM wakes INDEXED BY wakes_due
+    WHERE state='pending' AND consumer='prompt'
+      AND (dueAt<=?1 OR firedAt IS NOT NULL OR recognitionAt IS NOT NULL)
+      AND #{prompt_eligibility_sql(nil)}
+    """
+  end
+
+  def due_prompt_recipients_sql(:mixed) do
+    due_at = WakeTriggers.field_sql("wakes", "t", "dueAt")
+    recognition_at = WakeTriggers.field_sql("wakes", "t", "recognitionAt")
+
+    """
+    SELECT sessionKey,targetRole,targetGate,reresolve,reresolveSeed,reresolveRung
+    FROM (
+      SELECT wakes.sessionKey,wakes.targetRole,wakes.targetGate,wakes.reresolve,
+             wakes.reresolveSeed,wakes.reresolveRung, #{due_at} AS deadline, wakes.rowid AS rid,
+             ROW_NUMBER() OVER (
+               PARTITION BY wakes.sessionKey,wakes.targetRole,wakes.targetGate,wakes.reresolve,
+                            wakes.reresolveSeed,wakes.reresolveRung
+               ORDER BY #{due_at},wakes.rowid
+             ) AS first_in_group
+      FROM wakes INDEXED BY wakes_due
+      LEFT JOIN wake_triggers t ON t.wakeId=wakes.wakeId
+      WHERE wakes.state='pending' AND wakes.consumer='prompt'
+        AND (#{due_at}<=?1 OR wakes.firedAt IS NOT NULL OR #{recognition_at} IS NOT NULL)
+        AND #{prompt_eligibility_sql("t")}
+    )
+    WHERE first_in_group=1 ORDER BY deadline,rid
+    """
+  end
+
   defp due_prompt_recipients(db) do
     transaction!(db, fn txn ->
-      Txn.q(
-        txn,
-        """
-        SELECT DISTINCT sessionKey,targetRole,targetGate,reresolve,reresolveSeed,reresolveRung
-        FROM wakes INDEXED BY wakes_due
-        WHERE state='pending' AND consumer='prompt'
-          AND (dueAt<=?1 OR firedAt IS NOT NULL OR recognitionAt IS NOT NULL)
-          AND #{prompt_eligibility_sql()}
-        """,
-        [now()]
-      )
+      layout = WakeStore.trigger_layout_in_txn(txn)
+
+      txn
+      |> Txn.q(due_prompt_recipients_sql(layout), [now()])
       |> Enum.flat_map(fn [key, role, gate, resolve, seed, rung] ->
         target_gate =
           cond do
@@ -7186,7 +7444,7 @@ defmodule Tightbeam.Wakes do
             true -> %{reresolve: resolve, reresolve_seed: seed, reresolve_rung: rung}
           end
 
-        case Gateway.delivery_target(txn, key, target_gate) do
+        case Tightbeam.Delivery.delivery_target(txn, key, target_gate) do
           {recipient, _, _} ->
             if Txn.q(
                  txn,
@@ -7208,13 +7466,15 @@ defmodule Tightbeam.Wakes do
   # scan captured history. Both wakeId columns already have unique indexes.
   @doc false
   def due_scan_sql do
-    select_wake_sql(
+    condition_kind = WakeTriggers.field_sql("wakes", "trigger_row", "conditionKind")
+    wait_mode = WakeTriggers.field_sql("wakes", "trigger_row", "waitMode")
+
+    WakeStore.select_sql(
       ", (SELECT routingWakeId FROM work_items WHERE id=wakes.work_item_id), (SELECT slateWakeId FROM work_items WHERE id=wakes.work_item_id)"
     ) <>
       """
-       INDEXED BY wakes_due
-       WHERE state='pending' AND dueAt<=?1 AND conditionKind IS NULL
-         AND waitMode IS NULL AND consumer<>'cron'
+       WHERE wakes.wakeId IN (#{WakeStore.due_candidate_ids_sql()})
+         AND #{condition_kind} IS NULL AND #{wait_mode} IS NULL AND consumer<>'cron'
          AND NOT EXISTS (
            SELECT 1 FROM harklight_wake_entries e
            JOIN harklight_wake_handles h ON h.handle=e.handle
@@ -7223,8 +7483,8 @@ defmodule Tightbeam.Wakes do
            LEFT JOIN sessions owner ON owner.sessionKey=h.sessionKey
            LEFT JOIN sessions recipient ON recipient.sessionKey=wakes.sessionKey
            WHERE e.wakeId=wakes.wakeId
-             AND ((d.wakeId IS NULL AND (owner.state<>'active' OR owner.host<>h.host))
-               OR (d.sessionKey=h.sessionKey AND (recipient.state<>'active' OR recipient.host<>h.host))
+             AND ((d.wakeId IS NULL AND owner.state<>'active')
+               OR (d.sessionKey=h.sessionKey AND recipient.state<>'active')
                OR (d.sessionKey<>h.sessionKey AND recipient.state<>'active'))
            UNION ALL
            SELECT 1 FROM harklight_wake_deliveries d
@@ -7232,22 +7492,27 @@ defmodule Tightbeam.Wakes do
            JOIN harklight_wake_handles h ON h.handle=e.handle
            LEFT JOIN sessions recipient ON recipient.sessionKey=wakes.sessionKey
            WHERE d.wakeId=wakes.wakeId
-             AND ((d.sessionKey=h.sessionKey AND (recipient.state<>'active' OR recipient.host<>h.host))
+             AND ((d.sessionKey=h.sessionKey AND recipient.state<>'active')
                OR (d.sessionKey<>h.sessionKey AND recipient.state<>'active'))
          )
          AND NOT (consumer='prompt' AND digest=0 AND COALESCE(deliveryRule,'')<>'turn-boundary-digest r1')
-       ORDER BY dueAt ASC
+       ORDER BY dueAt ASC, wakes.rowid ASC
       """
   end
 
   defp deliver_due_in_context(%{db: db, deliver: deliver, internal_consumers: consumers} = state) do
+    due_at = WakeTriggers.field_sql("w", "t", "dueAt")
+
     state =
       Enum.reduce(Map.keys(state.retries), state, fn id, acc ->
         if is_binary(id) and
              transaction!(db, fn txn ->
                Txn.q(
                  txn,
-                 "SELECT 1 FROM wakes WHERE wakeId=?1 AND state='pending' AND dueAt<=?2",
+                 """
+                 SELECT 1 FROM wakes w LEFT JOIN wake_triggers t USING (wakeId)
+                 WHERE w.wakeId=?1 AND w.state='pending' AND #{due_at}<=?2
+                 """,
                  [id, now()]
                ) == []
              end), do: clear_retry(acc, id), else: acc
@@ -7285,7 +7550,7 @@ defmodule Tightbeam.Wakes do
       Enum.flat_map(rows, fn row ->
         try do
           {wake_row, carriers} = Enum.split(row, -2)
-          [{to_wake(wake_row), Enum.reject(carriers, &is_nil/1)}]
+          [{WakeStore.decode(wake_row), Enum.reject(carriers, &is_nil/1)}]
         rescue
           error ->
             log_wake_deferral(hd(row), "due delivery", error)
@@ -7359,10 +7624,7 @@ defmodule Tightbeam.Wakes do
           SELECT wakeId FROM wakes
           WHERE state='pending' AND (
             consumer IN ('effort_probe','effort_deadline') OR
-            (consumer='prompt' AND (
-              COALESCE(obligationRef,'') LIKE 'effort-holder-prod:%' OR
-              COALESCE(prompt,'') LIKE 'Effort check-in % expired after 24 hours%'
-            ))
+            (consumer='prompt' AND #{RetiredEffortWakes.retired_prompt_sql(:match)})
           )
           ORDER BY rowid
           """,
@@ -7387,13 +7649,17 @@ defmodule Tightbeam.Wakes do
   end
 
   defp recognize_due_dependency_waits(db) do
+    due_at = WakeTriggers.field_sql("w", "t", "dueAt")
+
     {:ok, rows} =
       DB.query(
         db,
         """
-        SELECT wakeId FROM wakes INDEXED BY wakes_due
-        WHERE state='pending' AND waitMode='dependency' AND recognitionAt IS NULL AND dueAt<=?1
-        ORDER BY dueAt,wakeId
+        SELECT w.wakeId FROM (#{WakeStore.due_candidate_ids_sql()}) candidates
+        CROSS JOIN wakes w ON w.wakeId=candidates.wakeId
+        LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
+        WHERE #{unrecognized_dependency_sql()}
+        ORDER BY #{due_at},w.wakeId
         """,
         [now()]
       )
@@ -7414,8 +7680,14 @@ defmodule Tightbeam.Wakes do
     rows
   end
 
+  defp unrecognized_dependency_sql do
+    wait_mode = WakeTriggers.field_sql("w", "t", "waitMode")
+    recognition_at = WakeTriggers.field_sql("w", "t", "recognitionAt")
+    "#{wait_mode}='dependency' AND #{recognition_at} IS NULL"
+  end
+
   defp recognize_due_dependency_in_txn(txn, wake_id) do
-    case wait_in_txn(txn, wake_id) do
+    case WakeStore.get_in_txn(txn, wake_id) do
       %{state: "pending", wait_mode: "dependency", recognition_at: nil} = wake ->
         evaluation = evaluate_wait_predicate_in_txn(txn, wake)
         resolver = resolver_for_wake_in_txn(txn, wake)
@@ -7445,16 +7717,19 @@ defmodule Tightbeam.Wakes do
   # waits for a role bound to it. Waits addressed to other sessions never match
   # and would only cost a write transaction each at every turn end.
   defp deliver_eligible_waits(db, delivery_opts, recipient \\ nil) do
+    wait_mode = WakeTriggers.field_sql("w", "t", "waitMode")
+    recognition_at = WakeTriggers.field_sql("w", "t", "recognitionAt")
+
     {:ok, rows} =
       DB.query(
         db,
         """
-        SELECT wakeId FROM wakes
-        WHERE state='pending' AND waitMode IS NOT NULL AND recognitionAt IS NOT NULL
-          AND firedAt IS NULL AND (?1 IS NULL
-            OR (targetRole IS NULL AND sessionKey=?1)
-            OR targetRole IN (SELECT name FROM roles WHERE boundSessionKey=?1))
-        ORDER BY recognitionAt,wakeId
+        SELECT w.wakeId FROM wakes w LEFT JOIN wake_triggers t USING (wakeId)
+        WHERE w.state='pending' AND #{wait_mode} IS NOT NULL AND #{recognition_at} IS NOT NULL
+          AND w.firedAt IS NULL AND (?1 IS NULL
+            OR (w.targetRole IS NULL AND w.sessionKey=?1)
+            OR w.targetRole IN (SELECT name FROM roles WHERE boundSessionKey=?1))
+        ORDER BY #{recognition_at},w.wakeId
         """,
         [recipient]
       )
@@ -7476,7 +7751,8 @@ defmodule Tightbeam.Wakes do
              fn txn, result ->
                row_commit_in_txn(txn, [])
                result
-             end
+             end,
+             data_kind: "row-commit-effects"
            ) do
         {:ok, {:delivery, delivery}} ->
           Gateway.complete_delivery(db, delivery)
@@ -7501,21 +7777,16 @@ defmodule Tightbeam.Wakes do
   defp deliver_wait_in_txn(txn, wake_id, delivery_opts) do
     Tightbeam.WorkItemWaits.readdress_in_txn(txn, wake_id)
 
-    case wait_in_txn(txn, wake_id) do
+    case WakeStore.get_in_txn(txn, wake_id) do
       %{state: "pending", recognition_path: path} = wake when is_binary(path) ->
         if wait_eligible_in_txn?(txn, wake) do
           batchable? = batchable_for_recipient?(txn, wake)
           fired_at = now()
           stamped_prompt = wait_stamp(wake) <> "\n\n" <> wake.prompt
 
-          Txn.q(
+          NoticeTransition.apply_in_txn(
             txn,
-            if(batchable?,
-              do:
-                "UPDATE wakes SET firedAt=?2 WHERE wakeId=?1 AND state='pending' AND firedAt IS NULL",
-              else:
-                "UPDATE wakes SET state='fired',firedAt=?2 WHERE wakeId=?1 AND state='pending' AND firedAt IS NULL"
-            ),
+            {:recognize_wait, if(batchable?, do: :staged, else: :fired)},
             [wake.wake_id, fired_at]
           )
 
@@ -7526,7 +7797,7 @@ defmodule Tightbeam.Wakes do
               if batchable? do
                 :staged
               else
-                Gateway.deliver_prompt_in_txn(
+                Tightbeam.Delivery.deliver_prompt_in_txn(
                   txn,
                   wake.session_key,
                   wake.origin,
@@ -7553,7 +7824,10 @@ defmodule Tightbeam.Wakes do
 
             if delivery == :staged do
               target_gate = if wake.target_gate == 0, do: nil, else: wake
-              {recipient, _, _} = Gateway.delivery_target(txn, wake.session_key, target_gate)
+
+              {recipient, _, _} =
+                Tightbeam.Delivery.delivery_target(txn, wake.session_key, target_gate)
+
               {:staged, recipient}
             else
               {:delivery, delivery}
@@ -7660,6 +7934,7 @@ defmodule Tightbeam.Wakes do
         if cancel_in_txn(txn, command, fn -> at end) do
           EventLog.lifecycle_in_txn(txn, "wake_undeliverable", wake_id, reason)
           sender_notice = undeliverable_sender_notice_in_txn(txn, wake)
+          Tightbeam.RowReactions.retry_slate_in_txn(txn, wake_id)
           {:canceled, {wake.wake_id, sender_notice}}
         else
           :unresolved
@@ -7700,6 +7975,10 @@ defmodule Tightbeam.Wakes do
         :duplicate ->
           {wake.wake_id, recipient, owner, marker}
 
+        :conflict ->
+          Logger.warning("undeliverable sender notice projection failed: conflict")
+          nil
+
         _ ->
           nil
       end
@@ -7709,7 +7988,7 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def publish_undeliverable_notice({wake_id, recipient, owner, marker}) do
+  def publish_undeliverable_notice({_wake_id, recipient, owner, marker}) do
     try do
       Tightbeam.ConnRegistry.publish_message(
         Tightbeam.ConnRegistry,
@@ -7722,14 +8001,14 @@ defmodule Tightbeam.Wakes do
     rescue
       error ->
         Logger.warning(
-          "could not publish undeliverable notice for #{wake_id}: #{Exception.message(error)}"
+          "undeliverable marker push failed: #{ErrorDiagnostic.safe_log_summary(error)}"
         )
 
         :ok
     catch
       kind, reason ->
         Logger.warning(
-          "could not publish undeliverable notice for #{wake_id}: #{inspect({kind, reason})}"
+          "undeliverable marker push failed: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
         )
 
         :ok
@@ -7766,6 +8045,10 @@ defmodule Tightbeam.Wakes do
         publish_undeliverable_notice_safely(sender_notice)
         delivery_outcome_committed(db, wake.session_key, wake_id)
 
+      :unresolved ->
+        Logger.warning("undeliverable wake cancellation failed: unresolved")
+        :ok
+
       _ ->
         :ok
     end
@@ -7776,7 +8059,7 @@ defmodule Tightbeam.Wakes do
   defp attempt_internal_delivery(db, wake, internal_consumer) do
     case internal_consumer.(wake) do
       {:error, reason} ->
-        internal_delivery_failed(db, wake, inspect(reason))
+        internal_delivery_failed(db, wake, ErrorDiagnostic.safe_log_summary({:error, reason}))
 
       {:ok, {:deferred, _reason}} ->
         :deferred
@@ -7794,9 +8077,10 @@ defmodule Tightbeam.Wakes do
         true
     end
   rescue
-    error -> internal_delivery_failed(db, wake, Exception.message(error))
+    error -> internal_delivery_failed(db, wake, ErrorDiagnostic.safe_log_summary(error))
   catch
-    kind, reason -> internal_delivery_failed(db, wake, inspect({kind, reason}))
+    kind, reason ->
+      internal_delivery_failed(db, wake, ErrorDiagnostic.safe_log_summary({kind, reason}))
   end
 
   defp internal_delivery_failed(db, wake, detail) do
@@ -7811,28 +8095,46 @@ defmodule Tightbeam.Wakes do
   defp best_effort_lifecycle(db, kind, subject, detail) do
     EventLog.lifecycle(db, kind, subject, detail)
   rescue
-    _ -> :ok
+    error ->
+      Logger.warning("recording wake delivery failure failed: #{lifecycle_error_summary(error)}")
+
+      :ok
   catch
-    _, _ -> :ok
+    failure_kind, reason ->
+      Logger.warning(
+        "recording wake delivery failure failed: #{ErrorDiagnostic.safe_log_summary({failure_kind, reason})}"
+      )
+
+      :ok
   end
+
+  # EventLog.lifecycle/4 matches a successful transaction result. Its
+  # MatchError carries the underlying persistence failure when the write fails.
+  defp lifecycle_error_summary(%MatchError{term: {:error, %{__exception__: true} = cause}}),
+    do: ErrorDiagnostic.safe_log_summary(cause)
+
+  defp lifecycle_error_summary(error), do: ErrorDiagnostic.safe_log_summary(error)
 
   defp attempt_delivery(delivery) do
     try do
       {:ok, delivery.()}
     rescue
-      _ -> :retry
+      error ->
+        Logger.warning("wake delivery retry: #{ErrorDiagnostic.safe_log_summary(error)}")
+        :retry
     catch
-      :exit, _ -> :retry
+      :exit, reason ->
+        Logger.warning(
+          "wake delivery retry: #{ErrorDiagnostic.safe_log_summary({:exit, reason})}"
+        )
+
+        :retry
     end
   end
 
   defp mark_fired(db, wake_id) do
     transaction!(db, fn txn ->
-      Txn.q(
-        txn,
-        "UPDATE wakes SET state = 'fired', firedAt = ?2 WHERE wakeId = ?1 AND state = 'pending'",
-        [wake_id, now()]
-      )
+      NoticeTransition.apply_in_txn(txn, :mark_fired, [wake_id, now()])
 
       if Txn.changes(txn) == 1, do: publish_change_in_txn(txn, "wake.fired", wake_id)
     end)
@@ -7883,32 +8185,16 @@ defmodule Tightbeam.Wakes do
         if fact_ids == [] do
           []
         else
+          layout = WakeStore.trigger_layout_in_txn(txn)
+
           Txn.q(
             txn,
-            """
-            SELECT 'C' AS branch, w.wakeId, f.id AS factId, f.scope, w.rowid AS rid
-            FROM condition_facts f
-            JOIN wakes w INDEXED BY wakes_condition ON w.conditionKind=f.kind
-            WHERE f.id>?1 AND f.id<=?2 AND w.state='pending' AND w.firedAt IS NULL
-              AND f.id>w.conditionAfterId
-            ORDER BY f.id, w.rowid
-            """,
+            WakeStore.fact_matches_sql("f.id>?1 AND f.id<=?2", layout),
             [after_fact, processed_fact]
           )
         end
 
-      fallback_rows =
-        Txn.q(
-          txn,
-          """
-          SELECT 'F' AS branch, w.wakeId, NULL AS factId, NULL AS scope, w.rowid AS rid
-          FROM wakes w INDEXED BY wakes_due
-          WHERE w.state='pending' AND w.firedAt IS NULL
-            AND w.dueAt<=?1 AND w.conditionKind IS NOT NULL
-          ORDER BY w.rowid LIMIT ?2
-          """,
-          [now(), batch]
-        )
+      fallback_rows = Txn.q(txn, WakeStore.fallback_candidates_sql(), [now(), batch])
 
       condition_saturated? = length(fact_ids) == batch and processed_fact < ceil
       {condition_rows ++ fallback_rows, processed_fact, condition_saturated?}
@@ -7917,32 +8203,9 @@ defmodule Tightbeam.Wakes do
 
   defp select_candidates(db, batch, {:eager, fact_id}) do
     transaction!(db, fn txn ->
-      condition_rows =
-        Txn.q(
-          txn,
-          """
-          SELECT 'C' AS branch, w.wakeId, f.id AS factId, f.scope, w.rowid AS rid
-          FROM condition_facts f
-          JOIN wakes w INDEXED BY wakes_condition ON w.conditionKind=f.kind
-          WHERE f.id=?1 AND w.state='pending' AND w.firedAt IS NULL
-            AND f.id>w.conditionAfterId
-          ORDER BY w.rowid
-          """,
-          [fact_id]
-        )
-
-      fallback_rows =
-        Txn.q(
-          txn,
-          """
-          SELECT 'F' AS branch, w.wakeId, NULL AS factId, NULL AS scope, w.rowid AS rid
-          FROM wakes w INDEXED BY wakes_due
-          WHERE w.state='pending' AND w.firedAt IS NULL
-            AND w.dueAt<=?1 AND w.conditionKind IS NOT NULL
-          ORDER BY w.rowid LIMIT ?2
-          """,
-          [now(), batch]
-        )
+      layout = WakeStore.trigger_layout_in_txn(txn)
+      condition_rows = Txn.q(txn, WakeStore.fact_matches_sql("f.id=?1", layout), [fact_id])
+      fallback_rows = Txn.q(txn, WakeStore.fallback_candidates_sql(), [now(), batch])
 
       {condition_rows ++ fallback_rows, nil, false}
     end)
@@ -7960,15 +8223,16 @@ defmodule Tightbeam.Wakes do
       DB.transaction_then(
         db,
         fn txn ->
-          case Txn.q(txn, select_wake_sql() <> " WHERE wakeId = ?1", [wake_id]) do
-            [row] -> fire_in_txn(txn, to_wake(row), fact_id)
-            [] -> :noop
+          case WakeStore.get_in_txn(txn, wake_id) do
+            %{} = wake -> fire_in_txn(txn, wake, fact_id)
+            nil -> :noop
           end
         end,
         fn txn, result ->
           row_commit_in_txn(txn, [])
           result
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     case result do
@@ -8049,14 +8313,9 @@ defmodule Tightbeam.Wakes do
 
       stamped_prompt = append_people_ruling_context(txn, wake, stamp <> "\n\n" <> wake.prompt)
 
-      Txn.q(
+      NoticeTransition.apply_in_txn(
         txn,
-        if(batchable?,
-          do:
-            "UPDATE wakes SET firedAt = ?2, firedBy = ?3, recognitionEvidence = ?4 WHERE wakeId = ?1 AND state = 'pending' AND firedAt IS NULL",
-          else:
-            "UPDATE wakes SET state = 'fired', firedAt = ?2, firedBy = ?3, recognitionEvidence = ?4 WHERE wakeId = ?1 AND state = 'pending' AND firedAt IS NULL"
-        ),
+        {:recognize_condition, if(batchable?, do: :staged, else: :fired)},
         [
           wake.wake_id,
           fired_at,
@@ -8078,7 +8337,7 @@ defmodule Tightbeam.Wakes do
             :staged
 
           true ->
-            Gateway.deliver_prompt_in_txn(
+            Tightbeam.Delivery.deliver_prompt_in_txn(
               txn,
               wake.session_key,
               wake.origin,
@@ -8150,21 +8409,41 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def publish_change_in_txn(%Txn{} = txn, class, wake_id) do
-    case delivery_projection_in_txn(txn, wake_id) do
-      nil ->
+  def publish_change_in_txn(%Txn{} = txn, class, wake_id, opts \\ []) do
+    columns = delivery_projection_columns() <> @assignment_item_column
+
+    case Txn.q(txn, WakeStore.select_sql(columns) <> " WHERE wakeId=?1", [wake_id]) do
+      [] ->
         :ok
 
-      wake ->
+      [row] ->
+        {assignment_item, columns} = List.pop_at(row, -1)
+        wake = wake_with_delivery_projection(columns)
+
         Tightbeam.Firehose.Publisher.committed_in_txn(
           txn,
           class,
           wake,
-          %{"wakeId" => wake_id, "sessionKey" => wake.session_key}
+          %{
+            "wakeId" => wake_id,
+            "sessionKey" => wake.session_key,
+            "workItemId" => wake.work_item_id || assignment_item
+          }
         )
+
+        if Keyword.get(opts, :invalidate_breathing, class != "wake.scheduled") do
+          Tightbeam.Firehose.Publisher.breathing_changed_in_txn(
+            txn,
+            wake.assignment_id,
+            assignment_item,
+            wake.session_key
+          )
+        end
 
         Tightbeam.WaitLinks.publish_wake_change_in_txn(txn, wake)
     end
+
+    :ok
   end
 
   defp lifecycle_for_fire(txn, wake, cause, match, :skipped) do
@@ -8199,120 +8478,6 @@ defmodule Tightbeam.Wakes do
       wake.wake_id,
       "firedBy=fallback fallbackAt=#{wake.due_at}"
     )
-  end
-
-  defp select_wake_sql(extra_columns \\ "") do
-    "SELECT wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state, createdAt, firedAt, reresolve, reresolveSeed, reresolveRung, conditionKind, conditionScope, conditionAfterId, firedBy, creatorSessionKey, rumination, work_item_id, assignmentId, canceledAt, targetGate, class, classElection, deliveryRule, digest, summon, ownerUserId, obligationRef, waitMode, predicate, resolverKind, resolverId, resolverHolder, resolverAddressee, necessity, verificationAssignmentId, verificationHolderKey, selectedPolicyName, verificationState, verificationAttestId, verificationNoticeWakeId, originatingTurnSeq, recognitionAt, recognitionPath, recognitionReason, recognitionEvidence, recognitionDisposition, recognitionTransition, deliveredTurnSeq,(SELECT reason FROM wake_wait_reasons WHERE wakeId=wakes.wakeId)#{extra_columns} FROM wakes"
-  end
-
-  defp to_wake([
-         wake_id,
-         session_key,
-         target_role,
-         origin,
-         prompt,
-         consumer,
-         due_at,
-         state,
-         created_at,
-         fired_at,
-         reresolve,
-         reresolve_seed,
-         reresolve_rung,
-         condition_kind,
-         condition_scope,
-         condition_after_id,
-         fired_by,
-         creator_session_key,
-         rumination,
-         work_item_id,
-         assignment_id,
-         canceled_at,
-         target_gate,
-         class,
-         class_election,
-         delivery_rule,
-         digest,
-         summon,
-         owner_user_id,
-         obligation_ref,
-         wait_mode,
-         predicate,
-         resolver_kind,
-         resolver_id,
-         resolver_holder,
-         resolver_addressee,
-         necessity,
-         verification_assignment_id,
-         verification_holder_key,
-         selected_policy_name,
-         verification_state,
-         verification_attest_id,
-         verification_notice_wake_id,
-         originating_turn_seq,
-         recognition_at,
-         recognition_path,
-         recognition_reason,
-         recognition_evidence,
-         recognition_disposition,
-         recognition_transition,
-         delivered_turn_seq,
-         wait_reason
-       ]) do
-    %{
-      wake_id: wake_id,
-      session_key: session_key,
-      target_role: target_role,
-      origin: origin,
-      prompt: prompt,
-      consumer: consumer,
-      due_at: due_at,
-      state: state,
-      created_at: created_at,
-      fired_at: fired_at,
-      reresolve: reresolve,
-      reresolve_seed: reresolve_seed,
-      reresolve_rung: reresolve_rung,
-      condition_kind: condition_kind,
-      condition_scope: condition_scope,
-      condition_after_id: condition_after_id,
-      fired_by: fired_by,
-      creator_session_key: creator_session_key,
-      rumination: rumination == 1,
-      work_item_id: work_item_id,
-      assignment_id: assignment_id,
-      canceled_at: canceled_at,
-      target_gate: target_gate,
-      class: class,
-      class_election: class_election,
-      delivery_rule: delivery_rule,
-      digest: digest == 1,
-      summon: summon == 1,
-      owner_user_id: owner_user_id,
-      obligation_ref: obligation_ref,
-      wait_mode: wait_mode,
-      predicate: decode_optional(predicate),
-      resolver_kind: resolver_kind,
-      resolver_id: resolver_id,
-      resolver_holder: resolver_holder,
-      resolver_addressee: resolver_addressee,
-      necessity: necessity,
-      verification_assignment_id: verification_assignment_id,
-      verification_holder_key: verification_holder_key,
-      selected_policy_name: selected_policy_name,
-      verification_state: verification_state,
-      verification_attest_id: verification_attest_id,
-      verification_notice_wake_id: verification_notice_wake_id,
-      originating_turn_seq: originating_turn_seq,
-      recognition_at: recognition_at,
-      recognition_path: recognition_path,
-      recognition_reason: recognition_reason,
-      recognition_evidence: decode_optional(recognition_evidence),
-      recognition_disposition: recognition_disposition,
-      recognition_transition: decode_optional(recognition_transition),
-      delivered_turn_seq: delivered_turn_seq,
-      wait_reason: wait_reason
-    }
   end
 
   defp copy_wait_reason_in_txn(txn, source, replacement) do
@@ -8379,10 +8544,32 @@ defmodule Tightbeam.Wakes do
               state.db,
               """
               SELECT MIN(deadline) FROM (
-                SELECT dueAt AS deadline FROM wakes INDEXED BY wakes_due
-                WHERE state='pending' AND typeof(dueAt)='integer' AND dueAt>?1 AND dueAt<253402300799000
+                SELECT (
+                  SELECT dueAt FROM wakes INDEXED BY wakes_due
+                  WHERE state='pending' AND typeof(dueAt)='integer' AND dueAt>?1 AND dueAt<253402300799000
+                    AND NOT EXISTS (SELECT 1 FROM wake_triggers t WHERE t.wakeId=wakes.wakeId)
+                    AND (consumer<>'cron' OR NOT EXISTS
+                      (SELECT 1 FROM cron_wake_jobs j WHERE j.wakeId=wakes.wakeId))
+                  ORDER BY dueAt LIMIT 1
+                ) AS deadline
                 UNION ALL
-                SELECT fallbackAt AS deadline FROM sentinel_subscriptions
+                SELECT (
+                  SELECT t.dueAt FROM wake_triggers t INDEXED BY wake_triggers_due
+                  CROSS JOIN wakes w ON w.wakeId=t.wakeId
+                  WHERE w.state='pending' AND typeof(t.dueAt)='integer'
+                    AND t.dueAt>?1 AND t.dueAt<253402300799000
+                  ORDER BY t.dueAt LIMIT 1
+                )
+                UNION ALL
+                SELECT (
+                  SELECT j.nextDueAt FROM cron_wake_jobs j INDEXED BY cron_wake_jobs_due
+                  CROSS JOIN wakes w ON w.wakeId=j.wakeId
+                  WHERE w.state='pending' AND w.consumer='cron'
+                    AND j.nextDueAt>?1 AND j.nextDueAt<253402300799000
+                  ORDER BY j.nextDueAt LIMIT 1
+                )
+                UNION ALL
+                SELECT MIN(fallbackAt) FROM sentinel_subscriptions
                 WHERE endedAt IS NULL AND fulfilledAt IS NULL AND fallbackAt>?1
               )
               """,
@@ -8428,26 +8615,33 @@ defmodule Tightbeam.Wakes do
     end
   end
 
+  @doc false
+  # The due candidates are the outer loop. Without the unary plus the planner
+  # can drive the pass from `deliveredTurnSeq IS NULL` through
+  # wakes_delivered_turn instead, reading every wake ever left undelivered
+  # (hundreds of thousands of rows) on the database owner each pass.
+  def miss_candidates_sql do
+    due_at = WakeTriggers.field_sql("wakes", "trigger_row", "dueAt")
+
+    WakeStore.select_sql() <>
+      """
+      WHERE wakes.wakeId IN (#{WakeStore.due_candidate_ids_sql()})
+        AND #{due_at}<?1 AND consumer='prompt'
+        AND #{prompt_eligibility_sql("trigger_row")}
+        AND +deliveredTurnSeq IS NULL
+      ORDER BY dueAt,wakes.rowid
+      """
+  end
+
   defp detect_misses(state) do
     at = now()
 
     candidates =
       transaction!(state.db, fn txn ->
-        Txn.q(
-          txn,
-          select_wake_sql() <>
-            """
-             INDEXED BY wakes_due
-            WHERE state='pending' AND dueAt<?1 AND consumer='prompt'
-              AND #{prompt_eligibility_sql()}
-              AND deliveredTurnSeq IS NULL
-            ORDER BY dueAt
-            """,
-          [at - @miss_lateness_ms]
-        )
+        Txn.q(txn, miss_candidates_sql(), [at - @miss_lateness_ms])
         |> Enum.flat_map(fn row ->
           try do
-            wake = to_wake(row)
+            wake = WakeStore.decode(row)
 
             case if(wait_eligible_in_txn?(txn, wake), do: resolved_recipient(txn, wake)) do
               {recipient, _, _} ->
@@ -8481,7 +8675,7 @@ defmodule Tightbeam.Wakes do
           rescue
             error ->
               Logger.error(
-                "wake scheduler miss candidate #{hd(row)} refused: #{Exception.message(error)}"
+                "wake scheduler miss candidate scan failed: #{ErrorDiagnostic.safe_log_summary(error)}"
               )
 
               []
@@ -8510,23 +8704,29 @@ defmodule Tightbeam.Wakes do
           deliver_eligible_waits(state.db, state.delivery_opts, recipient)
           NoticeBatcher.recover(state.db, at, state.delivery_opts, recipient)
 
-          if match?(
-               {:ok, [[seq]]} when is_integer(seq),
-               DB.query(state.db, "SELECT deliveredTurnSeq FROM wakes WHERE wakeId=?1", [
+          case DB.query(state.db, "SELECT deliveredTurnSeq FROM wakes WHERE wakeId=?1", [
                  wake.wake_id
-               ])
-             ) do
-            Logger.warning(
-              "wake scheduler miss wake=#{wake.wake_id} kind=#{wake.condition_kind || wake.wait_mode || wake.consumer} late_ms=#{at - eligible_at}"
-            )
+               ]) do
+            {:ok, [[seq]]} when is_integer(seq) ->
+              Logger.warning(
+                "wake scheduler miss wake=#{wake.wake_id} kind=#{wake.condition_kind || wake.wait_mode || wake.consumer} late_ms=#{at - eligible_at}"
+              )
 
-            Tightbeam.SchedulerMisses.record(:wake, wake.wake_id, max(0, at - eligible_at))
+              Tightbeam.SchedulerMisses.record(:wake, wake.wake_id, max(0, at - eligible_at))
+
+            {:error, error} ->
+              Logger.warning(
+                "wake scheduler miss confirmation failed: #{ErrorDiagnostic.safe_log_summary(error)}"
+              )
+
+            _ ->
+              :ok
           end
         end
       rescue
         error ->
           Logger.error(
-            "wake scheduler miss recovery #{wake.wake_id} failed: #{Exception.message(error)}"
+            "wake scheduler miss recovery failed: #{ErrorDiagnostic.safe_log_summary(error)}"
           )
       end
     end
@@ -8543,7 +8743,7 @@ defmodule Tightbeam.Wakes do
         true -> Map.take(wake, [:reresolve, :reresolve_seed, :reresolve_rung])
       end
 
-    Gateway.delivery_target(txn, wake.session_key, gate)
+    Tightbeam.Delivery.delivery_target(txn, wake.session_key, gate)
   end
 
   defp transaction!(db, fun) do

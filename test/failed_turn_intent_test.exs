@@ -28,10 +28,10 @@ defmodule Tightbeam.FailedTurnIntentTest do
     {:ok, _} =
       DB.query(
         db,
-        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn', 1, 1)"
+        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla', 1, 1)"
       )
 
-    main = session(db, Org.personal_session_key("flynn"), nil, true)
+    main = session(db, Org.personal_session_key("carla"), nil, true)
     parent = session(db, "parent", main.session_key)
     child = session(db, "child", parent.session_key)
 
@@ -150,7 +150,7 @@ defmodule Tightbeam.FailedTurnIntentTest do
     end
   end
 
-  defp session(db, key, parent, built_in? \\ false, owner \\ "flynn") do
+  defp session(db, key, parent, built_in? \\ false, owner \\ "carla") do
     Org.create(db, %{
       session_key: key,
       display_name: key,

@@ -31,7 +31,7 @@ defmodule Tightbeam.SpinupTest do
              Spinup.ensure_ready(%{base_dir: ctx.base_dir}, :claude, "testhost",
                db: ctx.db,
                sh: sh,
-               patch_adapter: no_patch()
+               patch_adapter: fn :claude, _ -> :already_present end
              )
 
     refute_received {:unexpected_shell, _}
@@ -41,7 +41,7 @@ defmodule Tightbeam.SpinupTest do
     assert [%{kind: "spinup", subject: "claude@testhost", detail: detail}] =
              EventLog.lifecycle_events(ctx.db)
 
-    assert detail =~ "adapters present"
+    assert detail =~ "adapters present; claude adapter patch already present"
     assert detail =~ "credentials present"
   end
 
@@ -60,7 +60,10 @@ defmodule Tightbeam.SpinupTest do
     sh = fn _command -> flunk("native readiness must not launch a shell") end
 
     assert {:error, %{code: "antigravity_interactive_disabled"}} =
-             Spinup.ensure_ready(%{base_dir: ctx.base_dir}, :antigravity, host, db: ctx.db, sh: sh)
+             Spinup.ensure_ready(%{base_dir: ctx.base_dir}, :antigravity, host,
+               db: ctx.db,
+               sh: sh
+             )
 
     refute File.exists?(Path.join(ctx.base_dir, "homes"))
     refute File.exists?(Path.join(ctx.base_dir, "work"))
@@ -250,7 +253,7 @@ defmodule Tightbeam.SpinupTest do
     assert detail =~ "DENIED"
   end
 
-  test "remote readiness uses quoted commands and records allow", ctx do
+  test "remote readiness uses quoted commands and allows an unreported patch outcome", ctx do
     remote_base = "/srv/tight beam/o'hare"
 
     register_hosts(ctx.db, %{
@@ -288,6 +291,8 @@ defmodule Tightbeam.SpinupTest do
     assert List.last(Enum.at(commands, 1)) =~ "tight beam"
     refute Enum.any?(commands, &(hd(&1) in ["scp", "rsync"]))
     assert [%{kind: "spinup", detail: detail}] = EventLog.lifecycle_events(ctx.db)
+    assert Enum.any?(commands, &String.contains?(List.last(&1), "node -e"))
+    assert detail =~ "adapters present; claude adapter patch outcome unavailable"
     assert detail =~ "credentials present"
   end
 
@@ -300,11 +305,16 @@ defmodule Tightbeam.SpinupTest do
       send(parent, {:command, command})
       script = List.last(command)
 
-      if String.contains?(script, "test -x") do
-        check = Agent.get_and_update(checks, &{&1, &1 + 1})
-        if check == 0, do: {"", 1}, else: {"", 0}
-      else
-        {"", 0}
+      cond do
+        String.contains?(script, "test -x") ->
+          check = Agent.get_and_update(checks, &{&1, &1 + 1})
+          if check == 0, do: {"", 1}, else: {"", 0}
+
+        String.contains?(script, "node -e") ->
+          {"tightbeam adapter patch: applied\n", 0}
+
+        true ->
+          {"", 0}
       end
     end
 
@@ -338,7 +348,7 @@ defmodule Tightbeam.SpinupTest do
 
     assert Enum.count(commands, &String.contains?(List.last(&1), "test -x")) == 2
     assert [%{detail: detail}] = EventLog.lifecycle_events(ctx.db)
-    assert detail =~ "deployed adapters"
+    assert detail =~ "deployed adapters; codex adapter patch applied"
   end
 
   test "remote npm failure denies with command output", ctx do

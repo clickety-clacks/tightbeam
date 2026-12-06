@@ -1,5 +1,6 @@
 defmodule Tightbeam.LegacyCredentialMigrationTest do
   use Tightbeam.TestCase, async: false
+  import ExUnit.CaptureLog
 
   alias Tightbeam.{DB, EventLog, Homes, Placement, Spinup}
 
@@ -132,6 +133,29 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
     end
   end
 
+  test "recovery read failure logs the cause and keeps the stage and restored link",
+       %{base_dir: base_dir} do
+    fixture = hd(@fixtures)
+    paths = create_linked_fixture!(base_dir, @host, fixture)
+    stage_dir = simulate_interrupted_migration!(paths)
+    File.rm!(paths.source)
+    File.mkdir!(paths.source)
+    target = %{host_name: @host, host_config: %{base_dir: base_dir, ssh: nil}}
+
+    log =
+      capture_log(fn ->
+        assert {:error, %{reason: :source_not_regular}} =
+                 Homes.materialize_legacy_auth_link(target, paths.home, paths.source)
+      end)
+
+    assert log =~ "read recovery source failed (eisdir)"
+    refute log =~ stage_dir
+    refute log =~ Path.basename(paths.source)
+    refute log =~ fixture.bytes
+    assert {:ok, %{type: :symlink}} = File.lstat(paths.entry)
+    assert File.read!(Path.join(stage_dir, Path.basename(paths.source))) == fixture.bytes
+  end
+
   test "local and remote readiness refuse conflicting recovery stages without discarding either",
        ctx do
     fixture = hd(@fixtures)
@@ -190,6 +214,65 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
 
     assert :ok = Homes.promote_staged_legacy_credential(staged, paths.entry)
     assert File.read!(paths.entry) == "fixture-newer-interleaved-record"
+    assert File.read!(paths.source) == fixture.bytes
+  end
+
+  test "promotion link and destination stat failures retain their refusals and log only the causes",
+       %{base_dir: base_dir} do
+    private_path = "private-migration-path"
+    private_bytes = "synthetic-token-value"
+    private_dir = Path.join(base_dir, private_path)
+    File.mkdir!(private_dir)
+    staged = Path.join(private_dir, "staged")
+    File.write!(staged, private_bytes)
+    destination = Path.join([private_dir, "missing", "credential"])
+
+    loop = Path.join(private_dir, "loop")
+    File.ln_s!("loop", loop)
+    target = %{host_config: %{base_dir: base_dir, ssh: nil}}
+
+    log =
+      capture_log(fn ->
+        assert {:error, :promotion_failed} =
+                 Homes.promote_staged_legacy_credential(staged, destination)
+
+        assert {:error, %{reason: :destination_unreadable}} =
+                 Homes.materialize_legacy_auth_link(target, loop, staged)
+      end)
+
+    assert log =~ "link staged credential failed (enoent)"
+    assert log =~ "stat home entry failed (eloop)"
+    refute log =~ private_path
+    refute log =~ private_bytes
+    assert File.read!(staged) == private_bytes
+    refute File.exists?(destination)
+  end
+
+  test "a failed recovery cleanup logs the remove cause and keeps the recovered credential",
+       %{base_dir: base_dir} do
+    fixture = hd(@fixtures)
+    paths = create_linked_fixture!(base_dir, @host, fixture)
+    private_bytes = "synthetic-recovered-token"
+    stage_dir = simulate_interrupted_regular_displacement!(paths, private_bytes)
+    staged = Path.join(stage_dir, Path.basename(paths.source))
+    File.rm!(staged)
+    File.mkdir!(staged)
+    File.write!(Path.join(staged, "private-staged-entry"), "synthetic-staged-token")
+    target = %{host_config: %{base_dir: base_dir, ssh: nil}}
+
+    log =
+      capture_log(fn ->
+        assert :ok = Homes.materialize_legacy_auth_link(target, paths.home, paths.source)
+      end)
+
+    assert log =~ ~r/remove staged file failed \((?:eisdir|eperm)\)/
+    refute log =~ stage_dir
+    refute log =~ Path.basename(paths.source)
+    refute log =~ "private-staged-entry"
+    refute log =~ private_bytes
+    refute log =~ "synthetic-staged-token"
+    assert File.dir?(staged)
+    assert File.read!(paths.entry) == private_bytes
     assert File.read!(paths.source) == fixture.bytes
   end
 
@@ -492,7 +575,12 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
 
       bundle = Path.join([package, "dist", "acp-agent.js"])
       File.mkdir_p!(Path.dirname(bundle))
-      File.write!(Path.join(package, "package.json"), JSON.encode!(%{"version" => "0.81.0"}))
+
+      File.write!(
+        Path.join(package, "package.json"),
+        JSON.encode!(%{"version" => Tightbeam.Harness.Claude.adapter_version()})
+      )
+
       File.write!(bundle, Tightbeam.Harness.ClaudeFoldedPrompt.fixture())
     end
 

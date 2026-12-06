@@ -22,7 +22,7 @@ defmodule Tightbeam.PathNotes do
   use GenServer
   require Logger
 
-  alias Tightbeam.{AttestFileCheck, DB, Placement, Wakes}
+  alias Tightbeam.{AttestFileCheck, DB, DBObservation, ErrorDiagnostic, Placement, Wakes}
   alias Tightbeam.DB.Txn
 
   @table __MODULE__
@@ -197,9 +197,7 @@ defmodule Tightbeam.PathNotes do
     end
   rescue
     error ->
-      Logger.error(
-        "path notes could not be planned for turn #{turn.seq}: #{Exception.message(error)}"
-      )
+      Logger.error("path notes could not be planned for claimed turn (#{failure_class(error)})")
 
       nil
   end
@@ -433,6 +431,10 @@ defmodule Tightbeam.PathNotes do
             wake_id: wake_id
           }
 
+        {:error, error} ->
+          Logger.error("path checks could not read enqueued turn (#{failure_class(error)})")
+          nil
+
         _ ->
           nil
       end
@@ -443,9 +445,7 @@ defmodule Tightbeam.PathNotes do
     end
   rescue
     error ->
-      Logger.error(
-        "path checks for enqueued turn #{seq} not started: #{Exception.message(error)}"
-      )
+      Logger.error("path checks could not be started for enqueued turn (#{failure_class(error)})")
 
       {:noreply, state}
   end
@@ -564,9 +564,35 @@ defmodule Tightbeam.PathNotes do
   end
 
   defp kill_os_process(os_pid) do
-    System.cmd("kill", ["-KILL", Integer.to_string(os_pid)], stderr_to_stdout: true)
-    :ok
+    case System.cmd("kill", ["-KILL", Integer.to_string(os_pid)], stderr_to_stdout: true) do
+      {_output, 0} ->
+        :ok
+
+      {_output, status} ->
+        Logger.warning("path check process cleanup failed (exit status #{status})")
+    end
   rescue
-    _ -> :ok
+    error ->
+      Logger.warning("path check process cleanup could not run (#{failure_class(error)})")
   end
+
+  defp failure_class(%MatchError{term: {:error, error}}) when is_exception(error),
+    do: failure_class(error)
+
+  defp failure_class(%MatchError{term: {:error, message}} = error) when is_binary(message) do
+    case DBObservation.sqlite_class({:error, message}) do
+      "sqlite_error" -> ErrorDiagnostic.safe_log_summary(error)
+      class -> class
+    end
+  end
+
+  defp failure_class(%MatchError{term: result}),
+    do: DBObservation.sqlite_class(result) || "MatchError"
+
+  defp failure_class(%ErlangError{original: reason})
+       when reason in [:eacces, :eagain, :emfile, :enfile, :enoent, :enoexec, :enomem, :enotdir],
+       do: reason
+
+  defp failure_class(%DB.Error{} = error), do: ErrorDiagnostic.safe_log_summary(error)
+  defp failure_class(error), do: inspect(error.__struct__)
 end

@@ -7,36 +7,11 @@ defmodule Tightbeam.Firehose.Publisher do
   alias Tightbeam.Firehose.{Hub, Registry}
   alias Tightbeam.StateResources
 
-  @state_verbs %{
-    "work-item-create" => {"work_item.created", &StateResources.work_item/1},
-    "work-item-update" => {"work_item.updated", &StateResources.work_item/1},
-    "work-item-icebox" => {"work_item.iceboxed", &StateResources.work_item/1},
-    "work-item-reopen" => {"work_item.reopened", &StateResources.work_item/1},
-    "work-item-close" => {"work_item.closed", &StateResources.work_item/1},
-    "work-item-fail" => {"work_item.failed", &StateResources.work_item/1},
-    "assign" => {"assignment.opened", &StateResources.assignment/1},
-    "dispatch" => {"assignment.opened", &StateResources.assignment/1},
-    "revoke-assignment" => {"assignment.closed", &StateResources.assignment/1},
-    "reopen-assignment" => {"assignment.reopened", &StateResources.assignment/1},
-    "attest" => {"attest.filed", &StateResources.attest/1},
-    "wake" => {"wake.scheduled", &StateResources.wake/1},
-    "condition" => {"condition_fact.filed", &StateResources.condition_fact/1},
-    "artifact-record" => {"artifact.recorded", &StateResources.artifact/1},
-    "operator-ask" => {"decision_request.opened", &StateResources.decision_request/1},
-    "operator-rule" => {"decision_request.ruled", &StateResources.decision_request/1},
-    "operator-withdraw" => {"decision_request.withdrawn", &StateResources.decision_request/1},
-    "approve-device" => {"device.approved", &StateResources.device/1},
-    "deny-device" => {"device.denied", &StateResources.device/1},
-    "revoke-device" => {"device.revoked", &StateResources.device/1},
-    "role-create" => {"role.created", &StateResources.role/1},
-    "role-bind" => {"role.bound", &StateResources.role/1},
-    "role-rm" => {"role.removed", &StateResources.role/1},
-    "spawn" => {"session.spawned", &StateResources.session/1},
-    "add-user" => {"user.added", &StateResources.user/1},
-    "read-marker-set" => {"read_marker.updated", &StateResources.read_marker/1},
-    "read-marker-clear" => {"read_marker.updated", &StateResources.read_marker/1},
-    "critical" => {"critical_lease.updated", &StateResources.critical_state/1}
-  }
+  # Each publishing verb's class and serializer, derived from the state
+  # resource declaration (priv/state_resources.json).
+  @state_verbs Map.new(Tightbeam.StateResourceContract.state_verbs(), fn {verb, {class, name}} ->
+                 {verb, {class, Function.capture(StateResources, name, 1)}}
+               end)
 
   @transactional_verbs MapSet.new(
                          ~w(ask answer return work-item-create work-item-handoff work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail assign dispatch attest revoke-assignment reopen-assignment wake condition artifact-record read-marker-set read-marker-clear critical role-create role-bind role-rm spawn retire operator-ask operator-rule operator-withdraw rule withdraw approve-device deny-device revoke-device add-user promote-user config host-env-set host-env-unset register-host identity-edit identity-relearn learn unlearn kungfu-scaffold)
@@ -60,11 +35,42 @@ defmodule Tightbeam.Firehose.Publisher do
       rescue
         error -> state_notice_unavailable(call, inspect(error.__struct__))
       catch
-        :exit, _reason -> state_notice_unavailable(call, "exit")
+        :exit, reason -> state_notice_unavailable(call, "exit:" <> exit_cause(reason))
       end
 
     Hub.publish_all(hub(call), notices)
   end
+
+  # The OTP cause of an exit, without the call it interrupted: a GenServer
+  # call's exit wraps its cause with the call tuple, which carries arguments.
+  defp exit_cause({reason, {module, function, args}})
+       when is_atom(module) and is_atom(function) and is_list(args),
+       do: exit_cause(reason)
+
+  defp exit_cause({:shutdown, _detail}), do: "shutdown"
+
+  # A callback that raised exits with its exception and stacktrace.
+  defp exit_cause({%{__exception__: true} = exception, stacktrace}) when is_list(stacktrace),
+    do: exception_name(exception)
+
+  defp exit_cause(%{__exception__: true} = exception), do: exception_name(exception)
+
+  # Only the standard OTP causes are named; an application's own atom is not.
+  defp exit_cause(reason)
+       when reason in [:noproc, :timeout, :normal, :shutdown, :killed, :nodedown],
+       do: Atom.to_string(reason)
+
+  defp exit_cause(_reason), do: "other"
+
+  # Named only when the struct is a loaded exception module; a map can claim
+  # any __struct__.
+  defp exception_name(%{__struct__: module}) when is_atom(module) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :exception, 1),
+      do: inspect(module),
+      else: "other"
+  end
+
+  defp exception_name(_term), do: "other"
 
   defp state_notice_unavailable(call, failure) do
     Logger.warning(
@@ -99,8 +105,15 @@ defmodule Tightbeam.Firehose.Publisher do
     )
   end
 
+  defp with_source_work_item_ref(db, %{verb: "wake"} = call, result) do
+    case source_work_item_ref(db, result) do
+      %{"workItemId" => id} -> Map.put(call, :firehose_assignment_item, id)
+      _ -> call
+    end
+  end
+
   defp with_source_work_item_ref(db, %{verb: verb} = call, result)
-       when verb in ~w(wake operator-ask operator-rule operator-withdraw) and is_map(result) do
+       when verb in ~w(operator-ask operator-rule operator-withdraw) and is_map(result) do
     case source_work_item_ref(db, result) do
       %{"workItemId" => id} ->
         Map.update(call, :params, %{work_item_id: id}, &Map.put(&1, :work_item_id, id))
@@ -252,6 +265,12 @@ defmodule Tightbeam.Firehose.Publisher do
   @spec committed(String.t(), map(), map()) :: :ok
   def committed(class, payload, refs \\ %{}), do: Hub.committed(class, payload, refs)
 
+  def assignment_opened_in_txn(txn, assignment) do
+    committed_in_txn(txn, "assignment.opened", StateResources.assignment(assignment), %{
+      "workItemId" => assignment.workItemId
+    })
+  end
+
   @doc "Queue one committed state notice on the transaction that produced it."
   @spec committed_in_txn(Txn.t(), String.t(), map(), map()) :: :ok
   @spec committed_in_txn(Txn.t(), String.t(), map(), map(), term()) :: :ok
@@ -306,6 +325,20 @@ defmodule Tightbeam.Firehose.Publisher do
       Hub.destination(hub),
       {:publish, source_invalidation_notice(class, source_version, occurred_at, refs)}
     )
+  end
+
+  @doc false
+  def decision_lifecycle_in_txn(%Txn{} = txn, hub, version, at, refs, kind, status, audience)
+      when is_integer(version) and version > 0 do
+    notice = %{
+      "class" => "decision_request.changed",
+      "op" => "observe",
+      "occurredAt" => at,
+      "refs" => refs,
+      "payload" => %{"kind" => kind, "status" => status, "sourceVersion" => version}
+    }
+
+    Txn.handoff(txn, Hub.destination(hub), {:publish_scoped, notice, audience})
   end
 
   @doc false
@@ -379,14 +412,10 @@ defmodule Tightbeam.Firehose.Publisher do
   @doc "Queue the existing turn notice on the transaction that changed its state."
   @spec turn_in_txn(Txn.t(), String.t(), integer()) :: :ok
   def turn_in_txn(%Txn{} = txn, class, seq) when class in ~w(turn.started turn.ended) do
-    case StateResources.query_turn_in_txn(txn, seq) do
-      %{} = turn ->
-        committed_in_txn(txn, class, turn, %{
-          "turnSeq" => turn.seq,
-          "sessionKey" => turn.session_key,
-          "assignmentId" => turn.assignment_id,
-          "workItemId" => turn.job_ref
-        })
+    case StateResources.query_firehose_turn_in_txn(txn, seq) do
+      {turn, assignment_item} ->
+        committed_in_txn(txn, class, turn, turn_refs(turn, assignment_item))
+        breathing_changed_in_txn(txn, turn.assignment_id, assignment_item, turn.session_key)
 
         Tightbeam.WaitLinks.publish_source_change_in_txn(txn, turn.job_ref, turn.assignment_id)
 
@@ -394,6 +423,66 @@ defmodule Tightbeam.Firehose.Publisher do
         :ok
     end
   end
+
+  @doc false
+  def turn_refs(turn, assignment_item) do
+    %{
+      "sessionKey" => turn.session_key,
+      "assignmentId" => turn.assignment_id,
+      "workItemId" => turn.job_ref || assignment_item
+    }
+  end
+
+  @doc "Invalidate card membership after the retirement closure commits."
+  def canonical_reopen(txn, assignment_id) do
+    case StateResources.query_assignment(txn, assignment_id, %{principal: {:process, "tightbeam"}}) do
+      nil -> nil
+      assignment -> {assignment, StateResources.assignment(assignment)}
+    end
+  end
+
+  def assignment_reopened_in_txn(txn, {canonical, _snapshot}, holder_key, call) do
+    committed_in_txn(
+      txn,
+      "assignment.reopened",
+      canonical,
+      %{"sessionKey" => holder_key},
+      Map.get(call, :firehose_hub, Hub)
+    )
+  end
+
+  def assignment_changed_in_txn(txn, assignment_id, work_item_id, session_key),
+    do:
+      assignment_observation_in_txn(
+        txn,
+        "assignment.changed",
+        assignment_id,
+        work_item_id,
+        session_key
+      )
+
+  @doc "Invalidate an assignment's derived breathing state after the source transaction commits."
+  def breathing_changed_in_txn(txn, assignment_id, work_item_id, session_key),
+    do:
+      assignment_observation_in_txn(
+        txn,
+        "breathing.changed",
+        assignment_id,
+        work_item_id,
+        session_key
+      )
+
+  defp assignment_observation_in_txn(txn, class, assignment_id, work_item_id, session_key)
+       when is_binary(assignment_id) and is_binary(work_item_id) and is_binary(session_key) do
+    lifecycle_in_txn(txn, class, %{}, %{
+      "assignmentId" => assignment_id,
+      "workItemId" => work_item_id,
+      "sessionKey" => session_key
+    })
+  end
+
+  defp assignment_observation_in_txn(_txn, _class, _assignment_id, _work_item_id, _session_key),
+    do: :ok
 
   @spec lifecycle(String.t(), map(), map()) :: :ok
   def lifecycle(class, payload, refs \\ %{}) do
@@ -542,13 +631,17 @@ defmodule Tightbeam.Firehose.Publisher do
       end
 
     resolved_refs =
-      Enum.reduce(row.primary_refs, refs, fn primary_ref, resolved ->
-        Map.put_new(
-          resolved,
-          primary_ref,
-          projection_primary_ref(projection, primary_ref)
-        )
-      end)
+      Enum.reduce(
+        row.primary_refs,
+        canonical_dialog_refs(class, projection, refs),
+        fn primary_ref, resolved ->
+          Map.put_new(
+            resolved,
+            primary_ref,
+            projection_primary_ref(projection, primary_ref)
+          )
+        end
+      )
       |> Map.reject(fn {_key, value} -> is_nil(value) end)
 
     require_primary_refs!(class, row.primary_refs, resolved_refs)
@@ -681,7 +774,13 @@ defmodule Tightbeam.Firehose.Publisher do
   defp build(class, call, result, serializer) do
     {:ok, row} = Registry.fetch(class)
     payload = result |> unwrap(row.resource) |> serializer.()
-    refs = refs(call, payload, row.primary_refs)
+
+    refs =
+      call
+      |> refs(payload, row.primary_refs)
+      |> dialog_base_refs(class, call)
+      |> then(&canonical_dialog_refs(class, payload, &1))
+
     require_primary_refs!(class, row.primary_refs, refs)
 
     %{
@@ -763,6 +862,41 @@ defmodule Tightbeam.Firehose.Publisher do
     do: Enum.find_value(keys, result, &Map.get(result, &1))
 
   defp wrapped(result, _keys), do: %{"value" => result}
+
+  defp dialog_base_refs(refs, class, _call)
+       when class in ~w(assignment.opened assignment.closed assignment.reopened),
+       do: Map.delete(refs, "workItemId")
+
+  defp dialog_base_refs(refs, class, call) when class in ~w(wake.scheduled wake.canceled) do
+    refs = Map.drop(refs, ~w(assignmentId workItemId))
+
+    case Map.get(call, :firehose_assignment_item) do
+      id when class == "wake.scheduled" and is_binary(id) -> Map.put(refs, "workItemId", id)
+      _ -> refs
+    end
+  end
+
+  defp dialog_base_refs(refs, _class, _call), do: refs
+
+  defp canonical_dialog_refs(class, payload, refs)
+       when class in ~w(assignment.opened assignment.closed assignment.reopened) do
+    case payload["workItemId"] do
+      id when is_binary(id) and id != "" -> Map.put(refs, "workItemId", id)
+      _ -> refs
+    end
+  end
+
+  defp canonical_dialog_refs(class, payload, refs)
+       when class in ~w(wake.scheduled wake.canceled wake.fired) do
+    Enum.reduce(~w(assignmentId workItemId), refs, fn key, acc ->
+      case payload[key] do
+        id when is_binary(id) and id != "" -> Map.put(acc, key, id)
+        _ -> acc
+      end
+    end)
+  end
+
+  defp canonical_dialog_refs(_class, _payload, refs), do: refs
 
   defp refs(call, payload, primary_refs) do
     Enum.reduce(primary_refs, base_refs(call), fn primary_ref, refs ->

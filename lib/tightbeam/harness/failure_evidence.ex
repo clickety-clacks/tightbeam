@@ -1,5 +1,6 @@
 defmodule Tightbeam.Harness.FailureEvidence do
   @moduledoc false
+  require Logger
 
   # Keep historical text and error-carrier behavior for turns without
   # provider-specific evidence. The selected adapter alone may give its
@@ -28,7 +29,7 @@ defmodule Tightbeam.Harness.FailureEvidence do
     adapter_retry? = Map.get(provider, :adapter_retry?, false)
     detail = evidence_text(reason)
 
-    %{
+    assessment = %{
       class: class,
       detail: detail,
       observed_at: context.observed_at,
@@ -38,6 +39,10 @@ defmodule Tightbeam.Harness.FailureEvidence do
       scope: failure_scope(context, class, authoritative?, detail, reason),
       replay_class: replay_class(context, class, adapter_retry?, reason, original)
     }
+
+    if Map.get(provider, :account_quota?, false),
+      do: Map.put(assessment, :account_quota?, true),
+      else: assessment
   end
 
   defp replay_class(%{origin: :compactor}, _, _, _, _), do: nil
@@ -356,7 +361,14 @@ defmodule Tightbeam.Harness.FailureEvidence do
     try do
       JSON.encode!(evidence)
     rescue
-      _ -> inspect(evidence, limit: 50, printable_limit: 4_000)
+      error ->
+        unless match?(%Protocol.UndefinedError{protocol: JSON.Encoder}, error) do
+          Logger.warning(
+            "Harness failure evidence JSON encoding failed: #{ErrorDiagnostic.log_summary(:error, error)}"
+          )
+        end
+
+        inspect(evidence, limit: 50, printable_limit: 4_000)
     end
   end
 

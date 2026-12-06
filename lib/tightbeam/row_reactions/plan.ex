@@ -1,7 +1,8 @@
 defmodule Tightbeam.RowReactions.Plan do
   @moduledoc false
-  alias Tightbeam.{FeatureFlags, SubtreeScope}
+  alias Tightbeam.{ErrorDiagnostic, FeatureFlags, SubtreeScope}
   alias Tightbeam.RowReactions.Expression
+  require Logger
 
   @subtree_facts "scope_subtree"
 
@@ -100,7 +101,7 @@ defmodule Tightbeam.RowReactions.Plan do
       fields!(effect, ~w(slot kind when value), ~w(withdraw))
       text!(effect["slot"])
 
-      unless effect["kind"] in ["notice", "cancel_notice"],
+      unless effect["kind"] in ["notice", "cancel_notice", "assign"],
         do: raise(ArgumentError, "unsupported reaction effect")
 
       Enum.each(~w(when value withdraw), fn key ->
@@ -154,7 +155,7 @@ defmodule Tightbeam.RowReactions.Plan do
 
   # A nonmatching rail still supplies its typed withdrawal parameters. They
   # cannot admit work; they describe how an already pending output is canceled.
-  def evaluate(rails, event, facts) do
+  def evaluate(rails, event, facts, audience_overrides \\ %{}) do
     plans =
       for rail <- rails,
           rail.mode == :event,
@@ -184,8 +185,20 @@ defmodule Tightbeam.RowReactions.Plan do
     plans =
       Enum.map(plans, fn plan ->
         if plan.selected do
-          value = Expression.evaluate(plan.value, plan.context)
-          scoped? = scope_matches?(plan.rail, event, facts, value)
+          value =
+            plan.value
+            |> Expression.evaluate(plan.context)
+            |> coverage_notice(plan, event, facts)
+
+          audience_value =
+            case Map.fetch(audience_overrides, plan.identity) do
+              # Audience selection reads only the effect's recipient. Keep the
+              # frozen one even if a conditional expression now yields a scalar.
+              {:ok, recipient} -> %{"session_key" => recipient}
+              _ -> value
+            end
+
+          scoped? = scope_matches?(plan.rail, event, facts, audience_value)
 
           plan
           |> Map.put(:selected, scoped?)
@@ -203,6 +216,11 @@ defmodule Tightbeam.RowReactions.Plan do
     unique!(Enum.map(plans, & &1.identity))
 
     Enum.map(plans, fn plan ->
+      plan =
+        if plan.kind == "assign",
+          do: Map.put(plan, :scope_role, Map.get(plan.rail, :scope_role)),
+          else: plan
+
       plan |> Map.delete(:context) |> Map.delete(:rail)
     end)
   end
@@ -300,7 +318,13 @@ defmodule Tightbeam.RowReactions.Plan do
   defp scope_matches?(rail, event, facts, value) do
     who_matches?(rail, event, facts, value) and where_matches?(rail, facts)
   rescue
-    _ -> false
+    error ->
+      Logger.warning(
+        "reaction #{ErrorDiagnostic.redact_text(rail.name)} scope evaluation failed: " <>
+          ErrorDiagnostic.safe_log_summary(error)
+      )
+
+      false
   end
 
   defp who_matches?(%{policy_context: "organization"}, _event, _facts, _value), do: true
@@ -401,12 +425,31 @@ defmodule Tightbeam.RowReactions.Plan do
   # rail revision. The durable source remains wait_ended; only these two notice
   # families reuse their existing initial-bracket expressions for resumption.
   defp context(rail, event, facts) do
-    evaluated_event = item_wait_resume_event(rail, event, facts)
+    evaluated_event =
+      rail |> coverage_notice_event(event) |> then(&item_wait_resume_event(rail, &1, facts))
 
     Enum.reduce(rail.bindings, base_context(rail, evaluated_event, facts), fn binding, context ->
-      Map.put(context, binding["name"], Expression.evaluate(binding["value"], context))
+      value = Expression.evaluate(binding["value"], context)
+      value = slate_attempt_binding(rail, binding["name"], value, facts)
+      Map.put(context, binding["name"], value)
     end)
   end
+
+  # A transport retry retains the same elected notice identity. Older served
+  # rails compare the saved pointer with their wake_id binding; resolve that
+  # binding to the current attempt without changing recorded source facts.
+  defp slate_attempt_binding(%{family: "r05-work-item"}, "wake_id", value, facts) do
+    Enum.find_value(Map.get(facts, "reaction_actions", []), value, fn action ->
+      result = action["result"] || %{}
+
+      if action["family"] == "r05-work-item" and action["slot"] == "notice" and
+           result["intent_wake_id"] == value and is_binary(result["wake_id"]) and
+           result["wake_id"] == get_in(facts, ["work_item", "slateWakeId"]),
+         do: result["wake_id"]
+    end)
+  end
+
+  defp slate_attempt_binding(_rail, _name, value, _facts), do: value
 
   defp item_wait_resume_event(
          rail,
@@ -460,6 +503,96 @@ defmodule Tightbeam.RowReactions.Plan do
   end
 
   defp base_context(_rail, event, facts), do: %{"event" => event, "facts" => facts}
+
+  # Installed r05 rules already understand the initial last-close bracket. Use
+  # that bracket for owner changes too, while retaining the real durable event.
+  defp coverage_notice_event(
+         %{family: "r05-work-item"},
+         %{"kind" => "work_item_observation", "operation" => "coverage_changed"} = event
+       ),
+       do: Map.put(event, "operation", "assignment_closed")
+
+  defp coverage_notice_event(_rail, event), do: event
+
+  # Adoption supplies a synthetic last-close event for an already written wake.
+  # Keep its wording while allowing normal recipient reconciliation.
+  defp coverage_notice(
+         value,
+         %{kind: "notice", family: "r05-work-item"},
+         _event,
+         %{"legacy_slate_prompt" => prompt, "coverage_recipient" => recipient}
+       )
+       when is_binary(prompt),
+       do: Map.merge(value, %{"prompt" => prompt, "session_key" => recipient})
+
+  # Ordinary coverage still owns fallback and custody changes. Preserve an
+  # explicitly elected escalation only for the same current owner episode.
+  defp coverage_notice(
+         %{"session_key" => recipient} = value,
+         %{kind: "notice", family: "r05-work-item"},
+         %{
+           "kind" => "work_item_observation",
+           "operation" => "owner_turn_completed",
+           "sourceAfter" => %{"followThrough" => %{"ownerSessionKey" => owner, "misses" => misses}}
+         },
+         %{
+           "work_item_followthrough_enabled" => true,
+           "work_item" => %{"deliveryOwnerSessionKey" => owner},
+           "work_item_supervision" => %{"status" => "available", "recipient" => recipient}
+         }
+       )
+       when is_integer(misses) and misses >= 2,
+       do: value
+
+  defp coverage_notice(
+         value,
+         %{kind: "notice", family: "r05-work-item"},
+         %{"kind" => "work_item_observation"} = event,
+         %{"work_item" => item, "coverage_recipient" => recipient}
+       ) do
+    value = Map.put(value, "session_key", recipient)
+
+    if event["operation"] in ["assignment_closed", "coverage_changed"] do
+      details = coverage_notice_details(event)
+
+      Map.put(
+        value,
+        "prompt",
+        "Work item #{item["id"]} (#{item["title"]}) is open with no open assignment. " <>
+          details <>
+          "Open a card, record a wait, close, icebox, or fail the item."
+      )
+    else
+      value
+    end
+  end
+
+  defp coverage_notice(value, _plan, _event, _facts), do: value
+
+  defp coverage_notice_details(
+         %{"sourceAfter" => %{"id" => id, "outcome" => outcome} = card} = event
+       ) do
+    actor =
+      Enum.find_value(~w(Session User Process), fn kind ->
+        if id = card["closedBy" <> kind], do: "#{String.downcase(kind)}:#{id}"
+      end)
+
+    by =
+      case event["principal"] do
+        %{"kind" => kind, "id" => principal} -> "#{kind}:#{principal}"
+        _ -> "an unrecorded principal"
+      end
+
+    "Assignment #{id} was #{outcome} by #{actor || by}. "
+  end
+
+  defp coverage_notice_details(%{"principal" => %{"kind" => kind, "id" => id}}),
+    do: "Delivery ownership changed through #{kind}:#{id}. "
+
+  defp coverage_notice_details(%{"coverage" => %{"actor" => actor}}),
+    do: "The delivery owner was retired by #{actor}. "
+
+  defp coverage_notice_details(_event), do: "Delivery ownership changed. "
 
   defp text!(value) when is_binary(value) and value != "", do: value
   defp text!(_), do: raise(ArgumentError, "reaction name must be nonempty text")

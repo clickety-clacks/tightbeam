@@ -30,6 +30,17 @@ defmodule Tightbeam.Firehose.PublisherTest do
   alias Tightbeam.NoticeBatcher
   alias Tightbeam.Firehose.{Hub, Publisher}
 
+  # A database stand-in whose every call exits with the reason it was given.
+  defmodule ExitingDB do
+    use GenServer
+    def start_link({name, reason}), do: GenServer.start_link(__MODULE__, reason, name: name)
+    @impl true
+    def init(reason), do: {:ok, reason}
+    @impl true
+    def handle_call(_request, _from, :raise), do: raise("callback failed secret-marker")
+    def handle_call(_request, _from, reason), do: {:stop, reason, reason}
+  end
+
   defmodule LaneStub do
     use GenServer
 
@@ -43,7 +54,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
   setup do
     start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(Hub, self(), %{mode: :all, user_id: "flynn", is_admin: true})
+    :ok = Hub.register(Hub, self(), %{mode: :all, user_id: "carla", is_admin: true})
     :ok
   end
 
@@ -51,10 +62,10 @@ defmodule Tightbeam.Firehose.PublisherTest do
     db = :firehose_gateway_winning_fire_db
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
-    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn',1,1)")
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla',1,1)")
     register_testhost(db)
-    target = Org.personal_session_key("flynn")
+    target = Org.personal_session_key("carla")
 
     start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneStub, name: Tightbeam.LaneManager})
@@ -63,7 +74,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
              Ledger.enqueue(db, %{
                session_key: target,
                message_id: "firehose-busy-boundary",
-               origin: "user:flynn",
+               origin: "user:carla",
                prompt: "hold recipient busy"
              })
 
@@ -178,8 +189,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     db = :firehose_work_item_create_db
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
-    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn', 1, 1)")
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
     register_testhost(db)
     assert observed_state_classes() == ["session.spawned"]
 
@@ -188,8 +199,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     call = %{
       verb: "work-item-create",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{title: "Route this", idempotency_key: "firehose-create"}
     }
@@ -213,7 +224,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
              userIds: []
            }
 
-    principal = %{kind: "user", id: "flynn", is_admin: true}
+    principal = %{kind: "user", id: "carla", is_admin: true}
 
     for kind <- ["work-item", "session"], ended <- ["true", "false"] do
       id = if kind == "work-item", do: item.id, else: Wakes.get(db, wake_id).session_key
@@ -245,8 +256,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     lane = :firehose_post_effect_lane
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
-    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn', 1, 1)")
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
     register_testhost(db)
     assert observed_state_classes() == ["session.spawned"]
     start_supervised!({ConnRegistry, name: registry})
@@ -255,8 +266,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     Org.create(db, %{
       session_key: "post-target",
       display_name: "Post target",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -269,12 +280,12 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert :appended =
              Gateway.deliver_prompt(
                "post-target",
-               "user:flynn",
+               "user:carla",
                "exact A1 post reproduction",
                db: db,
                conn_registry: registry,
                lane_manager: lane,
-               sender: "user:flynn",
+               sender: "user:carla",
                device_id: "device-1",
                client_message_id: "client-message-1",
                authenticated_device_message: true
@@ -288,7 +299,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert %{
              "class" => "message.created",
              "payload" => %{
-               "content" => "[from user:flynn]\n\nexact A1 post reproduction"
+               "content" => "[from user:carla]\n\nexact A1 post reproduction"
              }
            } = receive_notice()
 
@@ -306,8 +317,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     scheduler = :firehose_per_verb_effect_scheduler
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
-    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn', 1, 1)")
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
     register_testhost(db)
     assert observed_state_classes() == ["session.spawned"]
     start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
@@ -316,8 +327,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     Org.create(db, %{
       session_key: "effect-target",
       display_name: "Effect target",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -328,8 +339,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     Org.create(db, %{
       session_key: "effect-dispatcher",
       display_name: "Effect dispatcher",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -366,8 +377,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     immediate_wake = %{
       verb: "wake",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: "effect-target",
       params: %{prompt: "immediate effect", after_ms: 0, idempotency_key: "effect-immediate"}
     }
@@ -380,15 +391,15 @@ defmodule Tightbeam.Firehose.PublisherTest do
     pending =
       Wakes.schedule(db, %{
         session_key: "effect-target",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "cancel effect",
         due_at: System.system_time(:millisecond) + 60_000
       })
 
     cancel_wake = %{
       verb: "wake",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{cancel_wake_id: pending.wake_id}
     }
@@ -416,7 +427,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
     _condition_wake =
       Wakes.schedule(db, %{
         session_key: "effect-target",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "condition effect",
         due_at: System.system_time(:millisecond) + 60_000,
         condition_kind: "effect-ready",
@@ -425,8 +436,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     condition = %{
       verb: "condition",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{kind: "effect-ready", scope: "matrix", idempotency_key: "effect-fact"}
     }
@@ -448,8 +459,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     dispatch = %{
       verb: "dispatch",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: "effect-target",
       target_role: nil,
       role_fallback: false,
@@ -463,8 +474,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     work_item_create = %{
       verb: "work-item-create",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{title: "Exercise the rumination dispatch effect"}
     }
@@ -705,8 +716,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     blocked_assignment_call = %{
       verb: "assign",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: "effect-target",
       target_role: nil,
       role_fallback: false,
@@ -752,8 +763,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     # revoke the assignment, which withdraws its pending decision wake.
     blocked_revoke = %{
       verb: "revoke-assignment",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{
         assignment_id: blocked_assignment.id,
@@ -763,7 +774,10 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     assert {:ok, %{outcome: "revoked"}} = Dispatch.dispatch(db, handlers, blocked_revoke)
 
-    blocked_close_effects = observed_state_classes()
+    blocked_notices = observed_state_notices()
+    blocked_close_effects = Map.keys(blocked_notices)
+    assert [closed] = blocked_notices["assignment.closed"]
+    refute Map.has_key?(closed["refs"], "workItemId")
 
     assert Enum.sort(blocked_close_effects) ==
              Enum.sort([
@@ -790,6 +804,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert reopened_id == assignment.id
     {holder_notices, reopen_effects} = Map.pop(observed_state_notices(), "message.created", [])
     assert [%{"payload" => reopen_message}] = holder_notices
+    assert [reopened] = reopen_effects["assignment.reopened"]
+    refute Map.has_key?(reopened["refs"], "workItemId")
     assert reopen_message["sessionKey"] == assignment.holderKey
 
     assert reopen_message["content"] ==
@@ -819,12 +835,12 @@ defmodule Tightbeam.Firehose.PublisherTest do
     db = :firehose_raised_handler_db
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
 
     call = %{
       verb: "work-item-create",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{title: "Will raise"}
     }
@@ -846,8 +862,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
   test "an accepted state verb emits its observation and canonical state notice" do
     call = %{
       verb: "work-item-update",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{work_item_id: "wi_1"}
     }
@@ -855,7 +871,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
     result = %{
       id: "wi_1",
       title: "Firehose",
-      owner_user_id: "flynn",
+      owner_user_id: "carla",
       updated_at: 123,
       cli_token: "must-not-leak"
     }
@@ -865,7 +881,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert %{"class" => "verb.accepted", "op" => "observe", "refs" => refs} =
              receive_notice()
 
-    assert refs["origin"] == "user:flynn"
+    assert refs["origin"] == "user:carla"
 
     assert %{
              "class" => "work_item.updated",
@@ -883,7 +899,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
   test "unmapped reads emit only the observational verb notice" do
     assert :ok =
              Publisher.accepted(
-               %{verb: "assignments", origin: "user:flynn", params: %{}},
+               %{verb: "assignments", origin: "user:carla", params: %{}},
                %{assignments: []}
              )
 
@@ -896,7 +912,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
              Publisher.committed(
                "message.created",
                message_fixture("s_1", 9, "agent:one", "hello"),
-               %{"ownerUserId" => "flynn", "sessionKey" => "agent:one"}
+               %{"ownerUserId" => "carla", "sessionKey" => "agent:one"}
              )
 
     assert %{
@@ -912,9 +928,9 @@ defmodule Tightbeam.Firehose.PublisherTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     :ok =
-      Hub.register(Hub, self(), %{mode: :subscribed, db: db, user_id: "flynn", is_admin: false})
+      Hub.register(Hub, self(), %{mode: :subscribed, db: db, user_id: "carla", is_admin: false})
 
-    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn', 1, 1)")
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
     register_testhost(db)
 
     session_key = "firehose-substrate-target"
@@ -922,8 +938,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     Org.create(db, %{
       session_key: session_key,
       display_name: "Substrate target",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -966,9 +982,9 @@ defmodule Tightbeam.Firehose.PublisherTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     :ok =
-      Hub.register(Hub, self(), %{mode: :subscribed, db: db, user_id: "flynn", is_admin: false})
+      Hub.register(Hub, self(), %{mode: :subscribed, db: db, user_id: "carla", is_admin: false})
 
-    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn', 1, 1)")
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
     register_testhost(db)
 
     session_key = "firehose-session-restart-target"
@@ -976,8 +992,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     Org.create(db, %{
       session_key: session_key,
       display_name: "Session restart target",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -1008,7 +1024,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert notice["class"] == "transition.recorded"
     assert notice["refs"]["messageId"] == marker.id
     assert notice["refs"]["sessionKey"] == session_key
-    assert notice["refs"]["ownerUserId"] == "flynn"
+    assert notice["refs"]["ownerUserId"] == "carla"
 
     canonical =
       db
@@ -1035,7 +1051,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
     db = :firehose_message_ref_equality_db
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
 
     assert {:appended, message} =
              Tightbeam.Projection.append(db, %{
@@ -1043,7 +1059,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
                role: "user",
                content: "hello",
                timestamp: 9,
-               sender: "user:flynn",
+               sender: "user:carla",
                attachments: []
              })
 
@@ -1053,13 +1069,13 @@ defmodule Tightbeam.Firehose.PublisherTest do
                  txn,
                  message.session_key,
                  %{message | content: "untrusted supplied content"},
-                 "flynn"
+                 "carla"
                )
              end)
 
     notice = receive_notice()
     assert notice["class"] == "message.created"
-    assert notice["refs"]["ownerUserId"] == "flynn"
+    assert notice["refs"]["ownerUserId"] == "carla"
 
     assert {:ok, %{primary_refs: ["messageId", "sessionKey"]}} =
              Tightbeam.Firehose.Registry.fetch("message.created")
@@ -1089,7 +1105,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     assert {:ok, :ok} =
              DB.transaction(db, fn txn ->
-               Publisher.message_in_txn(txn, marker.session_key, marker, "flynn")
+               Publisher.message_in_txn(txn, marker.session_key, marker, "carla")
              end)
 
     marker_notice = receive_notice()
@@ -1126,9 +1142,9 @@ defmodule Tightbeam.Firehose.PublisherTest do
     end
 
     for {user, session_filter, allowed} <- [
-          {"flynn", message.session_key, true},
+          {"carla", message.session_key, true},
           {"other", message.session_key, true},
-          {"flynn", "different-session", false}
+          {"carla", "different-session", false}
         ] do
       :ok = Hub.register(Hub, self(), %{mode: :filtered, db: db, user_id: user, is_admin: false})
 
@@ -1170,25 +1186,25 @@ defmodule Tightbeam.Firehose.PublisherTest do
     start_supervised!({DB, path: ":memory:", name: db})
     start_supervised!(Supervisor.child_spec({LaneStub, name: scheduler}, id: scheduler))
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
-    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn',1,1)")
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla',1,1)")
     register_testhost(db)
-    holder = Org.personal_session_key("flynn")
+    holder = Org.personal_session_key("carla")
     handlers = Gateway.handlers(%{db: db, wake_scheduler: scheduler})
 
     assert {:ok, item} =
              Dispatch.dispatch(db, handlers, %{
                verb: "work-item-create",
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: nil,
                params: %{title: "Preserve recorded FYIs"}
              })
 
     call = %{
       verb: "assign",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: holder,
       target_role: nil,
       role_fallback: false,
@@ -1241,12 +1257,39 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
       assert %{"assignment.closed" => [notice]} = observed_state_notices()
       assert notice["payload"]["id"] == assignment.id
+      assert notice["refs"]["workItemId"] == item.id
       assert notice["payload"]["fyi"] == expected
       assert JSON.decode!(Publisher.encode_wire_notice(notice))["payload"]["fyi"] == expected
 
-      assert StateResources.query_assignment(db, assignment.id, %{principal: {:user, "flynn"}}).fyi ==
+      assert StateResources.query_assignment(db, assignment.id, %{principal: {:user, "carla"}}).fyi ==
                expected
     end
+
+    reopen = %{
+      verb: "reopen-assignment",
+      origin: "agent:" <> holder,
+      principal: {:session, holder},
+      session_key: nil,
+      params: %{assignment_id: plain.id, reason: "more linked work"}
+    }
+
+    assert {:ok, %{state: "open"}} = Dispatch.dispatch(db, handlers, reopen)
+    assert %{"assignment.reopened" => [reopened]} = observed_state_notices()
+    assert reopened["refs"]["assignmentId"] == plain.id
+    assert reopened["refs"]["workItemId"] == item.id
+
+    revoke = %{
+      reopen
+      | verb: "revoke-assignment",
+        origin: "user:carla",
+        principal: {:user, "carla"},
+        params: %{assignment_id: plain.id, reason: "linked work no longer needed"}
+    }
+
+    assert {:ok, %{outcome: "revoked"}} = Dispatch.dispatch(db, handlers, revoke)
+    assert %{"assignment.closed" => [revoked]} = observed_state_notices()
+    assert revoked["refs"]["assignmentId"] == plain.id
+    assert revoked["refs"]["workItemId"] == item.id
 
     _ = drain_notices()
 
@@ -1289,16 +1332,16 @@ defmodule Tightbeam.Firehose.PublisherTest do
     start_supervised!({DB, path: ":memory:", name: db})
     start_supervised!({LaneStub, name: scheduler})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
-    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn', 1, 1)")
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
     register_testhost(db)
     assert observed_state_classes() == ["session.spawned"]
 
     Org.create(db, %{
       session_key: "operator-raiser",
       display_name: "Operator raiser",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -1360,8 +1403,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     rule = %{
       verb: "operator-rule",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       transport_session_key: "operator-raiser",
       session_key: nil,
       params: %{request: request.id, decision: "ship"}
@@ -1419,8 +1462,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     withdraw = %{
       verb: "operator-withdraw",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       transport_session_key: nil,
       session_key: nil,
       params: %{request: withdraw_request.id, reason: "Candidate was superseded"}
@@ -1448,8 +1491,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     db = :firehose_agent_decisions_db
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
-    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn', 1, 1)")
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
     register_testhost(db)
     assert observed_state_classes() == ["session.spawned"]
 
@@ -1457,8 +1500,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
       Org.create(db, %{
         session_key: key,
         display_name: key,
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -1560,16 +1603,16 @@ defmodule Tightbeam.Firehose.PublisherTest do
     db = :firehose_turn_transition_db
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
-    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn', 1, 1)")
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
     register_testhost(db)
     assert observed_state_classes() == ["session.spawned"]
 
     Org.create(db, %{
       session_key: "turn-target",
       display_name: "Turn target",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -1579,40 +1622,338 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     assert observed_state_classes() == ["session.spawned"]
 
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) " <>
+                 "VALUES ('wi_dialog','Dialog','carla','carla',1)"
+             )
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,workItemId) " <>
+                 "VALUES ('asg_dialog','Dialog','turn-target','carla',1,'wi_dialog')"
+             )
+
     assert {:ok, seq} =
              Ledger.enqueue(db, %{
                session_key: "turn-target",
                message_id: "turn-message",
-               origin: "user:flynn",
-               prompt: "run"
+               origin: "user:carla",
+               prompt: "run",
+               assignment_id: "asg_dialog"
              })
 
     assert %{
              "class" => "session.updated",
              "payload" => %{"mechanicalStatus" => "running", "sessionKey" => "turn-target"}
-           } = receive_notice()
+           } = receive_dialog_transition_notice()
 
     assert {:ok, %{seq: ^seq, owner_lease: seq_lease}} =
              Ledger.claim_next(db, "turn-target", "lane:test")
 
     assert %{
              "class" => "turn.started",
-             "refs" => %{"turnSeq" => ^seq},
-             "payload" => %{"status" => "running", "seq" => ^seq}
-           } = receive_notice()
+             "refs" => %{
+               "turnSeq" => ^seq,
+               "assignmentId" => "asg_dialog",
+               "workItemId" => "wi_dialog"
+             },
+             "payload" => %{"status" => "running", "seq" => ^seq, "jobRef" => nil}
+           } = receive_dialog_transition_notice()
 
     assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: seq_lease)
 
     assert %{
              "class" => "turn.ended",
-             "refs" => %{"turnSeq" => ^seq},
-             "payload" => %{"status" => "delivered", "seq" => ^seq}
-           } = receive_notice()
+             "refs" => %{
+               "turnSeq" => ^seq,
+               "assignmentId" => "asg_dialog",
+               "workItemId" => "wi_dialog"
+             },
+             "payload" => %{"status" => "delivered", "seq" => ^seq, "jobRef" => nil}
+           } = ended = receive_dialog_transition_notice()
+
+    assert Hub.matches?(ended, %{"workItemId" => "wi_dialog", "sessionKey" => "turn-target"})
+    refute Hub.matches?(ended, %{"workItemId" => "wi_other"})
+    refute Hub.matches?(ended, %{"sessionKey" => "other-target"})
+
+    assert Tightbeam.Breathing.query(db, "assignment", "asg_dialog").reason == "no_current_path"
 
     assert %{
              "class" => "session.updated",
              "payload" => %{"mechanicalStatus" => "idle", "sessionKey" => "turn-target"}
-           } = receive_notice()
+           } = receive_dialog_transition_notice()
+
+    call = %{
+      verb: "wake",
+      origin: "user:carla",
+      principal: {:user, "carla"},
+      session_key: "turn-target",
+      params: %{assignment_id: "asg_dialog", prompt: "Follow the dialog", after_ms: 60_000}
+    }
+
+    assert {:ok, wake} = Dispatch.dispatch(db, Gateway.handlers(%{db: db}), call)
+    assert %{"class" => "verb.accepted"} = receive_dialog_transition_notice()
+
+    assert %{
+             "class" => "wake.scheduled",
+             "refs" => %{
+               "wakeId" => wake_id,
+               "assignmentId" => "asg_dialog",
+               "workItemId" => "wi_dialog"
+             },
+             "payload" => %{"workItemId" => nil}
+           } = receive_dialog_transition_notice()
+
+    assert wake.wake_id == wake_id
+    assert Wakes.get(db, wake_id).work_item_id == nil
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               DB.Txn.q(txn, "UPDATE wakes SET consumer='fixture' WHERE wakeId=?1", [wake_id])
+               Wakes.consume_internal_in_txn(txn, wake_id)
+             end)
+
+    assert %{
+             "class" => "wake.fired",
+             "refs" => %{
+               "wakeId" => ^wake_id,
+               "assignmentId" => "asg_dialog",
+               "workItemId" => "wi_dialog"
+             },
+             "payload" => %{"workItemId" => nil}
+           } = receive_dialog_transition_notice()
+
+    cancel_wake =
+      Wakes.schedule(db, %{
+        session_key: "turn-target",
+        origin: "user:carla",
+        prompt: "Cancel the dialog follow-up",
+        due_at: System.system_time(:millisecond) + 60_000,
+        assignment_id: "asg_dialog"
+      })
+
+    cancel = %{call | session_key: nil, params: %{cancel_wake_id: cancel_wake.wake_id}}
+    assert {:ok, %{canceled: true}} = Dispatch.dispatch(db, Gateway.handlers(%{db: db}), cancel)
+    canceled_id = cancel_wake.wake_id
+
+    assert %{
+             "class" => "wake.canceled",
+             "refs" => %{
+               "wakeId" => ^canceled_id,
+               "assignmentId" => "asg_dialog",
+               "workItemId" => "wi_dialog"
+             },
+             "payload" => %{"workItemId" => nil}
+           } = receive_dialog_transition_notice()
+
+    assert %{"class" => "verb.accepted"} = receive_dialog_transition_notice()
+  end
+
+  test "breathing invalidations follow committed assignment activity on scoped subscriptions" do
+    db = :firehose_breathing_db
+    start_supervised!({DB, path: ":memory:", name: db})
+    :ok = Tightbeam.Schema.ensure_all(db)
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla',1,1)")
+    register_testhost(db)
+    holder = Org.personal_session_key("carla")
+    handlers = Gateway.handlers(%{db: db})
+
+    create = %{
+      verb: "work-item-create",
+      origin: "user:carla",
+      principal: {:user, "carla"},
+      session_key: nil,
+      target_role: nil,
+      role_fallback: false,
+      params: %{title: "Breathing dialog"}
+    }
+
+    assert {:ok, item} = Dispatch.dispatch(db, handlers, create)
+    other = put_in(create.params.title, "Unrelated item")
+    assert {:ok, other_item} = Dispatch.dispatch(db, handlers, other)
+
+    :ok = Hub.register(Hub, self(), %{mode: :filtered, principal_kind: :user, user_id: "carla"})
+    _ = drain_notices()
+
+    for {id, filters} <- [
+          {"dialog", %{"classes" => ["breathing."], "workItemId" => item.id}},
+          {"other", %{"classes" => ["breathing."], "workItemId" => other_item.id}},
+          {"different-session", %{"classes" => ["breathing."], "sessionKey" => "other-holder"}},
+          {"unscoped", %{"classes" => ["breathing."]}},
+          {"old-dialog", %{"workItemId" => item.id, "classes" => ["assignment."]}},
+          {"other-cards", %{"workItemId" => other_item.id, "classes" => ["assignment."]}}
+        ] do
+      :ok = Hub.subscribe(Hub, self(), id, filters)
+    end
+
+    assert {:ok, assignment} =
+             Dispatch.dispatch(db, handlers, %{
+               create
+               | verb: "assign",
+                 session_key: holder,
+                 params: %{subject: "Join dialog", effect_kind: "evidence", work_item_id: item.id}
+             })
+
+    refs = %{"assignmentId" => assignment.id, "workItemId" => item.id, "sessionKey" => holder}
+
+    assert_receive {:firehose_notice,
+                    %{"subscriptionId" => "old-dialog", "class" => "assignment.opened"}}
+
+    assert_breathing_notice(refs)
+
+    attrs = %{
+      session_key: holder,
+      message_id: "breathing-queued",
+      origin: "user:carla",
+      prompt: "Queue without a wake",
+      assignment_id: assignment.id,
+      job_ref: other_item.id
+    }
+
+    assert {:error, %RuntimeError{message: "roll back queue"}} =
+             DB.transaction(db, fn txn ->
+               assert {:ok, _} = Ledger.enqueue_in_txn(txn, attrs)
+               raise "roll back queue"
+             end)
+
+    refute_receive {:firehose_notice, %{"class" => "breathing.changed"}}
+
+    assert {:ok, seq} = Ledger.enqueue(db, attrs)
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "queued_turn"
+
+    assert {:ok, %{seq: ^seq, owner_lease: lease}} = Ledger.claim_next(db, holder, "lane:test")
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "running_turn"
+
+    assert :ok = Ledger.finish(db, seq, "delivered", nil, owner_lease: lease)
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "no_current_path"
+
+    wake =
+      Wakes.schedule(db, %{
+        session_key: holder,
+        origin: "user:carla",
+        prompt: "Pending linked wait",
+        due_at: System.system_time(:millisecond) + 60_000,
+        assignment_id: assignment.id
+      })
+
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "pending_wake"
+
+    cancel = %{create | verb: "wake", params: %{cancel_wake_id: wake.wake_id}}
+    assert {:ok, %{canceled: true}} = Dispatch.dispatch(db, handlers, cancel)
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "no_current_path"
+
+    internal_wake =
+      Wakes.schedule(db, %{
+        session_key: holder,
+        origin: "process:tightbeam",
+        prompt: "Consume a linked wait",
+        consumer: "fixture",
+        due_at: System.system_time(:millisecond) + 60_000,
+        assignment_id: assignment.id,
+        work_item_id: other_item.id
+      })
+
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "pending_wake"
+
+    assert {:ok, :ok} =
+             DB.transaction(db, &Wakes.consume_internal_in_txn(&1, internal_wake.wake_id))
+
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "no_current_path"
+
+    assert {:ok, {:ok, %{state: "pending"}}} =
+             DB.transaction(db, fn txn ->
+               DB.Txn.q(txn, "UPDATE wakes SET consumer='prompt' WHERE wakeId=?1", [
+                 internal_wake.wake_id
+               ])
+
+               Wakes.prepare_prompt_source_for_batch_in_txn(
+                 txn,
+                 internal_wake.wake_id,
+                 holder,
+                 internal_wake.prompt
+               )
+             end)
+
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "pending_wake"
+
+    assert {:ok, :ok} =
+             DB.transaction(db, fn txn ->
+               DB.Txn.q(txn, "UPDATE wakes SET consumer='fixture' WHERE wakeId=?1", [
+                 internal_wake.wake_id
+               ])
+
+               Wakes.consume_internal_in_txn(txn, internal_wake.wake_id)
+             end)
+
+    assert_breathing_notice(refs)
+
+    interrupt = fn txn ->
+      Tightbeam.Assignments.interrupt_for_retire_in_txn(txn, holder, "carla", "user:carla")
+    end
+
+    assert {:error, %RuntimeError{message: "roll back closure"}} =
+             DB.transaction(db, fn txn ->
+               assert [_] = interrupt.(txn)
+               raise "roll back closure"
+             end)
+
+    refute_receive {:firehose_notice, %{"class" => "assignment.changed"}}
+
+    assert {:ok, [%{assignment_id: closed_id}]} = DB.transaction(db, interrupt)
+    assert closed_id == assignment.id
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "assignment.changed",
+                      "subscriptionId" => "old-dialog",
+                      "op" => "observe",
+                      "refs" => ^refs,
+                      "payload" => invalidation
+                    } = notice}
+
+    assert invalidation == %{}
+    refute Map.has_key?(notice, "resource")
+    refute_receive {:firehose_notice, %{"class" => "assignment.changed"}}
+    refute_receive {:firehose_notice, %{"class" => "assignment.closed"}}
+    assert_breathing_notice(refs)
+
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason ==
+             "assignment_closed"
+
+    reopen = %{
+      create
+      | verb: "reopen-assignment",
+        params: %{assignment_id: assignment.id, reason: "Resume dialog activity"}
+    }
+
+    assert {:ok, %{state: "open"}} = Dispatch.dispatch(db, handlers, reopen)
+    assert_breathing_notice(refs)
+    assert Tightbeam.Breathing.query(db, "assignment", assignment.id).reason == "no_current_path"
+    refute_receive {:firehose_notice, %{"class" => "breathing.changed"}}
+  end
+
+  defp assert_breathing_notice(refs) do
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "breathing.changed",
+                      "subscriptionId" => "dialog",
+                      "op" => "observe",
+                      "payload" => payload,
+                      "refs" => ^refs
+                    }}
+
+    assert payload == %{}
   end
 
   test "concurrent transaction handoffs reach the firehose in database commit order" do
@@ -1697,17 +2038,17 @@ defmodule Tightbeam.Firehose.PublisherTest do
     db = :firehose_role_delete_db
     start_supervised!({Tightbeam.DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
 
     {:ok, _} =
-      Tightbeam.DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn', 1, 1)")
+      Tightbeam.DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
 
-    %{name: "worker"} = Tightbeam.Roles.create!(db, "worker", "flynn", nil)
+    %{name: "worker"} = Tightbeam.Roles.create!(db, "worker", "carla", nil)
 
     call = %{
       verb: "role-rm",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       params: %{name: "worker"}
     }
 
@@ -1734,15 +2075,15 @@ defmodule Tightbeam.Firehose.PublisherTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     {:ok, _} =
-      Tightbeam.DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn', 1, 1)")
+      Tightbeam.DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla', 1, 1)")
 
-    role = Tightbeam.Roles.create!(db, "worker", "flynn", nil)
+    role = Tightbeam.Roles.create!(db, "worker", "carla", nil)
     _earlier = drain_notices()
 
     call = %{
       verb: "role-create",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       params: %{name: "worker"}
     }
 
@@ -1776,15 +2117,61 @@ defmodule Tightbeam.Firehose.PublisherTest do
   test "a failed canonical read still publishes the verb observation" do
     call = %{
       verb: "role-create",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       params: %{name: "worker"}
     }
 
-    assert :ok = Publisher.accepted(:firehose_absent_db, call, %{name: "worker"})
-    assert %{"class" => "verb.accepted", "refs" => %{"origin" => "user:flynn"}} = receive_notice()
+    {result, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        Publisher.accepted(:firehose_absent_db, call, %{name: "worker"})
+      end)
+
+    assert result == :ok
+
+    # The exit's OTP cause is kept; the call it interrupted, with its
+    # arguments, is not.
+    assert log =~ ~s(firehose state notice not built verb="role-create" failure=exit:noproc)
+    refute log =~ "firehose_absent_db"
+
+    assert %{"class" => "verb.accepted", "refs" => %{"origin" => "user:carla"}} = receive_notice()
     refute_receive {:firehose_notice, _notice}
     assert Process.alive?(GenServer.whereis(Hub))
+  end
+
+  test "a canonical read exit names only a standard OTP cause" do
+    call = %{
+      verb: "role-create",
+      origin: "user:carla",
+      principal: {:user, "carla"},
+      params: %{name: "worker"}
+    }
+
+    forged = %{__struct__: :secret_marker_module, __exception__: true, message: "forged"}
+
+    for {reason, cause} <- [
+          {:secret_marker_reason, "other"},
+          {:killed, "killed"},
+          {:raise, "RuntimeError"},
+          {forged, "other"}
+        ] do
+      name = :"firehose_exiting_db_#{System.unique_integer([:positive])}"
+      start_supervised!({ExitingDB, {name, reason}}, id: name, restart: :temporary)
+
+      {result, log} =
+        ExUnit.CaptureLog.with_log(fn -> Publisher.accepted(name, call, %{name: "worker"}) end)
+
+      assert result == :ok
+      # Only this module's warning is checked; OTP's own crash report for the
+      # stand-in process names its stop reason.
+      [warning] = Regex.run(~r/firehose state notice not built[^\n]*/, log)
+
+      assert warning ==
+               ~s(firehose state notice not built verb="role-create" failure=exit:#{cause})
+
+      assert %{"class" => "verb.accepted"} = receive_notice()
+      refute_receive {:firehose_notice, _notice}
+    end
   end
 
   test "a rail denial emits both observational classes" do
@@ -1885,8 +2272,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
     db = :rest_b2_dispatch_db
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
-    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: true})
-    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn',1,1)")
+    :ok = Hub.register(Hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: true})
+    {:ok, _} = DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla',1,1)")
     register_testhost(db)
     assert observed_state_classes() == ["session.spawned"]
     handlers = Gateway.handlers(%{db: db})
@@ -1894,8 +2281,8 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
     call = %{
       verb: "work-item-create",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{title: "B2 notice", priority: 2}
     }
@@ -2071,7 +2458,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
 
       assert notice["refs"]["messageId"] == message_id
       assert notice["refs"]["sessionKey"] == row.session_key
-      assert notice["refs"]["ownerUserId"] == "flynn"
+      assert notice["refs"]["ownerUserId"] == "carla"
       assert notice["payload"] == canonical
       assert JSON.decode!(Publisher.encode_wire_notice(notice))["payload"] == canonical
 
@@ -2091,7 +2478,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
   end
 
   defp assert_batched_attest_message!(db, row, expected_assignment_ids) do
-    assert row.session_key == Org.personal_session_key("flynn")
+    assert row.session_key == Org.personal_session_key("carla")
     assert row.role == "user"
     assert row.message_type == "substrate"
     assert row.sender == "process:tightbeam"
@@ -2204,13 +2591,13 @@ defmodule Tightbeam.Firehose.PublisherTest do
     })
 
     Org.create(db, %{
-      session_key: Org.personal_session_key("flynn"),
+      session_key: Org.personal_session_key("carla"),
       display_name: "Main",
       kind: "main",
       is_built_in: true,
       adopted: true,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -2255,6 +2642,17 @@ defmodule Tightbeam.Firehose.PublisherTest do
                "SELECT requesterKind,requesterId,reasonKind,causalSourceKind,causalSourceId,outcomeKind,dispositionKind,dispositionId FROM wake_cancellations WHERE wakeId=?1",
                [wake_id]
              )
+  end
+
+  defp receive_dialog_transition_notice do
+    # Main's row reactions may publish item snapshots between these transitions.
+    case receive_notice() do
+      %{"class" => "work_item.updated", "refs" => %{"workItemId" => "wi_dialog"}} ->
+        receive_dialog_transition_notice()
+
+      notice ->
+        notice
+    end
   end
 
   defp receive_notice do

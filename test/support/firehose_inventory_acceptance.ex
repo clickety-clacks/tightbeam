@@ -18,6 +18,8 @@ defmodule Tightbeam.FirehoseInventoryAcceptance do
 
   alias Tightbeam.Firehose.{Hub, Rebuild, Registry}
   alias Tightbeam.FirehoseAcceptanceFixture, as: Fixture
+  alias Tightbeam.Capacity.{Collector, Store}
+  alias Tightbeam.ProviderAccounts
   @a4_replay_seed {7_913, 10_007, 65_537}
   @a4_r8b_classes Registry.invalidation_rows() |> Map.keys() |> Enum.sort()
   @a4_delete_classes ~w(role.created role.removed)
@@ -801,6 +803,36 @@ defmodule Tightbeam.FirehoseInventoryAcceptance do
 
   defp a4_r8b_notices(fixture, main, assignment, work_item_id, scheduler, call) do
     capture_classes(fixture, %{}, @a4_r8b_classes, fn ->
+      :ok = ProviderAccounts.ensure_schema(fixture.db)
+      :ok = Store.ensure_schema(fixture.db)
+      now = System.system_time(:millisecond)
+      host = Placement.local_host_name()
+
+      assert {:ok, :ok} =
+               ProviderAccounts.record_existing_shared(
+                 fixture.db,
+                 host,
+                 "openai",
+                 "codex",
+                 "subscription",
+                 "signed_in",
+                 "ok",
+                 now
+               )
+
+      account =
+        ProviderAccounts.get(fixture.db, ProviderAccounts.shared_id(fixture.db, "codex", host))
+
+      assert {:ok, _, _} =
+               Collector.record(
+                 fixture.db,
+                 account,
+                 {:error, %{code: "UPSTREAM_TIMEOUT"}},
+                 now,
+                 now,
+                 hub: fixture.hub
+               )
+
       created =
         Toplines.create(
           fixture.db,

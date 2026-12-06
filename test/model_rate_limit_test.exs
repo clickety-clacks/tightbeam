@@ -1,7 +1,7 @@
 defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{ConditionFacts, DB, HarnessHealth, HarnessProcess, Ledger, Model, Org}
+  alias Tightbeam.{ConditionFacts, DB, HarnessHealth, HarnessProcess, Ledger, Model, Org, ProviderAccounts}
   alias Tightbeam.Harness.FailureEvidence
   alias Tightbeam.HarnessHealth.ModelRateLimit
 
@@ -26,7 +26,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = Tightbeam.Schema.ensure_all(db)
 
-    main = Org.personal_session_key("flynn")
+    main = Org.personal_session_key("carla")
     session(db, main, "codex", "gpt-5", "main")
 
     sessions =
@@ -112,6 +112,73 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
     assert [["rate-limit-dead"]] = open_incidents(ctx.db)
     assert HarnessProcess.parked?(ctx.db, @adapter_key)
     assert ModelRateLimit.held(ctx.db, "claude", "testhost") == []
+  end
+
+  test "the serving account scopes held intents and only a later success on that account releases its model",
+       %{db: db, sessions: sessions} do
+    :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: true)
+    first = account(db, "First")
+    second = account(db, "Second")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
+    :ok = Org.put_setting(db, Tightbeam.AccountSelectionReads.setting_key("claude"), "on")
+
+    {_seq, late} = claim!(db, sessions.fable_2, true)
+    assert late.account_id == first
+    failed = fail_turn!(db, sessions.fable_1, @model_429, true)
+    %{observed_at: observed} = ModelRateLimit.for_turn(db, failed)
+
+    assert %{"accountId" => ^first, "revision" => 1} =
+             ProviderAccounts.serving(db, "claude", "testhost")
+
+    assert open_incidents(db) == []
+    refute HarnessProcess.parked?(db, @adapter_key)
+
+    finish_success!(db, sessions.fable_2, late, observed - 1)
+    assert %{released_at: nil} = ModelRateLimit.for_turn(db, failed)
+    assert queued(db, sessions.fable_1) == 0
+
+    assert {:ok, {:ok, 2}} = ProviderAccounts.use_account(db, second, 1)
+    succeed_turn!(db, sessions.fable_2, true)
+    assert %{released_at: nil} = ModelRateLimit.for_turn(db, failed)
+    assert queued(db, sessions.fable_1) == 1
+
+    assert {:ok, {:ok, 3}} = ProviderAccounts.use_account(db, first, 2)
+    {seq, current} = claim!(db, sessions.fable_2, true)
+    finish_success!(db, sessions.fable_2, current, observed + 1)
+    assert %{release_turn_seq: ^seq} = ModelRateLimit.for_turn(db, failed)
+  end
+
+  test "compactor model evidence belongs to the captured account even when serving has changed",
+       %{db: db} do
+    :ok = Tightbeam.Schema.ensure_all(db, provider_accounts_enabled: true)
+    first = account(db, "First")
+    second = account(db, "Second")
+    assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, second, 0)
+    model = "claude-haiku-5-5"
+    reason = put_in(@model_429["message"], "Rate limit for #{model}")
+    now = System.system_time(:millisecond)
+
+    assert %{model_rate_limit: %{status: "recorded"}} =
+             HarnessHealth.observe_compactor_failure(db, %{
+               context_id: "fixture-compaction",
+               harness: "claude",
+               host: "testhost",
+               model: model,
+               account_id: first,
+               reason: reason,
+               observed_at: now
+             })
+
+    assert Tightbeam.ModelLimitReads.account_held?(db, "claude", "testhost", model, first)
+    refute Tightbeam.ModelLimitReads.account_held?(db, "claude", "testhost", model, second)
+
+    assert %{model: ^model} =
+             HarnessHealth.compactor_observation(db, "claude", "testhost", now, first)
+
+    assert HarnessHealth.compactor_observation(db, "claude", "testhost", now, second) == nil
+
+    assert %{"accountId" => ^second, "revision" => 1} =
+             ProviderAccounts.serving(db, "claude", "testhost")
   end
 
   test "explicit quotas on different models leave a third model running", ctx do
@@ -250,6 +317,7 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
   test "the source-identity migration preserves existing turn records", ctx do
     :ok =
       DB.execute(ctx.db, """
+      DROP TABLE IF EXISTS harness_model_rate_limit_accounts;
       DROP INDEX harness_model_rate_limits_held;
       DROP TABLE harness_model_rate_limits;
       CREATE TABLE harness_model_rate_limits (
@@ -300,8 +368,8 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
     rows
   end
 
-  defp fail_turn!(db, key, reason) do
-    {seq, turn} = claim!(db, key)
+  defp fail_turn!(db, key, reason, accounts? \\ false) do
+    {seq, turn} = claim!(db, key, accounts?)
     session = Org.get(db, key)
 
     {:ok, callback} =
@@ -310,27 +378,41 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
                  owner_lease: turn.owner_lease
                )
 
-        HarnessHealth.observe_turn_failure_in_txn(txn, session, turn, :prompt, reason)
+        HarnessHealth.observe_turn_failure_in_txn(txn, session, turn, :prompt, reason,
+          provider_accounts_enabled: accounts?
+        )
       end)
 
     if is_function(callback, 0), do: callback.()
     seq
   end
 
-  defp succeed_turn!(db, key) do
-    {seq, turn} = claim!(db, key)
+  defp succeed_turn!(db, key, accounts? \\ false) do
+    {seq, turn} = claim!(db, key, accounts?)
+    finish_success!(db, key, turn, nil)
+    seq
+  end
+
+  defp finish_success!(db, key, turn, started_at) do
     session = Org.get(db, key)
 
     {:ok, _} =
       DB.transaction(db, fn txn ->
-        assert Ledger.finish_in_txn(txn, seq, "delivered", nil, owner_lease: turn.owner_lease)
-        HarnessHealth.resolve_normal_turn_in_txn(txn, session, turn)
-      end)
+        if started_at do
+          DB.Txn.q(txn, "UPDATE turns SET startedAt=?2 WHERE seq=?1", [turn.seq, started_at])
+        end
 
-    seq
+        assert Ledger.finish_in_txn(txn, turn.seq, "delivered", nil,
+                 owner_lease: turn.owner_lease
+               )
+
+        HarnessHealth.resolve_normal_turn_in_txn(txn, session, turn,
+          provider_accounts_enabled: is_binary(turn[:account_id])
+        )
+      end)
   end
 
-  defp claim!(db, key) do
+  defp claim!(db, key, accounts? \\ false) do
     {:ok, seq} =
       Ledger.enqueue(db, %{
         session_key: key,
@@ -339,9 +421,17 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
         prompt: "work"
       })
 
-    {:ok, turn} = Ledger.claim_next(db, key, "model-limit-test")
+    {:ok, turn} = Ledger.claim_next(db, key, "model-limit-test", accounts?)
     assert turn.seq == seq
     {seq, Map.put(turn, :session_key, key)}
+  end
+
+  defp account(db, label) do
+    {:ok, %{"id" => id}} =
+      ProviderAccounts.onboarding_target(db, "testhost", "anthropic", "claude", "new", label)
+
+    {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, %{"identityReason" => "not_checked"})
+    id
   end
 
   defp session(db, key, harness, model, kind \\ "custom") do
@@ -349,8 +439,8 @@ defmodule Tightbeam.HarnessHealth.ModelRateLimitTest do
       session_key: key,
       display_name: key,
       kind: kind,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: harness,

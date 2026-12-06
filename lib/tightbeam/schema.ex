@@ -1,9 +1,10 @@
 defmodule Tightbeam.Schema do
   @moduledoc "The single production-owned schema bootstrap for a Tightbeam database."
 
-  alias Tightbeam.DB
+  alias Tightbeam.{DB, NoticeTransition}
   alias Tightbeam.DB.Txn
   require Logger
+  require Tightbeam.Schema.Restoration
 
   @work_item_body_objects [
     %{
@@ -2685,72 +2686,102 @@ defmodule Tightbeam.Schema do
     |> Map.fetch!(:sql)
   end
 
-  # This inventory describes the existing selector. Boot still selects and
-  # executes its own migrations.
+  # Legacy boot still executes its own migrations. Each admission rank is
+  # declared on one of the edges that owns that endpoint. A nil rank means
+  # the same endpoint's rank is already declared on another edge.
+  @legacy_upgrade_edges [
+    {:model_identity, @model_identity_shape, @terminal_decision_liveness_shape, {47, nil}},
+    {:operator_decision, @operator_decision_shape, @terminal_decision_liveness_shape, {46, nil}},
+    {:notice_batching, @terminal_decision_shape, @effort_request_exit_previous_shape, {44, nil}},
+    {:notice_batching, @terminal_decision_liveness_shape, @effort_request_exit_previous_shape,
+     {45, nil}},
+    {:effort_request_exit, @effort_request_exit_previous_shape, @effort_request_exit_shape,
+     {42, nil}},
+    {:identity_render_stamp, @identity_render_stamp_previous_shape,
+     @liveness_progress_receipts_previous_shape, {41, nil}},
+    {:identity_render_stamp, @notice_batching_pre_liveness_shape, @pre_liveness_identity_shape,
+     {43, nil}},
+    {:liveness_progress_receipts, @liveness_progress_receipts_previous_shape,
+     @row_driven_waits_previous_shape, {40, nil}},
+    {:liveness_progress_receipts, @pre_liveness_identity_shape, @pre_liveness_rules_shape,
+     {37, nil}},
+    {:row_driven_rules, @row_driven_rules_previous_shape, @row_driven_waits_previous_shape,
+     {39, nil}},
+    {:row_driven_waits, @row_driven_waits_previous_shape, @row_driven_coverage_previous_shape,
+     {38, nil}},
+    {:row_driven_waits, @pre_liveness_rules_shape, @coverage_pre_liveness_previous_shape,
+     {36, nil}},
+    {:row_driven_coverage, @row_driven_coverage_previous_shape, @shape, {33, nil}},
+    {:row_driven_coverage, @coverage_pre_liveness_previous_shape, @pre_liveness_shape, {34, nil}},
+    {:wait_admission, @admission_previous_shape, @shape, {31, nil}},
+    {:wait_admission, @admission_pre_liveness_previous_shape, @pre_liveness_shape, {32, nil}},
+    {:o2, @shape, @o2_shape, {30, nil}},
+    {:o2, @pre_liveness_shape, @o2_pre_liveness_shape, {35, nil}},
+    {:supervision_liveness, @o2_pre_liveness_shape, @o2_shape, {29, nil}},
+    {:r1, @o2_shape, @r1_shape, {28, nil}},
+    {:firehose_r1, @r1_shape, @firehose_shape, {27, nil}},
+    {:session_reparent, @firehose_shape, @reparent_shape, {26, nil}},
+    {:artifact_durability, @reparent_shape, @durability_shape, {25, nil}},
+    {:pi_providers, @durability_shape, @pi_shape, {24, nil}},
+    {:addressed_po_consultation, @pi_shape, @addressed_po_shape, {23, nil}},
+    {:addressed_po_consultation, @legacy_cursor_provider_shape, @cursor_provider_shape,
+     {21, nil}},
+    {:cursor_provider, @addressed_po_shape, @cursor_provider_shape, {22, nil}},
+    {:cannot_proceed, @cursor_provider_shape, @cannot_proceed_shape, {20, nil}},
+    {:stale_turn_settlement, @cannot_proceed_shape, @settlement_shape, {19, nil}},
+    {:terminal_credential_failure, @settlement_shape, @terminal_credential_shape, {18, nil}},
+    {:agent_reparent, @terminal_credential_shape, @agent_reparent_shape, {17, nil}},
+    {:artifact_origins, @agent_reparent_shape, @artifact_origin_shape, {16, nil}},
+    {:identity_publication_denial_diagnostic,
+     @identity_publication_denial_diagnostic_previous_shape,
+     @identity_publication_denial_diagnostic_shape, {15, nil}},
+    {:work_item_delivery_owner_link, @identity_publication_denial_diagnostic_shape,
+     @work_item_owner_link_shape, {14, nil}},
+    {:assignment_source_replacement, @work_item_owner_link_shape,
+     @assignment_source_replacement_shape, {13, nil}},
+    {:notice_source_payload, @assignment_source_replacement_shape, @notice_source_payload_shape,
+     {12, nil}},
+    {:decision_request_row_schema, @notice_source_payload_shape,
+     @decision_request_row_schema_shape, {11, nil}},
+    {:launch_preparation_boot, @decision_request_row_schema_shape, @launch_preparation_boot_shape,
+     {10, nil}},
+    {:evidence_release, @launch_preparation_boot_shape, @evidence_release_shape, {9, nil}},
+    {:session_identity, @evidence_release_shape, @session_identity_shape, {8, nil}},
+    {:closed_assignment_reconciliation, @session_identity_shape,
+     @closed_assignment_reconciliation_shape, {7, nil}},
+    {:artifact_process_attribution, @closed_assignment_reconciliation_shape,
+     @artifact_process_attribution_shape, {6, nil}},
+    {:artifact_process_attribution, @session_custody_shape,
+     @session_custody_artifact_process_shape, {4, nil}},
+    {:session_custody, @artifact_process_attribution_shape,
+     @session_custody_artifact_process_shape, {5, nil}},
+    {:attest_lifecycle_actor, @session_custody_artifact_process_shape,
+     @attest_lifecycle_actor_shape, {3, nil}},
+    {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape, {2, 1}}
+  ]
+  @holder_prod_upgrade_phase :holder_prod_agent_pending_storage
+  @recognition_upgrade_phase :recognition_data_format
+  @harklight_briefing_upgrade_phase :harklight_briefing_storage
+  @command_execution_upgrade_phase :command_execution_storage
+  @harness_process_upgrade_phase :harness_process_storage
+  @wake_storage_upgrade_phase :wake_storage
+  @upgrade_registry Tightbeam.Schema.UpgradeRegistry.assemble!(@legacy_upgrade_edges, [
+                      @recognition_upgrade_phase,
+                      @holder_prod_upgrade_phase,
+                      @harklight_briefing_upgrade_phase,
+                      @command_execution_upgrade_phase,
+                      @harness_process_upgrade_phase,
+                      @wake_storage_upgrade_phase
+                    ])
+
+  @doc false
+  def legacy_upgrade_edges, do: @legacy_upgrade_edges
+
   @doc false
   def stamped_upgrade_steps do
-    [
-      {:model_identity, @model_identity_shape, @terminal_decision_liveness_shape},
-      {:operator_decision, @operator_decision_shape, @terminal_decision_liveness_shape},
-      {:notice_batching, @terminal_decision_shape, @effort_request_exit_previous_shape},
-      {:notice_batching, @terminal_decision_liveness_shape, @effort_request_exit_previous_shape},
-      {:effort_request_exit, @effort_request_exit_previous_shape, @effort_request_exit_shape},
-      {:identity_render_stamp, @identity_render_stamp_previous_shape,
-       @liveness_progress_receipts_previous_shape},
-      {:identity_render_stamp, @notice_batching_pre_liveness_shape, @pre_liveness_identity_shape},
-      {:liveness_progress_receipts, @liveness_progress_receipts_previous_shape,
-       @row_driven_waits_previous_shape},
-      {:liveness_progress_receipts, @pre_liveness_identity_shape, @pre_liveness_rules_shape},
-      {:row_driven_rules, @row_driven_rules_previous_shape, @row_driven_waits_previous_shape},
-      {:row_driven_waits, @row_driven_waits_previous_shape, @row_driven_coverage_previous_shape},
-      {:row_driven_waits, @pre_liveness_rules_shape, @coverage_pre_liveness_previous_shape},
-      {:row_driven_coverage, @row_driven_coverage_previous_shape, @shape},
-      {:row_driven_coverage, @coverage_pre_liveness_previous_shape, @pre_liveness_shape},
-      {:wait_admission, @admission_previous_shape, @shape},
-      {:wait_admission, @admission_pre_liveness_previous_shape, @pre_liveness_shape},
-      {:o2, @shape, @o2_shape},
-      {:o2, @pre_liveness_shape, @o2_pre_liveness_shape},
-      {:supervision_liveness, @o2_pre_liveness_shape, @o2_shape},
-      {:r1, @o2_shape, @r1_shape},
-      {:firehose_r1, @r1_shape, @firehose_shape},
-      {:session_reparent, @firehose_shape, @reparent_shape},
-      {:artifact_durability, @reparent_shape, @durability_shape},
-      {:pi_providers, @durability_shape, @pi_shape},
-      {:addressed_po_consultation, @pi_shape, @addressed_po_shape},
-      {:addressed_po_consultation, @legacy_cursor_provider_shape, @cursor_provider_shape},
-      {:cursor_provider, @addressed_po_shape, @cursor_provider_shape},
-      {:cannot_proceed, @cursor_provider_shape, @cannot_proceed_shape},
-      {:stale_turn_settlement, @cannot_proceed_shape, @settlement_shape},
-      {:terminal_credential_failure, @settlement_shape, @terminal_credential_shape},
-      {:agent_reparent, @terminal_credential_shape, @agent_reparent_shape},
-      {:artifact_origins, @agent_reparent_shape, @artifact_origin_shape},
-      {:identity_publication_denial_diagnostic,
-       @identity_publication_denial_diagnostic_previous_shape,
-       @identity_publication_denial_diagnostic_shape},
-      {:work_item_delivery_owner_link, @identity_publication_denial_diagnostic_shape,
-       @work_item_owner_link_shape},
-      {:assignment_source_replacement, @work_item_owner_link_shape,
-       @assignment_source_replacement_shape},
-      {:notice_source_payload, @assignment_source_replacement_shape,
-       @notice_source_payload_shape},
-      {:decision_request_row_schema, @notice_source_payload_shape,
-       @decision_request_row_schema_shape},
-      {:launch_preparation_boot, @decision_request_row_schema_shape,
-       @launch_preparation_boot_shape},
-      {:evidence_release, @launch_preparation_boot_shape, @evidence_release_shape},
-      {:session_identity, @evidence_release_shape, @session_identity_shape},
-      {:closed_assignment_reconciliation, @session_identity_shape,
-       @closed_assignment_reconciliation_shape},
-      {:artifact_process_attribution, @closed_assignment_reconciliation_shape,
-       @artifact_process_attribution_shape},
-      {:artifact_process_attribution, @session_custody_shape,
-       @session_custody_artifact_process_shape},
-      {:session_custody, @artifact_process_attribution_shape,
-       @session_custody_artifact_process_shape},
-      {:attest_lifecycle_actor, @session_custody_artifact_process_shape,
-       @attest_lifecycle_actor_shape},
-      {:holder_role, @attest_lifecycle_actor_shape, @holder_role_shape}
-    ]
+    Enum.map(@legacy_upgrade_edges, fn {id, predecessor, target, _admission} ->
+      {id, predecessor, target}
+    end)
   end
 
   @doc false
@@ -2823,7 +2854,8 @@ defmodule Tightbeam.Schema do
           if Tightbeam.Escalation.coordinator_operator_schema_current?(ddl),
             do: :current,
             else: :predecessor
-        end)
+        end),
+      work_item_close_reason: column_shape(table_columns.("work_items"), ["closeReason"])
     }
   end
 
@@ -2901,58 +2933,346 @@ defmodule Tightbeam.Schema do
   end
 
   @doc false
-  def guard_compatible_stamps do
-    # The first entry is the target stamp a successful boot must reach.
-    [
-      @holder_role_shape,
-      @attest_lifecycle_actor_shape,
-      @session_custody_artifact_process_shape,
-      @session_custody_shape,
-      @artifact_process_attribution_shape,
-      @closed_assignment_reconciliation_shape,
-      @session_identity_shape,
-      @evidence_release_shape,
-      @launch_preparation_boot_shape,
-      @decision_request_row_schema_shape,
-      @notice_source_payload_shape,
-      @assignment_source_replacement_shape,
-      @work_item_owner_link_shape,
-      @identity_publication_denial_diagnostic_shape,
-      @artifact_origin_shape,
-      @agent_reparent_shape,
-      @terminal_credential_shape,
-      @settlement_shape,
-      @cannot_proceed_shape,
-      @cursor_provider_shape,
-      @legacy_cursor_provider_shape,
-      @addressed_po_shape,
-      @pi_shape,
-      @durability_shape,
-      @reparent_shape,
-      @firehose_shape,
-      @r1_shape,
-      @o2_shape,
-      @o2_pre_liveness_shape,
-      @shape,
-      @admission_previous_shape,
-      @admission_pre_liveness_previous_shape,
-      @row_driven_coverage_previous_shape,
-      @coverage_pre_liveness_previous_shape,
-      @pre_liveness_shape,
-      @pre_liveness_rules_shape,
-      @pre_liveness_identity_shape,
-      @row_driven_waits_previous_shape,
-      @row_driven_rules_previous_shape,
-      @liveness_progress_receipts_previous_shape,
-      @identity_render_stamp_previous_shape,
-      @effort_request_exit_previous_shape,
-      @notice_batching_pre_liveness_shape,
-      @terminal_decision_shape,
-      @terminal_decision_liveness_shape,
-      @operator_decision_shape,
-      @model_identity_shape
-    ]
-    |> Enum.uniq()
+  def guard_compatible_stamps, do: @upgrade_registry.admission
+
+  @doc false
+  def recognition_data_format_upgrades do
+    Map.get(@upgrade_registry.phases, @recognition_upgrade_phase, [])
+  end
+
+  @doc false
+  def ensure_command_execution_storage(db) do
+    run_storage_steps(
+      db,
+      @command_execution_upgrade_phase,
+      Tightbeam.Schema.CommandExecutionStorage
+    )
+  end
+
+  @doc false
+  def apply_binding_key_upgrade(db) do
+    marker = "harklight-briefing-binding-key/v1"
+
+    case DB.migration_transaction(db, :harklight_briefing_binding_key, [], [], fn txn ->
+           case Txn.q(
+                  txn,
+                  "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1",
+                  [marker]
+                ) do
+             [[1]] ->
+               :ok
+
+             [] ->
+               :ok =
+                 Txn.exec(
+                   txn,
+                   "ALTER TABLE harklight_decision_briefings ADD COLUMN bindingKey TEXT NOT NULL DEFAULT 'legacy'"
+                 )
+
+               :ok =
+                 Txn.exec(txn, """
+                 CREATE UNIQUE INDEX harklight_decision_briefings_binding
+                   ON harklight_decision_briefings(requestId,bindingKey)
+                 """)
+
+               Txn.q(
+                 txn,
+                 """
+                 INSERT INTO supervision_liveness_migrations
+                   (migrationId,appliedAt,affectedRows,cause,principal)
+                 VALUES(?1,?2,0,'release_upgrade','process:tightbeam')
+                 """,
+                 [marker, System.system_time(:millisecond)]
+               )
+
+               :ok
+           end
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> raise error
+    end
+  end
+
+  defp ensure_harness_process_storage(db) do
+    run_storage_steps(db, @harness_process_upgrade_phase, __MODULE__)
+  end
+
+  @doc false
+  def install_harness_process_storage_v1(db) do
+    case DB.query(db, """
+         SELECT count(*) FROM sqlite_schema
+         WHERE (type='table' AND name IN ('harness_processes', 'harness_park_fences', 'harness_park_fence_owners'))
+            OR (type='index' AND name='harness_processes_adapter_launch_sequence')
+         """) do
+      {:ok, [[4]]} ->
+        :ok
+
+      {:ok, [[_missing_objects]]} ->
+        Tightbeam.HarnessProcess.ensure_schema(db)
+
+      {:error, error} ->
+        {:error, error}
+    end
+  end
+
+  @wake_message_objects [
+    {"table", "wake_messages",
+     """
+     CREATE TABLE IF NOT EXISTS wake_messages (
+       messageId INTEGER PRIMARY KEY,
+       prompt TEXT NOT NULL
+     );
+     """},
+    {"table", "wake_message_links",
+     """
+     CREATE TABLE IF NOT EXISTS wake_message_links (
+       wakeId TEXT NOT NULL PRIMARY KEY REFERENCES wakes(wakeId) ON DELETE CASCADE,
+       messageId INTEGER NOT NULL REFERENCES wake_messages(messageId)
+     );
+     """},
+    {"index", "wake_message_links_message",
+     """
+     CREATE INDEX IF NOT EXISTS wake_message_links_message
+       ON wake_message_links (messageId);
+     """}
+  ]
+
+  @wake_trigger_objects [
+    {"table", "wake_triggers",
+     """
+     CREATE TABLE IF NOT EXISTS wake_triggers (
+       wakeId TEXT NOT NULL PRIMARY KEY REFERENCES wakes(wakeId) ON DELETE CASCADE,
+       dueAt INTEGER NOT NULL,
+       conditionKind TEXT, conditionScope TEXT, conditionAfterId INTEGER,
+       waitMode TEXT CHECK (waitMode IN ('dependency','after-turn')),
+       predicate TEXT,
+       resolverKind TEXT CHECK (resolverKind IN ('assignment','decision_request')),
+       resolverId TEXT, resolverHolder TEXT, resolverAddressee TEXT,
+       originatingTurnSeq INTEGER,
+       recognitionAt INTEGER,
+       recognitionPath TEXT CHECK (recognitionPath IN ('success','reconsideration','fallback','after-turn')),
+       recognitionReason TEXT CHECK (recognitionReason IN ('resolver-terminal','verification-challenged','verification-terminal')),
+       recognitionEvidence TEXT, recognitionDisposition TEXT, recognitionTransition TEXT
+     );
+     """},
+    {"index", "wake_triggers_due",
+     """
+     CREATE INDEX IF NOT EXISTS wake_triggers_due
+       ON wake_triggers(dueAt, wakeId) WHERE dueAt < 253402300799000;
+     """},
+    {"index", "wake_triggers_condition",
+     """
+     CREATE INDEX IF NOT EXISTS wake_triggers_condition
+       ON wake_triggers(conditionKind, conditionScope, conditionAfterId, wakeId)
+       WHERE conditionKind IS NOT NULL;
+     """}
+  ]
+
+  @doc false
+  def install_wake_triggers_v1(db), do: install_wake_storage_objects(db, @wake_trigger_objects)
+
+  @doc false
+  def install_wake_messages_v1(db), do: install_wake_storage_objects(db, @wake_message_objects)
+
+  @cron_wake_job_objects [
+    {"table", "cron_wake_jobs",
+     """
+     CREATE TABLE IF NOT EXISTS cron_wake_jobs (
+       wakeId TEXT NOT NULL PRIMARY KEY REFERENCES wakes(wakeId) ON DELETE CASCADE,
+       schedule TEXT NOT NULL,
+       nextDueAt INTEGER NOT NULL
+     );
+     """},
+    {"index", "cron_wake_jobs_due",
+     """
+     CREATE INDEX IF NOT EXISTS cron_wake_jobs_due
+       ON cron_wake_jobs(nextDueAt, wakeId);
+     """}
+  ]
+
+  @doc false
+  def install_cron_wake_jobs_v1(db), do: install_wake_storage_objects(db, @cron_wake_job_objects)
+
+  @wake_holder_activity_sql """
+  CREATE INDEX IF NOT EXISTS wakes_holder_activity
+    ON wakes(sessionKey, assignmentId,
+             MAX(createdAt, COALESCE(firedAt,0), COALESCE(canceledAt,0)) DESC)
+    WHERE state IN ('fired','canceled') AND consumer='prompt' AND digest=0;
+  """
+  @wake_holder_activity_retired "wake-holder-activity-retired/v1"
+
+  # Keep the historical transition but never build its now-unused index.
+  # A predecessor binary still recreates it on rollback; validate and remove
+  # that exact index again on the next forward boot.
+  @doc false
+  def install_wake_holder_activity_v1(db) do
+    case DB.transaction(db, &verify_wake_holder_activity_in_txn/1) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  defp verify_wake_holder_activity_in_txn(txn) do
+    case Txn.q(txn, "SELECT sql FROM sqlite_schema WHERE name='wakes_holder_activity'") do
+      [] ->
+        :ok
+
+      [[actual]] ->
+        unless normalize_wake_storage_sql(actual) ==
+                 normalize_wake_storage_sql(@wake_holder_activity_sql),
+               do: incompatible_wake_storage_object!("wakes_holder_activity")
+    end
+
+    :ok
+  end
+
+  @doc false
+  def retire_wake_holder_activity_v1(db) do
+    case DB.transaction(db, fn txn ->
+           :ok = verify_wake_holder_activity_in_txn(txn)
+           :ok = Txn.exec(txn, "DROP INDEX IF EXISTS wakes_holder_activity")
+
+           if Txn.q(txn, "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1", [
+                @wake_holder_activity_retired
+              ]) == [] do
+             Txn.q(
+               txn,
+               """
+               INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal)
+               VALUES(?1,?2,0,'release_upgrade','process:tightbeam')
+               """,
+               [@wake_holder_activity_retired, System.system_time(:millisecond)]
+             )
+           end
+
+           :ok
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  @unused_holder_prod_indexes [
+    {"holder_prod_own_wake",
+     """
+     CREATE INDEX holder_prod_own_wake ON wakes(assignmentId, creatorSessionKey, createdAt DESC, wakeId) WHERE assignmentId IS NOT NULL AND creatorSessionKey IS NOT NULL
+     """},
+    {"holder_prod_quiet_wake",
+     """
+     CREATE INDEX holder_prod_quiet_wake ON wakes(sessionKey, assignmentId, MAX(createdAt, COALESCE(firedAt,0), COALESCE(canceledAt,0)) DESC) WHERE state IN ('fired','canceled') AND consumer='prompt' AND digest=0
+     AND NOT (waitMode IS 'dependency' AND assignmentId IS NULL
+     AND work_item_id IS NOT NULL AND obligationRef IS work_item_id)
+     AND NOT (origin='process:tightbeam'
+     AND COALESCE(substr(obligationRef,1,26)='assignment-holder-prod-v1:',0))
+     AND (creatorSessionKey=sessionKey OR (assignmentId IS NOT NULL AND (
+     deliveredTurnSeq IS NOT NULL OR firedAt IS NOT NULL OR
+     (canceledAt>=dueAt AND waitMode IS NULL AND conditionKind IS NULL)
+     )))
+     """},
+    {"holder_prod_pending_wake",
+     """
+     CREATE INDEX holder_prod_pending_wake ON wakes(sessionKey, assignmentId) WHERE state='pending' AND consumer='prompt' AND digest=0
+     """}
+  ]
+
+  @doc false
+  def unused_holder_prod_indexes, do: @unused_holder_prod_indexes
+
+  @doc false
+  def retire_holder_prod_indexes_v1(db) do
+    case DB.transaction(db, fn txn ->
+           for {name, expected} <- @unused_holder_prod_indexes do
+             case Txn.q(txn, "SELECT sql FROM sqlite_schema WHERE name=?1", [name]) do
+               [] ->
+                 :ok
+
+               [[actual]] ->
+                 unless normalize_wake_storage_sql(actual) == normalize_wake_storage_sql(expected),
+                   do: incompatible_wake_storage_object!(name)
+             end
+
+             Txn.exec(txn, "DROP INDEX IF EXISTS " <> name)
+           end
+
+           marker = "holder-prod-unused-indexes-retired/v1"
+
+           if Txn.q(txn, "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1", [
+                marker
+              ]) == [] do
+             Txn.q(
+               txn,
+               """
+               INSERT INTO supervision_liveness_migrations(migrationId,appliedAt,affectedRows,cause,principal)
+               VALUES(?1,?2,0,'release_upgrade','process:tightbeam')
+               """,
+               [marker, System.system_time(:millisecond)]
+             )
+           end
+
+           :ok
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  defp install_wake_storage_objects(db, objects) do
+    case DB.transaction(db, fn txn ->
+           ddl = Enum.map_join(objects, fn {_type, _name, sql} -> sql end)
+           :ok = Txn.exec(txn, ddl)
+
+           Enum.each(objects, fn {type, name, expected} ->
+             case Txn.q(txn, "SELECT sql FROM sqlite_schema WHERE type=?1 AND name=?2", [
+                    type,
+                    name
+                  ]) do
+               [[actual]] when is_binary(actual) ->
+                 unless normalize_wake_storage_sql(actual) == normalize_wake_storage_sql(expected),
+                   do: incompatible_wake_storage_object!(name)
+
+               _ ->
+                 incompatible_wake_storage_object!(name)
+             end
+           end)
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  defp normalize_wake_storage_sql(sql) do
+    # Keep token boundaries and quoted bytes, skipping only SQLite's ASCII
+    # whitespace. Stored CREATE statements omit IF NOT EXISTS and the final ;.
+    tokens =
+      ~r/'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[A-Za-z0-9_$\x80-\xFF]+|<=|>=|<>|!=|==|[^ \t\n\f\r]/
+      |> Regex.scan(sql, capture: :first)
+      |> Enum.map(fn [token] ->
+        if String.starts_with?(token, ["'", "\"", "`", "["]),
+          do: token,
+          else: String.downcase(token, :ascii)
+      end)
+
+    tokens = if List.last(tokens) == ";", do: List.delete_at(tokens, -1), else: tokens
+
+    case tokens do
+      ["create", object, "if", "not", "exists" | rest] -> ["create", object | rest]
+      _ -> tokens
+    end
+  end
+
+  defp incompatible_wake_storage_object!(name) do
+    raise ShapeError, message: "incompatible_wake_storage: unexpected definition of #{name}"
+  end
+
+  defp run_storage_steps(db, phase, owner) do
+    @upgrade_registry.phases
+    |> Map.fetch!(phase)
+    |> Enum.reduce_while(:ok, fn step, :ok ->
+      case apply(owner, step.transformation, [db]) do
+        :ok -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   @doc false
@@ -3021,13 +3341,43 @@ defmodule Tightbeam.Schema do
     end)
   end
 
-  @spec ensure_all(DB.server()) :: :ok
-  def ensure_all(db) do
+  defp ensure_account_selection_schema(db) do
+    DB.execute(db, """
+    CREATE TABLE IF NOT EXISTS account_turn_limit_attempts (
+      failedTurnSeq INTEGER PRIMARY KEY REFERENCES turns(seq),
+      standingId TEXT NOT NULL,
+      redeliveryTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
+    );
+    CREATE TABLE IF NOT EXISTS account_recovery_due (
+      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+      requestedAt INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS account_fence_probe_runs (
+      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+      token TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS account_login_failures (
+      failureId TEXT PRIMARY KEY,
+      accountId TEXT NOT NULL REFERENCES provider_accounts(id),
+      signedInAt INTEGER,
+      observedAt INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS account_reset_trials (
+      accountId TEXT PRIMARY KEY REFERENCES provider_accounts(id),
+      firstTurnSeq INTEGER UNIQUE REFERENCES turns(seq)
+    );
+    """)
+  end
+
+  @spec ensure_all(DB.server(), keyword()) :: :ok
+  def ensure_all(db, opts \\ []) do
     # All delegates receive this boot-only context, including queries, module
     # DDL, later migrations and final marker publication. Runtime handles and
     # SQLite busy_timeout are unaffected.
     db = DB.migration_context(db)
-    provider_accounts_enabled = Tightbeam.ProviderAccounts.enabled?()
+
+    provider_accounts_enabled =
+      Keyword.get_lazy(opts, :provider_accounts_enabled, &Tightbeam.ProviderAccounts.enabled?/0)
 
     unless provider_accounts_enabled do
       :ok = Tightbeam.AccountWriter.assert_opt_out_safe!(db)
@@ -3205,6 +3555,9 @@ defmodule Tightbeam.Schema do
 
     :ok = Tightbeam.Recognition.ensure_schema(db)
 
+    :ok =
+      run_storage_steps(db, @harklight_briefing_upgrade_phase, __MODULE__)
+
     # Built last: the notice source payload migration above rebuilds
     # notice_batch_members, which drops any index created on the old table.
     # Building it here keeps a refused migration's schema untouched and makes
@@ -3242,20 +3595,31 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.Schema.RouteIdentifiers.upgrade(db)
     :ok = Tightbeam.RecordEvents.ensure_schema(db)
     :ok = Tightbeam.HolderProd.ensure_schema(db)
+    :ok = run_storage_steps(db, @holder_prod_upgrade_phase, Tightbeam.HolderProd)
     # This table rebuild follows all predecessor migrations so a refusal above
     # leaves the older database and its indexes untouched.
     :ok = upgrade_compactor_model_rate_limit_source(db)
     :ok = Tightbeam.Escalation.ensure_coordinator_operator_schema(db)
     :ok = Tightbeam.CoordinatorHoldDecisions.ensure_schema(db)
-    :ok = Tightbeam.HarnessProcess.ensure_fence_owners_schema(db)
+    :ok = ensure_harness_process_storage(db)
+    :ok = ensure_command_execution_storage(db)
     :ok = Tightbeam.RateLimitReset.ensure_schema(db)
     :ok = Tightbeam.Wakes.ensure_terminal_retry_schema(db)
+    :ok = run_storage_steps(db, @wake_storage_upgrade_phase, __MODULE__)
 
     if provider_accounts_enabled do
       :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
       :ok = Tightbeam.AccountWriter.ensure_schema(db)
       :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
+      :ok = Tightbeam.ProviderAccounts.ensure_pointer_schema(db)
+      :ok = Tightbeam.HarnessHealth.ModelRateLimit.ensure_account_schema(db)
+      :ok = ensure_account_selection_schema(db)
+      :ok = Tightbeam.CoordinatorHoldDecisions.ensure_account_schema(db)
+      :ok = Tightbeam.HarnessProcess.ensure_route_park_schema(db)
     end
+
+    # Keep the historical work-item shape until predecessor migrations succeed.
+    :ok = Tightbeam.WorkItems.ensure_close_reason_schema(db)
 
     case DB.finish_schema(db) do
       :ok -> :ok
@@ -4093,19 +4457,7 @@ defmodule Tightbeam.Schema do
 
   defp stamp_wake_delivery_rows_in_txn(txn, rows) do
     Enum.each(rows, fn [rowid] ->
-      Txn.q(
-        txn,
-        """
-        UPDATE wakes SET deliveredTurnSeq=COALESCE(
-          (SELECT t.seq FROM turns t WHERE t.wakeId=wakes.wakeId ORDER BY t.seq LIMIT 1),
-          (SELECT t.seq FROM notice_batch_members m
-            JOIN notice_batches b ON b.batchId=m.batchId
-            JOIN turns t ON t.wakeId=b.deliveryWakeId
-            WHERE m.sourceWakeId=wakes.wakeId AND m.state='included' ORDER BY t.seq LIMIT 1))
-        WHERE rowid=?1 AND deliveredTurnSeq IS NULL
-        """,
-        [rowid]
-      )
+      NoticeTransition.apply_in_txn(txn, :backfill_delivery, [rowid])
     end)
   end
 
@@ -4319,7 +4671,7 @@ defmodule Tightbeam.Schema do
                          Txn.exec(txn, "RELEASE source_client")
 
                          Logger.warning(
-                           "notice source #{wake} client migration unresolved: #{Exception.message(error)}"
+                           "notice source #{wake} client migration unresolved: #{inspect(error.__struct__)}: #{notice_source_failure(:client, error)}"
                          )
                      end
                    end
@@ -4356,7 +4708,7 @@ defmodule Tightbeam.Schema do
                          Txn.exec(txn, "RELEASE source_attachment")
 
                          Logger.warning(
-                           "notice source #{wake} attachment migration unresolved: #{Exception.message(error)}"
+                           "notice source #{wake} attachment migration unresolved: #{inspect(error.__struct__)}: #{notice_source_failure(:attachment, error)}"
                          )
                      end
                    end
@@ -4483,6 +4835,21 @@ defmodule Tightbeam.Schema do
     :ok
   end
 
+  defp notice_source_failure(:client, %DB.Error{
+         message: "source_client_identity_already_bound_or_missing"
+       }),
+       do: "source_client_identity_already_bound_or_missing"
+
+  defp notice_source_failure(:attachment, %RuntimeError{message: "attachment source missing"}),
+    do: "attachment source missing"
+
+  defp notice_source_failure(:policy, %RuntimeError{message: "policy source missing"}),
+    do: "policy source missing"
+
+  defp notice_source_failure(:client, _error), do: "client identity copy failed"
+  defp notice_source_failure(:attachment, _error), do: "attachment copy failed"
+  defp notice_source_failure(:policy, _error), do: "policy copy failed"
+
   defp retire_notice_policy_storage_in_txn!(txn, present) do
     if "notice_delivery_policies" in present do
       rows =
@@ -4521,7 +4888,7 @@ defmodule Tightbeam.Schema do
             Txn.exec(txn, "RELEASE source_policy")
 
             Logger.warning(
-              "notice policy #{ref} source #{wake} migration unresolved: #{Exception.message(error)}"
+              "notice policy #{ref} source #{wake} migration unresolved: #{inspect(error.__struct__)}: #{notice_source_failure(:policy, error)}"
             )
         end
       end
@@ -4801,6 +5168,12 @@ defmodule Tightbeam.Schema do
        CREATE INDEX IF NOT EXISTS lifecycle_events_subject_kind
        ON lifecycle_events(subject, kind)
        """},
+      {"lifecycle_events_custody_kind_id",
+       """
+       CREATE INDEX IF NOT EXISTS lifecycle_events_custody_kind_id
+       ON lifecycle_events(kind, id)
+       WHERE kind='session_custody_transferred'
+       """},
       {"lifecycle_events_idle_cleanup_kind_id",
        """
        CREATE INDEX IF NOT EXISTS lifecycle_events_idle_cleanup_kind_id
@@ -4923,7 +5296,7 @@ defmodule Tightbeam.Schema do
              error ->
                Logger.warning(
                  "notice delivery index notice_batch_members_source was not built; " <>
-                   "continuing without it: #{Exception.message(error)}"
+                   "continuing without it: #{inspect(error.__struct__)}: index creation failed"
                )
 
                :skipped
@@ -5174,12 +5547,17 @@ defmodule Tightbeam.Schema do
 
       {:error, error} ->
         Logger.warning(
-          "hot query indexes were not built; continuing without them: #{Exception.message(error)}"
+          "hot query indexes were not built; continuing without them: " <>
+            "#{Tightbeam.Schema.Restoration.failure_class(:error, error)}: #{hot_query_index_failure(error)}"
         )
 
         :ok
     end
   end
+
+  defp hot_query_index_failure(%ShapeError{}), do: "invalid migration marker"
+  defp hot_query_index_failure(%MatchError{}), do: "index DDL failed"
+  defp hot_query_index_failure(_error), do: "index migration failed"
 
   @doc false
   @spec ensure_work_item_body_schema(DB.server()) :: :ok
@@ -6818,7 +7196,7 @@ defmodule Tightbeam.Schema do
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_supervision_receipt_cancellation_v1 do
       case DB.transaction(db, &upgrade_supervision_receipt_cancellation_v1_in_txn/1) do
         {:ok, :ok} ->
           :ok
@@ -6979,7 +7357,7 @@ defmodule Tightbeam.Schema do
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_assignment_source_replacement_v1 do
       case DB.transaction(db, &upgrade_assignment_source_replacement_v1_in_txn/1) do
         {:ok, :ok} ->
           :ok
@@ -7448,7 +7826,7 @@ defmodule Tightbeam.Schema do
   def upgrade_effort_request_exit_v1(db) do
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_effort_request_exit_v1 do
       case DB.transaction(db, &upgrade_effort_request_exit_v1_in_txn/1) do
         {:ok, :ok} ->
           :ok
@@ -8129,7 +8507,7 @@ defmodule Tightbeam.Schema do
         :ok = DB.execute(db, "PRAGMA legacy_alter_table=ON")
         :ok = DB.execute(db, "PRAGMA ignore_check_constraints=ON")
 
-        try do
+        Tightbeam.Schema.Restoration.with_diagnostics :upgrade_firehose_r1 do
           case DB.transaction(db, fn txn ->
                  previous_fk_violations =
                    Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(decision_requests))
@@ -8457,7 +8835,7 @@ defmodule Tightbeam.Schema do
       {:ok, [[predecessor]]} when predecessor in [@shape, @pre_liveness_shape] ->
         :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-        try do
+        Tightbeam.Schema.Restoration.with_diagnostics :upgrade_o2 do
           case DB.transaction(db, fn txn ->
                  previous_fk_violations =
                    Tightbeam.Schema.migration_foreign_keys_in_txn(
@@ -8635,7 +9013,7 @@ defmodule Tightbeam.Schema do
 
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_liveness_progress_receipts_v1 do
       case DB.transaction(db, fn txn ->
              previous_fk_violations =
                Tightbeam.Schema.migration_foreign_keys_in_txn(
@@ -8841,7 +9219,7 @@ defmodule Tightbeam.Schema do
     # The exact predecessor stamp selects this rebuild; no stored-DDL inference.
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_row_driven_coverage_v1 do
       case DB.transaction(db, fn txn ->
              previous_fk_violations =
                Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(wakes))
@@ -9147,7 +9525,7 @@ defmodule Tightbeam.Schema do
     # before commit, and restore enforcement even when the transaction raises.
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :migrate_model_identity_v1 do
       case DB.transaction(db, &migrate_model_identity_v1_in_txn/1) do
         {:ok, :ok} ->
           :ok
@@ -9300,7 +9678,7 @@ defmodule Tightbeam.Schema do
     # the exact table replacement, then prove every foreign key before commit.
     :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :migrate_notice_batching_v1_019 do
       case DB.transaction(db, &migrate_notice_batching_v1_019_in_txn(&1, predecessor, liveness?)) do
         {:ok, :ok} ->
           :ok
@@ -9738,7 +10116,7 @@ defmodule Tightbeam.Schema do
         :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
         :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-        try do
+        Tightbeam.Schema.Restoration.with_diagnostics :upgrade_cannot_proceed do
           case DB.transaction(db, &migrate_cannot_proceed_in_txn/1) do
             {:ok, :ok} ->
               :ok
@@ -9846,7 +10224,7 @@ defmodule Tightbeam.Schema do
     # those references rather than validating the intermediate schema at rename.
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :migrate_sessions_provider_shape do
       case DB.transaction(db, &migrate_sessions_provider_shape_in_txn(&1, source_shape)) do
         {:ok, :ok} ->
           :ok
@@ -10760,7 +11138,7 @@ defmodule Tightbeam.Schema do
     # Preserve their source-owned references during the table swap.
     :ok = DB.execute(db, "PRAGMA legacy_alter_table = ON")
 
-    try do
+    Tightbeam.Schema.Restoration.with_diagnostics :migrate_cursor_provider_v1_020 do
       case DB.transaction(db, &migrate_cursor_provider_v1_020_in_txn/1) do
         {:ok, :ok} ->
           :ok

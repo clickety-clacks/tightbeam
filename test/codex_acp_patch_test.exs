@@ -195,13 +195,18 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
     assert Codex.session_config(%{}, "served guidance").meta == %{}
 
     mode = File.stat!(bundle).mode
-    assert {:ok, "adapters present"} = Codex.ensure_adapter(target)
+
+    assert {:ok, "adapters present; codex adapter patch applied"} =
+             Codex.ensure_adapter(target)
+
     assert File.read!(bundle) == patched
     assert File.stat!(bundle).mode == mode
     assert File.read_link!(binary) == bundle
     before = {File.read!(bundle), File.stat!(bundle).mode, File.stat!(bundle).mtime}
 
-    assert {:ok, "adapters present"} = Codex.ensure_adapter(target)
+    assert {:ok, "adapters present; codex adapter patch already present"} =
+             Codex.ensure_adapter(target)
+
     assert {File.read!(bundle), File.stat!(bundle).mode, File.stat!(bundle).mtime} == before
 
     base = scratch_dir()
@@ -216,13 +221,17 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
 
     local_mode = File.stat!(bundle).mode
 
-    assert {:ok, "adapters present"} = Claude.ensure_adapter(target)
+    assert {:ok, "adapters present; claude adapter patch applied"} =
+             Claude.ensure_adapter(target)
+
     assert File.read!(bundle) == ClaudeFoldedPrompt.patch(source)
     assert File.stat!(bundle).mode == local_mode
     assert File.read_link!(binary) == bundle
     before = {File.read!(bundle), File.stat!(bundle).mode, File.stat!(bundle).mtime}
 
-    assert {:ok, "adapters present"} = Claude.ensure_adapter(target)
+    assert {:ok, "adapters present; claude adapter patch already present"} =
+             Claude.ensure_adapter(target)
+
     assert {File.read!(bundle), File.stat!(bundle).mode, File.stat!(bundle).mtime} == before
   end
 
@@ -254,7 +263,9 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
       end
     }
 
-    assert {:ok, "adapters present; codex adapter patched"} = Codex.ensure_adapter(codex_target)
+    assert {:ok, "adapters present; codex adapter patch applied"} =
+             Codex.ensure_adapter(codex_target)
+
     assert_receive {:remote_command, ^codex_check}
     assert_receive {:remote_command, patch_command}
     assert patch_command != codex_check
@@ -302,8 +313,10 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
 
     mode = File.stat!(bundle).mode
 
-    for _ <- 1..2 do
-      assert {:ok, "adapters present; claude adapter patched"} =
+    for outcome <- ["applied", "already present"] do
+      detail = "adapters present; claude adapter patch #{outcome}"
+
+      assert {:ok, ^detail} =
                Claude.ensure_adapter(claude_target)
 
       assert_receive {:remote_command, first}
@@ -316,6 +329,34 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
       assert File.read!(bundle) == ClaudeFoldedPrompt.patch(source)
       assert File.stat!(bundle).mode == mode
       assert File.read_link!(binary) == bundle
+    end
+  end
+
+  test "Codex setup reports an unsupported installed version locally and remotely" do
+    base = scratch_dir()
+    {binary, bundle, source} = codex_adapter_fixture!(base)
+
+    manifest =
+      Path.join([base, "adapters", "node_modules", Codex.install_package(), "package.json"])
+
+    File.write!(manifest, JSON.encode!(%{"version" => "0.0.0"}))
+
+    for ssh <- [nil, "fixture@remote"] do
+      target = %{
+        base_dir: base,
+        host_name: "fixture-host",
+        host_config: %{base_dir: base, ssh: ssh},
+        adapter_binary: binary,
+        sh: fn argv ->
+          [^ssh | remote_args] = Enum.drop_while(argv, &(&1 != ssh))
+          System.cmd("sh", ["-c", Enum.join(remote_args, " ")], stderr_to_stdout: true)
+        end
+      }
+
+      assert {:ok, "adapters present; codex adapter patch skipped (unsupported version)"} =
+               Codex.ensure_adapter(target)
+
+      assert File.read!(bundle) == source
     end
   end
 
@@ -366,7 +407,12 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
     source = ClaudeFoldedPrompt.fixture()
     File.mkdir_p!(Path.dirname(binary))
     File.mkdir_p!(Path.dirname(bundle))
-    File.write!(Path.join(package, "package.json"), JSON.encode!(%{"version" => "0.81.0"}))
+
+    File.write!(
+      Path.join(package, "package.json"),
+      JSON.encode!(%{"version" => Claude.adapter_version()})
+    )
+
     File.write!(bundle, source)
     File.chmod!(bundle, 0o751)
     File.ln_s!(bundle, binary)

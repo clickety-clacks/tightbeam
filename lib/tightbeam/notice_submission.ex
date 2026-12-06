@@ -10,6 +10,8 @@ defmodule Tightbeam.NoticeSubmission do
     NoticeBatcher,
     QueuedMessageSuppression,
     ReminderDelivery,
+    WakeMessages,
+    WakeStore,
     Wakes
   }
 
@@ -139,7 +141,7 @@ defmodule Tightbeam.NoticeSubmission do
 
     sources =
       if sources == [] do
-        case Wakes.get_in_txn(txn, turn.wake_id) do
+        case WakeStore.get_in_txn(txn, turn.wake_id) do
           %{consumer: "prompt", digest: false} ->
             [turn.wake_id]
 
@@ -172,14 +174,14 @@ defmodule Tightbeam.NoticeSubmission do
         WHERE t.seq=?1 AND b.state='delivered' AND b.memberCount=?2
           AND w.consumer='prompt' AND w.digest=1 AND w.state='fired'
           AND b.sessionKey=t.sessionKey AND w.sessionKey=t.sessionKey
-          AND b.envelope=w.prompt AND w.origin='process:tightbeam'
+          AND b.envelope=#{WakeMessages.prompt_sql("w")} AND w.origin='process:tightbeam'
           AND t.origin=w.origin AND message.sender=w.origin
           AND message.sessionKey=t.sessionKey AND message.role='user'
           AND message.content=t.prompt
           AND NOT EXISTS (
             SELECT 1 FROM notice_batch_members m JOIN wakes source ON source.wakeId=m.sourceWakeId
             WHERE m.batchId=b.batchId AND m.state='included'
-              AND (m.payload!=source.prompt OR m.senderPrincipal!=source.origin
+              AND (m.payload!=#{WakeMessages.prompt_sql("source")} OR m.senderPrincipal!=source.origin
                 OR m.recipientAddress!=b.recipientAddress OR m.visibilityScope!=b.visibilityScope
                 OR source.consumer!='prompt' OR source.digest!=0 OR source.state!='fired'))
         """,
@@ -209,24 +211,11 @@ defmodule Tightbeam.NoticeSubmission do
     seq = turn.seq
 
     %{consumer: "prompt", digest: false, state: "fired"} =
-      source = Wakes.get_in_txn(txn, source_id)
+      source = WakeStore.get_in_txn(txn, source_id)
 
-    {root, attempt, previous_seq, successor} =
-      case Txn.q(
-             txn,
-             """
-             SELECT rootWakeId,attempt,sourceTurnSeq,retryWakeId FROM wake_retry_attempts
-             WHERE wakeId=?1
-             """,
-             [source_id]
-           ) do
-        [] -> {source_id, 0, nil, nil}
-        [[root, attempt, previous_seq, successor]] -> {root, attempt, previous_seq, successor}
-      end
-
+    {root, attempt, previous_seq, successor} = WakeStore.retry_lineage_in_txn(txn, source_id)
     next_attempt = attempt + 1
-    digest = :crypto.hash(:sha256, "#{root}:#{next_attempt}")
-    successor_id = "wr_" <> Base.encode16(digest, case: :lower)
+    successor_id = WakeStore.retry_wake_id(root, next_attempt)
 
     cond do
       is_binary(successor) ->
@@ -305,7 +294,11 @@ defmodule Tightbeam.NoticeSubmission do
         NoticeAuthority.resolve!(txn, successor_id)
         :ok = Assignments.assert_retry_decision_in_txn!(txn, successor_id)
         :ok = Tightbeam.Productions.Bubble.assert_retry_disposer_in_txn!(txn, successor_id)
-        Wakes.publish_change_in_txn(txn, "wake.scheduled", successor_id)
+
+        Wakes.publish_change_in_txn(txn, "wake.scheduled", successor_id,
+          invalidate_breathing: true
+        )
+
         Wakes.schedule_changed_in_txn(txn, {:schedule_changed, due_at})
 
         EventLog.lifecycle_in_txn(
@@ -319,29 +312,8 @@ defmodule Tightbeam.NoticeSubmission do
     successor_id
   end
 
-  # Preserve authored/raw values and recognition, not the rendered envelope.
-  # Client dedupe authority remains on the original row. Historical members,
-  # controller charge and carrier history are never reset or moved.
-  @source_columns ~w(sessionKey targetRole origin prompt consumer createdAt firedAt
-    reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy
-    creatorSessionKey rumination work_item_id assignmentId targetGate class classElection
-    deliveryRule digest summon ownerUserId obligationRef waitMode predicate resolverKind resolverId
-    resolverHolder resolverAddressee necessity verificationAssignmentId verificationHolderKey
-    selectedPolicyName verificationState verificationAttestId verificationNoticeWakeId
-    originatingTurnSeq recognitionAt recognitionPath recognitionReason recognitionEvidence
-    recognitionDisposition recognitionTransition sourceAttachments sourceVisibilityScope sourceAddress)
-
   @doc false
   def copy_source_in_txn(txn, source, successor, due_at) do
-    columns = Enum.join(@source_columns, ",")
-
-    Txn.q(
-      txn,
-      """
-      INSERT INTO wakes(wakeId,state,dueAt,#{columns})
-      SELECT ?2,'pending',?3,#{columns} FROM wakes WHERE wakeId=?1
-      """,
-      [source, successor, due_at]
-    )
+    Tightbeam.NoticeTransition.apply_in_txn(txn, :restore_source, [source, successor, due_at])
   end
 end

@@ -8,16 +8,16 @@ defmodule Tightbeam.RevocationFixtureTest do
 
     :ok =
       DB.execute(db, """
-      INSERT INTO users(userId,createdAt) VALUES ('flynn',1);
+      INSERT INTO users(userId,createdAt) VALUES ('carla',1);
       INSERT INTO sessions(sessionKey,displayName,ownerUserId,origin,archetype,harness,provider,model,createdAt,updatedAt)
-        VALUES ('holder','holder','flynn','user:flynn','coder','fixture','fixture_provider','fixture-model',1,1);
+        VALUES ('holder','holder','carla','user:carla','coder','fixture','fixture_provider','fixture-model',1,1);
       INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,reminderState)
-        VALUES ('a','synthetic','holder','flynn',1,'{ "phase": "pending" }');
+        VALUES ('a','synthetic','holder','carla',1,'{ "phase": "pending" }');
       """)
 
     assert :ok = RevocationFixture.close!(db, "a", 700, "synthetic closure")
 
-    assert {:ok, [["closed", "revoked", 700, "flynn", nil, "{ \"phase\": \"pending\" }"]]} =
+    assert {:ok, [["closed", "revoked", 700, "carla", nil, "{ \"phase\": \"pending\" }"]]} =
              DB.query(
                db,
                "SELECT state,outcome,closedAt,closedByUser,closedByProcess,reminderState FROM assignments WHERE id='a'"

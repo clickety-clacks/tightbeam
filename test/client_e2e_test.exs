@@ -1611,7 +1611,7 @@ defmodule Tightbeam.ClientE2ETest do
   describe "the client's session-status decode contract" do
     test "a full payload has no gaps" do
       assert Journeys.decode_contract_gaps(%{
-               "sessionKey" => "agent:main:user:flynn",
+               "sessionKey" => "agent:main:user:carla",
                "display" => %{"model" => "fable"},
                "run" => %{"state" => "idle"},
                "capabilities" => %{}
@@ -1620,7 +1620,7 @@ defmodule Tightbeam.ClientE2ETest do
 
     test "each field the Swift decoder requires is reported by name when missing" do
       full = %{
-        "sessionKey" => "agent:main:user:flynn",
+        "sessionKey" => "agent:main:user:carla",
         "display" => %{"model" => "fable"},
         "run" => %{"state" => "idle"},
         "capabilities" => %{}

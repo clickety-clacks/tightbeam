@@ -16,13 +16,13 @@ defmodule Tightbeam.UnresponsiveBounceTest do
     start_supervised!({DB, path: ":memory:", name: db})
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     :ok = ensure_all_schemas(db)
-    sender = ensure_main_session(db, "flynn")
+    sender = ensure_main_session(db, "carla")
 
     Org.create(db, %{
       session_key: "agent:unresponsive:recipient",
       display_name: "Recipient",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "coder",
       host: "testhost",
       harness: "claude",
@@ -45,7 +45,7 @@ defmodule Tightbeam.UnresponsiveBounceTest do
         Gateway.deliver_prompt_in_txn(
           txn,
           ctx.target,
-          "user:flynn",
+          "user:carla",
           "Please read this",
           wake_id: "w_unresponsive_source"
         )
@@ -152,7 +152,7 @@ defmodule Tightbeam.UnresponsiveBounceTest do
     assert :appended =
              Gateway.deliver_prompt(
                ctx.target,
-               "user:flynn",
+               "user:carla",
                "Please read this",
                db: ctx.db,
                wake_id: "w_unresponsive_lane_source",
@@ -177,7 +177,7 @@ defmodule Tightbeam.UnresponsiveBounceTest do
     assert :appended =
              Gateway.deliver_prompt(
                ctx.target,
-               "user:flynn",
+               "user:carla",
                "Please read this",
                db: ctx.db,
                wake_id: "w_unresponsive_accepted_source",
@@ -198,7 +198,7 @@ defmodule Tightbeam.UnresponsiveBounceTest do
       Gateway.deliver_prompt_in_txn(
         txn,
         ctx.target,
-        "user:flynn",
+        "user:carla",
         "Please read this",
         wake_id: wake_id
       )

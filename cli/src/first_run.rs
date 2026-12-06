@@ -1,7 +1,9 @@
 //! The installer invokes this after the Gateway and Chat are ready.
 
 use std::collections::HashSet;
+use std::error::Error;
 use std::fs::{self, File};
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -21,16 +23,73 @@ const PROJECT_WAIT: Duration = Duration::from_secs(30 * 60);
 const DONE_MARKER: &str = "first-run-onboarding.done";
 
 pub(crate) fn pending() -> bool {
-    let base = crate::base_dir::resolve();
-    let database = base.join("state.db");
-    base.join(DONE_MARKER)
-        .try_exists()
-        .is_ok_and(|exists| !exists)
-        && match database.try_exists() {
-            Ok(false) => true, // Setup may run the probe before the Gateway starts.
-            Ok(true) => tour_target(&database).ok().flatten().is_some(),
-            Err(_) => false,
+    let base = crate::base_dir::resolve_reporting_invalid_env(|name| {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "first-run probe: could not read {name} (NotUnicode): value is not valid Unicode"
+        );
+    });
+    let mut stderr = io::stderr();
+    match base.join(DONE_MARKER).try_exists() {
+        Ok(true) => return false,
+        Ok(false) => {}
+        Err(cause) => {
+            let _ = writeln!(
+                stderr,
+                "first-run probe: could not check completion marker ({:?}): {cause}",
+                cause.kind()
+            );
+            return false;
         }
+    }
+
+    let database = base.join("state.db");
+    match database.try_exists() {
+        Ok(false) => true, // Setup may run the probe before the Gateway starts.
+        Ok(true) => match tour_target(&database) {
+            Ok(target) => target.is_some(),
+            Err(cause) => {
+                if let Some(sqlite) = cause.sqlite_error() {
+                    let _ = writeln!(
+                        stderr,
+                        "first-run probe: could not read bootstrap receipt ({:?}): {sqlite}",
+                        sqlite.code
+                    );
+                } else {
+                    let _ = writeln!(
+                        stderr,
+                        "first-run probe: could not decode bootstrap receipt: {}",
+                        receipt_decode_summary(&cause)
+                    );
+                }
+                false
+            }
+        },
+        Err(cause) => {
+            let _ = writeln!(
+                stderr,
+                "first-run probe: could not check database ({:?}): {cause}",
+                cause.kind()
+            );
+            false
+        }
+    }
+}
+
+fn receipt_decode_summary(cause: &rusqlite::Error) -> String {
+    match cause {
+        rusqlite::Error::InvalidColumnType(index, _, storage) => {
+            format!("InvalidColumnType at column {index} ({storage:?})")
+        }
+        rusqlite::Error::FromSqlConversionFailure(index, storage, _) => {
+            format!("FromSqlConversionFailure at column {index} ({storage:?})")
+        }
+        rusqlite::Error::InvalidColumnIndex(index) => {
+            format!("InvalidColumnIndex at column {index}")
+        }
+        rusqlite::Error::InvalidColumnName(_) => "InvalidColumnName".to_owned(),
+        _ => "unexpected receipt read error".to_owned(),
+    }
 }
 
 // Read the bootstrap receipt from this installation's own DB. A role can be
@@ -78,10 +137,11 @@ pub(crate) fn run() -> Result<(), String> {
     let session = session.as_str();
     let endpoint = dispatch::discover_from(&base)?;
     let chat = origin(
-        &std::env::var("TIGHTBEAM_CHAT_URL")
-            .or_else(|_| std::env::var("CHAT_PUBLIC_ORIGIN"))
-            .map_err(|_| "setup must supply the configured Chat public origin")?,
-    )?;
+        &configured_origin("TIGHTBEAM_CHAT_URL")
+            .or_else(|| configured_origin("CHAT_PUBLIC_ORIGIN"))
+            .ok_or("setup must supply the configured Chat public origin")?,
+    )
+    .map_err(report_origin_failure)?;
     let config_url = chat
         .join("chat-config.json")
         .expect("validated Chat origin");
@@ -91,11 +151,22 @@ pub(crate) fn run() -> Result<(), String> {
         .build()
         .get(config_url.as_str())
         .call()
-        .map_err(|_| {
+        .map_err(|cause| {
+            match cause {
+                ureq::Error::Status(status, _) => {
+                    onboarding_diagnostic(format_args!("Chat configuration HTTP status {status}"));
+                }
+                ureq::Error::Transport(transport) => onboarding_diagnostic(format_args!(
+                    "Chat configuration transport failed ({})",
+                    transport_summary(transport.kind(), transport.source())
+                )),
+            }
             "could not read Chat's configuration. Start Chat and rerun setup.".to_owned()
         })?;
-    let config: Value = serde_json::from_reader(response.into_reader())
-        .map_err(|_| "Chat returned invalid configuration".to_owned())?;
+    let config: Value = serde_json::from_reader(response.into_reader()).map_err(|cause| {
+        report_json_failure("Chat configuration", &cause);
+        "Chat returned invalid configuration".to_owned()
+    })?;
     let get = |key| {
         config
             .get(key)
@@ -103,14 +174,16 @@ pub(crate) fn run() -> Result<(), String> {
             .filter(|text| !text.trim().is_empty())
             .ok_or_else(|| format!("Chat's configuration is missing {key}"))
     };
-    let gateway = origin(get("gateway")?)?;
-    let provisioned = origin(&endpoint.base)?;
+    let gateway = origin(get("gateway")?).map_err(report_origin_failure)?;
+    let provisioned = origin(&endpoint.base).map_err(report_origin_failure)?;
     let mapped = match std::env::var_os("CHAT_GATEWAY_MAP_FILE") {
         Some(path) => {
             let file = File::open(path)
                 .map_err(|error| format!("could not open Chat Gateway map: {error}"))?;
-            let map = serde_json::from_reader(file)
-                .map_err(|_| "Chat Gateway map contains invalid JSON")?;
+            let map = serde_json::from_reader(file).map_err(|cause| {
+                report_json_failure("Chat Gateway map", &cause);
+                "Chat Gateway map contains invalid JSON"
+            })?;
             gateway_maps_to_installation(&map, &gateway, &provisioned, &base)
         }
         None => gateway == provisioned,
@@ -185,6 +258,42 @@ pub(crate) fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn configured_origin(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            onboarding_diagnostic(format_args!(
+                "could not read {name} (NotUnicode): value is not valid Unicode"
+            ));
+            None
+        }
+    }
+}
+
+fn report_json_failure(source: &str, cause: &serde_json::Error) {
+    let category = match cause.io_error_kind() {
+        Some(kind) => format!("{:?}/{kind:?}", cause.classify()),
+        None => format!("{:?}", cause.classify()),
+    };
+    onboarding_diagnostic(format_args!(
+        "could not decode {source} ({category}) at line {}, column {}",
+        cause.line(),
+        cause.column()
+    ));
+}
+
+fn transport_summary(kind: ureq::ErrorKind, source: Option<&(dyn Error + 'static)>) -> String {
+    match source.and_then(|cause| cause.downcast_ref::<io::Error>()) {
+        Some(cause) => format!("{kind:?}/{:?}", cause.kind()),
+        None => format!("{kind:?}"),
+    }
+}
+
+fn onboarding_diagnostic(message: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "first-run onboarding: {message}");
+}
+
 fn welcome_prompt(chat: &Url, gateway: &Url, fact_kind: &str) -> String {
     PROMPT
         .trim_end()
@@ -220,10 +329,7 @@ fn gateway_maps_to_installation(
         else {
             continue;
         };
-        let Some(primary) = entry["origin"]
-            .as_str()
-            .and_then(|value| origin(value).ok())
-        else {
+        let Some(primary) = gateway_map_origin(&entry["origin"], "origin") else {
             continue;
         };
         let mut keys = HashSet::from([primary]);
@@ -232,10 +338,7 @@ fn gateway_maps_to_installation(
                 continue;
             };
             if !aliases.iter().all(|alias| {
-                alias
-                    .as_str()
-                    .and_then(|value| origin(value).ok())
-                    .is_some_and(|alias| keys.insert(alias))
+                gateway_map_origin(alias, "alias").is_some_and(|alias| keys.insert(alias))
             }) {
                 continue;
             }
@@ -252,6 +355,19 @@ fn gateway_maps_to_installation(
         mapped.extend(keys);
     }
     false
+}
+
+fn gateway_map_origin(entry: &Value, field: &str) -> Option<Url> {
+    match origin(entry.as_str()?) {
+        Ok(url) => Some(url),
+        Err(cause) => {
+            onboarding_diagnostic(format_args!(
+                "invalid Chat Gateway map {field} ({})",
+                cause.summary()
+            ));
+            None
+        }
+    }
 }
 
 fn wait_for_project(
@@ -304,18 +420,42 @@ fn show_chat(label: &str, chat: &Url, gateway: &Url, session: &str) {
     println!("Open Tightbeam Chat ({label}): {link}");
 }
 
-fn origin(value: &str) -> Result<Url, String> {
-    Url::parse(value)
-        .ok()
-        .filter(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.path() == "/"
-                && url.query().is_none()
-                && url.fragment().is_none()
-        })
-        .ok_or_else(|| "Chat and Gateway addresses must be HTTP(S) origins".into())
+#[derive(Debug)]
+enum OriginError {
+    Parse(url::ParseError),
+    RejectedByPolicy,
+}
+
+impl OriginError {
+    fn summary(&self) -> String {
+        match self {
+            Self::Parse(cause) => format!("Parse/{cause:?}"),
+            Self::RejectedByPolicy => "RejectedByPolicy".to_owned(),
+        }
+    }
+}
+
+fn report_origin_failure(cause: OriginError) -> String {
+    onboarding_diagnostic(format_args!(
+        "invalid Chat or Gateway address ({})",
+        cause.summary()
+    ));
+    "Chat and Gateway addresses must be HTTP(S) origins".to_owned()
+}
+
+fn origin(value: &str) -> Result<Url, OriginError> {
+    let url = Url::parse(value).map_err(OriginError::Parse)?;
+    if matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+    {
+        Ok(url)
+    } else {
+        Err(OriginError::RejectedByPolicy)
+    }
 }
 
 fn open_browser(link: &Url) {
@@ -337,17 +477,47 @@ fn open_browser(link: &Url) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
-    if let Ok(mut child) = child {
-        // Some desktop launchers remain running as long as the browser.
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
+    match child {
+        Ok(mut child) => {
+            // Some desktop launchers remain running as long as the browser.
+            std::thread::spawn(move || match child.wait() {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    onboarding_diagnostic(format_args!("browser launcher failed ({status})"));
+                }
+                Err(cause) => onboarding_diagnostic(format_args!(
+                    "could not wait for browser launcher ({:?})",
+                    cause.kind()
+                )),
+            });
+        }
+        Err(cause) => onboarding_diagnostic(format_args!(
+            "could not start browser launcher ({:?})",
+            cause.kind()
+        )),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_connect_diagnostics_distinguish_refusal_and_timeout() {
+        for (kind, expected) in [
+            (
+                io::ErrorKind::ConnectionRefused,
+                "ConnectionFailed/ConnectionRefused",
+            ),
+            (io::ErrorKind::TimedOut, "ConnectionFailed/TimedOut"),
+        ] {
+            let cause = io::Error::new(kind, "private-connection-detail");
+            assert_eq!(
+                transport_summary(ureq::ErrorKind::ConnectionFailed, Some(&cause)),
+                expected
+            );
+        }
+    }
     use serde_json::json;
 
     #[test]

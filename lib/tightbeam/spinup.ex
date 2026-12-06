@@ -57,8 +57,7 @@ defmodule Tightbeam.Spinup do
 
     if Support.local?(target) do
       if File.exists?(path) and adapter_version_matches?(target, module, expected_version, :local) do
-        maybe_patch_local(target, path)
-        {:ok, "adapters present"}
+        maybe_patch_local(target, module, path, "adapters present")
       else
         provision_adapter(target, module, path, :local, expected_version)
       end
@@ -161,8 +160,7 @@ defmodule Tightbeam.Spinup do
   defp confirm_adapter(target, module, path, :local, expected_version) do
     if File.exists?(path) and
          adapter_version_matches?(target, module, expected_version, :local) do
-      maybe_patch_local(target, path)
-      {:ok, "deployed adapters"}
+      maybe_patch_local(target, module, path, "deployed adapters")
     else
       {:error, host_unready(still_missing(target, module, path, ""))}
     end
@@ -222,10 +220,14 @@ defmodule Tightbeam.Spinup do
 
   defp package_version_matches?(_result, _expected), do: false
 
-  defp maybe_patch_local(target, path) do
+  defp maybe_patch_local(target, module, path, detail) do
     case Map.get(target, :patch_adapter) do
-      nil -> :ok
-      patch -> patch.(path)
+      nil ->
+        {:ok, detail}
+
+      patch ->
+        result = patch.(path)
+        {:ok, Support.adapter_patch_detail(detail, module.wire_name(), result)}
     end
   end
 
@@ -243,7 +245,7 @@ defmodule Tightbeam.Spinup do
 
   defp ensure_host(target, Tightbeam.Harness.Antigravity, _provider, _names) do
     case Tightbeam.Harness.Antigravity.native_ready(target) do
-      :ok -> {:ok, "verified local Antigravity executable and dedicated profile"}
+      :ok -> {:ok, "verified Antigravity executable and dedicated profile on the execution host"}
       {:error, denial} -> {{:error, denial}, "DENIED: #{denial.message}"}
     end
   end

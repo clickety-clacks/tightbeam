@@ -18,8 +18,8 @@ defmodule GuardContextReset do
       Org.create(db, %{
         session_key: "k1",
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -35,7 +35,7 @@ defmodule GuardContextReset do
       {:ok, _ref, nil} =
         ConnRegistry.register(exact_registry, %{
           pid: self(),
-          user_id: "flynn",
+          user_id: "carla",
           device_id: "marker",
           is_admin: false,
           subscriptions: MapSet.new(["chat"])
@@ -52,7 +52,7 @@ defmodule GuardContextReset do
         Org.append_pointer(db, "k1", "stale-harness-sid", "created")
 
         assert :appended =
-                 Gateway.deliver_prompt("k1", "user:flynn", "ping",
+                 Gateway.deliver_prompt("k1", "user:carla", "ping",
                    db: db,
                    conn_registry: exact_registry,
                    lane_manager: lane,

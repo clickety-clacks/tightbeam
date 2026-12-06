@@ -26,7 +26,7 @@ defmodule Tightbeam.SubtreeScope do
   is on; callers gate on it.
   """
 
-  alias Tightbeam.{DB, Org, Roles}
+  alias Tightbeam.{DB, Roles}
 
   @max_depth 256
 
@@ -219,9 +219,7 @@ defmodule Tightbeam.SubtreeScope do
   defp walk_up(_db, _key, acc, depth) when depth >= @max_depth, do: Enum.reverse(acc)
 
   defp walk_up(db, key, acc, depth) do
-    sql = "SELECT #{Org.topology_parent_sql("s")} FROM sessions s WHERE s.sessionKey=?1"
-
-    case DB.query(db, sql, [key]) do
+    case Tightbeam.SessionStore.query_topology_parent(db, key) do
       {:ok, [[parent]]} when is_binary(parent) ->
         if parent in acc,
           do: Enum.reverse(acc),

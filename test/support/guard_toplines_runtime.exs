@@ -51,13 +51,13 @@ try do
   :ok = Schema.ensure_all(db)
   :ok = DB.assert_base_admitted!(db, base)
   marker = File.read!(Path.join(base, "build-owner.json"))
-  :ok = DB.execute(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('mike', 1, 1)")
+  :ok = DB.execute(db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('nora', 1, 1)")
   assert :ok = ToplinesSchema.activate(db, 123)
 
   assert {:ok, []} =
            DB.query(db, """
            INSERT INTO toplines (id, ownerUserId, title, state, createdActorKind, createdActorRef, createdAt, updatedAt, closedAt)
-           VALUES ('tl_durable', 'mike', 'Durable', 'open', 'user', 'mike', 1, 1, NULL)
+           VALUES ('tl_durable', 'nora', 'Durable', 'open', 'user', 'nora', 1, 1, NULL)
            """)
 
   before = ToplinesCrashSnapshot.snapshot(db)

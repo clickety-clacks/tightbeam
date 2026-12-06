@@ -52,13 +52,26 @@ defmodule Tightbeam.TurnEvents do
   )
   """
 
-  @select_sql """
-  SELECT te.id, te.sessionKey, te.turnSeq, te.turnEventSeq, te.kind,
-         te.messageId, te.toolCallId, te.content, te.toolCall, te.rowVersion,
-         (SELECT t.assignmentId FROM turns AS t
-          WHERE t.seq=te.turnSeq AND t.sessionKey=te.sessionKey)
-  FROM turn_events AS te
-  """
+  defp select_sql(source) do
+    {:ok, storage} =
+      DB.query(source, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_accounts'")
+
+    {columns, account_join} =
+      if storage == [[1]] do
+        {"t.accountId, account.label", "LEFT JOIN provider_accounts AS account ON account.id = t.accountId"}
+      else
+        {"NULL, NULL", ""}
+      end
+
+    """
+    SELECT te.id, te.sessionKey, te.turnSeq, te.turnEventSeq, te.kind,
+           te.messageId, te.toolCallId, te.content, te.toolCall, te.rowVersion,
+           t.assignmentId, #{columns}
+    FROM turn_events AS te
+    LEFT JOIN turns AS t ON t.seq = te.turnSeq AND t.sessionKey = te.sessionKey
+    #{account_join}
+    """
+  end
 
   @doc "Apply the append-only turn-event schema after tool-call records exist."
   @spec ensure_schema(DB.server()) :: :ok
@@ -220,7 +233,7 @@ defmodule Tightbeam.TurnEvents do
 
   @doc false
   def query_by_id(db, id) when is_binary(id) do
-    case DB.query(db, @select_sql <> " WHERE te.id=?1", [id]) do
+    case DB.query(db, select_sql(db) <> " WHERE te.id=?1", [id]) do
       {:ok, [row]} ->
         decode_row(row)
 
@@ -237,7 +250,7 @@ defmodule Tightbeam.TurnEvents do
 
   @doc false
   def query_by_id(db, session_key, id) do
-    case DB.query(db, @select_sql <> " WHERE te.sessionKey=?1 AND te.id=?2", [session_key, id]) do
+    case DB.query(db, select_sql(db) <> " WHERE te.sessionKey=?1 AND te.id=?2", [session_key, id]) do
       {:ok, [row]} ->
         decode_row(row)
 
@@ -254,7 +267,7 @@ defmodule Tightbeam.TurnEvents do
 
   @doc false
   def query_by_id_in_txn(%Txn{} = txn, session_key, id) do
-    case Txn.q(txn, @select_sql <> " WHERE te.sessionKey=?1 AND te.id=?2", [session_key, id]) do
+    case Txn.q(txn, select_sql(txn) <> " WHERE te.sessionKey=?1 AND te.id=?2", [session_key, id]) do
       [row] -> decode_row(row)
       [] -> nil
       rows -> raise ArgumentError, "turn-event detail returned multiple rows: #{inspect(rows)}"
@@ -263,7 +276,7 @@ defmodule Tightbeam.TurnEvents do
 
   @doc false
   def query_for_rebuild(db, id) do
-    case DB.query(db, @select_sql <> " WHERE te.id=?1", [id]) do
+    case DB.query(db, select_sql(db) <> " WHERE te.id=?1", [id]) do
       {:ok, [row]} ->
         decode_row(row)
 
@@ -295,7 +308,7 @@ defmodule Tightbeam.TurnEvents do
       page =
         Keyset.page(
           query,
-          @select_sql,
+          select_sql(txn),
           "turn_events AS te",
           where,
           params,
@@ -400,9 +413,11 @@ defmodule Tightbeam.TurnEvents do
          content,
          tool_call,
          row_version,
-         assignment_id
+         assignment_id,
+         account_id,
+         account_label
        ]) do
-    %{
+    row = %{
       id: id,
       session_key: session_key,
       turn_seq: turn_seq,
@@ -415,6 +430,10 @@ defmodule Tightbeam.TurnEvents do
       row_version: row_version,
       assignment_id: assignment_id
     }
+
+    if account_id,
+      do: Map.merge(row, %{account_id: account_id, account_label: account_label}),
+      else: row
   end
 
   defp encode_json(nil), do: nil

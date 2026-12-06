@@ -24,7 +24,7 @@ defmodule Tightbeam.Wire.RouterTest do
   }
 
   alias Tightbeam.Firehose.Hub
-  alias Tightbeam.Wire.{CommandContract, Router}
+  alias Tightbeam.Wire.{CommandContract, Router, UnknownParams}
   alias Tightbeam.TestSupport.DBFailureReportingFixture
 
   # Reads reach the real database; every write transaction is refused the way
@@ -55,7 +55,7 @@ defmodule Tightbeam.Wire.RouterTest do
     ownerUserId parkWakeId question raiserId raiserSessionKey raisedAt rationale
     ruledAt ruledBy ruledViaSessionKey rulingFactId statuteName status withdrawnAt
     withdrawnBy withdrawnReason project projectAttribution projectUnresolvedReason
-    workItemId associationStatus
+    workItemId associationStatus rowVersion
   )
 
   defmodule NudgeSink do
@@ -64,6 +64,30 @@ defmodule Tightbeam.Wire.RouterTest do
     def start_link(name), do: GenServer.start_link(__MODULE__, :ok, name: name)
     def init(:ok), do: {:ok, :ok}
     def handle_call({:fire_matching, _fact_id}, _from, state), do: {:reply, :ok, state}
+  end
+
+  test "the CLI dispatch route returns the HolderProd report for an admin", ctx do
+    handlers = Gateway.handlers(%{db: ctx.db, base_dir: ctx.base_dir})
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+    response =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "holder-prod-report",
+        asUser: ctx.device.user_id,
+        params: %{since: 90_000, until: 100_000}
+      })
+
+    assert response.status == 200
+
+    assert %{
+             "result" => %{
+               "since" => 90_000,
+               "until" => 100_000,
+               "prods" => [],
+               "noise" => %{"delivered" => 0},
+               "cost" => %{"turnFinish" => %{"count" => 0}}
+             }
+           } = JSON.decode!(response.resp_body)
   end
 
   @tag prod_id_replacement: true
@@ -143,8 +167,8 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "onboard and health parameters preserve accepted aliases" do
-    assert Router.atomize_params_for_test("onboard", %{"ownerUserId" => "flynn"}) ==
-             %{owner_user_id: "flynn"}
+    assert Router.atomize_params_for_test("onboard", %{"ownerUserId" => "carla"}) ==
+             %{owner_user_id: "carla"}
 
     assert Router.atomize_params_for_test("harness-health-observe-other", %{
              "acceptedAt" => 123,
@@ -238,7 +262,7 @@ defmodule Tightbeam.Wire.RouterTest do
     on_exit(fn -> File.rm_rf!(base_dir) end)
 
     {:paired, device} =
-      Devices.pair(db, %{device_id: "d1", claimed_name: "Flynn", platform: nil, model: nil})
+      Devices.pair(db, %{device_id: "d1", claimed_name: "Carla", platform: nil, model: nil})
 
     parent = self()
 
@@ -578,8 +602,8 @@ defmodule Tightbeam.Wire.RouterTest do
     item =
       WorkItems.__handle__(ctx.db, "work-item-create", %{
         verb: "work-item-create",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{title: "Body authorization"}
       })
@@ -589,8 +613,8 @@ defmodule Tightbeam.Wire.RouterTest do
     assert %{bodyUpdate: %{state: "present"}} =
              WorkItems.__handle__(ctx.db, "work-item-update", %{
                verb: "work-item-update",
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: nil,
                params: %{work_item_id: id, body: "initial-body"}
              })
@@ -614,8 +638,8 @@ defmodule Tightbeam.Wire.RouterTest do
     _final_body =
       Enum.reduce(
         [
-          {"tbc_test", %{asUser: "flynn"}, "user:flynn", {:user, "flynn"}, "org-user-body"},
-          {session.cli_token, %{asUser: "flynn"}, "agent:#{session.session_key}",
+          {"tbc_test", %{asUser: "carla"}, "user:carla", {:user, "carla"}, "org-user-body"},
+          {session.cli_token, %{asUser: "carla"}, "agent:#{session.session_key}",
            {:session, session.session_key}, "session-user-body"},
           {session.cli_token, %{as: "body-auth-role"}, "agent:body-auth-role",
            {:session, session.session_key}, "session-role-body"}
@@ -706,8 +730,8 @@ defmodule Tightbeam.Wire.RouterTest do
 
     assert WorkItems.__handle__(ctx.db, "work-item-get", %{
              verb: "work-item-get",
-             origin: "user:flynn",
-             principal: {:user, "flynn"},
+             origin: "user:carla",
+             principal: {:user, "carla"},
              session_key: nil,
              params: %{work_item_id: id}
            }).workItem.body == stored_body
@@ -720,7 +744,7 @@ defmodule Tightbeam.Wire.RouterTest do
     wake =
       Wakes.schedule(ctx.db, %{
         session_key: "shape-holder",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "shape",
         due_at: System.system_time(:millisecond) + 60_000
       })
@@ -785,7 +809,7 @@ defmodule Tightbeam.Wire.RouterTest do
     wake =
       Wakes.schedule(ctx.db, %{
         session_key: "core-positive",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "synthetic",
         due_at: System.system_time(:millisecond) + 60_000,
         creator_session_key: "core-positive"
@@ -795,7 +819,7 @@ defmodule Tightbeam.Wire.RouterTest do
       Tightbeam.Ledger.enqueue(ctx.db, %{
         session_key: "core-positive",
         message_id: "core-positive-message",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "synthetic"
       })
 
@@ -827,7 +851,7 @@ defmodule Tightbeam.Wire.RouterTest do
         INSERT INTO decision_requests
           (id, kind, raiserId, ownerUserId, raisedAt, deadlineAt, statuteName,
            actionKey, question, context, status)
-        VALUES ('dr_positive', 'statute', 'user:flynn', ?1, ?2, ?3, 'core-positive',
+        VALUES ('dr_positive', 'statute', 'user:carla', ?1, ?2, ?3, 'core-positive',
                 'read', 'Synthetic?', '{}', 'open')
         """,
         [
@@ -957,7 +981,7 @@ defmodule Tightbeam.Wire.RouterTest do
             {"?bad=%ZZ", "invalid", invalid_bearer_status, invalid_bearer_code, guarded},
             {"?bad=%ZZ", ctx.device.token, 400, "malformed_query", guarded},
             {"?filter=unknown", ctx.device.token, 400, "invalid_filter", guarded},
-            {"?asUser=flynn&asUser=other", "tbc_test", repeated_as_user_status,
+            {"?asUser=carla&asUser=other", "tbc_test", repeated_as_user_status,
              repeated_as_user_code, if(observer_read?, do: opts, else: guarded)}
           ] do
         refusal = request.(url <> query, token, request_options)
@@ -1059,6 +1083,80 @@ defmodule Tightbeam.Wire.RouterTest do
 
     assert %{"result" => %{"since" => 1000, "until" => 2000, "prods" => []}} =
              JSON.decode!(response.resp_body)
+  end
+
+  # Declared once: a verb added to the allow-list after the wire command description
+  # existed must be described there, and strict. The earlier verbs are frozen by
+  # hash, so the list cannot grow; a verb removed from the router simply drops out.
+  @verbs_before_description_sha256 "c47204fe2ea5a5ba0d87c7997da6a22de912f3f52bbe41eff127a58ca27fba79"
+
+  test "every verb added after the description existed is described and strict" do
+    attributes = Router.__info__(:attributes)
+
+    allowed =
+      (persisted_list(attributes, :agent_verbs) ++ persisted_list(attributes, :read_marker_verbs))
+      |> Enum.uniq()
+
+    frozen = File.read!(Path.expand("fixtures/wire_verbs_before_description.json", __DIR__))
+
+    assert Base.encode16(:crypto.hash(:sha256, frozen), case: :lower) ==
+             @verbs_before_description_sha256,
+           "the verbs that predate the description are frozen; describe a new verb instead"
+
+    assert new_verb_violations(allowed, JSON.decode!(frozen), CommandContract.commands()) == []
+  end
+
+  test "the new-verb check allows retiring an earlier verb and refuses an undescribed one" do
+    {:ok, commands} =
+      CommandContract.parse(
+        JSON.encode!(%{
+          "version" => 1,
+          "commands" => %{
+            "new-strict" => described_fixture_command(true),
+            "new-lenient" => described_fixture_command(false)
+          }
+        })
+      )
+
+    frozen = ["old-a", "old-b"]
+
+    # Retiring an earlier verb needs no change to the frozen list.
+    assert new_verb_violations(["old-a"], frozen, commands) == []
+    assert new_verb_violations(["old-a", "new-strict"], frozen, commands) == []
+
+    assert new_verb_violations(["old-a", "new-lenient", "new-undescribed"], frozen, commands) ==
+             [
+               {"new-lenient", ~s(new verbs are strict from birth: set "strict": true)},
+               {"new-undescribed", "describe it in priv/wire_commands.json"}
+             ]
+  end
+
+  defp new_verb_violations(allowed, frozen, commands) do
+    (allowed -- frozen)
+    |> Enum.sort()
+    |> Enum.flat_map(fn verb ->
+      case Map.fetch(commands, verb) do
+        :error ->
+          [{verb, "describe it in priv/wire_commands.json"}]
+
+        {:ok, %{strict: false}} ->
+          [{verb, ~s(new verbs are strict from birth: set "strict": true)}]
+
+        {:ok, %{strict: true}} ->
+          []
+      end
+    end)
+  end
+
+  defp described_fixture_command(strict) do
+    %{
+      "surface" => "server-only",
+      "callers" => ["session", "organization"],
+      "target" => "none",
+      "effects" => [],
+      "strict" => strict,
+      "params" => %{}
+    }
   end
 
   test "each described wire command matches the router, handler table and CLI fixture", ctx do
@@ -1163,6 +1261,91 @@ defmodule Tightbeam.Wire.RouterTest do
 
         refute_receive {:described_call, _, _}
       end
+
+      # A parameter the verb does not know: a lenient verb keeps it and counts it,
+      # logging its name but never its value; a strict verb refuses it.
+      {params, expected} = hd(described_param_choices(command))
+      sent = Map.put(params, "notADescribedParam", "unlogged-value")
+      before = Map.get(UnknownParams.counts(), verb, 0)
+
+      {response, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          dispatch_cli(ctx, session.cli_token, %{verb: verb, params: sent})
+        end)
+
+      if command.strict do
+        assert response.status == 400
+        assert JSON.decode!(response.resp_body)["error"]["code"] == "unknown_params"
+        refute_receive {:described_call, _, _}
+      else
+        assert response.status == 200, response.resp_body
+        expected = Map.put(expected, "notADescribedParam", "unlogged-value")
+        assert_receive {:described_call, ^verb, ^expected}
+        assert UnknownParams.counts()[verb] == before + 1
+      end
+
+      refute log =~ "unlogged-value"
+    end
+  end
+
+  test "the two dedicated Chat paths keep an unexpected parameter and report it", ctx do
+    # Both paths read keys by exact spelling, so an underscored spelling of a known
+    # key is ignored, and reported, like any other unexpected key.
+    parent = self()
+    session = create_session(ctx.db, "chat-report-target", ctx.device.user_id)
+
+    handlers =
+      ctx.opts[:handlers]
+      |> Map.put("post", fn call ->
+        send(parent, {:chat_call, call.verb, call.params})
+        %{}
+      end)
+      |> Map.put("assess_attachments", fn call ->
+        send(parent, {:chat_call, call.verb, call.params})
+        %{"attachments" => []}
+      end)
+
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+    for {verb, params} <- [
+          {"post",
+           %{"deviceId" => ctx.device.device_id, "content" => "hello", "attachments" => []}},
+          {"assess_attachments", %{"assetIds" => ["asset-1"]}}
+        ] do
+      send_chat = fn client_message_id, extra ->
+        dispatch_cli(ctx, "tbc_test", %{
+          verb: verb,
+          asUser: ctx.device.user_id,
+          sessionKey: session.session_key,
+          params: params |> Map.put("clientMessageId", client_message_id) |> Map.merge(extra)
+        })
+      end
+
+      plain = send_chat.("c_plain_#{verb}", %{})
+      assert_receive {:chat_call, ^verb, plain_params}
+      before = Map.get(UnknownParams.counts(), verb, 0)
+
+      {reported, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          send_chat.("c_extra_#{verb}", %{
+            "notAChatParam" => "unlogged-value",
+            "client_message_id" => "c_unlogged_shadow"
+          })
+        end)
+
+      assert_receive {:chat_call, ^verb, reported_params}
+
+      assert {reported.status, JSON.decode!(reported.resp_body)} ==
+               {plain.status, JSON.decode!(plain.resp_body)}
+
+      assert Map.delete(reported_params, :client_message_id) ==
+               Map.delete(plain_params, :client_message_id)
+
+      assert UnknownParams.counts()[verb] == before + 1
+      assert reported_params.client_message_id == "c_extra_#{verb}"
+      assert log =~ ~s(verb=#{verb} keys="client_message_id","notAChatParam")
+      refute log =~ "unlogged-value"
+      refute log =~ "c_unlogged_shadow"
     end
   end
 
@@ -1224,7 +1407,10 @@ defmodule Tightbeam.Wire.RouterTest do
       Regex.scan(~r/\bverb:\s*"([\w-]+)"\.to_owned\(\)/, args, capture: :all_but_first)
       |> List.flatten()
 
-    MapSet.new(literal_requests ++ forwarded_groups ++ forwarded_literals)
+    # The CLI parses and sends described commands straight from the description.
+    described = for {verb, %{surface: :cli}} <- CommandContract.commands(), do: verb
+
+    MapSet.new(literal_requests ++ forwarded_groups ++ forwarded_literals ++ described)
   end
 
   defp cli_source(file) do
@@ -1781,6 +1967,65 @@ defmodule Tightbeam.Wire.RouterTest do
              DB.query(ctx.db, "SELECT id,status FROM decision_requests WHERE kind='statute'")
   end
 
+  test "a refused transactional memento write still emits its elected notice", ctx do
+    owner = ctx.device.user_id
+    {ctx, holder} = memento_ruling_fixture(ctx)
+
+    created =
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "work-item-create",
+        asUser: owner,
+        params: %{title: "Record metadata"}
+      })
+
+    assert created.status == 200, created.resp_body
+    record = "work_item:" <> JSON.decode!(created.resp_body)["result"]["id"]
+
+    File.write!(Path.join([ctx.base_dir, "identity", "rules", "memento.toml"]), """
+    [[rule]]
+    name = "observe-guarded-write"
+    verb = "memento-set"
+    archetypes = ["*"]
+    effect = "notice"
+    text = "Observe a guarded write"
+    deny_when = [{ fact = "call.has_memento.example/guarded", op = "eq", value = true }]
+
+    [rule.notice]
+    target_session = "#{holder.session_key}"
+    prompt = "Guarded write observed."
+
+    [[rule]]
+    name = "refuse-guarded-write"
+    verb = "memento-set"
+    archetypes = ["*"]
+    text = "Refuse a guarded write"
+    deny_when = [{ fact = "call.has_memento.example/guarded", op = "eq", value = true }]
+    """)
+
+    handlers = Keyword.fetch!(ctx.opts, :handlers)
+    Tightbeam.Rules.load!(ctx.base_dir, Map.keys(handlers), revision: "test-identity-revision")
+
+    for _ <- 1..2 do
+      refused =
+        dispatch_cli(ctx, holder.cli_token, %{
+          verb: "memento-set",
+          params: %{record: record, name: "example/guarded", values: ["refused"]}
+        })
+
+      assert refused.status in 400..499, refused.resp_body
+      assert refused.resp_body =~ "refuse-guarded-write"
+      assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM memento_history")
+    end
+
+    assert {:ok, [[first, "Guarded write observed."], [second, "Guarded write observed."]]} =
+             DB.query(
+               ctx.db,
+               "SELECT wakeId,prompt FROM wakes WHERE origin='remedy:observe-guarded-write'"
+             )
+
+    assert first != second
+  end
+
   # The seam gh#11 named: operator-ask/-rule/-withdraw had a working Escalation
   # implementation, a CLI that sent them, and unit tests that called Escalation
   # DIRECTLY — but the wire router omitted them from @agent_verbs (rejected as
@@ -1875,6 +2120,7 @@ defmodule Tightbeam.Wire.RouterTest do
     assert open_detail.status == 200
     open_row = JSON.decode!(open_detail.resp_body)["result"]["decisionRequest"]
     assert Enum.sort(Map.keys(open_row)) == Enum.sort(@nonterminal_operator_detail_keys)
+    assert is_integer(open_row["rowVersion"]) and open_row["rowVersion"] > 0
     assert open_row["currentRaiserSessionKey"] == raiser.session_key
     assert open_row["currentExpecterSessionKey"] == open_row["expecterSessionKey"]
     refute Map.has_key?(open_row, "ruledViaPrincipal")
@@ -1930,6 +2176,7 @@ defmodule Tightbeam.Wire.RouterTest do
       ruledViaSessionKey ruledAt rulingFactId consumedAt rulingAttribution
     )
 
+    assert exact_row["rowVersion"] > open_row["rowVersion"]
     assert Map.take(listed_row, parity_fields) == Map.take(exact_row, parity_fields)
 
     assert Map.keys(Map.take(listed_row, parity_fields)) |> Enum.sort() ==
@@ -2296,7 +2543,7 @@ defmodule Tightbeam.Wire.RouterTest do
     response =
       dispatch_cli(ctx, "tbc_test", %{
         verb: "identity-status",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{}
       })
 
@@ -2308,7 +2555,7 @@ defmodule Tightbeam.Wire.RouterTest do
     assert_receive {:call,
                     %{
                       verb: "identity-status",
-                      origin: "user:flynn",
+                      origin: "user:carla",
                       params: %{}
                     }}
   end
@@ -2317,7 +2564,7 @@ defmodule Tightbeam.Wire.RouterTest do
     response =
       dispatch_cli(ctx, "tbc_test", %{
         verb: "tune",
-        asUser: "flynn",
+        asUser: "carla",
         sessionKey: "unknown-private-target",
         params: %{setting: "set_model", model: "claude-fable-5"}
       })
@@ -2327,7 +2574,7 @@ defmodule Tightbeam.Wire.RouterTest do
     assert_receive {:call,
                     %{
                       verb: "tune",
-                      origin: "user:flynn",
+                      origin: "user:carla",
                       session_key: "unknown-private-target",
                       params: %{setting: "set_model", model: "claude-fable-5"}
                     }}
@@ -2362,7 +2609,7 @@ defmodule Tightbeam.Wire.RouterTest do
     response =
       dispatch_cli(ctx, "tbc_test", %{
         verb: "tune",
-        asUser: "flynn",
+        asUser: "carla",
         sessionKey: "live-session",
         params: %{setting: "set_fast_mode", fastMode: "on"}
       })
@@ -2392,7 +2639,7 @@ defmodule Tightbeam.Wire.RouterTest do
     effort =
       dispatch_cli(ctx, "tbc_test", %{
         verb: "tune",
-        asUser: "flynn",
+        asUser: "carla",
         sessionKey: "live-session",
         params: %{setting: "set_reasoning", reasoningLevel: "high"}
       })
@@ -2508,7 +2755,7 @@ defmodule Tightbeam.Wire.RouterTest do
   # own result. An unchanged observation does not need the writer at all; a real
   # change is recorded by the next call that finds the writer available.
   test "a CLI command runs when its compatibility observation cannot be written", ctx do
-    session = create_session(ctx.db, "observed-cli", "flynn")
+    session = create_session(ctx.db, "observed-cli", "carla")
     overloaded = Keyword.put(ctx.opts, :db, start_supervised!({WriterOverloadedDB, ctx.db}))
     required = Tightbeam.CliCompatibility.required_version()
 
@@ -2552,7 +2799,7 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "CLI exact-version refusal is loud after bearer authentication", ctx do
-    body = JSON.encode!(%{verb: "inspect", asUser: "flynn", params: %{}})
+    body = JSON.encode!(%{verb: "inspect", asUser: "carla", params: %{}})
 
     incompatible =
       conn(:post, "/agent/dispatch", body)
@@ -2717,7 +2964,7 @@ defmodule Tightbeam.Wire.RouterTest do
     response =
       dispatch_cli(ctx, "tbc_test", %{
         verb: "kungfu-scaffold",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{name: "demo", purpose: "Help a team do demo work."}
       })
 
@@ -2727,7 +2974,7 @@ defmodule Tightbeam.Wire.RouterTest do
     assert_receive {:call,
                     %{
                       verb: "kungfu-scaffold",
-                      origin: "user:flynn",
+                      origin: "user:carla",
                       params: %{name: "demo", purpose: "Help a team do demo work."}
                     }}
   end
@@ -2736,7 +2983,7 @@ defmodule Tightbeam.Wire.RouterTest do
     response =
       dispatch_cli(ctx, "tbc_test", %{
         verb: "kungfu-list",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{}
       })
 
@@ -2758,7 +3005,7 @@ defmodule Tightbeam.Wire.RouterTest do
     assert_receive {:call,
                     %{
                       verb: "kungfu-list",
-                      origin: "user:flynn",
+                      origin: "user:carla",
                       params: %{}
                     }}
   end
@@ -3057,7 +3304,7 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "all work-item verbs route, preserve generic target behavior, and map unknown ids", ctx do
-    target = create_session(ctx.db, "work-item-target", "flynn")
+    target = create_session(ctx.db, "work-item-target", "carla")
 
     for {verb, params} <- [
           {"work-item-create", %{title: "Create"}},
@@ -3079,7 +3326,7 @@ defmodule Tightbeam.Wire.RouterTest do
       response =
         dispatch_cli(ctx, "tbc_test", %{
           verb: verb,
-          asUser: "flynn",
+          asUser: "carla",
           sessionKey: target.session_key,
           params: params
         })
@@ -3105,7 +3352,7 @@ defmodule Tightbeam.Wire.RouterTest do
     missing =
       dispatch_cli(ctx, "tbc_test", %{
         verb: "work-item-get",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{workItemId: "missing", returnCode: "unknown_work_item"}
       })
 
@@ -3206,7 +3453,7 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "PATCH /api/streams/:key decodes a clawline '+' path key as a space", ctx do
-    key = "agent:main:clawline:mike:main s_test1234"
+    key = "agent:main:clawline:nora:main s_test1234"
     create_session(ctx.db, key, ctx.device.user_id)
     opts = with_handler(ctx.opts, "tune", &send_call/1)
 
@@ -3222,7 +3469,7 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "PATCH /api/streams/:key still accepts an already-decoded space in the key", ctx do
-    key = "agent:main:clawline:mike:main s_test5678"
+    key = "agent:main:clawline:nora:main s_test5678"
     create_session(ctx.db, key, ctx.device.user_id)
     opts = with_handler(ctx.opts, "tune", &send_call/1)
 
@@ -3236,7 +3483,7 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "DELETE /api/streams/:key decodes a clawline '+' path key as a space", ctx do
-    key = "agent:main:clawline:mike:main s_test9012"
+    key = "agent:main:clawline:nora:main s_test9012"
     create_session(ctx.db, key, ctx.device.user_id)
 
     opts =
@@ -3303,7 +3550,7 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "PATCH /api/streams/:key still accepts a single-encoded %20 space in the key", ctx do
-    key = "agent:main:clawline:mike:main s_test0020"
+    key = "agent:main:clawline:nora:main s_test0020"
     create_session(ctx.db, key, ctx.device.user_id)
     opts = with_handler(ctx.opts, "tune", &send_call/1)
 
@@ -3323,14 +3570,14 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "PATCH /api/streams/:key decodes the captured double-encoded Clawline path", ctx do
-    key = "agent:main:clawline:flynn:main s_request_path"
+    key = "agent:main:clawline:carla:main s_request_path"
     create_session(ctx.db, key, ctx.device.user_id)
     opts = with_handler(ctx.opts, "tune", &send_call/1)
 
     response =
       conn(
         :patch,
-        "/api/streams/agent%253Amain%253Aclawline%253Aflynn%253Amain%2520s_request_path",
+        "/api/streams/agent%253Amain%253Aclawline%253Acarla%253Amain%2520s_request_path",
         JSON.encode!(%{"displayName" => "Renamed"})
       )
       |> put_req_header("authorization", "Bearer #{ctx.device.token}")
@@ -3341,7 +3588,7 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "DELETE /api/streams/:key decodes the captured double-encoded Clawline path", ctx do
-    key = "agent:main:clawline:flynn:main s_request_path"
+    key = "agent:main:clawline:carla:main s_request_path"
     create_session(ctx.db, key, ctx.device.user_id)
 
     opts =
@@ -3353,7 +3600,7 @@ defmodule Tightbeam.Wire.RouterTest do
     response =
       conn(
         :delete,
-        "/api/streams/agent%253Amain%253Aclawline%253Aflynn%253Amain%2520s_request_path",
+        "/api/streams/agent%253Amain%253Aclawline%253Acarla%253Amain%2520s_request_path",
         JSON.encode!(%{})
       )
       |> put_req_header("authorization", "Bearer #{ctx.device.token}")
@@ -3365,7 +3612,7 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "PATCH /api/streams/:key accepts at most four total percent-decode layers", ctx do
-    key = "agent:main:clawline:mike:main s_test_decode_cap"
+    key = "agent:main:clawline:nora:main s_test_decode_cap"
     create_session(ctx.db, key, ctx.device.user_id)
     opts = with_handler(ctx.opts, "tune", &send_call/1)
 
@@ -3399,7 +3646,7 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "stream mutations reject a repeatedly encoded path separator before lookup", ctx do
-    key = "agent:main:clawline:mike:main/child"
+    key = "agent:main:clawline:nora:main/child"
     create_session(ctx.db, key, ctx.device.user_id)
 
     opts =
@@ -3425,7 +3672,7 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "stream mutations reject malformed percent encoding before lookup", ctx do
-    key = "agent:main:clawline:mike:main%zz"
+    key = "agent:main:clawline:nora:main%zz"
     create_session(ctx.db, key, ctx.device.user_id)
 
     opts =
@@ -3479,7 +3726,7 @@ defmodule Tightbeam.Wire.RouterTest do
 
   test "PATCH /api/streams/:key resolves a double-encoded '%252B' path key as a literal plus",
        ctx do
-    key = "agent:main:clawline:mike:main+plus_test2b"
+    key = "agent:main:clawline:nora:main+plus_test2b"
     create_session(ctx.db, key, ctx.device.user_id)
     opts = with_handler(ctx.opts, "tune", &send_call/1)
 
@@ -3504,7 +3751,7 @@ defmodule Tightbeam.Wire.RouterTest do
     response =
       conn(
         :patch,
-        "/api/streams/agent:main:clawline:mike:main%zzmalformed",
+        "/api/streams/agent:main:clawline:nora:main%zzmalformed",
         JSON.encode!(%{"displayName" => "Renamed"})
       )
       |> put_req_header("authorization", "Bearer #{ctx.device.token}")
@@ -3519,8 +3766,8 @@ defmodule Tightbeam.Wire.RouterTest do
       Org.create(ctx.db, %{
         session_key: "orch",
         display_name: "Orchestrator",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         handle: "orchestrator:demo",
         archetype: "default",
         host: "testhost",
@@ -3529,7 +3776,7 @@ defmodule Tightbeam.Wire.RouterTest do
         model: Model.new("fable")
       })
 
-    Roles.create!(ctx.db, "orchestrator:demo", "flynn", actor.session_key)
+    Roles.create!(ctx.db, "orchestrator:demo", "carla", actor.session_key)
 
     body =
       JSON.encode!(%{
@@ -3581,7 +3828,7 @@ defmodule Tightbeam.Wire.RouterTest do
       dispatch_cli(ctx, session_cli_token, %{
         verb: "post",
         sessionKey: actor.session_key,
-        asUser: "flynn",
+        asUser: "carla",
         params: %{
           content: "must not be delivered",
           clientMessageId: "c_internal-post-negative",
@@ -3621,7 +3868,7 @@ defmodule Tightbeam.Wire.RouterTest do
     forge =
       JSON.encode!(%{
         verb: "wake",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{
           prompt: "an ordinary conversational wake",
           assignmentId: "assignment-reference",
@@ -3741,7 +3988,7 @@ defmodule Tightbeam.Wire.RouterTest do
     forged =
       JSON.encode!(%{
         verb: "work-item-create",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{
           title: "substrate-stamped",
           createdInTurnSeq: 999_999,
@@ -3768,20 +4015,20 @@ defmodule Tightbeam.Wire.RouterTest do
   test "typed target grammar distinguishes keys, users, and roles without unions", ctx do
     {:pending, _device} =
       Devices.pair(ctx.db, %{
-        device_id: "mike-device",
-        claimed_name: "Mike",
+        device_id: "nora-device",
+        claimed_name: "Nora",
         platform: nil,
         model: nil
       })
 
-    main_key = Org.personal_session_key("mike")
+    main_key = Org.personal_session_key("nora")
 
     Org.create(ctx.db, %{
       session_key: main_key,
       display_name: "Main",
       kind: "main",
-      owner_user_id: "mike",
-      origin: "user:mike",
+      owner_user_id: "nora",
+      origin: "user:nora",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -3789,13 +4036,13 @@ defmodule Tightbeam.Wire.RouterTest do
       model: Model.new("fable")
     })
 
-    assert dispatch_wake(ctx, %{"userId" => "mike"}).status == 200
+    assert dispatch_wake(ctx, %{"userId" => "nora"}).status == 200
     assert_receive {:call, %{verb: "wake", session_key: ^main_key, target_role: nil}}
 
-    # The type is the FIELD: "mike" as a role is a role lookup, never a user.
-    bare_user = dispatch_wake(ctx, %{"role" => "mike"})
+    # The type is the FIELD: "nora" as a role is a role lookup, never a user.
+    bare_user = dispatch_wake(ctx, %{"role" => "nora"})
     assert bare_user.status == 404
-    assert JSON.decode!(bare_user.resp_body)["error"]["message"] == "unknown role: mike"
+    assert JSON.decode!(bare_user.resp_body)["error"]["message"] == "unknown role: nora"
 
     unknown_user = dispatch_wake(ctx, %{"userId" => "missing"})
     assert unknown_user.status == 404
@@ -3805,7 +4052,7 @@ defmodule Tightbeam.Wire.RouterTest do
     assert retired.status == 400
     assert JSON.decode!(retired.resp_body)["error"]["message"] =~ ~s("target" is retired)
 
-    union = dispatch_wake(ctx, %{"role" => "x", "userId" => "mike"})
+    union = dispatch_wake(ctx, %{"role" => "x", "userId" => "nora"})
     assert union.status == 400
 
     assert JSON.decode!(union.resp_body)["error"]["message"] ==
@@ -3815,8 +4062,8 @@ defmodule Tightbeam.Wire.RouterTest do
       Org.create(ctx.db, %{
         session_key: "agent:direct",
         display_name: "Direct",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -3834,8 +4081,8 @@ defmodule Tightbeam.Wire.RouterTest do
     Org.create(ctx.db, %{
       session_key: "role-session",
       display_name: "Role holder",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -3843,16 +4090,16 @@ defmodule Tightbeam.Wire.RouterTest do
       model: Model.new("fable")
     })
 
-    Roles.create!(ctx.db, "mike", "flynn", "role-session")
-    Roles.create!(ctx.db, "fallback", "mike", nil)
+    Roles.create!(ctx.db, "nora", "carla", "role-session")
+    Roles.create!(ctx.db, "fallback", "nora", nil)
 
-    assert dispatch_wake(ctx, %{"role" => "mike"}).status == 200
+    assert dispatch_wake(ctx, %{"role" => "nora"}).status == 200
 
     assert_receive {:call,
                     %{
                       verb: "wake",
                       session_key: "role-session",
-                      target_role: "mike",
+                      target_role: "nora",
                       role_fallback: false
                     }}
 
@@ -3875,7 +4122,7 @@ defmodule Tightbeam.Wire.RouterTest do
 
   test "assignment typed-target teaching errors precede Dispatch and status classes are pinned",
        ctx do
-    create_session(ctx.db, "holder-target", "flynn")
+    create_session(ctx.db, "holder-target", "carla")
 
     missing =
       dispatch_cli(ctx, "tbc_test", %{verb: "assign", asProcess: "cron", params: %{subject: "x"}})
@@ -3887,7 +4134,7 @@ defmodule Tightbeam.Wire.RouterTest do
       dispatch_cli(ctx, "tbc_test", %{
         verb: "assign",
         asProcess: "cron",
-        userId: "flynn",
+        userId: "carla",
         params: %{subject: "x"}
       })
 
@@ -3909,7 +4156,7 @@ defmodule Tightbeam.Wire.RouterTest do
     forbidden =
       dispatch_cli(ctx, "tbc_test", %{
         verb: "attest",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{returnCode: "not_holder"}
       })
 
@@ -3918,7 +4165,7 @@ defmodule Tightbeam.Wire.RouterTest do
     missing_assignment =
       dispatch_cli(ctx, "tbc_test", %{
         verb: "attest",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{returnCode: "unknown_assignment"}
       })
 
@@ -3926,12 +4173,12 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "breathing rejects volunteered top-level targets and queries its params target", ctx do
-    target = create_session(ctx.db, "breathing-router-target", "flynn")
+    target = create_session(ctx.db, "breathing-router-target", "carla")
 
     {:ok, _} =
       DB.query(
         ctx.db,
-        "INSERT INTO turns (sessionKey,messageId,origin,prompt,status,adapterGen,createdAt,startedAt) VALUES (?1,'m_breathing_router','user:flynn','work','running',4,10,11)",
+        "INSERT INTO turns (sessionKey,messageId,origin,prompt,status,adapterGen,createdAt,startedAt) VALUES (?1,'m_breathing_router','user:carla','work','running',4,10,11)",
         [target.session_key]
       )
 
@@ -3940,7 +4187,7 @@ defmodule Tightbeam.Wire.RouterTest do
     params = %{targetKind: "session", targetId: target.session_key}
 
     valid =
-      dispatch_cli(ctx, "tbc_test", %{verb: "breathing", asUser: "flynn", params: params})
+      dispatch_cli(ctx, "tbc_test", %{verb: "breathing", asUser: "carla", params: params})
 
     assert valid.status == 200
     assert JSON.decode!(valid.resp_body)["result"]["reason"] == "running_turn"
@@ -3962,7 +4209,7 @@ defmodule Tightbeam.Wire.RouterTest do
         dispatch_cli(
           ctx,
           "tbc_test",
-          Map.merge(%{verb: "breathing", asUser: "flynn", params: params}, volunteered)
+          Map.merge(%{verb: "breathing", asUser: "carla", params: params}, volunteered)
         )
 
       assert response.status == 400
@@ -3976,10 +4223,196 @@ defmodule Tightbeam.Wire.RouterTest do
     end
   end
 
+  test "coordinator catch-up pages over unreadable holds and keeps owner scope", ctx do
+    owner = "primary-hold-owner"
+    other = "other-hold-owner"
+    Devices.add_user(ctx.db, owner, false)
+    Devices.add_user(ctx.db, other, false)
+
+    file = fn owner, key, at ->
+      assert {:ok, request} =
+               DB.transaction(ctx.db, fn txn ->
+                 Tightbeam.Escalation.file_coordinator_hold_in_txn(
+                   txn,
+                   owner,
+                   key,
+                   "Retain this hold?",
+                   ["Keep", "Release"],
+                   at
+                 )
+               end)
+
+      request
+    end
+
+    first = file.(owner, "first", 100)
+    broken = file.(owner, "broken", 200)
+    last = file.(owner, "last", 300)
+    _unrelated = file.(other, "hidden", 150)
+
+    assert {:ok, _} =
+             DB.query(ctx.db, "UPDATE decision_requests SET options='[]' WHERE id=?1", [broken.id])
+
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, observed_real_handlers(ctx))}
+
+    run = fn owner, params ->
+      dispatch_cli(ctx, "tbc_test", %{
+        verb: "decision-requests-catchup",
+        asUser: owner,
+        params: params
+      })
+    end
+
+    first_page = run.(owner, %{limit: 2})
+    assert first_page.status == 200
+
+    assert %{
+             "result" => %{
+               "decisionRequests" => [%{"id" => first_id, "sourceVersion" => first_version}],
+               "partial" => true,
+               "omissions" => [%{"requestId" => broken_id, "fields" => ["options"]}],
+               "nextCursor" => %{"raisedAt" => 200, "requestId" => broken_id} = cursor
+             }
+           } = JSON.decode!(first_page.resp_body)
+
+    assert first_id == first.id
+    assert first_version == first.row_version
+    assert broken_id == broken.id
+
+    second_page = run.(owner, %{limit: 2, cursor: cursor})
+    assert second_page.status == 200
+
+    assert %{"result" => %{"decisionRequests" => [%{"id" => last_id}], "nextCursor" => nil}} =
+             JSON.decode!(second_page.resp_body)
+
+    assert last_id == last.id
+
+    omitted_only = run.(owner, %{limit: 1, cursor: %{raisedAt: 100, requestId: first.id}})
+    assert omitted_only.status == 200
+
+    assert %{
+             "result" => %{
+               "decisionRequests" => [],
+               "partial" => true,
+               "nextCursor" => ^cursor
+             }
+           } = JSON.decode!(omitted_only.resp_body)
+
+    assert run.(owner, %{limit: 101}).status == 400
+    assert run.(owner, %{cursor: %{raisedAt: 50}}).status == 400
+  end
+
+  test "Chat assignment breathing request accepts the exact camelCase dispatch target", ctx do
+    holder = create_session(ctx.db, "breathing-dialog-holder", "carla")
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt) VALUES ('asg_dialog','Dialog',?1,'carla',1)",
+               [holder.session_key]
+             )
+
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, observed_real_handlers(ctx))}
+
+    body = %{
+      verb: "breathing",
+      asUser: "carla",
+      params: %{targetKind: "assignment", targetId: "asg_dialog"}
+    }
+
+    response = dispatch_cli(ctx, "tbc_test", body)
+    assert response.status == 200
+
+    assert %{"result" => %{"schema" => "breathing-v1", "reason" => "no_current_path"}} =
+             JSON.decode!(response.resp_body)
+
+    assert {:ok, seq} =
+             Tightbeam.Ledger.enqueue(ctx.db, %{
+               session_key: holder.session_key,
+               message_id: "dialog-linked-turn",
+               origin: "user:carla",
+               prompt: "Synthetic linked turn",
+               assignment_id: "asg_dialog"
+             })
+
+    turn =
+      conn(:get, "/api/turns/#{seq}")
+      |> put_req_header("authorization", "Bearer #{ctx.device.token}")
+      |> Router.call(Router.init(ctx.opts))
+
+    assert turn.status == 200
+
+    assert %{"item" => %{"seq" => ^seq, "assignmentId" => "asg_dialog", "jobRef" => nil}} =
+             JSON.decode!(turn.resp_body)
+  end
+
+  test "Chat assignment detail distinguishes a committed closure from absence and failure", ctx do
+    holder = create_session(ctx.db, "card-detail-holder", "carla")
+    Devices.add_user(ctx.db, "card-other-reader", false)
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) " <>
+                 "VALUES ('wi_card','Dialog','carla','carla',1)"
+             )
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO assignments(id,subject,holderKey,openedByUser,openedAt,workItemId) " <>
+                 "VALUES ('asg_card','Dialog',?1,'carla',1,'wi_card')",
+               [holder.session_key]
+             )
+
+    assert {:ok, [%{assignment_id: "asg_card"}]} =
+             DB.transaction(ctx.db, fn txn ->
+               Assignments.interrupt_for_retire_in_txn(
+                 txn,
+                 holder.session_key,
+                 "carla",
+                 "user:carla"
+               )
+             end)
+
+    read = fn id, user, opts ->
+      conn(:get, "/api/assignments/#{id}?asUser=#{user}")
+      |> put_req_header("authorization", "Bearer tbc_test")
+      |> Router.call(Router.init(opts))
+    end
+
+    closed = read.("asg_card", "carla", ctx.opts)
+    assert closed.status == 200
+
+    assert %{
+             "item" => %{
+               "id" => "asg_card",
+               "state" => "closed",
+               "workItemId" => "wi_card",
+               "holderKey" => "card-detail-holder",
+               "rowVersion" => closed_version
+             }
+           } = JSON.decode!(closed.resp_body)
+
+    assert closed_version > 1
+    assert read.("asg_card", "card-other-reader", ctx.opts).status == 404
+    assert read.("asg_missing", "carla", ctx.opts).status == 404
+
+    fault =
+      Keyword.put(ctx.opts, :core_detail_probe, fn
+        "assignments", :serializer -> raise ArgumentError, "synthetic detail failure"
+        _resource, _stage -> :ok
+      end)
+
+    failed = read.("asg_card", "carla", fault)
+    assert failed.status == 500
+    assert %{"error" => %{"code" => "projection_invalid"}} = JSON.decode!(failed.resp_body)
+  end
+
   test "session and org credentials reserve process:tightbeam while other process origins attribute",
        ctx do
-    target = create_session(ctx.db, "reserved-origin-target", "flynn")
-    session_credential = create_session(ctx.db, "process-wake-session", "flynn")
+    target = create_session(ctx.db, "reserved-origin-target", "carla")
+    session_credential = create_session(ctx.db, "process-wake-session", "carla")
 
     wake_handler = fn call ->
       wake =
@@ -4067,16 +4500,16 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "assign resolves a live-bound role and refuses unusable references", ctx do
-    create_session(ctx.db, Org.personal_session_key("flynn"), "flynn")
-    holder = create_session(ctx.db, "assign-holder", "flynn")
-    retired = create_session(ctx.db, "assign-retired", "flynn")
-    Roles.create!(ctx.db, "bound-assignment", "flynn", holder.session_key)
-    Roles.create!(ctx.db, "fallback-assignment", "flynn", nil)
-    Org.retire(ctx.db, retired.session_key, "user:flynn", 1_000)
+    create_session(ctx.db, Org.personal_session_key("carla"), "carla")
+    holder = create_session(ctx.db, "assign-holder", "carla")
+    retired = create_session(ctx.db, "assign-retired", "carla")
+    Roles.create!(ctx.db, "bound-assignment", "carla", holder.session_key)
+    Roles.create!(ctx.db, "fallback-assignment", "carla", nil)
+    Org.retire(ctx.db, retired.session_key, "user:carla", 1_000)
 
     assert dispatch_cli(ctx, "tbc_test", %{
              verb: "assign",
-             asUser: "flynn",
+             asUser: "carla",
              role: "bound-assignment",
              params: %{subject: "x"}
            }).status == 200
@@ -4094,7 +4527,7 @@ defmodule Tightbeam.Wire.RouterTest do
     unbound =
       dispatch_cli(ctx, "tbc_test", %{
         verb: "assign",
-        asUser: "flynn",
+        asUser: "carla",
         role: "fallback-assignment",
         params: %{subject: "x"}
       })
@@ -4104,8 +4537,8 @@ defmodule Tightbeam.Wire.RouterTest do
     refute_receive {:call, %{verb: "assign", target_role: "fallback-assignment"}}
 
     for body <- [
-          %{verb: "assign", asUser: "flynn", role: "missing-assignment", params: %{subject: "x"}},
-          %{verb: "assign", asUser: "flynn", sessionKey: "missing", params: %{subject: "x"}}
+          %{verb: "assign", asUser: "carla", role: "missing-assignment", params: %{subject: "x"}},
+          %{verb: "assign", asUser: "carla", sessionKey: "missing", params: %{subject: "x"}}
         ] do
       response = dispatch_cli(ctx, "tbc_test", body)
       assert response.status == 404
@@ -4115,7 +4548,7 @@ defmodule Tightbeam.Wire.RouterTest do
     response =
       dispatch_cli(ctx, "tbc_test", %{
         verb: "assign",
-        asUser: "flynn",
+        asUser: "carla",
         sessionKey: retired.session_key,
         params: %{subject: "x"}
       })
@@ -4135,16 +4568,16 @@ defmodule Tightbeam.Wire.RouterTest do
   # way. The positive control proves this same wiring DOES write a row for a live
   # holder, so the zero rows above it is the refusal and not dead plumbing.
   test "assign and dispatch refuse a role with no live holder and open no assignment", ctx do
-    create_session(ctx.db, Org.personal_session_key("flynn"), "flynn")
-    live = create_session(ctx.db, "live-holder", "flynn")
-    dead = create_session(ctx.db, "dead-holder", "flynn")
-    caller = create_session(ctx.db, "phantom-caller", "flynn")
+    create_session(ctx.db, Org.personal_session_key("carla"), "carla")
+    live = create_session(ctx.db, "live-holder", "carla")
+    dead = create_session(ctx.db, "dead-holder", "carla")
+    caller = create_session(ctx.db, "phantom-caller", "carla")
 
-    Roles.create!(ctx.db, "live-role", "flynn", live.session_key)
-    Roles.create!(ctx.db, "unbound-role", "flynn", nil)
-    Roles.create!(ctx.db, "retired-role", "flynn", dead.session_key)
-    Roles.create!(ctx.db, "caller-role", "flynn", caller.session_key)
-    Org.retire(ctx.db, dead.session_key, "user:flynn", 1_000)
+    Roles.create!(ctx.db, "live-role", "carla", live.session_key)
+    Roles.create!(ctx.db, "unbound-role", "carla", nil)
+    Roles.create!(ctx.db, "retired-role", "carla", dead.session_key)
+    Roles.create!(ctx.db, "caller-role", "carla", caller.session_key)
+    Org.retire(ctx.db, dead.session_key, "user:carla", 1_000)
 
     ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, observed_real_handlers(ctx))}
 
@@ -4189,8 +4622,8 @@ defmodule Tightbeam.Wire.RouterTest do
       Org.create(ctx.db, %{
         session_key: "holder",
         display_name: "Holder",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -4198,8 +4631,8 @@ defmodule Tightbeam.Wire.RouterTest do
         model: Model.new("fable")
       })
 
-    Roles.create!(ctx.db, "held", "flynn", holder.session_key)
-    Roles.create!(ctx.db, "vacant", "flynn", nil)
+    Roles.create!(ctx.db, "held", "carla", holder.session_key)
+    Roles.create!(ctx.db, "vacant", "carla", nil)
 
     held = dispatch_as_role(ctx, "held")
     assert held.status == 200
@@ -4260,7 +4693,7 @@ defmodule Tightbeam.Wire.RouterTest do
     facts =
       dispatch_cli(%{ctx | opts: facts_opts}, "tbc_test", %{
         verb: "facts-read",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{kind: "tour-given", scope: "agent:tour:app"}
       })
 
@@ -4283,7 +4716,7 @@ defmodule Tightbeam.Wire.RouterTest do
     assignment =
       dispatch_cli(%{ctx | opts: assignment_opts}, "tbc_test", %{
         verb: "assignment-get",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{assignmentId: "assignment-example", factId: 42}
       })
 
@@ -4305,7 +4738,7 @@ defmodule Tightbeam.Wire.RouterTest do
     list =
       dispatch_cli(%{ctx | opts: list_opts}, "tbc_test", %{
         verb: "inspect",
-        asUser: "flynn"
+        asUser: "carla"
       })
 
     assert %{"createdAt" => 123} =
@@ -4317,7 +4750,7 @@ defmodule Tightbeam.Wire.RouterTest do
   end
 
   test "read-marker verbs use the user credential owner through agent dispatch", ctx do
-    owner = "mike"
+    owner = "nora"
     Devices.add_user(ctx.db, owner, false)
 
     unique = System.unique_integer([:positive])
@@ -4326,7 +4759,7 @@ defmodule Tightbeam.Wire.RouterTest do
     {:pending, _device} =
       Devices.pair(ctx.db, %{
         device_id: device_id,
-        claimed_name: "Mike",
+        claimed_name: "Nora",
         platform: nil,
         model: nil
       })
@@ -4470,8 +4903,8 @@ defmodule Tightbeam.Wire.RouterTest do
 
   test "artifact verbs are agent verbs and recording binds the authenticated session caller",
        ctx do
-    session = create_session(ctx.db, "artifact-writer", "flynn")
-    Roles.create!(ctx.db, "artifact-writer", "flynn", session.session_key)
+    session = create_session(ctx.db, "artifact-writer", "carla")
+    Roles.create!(ctx.db, "artifact-writer", "carla", session.session_key)
 
     recorded =
       dispatch_cli(ctx, session.cli_token, %{
@@ -4495,7 +4928,7 @@ defmodule Tightbeam.Wire.RouterTest do
           {"artifact-get", %{artifactId: "art_12345678"}},
           {"artifacts", %{workItemId: "wi_1", sessionKey: "artifact-writer", kind: "spec"}}
         ] do
-      response = dispatch_cli(ctx, "tbc_test", %{verb: verb, asUser: "flynn", params: params})
+      response = dispatch_cli(ctx, "tbc_test", %{verb: verb, asUser: "carla", params: params})
 
       assert response.status == 200
       assert_receive {:call, %{verb: ^verb}}
@@ -4504,7 +4937,7 @@ defmodule Tightbeam.Wire.RouterTest do
     missing =
       dispatch_cli(ctx, "tbc_test", %{
         verb: "artifact-get",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{artifactId: "missing", returnCode: "not_found"}
       })
 
@@ -4514,16 +4947,16 @@ defmodule Tightbeam.Wire.RouterTest do
 
   test "artifact content fetch authenticates and applies existing artifact visibility without origin paths",
        ctx do
-    writer = create_session(ctx.db, "fetch-writer", "flynn")
-    stranger = create_session(ctx.db, "fetch-stranger", "mike")
+    writer = create_session(ctx.db, "fetch-writer", "carla")
+    stranger = create_session(ctx.db, "fetch-stranger", "nora")
     workspace_owner = create_session(ctx.db, "fetch-workspace-owner", writer.owner_user_id)
-    Roles.create!(ctx.db, "fetch-writer-role", "flynn", writer.session_key)
-    Roles.create!(ctx.db, "fetch-stranger-role", "mike", stranger.session_key)
+    Roles.create!(ctx.db, "fetch-writer-role", "carla", writer.session_key)
+    Roles.create!(ctx.db, "fetch-stranger-role", "nora", stranger.session_key)
 
     :ok =
       DB.execute(
         ctx.db,
-        "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) VALUES('wi_fetch','Fetch','flynn','flynn',1)"
+        "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) VALUES('wi_fetch','Fetch','carla','carla',1)"
       )
 
     start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
@@ -4599,7 +5032,7 @@ defmodule Tightbeam.Wire.RouterTest do
 
     for {token, request} <- [
           {writer.cli_token, body},
-          {"tbc_test", Map.put(body, :asUser, "flynn")}
+          {"tbc_test", Map.put(body, :asUser, "carla")}
         ] do
       response = dispatch_cli(ctx, token, request)
       assert response.status == 200
@@ -4615,23 +5048,23 @@ defmodule Tightbeam.Wire.RouterTest do
     assert JSON.decode!(cross_session.resp_body) == %{"result" => expected}
     assert missing.status == 404
 
-    hidden_user = dispatch_cli(ctx, "tbc_test", Map.put(body, :asUser, "mike"))
+    hidden_user = dispatch_cli(ctx, "tbc_test", Map.put(body, :asUser, "nora"))
     assert hidden_user.status == 404
     assert hidden_user.resp_body == missing.resp_body
 
     # Resolve admin standing from the same stored user used by artifact detail,
-    # not from command params. The artifact remains owned by flynn throughout.
-    Tightbeam.Devices.add_user(ctx.db, "mike", true)
-    assert %{is_admin: true} = Tightbeam.Devices.user(ctx.db, "mike")
+    # not from command params. The artifact remains owned by carla throughout.
+    Tightbeam.Devices.add_user(ctx.db, "nora", true)
+    assert %{is_admin: true} = Tightbeam.Devices.user(ctx.db, "nora")
 
     assert %{artifact_id: id} =
              Tightbeam.StateResources.query_artifact(ctx.db, %{
                key: artifact.artifact_id,
-               principal: %{kind: "user", id: "mike", is_admin: true}
+               principal: %{kind: "user", id: "nora", is_admin: true}
              })
 
     assert id == artifact.artifact_id
-    admin = dispatch_cli(ctx, "tbc_test", Map.put(body, :asUser, "mike"))
+    admin = dispatch_cli(ctx, "tbc_test", Map.put(body, :asUser, "nora"))
     assert admin.status == 200
     assert JSON.decode!(admin.resp_body) == %{"result" => expected}
 
@@ -4655,8 +5088,8 @@ defmodule Tightbeam.Wire.RouterTest do
     )
 
     ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, observed_real_handlers(ctx))}
-    holder = create_session(ctx.db, "process-task-holder", "flynn")
-    create_session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    holder = create_session(ctx.db, "process-task-holder", "carla")
+    create_session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     invoke = fn verb, params, target ->
       body = %{verb: verb, asProcess: "automation", params: params}
@@ -4684,8 +5117,8 @@ defmodule Tightbeam.Wire.RouterTest do
 
     assert JSON.decode!(unknown.resp_body)["error"]["code"] == "unknown_user"
 
-    item = invoke.("work-item-create", %{title: "Process work", ownerUserId: "flynn"}, nil)
-    assert item["ownerUserId"] == "flynn"
+    item = invoke.("work-item-create", %{title: "Process work", ownerUserId: "carla"}, nil)
+    assert item["ownerUserId"] == "carla"
     assert item["createdByUser"] == nil
     assert item["createdBySession"] == nil
 
@@ -4700,25 +5133,25 @@ defmodule Tightbeam.Wire.RouterTest do
         "work-item-handoff",
         %{
           title: "Process handoff",
-          ownerUserId: "flynn",
+          ownerUserId: "carla",
           deliveryOwnerSessionKey: holder.session_key,
           brief: "Deliver this outcome"
         },
         nil
       )
 
-    assert handoff["workItem"]["ownerUserId"] == "flynn"
+    assert handoff["workItem"]["ownerUserId"] == "carla"
     assert handoff["workItem"]["createdByUser"] == nil
     assert handoff["workItem"]["createdBySession"] == nil
 
     role =
       invoke.(
         "role-create",
-        %{name: "process-office", ownerUserId: "flynn", bind: holder.session_key},
+        %{name: "process-office", ownerUserId: "carla", bind: holder.session_key},
         nil
       )
 
-    assert role["role"]["ownerUserId"] == "flynn"
+    assert role["role"]["ownerUserId"] == "carla"
     invoke.("role-rm", %{name: "process-office"}, nil)
 
     assignment =
@@ -4787,11 +5220,11 @@ defmodule Tightbeam.Wire.RouterTest do
     topline =
       invoke.(
         "topline-create",
-        %{title: "Process objective", idempotencyKey: "process-topline", ownerUserId: "flynn"},
+        %{title: "Process objective", idempotencyKey: "process-topline", ownerUserId: "carla"},
         nil
       )
 
-    assert topline["topline"]["ownerUserId"] == "flynn"
+    assert topline["topline"]["ownerUserId"] == "carla"
     assert topline["topline"]["createdActor"] == %{"kind" => "process", "ref" => "automation"}
 
     renamed =
@@ -4850,7 +5283,7 @@ defmodule Tightbeam.Wire.RouterTest do
     blocked = JSON.decode!(blocked_response.resp_body)["result"]
     assert blocked["cannotProceed"]["openerRef"] == nil
     assert blocked["cannotProceed"]["disposerRef"] == nil
-    assert blocked["decisionWake"]["sessionKey"] == Org.personal_session_key("flynn")
+    assert blocked["decisionWake"]["sessionKey"] == Org.personal_session_key("carla")
     assert blocked["attest"]["bySession"] == holder.session_key
 
     answered =
@@ -4888,7 +5321,7 @@ defmodule Tightbeam.Wire.RouterTest do
              )
 
     assert terminal.assignment_id == lifecycle["id"]
-    assert terminal.owner_user_id == "flynn"
+    assert terminal.owner_user_id == "carla"
 
     revoked =
       invoke.(
@@ -4916,9 +5349,9 @@ defmodule Tightbeam.Wire.RouterTest do
          ctx do
       load_terminal_reactions!(ctx)
       ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, observed_real_handlers(ctx))}
-      holder = create_session(ctx.db, "itemless-process-holder", "mike")
-      personal = Org.personal_session_key("flynn")
-      if @personal_session, do: create_session(ctx.db, personal, "flynn")
+      holder = create_session(ctx.db, "itemless-process-holder", "nora")
+      personal = Org.personal_session_key("carla")
+      if @personal_session, do: create_session(ctx.db, personal, "carla")
 
       body = %{
         verb: "assign",
@@ -4926,7 +5359,7 @@ defmodule Tightbeam.Wire.RouterTest do
         sessionKey: holder.session_key,
         params: %{
           subject: "Itemless task",
-          ownerUserId: "flynn",
+          ownerUserId: "carla",
           effectKind: "coordination",
           idempotencyKey: "itemless-process"
         }
@@ -4939,7 +5372,7 @@ defmodule Tightbeam.Wire.RouterTest do
       assert assignment["openedBySession"] == nil
       assert assignment["workItemId"] == nil
 
-      replay = dispatch_cli(ctx, "tbc_test", put_in(body, [:params, :ownerUserId], "mike"))
+      replay = dispatch_cli(ctx, "tbc_test", put_in(body, [:params, :ownerUserId], "nora"))
       assert replay.status == 200, replay.resp_body
       assert JSON.decode!(replay.resp_body)["result"]["id"] == assignment["id"]
 
@@ -4949,7 +5382,7 @@ defmodule Tightbeam.Wire.RouterTest do
                end)
 
       assert event["principal"] == "process:automation"
-      assert event["ownerUserId"] == "flynn"
+      assert event["ownerUserId"] == "carla"
 
       blocked =
         dispatch_cli(ctx, holder.cli_token, %{
@@ -4964,7 +5397,7 @@ defmodule Tightbeam.Wire.RouterTest do
       assert blocked.status == 200, blocked.resp_body
       blocked = JSON.decode!(blocked.resp_body)["result"]
       assert blocked["cannotProceed"]["openerRef"] == nil
-      assert blocked["decisionRequest"]["expecterUserId"] == "flynn"
+      assert blocked["decisionRequest"]["expecterUserId"] == "carla"
       assert blocked["decisionWake"]["sessionKey"] == personal
 
       answered =
@@ -4991,7 +5424,7 @@ defmodule Tightbeam.Wire.RouterTest do
                end)
 
       assert terminal.session_key == personal
-      assert terminal.owner_user_id == "flynn"
+      assert terminal.owner_user_id == "carla"
       assert terminal.prompt =~ ~s(opened_by_kind="process")
       assert terminal.prompt =~ ~s(opened_by_id="automation")
       assert terminal.assignment_id == assignment["id"]
@@ -5003,11 +5436,11 @@ defmodule Tightbeam.Wire.RouterTest do
 
     for role_count <- [0, 2], process <- [nil, "automation", "as-user"] do
       key = "agent:fixture:#{role_count}:#{process || "default"}"
-      session = create_session(ctx.db, key, "flynn")
+      session = create_session(ctx.db, key, "carla")
 
       if role_count == 2 do
-        Roles.create!(ctx.db, "first-#{process}", "flynn", key)
-        Roles.create!(ctx.db, "second-#{process}", "flynn", key)
+        Roles.create!(ctx.db, "first-#{process}", "carla", key)
+        Roles.create!(ctx.db, "second-#{process}", "carla", key)
       end
 
       dispatch = fn body ->
@@ -5031,7 +5464,7 @@ defmodule Tightbeam.Wire.RouterTest do
 
       assert item["createdBySession"] == key
       assert item["createdByUser"] == nil
-      assert item["ownerUserId"] == "flynn"
+      assert item["ownerUserId"] == "carla"
 
       diagnostic_body = %{sessionKey: key}
 
@@ -5101,24 +5534,24 @@ defmodule Tightbeam.Wire.RouterTest do
 
   test "session bearer supplies an exact agent identity independent of role count",
        ctx do
-    holder = create_session(ctx.db, "holder-token", "flynn")
-    sibling = create_session(ctx.db, "sibling-token", "mike")
+    holder = create_session(ctx.db, "holder-token", "carla")
+    sibling = create_session(ctx.db, "sibling-token", "nora")
 
     main =
-      create_session(ctx.db, Org.personal_session_key("flynn"), "flynn",
+      create_session(ctx.db, Org.personal_session_key("carla"), "carla",
         is_built_in: true,
         kind: "main"
       )
 
     main_key = main.session_key
-    roleless = create_session(ctx.db, "roleless-token", "flynn")
-    several = create_session(ctx.db, "several-token", "flynn")
+    roleless = create_session(ctx.db, "roleless-token", "carla")
+    several = create_session(ctx.db, "several-token", "carla")
 
-    Roles.create!(ctx.db, "held", "flynn", holder.session_key)
-    Roles.create!(ctx.db, "sibling", "mike", sibling.session_key)
-    Roles.create!(ctx.db, "fallback", "mike", nil)
-    Roles.create!(ctx.db, "alpha", "flynn", several.session_key)
-    Roles.create!(ctx.db, "beta", "flynn", several.session_key)
+    Roles.create!(ctx.db, "held", "carla", holder.session_key)
+    Roles.create!(ctx.db, "sibling", "nora", sibling.session_key)
+    Roles.create!(ctx.db, "fallback", "nora", nil)
+    Roles.create!(ctx.db, "alpha", "carla", several.session_key)
+    Roles.create!(ctx.db, "beta", "carla", several.session_key)
 
     assert dispatch_cli(ctx, holder.cli_token, %{verb: "inspect", as: "held"}).status == 200
 
@@ -5132,7 +5565,7 @@ defmodule Tightbeam.Wire.RouterTest do
     assert dispatch_cli(ctx, holder.cli_token, %{verb: "inspect"}).status == 200
     assert_receive {:call, %{origin: "agent:holder-token", principal: {:session, "holder-token"}}}
 
-    assert dispatch_cli(ctx, holder.cli_token, %{verb: "inspect", asUser: "flynn"}).status == 200
+    assert dispatch_cli(ctx, holder.cli_token, %{verb: "inspect", asUser: "carla"}).status == 200
 
     assert_receive {:call,
                     %{
@@ -5198,7 +5631,7 @@ defmodule Tightbeam.Wire.RouterTest do
     admin =
       dispatch_cli(admin_ctx, holder.cli_token, %{
         verb: "register-host",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{
           name: "worker",
           ssh: "worker",
@@ -5223,16 +5656,16 @@ defmodule Tightbeam.Wire.RouterTest do
     assert dispatch_cli(ctx, main.cli_token, %{verb: "inspect"}).status == 200
     assert_receive {:call, %{origin: "agent:" <> ^main_key, principal: {:session, ^main_key}}}
 
-    Roles.create!(ctx.db, "main-role", "flynn", main.session_key)
+    Roles.create!(ctx.db, "main-role", "carla", main.session_key)
     assert dispatch_cli(ctx, main.cli_token, %{verb: "inspect"}).status == 200
     assert_receive {:call, %{origin: "agent:" <> ^main_key, principal: {:session, ^main_key}}}
 
-    assert dispatch_cli(ctx, "tbc_test", %{verb: "inspect", asUser: "flynn"}).status == 200
+    assert dispatch_cli(ctx, "tbc_test", %{verb: "inspect", asUser: "carla"}).status == 200
 
     assert_receive {:call,
                     %{
-                      origin: "user:flynn",
-                      principal: {:user, "flynn"},
+                      origin: "user:carla",
+                      principal: {:user, "carla"},
                       transport_session_key: nil
                     }}
 
@@ -5259,7 +5692,7 @@ defmodule Tightbeam.Wire.RouterTest do
       assert error["message"] =~ role
     end
 
-    wrong_user = dispatch_cli(ctx, holder.cli_token, %{verb: "inspect", asUser: "mike"})
+    wrong_user = dispatch_cli(ctx, holder.cli_token, %{verb: "inspect", asUser: "nora"})
 
     assert wrong_user.status == 200
     assert_receive {:call, %{origin: "agent:holder-token", principal: {:session, "holder-token"}}}
@@ -5289,14 +5722,14 @@ defmodule Tightbeam.Wire.RouterTest do
                     %{origin: "agent:" <> ^several_key, principal: {:session, ^several_key}}}
 
     assert dispatch_cli(ctx, "tbs_unknown", %{verb: "inspect"}).status == 401
-    Org.retire(ctx.db, holder.session_key, "user:flynn", 1_000)
+    Org.retire(ctx.db, holder.session_key, "user:carla", 1_000)
     assert dispatch_cli(ctx, holder.cli_token, %{verb: "inspect"}).status == 401
 
     {:ok, principals} = DB.query(ctx.db, "SELECT principal FROM events ORDER BY id")
 
     assert ["session:holder-token"] in principals
     assert ["session:#{main_key}"] in principals
-    assert ["user:flynn"] in principals
+    assert ["user:carla"] in principals
     assert ["process:cron"] in principals
     assert [nil] in principals
 
@@ -5479,7 +5912,7 @@ defmodule Tightbeam.Wire.RouterTest do
     body =
       JSON.encode!(
         Map.merge(
-          %{"verb" => "wake", "asUser" => "flynn", "params" => %{"prompt" => "hi"}},
+          %{"verb" => "wake", "asUser" => "carla", "params" => %{"prompt" => "hi"}},
           fields
         )
       )
@@ -5822,7 +6255,7 @@ defmodule Tightbeam.Wire.RouterTest do
       with_handler(ctx.opts, "spawn", fn _call ->
         Placement.workdir_path(
           %{base_dir: ctx.base_dir, db: ctx.db},
-          %{session_key: "vanished-session", host: "eurisko", harness: "codex"}
+          %{session_key: "vanished-session", host: "worker1", harness: "codex"}
         )
       end)
 
@@ -5844,12 +6277,12 @@ defmodule Tightbeam.Wire.RouterTest do
              "error" => %{
                "code" => "unknown_host",
                "message" =>
-                 "host eurisko is not configured for codex; run tightbeam assimilate <ssh-dest> --name eurisko",
+                 "host worker1 is not configured for codex; run tightbeam assimilate <ssh-dest> --name worker1",
                "diagnostic" => %{
                  "kind" => "denial",
                  "operation" => "spawn",
                  "origin" => "placement",
-                 "host" => "eurisko",
+                 "host" => "worker1",
                  "harness" => "codex"
                }
              }
@@ -5867,7 +6300,7 @@ defmodule Tightbeam.Wire.RouterTest do
       conn(
         :post,
         "/agent/dispatch",
-        JSON.encode!(%{verb: "work-item-create", asUser: "flynn", params: %{title: "boom"}})
+        JSON.encode!(%{verb: "work-item-create", asUser: "carla", params: %{title: "boom"}})
       )
       |> put_req_header("authorization", "Bearer tbc_test")
       |> put_req_header("x-tightbeam-cli-version", Tightbeam.CliCompatibility.required_version())
@@ -5906,7 +6339,7 @@ defmodule Tightbeam.Wire.RouterTest do
         "/agent/dispatch",
         JSON.encode!(%{
           verb: "work-item-create",
-          asUser: "flynn",
+          asUser: "carla",
           params: %{title: "db-failure"}
         })
       )

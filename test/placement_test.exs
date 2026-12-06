@@ -8,6 +8,7 @@ defmodule Tightbeam.PlacementTest do
     Archetypes,
     Credentials,
     DB,
+    Harness,
     HarnessHealth,
     Homes,
     Identity,
@@ -40,6 +41,36 @@ defmodule Tightbeam.PlacementTest do
     %{base_dir: base_dir, db: db}
   end
 
+  test "account adapter context and projection follow the selected slot", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    host = Placement.local_host_name()
+    alias Tightbeam.ProviderAccounts
+    :ok = ProviderAccounts.ensure_schema(db)
+    :ok = ProviderAccounts.ensure_home_schema(db)
+
+    {:ok, account} =
+      ProviderAccounts.onboarding_target(db, host, "openai", "codex", "new", "Second")
+
+    id = account["id"]
+    key = {:codex, id, host}
+    config = %{base_dir: base_dir, db: db, provider_accounts_enabled: true}
+
+    assert Placement.adapter_context(config, key) == [credential_kind: :none]
+    assert {:ok, :ok} = ProviderAccounts.mark_signed_in(db, id, %{"identityKey" => "fixture-key"})
+    assert Placement.adapter_context(config, key) == [credential_kind: :subscription]
+
+    assert Placement.adapter_context(%{config | provider_accounts_enabled: false}, key) ==
+             [credential_kind: :none]
+
+    home = Placement.deliver_home(config, key)
+    assert home == Homes.home_path(base_dir, host, :codex, id)
+
+    assert File.read_link!(Path.join(home, "sessions")) ==
+             Path.join(Homes.home_path(base_dir, host, :codex), "sessions")
+  end
+
   test "account targets resolve against the owning host", %{base_dir: base_dir, db: db} do
     register_hosts(db, %{
       "remote" => %{ssh: "worker", base_dir: "/srv/tightbeam", cli_bin: "/srv/bin"}
@@ -69,7 +100,12 @@ defmodule Tightbeam.PlacementTest do
     File.mkdir_p!(Path.dirname(metadata))
 
     assert Placement.deliver_home(config, {:claude, "shared", host}) == canonical
-    File.write!(metadata, JSON.encode!(%{"nativeHome" => %{"epoch" => "fixture", "path" => home}}))
+
+    File.write!(
+      metadata,
+      JSON.encode!(%{"nativeHome" => %{"epoch" => "fixture", "path" => home}})
+    )
+
     assert Placement.deliver_home(config, {:claude, "shared", host}) == home
     assert File.read_link!(Path.join(home, "projects")) == Path.join(canonical, "projects")
   end
@@ -156,6 +192,84 @@ defmodule Tightbeam.PlacementTest do
              "unsupported_antigravity_interactive_runtime",
              "unverified_antigravity_runtime"
            ]
+  end
+
+  test "Antigravity readiness and the durable wrapper use the selected satellite", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    alias Tightbeam.Harness.{Antigravity, Support}
+    alias Tightbeam.HarnessProcess
+
+    for {key, value} <- [
+          antigravity_interactive: true,
+          antigravity_cli: "/provisioned/agy",
+          antigravity_native_home: "/provisioned/native"
+        ] do
+      previous = Application.fetch_env(:tightbeam, key)
+      Application.put_env(:tightbeam, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, key, value)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+    end
+
+    destination = "fixture@worker"
+    ssh_prefix = ["ssh" | Support.ssh_opts()] ++ [destination, "exec"]
+    test_pid = self()
+
+    run = fn argv ->
+      send(test_pid, {:probe, argv})
+      {~s({"version":"1.5.22"}), 0}
+    end
+
+    target = %{host_config: %{ssh: destination, cli_bin: "/target/bin"}, sh: run}
+
+    assert :ok = Antigravity.native_ready(target)
+    assert_receive {:probe, argv}
+    assert Enum.take(argv, length(ssh_prefix)) == ssh_prefix
+    assert "'probe'" in argv
+
+    assert {:error, %{code: "unverified_antigravity_target"}} =
+             Antigravity.native_ready(%{target | sh: fn _ -> {"", 1} end})
+
+    assert {:ok, launch} = Antigravity.prepare_launch(target, nil, [])
+    assert launch[:antigravity_cli].destination == destination
+    assert launch[:antigravity_cli].home == "/provisioned/native"
+    assert Enum.take(launch[:cmd], length(ssh_prefix)) == ssh_prefix
+    assert "'launch'" in launch[:cmd]
+
+    prepared =
+      launch
+      |> Keyword.merge(
+        process_ssh: destination,
+        process_helper: "/target/bin/tightbeam",
+        process_identity_dir: base_dir
+      )
+      |> HarnessProcess.prepare_launch(db, {:antigravity, "shared", "worker"})
+
+    assert {:ok, wrapped} =
+             HarnessProcess.verify_satellite_launch(
+               db,
+               prepared,
+               "antigravity",
+               launch[:cmd],
+               destination
+             )
+
+    assert "harness-exec" in wrapped
+
+    assert {:error, :unverified_satellite_launch} =
+             HarnessProcess.verify_satellite_launch(
+               db,
+               Keyword.put(prepared, :cmd, launch[:cmd]),
+               "antigravity",
+               launch[:cmd],
+               destination
+             )
   end
 
   test "a bounded run that outlives its budget is a tagged timeout" do
@@ -268,12 +382,12 @@ defmodule Tightbeam.PlacementTest do
     db: db
   } do
     register_hosts(db, %{
-      "eurisko" => %{ssh: "eurisko", base_dir: "/srv/tightbeam", cli_bin: nil}
+      "worker1" => %{ssh: "worker1", base_dir: "/srv/tightbeam", cli_bin: nil}
     })
 
     session = %{
       session_key: "remote-session",
-      host: "eurisko",
+      host: "worker1",
       harness: "claude",
       cli_token: "secret"
     }
@@ -281,7 +395,7 @@ defmodule Tightbeam.PlacementTest do
     remote_workdir = Placement.workdir_path(%{base_dir: base_dir, db: db}, session)
     assert String.starts_with?(remote_workdir, "/srv/tightbeam/work/")
 
-    :ok = DB.execute(db, "DELETE FROM hosts WHERE name='eurisko'")
+    :ok = DB.execute(db, "DELETE FROM hosts WHERE name='worker1'")
 
     {error, stacktrace} =
       try do
@@ -292,10 +406,10 @@ defmodule Tightbeam.PlacementTest do
       end
 
     assert error.code == "unknown_host"
-    assert error.host == "eurisko"
+    assert error.host == "worker1"
     assert error.harness == "claude"
-    assert error.message =~ "host eurisko is not configured for claude"
-    assert error.message =~ "tightbeam assimilate <ssh-dest> --name eurisko"
+    assert error.message =~ "host worker1 is not configured for claude"
+    assert error.message =~ "tightbeam assimilate <ssh-dest> --name worker1"
     assert {Placement, :workdir_path, 2, _location} = Enum.at(stacktrace, 1)
     refute File.exists?(Path.join(base_dir, "work"))
   end
@@ -305,17 +419,17 @@ defmodule Tightbeam.PlacementTest do
     db: db
   } do
     register_hosts(db, %{
-      "eurisko" => %{ssh: "eurisko", base_dir: "/srv/tightbeam", cli_bin: nil}
+      "worker1" => %{ssh: "worker1", base_dir: "/srv/tightbeam", cli_bin: nil}
     })
 
     session = %{
       session_key: "remote-holder",
-      host: "eurisko",
+      host: "worker1",
       harness: "codex",
       cli_token: "secret"
     }
 
-    :ok = DB.execute(db, "DELETE FROM hosts WHERE name='eurisko'")
+    :ok = DB.execute(db, "DELETE FROM hosts WHERE name='worker1'")
 
     {error, stacktrace} =
       try do
@@ -326,10 +440,10 @@ defmodule Tightbeam.PlacementTest do
       end
 
     assert error.code == "unknown_host"
-    assert error.host == "eurisko"
+    assert error.host == "worker1"
     assert error.harness == "codex"
-    assert error.message =~ "host eurisko is not configured for codex"
-    assert error.message =~ "tightbeam assimilate <ssh-dest> --name eurisko"
+    assert error.message =~ "host worker1 is not configured for codex"
+    assert error.message =~ "tightbeam assimilate <ssh-dest> --name worker1"
     assert {Placement, :holder_workdir, 2, _location} = Enum.at(stacktrace, 1)
     refute File.exists?(Path.join(base_dir, "work"))
   end
@@ -460,14 +574,14 @@ defmodule Tightbeam.PlacementTest do
   } do
     session = %{
       session_key: "vanished-materialization",
-      host: "eurisko",
+      host: "worker1",
       harness: "codex",
       cli_token: "secret"
     }
 
     expected =
-      "host eurisko is not configured for codex; run tightbeam assimilate <ssh-dest> " <>
-        "--name eurisko"
+      "host worker1 is not configured for codex; run tightbeam assimilate <ssh-dest> " <>
+        "--name worker1"
 
     error =
       assert_raise Placement.Refusal, fn ->
@@ -650,7 +764,7 @@ defmodule Tightbeam.PlacementTest do
              Placement.provision_endpoint(
                base_dir,
                Placement.local_host_name(),
-               %{ssh: "clu@#{Placement.local_host_name()}", base_dir: "/remote/tb"},
+               %{ssh: "dev@#{Placement.local_host_name()}", base_dir: "/remote/tb"},
                sh: fn command -> flunk("unexpected command: #{inspect(command)}") end
              )
 
@@ -664,21 +778,21 @@ defmodule Tightbeam.PlacementTest do
              Placement.provision_endpoint(
                base_dir,
                "worker",
-               %{ssh: "clu@worker", base_dir: "~/.tightbeam"},
+               %{ssh: "dev@worker", base_dir: "~/.tightbeam"},
                sh: sh
              )
 
     assert_receive {:sh, mkdir}
-    assert mkdir == ["ssh"] ++ ssh_opts() ++ ["clu@worker", "mkdir", "-p", "~/.tightbeam"]
+    assert mkdir == ["ssh"] ++ ssh_opts() ++ ["dev@worker", "mkdir", "-p", "~/.tightbeam"]
     assert_receive {:sh, rsync}
-    assert List.last(rsync) == "clu@worker:~/.tightbeam/"
+    assert List.last(rsync) == "dev@worker:~/.tightbeam/"
     refute File.exists?(Path.join([base_dir, "staging", "gateway-files", "worker"]))
 
     assert_raise RuntimeError, ~r/command failed/, fn ->
       Placement.provision_endpoint(
         base_dir,
         "worker",
-        %{ssh: "clu@worker", base_dir: "/remote/tb"},
+        %{ssh: "dev@worker", base_dir: "/remote/tb"},
         sh: fn _ -> {"", 255} end
       )
     end
@@ -759,6 +873,41 @@ defmodule Tightbeam.PlacementTest do
              source <> "/",
              "remote:#{destination}/"
            ]
+  end
+
+  test "verified moves copy equal path strings across different hosts", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    register_hosts(db, %{
+      "source" => %{ssh: nil, base_dir: base_dir, cli_bin: nil},
+      "remote" => %{ssh: "remote", base_dir: base_dir, cli_bin: nil}
+    })
+
+    path = test_workdir(base_dir, "same-path-session")
+    File.mkdir_p!(path)
+    parent = self()
+
+    sh = fn command ->
+      send(parent, {:command, command})
+      {"", 0}
+    end
+
+    config = %{base_dir: base_dir, db: db, sh: sh}
+    assert :ok = Placement.move_workdir(config, "same-path-session", "source", "remote")
+    assert [] = collect_commands([])
+
+    assert :ok =
+             Placement.move_workdir(
+               config,
+               "same-path-session",
+               "source",
+               "remote",
+               fn ^path, ^path -> :ok end
+             )
+
+    assert [_mkdir, rsync] = collect_commands([])
+    assert List.last(rsync) == "remote:#{path}/"
   end
 
   test "move_workdir rsyncs remote to local", %{base_dir: base_dir, db: db} do
@@ -1301,6 +1450,37 @@ defmodule Tightbeam.PlacementTest do
     refute_receive {:credential_kind_read, _}
   end
 
+  test "adapter launch and credential writer use the same logical slot home", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+    host = Placement.local_host_name()
+    config = %{
+      base_dir: base_dir,
+      db: db,
+      cwd: "/work",
+      cli_bin: "/local/bin",
+      provider_accounts_enabled: true,
+      sh: &inventory_shell/1,
+      sh_out: &inventory_shell/1
+    }
+
+    for slot <- ["shared", "acct_fixture"] do
+      opts = Placement.adapter_opts!(config, {:codex, slot, host})
+
+      assert {:ok, %{slot_home: slot_home}} =
+               Credentials.account_target(config, %{
+                 "host" => host,
+                 "harness" => "codex",
+                 "slot" => slot
+               })
+
+      assert opts[:account_writer_home] == slot_home
+      assert opts[:account_writer_lock] == Homes.account_writer_lock(slot_home)
+    end
+  end
+
   test "adapter_opts preserves the pre-placement local shape", %{base_dir: base_dir, db: db} do
     parent = self()
 
@@ -1405,11 +1585,11 @@ defmodule Tightbeam.PlacementTest do
     end
 
     Org.create(db, %{
-      session_key: Org.personal_session_key("flynn"),
+      session_key: Org.personal_session_key("carla"),
       display_name: "Main",
       kind: "main",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "operator-host",
       harness: "codex",
@@ -1981,13 +2161,63 @@ defmodule Tightbeam.PlacementTest do
              "CODEX_HOME=#{remote_home}",
              "TIGHTBEAM_HOME=/srv/tb",
              "TIGHTBEAM_MACHINE=worker",
-             "TIGHTBEAM_URL=http://gateway.example:4000",
              "PATH=/srv/tb/bin:$PATH",
              "TIGHTBEAM_LINEAGE=tb1-Y29kZXhAd29ya2Vy",
              "GH_CONFIG_DIR='/srv/tb/auth/github/gh'",
              "CODEX_CONFIG=#{Tightbeam.Harness.Support.shell_quote(inventory_config())}",
              "/srv/tb/adapters/node_modules/.bin/codex-acp"
            ]
+
+    # Exercise the CLI with the launcher's actual endpoint-related environment.
+    # A session marker owns both URL and credential; a partial explicit URL here
+    # would refuse before the CLI can reach this synthetic listener.
+    refute Enum.any?(opts[:cmd], &String.starts_with?(&1, "TIGHTBEAM_URL="))
+    refute Enum.any?(opts[:cmd], &String.starts_with?(&1, "TIGHTBEAM_TOKEN="))
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, {_, port}} = :inet.sockname(listener)
+    on_exit(fn -> :gen_tcp.close(listener) end)
+
+    peer =
+      Task.async(fn ->
+        {:ok, socket} = :gen_tcp.accept(listener, 5_000)
+        {:ok, request} = :gen_tcp.recv(socket, 0, 5_000)
+
+        :ok =
+          :gen_tcp.send(
+            socket,
+            "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          )
+
+        :gen_tcp.close(socket)
+        request
+      end)
+
+    File.write!(
+      Path.join(base_dir, ".tightbeam-session"),
+      JSON.encode!(%{
+        url: "http://127.0.0.1:#{port}",
+        token: "synthetic-session",
+        sessionKey: "fixture"
+      })
+    )
+
+    launch_env =
+      for arg <- opts[:cmd], String.starts_with?(arg, "TIGHTBEAM_") do
+        [name, value] = String.split(arg, "=", parts: 2)
+        {name, value}
+      end
+
+    {output, status} =
+      System.cmd(@release_binary, ["list"],
+        cd: base_dir,
+        env: launch_env ++ [{"TIGHTBEAM_URL", nil}, {"TIGHTBEAM_TOKEN", nil}],
+        stderr_to_stdout: true
+      )
+
+    request = Task.await(peer, 10_000)
+    assert request =~ "POST /agent/dispatch HTTP/1.1"
+    assert status != 0, output
+    refute output =~ "explicit gateway settings require both"
 
     assert opts[:home] == remote_home
     assert opts[:stderr_path] == Path.join(base_dir, "adapter-codex:default@worker.stderr.log")
@@ -2098,21 +2328,30 @@ defmodule Tightbeam.PlacementTest do
     assert Base.url_decode64!(encoded, padding: false) == "codex@testhost"
   end
 
+  test "shared adapter keys need only the harness and host" do
+    assert Tightbeam.Gateway.adapter_key(%{harness: "codex", host: "worker"}) ==
+             {:codex, "shared", "worker"}
+
+    assert_raise KeyError, fn ->
+      Tightbeam.Gateway.adapter_key(%{harness: "pi", host: "worker"})
+    end
+  end
+
   test "Pi session keys resolve to stable private homes separate from placement readiness", %{
     base_dir: base_dir
   } do
     host = %{base_dir: base_dir}
-    key_a = Placement.pi_session_adapter_key("session-a", "testhost")
-    key_b = Placement.pi_session_adapter_key("session-b", "testhost")
+    key_a = Harness.session_adapter_key(Harness.Pi, "session-a", "testhost")
+    key_b = Harness.session_adapter_key(Harness.Pi, "session-b", "testhost")
 
-    assert Placement.pi_session_adapter?(key_a)
-    assert Placement.pi_session_adapter?(key_b)
-    assert {:ok, "session-a"} = Placement.pi_session_key(key_a)
-    assert {:ok, "session-b"} = Placement.pi_session_key(key_b)
+    assert key_a == {:pi, "pi-session:session-a", "testhost"}
+    assert key_b == {:pi, "pi-session:session-b", "testhost"}
+    assert {:session, "session-a"} = Harness.adapter_key_scope(key_a)
+    assert {:session, "session-b"} = Harness.adapter_key_scope(key_b)
 
-    private_a = Placement.pi_private_home(host, elem(key_a, 1))
-    private_b = Placement.pi_private_home(host, elem(key_b, 1))
-    readiness = Placement.pi_private_home(host, "shared")
+    private_a = Harness.Pi.private_home(host, elem(key_a, 1))
+    private_b = Harness.Pi.private_home(host, elem(key_b, 1))
+    readiness = Harness.Pi.private_home(host, "shared")
 
     assert private_a ==
              Path.join([Placement.host_workdir_path(host, "session-a"), ".tightbeam", "pi-home"])
@@ -2124,6 +2363,25 @@ defmodule Tightbeam.PlacementTest do
     refute private_a == readiness
     assert readiness == Path.join([base_dir, "work", "pi-readiness-home"])
     assert Placement.placement_adapter_key(key_a) == {:pi, "shared", "testhost"}
+  end
+
+  test "Pi adapter scope preserves stored opaque session key bytes" do
+    for {identity, suffix} <- [
+          {"pi-session:agent:fixture:session s_example", "agent:fixture:session s_example"},
+          {"pi-session:pi-session:shared", "pi-session:shared"},
+          {"pi-session:", ""}
+        ] do
+      stored = {:pi, identity, "worker"}
+      assert {:session, ^suffix} = Harness.adapter_key_scope(stored)
+      assert Harness.session_adapter_key(Harness.Pi, suffix, "worker") == stored
+    end
+
+    assert Harness.adapter_key_scope({:pi, "shared", "worker"}) == :readiness
+    assert Harness.adapter_key_scope({:pi, "session-a", "worker"}) == :none
+    assert Harness.adapter_key_scope({"pi", "pi-session:session-a", "worker"}) == :none
+    assert Harness.adapter_key_scope({Harness.Pi, "pi-session:session-a", "worker"}) == :none
+    assert Harness.adapter_key_scope({:fixture, "pi-session:session-a", "worker"}) == :none
+    assert Harness.adapter_key_scope({:fixture, "shared", "worker"}) == :shared
   end
 
   test "Pi session launch homes stay private while coding-agent state stays shared", %{
@@ -2144,13 +2402,13 @@ defmodule Tightbeam.PlacementTest do
     opts_a =
       Placement.adapter_opts!(
         config,
-        Placement.pi_session_adapter_key("session-a", host)
+        Harness.session_adapter_key(Harness.Pi, "session-a", host)
       )
 
     opts_b =
       Placement.adapter_opts!(
         config,
-        Placement.pi_session_adapter_key("session-b", host)
+        Harness.session_adapter_key(Harness.Pi, "session-b", host)
       )
 
     env_a = Map.new(opts_a[:env])
@@ -2160,10 +2418,10 @@ defmodule Tightbeam.PlacementTest do
     assert env_a["PI_CODING_AGENT_DIR"] == opts_a[:home]
 
     assert env_a["HOME"] ==
-             Placement.pi_private_home(%{base_dir: base_dir}, "pi-session:session-a")
+             Harness.Pi.private_home(%{base_dir: base_dir}, "pi-session:session-a")
 
     assert env_b["HOME"] ==
-             Placement.pi_private_home(%{base_dir: base_dir}, "pi-session:session-b")
+             Harness.Pi.private_home(%{base_dir: base_dir}, "pi-session:session-b")
 
     refute env_a["HOME"] == env_b["HOME"]
     assert env_a["PI_REAL_HOME"] == env_b["PI_REAL_HOME"]

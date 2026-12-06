@@ -229,8 +229,8 @@ defmodule Tightbeam.DecisionRowVersionR1MigrationTest do
     assert :ok = Schema.upgrade_firehose_r1(db)
     assert :ok = Schema.ensure_all(db)
     assert :done = Schema.backfill_wake_delivery(db)
-    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('flynn',0,1)")
-    ensure_main_session(db, "flynn")
+    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla',0,1)")
+    ensure_main_session(db, "carla")
     start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
@@ -294,8 +294,8 @@ defmodule Tightbeam.DecisionRowVersionR1MigrationTest do
 
     call = %{
       verb: "operator-rule",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       transport_session_key: raiser.session_key,
       params: %{request: request.id, decision: "accept"}
     }
@@ -306,7 +306,7 @@ defmodule Tightbeam.DecisionRowVersionR1MigrationTest do
     assert rows(
              db,
              "SELECT ownerUserId FROM condition_facts WHERE kind='operator-ruling-late-routed' AND scope='#{request.id}'"
-           ) == [["flynn"]]
+           ) == [["carla"]]
 
     assert rows(
              db,
@@ -440,8 +440,8 @@ defmodule Tightbeam.DecisionRowVersionR1MigrationTest do
       Org.create(db, %{
         session_key: key,
         display_name: key,
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "fixture",
         harness: "claude",

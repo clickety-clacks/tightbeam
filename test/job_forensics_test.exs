@@ -70,7 +70,7 @@ defmodule Tightbeam.JobForensicsTest do
     :ok =
       DB.execute(
         db,
-        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn',1,1)"
+        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla',1,1)"
       )
 
     %{db: db, registry: registry, lane: lane}
@@ -213,7 +213,7 @@ defmodule Tightbeam.JobForensicsTest do
 
     assert_keys(
       fetch_item(db, "wi_disp").workItem,
-      ~w(body bodyUpdatedAt bodyUpdatedBySession bodyUpdatedByUser createdAt
+      ~w(body bodyUpdatedAt bodyUpdatedBySession bodyUpdatedByUser closeReason createdAt
          createdBySession createdByUser deliveryOwnerSessionKey failReason id isBug ownerUserId priority
          mementos rowVersion specRefName specRefSha256 state title started holders attestCounts
          verdictCounts effectiveCommitRefs landings waiting running)a
@@ -278,8 +278,8 @@ defmodule Tightbeam.JobForensicsTest do
     session(db, "k1")
 
     # Path 1: the authenticated recorded sender.
-    a = Wakes.schedule(db, %{session_key: "k1", origin: "user:flynn", prompt: "a", due_at: 1})
-    assert public_cancel(db, a.wake_id, "user:flynn", %{kind: "user", id: "flynn"})
+    a = Wakes.schedule(db, %{session_key: "k1", origin: "user:carla", prompt: "a", due_at: 1})
+    assert public_cancel(db, a.wake_id, "user:carla", %{kind: "user", id: "carla"})
     assert is_integer(Wakes.get(db, a.wake_id).canceled_at)
 
     # Path 2: a closed-set substrate process cancellation.
@@ -305,8 +305,8 @@ defmodule Tightbeam.JobForensicsTest do
     assert is_integer(Wakes.get(db, b.wake_id).canceled_at)
 
     # A refused cancel stamps nothing.
-    c = Wakes.schedule(db, %{session_key: "k1", origin: "user:flynn", prompt: "c", due_at: 1})
-    refute public_cancel(db, c.wake_id, "user:flynn", %{kind: "user", id: "someone-else"})
+    c = Wakes.schedule(db, %{session_key: "k1", origin: "user:carla", prompt: "c", due_at: 1})
+    refute public_cancel(db, c.wake_id, "user:carla", %{kind: "user", id: "someone-else"})
     assert is_nil(Wakes.get(db, c.wake_id).canceled_at)
     assert Wakes.get(db, c.wake_id).state == "pending"
 
@@ -535,7 +535,7 @@ defmodule Tightbeam.JobForensicsTest do
     cancel_first =
       Wakes.schedule(db, %{
         session_key: "target",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "cancel first",
         due_at: 0,
         sender_scheduled: true,
@@ -543,7 +543,7 @@ defmodule Tightbeam.JobForensicsTest do
       })
 
     assert %{canceled: true} =
-             cancel_via_gateway(db, cancel_first.wake_id, "user:flynn", {:user, "flynn"})
+             cancel_via_gateway(db, cancel_first.wake_id, "user:carla", {:user, "carla"})
 
     assert :ok = Wakes.fire_due(scheduler)
     assert %{state: "canceled", fired_at: nil} = Wakes.get(db, cancel_first.wake_id)
@@ -557,7 +557,7 @@ defmodule Tightbeam.JobForensicsTest do
     fire_first =
       Wakes.schedule(db, %{
         session_key: "target",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "fire first",
         due_at: 0,
         sender_scheduled: true,
@@ -586,7 +586,7 @@ defmodule Tightbeam.JobForensicsTest do
     assert {:ok, [[1]]} = DB.query(db, "SELECT COUNT(*) FROM turns")
 
     assert %{canceled: false} =
-             cancel_via_gateway(db, fire_first.wake_id, "user:flynn", {:user, "flynn"})
+             cancel_via_gateway(db, fire_first.wake_id, "user:carla", {:user, "carla"})
 
     fire_timeline = trace(db, "wi_fire_first").timeline
     fired_ids = fire_timeline |> Enum.filter(&(&1.type == "wake_fired")) |> Enum.map(& &1.id)
@@ -844,7 +844,7 @@ defmodule Tightbeam.JobForensicsTest do
     work_item(db, "wi_retire_wakes")
     :ok = DB.execute(db, "UPDATE work_items SET state='closed' WHERE id='wi_retire_wakes'")
     retiring = session(db, "retiring-target")
-    Roles.create!(db, "retiring-role", "flynn", retiring.session_key)
+    Roles.create!(db, "retiring-role", "carla", retiring.session_key)
 
     direct =
       Wakes.schedule(db, %{
@@ -865,7 +865,7 @@ defmodule Tightbeam.JobForensicsTest do
         work_item_id: "wi_retire_wakes"
       })
 
-    Org.retire(db, retiring.session_key, "user:flynn", 1_000)
+    Org.retire(db, retiring.session_key, "user:carla", 1_000)
 
     for wake <- [direct, role] do
       assert Wakes.get(db, wake.wake_id).state == "canceled"
@@ -895,14 +895,14 @@ defmodule Tightbeam.JobForensicsTest do
     proven =
       Wakes.schedule(db, %{
         session_key: "target",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "proven",
         due_at: 10,
         work_item_id: "wi_restart_cancel"
       })
 
     assert %{canceled: true} =
-             cancel_via_gateway(db, proven.wake_id, "user:flynn", {:user, "flynn"})
+             cancel_via_gateway(db, proven.wake_id, "user:carla", {:user, "carla"})
 
     before_restart = canceled_entry(db, "wi_restart_cancel", proven.wake_id)
 
@@ -1000,7 +1000,7 @@ defmodule Tightbeam.JobForensicsTest do
              """)
 
     :ok =
-      DB.execute(legacy_db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn',1,1)")
+      DB.execute(legacy_db, "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla',1,1)")
 
     work_item(legacy_db, "wi_legacy_cancel")
 
@@ -1111,8 +1111,8 @@ defmodule Tightbeam.JobForensicsTest do
   defp trace(db, work_item_id) do
     WorkItems.__handle__(db, "work-item-trace", %{
       verb: "work-item-trace",
-      principal: {:user, "flynn"},
-      origin: "user:flynn",
+      principal: {:user, "carla"},
+      origin: "user:carla",
       session_key: nil,
       params: %{work_item_id: work_item_id}
     })
@@ -1121,8 +1121,8 @@ defmodule Tightbeam.JobForensicsTest do
   defp dispose(db, verb, id, params \\ %{}) do
     WorkItems.__handle__(db, verb, %{
       verb: verb,
-      principal: {:user, "flynn"},
-      origin: "user:flynn",
+      principal: {:user, "carla"},
+      origin: "user:carla",
       session_key: nil,
       params: Map.merge(%{work_item_id: id}, params)
     })
@@ -1132,7 +1132,7 @@ defmodule Tightbeam.JobForensicsTest do
     :ok =
       DB.execute(db, """
       INSERT INTO work_items (id, title, ownerUserId, state, createdByUser, createdAt)
-      VALUES ('#{id}', 'Item #{id}', 'flynn', 'open', 'flynn', 1)
+      VALUES ('#{id}', 'Item #{id}', 'carla', 'open', 'carla', 1)
       """)
   end
 
@@ -1140,7 +1140,7 @@ defmodule Tightbeam.JobForensicsTest do
     :ok =
       DB.execute(db, """
       INSERT INTO assignments (id, subject, holderKey, openedByUser, openedAt, state, workItemId)
-      VALUES ('#{id}', 'subject #{id}', '#{holder}', 'flynn', 1, 'open', '#{work_item_id}')
+      VALUES ('#{id}', 'subject #{id}', '#{holder}', 'carla', 1, 'open', '#{work_item_id}')
       """)
   end
 
@@ -1148,8 +1148,8 @@ defmodule Tightbeam.JobForensicsTest do
     Org.create(db, %{
       session_key: key,
       display_name: key,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       spawned_by: spawned_by,
       archetype: "default",
       host: "testhost",
@@ -1165,7 +1165,7 @@ defmodule Tightbeam.JobForensicsTest do
         Ledger.enqueue_in_txn(txn, %{
           session_key: session_key,
           message_id: "m_#{System.unique_integer([:positive])}",
-          origin: "user:flynn",
+          origin: "user:carla",
           prompt: "p",
           assignment_id: Keyword.get(opts, :assignment_id),
           job_ref: Keyword.get(opts, :job_ref)
@@ -1195,8 +1195,8 @@ defmodule Tightbeam.JobForensicsTest do
   defp fetch_item(db, id) do
     WorkItems.__handle__(db, "work-item-get", %{
       verb: "work-item-get",
-      principal: {:user, "flynn"},
-      origin: "user:flynn",
+      principal: {:user, "carla"},
+      origin: "user:carla",
       session_key: nil,
       params: %{work_item_id: id}
     })

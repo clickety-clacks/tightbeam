@@ -30,6 +30,8 @@
 # Exits 0 only on RUN VERDICT PASS (1 on FAIL, 2 on INCOMPLETE), and writes the
 # scorecard to TIGHTBEAM_CLIENT_E2E_OUT when set.
 
+Code.require_file("../test/support/load_client_e2e.exs", __DIR__)
+
 alias Tightbeam.ClientE2E
 alias Tightbeam.ClientE2E.{LegGateway, Provenance, RunPackage, Scorecard}
 

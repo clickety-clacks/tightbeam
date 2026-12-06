@@ -43,13 +43,13 @@ defmodule Tightbeam.EscalationTest do
 
     :ok = ensure_all_schemas(db)
 
-    raiser = session(db, "raiser", "flynn")
-    insert_work_item!(db, @fixture_work_item, "flynn")
+    raiser = session(db, "raiser", "carla")
+    insert_work_item!(db, @fixture_work_item, "carla")
 
     _admin_device =
       Devices.pair(db, %{
         device_id: "admin-device",
-        claimed_name: "flynn",
+        claimed_name: "carla",
         platform: nil,
         model: nil
       })
@@ -71,7 +71,7 @@ defmodule Tightbeam.EscalationTest do
 
     ruled = Escalation.operator_rule(ctx.db, call)
     assert ruled.status == "ruled"
-    assert ruled.warning =~ "user:other ruled a request owned by flynn"
+    assert ruled.warning =~ "user:other ruled a request owned by carla"
   end
 
   test "filing records one attributable fact and operator and statute openings do not relay to Main",
@@ -100,7 +100,7 @@ defmodule Tightbeam.EscalationTest do
 
     for {request_id, cause} <- [{operator.id, "operator-ask"}, {statute_id, "statute-escalation"}] do
       assert {:ok,
-              [["decision-request-filed", ^request_id, "process:tightbeam", "flynn", encoded]]} =
+              [["decision-request-filed", ^request_id, "process:tightbeam", "carla", encoded]]} =
                DB.query(
                  ctx.db,
                  "SELECT kind,scope,origin,ownerUserId,payload FROM condition_facts WHERE kind='decision-request-filed' AND scope=?1",
@@ -110,7 +110,7 @@ defmodule Tightbeam.EscalationTest do
       assert %{
                "requestId" => ^request_id,
                "cause" => ^cause,
-               "addressedPrincipal" => "user:flynn",
+               "addressedPrincipal" => "user:carla",
                "creatingPrincipal" => "agent:raiser"
              } =
                JSON.decode!(encoded)
@@ -119,10 +119,10 @@ defmodule Tightbeam.EscalationTest do
     # The operator request keeps main's deadline-lapse reminder; neither opening
     # relays a notice to Main.
     assert [%{session_key: main_key, target_gate: 0} = deadline_wake] = notification_wakes(ctx)
-    assert main_key == Org.personal_session_key("flynn")
+    assert main_key == Org.personal_session_key("carla")
     assert deadline_wake.due_at == operator.deadline_at
 
-    asked = session(ctx.db, "asked", "flynn")
+    asked = session(ctx.db, "asked", "carla")
 
     agent =
       Escalation.ask(
@@ -195,7 +195,7 @@ defmodule Tightbeam.EscalationTest do
 
     {:decision_pending, id} = open(ctx, process_call, statute())
 
-    assert %{owner_user_id: "flynn", raiser_id: "process:maintenance", raiser_session_key: nil} =
+    assert %{owner_user_id: "carla", raiser_id: "process:maintenance", raiser_session_key: nil} =
              request(ctx, id)
 
     assert notification_wakes(ctx) == []
@@ -204,13 +204,65 @@ defmodule Tightbeam.EscalationTest do
              DB.query(ctx.db, "SELECT kind FROM condition_facts WHERE scope=?1", [id])
   end
 
+  test "a statute with an unavailable source publishes only its known refs", ctx do
+    alias Tightbeam.Firehose.Hub
+
+    previous = Application.fetch_env(:tightbeam, :wait_links_enabled)
+    Application.put_env(:tightbeam, :wait_links_enabled, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :wait_links_enabled, value)
+        :error -> Application.delete_env(:tightbeam, :wait_links_enabled)
+      end
+    end)
+
+    assignment_id = "a-unavailable-source"
+    insert_assignment!(ctx.db, assignment_id, ctx.raiser.session_key, "open")
+    start_supervised!({Hub, name: Hub})
+
+    :ok =
+      Hub.register(Hub, self(), %{
+        mode: :filtered,
+        db: ctx.db,
+        user_id: "carla",
+        principal_kind: :user,
+        principal_id: "carla"
+      })
+
+    :ok = Hub.subscribe(Hub, self(), "scoped", %{"classes" => ["decision_request.changed"]})
+
+    call = call(ctx.raiser, %{assignment_id: assignment_id, kind: "completion"})
+    opts = Map.put(escalation_ctx(), :source_unavailable, true)
+    assert {:decision_pending, id} = Escalation.escalate(ctx.db, call, statute(), opts)
+    assert %{context: %{"sourceUnavailable" => true}} = Escalation.raw_by_id(ctx.db, id)
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "decision_request.changed",
+                      "subscriptionId" => "scoped",
+                      "refs" => refs,
+                      "payload" => %{"kind" => "statute", "status" => "open"}
+                    }}
+
+    assert refs == %{"decisionRequestId" => id, "assignmentId" => assignment_id}
+    refute_receive {:firehose_notice, _}
+  end
+
   test "statute open, ruling, and consume publish their committed decision snapshots", ctx do
     alias Tightbeam.Firehose.Hub
 
     start_supervised!({Hub, name: Hub})
 
     :ok =
-      Hub.register(Hub, self(), %{mode: :filtered, db: ctx.db, user_id: "flynn", is_admin: true})
+      Hub.register(Hub, self(), %{
+        mode: :filtered,
+        db: ctx.db,
+        user_id: "carla",
+        is_admin: true,
+        principal_kind: :user,
+        principal_id: "carla"
+      })
 
     :ok = Hub.subscribe(Hub, self(), "g6-decision", %{"classes" => ["decision_request."]})
 
@@ -239,14 +291,27 @@ defmodule Tightbeam.EscalationTest do
     assert ruled["payload"]["status"] == "ruled"
     Hub.delivered(Hub, self())
 
+    :ok = Hub.subscribe(Hub, self(), "scoped", %{"classes" => ["decision_request.changed"]})
     assert Escalation.consume(ctx.db, id)
-    assert_receive {:firehose_notice, consumed}
+
+    assert_receive {:firehose_notice,
+                    %{
+                      "class" => "decision_request.changed",
+                      "subscriptionId" => "scoped",
+                      "refs" => %{"decisionRequestId" => ^id},
+                      "payload" => %{"status" => "consumed", "sourceVersion" => version}
+                    }}
+
+    assert_receive {:firehose_notice, %{"class" => "decision_request.consumed"} = consumed}
     assert consumed["class"] == "decision_request.consumed"
     assert consumed["schemaVersion"] == 2
     assert consumed["resource"] == "decision requests"
     assert consumed["refs"] == %{"decisionRequestId" => id}
     assert consumed["payload"]["status"] == "consumed"
+    assert version == consumed["payload"]["rowVersion"]
     assert consumed["payload"]["rowVersion"] > ruled["payload"]["rowVersion"]
+    refute Escalation.consume(ctx.db, id)
+    refute_receive {:firehose_notice, _}
     assert Escalation.raw_by_id(ctx.db, id).row_schema_revision == 2
     Hub.delivered(Hub, self())
     :ok = Hub.unsubscribe(Hub, self(), "g6-decision")
@@ -282,7 +347,7 @@ defmodule Tightbeam.EscalationTest do
 
   test "statute filing leaves no automatic owner opening notice even when Main exists", ctx do
     call = call(ctx.raiser, %{assignment_id: "a-delivery", kind: "completion"})
-    owner_session = Org.personal_session_key("flynn")
+    owner_session = Org.personal_session_key("carla")
 
     assert {:ok, [[0]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM sessions WHERE sessionKey=?1", [owner_session])
@@ -291,8 +356,8 @@ defmodule Tightbeam.EscalationTest do
       session_key: owner_session,
       display_name: "Owner Main",
       kind: "main",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -506,8 +571,8 @@ defmodule Tightbeam.EscalationTest do
 
     assert %{code: "invalid_decision"} =
              handlers["rule"].(%{
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                params: %{request_id: id, decision: "later"}
              })
 
@@ -553,7 +618,7 @@ defmodule Tightbeam.EscalationTest do
     waiver =
       Escalation.waive(
         ctx.db,
-        %{origin: "user:flynn", principal: {:user, "flynn"}, params: %{request_id: first}},
+        %{origin: "user:carla", principal: {:user, "carla"}, params: %{request_id: first}},
         authorized: true,
         scheduler: ctx.scheduler
       )
@@ -578,8 +643,8 @@ defmodule Tightbeam.EscalationTest do
              Escalation.revoke_waiver(
                ctx.db,
                %{
-                 origin: "user:flynn",
-                 principal: {:user, "flynn"},
+                 origin: "user:carla",
+                 principal: {:user, "carla"},
                  params: %{waiver_id: waiver.id}
                },
                authorized: true
@@ -599,13 +664,13 @@ defmodule Tightbeam.EscalationTest do
 
     Escalation.waive(
       ctx.db,
-      %{origin: "user:flynn", principal: {:user, "flynn"}, params: %{request_id: id}},
+      %{origin: "user:carla", principal: {:user, "carla"}, params: %{request_id: id}},
       authorized: true
     )
 
     assert :allow = Escalation.resolve(ctx.db, call, statute())
 
-    Org.retire(ctx.db, ctx.raiser.session_key, "user:flynn", 1_000)
+    Org.retire(ctx.db, ctx.raiser.session_key, "user:carla", 1_000)
 
     assert {:needs_request, nil} = Escalation.resolve(ctx.db, call, statute())
 
@@ -623,8 +688,8 @@ defmodule Tightbeam.EscalationTest do
 
     assert %{status: "withdrawn", withdrawn_reason: "no"} =
              Escalation.withdraw(ctx.db, %{
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                params: %{request_id: id, reason: "no"}
              })
 
@@ -634,8 +699,8 @@ defmodule Tightbeam.EscalationTest do
       Escalation.waive(
         ctx.db,
         %{
-          origin: "user:flynn",
-          principal: {:user, "flynn"},
+          origin: "user:carla",
+          principal: {:user, "carla"},
           params: %{session_key: ctx.raiser.session_key, statute_name: "review"}
         },
         authorized: true
@@ -651,14 +716,14 @@ defmodule Tightbeam.EscalationTest do
   end
 
   test "terminal requests keep event reports without recreating retired opening notices", ctx do
-    owner_session = Org.personal_session_key("flynn")
+    owner_session = Org.personal_session_key("carla")
 
     Org.create(ctx.db, %{
       session_key: owner_session,
       display_name: "Owner Main",
       kind: "main",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -873,8 +938,8 @@ defmodule Tightbeam.EscalationTest do
   test "non-session raisers use the origin domain and option labels resolve to effects", ctx do
     call = %{
       verb: "attest",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{assignment_id: "a-origin", kind: "completion"}
     }
@@ -885,7 +950,7 @@ defmodule Tightbeam.EscalationTest do
         options: [%{"label" => "ship", "effect" => "allow"}]
       })
 
-    assert %{raiser_id: "user:flynn", raiser_session_key: nil} =
+    assert %{raiser_id: "user:carla", raiser_session_key: nil} =
              Escalation.get(ctx.db, call, id)
 
     assert %{decision: "allow"} =
@@ -989,7 +1054,7 @@ defmodule Tightbeam.EscalationTest do
     assert %{
              kind: "operator",
              status: "open",
-             owner_user_id: "flynn",
+             owner_user_id: "carla",
              raiser_id: "agent:raiser",
              raiser_session_key: raiser_key,
              question: "ship window?",
@@ -1005,7 +1070,7 @@ defmodule Tightbeam.EscalationTest do
     assert [%{session_key: main_key, target_gate: 0, state: "pending"} = deadline_wake] =
              notification_wakes(ctx)
 
-    assert main_key == Org.personal_session_key("flynn")
+    assert main_key == Org.personal_session_key("carla")
     assert deadline_wake.due_at == request.deadline_at
     assert deadline_wake.prompt =~ "Asked by: agent:raiser"
     assert deadline_wake.prompt =~ "ship window?"
@@ -1015,7 +1080,7 @@ defmodule Tightbeam.EscalationTest do
                request.id
              ])
 
-    assert %{"requestId" => request_id, "addressedPrincipal" => "user:flynn"} =
+    assert %{"requestId" => request_id, "addressedPrincipal" => "user:carla"} =
              JSON.decode!(encoded)
 
     assert request_id == request.id
@@ -1052,8 +1117,8 @@ defmodule Tightbeam.EscalationTest do
 
     assert %{code: "invalid"} =
              Escalation.operator_ask(ctx.db, %{
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                params: %{question: "not session-filed"}
              })
 
@@ -1081,11 +1146,11 @@ defmodule Tightbeam.EscalationTest do
     stop_supervised!(Wakes)
 
     Org.create(ctx.db, %{
-      session_key: Org.personal_session_key("flynn"),
+      session_key: Org.personal_session_key("carla"),
       display_name: "Owner Main",
       kind: "main",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -1158,8 +1223,8 @@ defmodule Tightbeam.EscalationTest do
 
     assert %{status: "withdrawn"} =
              Escalation.operator_withdraw(ctx.db, %{
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                params: %{request: withdrawn.id, reason: "resolved"}
              })
 
@@ -1200,7 +1265,7 @@ defmodule Tightbeam.EscalationTest do
                operator_call(ctx.raiser, %{question: "closed?", assignment: "a-closed"})
              )
 
-    reader = %{origin: "user:flynn", principal: {:user, "flynn"}, params: %{}}
+    reader = %{origin: "user:carla", principal: {:user, "carla"}, params: %{}}
 
     assert %{id: ^closed_request_id, fyi: [^line]} =
              Escalation.get(ctx.db, reader, closed_request_id)
@@ -1307,15 +1372,15 @@ defmodule Tightbeam.EscalationTest do
 
     assert ruled.status == "ruled"
     assert ruled.decision == "accept"
-    assert ruled.ruled_by == "user:flynn"
+    assert ruled.ruled_by == "user:carla"
     assert ruled.ruled_via_session_key == nil
     assert ruled.rationale == nil
     assert ruled.consumed_at == nil
 
     assert ruled.ruling_attribution == %{
-             on_behalf_of: "user:flynn",
+             on_behalf_of: "user:carla",
              performer: %{
-               principal: %{state: "known", value: "user:flynn"},
+               principal: %{state: "known", value: "user:carla"},
                session: %{state: "none"}
              }
            }
@@ -1427,11 +1492,11 @@ defmodule Tightbeam.EscalationTest do
 
     owner_main =
       Org.create(ctx.db, %{
-        session_key: Org.personal_session_key("flynn"),
+        session_key: Org.personal_session_key("carla"),
         display_name: "Owner Main",
         kind: "main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: "claude",
@@ -1451,13 +1516,13 @@ defmodule Tightbeam.EscalationTest do
       )
 
     assert main_ruled.status == "ruled"
-    assert main_ruled.ruled_by == "user:flynn"
+    assert main_ruled.ruled_by == "user:carla"
     assert main_ruled.ruled_via_session_key == owner_main.session_key
 
     assert main_ruled.ruling_attribution == %{
-             on_behalf_of: "user:flynn",
+             on_behalf_of: "user:carla",
              performer: %{
-               principal: %{state: "known", value: "user:flynn"},
+               principal: %{state: "known", value: "user:carla"},
                session: %{state: "known", key: owner_main.session_key}
              }
            }
@@ -1484,9 +1549,9 @@ defmodule Tightbeam.EscalationTest do
 
     assert Escalation.get(ctx.db, operator_call(ctx.raiser, %{}), request.id).ruling_attribution ==
              %{
-               on_behalf_of: "user:flynn",
+               on_behalf_of: "user:carla",
                performer: %{
-                 principal: %{state: "known", value: "user:flynn"},
+                 principal: %{state: "known", value: "user:carla"},
                  session: %{state: "known", key: ctx.raiser.session_key}
                }
              }
@@ -1809,7 +1874,7 @@ defmodule Tightbeam.EscalationTest do
                [request.id]
              )
 
-    owner_call = %{origin: "user:flynn", principal: {:user, "flynn"}, params: %{}}
+    owner_call = %{origin: "user:carla", principal: {:user, "carla"}, params: %{}}
 
     assert %{code: "decision_request_integrity_invalid"} =
              Escalation.get(ctx.db, owner_call, request.id)
@@ -1832,12 +1897,12 @@ defmodule Tightbeam.EscalationTest do
     request =
       Escalation.operator_ask(ctx.db, operator_call(ctx.raiser, %{question: "private?"}))
 
-    sibling = session(ctx.db, "same-owner-sibling", "flynn")
+    sibling = session(ctx.db, "same-owner-sibling", "carla")
     sibling_call = operator_call(sibling, %{})
 
     owner_call = %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       params: %{}
     }
 
@@ -2233,7 +2298,7 @@ defmodule Tightbeam.EscalationTest do
         Escalation.operator_rule(
           ctx.db,
           owner_operator_rule(request.id, %{decision: "accept"}),
-          transaction_step_hook: {:raise, step, "fixture #{step}"}
+          transaction_step_hook: Tightbeam.TerminalStepFixture.raise_at(step, "fixture #{step}")
         )
       end
 
@@ -2292,9 +2357,9 @@ defmodule Tightbeam.EscalationTest do
                   deadlineAt, actionKey, question, options, context, status,
                   decision, ruledBy, ruledAt, rulingFactId)
                VALUES
-                 ('dr_bad_insert', 'operator', 'agent:raiser', ?1, 'flynn', 1,
+                 ('dr_bad_insert', 'operator', 'agent:raiser', ?1, 'carla', 1,
                   2, 'bad-insert', 'bad?', '[{"label":"yes"}]', '{}', 'ruled',
-                  'yes', 'user:flynn', 2, 1)
+                  'yes', 'user:carla', 2, 1)
                """,
                [ctx.raiser.session_key]
              )
@@ -2304,9 +2369,9 @@ defmodule Tightbeam.EscalationTest do
     for {index, attribution} <-
           [
             "",
-            ", ruledViaPrincipal='user:flynn'",
-            ", ruledViaPrincipal='user:flynn', ruledViaSessionState='known'",
-            ", ruledViaPrincipal='user:flynn', ruledViaSessionState='none', ruledViaSessionKey='agent:presenter'",
+            ", ruledViaPrincipal='user:carla'",
+            ", ruledViaPrincipal='user:carla', ruledViaSessionState='known'",
+            ", ruledViaPrincipal='user:carla', ruledViaSessionState='none', ruledViaSessionKey='agent:presenter'",
             ", ruledViaSessionState='none'"
           ]
           |> Enum.with_index() do
@@ -2319,7 +2384,7 @@ defmodule Tightbeam.EscalationTest do
       assert {:error, update_error} =
                DB.query(
                  ctx.db,
-                 "UPDATE decision_requests SET status='ruled', decision='accept', ruledBy='user:flynn', ruledAt=2, rulingFactId=1#{attribution} WHERE id=?1",
+                 "UPDATE decision_requests SET status='ruled', decision='accept', ruledBy='user:carla', ruledAt=2, rulingFactId=1#{attribution} WHERE id=?1",
                  [open.id]
                )
 
@@ -2330,7 +2395,7 @@ defmodule Tightbeam.EscalationTest do
 
   test "operator supersede and withdraw are atomic and replay-safe", ctx do
     old = Escalation.operator_ask(ctx.db, operator_call(ctx.raiser, %{question: "old?"}))
-    successor = session(ctx.db, "successor", "flynn")
+    successor = session(ctx.db, "successor", "carla")
 
     replacement_call =
       operator_call(successor, %{question: "new?", supersedes: old.id})
@@ -2364,8 +2429,8 @@ defmodule Tightbeam.EscalationTest do
       Escalation.operator_ask(ctx.db, operator_call(ctx.raiser, %{question: "owner withdraw?"}))
 
     owner_withdraw = %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       params: %{request: owner_request.id, reason: "moot"}
     }
 
@@ -2376,7 +2441,7 @@ defmodule Tightbeam.EscalationTest do
                params: %{request: owner_request.id, reason: "wrong verb"}
              })
 
-    assert %{withdrawn_by: "user:flynn"} =
+    assert %{withdrawn_by: "user:carla"} =
              Escalation.operator_withdraw(ctx.db, owner_withdraw)
 
     # A session of another user may withdraw an open operator request too.
@@ -2401,8 +2466,8 @@ defmodule Tightbeam.EscalationTest do
     foreign = session(ctx.db, "foreign-reader", "other")
 
     owner_call = %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       params: %{}
     }
 
@@ -2463,8 +2528,12 @@ defmodule Tightbeam.EscalationTest do
       winning_task =
         Task.async(fn ->
           hook =
-            {:block, :before_terminal_cas, parent, {:terminal_barrier, winner},
-             {:release_terminal, winner}}
+            Tightbeam.TerminalStepFixture.block_at(
+              :before_terminal_cas,
+              parent,
+              {:terminal_barrier, winner},
+              {:release_terminal, winner}
+            )
 
           terminal_mutation(ctx, request.id, winner, transaction_step_hook: hook)
         end)
@@ -3004,9 +3073,9 @@ defmodule Tightbeam.EscalationTest do
 
     assert %{
              ruling_attribution: %{
-               on_behalf_of: "user:flynn",
+               on_behalf_of: "user:carla",
                performer: %{
-                 principal: %{state: "known", value: "user:flynn"},
+                 principal: %{state: "known", value: "user:carla"},
                  session: %{state: "known", key: presenter}
                }
              }
@@ -3081,7 +3150,7 @@ defmodule Tightbeam.EscalationTest do
              status: "open",
              raiser_id: "session:" <> raiser_key,
              raiser_session_key: raiser_key,
-             owner_user_id: "flynn",
+             owner_user_id: "carla",
              assignment_id: "a-agent-owned",
              expecter_session_key: asked_key,
              expecter_user_id: "other",
@@ -3129,8 +3198,8 @@ defmodule Tightbeam.EscalationTest do
     assert %{code: "not_session"} =
              Escalation.ask(ctx.db, %{
                verb: "ask",
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                session_key: asked.session_key,
                params: %{question: "user ask"}
              })
@@ -3211,8 +3280,8 @@ defmodule Tightbeam.EscalationTest do
     assert ^not_found =
              Escalation.answer(ctx.db, %{
                verb: "answer",
-               origin: "user:flynn",
-               principal: {:user, "flynn"},
+               origin: "user:carla",
+               principal: {:user, "carla"},
                params: %{request: request.id, answer: "asker owner is not the expecter"}
              })
 
@@ -3521,8 +3590,8 @@ defmodule Tightbeam.EscalationTest do
     Escalation.operator_withdraw(
       ctx.db,
       %{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         params: %{request: request_id, reason: "race withdrawal"}
       },
       opts
@@ -3878,8 +3947,8 @@ defmodule Tightbeam.EscalationTest do
 
   defp rule_call(id, decision) do
     %{
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       params: %{request_id: id, decision: decision}
     }
   end
@@ -4036,7 +4105,7 @@ defmodule Tightbeam.EscalationTest do
 
     test "dual references must agree and every reference must resolve", ctx do
       insert_assignment!(ctx.db, "a-dual", ctx.raiser.session_key, "open")
-      insert_work_item!(ctx.db, "wi-other", "flynn")
+      insert_work_item!(ctx.db, "wi-other", "carla")
       insert_work_item!(ctx.db, "wi-foreign", "someone-else")
 
       {:ok, _} =
@@ -4076,7 +4145,7 @@ defmodule Tightbeam.EscalationTest do
           INSERT INTO decision_requests
             (id, kind, raiserId, raiserSessionKey, ownerUserId, assignmentId,
              raisedAt, deadlineAt, actionKey, question, options, context, status, rowSchemaRevision)
-          VALUES ('dr_legacy', 'operator', 'agent:raiser', ?1, 'flynn', 'a-gone',
+          VALUES ('dr_legacy', 'operator', 'agent:raiser', ?1, 'carla', 'a-gone',
                   1, 2, 'legacy-key', 'old question?', '[{"label":"accept"}]',
                   '{"note":null,"supersedes":null}', 'open', 2)
           """,
@@ -4099,7 +4168,7 @@ defmodule Tightbeam.EscalationTest do
     end
 
     test "every request kind carries project attribution", ctx do
-      target = session(ctx.db, "attribution-target", "flynn")
+      target = session(ctx.db, "attribution-target", "carla")
 
       agent_request =
         Escalation.ask(
@@ -4122,7 +4191,7 @@ defmodule Tightbeam.EscalationTest do
                } =
                  ctx.db
                  |> Escalation.list(bare_operator_call(ctx.raiser, %{}), "all",
-                   owner_user_id: "flynn"
+                   owner_user_id: "carla"
                  )
                  |> Enum.find(&(&1.id == id))
 
@@ -4210,8 +4279,8 @@ defmodule Tightbeam.EscalationTest do
   defp owner_operator_rule(id, params) do
     %{
       verb: "operator-rule",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       transport_session_key: nil,
       params: Map.put(params, :request, id)
     }
@@ -4243,7 +4312,7 @@ defmodule Tightbeam.EscalationTest do
   end
 
   defp request(ctx, id) do
-    Escalation.get(ctx.db, rule_call(id, "allow"), id, owner_user_id: "flynn")
+    Escalation.get(ctx.db, rule_call(id, "allow"), id, owner_user_id: "carla")
   end
 
   # Read the durable notification sources, excluding their batch carriers.

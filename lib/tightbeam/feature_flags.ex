@@ -11,6 +11,9 @@ defmodule Tightbeam.FeatureFlags do
   # {documented name, application key, environment key, default, storage effect, parser}
   # Keep startup order so invalid input is refused in the same order as before.
   @early_startup [
+    {"TIGHTBEAM_KNOWN_MODELS", :known_models, "TIGHTBEAM_KNOWN_MODELS", false, :none, :boolean},
+    {"TIGHTBEAM_KNOWN_MODELS_REFRESH", :known_models_refresh, "TIGHTBEAM_KNOWN_MODELS_REFRESH",
+     false, :data, :boolean},
     {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", :antigravity_interactive,
      "TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", false, :data, :enable_only},
     {"TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE", :harklight_item_id_capture,
@@ -24,6 +27,10 @@ defmodule Tightbeam.FeatureFlags do
     {"TIGHTBEAM_DIAGNOSTIC_EXPIRY", :diagnostic_expiry, "TIGHTBEAM_DIAGNOSTIC_EXPIRY", false,
      :data, :boolean},
     {"subtree_rules", :subtree_rules, "TIGHTBEAM_SUBTREE_RULES", false, :data, :boolean},
+    {"TIGHTBEAM_ROW_REACTION_ASSIGN_WRITER", :row_reaction_assign_writer,
+     "TIGHTBEAM_ROW_REACTION_ASSIGN_WRITER", false, :data, :boolean},
+    {"TIGHTBEAM_WORK_ITEM_STATE_CAPTURE", :row_reaction_work_item_state_capture,
+     "TIGHTBEAM_WORK_ITEM_STATE_CAPTURE", false, :data, :boolean},
     {"TIGHTBEAM_REGISTRY_ROUTES", :registry_routes, "TIGHTBEAM_REGISTRY_ROUTES", false, :data,
      :boolean},
     {"harness_switch_context_enabled", :harness_switch_context_enabled,
@@ -32,6 +39,8 @@ defmodule Tightbeam.FeatureFlags do
      :schema, :boolean},
     {"TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", :people_message_relay_session,
      "TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", nil, :data, :raw},
+    {"harklight_multi_binding", :harklight_multi_binding, "TIGHTBEAM_HARKLIGHT_MULTI_BINDING",
+     false, :data, :boolean},
     {"harklight_pending_open_enabled", :harklight_pending_open_enabled,
      "TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED", false, :schema, :boolean},
     {"harklight_grouped_outage_notices_enabled", :harklight_grouped_outage_notices_enabled,
@@ -40,6 +49,8 @@ defmodule Tightbeam.FeatureFlags do
      "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", false, :schema, :numeric_boolean}
   ]
   @late_startup [
+    {"TIGHTBEAM_WORK_ITEM_FOLLOWTHROUGH_ENABLED", :work_item_followthrough_enabled,
+     "TIGHTBEAM_WORK_ITEM_FOLLOWTHROUGH_ENABLED", false, :data, :enable_only},
     {"TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED", :work_item_indicators_enabled,
      "TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED", false, :none, :boolean},
     {"TIGHTBEAM_WAIT_LINKS_ENABLED", :wait_links_enabled, "TIGHTBEAM_WAIT_LINKS_ENABLED", false,
@@ -52,7 +63,11 @@ defmodule Tightbeam.FeatureFlags do
      :enable_only},
     {"holder-prod-mode", :holder_prod_mode, "TIGHTBEAM_HOLDER_PROD_MODE", "off", :data, :mode},
     {"holder-prod-quiet-minutes", :holder_prod_quiet_minutes,
-     "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES", 30, :data, :quiet_minutes}
+     "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES", 30, :data, :quiet_minutes},
+    {"TIGHTBEAM_FOLLOW_UP_DATA_ROWS", :follow_up_data_rows, "TIGHTBEAM_FOLLOW_UP_DATA_ROWS",
+     false, :data, :boolean},
+    {"TIGHTBEAM_COMPACT_WAKE_WRITES", :compact_wake_writes, "TIGHTBEAM_COMPACT_WAKE_WRITES",
+     false, :data, :boolean}
   ]
   @settings @early_startup ++
               @late_startup ++
@@ -141,6 +156,9 @@ defmodule Tightbeam.FeatureFlags do
   defp parse(_value, type, env) when type in [:boolean, :enable_only],
     do: raise(ArgumentError, "#{env} must be true or false")
 
+  @doc false
+  def harklight_multi_binding?, do: read(:harklight_multi_binding) == true
+
   @doc """
   Whether subtree rules are enabled: role-anchored rule scope, the `roles`
   filter, and the facts, operator and reminder form built on them.
@@ -151,6 +169,9 @@ defmodule Tightbeam.FeatureFlags do
   """
   @spec subtree_rules?() :: boolean()
   def subtree_rules?, do: read(:subtree_rules) == true
+
+  @doc "Whether a selected reaction may admit a new assignment action. Existing actions remain readable and executable with this writer disabled."
+  def row_reaction_assign_writer?, do: read(:row_reaction_assign_writer) == true
 
   @doc """
   Whether new routes are validated against the harness registry: the selected
@@ -166,7 +187,28 @@ defmodule Tightbeam.FeatureFlags do
   @spec registry_routes?() :: boolean()
   def registry_routes?, do: read(:registry_routes) == true
 
-  @doc "Whether launching the interactive Antigravity CLI is opted in."
+  @doc """
+  Whether converted post-commit follow-ups are written as data rows (format 2)
+  instead of closure rows (format 1).
+
+  Configured as `config :tightbeam, :follow_up_data_rows, true`, or with
+  `TIGHTBEAM_FOLLOW_UP_DATA_ROWS=true` for a packaged gateway. Disabled by
+  default. Only writes depend on it: this build carries out pending rows of
+  both formats whatever the setting. A build with the data reader but without
+  a converted kind's handler keeps that kind's rows parked and does not run
+  them, so enable this only where the rollback release has both.
+  """
+  @spec follow_up_data_rows?() :: boolean()
+  def follow_up_data_rows?, do: read(:follow_up_data_rows) == true
+
+  @doc "Whether ordinary prompt retries write linked payloads."
+  @spec compact_wake_writes?() :: boolean()
+  def compact_wake_writes?, do: read(:compact_wake_writes) == true
+
+  @doc "Whether consumers may use the shipped advisory model metadata."
+  def known_models?, do: Tightbeam.KnownModels.Lookup.enabled?()
+
+  @doc "Whether the Antigravity harness is opted in."
   @spec antigravity_interactive?() :: boolean()
   def antigravity_interactive?, do: read(:antigravity_interactive) == true
 end

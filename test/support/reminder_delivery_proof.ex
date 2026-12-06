@@ -129,8 +129,8 @@ defmodule Tightbeam.ReminderDeliveryProof do
 
       call = %{
         verb: "repair-assignment",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         lane_manager: ctx.doorbell,
         params: %{
@@ -191,15 +191,15 @@ defmodule Tightbeam.ReminderDeliveryProof do
 
   defp with_consumer(%{db: db} = ctx, proof) do
     {:ok, _} =
-      DB.query(db, "INSERT OR IGNORE INTO users(userId,isAdmin,createdAt) VALUES ('flynn',0,1)")
+      DB.query(db, "INSERT OR IGNORE INTO users(userId,isAdmin,createdAt) VALUES ('carla',0,1)")
 
-    main = session!(db, Org.personal_session_key("flynn"), nil, true)
+    main = session!(db, Org.personal_session_key("carla"), nil, true)
     session!(db, @holder, main.session_key, false)
 
     {:ok, _} =
       DB.query(
         db,
-        "INSERT INTO assignments (id,subject,holderKey,openedByUser,openedAt) VALUES (?1,'reminder proof',?2,'flynn',1)",
+        "INSERT INTO assignments (id,subject,holderKey,openedByUser,openedAt) VALUES (?1,'reminder proof',?2,'carla',1)",
         [@assignment, @holder]
       )
 
@@ -248,8 +248,8 @@ defmodule Tightbeam.ReminderDeliveryProof do
     Org.create(db, %{
       session_key: key,
       display_name: key,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       spawned_by: spawned_by,
       kind: if(built_in, do: "main", else: "custom"),
       is_built_in: built_in,
@@ -286,7 +286,7 @@ defmodule Tightbeam.ReminderDeliveryProof do
     {:ok, _} =
       DB.query(
         ctx.db,
-        "INSERT INTO assignments (id,subject,holderKey,openedByUser,openedAt) VALUES ('asg_sibling','sibling',?1,'flynn',1)",
+        "INSERT INTO assignments (id,subject,holderKey,openedByUser,openedAt) VALUES ('asg_sibling','sibling',?1,'carla',1)",
         [@holder]
       )
 

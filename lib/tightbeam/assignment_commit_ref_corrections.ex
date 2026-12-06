@@ -91,6 +91,28 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
 
   @doc false
   def list_many(db, assignment_ids) do
+    db
+    |> correction_rows(assignment_ids)
+    |> Enum.map(&correction/1)
+    |> Enum.group_by(& &1.assignmentId)
+  end
+
+  @doc false
+  def list_many_for_aggregate(db, assignment_ids) do
+    db
+    |> correction_rows(assignment_ids)
+    |> Enum.group_by(
+      fn [_, assignment_id | _] -> assignment_id end,
+      fn [_, _, commit_refs | _] = row ->
+        case JSON.decode(commit_refs) do
+          {:ok, refs} -> {:ok, correction(row, refs)}
+          {:error, _} -> {:error, "commitRefCorrections.commitRefs"}
+        end
+      end
+    )
+  end
+
+  defp correction_rows(db, assignment_ids) do
     {:ok, rows} =
       DB.query(
         db,
@@ -104,7 +126,7 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
         [JSON.encode!(assignment_ids)]
       )
 
-    rows |> Enum.map(&correction/1) |> Enum.group_by(& &1.assignmentId)
+    rows
   end
 
   defp correct(db, call) do
@@ -519,23 +541,28 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
     correction(row)
   end
 
-  defp correction([
-         id,
-         assignment_id,
-         commit_refs,
-         reason,
-         evidence_artifact_id,
-         actor_kind,
-         actor_ref,
-         cause,
-         idempotency_key,
-         verified_at,
-         created_at
-       ]) do
+  defp correction([_, _, commit_refs | _] = row), do: correction(row, JSON.decode!(commit_refs))
+
+  defp correction(
+         [
+           id,
+           assignment_id,
+           _commit_refs,
+           reason,
+           evidence_artifact_id,
+           actor_kind,
+           actor_ref,
+           cause,
+           idempotency_key,
+           verified_at,
+           created_at
+         ],
+         decoded_refs
+       ) do
     %{
       id: id,
       assignmentId: assignment_id,
-      commitRefs: JSON.decode!(commit_refs),
+      commitRefs: decoded_refs,
       reason: reason,
       evidenceArtifactId: evidence_artifact_id,
       actorKind: actor_kind,

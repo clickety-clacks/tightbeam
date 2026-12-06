@@ -12,6 +12,7 @@ cd "$root"
 # bundle is every consumer outside that zone; file paths are stable edit sites.
 grep -RlE '(:openai|:anthropic|"openai"|"anthropic"|'\''openai'\''|'\''anthropic'\'')' \
   lib config cli/src scripts/feature_smoke.exs docs/SMOKE.md \
+  test/support/client_e2e.ex test/support/client_e2e \
   --exclude-dir=harness \
   --include='*.ex' \
   --include='*.exs' \

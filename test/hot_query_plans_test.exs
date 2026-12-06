@@ -135,6 +135,14 @@ defmodule Tightbeam.HotQueryPlansTest do
     refute Enum.any?(recovery_plan, &Regex.match?(~r/^SCAN turns\b/, &1))
   end
 
+  test "missed-wake detection seeks its due candidates instead of every undelivered wake",
+       %{db: db} do
+    plan = plan!(db, Tightbeam.Wakes.miss_candidates_sql(), [System.system_time(:millisecond)])
+
+    assert hd(plan) =~ ~r/^SEARCH wakes USING INDEX sqlite_autoindex_wakes_1 \(wakeId=\?\)/
+    refute Enum.any?(plan, &String.contains?(&1, "wakes_delivered_turn"))
+  end
+
   test "hot query indexes are recorded and skipped on a second boot", %{db: db} do
     {:ok, [[applied_at]]} =
       DB.query(db, "SELECT appliedAt FROM hot_query_indexes_migration WHERE id=0")
@@ -160,14 +168,38 @@ defmodule Tightbeam.HotQueryPlansTest do
   test "a failed hot query index migration does not stop schema boot" do
     db = :"hot_query_indexes_failure_db_#{System.unique_integer([:positive])}"
     start_supervised!(Supervisor.child_spec({DB, path: ":memory:", name: db}, id: db))
-    :ok = DB.execute(db, "CREATE TABLE assignments_reviews_assignment (id INTEGER)")
+
+    :ok =
+      DB.execute(db, """
+      CREATE TABLE assignments_reviews_assignment (secret TEXT);
+      INSERT INTO assignments_reviews_assignment VALUES ('fixture-secret-2af671');
+      """)
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
         assert :ok = Tightbeam.Schema.ensure_all(db)
       end)
 
-    assert log =~ "hot query indexes were not built; continuing without them"
+    assert log =~ "hot query indexes were not built; continuing without them: MatchError"
+    assert log =~ "MatchError: index DDL failed"
+    refute log =~ "fixture-secret-2af671"
     assert {:ok, [[1]]} = DB.query(db, "SELECT 1")
+  end
+
+  test "a malformed hot-index marker is diagnosed without logging stored row values" do
+    db = :"hot_query_bad_marker_db_#{System.unique_integer([:positive])}"
+    start_supervised!(Supervisor.child_spec({DB, path: ":memory:", name: db}, id: db))
+
+    assert :ok =
+             DB.execute(db, """
+             CREATE TABLE hot_query_indexes_migration (id INTEGER, appliedAt TEXT);
+             INSERT INTO hot_query_indexes_migration VALUES (0, 'fixture-secret-b49d64');
+             """)
+
+    log = ExUnit.CaptureLog.capture_log(fn -> assert :ok = Tightbeam.Schema.ensure_all(db) end)
+
+    assert log =~ "hot query indexes were not built; continuing without them"
+    assert log =~ "Tightbeam.Schema.ShapeError: invalid migration marker"
+    refute log =~ "fixture-secret-b49d64"
   end
 end

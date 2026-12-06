@@ -111,8 +111,8 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     File.chmod!(gh, 0o700)
 
     env = [
-      {"TIGHTBEAM_URL", url},
-      {"TIGHTBEAM_TOKEN", token},
+      {"TIGHTBEAM_URL", nil},
+      {"TIGHTBEAM_TOKEN", nil},
       {"TIGHTBEAM_BASE_DIR", base},
       {"TIGHTBEAM_AS_PROCESS", nil},
       {"GH_CONFIG_DIR", root},
@@ -429,8 +429,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
       JSON.encode!(%{url: ctx.url, token: token, sessionKey: key})
     )
 
-    env = Map.put(Map.new(ctx.env), "TIGHTBEAM_TOKEN", token)
-    %{ctx | session_dir: root, env: env}
+    %{ctx | session_dir: root}
   end
 
   defp work!(ctx, title) do
@@ -489,6 +488,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
 
     env =
       Map.merge(env, %{
+        "TIGHTBEAM_URL" => ctx.url,
         "TIGHTBEAM_TOKEN" => "enzo-fixture-token",
         "TIGHTBEAM_AS_PROCESS" => "sentinel:uncle-enzo/github-watch",
         "ENZO_FIXTURE_PATTERN" => pattern

@@ -26,13 +26,10 @@ defmodule Tightbeam.AdapterFirstStartIdentityTest do
     """)
 
     checks = :atomics.new(1, [])
-    previous = Application.get_env(:tightbeam, :harness_process_command_runner_for_test)
 
     parent = self()
 
-    Application.put_env(:tightbeam, :harness_process_command_runner_for_test, fn exe,
-                                                                                 args,
-                                                                                 _timeout ->
+    runner = fn exe, args, _timeout ->
       if List.first(args) == "harness-check" do
         case :atomics.add_get(checks, 1, 1) do
           1 ->
@@ -51,19 +48,14 @@ defmodule Tightbeam.AdapterFirstStartIdentityTest do
       else
         System.cmd(exe, args, stderr_to_stdout: true)
       end
-    end)
-
-    on_exit(fn ->
-      if previous,
-        do: Application.put_env(:tightbeam, :harness_process_command_runner_for_test, previous),
-        else: Application.delete_env(:tightbeam, :harness_process_command_runner_for_test)
-    end)
+    end
 
     opts =
       HarnessProcess.prepare_launch(
         [
           cmd: [System.find_executable("node"), script],
           process_helper: @helper,
+          harness_process_runner: runner,
           process_identity_dir: tmp,
           home: tmp,
           cwd: tmp,

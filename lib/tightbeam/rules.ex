@@ -55,6 +55,7 @@ defmodule Tightbeam.Rules do
     DB,
     DeliveryResponsibilities,
     Devices,
+    ErrorDiagnostic,
     Escalation,
     EventLog,
     FeatureFlags,
@@ -67,6 +68,8 @@ defmodule Tightbeam.Rules do
     Roles,
     SubtreeScope
   }
+
+  alias Tightbeam.RowReactions.Notice
 
   import Bitwise
 
@@ -150,99 +153,16 @@ defmodule Tightbeam.Rules do
   )
   @embedded_fields ~w(subject prompt display idempotency_key)
   @whole_fields ~w(target_role target_session reviews work_item name harness model effort context archetype host after at)
-  @verdict_facts ~w(
-    assignment.verdicts
-    assignment.independent_verdict_kinds
-    assignment.qualifying_review_verdict_kinds
-    assignment.qualifying_verification_verdict_kinds
-    work_item.verdict_kinds
-  )
-  @linked_review_facts ~w(
-    assignment.independent_verdict_kinds
-    assignment.qualifying_review_verdict_kinds
-  )
+  # Subsets of the public facts, derived from the rule-fact catalog's tags
+  # (priv/rule_facts.json).
+  @verdict_facts Tightbeam.RuleFactCatalog.tagged("verdict")
+  @linked_review_facts Tightbeam.RuleFactCatalog.tagged("linked_review")
   @name_re ~r/^[a-z0-9][a-z0-9-]*$/
-  @facts %{
-    "caller.origin_class" => :string,
-    "caller.user" => :string,
-    "caller.is_admin" => :bool,
-    "caller.roles" => {:list, :string},
-    "caller.delivery_responsibility" => :string,
-    "target.owner" => :string,
-    "target.archetype" => :string,
-    "target.host" => :string,
-    "target.kind" => :string,
-    "target.state" => :string,
-    "target.delivery_responsibility" => :string,
-    "spawn.archetype" => :string,
-    "spawn.itemless_ephemeral_caller_qualified" => :bool,
-    "org.live_sessions_owned_by_caller" => :int,
-    "caller.verb_count_24h" => :int,
-    "attest.kind" => :string,
-    "call.file_effect_manifest.valid" => :bool,
-    "assignment.verdicts" => {:list, :string},
-    "assignment.is_producing_card" => :bool,
-    "assignment.effect_kind" => :string,
-    "assignment.declared_files_present" => :bool,
-    "assignment.state" => :string,
-    "assignment.outcome" => :string,
-    "assignment.holder_noted_verdict_kinds" => {:list, :string},
-    "assignment.independent_verdict_kinds" => {:list, :string},
-    "assignment.qualifying_review_verdict_kinds" => {:list, :string},
-    "assignment.qualifying_verification_verdict_kinds" => {:list, :string},
-    "assignment.artifact_kinds" => {:list, :string},
-    "assignment.holder_archetype" => :string,
-    "assignment.caller_is_holder" => :bool,
-    "work_item.is_bug" => :bool,
-    "work_item.state" => :string,
-    "work_item.has_topline" => :bool,
-    "work_item.has_spec_ref" => :bool,
-    "work_item.verdict_kinds" => {:list, :string},
-    "work_item.reference_state" => :string,
-    "work_item.has_delivery_owner" => :bool,
-    "work_item.delivery_owner_ref" => :string,
-    "work_item.delivery_owner_state" => :string,
-    "assignment.review_verdict_count" => :int,
-    "assignment.prior_completed_fix_count" => :int,
-    "work_item.review_verdict_count" => :int,
-    "work_item.changes_requested_count" => :int,
-    "work_item.fourth_round_kind" => :string,
-    "turn.queued_count" => :int,
-    "turn.oldest_age_ms" => :int,
-    "turn.caller_queued_count" => :int,
-    "turn.backlogged" => :bool,
-    "turn.backlog_episode_id" => :string,
-    "turn.caller_threshold_seq" => :int,
-    "session.working_without_open_assignment" => :bool,
-    "session.unassigned_stretch_id" => :string,
-    "assign.is_linked_review" => :bool,
-    "assign.effect_kind" => :string,
-    "assign.declared_files_overlap_open" => :bool,
-    "assign.delegates_delivery" => :bool,
-    "decision_request.status" => :string,
-    "decision_request.addressed_principal" => :string,
-    "artifact.present" => :bool,
-    "artifact.content_sha256" => :string,
-    "review.qualifying_verdict_kinds" => {:list, :string},
-    "condition_fact.matches" => :bool,
-    "condition_fact.kind" => :string,
-    "wait.obligation_matches" => :bool,
-    "wait.admitted" => :bool,
-    "wait.after_turn_eligible" => :bool,
-    "wait.coverage_valid" => :bool,
-    "wait.continuation_state" => :string,
-    "wait.recognized" => :bool,
-    "wait.declaration_complete" => :bool,
-    "wait.verification_accountable" => :bool,
-    "wait.verification_state" => :string,
-    "resolver.open" => :bool,
-    "resolver.owed_by_other" => :bool,
-    "wake.has_obligation" => :bool,
-    "wake.registrant_is_holder" => :bool,
-    "wake.registrant_is_ancestor" => :bool,
-    "verifier.open" => :bool,
-    "verifier.holder_is_other" => :bool
-  }
+  # The public rule facts and their types, derived from the rule-fact catalog
+  # (priv/rule_facts.json); each fact's value is computed by compute_fact.
+  @facts Tightbeam.RuleFactCatalog.rule_fact_types()
+  # The facts read from the wait context rather than computed here.
+  @wait_context_facts Tightbeam.RuleFactCatalog.sourced("wait_context")
   @operators ~w(eq ne gt gte lt lte in not_in)
   # Admitted only while role-scoped rules are switched on.
   @subtree_operators ~w(contains)
@@ -346,12 +266,8 @@ defmodule Tightbeam.Rules do
 
   @doc false
   def work_item_review_verdict_count_sql, do: @work_item_review_verdict_count_sql
-  @artifact_facts ~w(artifact.present artifact.content_sha256 review.qualifying_verdict_kinds)
-  @archetype_facts MapSet.new([
-                     "spawn.archetype",
-                     "target.archetype",
-                     "assignment.holder_archetype"
-                   ])
+  @artifact_facts Tightbeam.RuleFactCatalog.tagged("artifact")
+  @archetype_facts MapSet.new(Tightbeam.RuleFactCatalog.tagged("archetype"))
   @type condition :: %{fact: String.t(), op: String.t(), value: term()}
   @type rule :: %{
           name: String.t(),
@@ -392,8 +308,7 @@ defmodule Tightbeam.Rules do
           end)
         rescue
           error ->
-            require Logger
-            Logger.warning("rule file #{path} unavailable: #{Exception.message(error)}")
+            log_rule_load_failure("rule file load unavailable", error)
 
             affected =
               case File.read(path) do
@@ -415,11 +330,22 @@ defmodule Tightbeam.Rules do
                           MapSet.to_list(verbs)
                       end
 
-                    _ ->
+                    {:error, reason} ->
+                      unless match?(%Toml.Error{reason: ^reason}, error) do
+                        log_rule_warning("rule file scope readback decode failed: invalid TOML")
+                      end
+
                       MapSet.to_list(verbs)
                   end
 
-                _ ->
+                {:error, reason} ->
+                  unless match?(
+                           %File.Error{action: "read file", path: ^path, reason: ^reason},
+                           error
+                         ) do
+                    log_rule_warning("rule file scope readback failed: File.Error: #{reason}")
+                  end
+
                   MapSet.to_list(verbs)
               end
 
@@ -539,8 +465,7 @@ defmodule Tightbeam.Rules do
           true
         rescue
           error ->
-            require Logger
-            Logger.warning("rule #{rule.name} unavailable: #{Exception.message(error)}")
+            log_rule_failure("rule graph validation unavailable", error)
 
             record_unavailable_verb(%{
               verb: rule.verb,
@@ -616,11 +541,15 @@ defmodule Tightbeam.Rules do
   end
 
   @doc false
-  def reaction_plans(db, event, facts) do
-    reactions = Map.get(effective_snapshot(), :reactions, [])
-    saved = Tightbeam.SavedRules.compiled(db, "reaction")
-    Tightbeam.RowReactions.Plan.evaluate(reactions ++ saved, event, facts)
+  def reaction_plans(db, event, facts, audience_overrides \\ %{}) do
+    Tightbeam.RowReactions.Plan.evaluate(reaction_rails(db), event, facts, audience_overrides)
   end
+
+  @doc false
+  def reaction_rails(db),
+    do:
+      Map.get(effective_snapshot(), :reactions, []) ++
+        Tightbeam.SavedRules.compiled(db, "reaction")
 
   @doc false
   def reaction_family_loaded?(family) when is_binary(family) do
@@ -890,10 +819,49 @@ defmodule Tightbeam.Rules do
     |> Enum.flat_map(&evaluate_row_transition_in_txn(txn, &1))
   end
 
+  @doc """
+  A stable, source-qualified selector for a row-commit remedy statute, as plain
+  data. A saved rule is named by its role and name, without its revision; a
+  statute from installed law by its owner and name. A filing remedy owed
+  earlier stores this and resolves it with `row_commit_remedy/3` when it runs.
+  """
+  @spec remedy_selector(map()) :: map()
+  defdelegate remedy_selector(rule), to: RuleRuntime, as: :source_selector
+
+  @doc """
+  The installed row-commit remedy statute a selector names, if it covers the
+  verb, or nil. Only that exact source is searched: another statute that shares
+  the name, from another role or source, never answers for it. A withdrawn
+  saved rule, or saved rules while `subtree_rules` is off, resolve to nil.
+  """
+  @spec row_commit_remedy(DB.server(), map(), String.t()) :: map() | nil
+  def row_commit_remedy(db, %{"source" => source} = selector, verb) when is_binary(verb) do
+    candidates =
+      case source do
+        "saved" -> Tightbeam.SavedRules.compiled(db, "rule", verb)
+        "identity" -> :persistent_term.get(@persist_key, [])
+      end
+
+    Enum.find(candidates, &(remedy_for?(&1, verb) and remedy_selector(&1) == selector))
+  end
+
+  defp remedy_for?(rule, verb),
+    do: verb in rule.verbs and "row-commit" in rule.edges and rule.effect == "remedy"
+
   @doc "Resolve a validated notice against the same transaction snapshot as its rule."
   @spec resolve_notice_in_txn(DB.Txn.t(), map(), map()) :: {:ok, map()} | {:error, term()}
   def resolve_notice_in_txn(%DB.Txn{} = txn, rule, call) do
-    RailRemedy.resolve_notice(txn, rule.notice, notice_bindings(txn, call, rule))
+    case RailRemedy.resolve_notice(txn, rule.notice, notice_bindings(txn, call, rule)) do
+      {:ok, resolved} ->
+        {:ok,
+         Map.put(resolved, :rule_provenance, %{
+           "source" => RuleRuntime.source_selector(rule),
+           "revision" => rule[:notice_revision] || rule.identity_manifest_sha
+         })}
+
+      error ->
+        error
+    end
   end
 
   defp normalize_predicate_conditions(conditions) when is_list(conditions) do
@@ -1159,7 +1127,9 @@ defmodule Tightbeam.Rules do
     |> Enum.filter(fn rule ->
       verb in rule.verbs and "row-commit" in rule.edges and
         rule.effect in ["notice", "remedy"] and
-        row_domain_candidate?(rule, domain)
+        row_domain_candidate?(rule, domain) and
+        not (txn.settled_notice_occurrence? and rule.effect == "notice" and
+               Notice.compatibility_rule?(rule.name, call, domain))
     end)
     |> Enum.flat_map(fn rule ->
       try do
@@ -1176,7 +1146,7 @@ defmodule Tightbeam.Rules do
                 if effect_scope_matches?(rule, rule.effect, txn, candidate_call) do
                   {:halt,
                    [
-                     {String.to_atom(rule.effect), rule, candidate_call,
+                     {row_commit_effect(rule, domain), rule, candidate_call,
                       evidence_facts(rule.conditions, cache)}
                    ]}
                 else
@@ -1200,30 +1170,45 @@ defmodule Tightbeam.Rules do
 
   defp evaluate_row_transition_in_txn(_txn, _transition), do: []
 
+  defp row_commit_effect(%{effect: "notice", name: name}, domain) do
+    if Notice.operational_rule?(name, domain), do: :reaction_notice, else: :notice
+  end
+
+  defp row_commit_effect(%{effect: "remedy"}, _domain), do: :remedy
+
   defp row_commit_candidate_calls_in_txn(txn, rule, call) do
     flood_rule? = Enum.any?(rule.conditions, &(&1.fact == "turn.caller_queued_count"))
 
     with true <- flood_rule?,
          "queued_turn" <- row_commit_domain(call),
          {true, _cache} <- compute_fact("turn.backlogged", txn, call, %{}),
-         session_key when is_binary(session_key) <- Map.get(call.params, :session_key),
-         {:ok, rows} <-
-           DB.query(
+         session_key when is_binary(session_key) <- Map.get(call.params, :session_key) do
+      case DB.query(
              txn,
              "SELECT origin FROM turns WHERE sessionKey=?1 AND status='queued' " <>
                "AND (origin LIKE 'agent:%' OR origin LIKE 'session:%' OR origin LIKE 'user:%') " <>
                "GROUP BY origin HAVING COUNT(*)>=3 ORDER BY MIN(seq)",
              [session_key]
            ) do
-      Enum.map(rows, fn [origin] ->
-        %{
-          call
-          | origin: origin,
-            principal:
-              row_commit_caller_principal(txn, origin, Map.get(call, :predicate_owner_user_id)),
-            params: Map.put(call.params, :caller_origin, origin)
-        }
-      end)
+        {:ok, rows} ->
+          Enum.map(rows, fn [origin] ->
+            %{
+              call
+              | origin: origin,
+                principal:
+                  row_commit_caller_principal(
+                    txn,
+                    origin,
+                    Map.get(call, :predicate_owner_user_id)
+                  ),
+                params: Map.put(call.params, :caller_origin, origin)
+            }
+          end)
+
+        {:error, reason} ->
+          log_rule_failure("rule caller candidate lookup failed", reason)
+          [call]
+      end
     else
       _ -> [call]
     end
@@ -1265,7 +1250,7 @@ defmodule Tightbeam.Rules do
       end
 
     queue_backlog_recipient_session =
-      if rule.name in ["ac6a-queue-backlog", "agentic-engineering.ac6a-queue-backlog"] do
+      if Notice.queue_backlog_rule?(rule.name) do
         eligible_notice_session(db, rule, active_assignment_opener_session) ||
           eligible_notice_session(db, rule, work_item_coordinator_session) ||
           queue_owner_or_holder_session(db, Map.get(call.params, :session_key), rule)
@@ -1381,17 +1366,22 @@ defmodule Tightbeam.Rules do
   end
 
   defp work_item_coordinator_session(db, work_item_id) do
-    with {:ok, [[owner_user_id]]} <-
-           DB.query(db, "SELECT ownerUserId FROM work_items WHERE id=?1", [work_item_id]),
-         session_key when is_binary(session_key) <-
-           DeliveryResponsibilities.current_accountable_recipient_in_txn(
-             db,
-             work_item_id,
-             owner_user_id
-           ) do
-      active_notice_session(db, session_key)
-    else
-      _ -> nil
+    case DB.query(db, "SELECT ownerUserId FROM work_items WHERE id=?1", [work_item_id]) do
+      {:ok, [[owner_user_id]]} ->
+        session_key =
+          DeliveryResponsibilities.current_accountable_recipient_in_txn(
+            db,
+            work_item_id,
+            owner_user_id
+          )
+
+        active_notice_session(db, session_key)
+
+      {:error, reason} ->
+        log_rule_failure("rule work item owner lookup failed", reason)
+
+      _ ->
+        nil
     end
   end
 
@@ -1402,6 +1392,7 @@ defmodule Tightbeam.Rules do
            [session_key]
          ) do
       {:ok, [[1]]} -> session_key
+      {:error, reason} -> log_rule_failure("rule active notice session lookup failed", reason)
       _ -> nil
     end
   end
@@ -1592,7 +1583,7 @@ defmodule Tightbeam.Rules do
     loaded
   rescue
     error ->
-      Logger.warning("built-in default rule #{name} unavailable: #{Exception.message(error)}")
+      log_rule_load_failure("built-in default rule #{name} load unavailable", error)
       []
   end
 
@@ -1751,7 +1742,9 @@ defmodule Tightbeam.Rules do
 
     who? and where_matches?(rail, db, call)
   rescue
-    _ -> false
+    error ->
+      log_rule_failure("policy scope evaluation failed", error)
+      false
   end
 
   # Who: every participant must pass. Without a `roles` list this is exactly
@@ -1931,6 +1924,7 @@ defmodule Tightbeam.Rules do
   defp assignment_holder(db, id) do
     case DB.query(db, "SELECT holderKey FROM assignments WHERE id=?1", [id]) do
       {:ok, [[key]]} -> key
+      {:error, reason} -> log_rule_failure("assignment holder lookup failed", reason)
       _ -> nil
     end
   end
@@ -1941,18 +1935,36 @@ defmodule Tightbeam.Rules do
         Org.get_setting(db, "default-archetype") || "default"
 
     case Tightbeam.Archetypes.resolve(raw) do
-      {:ok, archetype} -> archetype.name
-      {:error, %{code: "qualified_archetype_required"}} -> nil
-      {:error, _} -> nil
+      {:ok, archetype} ->
+        archetype.name
+
+      {:error, %{code: "qualified_archetype_required"}} ->
+        nil
+
+      {:error, %{code: "unknown_archetype"}} ->
+        require Logger
+
+        message =
+          if is_binary(raw), do: "unknown archetype", else: "archetype name must be a string"
+
+        Logger.warning("spawn archetype lookup failed (unknown_archetype): #{message}")
+        nil
+
+      {:error, reason} ->
+        log_rule_failure("spawn archetype lookup failed", reason)
     end
   rescue
-    _ -> nil
+    error -> log_rule_failure("spawn archetype lookup failed", error)
   end
 
   defp effect_scope_matches?(rail, effect, db, call) do
     case effect_scope_result(rail, effect, db, call) do
-      {:ok, matches?} -> matches?
-      {:error, _reason} -> false
+      {:ok, matches?} ->
+        matches?
+
+      {:error, reason} ->
+        log_rule_failure("rule #{rail.name} scope evaluation failed", reason)
+        false
     end
   end
 
@@ -1982,8 +1994,23 @@ defmodule Tightbeam.Rules do
 
   defp effect_recipient_entries(rail, "notice", db, call) do
     case RailRemedy.resolve_notice(db, rail.notice, notice_bindings(db, call, rail)) do
-      {:ok, %{bound_session: key}} when is_binary(key) -> [{key, session_archetype(db, key)}]
-      _ -> []
+      {:ok, %{bound_session: key}} when is_binary(key) ->
+        [{key, session_archetype(db, key)}]
+
+      {:error, :unbound_role} ->
+        log_rule_warning("notice recipient resolution refused: unbound_role")
+        []
+
+      {:error, token} when is_binary(token) ->
+        log_rule_warning("notice recipient resolution refused: missing binding")
+        []
+
+      {:error, reason} ->
+        log_rule_failure("notice recipient resolution failed", reason)
+        []
+
+      _ ->
+        []
     end
   end
 
@@ -2021,8 +2048,17 @@ defmodule Tightbeam.Rules do
         role = interpolate_scope_value(target.target_role, bindings)
 
         case Roles.resolve(db, role) do
-          {:ok, key, _fallback?} -> key
-          _ -> nil
+          {:ok, key, _fallback?} ->
+            key
+
+          {:error, %{code: "unknown_role"}} ->
+            log_rule_warning("remedy role resolution refused: unknown_role")
+
+          {:error, reason} ->
+            log_rule_failure("remedy role resolution failed", reason)
+
+          _ ->
+            nil
         end
 
       action == "spawn" ->
@@ -2042,7 +2078,7 @@ defmodule Tightbeam.Rules do
       end
     end)
   rescue
-    _ -> nil
+    error -> log_rule_failure("rule scope binding interpolation failed", error)
   end
 
   defp interpolate_scope_value(value, _bindings), do: value
@@ -2111,8 +2147,15 @@ defmodule Tightbeam.Rules do
 
     if table do
       case DB.query(db, "SELECT #{Enum.join(fields, ",")} FROM #{table} WHERE #{key}=?1", [id]) do
-        {:ok, [row]} -> [row |> Enum.filter(&is_binary/1) |> Enum.uniq()]
-        _ -> []
+        {:ok, [row]} ->
+          [row |> Enum.filter(&is_binary/1) |> Enum.uniq()]
+
+        {:error, reason} ->
+          log_rule_failure("rule scope subject lookup failed", reason)
+          []
+
+        _ ->
+          []
       end
     else
       []
@@ -2136,7 +2179,9 @@ defmodule Tightbeam.Rules do
     }
     |> then(fn scope -> if roles == [], do: scope, else: Map.put(scope, :roles, roles) end)
   rescue
-    _ -> :all
+    error ->
+      log_rule_failure("refused rule scope archetype loading failed", error)
+      :all
   end
 
   defp unavailable_scope(_base_dir, _owner, _roles), do: :all
@@ -2147,7 +2192,9 @@ defmodule Tightbeam.Rules do
       try do
         SubtreeScope.parse!(Map.delete(entry, "scope"), &raise(ArgumentError, &1)).roles
       rescue
-        _ -> []
+        error ->
+          log_rule_failure("refused rule role scope parsing failed", error)
+          []
       end
     else
       []
@@ -2167,7 +2214,9 @@ defmodule Tightbeam.Rules do
 
     unavailable_scope(base_dir, owner)
   rescue
-    _ -> :all
+    error ->
+      log_rule_failure("refused rule scope provenance lookup failed", error)
+      :all
   end
 
   defp mark_unavailable(verbs, source, scope) do
@@ -2201,7 +2250,9 @@ defmodule Tightbeam.Rules do
     end
   rescue
     # A scope that cannot be resolved keeps the verb closed.
-    _ -> true
+    error ->
+      log_rule_failure("refused rule scope evaluation failed", error)
+      true
   end
 
   @doc false
@@ -2225,7 +2276,7 @@ defmodule Tightbeam.Rules do
         rule =
           validate_rule!(path, 1, definition, verbs, base_dir, snapshot.revision, :substrate, [])
 
-        %{rule | name: "#{name}@#{revision || hash}"}
+        Map.merge(rule, %{name: "#{name}@#{revision || hash}", notice_revision: revision || hash})
 
       kind when kind in ["reaction", "reminder"] ->
         family = "#{name}@#{revision || hash}"
@@ -2276,7 +2327,7 @@ defmodule Tightbeam.Rules do
         compile_file!(manifest, contents, path, valid_verbs, base_dir, identity_manifest_sha)
 
       {:error, error} ->
-        raise ArgumentError, "#{path}: invalid TOML: #{inspect(error)}"
+        raise %Toml.Error{reason: error, message: "#{path}: invalid TOML: #{inspect(error)}"}
     end
   end
 
@@ -2315,11 +2366,7 @@ defmodule Tightbeam.Rules do
                )}
             rescue
               error ->
-                require Logger
-
-                Logger.warning(
-                  "rule #{path} entry #{ordinal} unavailable: #{Exception.message(error)}"
-                )
+                log_rule_failure("rule entry validation unavailable", error)
 
                 verb = if is_map(rule), do: Map.get(rule, "verb"), else: nil
                 affected = if MapSet.member?(valid_verbs, verb), do: [verb], else: valid_verbs
@@ -3405,7 +3452,9 @@ defmodule Tightbeam.Rules do
           {:ok, false} ->
             decide_rules(rest, db, call, cache, to_close, to_consume)
 
-          {:error, _reason} ->
+          {:error, reason} ->
+            log_rule_failure("rule #{rule.name} scope evaluation failed", reason)
+
             error =
               denial_error(rule, call, "scope_unavailable", nil)
               |> Map.merge(%{
@@ -3457,7 +3506,7 @@ defmodule Tightbeam.Rules do
                   exit_class
                 )
 
-              # Everything else is a MALFUNCTION, not a verdict (§A3, Flynn 2026-07-29,
+              # Everything else is a MALFUNCTION, not a verdict (§A3, the operator 2026-07-29,
               # generalized under dark-factory doctrine): a clock, a crash, a containment
               # refusal, a token outside the declared set, or one of the four paths that
               # reached a deny with nothing observed at all. A clock or a crash decided,
@@ -3718,8 +3767,31 @@ defmodule Tightbeam.Rules do
       {value, cache} = compute_fact(fact, db, call, cache)
       {:ok, value, Map.put(cache, fact, value)}
     catch
-      _kind, _reason -> :error
+      kind, reason ->
+        log_rule_failure("rule fact #{fact} evaluation failed", {kind, reason})
+        :error
     end
+  end
+
+  defp log_rule_failure(message, reason) do
+    log_rule_warning("#{message}: #{ErrorDiagnostic.safe_log_summary(reason)}")
+  end
+
+  defp log_rule_load_failure(message, %File.Error{reason: reason}) when is_atom(reason) do
+    log_rule_warning("#{message}: File.Error: #{reason}")
+  end
+
+  defp log_rule_load_failure(message, %Toml.Error{}) do
+    log_rule_warning("#{message}: Toml.Error: invalid TOML")
+  end
+
+  defp log_rule_load_failure(message, error), do: log_rule_failure(message, error)
+
+  defp log_rule_warning(message) do
+    require Logger
+
+    Logger.warning(ErrorDiagnostic.redact_text(message))
+    nil
   end
 
   defp compute_fact("caller.origin_class", _db, call, cache),
@@ -4265,10 +4337,7 @@ defmodule Tightbeam.Rules do
   end
 
   defp compute_fact(fact, _db, call, cache)
-       when fact in ~w(wait.obligation_matches wait.admitted wait.after_turn_eligible
-                      wait.coverage_valid wait.continuation_state wait.recognized
-                      wait.declaration_complete wait.verification_accountable
-                      wait.verification_state resolver.open resolver.owed_by_other) do
+       when fact in @wait_context_facts do
     # Only the bound, checked wake snapshot supplies these facts. Missing context
     # remains nil (including for ne), never an invented negative observation.
     {get_in(call, [:policy_context, :wait_facts, fact]), cache}
@@ -4471,17 +4540,19 @@ defmodule Tightbeam.Rules do
     transition = Map.get(call, :transition, %{})
     attest_id = field(transition, :row_id)
 
-    with "attest" <- row_commit_domain(call),
-         attest_id when is_binary(attest_id) <- attest_id,
-         {:ok, [[assignment_id, kind, verdict_kind]]} <-
-           DB.query(
-             db,
-             "SELECT assignmentId,kind,verdictKind FROM attests WHERE id=?1",
-             [attest_id]
-           ) do
-      %{assignment_id: assignment_id, kind: kind, verdict_kind: verdict_kind}
-    else
-      _ -> nil
+    if row_commit_domain(call) == "attest" and is_binary(attest_id) do
+      case DB.query(db, "SELECT assignmentId,kind,verdictKind FROM attests WHERE id=?1", [
+             attest_id
+           ]) do
+        {:ok, [[assignment_id, kind, verdict_kind]]} ->
+          %{assignment_id: assignment_id, kind: kind, verdict_kind: verdict_kind}
+
+        {:error, reason} ->
+          log_rule_failure("rule attest lookup failed", reason)
+
+        _ ->
+          nil
+      end
     end
   end
 
@@ -4786,23 +4857,30 @@ defmodule Tightbeam.Rules do
   defp queued_turn_snapshot(db, call) do
     with "queued_turn" <- row_commit_domain(call),
          session_key when is_binary(session_key) and session_key != "" <-
-           Map.get(call.params, :session_key),
-         {:ok, [[count, created_at]]} <-
-           DB.query(
+           Map.get(call.params, :session_key) do
+      case DB.query(
              db,
              "SELECT COUNT(*),MIN(createdAt) FROM turns " <>
                "WHERE sessionKey=?1 AND status='queued' AND origin NOT LIKE 'remedy:ac6a-%'",
              [session_key]
            ) do
-      now = System.system_time(:millisecond)
+        {:ok, [[count, created_at]]} ->
+          now = System.system_time(:millisecond)
 
-      age_ms =
-        case created_at do
-          value when is_integer(value) -> max(now - value, 0)
-          _ -> nil
-        end
+          age_ms =
+            case created_at do
+              value when is_integer(value) -> max(now - value, 0)
+              _ -> nil
+            end
 
-      %{count: count, age_ms: age_ms, session_key: session_key, now: now}
+          %{count: count, age_ms: age_ms, session_key: session_key, now: now}
+
+        {:error, reason} ->
+          log_rule_failure("rule queued turn snapshot lookup failed", reason)
+
+        _ ->
+          nil
+      end
     else
       _ -> nil
     end
@@ -5241,10 +5319,23 @@ defmodule Tightbeam.Rules do
     identity_dir = Path.join(base_dir, "identity")
 
     case System.cmd("git", ["-C", identity_dir, "rev-parse", "HEAD"], stderr_to_stdout: true) do
-      {sha, 0} -> String.trim(sha)
-      _ -> nil
+      {sha, 0} ->
+        String.trim(sha)
+
+      {_output, status} ->
+        log_rule_warning("rule identity revision lookup failed: Git exit status #{status}")
     end
   rescue
-    _ -> nil
+    error in ErlangError ->
+      case error.original do
+        reason when reason in [:enoent, :eacces, :enoexec] ->
+          log_rule_warning("rule identity revision lookup failed: ErlangError #{reason}")
+
+        _ ->
+          log_rule_failure("rule identity revision lookup failed", error)
+      end
+
+    error ->
+      log_rule_failure("rule identity revision lookup failed", error)
   end
 end

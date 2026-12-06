@@ -1,11 +1,12 @@
 #!/bin/sh
-# Write automatic-upgrade authority for validated tags and canonical main candidates.
+# Write release provenance for validated tags and eligible manual candidates.
 set -eu
 
 destination=${1:?usage: write-release-provenance.sh <destination>}
 
 github_sha=${GITHUB_SHA:-}
 repository=${GITHUB_REPOSITORY:-}
+set --
 
 if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] &&
    [ "${GITHUB_REF_TYPE:-}" = "branch" ] &&
@@ -33,6 +34,32 @@ if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] &&
   build=$(git rev-list --count "$commit")
   tag="v$version+$build"
   sh scripts/validate_release_tag.sh "$tag" "$commit" --selected-candidate
+elif [ "${MANUAL_BRANCH_CANDIDATE:-}" = "true" ] &&
+     [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] &&
+     [ "${GITHUB_REF_TYPE:-}" = "branch" ] &&
+     [ "$repository" = "clickety-clacks/tightbeam" ] &&
+     printf '%s\n' "${CANDIDATE_BRANCH:-}" | grep -Eq '^release-candidate/[A-Za-z0-9._/-]+$'; then
+  commit=${CANDIDATE_SHA:-}
+  if [ "${GITHUB_REF_NAME:-}" != "$CANDIDATE_BRANCH" ] ||
+     [ "${CANDIDATE_REF:-}" != "refs/heads/$CANDIDATE_BRANCH" ] ||
+     [ "${GITHUB_REF:-}" != "$CANDIDATE_REF" ] ||
+     [ "${GITHUB_WORKFLOW_REF:-}" != "$repository/.github/workflows/release-candidate.yml@$CANDIDATE_REF" ] ||
+     [ "$commit" != "$github_sha" ] ||
+     [ "$commit" != "${GITHUB_WORKFLOW_SHA:-}" ] ||
+     ! printf '%s\n' "$commit" | grep -Eq '^[0-9a-f]{40}$' ||
+     [ "$(git rev-parse HEAD)" != "$commit" ]; then
+    echo "packaging: candidate branch ref, source, workflow and checkout must agree." >&2
+    exit 1
+  fi
+  git diff --quiet "$commit" -- cli/Cargo.toml
+  base=${CANDIDATE_PROTECTED_BASE_SHA:-}
+  printf '%s\n' "$base" | grep -Eq '^[0-9a-f]{40}$'
+  git merge-base --is-ancestor "$base" "$commit"
+  version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' cli/Cargo.toml)
+  build=$(git rev-list --count "$commit")
+  tag="v$version+$build"
+  sh scripts/validate_release_tag.sh "$tag" "$commit" --selected-candidate-branch "$CANDIDATE_REF"
+  set -- --arg candidate_ref "$CANDIDATE_REF" --arg protected_base_sha "$base"
 elif [ "${TIGHTBEAM_RELEASE_TAG_VALIDATED:-}" = "1" ] &&
      [ "${GITHUB_EVENT_NAME:-}" = "push" ] &&
      [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
@@ -67,5 +94,6 @@ jq -n -S \
   --arg repository "$repository" \
   --arg tag "$tag" \
   --arg commit "$commit" \
-  '{commit: $commit, format: $format, repository: $repository, tag: $tag}' \
+  "$@" \
+  '$ARGS.named' \
   > "$destination"

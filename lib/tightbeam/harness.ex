@@ -16,6 +16,22 @@ defmodule Tightbeam.Harness do
                       row["module"] |> String.split(".") |> Module.concat()
                     end)
   @fixture_harness? Application.compile_env(:tightbeam, :fixture_harness, false)
+  @registered_modules Map.new(@registry_rows, fn row ->
+                        module = row["module"] |> String.split(".") |> Module.concat()
+                        {String.to_atom(row["id"]), module}
+                      end)
+  @onboarding_providers (for row <- @registry_rows,
+                             %{"command" => command, "id" => id, "ceremony" => ceremony} <-
+                               Map.get(row, "providers", []),
+                             into: %{} do
+                           {command, {String.to_atom(id), ceremony}}
+                         end)
+  @provider_modules (for row <- @registry_rows,
+                         %{"id" => provider} <- Map.get(row, "providers", []),
+                         into: %{} do
+                       {String.to_atom(provider),
+                        Map.fetch!(@registered_modules, String.to_atom(row["id"]))}
+                     end)
   @bundle_checklist Enum.map_join(@bundle["obligations"], "\n", fn obligation ->
                       "- `#{obligation["id"]}` — #{obligation["title"]}: " <>
                         obligation["description"]
@@ -58,6 +74,12 @@ defmodule Tightbeam.Harness do
   @callback wire_name() :: String.t()
   @callback credential_provider() :: atom()
   @callback route_credential_providers(Tightbeam.Model.t() | nil) :: [atom()]
+  @callback legacy_credential_names(atom(), Tightbeam.Model.t() | nil) :: [String.t()] | nil
+  @callback runtime_credential_providers() :: [atom()]
+  @callback persisted_credential_provider(term()) :: atom()
+  @callback session_adapter_key(String.t(), String.t()) :: Tightbeam.Placement.adapter_key()
+  @callback adapter_identity_scope(term()) :: :readiness | {:session, binary()} | :none
+  @callback runtime_launch_opts(keyword(), map(), String.t()) :: keyword()
   @callback historical_credential_provider(String.t() | nil) :: atom() | nil
   @callback route_credential_names(
               Tightbeam.Model.t() | nil,
@@ -72,7 +94,7 @@ defmodule Tightbeam.Harness do
   A CONSTANT in the boot path used to name claude-sonnet-5 whatever harness was
   in play, so a codex-only box defaulted to a model its harness cannot run and
   failed on the first turn naming a vendor the operator never installed
-  (Flynn, 2026-08-04). Each harness names its own.
+  (the operator, 2026-08-04). Each harness names its own.
   """
   @callback default_model() :: Tightbeam.Model.t()
   @callback install_package() :: binary()
@@ -110,24 +132,6 @@ defmodule Tightbeam.Harness do
   @doc "Materialize a supported legacy auth link before regular-file readiness is checked."
   @callback materialize_legacy_credential_link(target(), String.t()) ::
               credential_migration_result()
-  @doc """
-  Give the harness one real run against a freshly banked credential.
-
-  Some harnesses learn what an account is entitled to only by ASKING the server, and cache
-  the answer in their own home. Claude Code does: its extra model options -- a 1M-context
-  Opus, Fable -- arrive in `additionalModelOptionsCache` on first use and are absent from a
-  cold home, so a catalog derived before anything has run reports a subset and reports it as
-  the truth.
-
-  That is a deadlock, not a delay: an incomplete catalog means no model can be placed, so no
-  session spawns, so the cache never fills, so the catalog stays incomplete. Nothing about it
-  self-heals. One run at onboarding, when the credential has just been proven anyway, is what
-  breaks it.
-
-  Optional: a harness that keeps no such state need not implement it.
-  """
-  @callback warm_home(target(), String.t()) :: :ok | {:error, term()}
-
   @callback install_cli_projection(String.t()) :: :ok
   @callback probe_cli(target()) ::
               {:ok, %{bin: String.t(), version: String.t()}}
@@ -159,7 +163,13 @@ defmodule Tightbeam.Harness do
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
   @callback running_model_tuning_supported?() :: boolean()
 
-  @optional_callbacks route_credential_providers: 1,
+  @optional_callbacks legacy_credential_names: 2,
+                      runtime_credential_providers: 0,
+                      persisted_credential_provider: 1,
+                      session_adapter_key: 2,
+                      adapter_identity_scope: 1,
+                      runtime_launch_opts: 3,
+                      route_credential_providers: 1,
                       historical_credential_provider: 1,
                       route_credential_names: 3,
                       failure_evidence: 2,
@@ -167,7 +177,6 @@ defmodule Tightbeam.Harness do
                       conversation_directory: 0,
                       preflight_launch: 3,
                       check_launch: 3,
-                      warm_home: 2,
                       materialize_legacy_credential_link: 2,
                       records_tool_calls?: 0,
                       running_model_tuning_supported?: 0,
@@ -319,10 +328,133 @@ defmodule Tightbeam.Harness do
   end
 
   defp configuration_providers(module) do
+    if Tightbeam.FeatureFlags.registry_routes?(),
+      do: credential_providers(module),
+      else: runtime_credential_providers(module)
+  end
+
+  @doc "Providers whose credentials control the placement runtime, in lookup order."
+  def runtime_credential_providers(module) do
+    if Code.ensure_loaded?(module) and
+         function_exported?(module, :runtime_credential_providers, 0),
+       do: module.runtime_credential_providers(),
+       else: [module.credential_provider()]
+  end
+
+  @doc "Enabled adapters that use this provider for placement runtime lifecycle."
+  def harnesses_for_provider_runtime(provider) do
+    Enum.filter(all(), &(provider in runtime_credential_providers(&1)))
+  end
+
+  @doc "Resolve a stored credential owner using the harness's retained vocabulary."
+  def session_credential_provider(harness, session) do
+    with %{provider: provider} <- session,
+         module when not is_nil(module) <- registered_module(harness),
+         true <- function_exported?(module, :persisted_credential_provider, 1) do
+      module.persisted_credential_provider(provider)
+    else
+      _ -> parse!(harness).credential_provider()
+    end
+  end
+
+  @doc "Read the credential filenames used by the pre-registry route."
+  def legacy_credential_names(provider, model) do
+    with module when not is_nil(module) <- Map.get(@provider_modules, provider),
+         true <-
+           Code.ensure_loaded?(module) and function_exported?(module, :legacy_credential_names, 2) do
+      module.legacy_credential_names(provider, model)
+    else
+      _ -> nil
+    end
+  end
+
+  @doc "Resolve a credential onboarding command, including registered dormant adapters."
+  def onboarding_provider(command) do
+    Map.get(@onboarding_providers, command) ||
+      if @fixture_harness?, do: Fixture.onboarding_provider(command)
+  end
+
+  @doc false
+  def onboarding_kind("opencode-go-key", "apiKey"), do: {:ok, :api_key}
+  def onboarding_kind("opencode-go-key", _kind), do: {:error, :api_key_only}
+  def onboarding_kind("named-openai-endpoint", "subscription"), do: {:error, :api_key_only}
+  def onboarding_kind("named-openai-endpoint", _kind), do: {:ok, :api_key}
+  def onboarding_kind(_ceremony, nil), do: {:ok, :subscription}
+  def onboarding_kind(_ceremony, "subscription"), do: {:ok, :subscription}
+  def onboarding_kind(_ceremony, "apiKey"), do: {:ok, :api_key}
+  def onboarding_kind(_ceremony, _unknown), do: :error
+
+  @doc false
+  def onboarding_source("anthropic-oauth", phase, :subscription, nil)
+      when phase in ["begin", "finish"],
+      do: {:error, {:credential_source, "Claude subscription onboarding requires nativeCli"}}
+
+  def onboarding_source(_ceremony, _phase, _kind, nil), do: {:ok, :interactive}
+
+  def onboarding_source("anthropic-oauth", phase, :subscription, "nativeCli")
+      when phase in ["begin", "finish", "cancel"],
+      do: {:ok, :native_cli}
+
+  def onboarding_source("opencode-go-key", "begin", _kind, "daemonCredential"),
+    do: {:ok, :daemon_credential}
+
+  def onboarding_source(_ceremony, _phase, _kind, "daemonCredential"),
+    do:
+      {:error,
+       {:credential_source, "daemon credential delivery is supported only for opencode-go begin"}}
+
+  def onboarding_source(_ceremony, _phase, _kind, _source),
+    do: {:error, :unknown_credential_source}
+
+  @doc "The runtime adapter for a session on the named host."
+  def session_adapter_key(module, session) do
+    if session_adapter_scope?(module),
+      do: module.session_adapter_key(session.session_key, session.host),
+      else: {module.id(), "shared", session.host}
+  end
+
+  def session_adapter_key(module, session_key, host),
+    do: session_adapter_key(module, %{session_key: session_key, host: host})
+
+  @doc "Whether sessions run in dedicated adapters under placement readiness."
+  def session_adapter_scope?(harness) do
+    module = registered_module(harness) || harness
+
+    is_atom(module) and Code.ensure_loaded?(module) and
+      function_exported?(module, :session_adapter_key, 2)
+  end
+
+  @doc "Identify the scope of an existing adapter key without rewriting it."
+  def adapter_key_scope({harness, identity, _host}) do
+    module = if is_atom(harness), do: registered_module(harness)
+
     cond do
-      Tightbeam.FeatureFlags.registry_routes?() -> credential_providers(module)
-      module == Tightbeam.Harness.Pi -> [:opencode_go, :local_openai]
-      true -> [module.credential_provider()]
+      module && function_exported?(module, :adapter_identity_scope, 1) ->
+        module.adapter_identity_scope(identity)
+
+      identity == "shared" ->
+        :shared
+
+      true ->
+        :none
+    end
+  end
+
+  def adapter_key_scope(_key), do: :none
+
+  @doc false
+  def runtime_launch_opts(module, opts, host, identity) do
+    if function_exported?(module, :runtime_launch_opts, 3),
+      do: module.runtime_launch_opts(opts, host, identity),
+      else: opts
+  end
+
+  defp registered_module(harness) when is_binary(harness), do: known_module(harness)
+
+  defp registered_module(harness) do
+    case Map.get(@registered_modules, harness) do
+      nil -> nil
+      module -> Code.ensure_loaded!(module)
     end
   end
 
@@ -374,6 +506,20 @@ defmodule Tightbeam.Harness do
   end
 
   def enabled_module(_value), do: nil
+
+  @doc false
+  def native_claude_onboarding_identity do
+    module = Tightbeam.Harness.Claude
+    {module.credential_provider(), module.wire_name()}
+  end
+
+  def retired_subscription_catalog?(wire, health) do
+    wire == Tightbeam.Harness.Claude.wire_name() and
+      health == {:unavailable, :subscription_catalog_unavailable}
+  end
+
+  @doc "Whether packaged metadata can fill a missing model entry for compaction."
+  def compactor_metadata_fallback?(module), do: module == Tightbeam.Harness.Claude
 
   @doc "Whether the registered harness accepts inline image attachments in turn prompts."
   @spec inline_attachments?(atom() | binary()) :: boolean()

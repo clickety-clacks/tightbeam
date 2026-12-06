@@ -15,13 +15,13 @@ defmodule Tightbeam.RolesTest do
     db: db
   } do
     alias Tightbeam.{Dispatch, Gateway, Firehose.Hub}
-    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('flynn',0,1)")
-    session(db, Org.personal_session_key("flynn"), "flynn")
-    target = session(db, "agent:role-target", "flynn")
+    :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('carla',0,1)")
+    session(db, Org.personal_session_key("carla"), "carla")
+    target = session(db, "agent:role-target", "carla")
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: false})
     handlers = Gateway.handlers(%{db: db})
-    call = %{origin: "user:flynn", principal: {:user, "flynn"}, session_key: nil}
+    call = %{origin: "user:carla", principal: {:user, "carla"}, session_key: nil}
 
     for {verb, params, class} <- [
           {"role-create", %{name: "firehose-role"}, "role.created"},
@@ -35,7 +35,7 @@ defmodule Tightbeam.RolesTest do
       Hub.delivered(hub, self())
       assert_receive {:firehose_notice, %{"class" => ^class, "payload" => payload}}
       assert payload["name"] == "firehose-role"
-      assert payload["ownerUserId"] == "flynn"
+      assert payload["ownerUserId"] == "carla"
       if verb == "role-bind", do: assert(payload["boundSessionKey"] == target.session_key)
       Hub.delivered(hub, self())
       refute_receive {:firehose_notice, _}
@@ -56,14 +56,14 @@ defmodule Tightbeam.RolesTest do
     alias Tightbeam.Firehose.Hub
 
     {:ok, []} =
-      DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('flynn',0,1)", [])
+      DB.query(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES('carla',0,1)", [])
 
-    session(db, Org.personal_session_key("flynn"), "flynn")
+    session(db, Org.personal_session_key("carla"), "carla")
 
-    Roles.create!(db, "protected-role", "flynn", nil)
+    Roles.create!(db, "protected-role", "carla", nil)
     before = Roles.get(db, "protected-role")
     hub = start_supervised!({Hub, name: Hub})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: db, user_id: "carla", is_admin: false})
 
     refute_receive {:firehose_notice, _}
 
@@ -75,8 +75,8 @@ defmodule Tightbeam.RolesTest do
 
     call = %{
       verb: "role-rm",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{name: "protected-role"},
       firehose_in_txn: true
@@ -97,47 +97,47 @@ defmodule Tightbeam.RolesTest do
   end
 
   test "create validates names, uniqueness, and active bindings", %{db: db} do
-    active = session(db, "agent:active", "flynn")
+    active = session(db, "agent:active", "carla")
 
     retired =
-      session(db, "agent:retired", "flynn")
-      |> then(&Org.retire(db, &1.session_key, "user:flynn", 1_000))
+      session(db, "agent:retired", "carla")
+      |> then(&Org.retire(db, &1.session_key, "user:carla", 1_000))
 
-    assert %{name: "builder", bound_session_key: nil, owner_user_id: "flynn"} =
-             Roles.create!(db, "builder", "flynn", nil)
+    assert %{name: "builder", bound_session_key: nil, owner_user_id: "carla"} =
+             Roles.create!(db, "builder", "carla", nil)
 
     assert %{name: "review:lead", bound_session_key: "agent:active"} =
-             Roles.create!(db, "review:lead", "flynn", active.session_key)
+             Roles.create!(db, "review:lead", "carla", active.session_key)
 
-    assert {:error, %{code: "role_exists"}} = Roles.create!(db, "builder", "flynn", nil)
-    assert {:error, %{code: "invalid_role_name"}} = Roles.create!(db, "Bad_Name", "flynn", nil)
+    assert {:error, %{code: "role_exists"}} = Roles.create!(db, "builder", "carla", nil)
+    assert {:error, %{code: "invalid_role_name"}} = Roles.create!(db, "Bad_Name", "carla", nil)
 
     assert {:error, %{code: "invalid_role_name", message: agent_message}} =
-             Roles.create!(db, "agent:reserved", "flynn", nil)
+             Roles.create!(db, "agent:reserved", "carla", nil)
 
     assert agent_message =~ "reserved agent:"
 
     assert {:error, %{code: "invalid_role_name", message: user_message}} =
-             Roles.create!(db, "user:reserved", "flynn", nil)
+             Roles.create!(db, "user:reserved", "carla", nil)
 
     assert user_message =~ "reserved user:"
 
     assert {:error, %{code: "unknown_session"}} =
-             Roles.create!(db, "missing", "flynn", "agent:missing")
+             Roles.create!(db, "missing", "carla", "agent:missing")
 
     assert {:error, %{code: "unknown_session"}} =
-             Roles.create!(db, "retired", "flynn", retired.session_key)
+             Roles.create!(db, "retired", "carla", retired.session_key)
   end
 
   test "bind, remove, get, and sorted list return every documented branch", %{db: db} do
-    session(db, "agent:a", "flynn")
+    session(db, "agent:a", "carla")
 
     retired =
-      session(db, "agent:r", "flynn")
-      |> then(&Org.retire(db, &1.session_key, "user:flynn", 1_000))
+      session(db, "agent:r", "carla")
+      |> then(&Org.retire(db, &1.session_key, "user:carla", 1_000))
 
-    Roles.create!(db, "zeta", "flynn", nil)
-    Roles.create!(db, "alpha", "flynn", nil)
+    Roles.create!(db, "zeta", "carla", nil)
+    Roles.create!(db, "alpha", "carla", nil)
 
     assert Roles.get(db, "missing") == nil
     assert Enum.map(Roles.list(db), & &1.name) == ["alpha", "zeta"]
@@ -154,19 +154,19 @@ defmodule Tightbeam.RolesTest do
   end
 
   test "resolution pins active bindings and falls back for every other incarnation", %{db: db} do
-    main = Org.personal_session_key("flynn")
-    session(db, main, "flynn")
-    active = session(db, "agent:held", "flynn")
-    stale = session(db, "agent:stale", "flynn")
+    main = Org.personal_session_key("carla")
+    session(db, main, "carla")
+    active = session(db, "agent:held", "carla")
+    stale = session(db, "agent:stale", "carla")
 
-    Roles.create!(db, "unbound", "flynn", nil)
-    Roles.create!(db, "held", "flynn", active.session_key)
-    Roles.create!(db, "stale", "flynn", stale.session_key)
+    Roles.create!(db, "unbound", "carla", nil)
+    Roles.create!(db, "held", "carla", active.session_key)
+    Roles.create!(db, "stale", "carla", stale.session_key)
 
     assert {:ok, active.session_key, false} == Roles.resolve(db, "held")
     assert {:ok, main, true} == Roles.resolve(db, "unbound")
 
-    Org.retire(db, stale.session_key, "user:flynn", 1_000)
+    Org.retire(db, stale.session_key, "user:carla", 1_000)
     assert {:ok, main, true} == Roles.resolve(db, "stale")
 
     {:ok, _} = DB.query(db, "DELETE FROM sessions WHERE sessionKey = ?1", [stale.session_key])

@@ -42,14 +42,8 @@ pub(crate) fn reset_sigchld_before_spawn() {
 /// which POSIX.1-2008 TC1 requires to be cleared when `WNOHANG` finds nothing and which
 /// is a plain field on both linux and darwin.
 pub(crate) fn exited_without_reaping(child: &std::process::Child) -> io::Result<bool> {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-
-    // Retried on EINTR because POSIX explicitly permits `waitid` to be interrupted, and
-    // this process installs handlers for exactly the signals that would do it. An
-    // interrupted probe is not an answer about the child; callers that treat it as one
-    // decide something false about a live process. Bounded because a probe that cannot
-    // answer must eventually say so rather than spin.
-    for _ in 0..16 {
+    retry_waitid(|| {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let result = unsafe {
             libc::waitid(
                 libc::P_PID,
@@ -60,17 +54,37 @@ pub(crate) fn exited_without_reaping(child: &std::process::Child) -> io::Result<
         };
 
         if result == 0 {
-            return Ok(info.si_signo != 0);
+            Ok(info.si_signo != 0)
+        } else {
+            Err(io::Error::last_os_error())
         }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
+    })
+}
+
+#[derive(Debug)]
+struct WaitIdRetryExhausted;
+
+impl std::fmt::Display for WaitIdRetryExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("waitid was interrupted repeatedly and never reported the child's state")
+    }
+}
+
+impl std::error::Error for WaitIdRetryExhausted {}
+
+fn retry_waitid(mut probe: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
+    // An interrupted probe gives no answer about the child. Bound the retries
+    // so a stream of signals cannot leave cleanup spinning.
+    for _ in 0..16 {
+        match probe() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
         }
     }
 
     Err(io::Error::new(
         io::ErrorKind::Interrupted,
-        "waitid was interrupted repeatedly and never reported the child's state",
+        WaitIdRetryExhausted,
     ))
 }
 
@@ -107,11 +121,15 @@ pub(crate) fn terminate_process_group(
         // state: a live descendant with the same credentials remains signalable, so an
         // EPERM while the leader is still live is still a real cleanup failure.
         #[cfg(target_os = "macos")]
-        Err(error)
-            if error.raw_os_error() == Some(libc::EPERM)
-                && exited_without_reaping(child).unwrap_or(false) =>
-        {
-            return Ok(());
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            match exited_without_reaping(child) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(cause) => {
+                    report_process_cleanup_failure("check child after refused termination", &cause)
+                }
+            }
+            return Err(error);
         }
         Err(error) => return Err(error),
     }
@@ -503,6 +521,7 @@ impl Drop for NonblockingFd {
 #[derive(Debug)]
 pub(crate) enum RunError {
     Failed(String),
+    Spawn(io::Error),
     Interrupted {
         signal: libc::c_int,
         message: String,
@@ -522,6 +541,7 @@ impl RunError {
             Self::Failed(message) => {
                 Self::Failed(format!("{message}; cleanup also failed: {cleanup}"))
             }
+            Self::Spawn(error) => Self::Failed(format!("{error}; cleanup also failed: {cleanup}")),
             Self::Interrupted { signal, message } => Self::Interrupted {
                 signal,
                 message: format!("{message}; cleanup also failed: {cleanup}"),
@@ -546,6 +566,7 @@ impl std::fmt::Display for RunError {
             Self::Failed(message) | Self::Interrupted { message, .. } => {
                 formatter.write_str(message)
             }
+            Self::Spawn(error) => std::fmt::Display::fmt(error, formatter),
         }
     }
 }
@@ -584,7 +605,7 @@ pub(crate) fn supervise<T>(
 
     let forwarding = SignalForwarding::install().map_err(|error| error.to_string())?;
     reset_sigchld_before_spawn();
-    let child = command.spawn().map_err(|error| error.to_string())?;
+    let child = command.spawn().map_err(RunError::Spawn)?;
     // The parent's copies of whatever stdio the caller configured close here, before the
     // driver waits for the child's end of them to report EOF.
     drop(command);
@@ -780,15 +801,24 @@ impl Supervised {
                 // But the other way to arrive here is a child we just FAILED to stop, and
                 // an unconditional wait on that one blocks forever: it turns a reported
                 // cleanup failure into a hang. The exit check is what separates them.
-                // `unwrap_or(false)` is safe here only because the probe now retries
-                // EINTR itself. That was the reachable hole: an exited leader gives
-                // killpg ESRCH, a caught signal interrupts the probe, the error reads as
-                // "still running", the reap is skipped, and `settled` is already true so
-                // Drop offers no second chance. What remains is ECHILD and EINVAL, where
-                // there is either nothing left to reap or nothing we could reap, and
-                // `false` is the answer rather than a guess.
-                if exited_without_reaping(&self.child).unwrap_or(false) {
-                    let _ = self.child.wait();
+                // ECHILD and EINVAL mean there is nothing we can reap. Other
+                // probe failures still prevent waiting, but keep their cause.
+                match exited_without_reaping(&self.child) {
+                    Ok(true) => {
+                        if let Err(error) = self.child.wait() {
+                            report_process_cleanup_failure(
+                                "reap child after failed termination",
+                                &error,
+                            );
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error)
+                        if matches!(error.raw_os_error(), Some(libc::ECHILD | libc::EINVAL)) => {}
+                    Err(error) => report_process_cleanup_failure(
+                        "check child after failed termination",
+                        &error,
+                    ),
                 }
                 Err(cause.with_cleanup_failure(format!(
                     "could not terminate {}: {error}; process group left unsignalled",
@@ -807,9 +837,34 @@ impl Drop for Supervised {
         }
         let terminated = terminate_process_group(&mut self.child, Duration::from_secs(2));
         self.forwarding.disarm();
-        if terminated.is_ok() {
-            let _ = self.child.wait();
+        match terminated {
+            Ok(()) => {
+                if let Err(error) = self.child.wait() {
+                    report_process_cleanup_failure("reap child during cleanup", &error);
+                }
+            }
+            Err(error) => report_process_cleanup_failure("terminate child during cleanup", &error),
         }
+    }
+}
+
+fn report_process_cleanup_failure(operation: &str, error: &io::Error) {
+    write_process_cleanup_failure(&mut io::stderr().lock(), operation, error);
+}
+
+fn write_process_cleanup_failure(stderr: &mut impl io::Write, operation: &str, error: &io::Error) {
+    let kind = error.kind();
+    if let Some(cause) = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<WaitIdRetryExhausted>())
+    {
+        let _ = writeln!(stderr, "Could not {operation} ({kind:?}): {cause}");
+    } else {
+        let safe = match error.raw_os_error() {
+            Some(errno) => io::Error::from_raw_os_error(errno),
+            None => io::Error::from(kind),
+        };
+        let _ = writeln!(stderr, "Could not {operation} ({kind:?}): {safe}");
     }
 }
 
@@ -818,6 +873,64 @@ mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
+
+    #[test]
+    fn cleanup_retains_waitid_retry_exhaustion_without_arbitrary_error_text() {
+        let mut attempts = 0;
+        let error = retry_waitid(|| {
+            attempts += 1;
+            Err(io::Error::from_raw_os_error(libc::EINTR))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 16);
+
+        let mut warning = Vec::new();
+        write_process_cleanup_failure(&mut warning, "check child", &error);
+        write_process_cleanup_failure(
+            &mut warning,
+            "reap child",
+            &io::Error::new(io::ErrorKind::Interrupted, "private-child-detail"),
+        );
+        let warning = String::from_utf8(warning).unwrap();
+        assert!(
+            warning
+                .contains("Could not check child (Interrupted): waitid was interrupted repeatedly")
+        );
+        assert!(warning.contains("Could not reap child (Interrupted)"));
+        assert!(!warning.contains("private-child-detail"));
+    }
+
+    #[test]
+    fn cleanup_reports_a_child_that_is_no_longer_waitable() {
+        const INNER: &str = "TIGHTBEAM_TEST_CHILD_CLEANUP_INNER";
+        if std::env::var_os(INNER).is_some() {
+            let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+            assert!(child.wait().unwrap().success());
+            drop(Supervised {
+                child,
+                forwarding: SignalForwarding::install().unwrap(),
+                what: "private-subprocess-marker".to_owned(),
+                deadline: Instant::now(),
+                settled: false,
+            });
+            return;
+        }
+
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "child_process::tests::cleanup_reports_a_child_that_is_no_longer_waitable",
+                "--nocapture",
+            ])
+            .env(INNER, "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(stderr.contains("Could not terminate child during cleanup ("));
+        assert!(stderr.contains(&io::Error::from_raw_os_error(libc::ECHILD).to_string()));
+        assert!(!stderr.contains("private-subprocess-marker"));
+    }
 
     /// Run `body` in a test process of its own, and answer whether it passed.
     ///

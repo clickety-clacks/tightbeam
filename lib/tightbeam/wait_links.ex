@@ -1,6 +1,6 @@
 defmodule Tightbeam.WaitLinks do
   @moduledoc "Bounded, direct wait links derived from existing records. Never expands a chain."
-  alias Tightbeam.{DB, Escalation, StateResources, StateVisibility, Wakes}
+  alias Tightbeam.{DB, Escalation, StateResources, StateVisibility, Wakes, WakeTriggers}
   alias Tightbeam.DB.Txn
 
   def enabled?, do: Tightbeam.FeatureFlags.read(:wait_links_enabled) == true
@@ -137,14 +137,23 @@ defmodule Tightbeam.WaitLinks do
   end
 
   defp active_wake_sql do
-    "w.state='pending' AND (w.recognitionAt IS NULL OR w.waitMode='after-turn') AND (w.firedAt IS NULL OR w.consumer='cron') AND " <>
-      declared_wait_sql()
+    recognition_at = WakeTriggers.field_sql("w", "t", "recognitionAt")
+    wait_mode = WakeTriggers.field_sql("w", "t", "waitMode")
+
+    """
+    w.state='pending' AND (#{recognition_at} IS NULL OR #{wait_mode}='after-turn')
+    AND (w.firedAt IS NULL OR w.consumer='cron') AND #{declared_wait_sql()}
+    """
   end
 
   # A trigger that defers the wake; an undelivered immediate message is not a wait.
-  defp waiting_wake_sql,
-    do:
-      "(w.waitMode IS NOT NULL OR w.conditionKind IS NOT NULL OR w.consumer='cron' OR w.dueAt>w.createdAt)"
+  defp waiting_wake_sql(trigger \\ nil) do
+    wait_mode = WakeTriggers.field_sql("w", trigger, "waitMode")
+    kind = WakeTriggers.field_sql("w", trigger, "conditionKind")
+    due_at = WakeTriggers.field_sql("w", trigger, "dueAt")
+
+    "(#{wait_mode} IS NOT NULL OR #{kind} IS NOT NULL OR w.consumer='cron' OR #{due_at}>w.createdAt)"
+  end
 
   @reserved_facts "('assignment-landed','assignment-reviewed','assignment-blocked')"
 
@@ -160,16 +169,31 @@ defmodule Tightbeam.WaitLinks do
   # CROSS JOIN fixes that order, because INDEXED BY alone still lets SQLite walk a
   # whole index and there are no statistics to tell it otherwise.
   defp linked_sql do
+    kind = WakeTriggers.field_sql("w", "t", "conditionKind")
+    predicate = WakeTriggers.field_sql("w", "t", "predicate")
+    trigger_fields = ~w(conditionKind dueAt resolverId resolverKind waitMode)
+
+    projection =
+      Enum.map_join(trigger_fields, ", ", fn field ->
+        "#{WakeTriggers.field_sql("w", "t", field)} AS #{field}"
+      end)
+
     """
     WITH items AS MATERIALIZED (SELECT value id FROM json_each(?1)),
     item_assignments AS MATERIALIZED (
       SELECT a.id,a.workItemId FROM items i CROSS JOIN assignments a ON a.workItemId=i.id
     ),
     item_wakes AS MATERIALIZED (
-      SELECT i.id itemId,COALESCE(w.conditionKind,json_extract(w.predicate,'$.bindings.conditionKind')) waitFactKind,w.* FROM items i CROSS JOIN wakes w INDEXED BY wakes_wait_links_item ON w.work_item_id=i.id
+      SELECT i.id itemId, COALESCE(#{kind},json_extract(#{predicate},'$.bindings.conditionKind')) waitFactKind,
+             w.wakeId,w.assignmentId,w.consumer,w.createdAt,#{projection}
+      FROM items i CROSS JOIN wakes w INDEXED BY wakes_wait_links_item ON w.work_item_id=i.id
+      LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
       WHERE #{active_wake_sql()}
       UNION ALL
-      SELECT a.workItemId itemId,COALESCE(w.conditionKind,json_extract(w.predicate,'$.bindings.conditionKind')) waitFactKind,w.* FROM item_assignments a CROSS JOIN wakes w INDEXED BY wakes_assignment ON w.assignmentId=a.id
+      SELECT a.workItemId itemId, COALESCE(#{kind},json_extract(#{predicate},'$.bindings.conditionKind')) waitFactKind,
+             w.wakeId,w.assignmentId,w.consumer,w.createdAt,#{projection}
+      FROM item_assignments a CROSS JOIN wakes w INDEXED BY wakes_assignment ON w.assignmentId=a.id
+      LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
       WHERE w.work_item_id IS NOT a.workItemId AND #{active_wake_sql()}
     ),
     item_decisions AS MATERIALIZED (
@@ -369,22 +393,13 @@ defmodule Tightbeam.WaitLinks do
   end
 
   defp with_wait_metadata_enabled(wake, txn) do
-    wake = with_schedule(wake, txn)
+    wake = Tightbeam.CronWake.with_schedule_in_txn(wake, txn)
 
     if Map.has_key?(wake, :wait_link_excluded) or wake_targets(wake) == [] or
          declared_wait?(txn, wake),
        do: wake,
        else: Map.put(wake, :wait_link_excluded, true)
   end
-
-  defp with_schedule(%{consumer: "cron"} = wake, txn) do
-    case Txn.q(txn, "SELECT schedule FROM cron_wake_schedules WHERE wakeId=?1", [wake.wake_id]) do
-      [[schedule]] -> Map.put(wake, :cron, schedule)
-      [] -> wake
-    end
-  end
-
-  defp with_schedule(wake, _txn), do: wake
 
   def request(query, kind, id) do
     if enabled?(),
@@ -479,7 +494,12 @@ defmodule Tightbeam.WaitLinks do
           |> Map.fetch!(index)
         end
 
-      "SELECT w.createdAt at,'wake:'||printf('%020d',w.rowid) key,'wake' type,w.wakeId id FROM wakes w INDEXED BY #{index} WHERE (#{scope}) AND #{active_wake} AND #{waiting_wake_sql()} AND #{declared_wait_sql()}"
+      """
+      SELECT w.createdAt at,'wake:'||printf('%020d',w.rowid) key,'wake' type,w.wakeId id
+      FROM wakes w INDEXED BY #{index}
+      LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
+      WHERE (#{scope}) AND #{active_wake} AND #{waiting_wake_sql("t")} AND #{declared_wait_sql()}
+      """
     end
 
     decision = fn scope ->

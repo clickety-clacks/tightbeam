@@ -56,18 +56,18 @@ defmodule Tightbeam.WaitLinksTest do
     {:paired, admin_device} =
       Devices.pair(db, %{
         device_id: "core-admin-device",
-        claimed_name: "Flynn",
+        claimed_name: "Carla",
         platform: nil,
         model: nil
       })
 
-    admin_session = ensure_main_session(db, "flynn")
+    admin_session = ensure_main_session(db, "carla")
 
     work_item =
       WorkItems.__handle__(db, "work-item-create", %{
         verb: "work-item-create",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{title: "Core detail fixture"}
       })
@@ -75,8 +75,8 @@ defmodule Tightbeam.WaitLinksTest do
     assignment =
       Assignments.__handle__(db, "assign", %{
         verb: "assign",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: admin_session.session_key,
         target_role: nil,
         role_fallback: false,
@@ -93,7 +93,7 @@ defmodule Tightbeam.WaitLinksTest do
     wake =
       Wakes.schedule(db, %{
         session_key: admin_session.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Core detail wake",
         due_at: System.system_time(:millisecond) + 60_000,
         creator_session_key: admin_session.session_key,
@@ -105,7 +105,7 @@ defmodule Tightbeam.WaitLinksTest do
       Ledger.enqueue(db, %{
         session_key: admin_session.session_key,
         message_id: "core-detail-message",
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Core detail turn",
         assignment_id: assignment.id,
         job_ref: work_item.id
@@ -123,7 +123,7 @@ defmodule Tightbeam.WaitLinksTest do
         INSERT INTO decision_requests
           (id, kind, raiserId, ownerUserId, raisedAt, deadlineAt, statuteName,
            actionKey, question, context, status)
-        VALUES (?1, 'statute', 'user:flynn', 'flynn', ?2, ?3, 'core-detail',
+        VALUES (?1, 'statute', 'user:carla', 'carla', ?2, ?3, 'core-detail',
                 'read', 'Allow the read?', '{}', 'open')
         """,
         [decision_request_id, now, now + 60_000]
@@ -137,7 +137,7 @@ defmodule Tightbeam.WaitLinksTest do
           (id, kind, raiserId, ownerUserId, assignmentId, expecterSessionKey,
            lineageRung, effortGeneration, deadlineWakeId, raisedAt, deadlineAt,
            question, context, status)
-        VALUES (?1, 'effort', 'process:tightbeam', 'flynn', ?2, ?3,
+        VALUES (?1, 'effort', 'process:tightbeam', 'carla', ?2, ?3,
                 2, 1, ?4, ?5, ?6, 'Continue the effort?', '{}', 'open')
         """,
         [
@@ -158,7 +158,7 @@ defmodule Tightbeam.WaitLinksTest do
           (id, kind, raiserId, raiserSessionKey, ownerUserId,
            expecterSessionKey, expecterUserId, raisedAt, question, context,
            status, askedOfRole)
-        VALUES (?1, 'agent', ?2, ?3, 'flynn', ?3, 'flynn', ?4,
+        VALUES (?1, 'agent', ?2, ?3, 'carla', ?3, 'carla', ?4,
                 'Answer the agent?', '{}', 'open', 'coder:core-detail')
         """,
         [
@@ -182,7 +182,7 @@ defmodule Tightbeam.WaitLinksTest do
       })
 
     {:ok, true, %{marker: "cursor"}} =
-      ReadMarkers.set(db, "flynn", "core-scope", "cursor")
+      ReadMarkers.set(db, "carla", "core-scope", "cursor")
 
     catalog = %{
       {"testhost", "claude"} => [
@@ -280,7 +280,7 @@ defmodule Tightbeam.WaitLinksTest do
     w =
       Wakes.schedule(ctx.db, %{
         session_key: ctx.admin_session.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "x",
         due_at: System.system_time(:millisecond) + 600_000,
         condition_kind: "custom",
@@ -305,6 +305,134 @@ defmodule Tightbeam.WaitLinksTest do
            )
   end
 
+  test "the compact switch moves ordinary timers and facts but keeps guarded waits inline", ctx do
+    session = ctx.admin_session.session_key
+    at = System.system_time(:millisecond) + 600_000
+    sentinel = Wakes.no_deadline()
+
+    Application.put_env(:tightbeam, :compact_wake_writes, false)
+    assert %{wake_id: inline, due_at: ^at} = gw(ctx, session, %{at: at})
+
+    assert {:ok, [[^at, nil]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT w.dueAt,t.wakeId FROM wakes w
+               LEFT JOIN wake_triggers t USING(wakeId) WHERE w.wakeId=?1
+               """,
+               [inline]
+             )
+
+    Application.put_env(:tightbeam, :compact_wake_writes, true)
+    assert %{wake_id: timer, due_at: ^at} = gw(ctx, session, %{at: at})
+
+    assert %{wake_id: fact, due_at: ^at} =
+             gw(ctx, session, %{
+               at: at,
+               condition_kind: "fixture-fact",
+               condition_scope: "fixture-scope",
+               wait_reason: "Waiting for a fixture fact"
+             })
+
+    assert {:ok, [[^sentinel, nil, nil, ^at, "fixture-fact", "fixture-scope", after_id]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT w.dueAt,w.conditionKind,w.conditionScope,t.dueAt,t.conditionKind,
+                      t.conditionScope,t.conditionAfterId
+               FROM wakes w JOIN wake_triggers t USING(wakeId) WHERE w.wakeId=?1
+               """,
+               [fact]
+             )
+
+    assert is_integer(after_id)
+
+    assert {:ok, [[^sentinel, ^at]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT w.dueAt,t.dueAt FROM wakes w
+               JOIN wake_triggers t USING(wakeId) WHERE w.wakeId=?1
+               """,
+               [timer]
+             )
+
+    assert %{wake_id: dated, due_at: ^at} =
+             gw(ctx, session, %{
+               at: at,
+               assignment_id: ctx.assignment.id,
+               wait_reason: "Continuing the assignment later"
+             })
+
+    {:ok, _} = Ledger.claim_next(ctx.db, session, "test")
+
+    assert %{wake_id: after_turn} =
+             gw(ctx, session, %{
+               after_turn: true,
+               assignment_id: ctx.assignment.id,
+               wait_reason: "Continuing the assignment after the turn"
+             })
+
+    for guarded <- [dated, after_turn] do
+      assert {:ok, [["holder_continuation", nil]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT c.controllerOrigin,t.wakeId FROM supervision_liveness_sidecar c
+                 LEFT JOIN wake_triggers t USING(wakeId) WHERE c.wakeId=?1
+                 """,
+                 [guarded]
+               )
+    end
+
+    Application.put_env(:tightbeam, :compact_wake_writes, false)
+    assert %{due_at: ^at, condition_kind: nil} = Wakes.get(ctx.db, timer)
+
+    assert %{due_at: ^at, condition_kind: "fixture-fact", condition_after_id: ^after_id} =
+             Wakes.get(ctx.db, fact)
+  end
+
+  test "assignment wait links read a trigger stored in a companion row", ctx do
+    {:ok, _} = Ledger.claim_next(ctx.db, ctx.admin_session.session_key, "test")
+
+    reply =
+      gw(ctx, ctx.admin_session.session_key, %{
+        after_turn: true,
+        assignment_id: ctx.assignment.id,
+        wait_reason: "Continue after this turn"
+      })
+
+    assert {:ok, []} =
+             DB.transaction(ctx.db, fn txn ->
+               [] =
+                 Tightbeam.DB.Txn.q(
+                   txn,
+                   """
+                   INSERT INTO wake_triggers(wakeId,dueAt,waitMode,originatingTurnSeq)
+                   SELECT wakeId,dueAt,waitMode,originatingTurnSeq FROM wakes WHERE wakeId=?1
+                   """,
+                   [reply.wake_id]
+                 )
+
+               Tightbeam.DB.Txn.q(
+                 txn,
+                 """
+                 UPDATE wakes SET dueAt=createdAt,waitMode=NULL,originatingTurnSeq=NULL WHERE wakeId=?1
+                 """,
+                 [reply.wake_id]
+               )
+             end)
+
+    for suffix <- ["", "&includeEnded=true"] do
+      assert Enum.any?(
+               links(ctx, "assignments", ctx.assignment.id, suffix)["items"],
+               &(&1["wakeId"] == reply.wake_id && &1["kind"] == "after-turn")
+             )
+    end
+
+    assert item(ctx)["waiting"]["agent"]
+  end
+
   test "operator question follows the user and publishes indicator changes", ctx do
     before = item(ctx)
     key = ctx.admin_session.session_key
@@ -326,7 +454,7 @@ defmodule Tightbeam.WaitLinksTest do
 
     assert r.id
     after_open = item(ctx)
-    assert after_open["waiting"]["userIds"] == ["flynn"]
+    assert after_open["waiting"]["userIds"] == ["carla"]
     assert after_open["rowVersion"] > before["rowVersion"]
 
     edge =
@@ -337,7 +465,7 @@ defmodule Tightbeam.WaitLinksTest do
 
     assert edge["kind"] == "operator-question"
     assert edge["to"]["visible"]
-    assert hd(links(ctx, "decision-requests", r.id)["items"])["to"]["id"] == "flynn"
+    assert hd(links(ctx, "decision-requests", r.id)["items"])["to"]["id"] == "carla"
 
     withdrawn =
       Escalation.operator_withdraw(ctx.db, %{
@@ -357,8 +485,8 @@ defmodule Tightbeam.WaitLinksTest do
     Org.create(ctx.db, %{
       session_key: "successor",
       display_name: "Successor",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -403,7 +531,7 @@ defmodule Tightbeam.WaitLinksTest do
     w =
       Wakes.schedule(ctx.db, %{
         session_key: ctx.admin_session.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "x",
         due_at: System.system_time(:millisecond) + 60_000,
         assignment_id: ctx.assignment.id,
@@ -427,7 +555,7 @@ defmodule Tightbeam.WaitLinksTest do
     w =
       Wakes.schedule(ctx.db, %{
         session_key: ctx.admin_session.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "x",
         due_at: System.system_time(:millisecond) + 60_000,
         assignment_id: ctx.assignment.id
@@ -453,8 +581,8 @@ defmodule Tightbeam.WaitLinksTest do
     Org.create(ctx.db, %{
       session_key: other,
       display_name: "Other",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -504,13 +632,13 @@ defmodule Tightbeam.WaitLinksTest do
         &Assignments.transfer_cannot_proceed_disposer_to_user_in_txn(
           &1,
           ctx.assignment.id,
-          "flynn",
+          "carla",
           1
         )
       )
 
     after_transfer = item(ctx)
-    assert after_transfer["waiting"]["userIds"] == ["flynn"]
+    assert after_transfer["waiting"]["userIds"] == ["carla"]
     assert after_transfer["rowVersion"] > before["rowVersion"]
   end
 
@@ -559,7 +687,7 @@ defmodule Tightbeam.WaitLinksTest do
         :ok
     end
 
-    principal = %{kind: "user", id: "flynn", is_admin: true, core_detail_trace: trace}
+    principal = %{kind: "user", id: "carla", is_admin: true, core_detail_trace: trace}
     {:ok, request} = WaitLinks.request(%{}, "work-item", ctx.work_item.id)
     assert {:ok, _} = WaitLinks.page(ctx.db, "work-item", ctx.work_item.id, principal, request)
     assert_receive {:page_query, page_sql}
@@ -665,7 +793,7 @@ defmodule Tightbeam.WaitLinksTest do
 
     assert r.id
     opened = item(ctx)
-    assert opened["waiting"]["userIds"] == ["flynn"]
+    assert opened["waiting"]["userIds"] == ["carla"]
     assert opened["rowVersion"] > before["rowVersion"]
 
     notice =
@@ -684,8 +812,8 @@ defmodule Tightbeam.WaitLinksTest do
 
     call = %{
       verb: "operator-rule",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       transport_session_key: nil,
       params: %{request: r.id, decision: "accept"}
     }
@@ -703,8 +831,8 @@ defmodule Tightbeam.WaitLinksTest do
     item =
       WorkItems.__handle__(ctx.db, "work-item-create", %{
         verb: "work-item-create",
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: nil,
         params: %{title: "Event only"}
       })
@@ -712,7 +840,7 @@ defmodule Tightbeam.WaitLinksTest do
     wake =
       Wakes.schedule(ctx.db, %{
         session_key: ctx.admin_session.session_key,
-        origin: "user:flynn",
+        origin: "user:carla",
         prompt: "Continue",
         work_item_id: item.id,
         condition_kind: "build-published",
@@ -742,7 +870,7 @@ defmodule Tightbeam.WaitLinksTest do
 
     Wakes.schedule(ctx.db, %{
       session_key: ctx.admin_session.session_key,
-      origin: "user:flynn",
+      origin: "user:carla",
       prompt: "Continue",
       work_item_id: item.id,
       condition_kind: "assignment-landed",
@@ -765,7 +893,7 @@ defmodule Tightbeam.WaitLinksTest do
     {:ok, _} =
       DB.query(
         ctx.db,
-        "INSERT INTO work_items(id,title,ownerUserId,state,createdByUser,createdAt) SELECT value,'Timing','flynn','open','flynn',1 FROM json_each(?1)",
+        "INSERT INTO work_items(id,title,ownerUserId,state,createdByUser,createdAt) SELECT value,'Timing','carla','open','carla',1 FROM json_each(?1)",
         [JSON.encode!(ids)]
       )
 
@@ -784,7 +912,7 @@ defmodule Tightbeam.WaitLinksTest do
     {:ok, _} =
       DB.query(
         ctx.db,
-        "INSERT INTO wakes(wakeId,sessionKey,origin,prompt,consumer,dueAt,state,createdAt) SELECT 'w_unrelated_timing_'||value,?1,'user:flynn','Unrelated','prompt',9999999999999,'pending',1 FROM json_each(?2)",
+        "INSERT INTO wakes(wakeId,sessionKey,origin,prompt,consumer,dueAt,state,createdAt) SELECT 'w_unrelated_timing_'||value,?1,'user:carla','Unrelated','prompt',9999999999999,'pending',1 FROM json_each(?2)",
         [ctx.admin_session.session_key, JSON.encode!(Enum.to_list(1..3000))]
       )
 
@@ -824,7 +952,7 @@ defmodule Tightbeam.WaitLinksTest do
           ctx.db,
           "work-item",
           ctx.work_item.id,
-          %{kind: "user", id: "flynn", is_admin: true},
+          %{kind: "user", id: "carla", is_admin: true},
           request
         )
 
@@ -837,7 +965,7 @@ defmodule Tightbeam.WaitLinksTest do
     assert {:ok, _} =
              DB.query(
                ctx.db,
-               "INSERT INTO decision_requests(id,kind,raiserId,ownerUserId,raisedAt,deadlineAt,statuteName,actionKey,question,context,status) VALUES('dr_bad_context','statute','user:flynn','flynn',1,2,'test','bad','Question','{bad','open')"
+               "INSERT INTO decision_requests(id,kind,raiserId,ownerUserId,raisedAt,deadlineAt,statuteName,actionKey,question,context,status) VALUES('dr_bad_context','statute','user:carla','carla',1,2,'test','bad','Question','{bad','open')"
              )
 
     # Rebuild the new index from retained malformed state, as on an upgrade.

@@ -15,7 +15,7 @@ defmodule Tightbeam.RevocationFixture do
           """
           INSERT INTO assignment_revocations
             (id,assignmentId,revokedAt,revokedByUser,reason)
-          VALUES (?1,?2,?3,'flynn',?4)
+          VALUES (?1,?2,?3,'carla',?4)
           """,
           [revocation_id, assignment_id, ts, reason]
         )
@@ -33,7 +33,7 @@ defmodule Tightbeam.RevocationFixture do
           txn,
           """
           UPDATE assignments SET state='closed',outcome='revoked',closedAt=?2,
-            closedByUser='flynn',closedBySession=NULL,closingAttestId=NULL WHERE id=?1
+            closedByUser='carla',closedBySession=NULL,closingAttestId=NULL WHERE id=?1
           """,
           [assignment_id, ts]
         )

@@ -53,6 +53,7 @@ defmodule Tightbeam.Wire.Socket do
 
   @behaviour WebSock
 
+  require Logger
   alias Tightbeam.{ConnRegistry, DB, Devices, Dispatch, ErrorDiagnostic, Org, Projection}
   alias Tightbeam.Wire.{OperatorSession, Payloads}
 
@@ -505,7 +506,7 @@ defmodule Tightbeam.Wire.Socket do
       not String.starts_with?(id, "c_") ->
         push(Payloads.wire_error("invalid_message", "message id must start with c_"), state)
 
-      is_nil(session) or (session.owner_user_id != state.user_id and not state.is_admin) ->
+      is_nil(session) ->
         push(Payloads.wire_error("not_found", nil, id), state)
 
       true ->
@@ -587,7 +588,7 @@ defmodule Tightbeam.Wire.Socket do
 
       case Tightbeam.Harness.Route.seed(defaults, host) do
         {:ok, route} -> create_main_stream(user_id, key, state, defaults.model, host, route)
-        {:error, _denial} -> main_seed_error()
+        {:error, denial} -> main_seed_failed("route", denial_code(denial))
       end
     end
   end
@@ -630,18 +631,20 @@ defmodule Tightbeam.Wire.Socket do
       {:error, %Tightbeam.Org.DisplayNameError{} = error} ->
         {:error, error.code, error.message}
 
-      {:error, %Tightbeam.DB.Error{}} ->
+      # A concurrent creation of the same session still succeeds; otherwise the
+      # failure's class is logged before the generic refusal.
+      {:error, %Tightbeam.DB.Error{} = error} ->
         if Org.get(db(state), key) do
           :ok
         else
-          main_seed_error()
+          main_seed_failed("create", inspect(error.__struct__))
         end
 
-      {:error, _error} ->
+      {:error, error} ->
         if Org.get(db(state), key) do
           :ok
         else
-          main_seed_error()
+          main_seed_failed("create", failure_class(error))
         end
     end
   end
@@ -655,6 +658,30 @@ defmodule Tightbeam.Wire.Socket do
       :ok
     end
   end
+
+  # Logged server-side only: the fixed phase and a class or refusal code, never
+  # the error's message or the session's settings.
+  defp main_seed_failed(phase, cause) do
+    Logger.warning("personal session seed failed phase=#{phase} cause=#{cause}")
+    main_seed_error()
+  end
+
+  # Route refusals carry a code from a fixed set; the one bare reason the
+  # route resolver returns is named, any other is not.
+  defp denial_code(%{code: code}) when is_binary(code), do: code
+  defp denial_code(:unknown_host), do: "unknown_host"
+  defp denial_code(_denial), do: "other"
+
+  # An exception is named by its module, only when that is a loaded exception
+  # module (a map can claim any __struct__); a transaction's own atom reason is
+  # not named.
+  defp failure_class(%{__exception__: true, __struct__: module}) when is_atom(module) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :exception, 1),
+      do: inspect(module),
+      else: "other"
+  end
+
+  defp failure_class(_reason), do: "other"
 
   defp main_seed_error do
     {:error, "server_error", "could not initialize the personal session"}

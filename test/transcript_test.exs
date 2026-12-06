@@ -52,10 +52,10 @@ defmodule Tightbeam.TranscriptTest do
     :ok =
       DB.execute(
         db,
-        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('flynn',0,1),('kay',0,1),('root',1,1)"
+        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('carla',0,1),('kay',0,1),('root',1,1)"
       )
 
-    owned = session!(db, "owned", "flynn", "Coder Session")
+    owned = session!(db, "owned", "carla", "Coder Session")
     foreign = session!(db, "foreign", "kay", "Kay Session")
 
     %{db: db, owned: owned, foreign: foreign}
@@ -108,7 +108,7 @@ defmodule Tightbeam.TranscriptTest do
     response =
       dispatch(router_opts(ctx), %{
         verb: "transcript",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{
           sessionKey: "owned",
           roles: ["assistant"],
@@ -346,9 +346,9 @@ defmodule Tightbeam.TranscriptTest do
   ## Proof 6 — name lookup
 
   test "proof 6: a name resolves to a candidate CHOICE, never to content", ctx do
-    session!(ctx.db, "coder-two", "flynn", "Coder Session Two")
-    session!(ctx.db, "retired-one", "flynn", "Retired Coder", state: "retired")
-    session!(ctx.db, "literal", "flynn", "100% Coverage")
+    session!(ctx.db, "coder-two", "carla", "Coder Session Two")
+    session!(ctx.db, "retired-one", "carla", "Retired Coder", state: "retired")
+    session!(ctx.db, "literal", "carla", "100% Coverage")
 
     # Exact single match is STILL a one-row candidate list, never content.
     exact = read(ctx, %{name: "100% Coverage"})
@@ -395,7 +395,7 @@ defmodule Tightbeam.TranscriptTest do
 
   test "proof 7: owner and admin read; everyone else gets one not_found", ctx do
     seed(ctx.db, "owned", 2)
-    session!(ctx.db, "gone", "flynn", "Gone Session", state: "retired")
+    session!(ctx.db, "gone", "carla", "Gone Session", state: "retired")
     retired_ids = seed(ctx.db, "gone", 1)
 
     assert length(read(ctx, %{session_key: "owned"}).messages) == 2
@@ -427,7 +427,7 @@ defmodule Tightbeam.TranscriptTest do
     ok =
       dispatch(opts, %{
         verb: "transcript",
-        asUser: "flynn",
+        asUser: "carla",
         params: %{sessionKey: "owned"}
       })
 
@@ -448,24 +448,24 @@ defmodule Tightbeam.TranscriptTest do
     # values below all reached a 200 with a verb event while the check filtered on
     # `is_binary/1` — a null-valued key is still a volunteered typed target.
     bodies = [
-      %{verb: "transcript", asUser: "flynn", sessionKey: "no-such-session"},
-      %{verb: "transcript", asUser: "flynn", sessionKey: "owned"},
-      %{verb: "transcript", asUser: "flynn", sessionKey: "foreign"},
-      %{verb: "transcript", asUser: "flynn", target: "owned"},
-      %{verb: "transcript", asUser: "flynn", sessionKey: "owned", role: "whatever"},
-      %{verb: "transcript", asUser: "flynn", userId: "flynn"},
-      %{verb: "transcript", asUser: "flynn", role: "whatever"},
+      %{verb: "transcript", asUser: "carla", sessionKey: "no-such-session"},
+      %{verb: "transcript", asUser: "carla", sessionKey: "owned"},
+      %{verb: "transcript", asUser: "carla", sessionKey: "foreign"},
+      %{verb: "transcript", asUser: "carla", target: "owned"},
+      %{verb: "transcript", asUser: "carla", sessionKey: "owned", role: "whatever"},
+      %{verb: "transcript", asUser: "carla", userId: "carla"},
+      %{verb: "transcript", asUser: "carla", role: "whatever"},
       # Null, and carrying otherwise-valid params so nothing else could refuse it.
-      %{verb: "transcript", asUser: "flynn", sessionKey: nil, params: %{sessionKey: "owned"}},
-      %{verb: "transcript", asUser: "flynn", target: nil, params: %{sessionKey: "owned"}},
-      %{verb: "transcript", asUser: "flynn", role: nil, params: %{sessionKey: "owned"}},
-      %{verb: "transcript", asUser: "flynn", userId: nil, params: %{sessionKey: "owned"}},
+      %{verb: "transcript", asUser: "carla", sessionKey: nil, params: %{sessionKey: "owned"}},
+      %{verb: "transcript", asUser: "carla", target: nil, params: %{sessionKey: "owned"}},
+      %{verb: "transcript", asUser: "carla", role: nil, params: %{sessionKey: "owned"}},
+      %{verb: "transcript", asUser: "carla", userId: nil, params: %{sessionKey: "owned"}},
       # A number, a boolean and an object — the same gap as null.
-      %{verb: "transcript", asUser: "flynn", sessionKey: 42, params: %{sessionKey: "owned"}},
-      %{verb: "transcript", asUser: "flynn", sessionKey: true, params: %{sessionKey: "owned"}},
+      %{verb: "transcript", asUser: "carla", sessionKey: 42, params: %{sessionKey: "owned"}},
+      %{verb: "transcript", asUser: "carla", sessionKey: true, params: %{sessionKey: "owned"}},
       %{
         verb: "transcript",
-        asUser: "flynn",
+        asUser: "carla",
         sessionKey: %{key: "owned"},
         params: %{sessionKey: "owned"}
       }
@@ -499,7 +499,7 @@ defmodule Tightbeam.TranscriptTest do
 
     # A REAL production write: one transaction commits the echo and its turn.
     assert :appended =
-             Gateway.deliver_prompt("owned", "user:flynn", "the real prompt",
+             Gateway.deliver_prompt("owned", "user:carla", "the real prompt",
                db: ctx.db,
                client_message_id: "c_real"
              )
@@ -593,7 +593,7 @@ defmodule Tightbeam.TranscriptTest do
           do: {file, ref, call}
 
     assert Enum.filter(qualified, &(elem(&1, 2) == :enqueue_in_txn)) == [
-             {"lib/tightbeam/gateway.ex", "enqueue_message_in_txn/9", :enqueue_in_txn},
+             {"lib/tightbeam/delivery.ex", "enqueue_message_in_txn/9", :enqueue_in_txn},
              {"lib/tightbeam/wakes.ex", "redeliver_health_source_in_txn/3", :enqueue_in_txn}
            ]
 
@@ -604,7 +604,7 @@ defmodule Tightbeam.TranscriptTest do
     turns =
       for index <- 1..250 do
         prompt_id =
-          message!(ctx.db, "owned", "user", "indexed prompt #{index}", sender: "user:flynn")
+          message!(ctx.db, "owned", "user", "indexed prompt #{index}", sender: "user:carla")
 
         seq = turn!(ctx.db, "owned", prompt_id, model: "fable", harness: "claude")
         %{id: prompt_id, seq: seq}
@@ -728,8 +728,8 @@ defmodule Tightbeam.TranscriptTest do
 
     call = %{
       verb: "transcript",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: %{session_key: "owned"}
     }
@@ -752,7 +752,7 @@ defmodule Tightbeam.TranscriptTest do
 
   ## Helpers — reads
 
-  defp read(ctx, params, principal \\ {:user, "flynn"}) do
+  defp read(ctx, params, principal \\ {:user, "carla"}) do
     Transcript.read(ctx.db, %{params: params, principal: principal})
   end
 
@@ -834,7 +834,7 @@ defmodule Tightbeam.TranscriptTest do
         """
         INSERT INTO turns (sessionKey, messageId, origin, prompt, model, thinkingLevel,
           modelContext, harness, createdAt)
-        VALUES (?1, ?2, 'user:flynn', 'legacy', ?3, ?5, ?6, ?4, 1)
+        VALUES (?1, ?2, 'user:carla', 'legacy', ?3, ?5, ?6, ?4, 1)
         """,
         [session_key, message_id, opts[:model], opts[:harness], opts[:effort], opts[:context]]
       )
@@ -892,8 +892,8 @@ defmodule Tightbeam.TranscriptTest do
 
     Dispatch.dispatch(ctx.db, handlers, %{
       verb: "transcript",
-      origin: "user:flynn",
-      principal: {:user, "flynn"},
+      origin: "user:carla",
+      principal: {:user, "carla"},
       session_key: nil,
       params: params
     })

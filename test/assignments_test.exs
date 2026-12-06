@@ -42,10 +42,10 @@ defmodule Tightbeam.AssignmentsTest do
     {:ok, _} =
       DB.query(
         db,
-        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('admin', 1, 1), ('flynn', 0, 1), ('other', 0, 1)"
+        "INSERT INTO users (userId, isAdmin, createdAt) VALUES ('admin', 1, 1), ('carla', 0, 1), ('other', 0, 1)"
       )
 
-    holder = session(db, "holder", "flynn")
+    holder = session(db, "holder", "carla")
     other = session(db, "other-session", "other")
     gateway_config = %{db: db, wake_tick_ms: 1_000}
     handlers = Gateway.handlers(gateway_config)
@@ -59,21 +59,21 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "non-owner revocation and reopening proceed with owner warning", ctx do
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "warning disposition"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "warning disposition"))
 
     revoked = handle(ctx, "revoke-assignment", revoke_call({:user, "other"}, assignment.id))
     assert revoked.outcome == "revoked"
-    assert revoked.warning =~ "user:other acted on an assignment owned by flynn"
+    assert revoked.warning =~ "user:other acted on an assignment owned by carla"
 
     reopened =
       handle(ctx, "reopen-assignment", reopen_call({:user, "other"}, assignment.id, "repair"))
 
     assert reopened.state == "open"
-    assert reopened.warning =~ "user:other acted on an assignment owned by flynn"
+    assert reopened.warning =~ "user:other acted on an assignment owned by carla"
   end
 
   test "upgrading assignments adds no parent links to existing rows", ctx do
-    existing = ctx.handlers["assign"].(assign_call({:user, "flynn"}, "existing task"))
+    existing = ctx.handlers["assign"].(assign_call({:user, "carla"}, "existing task"))
 
     {:ok, :ok} =
       DB.migration_transaction(ctx.db, :prior_assignment_shape, [], [], fn txn ->
@@ -82,7 +82,7 @@ defmodule Tightbeam.AssignmentsTest do
       end)
 
     assert :ok = Tightbeam.Schema.ensure_all(ctx.db)
-    readback = ctx.handlers["assignment-get"].(assignment_get_call({:user, "flynn"}, existing.id))
+    readback = ctx.handlers["assignment-get"].(assignment_get_call({:user, "carla"}, existing.id))
     assert readback.parentAssignmentId == nil
     assert readback.subject == "existing task"
     assert :ok = Tightbeam.Schema.ensure_all(ctx.db)
@@ -90,7 +90,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "child parent comes from the current task or explicit override, never sole ownership",
        ctx do
-    parent = ctx.handlers["assign"].(assign_call({:user, "flynn"}, "parent"))
+    parent = ctx.handlers["assign"].(assign_call({:user, "carla"}, "parent"))
     unrelated = ctx.handlers["assign"].(assign_call({:session, "holder"}, "unrelated"))
     assert unrelated.parentAssignmentId == nil
     turn = start_running_turn(ctx.db, "holder", "work on parent")
@@ -108,9 +108,9 @@ defmodule Tightbeam.AssignmentsTest do
     override = put_in(invalid.params[:parent_assignment_id], unrelated.id)
     linked = ctx.handlers["assign"].(override)
     assert linked.parentAssignmentId == unrelated.id
-    user_opened = ctx.handlers["assign"].(assign_call({:user, "flynn"}, "user task"))
+    user_opened = ctx.handlers["assign"].(assign_call({:user, "carla"}, "user task"))
     assert user_opened.parentAssignmentId == nil
-    readback = ctx.handlers["assignment-get"].(assignment_get_call({:user, "flynn"}, child.id))
+    readback = ctx.handlers["assignment-get"].(assignment_get_call({:user, "carla"}, child.id))
     assert readback.parentAssignmentId == parent.id
 
     assert %{state: "closed"} =
@@ -129,7 +129,7 @@ defmodule Tightbeam.AssignmentsTest do
         ctx.other.session_key
       ])
 
-    assert ctx.handlers["assignment-get"].(assignment_get_call({:user, "flynn"}, child.id)).parentAssignmentId ==
+    assert ctx.handlers["assignment-get"].(assignment_get_call({:user, "carla"}, child.id)).parentAssignmentId ==
              parent.id
   end
 
@@ -140,7 +140,7 @@ defmodule Tightbeam.AssignmentsTest do
 
       parents =
         for n <- 1..unquote(count),
-            do: ctx.handlers["assign"].(assign_call({:user, "flynn"}, "parent #{n}"))
+            do: ctx.handlers["assign"].(assign_call({:user, "carla"}, "parent #{n}"))
 
       for parent <- parents do
         {:ok, _wake} =
@@ -159,7 +159,7 @@ defmodule Tightbeam.AssignmentsTest do
         WorkItems.__handle__(
           ctx.db,
           "work-item-create",
-          work_item_call("work-item-create", {:user, "flynn"}, %{title: "Unrelated work"})
+          work_item_call("work-item-create", {:user, "carla"}, %{title: "Unrelated work"})
         )
 
       {:ok, _wake} =
@@ -233,7 +233,7 @@ defmodule Tightbeam.AssignmentsTest do
              )
 
     assert %{state: "closed"} =
-             handlers["revoke-assignment"].(revoke_call({:user, "flynn"}, linked.id))
+             handlers["revoke-assignment"].(revoke_call({:user, "carla"}, linked.id))
 
     assert {:ok, [[slate_id]]} =
              DB.query(ctx.db, "SELECT slateWakeId FROM work_items WHERE id=?1", [item.id])
@@ -248,7 +248,7 @@ defmodule Tightbeam.AssignmentsTest do
 
     reopened =
       handlers["reopen-assignment"].(
-        reopen_call({:user, "flynn"}, linked.id, "continue quiet work")
+        reopen_call({:user, "carla"}, linked.id, "continue quiet work")
       )
 
     assert reopened.state == "open"
@@ -262,8 +262,8 @@ defmodule Tightbeam.AssignmentsTest do
 
     retired =
       handlers["retire"].(%{
-        origin: "user:flynn",
-        principal: {:user, "flynn"},
+        origin: "user:carla",
+        principal: {:user, "carla"},
         session_key: "holder",
         params: %{}
       })
@@ -277,7 +277,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert {:ok, [["open"]]} =
              DB.query(ctx.db, "SELECT state FROM work_items WHERE id=?1", [item.id])
 
-    assert {:ok, [[canceled_notice]]} =
+    assert {:ok, [[first_notice], [retirement_notice]]} =
              DB.query(
                ctx.db,
                """
@@ -288,12 +288,22 @@ defmodule Tightbeam.AssignmentsTest do
                  AND c.causalSourceKind='assignment_transition' AND c.causalSourceId=?1
                  AND c.outcomeKind='disposition'
                  AND c.dispositionKind='assignment_transition' AND c.dispositionId=?1
-                 AND c.livenessTriggerKind IS NULL AND c.actionNeeded=0
+                 AND c.livenessTriggerKind='routing_bracket'
+                 AND c.livenessTriggerId=?2 AND c.actionNeeded=1
                """,
-               [linked.id]
+               [linked.id, item.id]
              )
 
-    assert is_binary(canceled_notice)
+    assert first_notice != retirement_notice
+
+    assert {:ok, [[recipient, "pending"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT w.sessionKey,w.state FROM work_items wi JOIN wakes w ON w.wakeId=wi.slateWakeId WHERE wi.id=?1",
+               [item.id]
+             )
+
+    assert recipient == Org.personal_session_key("carla")
   end
 
   describe "attest notices to assignment openers" do
@@ -313,14 +323,14 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "a user opener does not receive its own attest notice", ctx do
-      assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "self-opened by user"))
+      assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "self-opened by user"))
 
       result =
-        attest_call({:user, "flynn"}, assignment.id, "verdict")
+        attest_call({:user, "carla"}, assignment.id, "verdict")
         |> put_in([:params, :verdict_kind], "self-reviewed")
         |> then(&handle(ctx, "attest", &1))
 
-      assert result.attest.byUser == "flynn"
+      assert result.attest.byUser == "carla"
 
       assert {:ok, [[0]]} =
                DB.query(
@@ -331,7 +341,7 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "session-opened cards do not receive routine progress attest notices", ctx do
-      session(ctx.db, "notice-parent", "flynn")
+      session(ctx.db, "notice-parent", "carla")
 
       assignment =
         handle(ctx, "assign", assign_call({:session, "notice-parent"}, "attest notice"))
@@ -353,9 +363,9 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "an unlinked ordinary verdict stays quiet for a user opener", ctx do
-      personal = Org.personal_session_key("flynn")
-      session(ctx.db, personal, "flynn")
-      assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "user-opened card"))
+      personal = Org.personal_session_key("carla")
+      session(ctx.db, personal, "carla")
+      assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "user-opened card"))
 
       result =
         attest_call({:session, "other-session"}, assignment.id, "verdict")
@@ -373,7 +383,7 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "an unlinked blocked verdict sends one opener notice", ctx do
-      session(ctx.db, "notice-parent", "flynn")
+      session(ctx.db, "notice-parent", "carla")
       assignment = handle(ctx, "assign", assign_call({:session, "notice-parent"}, "blocked card"))
 
       result =
@@ -396,8 +406,8 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "a linked review verdict notifies its review opener", ctx do
-      session(ctx.db, "review-opener", "flynn")
-      producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "review target"))
+      session(ctx.db, "review-opener", "carla")
+      producer = handle(ctx, "assign", assign_call({:user, "carla"}, "review target"))
 
       review_call =
         assign_call({:session, "review-opener"}, "review result")
@@ -421,8 +431,8 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "attest and first-start notices follow transferred opener custody", ctx do
-      session(ctx.db, "old-opener", "flynn")
-      session(ctx.db, "successor-opener", "flynn")
+      session(ctx.db, "old-opener", "carla")
+      session(ctx.db, "successor-opener", "carla")
 
       assignment =
         dispatch!(
@@ -432,7 +442,7 @@ defmodule Tightbeam.AssignmentsTest do
 
       assert %{"eventId" => _event_id} =
                ctx.handlers["session-custody-transfer"].(%{
-                 principal: {:user, "flynn"},
+                 principal: {:user, "carla"},
                  params: %{
                    from_session_key: "old-opener",
                    to_session_key: "successor-opener",
@@ -505,7 +515,7 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "idle dispatch start emits once and a later wake-carried turn stays quiet", ctx do
-      session(ctx.db, "notice-parent", "flynn")
+      session(ctx.db, "notice-parent", "carla")
 
       assignment =
         dispatch!(
@@ -593,7 +603,7 @@ defmodule Tightbeam.AssignmentsTest do
 
     test "cutover adopts only pending legacy notices without replaying delivered or canceled rows",
          ctx do
-      session(ctx.db, "notice-parent", "flynn")
+      session(ctx.db, "notice-parent", "carla")
       assignment = handle(ctx, "assign", assign_call({:session, "notice-parent"}, "legacy card"))
 
       ordinary = legacy_attest_notice!(ctx, assignment, "verified")
@@ -702,7 +712,7 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "attest cutover uses its own watermark after an earlier terminal cutover", ctx do
-      session(ctx.db, "notice-parent", "flynn")
+      session(ctx.db, "notice-parent", "carla")
       assignment = handle(ctx, "assign", assign_call({:session, "notice-parent"}, "legacy card"))
 
       assert {:ok, []} =
@@ -840,7 +850,7 @@ defmodule Tightbeam.AssignmentsTest do
       assert {:ok, [[0]]} =
                DB.query(ctx.db, "SELECT COUNT(*) FROM turns WHERE wakeId=?1", [wake.wake_id])
 
-      assert {:ok, [["flynn", "process:tightbeam"]]} =
+      assert {:ok, [["carla", "process:tightbeam"]]} =
                DB.query(
                  ctx.db,
                  "SELECT ownerUserId, origin FROM condition_facts WHERE id=?1",
@@ -880,10 +890,10 @@ defmodule Tightbeam.AssignmentsTest do
         })
 
       assert :queued =
-               Gateway.deliver_prompt("holder", "user:flynn", "human follow-up",
+               Gateway.deliver_prompt("holder", "user:carla", "human follow-up",
                  db: ctx.db,
                  class: "information",
-                 sender: "user:flynn",
+                 sender: "user:carla",
                  wake_scheduler: scheduler
                )
 
@@ -947,15 +957,15 @@ defmodule Tightbeam.AssignmentsTest do
       assert carrier.prompt =~ "source=#{human_id}"
       assert carrier.prompt =~ "sender=agent:holder"
       assert carrier.prompt =~ "sender=agent:owner"
-      assert carrier.prompt =~ "sender=user:flynn"
+      assert carrier.prompt =~ "sender=user:carla"
       assert %{kind: "queue-ready", scope: "holder"} = fact
     end
 
     test "only review conclusions and explicit blocked attestations file their fact", ctx do
-      producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "review target"))
+      producer = handle(ctx, "assign", assign_call({:user, "carla"}, "review target"))
 
       review_call =
-        assign_call({:user, "flynn"}, "review card")
+        assign_call({:user, "carla"}, "review card")
         |> Map.put(:session_key, "other-session")
         |> put_in([:params, :reviews_assignment_id], producer.id)
 
@@ -1009,14 +1019,14 @@ defmodule Tightbeam.AssignmentsTest do
 
       assert Wakes.get(ctx.db, review_card_wake.wake_id).state == "pending"
 
-      assert {:ok, [["flynn"]]} =
+      assert {:ok, [["carla"]]} =
                DB.query(
                  ctx.db,
                  "SELECT ownerUserId FROM condition_facts WHERE id=?1",
                  [reviewed.fact.fact_id]
                )
 
-      ordinary = handle(ctx, "assign", assign_call({:user, "flynn"}, "ordinary card"))
+      ordinary = handle(ctx, "assign", assign_call({:user, "carla"}, "ordinary card"))
 
       unrelated_call =
         attest_call({:session, "holder"}, ordinary.id, "verdict")
@@ -1079,7 +1089,7 @@ defmodule Tightbeam.AssignmentsTest do
   test "dispatch omits a child check hint while a bound plain-after recheck teaches the card fact",
        ctx do
     dispatch =
-      dispatch_call({:user, "flynn"}, "waitable card", "Inspect the card.", "wait-hint")
+      dispatch_call({:user, "carla"}, "waitable card", "Inspect the card.", "wait-hint")
 
     assignment = dispatch!(ctx, dispatch)
     refute Map.has_key?(assignment, :condition_wake_hint)
@@ -1103,7 +1113,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert hint.record_dependency.message =~ "No necessity or verifier assignment is required"
 
     recheck =
-      call("wake", {:user, "flynn"}, "holder", %{
+      call("wake", {:user, "carla"}, "holder", %{
         prompt: "recheck this card",
         after_ms: 60_000,
         assignment_id: assignment.id
@@ -1132,10 +1142,10 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "dispatch into a running holder stays in the editable source queue and opener replacement cancels it",
        ctx do
-    session(ctx.db, "dispatch-opener", "flynn")
+    session(ctx.db, "dispatch-opener", "carla")
 
     %{name: "dispatch-opener"} =
-      Roles.create!(ctx.db, "dispatch-opener", "flynn", "dispatch-opener")
+      Roles.create!(ctx.db, "dispatch-opener", "carla", "dispatch-opener")
 
     {:appended, busy_message} =
       Projection.append(ctx.db, %{
@@ -1240,8 +1250,8 @@ defmodule Tightbeam.AssignmentsTest do
       @terminal_kind kind
       @terminal_outcome outcome
       test "#{kind} admits one exact durable parent notice and replays without writes", ctx do
-        session(ctx.db, "notice-parent", "flynn")
-        session(ctx.db, "unrelated-parent", "flynn")
+        session(ctx.db, "notice-parent", "carla")
+        session(ctx.db, "unrelated-parent", "carla")
 
         {:ok, _} =
           DB.query(
@@ -1274,7 +1284,7 @@ defmodule Tightbeam.AssignmentsTest do
           assignment_id: assignment.id,
           work_item_id: item.id,
           child_session_key: "holder",
-          owner_user_id: "flynn",
+          owner_user_id: "carla",
           opened_by_kind: "session",
           opened_by_id: "notice-parent",
           outcome: @terminal_outcome,
@@ -1288,7 +1298,7 @@ defmodule Tightbeam.AssignmentsTest do
         assert wake.wake_id == expected.wake_id
         assert wake.prompt == expected.prompt
         assert wake.session_key == "notice-parent"
-        assert wake.owner_user_id == "flynn"
+        assert wake.owner_user_id == "carla"
         assert wake.creator_session_key == "holder"
         assert wake.assignment_id == assignment.id
         assert wake.work_item_id == item.id
@@ -1305,6 +1315,190 @@ defmodule Tightbeam.AssignmentsTest do
         assert {:ok, []} =
                  DB.query(ctx.db, "SELECT seq FROM turns WHERE wakeId=?1", [wake.wake_id])
       end
+    end
+
+    test "completion admits its notice after coverage and files its fact after closing effects",
+         ctx do
+      holder = ctx.holder.session_key
+      owner = ctx.holder.owner_user_id
+      opener = "completion-opener"
+      session(ctx.db, opener, owner)
+      item = create_work_item(ctx, "completion coverage")
+      set_delivery_owner(ctx, item.id, opener)
+
+      assignment =
+        ctx.handlers["assign"].(
+          terminal_notice_assign_call({:session, opener}, "complete linked work", item.id)
+        )
+
+      id = assignment.id
+      {_, remedy_id} = remedy = seed_assignment_remedy(ctx.db, assignment, "completion-remedy")
+
+      prod =
+        Wakes.schedule(ctx.db, %{
+          session_key: holder,
+          assignment_id: id,
+          origin: "process:tightbeam",
+          obligation_ref: "assignment-holder-prod-v1:" <> id,
+          prompt: "pending holder prod",
+          due_at: System.system_time(:millisecond) + 60_000
+        })
+
+      filed_marker = "[completion filed on #{id}]"
+      closed_marker = "[assignment closed: #{id} — completed]"
+
+      :ok =
+        DB.execute(ctx.db, """
+        CREATE TRIGGER fixture_check_completion_notice BEFORE INSERT ON wakes
+        WHEN NEW.wakeId LIKE 'w_terminal_%' AND NEW.assignmentId='#{id}'
+        BEGIN
+          SELECT RAISE(ABORT, 'terminal notice must see the close and slate')
+          WHERE NOT EXISTS (
+            SELECT 1 FROM assignments a
+            JOIN work_items wi ON wi.id=a.workItemId
+            JOIN wakes slate ON slate.wakeId=wi.slateWakeId
+            WHERE a.id=NEW.assignmentId AND a.state='closed' AND a.outcome='completed'
+              AND a.closingAttestId IS NOT NULL AND slate.state='pending'
+          );
+          SELECT RAISE(ABORT, 'terminal notice must precede remedy and holder-prod cancellation')
+          WHERE (
+            SELECT count(*) FROM wakes
+            WHERE wakeId IN ('#{remedy_id}', '#{prod.wake_id}') AND state='pending'
+          ) != 2;
+        END;
+
+        CREATE TRIGGER fixture_check_completion_fact BEFORE INSERT ON condition_facts
+        WHEN NEW.kind='assignment-landed' AND NEW.scope='#{id}'
+        BEGIN
+          SELECT RAISE(ABORT, 'completion fact must see the notice, disposition and transcript')
+          WHERE NOT EXISTS (
+            SELECT 1 FROM wakes terminal, wakes remedy, wakes prod, messages marker
+            WHERE terminal.assignmentId=NEW.scope AND terminal.wakeId LIKE 'w_terminal_%'
+              AND remedy.wakeId='#{remedy_id}' AND remedy.state='canceled'
+              AND prod.wakeId='#{prod.wake_id}' AND prod.state='canceled'
+              AND marker.sessionKey='#{holder}' AND marker.content='#{closed_marker}'
+          );
+        END;
+        """)
+
+      complete = attest_call({:session, holder}, id, "completion")
+
+      assert %{
+               assignment: %{state: "closed", outcome: "completed", closingAttestId: closing_link},
+               attest: %{id: token, ts: closed_at},
+               fact: %{kind: "assignment-landed", scope: ^id, origin: "process:tightbeam"} = fact
+             } = ctx.handlers["attest"].(complete)
+
+      assert closing_link == token
+      assert [notice] = terminal_notices(ctx.db)
+      assert notice.session_key == opener
+      assert notice.assignment_id == id
+      assert notice.due_at == closed_at
+      assert notice.prompt =~ ~s(source_kind="attest")
+      assert notice.prompt =~ ~s(source_token="#{token}")
+
+      assert_assignment_remedy_disposed(ctx.db, remedy, id, "tightbeam:assignments")
+      assert %{state: "canceled"} = Wakes.get(ctx.db, prod.wake_id)
+
+      assert {:ok, [[slate_id]]} =
+               DB.query(ctx.db, "SELECT slateWakeId FROM work_items WHERE id=?1", [item.id])
+
+      assert %{session_key: ^opener, state: "pending", prompt: slate_prompt} =
+               Wakes.get(ctx.db, slate_id)
+
+      assert slate_prompt =~ "Assignment #{id} was completed by session:#{holder}."
+      fact_id = fact.fact_id
+
+      assert {:ok, [[^fact_id, "process:tightbeam", ^owner]]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT id, origin, ownerUserId FROM condition_facts
+                 WHERE kind='assignment-landed' AND scope=?1
+                 """,
+                 [id]
+               )
+
+      assert ["[assignment opened: #{id}]", filed_marker, closed_marker] ==
+               Enum.filter(marker_contents(ctx.db, holder), &String.contains?(&1, id))
+    end
+
+    test "completion retains report and file evidence without a completion policy", ctx do
+      holder = ctx.holder.session_key
+      principal = {:session, holder}
+      item = create_work_item(ctx, "record a report")
+      files = ["notes/source.txt"]
+
+      assignment =
+        assign_call(principal, "deliver evidence", nil, item.id)
+        |> put_in([:params, :effect_kind], "evidence")
+        |> put_in([:params, :files], files)
+        |> then(&dispatch!(ctx, &1))
+
+      record = fn kind, path, bytes ->
+        ctx.handlers["artifact-record"].(
+          call("artifact-record", principal, holder, %{
+            kind: kind,
+            title: path,
+            origin_path: path,
+            work_item_id: item.id,
+            produced_by_assignment_id: assignment.id,
+            content_base64: Base.encode64(bytes)
+          })
+        )
+      end
+
+      assert %{artifact_id: report_id, content_sha256: digest} =
+               record.("report", "notes/result.txt", "Recorded findings")
+
+      assert is_binary(digest)
+
+      assert %{artifact_id: file_id, content_sha256: file_digest} =
+               record.("data", "notes/source.txt", "Source evidence")
+
+      verification =
+        attest_call(principal, assignment.id, "verdict")
+        |> put_in([:params, :verdict_kind], "verified")
+        |> put_in([:params, :artifact_id], file_id)
+        |> put_in([:params, :content_sha256], file_digest)
+
+      assert %{attest: %{id: verification_id, artifactId: ^file_id, contentSha256: ^file_digest}} =
+               dispatch!(ctx, verification)
+
+      assert %{assignment: %{state: "closed", outcome: "completed"}, attest: %{id: attest_id}} =
+               dispatch!(ctx, attest_call(principal, assignment.id, "completion"))
+
+      assert Assignments.declared_files(ctx.db, assignment.id) == files
+
+      assert {:ok,
+              [
+                [^file_id, "data", "notes/source.txt", ^file_digest],
+                [^report_id, "report", "notes/result.txt", ^digest]
+              ]} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT artifactId, kind, originPath, contentSha256 FROM artifacts
+                 WHERE producedByAssignmentId=?1 AND workItemId=?2
+                 ORDER BY kind
+                 """,
+                 [assignment.id, item.id]
+               )
+
+      assert %{attests: attests} =
+               ctx.handlers["attests"].(
+                 call("attests", principal, nil, %{assignment_id: assignment.id})
+               )
+
+      assert %{verdictKind: "verified", artifactId: ^file_id, contentSha256: ^file_digest} =
+               Enum.find(attests, &(&1.id == verification_id))
+
+      assert {:ok, [[^attest_id, nil]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT closingAttestId, commitRefs FROM assignments a JOIN attests t ON t.id=a.closingAttestId WHERE a.id=?1",
+                 [assignment.id]
+               )
     end
 
     test "terminal completion reaches its opener while sibling cannot-proceed stays open", ctx do
@@ -1333,8 +1527,8 @@ defmodule Tightbeam.AssignmentsTest do
 
     test "changing a work item's accountable session readdresses its pending terminal notice",
          ctx do
-      old_owner = session(ctx.db, "terminal-owner-old", "flynn")
-      new_owner = session(ctx.db, "terminal-owner-new", "flynn")
+      old_owner = session(ctx.db, "terminal-owner-old", "carla")
+      new_owner = session(ctx.db, "terminal-owner-new", "carla")
       item = create_work_item(ctx, "terminal notice follows accountability")
       set_delivery_owner(ctx, item.id, old_owner.session_key)
 
@@ -1342,7 +1536,7 @@ defmodule Tightbeam.AssignmentsTest do
         handle(
           ctx,
           "assign",
-          terminal_notice_assign_call({:user, "flynn"}, "terminal notice route", item.id)
+          terminal_notice_assign_call({:user, "carla"}, "terminal notice route", item.id)
         )
 
       assert %{assignment: %{state: "closed", outcome: "completed"}} =
@@ -1376,7 +1570,7 @@ defmodule Tightbeam.AssignmentsTest do
           ctx,
           "assign",
           terminal_notice_assign_call(
-            {:user, "flynn"},
+            {:user, "carla"},
             "close without an inactivity wake",
             item.id
           )
@@ -1387,7 +1581,7 @@ defmodule Tightbeam.AssignmentsTest do
           ctx,
           "assign",
           terminal_notice_assign_call(
-            {:user, "flynn"},
+            {:user, "carla"},
             "keep another assignment open",
             item.id
           )
@@ -1419,9 +1613,9 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "human opener without a work item admits to its durable owner's main", ctx do
-      personal = Org.personal_session_key("flynn")
-      session(ctx.db, personal, "flynn")
-      assignment = handle(ctx, "assign", terminal_notice_assign_call({:user, "flynn"}))
+      personal = Org.personal_session_key("carla")
+      session(ctx.db, personal, "carla")
+      assignment = handle(ctx, "assign", terminal_notice_assign_call({:user, "carla"}))
 
       closed =
         handle(ctx, "attest", attest_call({:session, "holder"}, assignment.id, "completion"))
@@ -1430,14 +1624,14 @@ defmodule Tightbeam.AssignmentsTest do
       assert [wake] = terminal_notices(ctx.db)
       assert wake.session_key == personal
       assert wake.work_item_id == nil
-      assert wake.prompt =~ "opened_by_kind=\"user\"\nopened_by_id=\"flynn\""
+      assert wake.prompt =~ "opened_by_kind=\"user\"\nopened_by_id=\"carla\""
       assert wake.prompt =~ "work_item_id=null"
     end
 
     test "unavailable durable parent admits to the same owner's active main", ctx do
-      session(ctx.db, "notice-parent", "flynn")
-      personal = Org.personal_session_key("flynn")
-      session(ctx.db, personal, "flynn")
+      session(ctx.db, "notice-parent", "carla")
+      personal = Org.personal_session_key("carla")
+      session(ctx.db, personal, "carla")
       assignment = handle(ctx, "assign", terminal_notice_assign_call({:session, "notice-parent"}))
 
       {:ok, _} =
@@ -1453,7 +1647,7 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "conflicting persisted payload or immutable relation refuses without mutation", ctx do
-      session(ctx.db, "notice-parent", "flynn")
+      session(ctx.db, "notice-parent", "carla")
       assignment = handle(ctx, "assign", terminal_notice_assign_call({:session, "notice-parent"}))
       handle(ctx, "attest", attest_call({:session, "holder"}, assignment.id, "completion"))
       assert [wake] = terminal_notices(ctx.db)
@@ -1474,7 +1668,7 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "replay preserves an already fired wake rather than rearming it", ctx do
-      session(ctx.db, "notice-parent", "flynn")
+      session(ctx.db, "notice-parent", "carla")
       assignment = handle(ctx, "assign", terminal_notice_assign_call({:session, "notice-parent"}))
       handle(ctx, "attest", attest_call({:session, "holder"}, assignment.id, "completion"))
       assert [wake] = terminal_notices(ctx.db)
@@ -1493,7 +1687,7 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "progress and failed-turn evidence do not fabricate a terminal event", ctx do
-      session(ctx.db, "notice-parent", "flynn")
+      session(ctx.db, "notice-parent", "carla")
       assignment = handle(ctx, "assign", terminal_notice_assign_call({:session, "notice-parent"}))
 
       progress =
@@ -1521,12 +1715,12 @@ defmodule Tightbeam.AssignmentsTest do
       assert terminal_notice_snapshot(ctx.db) == before
       assert [] = terminal_notices(ctx.db)
 
-      assert handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id)).state ==
+      assert handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id)).state ==
                "open"
     end
 
     test "foreign opener or work owner rolls back the close and closing attest", ctx do
-      session(ctx.db, "notice-parent", "flynn")
+      session(ctx.db, "notice-parent", "carla")
       item = create_work_item(ctx, "relation refusal")
 
       assignment =
@@ -1537,8 +1731,8 @@ defmodule Tightbeam.AssignmentsTest do
         )
 
       for {opener, work_owner} <- [
-            {"other-session", "flynn"},
-            {"missing-parent", "flynn"},
+            {"other-session", "carla"},
+            {"missing-parent", "carla"},
             {"notice-parent", "other"}
           ] do
         {:ok, _} =
@@ -1568,7 +1762,7 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "missing accountable recipient records an undelivered terminal intent", ctx do
-      assignment = handle(ctx, "assign", terminal_notice_assign_call({:user, "flynn"}))
+      assignment = handle(ctx, "assign", terminal_notice_assign_call({:user, "carla"}))
 
       assert %{assignment: %{state: "closed", outcome: "completed"}} =
                handle(
@@ -1582,7 +1776,7 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "closing-attest mismatch rolls back the terminal transaction", ctx do
-      session(ctx.db, "notice-parent", "flynn")
+      session(ctx.db, "notice-parent", "carla")
       assignment = handle(ctx, "assign", terminal_notice_assign_call({:session, "notice-parent"}))
 
       :ok =
@@ -1605,7 +1799,7 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "wake insert storage refusal rolls back completion", ctx do
-      session(ctx.db, "notice-parent", "flynn")
+      session(ctx.db, "notice-parent", "carla")
       assignment = handle(ctx, "assign", terminal_notice_assign_call({:session, "notice-parent"}))
 
       :ok =
@@ -1674,11 +1868,34 @@ defmodule Tightbeam.AssignmentsTest do
       @producer_effect effect_kind
       test "a clean review preserves an automatically reopened #{@producer_effect} assignment after notice delivery",
            ctx do
-        session(ctx.db, "notice-parent", "flynn")
+        session(ctx.db, "notice-parent", "carla")
+        hub = Tightbeam.Firehose.Hub
+        start_supervised!({hub, name: hub})
+        :ok = hub.register(hub, self(), %{mode: :filtered})
+
+        assert {:ok, _} =
+                 DB.query(
+                   ctx.db,
+                   "INSERT INTO work_items(id,title,ownerUserId,createdByUser,createdAt) " <>
+                     "VALUES ('wi_review','Review card','carla','carla',1)"
+                 )
+
+        :ok =
+          hub.subscribe(hub, self(), "review-item", %{
+            "workItemId" => "wi_review",
+            "classes" => ["assignment."]
+          })
+
+        :ok =
+          hub.subscribe(hub, self(), "other-item", %{
+            "workItemId" => "wi_other",
+            "classes" => ["assignment.reopened"]
+          })
 
         producer =
           assign_call({:session, "notice-parent"}, "reviewed producer")
           |> put_in([:params, :effect_kind], @producer_effect)
+          |> put_in([:params, :work_item_id], "wi_review")
           |> then(&handle(ctx, "assign", &1))
 
         review =
@@ -1724,11 +1941,41 @@ defmodule Tightbeam.AssignmentsTest do
         assert [[_seq, "notice-parent", "queued", _carrier_id]] =
                  source_delivery_turns(ctx.db, first_notice.wake_id)
 
+        canonical = fn ->
+          ctx.db
+          |> Tightbeam.StateResources.query_assignment(producer.id, %{principal: {:user, "carla"}})
+          |> Tightbeam.StateResources.assignment()
+        end
+
+        closed = canonical.()
+        assert closed["state"] == "closed"
+
         assert %{attest: %{verdictKind: "changes-requested"}} =
                  review_verdict.("changes-requested")
 
+        producer_id = producer.id
+
+        assert_receive {:firehose_notice,
+                        %{
+                          "class" => "assignment.reopened",
+                          "resource" => "assignments",
+                          "subscriptionId" => "review-item",
+                          "op" => "upsert",
+                          "refs" => %{
+                            "assignmentId" => ^producer_id,
+                            "workItemId" => "wi_review",
+                            "sessionKey" => "holder"
+                          },
+                          "payload" => reopened
+                        }}
+
+        assert reopened == canonical.()
+        assert reopened["state"] == "open"
+        assert reopened["rowVersion"] >= closed["rowVersion"]
+        refute_receive {:firehose_notice, %{"class" => "assignment.reopened"}}
+
         readback = fn ->
-          handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, producer.id))
+          handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, producer.id))
         end
 
         assert %{state: "open", reopenings: [%{priorClosingAttestId: ^first_id}]} = readback.()
@@ -1760,7 +2007,7 @@ defmodule Tightbeam.AssignmentsTest do
     test "retiring a notice recipient readdresses its pending terminal notice", ctx do
       {_assignment, wake, personal} = terminal_delivery_fixture(ctx, "completion")
 
-      assert %{state: "retired"} = Org.retire(ctx.db, "notice-parent", "user:flynn", 1_000)
+      assert %{state: "retired"} = Org.retire(ctx.db, "notice-parent", "user:carla", 1_000)
 
       assert %{state: "pending", session_key: ^personal, prompt: prompt} =
                Wakes.get(ctx.db, wake.wake_id)
@@ -1917,7 +2164,7 @@ defmodule Tightbeam.AssignmentsTest do
       {:ok, _} =
         DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [personal])
 
-      assert %{state: "retired"} = Org.retire(ctx.db, "notice-parent", "user:flynn", 1_000)
+      assert %{state: "retired"} = Org.retire(ctx.db, "notice-parent", "user:carla", 1_000)
 
       scheduler = terminal_notice_scheduler(ctx.db)
       assert :ok = Wakes.fire_due(scheduler)
@@ -1956,9 +2203,9 @@ defmodule Tightbeam.AssignmentsTest do
     end
 
     test "an ordinary sender-scheduled notice follows its target retirement", ctx do
-      session(ctx.db, "notice-parent", "flynn")
-      personal = Org.personal_session_key("flynn")
-      session(ctx.db, personal, "flynn")
+      session(ctx.db, "notice-parent", "carla")
+      personal = Org.personal_session_key("carla")
+      session(ctx.db, personal, "carla")
 
       ordinary =
         Wakes.schedule(ctx.db, %{
@@ -1969,7 +2216,7 @@ defmodule Tightbeam.AssignmentsTest do
           sender_scheduled: true
         })
 
-      assert %{state: "retired"} = Org.retire(ctx.db, "notice-parent", "user:flynn", 1_000)
+      assert %{state: "retired"} = Org.retire(ctx.db, "notice-parent", "user:carla", 1_000)
 
       scheduler = terminal_notice_scheduler(ctx.db)
       assert :ok = Wakes.fire_due(scheduler)
@@ -1994,7 +2241,7 @@ defmodule Tightbeam.AssignmentsTest do
       %{owner_user_id: owner} = ctx.holder
       opener = {:session, opener_key}
       revoke = revoke_call(opener, id)
-      first_remedy = seed_revocation_remedy(ctx.db, assignment, "first-remedy")
+      first_remedy = seed_assignment_remedy(ctx.db, assignment, "first-remedy")
 
       assert %{state: "closed", outcome: "revoked", closingAttestId: nil, closedAt: first_at} =
                ctx.handlers["revoke-assignment"].(revoke)
@@ -2004,14 +2251,14 @@ defmodule Tightbeam.AssignmentsTest do
       assert first_notice.session_key == opener_key
       assert first_notice.prompt =~ ~s(source_kind="assignment_revocation")
       assert first_notice.prompt =~ ~s(source_token="#{first_token}")
-      assert_revocation_remedy_disposed(ctx.db, first_remedy, id, "tightbeam:assignments")
+      assert_assignment_remedy_disposed(ctx.db, first_remedy, id, "tightbeam:assignments")
 
       assert %{state: "open"} =
                ctx.handlers["reopen-assignment"].(reopen_call(opener, id, "try the work again"))
 
       assert [%{id: reopening_id}] = Assignments.list_reopenings(ctx.db, id)
 
-      second_remedy = seed_revocation_remedy(ctx.db, assignment, "second-remedy")
+      second_remedy = seed_assignment_remedy(ctx.db, assignment, "second-remedy")
 
       assert %{retired_session_keys: ["holder"]} =
                ctx.handlers["retire"].(
@@ -2026,7 +2273,7 @@ defmodule Tightbeam.AssignmentsTest do
       assert second_notice.session_key == opener_key
       assert second_notice.prompt =~ ~s(source_kind="assignment_revocation")
       assert second_notice.prompt =~ ~s(source_token="#{second_token}")
-      assert_revocation_remedy_disposed(ctx.db, second_remedy, id, "tightbeam:retirement")
+      assert_assignment_remedy_disposed(ctx.db, second_remedy, id, "tightbeam:retirement")
 
       assert {:ok,
               [
@@ -2133,7 +2380,7 @@ defmodule Tightbeam.AssignmentsTest do
                ])
     end
 
-    for principal <- [{:session, "notice-parent"}, {:user, "flynn"}, {:user, "admin"}] do
+    for principal <- [{:session, "notice-parent"}, {:user, "carla"}, {:user, "admin"}] do
       @notice_revoker principal
       test "ordinary revocation by #{inspect(principal)} binds exact immutable evidence", ctx do
         {assignment, _item, personal} = revocation_notice_fixture(ctx)
@@ -2141,11 +2388,11 @@ defmodule Tightbeam.AssignmentsTest do
 
         # A human-opened card targets its terminal notice at the opener's
         # personal session, so give the human revoker a human opener.
-        if principal == {:user, "flynn"} do
+        if principal == {:user, "carla"} do
           {:ok, _} =
             DB.query(
               ctx.db,
-              "UPDATE assignments SET openedByUser='flynn',openedBySession=NULL WHERE id=?1",
+              "UPDATE assignments SET openedByUser='carla',openedBySession=NULL WHERE id=?1",
               [assignment.id]
             )
         end
@@ -2155,7 +2402,7 @@ defmodule Tightbeam.AssignmentsTest do
 
         assert [wake] = terminal_notices(ctx.db)
         assert_revocation_notice(ctx, assignment, wake)
-        expected_target = if principal == {:user, "flynn"}, do: personal, else: "notice-parent"
+        expected_target = if principal == {:user, "carla"}, do: personal, else: "notice-parent"
         assert wake.session_key == expected_target
         before = revocation_notice_snapshot(ctx.db)
 
@@ -2240,7 +2487,7 @@ defmodule Tightbeam.AssignmentsTest do
       end
     end
 
-    for actor <- ["user:flynn", "session:holder", "process:tightbeam"] do
+    for actor <- ["user:carla", "session:holder", "process:tightbeam"] do
       @notice_retirement_actor actor
       test "retirement interruption by #{actor} retains accountable disposition evidence", ctx do
         {assignment, item, personal} = revocation_notice_fixture(ctx)
@@ -2249,7 +2496,7 @@ defmodule Tightbeam.AssignmentsTest do
         assert {:ok, %{state: "retired"}} =
                  DB.transaction(ctx.db, fn txn ->
                    assert [%{assignment_id: id}] =
-                            Assignments.interrupt_for_retire_in_txn(txn, "holder", "flynn", actor)
+                            Assignments.interrupt_for_retire_in_txn(txn, "holder", "carla", actor)
 
                    assert id == assignment.id
                    Org.retire_in_txn(txn, "holder", actor, 1_000)
@@ -2295,7 +2542,7 @@ defmodule Tightbeam.AssignmentsTest do
         assert {:ok, []} =
                  DB.transaction(
                    ctx.db,
-                   &Assignments.interrupt_for_retire_in_txn(&1, "holder", "flynn", actor)
+                   &Assignments.interrupt_for_retire_in_txn(&1, "holder", "carla", actor)
                  )
 
         assert length(terminal_notices(ctx.db)) == 1
@@ -2308,7 +2555,7 @@ defmodule Tightbeam.AssignmentsTest do
       wake =
         Wakes.schedule(ctx.db, %{
           session_key: "holder",
-          origin: "user:flynn",
+          origin: "user:carla",
           prompt: "for the revoked assignment",
           due_at: System.system_time(:millisecond) + 60_000,
           assignment_id: assignment.id
@@ -2316,8 +2563,8 @@ defmodule Tightbeam.AssignmentsTest do
 
       assert {:ok, %{state: "retired"}} =
                DB.transaction(ctx.db, fn txn ->
-                 Assignments.interrupt_for_retire_in_txn(txn, "holder", "flynn", "user:flynn")
-                 Org.retire_in_txn(txn, "holder", "user:flynn", 1_000)
+                 Assignments.interrupt_for_retire_in_txn(txn, "holder", "carla", "user:carla")
+                 Org.retire_in_txn(txn, "holder", "user:carla", 1_000)
                end)
 
       assert %{state: "canceled", session_key: "holder"} = Wakes.get(ctx.db, wake.wake_id)
@@ -2346,10 +2593,10 @@ defmodule Tightbeam.AssignmentsTest do
 
     test "ordinary revocation records an undelivered intent when no recipient is active",
          ctx do
-      assignment = handle(ctx, "assign", terminal_notice_assign_call({:user, "flynn"}))
+      assignment = handle(ctx, "assign", terminal_notice_assign_call({:user, "carla"}))
 
       assert %{state: "closed", outcome: "revoked"} =
-               handle(ctx, "revoke-assignment", revoke_call({:user, "flynn"}, assignment.id))
+               handle(ctx, "revoke-assignment", revoke_call({:user, "carla"}, assignment.id))
 
       assert [wake] = terminal_notices(ctx.db)
       assert_stored_terminal_notice(ctx.db, assignment.id, wake)
@@ -2358,12 +2605,12 @@ defmodule Tightbeam.AssignmentsTest do
 
     test "retirement records an undelivered intent when no recipient is active",
          ctx do
-      assignment = handle(ctx, "assign", terminal_notice_assign_call({:user, "flynn"}))
+      assignment = handle(ctx, "assign", terminal_notice_assign_call({:user, "carla"}))
 
       assert {:ok, [_]} =
                DB.transaction(ctx.db, fn txn ->
-                 Org.retire_in_txn(txn, "holder", "user:flynn", 1_000)
-                 Assignments.interrupt_for_retire_in_txn(txn, "holder", "flynn", "user:flynn")
+                 Org.retire_in_txn(txn, "holder", "user:carla", 1_000)
+                 Assignments.interrupt_for_retire_in_txn(txn, "holder", "carla", "user:carla")
                end)
 
       assert {:ok, [["closed"]]} =
@@ -2419,7 +2666,7 @@ defmodule Tightbeam.AssignmentsTest do
                  Assignments.interrupt_for_retire_in_txn(
                    txn,
                    "holder",
-                   "flynn",
+                   "carla",
                    "process:tightbeam"
                  )
 
@@ -2496,7 +2743,7 @@ defmodule Tightbeam.AssignmentsTest do
     end
   end
 
-  defp seed_revocation_remedy(db, assignment, statute) do
+  defp seed_assignment_remedy(db, assignment, statute) do
     now = System.system_time(:millisecond)
 
     assert {:ok, []} =
@@ -2522,7 +2769,7 @@ defmodule Tightbeam.AssignmentsTest do
     {statute, wake.wake_id}
   end
 
-  defp assert_revocation_remedy_disposed(db, {statute, wake_id}, assignment_id, requester) do
+  defp assert_assignment_remedy_disposed(db, {statute, wake_id}, assignment_id, requester) do
     assert %{state: "canceled", assignment_id: ^assignment_id} = Wakes.get(db, wake_id)
     assert %{status: "closed"} = Tightbeam.RailRemedy.episode(db, statute, assignment_id)
 
@@ -2550,9 +2797,9 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   defp revocation_notice_fixture(ctx) do
-    session(ctx.db, "notice-parent", "flynn")
-    personal = Org.personal_session_key("flynn")
-    session(ctx.db, personal, "flynn")
+    session(ctx.db, "notice-parent", "carla")
+    personal = Org.personal_session_key("carla")
+    session(ctx.db, personal, "carla")
     item = create_work_item(ctx, "revocation disposition remains open")
 
     assignment =
@@ -2589,7 +2836,7 @@ defmodule Tightbeam.AssignmentsTest do
                       assignment_id: assignment.id,
                       work_item_id: assignment.workItemId,
                       child_session_key: "holder",
-                      owner_user_id: "flynn",
+                      owner_user_id: "carla",
                       opened_by_kind: if(opened_session, do: "session", else: "user"),
                       opened_by_id: opened_session || opened_user,
                       outcome: "revoked",
@@ -2623,7 +2870,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert wake.fired_at == nil
     assert is_integer(wake.canceled_at)
     assert wake.assignment_id == assignment_id
-    assert wake.session_key == Org.personal_session_key("flynn")
+    assert wake.session_key == Org.personal_session_key("carla")
     assert wake.obligation_ref == "terminal-child-owner-notification:" <> assignment_id
     assert wake.delivered_turn_seq == nil
 
@@ -2667,10 +2914,10 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   defp terminal_delivery_fixture(ctx, kind) do
-    session(ctx.db, "notice-parent", "flynn")
-    session(ctx.db, "notice-decoy", "flynn")
-    personal = Org.personal_session_key("flynn")
-    session(ctx.db, personal, "flynn")
+    session(ctx.db, "notice-parent", "carla")
+    session(ctx.db, "notice-decoy", "carla")
+    personal = Org.personal_session_key("carla")
+    session(ctx.db, personal, "carla")
 
     {:ok, _} =
       DB.query(ctx.db, "UPDATE sessions SET spawnedBy='notice-decoy' WHERE sessionKey='holder'")
@@ -2701,15 +2948,15 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   defp terminal_delegated_fixture(ctx) do
-    session(ctx.db, "notice-parent", "flynn")
-    session(ctx.db, "terminal-po", "flynn")
-    session(ctx.db, "delivery-owner", "flynn")
-    Roles.create!(ctx.db, "product-owner:terminal", "flynn", "terminal-po")
+    session(ctx.db, "notice-parent", "carla")
+    session(ctx.db, "terminal-po", "carla")
+    session(ctx.db, "delivery-owner", "carla")
+    Roles.create!(ctx.db, "product-owner:terminal", "carla", "terminal-po")
 
     for session_key <- ["delivery-owner", "notice-parent"] do
       assert %{"changed" => true} =
                SessionPoAssociations.handle(ctx.db, %{
-                 principal: {:user, "flynn"},
+                 principal: {:user, "carla"},
                  params: %{
                    session_key: session_key,
                    po_role: "product-owner:terminal",
@@ -2897,7 +3144,7 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   for {actor, expected} <- [
-        {"user:flynn", {"flynn", nil, nil}},
+        {"user:carla", {"carla", nil, nil}},
         {"session:holder", {nil, "holder", nil}},
         {"process:tightbeam", {nil, nil, "process:tightbeam"}}
       ] do
@@ -2905,7 +3152,7 @@ defmodule Tightbeam.AssignmentsTest do
     @retirement_expected expected
     test "Firehose retirement retains exactly one actor generation for #{@retirement_actor}",
          ctx do
-      assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "retirement provenance"))
+      assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "retirement provenance"))
 
       progress =
         handle(ctx, "attest", attest_call({:session, "holder"}, assignment.id, "progress"))
@@ -2916,7 +3163,7 @@ defmodule Tightbeam.AssignmentsTest do
         DB.query(ctx.db, "SELECT * FROM attests WHERE assignmentId=?1", [assignment.id])
 
       assert [_] = retirement_callback(ctx.db, @retirement_actor)
-      closed = handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id))
+      closed = handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id))
       assert closed.state == "closed"
       assert closed.outcome == "revoked"
 
@@ -2954,7 +3201,7 @@ defmodule Tightbeam.AssignmentsTest do
 
       assert [] = retirement_callback(ctx.db, @retirement_actor)
 
-      assert handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id)) ==
+      assert handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id)) ==
                closed
 
       assert {:ok, [[1]]} =
@@ -2969,22 +3216,22 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "WorkState revocation reason follows the current reopening generation", ctx do
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "work-state provenance"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "work-state provenance"))
 
     revoke =
-      put_in(revoke_call({:user, "flynn"}, assignment.id), [:params, :reason], "first generation")
+      put_in(revoke_call({:user, "carla"}, assignment.id), [:params, :reason], "first generation")
 
     assert %{outcome: "revoked"} = handle(ctx, "revoke-assignment", revoke)
     first = WorkState.detail(ctx.db, assignment.id).assignment
     assert first.revocationReason == "first generation"
-    assert first.closedByUser == "flynn"
+    assert first.closedByUser == "carla"
     assert first.closedByProcess == nil
 
     assert %{state: "open"} =
              handle(
                ctx,
                "reopen-assignment",
-               reopen_call({:user, "flynn"}, assignment.id, "new generation")
+               reopen_call({:user, "carla"}, assignment.id, "new generation")
              )
 
     reopened = WorkState.detail(ctx.db, assignment.id).assignment
@@ -3001,7 +3248,7 @@ defmodule Tightbeam.AssignmentsTest do
 
     second = WorkState.detail(ctx.db, assignment.id).assignment
     assert second.revocationReason == "second generation"
-    assert second.closedByUser == "flynn"
+    assert second.closedByUser == "carla"
 
     assert {:ok, [[2]]} =
              DB.query(
@@ -3014,12 +3261,12 @@ defmodule Tightbeam.AssignmentsTest do
   test "Firehose revocation preserves provenance and emits its committed state only once", ctx do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: nil})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "explicit revocation"))
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "explicit revocation"))
     parent = self()
 
     call =
-      revoke_call({:user, "flynn"}, assignment.id)
+      revoke_call({:user, "carla"}, assignment.id)
       |> put_in([:params, :reason], "Owner selected a different successor — 修復")
       |> Map.merge(%{
         firehose_in_txn: true,
@@ -3030,7 +3277,7 @@ defmodule Tightbeam.AssignmentsTest do
     revoked = handle(ctx, "revoke-assignment", call)
     assert revoked.outcome == "revoked"
     assert revoked.revocationReason == call.params.reason
-    assert revoked.closedByUser == "flynn"
+    assert revoked.closedByUser == "carla"
     assert revoked.closedBySession == nil
     assert revoked.closedByProcess == nil
     assert_receive {:changed, id, _}
@@ -3076,8 +3323,8 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "Firehose revocation validates reason and keeps rejected rows open", ctx do
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "reason boundary"))
-    missing = call("revoke-assignment", {:user, "flynn"}, nil, %{assignment_id: assignment.id})
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "reason boundary"))
+    missing = call("revoke-assignment", {:user, "carla"}, nil, %{assignment_id: assignment.id})
     assert %{code: "missing_reason"} = handle(ctx, "revoke-assignment", missing)
 
     for reason <- ["", "   ", 42, String.duplicate("x", 2001)] do
@@ -3085,7 +3332,7 @@ defmodule Tightbeam.AssignmentsTest do
                handle(ctx, "revoke-assignment", put_in(missing, [:params, :reason], reason))
     end
 
-    assert handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id)).state ==
+    assert handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id)).state ==
              "open"
 
     assert {:ok, [[0]]} =
@@ -3101,7 +3348,7 @@ defmodule Tightbeam.AssignmentsTest do
     set_delivery_owner(ctx, item.id, "holder")
 
     assignment =
-      reopen_fixture_call({:user, "flynn"}, "reopen me", nil, item.id)
+      reopen_fixture_call({:user, "carla"}, "reopen me", nil, item.id)
       |> put_in([:params, :files], ["lib/tightbeam/assignments.ex"])
       |> then(&handle(ctx, "assign", &1))
 
@@ -3118,7 +3365,7 @@ defmodule Tightbeam.AssignmentsTest do
       handle(
         ctx,
         "reopen-assignment",
-        reopen_call({:user, "flynn"}, assignment.id, "the assignment carries work again")
+        reopen_call({:user, "carla"}, assignment.id, "the assignment carries work again")
       )
 
     assert %{
@@ -3138,7 +3385,7 @@ defmodule Tightbeam.AssignmentsTest do
                 nil,
                 "holder",
                 prior_attest_id,
-                "flynn",
+                "carla",
                 nil,
                 "the assignment carries work again"
               ]
@@ -3178,16 +3425,16 @@ defmodule Tightbeam.AssignmentsTest do
 
     assert marker_contents(ctx.db, "holder")
            |> Enum.member?(
-             "[assignment reopened: #{assignment.id} by user:flynn — the assignment carries work again]"
+             "[assignment reopened: #{assignment.id} by user:carla — the assignment carries work again]"
            )
 
-    fetched = handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id))
+    fetched = handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id))
     assert [history] = fetched.reopenings
     assert history.assignmentId == assignment.id
     assert history.priorOutcome == "completed"
     assert history.priorClosedAt == prior_closed_at
     assert history.priorClosingAttestId == prior_attest_id
-    assert history.reopenedByUser == "flynn"
+    assert history.reopenedByUser == "carla"
     assert history.reopenedBySession == nil
 
     assert %{assignment: %{state: "closed", outcome: "completed"}} =
@@ -3195,14 +3442,14 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "reopen refusals preserve every durable surface", ctx do
-    assignment = handle(ctx, "assign", reopen_fixture_call({:user, "flynn"}, "authorization"))
+    assignment = handle(ctx, "assign", reopen_fixture_call({:user, "carla"}, "authorization"))
 
-    assert_reopen_refused!(ctx, {:user, "flynn"}, assignment.id, "why", "assignment_open")
+    assert_reopen_refused!(ctx, {:user, "carla"}, assignment.id, "why", "assignment_open")
 
     _ = handle(ctx, "attest", attest_call({:session, "holder"}, assignment.id, "completion"))
 
-    assert_reopen_refused!(ctx, {:user, "flynn"}, assignment.id, nil, "missing_reason")
-    assert_reopen_refused!(ctx, {:user, "flynn"}, assignment.id, "   ", "invalid_reason")
+    assert_reopen_refused!(ctx, {:user, "carla"}, assignment.id, nil, "missing_reason")
+    assert_reopen_refused!(ctx, {:user, "carla"}, assignment.id, "   ", "invalid_reason")
 
     assert %{state: "open"} =
              handle(
@@ -3237,18 +3484,18 @@ defmodule Tightbeam.AssignmentsTest do
              )
 
     assert %{code: "unknown_assignment"} =
-             handle(ctx, "reopen-assignment", reopen_call({:user, "flynn"}, "asg_missing", "why"))
+             handle(ctx, "reopen-assignment", reopen_call({:user, "carla"}, "asg_missing", "why"))
 
-    retired = handle(ctx, "assign", reopen_fixture_call({:user, "flynn"}, "retired holder"))
+    retired = handle(ctx, "assign", reopen_fixture_call({:user, "carla"}, "retired holder"))
     _ = handle(ctx, "attest", attest_call({:session, "holder"}, retired.id, "completion"))
     {:ok, _} = DB.query(ctx.db, "UPDATE sessions SET state='retired' WHERE sessionKey='holder'")
-    assert_reopen_refused!(ctx, {:user, "flynn"}, retired.id, "why", "session_retired")
+    assert_reopen_refused!(ctx, {:user, "carla"}, retired.id, "why", "session_retired")
     {:ok, _} = DB.query(ctx.db, "UPDATE sessions SET state='active' WHERE sessionKey='holder'")
 
     item = create_work_item(ctx, "terminal item")
 
     carded =
-      handle(ctx, "assign", reopen_fixture_call({:user, "flynn"}, "item card", nil, item.id))
+      handle(ctx, "assign", reopen_fixture_call({:user, "carla"}, "item card", nil, item.id))
 
     _ = handle(ctx, "attest", attest_call({:session, "holder"}, carded.id, "completion"))
 
@@ -3256,10 +3503,10 @@ defmodule Tightbeam.AssignmentsTest do
       handle(
         ctx,
         "work-item-close",
-        work_item_call("work-item-close", {:user, "flynn"}, %{work_item_id: item.id})
+        work_item_call("work-item-close", {:user, "carla"}, %{work_item_id: item.id})
       )
 
-    assert_reopen_refused!(ctx, {:user, "flynn"}, carded.id, "why", "work_item_not_open")
+    assert_reopen_refused!(ctx, {:user, "carla"}, carded.id, "why", "work_item_not_open")
   end
 
   defp reopen_fixture_call(principal, subject, key \\ nil, work_item_id \\ nil) do
@@ -3270,11 +3517,11 @@ defmodule Tightbeam.AssignmentsTest do
   test "Firehose reopening crosses real Dispatch and Gateway with committed notice and refusal",
        ctx do
     alias Tightbeam.Firehose.Hub
-    assignment = handle(ctx, "assign", reopen_fixture_call({:user, "flynn"}, "routed reopen"))
+    assignment = handle(ctx, "assign", reopen_fixture_call({:user, "carla"}, "routed reopen"))
     closed = handle(ctx, "attest", attest_call({:session, "holder"}, assignment.id, "completion"))
     assert closed.assignment.state == "closed"
     hub = start_supervised!({Hub, name: nil})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     handlers =
       Gateway.handlers(%{
@@ -3286,7 +3533,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert Map.has_key?(handlers, "reopen-assignment")
 
     call =
-      reopen_call({:user, "flynn"}, assignment.id, "routed repair") |> Map.put(:firehose_hub, hub)
+      reopen_call({:user, "carla"}, assignment.id, "routed repair") |> Map.put(:firehose_hub, hub)
 
     assert {:ok, reopened} = Dispatch.dispatch(ctx.db, handlers, call)
     assert reopened.state == "open"
@@ -3340,10 +3587,10 @@ defmodule Tightbeam.AssignmentsTest do
         ctx.db,
         "verb",
         "synthetic-audit",
-        "user:flynn",
+        "user:carla",
         nil,
         %{},
-        {:user, "flynn"},
+        {:user, "carla"},
         fn txn ->
           DB.Txn.handoff(txn, parent, :must_rollback)
           raise "synthetic rollback"
@@ -3361,7 +3608,7 @@ defmodule Tightbeam.AssignmentsTest do
     alias Tightbeam.ReminderDelivery
 
     assignment =
-      handle(ctx, "assign", reopen_fixture_call({:user, "flynn"}, "pending remains owned"))
+      handle(ctx, "assign", reopen_fixture_call({:user, "carla"}, "pending remains owned"))
 
     assert {:ok, wake} =
              DB.transaction(ctx.db, fn txn ->
@@ -3393,7 +3640,7 @@ defmodule Tightbeam.AssignmentsTest do
              handle(
                ctx,
                "reopen-assignment",
-               reopen_call({:user, "flynn"}, assignment.id, "resume without replay")
+               reopen_call({:user, "carla"}, assignment.id, "resume without replay")
              )
 
     assert {:ok, [[^claim]]} =
@@ -3421,10 +3668,10 @@ defmodule Tightbeam.AssignmentsTest do
   test "Firehose opening publishes once and keyed Dispatch replay emits observation only", ctx do
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: nil})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     call =
-      reopen_fixture_call({:user, "flynn"}, "published assignment", "publish-key")
+      reopen_fixture_call({:user, "carla"}, "published assignment", "publish-key")
       |> Map.put(:firehose_hub, hub)
 
     assert {:ok, assignment} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
@@ -3458,13 +3705,13 @@ defmodule Tightbeam.AssignmentsTest do
        ctx do
     alias Tightbeam.Firehose.Hub
 
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     assignment =
-      handle(ctx, "assign", reopen_fixture_call({:user, "flynn"}, "terminal publication"))
+      handle(ctx, "assign", reopen_fixture_call({:user, "carla"}, "terminal publication"))
 
     hub = start_supervised!({Hub, name: nil})
-    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "flynn", is_admin: false})
+    :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: false})
 
     call =
       attest_call({:session, "holder"}, assignment.id, "cannot-proceed")
@@ -3510,10 +3757,10 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "cannot-proceed identifies closed outcomes and remains accepted while open", ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     completed =
-      assign_call({:user, "flynn"}, "completed assignment")
+      assign_call({:user, "carla"}, "completed assignment")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -3533,12 +3780,12 @@ defmodule Tightbeam.AssignmentsTest do
     assert completed_message =~ "completed"
 
     revoked =
-      assign_call({:user, "flynn"}, "revoked assignment")
+      assign_call({:user, "carla"}, "revoked assignment")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
     assert %{state: "closed", outcome: "revoked"} =
-             handle(ctx, "revoke-assignment", revoke_call({:user, "flynn"}, revoked.id))
+             handle(ctx, "revoke-assignment", revoke_call({:user, "carla"}, revoked.id))
 
     assert %{code: "assignment_closed", message: revoked_message} =
              attest_call({:session, "holder"}, revoked.id, "cannot-proceed")
@@ -3549,7 +3796,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert revoked_message =~ "revoked"
 
     open =
-      assign_call({:user, "flynn"}, "open assignment")
+      assign_call({:user, "carla"}, "open assignment")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -3561,10 +3808,10 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "a standing cannot-proceed block keeps its decision wake and releases on its fact",
        ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     blocked =
-      assign_call({:user, "flynn"}, "long blocked card")
+      assign_call({:user, "carla"}, "long blocked card")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -3640,7 +3887,7 @@ defmodule Tightbeam.AssignmentsTest do
       {assignment, _blocked} = release_wake_fixture(ctx)
 
       resolver =
-        assign_call({:user, "flynn"}, "dependency resolver", nil, nil)
+        assign_call({:user, "carla"}, "dependency resolver", nil, nil)
         |> put_in([:params, :effect_kind], "coordination")
         |> then(&handle(ctx, "assign", &1))
 
@@ -3653,7 +3900,7 @@ defmodule Tightbeam.AssignmentsTest do
                    due_at: System.system_time(:millisecond) + 60_000,
                    assignment_id: assignment.id,
                    registrant_session_key: "holder",
-                   owner_user_id: "flynn",
+                   owner_user_id: "carla",
                    wait_reason: "Waiting for the exact release fact",
                    predicate: %{
                      "conditions" =>
@@ -3763,7 +4010,7 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "release of a retired holder's block tells the current accountable owner", ctx do
-    owner = session(ctx.db, "delivery-owner", "flynn")
+    owner = session(ctx.db, "delivery-owner", "carla")
     item = create_work_item(ctx, "released block with retired holder")
 
     assert {:ok, _} =
@@ -3815,10 +4062,10 @@ defmodule Tightbeam.AssignmentsTest do
 
   defp release_wake_fixture(ctx, work_item_id \\ nil) do
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     assignment =
-      assign_call({:user, "flynn"}, "blocked continuation", nil, work_item_id)
+      assign_call({:user, "carla"}, "blocked continuation", nil, work_item_id)
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -3838,10 +4085,10 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "cannot-proceed is session-filed, idempotent, pauses one card, releases on its exact custom fact, and leaves a later waiting verdict as a completion FYI",
        ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     first =
-      assign_call({:user, "flynn"}, "first blocked card")
+      assign_call({:user, "carla"}, "first blocked card")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -3874,7 +4121,7 @@ defmodule Tightbeam.AssignmentsTest do
                """
                INSERT INTO turns
                  (seq,sessionKey,messageId,origin,prompt,status,createdAt,startedAt,endedAt)
-               VALUES (1,'holder','m_prod_scope','user:flynn','prod scope','delivered',?1,?1,?2)
+               VALUES (1,'holder','m_prod_scope','user:carla','prod scope','delivered',?1,?1,?2)
                """,
                [second_opened_at, second_opened_at + 1]
              )
@@ -3956,7 +4203,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert replay.cannotProceed.id == filed.cannotProceed.id
     assert Assignments.attest_count(ctx.db, first.id) == 3
     assert filed.decisionRequest.assignment_id == first.id
-    assert filed.decisionRequest.expecter_session_key == Org.personal_session_key("flynn")
+    assert filed.decisionRequest.expecter_session_key == Org.personal_session_key("carla")
 
     assert {:ok, [[1, 1]]} =
              DB.query(
@@ -4062,10 +4309,10 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "operator ruling refuses an open cannot-proceed request without side effects", ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     assignment =
-      assign_call({:user, "flynn"}, "blocked card")
+      assign_call({:user, "carla"}, "blocked card")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -4096,7 +4343,7 @@ defmodule Tightbeam.AssignmentsTest do
 
     for params <- [%{decision: "resume"}, %{response: "resume the work"}] do
       ruling =
-        call("operator-rule", {:user, "flynn"}, nil, Map.put(params, :request, request_id))
+        call("operator-rule", {:user, "carla"}, nil, Map.put(params, :request, request_id))
         |> Map.put(:transport_session_key, "holder")
 
       assert %{code: "invalid", message: "agent requests use answer or return"} =
@@ -4120,7 +4367,7 @@ defmodule Tightbeam.AssignmentsTest do
     for blocking_kind <- ["blocked", "waiting"] do
       open_with_verdict = fn subject ->
         assignment =
-          assign_call({:user, "flynn"}, subject)
+          assign_call({:user, "carla"}, subject)
           |> put_in([:params, :effect_kind], "coordination")
           |> then(&handle(ctx, "assign", &1))
 
@@ -4165,7 +4412,7 @@ defmodule Tightbeam.AssignmentsTest do
        ctx do
     open_tied = fn subject ->
       assignment =
-        assign_call({:user, "flynn"}, subject)
+        assign_call({:user, "carla"}, subject)
         |> put_in([:params, :effect_kind], "coordination")
         |> then(&handle(ctx, "assign", &1))
 
@@ -4217,12 +4464,12 @@ defmodule Tightbeam.AssignmentsTest do
        ctx do
     open_blocked = fn subject ->
       blocked_assignment =
-        assign_call({:user, "flynn"}, subject)
+        assign_call({:user, "carla"}, subject)
         |> put_in([:params, :effect_kind], "coordination")
         |> then(&handle(ctx, "assign", &1))
 
       other_assignment =
-        assign_call({:user, "flynn"}, "other assignment")
+        assign_call({:user, "carla"}, "other assignment")
         |> put_in([:params, :effect_kind], "coordination")
         |> then(&handle(ctx, "assign", &1))
 
@@ -4286,8 +4533,8 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "concurrent duplicate cannot-proceed reports create one route and one condition", ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "concurrent report"))
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "concurrent report"))
 
     filing =
       attest_call({:session, "holder"}, assignment.id, "cannot-proceed")
@@ -4317,8 +4564,8 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "holder retirement leaves a standing cannot-proceed assignment open", ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "blocked at retirement"))
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "blocked at retirement"))
 
     blocked =
       attest_call({:session, "holder"}, assignment.id, "cannot-proceed")
@@ -4327,13 +4574,13 @@ defmodule Tightbeam.AssignmentsTest do
 
     assert {:ok, []} =
              DB.transaction(ctx.db, fn txn ->
-               Assignments.interrupt_for_retire_in_txn(txn, "holder", "flynn", "user:flynn")
+               Assignments.interrupt_for_retire_in_txn(txn, "holder", "carla", "user:carla")
              end)
 
     assert {:ok, [["open", nil]]} =
              DB.query(ctx.db, "SELECT state,outcome FROM assignments WHERE id=?1", [assignment.id])
 
-    assert {:ok, [["standing", "user:flynn", "open", "pending"]]} =
+    assert {:ok, [["standing", "user:carla", "open", "pending"]]} =
              DB.query(
                ctx.db,
                """
@@ -4348,15 +4595,15 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "release fact winning an overlapping revoke leaves no revoke side effects", ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "release race"))
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "release race"))
 
     blocked =
       attest_call({:session, "holder"}, assignment.id, "cannot-proceed")
       |> put_in([:params, :note], "wait for release")
       |> put_in([:params, :release_fact_kind], "dependency-ready")
       |> put_in([:params, :release_fact_scope], assignment.id)
-      |> put_in([:params, :release_fact_principal_ref], "user:flynn")
+      |> put_in([:params, :release_fact_principal_ref], "user:carla")
       |> then(&handle(ctx, "attest", &1))
 
     parent = self()
@@ -4368,7 +4615,7 @@ defmodule Tightbeam.AssignmentsTest do
             ConditionFacts.file_in_txn(txn, %{
               kind: "dependency-ready",
               scope: assignment.id,
-              origin: "user:flynn"
+              origin: "user:carla"
             })
 
           send(parent, {:fact_written_inside_transaction, self()})
@@ -4384,7 +4631,7 @@ defmodule Tightbeam.AssignmentsTest do
     revoke_task =
       Task.async(fn ->
         send(parent, :revoke_started_during_fact_transaction)
-        handle(ctx, "revoke-assignment", revoke_call({:user, "flynn"}, assignment.id))
+        handle(ctx, "revoke-assignment", revoke_call({:user, "carla"}, assignment.id))
       end)
 
     assert_receive :revoke_started_during_fact_transaction
@@ -4413,10 +4660,10 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "an accepted opener answer settles a standing cannot-proceed", ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     assignment =
-      assign_call({:user, "flynn"}, "opener answer")
+      assign_call({:user, "carla"}, "opener answer")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -4428,7 +4675,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert %{status: "answered", answer: "Resume the work"} =
              Tightbeam.Escalation.answer(
                ctx.db,
-               call("answer", {:user, "flynn"}, nil, %{
+               call("answer", {:user, "carla"}, nil, %{
                  request: blocked.decisionRequest.id,
                  answer: "Resume the work"
                })
@@ -4436,7 +4683,7 @@ defmodule Tightbeam.AssignmentsTest do
 
     assert Wakes.get(ctx.db, blocked.decisionWake.wake_id).state == "canceled"
 
-    assert {:ok, [["settled", "disposed", nil, "user:flynn", "answered"]]} =
+    assert {:ok, [["settled", "disposed", nil, "user:carla", "answered"]]} =
              DB.query(
                ctx.db,
                """
@@ -4464,10 +4711,10 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "a session answers a standing cannot-proceed with its own attribution", ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     assignment =
-      assign_call({:user, "flynn"}, "session answer")
+      assign_call({:user, "carla"}, "session answer")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -4502,7 +4749,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "later independent reviews settle the original pending completion with different or absent refs",
        ctx do
-    session(ctx.db, "deferred-parent", "flynn")
+    session(ctx.db, "deferred-parent", "carla")
     previous_runner = Application.get_env(:tightbeam, :commit_ref_command)
 
     on_exit(fn ->
@@ -4532,7 +4779,7 @@ defmodule Tightbeam.AssignmentsTest do
         |> then(&handle(ctx, "assign", &1))
 
       review =
-        assign_call({:user, "flynn"}, "deferred review #{label}", nil, item.id)
+        assign_call({:user, "carla"}, "deferred review #{label}", nil, item.id)
         |> put_in([:params, :reviews_assignment_id], producer.id)
         |> Map.put(:session_key, "other-session")
         |> then(&handle(ctx, "assign", &1))
@@ -4611,11 +4858,11 @@ defmodule Tightbeam.AssignmentsTest do
         handle(
           ctx,
           "assign",
-          assign_call({:user, "flynn"}, "missing prerequisite #{verification} #{reviewer}")
+          assign_call({:user, "carla"}, "missing prerequisite #{verification} #{reviewer}")
         )
 
       review =
-        assign_call({:user, "flynn"}, "prerequisite review")
+        assign_call({:user, "carla"}, "prerequisite review")
         |> put_in([:params, :reviews_assignment_id], producer.id)
         |> Map.put(:session_key, reviewer)
         |> then(&handle(ctx, "assign", &1))
@@ -4655,15 +4902,15 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "a clean review settles cannot-proceed after review-pending completion", ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     assignment =
-      assign_call({:user, "flynn"}, "review-pending completion")
+      assign_call({:user, "carla"}, "review-pending completion")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
     review =
-      assign_call({:user, "flynn"}, "completion review")
+      assign_call({:user, "carla"}, "completion review")
       |> put_in([:params, :reviews_assignment_id], assignment.id)
       |> Map.put(:session_key, "other-session")
       |> then(&handle(ctx, "assign", &1))
@@ -4709,17 +4956,17 @@ defmodule Tightbeam.AssignmentsTest do
     @late_review_scenario scenario
     test "late changes request respects reopening eligibility: #{scenario}", ctx do
       scenario = @late_review_scenario
-      session(ctx.db, Org.personal_session_key("flynn"), "flynn")
-      session(ctx.db, "current-owner", "flynn")
+      session(ctx.db, Org.personal_session_key("carla"), "carla")
+      session(ctx.db, "current-owner", "carla")
       item = create_work_item(ctx, "late review")
 
       producer =
-        assign_call({:user, "flynn"}, "completed evidence", nil, item.id)
+        assign_call({:user, "carla"}, "completed evidence", nil, item.id)
         |> put_in([:params, :effect_kind], "coordination")
         |> then(&handle(ctx, "assign", &1))
 
       review =
-        assign_call({:user, "flynn"}, "late review", nil, item.id)
+        assign_call({:user, "carla"}, "late review", nil, item.id)
         |> put_in([:params, :reviews_assignment_id], producer.id)
         |> Map.put(:session_key, "other-session")
         |> then(&handle(ctx, "assign", &1))
@@ -4733,14 +4980,14 @@ defmodule Tightbeam.AssignmentsTest do
           :ok
 
         :retired ->
-          assert %{state: "retired"} = Org.retire(ctx.db, "holder", "user:flynn")
+          assert %{state: "retired"} = Org.retire(ctx.db, "holder", "user:carla")
 
         :missing_recipient ->
-          assert %{state: "retired"} = Org.retire(ctx.db, "holder", "user:flynn")
-          assert %{state: "retired"} = Org.retire(ctx.db, "current-owner", "user:flynn")
+          assert %{state: "retired"} = Org.retire(ctx.db, "holder", "user:carla")
+          assert %{state: "retired"} = Org.retire(ctx.db, "current-owner", "user:carla")
 
           assert %{state: "retired"} =
-                   Org.retire(ctx.db, Org.personal_session_key("flynn"), "user:flynn")
+                   Org.retire(ctx.db, Org.personal_session_key("carla"), "user:carla")
 
         :closed_work_item ->
           assert {:ok, []} =
@@ -4825,15 +5072,15 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "a clean review does not reclose a reopened assignment with its earlier completion",
        ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     producer =
-      assign_call({:user, "flynn"}, "reopened producer")
+      assign_call({:user, "carla"}, "reopened producer")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
     review =
-      assign_call({:user, "flynn"}, "producer review")
+      assign_call({:user, "carla"}, "producer review")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> Map.put(:session_key, "other-session")
       |> then(&handle(ctx, "assign", &1))
@@ -4845,7 +5092,7 @@ defmodule Tightbeam.AssignmentsTest do
              handle(
                ctx,
                "reopen-assignment",
-               reopen_call({:user, "flynn"}, producer.id, "verify the recorded evidence")
+               reopen_call({:user, "carla"}, producer.id, "verify the recorded evidence")
              )
 
     assert %{attest: %{verdictKind: "reviewed-clean"}} =
@@ -4853,7 +5100,7 @@ defmodule Tightbeam.AssignmentsTest do
              |> put_in([:params, :verdict_kind], "reviewed-clean")
              |> then(&handle(ctx, "attest", &1))
 
-    readback = handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, producer.id))
+    readback = handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, producer.id))
     assert readback.state == "open"
     assert readback.outcome == nil
     assert readback.closedAt == nil
@@ -4877,10 +5124,10 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "opener revocation settles a standing cannot-proceed and its decision request", ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     assignment =
-      assign_call({:user, "flynn"}, "opener disposition")
+      assign_call({:user, "carla"}, "opener disposition")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -4897,7 +5144,7 @@ defmodule Tightbeam.AssignmentsTest do
              )
 
     assert %{outcome: "revoked"} =
-             handle(ctx, "revoke-assignment", revoke_call({:user, "flynn"}, assignment.id))
+             handle(ctx, "revoke-assignment", revoke_call({:user, "carla"}, assignment.id))
 
     assert Wakes.get(ctx.db, blocked.decisionWake.wake_id).state == "canceled"
 
@@ -4956,10 +5203,10 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "a settled cannot-proceed replays identically and permits a new lifecycle after reopen",
        ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     assignment =
-      assign_call({:user, "flynn"}, "reopened dependency")
+      assign_call({:user, "carla"}, "reopened dependency")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -4970,13 +5217,13 @@ defmodule Tightbeam.AssignmentsTest do
     first_block = handle(ctx, "attest", first_filing)
 
     assert %{outcome: "revoked"} =
-             handle(ctx, "revoke-assignment", revoke_call({:user, "flynn"}, assignment.id))
+             handle(ctx, "revoke-assignment", revoke_call({:user, "carla"}, assignment.id))
 
     assert %{state: "open"} =
              handle(
                ctx,
                "reopen-assignment",
-               reopen_call({:user, "flynn"}, assignment.id, "resume the dependency")
+               reopen_call({:user, "carla"}, assignment.id, "resume the dependency")
              )
 
     settled_replay = handle(ctx, "attest", first_filing)
@@ -5178,10 +5425,10 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "closed assignment without matching completion provenance stays as-is and is listed",
        ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     assignment =
-      assign_call({:user, "flynn"}, "missing close provenance")
+      assign_call({:user, "carla"}, "missing close provenance")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -5223,17 +5470,17 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "opener revocation after reparenting does not depend on inactivity reminders", ctx do
-    main = Org.personal_session_key("flynn")
-    session(ctx.db, main, "flynn")
-    session(ctx.db, "parent-a", "flynn", %{spawned_by: main})
-    session(ctx.db, "parent-b", "flynn", %{spawned_by: main})
-    session(ctx.db, "opener", "flynn", %{spawned_by: "parent-a"})
+    main = Org.personal_session_key("carla")
+    session(ctx.db, main, "carla")
+    session(ctx.db, "parent-a", "carla", %{spawned_by: main})
+    session(ctx.db, "parent-b", "carla", %{spawned_by: main})
+    session(ctx.db, "opener", "carla", %{spawned_by: "parent-a"})
 
     item = create_work_item(ctx, "Reparented opener disposition")
     set_delivery_owner(ctx, item.id, "opener")
 
     opener_work =
-      assign_call({:user, "flynn"}, "opener has continuing work", nil, item.id)
+      assign_call({:user, "carla"}, "opener has continuing work", nil, item.id)
       |> Map.put(:session_key, "opener")
       |> then(&handle(ctx, "assign", &1))
 
@@ -5264,7 +5511,7 @@ defmodule Tightbeam.AssignmentsTest do
 
     assert %{"session" => %{"currentParent" => "parent-b"}} =
              Tightbeam.SessionReparent.handle(ctx.db, %{
-               principal: {:user, "flynn"},
+               principal: {:user, "carla"},
                params: %{
                  session_key: "opener",
                  parent_session_key: "parent-b",
@@ -5345,7 +5592,7 @@ defmodule Tightbeam.AssignmentsTest do
       DB.transaction_then(
         db,
         fn txn ->
-          retired = Assignments.interrupt_for_retire_in_txn(txn, "holder", "flynn", actor)
+          retired = Assignments.interrupt_for_retire_in_txn(txn, "holder", "carla", actor)
           {retired, DB.take_row_commits(txn)}
         end,
         fn txn, {retired, transitions} ->
@@ -5360,7 +5607,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   @tag assignment_delta: true
   test "reopen accepts all lawful close outcomes and keeps file declarations advisory", ctx do
-    surrendered = handle(ctx, "assign", reopen_fixture_call({:user, "flynn"}, "surrender repair"))
+    surrendered = handle(ctx, "assign", reopen_fixture_call({:user, "carla"}, "surrender repair"))
 
     completed =
       handle(ctx, "attest", attest_call({:session, "holder"}, surrendered.id, "completion"))
@@ -5386,14 +5633,14 @@ defmodule Tightbeam.AssignmentsTest do
                reopen_call({:session, "holder"}, surrendered.id, "the surrender was premature")
              )
 
-    revoked = handle(ctx, "assign", reopen_fixture_call({:user, "flynn"}, "revocation repair"))
-    _ = handle(ctx, "revoke-assignment", revoke_call({:user, "flynn"}, revoked.id))
+    revoked = handle(ctx, "assign", reopen_fixture_call({:user, "carla"}, "revocation repair"))
+    _ = handle(ctx, "revoke-assignment", revoke_call({:user, "carla"}, revoked.id))
 
     assert %{state: "open"} =
              handle(
                ctx,
                "reopen-assignment",
-               reopen_call({:user, "flynn"}, revoked.id, "the revocation was mistaken")
+               reopen_call({:user, "carla"}, revoked.id, "the revocation was mistaken")
              )
 
     assert {:ok, [["surrendered"], ["revoked"]]} =
@@ -5404,14 +5651,14 @@ defmodule Tightbeam.AssignmentsTest do
              )
 
     first =
-      reopen_fixture_call({:user, "flynn"}, "first file card")
+      reopen_fixture_call({:user, "carla"}, "first file card")
       |> put_in([:params, :files], ["lib/tightbeam/assignments.ex"])
       |> then(&handle(ctx, "assign", &1))
 
     _ = handle(ctx, "attest", attest_call({:session, "holder"}, first.id, "completion"))
 
     second =
-      reopen_fixture_call({:user, "flynn"}, "second file card")
+      reopen_fixture_call({:user, "carla"}, "second file card")
       |> put_in([:params, :files], ["lib/tightbeam/assignments.ex"])
       |> then(&handle(ctx, "assign", &1))
 
@@ -5419,7 +5666,7 @@ defmodule Tightbeam.AssignmentsTest do
              handle(
                ctx,
                "reopen-assignment",
-               reopen_call({:user, "flynn"}, first.id, "resume both lanes")
+               reopen_call({:user, "carla"}, first.id, "resume both lanes")
              )
 
     assert Assignments.open_assignments_touching(ctx.db, ["lib/tightbeam/assignments.ex"]) ==
@@ -5428,7 +5675,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   @tag assignment_delta: true
   test "reopen validates close shape and rolls back a later assignment update failure", ctx do
-    malformed = handle(ctx, "assign", reopen_fixture_call({:user, "flynn"}, "malformed close"))
+    malformed = handle(ctx, "assign", reopen_fixture_call({:user, "carla"}, "malformed close"))
     _ = handle(ctx, "attest", attest_call({:session, "holder"}, malformed.id, "completion"))
 
     assert :ok = DB.execute(ctx.db, "PRAGMA ignore_check_constraints=ON")
@@ -5440,14 +5687,14 @@ defmodule Tightbeam.AssignmentsTest do
 
     assert_reopen_refused!(
       ctx,
-      {:user, "flynn"},
+      {:user, "carla"},
       malformed.id,
       "do not infer the close",
       "unexpected_assignment_shape"
     )
 
     rollback =
-      handle(ctx, "assign", reopen_fixture_call({:user, "flynn"}, "transaction rollback"))
+      handle(ctx, "assign", reopen_fixture_call({:user, "carla"}, "transaction rollback"))
 
     _ = handle(ctx, "attest", attest_call({:session, "holder"}, rollback.id, "completion"))
 
@@ -5465,7 +5712,7 @@ defmodule Tightbeam.AssignmentsTest do
       handle(
         ctx,
         "reopen-assignment",
-        reopen_call({:user, "flynn"}, rollback.id, "force a later transactional failure")
+        reopen_call({:user, "carla"}, rollback.id, "force a later transactional failure")
       )
     end
 
@@ -5474,7 +5721,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   @tag assignment_delta: true
   test "process revocation does not invent user or session provenance", ctx do
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "process revocation"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "process revocation"))
 
     assert %{state: "closed", outcome: "revoked"} =
              handle(
@@ -5500,7 +5747,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   @tag assignment_delta: true
   test "revocation requires one durable bounded reason and projects its provenance", ctx do
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "reason required"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "reason required"))
 
     for params <- [
           %{assignment_id: assignment.id},
@@ -5515,14 +5762,14 @@ defmodule Tightbeam.AssignmentsTest do
                handle(
                  ctx,
                  "revoke-assignment",
-                 call("revoke-assignment", {:user, "flynn"}, nil, params)
+                 call("revoke-assignment", {:user, "carla"}, nil, params)
                )
 
       assert code in ["missing_reason", "invalid_reason"]
     end
 
     assert %{state: "open", revocationReason: nil} =
-             handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id))
+             handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id))
 
     assert {:ok, [[0]]} =
              DB.query(
@@ -5540,7 +5787,7 @@ defmodule Tightbeam.AssignmentsTest do
                  """
                  INSERT INTO assignment_revocations
                    (id, assignmentId, revokedAt, revokedByUser, revokedBySession, reason)
-                 VALUES (?1, ?2, 1, 'flynn', NULL, ?3)
+                 VALUES (?1, ?2, 1, 'carla', NULL, ?3)
                  """,
                  ["revocation-whitespace-#{suffix}", assignment.id, reason]
                )
@@ -5550,17 +5797,17 @@ defmodule Tightbeam.AssignmentsTest do
       handle(
         ctx,
         "revoke-assignment",
-        call("revoke-assignment", {:user, "flynn"}, nil, %{
+        call("revoke-assignment", {:user, "carla"}, nil, %{
           assignment_id: assignment.id,
           reason: "the work moved to its replacement"
         })
       )
 
     assert revoked.revocationReason == "the work moved to its replacement"
-    assert revoked.closedByUser == "flynn"
+    assert revoked.closedByUser == "carla"
 
     assert %{revocationReason: "the work moved to its replacement"} =
-             handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id))
+             handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id))
 
     assert %{
              "class" => "assignment.closed",
@@ -5568,11 +5815,11 @@ defmodule Tightbeam.AssignmentsTest do
            } =
              Tightbeam.Firehose.Publisher.state_notice(
                ctx.db,
-               call("revoke-assignment", {:user, "flynn"}, nil, %{assignment_id: assignment.id}),
+               call("revoke-assignment", {:user, "carla"}, nil, %{assignment_id: assignment.id}),
                revoked
              )
 
-    assert {:ok, [["flynn", nil, closed_at, "the work moved to its replacement"]]} =
+    assert {:ok, [["carla", nil, closed_at, "the work moved to its replacement"]]} =
              DB.query(
                ctx.db,
                "SELECT revokedByUser, revokedBySession, revokedAt, reason FROM assignment_revocations WHERE assignmentId = ?1",
@@ -5585,7 +5832,7 @@ defmodule Tightbeam.AssignmentsTest do
       handle(
         ctx,
         "revoke-assignment",
-        call("revoke-assignment", {:user, "flynn"}, nil, %{
+        call("revoke-assignment", {:user, "carla"}, nil, %{
           assignment_id: assignment.id,
           reason: "the work moved to its replacement"
         })
@@ -5594,7 +5841,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert replayed.id == assignment.id
     assert replayed.revocationReason == "the work moved to its replacement"
 
-    admin_revoked = handle(ctx, "assign", assign_call({:user, "flynn"}, "admin revocation"))
+    admin_revoked = handle(ctx, "assign", assign_call({:user, "carla"}, "admin revocation"))
 
     assert %{closedByUser: "admin"} =
              handle(
@@ -5607,14 +5854,14 @@ defmodule Tightbeam.AssignmentsTest do
              handle(
                ctx,
                "revoke-assignment",
-               revoke_call({:user, "flynn"}, admin_revoked.id)
+               revoke_call({:user, "carla"}, admin_revoked.id)
              )
 
     assert %{code: "assignment_closed"} =
              handle(
                ctx,
                "revoke-assignment",
-               call("revoke-assignment", {:user, "flynn"}, nil, %{
+               call("revoke-assignment", {:user, "carla"}, nil, %{
                  assignment_id: assignment.id,
                  reason: "a conflicting reason"
                })
@@ -5632,10 +5879,10 @@ defmodule Tightbeam.AssignmentsTest do
 
   @tag assignment_delta: true
   test "revocation reason binds the current reopening and refuses immutable edits", ctx do
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "generation reason"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "generation reason"))
 
     first_call =
-      put_in(revoke_call({:user, "flynn"}, assignment.id), [:params, :reason], "first close")
+      put_in(revoke_call({:user, "carla"}, assignment.id), [:params, :reason], "first close")
 
     first = handle(ctx, "revoke-assignment", first_call)
     assert first.revocationReason == "first close"
@@ -5648,7 +5895,7 @@ defmodule Tightbeam.AssignmentsTest do
       handle(
         ctx,
         "reopen-assignment",
-        reopen_call({:user, "flynn"}, assignment.id, "new generation")
+        reopen_call({:user, "carla"}, assignment.id, "new generation")
       )
 
     assert reopened.revocationReason == nil
@@ -5681,17 +5928,17 @@ defmodule Tightbeam.AssignmentsTest do
                [assignment.id]
              )
 
-    assert handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id)).revocationReason ==
+    assert handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id)).revocationReason ==
              "second close"
   end
 
   @tag assignment_delta: true
   test "retirement records its actual actor and rolls back provenance with the close", ctx do
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "retirement provenance"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "retirement provenance"))
 
     retire = fn txn ->
-      Assignments.interrupt_for_retire_in_txn(txn, "holder", "flynn", "user:flynn")
-      Org.retire_in_txn(txn, "holder", "user:flynn", 1_000)
+      Assignments.interrupt_for_retire_in_txn(txn, "holder", "carla", "user:carla")
+      Org.retire_in_txn(txn, "holder", "user:carla", 1_000)
     end
 
     assert {:error, %RuntimeError{message: "retirement rollback"}} =
@@ -5701,7 +5948,7 @@ defmodule Tightbeam.AssignmentsTest do
              end)
 
     assert %{state: "open", revocationReason: nil} =
-             handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id))
+             handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id))
 
     assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT count(*) FROM assignment_revocations")
 
@@ -5709,14 +5956,14 @@ defmodule Tightbeam.AssignmentsTest do
              DB.query(ctx.db, "SELECT count(*) FROM assignment_revocation_generations")
 
     assert {:ok, %{state: "retired"}} = DB.transaction(ctx.db, retire)
-    closed = handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id))
+    closed = handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id))
     assert closed.outcome == "revoked"
     assert closed.revocationReason == "holder session retired"
-    assert closed.closedByUser == "flynn"
+    assert closed.closedByUser == "carla"
     assert closed.closedBySession == nil
     assert {:ok, %{state: "retired"}} = DB.transaction(ctx.db, retire)
 
-    assert handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id)) ==
+    assert handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id)) ==
              closed
 
     assert {:ok, [[1]]} = DB.query(ctx.db, "SELECT count(*) FROM assignment_revocations")
@@ -5728,10 +5975,10 @@ defmodule Tightbeam.AssignmentsTest do
   @tag assignment_delta: true
   test "internal process close rolls back and survives reopening without actor substitution",
        ctx do
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "process generation"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "process generation"))
 
     close = fn txn ->
-      Assignments.interrupt_for_retire_in_txn(txn, "holder", "flynn", "process:tightbeam")
+      Assignments.interrupt_for_retire_in_txn(txn, "holder", "carla", "process:tightbeam")
     end
 
     assert {:error, %RuntimeError{message: "process rollback"}} =
@@ -5741,7 +5988,7 @@ defmodule Tightbeam.AssignmentsTest do
              end)
 
     assert %{state: "open", closedByProcess: nil} =
-             handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id))
+             handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id))
 
     assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT count(*) FROM assignment_revocations")
 
@@ -5751,7 +5998,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT count(*) FROM assignment_interruptions")
 
     assert {:ok, [_]} = DB.transaction(ctx.db, close)
-    closed = handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id))
+    closed = handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id))
     assert closed.closedByUser == nil
     assert closed.closedBySession == nil
     assert closed.closedByProcess == "process:tightbeam"
@@ -5761,10 +6008,10 @@ defmodule Tightbeam.AssignmentsTest do
              handle(
                ctx,
                "reopen-assignment",
-               reopen_call({:user, "flynn"}, assignment.id, "resume")
+               reopen_call({:user, "carla"}, assignment.id, "resume")
              )
 
-    reopened = handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, assignment.id))
+    reopened = handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, assignment.id))
     assert [audit] = reopened.reopenings
     assert audit.priorClosedByProcess == "process:tightbeam"
     assert audit.priorClosedByUser == nil
@@ -5779,11 +6026,11 @@ defmodule Tightbeam.AssignmentsTest do
                [assignment.id, closed.closedAt]
              )
 
-    next = handle(ctx, "revoke-assignment", revoke_call({:user, "flynn"}, assignment.id))
-    assert next.closedByUser == "flynn"
+    next = handle(ctx, "revoke-assignment", revoke_call({:user, "carla"}, assignment.id))
+    assert next.closedByUser == "carla"
     assert next.closedByProcess == nil
 
-    assert {:ok, [[nil, "process:tightbeam"], ["flynn", nil]]} =
+    assert {:ok, [[nil, "process:tightbeam"], ["carla", nil]]} =
              DB.query(
                ctx.db,
                "SELECT r.revokedByUser,r.revokedByProcess FROM assignment_revocations r JOIN assignment_revocation_generations g ON g.revocationId=r.id WHERE r.assignmentId=?1 ORDER BY g.reopeningId",
@@ -5797,11 +6044,11 @@ defmodule Tightbeam.AssignmentsTest do
       "INSERT INTO assignments (id, subject, holderKey, holderRole, holderFallback, openedByUser, openedBySession, openedAt, state, outcome, closedAt, closedByUser, closedBySession, closingAttestId) VALUES "
 
     invalid = [
-      "('a1','x','holder',NULL,1,'flynn',NULL,1,'open',NULL,NULL,NULL,NULL,NULL)",
-      "('a4','x','holder',NULL,0,'flynn',NULL,1,'open','revoked',NULL,NULL,NULL,NULL)",
-      "('a5','x','holder',NULL,0,'flynn',NULL,1,'closed',NULL,2,'flynn',NULL,NULL)",
-      "('a6','x','holder',NULL,0,'flynn',NULL,1,'closed','revoked',NULL,'flynn',NULL,NULL)",
-      "('a9','x','holder',NULL,0,'flynn',NULL,1,'closed','completed',2,'flynn',NULL,NULL)"
+      "('a1','x','holder',NULL,1,'carla',NULL,1,'open',NULL,NULL,NULL,NULL,NULL)",
+      "('a4','x','holder',NULL,0,'carla',NULL,1,'open','revoked',NULL,NULL,NULL,NULL)",
+      "('a5','x','holder',NULL,0,'carla',NULL,1,'closed',NULL,2,'carla',NULL,NULL)",
+      "('a6','x','holder',NULL,0,'carla',NULL,1,'closed','revoked',NULL,'carla',NULL,NULL)",
+      "('a9','x','holder',NULL,0,'carla',NULL,1,'closed','completed',2,'carla',NULL,NULL)"
     ]
 
     assert {:ok, [[assignment_ddl]]} =
@@ -5880,7 +6127,7 @@ defmodule Tightbeam.AssignmentsTest do
     Application.put_env(:tightbeam, :max_verdict_kind_len, 3)
     Application.put_env(:tightbeam, :max_idem_key_len, 3)
 
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "four", "four"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "four", "four"))
     assert assignment.subject == "four"
 
     progress =
@@ -5891,7 +6138,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert progress.attest.note == "four"
 
     verdict =
-      attest_call({:user, "flynn"}, assignment.id, "verdict")
+      attest_call({:user, "carla"}, assignment.id, "verdict")
       |> put_in([:params, :verdict_kind], "four")
       |> then(&handle(ctx, "attest", &1))
 
@@ -5901,7 +6148,7 @@ defmodule Tightbeam.AssignmentsTest do
              handle(
                ctx,
                "assign",
-               assign_call({:user, "flynn"}, String.duplicate(" ", 2000) <> "x")
+               assign_call({:user, "carla"}, String.duplicate(" ", 2000) <> "x")
              )
 
     assert %{code: "invalid_note"} =
@@ -5910,7 +6157,7 @@ defmodule Tightbeam.AssignmentsTest do
              |> then(&handle(ctx, "attest", &1))
 
     assert %{code: "invalid_verdict_kind"} =
-             attest_call({:user, "flynn"}, assignment.id, "verdict")
+             attest_call({:user, "carla"}, assignment.id, "verdict")
              |> put_in([:params, :verdict_kind], String.duplicate("x", 65))
              |> then(&handle(ctx, "attest", &1))
   end
@@ -5920,28 +6167,28 @@ defmodule Tightbeam.AssignmentsTest do
              handle(
                ctx,
                "assign",
-               put_in(assign_call({:process, "cron"}), [:params, :owner_user_id], "flynn")
+               put_in(assign_call({:process, "cron"}), [:params, :owner_user_id], "carla")
              )
 
     assert %{code: "principal_required"} = handle(ctx, "assign", assign_call(nil))
-    assert %{code: "invalid_subject"} = handle(ctx, "assign", assign_call({:user, "flynn"}, " "))
+    assert %{code: "invalid_subject"} = handle(ctx, "assign", assign_call({:user, "carla"}, " "))
 
     assert %{code: "invalid_subject"} =
-             handle(ctx, "assign", assign_call({:user, "flynn"}, String.duplicate("x", 2001)))
+             handle(ctx, "assign", assign_call({:user, "carla"}, String.duplicate("x", 2001)))
 
     assert %{code: "invalid_idempotency_key"} =
-             handle(ctx, "assign", assign_call({:user, "flynn"}, "x", " "))
+             handle(ctx, "assign", assign_call({:user, "carla"}, "x", " "))
 
     assert %{code: "invalid_idempotency_key"} =
              handle(
                ctx,
                "assign",
-               assign_call({:user, "flynn"}, "x", String.duplicate("k", 201))
+               assign_call({:user, "carla"}, "x", String.duplicate("k", 201))
              )
 
-    user_opened = handle(ctx, "assign", assign_call({:user, "flynn"}, "user work"))
+    user_opened = handle(ctx, "assign", assign_call({:user, "carla"}, "user work"))
 
-    assert user_opened.openedByUser == "flynn"
+    assert user_opened.openedByUser == "carla"
     assert user_opened.openedBySession == nil
     assert user_opened.workItemId == nil
 
@@ -5957,7 +6204,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert session_opened.openedByUser == nil
 
     role_call =
-      assign_call({:user, "flynn"}, "role work")
+      assign_call({:user, "carla"}, "role work")
       |> Map.merge(%{target_role: "builder", role_fallback: true})
 
     role_opened = handle(ctx, "assign", role_call)
@@ -5967,9 +6214,9 @@ defmodule Tightbeam.AssignmentsTest do
     Org.retire(ctx.db, "other-session", "user:other", 1_000)
 
     assert %{code: "session_retired"} =
-             handle(ctx, "assign", %{assign_call({:user, "flynn"}) | session_key: "other-session"})
+             handle(ctx, "assign", %{assign_call({:user, "carla"}) | session_key: "other-session"})
 
-    call = assign_call({:user, "flynn"}, "once", "same-key")
+    call = assign_call({:user, "carla"}, "once", "same-key")
     tasks = for _ <- 1..2, do: Task.async(fn -> handle(ctx, "assign", call) end)
     [one, two] = Task.await_many(tasks)
     assert one.id == two.id
@@ -5979,7 +6226,7 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "session targets snapshot only one proven role and role queries use that history", ctx do
-    Roles.create!(ctx.db, "builder", "flynn", ctx.holder.session_key)
+    Roles.create!(ctx.db, "builder", "carla", ctx.holder.session_key)
 
     role_stamped =
       handle(ctx, "assign", assign_call({:session, "holder"}, "one proven role"))
@@ -5987,7 +6234,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert role_stamped.holderKey == "holder"
     assert role_stamped.holderRole == "builder"
 
-    Roles.create!(ctx.db, "deployer", "flynn", ctx.holder.session_key)
+    Roles.create!(ctx.db, "deployer", "carla", ctx.holder.session_key)
 
     ambiguous =
       handle(ctx, "assign", assign_call({:session, "holder"}, "ambiguous roles"))
@@ -5996,14 +6243,14 @@ defmodule Tightbeam.AssignmentsTest do
     assert ambiguous.holderRole == nil
 
     role_query =
-      query_call({:user, "flynn"}, "open", "other-session")
+      query_call({:user, "carla"}, "open", "other-session")
       |> Map.put(:target_role, "builder")
 
     assert %{assignments: [%{id: stamped_id}]} = handle(ctx, "assignments", role_query)
     assert stamped_id == role_stamped.id
 
     assert %{assignments: session_history} =
-             handle(ctx, "assignments", query_call({:user, "flynn"}, "open", "holder"))
+             handle(ctx, "assignments", query_call({:user, "carla"}, "open", "holder"))
 
     assert Enum.map(session_history, & &1.id) |> Enum.sort() ==
              Enum.sort([role_stamped.id, ambiguous.id])
@@ -6032,14 +6279,14 @@ defmodule Tightbeam.AssignmentsTest do
       handle(
         ctx,
         "work-item-create",
-        work_item_call("work-item-create", {:user, "flynn"}, %{title: "Dispatch trace"})
+        work_item_call("work-item-create", {:user, "carla"}, %{title: "Dispatch trace"})
       )
 
     assignment =
       handle(
         ctx,
         "dispatch",
-        dispatch_call({:user, "flynn"}, "ship it", "Please ship it.", nil, work_item.id)
+        dispatch_call({:user, "carla"}, "ship it", "Please ship it.", nil, work_item.id)
       )
 
     assert assignment.subject == "ship it"
@@ -6064,7 +6311,7 @@ defmodule Tightbeam.AssignmentsTest do
        ctx do
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
-    session(ctx.db, "dispatcher", "flynn")
+    session(ctx.db, "dispatcher", "carla")
 
     {:appended, current_message} =
       Projection.append(ctx.db, %{
@@ -6089,7 +6336,7 @@ defmodule Tightbeam.AssignmentsTest do
       handle(
         ctx,
         "work-item-create",
-        work_item_call("work-item-create", {:user, "flynn"}, %{title: "Rumination rail"})
+        work_item_call("work-item-create", {:user, "carla"}, %{title: "Rumination rail"})
       )
 
     assert {:ok, [[routing_wake_id]]} =
@@ -6123,7 +6370,7 @@ defmodule Tightbeam.AssignmentsTest do
                  AND w.origin = 'process:tightbeam' AND w.consumer = 'prompt'
                  AND w.sessionKey = ?2 AND w.state = 'pending'
                """,
-               [work_item.id, Org.personal_session_key("flynn")]
+               [work_item.id, Org.personal_session_key("carla")]
              )
 
     assert {:ok,
@@ -6156,7 +6403,7 @@ defmodule Tightbeam.AssignmentsTest do
 
     refute Enum.any?(pending, fn w ->
              not w.rumination and w.work_item_id == work_item.id and
-               w.session_key == Org.personal_session_key("flynn")
+               w.session_key == Org.personal_session_key("carla")
            end)
 
     assert {:ok, [[nil]]} =
@@ -6333,7 +6580,7 @@ defmodule Tightbeam.AssignmentsTest do
         ctx,
         "dispatch",
         dispatch_call(
-          {:user, "flynn"},
+          {:user, "carla"},
           "user dispatch",
           "Dispatch immediately.",
           nil,
@@ -6428,7 +6675,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert assignment_count(ctx.db) == baseline + 4
 
     # Core-only authentic same-user controls remain admitted for both verbs.
-    session(ctx.db, "dispatcher", "flynn")
+    session(ctx.db, "dispatcher", "carla")
 
     for verb <- ["assign", "dispatch"] do
       call =
@@ -6624,16 +6871,16 @@ defmodule Tightbeam.AssignmentsTest do
       })
 
     assert {:ok, %{id: ^id, fyi: [^line]}} = Dispatch.dispatch(ctx.db, ctx.handlers, forged)
-    assert handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, id)).fyi == [line]
+    assert handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, id)).fyi == [line]
 
     assert assignment_count(ctx.db) == baseline + 1
   end
 
   test "review and file declarations are assign-only inputs", ctx do
-    reviewed = handle(ctx, "assign", assign_call({:user, "flynn"}, "reviewed"))
+    reviewed = handle(ctx, "assign", assign_call({:user, "carla"}, "reviewed"))
 
     call =
-      dispatch_call({:user, "flynn"}, "dispatch", "Do the work.")
+      dispatch_call({:user, "carla"}, "dispatch", "Do the work.")
       |> put_in([:params, :reviews_assignment_id], reviewed.id)
       |> put_in([:params, :files], ["lib/ignored.ex"])
       |> Map.put(:on_work_item_change, fn _, _ -> send(self(), :work_item_change) end)
@@ -6651,7 +6898,7 @@ defmodule Tightbeam.AssignmentsTest do
              Dispatch.dispatch(
                ctx.db,
                ctx.handlers,
-               dispatch_call({:user, "flynn"}, "rollback", "Wake now.")
+               dispatch_call({:user, "carla"}, "rollback", "Wake now.")
              )
 
     assert message =~ "no such table: turns"
@@ -6676,7 +6923,7 @@ defmodule Tightbeam.AssignmentsTest do
         put_in(
           assign_call({:process, "cron"}, "assigned work"),
           [:params, :owner_user_id],
-          "flynn"
+          "carla"
         )
       )
 
@@ -6687,7 +6934,7 @@ defmodule Tightbeam.AssignmentsTest do
         put_in(
           dispatch_call({:process, "cron"}, "dispatched work", "Do work."),
           [:params, :owner_user_id],
-          "flynn"
+          "carla"
         )
       )
 
@@ -6706,7 +6953,7 @@ defmodule Tightbeam.AssignmentsTest do
   @tag assignment_delta: true
   test "assignment-get returns the full assignment row plus reopening history or not_found",
        ctx do
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "fetch me"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "fetch me"))
 
     result =
       handle(
@@ -6747,25 +6994,25 @@ defmodule Tightbeam.AssignmentsTest do
       handle(
         ctx,
         "work-item-create",
-        work_item_call("work-item-create", {:user, "flynn"}, %{title: "First"})
+        work_item_call("work-item-create", {:user, "carla"}, %{title: "First"})
       )
 
     second =
       handle(
         ctx,
         "work-item-create",
-        work_item_call("work-item-create", {:user, "flynn"}, %{title: "Second"})
+        work_item_call("work-item-create", {:user, "carla"}, %{title: "Second"})
       )
 
     set_delivery_owner(ctx, first.id, "holder")
 
-    linked = handle(ctx, "assign", assign_call({:user, "flynn"}, "linked", "work-key", first.id))
+    linked = handle(ctx, "assign", assign_call({:user, "carla"}, "linked", "work-key", first.id))
 
     assert linked.workItemId == first.id
 
     for work_item_id <- [second.id, nil, "wi_missing"] do
       replay =
-        handle(ctx, "assign", assign_call({:user, "flynn"}, "ignored", "work-key", work_item_id))
+        handle(ctx, "assign", assign_call({:user, "carla"}, "ignored", "work-key", work_item_id))
 
       assert replay.id == linked.id
       assert replay.workItemId == first.id
@@ -6775,7 +7022,7 @@ defmodule Tightbeam.AssignmentsTest do
              handle(
                ctx,
                "assign",
-               assign_call({:user, "flynn"}, "not inserted", nil, "wi_missing")
+               assign_call({:user, "carla"}, "not inserted", nil, "wi_missing")
              )
 
     assert {:ok, [[0]]} =
@@ -6783,7 +7030,7 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "assign captures review links and immutable holder family stamps", ctx do
-    reviewed = handle(ctx, "assign", assign_call({:user, "flynn"}, "producer"))
+    reviewed = handle(ctx, "assign", assign_call({:user, "carla"}, "producer"))
 
     assert reviewed.reviewsAssignmentId == nil
     assert reviewed.effectKind == "code"
@@ -6801,7 +7048,7 @@ defmodule Tightbeam.AssignmentsTest do
              |> Enum.find(&(&1.id == reviewed.id))
 
     review_call =
-      assign_call({:user, "flynn"}, "review")
+      assign_call({:user, "carla"}, "review")
       |> put_in([:params, :reviews_assignment_id], reviewed.id)
       |> put_in([:params, :effect_kind], "policy")
       |> Map.put(:session_key, "other-session")
@@ -6813,7 +7060,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert review.holderProvider == "anthropic"
 
     unknown =
-      assign_call({:user, "flynn"}, "unknown review")
+      assign_call({:user, "carla"}, "unknown review")
       |> put_in([:params, :reviews_assignment_id], "asg_missing")
 
     assert %{code: "unknown_review_target"} = handle(ctx, "assign", unknown)
@@ -6826,7 +7073,7 @@ defmodule Tightbeam.AssignmentsTest do
     effects =
       for kind <- ~w(code policy release live_mutation evidence review coordination), into: %{} do
         assignment =
-          assign_call({:user, "flynn"}, "#{kind} effect")
+          assign_call({:user, "carla"}, "#{kind} effect")
           |> put_in([:params, :effect_kind], kind)
           |> then(&handle(ctx, "assign", &1))
 
@@ -6837,7 +7084,7 @@ defmodule Tightbeam.AssignmentsTest do
     evidence = effects["evidence"]
 
     release_call =
-      dispatch_call({:user, "flynn"}, "release", "ship it")
+      dispatch_call({:user, "carla"}, "release", "ship it")
       |> put_in([:params, :effect_kind], "release")
 
     release = handle(ctx, "dispatch", release_call)
@@ -6846,14 +7093,14 @@ defmodule Tightbeam.AssignmentsTest do
     before = assignment_count(ctx.db)
 
     invalid =
-      assign_call({:user, "flynn"}, "invalid")
+      assign_call({:user, "carla"}, "invalid")
       |> put_in([:params, :effect_kind], "source")
 
     assert %{code: "invalid_effect_kind"} = handle(ctx, "assign", invalid)
     assert assignment_count(ctx.db) == before
 
     review =
-      assign_call({:user, "flynn"}, "legacy review")
+      assign_call({:user, "carla"}, "legacy review")
       |> put_in([:params, :reviews_assignment_id], evidence.id)
       |> Map.put(:session_key, "other-session")
       |> then(&handle(ctx, "assign", &1))
@@ -6875,10 +7122,10 @@ defmodule Tightbeam.AssignmentsTest do
     second_item = create_work_item(ctx, "Conflicting item")
 
     reviewed =
-      handle(ctx, "assign", assign_call({:user, "flynn"}, "reviewed", nil, first_item.id))
+      handle(ctx, "assign", assign_call({:user, "carla"}, "reviewed", nil, first_item.id))
 
     conflict =
-      assign_call({:user, "flynn"}, "conflicting review", nil, second_item.id)
+      assign_call({:user, "carla"}, "conflicting review", nil, second_item.id)
       |> put_in([:params, :reviews_assignment_id], reviewed.id)
 
     line =
@@ -6892,7 +7139,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert reviews_id == reviewed.id
 
     assert %{fyi: [^line]} =
-             handle(ctx, "assignment-get", assignment_get_call({:user, "flynn"}, review_id))
+             handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, review_id))
 
     assert [line] ==
              Assignments.list(ctx.db, %{state: "all"})
@@ -6900,19 +7147,19 @@ defmodule Tightbeam.AssignmentsTest do
              |> Map.fetch!(:fyi)
 
     rest_row =
-      Tightbeam.StateResources.query_assignment(ctx.db, review_id, %{principal: {:user, "flynn"}})
+      Tightbeam.StateResources.query_assignment(ctx.db, review_id, %{principal: {:user, "carla"}})
 
     assert %{fyi: [^line]} = rest_row
     assert [^line] = Tightbeam.StateResources.assignment(rest_row)["fyi"]
 
     assert %{fyi: []} =
              Tightbeam.StateResources.query_assignment(ctx.db, reviewed.id, %{
-               principal: {:user, "flynn"}
+               principal: {:user, "carla"}
              })
 
     # A review card on the reviewed card's own item carries no FYI.
     aligned =
-      assign_call({:user, "flynn"}, "aligned review", nil, first_item.id)
+      assign_call({:user, "carla"}, "aligned review", nil, first_item.id)
       |> put_in([:params, :reviews_assignment_id], reviewed.id)
       |> then(&handle(ctx, "assign", &1))
 
@@ -6922,15 +7169,15 @@ defmodule Tightbeam.AssignmentsTest do
   test "Proof 2: a review of a review card is opened with an FYI and traced on the item",
        ctx do
     item = create_work_item(ctx, "Review boundary")
-    reviewed = handle(ctx, "assign", assign_call({:user, "flynn"}, "base", nil, item.id))
+    reviewed = handle(ctx, "assign", assign_call({:user, "carla"}, "base", nil, item.id))
 
     first_review =
-      assign_call({:user, "flynn"}, "first review")
+      assign_call({:user, "carla"}, "first review")
       |> put_in([:params, :reviews_assignment_id], reviewed.id)
       |> then(&handle(ctx, "assign", &1))
 
     nested_review =
-      assign_call({:user, "flynn"}, "second review")
+      assign_call({:user, "carla"}, "second review")
       |> put_in([:params, :reviews_assignment_id], first_review.id)
       |> then(&handle(ctx, "assign", &1))
 
@@ -6949,8 +7196,8 @@ defmodule Tightbeam.AssignmentsTest do
     trace =
       Tightbeam.WorkItems.__handle__(ctx.db, "work-item-trace", %{
         verb: "work-item-trace",
-        principal: {:user, "flynn"},
-        origin: "user:flynn",
+        principal: {:user, "carla"},
+        origin: "user:carla",
         session_key: nil,
         params: %{work_item_id: item.id}
       })
@@ -6964,7 +7211,7 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "Proof 3: an assignment with neither key resolves to NONE", ctx do
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "unlinked"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "unlinked"))
 
     assert assignment.workItemId == nil
     assert assignment.reviewsAssignmentId == nil
@@ -6975,19 +7222,19 @@ defmodule Tightbeam.AssignmentsTest do
        ctx do
     item = create_work_item(ctx, "Direct lifecycle")
     set_delivery_owner(ctx, item.id, "holder")
-    reviewed = handle(ctx, "assign", assign_call({:user, "flynn"}, "owned", nil, item.id))
+    reviewed = handle(ctx, "assign", assign_call({:user, "carla"}, "owned", nil, item.id))
 
     before_get =
       handle(
         ctx,
         "work-item-get",
-        work_item_call("work-item-get", {:user, "flynn"}, %{work_item_id: item.id})
+        work_item_call("work-item-get", {:user, "carla"}, %{work_item_id: item.id})
       )
 
     before_snapshot = ctx.db |> WorkState.item_detail(item.id) |> JSON.encode!()
 
     review =
-      assign_call({:user, "flynn"}, "story-only review")
+      assign_call({:user, "carla"}, "story-only review")
       |> put_in([:params, :reviews_assignment_id], reviewed.id)
       |> then(&handle(ctx, "assign", &1))
 
@@ -6995,7 +7242,7 @@ defmodule Tightbeam.AssignmentsTest do
       handle(
         ctx,
         "work-item-get",
-        work_item_call("work-item-get", {:user, "flynn"}, %{work_item_id: item.id})
+        work_item_call("work-item-get", {:user, "carla"}, %{work_item_id: item.id})
       )
 
     assert Enum.map(after_get.assignments, & &1.id) == [reviewed.id]
@@ -7008,7 +7255,7 @@ defmodule Tightbeam.AssignmentsTest do
     paths = ["lib/a.ex", "lib/b.ex", "lib/a.ex", "../kept", "/absolute/kept"]
 
     first =
-      assign_call({:user, "flynn"}, "files")
+      assign_call({:user, "carla"}, "files")
       |> put_in([:params, :files], paths)
       |> then(&handle(ctx, "assign", &1))
 
@@ -7026,7 +7273,7 @@ defmodule Tightbeam.AssignmentsTest do
             {"overlap b", ["lib/b.ex"]},
             {"overlap both", ["lib/a.ex", "lib/b.ex"]}
           ] do
-        assign_call({:user, "flynn"}, subject)
+        assign_call({:user, "carla"}, subject)
         |> put_in([:params, :files], declared)
         |> then(&handle(ctx, "assign", &1))
       end
@@ -7045,7 +7292,7 @@ defmodule Tightbeam.AssignmentsTest do
              touching_a
 
     malformed =
-      assign_call({:user, "flynn"}, "malformed")
+      assign_call({:user, "carla"}, "malformed")
       |> put_in([:params, :files], ["ok", " "])
 
     assert %{code: "invalid_files"} = handle(ctx, "assign", malformed)
@@ -7054,18 +7301,18 @@ defmodule Tightbeam.AssignmentsTest do
              DB.query(ctx.db, "SELECT count(*) FROM assignments WHERE subject = 'malformed'")
 
     empty_files =
-      assign_call({:user, "flynn"}, "empty files")
+      assign_call({:user, "carla"}, "empty files")
       |> put_in([:params, :files], [])
       |> then(&handle(ctx, "assign", &1))
 
-    no_files = handle(ctx, "assign", assign_call({:user, "flynn"}, "no files"))
+    no_files = handle(ctx, "assign", assign_call({:user, "carla"}, "no files"))
     assert Assignments.declared_files(ctx.db, empty_files.id) == []
     assert Assignments.declared_files(ctx.db, no_files.id) == []
 
     concurrent =
       for subject <- ["race one", "race two"] do
         Task.async(fn ->
-          assign_call({:user, "flynn"}, subject)
+          assign_call({:user, "carla"}, subject)
           |> put_in([:params, :files], ["same-race-path"])
           |> then(&handle(ctx, "assign", &1))
         end)
@@ -7092,7 +7339,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT count(*) FROM rail_remedy_episodes")
 
     completion_target =
-      assign_call({:user, "flynn"}, "outside-list completion")
+      assign_call({:user, "carla"}, "outside-list completion")
       |> put_in([:params, :files], ["lib/a.ex"])
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
@@ -7113,16 +7360,16 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "listing batches declared files without mixing assignments or changing filters", ctx do
     a =
-      assign_call({:user, "flynn"}, "files a")
+      assign_call({:user, "carla"}, "files a")
       |> put_in([:params, :files], ["z.ex", "a.ex"])
       |> then(&handle(ctx, "assign", &1))
 
     b =
-      assign_call({:user, "flynn"}, "files b")
+      assign_call({:user, "carla"}, "files b")
       |> put_in([:params, :files], ["b.ex"])
       |> then(&handle(ctx, "assign", &1))
 
-    c = handle(ctx, "assign", assign_call({:user, "flynn"}, "no files"))
+    c = handle(ctx, "assign", assign_call({:user, "carla"}, "no files"))
     assignments = Assignments.list(ctx.db, %{state: "open", holder_key: "holder"})
     by_id = Map.new(assignments, &{&1.id, &1})
     assert map_size(by_id) == 3
@@ -7144,20 +7391,20 @@ defmodule Tightbeam.AssignmentsTest do
     item = create_work_item(ctx, "Assignment file projection")
 
     assignment =
-      assign_call({:user, "flynn"}, "project files", nil, item.id)
+      assign_call({:user, "carla"}, "project files", nil, item.id)
       |> put_in([:params, :files], paths)
       |> then(&handle(ctx, "assign", &1))
 
     %{assignments: assignments} =
-      handle(ctx, "assignments", query_call({:user, "flynn"}, "open", "holder"))
+      handle(ctx, "assignments", query_call({:user, "carla"}, "open", "holder"))
 
     readback = Enum.find(assignments, &(&1.id == assignment.id))
 
     trace =
       Tightbeam.WorkItems.__handle__(ctx.db, "work-item-trace", %{
         verb: "work-item-trace",
-        principal: {:user, "flynn"},
-        origin: "user:flynn",
+        principal: {:user, "carla"},
+        origin: "user:carla",
         session_key: nil,
         params: %{work_item_id: item.id}
       })
@@ -7171,7 +7418,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "verdict attests freeze provenance and project inert producer history columns", ctx do
     assignment =
-      assign_call({:user, "flynn"}, "verdict stamps")
+      assign_call({:user, "carla"}, "verdict stamps")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -7190,7 +7437,7 @@ defmodule Tightbeam.AssignmentsTest do
 
     user_verdict =
       handle(ctx, "attest", %{
-        attest_call({:user, "flynn"}, assignment.id, "verdict")
+        attest_call({:user, "carla"}, assignment.id, "verdict")
         | params: %{assignment_id: assignment.id, kind: "verdict", verdict_kind: "user-ruling"}
       })
 
@@ -7207,10 +7454,10 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "commissioned review authors enforce the full review-link predicate", ctx do
     third = session(ctx.db, "third-session", "other", %{harness: "codex", provider: "openai"})
-    producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "producer assignment"))
+    producer = handle(ctx, "assign", assign_call({:user, "carla"}, "producer assignment"))
 
     valid_review =
-      assign_call({:user, "flynn"}, "valid review")
+      assign_call({:user, "carla"}, "valid review")
       |> Map.put(:session_key, third.session_key)
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -7220,10 +7467,10 @@ defmodule Tightbeam.AssignmentsTest do
       |> put_in([:params, :verdict_kind], "reviewed-clean")
       |> then(&handle(ctx, "attest", &1))
 
-    wrong_producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "other producer"))
+    wrong_producer = handle(ctx, "assign", assign_call({:user, "carla"}, "other producer"))
 
     wrong_review =
-      assign_call({:user, "flynn"}, "wrong-link review")
+      assign_call({:user, "carla"}, "wrong-link review")
       |> Map.put(:session_key, third.session_key)
       |> put_in([:params, :reviews_assignment_id], wrong_producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -7246,7 +7493,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert %{code: "not_holder"} = handle(ctx, "attest", third_party)
 
     user =
-      attest_call({:user, "flynn"}, valid_review.id, "verdict")
+      attest_call({:user, "carla"}, valid_review.id, "verdict")
       |> put_in([:params, :verdict_kind], "user-verdict")
 
     assert %{code: "not_holder"} = handle(ctx, "attest", user)
@@ -7278,10 +7525,10 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "linked review verdicts require the holder before syntax validation", ctx do
-    producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "guard producer"))
+    producer = handle(ctx, "assign", assign_call({:user, "carla"}, "guard producer"))
 
     review =
-      assign_call({:user, "flynn"}, "guard review")
+      assign_call({:user, "carla"}, "guard review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -7300,8 +7547,8 @@ defmodule Tightbeam.AssignmentsTest do
     for {principal, verdict_kind} <- [
           {{:session, "holder"}, "reviewed-clean"},
           {{:session, "holder"}, "changes-requested"},
-          {{:user, "flynn"}, "reviewed-clean"},
-          {{:user, "flynn"}, "Bad"}
+          {{:user, "carla"}, "reviewed-clean"},
+          {{:user, "carla"}, "Bad"}
         ] do
       denied =
         attest_call(principal, review.id, "verdict")
@@ -7330,10 +7577,10 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "qualifying review verdict follows the latest independent round across terminal state",
        ctx do
-    producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "qualifying producer"))
+    producer = handle(ctx, "assign", assign_call({:user, "carla"}, "qualifying producer"))
 
     review =
-      assign_call({:user, "flynn"}, "qualifying review")
+      assign_call({:user, "carla"}, "qualifying review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -7373,7 +7620,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert Assignments.qualifying_review_verdict_kinds(ctx.db, producer.id, "holder") == []
 
     second_review =
-      assign_call({:user, "flynn"}, "second qualifying review")
+      assign_call({:user, "carla"}, "second qualifying review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -7405,7 +7652,7 @@ defmodule Tightbeam.AssignmentsTest do
            ]
 
     revoked_review =
-      assign_call({:user, "flynn"}, "revoked qualifying review")
+      assign_call({:user, "carla"}, "revoked qualifying review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -7415,14 +7662,14 @@ defmodule Tightbeam.AssignmentsTest do
       |> put_in([:params, :verdict_kind], "reviewed-clean")
       |> then(&handle(ctx, "attest", &1))
 
-    _ = handle(ctx, "revoke-assignment", revoke_call({:user, "flynn"}, revoked_review.id))
+    _ = handle(ctx, "revoke-assignment", revoke_call({:user, "carla"}, revoked_review.id))
 
     assert Assignments.qualifying_review_verdict_kinds(ctx.db, producer.id, "holder") == [
              "reviewed-clean"
            ]
 
     blocking_review =
-      assign_call({:user, "flynn"}, "blocking latest review")
+      assign_call({:user, "carla"}, "blocking latest review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -7437,7 +7684,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "qualifying review verdict uses creation order when review rounds share a timestamp",
        ctx do
-    producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "tied review producer"))
+    producer = handle(ctx, "assign", assign_call({:user, "carla"}, "tied review producer"))
 
     assert {:ok, _} =
              DB.query(
@@ -7447,9 +7694,9 @@ defmodule Tightbeam.AssignmentsTest do
                  (id, subject, holderKey, holderFallback, openedByUser, openedAt,
                   reviewsAssignmentId, holderHarness, holderProvider)
                VALUES
-                 ('zzzz_older_review', 'older review', 'other-session', 0, 'flynn', 42,
+                 ('zzzz_older_review', 'older review', 'other-session', 0, 'carla', 42,
                   ?1, 'claude', 'anthropic'),
-                 ('aaaa_newer_review', 'newer review', 'other-session', 0, 'flynn', 42,
+                 ('aaaa_newer_review', 'newer review', 'other-session', 0, 'carla', 42,
                   ?1, 'claude', 'anthropic')
                """,
                [producer.id]
@@ -7474,12 +7721,12 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "a later revoked verdictless review cannot displace holder-reviewed-clean", ctx do
     producer =
-      assign_call({:user, "flynn"}, "Surf Ace producer")
+      assign_call({:user, "carla"}, "Surf Ace producer")
       |> put_in([:params, :effect_kind], "policy")
       |> then(&handle(ctx, "assign", &1))
 
     clean_review =
-      assign_call({:user, "flynn"}, "independent clean review")
+      assign_call({:user, "carla"}, "independent clean review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -7497,7 +7744,7 @@ defmodule Tightbeam.AssignmentsTest do
       )
 
     verdictless_review =
-      assign_call({:user, "flynn"}, "later verdictless review")
+      assign_call({:user, "carla"}, "later verdictless review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -7506,7 +7753,7 @@ defmodule Tightbeam.AssignmentsTest do
       handle(
         ctx,
         "revoke-assignment",
-        revoke_call({:user, "flynn"}, verdictless_review.id)
+        revoke_call({:user, "carla"}, verdictless_review.id)
       )
 
     assert Assignments.qualifying_review_verdict_kinds(ctx.db, producer.id, "holder") == [
@@ -7521,16 +7768,16 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "the exact newest holder verdict row still controls review and independence", ctx do
-    producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "verdict ordering"))
+    producer = handle(ctx, "assign", assign_call({:user, "carla"}, "verdict ordering"))
 
     older =
-      assign_call({:user, "flynn"}, "older review")
+      assign_call({:user, "carla"}, "older review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
 
     newer =
-      assign_call({:user, "flynn"}, "newer self-held review")
+      assign_call({:user, "carla"}, "newer self-held review")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
 
@@ -7593,9 +7840,9 @@ defmodule Tightbeam.AssignmentsTest do
              handle(ctx, "attest", attest_call(nil, assignment.id, "progress"))
 
     user_progress =
-      handle(ctx, "attest", attest_call({:user, "flynn"}, assignment.id, "progress"))
+      handle(ctx, "attest", attest_call({:user, "carla"}, assignment.id, "progress"))
 
-    assert %{kind: "progress", bySession: nil, byUser: "flynn"} = user_progress.attest
+    assert %{kind: "progress", bySession: nil, byUser: "carla"} = user_progress.attest
 
     third_party_progress =
       handle(
@@ -7688,10 +7935,10 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "work lifecycle markers land in the actor transcript with exact event text", ctx do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     completed =
-      assign_call({:user, "flynn"}, "completed markers")
+      assign_call({:user, "carla"}, "completed markers")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -7712,7 +7959,7 @@ defmodule Tightbeam.AssignmentsTest do
     marker_count_before_user_verdict = length(marker_contents(ctx.db, "holder"))
 
     user_verdict_call =
-      attest_call({:user, "flynn"}, completed.id, "verdict")
+      attest_call({:user, "carla"}, completed.id, "verdict")
       |> put_in([:params, :verdict_kind], "user-ruling")
 
     user_verdict = handle(ctx, "attest", user_verdict_call)
@@ -7726,15 +7973,15 @@ defmodule Tightbeam.AssignmentsTest do
       |> put_in([:params, :note], completion_note)
       |> then(&handle(ctx, "attest", &1))
 
-    paused = handle(ctx, "assign", assign_call({:user, "flynn"}, "cannot-proceed markers"))
+    paused = handle(ctx, "assign", assign_call({:user, "carla"}, "cannot-proceed markers"))
 
     cannot_proceed =
       attest_call({:session, "holder"}, paused.id, "cannot-proceed")
       |> put_in([:params, :note], "needs input")
       |> then(&handle(ctx, "attest", &1))
 
-    revoked = handle(ctx, "assign", assign_call({:user, "flynn"}, "revoke markers"))
-    revocation = handle(ctx, "revoke-assignment", revoke_call({:user, "flynn"}, revoked.id))
+    revoked = handle(ctx, "assign", assign_call({:user, "carla"}, "revoke markers"))
+    revocation = handle(ctx, "revoke-assignment", revoke_call({:user, "carla"}, revoked.id))
 
     assert marker_contents(ctx.db, "holder") == [
              "[assignment opened: #{completed.id}]",
@@ -7750,7 +7997,7 @@ defmodule Tightbeam.AssignmentsTest do
 
     assert progress.attest.kind == "progress"
     assert verdict.attest.verdictKind == "reviewed-clean"
-    assert user_verdict.attest.byUser == "flynn"
+    assert user_verdict.attest.byUser == "carla"
     assert completion.assignment.outcome == "completed"
     assert completion.assignment.closingAttestId == completion.attest.id
     assert cannot_proceed.assignment.state == "open"
@@ -7763,7 +8010,7 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "a marker insert failure does not fail the underlying attest", ctx do
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "marker failure"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "marker failure"))
     :ok = DB.execute(ctx.db, "DROP TABLE messages")
 
     result = handle(ctx, "attest", attest_call({:session, "holder"}, assignment.id, "progress"))
@@ -7776,9 +8023,9 @@ defmodule Tightbeam.AssignmentsTest do
   test "revoke permits typed principals, denies process and missing principals, and creates no attest",
        ctx do
     for {principal, opener} <- [
-          {{:user, "admin"}, {:user, "flynn"}},
-          {{:user, "flynn"}, {:user, "flynn"}},
-          {{:user, "other"}, {:user, "flynn"}},
+          {{:user, "admin"}, {:user, "carla"}},
+          {{:user, "carla"}, {:user, "carla"}},
+          {{:user, "other"}, {:user, "carla"}},
           {{:session, "holder"}, {:session, "holder"}}
         ] do
       assignment = handle(ctx, "assign", assign_call(opener, inspect(principal)))
@@ -7787,7 +8034,7 @@ defmodule Tightbeam.AssignmentsTest do
       assert revoked.closingAttestId == nil
     end
 
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "deny"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "deny"))
 
     assert %{outcome: "revoked", closedByUser: nil, closedBySession: nil} =
              handle(ctx, "revoke-assignment", revoke_call({:process, "x"}, assignment.id))
@@ -7800,11 +8047,11 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "query filters, deterministic ordering, role-resolved holder input, and open_count", ctx do
     a =
-      assign_call({:user, "flynn"}, "a")
+      assign_call({:user, "carla"}, "a")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
-    b = handle(ctx, "assign", assign_call({:user, "flynn"}, "b"))
+    b = handle(ctx, "assign", assign_call({:user, "carla"}, "b"))
     _ = handle(ctx, "attest", attest_call({:session, "holder"}, a.id, "completion"))
     {:ok, _} = DB.query(ctx.db, "UPDATE assignments SET openedAt = 99")
 
@@ -7817,10 +8064,10 @@ defmodule Tightbeam.AssignmentsTest do
              [b.id]
 
     assert %{assignments: [_]} =
-             handle(ctx, "assignments", query_call({:user, "flynn"}, "open", "holder"))
+             handle(ctx, "assignments", query_call({:user, "carla"}, "open", "holder"))
 
     assert %{code: "invalid_state_filter"} =
-             handle(ctx, "assignments", query_call({:user, "flynn"}, "bad", nil))
+             handle(ctx, "assignments", query_call({:user, "carla"}, "bad", nil))
 
     assert %{code: "invalid_state_filter"} =
              handle(ctx, "assignments", query_call({:process, "x"}, "bad", nil))
@@ -7873,7 +8120,7 @@ defmodule Tightbeam.AssignmentsTest do
     verdict_assignment = dispatch!(ctx, assign_call({:session, "holder"}, "verdict event"))
 
     verdict_call =
-      attest_call({:user, "flynn"}, verdict_assignment.id, "verdict")
+      attest_call({:user, "carla"}, verdict_assignment.id, "verdict")
       |> put_in([:params, :verdict_kind], "tests-passed")
 
     assert {:ok, %{attest: verdict}} = Dispatch.dispatch(ctx.db, ctx.handlers, verdict_call)
@@ -7926,10 +8173,10 @@ defmodule Tightbeam.AssignmentsTest do
     ]
 
     reviewed_producer = fn subject ->
-      producer = handle(ctx, "assign", assign_call({:user, "flynn"}, subject))
+      producer = handle(ctx, "assign", assign_call({:user, "carla"}, subject))
 
       review =
-        assign_call({:user, "flynn"}, "evidence review")
+        assign_call({:user, "carla"}, "evidence review")
         |> Map.put(:session_key, "other-session")
         |> put_in([:params, :reviews_assignment_id], producer.id)
         |> then(&handle(ctx, "assign", &1))
@@ -8018,7 +8265,7 @@ defmodule Tightbeam.AssignmentsTest do
     refute Map.has_key?(covered.attest, :fyi)
     refute_received :completion_commit_ref_lookup
 
-    unreviewed = handle(ctx, "assign", assign_call({:user, "flynn"}, "unreviewed producer"))
+    unreviewed = handle(ctx, "assign", assign_call({:user, "carla"}, "unreviewed producer"))
 
     assert %{attest: %{verdictKind: "verified"}} =
              attest_call({:session, "holder"}, unreviewed.id, "verdict")
@@ -8066,7 +8313,7 @@ defmodule Tightbeam.AssignmentsTest do
     on_exit(fn -> File.rm_rf!(rules_base) end)
 
     qualified_coder =
-      session(ctx.db, "qualified-coder", "flynn", %{archetype: "agentic-engineering.coder"})
+      session(ctx.db, "qualified-coder", "carla", %{archetype: "agentic-engineering.coder"})
 
     work_item = create_work_item(ctx, "unlinked review completion")
     other_work_item = create_work_item(ctx, "unrelated review work")
@@ -8075,13 +8322,13 @@ defmodule Tightbeam.AssignmentsTest do
     review_refs = [%{"repo" => "testhost:/tmp/reviewer", "commit" => commit}]
 
     producer =
-      assign_call({:user, "flynn"}, "producer", nil, work_item.id)
+      assign_call({:user, "carla"}, "producer", nil, work_item.id)
       |> Map.put(:session_key, qualified_coder.session_key)
       |> put_in([:params, :effect_kind], "code")
       |> then(&handle(ctx, "assign", &1))
 
     unrelated_review =
-      assign_call({:user, "flynn"}, "unrelated review", nil, other_work_item.id)
+      assign_call({:user, "carla"}, "unrelated review", nil, other_work_item.id)
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :effect_kind], "review")
       |> then(&handle(ctx, "assign", &1))
@@ -8114,7 +8361,7 @@ defmodule Tightbeam.AssignmentsTest do
              )
 
     review =
-      assign_call({:user, "flynn"}, "same-item review", nil, work_item.id)
+      assign_call({:user, "carla"}, "same-item review", nil, work_item.id)
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :effect_kind], "review")
       |> then(&handle(ctx, "assign", &1))
@@ -8188,7 +8435,7 @@ defmodule Tightbeam.AssignmentsTest do
     other_review_refs = [%{"repo" => "testhost:/tmp/unlinked-review", "commit" => commit_b}]
 
     producer =
-      assign_call({:user, "flynn"}, "linked producer", nil, work_item.id)
+      assign_call({:user, "carla"}, "linked producer", nil, work_item.id)
       |> put_in([:params, :effect_kind], "code")
       |> then(&handle(ctx, "assign", &1))
 
@@ -8199,7 +8446,7 @@ defmodule Tightbeam.AssignmentsTest do
              |> then(&handle(ctx, "attest", &1))
 
     linked_clean =
-      assign_call({:user, "flynn"}, "linked clean review", nil, work_item.id)
+      assign_call({:user, "carla"}, "linked clean review", nil, work_item.id)
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :effect_kind], "review")
       |> put_in([:params, :reviews_assignment_id], producer.id)
@@ -8214,7 +8461,7 @@ defmodule Tightbeam.AssignmentsTest do
              |> then(&handle(ctx, "attest", &1))
 
     unlinked_changes =
-      assign_call({:user, "flynn"}, "later unlinked changes request", nil, work_item.id)
+      assign_call({:user, "carla"}, "later unlinked changes request", nil, work_item.id)
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :effect_kind], "review")
       |> then(&handle(ctx, "assign", &1))
@@ -8239,7 +8486,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert :ok = Rules.evaluate(ctx.db, completion_call)
 
     unlinked_other_clean =
-      assign_call({:user, "flynn"}, "later unlinked clean review", nil, work_item.id)
+      assign_call({:user, "carla"}, "later unlinked clean review", nil, work_item.id)
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :effect_kind], "review")
       |> then(&handle(ctx, "assign", &1))
@@ -8291,10 +8538,10 @@ defmodule Tightbeam.AssignmentsTest do
       %{"repo" => "testhost:/tmp/extra-review-checkout", "commit" => String.duplicate("c", 40)}
     ]
 
-    producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "uncovered producer"))
+    producer = handle(ctx, "assign", assign_call({:user, "carla"}, "uncovered producer"))
 
     review =
-      assign_call({:user, "flynn"}, "uncovering review")
+      assign_call({:user, "carla"}, "uncovering review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -8342,17 +8589,17 @@ defmodule Tightbeam.AssignmentsTest do
       %{"repo" => "testhost:/tmp/user-evidence", "commit" => String.duplicate("a", 40)}
     ]
 
-    producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "user-completed producer"))
+    producer = handle(ctx, "assign", assign_call({:user, "carla"}, "user-completed producer"))
 
     # A user's verification is recorded under the user; it is not the holder's.
-    assert %{attest: %{verdictKind: "verified", byUser: "flynn", bySession: nil}} =
-             attest_call({:user, "flynn"}, producer.id, "verdict")
+    assert %{attest: %{verdictKind: "verified", byUser: "carla", bySession: nil}} =
+             attest_call({:user, "carla"}, producer.id, "verdict")
              |> put_in([:params, :verdict_kind], "verified")
              |> put_in([:params, :commit_refs], refs)
              |> then(&handle(ctx, "attest", &1))
 
     review =
-      assign_call({:user, "flynn"}, "user-completed review")
+      assign_call({:user, "carla"}, "user-completed review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -8370,19 +8617,19 @@ defmodule Tightbeam.AssignmentsTest do
              |> then(&handle(ctx, "attest", &1))
 
     completion =
-      attest_call({:user, "flynn"}, producer.id, "completion")
+      attest_call({:user, "carla"}, producer.id, "completion")
       |> put_in([:params, :commit_refs], refs)
 
-    assert %{attest: %{kind: "completion", byUser: "flynn", bySession: nil}, assignment: closed} =
+    assert %{attest: %{kind: "completion", byUser: "carla", bySession: nil}, assignment: closed} =
              handle(ctx, "attest", completion)
 
-    assert %{state: "closed", outcome: "completed", closedByUser: "flynn", closedBySession: nil} =
+    assert %{state: "closed", outcome: "completed", closedByUser: "carla", closedBySession: nil} =
              closed
   end
 
   test "automation completes an assignment and the closed row can be reopened", ctx do
     assignment =
-      assign_call({:user, "flynn"}, "automation-completed")
+      assign_call({:user, "carla"}, "automation-completed")
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -8401,17 +8648,17 @@ defmodule Tightbeam.AssignmentsTest do
              handle(
                ctx,
                "reopen-assignment",
-               reopen_call({:user, "flynn"}, assignment.id, "more to do")
+               reopen_call({:user, "carla"}, assignment.id, "more to do")
              )
   end
 
   test "review attest accepts the canonical remote and ref commit shape", ctx do
     producer =
-      assign_call({:user, "flynn"}, "canonical commit evidence")
+      assign_call({:user, "carla"}, "canonical commit evidence")
       |> then(&handle(ctx, "assign", &1))
 
     review =
-      assign_call({:user, "flynn"}, "canonical commit review")
+      assign_call({:user, "carla"}, "canonical commit review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -8447,10 +8694,10 @@ defmodule Tightbeam.AssignmentsTest do
       %{"repo" => "testhost:/tmp/reviewer-result", "commit" => String.duplicate("b", 40)}
     ]
 
-    producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "retraction producer"))
+    producer = handle(ctx, "assign", assign_call({:user, "carla"}, "retraction producer"))
 
     review =
-      assign_call({:user, "flynn"}, "retraction review")
+      assign_call({:user, "carla"}, "retraction review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -8513,10 +8760,10 @@ defmodule Tightbeam.AssignmentsTest do
     producer_refs = [%{"repo" => "testhost:/tmp/producer-checkout", "commit" => commit}]
     review_refs = [%{"repo" => "testhost:/tmp/reviewer-checkout", "commit" => commit}]
 
-    producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "same-commit producer"))
+    producer = handle(ctx, "assign", assign_call({:user, "carla"}, "same-commit producer"))
 
     review =
-      assign_call({:user, "flynn"}, "same-commit review")
+      assign_call({:user, "carla"}, "same-commit review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -8631,12 +8878,12 @@ defmodule Tightbeam.AssignmentsTest do
       work_item = create_work_item(ctx, "verified review correction completion #{verified?}")
 
       producer =
-        assign_call({:user, "flynn"}, "producer", nil, work_item.id)
+        assign_call({:user, "carla"}, "producer", nil, work_item.id)
         |> put_in([:params, :effect_kind], "code")
         |> then(&handle(ctx, "assign", &1))
 
       review =
-        assign_call({:user, "flynn"}, "review", nil, work_item.id)
+        assign_call({:user, "carla"}, "review", nil, work_item.id)
         |> Map.put(:session_key, "other-session")
         |> put_in([:params, :effect_kind], "review")
         |> put_in([:params, :reviews_assignment_id], producer.id)
@@ -8759,12 +9006,12 @@ defmodule Tightbeam.AssignmentsTest do
     producer_refs = [%{"repo" => "testhost:/tmp/producer", "commit" => commit}]
 
     producer =
-      assign_call({:user, "flynn"}, "producer", nil, work_item.id)
+      assign_call({:user, "carla"}, "producer", nil, work_item.id)
       |> put_in([:params, :effect_kind], "code")
       |> then(&handle(ctx, "assign", &1))
 
     review =
-      assign_call({:user, "flynn"}, "review", nil, work_item.id)
+      assign_call({:user, "carla"}, "review", nil, work_item.id)
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :effect_kind], "review")
       |> put_in([:params, :reviews_assignment_id], producer.id)
@@ -8892,10 +9139,10 @@ defmodule Tightbeam.AssignmentsTest do
 
     review_refs = [%{"repo" => "testhost:/tmp/reviewer-checkout", "commit" => review_commit}]
 
-    producer = handle(ctx, "assign", assign_call({:user, "flynn"}, "different-commit producer"))
+    producer = handle(ctx, "assign", assign_call({:user, "carla"}, "different-commit producer"))
 
     review =
-      assign_call({:user, "flynn"}, "different-commit review")
+      assign_call({:user, "carla"}, "different-commit review")
       |> Map.put(:session_key, "other-session")
       |> put_in([:params, :reviews_assignment_id], producer.id)
       |> then(&handle(ctx, "assign", &1))
@@ -8934,7 +9181,7 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   test "attests returns every kind in timestamp and id order", ctx do
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "all attests"))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "all attests"))
 
     {:ok, _} =
       DB.query(
@@ -8946,7 +9193,7 @@ defmodule Tightbeam.AssignmentsTest do
           ('att_progress', ?1, 'progress', NULL, NULL, 'holder', NULL, 30),
           ('att_completion', ?1, 'completion', NULL, NULL, 'holder', NULL, 20),
           ('att_surrender', ?1, 'surrender', NULL, NULL, 'holder', NULL, 20),
-          ('att_verdict', ?1, 'verdict', 'reviewed-clean', NULL, NULL, 'flynn', 10)
+          ('att_verdict', ?1, 'verdict', 'reviewed-clean', NULL, NULL, 'carla', 10)
         """,
         [assignment.id]
       )
@@ -8955,7 +9202,7 @@ defmodule Tightbeam.AssignmentsTest do
              handle(
                ctx,
                "attests",
-               call("attests", {:user, "flynn"}, nil, %{assignment_id: assignment.id})
+               call("attests", {:user, "carla"}, nil, %{assignment_id: assignment.id})
              )
 
     assert Enum.map(attests, &{&1.kind, &1.ts, &1.id}) == [
@@ -8968,7 +9215,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "attest records without probing and check-attest checks only its files", ctx do
     item = create_work_item(ctx, "file check")
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "files", nil, item.id))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "files", nil, item.id))
 
     for {id, producer, origin, state, home} <- [
           {"art_attached", nil, "lab1:/files/attached", "in-workspace", nil},
@@ -9021,7 +9268,7 @@ defmodule Tightbeam.AssignmentsTest do
         """
         INSERT INTO attests
           (id, assignmentId, kind, verdictKind, byUser, artifactId, contentSha256, ts)
-        VALUES ('att_with_artifact', ?1, 'verdict', 'user-ruling', 'flynn',
+        VALUES ('att_with_artifact', ?1, 'verdict', 'user-ruling', 'carla',
                 'art_attached', ?2, 2)
         """,
         [assignment.id, String.duplicate("a", 64)]
@@ -9054,7 +9301,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "a blocked requested file check does not block another attest", ctx do
     item = create_work_item(ctx, "blocked check")
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "files", nil, item.id))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "files", nil, item.id))
     seed_file_artifact(ctx.db, item.id, "art_blocked", assignment.id, "lab1:/files/blocked")
     first = handle(ctx, "attest", attest_call({:session, "holder"}, assignment.id, "progress"))
     parent = self()
@@ -9098,7 +9345,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "check-attest reports real local file presence and disappearance", ctx do
     item = create_work_item(ctx, "local file")
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "files", nil, item.id))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "files", nil, item.id))
     path = Path.join(Application.fetch_env!(:tightbeam, :base_dir), "checked-file")
     File.mkdir_p!(Path.dirname(path))
     File.write!(path, "recorded bytes")
@@ -9128,7 +9375,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "filing an attest or artifact that cites paths never checks them", ctx do
     item = create_work_item(ctx, "paths in filing")
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "files", nil, item.id))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "files", nil, item.id))
 
     register_hosts(ctx.db, %{
       "lab2" => %{ssh: "unreachable.invalid", base_dir: "/b", cli_bin: nil}
@@ -9182,7 +9429,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "check-attest also checks absolute paths written in the attest note", ctx do
     item = create_work_item(ctx, "note paths")
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "notes", nil, item.id))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "notes", nil, item.id))
     parent = self()
 
     handlers =
@@ -9229,7 +9476,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "check-attest checks a host-qualified note path on that host", ctx do
     item = create_work_item(ctx, "host note paths")
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "notes", nil, item.id))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "notes", nil, item.id))
     seed_file_artifact(ctx.db, item.id, "art_present", assignment.id, "lab1:/files/present")
 
     register_hosts(ctx.db, %{
@@ -9275,7 +9522,7 @@ defmodule Tightbeam.AssignmentsTest do
 
   test "check-attest checks real note paths on the filer's host", ctx do
     item = create_work_item(ctx, "real note paths")
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "notes", nil, item.id))
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "notes", nil, item.id))
     dir = Path.join(Application.fetch_env!(:tightbeam, :base_dir), "note-paths")
     File.mkdir_p!(dir)
     present = Path.join(dir, "log.txt")
@@ -9334,8 +9581,8 @@ defmodule Tightbeam.AssignmentsTest do
     wrong_scope = file_fact.(release_kind, "different-scope", release_principal)
     wrong_origin = file_fact.(release_kind, release_scope, "agent:other-session")
 
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
-    assignment = handle(ctx, "assign", assign_call({:user, "flynn"}, "inspect release condition"))
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "inspect release condition"))
 
     blocked =
       attest_call({:session, "holder"}, assignment.id, "cannot-proceed")
@@ -9390,7 +9637,7 @@ defmodule Tightbeam.AssignmentsTest do
 
     before_reads = snapshot.()
 
-    for principal <- [{:session, "holder"}, {:user, "flynn"}] do
+    for principal <- [{:session, "holder"}, {:user, "carla"}] do
       read =
         assignment_get_call(principal, assignment.id)
         |> put_in([:params, :fact_id], matching_before_request.fact_id)
@@ -9474,7 +9721,7 @@ defmodule Tightbeam.AssignmentsTest do
     before_settled_reads = snapshot.()
 
     settled =
-      assignment_get_call({:user, "flynn"}, assignment.id)
+      assignment_get_call({:user, "carla"}, assignment.id)
       |> put_in([:params, :fact_id], settlement_fact.fact_id)
       |> then(&handle(ctx, "assignment-get", &1))
 
@@ -9533,7 +9780,7 @@ defmodule Tightbeam.AssignmentsTest do
     handle(
       ctx,
       "work-item-create",
-      work_item_call("work-item-create", {:user, "flynn"}, %{title: title})
+      work_item_call("work-item-create", {:user, "carla"}, %{title: title})
     )
   end
 
@@ -9545,7 +9792,7 @@ defmodule Tightbeam.AssignmentsTest do
                ctx.db,
                """
                INSERT INTO work_items (id, title, ownerUserId, state, createdByUser, createdAt)
-               VALUES (?1, ?2, 'flynn', 'open', 'flynn', ?3)
+               VALUES (?1, ?2, 'carla', 'open', 'carla', ?3)
                """,
                [id, title, System.system_time(:millisecond)]
              )
@@ -9583,7 +9830,7 @@ defmodule Tightbeam.AssignmentsTest do
     handle(
       ctx,
       "work-item-update",
-      work_item_call("work-item-update", {:user, "flynn"}, %{
+      work_item_call("work-item-update", {:user, "carla"}, %{
         work_item_id: work_item_id,
         delivery_owner_session_key: session_key
       })
@@ -9657,10 +9904,10 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   defp stranded_completed_assignment(ctx, subject) do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     assignment =
-      assign_call({:user, "flynn"}, subject)
+      assign_call({:user, "carla"}, subject)
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -9698,10 +9945,10 @@ defmodule Tightbeam.AssignmentsTest do
   end
 
   defp stranded_revoked_assignment(ctx, subject) do
-    session(ctx.db, Org.personal_session_key("flynn"), "flynn")
+    session(ctx.db, Org.personal_session_key("carla"), "carla")
 
     assignment =
-      assign_call({:user, "flynn"}, subject)
+      assign_call({:user, "carla"}, subject)
       |> put_in([:params, :effect_kind], "coordination")
       |> then(&handle(ctx, "assign", &1))
 
@@ -9720,7 +9967,7 @@ defmodule Tightbeam.AssignmentsTest do
                  """
                  INSERT INTO assignment_revocations
                    (id,assignmentId,revokedAt,revokedByUser,reason)
-                 VALUES (?1,?2,?3,'flynn','historical revocation')
+                 VALUES (?1,?2,?3,'carla','historical revocation')
                  """,
                  [revocation_id, assignment.id, closed_at]
                )
@@ -9738,7 +9985,7 @@ defmodule Tightbeam.AssignmentsTest do
                  txn,
                  """
                  UPDATE assignments
-                 SET state='closed',outcome='revoked',closedAt=?2,closedByUser='flynn'
+                 SET state='closed',outcome='revoked',closedAt=?2,closedByUser='carla'
                  WHERE id=?1 AND state='open'
                  """,
                  [assignment.id, closed_at]
@@ -9849,7 +10096,7 @@ defmodule Tightbeam.AssignmentsTest do
              handle(
                ctx,
                "attests",
-               call("attests", {:user, "flynn"}, nil, %{assignment_id: assignment_id})
+               call("attests", {:user, "carla"}, nil, %{assignment_id: assignment_id})
              )
 
     assert [attest] = Enum.filter(attests, &(&1.id == attest_id))

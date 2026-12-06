@@ -1,7 +1,19 @@
 defmodule Tightbeam.NoticeAuthority do
   @moduledoc false
-  alias Tightbeam.{DB, NoticeSubmission}
+  require Logger
+  alias Tightbeam.{DB, NoticeSubmission, WakeTriggers}
   alias Tightbeam.DB.Txn
+
+  @trigger_proof Enum.map_join(
+                   ~w(originatingTurnSeq conditionKind conditionScope conditionAfterId waitMode
+                      predicate resolverKind resolverId resolverHolder resolverAddressee
+                      recognitionEvidence),
+                   " AND ",
+                   fn column ->
+                     "#{WakeTriggers.field_sql("next", "next_trigger", column)} IS " <>
+                       WakeTriggers.field_sql("old", "old_trigger", column)
+                   end
+                 )
 
   # Discovery only, never authority: callers use this to find a domain row
   # before resolve! qualifies every edge. Ordinary retries need no delegation
@@ -102,7 +114,15 @@ defmodule Tightbeam.NoticeAuthority do
                    true <- NoticeSubmission.valid_evidence?(evidence) do
                 seq
               else
-                _ -> refuse!(:unproven_prewrite_delegation)
+                {:error, reason} ->
+                  Logger.warning(
+                    "persisted notice proof decode failed: #{proof_decode_kind(reason)}"
+                  )
+
+                  refuse!(:unproven_prewrite_delegation)
+
+                _ ->
+                  refuse!(:unproven_prewrite_delegation)
               end
 
             _ ->
@@ -116,27 +136,24 @@ defmodule Tightbeam.NoticeAuthority do
                  db,
                  """
                  SELECT 1 FROM wakes old JOIN wakes next ON next.wakeId=?2
+                 LEFT JOIN wake_triggers old_trigger ON old_trigger.wakeId=old.wakeId
+                 LEFT JOIN wake_triggers next_trigger ON next_trigger.wakeId=next.wakeId
                  WHERE old.wakeId=?1 AND old.state='fired' AND old.consumer='prompt' AND old.digest=0
                    AND next.consumer=old.consumer AND next.digest=old.digest
                    AND next.sessionKey IS old.sessionKey AND next.targetRole IS old.targetRole
                    AND next.origin IS old.origin AND next.assignmentId IS old.assignmentId
                    AND next.work_item_id IS old.work_item_id AND next.targetGate IS old.targetGate
                    AND next.deliveryRule IS old.deliveryRule AND next.summon IS old.summon
-                   AND next.rumination IS old.rumination AND next.originatingTurnSeq IS old.originatingTurnSeq
+                   AND next.rumination IS old.rumination
                    AND next.ownerUserId IS old.ownerUserId AND next.creatorSessionKey IS old.creatorSessionKey
                    AND next.reresolve IS old.reresolve AND next.reresolveSeed IS old.reresolveSeed
                    AND next.reresolveRung IS old.reresolveRung AND next.obligationRef IS old.obligationRef
-                   AND next.conditionKind IS old.conditionKind AND next.conditionScope IS old.conditionScope
-                   AND next.conditionAfterId IS old.conditionAfterId
-                   AND next.waitMode IS old.waitMode AND next.predicate IS old.predicate
-                   AND next.resolverKind IS old.resolverKind AND next.resolverId IS old.resolverId
-                   AND next.resolverHolder IS old.resolverHolder AND next.resolverAddressee IS old.resolverAddressee
+                   AND #{@trigger_proof}
                    AND next.necessity IS old.necessity AND next.verificationAssignmentId IS old.verificationAssignmentId
                    AND next.verificationHolderKey IS old.verificationHolderKey
                    AND next.verificationAttestId IS old.verificationAttestId
                    AND next.verificationNoticeWakeId IS old.verificationNoticeWakeId
                    AND next.selectedPolicyName IS old.selectedPolicyName
-                   AND next.recognitionEvidence IS old.recognitionEvidence
                    AND next.sourceVisibilityScope IS old.sourceVisibilityScope
                    AND next.sourceAddress IS old.sourceAddress
                  """,
@@ -238,6 +255,11 @@ defmodule Tightbeam.NoticeAuthority do
     {:ok, rows} = DB.query(db, sql, args)
     rows
   end
+
+  defp proof_decode_kind({:invalid_byte, _, _}), do: "invalid byte"
+  defp proof_decode_kind({:unexpected_end, _}), do: "unexpected end"
+  defp proof_decode_kind({:unexpected_sequence, _, _}), do: "unexpected sequence"
+  defp proof_decode_kind(_reason), do: "invalid JSON"
 
   defp refuse!(reason),
     do:

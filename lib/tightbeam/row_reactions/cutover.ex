@@ -1,7 +1,7 @@
 defmodule Tightbeam.RowReactions.Cutover do
   @moduledoc false
   require Logger
-  alias Tightbeam.{RowReactions, Wakes}
+  alias Tightbeam.{ErrorDiagnostic, RowReactions, Wakes}
   alias Tightbeam.DB.Txn
   alias Tightbeam.RowReactions.{Snapshot, Store}
   @source "terminal-notices/v1"
@@ -220,7 +220,7 @@ defmodule Tightbeam.RowReactions.Cutover do
             SELECT w.wakeId FROM wakes AS w
             WHERE w.rowid<=?1 AND #{@pending_legacy_wake}
               AND w.consumer='prompt' AND w.assignmentId IS NOT NULL
-              AND w.prompt LIKE 'Attest % was filed on assignment %.'
+              AND #{Tightbeam.WakeMessages.prompt_sql("w")} LIKE 'Attest % was filed on assignment %.'
             ORDER BY w.rowid
             """,
             [watermark]
@@ -595,7 +595,7 @@ defmodule Tightbeam.RowReactions.Cutover do
     error ->
       Logger.warning(
         "OPERATOR NOTICE: terminal-notice cutover recorded at wake rowid #{watermark}; " <>
-          "the pending-action report failed (#{Exception.message(error)})"
+          "the pending-action report failed (#{ErrorDiagnostic.safe_log_summary(error)})"
       )
   end
 end

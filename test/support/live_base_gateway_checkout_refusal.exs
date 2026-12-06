@@ -52,8 +52,8 @@ defmodule GuardCheckoutRefusal do
       Org.create(db, %{
         session_key: "k1",
         display_name: "Main",
-        owner_user_id: "flynn",
-        origin: "user:flynn",
+        owner_user_id: "carla",
+        origin: "user:carla",
         archetype: "default",
         host: "testhost",
         harness: harness,
@@ -169,7 +169,7 @@ defmodule GuardCheckoutRefusal do
           {:ok, _ref, nil} =
             ConnRegistry.register(exact_registry, %{
               pid: self(),
-              user_id: "flynn",
+              user_id: "carla",
               device_id: device,
               is_admin: false,
               subscriptions: MapSet.new(["chat"])
@@ -204,8 +204,8 @@ defmodule GuardCheckoutRefusal do
     Org.create(db, %{
       session_key: opener,
       display_name: "Opener",
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "codex",
@@ -238,7 +238,7 @@ defmodule GuardCheckoutRefusal do
       end
 
       assert :appended =
-               Gateway.deliver_prompt("k1", "user:flynn", "test #{timing}",
+               Gateway.deliver_prompt("k1", "user:carla", "test #{timing}",
                  db: db,
                  lane_manager: doorbell,
                  assignment_id: assignment
@@ -313,7 +313,7 @@ defmodule GuardCheckoutRefusal do
     end
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "check available route",
+             Gateway.deliver_prompt("k1", "user:carla", "check available route",
                db: db,
                lane_manager: doorbell
              )
@@ -331,7 +331,7 @@ defmodule GuardCheckoutRefusal do
     }
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "cursor refusal",
+             Gateway.deliver_prompt("k1", "user:carla", "cursor refusal",
                db: db,
                conn_registry: exact_registry,
                lane_manager: lane,
@@ -369,7 +369,7 @@ defmodule GuardCheckoutRefusal do
     degrade_host_catalog("testhost", "claude", {:needs_onboarding, :missing})
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "hi",
+             Gateway.deliver_prompt("k1", "user:carla", "hi",
                db: db,
                conn_registry: exact_registry,
                lane_manager: lane,
@@ -435,7 +435,7 @@ defmodule GuardCheckoutRefusal do
     assert {_entries, :fresh} = ModelCatalog.get("testhost", "claude", ModelCatalog)
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "hi",
+             Gateway.deliver_prompt("k1", "user:carla", "hi",
                db: db,
                conn_registry: exact_registry,
                lane_manager: lane,
@@ -458,7 +458,7 @@ defmodule GuardCheckoutRefusal do
     assert {_entries, :fresh} = ModelCatalog.get("testhost", "claude", ModelCatalog)
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "hi",
+             Gateway.deliver_prompt("k1", "user:carla", "hi",
                db: db,
                conn_registry: exact_registry,
                lane_manager: lane,
@@ -520,7 +520,7 @@ defmodule GuardCheckoutRefusal do
     )
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "hi",
+             Gateway.deliver_prompt("k1", "user:carla", "hi",
                db: db,
                conn_registry: exact_registry,
                lane_manager: lane,
@@ -543,7 +543,7 @@ defmodule GuardCheckoutRefusal do
     degrade_host_catalog("testhost", "pi", {:needs_onboarding, :missing})
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "user:flynn", "hi",
+             Gateway.deliver_prompt("k1", "user:carla", "hi",
                db: db,
                conn_registry: exact_registry,
                lane_manager: lane,

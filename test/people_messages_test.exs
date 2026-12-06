@@ -1,7 +1,7 @@
 defmodule Tightbeam.PeopleMessagesTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, Devices, Escalation, Model, Org, PeopleMessages, PeopleReadiness}
+  alias Tightbeam.{DB, Devices, Escalation, Model, Org, PeopleMessages, PeopleReadiness, Wakes}
 
   @sender "agent:people:sender"
   @relay "agent:people:relay"
@@ -281,65 +281,118 @@ defmodule Tightbeam.PeopleMessagesTest do
     assert %{"answer_disposition" => "advice", "revision" => 1} = JSON.decode!(old)
   end
 
-  test "decision advice leaves the request open until its named decider answers", %{db: db} do
-    request =
-      Escalation.operator_ask(db, %{
-        verb: "operator-ask",
-        origin: "agent:people",
-        principal: {:session, @sender},
-        transport_session_key: @sender,
-        params: %{question: "Proceed?", project: "Fixture", work_item_id: @work}
-      })
+  for layout <- [:inline, :compact] do
+    @tag with_parent: true, ruling_layout: layout
+    test "named decider reuses the #{layout} ruling wake and hands its context to the successor",
+         %{
+           db: db,
+           ruling_layout: layout
+         } do
+      if layout == :compact do
+        :ok =
+          DB.execute(db, """
+          CREATE TRIGGER compact_ruling_fixture AFTER INSERT ON wakes
+          WHEN NEW.conditionKind='escalation-ruled'
+          BEGIN
+            INSERT INTO wake_triggers(wakeId,dueAt,conditionKind,conditionScope,conditionAfterId)
+            VALUES (NEW.wakeId,NEW.dueAt,NEW.conditionKind,NEW.conditionScope,NEW.conditionAfterId);
+            UPDATE wakes SET dueAt=253402300799000,conditionKind=NULL,conditionScope=NULL,conditionAfterId=NULL
+            WHERE wakeId=NEW.wakeId;
+          END;
+          """)
+      end
 
-    id =
-      send_request(db, %{
-        "answer_rule" => %{"kind" => "named", "address" => "user:" <> @owner},
-        "decision_request_id" => request.id,
-        "choices" => [%{"id" => "yes", "label" => "accept"}]
-      })
+      request =
+        Escalation.operator_ask(db, %{
+          verb: "operator-ask",
+          origin: "agent:people",
+          principal: {:session, @sender},
+          transport_session_key: @sender,
+          params: %{question: "Proceed?", project: "Fixture", work_item_id: @work}
+        })
 
-    bind_remote(db, id)
+      id =
+        send_request(db, %{
+          "answer_rule" => %{"kind" => "named", "address" => "user:" <> @owner},
+          "decision_request_id" => request.id,
+          "choices" => [%{"id" => "yes", "label" => "accept"}]
+        })
 
-    advice = event("answer", "advice", %{"answer" => "yes"})
-    assert %{accepted: true} = call(db, @relay, "event", advice)
+      bind_remote(db, id)
 
-    assert {:ok, [["open"]]} =
-             DB.query(db, "SELECT status FROM decision_requests WHERE id=?1", [request.id])
+      advice = event("answer", "advice", %{"answer" => "yes"})
+      assert %{accepted: true} = call(db, @relay, "event", advice)
 
-    answer = event("answer", "ruling", %{"answer" => "yes"})
-    answer = put_in(answer, ["speaker", "address"], "user:" <> @owner)
-    assert %{accepted: true} = call(db, @relay, "event", answer)
-    assert %{accepted: true, duplicate: true} = call(db, @relay, "event", answer)
+      assert {:ok, [["open"]]} =
+               DB.query(db, "SELECT status FROM decision_requests WHERE id=?1", [request.id])
 
-    assert {:ok, [[ruling_wake]]} =
-             DB.query(
-               db,
-               "SELECT wakeId FROM people_events WHERE kind='answer' AND event='ruling'"
-             )
+      answer = event("answer", "ruling", %{"answer" => "yes"})
+      answer = put_in(answer, ["speaker", "address"], "user:" <> @owner)
+      assert %{accepted: true} = call(db, @relay, "event", answer)
+      assert %{accepted: true, duplicate: true} = call(db, @relay, "event", answer)
 
-    assert {:ok, [[^ruling_wake]]} =
-             DB.query(
-               db,
-               "SELECT wakeId FROM wakes WHERE conditionKind='escalation-ruled' AND conditionScope=?1",
-               [request.id]
-             )
+      assert {:ok, [[ruling_wake]]} =
+               DB.query(
+                 db,
+                 "SELECT wakeId FROM people_events WHERE kind='answer' AND event='ruling'"
+               )
 
-    assert {:ok, prompt} =
-             DB.transaction(db, &Tightbeam.Wakes.delivery_prompt_in_txn(&1, ruling_wake))
+      request_id = request.id
 
-    assert prompt =~ "Fixture Person"
-    assert prompt =~ ~s("answer_disposition":"ruled")
+      assert %{
+               state: "pending",
+               condition_kind: "escalation-ruled",
+               condition_scope: ^request_id
+             } =
+               Wakes.get(db, ruling_wake)
 
-    assert {:ok, [[0]]} =
-             DB.query(
-               db,
-               "SELECT COUNT(*) FROM wakes WHERE prompt LIKE '%answer_disposition%ruled%'"
-             )
+      assert {:ok, [[^ruling_wake]]} =
+               DB.query(
+                 db,
+                 """
+                 SELECT w.wakeId FROM wakes w
+                 LEFT JOIN wake_triggers t ON t.wakeId=w.wakeId
+                 WHERE (CASE WHEN t.wakeId IS NULL THEN w.conditionKind ELSE t.conditionKind END)
+                         ='escalation-ruled'
+                   AND (CASE WHEN t.wakeId IS NULL THEN w.conditionScope ELSE t.conditionScope END)
+                         =?1
+                 """,
+                 [request_id]
+               )
 
-    assert {:ok, [["ruled", "user:" <> @owner, "accept"]]} =
-             DB.query(db, "SELECT status,ruledBy,decision FROM decision_requests WHERE id=?1", [
-               request.id
-             ])
+      assert {:ok, prompt} =
+               DB.transaction(db, &Wakes.delivery_prompt_in_txn(&1, ruling_wake))
+
+      assert prompt =~ "Fixture Person"
+      assert prompt =~ ~s("answer_disposition":"ruled")
+
+      assert {:ok, [[0]]} =
+               DB.query(
+                 db,
+                 "SELECT COUNT(*) FROM wakes WHERE prompt LIKE '%answer_disposition%ruled%'"
+               )
+
+      assert {:ok, [["ruled", "user:" <> @owner, "accept"]]} =
+               DB.query(db, "SELECT status,ruledBy,decision FROM decision_requests WHERE id=?1", [
+                 request.id
+               ])
+
+      Org.retire(db, @sender, "process:tightbeam")
+
+      assert {:ok, [[successor_wake]]} =
+               DB.query(
+                 db,
+                 "SELECT wakeId FROM people_events WHERE kind='answer' AND event='ruling'"
+               )
+
+      refute successor_wake == ruling_wake
+
+      assert %{session_key: @parent, condition_kind: nil, prompt: successor_prompt} =
+               Wakes.get(db, successor_wake)
+
+      assert successor_prompt =~ "Fixture Person"
+      assert successor_prompt =~ ~s("answer_disposition":"ruled")
+    end
   end
 
   @tag with_parent: true

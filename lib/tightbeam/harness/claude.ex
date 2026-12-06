@@ -8,12 +8,11 @@ defmodule Tightbeam.Harness.Claude do
   alias Tightbeam.Harness.{ClaudeCli, Support}
   alias Tightbeam.Model
 
-  # ACP 0.81.0 pins Claude Agent SDK 0.3.280, the first pinned CLI version that
-  # meets Anthropic's 2.1.280 minimum for Opus 5.5.
-  @adapter_version "0.81.0"
+  # ACP 0.102.0 pins Claude Agent SDK 0.3.321, which bundles Claude Code
+  # 2.1.321 with Fable 5.2 support.
+  @adapter_version "0.102.0"
   @adapter_package "claude-agent-acp"
   @adapter_bundle "acp-agent.js"
-  @warm_timeout_ms 30_000
   @credential_env_vars %{
     subscription: "CLAUDE_CODE_OAUTH_TOKEN",
     api_key: "ANTHROPIC_API_KEY"
@@ -84,10 +83,11 @@ defmodule Tightbeam.Harness.Claude do
 
     if Support.local?(target) do
       credential_env =
-        case {kind, File.read(credential_path)} do
-          {:subscription, _} -> []
-          {:api_key, {:ok, credential}} -> [{credential_env_var(kind), String.trim(credential)}]
-          {:api_key, _} -> []
+        with :api_key <- kind,
+             {:ok, credential} <- File.read(credential_path) do
+          [{credential_env_var(kind), String.trim(credential)}]
+        else
+          _ -> []
         end
 
       [cmd: [binary], env: [{"CLAUDE_CONFIG_DIR", home} | common ++ credential_env]]
@@ -283,85 +283,61 @@ defmodule Tightbeam.Harness.Claude do
     Tightbeam.Homes.credential_ready?(target, home, [@credential_file])
   end
 
-  # One real turn, so the harness asks the server what this account may use and caches the
-  # answer where its own picker reads it. Cold, Claude Code offers four aliases; after a
-  # single run its `additionalModelOptionsCache` carries the account's extras -- measured:
-  # `claude-fable-5[1m]` appears only after the home has been used once.
-  #
-  # `-p` with a trivial prompt because the CHEAPEST real turn is the point: we are not
-  # checking the answer, only that the harness has spoken to the server once. Failure is
-  # returned to the onboarding caller, which logs it and continues because the credential
-  # has already validated.
   @impl true
-  def warm_home(target, home) do
-    # Through the target's injected runner, never `System.cmd` directly. This callback
-    # SPAWNS THE VENDOR CLI, so a version that reaches for the real binary runs it in every
-    # test that reconciles a home -- which is what the first version did, and it broke a
-    # hundred tests that had no business talking to a provider.
-    sh = Map.get(target, :sh, &Support.system_cmd_out/1)
-
-    timeout = Map.get(target, :warm_timeout_ms, @warm_timeout_ms)
-
-    # THE HOME IS DELIVERED BY ENV, NOT BY A FLAG. This passed `--config-dir <home>`,
-    # which Claude Code has no such option for -- it exits 2 with "unknown option", so
-    # the warm has never once succeeded. Being best-effort, the failure was swallowed
-    # every time, and the cold-catalog deadlock this exists to break was never broken;
-    # it only looked fixed because a real turn warms the home by another route.
-    # `prepare_launch/2` had it right all along: `CLAUDE_CONFIG_DIR`.
-    #
-    # Via `env` rather than the runner's environment because `Support.system_cmd_out/1`
-    # takes only argv, and because it then reads the same local and remote -- an `env`
-    # word survives `shell_quote` over ssh, where a bare `FOO=bar` prefix would be
-    # quoted into a command name and not recognized as an assignment at all.
-    warm = ["env", "CLAUDE_CONFIG_DIR=#{home}", cli_binary(), "-p", "ok", "--model", "sonnet"]
-
-    argv =
-      if Support.local?(target) do
-        warm
-      else
-        # The same turn, over the channel the credential itself just travelled. A remote
-        # home has to warm on the host that owns it -- the cache is written by the harness
-        # into ITS filesystem -- and the credential install already proved this route works.
-        # Skipping it left a satellite holding a good credential whose harness had never
-        # asked what it may run, which reads as a weak account rather than a missing step.
-        ["ssh" | Support.ssh_opts()] ++
-          [
-            target.host_config.ssh,
-            Enum.map_join(warm, " ", &Support.shell_quote/1)
-          ]
-      end
-
-    case Support.bounded_run(sh, argv, timeout) do
-      {:ok, {_output, 0}} ->
-        :ok
-
-      {:ok, {output, status}} when is_integer(status) ->
-        {:error, {:warm_failed, status, String.trim(to_string(output))}}
-
-      {:ok, {:error, reason}} ->
-        {:error, reason}
-
-      {:error, reason} ->
-        {:error, reason}
+  def credential_live?(target, home, opts) do
+    case Keyword.fetch!(opts, :credential_kind) do
+      :subscription -> {:unknown, :subscription_auth_confirmed_by_turn}
+      :api_key -> api_key_live?(target, home, opts)
     end
   end
 
-  @impl true
-  def credential_live?(target, home, opts) do
-    kind = Keyword.fetch!(opts, :credential_kind)
-    {header, scheme} = credential_header(kind)
+  @doc "Verify the banked login without starting or refreshing a Claude runtime."
+  def recheck_credential(target, home, :api_key, opts), do: api_key_live?(target, home, opts)
 
+  def recheck_credential(target, home, :subscription, opts) do
+    # The same read-only profile endpoint used by capacity-probe. Read the
+    # current access token in place; the serving harness remains its only writer.
     script = """
     const fs = require("node:fs");
-    const raw = fs.readFileSync(process.argv[1], "utf8");
-    const credential = process.argv[4] === "subscription"
-      ? JSON.parse(raw).claudeAiOauth.accessToken.trim()
-      : raw.trim();
+    let credential;
+    try { credential = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); }
+    catch { process.exit(1); }
+    const expiry = credential.claudeAiOauth && credential.claudeAiOauth.expiresAt;
+    const verification = !Number.isFinite(expiry) ? "expiry_unknown"
+      : expiry <= Date.now() ? "expired" : null;
+    if (verification) {
+      const refresh = credential.claudeAiOauth && credential.claudeAiOauth.refreshToken;
+      const refreshable = typeof refresh === "string" && refresh.trim() !== "";
+      process.stdout.write(JSON.stringify({verification, refreshable}));
+      process.exit(0);
+    }
+    const token = credential.claudeAiOauth && credential.claudeAiOauth.accessToken;
+    if (!token) process.exit(1);
+    fetch("https://api.anthropic.com/api/oauth/profile", {
+      headers: {Authorization: `Bearer ${token}`}
+    }).then(response => {
+      process.stdout.write(JSON.stringify({status: response.status}));
+    }).catch(() => { process.exitCode = 1; });
+    """
+
+    Support.credential_live_result(
+      target,
+      %{
+        command: ["node", "--no-warnings", "-e", script, Path.join(home, @credential_file)],
+        response: :credential_recheck
+      },
+      opts
+    )
+  end
+
+  defp api_key_live?(target, home, opts) do
+    script = """
+    const fs = require("node:fs");
+    const credential = fs.readFileSync(process.argv[1], "utf8").trim();
     fetch("https://api.anthropic.com/v1/models?limit=1", {
       headers: {
-        [process.argv[2]]: process.argv[3] + credential,
-        "anthropic-version": "2023-06-01",
-        "User-Agent": "claude-cli/2.1.220"
+        [process.argv[2]]: credential,
+        "anthropic-version": "2023-06-01"
       }
     }).then(async response => {
       process.stdout.write(JSON.stringify({
@@ -388,7 +364,7 @@ defmodule Tightbeam.Harness.Claude do
     });
     """
 
-    # The header NAME and its scheme ride in argv; the credential never does --
+    # The header name rides in argv; the credential never does.
     # it is read from disk inside the script, on the host that owns it.
     request = %{
       command: [
@@ -397,17 +373,12 @@ defmodule Tightbeam.Harness.Claude do
         "-e",
         script,
         Path.join(home, @credential_file),
-        header,
-        scheme,
-        Atom.to_string(kind)
+        "x-api-key"
       ]
     }
 
     Support.credential_live_result(target, request, opts)
   end
-
-  defp credential_header(:subscription), do: {"Authorization", "Bearer "}
-  defp credential_header(:api_key), do: {"x-api-key", ""}
 
   @impl true
   def install_cli_projection(_cli_bin), do: :ok
@@ -482,104 +453,45 @@ defmodule Tightbeam.Harness.Claude do
     end
   end
 
-  # A catalog is an account's entitlements, so it is derived on the host whose
-  # account it describes. Subscription credentials use the installed
-  # `catalog-probe` on that host: it renews an expired record before the vendor
-  # request and keeps the credential out of the gateway's process arguments.
-  # Local API keys retain the direct HTTP path; remote probes run over one
-  # bounded ssh and return only the model list.
-  defp catalog_getter(state) do
-    kind = Map.fetch!(state, :credential_kind)
-    host = Map.get(state, :host_name, Tightbeam.Placement.local_host_name())
-
-    if kind == :subscription and Tightbeam.Credentials.native_claude_catalog_home?(host) do
-      {:error, :native_catalog_unavailable}
-    else
-      credential_path =
-        Tightbeam.Credentials.credential_path(state.base_dir, host, credential_provider())
-
-      case Map.get(state, :host_config, %{ssh: nil}).ssh do
-        nil -> local_getter(state, credential_path, kind)
-        dest -> {:ok, catalog_probe_getter(state, dest, credential_path, kind)}
-      end
+  # Subscription inference and refresh belong to Claude Code. The optional fetcher
+  # supplies synthetic catalog responses for the catalog derivation tests.
+  defp catalog_getter(%{credential_kind: :subscription, options: options}) do
+    case Map.get(options, :claude_fetch) do
+      nil -> {:error, :subscription_catalog_unavailable}
+      fetch -> {:ok, fn path -> fetch.(path, []) end}
     end
   end
 
-  # Production local subscriptions follow the same renewal path as remote
-  # subscriptions. `claude_fetch` is an explicit in-process test seam; it keeps
-  # the existing header/body unit tests independent of the installed CLI.
-  defp local_getter(state, credential_path, :subscription) do
-    case Map.get(state.options, :claude_fetch) do
-      nil ->
-        with {:ok, raw} <- read_token(credential_path),
-             {:ok, credential} <- bearer_secret(:subscription, raw),
-             true <- credential != "" do
-          {:ok, catalog_probe_getter(state, nil, credential_path, :subscription)}
-        else
-          {:error, reason} -> {:error, reason}
-          false -> {:error, :missing_token}
-        end
+  defp catalog_getter(%{credential_kind: :api_key} = state) do
+    credential_path =
+      Tightbeam.Credentials.credential_path(
+        state.base_dir,
+        Map.get(state, :host_name, Tightbeam.Placement.local_host_name()),
+        credential_provider()
+      )
 
-      fetch ->
-        local_fetch_getter(credential_path, :subscription, fetch)
+    case Map.get(state, :host_config, %{ssh: nil}).ssh do
+      nil -> local_api_key_getter(state, credential_path)
+      dest -> {:ok, catalog_probe_getter(state, dest, credential_path)}
     end
   end
 
-  defp local_getter(state, credential_path, kind) do
+  defp local_api_key_getter(state, credential_path) do
     fetch = Map.get(state.options, :claude_fetch, &http_get/2)
-    local_fetch_getter(credential_path, kind, fetch)
-  end
 
-  defp local_fetch_getter(credential_path, kind, fetch) do
     with {:ok, raw} <- read_token(credential_path),
-         {:ok, credential} <- bearer_secret(kind, raw),
-         true <- credential != "" do
-      {:ok, fn path -> fetch.(path, catalog_headers(kind, credential)) end}
+         credential when credential != "" <- String.trim(raw) do
+      {:ok,
+       fn path ->
+         fetch.(path, [
+           {~c"x-api-key", String.to_charlist(credential)},
+           {~c"anthropic-version", ~c"2023-06-01"}
+         ])
+       end}
     else
+      "" -> {:error, :missing_token}
       {:error, reason} -> {:error, reason}
-      false -> {:error, :missing_token}
     end
-  end
-
-  # The two kinds are two file FORMATS now, and anything sending this credential over the
-  # wire has to know which it holds.
-  #
-  # A subscription is Claude Code's own `.credentials.json` -- an OAuth record it refreshes
-  # in place -- so the bearer token is a field inside it. An API key is the bare secret and
-  # the file is just its container. Sending the JSON blob as a bearer token is what a naive
-  # read does, and the provider answers 401 "Invalid bearer token", which reads like a bad
-  # credential rather than a bad reader.
-  defp bearer_secret(:api_key, raw), do: {:ok, String.trim(raw)}
-
-  defp bearer_secret(:subscription, raw) do
-    case JSON.decode(raw) do
-      {:ok, %{"claudeAiOauth" => %{"accessToken" => token}}} when is_binary(token) ->
-        {:ok, String.trim(token)}
-
-      _ ->
-        {:error, :malformed_credential}
-    end
-  end
-
-  # Both kinds read the SAME route; only the header differs. Recorded live
-  # 2026-07-28 with deliberately invalid credentials, which is what pins the two
-  # names apart: `x-api-key` answers 401 "API key is invalid." while
-  # `Authorization: Bearer` answers 401 "Invalid bearer token" -- two distinct
-  # code paths on one route, so the header is not interchangeable.
-  #
-  # Charlists because this is httpc's header shape, not ours.
-  defp catalog_headers(:subscription, credential) do
-    [
-      {~c"authorization", String.to_charlist("Bearer " <> credential)},
-      {~c"anthropic-version", ~c"2023-06-01"}
-    ]
-  end
-
-  defp catalog_headers(:api_key, credential) do
-    [
-      {~c"x-api-key", String.to_charlist(credential)},
-      {~c"anthropic-version", ~c"2023-06-01"}
-    ]
   end
 
   # The tightbeam binary on the host that owns the credential. `assimilate` installs it and
@@ -587,63 +499,29 @@ defmodule Tightbeam.Harness.Claude do
   # introducing one.
   defp cli_path(state), do: Path.join([state.base_dir, "bin", "tightbeam"])
 
-  defp catalog_probe_getter(state, dest, credential_path, kind) do
+  defp catalog_probe_getter(state, dest, credential_path) do
     sh = Map.get(state.options, :sh, &Support.system_cmd_out/1)
 
     fn path ->
-      host = Map.get(state, :host_name) || dest || Tightbeam.Placement.local_host_name()
-      probe_args = ["anthropic", to_string(kind), credential_path, "#{@api_base}#{path}"]
+      # The script's own stderr is folded into its stdout so a failure carries a
+      # reason; ssh's is NOT, because an ssh warning on a SUCCESSFUL connection
+      # would land in the middle of the JSON body.
+      # The CLI reads the credential, not this shell. It is installed in the local base
+      # dir and on every assimilated host, and the gateway already execs it there for
+      # `harness-group`. Only remote calls carry this script over ssh.
+      script = """
+      exec 2>&1
+      set -eu
+      exec #{Support.shell_quote(cli_path(state))} catalog-probe anthropic api_key \
+        #{Support.shell_quote(credential_path)} #{Support.shell_quote("#{@api_base}#{path}")}
+      """
 
-      case {kind, Map.get(state.options, :account_writer_config)} do
-        {:subscription, config} when is_map(config) ->
-          account = %{"host" => host, "harness" => wire_name(), "slot" => "shared"}
+      host = if dest, do: Map.get(state, :host_name) || dest
 
-          case Tightbeam.Credentials.with_idle_account_writer(
-                 config,
-                 account,
-                 fn _context -> [cli_path(state), "catalog-probe" | probe_args] end,
-                 run_command: sh
-               ) do
-            {:ok, result} ->
-              parse_catalog_probe(fn _argv -> result end, [], host)
-
-            {:error, reason} when reason in [:adapter_unresolved, :credential_writer_active] ->
-              case run_catalog_probe(sh, dest, state, ["--read-only" | probe_args], host) do
-                {:error, {:http_status, 401, _}} -> {:error, :credential_writer_busy}
-                result -> result
-              end
-
-            {:error, reason} ->
-              {:error, reason}
-          end
-
-        _ ->
-          run_catalog_probe(sh, dest, state, probe_args, host)
+      case Support.catalog_probe(sh, Support.catalog_probe_argv(dest, script), host) do
+        {:ok, body, _trailer} -> {:ok, body}
+        {:error, reason} -> {:error, reason}
       end
-    end
-  end
-
-  defp run_catalog_probe(sh, dest, state, args, host) do
-    {mode, ["anthropic", kind, credential_path, url]} =
-      case args do
-        ["--read-only" | rest] -> {"--read-only ", rest}
-        _ -> {"", args}
-      end
-
-    script = """
-    exec 2>&1
-    set -eu
-    exec #{Support.shell_quote(cli_path(state))} catalog-probe #{mode}anthropic #{kind} \
-      #{Support.shell_quote(credential_path)} #{Support.shell_quote(url)}
-    """
-
-    parse_catalog_probe(sh, Support.catalog_probe_argv(dest, script), if(dest, do: host))
-  end
-
-  defp parse_catalog_probe(sh, argv, host) do
-    case Support.catalog_probe(sh, argv, host) do
-      {:ok, body, _trailer} -> {:ok, body}
-      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -668,6 +546,7 @@ defmodule Tightbeam.Harness.Claude do
       home_scope: wire_name(),
       home_env: "CLAUDE_CONFIG_DIR",
       credential_file: @credential_file,
+      credential_live_kind: :api_key,
       credential_live: %{
         live_fixture: Application.app_dir(:tightbeam, "priv/credential_live/claude-live.json"),
         dead_fixture: Application.app_dir(:tightbeam, "priv/credential_live/claude-dead.json")
@@ -702,7 +581,8 @@ defmodule Tightbeam.Harness.Claude do
       adapter_version: @adapter_version,
       source: source,
       patched: Tightbeam.Harness.ClaudeFoldedPrompt.patch(source),
-      remote_patch_detail: "; claude adapter patched",
+      local_patch_detail: "; claude adapter patch applied",
+      remote_patch_detail: "; claude adapter patch applied",
       session_meta: %{
         systemPrompt: %{
           type: "preset",
@@ -745,9 +625,7 @@ defmodule Tightbeam.Harness.Claude do
       ],
       catalog_expected: %{
         "valid" => {:ok, [valid_entry]},
-        # Same route and same response shape for both kinds, so the api-key case
-        # derives the same entry. What it exists to pin is the HEADER, which the
-        # fetch stand-in below asserts.
+        # The API-key path derives the same entry and sends the key header.
         "valid_api_key" => {:ok, [valid_entry]},
         "malformed" => {:error, :malformed_catalog},
         "unavailable" => {:error, :unavailable}
@@ -757,16 +635,7 @@ defmodule Tightbeam.Harness.Claude do
         File.mkdir_p!(Path.dirname(token))
         kind = if(case_name == "valid_api_key", do: :api_key, else: :subscription)
 
-        credential =
-          case kind do
-            :api_key ->
-              "vector-token"
-
-            :subscription ->
-              JSON.encode!(%{"claudeAiOauth" => %{"accessToken" => "vector-token"}})
-          end
-
-        File.write!(token, credential)
+        if kind == :api_key, do: File.write!(token, "vector-token")
 
         body =
           JSON.encode!(%{
@@ -787,13 +656,14 @@ defmodule Tightbeam.Harness.Claude do
         fetch = fn _path, headers ->
           headers = Map.new(headers, fn {name, value} -> {to_string(name), to_string(value)} end)
 
-          {expected, value} =
-            if case_name == "valid_api_key",
-              do: {"x-api-key", "vector-token"},
-              else: {"authorization", "Bearer vector-token"}
+          case kind do
+            :api_key ->
+              if headers["x-api-key"] != "vector-token" do
+                raise "Claude API catalog did not send the API-key header"
+              end
 
-          if headers[expected] != value do
-            raise "claude catalog probe sent #{inspect(headers)}, expected #{expected}: #{value}"
+            :subscription ->
+              if headers != %{}, do: raise("synthetic subscription fetch received credentials")
           end
 
           case case_name do
@@ -1043,7 +913,11 @@ defmodule Tightbeam.Harness.Claude do
         %{class: "rate-limit-dead", authoritative?: claude_account_quota?(reason)}
 
       :turn ->
-        %{class: "rate-limit-dead", reset_at: reset_deadline(reason, context.observed_at)}
+        %{
+          class: "rate-limit-dead",
+          reset_at: reset_deadline(reason, context.observed_at),
+          account_quota?: claude_account_quota?(reason)
+        }
     end
   end
 

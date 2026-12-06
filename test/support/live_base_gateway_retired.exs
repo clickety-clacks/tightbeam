@@ -2,14 +2,14 @@ import ExUnit.Assertions
 alias Tightbeam.{DB, Gateway, Model, Org, RuleRuntime, Wakes}
 
 Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config, base: base} ->
-  :ok = DB.execute(db, "INSERT INTO users (userId,createdAt) VALUES ('flynn',1)")
+  :ok = DB.execute(db, "INSERT INTO users (userId,createdAt) VALUES ('carla',1)")
 
   for key <- ["k1", "boot-retired"] do
     Org.create(db, %{
       session_key: key,
       display_name: key,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
@@ -23,7 +23,7 @@ Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config, base: base} ->
   :ok =
     DB.execute(
       db,
-      "INSERT INTO assignments (id, subject, holderKey, openedByUser, openedAt) VALUES ('asg_boot_retired', 'retired at boot', '#{retired.session_key}', 'flynn', 1)"
+      "INSERT INTO assignments (id, subject, holderKey, openedByUser, openedAt) VALUES ('asg_boot_retired', 'retired at boot', '#{retired.session_key}', 'carla', 1)"
     )
 
   :ok =

@@ -451,7 +451,7 @@ defmodule Tightbeam.HarnessPiTest do
           end
         })
 
-      assert {:ok, "adapters present; pi adapter patched"} = Pi.ensure_adapter(target)
+      assert {:ok, "adapters present; pi adapter patch applied"} = Pi.ensure_adapter(target)
       assert File.read!(bundle) == Pi.patch_adapter_source(source)
     end
 

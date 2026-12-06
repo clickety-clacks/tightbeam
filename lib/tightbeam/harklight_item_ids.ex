@@ -1,7 +1,7 @@
 defmodule Tightbeam.HarklightItemIds do
   @moduledoc false
 
-  alias Tightbeam.DB
+  alias Tightbeam.{DB, HarklightAgent, HarklightFailures}
   alias Tightbeam.DB.Txn
 
   @legacy_requests """
@@ -60,25 +60,41 @@ defmodule Tightbeam.HarklightItemIds do
            "SELECT itemId FROM harklight_item_ids WHERE handle=?1 AND senderId=?2 AND messageId=?3",
            [record.handle, record.sender_id, record.message_id]
          ) do
-      {:ok, [[item_id]]} -> {:ok, item_id}
-      {:ok, []} -> {:ok, nil}
-      {:error, _} -> {:error, "harklight_item_id_unavailable"}
+      {:ok, [[item_id]]} ->
+        {:ok, item_id}
+
+      {:ok, []} ->
+        {:ok, nil}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("item ID lookup", reason)
+        {:error, "harklight_item_id_unavailable"}
     end
   end
 
   def ensure_handle(db, handle) do
     case DB.query(db, "SELECT 1 " <> @legacy_requests <> " AND r.handle=?1 LIMIT 1", [handle]) do
-      {:ok, []} -> :ok
-      {:ok, [[1]]} -> {:error, "harklight_item_id_unmapped"}
-      {:error, _} -> {:error, "harklight_item_id_unavailable"}
+      {:ok, []} ->
+        :ok
+
+      {:ok, [[1]]} ->
+        {:error, "harklight_item_id_unmapped"}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("item ID migration lookup", reason)
+        {:error, "harklight_item_id_unavailable"}
     end
   end
 
   def capture_status(db) do
     if capture_enabled?() do
       case DB.query(db, "SELECT COUNT(*) " <> @legacy_requests) do
-        {:ok, [[remaining]]} -> {:ok, remaining}
-        {:error, _} -> {:error, "harklight_item_id_unavailable"}
+        {:ok, [[remaining]]} ->
+          {:ok, remaining}
+
+        {:error, reason} ->
+          HarklightFailures.log_db_failure("item ID pending count", reason)
+          {:error, "harklight_item_id_unavailable"}
       end
     else
       {:ok, 0}
@@ -122,7 +138,7 @@ defmodule Tightbeam.HarklightItemIds do
   end
 
   defp read_pages(runner, token, seen, acc, collect) do
-    args = if token, do: ["messages", "--page", token], else: ["messages"]
+    args = HarklightAgent.messages_args(token)
 
     with {output, 0} <- runner.(args),
          {:ok, %{"messages" => messages} = page} when is_list(messages) <- decode_page(output) do
@@ -148,7 +164,13 @@ defmodule Tightbeam.HarklightItemIds do
       _ -> {:error, "harklight_messages_unavailable"}
     end
   rescue
-    _ -> {:error, "harklight_messages_unavailable"}
+    error ->
+      HarklightFailures.log_local_failure(
+        "item ID page read",
+        HarklightFailures.local_class(error)
+      )
+
+      {:error, "harklight_messages_unavailable"}
   end
 
   defp decode_page(output) do

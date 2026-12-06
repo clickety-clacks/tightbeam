@@ -48,7 +48,8 @@ defmodule Tightbeam.SessionLane do
     held: nil,
     retry_claim_target: nil,
     retry_claim_result: nil,
-    claim_failure: nil
+    claim_failure: nil,
+    provider_accounts_enabled: false
   ]
 
   @doc """
@@ -79,7 +80,7 @@ defmodule Tightbeam.SessionLane do
     end
   end
 
-  @doc "Release only the task for a turn already terminalized by manager recovery."
+  @doc "Release only the task for a turn already terminalized by recovery."
   @spec release_recovered(String.t(), integer()) :: :ok | :no_lane
   def release_recovered(session_key, seq) do
     case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
@@ -98,9 +99,9 @@ defmodule Tightbeam.SessionLane do
   end
 
   @doc false
-  def repair(session_key, detect) do
+  def repair(session_key, detect, opts \\ []) do
     case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
-      [{pid, _}] -> GenServer.call(pid, {:repair, detect}, :infinity)
+      [{pid, _}] -> GenServer.call(pid, {:repair, detect, opts}, :infinity)
       [] -> :no_lane
     end
   end
@@ -262,6 +263,7 @@ defmodule Tightbeam.SessionLane do
       before_turn: Keyword.get(opts, :before_turn, fn _ -> :ok end),
       lane_manager: Keyword.get(opts, :lane_manager),
       wake_scheduler: Keyword.get(opts, :wake_scheduler, Tightbeam.WakeScheduler),
+      provider_accounts_enabled: Keyword.get(opts, :provider_accounts_enabled, false),
       lane_owner: "lane:#{inspect(self())}:#{System.unique_integer([:positive])}"
     }
 
@@ -352,15 +354,30 @@ defmodule Tightbeam.SessionLane do
 
   defp cancel_running_turn(state, audit) do
     # A cancel has a caller to answer, so it keeps the ordinary refusal.
-    DB.refusable(fn ->
-      DB.background_pass(
-        fn -> cancel_turn(state, audit) end,
-        {:reply, {:error, %DB.Overloaded{}}, state}
-      )
-    end)
+    reply =
+      DB.refusable(fn ->
+        DB.background_pass(
+          fn -> cancel_turn(state, audit) end,
+          {:reply, {:error, %DB.Overloaded{}}, state}
+        )
+      end)
+
+    # The refusal may follow the cancel's commit, and its caller publishes only
+    # a cancel it was told succeeded. The lane manager publishes the turn if it
+    # ended and nothing if it did not.
+    with {:reply, {:error, %DB.Overloaded{}}, _state} <- reply,
+         manager when manager != nil <- state.lane_manager,
+         do: GenServer.cast(manager, {:publish_terminals, [state.current_seq]})
+
+    reply
   end
 
-  defp cancel_turn(state, audit) do
+  # Assignment stops leave the published mark to the gateway caller, so the
+  # lane holds the turn only until its own notification returns or raises.
+  defp cancel_turn(state, audit),
+    do: with_publication_hold(state.current_seq, fn -> cancel_turn_held(state, audit) end)
+
+  defp cancel_turn_held(state, audit) do
     audit =
       if is_map(audit),
         do: Map.put(audit, :principal_ref, assignment_stop_principal_ref(audit.principal)),
@@ -386,7 +403,10 @@ defmodule Tightbeam.SessionLane do
           case target do
             {:ok, message_id} ->
               ledger_opts =
-                [owner_lease: state.current_owner_lease] ++
+                [
+                  owner_lease: state.current_owner_lease,
+                  provider_accounts_enabled: state.provider_accounts_enabled
+                ] ++
                   if(audit,
                     do: [
                       cause: "assignment-opener-stop",
@@ -427,7 +447,8 @@ defmodule Tightbeam.SessionLane do
         fn txn, result ->
           Tightbeam.Wakes.row_commit_in_txn(txn, [])
           result
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     case result do
@@ -450,8 +471,8 @@ defmodule Tightbeam.SessionLane do
     end
   end
 
-  def handle_call({:repair, detect}, from, state) do
-    {:reply, outcome, repaired} = handle_call(:reap_abandoned, from, state)
+  def handle_call({:repair, detect, opts}, _from, state) do
+    {outcome, repaired} = reap_abandoned(state, opts)
 
     recovered? = match?({:ok, [_ | _]}, outcome)
     claimed? = is_nil(state.task_ref) and not is_nil(repaired.task_ref)
@@ -462,32 +483,9 @@ defmodule Tightbeam.SessionLane do
     {:reply, outcome, repaired}
   end
 
-  def handle_call(:reap_abandoned, _from, %{reservation_token: token} = state)
-      when not is_nil(token),
-      do: {:reply, :active, state}
-
-  def handle_call(:reap_abandoned, _from, %{task_ref: ref} = state) when not is_nil(ref) do
-    # The manager can itself die after committing recovery but before sending
-    # the release. Reconcile the durable terminal against this exact task too.
-    case DB.query(state.db, "SELECT status FROM turns WHERE seq=?1", [state.current_seq]) do
-      {:ok, [["failed_unknown"]]} ->
-        seq = state.current_seq
-        {:reply, {:ok, [seq]}, release_recovered_task(state)}
-
-      {:ok, [[_status]]} ->
-        {:reply, :active, state}
-    end
-  end
-
   def handle_call(:reap_abandoned, _from, state) do
-    seqs =
-      Ledger.recover_running_for_session(
-        state.db,
-        state.session_key,
-        state.lane_owner <> ":recovery"
-      )
-
-    {:reply, {:ok, seqs}, maybe_start(state)}
+    {outcome, repaired} = reap_abandoned(state, [])
+    {:reply, outcome, repaired}
   end
 
   def handle_call(
@@ -525,6 +523,8 @@ defmodule Tightbeam.SessionLane do
         _from,
         state
       ) do
+    hold_publication(seq)
+
     case Ledger.clear_stranded(
            state.db,
            state.session_key,
@@ -534,6 +534,7 @@ defmodule Tightbeam.SessionLane do
            principal
          ) do
       {:ok, %{replayed: true} = result} ->
+        release_publication(seq)
         {:reply, {:ok, result}, maybe_start(state)}
 
       {:ok, %{seq: clear_seq, message_id: message_id, error: error, replayed: false} = result} ->
@@ -544,24 +545,31 @@ defmodule Tightbeam.SessionLane do
           error: error
         })
 
-        Ledger.mark_published(state.db, clear_seq)
         notify_terminal(state, clear_seq)
+        Ledger.mark_published(state.db, clear_seq)
+        release_publication(seq)
         {:reply, {:ok, result}, maybe_start(state)}
 
       {:error, :not_found} ->
+        release_publication(seq)
         {:reply, {:error, %{code: "turn_not_found", message: "turn does not exist"}}, state}
 
       {:error, :not_running} ->
+        release_publication(seq)
+
         {:reply, {:error, %{code: "turn_not_running", message: "turn is already terminal"}},
          state}
 
       {:error, :idempotency_conflict} ->
+        release_publication(seq)
+
         {:reply,
          {:error,
           %{code: "idempotency_key_conflict", message: "idempotency key names another clear"}},
          state}
 
       {:error, reason} ->
+        release_publication(seq)
         {:reply, {:error, %{code: "stranded_clear_failed", message: inspect(reason)}}, state}
     end
   end
@@ -640,8 +648,13 @@ defmodule Tightbeam.SessionLane do
 
   def handle_call({:settle_stale, reservation_token, request}, _from, state) do
     reserved? = not is_nil(reservation_token)
-    result = StaleTurnSettlement.settle(state.db, request)
-    state = publish_settlement(state, result)
+
+    {result, state} =
+      with_publication_hold(request.turn_seq, fn ->
+        result = StaleTurnSettlement.settle(state.db, request)
+        {result, publish_settlement(state, result)}
+      end)
+
     state = release_reservation(state, reservation_token)
     state = if reserved? or match?({:ok, _result}, result), do: maybe_start(state), else: state
     {:reply, public_settlement_result(result), state}
@@ -708,6 +721,57 @@ defmodule Tightbeam.SessionLane do
   def handle_info(_msg, state), do: {:noreply, state}
 
   ## Internals
+
+  defp reap_abandoned(%{reservation_token: token} = state, _opts)
+       when not is_nil(token),
+       do: {:active, state}
+
+  defp reap_abandoned(%{task_ref: ref} = state, _opts) when not is_nil(ref) do
+    # A recovery may have committed before the lane heard about it.
+    # Reconcile the durable terminal against this exact task.
+    case DB.query(state.db, "SELECT status FROM turns WHERE seq=?1", [state.current_seq]) do
+      {:ok, [["failed_unknown"]]} ->
+        seq = state.current_seq
+        {{:ok, [seq]}, release_recovered_task(state)}
+
+      {:ok, [[_status]]} ->
+        {:active, state}
+    end
+  end
+
+  defp reap_abandoned(state, opts) do
+    # A managed lane's recovery hands its turns to the lane manager at commit,
+    # so a reply lost after the commit cannot leave them unpublished. Only the
+    # lane manager's repair, which retries, asks for a refused recovery to be
+    # reported; every other caller keeps reading it as nothing recovered.
+    {report_refusal?, opts} = Keyword.pop(opts, :report_refusal, false)
+
+    opts =
+      opts
+      |> Keyword.put(:publish_to, state.lane_manager)
+      |> Keyword.put(:raise_refusal, report_refusal?)
+
+    try do
+      seqs =
+        Ledger.recover_running_for_session(
+          state.db,
+          state.session_key,
+          state.lane_owner <> ":recovery",
+          opts
+        )
+
+      {{:ok, seqs}, maybe_start(state)}
+    rescue
+      # The recovery did not settle the turn: report it so the repair is
+      # retried. A caller that did not ask sees the failure as before.
+      error ->
+        cond do
+          not report_refusal? -> reraise(error, __STACKTRACE__)
+          DB.overload_error?(error) -> {{:error, %DB.Overloaded{}}, state}
+          true -> {{:error, error}, state}
+        end
+    end
+  end
 
   defp release_recovered_task(state) do
     # Recovery already won the terminal CAS. Kill the exact owned task and
@@ -801,7 +865,13 @@ defmodule Tightbeam.SessionLane do
            DB.query(state.db, "SELECT harness,host FROM sessions WHERE sessionKey=?1", [
              state.session_key
            ]),
-         %{} = hold <- Tightbeam.HarnessHealth.Hold.for_host(state.db, harness, host) do
+         %{} = hold <-
+           Tightbeam.HarnessHealth.Hold.for_host(
+             state.db,
+             harness,
+             host,
+             state.provider_accounts_enabled
+           ) do
       Map.take(hold, [:incident_id, :failure_class, :since, :release])
     else
       _ -> %{incident_id: nil, failure_class: nil, since: nil, release: nil}
@@ -825,7 +895,8 @@ defmodule Tightbeam.SessionLane do
            state.db,
            state.session_key,
            state.lane_owner,
-           state.retry_claim_target
+           state.retry_claim_target,
+           state.provider_accounts_enabled
          ) do
       {:ok, turn} ->
         runner = state.runner
@@ -857,14 +928,20 @@ defmodule Tightbeam.SessionLane do
         # Readback proved this attempt committed, but its caller never
         # dispatched a runner. Preserve the normal uncertain-turn disposition;
         # only the existing explicit repair path can authorize another attempt.
+        #
+        # No lane publishes the recovered turns. A managed lane's recovery
+        # hands them to its lane manager at commit, which sends the whole
+        # terminal notification and marks them. A lane without a manager only
+        # notifies, as before.
         recovered =
           Ledger.recover_running_for_session(
             state.db,
             state.session_key,
-            state.lane_owner <> ":claim-reconciliation"
+            state.lane_owner <> ":claim-reconciliation",
+            publish_to: state.lane_manager
           )
 
-        Enum.each(recovered, &notify_terminal(state, &1))
+        if state.lane_manager == nil, do: Enum.each(recovered, &notify_terminal(state, &1))
 
         %{
           state
@@ -892,7 +969,7 @@ defmodule Tightbeam.SessionLane do
       :busy ->
         state
 
-      :none ->
+      result when result in [:none, :held] ->
         state
 
       {:unclaimable, reason} ->
@@ -930,7 +1007,11 @@ defmodule Tightbeam.SessionLane do
     end
   end
 
-  defp finalize(state, seq, outcome) do
+  # The lane holds the turn from before its terminal commits until it is marked.
+  defp finalize(state, seq, outcome),
+    do: with_publication_hold(seq, fn -> finalize_held(state, seq, outcome) end)
+
+  defp finalize_held(state, seq, outcome) do
     # A qualified prewrite refusal must commit its root successors with the
     # terminal CAS. The ordinary diagnostic fallback must never omit them.
     prewrite_evidence =
@@ -940,7 +1021,11 @@ defmodule Tightbeam.SessionLane do
       end
 
     refused? = match?({:error, %{work_outcome: :did_not_perform}}, outcome)
-    terminal_opts = [owner_lease: state.current_owner_lease]
+
+    terminal_opts = [
+      owner_lease: state.current_owner_lease,
+      provider_accounts_enabled: state.provider_accounts_enabled
+    ]
 
     terminal_opts =
       if refused?,
@@ -1033,7 +1118,8 @@ defmodule Tightbeam.SessionLane do
         fn txn, result ->
           Tightbeam.Wakes.row_commit_in_txn(txn, [])
           result
-        end
+        end,
+        data_kind: "row-commit-effects"
       )
 
     required_record? = refused? or not is_nil(prewrite_evidence)
@@ -1079,7 +1165,8 @@ defmodule Tightbeam.SessionLane do
             fn txn, result ->
               Tightbeam.Wakes.row_commit_in_txn(txn, [])
               result
-            end
+            end,
+            data_kind: "row-commit-effects"
           )
 
         case fallback do
@@ -1113,6 +1200,37 @@ defmodule Tightbeam.SessionLane do
   defp report_state(state, seq),
     do: GenServer.cast(state.lane_manager, {:lane_state, self(), state.session_key, seq})
 
+  # A turn whose terminal this lane is committing and publishing. The lane
+  # manager's publish path leaves it to the lane: the registration is made
+  # before the terminal commits, survives a manager restart and ends with the
+  # lane, so a lane that dies before its mark is republished as before.
+  defp hold_publication(seq) do
+    if is_integer(seq) and Process.whereis(Tightbeam.LaneRegistry) != nil do
+      Registry.register(Tightbeam.LaneRegistry, {:publishing, seq}, nil)
+    end
+
+    :ok
+  end
+
+  defp release_publication(seq) do
+    if is_integer(seq) and Process.whereis(Tightbeam.LaneRegistry) != nil,
+      do: Registry.unregister(Tightbeam.LaneRegistry, {:publishing, seq})
+
+    :ok
+  end
+
+  # The hold is released however `fun` ends: a refusal the lane survives must
+  # not leave its terminal held from the lane manager.
+  defp with_publication_hold(seq, fun) do
+    hold_publication(seq)
+
+    try do
+      fun.()
+    after
+      release_publication(seq)
+    end
+  end
+
   defp notify_terminal(state, seq) do
     report_state(state, nil)
     Tightbeam.Wakes.recipient_ready(state.wake_scheduler, state.session_key)
@@ -1140,8 +1258,10 @@ defmodule Tightbeam.SessionLane do
           })
         end
 
-        publish_terminal(state, seq)
+        # Notify before marking: a crash in between leaves the turn
+        # unpublished, so the publish path repeats the notification.
         notify_terminal(state, seq)
+        publish_terminal(state, seq)
 
       :already_terminal ->
         :ok
@@ -1162,8 +1282,8 @@ defmodule Tightbeam.SessionLane do
       error: result.stored_error
     })
 
-    publish_terminal(state, result.turn_seq)
     notify_terminal(state, result.turn_seq)
+    publish_terminal(state, result.turn_seq)
     state
   end
 

@@ -195,11 +195,10 @@ defmodule Tightbeam.Wire.SocketTest do
                end
              end)
 
-    alias Tightbeam.Harness.Antigravity
     alias Tightbeam.Ledger
 
     assert {:ok, direct} = Ledger.claim_next(ctx.db, session, "fixture")
-    assert :interactive = Antigravity.profile(direct)
+    assert direct.direct_device_post
 
     assert :ok =
              Ledger.finish(ctx.db, direct.seq, "delivered", nil, owner_lease: direct.owner_lease)
@@ -226,7 +225,7 @@ defmodule Tightbeam.Wire.SocketTest do
     assert JSON.decode!(ack) == %{"type" => "ack", "id" => "c_operator"}
 
     assert {:ok, operator_turn} = Ledger.claim_next(ctx.db, session, "fixture")
-    assert :background = Antigravity.profile(operator_turn)
+    refute operator_turn.direct_device_post
 
     assert :ok =
              Ledger.finish(ctx.db, operator_turn.seq, "delivered", nil,
@@ -243,7 +242,7 @@ defmodule Tightbeam.Wire.SocketTest do
              )
 
     assert {:ok, delegated} = Ledger.claim_next(ctx.db, session, "fixture")
-    assert :background = Antigravity.profile(delegated)
+    refute delegated.direct_device_post
 
     assert :ok =
              Ledger.finish(ctx.db, delegated.seq, "delivered", nil,
@@ -257,7 +256,7 @@ defmodule Tightbeam.Wire.SocketTest do
 
     assert JSON.decode!(ack) == %{"type" => "ack", "id" => "c_direct_again"}
     assert {:ok, resumed_direct} = Ledger.claim_next(ctx.db, session, "fixture")
-    assert :interactive = Antigravity.profile(resumed_direct)
+    assert resumed_direct.direct_device_post
   end
 
   test "registry restart closes an authenticated socket", ctx do
@@ -315,7 +314,7 @@ defmodule Tightbeam.Wire.SocketTest do
     {:paired, device} =
       Devices.pair(ctx.db, %{
         device_id: "chat-e2e",
-        claimed_name: "Flynn",
+        claimed_name: "Carla",
         platform: nil,
         model: nil
       })
@@ -549,18 +548,22 @@ defmodule Tightbeam.Wire.SocketTest do
       model: Model.new("fable")
     })
 
-    {:push, {:text, not_found}, _live} =
+    {:push, {:text, foreign_ack}, _live} =
       Socket.handle_in(
         {JSON.encode!(%{message | "id" => "c_foreign", "sessionKey" => "other-session"}),
          opcode: :text},
         live
       )
 
-    assert JSON.decode!(not_found) == %{
-             "type" => "error",
-             "code" => "not_found",
-             "messageId" => "c_foreign"
-           }
+    assert JSON.decode!(foreign_ack) == %{"type" => "ack", "id" => "c_foreign"}
+
+    assert {:ok, [["other-session", sender]]} =
+             DB.query(
+               ctx.db,
+               "SELECT sessionKey,sender FROM messages WHERE clientMessageId='c_foreign'"
+             )
+
+    assert sender == "user:#{device.user_id}"
 
     assert {:ok, [[1]]} =
              DB.query(
@@ -614,7 +617,7 @@ defmodule Tightbeam.Wire.SocketTest do
     {:paired, device} =
       Devices.pair(ctx.db, %{
         device_id: "chat-raise",
-        claimed_name: "Flynn",
+        claimed_name: "Carla",
         platform: nil,
         model: nil
       })
@@ -661,7 +664,7 @@ defmodule Tightbeam.Wire.SocketTest do
     {:paired, device} =
       Devices.pair(ctx.db, %{
         device_id: "chat-db-failure",
-        claimed_name: "Flynn",
+        claimed_name: "Carla",
         platform: nil,
         model: nil
       })
@@ -723,7 +726,7 @@ defmodule Tightbeam.Wire.SocketTest do
       "type" => "pair_request",
       "protocolVersion" => 1,
       "deviceId" => "d1",
-      "claimedName" => "Flynn"
+      "claimedName" => "Carla"
     }
 
     {:stop, :normal, 1000, {:text, frame}, _} =
@@ -767,7 +770,7 @@ defmodule Tightbeam.Wire.SocketTest do
 
   test "auth registers, replays at most 500, then sends sync_complete", ctx do
     {:paired, device} =
-      Devices.pair(ctx.db, %{device_id: "d1", claimed_name: "Flynn", platform: nil, model: nil})
+      Devices.pair(ctx.db, %{device_id: "d1", claimed_name: "Carla", platform: nil, model: nil})
 
     key = Org.personal_session_key(device.user_id)
 
@@ -972,7 +975,7 @@ defmodule Tightbeam.Wire.SocketTest do
 
   test "concurrent first auths converge on one personal main stream", ctx do
     {:paired, device} =
-      Devices.pair(ctx.db, %{device_id: "race", claimed_name: "Flynn", platform: nil, model: nil})
+      Devices.pair(ctx.db, %{device_id: "race", claimed_name: "Carla", platform: nil, model: nil})
 
     proxy = :"main_seed_race_db_#{System.unique_integer([:positive])}"
     start_supervised!({MainSeedRaceDB, {proxy, ctx.db}})
@@ -1102,6 +1105,46 @@ defmodule Tightbeam.Wire.SocketTest do
     assert map_size(:sys.get_state(ctx.registry).conns) == 0
   end
 
+  test "an unresolved Main creation failure is logged by class and refused as before", ctx do
+    {:paired, device} =
+      Devices.pair(ctx.db, %{
+        device_id: "main-create-failure",
+        claimed_name: "Failure",
+        platform: nil,
+        model: nil
+      })
+
+    auth = %{"type" => "auth", "token" => device.token, "deviceId" => device.device_id}
+
+    for {error, class} <- [
+          {%Tightbeam.DB.Error{message: "database refused secret-marker"}, "Tightbeam.DB.Error"},
+          {%RuntimeError{message: "callback failed secret-marker"}, "RuntimeError"},
+          {:secret_marker_reason, "other"},
+          {%{__struct__: :secret_marker_module, __exception__: true, message: "forged"}, "other"}
+        ] do
+      proxy = :"main_seed_create_failure_#{System.unique_integer([:positive])}"
+      start_supervised!({MainSeedFailureDB, {proxy, ctx.db, error}}, id: proxy)
+      {:ok, state} = Socket.init(%{ctx.deps | db: proxy})
+
+      {result, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          Socket.handle_in({JSON.encode!(auth), opcode: :text}, state)
+        end)
+
+      assert {:stop, :normal, 1000, {:text, error_frame}, _state} = result
+
+      assert JSON.decode!(error_frame) == %{
+               "type" => "error",
+               "code" => "server_error",
+               "message" => "could not initialize the personal session"
+             }
+
+      assert log =~ "personal session seed failed phase=create cause=#{class}"
+      refute log =~ "secret-marker"
+      assert Org.get(ctx.db, Org.personal_session_key(device.user_id)) == nil
+    end
+  end
+
   test "fresh Main refuses an invalid provider pair and accepts an exact registered pair", ctx do
     Application.put_env(:tightbeam, :registry_routes, true)
 
@@ -1120,10 +1163,14 @@ defmodule Tightbeam.Wire.SocketTest do
       defaults = %{harness: :fixture, model: Model.new("fixture-model"), provider: provider}
       {:ok, state} = Socket.init(%{ctx.deps | defaults: defaults})
 
-      assert {:stop, :normal, 1000, {:text, error_frame}, _state} =
-               Socket.handle_in({JSON.encode!(auth), opcode: :text}, state)
+      {result, log} =
+        ExUnit.CaptureLog.with_log(fn ->
+          Socket.handle_in({JSON.encode!(auth), opcode: :text}, state)
+        end)
 
+      assert {:stop, :normal, 1000, {:text, error_frame}, _state} = result
       assert %{"code" => "server_error"} = JSON.decode!(error_frame)
+      assert log =~ "personal session seed failed phase=route cause=invalid_provider"
       assert Org.get(ctx.db, key) == nil
       assert map_size(:sys.get_state(ctx.registry).conns) == 0
     end
@@ -1202,7 +1249,7 @@ defmodule Tightbeam.Wire.SocketTest do
 
   test "drain filters a mid-replay push already covered by the replay window", ctx do
     {:paired, device} =
-      Devices.pair(ctx.db, %{device_id: "d1", claimed_name: "Flynn", platform: nil, model: nil})
+      Devices.pair(ctx.db, %{device_id: "d1", claimed_name: "Carla", platform: nil, model: nil})
 
     key = Org.personal_session_key(device.user_id)
 
@@ -1253,7 +1300,7 @@ defmodule Tightbeam.Wire.SocketTest do
 
   test "drain never deletes a stalled frame the replay window excluded", ctx do
     {:paired, device} =
-      Devices.pair(ctx.db, %{device_id: "d1", claimed_name: "Flynn", platform: nil, model: nil})
+      Devices.pair(ctx.db, %{device_id: "d1", claimed_name: "Carla", platform: nil, model: nil})
 
     key = Org.personal_session_key(device.user_id)
 

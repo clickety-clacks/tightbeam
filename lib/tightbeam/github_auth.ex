@@ -14,6 +14,8 @@ defmodule Tightbeam.GithubAuth do
   same probe sequence; neither consults the other at runtime.
   """
 
+  require Logger
+
   @doc """
   The banked GitHub CLI config dir for a base dir. One shared dir, not
   per-hostname: GH_CONFIG_DIR is single-valued while gh's hosts.yml natively
@@ -150,14 +152,47 @@ defmodule Tightbeam.GithubAuth do
   @probe_timeout_ms 15_000
 
   defp bounded_cmd(cmd, args, opts) do
-    task = Task.async(fn -> System.cmd(cmd, args, opts) end)
+    task =
+      Task.async(fn ->
+        try do
+          {:ok, System.cmd(cmd, args, opts)}
+        rescue
+          error -> {:error, probe_exit_class(error)}
+        catch
+          kind, reason -> {:error, "#{kind}/#{probe_exit_class(reason)}"}
+        end
+      end)
 
     case Task.yield(task, @probe_timeout_ms) || Task.shutdown(task, :brutal_kill) do
-      {:ok, result} -> {:ok, result}
-      {:exit, _reason} -> :error
-      nil -> :timeout
+      {:ok, {:ok, result}} ->
+        {:ok, result}
+
+      {:ok, {:error, class}} ->
+        Logger.warning("GitHub probe command failed (#{class})")
+        :error
+
+      {:exit, reason} ->
+        Logger.warning("GitHub probe command exited (#{probe_exit_class(reason)})")
+        :error
+
+      nil ->
+        :timeout
     end
   end
+
+  defp probe_exit_class({error, stacktrace}) when is_exception(error) and is_list(stacktrace),
+    do: probe_exit_class(error)
+
+  defp probe_exit_class(%ErlangError{original: reason})
+       when reason in [:enoent, :eacces, :eperm, :enoexec],
+       do: reason
+
+  defp probe_exit_class(error) when is_exception(error), do: inspect(error.__struct__)
+
+  defp probe_exit_class(reason) when reason in [:normal, :shutdown, :killed, :timeout],
+    do: reason
+
+  defp probe_exit_class(_reason), do: "exit"
 
   defp known_host(nil), do: nil
 
@@ -170,12 +205,25 @@ defmodule Tightbeam.GithubAuth do
   end
 
   defp git_protocol(env) do
-    case bounded_cmd("gh", ["config", "get", "git_protocol"], env: env) do
+    args = ["-c", ~s(exec "$@" 2>/dev/null), "gh-config", "gh", "config", "get", "git_protocol"]
+
+    case bounded_cmd("/bin/sh", args, env: env) do
       {:ok, {protocol, 0}} ->
         protocol = String.trim(protocol)
         if protocol == "", do: nil, else: protocol
 
-      _ ->
+      {:ok, {_output, 1}} ->
+        nil
+
+      {:ok, {_output, status}} ->
+        Logger.warning("GitHub protocol lookup failed (exit #{status})")
+        nil
+
+      :timeout ->
+        Logger.warning("GitHub protocol lookup timed out")
+        nil
+
+      :error ->
         nil
     end
   end

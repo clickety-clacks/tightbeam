@@ -4,7 +4,7 @@
 
 use super::TransportOperation;
 use super::observation::EffectContract;
-use crate::args::Command;
+use crate::args::{AccountAction, Command};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Requests {
@@ -50,10 +50,17 @@ impl CommandContext {
             // dedicated transport callers are explicitly integrated.
             IdentityCurrent
             | GithubAuthCheck { .. }
+            | Accounts {
+                action: AccountAction::List | AccountAction::Show(_),
+                ..
+            }
+            | Capacity { .. }
             | SessionConnect { .. }
+            | DecisionWatch { .. }
             | SessionDiagnose { .. } => {
                 return None;
             }
+            Accounts { .. } => ("cli.accounts", DispatchPath),
             Help => ("cli.help", Catalog),
             CommandHelp(_) => ("cli.command_help", Catalog),
             Doctor { .. } => ("cli.doctor", CatalogAndDispatch),
@@ -87,6 +94,8 @@ impl CommandContext {
             HarklightFollow { .. } => ("cli.harklight_follow", DispatchPath),
             HarklightBriefingsCatchup { .. } => ("cli.harklight_briefings_catchup", DispatchPath),
             HarklightRetry { .. } => ("cli.harklight_retry", DispatchPath),
+            Described { .. } => ("cli.described", DispatchPath),
+            ArtifactContentTombstone { .. } => ("cli.artifact_content_tombstone", DispatchPath),
             ArtifactContentFetch { .. } => ("cli.artifact_content_fetch", DispatchPath),
             ArtifactContentPromote { .. } => ("cli.artifact_content_promote", DispatchPath),
             ArtifactContentCapacity { .. } => ("cli.artifact_content_capacity", DispatchPath),
@@ -116,6 +125,7 @@ impl CommandContext {
             OperatorRule { .. } => ("cli.operator_rule", DispatchPath),
             OperatorWithdraw { .. } => ("cli.operator_withdraw", DispatchPath),
             DecisionRequests { .. } => ("cli.decision_requests", DispatchPath),
+            DecisionRequestsCatchup { .. } => ("cli.decision_requests_catchup", DispatchPath),
             DecisionRequest { .. } => ("cli.decision_request", DispatchPath),
             AssignmentStopTurn { .. } => ("cli.assignment_stop_turn", DispatchPath),
             CancelTurn { .. } => ("cli.cancel_turn", DispatchPath),
@@ -348,7 +358,19 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         };
     }
     match command {
-        IdentityCurrent | GithubAuthCheck { .. } | SessionConnect { .. } => Unknown,
+        IdentityCurrent
+        | GithubAuthCheck { .. }
+        | SessionConnect { .. }
+        | DecisionWatch { .. }
+        | Capacity { .. }
+        | Accounts {
+            action: AccountAction::List | AccountAction::Show(_),
+            ..
+        } => Unknown,
+        Accounts { .. } => WriteWithoutIdempotency,
+        // A described command's description does not yet say whether retrying it
+        // is safe, so it gets no retry advice.
+        Described { .. } => Unknown,
         PeopleMessage { verb, params } => match verb.as_str() {
             "people-status" | "people-collect" | "people-lookup" | "people-wait" => Read,
             "people-report" | "people-event" => WriteWithExistingIdempotency,
@@ -367,6 +389,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | FactProducers { .. }
         | List { .. }
         | DecisionRequests { .. }
+        | DecisionRequestsCatchup { .. }
         | DecisionRequest { .. }
         | WorkItemGet { .. }
         | WorkItemTrace { .. }
@@ -500,7 +523,8 @@ fn dispatch_effect(command: &Command) -> EffectContract {
             _ => Unknown,
         },
 
-        ArtifactRecord { .. }
+        ArtifactContentTombstone { .. }
+        | ArtifactRecord { .. }
         | ArtifactContentPromote { .. }
         | HarnessHealthRetry { .. }
         | FactProducerClaim { .. }
@@ -635,6 +659,7 @@ mod tests {
         let command = Command::HarklightBriefingsCatchup {
             identity: Identity::Session,
             limit: Some(7),
+            rule: None,
         };
         let context = CommandContext::for_command(&command).unwrap();
         assert_eq!(
@@ -752,6 +777,7 @@ mod tests {
             title: None,
             delivery_owner: "PRIVATE_OWNER".into(),
             brief: "PRIVATE_BRIEF".into(),
+            assignment_id: Some("PRIVATE_ASSIGNMENT".into()),
         };
         let context = CommandContext::for_command(&command).unwrap();
         assert_eq!(
@@ -770,6 +796,7 @@ mod tests {
         assert!(!debug.contains("PRIVATE_ITEM"));
         assert!(!debug.contains("PRIVATE_OWNER"));
         assert!(!debug.contains("PRIVATE_BRIEF"));
+        assert!(!debug.contains("PRIVATE_ASSIGNMENT"));
     }
 
     #[test]
@@ -1069,7 +1096,7 @@ mod tests {
                     identity: identity.clone(),
                     event: "sample/demo/ping".into(),
                     key: "PRIVATE_EVENT_KEY".into(),
-                    details: vec!["channel=!a:x".into(), "who=@mike:x".into()],
+                    details: vec!["channel=!a:x".into(), "who=@nora:x".into()],
                 },
                 "cli.sentinel_post",
                 "sentinel-post",

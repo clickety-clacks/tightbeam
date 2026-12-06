@@ -7,23 +7,27 @@ defmodule Tightbeam.RowReactions.Snapshot do
     HarnessProcess,
     Org,
     SessionReparent,
-    Wakes
+    Wakes,
+    WakeStore
   }
 
   alias Tightbeam.DB.Txn
 
   # Top-level fact names exposed to reaction expressions. Fields below a name
   # belong to the event's runtime record projection.
-  @fact_roots ~w(assignment assignment_owner_user_id assignments attests child
-    configured_triage_deadline_ms coordination_parent current_opener delivery_owner
-    hold open_assignment_count opener_responsibility parent_activity_at personal_session_key
-    process_notification_recipient recovery_check request ruling_result_recipients
-    scope_participant_archetypes scope_record_session_groups sessions terminal_sources
-    wakes work_item)
+  # Derived from the rule-fact catalog's row_reaction family
+  # (priv/rule_facts.json).
+  @fact_roots Tightbeam.RuleFactCatalog.row_reaction_roots()
   def fact_reference?(path), do: hd(String.split(path, ".", parts: 2)) in @fact_roots
 
   @assignment ~w(id holderKey workItemId reviewsAssignmentId openedBySession currentOpenerSessionKey openedByUser openedAt state outcome closedAt closingAttestId closedBySession closedByUser closedByProcess)
   def assignment(txn, id), do: one(txn, "assignments", @assignment, "id=?1", [id])
+
+  def reopened_assignment(item, current_opener) do
+    item
+    |> Map.put("currentOpenerSessionKey", current_opener)
+    |> Map.take(@assignment)
+  end
 
   def attest(txn, id) do
     one(
@@ -140,7 +144,8 @@ defmodule Tightbeam.RowReactions.Snapshot do
     end
   end
 
-  def current(txn, %{"kind" => "work_item_observation", "workItemId" => id} = event, _recorded) do
+  def current(txn, %{"kind" => kind, "workItemId" => id} = event, _recorded)
+      when kind in ["work_item_observation", "work_item_state_change", "work_item_state_created"] do
     item =
       one(
         txn,
@@ -155,12 +160,39 @@ defmodule Tightbeam.RowReactions.Snapshot do
 
     personal = if item, do: Org.personal_session_key(item["ownerUserId"])
 
+    legacy_slate_prompt =
+      case event do
+        %{
+          "historical" => true,
+          "operation" => "assignment_closed",
+          "source" => %{"kind" => "wake", "id" => wake_id}
+        } ->
+          case Wakes.get_in_txn(txn, wake_id) do
+            %{prompt: prompt} -> prompt
+            _ -> nil
+          end
+
+        _ ->
+          nil
+      end
+
     %{
       "work_item" => item,
+      "legacy_slate_prompt" => legacy_slate_prompt,
       "open_assignment_count" => count,
+      "work_item_slate_action_current" =>
+        case item && Tightbeam.RowReactions.Store.output_event(txn, item["slateWakeId"]) do
+          {source, _} -> source["id"] == event["id"]
+          _ -> false
+        end,
+      "work_item_followthrough_enabled" =>
+        Tightbeam.RowReactions.WorkItemFollowthrough.enabled?(),
+      "work_item_supervision" => Tightbeam.RowReactions.WorkItemFollowthrough.route(txn, item),
       "work_item_wait_active" => Tightbeam.WorkItemWaits.active_in_txn?(txn, id),
       "has_assignments" =>
         Txn.q(txn, "SELECT 1 FROM assignments WHERE workItemId=?1 LIMIT 1", [id]) != [],
+      "coverage_recipient" =>
+        item && Tightbeam.WorkItemCoverage.recipient_in_txn(txn, id, event["coverage"] || %{}),
       "personal_session_key" => personal,
       "sessions" =>
         sessions(txn, [
@@ -261,8 +293,18 @@ defmodule Tightbeam.RowReactions.Snapshot do
     }
   end
 
-  def current(txn, %{"kind" => "assignment_start", "after" => after_event}, _recorded) do
-    context = assignment_context(txn, after_event["assignment"]["id"])
+  def current(txn, %{"kind" => kind, "after" => after_event} = event, _recorded)
+      when kind in ["assignment_start", "assignment_state_change"] do
+    caller =
+      case event do
+        %{"kind" => "assignment_state_change", "principal" => %{"kind" => "session", "id" => id}} ->
+          id
+
+        _ ->
+          nil
+      end
+
+    context = assignment_context(txn, after_event["assignment"]["id"], caller)
 
     %{
       "assignment" => context.assignment,
@@ -377,7 +419,7 @@ defmodule Tightbeam.RowReactions.Snapshot do
     end
   end
 
-  def assignment_context(txn, id) do
+  def assignment_context(txn, id, caller \\ nil) do
     assignment = assignment(txn, id)
     work_item = assignment && work_item(txn, assignment["workItemId"])
 
@@ -407,7 +449,8 @@ defmodule Tightbeam.RowReactions.Snapshot do
         assignment && assignment["currentOpenerSessionKey"],
         assignment && assignment["openedBySession"],
         personal,
-        process_recipient && process_recipient["sessionKey"]
+        process_recipient && process_recipient["sessionKey"],
+        caller
       ]
       |> Enum.filter(&is_binary/1)
 
@@ -455,10 +498,11 @@ defmodule Tightbeam.RowReactions.Snapshot do
     Txn.q(
       txn,
       """
-      SELECT sessionKey,ownerUserId FROM wakes
-      WHERE conditionKind='escalation-ruled' AND conditionScope=?1
-        AND origin='process:tightbeam' AND sessionKey IS NOT NULL
-      ORDER BY rowid
+      WITH candidates AS (#{WakeStore.condition_candidates_sql("'escalation-ruled'", "?1")})
+      SELECT wakes.sessionKey,wakes.ownerUserId FROM candidates
+      JOIN wakes ON wakes.wakeId=candidates.wakeId
+      WHERE wakes.origin='process:tightbeam' AND wakes.sessionKey IS NOT NULL
+      ORDER BY candidates.rid
       """,
       [id]
     )
@@ -542,10 +586,13 @@ defmodule Tightbeam.RowReactions.Snapshot do
     do: {terminal["assignment_id"], terminal["work_item_id"]}
 
   defp subtree_subject(%{"kind" => kind, "after" => %{"assignment" => %{"id" => id}}})
-       when kind in ["assignment_attest", "assignment_start"],
+       when kind in ["assignment_attest", "assignment_start", "assignment_state_change"],
        do: {id, nil}
 
-  defp subtree_subject(%{"kind" => "work_item_observation", "workItemId" => id}), do: {nil, id}
+  defp subtree_subject(%{"kind" => kind, "workItemId" => id})
+       when kind in ["work_item_observation", "work_item_state_change", "work_item_state_created"],
+       do: {nil, id}
+
   defp subtree_subject(_event), do: nil
 
   defp put_subtree_facts(txn, facts, assignment_id, work_item_id) do

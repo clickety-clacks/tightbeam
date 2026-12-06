@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -35,6 +36,7 @@ pub(crate) enum Onboarding {
     CursorApiKey,
     OpenCodeGoKey,
     NamedOpenAiEndpoint,
+    AntigravityNativeLogin,
     #[cfg(test)]
     Fixture,
 }
@@ -47,6 +49,7 @@ impl Onboarding {
             "cursor-api-key" => Some(Self::CursorApiKey),
             "opencode-go-key" => Some(Self::OpenCodeGoKey),
             "named-openai-endpoint" => Some(Self::NamedOpenAiEndpoint),
+            "antigravity-native-login" => Some(Self::AntigravityNativeLogin),
             _ => None,
         }
     }
@@ -162,6 +165,10 @@ fn parse(encoded: &str) -> Result<HarnessCatalog, String> {
 
 fn parse_registry(encoded: &str, include_disabled: bool) -> Result<HarnessCatalog, String> {
     let rows: Vec<Value> = serde_json::from_str(encoded).map_err(|error| error.to_string())?;
+    parse_registry_rows(rows, include_disabled)
+}
+
+fn parse_registry_rows(rows: Vec<Value>, include_disabled: bool) -> Result<HarnessCatalog, String> {
     let harnesses = rows
         .into_iter()
         .filter(|row| {
@@ -340,12 +347,35 @@ fn load_from_with(
     base_dir: &Path,
     fallback: impl FnOnce() -> Result<HarnessCatalog, String>,
 ) -> Result<HarnessCatalog, String> {
+    load_from_with_diagnostics(base_dir, fallback, &mut io::stderr())
+}
+
+fn load_from_with_diagnostics(
+    base_dir: &Path,
+    fallback: impl FnOnce() -> Result<HarnessCatalog, String>,
+    diagnostics: &mut impl Write,
+) -> Result<HarnessCatalog, String> {
     let path = base_dir.join("harnesses.json");
     match fs::read_to_string(&path) {
-        Ok(encoded) => match parse(&encoded) {
-            Ok(catalog) => return Ok(catalog),
-            Err(_) => {}
-        },
+        Ok(encoded) => {
+            let diagnostic = match serde_json::from_str::<Vec<Value>>(&encoded) {
+                Ok(rows) => match parse_registry_rows(rows, false) {
+                    Ok(catalog) => return Ok(catalog),
+                    // The row parser's schema errors contain only fixed field names and text.
+                    Err(reason) => format!("(schema): {reason}"),
+                },
+                Err(error) => format!(
+                    "({:?}): invalid JSON at line {}, column {}",
+                    error.classify(),
+                    error.line(),
+                    error.column()
+                ),
+            };
+            drop(writeln!(
+                diagnostics,
+                "Local harness catalog rejected {diagnostic}; trying the gateway"
+            ));
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
@@ -844,12 +874,34 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("harnesses.json"), r#"[{"id":"truncated""#).unwrap();
-
         let encoded = r#"[{"id":"route","wire_name":"route","install_package":"route-pkg","cli_binary":"route-cli","process_markers":["route-marker"]}]"#;
-        let catalog = load_from_with(&root, || parse(encoded)).unwrap();
+        for (malformed, expected) in [
+            (
+                r#"[{"id":"private-catalog-marker""#,
+                "(Eof): invalid JSON at line 1",
+            ),
+            (
+                r#"[{"id":"broken","enabled":"private-catalog-marker"}]"#,
+                "(schema): harness enabled capability must be boolean",
+            ),
+            (
+                r#"[{"id":"broken","process_markers":[],"providers":[{"id":"private-catalog-marker"},{"id":"private-catalog-marker"}]}]"#,
+                "(schema): duplicate harness provider descriptor",
+            ),
+        ] {
+            fs::write(root.join("harnesses.json"), malformed).unwrap();
+            let mut diagnostics = Vec::new();
+            let catalog =
+                load_from_with_diagnostics(&root, || parse(encoded), &mut diagnostics).unwrap();
+            assert_eq!(catalog.names(), vec!["route"]);
+            let diagnostics = String::from_utf8(diagnostics).unwrap();
+            assert!(diagnostics.contains(expected), "{diagnostics}");
+            assert!(!diagnostics.contains("private-catalog-marker"));
+        }
 
-        assert_eq!(catalog.names(), vec!["route"]);
+        let mut unwritable = fs::File::open("/dev/null").unwrap();
+        let catalog =
+            load_from_with_diagnostics(&root, || parse(encoded), &mut unwritable).unwrap();
         assert_eq!(catalog.harnesses[0].install_package, "route-pkg");
         fs::remove_dir_all(root).unwrap();
     }

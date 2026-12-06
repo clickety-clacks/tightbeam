@@ -1,10 +1,11 @@
 use std::fs;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::bank::{BankLayout, Gh};
+use super::bank::{BankLayout, Gh, ProbeError};
 use super::redact::Scrubbed;
 use super::{GithubState, GithubStatus, gh_config_dir};
 
@@ -146,7 +147,8 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
         };
     }
 
-    let status = gh.output(&["auth", "status", "--active", "--hostname", hostname]);
+    let status_args = ["auth", "status", "--active", "--hostname", hostname];
+    let status = gh.output(&status_args);
     if let Ok(output) = status {
         if !output.status.success() {
             return GithubStatus {
@@ -169,11 +171,12 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
             git_protocol: None,
             git_remote: None,
             git_ready: None,
-            detail: Scrubbed::new(error),
+            detail: Scrubbed::new(error.command_message(&format!("gh {}", status_args.join(" ")))),
         };
     }
 
-    let account = gh.output(&["api", "--hostname", hostname, "user", "--jq", ".login"]);
+    let account_args = ["api", "--hostname", hostname, "user", "--jq", ".login"];
+    let account = gh.output(&account_args);
     match account {
         Ok(output) if output.status.success() => {
             let account = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -182,7 +185,7 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
                 state: GithubState::Live,
                 failed_phase: "gh api",
                 account: (!account.is_empty()).then_some(account),
-                git_protocol: git_protocol(gh, hostname),
+                git_protocol: git_protocol(gh),
                 git_remote: None,
                 git_ready: None,
                 detail: Scrubbed::new("gh api authenticated successfully"),
@@ -195,7 +198,7 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
                 state: classify_api_failure(&detail),
                 failed_phase: "gh api",
                 account: None,
-                git_protocol: git_protocol(gh, hostname),
+                git_protocol: git_protocol(gh),
                 git_remote: None,
                 git_ready: None,
                 detail: Scrubbed::new(detail),
@@ -206,10 +209,10 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
             state: GithubState::Unknown,
             failed_phase: "gh api",
             account: None,
-            git_protocol: git_protocol(gh, hostname),
+            git_protocol: git_protocol(gh),
             git_remote: None,
             git_ready: None,
-            detail: Scrubbed::new(error),
+            detail: Scrubbed::new(error.command_message(&format!("gh {}", account_args.join(" ")))),
         },
     }
 }
@@ -374,14 +377,34 @@ fn classify_api_failure(detail: &str) -> GithubState {
     }
 }
 
-fn git_protocol(gh: &impl Gh, hostname: &str) -> Option<String> {
-    let _ = hostname;
-    let output = gh.output(&["config", "get", "git_protocol"]).ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .filter(|value| !value.is_empty())
+fn git_protocol(gh: &impl Gh) -> Option<String> {
+    let output = gh.output(&["config", "get", "git_protocol"]);
+    git_protocol_from_output(output, &mut io::stderr().lock())
+}
+
+fn git_protocol_from_output(
+    output: Result<Output, ProbeError>,
+    stderr: &mut impl Write,
+) -> Option<String> {
+    let output = match output {
+        Ok(output) => output,
+        Err(cause) => {
+            let _ = writeln!(
+                stderr,
+                "GitHub protocol probe failed: {}",
+                cause.safe_summary()
+            );
+            return None;
+        }
+    };
+    if output.status.success() {
+        let protocol = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        return (!protocol.is_empty()).then_some(protocol);
+    }
+    if output.status.code() != Some(1) || !output.stdout.is_empty() || !output.stderr.is_empty() {
+        let _ = writeln!(stderr, "GitHub protocol probe failed: {}", output.status);
+    }
+    None
 }
 
 fn stderr_or_stdout(output: &Output) -> String {
@@ -546,6 +569,42 @@ mod tests {
         assert_eq!(status.state, GithubState::Live);
         assert_eq!(status.account.as_deref(), Some("octo"));
         assert_eq!(status.git_protocol.as_deref(), Some("https"));
+    }
+
+    #[test]
+    fn optional_protocol_diagnoses_command_failures_without_command_output() {
+        let mut warning = Vec::new();
+        assert_eq!(
+            git_protocol_from_output(Ok(out(1, "", "")), &mut warning),
+            None
+        );
+        assert!(warning.is_empty());
+
+        for cause in [
+            ProbeError::Spawn(io::ErrorKind::NotFound.into()),
+            ProbeError::Spawn(io::ErrorKind::PermissionDenied.into()),
+            ProbeError::Read(io::Error::new(io::ErrorKind::BrokenPipe, "private-output")),
+            ProbeError::Wait(io::Error::new(io::ErrorKind::Interrupted, "private-path")),
+        ] {
+            assert_eq!(git_protocol_from_output(Err(cause), &mut warning), None);
+        }
+        assert_eq!(
+            git_protocol_from_output(
+                Ok(out(2, "private-protocol", "private-command-output")),
+                &mut warning,
+            ),
+            None
+        );
+        assert_eq!(
+            String::from_utf8(warning).unwrap(),
+            concat!(
+                "GitHub protocol probe failed: could not launch command (NotFound)\n",
+                "GitHub protocol probe failed: could not launch command (PermissionDenied)\n",
+                "GitHub protocol probe failed: could not read command output (BrokenPipe)\n",
+                "GitHub protocol probe failed: could not wait for command (Interrupted)\n",
+                "GitHub protocol probe failed: exit status: 2\n",
+            )
+        );
     }
 
     #[test]

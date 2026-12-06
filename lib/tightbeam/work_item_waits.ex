@@ -1,6 +1,6 @@
 defmodule Tightbeam.WorkItemWaits do
   @moduledoc "Work-item ownership of existing dependency wakes; no separate scheduler."
-  alias Tightbeam.{DB, Wakes, RowReactions, Org, Gateway}
+  alias Tightbeam.{DB, Wakes, RowReactions, WorkItemCoverage, Gateway}
   alias Tightbeam.DB.Txn
 
   def enabled?, do: Tightbeam.FeatureFlags.read(:work_item_waits_enabled) == true
@@ -18,6 +18,10 @@ defmodule Tightbeam.WorkItemWaits do
       workItemId TEXT PRIMARY KEY REFERENCES work_items(id),
       wakeId TEXT NOT NULL UNIQUE REFERENCES wakes(wakeId),
       releasedAt INTEGER NULL
+    );
+    CREATE TABLE IF NOT EXISTS work_item_wait_handoff_cards (
+      assignmentId TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
+      workItemId TEXT NOT NULL REFERENCES work_items(id)
     )
     """)
   end
@@ -73,6 +77,18 @@ defmodule Tightbeam.WorkItemWaits do
   defp active_in_txn_enabled?(txn, id) do
     Txn.q(txn, "SELECT 1 FROM work_item_waits WHERE workItemId=?1 AND releasedAt IS NULL", [id]) !=
       []
+  end
+
+  def inherit_for_handoff_in_txn(txn, item_id, assignment_id) do
+    if active_in_txn?(txn, item_id) do
+      Txn.q(
+        txn,
+        "INSERT INTO work_item_wait_handoff_cards (assignmentId,workItemId) VALUES (?1,?2)",
+        [assignment_id, item_id]
+      )
+    end
+
+    :ok
   end
 
   def linked_in_txn?(txn, wake_id) do
@@ -386,27 +402,46 @@ defmodule Tightbeam.WorkItemWaits do
     end
   end
 
-  def readdress_in_txn(txn, wake_id) do
-    if enabled?(), do: readdress_in_txn_enabled(txn, wake_id), else: :ok
+  def readdress_item_in_txn(txn, item_id, source) do
+    if enabled?() do
+      case Txn.q(
+             txn,
+             "SELECT wakeId FROM work_item_waits WHERE workItemId=?1 AND releasedAt IS NULL",
+             [
+               item_id
+             ]
+           ) do
+        [[wake_id]] -> readdress_in_txn(txn, wake_id, source)
+        [] -> :ok
+      end
+    else
+      :ok
+    end
   end
 
-  defp readdress_in_txn_enabled(txn, wake_id) do
+  def readdress_in_txn(txn, wake_id, source \\ nil) do
+    if enabled?(), do: readdress_in_txn_enabled(txn, wake_id, source), else: :ok
+  end
+
+  defp readdress_in_txn_enabled(txn, wake_id, source) do
     case Txn.q(txn, "SELECT workItemId FROM work_item_waits WHERE wakeId=?1", [wake_id]) do
       [[id]] ->
-        target = recipient(txn, id)
-
         case Wakes.get_in_txn(txn, wake_id) do
-          %{state: "pending", delivered_turn_seq: nil, session_key: previous}
-          when previous != target ->
-            case Wakes.readdress_pending_in_txn(txn, wake_id, target) do
-              :ok ->
-                :ok
+          %{state: "pending", delivered_turn_seq: nil, session_key: previous} ->
+            coverage = source || %{"receiver" => previous}
+            target = WorkItemCoverage.recipient_in_txn(txn, id, coverage)
 
-              {:ok, _} ->
-                :ok
+            if previous != target do
+              case Wakes.readdress_pending_in_txn(txn, wake_id, target) do
+                :ok ->
+                  :ok
 
-              error ->
-                raise DB.Error, message: "item wait recipient update refused: #{inspect(error)}"
+                {:ok, _} ->
+                  :ok
+
+                error ->
+                  raise DB.Error, message: "item wait recipient update refused: #{inspect(error)}"
+              end
             end
 
           _ ->
@@ -418,16 +453,7 @@ defmodule Tightbeam.WorkItemWaits do
     end
   end
 
-  defp recipient(txn, id) do
-    [[owner, delivery, state]] =
-      Txn.q(
-        txn,
-        "SELECT w.ownerUserId,w.deliveryOwnerSessionKey,s.state FROM work_items w LEFT JOIN sessions s ON s.sessionKey=w.deliveryOwnerSessionKey WHERE w.id=?1",
-        [id]
-      )
-
-    if state == "active", do: delivery, else: Org.personal_session_key(owner)
-  end
+  defp recipient(txn, id), do: WorkItemCoverage.recipient_in_txn(txn, id)
 
   defp now, do: System.system_time(:millisecond)
   defp error(code, message), do: {:error, %{code: code, message: message}}

@@ -4,25 +4,25 @@ defmodule Tightbeam.OriginTest do
   alias Tightbeam.Origin
 
   test "parse and class read the closed class set structurally" do
-    assert Origin.parse("user:flynn") == {:user, "flynn"}
+    assert Origin.parse("user:carla") == {:user, "carla"}
     assert Origin.parse("agent:reviewer") == {:agent, "reviewer"}
     assert Origin.parse("process:tightbeam") == {:process, "tightbeam"}
     assert Origin.parse("remedy:review-before-merge") == {:remedy, "review-before-merge"}
 
     # The identifier keeps its own colons — sessionKeys are colon-shaped.
-    assert Origin.parse("agent:main:clawline:flynn:main") == {:agent, "main:clawline:flynn:main"}
+    assert Origin.parse("agent:main:clawline:carla:main") == {:agent, "main:clawline:carla:main"}
 
-    assert Origin.class("user:flynn") == "user"
+    assert Origin.class("user:carla") == "user"
     assert Origin.class("remedy:r") == "remedy"
 
-    for bad <- ["", "flynn", "user:", ":flynn", "operator:flynn", nil, 7] do
+    for bad <- ["", "carla", "user:", ":carla", "operator:carla", nil, 7] do
       assert Origin.parse(bad) == :malformed, inspect(bad)
       assert Origin.class(bad) == nil, inspect(bad)
     end
   end
 
   test "started_by collapses every class onto the wire's three-way axis" do
-    assert Origin.started_by("user:flynn") == "user"
+    assert Origin.started_by("user:carla") == "user"
     assert Origin.started_by("agent:reviewer") == "agent"
 
     # Automation and rail remedies are both the substrate standing a session
@@ -64,11 +64,11 @@ defmodule Tightbeam.OriginTest do
 
     :persistent_term.put(key, false)
 
-    assert Origin.started_by("operator:flynn") == "substrate"
+    assert Origin.started_by("operator:carla") == "substrate"
     assert_received {:origin_warning, warning}
-    assert warning =~ ~s(session origin "operator:flynn" is outside the closed class set)
+    assert warning =~ ~s(session origin "operator:carla" is outside the closed class set)
 
-    for bad <- ["operator:flynn", "", "user:", nil, 7] do
+    for bad <- ["operator:carla", "", "user:", nil, 7] do
       assert Origin.started_by(bad) == "substrate"
     end
 

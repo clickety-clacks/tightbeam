@@ -73,6 +73,8 @@ defmodule Tightbeam.ErrorDiagnostic do
   runs before truncation so a cut can never expose a partial secret.
   """
 
+  require Logger
+
   @max_string_bytes 8192
   @max_list_items 100
   @max_depth 12
@@ -319,6 +321,74 @@ defmodule Tightbeam.ErrorDiagnostic do
   @spec encode_term(term()) :: term()
   def encode_term(term), do: encode(term, 0)
 
+  @log_reason_codes %{
+    "badarg" => "invalid argument",
+    "closed" => "connection closed",
+    "connection_closed" => "connection closed",
+    "invalid_connection" => "invalid connection",
+    "invalid_statement" => "invalid statement",
+    "function_clause" => "no matching clause",
+    "killed" => "process killed",
+    "noconnection" => "node connection lost",
+    "noproc" => "process unavailable",
+    "normal" => "process exited normally",
+    "referenced" => "references still exist",
+    "shutdown" => "process shut down",
+    "timeout" => "operation timed out"
+  }
+
+  @doc "Render a log summary from exception classes and recognized reason codes."
+  def log_summary(kind, %MatchError{term: {:error, %{__exception__: true} = cause}}) do
+    "#{kind} MatchError, caused by #{log_summary(:error, cause)}"
+  end
+
+  def log_summary(:error, {:badmatch, {:error, cause}}) when is_atom(cause) do
+    log_summary(:error, %MatchError{term: {:error, cause}})
+  end
+
+  def log_summary(kind, %MatchError{term: {:error, cause}}) when is_atom(cause) do
+    "#{kind} MatchError, caused by #{log_summary(:error, cause)}"
+  end
+
+  def log_summary(kind, %{__exception__: true, __struct__: type} = exception) do
+    "#{kind} #{inspect(type)}: #{log_exception_description(Map.get(exception, :message))}"
+  end
+
+  def log_summary(:error, :function_clause), do: "error FunctionClauseError: no matching clause"
+
+  def log_summary(kind, %{"$type" => "tuple", "items" => [tag | _]}),
+    do: log_summary(kind, tag)
+
+  def log_summary(kind, %{"$type" => "atom", "value" => tag}),
+    do: log_reason_code(kind, tag)
+
+  def log_summary(kind, {tag, _payload}) when is_atom(tag),
+    do: log_reason_code(kind, Atom.to_string(tag))
+
+  def log_summary(kind, tag) when is_atom(tag), do: log_reason_code(kind, Atom.to_string(tag))
+  def log_summary(kind, _reason), do: "#{kind}: unspecified reason"
+
+  defp log_reason_code(kind, tag) do
+    case Map.fetch(@log_reason_codes, tag) do
+      {:ok, description} -> "#{kind} #{tag}: #{description}"
+      :error -> "#{kind}: unrecognized reason code"
+    end
+  end
+
+  defp log_exception_description("database is locked"), do: "database is locked"
+  defp log_exception_description("database table is locked"), do: "database table is locked"
+  defp log_exception_description("interrupted"), do: "operation interrupted"
+  defp log_exception_description("UNIQUE constraint failed" <> _), do: "unique constraint failed"
+
+  defp log_exception_description("FOREIGN KEY constraint failed"),
+    do: "foreign key constraint failed"
+
+  defp log_exception_description("NOT NULL constraint failed" <> _),
+    do: "not-null constraint failed"
+
+  defp log_exception_description("CHECK constraint failed" <> _), do: "check constraint failed"
+  defp log_exception_description(_message), do: "exception raised"
+
   @doc "Replace secrets inside free text, keeping everything else in place."
   @spec redact_text(String.t()) :: String.t()
   def redact_text(text) when is_binary(text) do
@@ -537,7 +607,68 @@ defmodule Tightbeam.ErrorDiagnostic do
   defp frame(entry) do
     entry |> Exception.format_stacktrace_entry() |> text()
   rescue
-    _ -> entry |> inspect(limit: 20) |> text()
+    error ->
+      Logger.warning("Diagnostic stack frame formatting failed (#{inspect(error.__struct__)})")
+      entry |> inspect(limit: 20) |> text()
+  end
+
+  @doc """
+  Summarize a failure for a log that cannot carry input or raw error terms.
+  Native messages may render arguments or database contents. Keep the class
+  and use only the input-independent part of known messages.
+  """
+  def safe_log_summary(%{__exception__: true, __struct__: type} = error) do
+    "#{inspect(type)}: #{safe_log_message(error)}"
+  end
+
+  def safe_log_summary({:error, reason}),
+    do: safe_log_summary(Exception.normalize(:error, reason))
+
+  def safe_log_summary({kind, {reason, _call}})
+      when kind in [:exit, :throw] and reason in [:noproc, :timeout],
+      do: safe_log_summary({kind, reason})
+
+  def safe_log_summary({kind, :noproc}) when kind in [:exit, :throw],
+    do: "#{kind}: process unavailable"
+
+  def safe_log_summary({kind, :timeout}) when kind in [:exit, :throw],
+    do: "#{kind}: operation timed out"
+
+  def safe_log_summary({kind, _reason}) when kind in [:exit, :throw],
+    do: "#{kind}: message may contain input"
+
+  def safe_log_summary(_reason), do: "failure: message may contain input"
+
+  defp safe_log_message(%Tightbeam.DB.Error{message: message}) when is_binary(message),
+    do: sqlite_log_message(message) || "SQLite message may contain input"
+
+  # SQLite prepare and execute can return native error tuples wrapped by a
+  # failed match rather than the binding/step wrapper's exception.
+  defp safe_log_message(%MatchError{term: {:error, message}}) when is_binary(message),
+    do: sqlite_log_message(message) || "no match of right hand side value"
+
+  defp safe_log_message(%Tightbeam.DB.Timeout{}), do: "database operation timed out"
+
+  defp safe_log_message(%Tightbeam.DB.DeadlineExceeded{}),
+    do: "database transaction deadline exceeded"
+
+  defp safe_log_message(%Tightbeam.DB.Overloaded{}), do: "database owner overloaded"
+  defp safe_log_message(%BadMapError{}), do: "expected a map"
+  defp safe_log_message(%KeyError{}), do: "key not found"
+  defp safe_log_message(%MatchError{}), do: "no match of right hand side value"
+  defp safe_log_message(%CaseClauseError{}), do: "no case clause matched"
+  defp safe_log_message(%FunctionClauseError{}), do: "no function clause matched"
+  defp safe_log_message(%ArgumentError{}), do: "invalid argument"
+  defp safe_log_message(_error), do: "message may contain input"
+
+  defp sqlite_log_message(message) do
+    case Regex.run(
+           ~r/\A(no such (?:table|column|function|savepoint)|database is (?:locked|busy|malformed)|(?:CHECK|UNIQUE|NOT NULL|FOREIGN KEY) constraint failed)\b/i,
+           message
+         ) do
+      [_, cause] -> cause
+      nil -> nil
+    end
   end
 
   defp safe_message(exception) do

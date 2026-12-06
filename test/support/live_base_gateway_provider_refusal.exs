@@ -16,8 +16,8 @@ Tightbeam.GuardGatewayFixture.run!(fn %{db: db, config: config} ->
     Org.create(db, %{
       session_key: key,
       display_name: key,
-      owner_user_id: "flynn",
-      origin: "user:flynn",
+      owner_user_id: "carla",
+      origin: "user:carla",
       archetype: "default",
       host: "testhost",
       harness: "claude",
