@@ -396,7 +396,8 @@ defmodule Tightbeam.HarklightFocusTest do
 
     watcher =
       start_supervised!(
-        {HarklightFocus, db: ctx.db, restart_delays: [60_000], now: fn -> Agent.get(clock, & &1) end}
+        {HarklightFocus,
+         db: ctx.db, restart_delays: [60_000], now: fn -> Agent.get(clock, & &1) end}
       )
 
     assert eventually(fn ->
