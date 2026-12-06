@@ -360,6 +360,10 @@ defmodule Tightbeam.Harness.Antigravity do
       {"XDG_STATE_HOME", Path.join(home, "state")},
       {"XDG_DATA_HOME", Path.join(home, "data")},
       {"AGY_CLI_DISABLE_AUTO_UPDATE", "true"},
+      # Read the sign-in token from the native home's file storage. With the OS
+      # keyring tried first, a hanging keyring call can outlast session/new's
+      # silent sign-in and fail every session with auth_required.
+      {"AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true"},
       {"LANG", "en_US.UTF-8"},
       {"TERM", "xterm-256color"}
     ]
