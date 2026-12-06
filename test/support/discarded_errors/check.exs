@@ -3,6 +3,11 @@ defmodule Tightbeam.DiscardedErrorCheck do
 
   @root Path.expand("../../..", __DIR__)
 
+  # The list may only shrink. Compare entry counts, not keys: keys carry the
+  # file, function and (for Rust) source line, so moving or renaming a listed
+  # site changes its key without adding a discard.
+  def grew?(base_count, count), do: count > base_count
+
   def sites do
     elixir =
       @root
@@ -49,6 +54,10 @@ defmodule Tightbeam.DiscardedErrorCheck do
                 {node, found}
             end)
 
+          # Pinned one-off: refusal_diagnostic/2's catch-all clause returns nil
+          # and drops the wrapper's stderr. A nil-returning clause is not one of
+          # the mechanical patterns above, so this reviewed site is named here
+          # to keep it on the list.
           found =
             if path == "lib/tightbeam/rail_script.ex" and name == "refusal_diagnostic/2" and
                  Keyword.fetch(clauses, :do) == {:ok, nil} do

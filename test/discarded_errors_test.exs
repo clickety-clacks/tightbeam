@@ -51,15 +51,18 @@ defmodule Tightbeam.DiscardedErrorsTest do
 
         assert status == 0, "Could not read the exception list on the merge base:\n#{contents}"
 
-        old =
-          contents
-          |> String.split("\n", trim: true)
-          |> MapSet.new(fn line -> line |> String.split("\t", parts: 2) |> hd() end)
+        old = contents |> String.split("\n", trim: true) |> length()
 
-        additions = MapSet.difference(baseline, old)
-        assert MapSet.size(additions) == 0, "Exception list grew:\n#{format(additions)}"
+        refute Tightbeam.DiscardedErrorCheck.grew?(old, MapSet.size(baseline)),
+               "Exception list grew from #{old} to #{MapSet.size(baseline)} entries"
       end
     end
+  end
+
+  test "a moved or renamed entry is not growth; an extra entry is" do
+    refute Tightbeam.DiscardedErrorCheck.grew?(2, 2)
+    refute Tightbeam.DiscardedErrorCheck.grew?(2, 1)
+    assert Tightbeam.DiscardedErrorCheck.grew?(2, 3)
   end
 
   defp format(sites), do: sites |> Enum.sort() |> Enum.map_join("\n", &"  #{&1}")
