@@ -979,9 +979,14 @@ defmodule Tightbeam.HarklightSend do
         {:error, {:refused, "harklight_session_required"}}
 
       nil ->
-        if is_binary(handle) and Regex.match?(@uuid4, handle),
-          do: {:ok, %{handle: handle, message_id: message, unrecorded: true}},
-          else: {:error, {:refused, "harklight_session_invalid"}}
+        if is_binary(handle) and Regex.match?(@uuid4, handle) do
+          # A conversation Tightbeam knows keeps its account.
+          with {:ok, account} <- HarklightAccounts.for_handle(db, handle) do
+            {:ok, %{handle: handle, message_id: message, unrecorded: true, account: account}}
+          end
+        else
+          {:error, {:refused, "harklight_session_invalid"}}
+        end
 
       %{handle: recorded} when is_binary(handle) and handle != recorded ->
         {:error, {:refused, "harklight_session_mismatch"}}

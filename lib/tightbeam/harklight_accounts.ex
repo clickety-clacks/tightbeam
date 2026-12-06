@@ -69,6 +69,28 @@ defmodule Tightbeam.HarklightAccounts do
     end
   end
 
+  @doc """
+  The shell prefix that runs `harklight-agent` with an account's settings, for
+  a command an agent is told to run itself. Empty for the default connection.
+  """
+  def shell_env_prefix(account) do
+    case env(account) do
+      {:ok, [_ | _] = settings} ->
+        {unset, set} = Enum.split_with(settings, fn {_key, value} -> is_nil(value) end)
+
+        "env " <>
+          Enum.map_join(unset ++ set, " ", fn
+            {key, nil} -> "-u " <> key
+            {key, value} -> key <> "=" <> shell_quote(value)
+          end) <> " "
+
+      _ ->
+        ""
+    end
+  end
+
+  defp shell_quote(value), do: "'" <> String.replace(value, "'", ~S('\'')) <> "'"
+
   @doc "The account of the conversation a saved handoff receipt belongs to."
   def for_receipt(db, op_id) do
     case DB.query(
