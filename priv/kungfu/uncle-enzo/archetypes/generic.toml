@@ -6,4 +6,6 @@ text = """
 #include "operating-manual.md"
 #include "uncle-enzo.md"
 #include "enzo-github-context.md"
+
+#include "uncle-enzo.md"
 """
