@@ -487,10 +487,10 @@ defmodule Tightbeam.HarklightLifecycle do
   end
 
   # Chat stays possible for ten minutes after a message closes; Harklight
-  # refuses it after that. A person's chat captured after the message's first
-  # closing carries the time left, computed when the agent receives it.
-  @postclose_chat_window_ms 10 * 60_000
-  @postclose_chat_marker "was sent after the message closed."
+  # refuses it after that. The Server marks each person chat it delivers after
+  # the close with `chat_window`. The minutes left are computed from its
+  # `closes_at_ms` when the agent receives the chat, in the Agent CLI's words.
+  @postclose_chat_marker "This chat was sent after the message closed."
 
   defp postclose_chat_clauses_in_txn(txn, ids, prompt) do
     if Tightbeam.FeatureFlags.read(:harklight_postclose_chat_clause) == true and
@@ -501,16 +501,7 @@ defmodule Tightbeam.HarklightLifecycle do
         case Txn.q(
                txn,
                """
-               SELECT e.messageId,
-                 (SELECT MIN(json_extract(t.rawLine,'$.entry.at_ms')) FROM (
-                    SELECT rawLine,feedCursor FROM harklight_wake_entries
-                    WHERE handle=e.handle AND senderId=e.senderId AND messageId=e.messageId
-                      AND entryKind='terminal'
-                    UNION ALL
-                    SELECT rawLine,feedCursor FROM harklight_wake_suppressed_entries
-                    WHERE handle=e.handle AND senderId=e.senderId AND messageId=e.messageId
-                      AND entryKind='terminal'
-                  ) t WHERE t.feedCursor<e.feedCursor)
+               SELECT json_extract(e.rawLine,'$.entry.chat_window.closes_at_ms')
                FROM harklight_wake_entries e
                LEFT JOIN harklight_wake_deliveries d ON d.handle=e.handle AND d.eventId=e.eventId
                WHERE (e.wakeId=?1 OR d.wakeId=?1)
@@ -519,8 +510,13 @@ defmodule Tightbeam.HarklightLifecycle do
                """,
                [id]
              ) do
-          [[message, closed_at]] when is_integer(closed_at) ->
-            [postclose_chat_clause(message, closed_at + @postclose_chat_window_ms - now)]
+          [[closes_at]] when is_integer(closes_at) ->
+            minutes = max(0, div(closes_at - now + 59_999, 60_000))
+
+            [
+              @postclose_chat_marker <>
+                " Chat closes in #{minutes} minutes; to continue after that, send a new Harklight."
+            ]
 
           _ ->
             []
@@ -529,14 +525,6 @@ defmodule Tightbeam.HarklightLifecycle do
     else
       []
     end
-  end
-
-  defp postclose_chat_clause(message, left_ms) do
-    minutes = max(0, div(left_ms + 59_999, 60_000))
-
-    "This chat on message #{message} #{@postclose_chat_marker} " <>
-      "You have #{minutes} #{if minutes == 1, do: "minute", else: "minutes"} left before chat on it becomes impossible. " <>
-      "To continue the conversation after that, send a new Harklight message."
   end
 
   # A terminal can precede its send response. Hold only a possible own closing
