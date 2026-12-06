@@ -3,7 +3,7 @@ defmodule Tightbeam.HarklightReceipts do
 
   use GenServer
 
-  alias Tightbeam.{DB, HarklightAgent, HarklightFailures, Id}
+  alias Tightbeam.{DB, HarklightAccounts, HarklightAgent, HarklightFailures, Id}
   alias Tightbeam.DB.Txn
 
   @retry_delay 5_000
@@ -244,7 +244,7 @@ defmodule Tightbeam.HarklightReceipts do
              [op, session_key]
            ) do
         {:ok, [[argv, journal, diagnostic]]} ->
-          with {:ok, runner} <- runner(opts),
+          with {:ok, runner} <- runner(db, opts, op),
                {:ok, result} <-
                  HarklightFailures.guarded_attempt(db, op, :explicit, fn ->
                    recover_receipt(runner, JSON.decode!(argv), op, journal)
@@ -323,7 +323,7 @@ defmodule Tightbeam.HarklightReceipts do
 
   defp process_receipt(db, opts, argv, op, journal, mode \\ :automatic) do
     :global.trans({{__MODULE__, db, op}, self()}, fn ->
-      with {:ok, runner} <- runner(opts),
+      with {:ok, runner} <- runner(db, opts, op),
            {:ok, journal} <- bind_journal(db, runner, op, journal),
            {:ok, result} <-
              HarklightFailures.guarded_attempt(db, op, mode, fn ->
@@ -437,7 +437,11 @@ defmodule Tightbeam.HarklightReceipts do
     with {:ok, _} <- DB.query(db, sql, params), do: :ok
   end
 
-  defp runner(opts), do: HarklightAgent.runner(opts, :pending)
+  # A receipt runs on the account of the conversation its entry came from.
+  defp runner(db, opts, op) do
+    with {:ok, account} <- HarklightAccounts.for_receipt(db, op),
+         do: HarklightAgent.runner(HarklightAccounts.put(opts, account), :pending)
+  end
 
   defp run_operation(runner, argv, op, operations) do
     case run(runner, argv) do

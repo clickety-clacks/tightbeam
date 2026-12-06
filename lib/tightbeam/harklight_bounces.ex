@@ -27,6 +27,7 @@ defmodule Tightbeam.HarklightBounces do
 
   alias Tightbeam.{
     DB,
+    HarklightAccounts,
     HarklightAgent,
     HarklightFailures,
     HarklightItemIds,
@@ -520,9 +521,32 @@ defmodule Tightbeam.HarklightBounces do
     end
   end
 
+  # Each Harklight account lists its own sent messages. One account's failed
+  # read does not hold back the others; it is still reported as the result.
   defp read_registered(db, opts, remaining) do
-    with true <- registered_requests?(db) || :idle,
-         {:ok, runner} <- HarklightSend.runner(opts),
+    if registered_requests?(db) do
+      [nil | HarklightAccounts.names()]
+      |> Enum.map(&read_account(db, HarklightAccounts.put(opts, &1), remaining))
+      |> Enum.reduce(fn
+        {:ok, summary}, {:ok, acc} ->
+          {:ok, Map.merge(acc, summary, fn _key, left, right -> left ++ right end)}
+
+        {:ok, _summary}, error ->
+          error
+
+        error, {:ok, _acc} ->
+          error
+
+        _later_error, error ->
+          error
+      end)
+    else
+      {:ok, :idle}
+    end
+  end
+
+  defp read_account(db, opts, remaining) do
+    with {:ok, runner} <- HarklightSend.runner(opts),
          {:ok, {candidates, legacy}} <-
            HarklightItemIds.read_sent(runner, {[], []}, fn messages, acc ->
              collect_messages(messages, acc, remaining > 0)
@@ -531,9 +555,6 @@ defmodule Tightbeam.HarklightBounces do
         :ok = HarklightItemIds.import_in_txn(txn, legacy)
         process_in_txn(txn, candidates, :read)
       end)
-    else
-      :idle -> {:ok, :idle}
-      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -568,12 +589,17 @@ defmodule Tightbeam.HarklightBounces do
   """
   def ack_owed(db, opts \\ []) do
     with {:ok, rows} <- pending_acknowledgments(db),
-         true <- rows != [] || :none,
-         {:ok, runner} <- HarklightSend.runner(opts) do
+         true <- rows != [] || :none do
       outstanding =
-        Enum.reduce(rows, false, fn [advisory, item, op, journal], pending ->
+        Enum.reduce(rows, false, fn [advisory, item, op, journal, handle], pending ->
           # Every owed row is attempted, whatever happened to the one before.
-          result = ack_one(db, runner, advisory, item, op, journal)
+          # Each is acknowledged on its conversation's Harklight account.
+          result =
+            with {:ok, opts} <- HarklightAccounts.handle_opts(db, opts, handle),
+                 {:ok, runner} <- HarklightSend.runner(opts) do
+              ack_one(db, runner, advisory, item, op, journal)
+            end
+
           pending or result != :ok
         end)
 
@@ -586,7 +612,7 @@ defmodule Tightbeam.HarklightBounces do
 
   defp pending_acknowledgments(db) do
     case DB.query(db, """
-         SELECT advisoryId,itemId,ackOpId,ackJournalId FROM harklight_bounces
+         SELECT advisoryId,itemId,ackOpId,ackJournalId,handle FROM harklight_bounces
          WHERE ackCompletedAt IS NULL ORDER BY capturedAt,advisoryId
          """) do
       {:error, reason} = error ->

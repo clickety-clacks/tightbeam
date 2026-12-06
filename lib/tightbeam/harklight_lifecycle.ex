@@ -79,7 +79,8 @@ defmodule Tightbeam.HarklightLifecycle do
           handle: handle || request["session_handle"],
           sender_id: sender || get_in(request, ["message", "sender_id"]),
           message_id: message || get_in(request, ["message", "message_id"]),
-          state: outcome || if(state == "bound", do: "committed", else: "pending")
+          state: outcome || if(state == "bound", do: "committed", else: "pending"),
+          account: prepared["account"]
         }
 
       [] ->
@@ -115,7 +116,8 @@ defmodule Tightbeam.HarklightLifecycle do
           in_reply_to: prepared["in_reply_to"],
           handle: prepared["handle"],
           message_id: prepared["message_id"],
-          state: outcome || "pending"
+          state: outcome || "pending",
+          account: prepared["account"]
         }
 
       {:ok, []} ->
