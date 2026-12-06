@@ -216,13 +216,14 @@ defmodule Tightbeam.HarklightFocusTest do
     assert eventually(fn -> :sys.get_state(watcher).last == JSON.decode!(@focus_a) end)
     assert follows(executable) == 1
 
-    # The repeated value did not move the change time.
-    assert %{focus: focus, changed_at: 1_000} = read.()
+    # The first value is a baseline: Tightbeam has not seen focus change.
+    assert %{focus: focus, changed_at: nil} = read.()
     assert focus == JSON.decode!(@focus_a)
 
     File.write!(gate, "")
     assert eventually(fn -> :sys.get_state(watcher).last == JSON.decode!(@focus_b) end)
-    assert %{focus: focus, changed_at: 2_000} = read.()
+    # Only the real change took a time; the repeated value did not.
+    assert %{focus: focus, changed_at: 1_000} = read.()
     assert focus == JSON.decode!(@focus_b)
 
     # Nothing was written for focus itself.
@@ -306,26 +307,24 @@ defmodule Tightbeam.HarklightFocusTest do
     assert %{subscribed: true} =
              ctx.handlers["harklight-focus-subscribe"].(call(key, "harklight-focus-subscribe"))
 
-    # Started after the subscription, as at boot.
+    # Started after the subscription, as at boot. The value it starts with is
+    # not a change, so it is not delivered.
     watcher = start_supervised!({HarklightFocus, db: ctx.db})
-
-    assert eventually(fn -> length(focus_wakes(ctx.db, key)) == 1 end)
-
-    assert [%{class: "fyi", origin: "process:tightbeam", prompt: first}] =
-             focus_wakes(ctx.db, key)
-
-    assert first =~ "Phone: in front, screen chat, item i1, entry e1."
-    assert focus_json(first) == JSON.decode!(@focus_a)
+    assert eventually(fn -> :sys.get_state(watcher).last == JSON.decode!(@focus_a) end)
+    assert focus_wakes(ctx.db, key) == []
 
     File.write!(gate, "")
-    assert eventually(fn -> length(focus_wakes(ctx.db, key)) == 2 end)
-    assert [_, %{prompt: second}] = focus_wakes(ctx.db, key)
-    assert second =~ "item i2, entry e7."
-    assert focus_json(second) == JSON.decode!(@focus_b)
+    assert eventually(fn -> length(focus_wakes(ctx.db, key)) == 1 end)
+
+    assert [%{class: "fyi", origin: "process:tightbeam", prompt: prompt}] =
+             focus_wakes(ctx.db, key)
+
+    assert prompt =~ "Phone: in front, screen chat, item i2, entry e7."
+    assert focus_json(prompt) == JSON.decode!(@focus_b)
 
     # The repeated focus and the non-JSON line were not delivered.
     assert :sys.get_state(watcher).last == JSON.decode!(@focus_b)
-    assert length(focus_wakes(ctx.db, key)) == 2
+    assert length(focus_wakes(ctx.db, key)) == 1
     assert wakes(ctx.db, ctx.bystander.session_key) == []
     assert follows(executable) == 1
   end
@@ -335,9 +334,9 @@ defmodule Tightbeam.HarklightFocusTest do
 
     executable =
       fake_agent!("""
-      printf '%s\\n' '#{@follow_a}'
+      printf '%s\\n' '#{@follow_a}' '#{@follow_b}'
       while [ ! -f '#{gate}' ]; do sleep 0.05; done
-      printf '%s\\n' '#{@follow_b}'
+      printf '%s\\n' '#{@follow_a}'
       while :; do sleep 1; done
       """)
 
@@ -353,7 +352,7 @@ defmodule Tightbeam.HarklightFocusTest do
 
     assert eventually(fn -> System.system_time(:millisecond) > expires_at end)
     File.write!(gate, "")
-    assert eventually(fn -> :sys.get_state(watcher).last == JSON.decode!(@focus_b) end)
+    assert eventually(fn -> :sys.get_state(watcher).last == JSON.decode!(@focus_a) end)
 
     # The change after expiry was not delivered, and the follower still runs.
     assert length(focus_wakes(ctx.db, key)) == 1
@@ -366,8 +365,18 @@ defmodule Tightbeam.HarklightFocusTest do
     assert prompt =~ "run `tightbeam harklight-focus-subscribe` again"
   end
 
-  test "a follower that exits is restarted after its delay", ctx do
-    executable = fake_agent!("printf '%s\\n' '#{@follow_a}'")
+  test "a follower that exits is restarted; a value it already reported is not delivered again",
+       ctx do
+    # The first run prints A; every later run prints B.
+    executable =
+      fake_agent!("""
+      if [ "$(wc -l < "$0.follows")" -eq 1 ]; then
+      printf '%s\\n' '#{@follow_a}'
+      else
+      printf '%s\\n' '#{@follow_b}'
+      fi
+      """)
+
     key = ctx.subscriber.session_key
 
     assert %{subscribed: true} =
@@ -375,8 +384,36 @@ defmodule Tightbeam.HarklightFocusTest do
 
     start_supervised!({HarklightFocus, db: ctx.db, restart_delays: [50]})
 
-    assert eventually(fn -> follows(executable) >= 3 end)
-    # Each restart prints the same focus, which is delivered once.
-    assert length(focus_wakes(ctx.db, key)) == 1
+    assert eventually(fn -> follows(executable) >= 4 end)
+    assert [%{prompt: prompt}] = focus_wakes(ctx.db, key)
+    assert focus_json(prompt) == JSON.decode!(@focus_b)
+  end
+
+  test "while the follower is down, a read is checked against the agent", ctx do
+    # The follower reports A then B and exits; a one-shot read prints A.
+    fake_agent!("printf '%s\\n' '#{@follow_a}' '#{@follow_b}'")
+    {:ok, clock} = Agent.start_link(fn -> 7_000 end)
+
+    watcher =
+      start_supervised!(
+        {HarklightFocus, db: ctx.db, restart_delays: [60_000], now: fn -> Agent.get(clock, & &1) end}
+      )
+
+    assert eventually(fn ->
+             state = :sys.get_state(watcher)
+             state.port == nil and state.last == JSON.decode!(@focus_b)
+           end)
+
+    # The remembered B is out of date; the current value comes back.
+    assert %{focus: focus, changed_at: nil} =
+             ctx.handlers["harklight-focus"].(call(ctx.bystander.session_key, "x"))
+
+    assert focus == JSON.decode!(@focus_a)
+
+    # When the agent agrees with memory, the remembered change time is kept.
+    :sys.replace_state(watcher, &%{&1 | last: JSON.decode!(@focus_a)})
+
+    assert %{changed_at: 7_000} =
+             ctx.handlers["harklight-focus"].(call(ctx.bystander.session_key, "x"))
   end
 end

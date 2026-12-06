@@ -52,15 +52,24 @@ defmodule Tightbeam.HarklightFocus do
 
   @doc """
   Returns what the user is looking at now and when it last changed. The
-  watcher's follower supplies the latest focus, kept in memory only. Before the
-  follower has reported, `harklight-agent focus` is run once instead and
-  `changedAt` is nil.
+  watcher's follower supplies the latest focus, kept in memory only.
+  `changedAt` is nil until Tightbeam sees focus change after it starts. Before
+  the follower has reported, `harklight-agent focus` is run once instead.
   """
   def read(_call, opts \\ []) do
     with true <- enabled?() || disabled() do
       case latest() do
-        {:ok, focus, changed_at} -> %{focus: focus, changed_at: changed_at}
-        :none -> read_once(opts)
+        {:ok, focus, changed_at} ->
+          %{focus: focus, changed_at: changed_at}
+
+        {:unconfirmed, remembered, changed_at} ->
+          case read_once(opts) do
+            %{focus: ^remembered} = current -> %{current | changed_at: changed_at}
+            other -> other
+          end
+
+        :none ->
+          read_once(opts)
       end
     end
   end
@@ -245,6 +254,11 @@ defmodule Tightbeam.HarklightFocus do
   @impl true
   def handle_call(:latest, _from, %{last: nil} = state), do: {:reply, :none, state}
 
+  # Between a follower exit and its restart the remembered value may be out of
+  # date, so the reader checks it against a one-shot read.
+  def handle_call(:latest, _from, %{port: nil} = state),
+    do: {:reply, {:unconfirmed, state.last, state.changed_at}, state}
+
   def handle_call(:latest, _from, state),
     do: {:reply, {:ok, state.last, state.changed_at}, state}
 
@@ -349,12 +363,19 @@ defmodule Tightbeam.HarklightFocus do
          focus when is_map(focus) <- focus_value(decoded) do
       state = %{state | attempt: 0}
 
-      if focus == state.last do
-        state
-      else
-        now = state.now.()
-        deliver(state.db, focus, now)
-        %{state | last: focus, changed_at: now}
+      cond do
+        focus == state.last ->
+          state
+
+        # The first value after the watcher starts is a baseline: Tightbeam
+        # did not see it change, so it is neither delivered nor timestamped.
+        is_nil(state.last) ->
+          %{state | last: focus}
+
+        true ->
+          now = state.now.()
+          deliver(state.db, focus, now)
+          %{state | last: focus, changed_at: now}
       end
     else
       _ ->
