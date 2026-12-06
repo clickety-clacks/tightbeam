@@ -8204,6 +8204,63 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, [[5]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
   end
 
+  test "an overloaded focus outage completion keeps the live feed and completes later", %{
+    db: db
+  } do
+    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
+    now = System.system_time(:millisecond)
+
+    assert {:ok, [@handle, _episode, ^now, nil]} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.HarklightListenerOutage.start_in_txn(
+                 txn,
+                 @handle,
+                 {"listener_terminated", nil, nil},
+                 now
+               )
+             end)
+
+    gate = Path.join(System.tmp_dir!(), "focus-overload-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm(gate) end)
+
+    fake_harklight_agent!("""
+    printf '%s\n' '{"kind":"caught_up","rev":5}'
+    while [ ! -f '#{gate}' ]; do sleep 0.05; done
+    printf '%s\n' '{"kind":"focus","data":{"focus":{}}}'
+    while :; do sleep 1; done
+    """)
+
+    proxy = start_supervised!({OverloadedWritesDB, {db, self()}})
+    manager = start_supervised!({HarklightWakes, db: proxy})
+
+    assert eventually(fn ->
+             state = :sys.get_state(manager)
+             map_size(state.workers) == 1 and MapSet.size(state.starts_in_flight) == 0
+           end)
+
+    [worker] = Map.values(:sys.get_state(manager).workers)
+
+    log =
+      capture_log(fn ->
+        :ok = GenServer.call(proxy, {:refusing, true})
+        File.write!(gate, "")
+        assert_receive {:write_refused, _}, 5_000
+        assert_receive {:write_refused, _}, 5_000
+
+        # The refusals neither end the feed nor stop its retries.
+        assert Process.alive?(worker)
+        assert {:ok, [[@handle, _, ^now, _]]} = Tightbeam.HarklightListenerOutage.pending(db)
+
+        :ok = GenServer.call(proxy, {:refusing, false})
+        assert eventually(fn -> Tightbeam.HarklightListenerOutage.pending(db) == {:ok, []} end)
+      end)
+
+    assert Process.alive?(worker)
+    assert :sys.get_state(manager).workers |> Map.values() == [worker]
+    refute log =~ "capture_unavailable"
+    refute log =~ "feed outage completion failed"
+  end
+
   test "empty catch-up keeps counting consecutive failures", %{db: db} do
     test_pid = self()
 
