@@ -3872,7 +3872,7 @@ fn receipt_name(receipt: ReceiptAvailability) -> &'static str {
     match receipt {
         ReceiptAvailability::NotApplicable => "not_applicable",
         ReceiptAvailability::Recorded => "recorded",
-        ReceiptAvailability::Unavailable => "unavailable",
+        ReceiptAvailability::Unavailable(_) => "unavailable",
     }
 }
 
@@ -3932,8 +3932,14 @@ fn human_with_attempt(human: String, attempt: Option<AttemptRender<'_>>) -> Stri
     } else {
         rendered.push_str("; diagnostic=unknown");
     }
-    if matches!(attempt.receipt, ReceiptAvailability::Unavailable) {
+    if let ReceiptAvailability::Unavailable(failure) = attempt.receipt {
         rendered.push_str("; diagnosticReceipt=unavailable");
+        if let Some(failure) = failure {
+            rendered.push_str(&format!(" cause={}", failure.step));
+            if let Some(kind) = failure.kind {
+                rendered.push_str(&format!(" errorKind={kind:?}"));
+            }
+        }
     }
     rendered
 }
@@ -9686,6 +9692,35 @@ mod tests {
         );
         assert_eq!(refusal["ok"], false);
         assert_eq!(refusal["httpStatus"], 409);
+    }
+
+    #[test]
+    fn receipt_sink_failure_cause_reaches_the_human_line_only() {
+        use crate::attempt_diagnostic::ReceiptFailure;
+        use crate::attempt_diagnostic::test_fixtures::Attempt as AttemptFixture;
+
+        let fixture = AttemptFixture::uncertain_write().with_receipt(
+            ReceiptAvailability::Unavailable(Some(ReceiptFailure {
+                step: "create_dir",
+                kind: Some(std::io::ErrorKind::PermissionDenied),
+            })),
+        );
+        let read_error = std::io::Error::new(std::io::ErrorKind::Other, "read failed");
+        let rendered = unreadable_response_with_attempt(
+            503,
+            &read_error,
+            Some(fixture.render()),
+            FailurePresentation::Ordinary,
+        );
+        let (human, machine) = readings(&rendered);
+        assert!(
+            human.contains(
+                "diagnosticReceipt=unavailable cause=create_dir errorKind=PermissionDenied"
+            ),
+            "{human}"
+        );
+        assert_eq!(machine["attempt"]["receipt"], "unavailable");
+        assert!(!machine.to_string().contains("create_dir"), "{machine}");
     }
 
     #[test]

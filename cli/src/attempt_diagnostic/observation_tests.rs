@@ -247,7 +247,13 @@ fn failed_append_keeps_original_failure_with_receipt_unavailable() {
     let error = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "PRIVATE_SENTINEL");
     let completed = attempt.fail_body(&error, &invalid_base);
     let rendered = completed.render();
-    assert!(matches!(rendered.receipt, ReceiptAvailability::Unavailable));
+    assert!(matches!(
+        rendered.receipt,
+        ReceiptAvailability::Unavailable(Some(crate::attempt_diagnostic::ReceiptFailure {
+            step: "create_dir",
+            ..
+        }))
+    ));
     let diagnostic = rendered.diagnostic.unwrap();
     assert!(matches!(
         diagnostic.cause(),
