@@ -143,48 +143,7 @@ defmodule Tightbeam.HarklightReceipts do
   # dispatch and attribute the receipt.
   defp discover_turns(db, selector, params) do
     case DB.transaction(db, fn txn ->
-           rows =
-             Txn.q(
-               txn,
-               """
-               WITH delivered_wakes(wakeId,turnSeq) AS (
-                 SELECT w.wakeId,w.deliveredTurnSeq
-                 FROM wakes w WHERE w.deliveredTurnSeq #{selector}
-
-                 UNION ALL
-
-                 SELECT w.wakeId,replacement.seq
-                 FROM health_redelivery_attempts attempt
-                 JOIN turns replacement
-                   ON (replacement.seq=attempt.redeliveryTurnSeq OR
-                       replacement.seq=attempt.cycleReleaseTurnSeq)
-                   AND replacement.sessionKey=attempt.sessionKey
-                   AND replacement.messageId=attempt.sourceMessageId
-                 JOIN turns source
-                   ON source.seq=attempt.sourceTurnSeq
-                   AND source.sessionKey=attempt.sessionKey
-                   AND source.messageId=attempt.sourceMessageId
-                 JOIN wakes w ON w.deliveredTurnSeq=source.seq
-                 WHERE replacement.seq #{selector}
-               )
-               SELECT DISTINCT d.wakeId,t.seq,e.rawLine,h.sessionKey,t.sessionKey,
-                 COALESCE(json_extract(event.detail,'$.harklight_receipt_agent'),s.displayName)
-               FROM delivered_wakes w
-               JOIN turns t ON t.seq=w.turnSeq
-               JOIN sessions s ON s.sessionKey=t.sessionKey
-               JOIN turn_lifecycle_events event ON event.turnSeq=t.seq AND event.kind='prompt_dispatched'
-               LEFT JOIN wake_retry_attempts retry ON retry.wakeId=w.wakeId
-               JOIN harklight_wake_deliveries d ON d.wakeId=COALESCE(retry.rootWakeId,w.wakeId)
-               JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId
-               JOIN harklight_wake_handles h ON h.handle=e.handle
-               LEFT JOIN harklight_handoff_receipts receipt ON receipt.wakeId=d.wakeId
-               WHERE receipt.wakeId IS NULL
-                 AND e.entryKind IN ('discussion','terminal') AND e.entryAuthor='person'
-                 AND json_extract(e.rawLine,'$.kind') IN ('entry','message')
-               ORDER BY t.seq,e.feedCursor,d.wakeId
-               """,
-               params
-             )
+           rows = Txn.q(txn, discovery_sql(selector), params)
 
            Enum.each(rows, fn [wake, turn, line, owner, receiver, name] ->
              with {:ok, args} <- receipt_target(line) do
@@ -213,6 +172,50 @@ defmodule Tightbeam.HarklightReceipts do
       result ->
         result
     end
+  end
+
+  # The selector also bounds the outer turn so SQLite drives the joins from
+  # the turn range rather than scanning the dispatch events for every range.
+  @doc false
+  def discovery_sql(selector) do
+    """
+    WITH delivered_wakes(wakeId,turnSeq) AS (
+      SELECT w.wakeId,w.deliveredTurnSeq
+      FROM wakes w WHERE w.deliveredTurnSeq #{selector}
+
+      UNION ALL
+
+      SELECT w.wakeId,replacement.seq
+      FROM health_redelivery_attempts attempt
+      JOIN turns replacement
+        ON (replacement.seq=attempt.redeliveryTurnSeq OR
+            replacement.seq=attempt.cycleReleaseTurnSeq)
+        AND replacement.sessionKey=attempt.sessionKey
+        AND replacement.messageId=attempt.sourceMessageId
+      JOIN turns source
+        ON source.seq=attempt.sourceTurnSeq
+        AND source.sessionKey=attempt.sessionKey
+        AND source.messageId=attempt.sourceMessageId
+      JOIN wakes w ON w.deliveredTurnSeq=source.seq
+      WHERE replacement.seq #{selector}
+    )
+    SELECT DISTINCT d.wakeId,t.seq,e.rawLine,h.sessionKey,t.sessionKey,
+      COALESCE(json_extract(event.detail,'$.harklight_receipt_agent'),s.displayName)
+    FROM delivered_wakes w
+    JOIN turns t ON t.seq=w.turnSeq
+    JOIN sessions s ON s.sessionKey=t.sessionKey
+    JOIN turn_lifecycle_events event ON event.turnSeq=t.seq AND event.kind='prompt_dispatched'
+    LEFT JOIN wake_retry_attempts retry ON retry.wakeId=w.wakeId
+    JOIN harklight_wake_deliveries d ON d.wakeId=COALESCE(retry.rootWakeId,w.wakeId)
+    JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId
+    JOIN harklight_wake_handles h ON h.handle=e.handle
+    LEFT JOIN harklight_handoff_receipts receipt ON receipt.wakeId=d.wakeId
+    WHERE receipt.wakeId IS NULL
+      AND t.seq #{selector}
+      AND e.entryKind IN ('discussion','terminal') AND e.entryAuthor='person'
+      AND json_extract(e.rawLine,'$.kind') IN ('entry','message')
+    ORDER BY t.seq,e.feedCursor,d.wakeId
+    """
   end
 
   @doc false

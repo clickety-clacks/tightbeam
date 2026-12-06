@@ -790,6 +790,56 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, ^batched} = DB.query(db, receipts)
   end
 
+  test "a startup discovery range never scans every dispatch event", %{db: db} do
+    sql = HarklightReceipts.discovery_sql("BETWEEN ?1 AND ?2")
+    assert {:ok, plan} = DB.query(db, "EXPLAIN QUERY PLAN " <> sql, [1, 500])
+    details = Enum.map(plan, &List.last/1)
+    refute Enum.any?(details, &(&1 =~ ~r/^SCAN (event|turn_lifecycle_events)\b/)),
+           inspect(details)
+    assert Enum.any?(details, &(&1 =~ ~r/^SEARCH event USING .*INDEX/)), inspect(details)
+  end
+
+  test "startup discovery batches keep the retry-root mapping and the lowest proving turn",
+       %{db: db, session: session} do
+    assert :ok =
+             HarklightWakes.capture_feed(db, @handle, 1, [feed_chat(1, "request", "chat")], :live)
+
+    assert {:ok, [[root]]} = DB.query(db, "SELECT wakeId FROM harklight_wake_deliveries")
+    failed = deliver_discussion_turn!(db, root, session.session_key)
+    assert :ok = Ledger.stamp_adapter(db, failed.seq, 1)
+    record_prompt_dispatched!(db, failed)
+
+    assert :ok =
+             Ledger.finish(db, failed.seq, "failed_unknown", nil, owner_lease: failed.owner_lease)
+
+    assert {:ok, [[retry]]} =
+             DB.query(
+               db,
+               "SELECT w.wakeId FROM wakes w JOIN wake_retry_attempts r ON r.wakeId=w.wakeId WHERE r.rootWakeId=?1 AND w.state='pending'",
+               [root]
+             )
+
+    retried = deliver_discussion_turn!(db, retry, session.session_key)
+    assert :ok = Ledger.stamp_adapter(db, retried.seq, 1)
+    record_prompt_dispatched!(db, retried)
+    assert retried.seq > failed.seq
+
+    runner = fn _argv -> {"", 1} end
+    receipts = "SELECT wakeId,turnSeq,argv FROM harklight_handoff_receipts ORDER BY wakeId"
+
+    assert {:ok, true} =
+             HarklightReceipts.drain(db, :all, runner: runner, discovery_batch_turns: 1)
+
+    assert {:ok, [[^root, seq, _argv]] = batched} = DB.query(db, receipts)
+    assert seq == failed.seq
+    assert {:ok, _} = DB.query(db, "DELETE FROM harklight_handoff_receipts")
+
+    assert {:ok, true} =
+             HarklightReceipts.drain(db, :all, runner: runner, discovery_batch_turns: 1_000_000)
+
+    assert {:ok, ^batched} = DB.query(db, receipts)
+  end
+
   for batch <- [:default, 1] do
     @receipt_batch batch
 
