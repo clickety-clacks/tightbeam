@@ -234,6 +234,7 @@ defmodule Tightbeam.HarklightWakes do
          :ok <- ensure_pending_open_schema(db),
          :ok <- HarklightItemIds.ensure_schema(db),
          :ok <- Outage.ensure_schema(db),
+         :ok <- Tightbeam.HarklightFocus.ensure_schema(db),
          :ok <- HarklightFailures.ensure_schema(db),
          :ok <- HarklightLifecycle.ensure_schema(db),
          :ok <- Tightbeam.HarklightReceipts.ensure_schema(db),
@@ -246,6 +247,11 @@ defmodule Tightbeam.HarklightWakes do
   defp ensure_pending_open_schema(db) do
     if pending_open_enabled?(), do: DB.execute(db, @pending_open_ddl), else: :ok
   end
+
+  # Opt-in focus commands and their watcher (Tightbeam.HarklightFocus).
+  defdelegate focus_read(call, opts), to: Tightbeam.HarklightFocus, as: :read
+  defdelegate focus_subscribe(db, call), to: Tightbeam.HarklightFocus, as: :subscribe
+  defdelegate focus_watcher(opts), to: Tightbeam.HarklightFocus, as: :child_spec_if_enabled
 
   def start_link(opts) do
     opts = Keyword.merge(Application.get_env(:tightbeam, :harklight_recovery_options, []), opts)
@@ -5257,6 +5263,9 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  # With opt-in focus, focus reaches agents only through their own
+  # subscription, so a conversation's copy of it is ignored. Recovery is then
+  # confirmed by the steady timer armed when the feed caught up.
   defp apply_listener_frame(
          _manager,
          _handle,
@@ -5264,7 +5273,9 @@ defmodule Tightbeam.HarklightWakes do
          %{baseline: nil} = feed
        )
        when is_map(focus) do
-    {:ok, schedule_worker_outage_finish(feed)}
+    if Tightbeam.HarklightFocus.enabled?(),
+      do: {:ok, feed},
+      else: {:ok, schedule_worker_outage_finish(feed)}
   end
 
   defp apply_listener_frame(_manager, _handle, %{"kind" => "focus"}, feed), do: {:ok, feed}

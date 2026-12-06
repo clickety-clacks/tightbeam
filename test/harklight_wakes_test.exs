@@ -96,6 +96,27 @@ defmodule Tightbeam.HarklightWakesTest do
       do: {:reply, GenServer.call(db, request, :infinity), state}
   end
 
+  # Forwards everything to the real owner and reports each transaction a
+  # watched process asks for.
+  defmodule WatchedTransactionsDB do
+    use GenServer
+
+    def start_link({db, test}),
+      do: GenServer.start_link(__MODULE__, %{db: db, test: test, watched: nil})
+
+    def init(state), do: {:ok, state}
+
+    def handle_call({:watch, pid}, _from, state), do: {:reply, :ok, %{state | watched: pid}}
+
+    def handle_call({:transaction, _fun} = request, {pid, _}, %{watched: pid} = state) do
+      send(state.test, {:watched_transaction, pid})
+      {:reply, GenServer.call(state.db, request, :infinity), state}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
   defmodule BlockedRecoveryDB do
     use GenServer
 
@@ -184,6 +205,19 @@ defmodule Tightbeam.HarklightWakesTest do
 
     if tags[:grouped_outage_notices] do
       flag = :harklight_grouped_outage_notices_enabled
+      previous = Application.fetch_env(:tightbeam, flag)
+      Application.put_env(:tightbeam, flag, true)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, flag, value)
+          :error -> Application.delete_env(:tightbeam, flag)
+        end
+      end)
+    end
+
+    if tags[:focus_optin] do
+      flag = :harklight_focus_optin
       previous = Application.fetch_env(:tightbeam, flag)
       Application.put_env(:tightbeam, flag, true)
 
@@ -8202,6 +8236,102 @@ defmodule Tightbeam.HarklightWakesTest do
            end)
 
     assert {:ok, [[5]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
+  end
+
+  @tag :focus_optin
+  test "with opt-in focus a live focus frame is ignored without a database write", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
+    now = System.system_time(:millisecond)
+
+    assert {:ok, [@handle, episode, ^now, nil]} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.HarklightListenerOutage.start_in_txn(
+                 txn,
+                 @handle,
+                 {"listener_terminated", nil, nil},
+                 now
+               )
+             end)
+
+    assert {:ok, :notified} =
+             Tightbeam.HarklightListenerOutage.notify(db, @handle, episode, now, 0)
+
+    gate = Path.join(System.tmp_dir!(), "ignored-focus-#{System.unique_integer([:positive])}")
+    sent = gate <> ".sent"
+    on_exit(fn -> File.rm(gate) && File.rm(sent) end)
+
+    fake_harklight_agent!("""
+    printf '%s\n' '{"kind":"caught_up","rev":5}'
+    while [ ! -f '#{gate}' ]; do sleep 0.05; done
+    printf '%s\n' '{"kind":"focus","data":{"focus":{}}}' '{"kind":"focus","data":{"focus":{}}}'
+    : > '#{sent}'
+    while :; do sleep 1; done
+    """)
+
+    proxy = start_supervised!({WatchedTransactionsDB, {db, self()}})
+    manager = start_supervised!({HarklightWakes, db: proxy})
+
+    assert eventually(fn ->
+             state = :sys.get_state(manager)
+             map_size(state.workers) == 1 and MapSet.size(state.starts_in_flight) == 0
+           end)
+
+    # The worker's last write after catching up records the feed active.
+    assert eventually(fn ->
+             DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [@handle]) ==
+               {:ok, [["active"]]}
+           end)
+
+    [worker] = Map.values(:sys.get_state(manager).workers)
+    :ok = GenServer.call(proxy, {:watch, worker})
+    File.write!(gate, "")
+    assert eventually(fn -> File.exists?(sent) end)
+
+    # A focus frame on the old path finishes the outage within its spread
+    # window; here it neither writes nor finishes it.
+    refute_receive {:watched_transaction, ^worker}, 3_000
+    assert Process.alive?(worker)
+    assert :sys.get_state(manager).workers |> Map.values() == [worker]
+    assert {:ok, [[@handle, ^episode, ^now, _]]} = Tightbeam.HarklightListenerOutage.pending(db)
+
+    assert {:ok, [[0]]} =
+             DB.query(db, "SELECT count(*) FROM wakes WHERE wakeId=?1", [
+               "w_harklight_listening_" <> episode
+             ])
+  end
+
+  @tag :focus_optin
+  test "with opt-in focus the steady timer still finishes a recovered outage", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
+    now = System.system_time(:millisecond)
+
+    assert {:ok, [@handle, episode, ^now, nil]} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.HarklightListenerOutage.start_in_txn(
+                 txn,
+                 @handle,
+                 {"listener_terminated", nil, nil},
+                 now
+               )
+             end)
+
+    assert {:ok, :notified} =
+             Tightbeam.HarklightListenerOutage.notify(db, @handle, episode, now, 0)
+
+    fake_harklight_agent!("""
+    printf '%s\n' '{"kind":"caught_up","rev":5}' '{"kind":"focus","data":{"focus":{}}}'
+    while :; do sleep 1; done
+    """)
+
+    start_supervised!({HarklightWakes, db: db, feed_steady_delay_ms: 200})
+
+    assert eventually(fn -> Tightbeam.HarklightListenerOutage.pending(db) == {:ok, []} end)
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT count(*) FROM wakes WHERE wakeId=?1", [
+               "w_harklight_listening_" <> episode
+             ]) == {:ok, [[1]]}
+           end)
   end
 
   test "an overloaded focus outage completion keeps the live feed and completes later", %{

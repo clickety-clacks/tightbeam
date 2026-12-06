@@ -34,6 +34,8 @@
   "facts-read": null,
   "harklight-ack": ["harklight-ack", "--handle", "fixture", "--event", "fixture"],
   "harklight-briefings-catchup": ["harklight-briefings-catchup"],
+  "harklight-focus": ["harklight-focus"],
+  "harklight-focus-subscribe": ["harklight-focus-subscribe"],
   "harklight-follow": ["harklight-follow", "--handle", "fixture"],
   "harklight-listener-restore": ["harklight-listener-restore", "--handle", "fixture"],
   "harklight-progress": ["harklight-progress", "--message", "fixture", "--percent", "42", "--stage", "fixture"],

@@ -663,6 +663,40 @@ defmodule Tightbeam.Wire.SeamTest do
     assert {:ok, [[0]]} = DB.query(ctx.db, "SELECT count(*) FROM harklight_wake_follows")
   end
 
+  test "focus subscribe crosses the router with the calling session as subscriber", ctx do
+    previous = Application.fetch_env(:tightbeam, :harklight_focus_optin)
+    Application.put_env(:tightbeam, :harklight_focus_optin, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :harklight_focus_optin, value)
+        :error -> Application.delete_env(:tightbeam, :harklight_focus_optin)
+      end
+    end)
+
+    :ok = Tightbeam.HarklightFocus.ensure_schema(ctx.db)
+    session = create_session(ctx.db, "wire-harklight-focus", "carla")
+
+    response =
+      dispatch_cli(ctx, session.cli_token, %{verb: "harklight-focus-subscribe", params: %{}})
+
+    assert response.status == 200
+
+    assert %{"subscribed" => true, "expiresAt" => expires_at} =
+             JSON.decode!(response.resp_body)["result"]
+
+    assert {:ok, [["wire-harklight-focus", ^expires_at]]} =
+             DB.query(ctx.db, "SELECT sessionKey,expiresAt FROM harklight_focus_subscriptions")
+
+    refused =
+      dispatch_cli(ctx, session.cli_token, %{
+        verb: "harklight-focus-subscribe",
+        params: %{minutes: 60}
+      })
+
+    assert refused.status == 400
+  end
+
   test "assignment-stop-turn crosses dispatch and refuses a non-opener", ctx do
     holder = create_session(ctx.db, "stop-holder", "carla")
 

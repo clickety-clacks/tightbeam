@@ -340,6 +340,10 @@ defmodule Tightbeam.Gateway do
           child_opts: [base_dir: config.base_dir, cli_path: Path.join(cli_bin, "tightbeam")]},
          {Tightbeam.HarklightSendRecovery,
           db: db, runner: Map.get(config, :harklight_send_runner)},
+         HarklightWakes.focus_watcher(
+           db: db,
+           child_opts: [base_dir: config.base_dir, cli_path: Path.join(cli_bin, "tightbeam")]
+         ),
          if(FeatureFlags.read(:coordinator_hold_decisions_enabled),
            do: {Tightbeam.CoordinatorHoldDecisions, db: db}
          ),
@@ -1284,6 +1288,10 @@ defmodule Tightbeam.Gateway do
           runner: Map.get(config, :harklight_send_runner)
         )
       end,
+      {"harklight-focus", []} => fn call ->
+        HarklightWakes.focus_read(call, runner: Map.get(config, :harklight_send_runner))
+      end,
+      {"harklight-focus-subscribe", []} => fn call -> HarklightWakes.focus_subscribe(db, call) end,
       {"harklight-briefings-catchup", []} => fn call ->
         Tightbeam.HarklightBriefings.catchup(db, call, authorized: admin_caller?(db, call))
       end,

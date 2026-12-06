@@ -37,6 +37,22 @@
         "limit": {"type": "integer"}
       }
     },
+    "harklight-focus": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {}
+    },
+    "harklight-focus-subscribe": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {}
+    },
     "harklight-retry": {
       "surface": "cli",
       "callers": ["session", "organization"],
