@@ -80,8 +80,21 @@ defmodule Tightbeam.HarklightFocus do
       pid -> GenServer.call(pid, :latest)
     end
   catch
-    :exit, _ -> :none
+    # :noproc is the expected race after whereis; other exits are logged.
+    :exit, reason ->
+      unless noproc?(reason),
+        do: Logger.warning("Harklight focus follower did not answer (#{exit_class(reason)})")
+
+      :none
   end
+
+  defp noproc?({:noproc, _call}), do: true
+  defp noproc?(_reason), do: false
+
+  defp exit_class({reason, {GenServer, :call, _args}}), do: exit_class(reason)
+  defp exit_class(reason) when is_atom(reason), do: reason
+  defp exit_class({tag, _detail}) when is_atom(tag), do: tag
+  defp exit_class(_reason), do: :unclassified
 
   defp read_once(opts) do
     case HarklightAgent.runner(opts, "harklight_cli_missing") do

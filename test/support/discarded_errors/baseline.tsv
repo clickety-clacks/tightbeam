@@ -145,7 +145,7 @@ lib/tightbeam/credentials.ex status_read/3 catch [_kind, _reason] #1	Fix pending
 lib/tightbeam/credentials.ex status_read/3 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/cron_wake.ex valid?/1 rescue [ArgumentError] #1	An invalid schedule deliberately fails this boolean predicate. The input validation caller reports the refusal.
 lib/tightbeam/db.ex background_pass/2 rescue [_error in Overloaded] #1	Known database overload is already logged and the background pass follows its normal deferral.
-lib/tightbeam/db_owner_watchdog.ex report/1 rescue [ArgumentError] #1	Review pending: added to main after the sweep; adjudicate, then fix or give a reason to keep.
+lib/tightbeam/db_owner_watchdog.ex report/1 rescue [ArgumentError] #1	The table ends with the database owner, whose exit the watchdog records; ArgumentError has no other cause here.
 lib/tightbeam/delivery_responsibilities.ex ephemeral_archetype?/1 rescue [ArgumentError] #1	The fixed archetype registry lookup can be absent during startup. The existing non-ephemeral fallback is the availability decision; a missing name is handled by Map.get.
 lib/tightbeam/dispatch.ex best_effort_denial/6 catch [_kind, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/escalation.ex summons_failed/3 catch [_, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
@@ -160,9 +160,6 @@ lib/tightbeam/gateway.ex default_seed_provider/3 error tuple {:error, _denial} #
 lib/tightbeam/gateway.ex harness_session/7 error tuple {:error, _reason} when changed_account? or slot != "shared" #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/gateway.ex harness_session/7 error tuple {:error, _reason} when harness == :antigravity #1	The original loaded error is returned unchanged, avoiding a false fallback on an adapter fault.
 lib/tightbeam/gateway.ex local_credential_status/2 catch [:exit, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex prepare_inline_image/6 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory (arity changed since review); remove this entry when the fix lands.
-lib/tightbeam/gateway.ex prepare_original_file/8 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex prepare_original_file/8 error tuple {:error, _reason} #2	Review pending: added to main after the sweep; adjudicate, then fix or give a reason to keep.
 lib/tightbeam/gateway.ex ps_field/2 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/gateway.ex recorded_turn_failure_sentence/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/gateway.ex retired_workspace_entry/3 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
@@ -172,8 +169,7 @@ lib/tightbeam/gateway.ex turn_runner/1 rescue [_] #1	Fix pending: Fix verdict in
 lib/tightbeam/harklight_bounces.ex ack_owed/2 error tuple {:error, _} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harklight_child.ex request_stop/1 rescue [ArgumentError] #1	The listener passes an existing port and constant valid iodata. If the child exits before the stop command, cleanup is already underway and the drain still reports its outcome.
 lib/tightbeam/harklight_feed_custody.ex decode/1 rescue [ArgumentError] #1	The decoder logs the fixed ArgumentError class before returning invalid_feed_custody. Journal bytes stay private.
-lib/tightbeam/harklight_focus.ex latest/0 catch [:exit, _] #1	Review pending: added to main after the sweep; adjudicate, then fix or give a reason to keep.
-lib/tightbeam/harklight_focus.ex release/1 rescue [ArgumentError] #1	Review pending: added to main after the sweep; adjudicate, then fix or give a reason to keep.
+lib/tightbeam/harklight_focus.ex release/1 rescue [ArgumentError] #1	A closed port is the only cause, and the caller logs that its wrapper did not accept release.
 lib/tightbeam/harklight_receipts.ex drain/3 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harklight_wakes.ex close_listener_port/1 rescue [ArgumentError] #1	The listener worker and manager use the same real port handle. The checked port can close before Port.close; completed cleanup needs no retry.
 lib/tightbeam/harklight_wakes.ex handle_info/2 error tuple {:error, _} #1	The held-custody result comes from FeedCustody.pending, which reports read and decode failures before the manager resumes its existing fenced path.
@@ -235,7 +231,6 @@ lib/tightbeam/local_openai/providers.ex hollow_reason/1 error tuple {:error, _} 
 lib/tightbeam/model_catalog.ex persist_terminal_incident/2 catch [_kind, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/model_catalog.ex persist_terminal_incident/2 rescue [_error] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/model_catalog.ex safe_call/2 catch [:exit, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/placement.ex deliver_attachment/6 rescue [_error] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/productions/bubble_sweeper.ex attempt/2 error tuple {:error, _} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/productions/catalog_rederive.ex parse_scope/1 rescue [ArgumentError] #1	Unknown provider text raises during existing-atom conversion and is already recorded as unrecognized scope.
 lib/tightbeam/rail_script.ex refusal_diagnostic/2 ignored wrapper stderr #1	The nil fallback keeps mixed child stderr out of script-error and timeout results. #1151 logs recognized wrapper causes separately before cleanup.

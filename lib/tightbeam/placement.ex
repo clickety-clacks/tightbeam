@@ -640,7 +640,9 @@ defmodule Tightbeam.Placement do
       {:error, reason} -> {:error, reason}
     end
   rescue
-    _error -> {:error, :transfer_failed}
+    error ->
+      Logger.warning("Attachment delivery raised #{inspect(error.__struct__)}")
+      {:error, :transfer_failed}
   end
 
   def with_turn_directory(config, session, fun) do
