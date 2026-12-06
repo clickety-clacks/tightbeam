@@ -93,7 +93,8 @@ defmodule Tightbeam.HarklightFocus do
           {output, status} ->
             %{
               code: "harklight_focus_failed",
-              message: "harklight-agent focus exited with status #{status}: #{String.trim(output)}"
+              message:
+                "harklight-agent focus exited with status #{status}: #{String.trim(output)}"
             }
         end
 
@@ -407,6 +408,7 @@ defmodule Tightbeam.HarklightFocus do
 
   defp clients(%{"clients" => clients}) when is_list(clients), do: Enum.filter(clients, &is_map/1)
   defp clients(_focus), do: []
+
   defp client_summary(client) do
     device = client["device_name"] || client["device_id"] || "a device"
 
