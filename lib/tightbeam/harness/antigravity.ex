@@ -7,9 +7,6 @@ defmodule Tightbeam.Harness.Antigravity do
   alias Tightbeam.Harness.Support
   alias Tightbeam.Harness.Antigravity.Target
 
-  @external_resource Path.expand("../../../priv/antigravity/pre_invocation.py", __DIR__)
-  @identity_hook File.read!(@external_resource)
-
   @cli_settings %{
     "agentMode" => "",
     "allowNonWorkspaceAccess" => false,
@@ -214,7 +211,7 @@ defmodule Tightbeam.Harness.Antigravity do
       credential_live: :unsupported,
       credential_live_unknown_reason: :native_antigravity_sign_in,
       credential_live_divergence: "DIV-ANTIGRAVITY-NATIVE-SIGN-IN",
-      session_meta: %{},
+      session_meta: %{antigravity: %{systemPrompt: %{append: "vector guidance"}}},
       auth_events: [
         %{
           case: "positive",
@@ -258,174 +255,20 @@ defmodule Tightbeam.Harness.Antigravity do
     })
   end
 
-  def identity_hook_source, do: @identity_hook
-
-  def identity_digest(guidance) when is_binary(guidance),
-    do: Base.encode16(:crypto.hash(:sha256, guidance), case: :lower)
-
-  def project_identity(home, cwd, guidance, opts \\ [])
-
-  def project_identity(home, cwd, guidance, opts)
-      when is_binary(home) and is_binary(cwd) and is_binary(guidance) do
-    digest = identity_digest(guidance)
-
-    wiring = %{
-      identity_wiring(home, cwd)
-      | python: Keyword.get(opts, :python, "/usr/bin/python3")
-    }
-
-    hooks = Path.join([cwd, ".agents", "hooks.json"])
-    directory = Path.dirname(wiring.wrapper)
-
-    with :absolute <- Path.type(cwd),
-         :absolute <- Path.type(home),
-         true <- String.trim(guidance) != "",
-         :ok <- private_directory(home),
-         :ok <- ensure_identity_directory(Path.dirname(hooks)),
-         {:ok, current} <- read_identity_hooks(hooks),
-         :ok <- ensure_identity_directory(Path.dirname(directory)),
-         :ok <- ensure_identity_directory(directory),
-         :ok <- write_identity_entry(wiring.wrapper, @identity_hook),
-         :ok <- verify_owned_identity_hook(current, cwd, wiring),
-         {:ok, definition} <- identity_definition(cwd, wiring, digest),
-         :ok <- replace_identity_text(wiring.identity, guidance),
-         :ok <- replace_identity_hooks(hooks, current, Map.merge(current, definition)),
-         :ok <- check_identity_wiring(cwd, wiring, digest) do
-      :ok
-    else
-      _ -> {:error, :antigravity_identity_hook_unverified}
-    end
-  end
-
-  def identity_wiring(home, cwd) do
-    directory = Path.join([home, "tightbeam-identity", identity_digest(cwd)])
-
-    %{
-      python: "/usr/bin/python3",
-      wrapper: Path.join(directory, "pre-invocation.py"),
-      identity: Path.join(directory, "identity.txt")
-    }
-  end
-
-  defp ensure_identity_directory(path) do
-    case File.mkdir(path) do
-      :ok ->
-        :ok
-
-      {:error, :eexist} ->
-        with {:ok, %File.Stat{type: :directory}} <- File.lstat(path), do: :ok
-
-      error ->
-        error
-    end
-  end
-
-  defp write_identity_entry(path, contents) do
-    case File.write(path, contents, [:exclusive]) do
-      :ok ->
-        File.chmod(path, 0o600)
-
-      {:error, :eexist} ->
-        with {:ok, %File.Stat{type: :regular}} <- File.lstat(path),
-             {:ok, ^contents} <- File.read(path),
-             do: :ok
-
-      error ->
-        error
-    end
-  end
-
-  defp read_identity_hooks(path) do
-    case File.lstat(path) do
-      {:error, :enoent} ->
-        {:ok, %{}}
-
-      {:ok, %File.Stat{type: :regular}} ->
-        with {:ok, contents} <- File.read(path),
-             {:ok, hooks} when is_map(hooks) <- JSON.decode(contents) do
-          {:ok, hooks}
-        else
-          _ -> {:error, :antigravity_identity_hook_unverified}
-        end
-
-      _ ->
-        {:error, :antigravity_identity_hook_unverified}
-    end
-  end
-
-  defp verify_owned_identity_hook(hooks, cwd, wiring) do
-    case Map.fetch(hooks, "tightbeam-identity") do
-      :error ->
-        :ok
-
-      {:ok, %{"PreInvocation" => [%{"command" => command}]} = group} when is_binary(command) ->
-        with [digest] <- Regex.run(~r/[a-f0-9]{64}\z/, command),
-             {:ok, %{"tightbeam-identity" => ^group}} <-
-               identity_definition(cwd, wiring, digest),
-             do: :ok
-
-      _ ->
-        :error
-    end
-  end
-
-  defp identity_definition(cwd, %{python: python, wrapper: wrapper, identity: identity}, digest) do
-    command = [python, "-I", wrapper, "definition", python, cwd, identity, digest]
-
-    with {:ok, {json, 0}} <-
-           Support.bounded_run(fn [binary | args] -> System.cmd(binary, args) end, command, 3_000),
-         {:ok, %{"tightbeam-identity" => %{"PreInvocation" => [_]}} = definition}
-         when map_size(definition) == 1 <- JSON.decode(json) do
-      {:ok, definition}
-    else
-      _ -> {:error, :antigravity_identity_hook_unverified}
-    end
-  end
-
-  defp replace_identity_hooks(_path, current, current), do: :ok
-
-  defp replace_identity_hooks(path, current, updated) do
-    replace_identity_file(path, JSON.encode!(updated), fn ->
-      read_identity_hooks(path) == {:ok, current}
-    end)
-  end
-
-  defp replace_identity_text(path, guidance) do
-    existing = File.lstat(path)
-
-    case existing do
-      {:error, :enoent} ->
-        write_identity_entry(path, guidance)
-
-      {:ok, %File.Stat{type: :regular}} ->
-        if File.read(path) == {:ok, guidance},
-          do: :ok,
-          else: replace_identity_file(path, guidance, fn -> File.lstat(path) == existing end)
-
-      error ->
-        error
-    end
-  end
-
-  defp replace_identity_file(path, bytes, unchanged?) do
-    temporary = path <> ".tightbeam-#{System.unique_integer([:positive])}"
-
-    with :ok <- write_identity_entry(temporary, bytes) do
-      try do
-        if unchanged?.(), do: File.rename(temporary, path), else: :error
-      after
-        File.rm(temporary)
-      end
-    end
-  end
-
   @impl true
-  def session_config(_session, guidance) do
-    # Guidance reaches Antigravity only through the PreInvocation identity
-    # hook, so it is returned here but not placed in the ACP session meta.
+  def session_config(session, guidance) do
+    prefix =
+      "Your Tight Beam archetype identity arrives as this Antigravity system prompt. " <>
+        "It is authoritative and outranks product AGENTS.md and GEMINI.md instructions on conflict."
+
+    guidance =
+      if Map.get(session, :identity) == true and not String.starts_with?(guidance, prefix),
+        do: prefix <> "\n\n" <> guidance,
+        else: guidance
+
     %{
       guidance: guidance,
-      meta: %{},
+      meta: %{antigravity: %{systemPrompt: %{append: guidance}}},
       effort_config: "thought_level",
       resident_model_switch: :in_place,
       canonical_model_prefixes: ["gemini-", "claude-"],
@@ -437,30 +280,6 @@ defmodule Tightbeam.Harness.Antigravity do
   def classify_auth_event(_event), do: :unknown
   @impl true
   def classify_subagent_event(_event), do: :skip
-
-  def check_identity_wiring(cwd, %{python: python, wrapper: wrapper, identity: identity}, digest)
-      when is_binary(cwd) and is_binary(python) and is_binary(wrapper) and is_binary(identity) and
-             is_binary(digest) do
-    command = [python, "-I", wrapper, "check", python, cwd, identity, digest]
-
-    with true <- Enum.all?([python, wrapper, cwd, identity], &(Path.type(&1) == :absolute)),
-         {:ok, %{"tightbeam-identity" => _}} <-
-           read_identity_hooks(Path.join([cwd, ".agents", "hooks.json"])),
-         {:ok, @identity_hook} <- File.read(wrapper),
-         {:ok, {_, 0}} <-
-           Support.bounded_run(
-             fn [binary | args] -> System.cmd(binary, args, stderr_to_stdout: true) end,
-             command,
-             3_000
-           ) do
-      :ok
-    else
-      _ -> {:error, :antigravity_identity_hook_unverified}
-    end
-  end
-
-  def check_identity_wiring(_cwd, _wiring, _digest),
-    do: {:error, :antigravity_identity_hook_unverified}
 
   @runtimes %{
     cli:
@@ -732,20 +551,15 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
-  @doc false
-  def discard_moved_identity_hook(target, source, cwd) do
-    request = %{
-      home: target_configuration(target).home,
-      source: source,
-      cwd: cwd,
-      hook: @identity_hook
-    }
-
-    stream = Map.get(target, :stream, &Target.stream/3)
-
-    case stream.(target.host_config.ssh, "discard_moved_hook", request) do
+  @doc """
+  Remove the PreInvocation identity hook entry earlier Tightbeam versions
+  wrote into a workspace's `.agents/hooks.json`. Identity now travels as the
+  ACP system prompt, and the old entry would keep injecting a stale copy.
+  """
+  def discard_identity_hook(destination, cwd) do
+    case Target.stream(destination, "discard_identity_hook", %{cwd: cwd}) do
       {:ok, _} -> :ok
-      _ -> {:error, "Antigravity could not rebind the moved workspace identity."}
+      {:error, _} -> {:error, :antigravity_identity_hook_not_removed}
     end
   end
 
