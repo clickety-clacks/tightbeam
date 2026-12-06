@@ -1168,6 +1168,11 @@ COMMANDS:
   harklight-retry (--all | --message <id> | --session <handle>)
       Retry the bounded listener start for unavailable unanswered conversations.
       Use --session to resume a paused feed from its last saved checkpoint.
+  harklight-focus
+      Show what the user is looking at in Harklight right now and when it last changed.
+  harklight-focus-subscribe
+      Receive a wake each time the user's Harklight focus changes, for 30 minutes.
+      Run it again to restart the 30 minutes. Usually run at the user's request.
   harklight-read --handle <handle>
       Read Harklight entries delivered to this session.
   harklight-ack --handle <handle> --event <id>
@@ -8972,6 +8977,8 @@ mod tests {
                 "harklight-follow",
                 "harklight-listener-restore",
                 "harklight-retry",
+                "harklight-focus",
+                "harklight-focus-subscribe",
                 "harklight-read",
                 "harklight-ack",
                 "harklight-reply",
@@ -9837,6 +9844,29 @@ mod tests {
         let parsed = split_args(strings(&["example-new", "s", "--all", "--bogus", "1"]));
         assert!(parse_described(&described_fixture(false), &parsed).is_ok());
         assert_eq!(parsed.ignored_flags(), vec!["bogus".to_owned()]);
+    }
+
+    #[test]
+    fn harklight_focus_commands_parse_from_their_description_and_take_no_flags() {
+        for verb in ["harklight-focus", "harklight-focus-subscribe"] {
+            assert_eq!(
+                parse(strings(&[verb])),
+                Ok(Command::Described {
+                    identity: Identity::Session,
+                    verb: verb.to_owned(),
+                    params: vec![],
+                })
+            );
+            assert!(parse(strings(&[verb, "--minutes", "60"])).is_err());
+            assert!(parse(strings(&[verb, "extra"])).is_err());
+        }
+
+        let help = render_help(Some(&crate::harnesses::catalog().unwrap()));
+        assert!(help.contains("\n  harklight-focus\n      Show what the user is looking at"));
+        assert!(help.contains("\n  harklight-focus-subscribe\n      Receive a wake each time"));
+        assert!(
+            !help.contains("  harklight-focus\n      Described in the wire command description.")
+        );
     }
 
     #[test]
