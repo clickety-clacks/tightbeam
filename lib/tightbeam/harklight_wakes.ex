@@ -6378,8 +6378,8 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp entry_prompt(txn, origin, line, handle, event, sender, message, _kind, _author) do
-    agent = HarklightAccounts.shell_env_prefix(HarklightAccounts.for_handle_in_txn(txn, handle))
-    instruction = handling_instruction(JSON.decode!(line), handle, event, message, agent)
+    account = HarklightAccounts.for_handle_in_txn(txn, handle)
+    instruction = handling_instruction(JSON.decode!(line), handle, event, message, account)
 
     instruction =
       case Org.get_in_txn(txn, origin) do
@@ -6401,17 +6401,22 @@ defmodule Tightbeam.HarklightWakes do
       Tightbeam.HarklightBriefings.chat_prompt_context_in_txn(txn, handle, sender, message)
   end
 
-  # `agent` runs the Agent on the conversation's Harklight account.
+  # A conversation on a named Harklight account is not told to run the outside
+  # Agent's file-use command, which would reach the default connection.
   defp handling_instruction(
          %{"kind" => "entry", "item_id" => item, "data" => %{"entry_id" => entry}},
          handle,
          event,
          message,
-         agent
+         account
        ) do
     action_instruction(handle, event) <>
-      "Reply with `tightbeam harklight-reply --handle #{handle} --request #{message} --in-reply-to #{event} --body <reply> [--op-id <uuid>]`. If the outcome is uncertain, retry the same command with unchanged inputs and the operation ID returned in the response. " <>
-      "Report actual attachment transfer or use with #{agent}harklight-agent file-use --item-id #{item} --entry-id #{entry} --file-id <file> and the applicable outcome."
+      "Reply with `tightbeam harklight-reply --handle #{handle} --request #{message} --in-reply-to #{event} --body <reply> [--op-id <uuid>]`. If the outcome is uncertain, retry the same command with unchanged inputs and the operation ID returned in the response." <>
+      if(is_nil(account),
+        do:
+          " Report actual attachment transfer or use with harklight-agent file-use --item-id #{item} --entry-id #{entry} --file-id <file> and the applicable outcome.",
+        else: ""
+      )
   end
 
   defp handling_instruction(
@@ -6419,14 +6424,14 @@ defmodule Tightbeam.HarklightWakes do
          handle,
          event,
          message,
-         _agent
+         _account
        ) do
     action_instruction(handle, event) <>
       "Reconcile any earlier effect before applying the answer once. " <>
       "Report its disposition with `tightbeam harklight-result --handle #{handle} --request #{message} --in-reply-to #{event} --status applied|refused|received [--op-id <uuid>]`. If the outcome is uncertain, retry the same command with unchanged inputs and the operation ID returned in the response."
   end
 
-  defp handling_instruction(_, _handle, _event, _message, _agent) do
+  defp handling_instruction(_, _handle, _event, _message, _account) do
     "Handle this Harklight entry from your originating session. " <>
       "Cleared, expired or superseded requests are closed. Check the recorded outcome before acting."
   end

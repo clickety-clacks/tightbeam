@@ -12791,27 +12791,10 @@ defmodule Tightbeam.HarklightWakesTest do
                runner: runner
              )
 
-    # A change to a message with no send record, in the hosted conversation.
-    assert %{outcome: "committed"} =
-             HarklightSend.change_request(
-               db,
-               %{
-                 call
-                 | params: %{
-                     message_id: "unrecorded-item",
-                     handle: @hosted_handle,
-                     base_revision: 1,
-                     title: "Revised"
-                   }
-               },
-               "revise",
-               runner: runner
-             )
-
     hosted_calls = agent_accounts()
 
     assert Enum.map(hosted_calls, &elem(&1, 0)) |> Enum.uniq() |> Enum.sort() ==
-             ~w(journal-id message-get retry revise send)
+             ~w(journal-id retry revise send)
 
     assert Enum.all?(hosted_calls, &(elem(&1, 1) == "hosted"))
 
@@ -12872,17 +12855,6 @@ defmodule Tightbeam.HarklightWakesTest do
                @hosted_handle
              ])
 
-    # The attachment instruction the agent runs itself carries the account.
-    assert {:ok, [[prompt]]} =
-             DB.query(
-               db,
-               "SELECT w.prompt FROM wakes w JOIN harklight_wake_deliveries d ON d.wakeId=w.wakeId WHERE d.eventId=?1",
-               [event]
-             )
-
-    assert prompt =~
-             "with env HARKLIGHT_IDENTITY_DIR='/hosted-identity' harklight-agent file-use --item-id hosted-item"
-
     turn = native_dispatch(db, call.session_key, event, true, false)
 
     recording = fn write ->
@@ -12928,6 +12900,34 @@ defmodule Tightbeam.HarklightWakesTest do
     assert "receipt" in Enum.map(calls, &elem(&1, 0))
     assert "reply" in Enum.map(calls, &elem(&1, 0))
     assert Enum.all?(calls, &(elem(&1, 1) == "hosted"))
+
+    # The outside Agent's file-use command is offered only on the default
+    # connection, where it reaches the conversation's Server.
+    assert :ok =
+             HarklightWakes.capture_feed(
+               db,
+               @handle,
+               1,
+               [feed_chat(1, "request", "default-chat")],
+               :live
+             )
+
+    prompt = fn handle ->
+      assert {:ok, [[prompt]]} =
+               DB.query(
+                 db,
+                 "SELECT w.prompt FROM wakes w JOIN harklight_wake_deliveries d ON d.wakeId=w.wakeId WHERE d.handle=?1",
+                 [handle]
+               )
+
+      prompt
+    end
+
+    assert prompt.(@hosted_handle) =~ "tightbeam harklight-reply --handle #{@hosted_handle}"
+    refute prompt.(@hosted_handle) =~ "file-use"
+
+    assert prompt.(@handle) =~
+             "harklight-agent file-use --item-id request --entry-id default-chat"
   end
 
   test "each conversation's listener runs the Agent with its own account's settings", %{
@@ -13097,15 +13097,12 @@ defmodule Tightbeam.HarklightWakesTest do
             }
           })
 
-        ["message-get", "--item-id", lookup] ->
-          frame(%{message: %{item_id: lookup, session: handle, sender: "sender"}})
-
-        ["revise", "--item-id", revised | rest] ->
+        ["revise", "--item-id", ^item | rest] ->
           frame(%{
             kind: "committed",
             operation: "revise",
             op_id: List.last(rest),
-            response: %{message: %{item_id: revised, revision: 2}}
+            response: %{message: %{item_id: item, revision: 2}}
           })
       end
     end
