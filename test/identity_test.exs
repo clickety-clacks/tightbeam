@@ -467,8 +467,14 @@ defmodule Tightbeam.IdentityTest do
     malformed = git!(dir, ["rev-parse", "HEAD"])
     git!(dir, ["update-ref", "refs/heads/tightbeam/live", malformed])
 
-    assert Identity.status(ctx.base).missing_installed_kungfu ==
-             ["#{path} (live rule entries could not be inspected)"]
+    inspection_log =
+      capture_log(fn ->
+        assert Identity.status(ctx.base).missing_installed_kungfu ==
+                 ["#{path} (live rule entries could not be inspected)"]
+      end)
+
+    assert inspection_log =~ "Live rule entry inspection failed ("
+    refute inspection_log =~ "name = broken"
 
     assert capture_log(fn ->
              assert :ok = Tightbeam.Gateway.warn_missing_installed_kungfu(ctx.base)
