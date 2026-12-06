@@ -15299,7 +15299,6 @@ defmodule Tightbeam.GatewayTest do
     handlers = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))
     learn = handlers["learn"]
     unlearn = handlers["unlearn"]
-    repoint = handlers["identity-repoint"]
     retire = handlers["retire"]
 
     assert %{state: "published", kungfu: "agentic-engineering", live_revision: revision} =
@@ -15347,21 +15346,12 @@ defmodule Tightbeam.GatewayTest do
              setting: nil
            } = unlearn.(%{origin: "user:carla", params: %{name: "agentic-engineering"}})
 
+    # Only the live session blocks; the retired one is history.
     assert message =~ active.session_key
-    assert message =~ retired.session_key
+    refute message =~ retired.session_key
 
-    assert Enum.map(sessions, &{&1.session_key, &1.state}) |> Enum.sort() ==
-             [{active.session_key, "active"}, {retired.session_key, "retired"}]
-
-    assert %{state: "repointed", session_key: retired_key, archetype: "default"} =
-             repoint.(%{
-               origin: "user:carla",
-               principal: {:user, "carla"},
-               session_key: retired.session_key,
-               params: %{archetype: "default"}
-             })
-
-    assert retired_key == retired.session_key
+    assert Enum.map(sessions, &{&1.session_key, &1.state}) ==
+             [{active.session_key, "active"}]
 
     assert %{retired_session_keys: [active_key]} =
              retire.(%{
@@ -15372,17 +15362,6 @@ defmodule Tightbeam.GatewayTest do
              })
 
     assert active_key == active.session_key
-
-    assert %{state: "repointed", session_key: ^active_key, archetype: "default"} =
-             repoint.(%{
-               origin: "user:carla",
-               principal: {:user, "carla"},
-               session_key: active.session_key,
-               params: %{archetype: "default"}
-             })
-
-    assert Org.get(ctx.db, retired.session_key).archetype == "default"
-    assert Org.get(ctx.db, retired.session_key).identity_name == "default"
 
     :ok = Org.put_setting(ctx.db, "default-archetype", "agentic-engineering.coder")
 
@@ -15405,6 +15384,11 @@ defmodule Tightbeam.GatewayTest do
     assert Archetypes.get("agentic-engineering.coder") == nil
     refute Rails.statutes?()
     assert :persistent_term.get(Rules, []) == []
+
+    # History keeps the names it ran under; nothing was rewritten.
+    for key <- [active.session_key, retired.session_key] do
+      assert %{state: "retired", archetype: "agentic-engineering.coder"} = Org.get(ctx.db, key)
+    end
   end
 
   test "kungfu list reports shipped bundles and their offer metadata",
@@ -15517,8 +15501,12 @@ defmodule Tightbeam.GatewayTest do
       refute result[:code], inspect({reference, command, result})
     end
 
-    assert Org.get(ctx.db, active.session_key).archetype == "default"
-    assert Org.get(ctx.db, retired.session_key).archetype == "default"
+    refute Enum.any?(references, &(&1[:session_key] == retired.session_key))
+    # Retiring clears a live session's reference and keeps its name as history.
+    assert %{state: "retired", archetype: "agentic-engineering.coder"} =
+             Org.get(ctx.db, active.session_key)
+
+    assert Org.get(ctx.db, retired.session_key).archetype == "agentic-engineering.coder"
     assert Org.get(ctx.db, main.session_key).archetype == "default"
     assert Org.get(ctx.db, main.session_key).state == "active"
     assert_received {:identity_apply_close, "bundle-main-resident"}
@@ -15575,7 +15563,7 @@ defmodule Tightbeam.GatewayTest do
              handlers["unlearn"].(%{origin: origin, params: %{name: "agentic-engineering"}})
 
     assert reference.session_key == active.session_key
-    assert Enum.map(reference.clear_commands, & &1.verb) == ["retire", "identity-repoint"]
+    assert Enum.map(reference.clear_commands, & &1.verb) == ["retire"]
 
     for command <- reference.clear_commands do
       result =
@@ -15584,13 +15572,105 @@ defmodule Tightbeam.GatewayTest do
       refute result[:code], inspect({command, result})
     end
 
-    assert Org.get(ctx.db, active.session_key).archetype == "default"
+    assert %{state: "retired", archetype: "agentic-engineering.coder"} =
+             Org.get(ctx.db, active.session_key)
 
     assert %{state: "published", kungfu: "agentic-engineering"} =
              handlers["unlearn"].(%{origin: origin, params: %{name: "agentic-engineering"}})
 
     assert Archetypes.get("agentic-engineering.coder") == nil
     assert Archetypes.get("uncle-enzo.exec")
+  end
+
+  test "retired history on an unlearned archetype keeps its name and stays readable", ctx do
+    ensure_global_registry()
+    base_dir = role_test_base("unlearn-retired-history")
+    learn_engineering_identity_without_apply_fixture_skills!(base_dir)
+    owner = "history-owner"
+    origin = "user:#{owner}"
+    principal = {:user, owner}
+    Devices.add_user(ctx.db, owner, true)
+    handlers = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))
+
+    worker =
+      Org.create(ctx.db, %{
+        session_key: "agent:history-worker",
+        display_name: "History worker",
+        owner_user_id: owner,
+        origin: origin,
+        archetype: "agentic-engineering.coder",
+        host: "testhost",
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+    key = worker.session_key
+
+    assert %{id: assignment_id} =
+             handlers["assign"].(%{
+               verb: "assign",
+               origin: origin,
+               principal: principal,
+               session_key: key,
+               target_role: nil,
+               role_fallback: false,
+               params: %{subject: "Historical work"}
+             })
+
+    assert %{attest: %{id: _}} =
+             handlers["attest"].(%{
+               origin: "agent:#{key}",
+               principal: {:session, key},
+               session_key: key,
+               params: %{assignment_id: assignment_id, kind: "progress", note: "Underway"}
+             })
+
+    {:appended, _message} =
+      Tightbeam.Projection.append(ctx.db, %{
+        session_key: key,
+        role: "assistant",
+        content: "Historical turn",
+        timestamp: System.system_time(:millisecond),
+        sender: "agent:#{key}"
+      })
+
+    Org.retire(ctx.db, key, "test:gateway", 1_000)
+
+    # A retired session alone does not block removing its archetype.
+    assert %{state: "published", kungfu: "agentic-engineering"} =
+             handlers["unlearn"].(%{origin: origin, params: %{name: "agentic-engineering"}})
+
+    assert Archetypes.get("agentic-engineering.coder") == nil
+    assert %{state: "retired", archetype: "agentic-engineering.coder"} = Org.get(ctx.db, key)
+
+    read = fn verb, params ->
+      result =
+        handlers[verb].(%{
+          origin: origin,
+          principal: principal,
+          session_key: params[:session_key],
+          target_role: nil,
+          params: params
+        })
+
+      refute is_map(result) and Map.has_key?(result, :code), inspect({verb, result})
+      result
+    end
+
+    inspected = read.("inspect", %{})
+    assert is_map(inspected)
+
+    transcript = read.("transcript", %{session_key: key})
+    assert inspect(transcript) =~ "Historical turn"
+
+    assert inspect(read.("assignments", %{session_key: key})) =~ assignment_id
+    assert inspect(read.("assignment-get", %{assignment_id: assignment_id})) =~ key
+    assert inspect(read.("attests", %{assignment_id: assignment_id})) =~ "Underway"
+    read.("identity-status", %{})
+
+    assert %{"archetype" => "agentic-engineering.coder"} =
+             ctx.db |> StateResources.query_session(key) |> StateResources.session()
   end
 
   test "archetype reference writer enumeration covers every production mutation call" do
