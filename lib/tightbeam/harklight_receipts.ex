@@ -124,7 +124,7 @@ defmodule Tightbeam.HarklightReceipts do
         end)
 
       {:error, reason} = error ->
-        HarklightFailures.log_db_failure("receipt discovery range", reason)
+        HarklightFailures.log_db_failure("receipt discovery", reason)
         error
     end
   end
