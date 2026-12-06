@@ -288,10 +288,17 @@ defmodule Tightbeam.HarklightFocus do
              executable,
              ["focus", "--follow"],
              state.child_opts
-           ) do
+           ),
+         # The wrapper starts forwarding the Agent's output once released.
+         :ok <- release(port) do
       {lines, rest} = split_lines(initial)
       Enum.reduce(lines, %{state | port: port, buffer: rest}, &focus_line/2)
     else
+      {:unreleased, port} ->
+        if Port.info(port), do: Port.close(port)
+        Logger.warning("Harklight focus follower not started: its wrapper did not accept release")
+        schedule_restart(state)
+
       nil ->
         Logger.warning("Harklight focus follower not started: harklight-agent is not installed")
         schedule_restart(state)
@@ -300,6 +307,12 @@ defmodule Tightbeam.HarklightFocus do
         Logger.warning("Harklight focus follower not started: #{inspect(reason)}")
         schedule_restart(state)
     end
+  end
+
+  defp release(port) do
+    if Port.command(port, "continue\n"), do: :ok, else: {:unreleased, port}
+  rescue
+    ArgumentError -> {:unreleased, port}
   end
 
   defp schedule_restart(state) do
