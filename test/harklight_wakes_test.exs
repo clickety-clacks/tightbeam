@@ -2222,10 +2222,10 @@ defmodule Tightbeam.HarklightWakesTest do
     assert turn.prompt =~ @postclose_clause <> "7 minutes;"
     assert :ok = Ledger.finish(db, turn.seq, "failed", nil, owner_lease: turn.owner_lease)
 
-    assert {:ok, [["wr_" <> _]]} =
+    assert {:ok, [["wr_" <> _, retry_due]]} =
              DB.query(
                db,
-               "SELECT r.wakeId FROM wake_retry_attempts r JOIN wakes w ON w.wakeId=r.wakeId WHERE r.rootWakeId=?1 AND w.state='pending'",
+               "SELECT r.wakeId,w.dueAt FROM wake_retry_attempts r JOIN wakes w ON w.wakeId=r.wakeId WHERE r.rootWakeId=?1 AND w.state='pending'",
                [root]
              )
 
@@ -2237,7 +2237,9 @@ defmodule Tightbeam.HarklightWakesTest do
         [System.system_time(:millisecond) + 2 * 60_000 + 30_000, root]
       )
 
-    assert [_retry_carrier] = NoticeBatcher.recover(db, System.system_time(:millisecond) + 1)
+    assert [_retry_carrier] =
+             NoticeBatcher.recover(db, max(retry_due, System.system_time(:millisecond)) + 1)
+
     assert {:ok, retry} = Ledger.claim_next(db, session.session_key, "postclose-test")
     assert retry.prompt =~ @postclose_clause <> "3 minutes;"
 
@@ -2248,10 +2250,14 @@ defmodule Tightbeam.HarklightWakesTest do
   test "a reused prompt's earlier clause is replaced with a fresh one", %{db: db} do
     with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 60_000)
-    stale = "base\n\n" <> @postclose_clause <> "9 minutes; to continue after that, send a new Harklight."
+
+    stale =
+      "base\n\n" <>
+        @postclose_clause <> "9 minutes; to continue after that, send a new Harklight."
 
     assert claimed_prompt(db, entry_wake(db, "discussion"), stale) ==
-             "base\n\n" <> @postclose_clause <> "1 minute; to continue after that, send a new Harklight."
+             "base\n\n" <>
+               @postclose_clause <> "1 minute; to continue after that, send a new Harklight."
   end
 
   test "a second recipient's delivery carries the clause; the agent's own reply does not", %{

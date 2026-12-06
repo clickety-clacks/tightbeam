@@ -462,7 +462,8 @@ defmodule Tightbeam.HarklightLifecycle do
   # command commits. Even an already sealed envelope gets its context before
   # the recipient receives it; no correction wake or second entry is created.
   def decorate_turn_in_txn(txn, "w_nb_" <> _ = wake_id, prompt),
-    do: decorate_sources_in_txn(txn, NoticeBatcher.carrier_source_ids_in_txn(txn, wake_id), prompt)
+    do:
+      decorate_sources_in_txn(txn, NoticeBatcher.carrier_source_ids_in_txn(txn, wake_id), prompt)
 
   def decorate_turn_in_txn(txn, wake_id, prompt) when is_binary(wake_id),
     do: decorate_sources_in_txn(txn, [wake_id], prompt)
@@ -493,7 +494,11 @@ defmodule Tightbeam.HarklightLifecycle do
   @postclose_chat_clause ~r/\n*^This chat was sent after the message closed\. Chat closes in \d+ minutes?; to continue after that, send a new Harklight\.$/m
 
   defp postclose_chat_clauses_in_txn(txn, ids, prompt) do
-    ids = Enum.filter(ids, &(String.starts_with?(&1, "w_harklight_") or String.starts_with?(&1, "wr_")))
+    ids =
+      Enum.filter(
+        ids,
+        &(String.starts_with?(&1, "w_harklight_") or String.starts_with?(&1, "wr_"))
+      )
 
     if Tightbeam.FeatureFlags.read(:harklight_postclose_chat_clause) == true and ids != [] do
       now = System.system_time(:millisecond)
