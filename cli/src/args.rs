@@ -270,6 +270,7 @@ pub enum Command {
         progress: Option<u32>,
         progress_stage: Option<String>,
         progress_note: Option<String>,
+        account: Option<String>,
     },
     HarklightProgress {
         identity: Identity,
@@ -1168,6 +1169,11 @@ COMMANDS:
   harklight-retry (--all | --message <id> | --session <handle>)
       Retry the bounded listener start for unavailable unanswered conversations.
       Use --session to resume a paused feed from its last saved checkpoint.
+  harklight-focus
+      Show what the user is looking at in Harklight right now and when it last changed.
+  harklight-focus-subscribe
+      Receive a wake each time the user's Harklight focus changes, for 30 minutes.
+      Run it again to restart the 30 minutes. Usually run at the user's request.
   harklight-read --handle <handle>
       Read Harklight entries delivered to this session.
   harklight-ack --handle <handle> --event <id>
@@ -1201,7 +1207,7 @@ COMMANDS:
       Wait for eligible operations as the relay, up to timeout_ms (default 15000, max 20000).
   people-lookup --json '<object>'
       Read the neutral conversation and its delivered revision mappings as the relay.
-  harklight-send --session new|<handle> --sender-id <id> --title <text>
+  harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>]
       [--type fyi|request|progress] [--kind blocker|success]
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
       [--reply] [--supersedes <id>]...
@@ -1220,6 +1226,9 @@ COMMANDS:
       Use blocker when the recipient must act before work can continue, or success when work finished,
       shipped, or otherwise succeeded.
       A decision request id durably associates the send with its originating briefing.
+      --account sends on a named Harklight connection configured for the gateway; without it,
+      a new conversation uses the default connection and an existing one keeps its own.
+      Later commands for the message or conversation use its connection without --account.
   harklight-briefings-catchup [--limit <count>] [--rule <name>]
       Reconcile all of your open decision requests, stage every disposition, and
       admit at most the requested number of uncovered briefings (default: stage only).
@@ -3520,10 +3529,11 @@ fn parse_flags(
                             | "progress"
                             | "progress-stage"
                             | "progress-note"
+                            | "account"
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3641,6 +3651,7 @@ fn parse_flags(
                 progress,
                 progress_stage,
                 progress_note,
+                account: nonempty(flags, "account"),
             })
         }
         "harklight-progress" => {
@@ -6662,8 +6673,26 @@ mod tests {
                 progress: None,
                 progress_stage: None,
                 progress_note: None,
+                account: None,
             })
         );
+
+        assert!(matches!(
+            parse(strings(&[
+                "harklight-send",
+                "--session",
+                "new",
+                "--sender-id",
+                "sender",
+                "--title",
+                "Question",
+                "--type",
+                "fyi",
+                "--account",
+                "hosted",
+            ])),
+            Ok(Command::HarklightSend { account: Some(account), .. }) if account == "hosted"
+        ));
 
         assert!(matches!(
             parse(strings(&[
@@ -8972,6 +9001,8 @@ mod tests {
                 "harklight-follow",
                 "harklight-listener-restore",
                 "harklight-retry",
+                "harklight-focus",
+                "harklight-focus-subscribe",
                 "harklight-read",
                 "harklight-ack",
                 "harklight-reply",
@@ -9837,6 +9868,29 @@ mod tests {
         let parsed = split_args(strings(&["example-new", "s", "--all", "--bogus", "1"]));
         assert!(parse_described(&described_fixture(false), &parsed).is_ok());
         assert_eq!(parsed.ignored_flags(), vec!["bogus".to_owned()]);
+    }
+
+    #[test]
+    fn harklight_focus_commands_parse_from_their_description_and_take_no_flags() {
+        for verb in ["harklight-focus", "harklight-focus-subscribe"] {
+            assert_eq!(
+                parse(strings(&[verb])),
+                Ok(Command::Described {
+                    identity: Identity::Session,
+                    verb: verb.to_owned(),
+                    params: vec![],
+                })
+            );
+            assert!(parse(strings(&[verb, "--minutes", "60"])).is_err());
+            assert!(parse(strings(&[verb, "extra"])).is_err());
+        }
+
+        let help = render_help(Some(&crate::harnesses::catalog().unwrap()));
+        assert!(help.contains("\n  harklight-focus\n      Show what the user is looking at"));
+        assert!(help.contains("\n  harklight-focus-subscribe\n      Receive a wake each time"));
+        assert!(
+            !help.contains("  harklight-focus\n      Described in the wire command description.")
+        );
     }
 
     #[test]

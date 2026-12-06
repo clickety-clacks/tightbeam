@@ -1,25 +1,35 @@
 defmodule Tightbeam.HarklightAgent do
   @moduledoc false
 
-  alias Tightbeam.HarklightChild
+  alias Tightbeam.{HarklightAccounts, HarklightChild}
 
   def find_executable, do: System.find_executable("harklight-agent")
 
+  # `:harklight_account` names the connection; absent or nil is the default.
   def runner(opts, missing_error) do
-    case Keyword.get(opts, :runner) do
-      fun when is_function(fun, 1) ->
-        {:ok, fun}
+    account = Keyword.get(opts, :harklight_account)
 
-      nil ->
-        case find_executable() do
-          nil -> {:error, missing_error}
-          executable -> {:ok, fn args -> run(executable, args) end}
-        end
+    with {:ok, env} <- HarklightAccounts.env(account) do
+      case Keyword.get(opts, :runner) do
+        fun when is_function(fun, 1) ->
+          {:ok, fun}
+
+        fun when is_function(fun, 2) ->
+          {:ok, fn args -> fun.(args, account) end}
+
+        nil ->
+          case find_executable() do
+            nil -> {:error, missing_error}
+            executable -> {:ok, fn args -> run(executable, args, env) end}
+          end
+      end
     end
   end
 
-  # Direct calls keep System.cmd's inherited environment and working directory.
-  def run(executable, args), do: System.cmd(executable, args, stderr_to_stdout: true)
+  # Direct calls keep System.cmd's inherited environment and working directory;
+  # a named account's settings are applied over that environment.
+  def run(executable, args, env \\ []),
+    do: System.cmd(executable, args, stderr_to_stdout: true, env: env)
 
   # Listener calls go through the manager's custody and lifetime-lock path.
   @feed_admission_timeout 30_000

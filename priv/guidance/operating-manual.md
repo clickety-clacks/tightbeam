@@ -107,6 +107,12 @@ tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
   --choices-json '["Proceed", "Defer"]' --reply
 ```
 
+When the gateway has more than one Harklight connection, add
+`--account <name>` to send on a named one; without it, a new conversation
+uses the default connection. Later commands for that message or
+conversation, and its wakes, use the connection it was sent on without
+`--account`.
+
 An FYI offers Seen. A request with `--reply` and no choices asks an open
 question. Keep the returned `messageId` (the item ID), conversation `handle`,
 and `opId` when present. Use `tightbeam harklight-settle --op-id "$HARKLIGHT_OP_ID"`

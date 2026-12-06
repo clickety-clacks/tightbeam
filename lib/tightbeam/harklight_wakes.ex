@@ -10,6 +10,7 @@ defmodule Tightbeam.HarklightWakes do
   alias Tightbeam.{
     DB,
     ErrorDiagnostic,
+    HarklightAccounts,
     HarklightAgent,
     HarklightFailures,
     HarklightFeedPosition,
@@ -31,6 +32,10 @@ defmodule Tightbeam.HarklightWakes do
   # While the database owner refuses work as overloaded, listener writes that
   # are retried back off together, from the ordinary retry delay up to this.
   @overload_backoff_max 30_000
+  # A focus event can reach every listener at once. Each listener spreads its
+  # outage completion over this window, and retries an overloaded one with
+  # the same bounded backoff, instead of all writing to the owner together.
+  @outage_finish_spread 2_000
   @feed_manager_call_timeout 30_000
   @owner_restart_limit 3
   @retry_delays [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 300_000]
@@ -230,6 +235,7 @@ defmodule Tightbeam.HarklightWakes do
          :ok <- ensure_pending_open_schema(db),
          :ok <- HarklightItemIds.ensure_schema(db),
          :ok <- Outage.ensure_schema(db),
+         :ok <- Tightbeam.HarklightFocus.ensure_schema(db),
          :ok <- HarklightFailures.ensure_schema(db),
          :ok <- HarklightLifecycle.ensure_schema(db),
          :ok <- Tightbeam.HarklightReceipts.ensure_schema(db),
@@ -242,6 +248,11 @@ defmodule Tightbeam.HarklightWakes do
   defp ensure_pending_open_schema(db) do
     if pending_open_enabled?(), do: DB.execute(db, @pending_open_ddl), else: :ok
   end
+
+  # Opt-in focus commands and their watcher (Tightbeam.HarklightFocus).
+  defdelegate focus_read(call, opts), to: Tightbeam.HarklightFocus, as: :read
+  defdelegate focus_subscribe(db, call), to: Tightbeam.HarklightFocus, as: :subscribe
+  defdelegate focus_watcher(opts), to: Tightbeam.HarklightFocus, as: :child_spec_if_enabled
 
   def start_link(opts) do
     opts = Keyword.merge(Application.get_env(:tightbeam, :harklight_recovery_options, []), opts)
@@ -549,8 +560,9 @@ defmodule Tightbeam.HarklightWakes do
          host = Placement.local_host_name() do
       now = System.system_time(:millisecond)
 
+      # The default connection keeps the payload exactly as before.
       payload =
-        JSON.encode!(%{
+        %{
           "operation_kind" => "change",
           "command" => command,
           "message_id" => message_id,
@@ -559,7 +571,11 @@ defmodule Tightbeam.HarklightWakes do
           "item_id" => context[:item_id],
           "in_reply_to" => context[:in_reply_to],
           "handle" => context[:handle]
-        })
+        }
+        |> then(fn payload ->
+          if context[:account], do: Map.put(payload, "account", context.account), else: payload
+        end)
+        |> JSON.encode!()
 
       case DB.transaction(db, fn txn ->
              case Txn.q(
@@ -2690,7 +2706,8 @@ defmodule Tightbeam.HarklightWakes do
     if handle in Map.values(state.gone_tasks) do
       state
     else
-      {:ok, pid} = Task.start_link(fn -> send_origin_gone(handle) end)
+      db = state.db
+      {:ok, pid} = Task.start_link(fn -> send_origin_gone(db, handle) end)
       %{state | gone_tasks: Map.put(state.gone_tasks, Process.monitor(pid), handle)}
     end
   end
@@ -2925,7 +2942,7 @@ defmodule Tightbeam.HarklightWakes do
 
             cond do
               MapSet.member?(gone_handles, handle) ->
-                mark_origin_gone_async(handle)
+                mark_origin_gone_async(acc.db, handle)
                 acc
 
               host == Placement.local_host_name() and origin_active ->
@@ -3015,8 +3032,8 @@ defmodule Tightbeam.HarklightWakes do
       ) != []
   end
 
-  defp mark_origin_gone_async(handle) do
-    case Task.start(fn -> send_origin_gone(handle) end) do
+  defp mark_origin_gone_async(db, handle) do
+    case Task.start(fn -> send_origin_gone(db, handle) end) do
       {:ok, _pid} ->
         :ok
 
@@ -3027,30 +3044,33 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp send_origin_gone(handle) do
-    case HarklightAgent.find_executable() do
+  defp send_origin_gone(db, handle) do
+    with executable when is_binary(executable) <- HarklightAgent.find_executable(),
+         {:ok, env} <- feed_account_env(db, handle) do
+      try do
+        case HarklightAgent.run(executable, HarklightAgent.session_args(:end, handle), env) do
+          {_output, 0} ->
+            :ok
+
+          {_output, status} ->
+            Logger.warning(
+              "Harklight origin #{handle} session-end gone command failed with exit status #{status}"
+            )
+        end
+      rescue
+        error ->
+          Logger.warning(
+            "Harklight origin #{handle} session-end gone command could not run (#{inspect(error.__struct__)})"
+          )
+      end
+    else
       nil ->
         Logger.warning(
           "Harklight origin #{handle} could not be marked gone: harklight-agent is unavailable"
         )
 
-      executable ->
-        try do
-          case HarklightAgent.run(executable, HarklightAgent.session_args(:end, handle)) do
-            {_output, 0} ->
-              :ok
-
-            {_output, status} ->
-              Logger.warning(
-                "Harklight origin #{handle} session-end gone command failed with exit status #{status}"
-              )
-          end
-        rescue
-          error ->
-            Logger.warning(
-              "Harklight origin #{handle} session-end gone command could not run (#{inspect(error.__struct__)})"
-            )
-        end
+      {:error, code} ->
+        Logger.warning("Harklight origin #{handle} could not be marked gone: #{code}")
     end
   end
 
@@ -4406,10 +4426,17 @@ defmodule Tightbeam.HarklightWakes do
     Process.flag(:trap_exit, true)
 
     with executable when is_binary(executable) <- HarklightAgent.find_executable(),
+         {:ok, env} <- feed_account_env(feed.db, handle),
          {:ok, token} <- arm_worker_launch(feed),
          :ok <- call_feed_manager(manager, {:feed_registered, handle, token}),
          :ok <- ensure_feed_item_ids(feed.db, handle),
-         feed = Map.merge(feed, %{token: token, executable: executable}),
+         feed =
+           Map.merge(feed, %{
+             token: token,
+             executable: executable,
+             env: env,
+             child_opts: Keyword.put(feed.child_opts, :env, env)
+           }),
          {:ok, start} <- worker_feed_start(feed, handle) do
       case start do
         {:pending, open, older} -> open_pending(manager, feed, handle, open, older)
@@ -4476,6 +4503,12 @@ defmodule Tightbeam.HarklightWakes do
   defp verify_feed_in_txn(txn, handle, %{gate: gate, token: token}) do
     :ok = verify_write_gate(gate)
     FeedCustody.verify_launch_in_txn(txn, handle, token)
+  end
+
+  # The listener runs on the Harklight account its conversation was sent on.
+  defp feed_account_env(db, handle) do
+    with {:ok, account} <- HarklightAccounts.for_handle(db, handle),
+         do: HarklightAccounts.env(account)
   end
 
   defp ensure_feed_item_ids(db, handle) do
@@ -4873,7 +4906,15 @@ defmodule Tightbeam.HarklightWakes do
         exit(:shutdown)
 
       {:feed_steady, token} when token == feed.token ->
-        confirm_worker_feed_recovery(manager, feed)
+        feed = finish_worker_outage_attempt(manager, feed)
+        receive_lines(manager, port, handle, pending, diagnostics, feed)
+
+      {:feed_outage_due, token, ref} when token == feed.token ->
+        feed =
+          if Map.get(feed, :outage_finish) == ref,
+            do: finish_worker_outage_attempt(manager, Map.put(feed, :outage_finish, nil)),
+            else: feed
+
         receive_lines(manager, port, handle, pending, diagnostics, feed)
 
       {^port, {:data, bytes}} ->
@@ -4904,9 +4945,49 @@ defmodule Tightbeam.HarklightWakes do
     Process.send_after(self(), {:feed_steady, feed.token}, feed.feed_steady_delay)
   end
 
-  defp confirm_worker_feed_recovery(manager, feed) do
-    if finish_worker_feed_outage(manager, feed) == {:error, "capture_unavailable"},
-      do: arm_worker_feed_steady(feed)
+  # Outage completion is bookkeeping for a feed that is already delivering,
+  # so a refused write is retried and never ends the feed.
+  defp finish_worker_outage_attempt(manager, feed) do
+    case finish_worker_feed_outage(manager, feed) do
+      :ok ->
+        Map.put(feed, :outage_retry, 0)
+
+      {:error, :overloaded} ->
+        feed
+        |> Map.put(:outage_retry, min(Map.get(feed, :outage_retry, 0) + 1, 10))
+        |> schedule_worker_outage_finish()
+
+      {:error, "capture_unavailable"} ->
+        arm_worker_feed_steady(feed)
+        feed
+
+      {:error, "listener_fenced"} ->
+        # The manager closes a fenced feed.
+        feed
+    end
+  end
+
+  # Repeated focus frames share one pending attempt.
+  defp schedule_worker_outage_finish(feed) do
+    if Map.get(feed, :outage_finish) do
+      feed
+    else
+      delay =
+        case Map.get(feed, :outage_retry, 0) do
+          0 ->
+            :rand.uniform(@outage_finish_spread)
+
+          level ->
+            jitter(
+              min(@feed_read_retry_delay * Integer.pow(2, level), @overload_backoff_max),
+              true
+            )
+        end
+
+      ref = make_ref()
+      Process.send_after(self(), {:feed_outage_due, feed.token, ref}, delay)
+      Map.put(feed, :outage_finish, ref)
+    end
   end
 
   defp finish_worker_feed_outage(manager, feed) do
@@ -4935,8 +5016,13 @@ defmodule Tightbeam.HarklightWakes do
         {:error, "listener_fenced"}
 
       {:error, reason} ->
-        HarklightFailures.log_db_failure("listener feed outage completion", reason)
-        {:error, "capture_unavailable"}
+        if DB.overload_error?(reason) do
+          Logger.debug("Harklight listener feed outage completion deferred: database overloaded")
+          {:error, :overloaded}
+        else
+          HarklightFailures.log_db_failure("listener feed outage completion", reason)
+          {:error, "capture_unavailable"}
+        end
     end
   end
 
@@ -5200,14 +5286,19 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  # With opt-in focus, focus reaches agents only through their own
+  # subscription, so a conversation's copy of it is ignored. Recovery is then
+  # confirmed by the steady timer armed when the feed caught up.
   defp apply_listener_frame(
-         manager,
+         _manager,
          _handle,
          %{"kind" => "focus", "data" => %{"focus" => focus}},
          %{baseline: nil} = feed
        )
        when is_map(focus) do
-    with :ok <- finish_worker_feed_outage(manager, feed), do: {:ok, feed}
+    if Tightbeam.HarklightFocus.enabled?(),
+      do: {:ok, feed},
+      else: {:ok, schedule_worker_outage_finish(feed)}
   end
 
   defp apply_listener_frame(_manager, _handle, %{"kind" => "focus"}, feed), do: {:ok, feed}
@@ -5335,7 +5426,7 @@ defmodule Tightbeam.HarklightWakes do
         {:ok, frame}
 
       {:ok, []} ->
-        with {:ok, item} <- feed_message(feed.executable, messages, id) do
+        with {:ok, item} <- feed_message(feed, messages, id) do
           {:ok, Map.put(frame, "item", item)}
         end
 
@@ -5346,14 +5437,18 @@ defmodule Tightbeam.HarklightWakes do
 
   defp feed_entry_item(_feed, _handle, frame, _messages), do: {:ok, frame}
 
-  defp feed_message(executable, messages, id) do
+  defp feed_message(feed, messages, id) do
     case Map.fetch(messages, id) do
       {:ok, item} ->
         {:ok, item}
 
       :error ->
         with {output, 0} <-
-               HarklightAgent.run(executable, HarklightAgent.message_get_args(id)),
+               HarklightAgent.run(
+                 feed.executable,
+                 HarklightAgent.message_get_args(id),
+                 Map.get(feed, :env, [])
+               ),
              {:ok, %{"message" => %{"item_id" => ^id} = item}} <- JSON.decode(output) do
           {:ok, item}
         else
@@ -6294,7 +6389,8 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp entry_prompt(txn, origin, line, handle, event, sender, message, _kind, _author) do
-    instruction = handling_instruction(JSON.decode!(line), handle, event, message)
+    agent = HarklightAccounts.shell_env_prefix(HarklightAccounts.for_handle_in_txn(txn, handle))
+    instruction = handling_instruction(JSON.decode!(line), handle, event, message, agent)
 
     instruction =
       case Org.get_in_txn(txn, origin) do
@@ -6316,29 +6412,32 @@ defmodule Tightbeam.HarklightWakes do
       Tightbeam.HarklightBriefings.chat_prompt_context_in_txn(txn, handle, sender, message)
   end
 
+  # `agent` runs the Agent on the conversation's Harklight account.
   defp handling_instruction(
          %{"kind" => "entry", "item_id" => item, "data" => %{"entry_id" => entry}},
          handle,
          event,
-         message
+         message,
+         agent
        ) do
     action_instruction(handle, event) <>
       "Reply with `tightbeam harklight-reply --handle #{handle} --request #{message} --in-reply-to #{event} --body <reply> [--op-id <uuid>]`. If the outcome is uncertain, retry the same command with unchanged inputs and the operation ID returned in the response. " <>
-      "Report actual attachment transfer or use with harklight-agent file-use --item-id #{item} --entry-id #{entry} --file-id <file> and the applicable outcome."
+      "Report actual attachment transfer or use with #{agent}harklight-agent file-use --item-id #{item} --entry-id #{entry} --file-id <file> and the applicable outcome."
   end
 
   defp handling_instruction(
          %{"kind" => "message", "data" => %{"terminal" => %{"state" => "answered"}}},
          handle,
          event,
-         message
+         message,
+         _agent
        ) do
     action_instruction(handle, event) <>
       "Reconcile any earlier effect before applying the answer once. " <>
       "Report its disposition with `tightbeam harklight-result --handle #{handle} --request #{message} --in-reply-to #{event} --status applied|refused|received [--op-id <uuid>]`. If the outcome is uncertain, retry the same command with unchanged inputs and the operation ID returned in the response."
   end
 
-  defp handling_instruction(_, _handle, _event, _message) do
+  defp handling_instruction(_, _handle, _event, _message, _agent) do
     "Handle this Harklight entry from your originating session. " <>
       "Cleared, expired or superseded requests are closed. Check the recorded outcome before acting."
   end

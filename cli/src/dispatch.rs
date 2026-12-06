@@ -666,6 +666,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             progress,
             progress_stage,
             progress_note,
+            account,
         } => {
             let mut params = vec![
                 format!(
@@ -721,6 +722,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = progress_note {
                 params.push(string_field("progressNote", value));
+            }
+            if let Some(value) = account {
+                params.push(string_field("account", value));
             }
             Ok(request(identity, "harklight-send", vec![], params))
         }
@@ -5613,6 +5617,27 @@ mod tests {
         assert_eq!(request["params"]["choices"], serde_json::json!(["Yes"]));
         assert!(request.get("sessionKey").is_none());
         assert!(request["params"].get("sessionKey").is_none());
+        assert!(request["params"].get("account").is_none());
+    }
+
+    #[test]
+    fn send_command_carries_a_named_account() {
+        let request: Value = serde_json::from_str(&body(&[
+            "harklight-send",
+            "--session",
+            "new",
+            "--sender-id",
+            "sender",
+            "--title",
+            "Update",
+            "--type",
+            "fyi",
+            "--account",
+            "hosted",
+        ]))
+        .unwrap();
+        assert_eq!(request["verb"], "harklight-send");
+        assert_eq!(request["params"]["account"], "hosted");
     }
 
     #[test]
@@ -5782,6 +5807,18 @@ mod tests {
             assert_eq!(request["asProcess"], "automation");
             assert_eq!(request["params"]["ownerUserId"], "carla");
             assert!(request.get("asUser").is_none());
+        }
+    }
+
+    #[test]
+    fn harklight_focus_commands_send_their_verb_with_no_params_or_target() {
+        for verb in ["harklight-focus", "harklight-focus-subscribe"] {
+            let request = build_request(&parse(&[verb])).unwrap();
+            assert_eq!(request.path, "/agent/dispatch");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap(),
+                serde_json::json!({"verb": verb, "params": {}})
+            );
         }
     }
 

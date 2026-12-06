@@ -1,5 +1,4 @@
 lib/mix/tasks/tightbeam.doctor.ex	antigravity	def local_credential_state(_base_dir, :antigravity), do: :native_unverified
-lib/tightbeam/acp/adapter.ex	antigravity	%{harness: :antigravity, managed_antigravity_identity: home, antigravity_destination: dest},
 lib/tightbeam/acp/adapter.ex	antigravity	case HarnessProcess.verify_direct_launch(db, opts, "antigravity", expected) do
 lib/tightbeam/acp/adapter.ex	antigravity	case HarnessProcess.verify_satellite_launch(db, opts, "antigravity", expected, destination) do
 lib/tightbeam/acp/adapter.ex	antigravity	defp adapter_harness(:antigravity), do: Antigravity
@@ -8,19 +7,15 @@ lib/tightbeam/acp/adapter.ex	antigravity	defp callback_policy(:antigravity, true
 lib/tightbeam/acp/adapter.ex	antigravity	defp launch_command!(:antigravity, opts) do
 lib/tightbeam/acp/adapter.ex	antigravity	defp preserve_native_policy!(:antigravity, opts) do
 lib/tightbeam/acp/adapter.ex	antigravity	defp record_tool_call(%{harness: :antigravity} = state, _sid, _update), do: state
-lib/tightbeam/acp/adapter.ex	antigravity	defp session_identity(%{harness: :antigravity, managed_antigravity_identity: home}, cwd, guidance)
-lib/tightbeam/acp/adapter.ex	antigravity	defp session_identity(%{harness: :antigravity} = state, cwd, guidance)
-lib/tightbeam/acp/adapter.ex	antigravity	defp session_identity(%{harness: :antigravity}, _cwd, _guidance),
-lib/tightbeam/acp/adapter.ex	antigravity	defp session_load_meta(%{harness: :antigravity}, _cwd, _guidance), do: %{}
+lib/tightbeam/acp/adapter.ex	antigravity	defp session_identity(%{harness: :antigravity, managed_antigravity_identity: home} = state, cwd)
+lib/tightbeam/acp/adapter.ex	antigravity	defp session_identity(%{harness: :antigravity}, cwd), do: cwd
 lib/tightbeam/acp/adapter.ex	antigravity	defp submission_harness(:antigravity), do: nil
-lib/tightbeam/acp/adapter.ex	antigravity	defp verify_prompt_identity(%{harness: :antigravity} = state, sid, opts) do
 lib/tightbeam/acp/adapter.ex	antigravity	if managed_antigravity_identity?(opts), do: :antigravity_managed, else: :antigravity
 lib/tightbeam/acp/adapter.ex	antigravity	provider: :antigravity
 lib/tightbeam/acp/conn.ex	antigravity	%{callback_policy: :antigravity} = state
 lib/tightbeam/acp/conn.ex	antigravity	true = callback_policy in [:legacy, :refuse_unhandled, :antigravity, :antigravity_managed]
 lib/tightbeam/acp/conn.ex	antigravity	when is_binary(method) and policy in [:antigravity, :antigravity_managed, :refuse_unhandled] do
 lib/tightbeam/application.ex	antigravity	defp onboarded_harness?(_base_dir, :antigravity), do: false
-lib/tightbeam/gateway.ex	antigravity	%{harness: "antigravity", identity_guidance_digest: digest} -> digest
 lib/tightbeam/gateway.ex	antigravity	def admit_turn_route(_db, %{harness: "antigravity"} = session, _turn) do
 lib/tightbeam/gateway.ex	antigravity	defp check_credential(config, :antigravity, machine) do
 lib/tightbeam/gateway.ex	antigravity	defp credential_kind(_host, :antigravity),

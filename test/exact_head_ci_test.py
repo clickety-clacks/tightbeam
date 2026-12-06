@@ -382,6 +382,19 @@ class ExactHeadCI(unittest.TestCase):
             self.assertEqual(scope('0' * 40), 'smoke')
             self.assertEqual(scope(head_sha=base), 'smoke')
 
+            tests = root / 'test'
+            tests.mkdir()
+            for path, expected in (('test/other_test.exs', 'inert'),
+                                   ('test/application_test.exs', 'smoke'),
+                                   ('test/support/helper.ex', 'smoke'),
+                                   ('test/fixtures/data.sql', 'smoke')):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text('changed')
+                git('add', path)
+                git('commit', '-qm', path)
+                self.assertEqual(scope(), expected, path)
+                git('reset', '--hard', 'HEAD^')
+
             for path in ('cli/Cargo.lock', '.github/workflows/ci.yml', 'priv/guidance/manual.md'):
                 file = root / path
                 file.parent.mkdir(parents=True, exist_ok=True)

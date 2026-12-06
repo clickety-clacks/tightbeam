@@ -96,6 +96,43 @@ defmodule Tightbeam.HarklightWakesTest do
       do: {:reply, GenServer.call(db, request, :infinity), state}
   end
 
+  # Forwards everything to the real owner and reports each transaction a
+  # watched process asks for.
+  defmodule WatchedTransactionsDB do
+    use GenServer
+
+    def start_link({db, test}),
+      do: GenServer.start_link(__MODULE__, %{db: db, test: test, watched: nil})
+
+    def init(state), do: {:ok, state}
+
+    def handle_call({:watch, pid}, _from, state), do: {:reply, :ok, %{state | watched: pid}}
+
+    def handle_call({:transaction, _fun} = request, {pid, _}, %{watched: pid} = state) do
+      send(state.test, {:watched_transaction, pid})
+      {:reply, GenServer.call(state.db, request, :infinity), state}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
+  # Reports each write transaction to the test and forwards every call.
+  defmodule TransactionCountingDB do
+    use GenServer
+
+    def start_link({db, test}), do: GenServer.start_link(__MODULE__, {db, test})
+    def init(state), do: {:ok, state}
+
+    def handle_call({:transaction, _fun} = request, _from, {db, test} = state) do
+      send(test, :write_transaction)
+      {:reply, GenServer.call(db, request, :infinity), state}
+    end
+
+    def handle_call(request, _from, {db, _test} = state),
+      do: {:reply, GenServer.call(db, request, :infinity), state}
+  end
+
   defmodule BlockedRecoveryDB do
     use GenServer
 
@@ -184,6 +221,19 @@ defmodule Tightbeam.HarklightWakesTest do
 
     if tags[:grouped_outage_notices] do
       flag = :harklight_grouped_outage_notices_enabled
+      previous = Application.fetch_env(:tightbeam, flag)
+      Application.put_env(:tightbeam, flag, true)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, flag, value)
+          :error -> Application.delete_env(:tightbeam, flag)
+        end
+      end)
+    end
+
+    if tags[:focus_optin] do
+      flag = :harklight_focus_optin
       previous = Application.fetch_env(:tightbeam, flag)
       Application.put_env(:tightbeam, flag, true)
 
@@ -718,8 +768,125 @@ defmodule Tightbeam.HarklightWakesTest do
     end
   end
 
-  test "original and replacement dispatch proofs create one health redelivery receipt",
+  test "startup discovery drains a backlog in short transactions with the same receipts",
        %{db: db, session: session} do
+    turns =
+      Enum.map(1..6, fn rev ->
+        assert :ok =
+                 HarklightWakes.capture_feed(
+                   db,
+                   @handle,
+                   rev,
+                   [feed_chat(rev, "request", "chat-#{rev}")],
+                   :live
+                 )
+
+        assert {:ok, [[wake]]} =
+                 DB.query(
+                   db,
+                   """
+                   SELECT d.wakeId FROM harklight_wake_deliveries d
+                   JOIN wakes w ON w.wakeId=d.wakeId WHERE w.deliveredTurnSeq IS NULL
+                   """
+                 )
+
+        turn = deliver_discussion_turn!(db, wake, session.session_key)
+        assert :ok = Ledger.stamp_adapter(db, turn.seq, 1)
+        record_prompt_dispatched!(db, turn)
+        assert :ok = Ledger.finish(db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+        turn.seq
+      end)
+
+    assert {:ok, [[first, last]]} = DB.query(db, "SELECT MIN(seq),MAX(seq) FROM turns")
+    assert last - first + 1 >= length(turns)
+    proxy = start_supervised!({TransactionCountingDB, {db, self()}})
+    runner = fn _argv -> {"", 1} end
+    receipts = "SELECT wakeId,turnSeq,argv FROM harklight_handoff_receipts ORDER BY wakeId"
+
+    assert {:ok, true} =
+             HarklightReceipts.drain(proxy, :all, runner: runner, discovery_batch_turns: 2)
+
+    # One transaction per two turns, never one pass over the whole history.
+    expected_batches = div(last - first + 2, 2)
+    assert expected_batches >= 3
+    for _ <- 1..expected_batches, do: assert_received(:write_transaction)
+    refute_received :write_transaction
+
+    assert {:ok, batched} = DB.query(db, receipts)
+    assert batched |> Enum.map(&Enum.at(&1, 1)) |> Enum.sort() == turns
+
+    # The same history discovered in one pass owes exactly the same receipts.
+    assert {:ok, _} = DB.query(db, "DELETE FROM harklight_handoff_receipts")
+
+    assert {:ok, true} =
+             HarklightReceipts.drain(db, :all, runner: runner, discovery_batch_turns: 1_000_000)
+
+    assert {:ok, ^batched} = DB.query(db, receipts)
+  end
+
+  test "a startup discovery range never scans every dispatch event", %{db: db} do
+    sql = HarklightReceipts.discovery_sql("BETWEEN ?1 AND ?2")
+    assert {:ok, plan} = DB.query(db, "EXPLAIN QUERY PLAN " <> sql, [1, 500])
+    details = Enum.map(plan, &List.last/1)
+    refute Enum.any?(details, &(&1 =~ ~r/^SCAN (event|turn_lifecycle_events)\b/)),
+           inspect(details)
+    assert Enum.any?(details, &(&1 =~ ~r/^SEARCH event USING .*INDEX/)), inspect(details)
+  end
+
+  test "startup discovery batches keep the retry-root mapping and the lowest proving turn",
+       %{db: db, session: session} do
+    assert :ok =
+             HarklightWakes.capture_feed(db, @handle, 1, [feed_chat(1, "request", "chat")], :live)
+
+    assert {:ok, [[root]]} = DB.query(db, "SELECT wakeId FROM harklight_wake_deliveries")
+    failed = deliver_discussion_turn!(db, root, session.session_key)
+    assert :ok = Ledger.stamp_adapter(db, failed.seq, 1)
+    record_prompt_dispatched!(db, failed)
+
+    assert :ok =
+             Ledger.finish(db, failed.seq, "failed_unknown", nil, owner_lease: failed.owner_lease)
+
+    assert {:ok, [[retry]]} =
+             DB.query(
+               db,
+               "SELECT w.wakeId FROM wakes w JOIN wake_retry_attempts r ON r.wakeId=w.wakeId WHERE r.rootWakeId=?1 AND w.state='pending'",
+               [root]
+             )
+
+    retried = deliver_discussion_turn!(db, retry, session.session_key)
+    assert :ok = Ledger.stamp_adapter(db, retried.seq, 1)
+    record_prompt_dispatched!(db, retried)
+    assert retried.seq > failed.seq
+
+    runner = fn _argv -> {"", 1} end
+    receipts = "SELECT wakeId,turnSeq,argv FROM harklight_handoff_receipts ORDER BY wakeId"
+
+    assert {:ok, true} =
+             HarklightReceipts.drain(db, :all, runner: runner, discovery_batch_turns: 1)
+
+    assert {:ok, [[^root, seq, _argv]] = batched} = DB.query(db, receipts)
+    assert seq == failed.seq
+    assert {:ok, _} = DB.query(db, "DELETE FROM harklight_handoff_receipts")
+
+    assert {:ok, true} =
+             HarklightReceipts.drain(db, :all, runner: runner, discovery_batch_turns: 1_000_000)
+
+    assert {:ok, ^batched} = DB.query(db, receipts)
+  end
+
+  for batch <- [:default, 1] do
+    @receipt_batch batch
+
+    test "one health redelivery receipt from both dispatch proofs, batch #{@receipt_batch}",
+         %{db: db, session: session} do
+      batch_opts =
+        if @receipt_batch == :default, do: [], else: [discovery_batch_turns: @receipt_batch]
+
+      test_original_and_replacement_receipt(db, session, batch_opts)
+    end
+  end
+
+  defp test_original_and_replacement_receipt(db, session, batch_opts) do
     {wake, original, replacement} = health_receipt_redelivery!(db, session, :restoration, true)
 
     assert {:ok, %{seq: ^replacement, wake_id: nil} = turn} =
@@ -734,7 +901,7 @@ defmodule Tightbeam.HarklightWakesTest do
         receipt_success()
       end)
 
-    assert {:ok, false} = HarklightReceipts.drain(db, :all, runner: runner)
+    assert {:ok, false} = HarklightReceipts.drain(db, :all, [runner: runner] ++ batch_opts)
 
     assert_received {:unique_receipt,
                      [
@@ -8204,6 +8371,159 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, [[5]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
   end
 
+  @tag :focus_optin
+  test "with opt-in focus a live focus frame is ignored without a database write", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
+    now = System.system_time(:millisecond)
+
+    assert {:ok, [@handle, episode, ^now, nil]} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.HarklightListenerOutage.start_in_txn(
+                 txn,
+                 @handle,
+                 {"listener_terminated", nil, nil},
+                 now
+               )
+             end)
+
+    assert {:ok, :notified} =
+             Tightbeam.HarklightListenerOutage.notify(db, @handle, episode, now, 0)
+
+    gate = Path.join(System.tmp_dir!(), "ignored-focus-#{System.unique_integer([:positive])}")
+    sent = gate <> ".sent"
+    on_exit(fn -> File.rm(gate) && File.rm(sent) end)
+
+    fake_harklight_agent!("""
+    printf '%s\n' '{"kind":"caught_up","rev":5}'
+    while [ ! -f '#{gate}' ]; do sleep 0.05; done
+    printf '%s\n' '{"kind":"focus","data":{"focus":{}}}' '{"kind":"focus","data":{"focus":{}}}'
+    : > '#{sent}'
+    while :; do sleep 1; done
+    """)
+
+    proxy = start_supervised!({WatchedTransactionsDB, {db, self()}})
+    manager = start_supervised!({HarklightWakes, db: proxy})
+
+    assert eventually(fn ->
+             state = :sys.get_state(manager)
+             map_size(state.workers) == 1 and MapSet.size(state.starts_in_flight) == 0
+           end)
+
+    # The worker's last write after catching up records the feed active.
+    assert eventually(fn ->
+             DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [@handle]) ==
+               {:ok, [["active"]]}
+           end)
+
+    [worker] = Map.values(:sys.get_state(manager).workers)
+    :ok = GenServer.call(proxy, {:watch, worker})
+    File.write!(gate, "")
+    assert eventually(fn -> File.exists?(sent) end)
+
+    # A focus frame on the old path finishes the outage within its spread
+    # window; here it neither writes nor finishes it.
+    refute_receive {:watched_transaction, ^worker}, 3_000
+    assert Process.alive?(worker)
+    assert :sys.get_state(manager).workers |> Map.values() == [worker]
+    assert {:ok, [[@handle, ^episode, ^now, _]]} = Tightbeam.HarklightListenerOutage.pending(db)
+
+    assert {:ok, [[0]]} =
+             DB.query(db, "SELECT count(*) FROM wakes WHERE wakeId=?1", [
+               "w_harklight_listening_" <> episode
+             ])
+  end
+
+  @tag :focus_optin
+  test "with opt-in focus the steady timer still finishes a recovered outage", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
+    now = System.system_time(:millisecond)
+
+    assert {:ok, [@handle, episode, ^now, nil]} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.HarklightListenerOutage.start_in_txn(
+                 txn,
+                 @handle,
+                 {"listener_terminated", nil, nil},
+                 now
+               )
+             end)
+
+    assert {:ok, :notified} =
+             Tightbeam.HarklightListenerOutage.notify(db, @handle, episode, now, 0)
+
+    fake_harklight_agent!("""
+    printf '%s\n' '{"kind":"caught_up","rev":5}' '{"kind":"focus","data":{"focus":{}}}'
+    while :; do sleep 1; done
+    """)
+
+    start_supervised!({HarklightWakes, db: db, feed_steady_delay_ms: 200})
+
+    assert eventually(fn -> Tightbeam.HarklightListenerOutage.pending(db) == {:ok, []} end)
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT count(*) FROM wakes WHERE wakeId=?1", [
+               "w_harklight_listening_" <> episode
+             ]) == {:ok, [[1]]}
+           end)
+  end
+
+  test "an overloaded focus outage completion keeps the live feed and completes later", %{
+    db: db
+  } do
+    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
+    now = System.system_time(:millisecond)
+
+    assert {:ok, [@handle, _episode, ^now, nil]} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.HarklightListenerOutage.start_in_txn(
+                 txn,
+                 @handle,
+                 {"listener_terminated", nil, nil},
+                 now
+               )
+             end)
+
+    gate = Path.join(System.tmp_dir!(), "focus-overload-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm(gate) end)
+
+    fake_harklight_agent!("""
+    printf '%s\n' '{"kind":"caught_up","rev":5}'
+    while [ ! -f '#{gate}' ]; do sleep 0.05; done
+    printf '%s\n' '{"kind":"focus","data":{"focus":{}}}'
+    while :; do sleep 1; done
+    """)
+
+    proxy = start_supervised!({OverloadedWritesDB, {db, self()}})
+    manager = start_supervised!({HarklightWakes, db: proxy})
+
+    assert eventually(fn ->
+             state = :sys.get_state(manager)
+             map_size(state.workers) == 1 and MapSet.size(state.starts_in_flight) == 0
+           end)
+
+    [worker] = Map.values(:sys.get_state(manager).workers)
+
+    log =
+      capture_log(fn ->
+        :ok = GenServer.call(proxy, {:refusing, true})
+        File.write!(gate, "")
+        assert_receive {:write_refused, _}, 5_000
+        assert_receive {:write_refused, _}, 5_000
+
+        # The refusals neither end the feed nor stop its retries.
+        assert Process.alive?(worker)
+        assert {:ok, [[@handle, _, ^now, _]]} = Tightbeam.HarklightListenerOutage.pending(db)
+
+        :ok = GenServer.call(proxy, {:refusing, false})
+        assert eventually(fn -> Tightbeam.HarklightListenerOutage.pending(db) == {:ok, []} end)
+      end)
+
+    assert Process.alive?(worker)
+    assert :sys.get_state(manager).workers |> Map.values() == [worker]
+    refute log =~ "capture_unavailable"
+    refute log =~ "feed outage completion failed"
+  end
+
   test "empty catch-up keeps counting consecutive failures", %{db: db} do
     test_pid = self()
 
@@ -12690,6 +13010,368 @@ defmodule Tightbeam.HarklightWakesTest do
   defp native_answer(rev) do
     feed_superseded(rev, "request")
     |> put_in(["data", "terminal"], %{"state" => "answered", "at_ms" => 100, "answer" => "Yes"})
+  end
+
+  @hosted_handle "5b0f3c3e-8a62-4d2b-9f0e-2a7c1d9e4b11"
+  @default_handle "c3d5e7f9-1a2b-4c3d-8e4f-5a6b7c8d9e0f"
+
+  test "a named account carries its send, settlement, change and later send; the default stays unnamed",
+       %{db: db, call: call} do
+    with_hosted_account!()
+    runner = account_runner(self())
+
+    params = %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Update",
+      message_type: "fyi"
+    }
+
+    assert %{outcome: "failed", code: "harklight_account_unknown"} =
+             HarklightSend.send_request(
+               db,
+               %{call | params: Map.put(params, :account, "missing")},
+               runner: runner
+             )
+
+    assert agent_accounts() == []
+
+    hosted_op = send_on_account!(db, call, runner, Map.put(params, :account, "hosted"))
+
+    assert %{outcome: "committed", wake_effect: "kept"} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: "hosted-item", base_revision: 1, title: "Revised"}},
+               "revise",
+               runner: runner
+             )
+
+    # A send into the hosted conversation stays on its account without naming it.
+    assert %{outcome: "outcome_unknown"} =
+             HarklightSend.send_request(
+               db,
+               %{call | params: %{params | harklight_session: @hosted_handle}},
+               runner: runner
+             )
+
+    # A change to a message with no send record, in the hosted conversation.
+    assert %{outcome: "committed"} =
+             HarklightSend.change_request(
+               db,
+               %{
+                 call
+                 | params: %{
+                     message_id: "unrecorded-item",
+                     handle: @hosted_handle,
+                     base_revision: 1,
+                     title: "Revised"
+                   }
+               },
+               "revise",
+               runner: runner
+             )
+
+    hosted_calls = agent_accounts()
+
+    assert Enum.map(hosted_calls, &elem(&1, 0)) |> Enum.uniq() |> Enum.sort() ==
+             ~w(journal-id message-get retry revise send)
+
+    assert Enum.all?(hosted_calls, &(elem(&1, 1) == "hosted"))
+
+    default_op = send_on_account!(db, call, runner, params)
+    assert [_ | _] = default_calls = agent_accounts()
+    assert Enum.all?(default_calls, &(elem(&1, 1) == nil))
+
+    assert {:ok, [[hosted_payload]]} =
+             DB.query(db, "SELECT payload FROM harklight_send_operations WHERE opId=?1", [
+               hosted_op
+             ])
+
+    assert %{"account" => "hosted"} = JSON.decode!(hosted_payload)
+
+    assert {:ok, [[default_payload]]} =
+             DB.query(db, "SELECT payload FROM harklight_send_operations WHERE opId=?1", [
+               default_op
+             ])
+
+    refute Map.has_key?(JSON.decode!(default_payload), "account")
+
+    assert %{account: "hosted", command: "revise"} =
+             HarklightLifecycle.lookup_change(db, "hosted-item")
+
+    assert {:ok, "hosted"} = Tightbeam.HarklightAccounts.for_handle(db, @hosted_handle)
+    assert {:ok, nil} = Tightbeam.HarklightAccounts.for_handle(db, @default_handle)
+    assert {:ok, nil} = Tightbeam.HarklightAccounts.for_handle(db, @handle)
+  end
+
+  test "handoff receipts and native replies run on the conversation's account", %{
+    db: db,
+    call: call
+  } do
+    with_hosted_account!()
+    test = self()
+
+    send_on_account!(db, call, account_runner(test), %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Update",
+      message_type: "fyi",
+      account: "hosted"
+    })
+
+    agent_accounts()
+
+    assert :ok =
+             HarklightWakes.capture_feed(
+               db,
+               @hosted_handle,
+               1,
+               [feed_chat(1, "hosted-item", "chat")],
+               :live
+             )
+
+    assert {:ok, [[event]]} =
+             DB.query(db, "SELECT eventId FROM harklight_wake_entries WHERE handle=?1", [
+               @hosted_handle
+             ])
+
+    # The attachment instruction the agent runs itself carries the account.
+    assert {:ok, [[prompt]]} =
+             DB.query(
+               db,
+               "SELECT w.prompt FROM wakes w JOIN harklight_wake_deliveries d ON d.wakeId=w.wakeId WHERE d.eventId=?1",
+               [event]
+             )
+
+    assert prompt =~
+             "with env HARKLIGHT_IDENTITY_DIR='/hosted-identity' harklight-agent file-use --item-id hosted-item"
+
+    turn = native_dispatch(db, call.session_key, event, true, false)
+
+    recording = fn write ->
+      fn args, account ->
+        send(test, {:agent_account, hd(args), account})
+        native_runner(write).(args)
+      end
+    end
+
+    assert {:ok, false} =
+             HarklightReceipts.drain(db, MapSet.new([turn.seq]),
+               runner:
+                 recording.(fn ["receipt" | _] = args -> receipt_result(List.last(args)) end)
+             )
+
+    params = %{
+      handle: @hosted_handle,
+      request_id: "hosted-item",
+      in_reply_to: event,
+      body: "Details"
+    }
+
+    assert %{outcome: "committed"} =
+             HarklightAgentActions.reply(db, %{call | params: params},
+               runner:
+                 recording.(fn
+                   [
+                     "reply",
+                     "--item-id",
+                     "hosted-item",
+                     "--in-reply-to",
+                     "chat",
+                     "--body",
+                     "Details",
+                     "--op-id",
+                     op
+                   ] ->
+                     native_commit("reply", op, "hosted-item", "chat", "Details")
+                 end)
+             )
+
+    calls = agent_accounts()
+    assert "receipt" in Enum.map(calls, &elem(&1, 0))
+    assert "reply" in Enum.map(calls, &elem(&1, 0))
+    assert Enum.all?(calls, &(elem(&1, 1) == "hosted"))
+  end
+
+  test "each conversation's listener runs the Agent with its own account's settings", %{
+    db: db,
+    call: call
+  } do
+    with_hosted_account!()
+
+    send_on_account!(db, call, account_runner(self()), %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Update",
+      message_type: "fyi",
+      account: "hosted"
+    })
+
+    previous = System.get_env("HARKLIGHT_IDENTITY_DIR")
+    System.put_env("HARKLIGHT_IDENTITY_DIR", "/default-identity")
+
+    on_exit(fn ->
+      if previous,
+        do: System.put_env("HARKLIGHT_IDENTITY_DIR", previous),
+        else: System.delete_env("HARKLIGHT_IDENTITY_DIR")
+    end)
+
+    fake_harklight_agent!("""
+    printf '%s %s\\n' "$HARKLIGHT_IDENTITY_DIR" "$*" >> "$0.calls"
+    exec sleep 30
+    """)
+
+    calls = System.find_executable("harklight-agent") <> ".calls"
+    start_supervised!({HarklightWakes, db: db})
+
+    assert eventually(fn ->
+             lines = if File.exists?(calls), do: File.read!(calls), else: ""
+
+             lines =~ "/hosted-identity listen --follow --session #{@hosted_handle}" and
+               lines =~ "/default-identity listen --follow --session #{@handle}"
+           end)
+
+    refute File.read!(calls) =~ "/default-identity listen --follow --session #{@hosted_handle}"
+  end
+
+  test "a hosted conversation is marked gone on its own account", %{
+    db: db,
+    session: session
+  } do
+    with_hosted_account!()
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "UPDATE harklight_send_operations SET payload=json_set(payload,'$.account','hosted') WHERE opId=?1",
+               [@send_op]
+             )
+
+    fake_harklight_agent!("""
+    printf '%s %s\n' "$HARKLIGHT_IDENTITY_DIR" "$*" >> "$0.calls"
+    """)
+
+    calls = System.find_executable("harklight-agent") <> ".calls"
+    test_pid = self()
+
+    listener = fn manager, handle, _vendor_id ->
+      :ok = GenServer.call(manager, {:feed_ready, handle})
+      send(test_pid, :listener_running)
+      receive do: (:never -> :ok)
+    end
+
+    start_supervised!({HarklightWakes, db: db, listener: listener})
+    assert_receive :listener_running
+
+    {:ok, _} =
+      DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+        Org.personal_session_key("owner")
+      ])
+
+    assert %{state: "retired"} = Org.retire(db, session.session_key, "user:owner", 60_000)
+    :sys.get_state(HarklightWakes)
+
+    assert eventually(fn ->
+             File.read(calls) == {:ok, "/hosted-identity session end --session #{@handle}\n"}
+           end)
+  end
+
+  defp with_hosted_account! do
+    previous = Application.fetch_env(:tightbeam, :harklight_accounts)
+
+    Application.put_env(:tightbeam, :harklight_accounts, %{
+      "hosted" => %{"HARKLIGHT_IDENTITY_DIR" => "/hosted-identity"}
+    })
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :harklight_accounts, value)
+        :error -> Application.delete_env(:tightbeam, :harklight_accounts)
+      end
+    end)
+  end
+
+  # Sends with an uncertain outcome, then settles the same operation.
+  defp send_on_account!(db, call, runner, params) do
+    assert %{outcome: "outcome_unknown", op_id: op} =
+             HarklightSend.send_request(db, %{call | params: params}, runner: runner)
+
+    item = if params[:account] == "hosted", do: "hosted-item", else: "default-item"
+
+    assert %{outcome: "committed", message_id: ^item} =
+             HarklightSend.settle(db, %{call | params: %{op_id: op}}, runner: runner)
+
+    op
+  end
+
+  defp agent_accounts(acc \\ []) do
+    receive do
+      {:agent_account, command, account} -> agent_accounts([{command, account} | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
+  # Answers as the Server of the account the call was made on, and reports it.
+  defp account_runner(test) do
+    fn args, account ->
+      send(test, {:agent_account, hd(args), account})
+
+      {handle, item} =
+        if account == "hosted",
+          do: {@hosted_handle, "hosted-item"},
+          else: {@default_handle, "default-item"}
+
+      metadata = %{
+        "sender" => "sender",
+        "session" => handle,
+        "message" => %{"message_type" => "fyi", "title" => "Update"},
+        "files" => []
+      }
+
+      case args do
+        ["journal-id"] ->
+          frame(%{kind: "journal", journal_id: "journal-1"})
+
+        ["send", "--prepare", "--op-id", key | _] ->
+          frame(%{
+            kind: "prepared",
+            operation: "send",
+            op_id: key,
+            request_id: key,
+            session_handle: handle,
+            prepared: metadata
+          })
+
+        ["send", "--execute", "--op-id", key] ->
+          frame(%{kind: "outcome_unknown", op_id: key}, 7)
+
+        ["retry", "--op-id", key, "--journal-id", "journal-1"] ->
+          frame(%{
+            kind: "committed",
+            operation: "send",
+            op_id: key,
+            request_id: key,
+            item_id: item,
+            prepared: metadata,
+            response: %{
+              rev: 2,
+              message: %{item_id: item, revision: 1, session: handle, sender: "sender"}
+            }
+          })
+
+        ["message-get", "--item-id", lookup] ->
+          frame(%{message: %{item_id: lookup, session: handle, sender: "sender"}})
+
+        ["revise", "--item-id", revised | rest] ->
+          frame(%{
+            kind: "committed",
+            operation: "revise",
+            op_id: List.last(rest),
+            response: %{message: %{item_id: revised, revision: 2}}
+          })
+      end
+    end
   end
 
   defp native_write_params(event, fields),

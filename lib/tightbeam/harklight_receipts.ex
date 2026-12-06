@@ -3,10 +3,13 @@ defmodule Tightbeam.HarklightReceipts do
 
   use GenServer
 
-  alias Tightbeam.{DB, HarklightAgent, HarklightFailures, Id}
+  alias Tightbeam.{DB, HarklightAccounts, HarklightAgent, HarklightFailures, Id}
   alias Tightbeam.DB.Txn
 
   @retry_delay 5_000
+  # Startup discovery scans this many turn sequence numbers per transaction,
+  # so a long history never holds the database writer in one pass.
+  @discovery_batch_turns 500
 
   def ensure_schema(db) do
     DB.execute(db, """
@@ -88,7 +91,7 @@ defmodule Tightbeam.HarklightReceipts do
   # The durable dispatch event is the source of owed receipts. Discovery on
   # startup also covers a crash before the in-memory dispatch notification.
   def drain(db, turns, opts \\ []) do
-    case discover(db, turns) do
+    case discover(db, turns, opts) do
       :ok ->
         {:ok, process_pending(db, opts)}
 
@@ -97,9 +100,36 @@ defmodule Tightbeam.HarklightReceipts do
     end
   end
 
-  defp discover(db, :all), do: discover_turns(db, "IS NOT NULL", [])
+  # Every owed row belongs to exactly one turn: the delivered turn, or the
+  # health replacement turn. Contiguous turn ranges therefore partition the
+  # full scan, and ascending ranges keep its order, so the lowest turn still
+  # claims a wake that more than one turn proves. Turns created after the range
+  # bound is read are reported by their own dispatch notification.
+  defp discover(db, :all, opts) do
+    batch = Keyword.get(opts, :discovery_batch_turns, @discovery_batch_turns)
 
-  defp discover(db, turns) do
+    case DB.query(db, "SELECT MIN(seq),MAX(seq) FROM turns") do
+      {:ok, [[nil, nil]]} ->
+        :ok
+
+      {:ok, [[first, last]]} ->
+        first
+        |> Stream.iterate(&(&1 + batch))
+        |> Stream.take_while(&(&1 <= last))
+        |> Enum.reduce_while(:ok, fn low, :ok ->
+          case discover_turns(db, "BETWEEN ?1 AND ?2", [low, low + batch - 1]) do
+            :ok -> {:cont, :ok}
+            error -> {:halt, error}
+          end
+        end)
+
+      {:error, reason} = error ->
+        HarklightFailures.log_db_failure("receipt discovery", reason)
+        error
+    end
+  end
+
+  defp discover(db, turns, _opts) do
     Enum.reduce_while(turns, :ok, fn seq, :ok ->
       case discover_turns(db, "=?1", [seq]) do
         :ok -> {:cont, :ok}
@@ -113,48 +143,7 @@ defmodule Tightbeam.HarklightReceipts do
   # dispatch and attribute the receipt.
   defp discover_turns(db, selector, params) do
     case DB.transaction(db, fn txn ->
-           rows =
-             Txn.q(
-               txn,
-               """
-               WITH delivered_wakes(wakeId,turnSeq) AS (
-                 SELECT w.wakeId,w.deliveredTurnSeq
-                 FROM wakes w WHERE w.deliveredTurnSeq #{selector}
-
-                 UNION ALL
-
-                 SELECT w.wakeId,replacement.seq
-                 FROM health_redelivery_attempts attempt
-                 JOIN turns replacement
-                   ON (replacement.seq=attempt.redeliveryTurnSeq OR
-                       replacement.seq=attempt.cycleReleaseTurnSeq)
-                   AND replacement.sessionKey=attempt.sessionKey
-                   AND replacement.messageId=attempt.sourceMessageId
-                 JOIN turns source
-                   ON source.seq=attempt.sourceTurnSeq
-                   AND source.sessionKey=attempt.sessionKey
-                   AND source.messageId=attempt.sourceMessageId
-                 JOIN wakes w ON w.deliveredTurnSeq=source.seq
-                 WHERE replacement.seq #{selector}
-               )
-               SELECT DISTINCT d.wakeId,t.seq,e.rawLine,h.sessionKey,t.sessionKey,
-                 COALESCE(json_extract(event.detail,'$.harklight_receipt_agent'),s.displayName)
-               FROM delivered_wakes w
-               JOIN turns t ON t.seq=w.turnSeq
-               JOIN sessions s ON s.sessionKey=t.sessionKey
-               JOIN turn_lifecycle_events event ON event.turnSeq=t.seq AND event.kind='prompt_dispatched'
-               LEFT JOIN wake_retry_attempts retry ON retry.wakeId=w.wakeId
-               JOIN harklight_wake_deliveries d ON d.wakeId=COALESCE(retry.rootWakeId,w.wakeId)
-               JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId
-               JOIN harklight_wake_handles h ON h.handle=e.handle
-               LEFT JOIN harklight_handoff_receipts receipt ON receipt.wakeId=d.wakeId
-               WHERE receipt.wakeId IS NULL
-                 AND e.entryKind IN ('discussion','terminal') AND e.entryAuthor='person'
-                 AND json_extract(e.rawLine,'$.kind') IN ('entry','message')
-               ORDER BY t.seq,e.feedCursor,d.wakeId
-               """,
-               params
-             )
+           rows = Txn.q(txn, discovery_sql(selector), params)
 
            Enum.each(rows, fn [wake, turn, line, owner, receiver, name] ->
              with {:ok, args} <- receipt_target(line) do
@@ -183,6 +172,50 @@ defmodule Tightbeam.HarklightReceipts do
       result ->
         result
     end
+  end
+
+  # The selector also bounds the outer turn so SQLite drives the joins from
+  # the turn range rather than scanning the dispatch events for every range.
+  @doc false
+  def discovery_sql(selector) do
+    """
+    WITH delivered_wakes(wakeId,turnSeq) AS (
+      SELECT w.wakeId,w.deliveredTurnSeq
+      FROM wakes w WHERE w.deliveredTurnSeq #{selector}
+
+      UNION ALL
+
+      SELECT w.wakeId,replacement.seq
+      FROM health_redelivery_attempts attempt
+      JOIN turns replacement
+        ON (replacement.seq=attempt.redeliveryTurnSeq OR
+            replacement.seq=attempt.cycleReleaseTurnSeq)
+        AND replacement.sessionKey=attempt.sessionKey
+        AND replacement.messageId=attempt.sourceMessageId
+      JOIN turns source
+        ON source.seq=attempt.sourceTurnSeq
+        AND source.sessionKey=attempt.sessionKey
+        AND source.messageId=attempt.sourceMessageId
+      JOIN wakes w ON w.deliveredTurnSeq=source.seq
+      WHERE replacement.seq #{selector}
+    )
+    SELECT DISTINCT d.wakeId,t.seq,e.rawLine,h.sessionKey,t.sessionKey,
+      COALESCE(json_extract(event.detail,'$.harklight_receipt_agent'),s.displayName)
+    FROM delivered_wakes w
+    JOIN turns t ON t.seq=w.turnSeq
+    JOIN sessions s ON s.sessionKey=t.sessionKey
+    JOIN turn_lifecycle_events event ON event.turnSeq=t.seq AND event.kind='prompt_dispatched'
+    LEFT JOIN wake_retry_attempts retry ON retry.wakeId=w.wakeId
+    JOIN harklight_wake_deliveries d ON d.wakeId=COALESCE(retry.rootWakeId,w.wakeId)
+    JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId
+    JOIN harklight_wake_handles h ON h.handle=e.handle
+    LEFT JOIN harklight_handoff_receipts receipt ON receipt.wakeId=d.wakeId
+    WHERE receipt.wakeId IS NULL
+      AND t.seq #{selector}
+      AND e.entryKind IN ('discussion','terminal') AND e.entryAuthor='person'
+      AND json_extract(e.rawLine,'$.kind') IN ('entry','message')
+    ORDER BY t.seq,e.feedCursor,d.wakeId
+    """
   end
 
   @doc false
@@ -244,7 +277,7 @@ defmodule Tightbeam.HarklightReceipts do
              [op, session_key]
            ) do
         {:ok, [[argv, journal, diagnostic]]} ->
-          with {:ok, runner} <- runner(opts),
+          with {:ok, runner} <- runner(db, opts, op),
                {:ok, result} <-
                  HarklightFailures.guarded_attempt(db, op, :explicit, fn ->
                    recover_receipt(runner, JSON.decode!(argv), op, journal)
@@ -323,7 +356,7 @@ defmodule Tightbeam.HarklightReceipts do
 
   defp process_receipt(db, opts, argv, op, journal, mode \\ :automatic) do
     :global.trans({{__MODULE__, db, op}, self()}, fn ->
-      with {:ok, runner} <- runner(opts),
+      with {:ok, runner} <- runner(db, opts, op),
            {:ok, journal} <- bind_journal(db, runner, op, journal),
            {:ok, result} <-
              HarklightFailures.guarded_attempt(db, op, mode, fn ->
@@ -437,7 +470,11 @@ defmodule Tightbeam.HarklightReceipts do
     with {:ok, _} <- DB.query(db, sql, params), do: :ok
   end
 
-  defp runner(opts), do: HarklightAgent.runner(opts, :pending)
+  # A receipt runs on the account of the conversation its entry came from.
+  defp runner(db, opts, op) do
+    with {:ok, account} <- HarklightAccounts.for_receipt(db, op),
+         do: HarklightAgent.runner(HarklightAccounts.put(opts, account), :pending)
+  end
 
   defp run_operation(runner, argv, op, operations) do
     case run(runner, argv) do

@@ -4,6 +4,7 @@ kernel Tightbeam.DB
 kernel Tightbeam.DB.CaptureStage
 kernel Tightbeam.DB.Reader
 kernel Tightbeam.DBObservation
+kernel Tightbeam.DBOwnerWatchdog
 kernel Tightbeam.ErrorDiagnostic
 kernel Tightbeam.EventLog
 kernel Tightbeam.Id
@@ -213,6 +214,7 @@ edges Tightbeam.Firehose.Publisher
 edges Tightbeam.Firehose.Rebuild
 edges Tightbeam.Firehose.Registry
 edges Tightbeam.GithubAuth
+edges Tightbeam.HarklightAccounts
 edges Tightbeam.HarklightAgent
 edges Tightbeam.HarklightAgentActions
 edges Tightbeam.HarklightBounces
@@ -220,6 +222,7 @@ edges Tightbeam.HarklightBriefings
 edges Tightbeam.HarklightChild
 edges Tightbeam.HarklightFailures
 edges Tightbeam.HarklightFeedCustody
+edges Tightbeam.HarklightFocus
 edges Tightbeam.HarklightFollows
 edges Tightbeam.HarklightHoldReason
 edges Tightbeam.HarklightItemIds

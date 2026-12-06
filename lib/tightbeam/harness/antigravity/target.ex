@@ -1,7 +1,7 @@
 defmodule Tightbeam.Harness.Antigravity.Target do
   @moduledoc false
 
-  alias Tightbeam.Harness.{Antigravity, Support}
+  alias Tightbeam.Harness.Support
 
   @external_resource Path.expand("../../../../priv/antigravity/target_runtime.py", __DIR__)
   @script File.read!(@external_resource)
@@ -72,21 +72,6 @@ defmodule Tightbeam.Harness.Antigravity.Target do
   defp stream_command(destination, action) do
     ["ssh" | Support.ssh_opts()] ++
       [destination, "exec" | Enum.map(stream_command(nil, action), &Support.shell_quote/1)]
-  end
-
-  def identity(destination, home, action, cwd, digest, guidance \\ nil) do
-    request = %{
-      home: home,
-      cwd: cwd,
-      digest: digest,
-      guidance: guidance,
-      hook: Antigravity.identity_hook_source()
-    }
-
-    case stream(destination, action, request) do
-      {:ok, _} -> :ok
-      {:error, _} -> {:error, :antigravity_identity_hook_unverified}
-    end
   end
 
   defp command(action, request) do

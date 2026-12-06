@@ -1229,6 +1229,89 @@ defmodule Tightbeam.HarklightBouncesTest do
     assert [[0]] = wake_rows(db, "SELECT count(*) FROM harklight_bounces")
   end
 
+  ## Named Harklight accounts
+
+  test "each account's sent messages are read on that account, and a failed one holds back no other",
+       ctx do
+    %{db: db, main: main} = ctx
+    with_hosted_account!()
+    worker = agent(db, "worker", main)
+    conversation(db, @handle, worker)
+    sent(db, @handle, "item-1")
+    conversation(db, @other_handle, worker)
+    sent(db, @other_handle, "hosted-1", "hosted")
+
+    default = item("item-1", @handle, advisories: [advisory("adv-1")])
+    hosted = item("hosted-1", @other_handle, advisories: [advisory("adv-h")])
+    {calls, runner} = accounts_runner(%{nil => [default], "hosted" => :fail})
+
+    assert {:ok, %{woken: ["adv-1"], failed: [_reason]}} =
+             HarklightBounces.read_pass(db, runner: runner)
+
+    assert [{["messages"], nil}, {["messages"], "hosted"}] = Agent.get(calls, & &1)
+    assert [["adv-1"]] = wake_rows(db, "SELECT advisoryId FROM harklight_bounces")
+
+    {_calls, runner} = accounts_runner(%{nil => [default], "hosted" => [hosted]})
+    assert {:ok, summary} = HarklightBounces.read_pass(db, runner: runner)
+    assert summary.woken == ["adv-h"]
+    refute Map.has_key?(summary, :failed)
+
+    {_calls, runner} = accounts_runner(%{nil => :fail, "hosted" => :fail})
+    assert {:error, _reason} = HarklightBounces.read_pass(db, runner: runner)
+  end
+
+  test "a bounce is acknowledged on its conversation's account", ctx do
+    %{db: db, main: main} = ctx
+    with_hosted_account!()
+    worker = agent(db, "worker", main)
+    conversation(db, @handle, worker)
+    sent(db, @handle, "item-1")
+    conversation(db, @other_handle, worker)
+    sent(db, @other_handle, "hosted-1", "hosted")
+
+    assert {:ok, _} =
+             read(db, [
+               item("item-1", @handle, advisories: [advisory("adv-1")]),
+               item("hosted-1", @other_handle, advisories: [advisory("adv-h")])
+             ])
+
+    {calls, runner} = accounts_runner(%{})
+    assert {:ok, false} = HarklightBounces.ack_owed(db, runner: runner)
+
+    acks =
+      for {["advisory-ack", "--item-id", item | _], account} <- Agent.get(calls, & &1),
+          do: {item, account}
+
+    assert Enum.sort(acks) == [{"hosted-1", "hosted"}, {"item-1", nil}]
+
+    assert [["acknowledged"], ["acknowledged"]] =
+             wake_rows(db, "SELECT ackOutcome FROM harklight_bounces")
+  end
+
+  test "the worker acknowledges what one account read when another account's read fails", ctx do
+    %{db: db, main: main} = ctx
+    with_hosted_account!()
+    worker = agent(db, "worker", main)
+    conversation(db, @handle, worker)
+    sent(db, @handle, "item-1")
+    conversation(db, @other_handle, worker)
+    sent(db, @other_handle, "hosted-1", "hosted")
+
+    {_calls, runner} =
+      accounts_runner(%{
+        nil => [item("item-1", @handle, advisories: [advisory("adv-1")])],
+        "hosted" => :fail
+      })
+
+    start_supervised!(
+      {HarklightBounces, db: db, runner: runner, read_interval_ms: 600_000, ack_delays: [600_000]}
+    )
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT ackOutcome FROM harklight_bounces") == {:ok, [["acknowledged"]]}
+           end)
+  end
+
   test "the worker reads at start and again on every timer tick, and acknowledges", ctx do
     %{db: db, main: main} = ctx
     worker = agent(db, "worker", main)
@@ -1383,7 +1466,7 @@ defmodule Tightbeam.HarklightBouncesTest do
 
   # A message Tightbeam sent: its request record and the bound protocol 2 send
   # it came from (without which a conversation counts as not yet opened).
-  defp sent(db, handle, id) do
+  defp sent(db, handle, id, account \\ nil) do
     {:ok, _} =
       DB.query(
         db,
@@ -1392,13 +1475,15 @@ defmodule Tightbeam.HarklightBouncesTest do
       )
 
     payload =
-      JSON.encode!(%{
+      %{
         "request" => %{
           "protocol" => 2,
           "session_handle" => handle,
           "message" => %{"sender_id" => "sender", "message_id" => id, "title" => "Saved #{id}"}
         }
-      })
+      }
+      |> then(&if(account, do: Map.put(&1, "account", account), else: &1))
+      |> JSON.encode!()
 
     {:ok, _} =
       DB.query(
@@ -1512,6 +1597,41 @@ defmodule Tightbeam.HarklightBouncesTest do
     end
 
     %{calls: calls, runner: runner}
+  end
+
+  defp with_hosted_account! do
+    previous = Application.fetch_env(:tightbeam, :harklight_accounts)
+
+    Application.put_env(:tightbeam, :harklight_accounts, %{
+      "hosted" => %{"HARKLIGHT_IDENTITY_DIR" => "/hosted-identity"}
+    })
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :harklight_accounts, value)
+        :error -> Application.delete_env(:tightbeam, :harklight_accounts)
+      end
+    end)
+  end
+
+  # Each account's Server lists its own sent messages (`:fail` refuses the
+  # read); acknowledgments behave as `ack_runner`'s. Records every call with
+  # the account it ran on.
+  defp accounts_runner(listed) do
+    {:ok, calls} = Agent.start_link(fn -> [] end)
+    %{runner: acks} = ack_runner()
+
+    runner = fn argv, account ->
+      Agent.update(calls, &(&1 ++ [{argv, account}]))
+
+      case {argv, Map.get(listed, account, [])} do
+        {["messages"], :fail} -> {"messages: server returned HTTP 503\n", 1}
+        {["messages"], items} -> page(%{nil => {items, nil}}, nil)
+        _ -> acks.(argv)
+      end
+    end
+
+    {calls, runner}
   end
 
   defp lookup(:not_found, _item) do
