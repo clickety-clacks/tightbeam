@@ -2197,6 +2197,14 @@ defmodule Tightbeam.HarklightWakesTest do
              @postclose_clause <> "0 minutes;"
   end
 
+  test "one minute left reads in the singular", %{db: db} do
+    with_postclose_chat_clause(true)
+    capture_late_chat(db, System.system_time(:millisecond) + 30_000)
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") =~
+             @postclose_clause <> "1 minute; to continue after that, send a new Harklight."
+  end
+
   test "a chat without a chat window carries no post-close clause", %{db: db} do
     with_postclose_chat_clause(true)
 

@@ -515,7 +515,7 @@ defmodule Tightbeam.HarklightLifecycle do
 
             [
               @postclose_chat_marker <>
-                " Chat closes in #{minutes} minutes; to continue after that, send a new Harklight."
+                " Chat closes in #{minutes} #{if minutes == 1, do: "minute", else: "minutes"}; to continue after that, send a new Harklight."
             ]
 
           _ ->
