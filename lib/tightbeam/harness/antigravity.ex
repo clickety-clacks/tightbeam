@@ -571,7 +571,9 @@ defmodule Tightbeam.Harness.Antigravity do
   """
   def discard_identity_hook(destination, cwd) do
     case Target.stream(destination, "discard_identity_hook", %{cwd: cwd}) do
-      {:ok, _} -> :ok
+      {:ok, _} ->
+        :ok
+
       {:error, reason} ->
         Logger.warning("Antigravity identity hook removal failed (#{error_class(reason)})")
         {:error, :antigravity_identity_hook_not_removed}
