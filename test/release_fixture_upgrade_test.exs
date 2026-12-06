@@ -258,7 +258,8 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
              'account_serving', 'account_limits', 'capacity_windows', 'account_home_epochs',
              'execution_map_turn_versions', 'execution_map_turn_version_activation',
              'execution_map_revisions', 'harklight_pending_opens', 'harklight_item_ids',
-             'harklight_outage_recoveries', 'people_conversations'
+             'harklight_outage_recoveries', 'harklight_focus_subscriptions',
+             'people_conversations'
            )
               OR name GLOB 'execution_map_revision_*'
               OR name GLOB 'execution_map_turn_versions_*';

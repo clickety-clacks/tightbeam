@@ -60,7 +60,7 @@ defmodule Tightbeam.GatewayTest do
 
     expected =
       expected ++
-        ~w(harklight-send harklight-revise harklight-progress harklight-retract harklight-settle harklight-read harklight-ack harklight-reply harklight-result harklight-listener-restore harklight-retry harklight-follow harklight-briefings-catchup)
+        ~w(harklight-send harklight-revise harklight-progress harklight-retract harklight-settle harklight-read harklight-ack harklight-reply harklight-result harklight-listener-restore harklight-retry harklight-follow harklight-briefings-catchup harklight-focus harklight-focus-subscribe)
 
     expected =
       expected ++
@@ -2075,17 +2075,20 @@ defmodule Tightbeam.GatewayTest do
     assert attachment_only_label =~ "diagram.png"
     assert Base.decode64!(attachment_only_data) == image_bytes
 
-    legacy_prompt =
-      Gateway.turn_prompt_content(
-        ctx.db,
-        %{seq: -1, message_id: attachment_only.id, prompt: ""},
-        session,
-        "pi",
-        ctx.catalog_base
-      )
+    assert [
+             %{type: "text", text: pi_label},
+             %{type: "image", mimeType: "image/png", data: pi_data}
+           ] =
+             Gateway.turn_prompt_content(
+               ctx.db,
+               %{seq: -1, message_id: attachment_only.id, prompt: ""},
+               session,
+               "pi",
+               ctx.catalog_base
+             )
 
-    assert is_binary(legacy_prompt)
-    assert legacy_prompt =~ "diagram.png"
+    assert pi_label =~ "diagram.png"
+    assert Base.decode64!(pi_data) == image_bytes
 
     assert {:ok, [[1]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM turns WHERE wakeId=?1", [carrier_id])
@@ -18322,8 +18325,8 @@ defmodule Tightbeam.GatewayTest do
                "attachments" => [
                  %{
                    "assetId" => ^zip_id,
-                   "assessment" => "will-not-deliver",
-                   "reason" => %{"code" => "unsupported-delivery"}
+                   "assessment" => "will-deliver",
+                   "reason" => nil
                  }
                ]
              }
@@ -18628,6 +18631,86 @@ defmodule Tightbeam.GatewayTest do
       assert File.read!(path) == bytes
       assert path =~ "/.tightbeam/attachments/#{message.id}/"
       assert [%{outcome: "delivered"}] = prepared.attempts
+      :ok
+    end)
+  end
+
+  test "Antigravity sessions receive inline images and original files by default", ctx do
+    owner = ctx.device.user_id
+    :ok = Tightbeam.Ephemeral.migrate(ctx.db)
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "k4",
+        display_name: "antigravity destination",
+        owner_user_id: owner,
+        origin: "user:#{owner}",
+        archetype: "default",
+        host: "testhost",
+        harness: "antigravity",
+        provider: "google",
+        model: Model.new("test-model")
+      })
+
+    {:ok, :ok} =
+      DB.transaction(ctx.db, fn txn ->
+        Tightbeam.Ephemeral.stamp_in_txn(txn, "k4", "k1")
+        :ok
+      end)
+
+    png_bytes = <<137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3>>
+    jpeg_bytes = <<255, 216, 255, 1, 2, 3, 4>>
+    file_bytes = "webarchive-like original"
+
+    put = fn mime, name, bytes ->
+      Tightbeam.Assets.put(ctx.db, ctx.catalog_base, owner, mime, name, bytes)
+    end
+
+    png = put.("image/png", "shot.png", png_bytes)
+    jpeg = put.("image/jpeg", "photo.jpg", jpeg_bytes)
+    original = put.("application/octet-stream", "page.webarchive", file_bytes)
+
+    {:appended, message} =
+      Projection.append(ctx.db, %{
+        session_key: "k4",
+        role: "user",
+        content: "look at these",
+        client_message_id: "c_antigravity_attachments",
+        attachments: [
+          attachment_ref(png, "shot.png"),
+          attachment_ref(jpeg, "photo.jpg"),
+          attachment_ref(original, "page.webarchive")
+        ]
+      })
+
+    config = gateway_config(ctx.catalog_base, ctx.db, 0)
+
+    Placement.with_turn_directory(config, session, fn ->
+      prepared =
+        Gateway.prepare_turn_prompt_content(
+          ctx.db,
+          %{seq: -1, message_id: message.id, prompt: "look at these"},
+          session,
+          config
+        )
+
+      assert [
+               %{type: "text"},
+               %{type: "image", mimeType: "image/png", data: png_data},
+               %{type: "text", text: jpeg_label},
+               %{type: "image", mimeType: "image/jpeg", data: jpeg_data},
+               %{type: "text", text: original_label}
+             ] = prepared.content
+
+      assert Base.decode64!(png_data) == png_bytes
+      assert Base.decode64!(jpeg_data) == jpeg_bytes
+      refute jpeg_label =~ "not enabled"
+      refute original_label =~ "not enabled"
+
+      path = original_attachment_path!(original_label)
+      assert File.read!(path) == file_bytes
+      assert path =~ "/.tightbeam/attachments/#{message.id}/"
+      assert Enum.all?(prepared.attempts, &(&1.outcome == "delivered"))
       :ok
     end)
   end

@@ -5786,6 +5786,18 @@ mod tests {
     }
 
     #[test]
+    fn harklight_focus_commands_send_their_verb_with_no_params_or_target() {
+        for verb in ["harklight-focus", "harklight-focus-subscribe"] {
+            let request = build_request(&parse(&[verb])).unwrap();
+            assert_eq!(request.path, "/agent/dispatch");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap(),
+                serde_json::json!({"verb": verb, "params": {}})
+            );
+        }
+    }
+
+    #[test]
     fn tombstone_sends_sha_reason_and_identity() {
         let request = build_request(&parse(&[
             "artifact-content-tombstone",
