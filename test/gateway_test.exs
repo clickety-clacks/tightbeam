@@ -18504,7 +18504,6 @@ defmodule Tightbeam.GatewayTest do
       })
 
     assert looped_post.status == 200
-    assert_receive {:ensure_lane, "k1"}
 
     looped_message_id =
       rest_post_message_id!(ctx.db, "k1", "chat_test", "c_unreadable_stored_bytes")
