@@ -213,6 +213,7 @@ edges Tightbeam.Firehose.Publisher
 edges Tightbeam.Firehose.Rebuild
 edges Tightbeam.Firehose.Registry
 edges Tightbeam.GithubAuth
+edges Tightbeam.HarklightAccounts
 edges Tightbeam.HarklightAgent
 edges Tightbeam.HarklightAgentActions
 edges Tightbeam.HarklightBounces
