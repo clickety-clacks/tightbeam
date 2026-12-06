@@ -461,28 +461,91 @@ defmodule Tightbeam.HarklightLifecycle do
   # The claim transaction is the final presentation boundary, shared with
   # command commits. Even an already sealed envelope gets its context before
   # the recipient receives it; no correction wake or second entry is created.
-  def decorate_turn_in_txn(txn, "w_harklight_" <> _ = wake_id, prompt),
+  def decorate_turn_in_txn(txn, "w_nb_" <> _ = wake_id, prompt),
+    do:
+      decorate_sources_in_txn(txn, NoticeBatcher.carrier_source_ids_in_txn(txn, wake_id), prompt)
+
+  def decorate_turn_in_txn(txn, wake_id, prompt) when is_binary(wake_id),
     do: decorate_sources_in_txn(txn, [wake_id], prompt)
-
-  def decorate_turn_in_txn(txn, "w_nb_" <> _ = wake_id, prompt) do
-    ids =
-      NoticeBatcher.carrier_source_ids_in_txn(txn, wake_id)
-      |> Enum.filter(&String.starts_with?(&1, "w_harklight_"))
-
-    decorate_sources_in_txn(txn, ids, prompt)
-  end
 
   def decorate_turn_in_txn(_txn, _wake_id, prompt), do: prompt
 
   defp decorate_sources_in_txn(txn, ids, prompt) do
     statements =
-      Enum.flat_map(ids, fn id ->
+      ids
+      |> Enum.filter(&String.starts_with?(&1, "w_harklight_"))
+      |> Enum.flat_map(fn id ->
         Txn.q(txn, "SELECT statement FROM harklight_entry_context WHERE wakeId=?1", [id])
         |> List.flatten()
       end)
 
+    {prompt, clauses} = postclose_chat_clauses_in_txn(txn, ids, prompt)
+    statements = statements ++ clauses
+
     if statements == [], do: prompt, else: prompt <> "\n\n" <> Enum.join(statements, "\n")
   end
+
+  # Chat stays possible for ten minutes after a message closes; Harklight
+  # refuses it after that. The Server marks each person chat it delivers after
+  # the close with `chat_window`. The minutes left are computed from its
+  # `closes_at_ms` each time a turn carrying the chat is claimed, in the Agent
+  # CLI's words. A retry (`wr_`) resolves to the chat's original wake, and a
+  # clause an earlier claim left in a reused prompt is replaced, not kept.
+  @postclose_chat_clause ~r/\n*^This chat was sent after the message closed\. Chat closes in \d+ minutes?; to continue after that, send a new Harklight\.$/m
+
+  defp postclose_chat_clauses_in_txn(txn, ids, prompt) do
+    ids =
+      Enum.filter(
+        ids,
+        &(String.starts_with?(&1, "w_harklight_") or String.starts_with?(&1, "wr_"))
+      )
+
+    if Tightbeam.FeatureFlags.read(:harklight_postclose_chat_clause) == true and ids != [] do
+      now = System.system_time(:millisecond)
+
+      clauses =
+        Enum.flat_map(ids, fn id ->
+          case Txn.q(
+                 txn,
+                 """
+                 SELECT json_extract(e.rawLine,'$.entry.chat_window.closes_at_ms')
+                 FROM harklight_wake_entries e
+                 LEFT JOIN harklight_wake_deliveries d ON d.handle=e.handle AND d.eventId=e.eventId
+                 WHERE e.entryKind='discussion' AND e.entryAuthor='person'
+                   AND ?1 IN (e.wakeId,d.wakeId)
+                 LIMIT 1
+                 """,
+                 [original_wake_id_in_txn(txn, id)]
+               ) do
+            [[closes_at]] when is_integer(closes_at) ->
+              minutes = max(0, div(closes_at - now + 59_999, 60_000))
+
+              [
+                "This chat was sent after the message closed. Chat closes in #{minutes} " <>
+                  "#{if minutes == 1, do: "minute", else: "minutes"}; to continue after that, send a new Harklight."
+              ]
+
+            _ ->
+              []
+          end
+        end)
+
+      if clauses == [],
+        do: {prompt, []},
+        else: {Regex.replace(@postclose_chat_clause, prompt, ""), clauses}
+    else
+      {prompt, []}
+    end
+  end
+
+  defp original_wake_id_in_txn(txn, "wr_" <> _ = id) do
+    case Txn.q(txn, "SELECT rootWakeId FROM wake_retry_attempts WHERE wakeId=?1", [id]) do
+      [[root]] -> root
+      [] -> id
+    end
+  end
+
+  defp original_wake_id_in_txn(_txn, id), do: id
 
   # A terminal can precede its send response. Hold only a possible own closing
   # terminal until the stored outcome distinguishes it from another sender's

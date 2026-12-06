@@ -25,6 +25,7 @@ config :tightbeam, :harness_switch_context_enabled, true
 config :tightbeam, :harklight_pending_open_enabled, false
 config :tightbeam, :harklight_grouped_outage_notices_enabled, false
 config :tightbeam, :harklight_focus_optin, false
+config :tightbeam, :harklight_postclose_chat_clause, false
 
 # GET /api/work-item-indicators; off means the route answers as if it did not exist.
 config :tightbeam, :work_item_indicators_enabled, false

@@ -2136,6 +2136,174 @@ defmodule Tightbeam.HarklightWakesTest do
     }
   end
 
+  defp with_postclose_chat_clause(value) do
+    flag = :harklight_postclose_chat_clause
+    previous = Application.fetch_env(:tightbeam, flag)
+    Application.put_env(:tightbeam, flag, value)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
+        :error -> Application.delete_env(:tightbeam, flag)
+      end
+    end)
+  end
+
+  defp claimed_prompt(db, wake_id, prompt) do
+    {:ok, decorated} =
+      DB.transaction(db, &HarklightLifecycle.decorate_turn_in_txn(&1, wake_id, prompt))
+
+    decorated
+  end
+
+  defp entry_wake(db, entry_kind) do
+    {:ok, [[wake_id]]} =
+      DB.query(db, "SELECT wakeId FROM harklight_wake_entries WHERE entryKind=?1", [entry_kind])
+
+    wake_id
+  end
+
+  defp capture_late_chat(db, closes_at) do
+    chat =
+      feed_chat(1, "request", "late")
+      |> put_in(["data", "chat_window"], %{"closes_at_ms" => closes_at, "minutes_left" => 99})
+
+    assert :ok = HarklightWakes.capture_feed(db, @handle, 1, [chat], :live)
+  end
+
+  @postclose_clause "This chat was sent after the message closed. Chat closes in "
+
+  test "a chat after the message closes carries the minutes left when the agent receives it", %{
+    db: db
+  } do
+    with_postclose_chat_clause(true)
+    capture_late_chat(db, System.system_time(:millisecond) + 6 * 60_000 + 30_000)
+    prompt = claimed_prompt(db, entry_wake(db, "discussion"), "base")
+
+    assert prompt =~
+             "base\n\n" <>
+               @postclose_clause <>
+               "7 minutes; to continue after that, send a new Harklight."
+
+    # A reclaimed turn keeps its first clause rather than stacking another.
+    assert claimed_prompt(db, entry_wake(db, "discussion"), prompt) == prompt
+  end
+
+  test "a chat received after its window reports no minutes left", %{db: db} do
+    with_postclose_chat_clause(true)
+    capture_late_chat(db, System.system_time(:millisecond) - 5 * 60_000)
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") =~
+             @postclose_clause <> "0 minutes;"
+  end
+
+  test "one minute left reads in the singular", %{db: db} do
+    with_postclose_chat_clause(true)
+    capture_late_chat(db, System.system_time(:millisecond) + 30_000)
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") =~
+             @postclose_clause <> "1 minute; to continue after that, send a new Harklight."
+  end
+
+  test "a claimed batch and its retry each carry one fresh post-close clause", %{
+    db: db,
+    session: session
+  } do
+    alias Tightbeam.NoticeBatcher
+    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
+    with_postclose_chat_clause(true)
+    capture_late_chat(db, System.system_time(:millisecond) + 6 * 60_000 + 30_000)
+    root = entry_wake(db, "discussion")
+
+    assert [carrier] = NoticeBatcher.recover(db, System.system_time(:millisecond) + 1)
+    assert {:ok, turn} = Ledger.claim_next(db, session.session_key, "postclose-test")
+    assert turn.wake_id == carrier
+    assert turn.prompt =~ @postclose_clause <> "7 minutes;"
+    assert :ok = Ledger.finish(db, turn.seq, "failed", nil, owner_lease: turn.owner_lease)
+
+    assert {:ok, [["wr_" <> _, retry_due]]} =
+             DB.query(
+               db,
+               "SELECT r.wakeId,w.dueAt FROM wake_retry_attempts r JOIN wakes w ON w.wakeId=r.wakeId WHERE r.rootWakeId=?1 AND w.state='pending'",
+               [root]
+             )
+
+    # The window moved on before the retry; its clause shows the new time left.
+    {:ok, _} =
+      DB.query(
+        db,
+        "UPDATE harklight_wake_entries SET rawLine=json_set(rawLine,'$.entry.chat_window.closes_at_ms',?1) WHERE wakeId=?2",
+        [System.system_time(:millisecond) + 2 * 60_000 + 30_000, root]
+      )
+
+    assert [_retry_carrier] =
+             NoticeBatcher.recover(db, max(retry_due, System.system_time(:millisecond)) + 1)
+
+    assert {:ok, retry} = Ledger.claim_next(db, session.session_key, "postclose-test")
+    assert retry.prompt =~ @postclose_clause <> "3 minutes;"
+
+    assert length(String.split(retry.prompt, "This chat was sent after the message closed.")) ==
+             2
+  end
+
+  test "a reused prompt's earlier clause is replaced with a fresh one", %{db: db} do
+    with_postclose_chat_clause(true)
+    capture_late_chat(db, System.system_time(:millisecond) + 60_000)
+
+    stale =
+      "base\n\n" <>
+        @postclose_clause <> "9 minutes; to continue after that, send a new Harklight."
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), stale) ==
+             "base\n\n" <>
+               @postclose_clause <> "1 minute; to continue after that, send a new Harklight."
+  end
+
+  test "a second recipient's delivery carries the clause; the agent's own reply does not", %{
+    db: db,
+    main: main
+  } do
+    with_postclose_chat_clause(true)
+    follower = follower_session(db, main, "agent:postclose-follower")
+
+    {:ok, _} =
+      DB.query(
+        db,
+        "INSERT INTO harklight_wake_follows(followId,handle,sessionKey,kind,senderId,messageId,state,createdAt) VALUES('f-postclose',?1,?2,'conversation',NULL,'','open',1)",
+        [@handle, follower.session_key]
+      )
+
+    capture_late_chat(db, System.system_time(:millisecond) + 60_000)
+
+    assert {:ok, [[follower_wake]]} =
+             DB.query(db, "SELECT wakeId FROM harklight_wake_deliveries WHERE sessionKey=?1", [
+               follower.session_key
+             ])
+
+    refute follower_wake == entry_wake(db, "discussion")
+    assert claimed_prompt(db, follower_wake, "base") =~ @postclose_clause <> "1 minute;"
+
+    {:ok, _} = DB.query(db, "UPDATE harklight_wake_entries SET entryAuthor='agent'")
+    assert claimed_prompt(db, follower_wake, "base") == "base"
+  end
+
+  test "a chat without a chat window carries no post-close clause", %{db: db} do
+    with_postclose_chat_clause(true)
+
+    assert :ok =
+             HarklightWakes.capture_feed(db, @handle, 1, [feed_chat(1, "request", "open")], :live)
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") == "base"
+  end
+
+  test "the post-close clause stays off while its flag is off", %{db: db} do
+    with_postclose_chat_clause(false)
+    capture_late_chat(db, System.system_time(:millisecond) + 60_000)
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") == "base"
+  end
+
   test "retirement transfers pending and later chats through a conversation follow", %{
     db: db,
     session: session,
