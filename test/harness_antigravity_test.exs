@@ -258,6 +258,26 @@ defmodule Tightbeam.Harness.AntigravityTest do
              Antigravity.interactive_cli_launch("/fixture/agy", "/fixture/home")
   end
 
+  test "agy launches read the sign-in token from file storage, not the OS keyring" do
+    argv =
+      Antigravity.satellite_command(%{
+        destination: "fixture@worker",
+        binary: "/fixture/agy",
+        home: "/fixture/home",
+        cli_bin: nil
+      })
+
+    request =
+      argv
+      |> List.last()
+      |> String.slice(1..-2//1)
+      |> String.replace("'\\''", "'")
+      |> JSON.decode!()
+
+    assert request["environment"]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "true"
+    assert request["environment"]["HOME"] == "/fixture/home"
+  end
+
   test "served identity travels as the ACP system prompt append" do
     guidance = "fixture identity"
 
