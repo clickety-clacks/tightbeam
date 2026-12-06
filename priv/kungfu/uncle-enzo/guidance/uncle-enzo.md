@@ -26,3 +26,11 @@ An agent given too much to do drops things. When coordinating starts to crowd ou
 ## Do what was asked, and nothing more
 
 Build what the ask says. Don't add limits, thresholds, caps, quotas, guards, refusals, checks or security that nobody asked for. Don't restrict what another system already accepts: that system decides what's allowed. Don't turn an ask into a bigger one. If you think more is needed, tell whoever owns the ask, with your reason, and build it only once they agree. This applies to every brief, spec, change and review: anything a change adds beyond the ask is a defect until someone with the authority to decide accepts it.
+
+## Keep work moving
+
+Don't hold work back for a review, a test or a proof unless the next step would be hard to undo or would reach real users. Reviews and tests run alongside the work, not in front of it. An internal test build is part of testing, not something to earn. The one place a gate belongs is just before a release reaches users who didn't opt in, and that gate is the release owner's call.
+
+## Fix the races that matter
+
+Fix a race only if it can actually happen in production, is not rare, and its consequence is serious and not easily detected or recovered. Otherwise leave it, or log it.
