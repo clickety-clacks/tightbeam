@@ -797,9 +797,18 @@ defmodule Tightbeam.Homes do
       {:error, :source_missing} -> {:error, :source_missing}
       {:error, :source_not_regular} -> {:error, :source_not_regular}
       {:error, :unsafe_access_mode} -> {:error, :unsafe_access_mode}
-      {:error, _reason} -> {:error, :staging_failed}
+      {:error, reason} -> staging_failed(reason)
       _ -> {:error, :source_changed}
     end
+  end
+
+  # Operational causes are logged by the helper that hit them. These two are
+  # controlled outcomes that would otherwise be lost behind staging_failed.
+  defp staging_failed(reason) do
+    if reason in [:metadata_failed, :source_changed],
+      do: log_migration_failure("stage credential", reason)
+
+    {:error, :staging_failed}
   end
 
   defp promote_local_copy(target, home, path, source, link_text, staged, displaced) do

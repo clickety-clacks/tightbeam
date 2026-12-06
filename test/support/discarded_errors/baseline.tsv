@@ -230,11 +230,10 @@ lib/tightbeam/harness_switch_context.ex resolve_compactor/4 error tuple {:error,
 lib/tightbeam/harness_switch_context.ex valid_price_url?/1 rescue [_error] #1	The predicate rejects malformed price URLs without exposing evidence or address text.
 lib/tightbeam/holder_prod/turn_finish_metrics.ex record/3 rescue [ArgumentError] #1	The advisory ETS table can disappear after the lookup during scheduler shutdown.
 lib/tightbeam/holder_prod/turn_finish_metrics.ex samples/4 rescue [ArgumentError] #1	The advisory ETS table can disappear while reading samples during scheduler shutdown.
-lib/tightbeam/homes.ex cleanup_local_migration_stage/4 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/homes.ex materialize_local_symlink/4 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/homes.ex recover_displaced_local_link/6 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/homes.ex recover_displaced_local_link/6 error tuple {:error, _reason} #2	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/homes.ex stage_and_promote_local/10 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
+lib/tightbeam/homes.ex cleanup_local_migration_stage/4 error tuple {:error, _reason} #1	Keep: every operational error on this path is logged where it is produced (observe_migration_file, log_migration_failure); the remaining cases are controlled refusals returned to the caller.
+lib/tightbeam/homes.ex materialize_local_symlink/4 error tuple {:error, _reason} #1	Keep: every operational error on this path is logged where it is produced (observe_migration_file, log_migration_failure); the remaining cases are controlled refusals returned to the caller.
+lib/tightbeam/homes.ex recover_displaced_local_link/6 error tuple {:error, _reason} #1	Keep: every operational error on this path is logged where it is produced (observe_migration_file, log_migration_failure); the remaining cases are controlled refusals returned to the caller.
+lib/tightbeam/homes.ex recover_displaced_local_link/6 error tuple {:error, _reason} #2	Keep: every operational error on this path is logged where it is produced (observe_migration_file, log_migration_failure); the remaining cases are controlled refusals returned to the caller.
 lib/tightbeam/identity.ex missing_installed_kungfu/2 rescue [_error] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/identity.ex missing_rule_names/3 rescue [_error] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/identity.ex organization_handoff?/1 rescue [ArgumentError] #1	An invalid handoff declaration fails eligibility and follows normal declaration validation.
