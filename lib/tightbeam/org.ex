@@ -1817,17 +1817,19 @@ defmodule Tightbeam.Org do
   defp session_archetype_reference(row) do
     session = to_session(row)
 
-    repoint = %{
-      verb: "identity-repoint",
-      session_key: session.session_key,
-      params: %{archetype: "default"}
-    }
-
+    # Retiring clears the reference and keeps the name as history. A Main or
+    # built-in session is not retired, so it moves to the default archetype.
     clear_commands =
       if session.kind != "main" and not session.is_built_in do
-        [%{verb: "retire", session_key: session.session_key, params: %{}}, repoint]
+        [%{verb: "retire", session_key: session.session_key, params: %{}}]
       else
-        [repoint]
+        [
+          %{
+            verb: "identity-repoint",
+            session_key: session.session_key,
+            params: %{archetype: "default"}
+          }
+        ]
       end
 
     %{

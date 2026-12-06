@@ -15502,7 +15502,10 @@ defmodule Tightbeam.GatewayTest do
     end
 
     refute Enum.any?(references, &(&1[:session_key] == retired.session_key))
-    assert Org.get(ctx.db, active.session_key).archetype == "default"
+    # Retiring clears a live session's reference and keeps its name as history.
+    assert %{state: "retired", archetype: "agentic-engineering.coder"} =
+             Org.get(ctx.db, active.session_key)
+
     assert Org.get(ctx.db, retired.session_key).archetype == "agentic-engineering.coder"
     assert Org.get(ctx.db, main.session_key).archetype == "default"
     assert Org.get(ctx.db, main.session_key).state == "active"
@@ -15560,7 +15563,7 @@ defmodule Tightbeam.GatewayTest do
              handlers["unlearn"].(%{origin: origin, params: %{name: "agentic-engineering"}})
 
     assert reference.session_key == active.session_key
-    assert Enum.map(reference.clear_commands, & &1.verb) == ["retire", "identity-repoint"]
+    assert Enum.map(reference.clear_commands, & &1.verb) == ["retire"]
 
     for command <- reference.clear_commands do
       result =
@@ -15569,7 +15572,8 @@ defmodule Tightbeam.GatewayTest do
       refute result[:code], inspect({command, result})
     end
 
-    assert Org.get(ctx.db, active.session_key).archetype == "default"
+    assert %{state: "retired", archetype: "agentic-engineering.coder"} =
+             Org.get(ctx.db, active.session_key)
 
     assert %{state: "published", kungfu: "agentic-engineering"} =
              handlers["unlearn"].(%{origin: origin, params: %{name: "agentic-engineering"}})
