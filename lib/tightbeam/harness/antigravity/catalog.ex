@@ -1,6 +1,8 @@
 defmodule Tightbeam.Harness.Antigravity.Catalog do
   @moduledoc false
 
+  require Logger
+
   alias Tightbeam.Acp.{Adapter, Conn}
   alias Tightbeam.Harness.Antigravity
   alias Tightbeam.Harness.Antigravity.Target
@@ -21,7 +23,8 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
               Conn.close(conn)
             end
 
-          {:error, _reason} ->
+          {:error, reason} ->
+            Logger.warning("Antigravity catalog adapter did not start (#{reason_class(reason)})")
             unavailable(:adapter_start_failed)
         end
       after
@@ -32,8 +35,16 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
       _ -> unavailable(:catalog_workspace_failed)
     end
   catch
-    :exit, _reason -> unavailable(:adapter_exited)
+    :exit, reason ->
+      Logger.warning("Antigravity catalog adapter exited (#{reason_class(reason)})")
+      unavailable(:adapter_exited)
   end
+
+  # Only the reason's class: an atom, or the tag of a tagged tuple. Never
+  # adapter output, frames or paths.
+  defp reason_class(reason) when is_atom(reason), do: reason
+  defp reason_class({tag, _detail}) when is_atom(tag), do: tag
+  defp reason_class(_reason), do: :unclassified
 
   defp unavailable(detail), do: {:error, {:antigravity_catalog_unavailable, detail}}
 

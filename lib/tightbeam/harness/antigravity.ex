@@ -4,6 +4,8 @@ defmodule Tightbeam.Harness.Antigravity do
   """
 
   @behaviour Tightbeam.Harness
+  require Logger
+
   alias Tightbeam.Harness.Support
   alias Tightbeam.Harness.Antigravity.Target
 
@@ -321,8 +323,15 @@ defmodule Tightbeam.Harness.Antigravity do
       _ -> {:error, :unverified_antigravity_runtime}
     end
   rescue
-    File.Error -> {:error, :unverified_antigravity_runtime}
+    error in File.Error ->
+      Logger.warning("Antigravity runtime verification could not read the file (#{error.reason})")
+      {:error, :unverified_antigravity_runtime}
   end
+
+  # Only the reason's class: an atom, or the tag of a tagged tuple.
+  defp error_class(reason) when is_atom(reason), do: reason
+  defp error_class({tag, _detail}) when is_atom(tag), do: tag
+  defp error_class(_reason), do: :unclassified
 
   @doc "Build a launch for the pinned interactive CLI and its dedicated native home."
   def interactive_cli_launch(binary, home, cli_bin \\ nil)
@@ -563,7 +572,9 @@ defmodule Tightbeam.Harness.Antigravity do
   def discard_identity_hook(destination, cwd) do
     case Target.stream(destination, "discard_identity_hook", %{cwd: cwd}) do
       {:ok, _} -> :ok
-      {:error, _} -> {:error, :antigravity_identity_hook_not_removed}
+      {:error, reason} ->
+        Logger.warning("Antigravity identity hook removal failed (#{error_class(reason)})")
+        {:error, :antigravity_identity_hook_not_removed}
     end
   end
 
