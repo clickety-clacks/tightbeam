@@ -128,7 +128,8 @@ async function ask(iterator, prompt) {
 // launchctl bootout can return before the old job has left the domain, for
 // example while a browser still holds a Chat connection open. Bootstrapping the
 // same label too early fails with status 5 (Input/output error). Wait a bounded
-// time for the label to disappear, then bootstrap; on status 5 retry once.
+// time for the label to disappear, then bootstrap; after a reload, retry a
+// status-5 bootstrap once. loaded() throws when launchctl's state is unreadable.
 function bootstrapLaunchd({ target, reload, bootout, loaded, bootstrap, sleep, now, waitMs = 30000, pollMs = 250 }) {
   if (reload) {
     bootout();
@@ -141,7 +142,7 @@ function bootstrapLaunchd({ target, reload, bootout, loaded, bootstrap, sleep, n
     }
   }
   let result = bootstrap();
-  if (result.status === 5) {
+  if (reload && result.status === 5) {
     sleep(pollMs);
     result = bootstrap();
   }
@@ -178,7 +179,14 @@ function service(kind, mode) {
       : command('systemctl', [...systemctl, 'is-enabled', '--quiet', linuxName]).status === 0,
     install(contents, scratch, reload) {
       const target = `${domain}/${label}`;
-      const loaded = () => command('launchctl', ['print', target]).status === 0;
+      // launchctl print exits 113 ("Could not find service") once the label is
+      // gone; any other failure means its state is unknown, so stop rather than guess.
+      const loaded = () => {
+        const state = command('launchctl', ['print', target]);
+        if (state.status === 0) return true;
+        if (state.status === 113 || /Could not find service/i.test(`${state.stdout ?? ''}${state.stderr ?? ''}`)) return false;
+        throw new Error(`Could not read launchctl state for ${target} (status ${state.status ?? state.error?.code ?? 'unknown'}).`);
+      };
       if (mac && reload) execute('launchctl', ['bootout', target]);
       if (system) {
         const source = path.join(scratch, path.basename(file));

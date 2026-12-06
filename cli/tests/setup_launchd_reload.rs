@@ -34,6 +34,10 @@ const cases = {{
   otherStatusNotRetried: {{ reload: true, loadedPolls: 0, statuses: [1] }},
   // Fresh install: no bootout and no wait.
   freshInstall: {{ reload: false, loadedPolls: Infinity, statuses: [0] }},
+  // Fresh install: status 5 is not retried (no reload race to wait out).
+  freshInstallFiveNotRetried: {{ reload: false, loadedPolls: 0, statuses: [5, 0] }},
+  // Unreadable launchctl state stops setup before any bootstrap.
+  unreadableState: {{ reload: true, loadedPolls: 0, statuses: [0], loadedThrows: true }},
 }};
 const results = {{}};
 for (const [name, spec] of Object.entries(cases)) {{
@@ -43,7 +47,7 @@ for (const [name, spec] of Object.entries(cases)) {{
       target: 'gui/501/com.tightbeam.chat',
       reload: spec.reload,
       bootout: () => {{ bootouts += 1; }},
-      loaded: () => polls++ < spec.loadedPolls,
+      loaded: () => {{ if (spec.loadedThrows) throw new Error('Could not read launchctl state for gui/501/com.tightbeam.chat (status 1).'); return polls++ < spec.loadedPolls; }},
       bootstrap: () => {{ const status = spec.statuses[bootstraps] ?? 0; bootstraps += 1; return {{ status, stderr: status ? 'Bootstrap failed: ' + status : '' }}; }},
       sleep: (ms) => {{ clock += ms; }},
       now: () => clock,
@@ -98,4 +102,16 @@ console.log(JSON.stringify(results));
     assert_eq!(case("freshInstall")["bootstraps"], 1);
     assert_eq!(case("freshInstall")["waitedMs"], 0);
     assert!(case("freshInstall")["error"].is_null());
+
+    assert_eq!(case("freshInstallFiveNotRetried")["bootstraps"], 1);
+    assert!(case("freshInstallFiveNotRetried")["error"]
+        .as_str()
+        .unwrap()
+        .contains("failed with status 5"));
+
+    assert_eq!(case("unreadableState")["bootstraps"], 0);
+    assert!(case("unreadableState")["error"]
+        .as_str()
+        .unwrap()
+        .contains("Could not read launchctl state"));
 }
