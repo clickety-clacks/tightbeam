@@ -621,7 +621,7 @@ jobs:
 
   proof-linux:
     needs: [metadata, package]
-    if: ${{ success() }}
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.package.result == 'success' }}
     runs-on: [self-hosted, tb-linux]
     env:
       PROOF_PLATFORM: linux-x86_64
@@ -759,7 +759,7 @@ jobs:
 
   proof-darwin:
     needs: [metadata, package-darwin]
-    if: ${{ success() }}
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.package-darwin.result == 'success' }}
     runs-on: [self-hosted, tb-linux]
     env:
       PROOF_PLATFORM: darwin-aarch64
@@ -768,7 +768,7 @@ jobs:
 
   proof:
     needs: [metadata, proof-linux, proof-darwin]
-    if: ${{ success() }}
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' && needs.proof-darwin.result == 'success' }}
     runs-on: [self-hosted, tb-linux]
     env:
       PROOF_PLATFORM: all
@@ -776,7 +776,7 @@ jobs:
 
   installer-setup:
     needs: [metadata, proof-linux]
-    if: needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true'
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' && (needs.metadata.outputs.candidate_branch == 'main' || needs.metadata.outputs.manual_branch == 'true') }}
     runs-on: ubuntu-24.04
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"

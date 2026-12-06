@@ -280,7 +280,15 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
       "if: needs.metadata.outputs.candidate_branch == 'main' || " <>
         "needs.metadata.outputs.manual_branch == 'true'"
 
-    assert length(:binary.matches(workflow, stage_gate)) == 5
+    # installer-setup also waits for a successful proof-linux, so it carries the
+    # same branch gate inside a longer condition.
+    assert length(:binary.matches(workflow, stage_gate)) == 4
+
+    assert workflow =~
+             "installer-setup:\n    needs: [metadata, proof-linux]\n    if: ${{ !cancelled() && " <>
+               "needs.metadata.result == 'success' && needs.proof-linux.result == 'success' && " <>
+               "(needs.metadata.outputs.candidate_branch == 'main' || " <>
+               "needs.metadata.outputs.manual_branch == 'true') }}"
   end
 
   test "manual branch staging binds the exact candidate ref", evidence do
@@ -371,7 +379,7 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     workflow = File.read!(@workflow)
     assert workflow =~ "package:\n    needs: [metadata, test]"
     assert workflow =~ "package-darwin:\n    needs: [metadata, test-darwin]"
-    assert workflow =~ "proof-linux:\n    needs: [metadata, package]\n    if: ${{ success() }}"
+    assert workflow =~ "proof-linux:\n    needs: [metadata, package]\n    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.package.result == 'success' }}"
     assert workflow =~ "proof-darwin:\n    needs: [metadata, package-darwin]"
     assert workflow =~ "proof:\n    needs: [metadata, proof-linux, proof-darwin]"
     assert workflow =~ "release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}"
