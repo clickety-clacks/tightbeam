@@ -39,6 +39,7 @@ defmodule Tightbeam.DiscardedErrorsTest do
       assert status == 0, "Could not find the exception list's merge base:\n#{ancestor}"
       ancestor = String.trim(ancestor)
       baseline_path = "test/support/discarded_errors/baseline.tsv"
+
       {entry, status} =
         System.cmd("git", ["ls-tree", ancestor, "--", baseline_path], stderr_to_stdout: true)
 
