@@ -531,7 +531,11 @@ defmodule Tightbeam.Harness do
   @spec original_file_attachments?(atom() | binary()) :: boolean()
   def original_file_attachments?(harness) do
     Enum.any?(known(), fn module ->
-      module in [Tightbeam.Harness.Claude, Tightbeam.Harness.Codex] and
+      module in [
+        Tightbeam.Harness.Claude,
+        Tightbeam.Harness.Codex,
+        Tightbeam.Harness.Antigravity
+      ] and
         harness in [module, module.id(), module.wire_name()]
     end)
   end

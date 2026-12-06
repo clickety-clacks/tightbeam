@@ -18632,6 +18632,86 @@ defmodule Tightbeam.GatewayTest do
     end)
   end
 
+  test "Antigravity sessions receive inline images and original files", ctx do
+    owner = ctx.device.user_id
+    :ok = Tightbeam.Ephemeral.migrate(ctx.db)
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "k4",
+        display_name: "antigravity destination",
+        owner_user_id: owner,
+        origin: "user:#{owner}",
+        archetype: "default",
+        host: "testhost",
+        harness: "antigravity",
+        provider: "google",
+        model: Model.new("test-model")
+      })
+
+    {:ok, :ok} =
+      DB.transaction(ctx.db, fn txn ->
+        Tightbeam.Ephemeral.stamp_in_txn(txn, "k4", "k1")
+        :ok
+      end)
+
+    png_bytes = <<137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3>>
+    jpeg_bytes = <<255, 216, 255, 1, 2, 3, 4>>
+    file_bytes = "webarchive-like original"
+
+    put = fn mime, name, bytes ->
+      Tightbeam.Assets.put(ctx.db, ctx.catalog_base, owner, mime, name, bytes)
+    end
+
+    png = put.("image/png", "shot.png", png_bytes)
+    jpeg = put.("image/jpeg", "photo.jpg", jpeg_bytes)
+    original = put.("application/octet-stream", "page.webarchive", file_bytes)
+
+    {:appended, message} =
+      Projection.append(ctx.db, %{
+        session_key: "k4",
+        role: "user",
+        content: "look at these",
+        client_message_id: "c_antigravity_attachments",
+        attachments: [
+          attachment_ref(png, "shot.png"),
+          attachment_ref(jpeg, "photo.jpg"),
+          attachment_ref(original, "page.webarchive")
+        ]
+      })
+
+    config = gateway_config(ctx.catalog_base, ctx.db, 0)
+
+    Placement.with_turn_directory(config, session, fn ->
+      prepared =
+        Gateway.prepare_turn_prompt_content(
+          ctx.db,
+          %{seq: -1, message_id: message.id, prompt: "look at these"},
+          session,
+          config
+        )
+
+      assert [
+               %{type: "text"},
+               %{type: "image", mimeType: "image/png", data: png_data},
+               %{type: "text", text: jpeg_label},
+               %{type: "image", mimeType: "image/jpeg", data: jpeg_data},
+               %{type: "text", text: original_label}
+             ] = prepared.content
+
+      assert Base.decode64!(png_data) == png_bytes
+      assert Base.decode64!(jpeg_data) == jpeg_bytes
+      refute jpeg_label =~ "not enabled"
+      refute original_label =~ "not enabled"
+
+      path = original_attachment_path!(original_label)
+      assert File.read!(path) == file_bytes
+      assert path =~ "/.tightbeam/attachments/#{message.id}/"
+      assert Enum.all?(prepared.attempts, &(&1.outcome == "delivered"))
+      :ok
+    end)
+  end
+
   test "ZIP and both inclusive size boundaries reach the selected workspace byte-for-byte", ctx do
     ensure_global_registry()
     owner = ctx.device.user_id
