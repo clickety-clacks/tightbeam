@@ -96,6 +96,22 @@ defmodule Tightbeam.HarklightWakesTest do
       do: {:reply, GenServer.call(db, request, :infinity), state}
   end
 
+  # Reports each write transaction to the test and forwards every call.
+  defmodule TransactionCountingDB do
+    use GenServer
+
+    def start_link({db, test}), do: GenServer.start_link(__MODULE__, {db, test})
+    def init(state), do: {:ok, state}
+
+    def handle_call({:transaction, _fun} = request, _from, {db, test} = state) do
+      send(test, :write_transaction)
+      {:reply, GenServer.call(db, request, :infinity), state}
+    end
+
+    def handle_call(request, _from, {db, _test} = state),
+      do: {:reply, GenServer.call(db, request, :infinity), state}
+  end
+
   defmodule BlockedRecoveryDB do
     use GenServer
 
@@ -718,8 +734,75 @@ defmodule Tightbeam.HarklightWakesTest do
     end
   end
 
-  test "original and replacement dispatch proofs create one health redelivery receipt",
+  test "startup discovery drains a backlog in short transactions with the same receipts",
        %{db: db, session: session} do
+    turns =
+      Enum.map(1..6, fn rev ->
+        assert :ok =
+                 HarklightWakes.capture_feed(
+                   db,
+                   @handle,
+                   rev,
+                   [feed_chat(rev, "request", "chat-#{rev}")],
+                   :live
+                 )
+
+        assert {:ok, [[wake]]} =
+                 DB.query(
+                   db,
+                   """
+                   SELECT d.wakeId FROM harklight_wake_deliveries d
+                   JOIN wakes w ON w.wakeId=d.wakeId WHERE w.deliveredTurnSeq IS NULL
+                   """
+                 )
+
+        turn = deliver_discussion_turn!(db, wake, session.session_key)
+        assert :ok = Ledger.stamp_adapter(db, turn.seq, 1)
+        record_prompt_dispatched!(db, turn)
+        assert :ok = Ledger.finish(db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+        turn.seq
+      end)
+
+    assert {:ok, [[first, last]]} = DB.query(db, "SELECT MIN(seq),MAX(seq) FROM turns")
+    assert last - first + 1 >= length(turns)
+    proxy = start_supervised!({TransactionCountingDB, {db, self()}})
+    runner = fn _argv -> {"", 1} end
+    receipts = "SELECT wakeId,turnSeq,argv FROM harklight_handoff_receipts ORDER BY wakeId"
+
+    assert {:ok, true} =
+             HarklightReceipts.drain(proxy, :all, runner: runner, discovery_batch_turns: 2)
+
+    # One transaction per two turns, never one pass over the whole history.
+    expected_batches = div(last - first + 2, 2)
+    assert expected_batches >= 3
+    for _ <- 1..expected_batches, do: assert_received(:write_transaction)
+    refute_received :write_transaction
+
+    assert {:ok, batched} = DB.query(db, receipts)
+    assert batched |> Enum.map(&Enum.at(&1, 1)) |> Enum.sort() == turns
+
+    # The same history discovered in one pass owes exactly the same receipts.
+    assert {:ok, _} = DB.query(db, "DELETE FROM harklight_handoff_receipts")
+
+    assert {:ok, true} =
+             HarklightReceipts.drain(db, :all, runner: runner, discovery_batch_turns: 1_000_000)
+
+    assert {:ok, ^batched} = DB.query(db, receipts)
+  end
+
+  for batch <- [:default, 1] do
+    @receipt_batch batch
+
+    test "one health redelivery receipt from both dispatch proofs, batch #{@receipt_batch}",
+         %{db: db, session: session} do
+      batch_opts =
+        if @receipt_batch == :default, do: [], else: [discovery_batch_turns: @receipt_batch]
+
+      test_original_and_replacement_receipt(db, session, batch_opts)
+    end
+  end
+
+  defp test_original_and_replacement_receipt(db, session, batch_opts) do
     {wake, original, replacement} = health_receipt_redelivery!(db, session, :restoration, true)
 
     assert {:ok, %{seq: ^replacement, wake_id: nil} = turn} =
@@ -734,7 +817,7 @@ defmodule Tightbeam.HarklightWakesTest do
         receipt_success()
       end)
 
-    assert {:ok, false} = HarklightReceipts.drain(db, :all, runner: runner)
+    assert {:ok, false} = HarklightReceipts.drain(db, :all, [runner: runner] ++ batch_opts)
 
     assert_received {:unique_receipt,
                      [

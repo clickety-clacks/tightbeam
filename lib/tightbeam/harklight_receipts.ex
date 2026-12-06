@@ -7,6 +7,9 @@ defmodule Tightbeam.HarklightReceipts do
   alias Tightbeam.DB.Txn
 
   @retry_delay 5_000
+  # Startup discovery scans this many turn sequence numbers per transaction,
+  # so a long history never holds the database writer in one pass.
+  @discovery_batch_turns 500
 
   def ensure_schema(db) do
     DB.execute(db, """
@@ -88,7 +91,7 @@ defmodule Tightbeam.HarklightReceipts do
   # The durable dispatch event is the source of owed receipts. Discovery on
   # startup also covers a crash before the in-memory dispatch notification.
   def drain(db, turns, opts \\ []) do
-    case discover(db, turns) do
+    case discover(db, turns, opts) do
       :ok ->
         {:ok, process_pending(db, opts)}
 
@@ -97,9 +100,36 @@ defmodule Tightbeam.HarklightReceipts do
     end
   end
 
-  defp discover(db, :all), do: discover_turns(db, "IS NOT NULL", [])
+  # Every owed row belongs to exactly one turn: the delivered turn, or the
+  # health replacement turn. Contiguous turn ranges therefore partition the
+  # full scan, and ascending ranges keep its order, so the lowest turn still
+  # claims a wake that more than one turn proves. Turns created after the range
+  # bound is read are reported by their own dispatch notification.
+  defp discover(db, :all, opts) do
+    batch = Keyword.get(opts, :discovery_batch_turns, @discovery_batch_turns)
 
-  defp discover(db, turns) do
+    case DB.query(db, "SELECT MIN(seq),MAX(seq) FROM turns") do
+      {:ok, [[nil, nil]]} ->
+        :ok
+
+      {:ok, [[first, last]]} ->
+        first
+        |> Stream.iterate(&(&1 + batch))
+        |> Stream.take_while(&(&1 <= last))
+        |> Enum.reduce_while(:ok, fn low, :ok ->
+          case discover_turns(db, "BETWEEN ?1 AND ?2", [low, low + batch - 1]) do
+            :ok -> {:cont, :ok}
+            error -> {:halt, error}
+          end
+        end)
+
+      {:error, reason} = error ->
+        HarklightFailures.log_db_failure("receipt discovery range", reason)
+        error
+    end
+  end
+
+  defp discover(db, turns, _opts) do
     Enum.reduce_while(turns, :ok, fn seq, :ok ->
       case discover_turns(db, "=?1", [seq]) do
         :ok -> {:cont, :ok}
