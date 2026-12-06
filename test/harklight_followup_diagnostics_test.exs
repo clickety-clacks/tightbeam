@@ -396,7 +396,8 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
     proxy =
       start_proxy(db, [
         {"SELECT advisoryId,itemId,ackOpId,ackJournalId",
-         {:ok, [["advisory", marker, "op", "journal"]]}},
+         {:ok, [["advisory", marker, "op", "journal", "handle"]]}},
+        {"SELECT json_extract(payload,'$.account')", {:ok, []}},
         {"UPDATE harklight_bounces SET ackCompletedAt", missing_table(marker)}
       ])
 
@@ -493,7 +494,8 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
     proxy =
       start_proxy(db, [
         {"SELECT advisoryId,itemId,ackOpId,ackJournalId",
-         {:ok, [["advisory", "item", "op", nil]]}},
+         {:ok, [["advisory", "item", "op", nil, "handle"]]}},
+        {"SELECT json_extract(payload,'$.account')", {:ok, []}},
         {"UPDATE harklight_bounces SET ackJournalId", missing_table(marker)}
       ])
 

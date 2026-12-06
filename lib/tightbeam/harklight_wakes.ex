@@ -10,6 +10,7 @@ defmodule Tightbeam.HarklightWakes do
   alias Tightbeam.{
     DB,
     ErrorDiagnostic,
+    HarklightAccounts,
     HarklightAgent,
     HarklightFailures,
     HarklightFeedPosition,
@@ -559,8 +560,9 @@ defmodule Tightbeam.HarklightWakes do
          host = Placement.local_host_name() do
       now = System.system_time(:millisecond)
 
+      # The default connection keeps the payload exactly as before.
       payload =
-        JSON.encode!(%{
+        %{
           "operation_kind" => "change",
           "command" => command,
           "message_id" => message_id,
@@ -569,7 +571,11 @@ defmodule Tightbeam.HarklightWakes do
           "item_id" => context[:item_id],
           "in_reply_to" => context[:in_reply_to],
           "handle" => context[:handle]
-        })
+        }
+        |> then(fn payload ->
+          if context[:account], do: Map.put(payload, "account", context.account), else: payload
+        end)
+        |> JSON.encode!()
 
       case DB.transaction(db, fn txn ->
              case Txn.q(
@@ -2700,7 +2706,8 @@ defmodule Tightbeam.HarklightWakes do
     if handle in Map.values(state.gone_tasks) do
       state
     else
-      {:ok, pid} = Task.start_link(fn -> send_origin_gone(handle) end)
+      db = state.db
+      {:ok, pid} = Task.start_link(fn -> send_origin_gone(db, handle) end)
       %{state | gone_tasks: Map.put(state.gone_tasks, Process.monitor(pid), handle)}
     end
   end
@@ -2935,7 +2942,7 @@ defmodule Tightbeam.HarklightWakes do
 
             cond do
               MapSet.member?(gone_handles, handle) ->
-                mark_origin_gone_async(handle)
+                mark_origin_gone_async(acc.db, handle)
                 acc
 
               host == Placement.local_host_name() and origin_active ->
@@ -3025,8 +3032,8 @@ defmodule Tightbeam.HarklightWakes do
       ) != []
   end
 
-  defp mark_origin_gone_async(handle) do
-    case Task.start(fn -> send_origin_gone(handle) end) do
+  defp mark_origin_gone_async(db, handle) do
+    case Task.start(fn -> send_origin_gone(db, handle) end) do
       {:ok, _pid} ->
         :ok
 
@@ -3037,30 +3044,33 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp send_origin_gone(handle) do
-    case HarklightAgent.find_executable() do
+  defp send_origin_gone(db, handle) do
+    with executable when is_binary(executable) <- HarklightAgent.find_executable(),
+         {:ok, env} <- feed_account_env(db, handle) do
+      try do
+        case HarklightAgent.run(executable, HarklightAgent.session_args(:end, handle), env) do
+          {_output, 0} ->
+            :ok
+
+          {_output, status} ->
+            Logger.warning(
+              "Harklight origin #{handle} session-end gone command failed with exit status #{status}"
+            )
+        end
+      rescue
+        error ->
+          Logger.warning(
+            "Harklight origin #{handle} session-end gone command could not run (#{inspect(error.__struct__)})"
+          )
+      end
+    else
       nil ->
         Logger.warning(
           "Harklight origin #{handle} could not be marked gone: harklight-agent is unavailable"
         )
 
-      executable ->
-        try do
-          case HarklightAgent.run(executable, HarklightAgent.session_args(:end, handle)) do
-            {_output, 0} ->
-              :ok
-
-            {_output, status} ->
-              Logger.warning(
-                "Harklight origin #{handle} session-end gone command failed with exit status #{status}"
-              )
-          end
-        rescue
-          error ->
-            Logger.warning(
-              "Harklight origin #{handle} session-end gone command could not run (#{inspect(error.__struct__)})"
-            )
-        end
+      {:error, code} ->
+        Logger.warning("Harklight origin #{handle} could not be marked gone: #{code}")
     end
   end
 
@@ -4416,10 +4426,17 @@ defmodule Tightbeam.HarklightWakes do
     Process.flag(:trap_exit, true)
 
     with executable when is_binary(executable) <- HarklightAgent.find_executable(),
+         {:ok, env} <- feed_account_env(feed.db, handle),
          {:ok, token} <- arm_worker_launch(feed),
          :ok <- call_feed_manager(manager, {:feed_registered, handle, token}),
          :ok <- ensure_feed_item_ids(feed.db, handle),
-         feed = Map.merge(feed, %{token: token, executable: executable}),
+         feed =
+           Map.merge(feed, %{
+             token: token,
+             executable: executable,
+             env: env,
+             child_opts: Keyword.put(feed.child_opts, :env, env)
+           }),
          {:ok, start} <- worker_feed_start(feed, handle) do
       case start do
         {:pending, open, older} -> open_pending(manager, feed, handle, open, older)
@@ -4486,6 +4503,12 @@ defmodule Tightbeam.HarklightWakes do
   defp verify_feed_in_txn(txn, handle, %{gate: gate, token: token}) do
     :ok = verify_write_gate(gate)
     FeedCustody.verify_launch_in_txn(txn, handle, token)
+  end
+
+  # The listener runs on the Harklight account its conversation was sent on.
+  defp feed_account_env(db, handle) do
+    with {:ok, account} <- HarklightAccounts.for_handle(db, handle),
+         do: HarklightAccounts.env(account)
   end
 
   defp ensure_feed_item_ids(db, handle) do
@@ -5403,7 +5426,7 @@ defmodule Tightbeam.HarklightWakes do
         {:ok, frame}
 
       {:ok, []} ->
-        with {:ok, item} <- feed_message(feed.executable, messages, id) do
+        with {:ok, item} <- feed_message(feed, messages, id) do
           {:ok, Map.put(frame, "item", item)}
         end
 
@@ -5414,14 +5437,18 @@ defmodule Tightbeam.HarklightWakes do
 
   defp feed_entry_item(_feed, _handle, frame, _messages), do: {:ok, frame}
 
-  defp feed_message(executable, messages, id) do
+  defp feed_message(feed, messages, id) do
     case Map.fetch(messages, id) do
       {:ok, item} ->
         {:ok, item}
 
       :error ->
         with {output, 0} <-
-               HarklightAgent.run(executable, HarklightAgent.message_get_args(id)),
+               HarklightAgent.run(
+                 feed.executable,
+                 HarklightAgent.message_get_args(id),
+                 Map.get(feed, :env, [])
+               ),
              {:ok, %{"message" => %{"item_id" => ^id} = item}} <- JSON.decode(output) do
           {:ok, item}
         else
@@ -6362,7 +6389,8 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp entry_prompt(txn, origin, line, handle, event, sender, message, _kind, _author) do
-    instruction = handling_instruction(JSON.decode!(line), handle, event, message)
+    agent = HarklightAccounts.shell_env_prefix(HarklightAccounts.for_handle_in_txn(txn, handle))
+    instruction = handling_instruction(JSON.decode!(line), handle, event, message, agent)
 
     instruction =
       case Org.get_in_txn(txn, origin) do
@@ -6384,29 +6412,32 @@ defmodule Tightbeam.HarklightWakes do
       Tightbeam.HarklightBriefings.chat_prompt_context_in_txn(txn, handle, sender, message)
   end
 
+  # `agent` runs the Agent on the conversation's Harklight account.
   defp handling_instruction(
          %{"kind" => "entry", "item_id" => item, "data" => %{"entry_id" => entry}},
          handle,
          event,
-         message
+         message,
+         agent
        ) do
     action_instruction(handle, event) <>
       "Reply with `tightbeam harklight-reply --handle #{handle} --request #{message} --in-reply-to #{event} --body <reply> [--op-id <uuid>]`. If the outcome is uncertain, retry the same command with unchanged inputs and the operation ID returned in the response. " <>
-      "Report actual attachment transfer or use with harklight-agent file-use --item-id #{item} --entry-id #{entry} --file-id <file> and the applicable outcome."
+      "Report actual attachment transfer or use with #{agent}harklight-agent file-use --item-id #{item} --entry-id #{entry} --file-id <file> and the applicable outcome."
   end
 
   defp handling_instruction(
          %{"kind" => "message", "data" => %{"terminal" => %{"state" => "answered"}}},
          handle,
          event,
-         message
+         message,
+         _agent
        ) do
     action_instruction(handle, event) <>
       "Reconcile any earlier effect before applying the answer once. " <>
       "Report its disposition with `tightbeam harklight-result --handle #{handle} --request #{message} --in-reply-to #{event} --status applied|refused|received [--op-id <uuid>]`. If the outcome is uncertain, retry the same command with unchanged inputs and the operation ID returned in the response."
   end
 
-  defp handling_instruction(_, _handle, _event, _message) do
+  defp handling_instruction(_, _handle, _event, _message, _agent) do
     "Handle this Harklight entry from your originating session. " <>
       "Cleared, expired or superseded requests are closed. Check the recorded outcome before acting."
   end

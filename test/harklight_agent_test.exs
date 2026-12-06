@@ -231,4 +231,57 @@ defmodule Tightbeam.HarklightAgentTest do
                 "\n"
               ), 7}
   end
+
+  @tag :tmp_dir
+  test "a named account runs the Agent with its settings over the inherited environment",
+       %{tmp_dir: tmp} do
+    executable = Path.join(tmp, "harklight-agent")
+    previous_path = System.fetch_env!("PATH")
+    previous_accounts = Application.fetch_env(:tightbeam, :harklight_accounts)
+
+    previous_values =
+      for key <- ~w(HARKLIGHT_IDENTITY_DIR HARKLIGHT_CA_FILE), do: {key, System.get_env(key)}
+
+    on_exit(fn ->
+      System.put_env("PATH", previous_path)
+
+      for {key, value} <- previous_values,
+          do: if(value, do: System.put_env(key, value), else: System.delete_env(key))
+
+      case previous_accounts do
+        {:ok, value} -> Application.put_env(:tightbeam, :harklight_accounts, value)
+        :error -> Application.delete_env(:tightbeam, :harklight_accounts)
+      end
+    end)
+
+    File.write!(executable, """
+    #!/bin/sh
+    printf '%s|%s|%s\n' "${HARKLIGHT_IDENTITY_DIR-unset}" "${HARKLIGHT_CA_FILE-unset}" "$*"
+    """)
+
+    File.chmod!(executable, 0o755)
+    System.put_env("PATH", tmp <> ":" <> previous_path)
+    System.put_env("HARKLIGHT_IDENTITY_DIR", "/local-identity")
+    System.put_env("HARKLIGHT_CA_FILE", "/local-ca.pem")
+
+    Application.put_env(:tightbeam, :harklight_accounts, %{
+      "hosted" => %{"HARKLIGHT_IDENTITY_DIR" => "/hosted-identity", "HARKLIGHT_CA_FILE" => nil}
+    })
+
+    assert {:ok, default} = HarklightAgent.runner([], :pending)
+    assert default.(["journal-id"]) == {"/local-identity|/local-ca.pem|journal-id\n", 0}
+
+    assert {:ok, hosted} = HarklightAgent.runner([harklight_account: "hosted"], :pending)
+    assert hosted.(["journal-id"]) == {"/hosted-identity|unset|journal-id\n", 0}
+
+    assert HarklightAgent.runner([harklight_account: "missing"], :pending) ==
+             {:error, "harklight_account_unknown"}
+
+    injected = fn args, account -> {inspect({args, account}), 0} end
+
+    assert {:ok, named} =
+             HarklightAgent.runner([runner: injected, harklight_account: "hosted"], :pending)
+
+    assert named.(["journal-id"]) == {inspect({["journal-id"], "hosted"}), 0}
+  end
 end

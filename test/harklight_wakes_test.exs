@@ -12879,6 +12879,368 @@ defmodule Tightbeam.HarklightWakesTest do
     |> put_in(["data", "terminal"], %{"state" => "answered", "at_ms" => 100, "answer" => "Yes"})
   end
 
+  @hosted_handle "5b0f3c3e-8a62-4d2b-9f0e-2a7c1d9e4b11"
+  @default_handle "c3d5e7f9-1a2b-4c3d-8e4f-5a6b7c8d9e0f"
+
+  test "a named account carries its send, settlement, change and later send; the default stays unnamed",
+       %{db: db, call: call} do
+    with_hosted_account!()
+    runner = account_runner(self())
+
+    params = %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Update",
+      message_type: "fyi"
+    }
+
+    assert %{outcome: "failed", code: "harklight_account_unknown"} =
+             HarklightSend.send_request(
+               db,
+               %{call | params: Map.put(params, :account, "missing")},
+               runner: runner
+             )
+
+    assert agent_accounts() == []
+
+    hosted_op = send_on_account!(db, call, runner, Map.put(params, :account, "hosted"))
+
+    assert %{outcome: "committed", wake_effect: "kept"} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: "hosted-item", base_revision: 1, title: "Revised"}},
+               "revise",
+               runner: runner
+             )
+
+    # A send into the hosted conversation stays on its account without naming it.
+    assert %{outcome: "outcome_unknown"} =
+             HarklightSend.send_request(
+               db,
+               %{call | params: %{params | harklight_session: @hosted_handle}},
+               runner: runner
+             )
+
+    # A change to a message with no send record, in the hosted conversation.
+    assert %{outcome: "committed"} =
+             HarklightSend.change_request(
+               db,
+               %{
+                 call
+                 | params: %{
+                     message_id: "unrecorded-item",
+                     handle: @hosted_handle,
+                     base_revision: 1,
+                     title: "Revised"
+                   }
+               },
+               "revise",
+               runner: runner
+             )
+
+    hosted_calls = agent_accounts()
+
+    assert Enum.map(hosted_calls, &elem(&1, 0)) |> Enum.uniq() |> Enum.sort() ==
+             ~w(journal-id message-get retry revise send)
+
+    assert Enum.all?(hosted_calls, &(elem(&1, 1) == "hosted"))
+
+    default_op = send_on_account!(db, call, runner, params)
+    assert [_ | _] = default_calls = agent_accounts()
+    assert Enum.all?(default_calls, &(elem(&1, 1) == nil))
+
+    assert {:ok, [[hosted_payload]]} =
+             DB.query(db, "SELECT payload FROM harklight_send_operations WHERE opId=?1", [
+               hosted_op
+             ])
+
+    assert %{"account" => "hosted"} = JSON.decode!(hosted_payload)
+
+    assert {:ok, [[default_payload]]} =
+             DB.query(db, "SELECT payload FROM harklight_send_operations WHERE opId=?1", [
+               default_op
+             ])
+
+    refute Map.has_key?(JSON.decode!(default_payload), "account")
+
+    assert %{account: "hosted", command: "revise"} =
+             HarklightLifecycle.lookup_change(db, "hosted-item")
+
+    assert {:ok, "hosted"} = Tightbeam.HarklightAccounts.for_handle(db, @hosted_handle)
+    assert {:ok, nil} = Tightbeam.HarklightAccounts.for_handle(db, @default_handle)
+    assert {:ok, nil} = Tightbeam.HarklightAccounts.for_handle(db, @handle)
+  end
+
+  test "handoff receipts and native replies run on the conversation's account", %{
+    db: db,
+    call: call
+  } do
+    with_hosted_account!()
+    test = self()
+
+    send_on_account!(db, call, account_runner(test), %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Update",
+      message_type: "fyi",
+      account: "hosted"
+    })
+
+    agent_accounts()
+
+    assert :ok =
+             HarklightWakes.capture_feed(
+               db,
+               @hosted_handle,
+               1,
+               [feed_chat(1, "hosted-item", "chat")],
+               :live
+             )
+
+    assert {:ok, [[event]]} =
+             DB.query(db, "SELECT eventId FROM harklight_wake_entries WHERE handle=?1", [
+               @hosted_handle
+             ])
+
+    # The attachment instruction the agent runs itself carries the account.
+    assert {:ok, [[prompt]]} =
+             DB.query(
+               db,
+               "SELECT w.prompt FROM wakes w JOIN harklight_wake_deliveries d ON d.wakeId=w.wakeId WHERE d.eventId=?1",
+               [event]
+             )
+
+    assert prompt =~
+             "with env HARKLIGHT_IDENTITY_DIR='/hosted-identity' harklight-agent file-use --item-id hosted-item"
+
+    turn = native_dispatch(db, call.session_key, event, true, false)
+
+    recording = fn write ->
+      fn args, account ->
+        send(test, {:agent_account, hd(args), account})
+        native_runner(write).(args)
+      end
+    end
+
+    assert {:ok, false} =
+             HarklightReceipts.drain(db, MapSet.new([turn.seq]),
+               runner:
+                 recording.(fn ["receipt" | _] = args -> receipt_result(List.last(args)) end)
+             )
+
+    params = %{
+      handle: @hosted_handle,
+      request_id: "hosted-item",
+      in_reply_to: event,
+      body: "Details"
+    }
+
+    assert %{outcome: "committed"} =
+             HarklightAgentActions.reply(db, %{call | params: params},
+               runner:
+                 recording.(fn
+                   [
+                     "reply",
+                     "--item-id",
+                     "hosted-item",
+                     "--in-reply-to",
+                     "chat",
+                     "--body",
+                     "Details",
+                     "--op-id",
+                     op
+                   ] ->
+                     native_commit("reply", op, "hosted-item", "chat", "Details")
+                 end)
+             )
+
+    calls = agent_accounts()
+    assert "receipt" in Enum.map(calls, &elem(&1, 0))
+    assert "reply" in Enum.map(calls, &elem(&1, 0))
+    assert Enum.all?(calls, &(elem(&1, 1) == "hosted"))
+  end
+
+  test "each conversation's listener runs the Agent with its own account's settings", %{
+    db: db,
+    call: call
+  } do
+    with_hosted_account!()
+
+    send_on_account!(db, call, account_runner(self()), %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Update",
+      message_type: "fyi",
+      account: "hosted"
+    })
+
+    previous = System.get_env("HARKLIGHT_IDENTITY_DIR")
+    System.put_env("HARKLIGHT_IDENTITY_DIR", "/default-identity")
+
+    on_exit(fn ->
+      if previous,
+        do: System.put_env("HARKLIGHT_IDENTITY_DIR", previous),
+        else: System.delete_env("HARKLIGHT_IDENTITY_DIR")
+    end)
+
+    fake_harklight_agent!("""
+    printf '%s %s\\n' "$HARKLIGHT_IDENTITY_DIR" "$*" >> "$0.calls"
+    exec sleep 30
+    """)
+
+    calls = System.find_executable("harklight-agent") <> ".calls"
+    start_supervised!({HarklightWakes, db: db})
+
+    assert eventually(fn ->
+             lines = if File.exists?(calls), do: File.read!(calls), else: ""
+
+             lines =~ "/hosted-identity listen --follow --session #{@hosted_handle}" and
+               lines =~ "/default-identity listen --follow --session #{@handle}"
+           end)
+
+    refute File.read!(calls) =~ "/default-identity listen --follow --session #{@hosted_handle}"
+  end
+
+  test "a hosted conversation is marked gone on its own account", %{
+    db: db,
+    session: session
+  } do
+    with_hosted_account!()
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "UPDATE harklight_send_operations SET payload=json_set(payload,'$.account','hosted') WHERE opId=?1",
+               [@send_op]
+             )
+
+    fake_harklight_agent!("""
+    printf '%s %s\n' "$HARKLIGHT_IDENTITY_DIR" "$*" >> "$0.calls"
+    """)
+
+    calls = System.find_executable("harklight-agent") <> ".calls"
+    test_pid = self()
+
+    listener = fn manager, handle, _vendor_id ->
+      :ok = GenServer.call(manager, {:feed_ready, handle})
+      send(test_pid, :listener_running)
+      receive do: (:never -> :ok)
+    end
+
+    start_supervised!({HarklightWakes, db: db, listener: listener})
+    assert_receive :listener_running
+
+    {:ok, _} =
+      DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+        Org.personal_session_key("owner")
+      ])
+
+    assert %{state: "retired"} = Org.retire(db, session.session_key, "user:owner", 60_000)
+    :sys.get_state(HarklightWakes)
+
+    assert eventually(fn ->
+             File.read(calls) == {:ok, "/hosted-identity session end --session #{@handle}\n"}
+           end)
+  end
+
+  defp with_hosted_account! do
+    previous = Application.fetch_env(:tightbeam, :harklight_accounts)
+
+    Application.put_env(:tightbeam, :harklight_accounts, %{
+      "hosted" => %{"HARKLIGHT_IDENTITY_DIR" => "/hosted-identity"}
+    })
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :harklight_accounts, value)
+        :error -> Application.delete_env(:tightbeam, :harklight_accounts)
+      end
+    end)
+  end
+
+  # Sends with an uncertain outcome, then settles the same operation.
+  defp send_on_account!(db, call, runner, params) do
+    assert %{outcome: "outcome_unknown", op_id: op} =
+             HarklightSend.send_request(db, %{call | params: params}, runner: runner)
+
+    item = if params[:account] == "hosted", do: "hosted-item", else: "default-item"
+
+    assert %{outcome: "committed", message_id: ^item} =
+             HarklightSend.settle(db, %{call | params: %{op_id: op}}, runner: runner)
+
+    op
+  end
+
+  defp agent_accounts(acc \\ []) do
+    receive do
+      {:agent_account, command, account} -> agent_accounts([{command, account} | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
+  # Answers as the Server of the account the call was made on, and reports it.
+  defp account_runner(test) do
+    fn args, account ->
+      send(test, {:agent_account, hd(args), account})
+
+      {handle, item} =
+        if account == "hosted",
+          do: {@hosted_handle, "hosted-item"},
+          else: {@default_handle, "default-item"}
+
+      metadata = %{
+        "sender" => "sender",
+        "session" => handle,
+        "message" => %{"message_type" => "fyi", "title" => "Update"},
+        "files" => []
+      }
+
+      case args do
+        ["journal-id"] ->
+          frame(%{kind: "journal", journal_id: "journal-1"})
+
+        ["send", "--prepare", "--op-id", key | _] ->
+          frame(%{
+            kind: "prepared",
+            operation: "send",
+            op_id: key,
+            request_id: key,
+            session_handle: handle,
+            prepared: metadata
+          })
+
+        ["send", "--execute", "--op-id", key] ->
+          frame(%{kind: "outcome_unknown", op_id: key}, 7)
+
+        ["retry", "--op-id", key, "--journal-id", "journal-1"] ->
+          frame(%{
+            kind: "committed",
+            operation: "send",
+            op_id: key,
+            request_id: key,
+            item_id: item,
+            prepared: metadata,
+            response: %{
+              rev: 2,
+              message: %{item_id: item, revision: 1, session: handle, sender: "sender"}
+            }
+          })
+
+        ["message-get", "--item-id", lookup] ->
+          frame(%{message: %{item_id: lookup, session: handle, sender: "sender"}})
+
+        ["revise", "--item-id", revised | rest] ->
+          frame(%{
+            kind: "committed",
+            operation: "revise",
+            op_id: List.last(rest),
+            response: %{message: %{item_id: revised, revision: 2}}
+          })
+      end
+    end
+  end
+
   defp native_write_params(event, fields),
     do: Map.merge(%{handle: @handle, request_id: "request", in_reply_to: event}, fields)
 
