@@ -2136,6 +2136,91 @@ defmodule Tightbeam.HarklightWakesTest do
     }
   end
 
+  defp with_postclose_chat_clause(value) do
+    flag = :harklight_postclose_chat_clause
+    previous = Application.fetch_env(:tightbeam, flag)
+    Application.put_env(:tightbeam, flag, value)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
+        :error -> Application.delete_env(:tightbeam, flag)
+      end
+    end)
+  end
+
+  defp claimed_prompt(db, wake_id, prompt) do
+    {:ok, decorated} =
+      DB.transaction(db, &HarklightLifecycle.decorate_turn_in_txn(&1, wake_id, prompt))
+
+    decorated
+  end
+
+  defp entry_wake(db, entry_kind) do
+    {:ok, [[wake_id]]} =
+      DB.query(db, "SELECT wakeId FROM harklight_wake_entries WHERE entryKind=?1", [entry_kind])
+
+    wake_id
+  end
+
+  defp capture_answer_then_chat(db, closed_at) do
+    answer =
+      feed_superseded(1, "request")
+      |> put_in(["data", "terminal"], %{
+        "state" => "answered",
+        "at_ms" => closed_at,
+        "answer" => "Yes"
+      })
+
+    assert :ok = HarklightWakes.capture_feed(db, @handle, 1, [answer], :live)
+
+    assert :ok =
+             HarklightWakes.capture_feed(db, @handle, 2, [feed_chat(2, "request", "late")], :live)
+  end
+
+  test "a chat after the message closes carries the minutes left in the ten-minute window", %{
+    db: db
+  } do
+    with_postclose_chat_clause(true)
+    capture_answer_then_chat(db, System.system_time(:millisecond) - 3 * 60_000 - 30_000)
+    prompt = claimed_prompt(db, entry_wake(db, "discussion"), "base")
+
+    assert prompt =~
+             "This chat on message request was sent after the message closed. " <>
+               "You have 7 minutes left before chat on it becomes impossible. " <>
+               "To continue the conversation after that, send a new Harklight message."
+
+    # A reclaimed turn keeps its first clause rather than stacking another.
+    assert claimed_prompt(db, entry_wake(db, "discussion"), prompt) == prompt
+
+    # The answer itself is not a chat and carries no clause.
+    assert claimed_prompt(db, entry_wake(db, "terminal"), "answer") == "answer"
+  end
+
+  test "a chat received after the window reports no minutes left", %{db: db} do
+    with_postclose_chat_clause(true)
+    capture_answer_then_chat(db, System.system_time(:millisecond) - 11 * 60_000)
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") =~
+             "You have 0 minutes left before chat on it becomes impossible."
+  end
+
+  test "a chat on an open message carries no post-close clause", %{db: db} do
+    with_postclose_chat_clause(true)
+
+    assert :ok =
+             HarklightWakes.capture_feed(db, @handle, 1, [feed_chat(1, "request", "open")], :live)
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") == "base"
+  end
+
+  test "the post-close clause stays off while its flag is off", %{db: db} do
+    with_postclose_chat_clause(false)
+    capture_answer_then_chat(db, System.system_time(:millisecond) - 60_000)
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") == "base"
+  end
+
   test "retirement transfers pending and later chats through a conversation follow", %{
     db: db,
     session: session,
