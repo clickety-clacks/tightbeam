@@ -893,6 +893,44 @@ defmodule Tightbeam.Acp.AdapterTest do
     refute Enum.any?(captured_requests(capture), &(&1["method"] == "session/new"))
   end
 
+  test "a session switching to Antigravity gets its identity and handoff on the first prompt" do
+    workspace =
+      Path.join(System.tmp_dir!(), "antigravity-switch-#{System.unique_integer([:positive])}")
+
+    File.mkdir!(workspace)
+    on_exit(fn -> File.rm_rf!(workspace) end)
+
+    projection = fn sid, guidance ->
+      File.write(Path.join(workspace, "guidance-" <> sid), guidance)
+    end
+
+    {adapter, capture} =
+      start_adapter(
+        harness: :antigravity,
+        fail_mode: "strict-resume-lifecycle",
+        probe: false,
+        synthetic_workspace: workspace,
+        on_guidance: projection
+      )
+
+    # The gateway hands a switching session its served identity followed by the
+    # durable conversation handoff; nothing compares it with a stored digest.
+    guidance =
+      "served identity: " <>
+        "\n\n## Cross-harness handoff from durable session records\n\nprior turn: "
+
+    assert {:ok, sid} = Adapter.new_candidate_session(adapter, nil, workspace, [], guidance)
+    assert {:ok, %{text: ^guidance}} = Adapter.prompt(adapter, sid, "first message")
+
+    requests = captured_requests(capture)
+
+    assert [%{"meta" => %{"antigravity" => %{"systemPrompt" => %{"append" => ^guidance}}}}] =
+             Enum.filter(requests, &(&1["method"] == "session/new"))
+
+    assert [%{"sessionId" => ^sid, "prompt" => [%{"text" => "first message"}]}] =
+             Enum.filter(requests, &(&1["method"] == "session/prompt"))
+  end
+
   test "Antigravity keeps approval tied to the workspace from session/new and the current prompt" do
     root = Path.join(System.tmp_dir!(), "antigravity-cwd-#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(root) end)

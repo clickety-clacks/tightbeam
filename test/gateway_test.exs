@@ -12016,6 +12016,102 @@ defmodule Tightbeam.GatewayTest do
     end
   end
 
+  test "Antigravity move refusal preserves the source session file and skips copying it", ctx do
+    base_dir = move_test_base(ctx.db, "antigravity-rebind-refusal")
+    on_exit(fn -> File.rm_rf!(base_dir) end)
+
+    for {key, value} <- [
+          registry_routes: false,
+          antigravity_interactive: true,
+          antigravity_cli: "/provisioned/agy",
+          antigravity_native_home: "/provisioned/native"
+        ] do
+      previous = Application.fetch_env(:tightbeam, key)
+      Application.put_env(:tightbeam, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, original} -> Application.put_env(:tightbeam, key, original)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+    end
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "UPDATE sessions SET harness='antigravity',provider='antigravity' WHERE sessionKey='k1'"
+             )
+
+    source = test_workdir(base_dir, "k1")
+    destination_fixture = Path.join(base_dir, "destination-fixture")
+    File.mkdir_p!(source)
+    File.write!(Path.join(source, "memory.md"), "fixture workspace")
+    File.write!(Path.join(source, ".tightbeam-session"), "synthetic session fixture")
+
+    test_pid = self()
+
+    run = fn
+      ["rsync" | _] = argv ->
+        send(test_pid, {:move_rsync, argv})
+        File.mkdir_p!(destination_fixture)
+        File.cp!(Path.join(source, "memory.md"), Path.join(destination_fixture, "memory.md"))
+
+        unless "--exclude=/.tightbeam-session" in argv do
+          File.cp!(
+            Path.join(source, ".tightbeam-session"),
+            Path.join(destination_fixture, ".tightbeam-session")
+          )
+        end
+
+        {"", 0}
+
+      ["ssh" | _] = argv ->
+        cond do
+          "'probe'" in argv -> {~s({"version":"1.5.22"}), 0}
+          "mkdir" in argv -> {"", 0}
+          true -> flunk("Unexpected move command: #{inspect(argv)}")
+        end
+    end
+
+    stream = fn host, action, request ->
+      send(
+        test_pid,
+        {:move_verification, host, action, request.cwd,
+         File.exists?(Path.join(source, ".tightbeam-session")),
+         File.exists?(Path.join(destination_fixture, "memory.md"))}
+      )
+
+      {:error, :unverified_antigravity_target}
+    end
+
+    config =
+      gateway_config(base_dir, ctx.db, 0)
+      |> Map.put(:sh, run)
+      |> Map.put(:harness_target_overrides, %{stream: stream})
+
+    tune = Gateway.handlers(config)["tune"]
+
+    assert %{
+             code: "workdir_move_failed",
+             message: "Antigravity could not clean the moved workspace."
+           } =
+             tune.(%{
+               origin: "user:carla",
+               session_key: "k1",
+               params: %{setting: "set_host", host: "worker"}
+             })
+
+    assert_received {:move_rsync, argv}
+    assert "--exclude=/.tightbeam-session" in argv
+    assert_received {:move_verification, "worker", "discard_identity_hook", _destination, true,
+                     true}
+    assert File.read!(Path.join(destination_fixture, "memory.md")) == "fixture workspace"
+    assert Org.get(ctx.db, "k1").host == "testhost"
+    assert File.exists?(Path.join(source, ".tightbeam-session"))
+    refute File.exists?(Path.join(destination_fixture, ".tightbeam-session"))
+  end
+
   test "registered Antigravity onboarding provisions only an opted-in native begin", ctx do
     base_dir = move_test_base(ctx.db, "antigravity-onboarding")
     on_exit(fn -> File.rm_rf!(base_dir) end)
@@ -12543,6 +12639,17 @@ defmodule Tightbeam.GatewayTest do
       ctx.tmp_dir,
       "live_base_gateway_harness_switch.exs",
       "guarded-gateway-harness-switch: ok"
+    )
+  end
+
+  @tag timeout: 180_000
+  @tag cold_gateway: true, tmp_dir: true
+  test "set_harness to Antigravity serves its identity with the handoff and dispatches the next turn",
+       ctx do
+    Tightbeam.GuardRuntimeFixture.run!(
+      ctx.tmp_dir,
+      "live_base_gateway_antigravity_switch.exs",
+      "guarded-gateway-antigravity-switch: ok"
     )
   end
 

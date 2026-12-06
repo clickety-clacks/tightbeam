@@ -12372,6 +12372,19 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  defp move_session_workdir(config, %{harness: "antigravity"} = session, host)
+       when session.host != host do
+    with {:ok, destination} <- Placement.account_target(config, host) do
+      verify_copy = fn _source_path, destination_path ->
+        Tightbeam.Harness.Antigravity.discard_moved_identity_hook(destination, destination_path)
+      end
+
+      Placement.move_workdir(config, session.session_key, session.host, host, verify_copy)
+    else
+      {:error, :unknown_host} -> {:error, "Antigravity workspace placement is unavailable."}
+    end
+  end
+
   defp move_session_workdir(config, session, host),
     do: Placement.move_workdir(config, session.session_key, session.host, host)
 

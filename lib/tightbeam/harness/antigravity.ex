@@ -563,6 +563,16 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
+  @doc false
+  def discard_moved_identity_hook(target, cwd) do
+    stream = Map.get(target, :stream, &Target.stream/3)
+
+    case stream.(target.host_config.ssh, "discard_identity_hook", %{cwd: cwd}) do
+      {:ok, _} -> :ok
+      _ -> {:error, "Antigravity could not clean the moved workspace."}
+    end
+  end
+
   defp private_native_home(home) do
     gemini = Path.join(home, ".gemini")
 
