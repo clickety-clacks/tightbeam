@@ -82,6 +82,12 @@ defmodule Tightbeam.LaneTest do
     # `:lose_recovery_reply` mode the recovery that follows commits, and its
     # caller is answered with an error instead of the result. Starting in
     # phase `:recovery` loses the first recovery's reply with no claim.
+    #
+    # A transaction sent without options arrives as a three-element request.
+    # The recovery is one, so both shapes are intercepted.
+    def handle_call({:transaction_then, prepare, after_commit}, from, state),
+      do: handle_call({:transaction_then, prepare, after_commit, []}, from, state)
+
     def handle_call(
           {:transaction_then, prepare, after_commit, opts},
           _from,
@@ -90,7 +96,12 @@ defmodule Tightbeam.LaneTest do
         when phase in [:claim, :recovery] do
       proxy = self()
 
+      recovered? = fn txn ->
+        DB.Txn.q(txn, "SELECT count(*) FROM turns WHERE status='failed_unknown'") != [[0]]
+      end
+
       injected = fn txn ->
+        recovered_before? = phase == :recovery and recovered?.(txn)
         result = prepare.(txn)
 
         case phase do
@@ -102,8 +113,10 @@ defmodule Tightbeam.LaneTest do
               raise "deterministic unconfirmed claim outcome"
             end
 
+          # Only the transaction that itself ends the turn is the recovery; a
+          # later one that merely finds the turn ended keeps its reply.
           :recovery ->
-            if DB.Txn.q(txn, "SELECT count(*) FROM turns WHERE status='failed_unknown'") != [[0]],
+            if not recovered_before? and recovered?.(txn),
               do: send(proxy, {:injected, :recovery})
         end
 
