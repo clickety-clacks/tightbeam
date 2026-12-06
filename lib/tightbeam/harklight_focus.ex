@@ -267,8 +267,15 @@ defmodule Tightbeam.HarklightFocus do
 
   def handle_info(_message, state), do: {:noreply, state}
 
+  # The wrapper ends its Agent child after the stop request; wait for it so
+  # no follower outlives the watcher.
   @impl true
-  def terminate(_reason, state), do: stop_port(state)
+  def terminate(_reason, %{port: port} = state) when is_port(port) do
+    stop_port(state)
+    HarklightChild.await_stopped({:harklight_focus}, state.child_opts)
+  end
+
+  def terminate(_reason, _state), do: :ok
 
   # The one follower runs for as long as the watcher does; one that ends is
   # restarted after a delay.
