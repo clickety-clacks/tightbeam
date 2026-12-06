@@ -12077,7 +12077,7 @@ defmodule Tightbeam.GatewayTest do
     stream = fn host, action, request ->
       send(
         test_pid,
-        {:move_verification, host, action, request.source,
+        {:move_verification, host, action, request.cwd,
          File.exists?(Path.join(source, ".tightbeam-session")),
          File.exists?(Path.join(destination_fixture, "memory.md"))}
       )
@@ -12094,7 +12094,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{
              code: "workdir_move_failed",
-             message: "Antigravity could not rebind the moved workspace identity."
+             message: "Antigravity could not clean the moved workspace."
            } =
              tune.(%{
                origin: "user:carla",
@@ -12104,7 +12104,8 @@ defmodule Tightbeam.GatewayTest do
 
     assert_received {:move_rsync, argv}
     assert "--exclude=/.tightbeam-session" in argv
-    assert_received {:move_verification, "worker", "discard_moved_hook", ^source, true, true}
+    assert_received {:move_verification, "worker", "discard_identity_hook", _destination, true,
+                     true}
     assert File.read!(Path.join(destination_fixture, "memory.md")) == "fixture workspace"
     assert Org.get(ctx.db, "k1").host == "testhost"
     assert File.exists?(Path.join(source, ".tightbeam-session"))
@@ -12638,6 +12639,17 @@ defmodule Tightbeam.GatewayTest do
       ctx.tmp_dir,
       "live_base_gateway_harness_switch.exs",
       "guarded-gateway-harness-switch: ok"
+    )
+  end
+
+  @tag timeout: 180_000
+  @tag cold_gateway: true, tmp_dir: true
+  test "set_harness to Antigravity serves its identity with the handoff and dispatches the next turn",
+       ctx do
+    Tightbeam.GuardRuntimeFixture.run!(
+      ctx.tmp_dir,
+      "live_base_gateway_antigravity_switch.exs",
+      "guarded-gateway-antigravity-switch: ok"
     )
   end
 

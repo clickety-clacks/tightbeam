@@ -4,17 +4,12 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 from urllib.request import urlopen
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def private_directory(path):
@@ -145,96 +140,22 @@ def verified_settings(config, expected):
             raise ValueError("unexpected profile settings")
 
 
-def identity(request, project):
-    home = Path(request["home"])
-    profile(home)
+def discard_identity_hook(request):
     cwd = Path(request["cwd"])
     if not cwd.is_absolute():
         raise ValueError("invalid workspace")
-    agents = cwd / ".agents"
-    directory = home / "tightbeam-identity" / digest(os.fsencode(cwd))
-    wrapper = directory / "pre-invocation.py"
-    carrier = directory / "identity.txt"
-    hooks_path = agents / "hooks.json"
-    hook_bytes = request["hook"].encode()
-    wiring = {"__file__": str(wrapper), "__name__": "tightbeam_hook"}
-    exec(compile(hook_bytes, str(wrapper), "exec"), wiring)
-    definition = wiring["definition"]
-    python = "/usr/bin/python3"
-    group = wiring["GROUP"]
-
-    if project:
-        for path in (agents, directory.parent, directory):
-            path.mkdir(mode=0o700, exist_ok=True)
-            if not stat.S_ISDIR(path.lstat().st_mode):
-                raise ValueError("invalid identity directory")
-        try:
-            hooks = json.loads(regular_bytes(hooks_path))
-        except FileNotFoundError:
-            hooks = {}
-        if not isinstance(hooks, dict):
-            raise ValueError("invalid hooks")
-        if group in hooks:
-            old = hooks[group]
-            match = re.search(r"[a-f0-9]{64}$", old["PreInvocation"][0]["command"])
-            if not match or old != definition(python, str(cwd), str(carrier), match[0]):
-                raise ValueError("foreign identity hook")
-        try:
-            if regular_bytes(wrapper) != hook_bytes:
-                raise ValueError("foreign identity wrapper")
-        except FileNotFoundError:
-            with wrapper.open("xb") as stream:
-                stream.write(hook_bytes)
-        try:
-            regular_bytes(carrier)
-        except FileNotFoundError:
-            pass
-        guidance = request["guidance"].encode()
-        if not guidance.strip() or digest(guidance) != request["digest"]:
-            raise ValueError("invalid guidance")
-        replace(carrier, guidance)
-        hooks[group] = definition(python, str(cwd), str(carrier), request["digest"])
-        replace(hooks_path, json.dumps(hooks).encode())
-
-    if (regular_bytes(wrapper) != hook_bytes
-            or not stat.S_ISREG(hooks_path.lstat().st_mode)
-            or not stat.S_ISREG(carrier.lstat().st_mode)
-            or not wiring["launch_ready"](python, str(cwd), str(carrier), request["digest"])):
-        raise ValueError("identity wiring unavailable")
-
-
-def discard_moved_hook(request):
-    profile(request["home"])
-    source = Path(request["source"])
-    destination = Path(request["cwd"])
-    if not source.is_absolute() or not destination.is_absolute():
-        raise ValueError("invalid workspace")
-    agents = destination / ".agents"
-    if agents.is_symlink():
-        raise ValueError("invalid identity directory")
-    hooks_path = agents / "hooks.json"
+    hooks_path = cwd / ".agents" / "hooks.json"
     try:
         hooks = json.loads(regular_bytes(hooks_path))
     except FileNotFoundError:
         return
-    if not isinstance(hooks, dict):
-        raise ValueError("invalid hooks")
-    group = "tightbeam-identity"
-    if group not in hooks:
+    if not isinstance(hooks, dict) or "tightbeam-identity" not in hooks:
         return
-
-    source_identity = Path(request["home"]) / "tightbeam-identity" / digest(os.fsencode(source))
-    wrapper = source_identity / "pre-invocation.py"
-    carrier = source_identity / "identity.txt"
-    wiring = {"__file__": str(wrapper), "__name__": "tightbeam_hook"}
-    exec(compile(request["hook"], str(wrapper), "exec"), wiring)
-    owned = hooks[group]
-    match = re.search(r"[a-f0-9]{64}$", owned["PreInvocation"][0]["command"])
-    if not match or owned != wiring["definition"](
-            "/usr/bin/python3", str(source), str(carrier), match[0]):
-        raise ValueError("foreign identity hook")
-    del hooks[group]
-    replace(hooks_path, json.dumps(hooks).encode())
+    del hooks["tightbeam-identity"]
+    if hooks:
+        replace(hooks_path, json.dumps(hooks).encode())
+    else:
+        hooks_path.unlink()
 
 
 def main(action, request):
@@ -242,10 +163,8 @@ def main(action, request):
         provision(request)
     elif action == "login":
         login(request)
-    elif action in ("project", "check"):
-        identity(request, action == "project")
-    elif action == "discard_moved_hook":
-        discard_moved_hook(request)
+    elif action == "discard_identity_hook":
+        discard_identity_hook(request)
     elif action == "rail":
         profile(request["home"])
         result = subprocess.run(
