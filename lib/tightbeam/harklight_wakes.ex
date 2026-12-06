@@ -31,6 +31,10 @@ defmodule Tightbeam.HarklightWakes do
   # While the database owner refuses work as overloaded, listener writes that
   # are retried back off together, from the ordinary retry delay up to this.
   @overload_backoff_max 30_000
+  # A focus event can reach every listener at once. Each listener spreads its
+  # outage completion over this window, and retries an overloaded one with
+  # the same bounded backoff, instead of all writing to the owner together.
+  @outage_finish_spread 2_000
   @feed_manager_call_timeout 30_000
   @owner_restart_limit 3
   @retry_delays [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 300_000]
@@ -4873,7 +4877,15 @@ defmodule Tightbeam.HarklightWakes do
         exit(:shutdown)
 
       {:feed_steady, token} when token == feed.token ->
-        confirm_worker_feed_recovery(manager, feed)
+        feed = finish_worker_outage_attempt(manager, feed)
+        receive_lines(manager, port, handle, pending, diagnostics, feed)
+
+      {:feed_outage_due, token, ref} when token == feed.token ->
+        feed =
+          if Map.get(feed, :outage_finish) == ref,
+            do: finish_worker_outage_attempt(manager, Map.put(feed, :outage_finish, nil)),
+            else: feed
+
         receive_lines(manager, port, handle, pending, diagnostics, feed)
 
       {^port, {:data, bytes}} ->
@@ -4904,9 +4916,49 @@ defmodule Tightbeam.HarklightWakes do
     Process.send_after(self(), {:feed_steady, feed.token}, feed.feed_steady_delay)
   end
 
-  defp confirm_worker_feed_recovery(manager, feed) do
-    if finish_worker_feed_outage(manager, feed) == {:error, "capture_unavailable"},
-      do: arm_worker_feed_steady(feed)
+  # Outage completion is bookkeeping for a feed that is already delivering,
+  # so a refused write is retried and never ends the feed.
+  defp finish_worker_outage_attempt(manager, feed) do
+    case finish_worker_feed_outage(manager, feed) do
+      :ok ->
+        Map.put(feed, :outage_retry, 0)
+
+      {:error, :overloaded} ->
+        feed
+        |> Map.put(:outage_retry, min(Map.get(feed, :outage_retry, 0) + 1, 10))
+        |> schedule_worker_outage_finish()
+
+      {:error, "capture_unavailable"} ->
+        arm_worker_feed_steady(feed)
+        feed
+
+      {:error, "listener_fenced"} ->
+        # The manager closes a fenced feed.
+        feed
+    end
+  end
+
+  # Repeated focus frames share one pending attempt.
+  defp schedule_worker_outage_finish(feed) do
+    if Map.get(feed, :outage_finish) do
+      feed
+    else
+      delay =
+        case Map.get(feed, :outage_retry, 0) do
+          0 ->
+            :rand.uniform(@outage_finish_spread)
+
+          level ->
+            jitter(
+              min(@feed_read_retry_delay * Integer.pow(2, level), @overload_backoff_max),
+              true
+            )
+        end
+
+      ref = make_ref()
+      Process.send_after(self(), {:feed_outage_due, feed.token, ref}, delay)
+      Map.put(feed, :outage_finish, ref)
+    end
   end
 
   defp finish_worker_feed_outage(manager, feed) do
@@ -4935,8 +4987,13 @@ defmodule Tightbeam.HarklightWakes do
         {:error, "listener_fenced"}
 
       {:error, reason} ->
-        HarklightFailures.log_db_failure("listener feed outage completion", reason)
-        {:error, "capture_unavailable"}
+        if DB.overload_error?(reason) do
+          Logger.debug("Harklight listener feed outage completion deferred: database overloaded")
+          {:error, :overloaded}
+        else
+          HarklightFailures.log_db_failure("listener feed outage completion", reason)
+          {:error, "capture_unavailable"}
+        end
     end
   end
 
@@ -5201,13 +5258,13 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp apply_listener_frame(
-         manager,
+         _manager,
          _handle,
          %{"kind" => "focus", "data" => %{"focus" => focus}},
          %{baseline: nil} = feed
        )
        when is_map(focus) do
-    with :ok <- finish_worker_feed_outage(manager, feed), do: {:ok, feed}
+    {:ok, schedule_worker_outage_finish(feed)}
   end
 
   defp apply_listener_frame(_manager, _handle, %{"kind" => "focus"}, feed), do: {:ok, feed}
