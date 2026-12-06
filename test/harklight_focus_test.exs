@@ -270,7 +270,10 @@ defmodule Tightbeam.HarklightFocusTest do
     watcher = start_supervised!({HarklightFocus, db: ctx.db})
 
     assert eventually(fn -> length(focus_wakes(ctx.db, key)) == 1 end)
-    assert [%{class: "fyi", origin: "process:tightbeam", prompt: first}] = focus_wakes(ctx.db, key)
+
+    assert [%{class: "fyi", origin: "process:tightbeam", prompt: first}] =
+             focus_wakes(ctx.db, key)
+
     assert first =~ "Phone: in front, screen chat, item i1, entry e1."
     assert first =~ "Focus JSON: " <> @focus_a
 

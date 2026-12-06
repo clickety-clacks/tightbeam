@@ -9864,7 +9864,9 @@ mod tests {
         let help = render_help(Some(&crate::harnesses::catalog().unwrap()));
         assert!(help.contains("\n  harklight-focus\n      Show what the user is looking at"));
         assert!(help.contains("\n  harklight-focus-subscribe\n      Receive a wake each time"));
-        assert!(!help.contains("  harklight-focus\n      Described in the wire command description."));
+        assert!(
+            !help.contains("  harklight-focus\n      Described in the wire command description.")
+        );
     }
 
     #[test]

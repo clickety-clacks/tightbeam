@@ -95,7 +95,8 @@ defmodule Tightbeam.HarklightFocus do
       not is_binary(session_key) ->
         %{
           code: "harklight_focus_session_required",
-          message: "Only a session can subscribe; focus updates are delivered to the subscribing session."
+          message:
+            "Only a session can subscribe; focus updates are delivered to the subscribing session."
         }
 
       true ->
