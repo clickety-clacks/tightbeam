@@ -522,24 +522,26 @@ defmodule Tightbeam.HarklightBounces do
   end
 
   # Each Harklight account lists its own sent messages. One account's failed
-  # read does not hold back the others; it is still reported as the result.
+  # read does not hold back the others: their summary is returned with the
+  # failures listed under `failed`. Only when every read fails is it an error.
   defp read_registered(db, opts, remaining) do
     if registered_requests?(db) do
-      [nil | HarklightAccounts.names()]
-      |> Enum.map(&read_account(db, HarklightAccounts.put(opts, &1), remaining))
-      |> Enum.reduce(fn
-        {:ok, summary}, {:ok, acc} ->
-          {:ok, Map.merge(acc, summary, fn _key, left, right -> left ++ right end)}
+      results =
+        Enum.map(
+          [nil | HarklightAccounts.names()],
+          &read_account(db, HarklightAccounts.put(opts, &1), remaining)
+        )
 
-        {:ok, _summary}, error ->
-          error
+      failed = for {:error, reason} <- results, do: reason
 
-        error, {:ok, _acc} ->
-          error
+      case for({:ok, summary} <- results, do: summary) do
+        [] ->
+          {:error, hd(failed)}
 
-        _later_error, error ->
-          error
-      end)
+        summaries ->
+          summary = Enum.reduce(summaries, &Map.merge(&2, &1, fn _key, l, r -> l ++ r end))
+          {:ok, if(failed == [], do: summary, else: Map.put(summary, :failed, failed))}
+      end
     else
       {:ok, :idle}
     end
@@ -875,6 +877,9 @@ defmodule Tightbeam.HarklightBounces do
           "Harklight bounce read: woken=#{length(summary.woken)} closed=#{length(summary.closed)} " <>
             "left_alone_open=#{length(summary.left_alone_open)}"
         )
+
+        for reason <- Map.get(summary, :failed, []),
+            do: Logger.warning("Harklight bounce read failed: #{inspect(reason)}")
 
       {:error, reason} ->
         Logger.warning("Harklight bounce read failed: #{inspect(reason)}")

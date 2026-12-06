@@ -15,6 +15,7 @@ defmodule Tightbeam.HarklightAccounts do
   """
 
   alias Tightbeam.{DB, HarklightFailures}
+  alias Tightbeam.DB.Txn
 
   # The account of a conversation is the account of the sends bound to it.
   @handle_account_sql """
@@ -60,6 +61,35 @@ defmodule Tightbeam.HarklightAccounts do
         {:error, "harklight_account_unavailable"}
     end
   end
+
+  def for_handle_in_txn(%Txn{} = txn, handle) do
+    case Txn.q(txn, @handle_account_sql, [handle]) do
+      [[account]] -> account
+      [] -> nil
+    end
+  end
+
+  @doc """
+  The shell prefix that runs `harklight-agent` with an account's settings, for
+  a command an agent is told to run itself. Empty for the default connection.
+  """
+  def shell_env_prefix(account) do
+    case env(account) do
+      {:ok, [_ | _] = settings} ->
+        {unset, set} = Enum.split_with(settings, fn {_key, value} -> is_nil(value) end)
+
+        "env " <>
+          Enum.map_join(unset ++ set, " ", fn
+            {key, nil} -> "-u " <> key
+            {key, value} -> key <> "=" <> shell_quote(value)
+          end) <> " "
+
+      _ ->
+        ""
+    end
+  end
+
+  defp shell_quote(value), do: "'" <> String.replace(value, "'", ~S('\'')) <> "'"
 
   @doc "The account of the conversation a saved handoff receipt belongs to."
   def for_receipt(db, op_id) do

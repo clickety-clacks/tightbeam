@@ -12791,10 +12791,27 @@ defmodule Tightbeam.HarklightWakesTest do
                runner: runner
              )
 
+    # A change to a message with no send record, in the hosted conversation.
+    assert %{outcome: "committed"} =
+             HarklightSend.change_request(
+               db,
+               %{
+                 call
+                 | params: %{
+                     message_id: "unrecorded-item",
+                     handle: @hosted_handle,
+                     base_revision: 1,
+                     title: "Revised"
+                   }
+               },
+               "revise",
+               runner: runner
+             )
+
     hosted_calls = agent_accounts()
 
     assert Enum.map(hosted_calls, &elem(&1, 0)) |> Enum.uniq() |> Enum.sort() ==
-             ~w(journal-id retry revise send)
+             ~w(journal-id message-get retry revise send)
 
     assert Enum.all?(hosted_calls, &(elem(&1, 1) == "hosted"))
 
@@ -12854,6 +12871,17 @@ defmodule Tightbeam.HarklightWakesTest do
              DB.query(db, "SELECT eventId FROM harklight_wake_entries WHERE handle=?1", [
                @hosted_handle
              ])
+
+    # The attachment instruction the agent runs itself carries the account.
+    assert {:ok, [[prompt]]} =
+             DB.query(
+               db,
+               "SELECT w.prompt FROM wakes w JOIN harklight_wake_deliveries d ON d.wakeId=w.wakeId WHERE d.eventId=?1",
+               [event]
+             )
+
+    assert prompt =~
+             "with env HARKLIGHT_IDENTITY_DIR='/hosted-identity' harklight-agent file-use --item-id hosted-item"
 
     turn = native_dispatch(db, call.session_key, event, true, false)
 
@@ -12943,6 +12971,48 @@ defmodule Tightbeam.HarklightWakesTest do
     refute File.read!(calls) =~ "/default-identity listen --follow --session #{@hosted_handle}"
   end
 
+  test "a hosted conversation is marked gone on its own account", %{
+    db: db,
+    session: session
+  } do
+    with_hosted_account!()
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "UPDATE harklight_send_operations SET payload=json_set(payload,'$.account','hosted') WHERE opId=?1",
+               [@send_op]
+             )
+
+    fake_harklight_agent!("""
+    printf '%s %s\n' "$HARKLIGHT_IDENTITY_DIR" "$*" >> "$0.calls"
+    """)
+
+    calls = System.find_executable("harklight-agent") <> ".calls"
+    test_pid = self()
+
+    listener = fn manager, handle, _vendor_id ->
+      :ok = GenServer.call(manager, {:feed_ready, handle})
+      send(test_pid, :listener_running)
+      receive do: (:never -> :ok)
+    end
+
+    start_supervised!({HarklightWakes, db: db, listener: listener})
+    assert_receive :listener_running
+
+    {:ok, _} =
+      DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+        Org.personal_session_key("owner")
+      ])
+
+    assert %{state: "retired"} = Org.retire(db, session.session_key, "user:owner", 60_000)
+    :sys.get_state(HarklightWakes)
+
+    assert eventually(fn ->
+             File.read(calls) == {:ok, "/hosted-identity session end --session #{@handle}\n"}
+           end)
+  end
+
   defp with_hosted_account! do
     previous = Application.fetch_env(:tightbeam, :harklight_accounts)
 
@@ -13027,12 +13097,15 @@ defmodule Tightbeam.HarklightWakesTest do
             }
           })
 
-        ["revise", "--item-id", ^item | rest] ->
+        ["message-get", "--item-id", lookup] ->
+          frame(%{message: %{item_id: lookup, session: handle, sender: "sender"}})
+
+        ["revise", "--item-id", revised | rest] ->
           frame(%{
             kind: "committed",
             operation: "revise",
             op_id: List.last(rest),
-            response: %{message: %{item_id: item, revision: 2}}
+            response: %{message: %{item_id: revised, revision: 2}}
           })
       end
     end
