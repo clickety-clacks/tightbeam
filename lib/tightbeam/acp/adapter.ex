@@ -3440,8 +3440,12 @@ defmodule Tightbeam.Acp.Adapter do
                satellite_host,
                "harness-exec"
              ) do
-          nil -> {:adapter_fault, %{reason: reason, stderr: line}}
-          mismatch -> mismatch
+          nil ->
+            {:adapter_fault, %{reason: reason, stderr: line}}
+
+          {:satellite_command_version_mismatch, host, _command} = mismatch ->
+            Tightbeam.SatelliteWriterLock.mark_unsupported(host)
+            mismatch
         end
 
       {:error, errno} ->

@@ -1539,7 +1539,8 @@ defmodule Tightbeam.Placement do
 
     base =
       if Map.get(config, :provider_accounts_enabled, false) and
-           function_exported?(module, :conversation_directory, 0) do
+           function_exported?(module, :conversation_directory, 0) and
+           not (is_binary(host_config.ssh) and Tightbeam.SatelliteWriterLock.unsupported?(host)) do
         slot_home = Homes.home_path(host_config.base_dir, host, harness, slot)
 
         base

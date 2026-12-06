@@ -1481,6 +1481,39 @@ defmodule Tightbeam.PlacementTest do
     end
   end
 
+  test "a satellite whose CLI rejected the writer lock launches without it", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+
+    register_hosts(db, %{
+      "worker" => %{ssh: "worker", base_dir: "/srv/tightbeam", cli_bin: nil}
+    })
+
+    config = %{
+      base_dir: base_dir,
+      db: db,
+      cwd: "/work",
+      cli_bin: "/local/bin",
+      provider_accounts_enabled: true,
+      sh: &inventory_shell/1,
+      sh_out: &inventory_shell/1
+    }
+
+    on_exit(fn -> Tightbeam.SatelliteWriterLock.clear("worker") end)
+
+    assert Keyword.has_key?(
+             Placement.adapter_opts!(config, {:codex, "shared", "worker"}),
+             :account_writer_lock
+           )
+
+    :ok = Tightbeam.SatelliteWriterLock.mark_unsupported("worker")
+    opts = Placement.adapter_opts!(config, {:codex, "shared", "worker"})
+    refute Keyword.has_key?(opts, :account_writer_lock)
+    assert opts[:process_ssh] == "worker"
+  end
+
   test "adapter_opts preserves the pre-placement local shape", %{base_dir: base_dir, db: db} do
     parent = self()
 
