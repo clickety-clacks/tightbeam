@@ -9696,8 +9696,8 @@ mod tests {
 
     #[test]
     fn receipt_sink_failure_cause_reaches_the_human_line_only() {
-        use crate::attempt_diagnostic::test_fixtures::Attempt as AttemptFixture;
         use crate::attempt_diagnostic::ReceiptFailure;
+        use crate::attempt_diagnostic::test_fixtures::Attempt as AttemptFixture;
 
         let fixture = AttemptFixture::uncertain_write().with_receipt(
             ReceiptAvailability::Unavailable(Some(ReceiptFailure {
@@ -9714,7 +9714,9 @@ mod tests {
         );
         let (human, machine) = readings(&rendered);
         assert!(
-            human.contains("diagnosticReceipt=unavailable cause=create_dir errorKind=PermissionDenied"),
+            human.contains(
+                "diagnosticReceipt=unavailable cause=create_dir errorKind=PermissionDenied"
+            ),
             "{human}"
         );
         assert_eq!(machine["attempt"]["receipt"], "unavailable");

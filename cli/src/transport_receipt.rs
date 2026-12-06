@@ -64,8 +64,7 @@ pub(crate) fn append(base: &Path, record: &serde_json::Value) -> Result<(), Rece
 
     let dir = base.join("diagnostics");
     fs::create_dir_all(&dir).map_err(failed("create_dir"))?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-        .map_err(failed("dir_mode"))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(failed("dir_mode"))?;
 
     let lock = ReceiptLock::acquire(&dir.join("cli-transport-v1.lock"))?;
     let path = dir.join("cli-transport-v1.log");
@@ -304,7 +303,9 @@ mod tests {
             if mode == "contended" {
                 assert!(append(&base, &record()).is_err());
             } else {
-                let accepted = (0..128).filter(|_| append(&base, &record()).is_ok()).count();
+                let accepted = (0..128)
+                    .filter(|_| append(&base, &record()).is_ok())
+                    .count();
                 fs::write(base.join(format!("accepted-{mode}")), accepted.to_string()).unwrap();
             }
             return;
