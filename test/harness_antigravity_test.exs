@@ -758,4 +758,21 @@ defmodule Tightbeam.Harness.AntigravityTest do
       assert {:error, :unverified_antigravity_runtime} = Antigravity.runtime(distribution, "agy")
     end
   end
+
+  test "runtime discovery logs why an executable could not be read" do
+    path =
+      Path.join(System.tmp_dir!(), "antigravity-unreadable-#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm(path) end)
+    File.write!(path, "#!/bin/sh\nexit 0\n")
+    File.chmod!(path, 0o111)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, :unverified_antigravity_runtime} = Antigravity.runtime(:cli, path)
+      end)
+
+    assert log =~ "Antigravity runtime verification could not read the file (eacces)"
+    refute log =~ path
+  end
 end
