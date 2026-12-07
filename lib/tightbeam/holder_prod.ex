@@ -160,7 +160,8 @@ defmodule Tightbeam.HolderProd do
   end
 
   defp current_source?(txn, wake, at) do
-    with %{mode: "sending"} = settings <- HolderProdConfig.scheduler_settings(txn),
+    with true <- is_binary(wake.assignment_id),
+         %{mode: "sending"} = settings <- HolderProdConfig.scheduler_settings(txn),
          [%{holder: holder, episode: episode, wake: id, since: since, possible: true}] <-
            candidates(txn, wake.assignment_id, at, false),
          true <-
@@ -205,7 +206,7 @@ defmodule Tightbeam.HolderProd do
   # Admission history stays in the existing table, with an agent episode key.
   @candidates """
   WITH holders AS MATERIALIZED (
-    SELECT a.holderKey, s.ownerUserId, MIN(a.id) AS id,
+    SELECT a.holderKey, s.ownerUserId, s.harness, s.host, MIN(a.id) AS id,
            MAX(MAX(a.openedAt,COALESCE(c.changedAt,0))) AS openedSince
     FROM assignments a JOIN sessions s ON s.sessionKey=a.holderKey AND s.state='active'
     LEFT JOIN assignment_holder_prod_custody c ON c.assignmentId=a.id
@@ -236,10 +237,20 @@ defmodule Tightbeam.HolderProd do
               WHEN p.deliveredTurnSeq IS NOT NULL THEN p.firedAt END,
          NOT EXISTS (
            SELECT 1 FROM turns t INDEXED BY turns_pending
-           WHERE t.sessionKey=e.holderKey AND t.status IN ('queued','running') AND t.status='running'
+           WHERE t.sessionKey=e.holderKey
+             AND t.status IN ('queued','running')
+             AND (t.status='running' OR t.seq IS NOT p.deliveredTurnSeq)
          ) AND NOT EXISTS (
            SELECT 1 FROM wakes w INDEXED BY holder_prod_agent_pending_creator
            WHERE w.creatorSessionKey=e.holderKey AND w.state='pending'
+         ) AND NOT EXISTS (
+           SELECT 1 FROM harness_park_fences f
+           WHERE f.adapterKey=e.harness || ':shared@' || e.host
+         ) AND NOT EXISTS (
+           SELECT 1 FROM harness_processes hp
+           WHERE hp.adapterKey=e.harness || ':shared@' || e.host
+             AND hp.resolvedAt IS NULL
+             AND hp.state IN ('park_requested','kill_failed')
          ) AS possible
   FROM episodes e JOIN assignments a ON a.id=e.id
   LEFT JOIN assignment_holder_prod_attempts last ON last.id=(
@@ -259,13 +270,13 @@ defmodule Tightbeam.HolderProd do
     {reader_us, result} = :timer.tc(fn -> DB.read_transaction(db, &plan(&1, at)) end)
 
     case result do
-      {:ok, {%{mode: "off"}, []}} ->
+      {:ok, {%{mode: "off"}, [], []}} ->
         {:ok, {"off", 0}}
 
-      {:ok, {settings, selected}} ->
+      {:ok, {settings, stale_wake_ids, selected}} ->
         DB.transaction(db, fn txn ->
           {writer_us, {mode, count}} =
-            :timer.tc(fn -> commit(txn, at, settings, selected) end)
+            :timer.tc(fn -> commit(txn, at, settings, stale_wake_ids, selected) end)
 
           record_scan(txn, at, mode, reader_us, writer_us, length(selected), count)
           {mode, count}
@@ -296,36 +307,52 @@ defmodule Tightbeam.HolderProd do
   # remaining budget from the same transaction as the admissions.
   defp plan(txn, at) do
     settings = HolderProdConfig.scheduler_settings(txn)
-    slots = slots(txn, at, settings)
 
-    selected =
-      if slots > 0 do
-        report_only = settings.mode == "report-only"
-        pending = if report_only, do: MapSet.new(), else: pending_holders(txn)
+    if settings.mode == "off" do
+      {settings, [], []}
+    else
+      stale_wake_ids = stale_pending_wake_ids(txn, at)
+      slots = slots(txn, at, settings, length(stale_wake_ids))
 
-        txn
-        |> candidates(nil, at, report_only)
-        |> Enum.filter(fn candidate ->
-          due?(candidate, settings, at) and not MapSet.member?(pending, candidate.holder)
-        end)
-        |> Enum.sort_by(&{&1.repeat || -1, &1.since, &1.id})
-        |> Enum.uniq_by(& &1.holder)
-        |> Enum.take(slots)
-      else
-        []
-      end
+      selected =
+        if slots > 0 do
+          report_only = settings.mode == "report-only"
+          pending = if report_only, do: MapSet.new(), else: pending_holders(txn)
 
-    {settings, selected}
+          txn
+          |> candidates(nil, at, report_only)
+          |> Enum.filter(fn candidate ->
+            due?(candidate, settings, at) and not MapSet.member?(pending, candidate.holder)
+          end)
+          |> Enum.sort_by(&{&1.repeat || -1, &1.since, &1.id})
+          |> Enum.uniq_by(& &1.holder)
+          |> Enum.take(slots)
+        else
+          []
+        end
+
+      {settings, stale_wake_ids, selected}
+    end
   end
 
-  defp commit(_txn, _at, settings, []), do: {settings.mode, 0}
+  defp commit(_txn, _at, settings, [], []), do: {settings.mode, 0}
 
-  defp commit(txn, at, planned_settings, selected) do
+  defp commit(txn, at, planned_settings, stale_wake_ids, selected) do
     settings = HolderProdConfig.scheduler_settings(txn)
     report_only = settings.mode == "report-only"
 
     count =
       if settings == planned_settings do
+        Enum.each(stale_wake_ids, fn wake_id ->
+          case pending_prod_wake(txn, wake_id) do
+            nil ->
+              :ok
+
+            wake ->
+              unless current_source?(txn, wake, at), do: cancel_in_txn(txn, wake_id)
+          end
+        end)
+
         selected
         |> Enum.take(slots(txn, at, settings))
         |> Enum.count(fn %{id: id, holder: holder, episode: episode} ->
@@ -346,6 +373,50 @@ defmodule Tightbeam.HolderProd do
     # Keep the timer decision with the read pass. A concurrently committed
     # settings change independently queues another pass after commit.
     {settings.mode, count}
+  end
+
+  defp stale_pending_wake_ids(txn, at) do
+    txn
+    |> pending_prod_wakes()
+    |> Enum.reject(&current_source?(txn, &1, at))
+    |> Enum.map(& &1.wake_id)
+  end
+
+  defp pending_prod_wakes(txn) do
+    txn
+    |> Txn.q("""
+    SELECT wakeId, sessionKey, assignmentId, obligationRef, prompt, origin
+    FROM wakes INDEXED BY holder_prod_pending
+    WHERE #{@pending_prod}
+    ORDER BY wakeId
+    """)
+    |> Enum.map(&pending_prod_row/1)
+  end
+
+  defp pending_prod_wake(txn, wake_id) do
+    case Txn.q(
+           txn,
+           """
+           SELECT wakeId, sessionKey, assignmentId, obligationRef, prompt, origin
+           FROM wakes
+           WHERE wakeId=?1 AND #{@pending_prod}
+           """,
+           [wake_id]
+         ) do
+      [row] -> pending_prod_row(row)
+      [] -> nil
+    end
+  end
+
+  defp pending_prod_row([wake_id, session_key, assignment_id, obligation_ref, prompt, origin]) do
+    %{
+      wake_id: wake_id,
+      session_key: session_key,
+      assignment_id: assignment_id,
+      obligation_ref: obligation_ref,
+      prompt: prompt,
+      origin: origin
+    }
   end
 
   defp due?(candidate, settings, at) do
@@ -385,9 +456,10 @@ defmodule Tightbeam.HolderProd do
     ) != []
   end
 
-  defp slots(_txn, _at, %{mode: "off"}), do: 0
+  defp slots(txn, at, settings, freed_pending \\ 0)
+  defp slots(_txn, _at, %{mode: "off"}, _freed_pending), do: 0
 
-  defp slots(txn, at, settings) do
+  defp slots(txn, at, settings, freed_pending) do
     used =
       if settings.mode == "report-only" do
         [[n]] =
@@ -407,7 +479,7 @@ defmodule Tightbeam.HolderProd do
           SELECT COUNT(*) FROM wakes INDEXED BY holder_prod_pending WHERE #{@pending_prod}
           """)
 
-        reserved + delivered_in_hour(txn, at)
+        max(0, reserved - freed_pending) + delivered_in_hour(txn, at)
       end
 
     max(0, min(settings.cap - used, @sweep_limit))
