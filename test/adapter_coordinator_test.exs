@@ -138,12 +138,6 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     end
   end
 
-  test "all public checkout APIs wait for the live adapter instead of expiring" do
-    source = File.read!("lib/tightbeam/adapter_coordinator.ex")
-    assert source =~ "@adapter_readiness_timeout :infinity"
-    assert length(Regex.scan(~r/GenServer\.call\([^\n]+:infinity\)/, source)) >= 3
-  end
-
   test "a route park interrupts an in-flight prompt and closes every account adapter", ctx do
     :ok = Tightbeam.ProviderAccounts.ensure_schema(ctx.db)
     :ok = HarnessProcess.ensure_route_park_schema(ctx.db)

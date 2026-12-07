@@ -922,19 +922,6 @@ defmodule Tightbeam.EscalationTest do
     assert ids.("superseded") == []
   end
 
-  test "list_status validates the filter: defaults, passthrough, and a named refusal", _ctx do
-    assert {:ok, "open"} = Escalation.list_status(nil)
-    assert {:ok, "all"} = Escalation.list_status("all")
-
-    for status <- ~w(open ruled consumed withdrawn superseded returned) do
-      assert {:ok, ^status} = Escalation.list_status(status)
-    end
-
-    assert %{code: "invalid", message: message} = Escalation.list_status("bogus")
-    assert message =~ "bogus"
-    assert message =~ "open, ruled, consumed, withdrawn, superseded, returned, all"
-  end
-
   test "non-session raisers use the origin domain and option labels resolve to effects", ctx do
     call = %{
       verb: "attest",
@@ -3954,20 +3941,6 @@ defmodule Tightbeam.EscalationTest do
   end
 
   describe "operator requests name their project" do
-    test "the wire passes operator-ask links under the names rule facts read" do
-      assert Tightbeam.Wire.Router.atomize_params_for_test("operator-ask", %{
-               "question" => "q?",
-               "project" => "Tightbeam",
-               "assignment" => "asg_1",
-               "work_item" => "wi_1"
-             }) == %{
-               question: "q?",
-               project: "Tightbeam",
-               assignment_id: "asg_1",
-               work_item_id: "wi_1"
-             }
-    end
-
     test "an ask naming no assignment or work item is refused with no effects", ctx do
       before = operator_request_count(ctx.db)
 

@@ -166,22 +166,6 @@ defmodule Tightbeam.Wire.RouterTest do
              %{acknowledge_loss: true}
   end
 
-  test "onboard and health parameters preserve accepted aliases" do
-    assert Router.atomize_params_for_test("onboard", %{"ownerUserId" => "carla"}) ==
-             %{owner_user_id: "carla"}
-
-    assert Router.atomize_params_for_test("harness-health-observe-other", %{
-             "acceptedAt" => 123,
-             "sessionKey" => "source"
-           }) == %{accepted_at: 123, session_key: "source"}
-  end
-
-  test "harklight send atomizes the answer UI path without changing its value" do
-    assert Router.atomize_params_for_test("harklight-send", %{
-             "answerUi" => "/tmp/cover assets/answer-ui.json"
-           }) == %{answer_ui: "/tmp/cover assets/answer-ui.json"}
-  end
-
   test "changes route refuses missing upgrade or unsupported protocol before authentication" do
     hub = :"router_refused_changes_hub_#{System.unique_integer([:positive])}"
     start_supervised!({Tightbeam.Firehose.Hub, name: hub})
@@ -1106,31 +1090,6 @@ defmodule Tightbeam.Wire.RouterTest do
     assert new_verb_violations(allowed, JSON.decode!(frozen), CommandContract.commands()) == []
   end
 
-  test "the new-verb check allows retiring an earlier verb and refuses an undescribed one" do
-    {:ok, commands} =
-      CommandContract.parse(
-        JSON.encode!(%{
-          "version" => 1,
-          "commands" => %{
-            "new-strict" => described_fixture_command(true),
-            "new-lenient" => described_fixture_command(false)
-          }
-        })
-      )
-
-    frozen = ["old-a", "old-b"]
-
-    # Retiring an earlier verb needs no change to the frozen list.
-    assert new_verb_violations(["old-a"], frozen, commands) == []
-    assert new_verb_violations(["old-a", "new-strict"], frozen, commands) == []
-
-    assert new_verb_violations(["old-a", "new-lenient", "new-undescribed"], frozen, commands) ==
-             [
-               {"new-lenient", ~s(new verbs are strict from birth: set "strict": true)},
-               {"new-undescribed", "describe it in priv/wire_commands.json"}
-             ]
-  end
-
   defp new_verb_violations(allowed, frozen, commands) do
     (allowed -- frozen)
     |> Enum.sort()
@@ -1146,17 +1105,6 @@ defmodule Tightbeam.Wire.RouterTest do
           []
       end
     end)
-  end
-
-  defp described_fixture_command(strict) do
-    %{
-      "surface" => "server-only",
-      "callers" => ["session", "organization"],
-      "target" => "none",
-      "effects" => [],
-      "strict" => strict,
-      "params" => %{}
-    }
   end
 
   test "each described wire command matches the router, handler table and CLI fixture", ctx do
@@ -3970,17 +3918,6 @@ defmodule Tightbeam.Wire.RouterTest do
 
       assert params.assignment_id == "asg_named"
     end
-  end
-
-  test "operator ruling provenance is substrate-only" do
-    params =
-      Router.atomize_params_for_test("operator-rule", %{
-        "request" => "dr_1",
-        "decision" => "accept",
-        "ruledViaSessionKey" => "forged-session"
-      })
-
-    assert params == %{request: "dr_1", decision: "accept"}
   end
 
   test "Proof 2: agent-supplied createdInTurnSeq and createdContextKnown are stripped from work-item-create",

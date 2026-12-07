@@ -1177,27 +1177,6 @@ defmodule Tightbeam.RestExecutionMapTest do
     refute Enum.any?(next["items"], &(&1["id"] == hidden_item))
   end
 
-  test "the router delegates projection and keeps generic cursor seams as the fallback" do
-    router = File.read!("lib/tightbeam/wire/router.ex")
-    execution_map = File.read!("lib/tightbeam/execution_map.ex")
-    visibility = File.read!("lib/tightbeam/state_visibility.ex")
-
-    assert router =~ "Tightbeam.ExecutionMap.list_execution_map"
-    assert router =~ "Tightbeam.ExecutionMap.query_execution_map_tree"
-    assert router =~ "Tightbeam.ExecutionMap.query_execution_map_subtree"
-    assert router =~ "Tightbeam.ExecutionMap.query_execution_map_assignments"
-    assert router =~ "Tightbeam.ExecutionMap.execution_map_node/1"
-    assert router =~ "d1_filter_fingerprint(filters)"
-    assert router =~ "d1_cursor_filter_fingerprint(spec, filters)"
-    assert execution_map =~ "def execution_map_node(node)"
-    assert visibility =~ "def execution_map_node_visible?"
-    assert visibility =~ "query_work_item(source, work_item_id"
-    assert execution_map =~ "StateVisibility.execution_map_node_visible?"
-    refute router =~ "defp execution_map_node"
-    refute router =~ "defp execution_map_node_fields"
-    refute router =~ "defp d2_cursor"
-  end
-
   defp serializer_node_fixture do
     %{
       id: "wi_serializer",

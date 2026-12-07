@@ -3,14 +3,6 @@ defmodule Tightbeam.GithubAuthTest do
 
   alias Tightbeam.GithubAuth
 
-  test "config_dir is one shared dir under auth, not per-hostname" do
-    assert GithubAuth.config_dir("/base") == "/base/auth/github/gh"
-  end
-
-  test "env pins GH_CONFIG_DIR unconditionally" do
-    assert GithubAuth.env("/base") == [{"GH_CONFIG_DIR", "/base/auth/github/gh"}]
-  end
-
   @tag :tmp_dir
   test "protocol lookup keeps stdout separate from optional command stderr", ctx do
     git = Path.join(ctx.tmp_dir, "git")

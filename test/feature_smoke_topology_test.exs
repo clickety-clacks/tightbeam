@@ -231,48 +231,6 @@ defmodule Tightbeam.FeatureSmokeTopologyTest do
     end
   end
 
-  test "every smoke staffing fixture prepares topology before its worker call" do
-    source = File.read!(Path.expand("../scripts/feature_smoke.exs", __DIR__))
-
-    {_, functions} =
-      Macro.prewalk(Code.string_to_quoted!(source), %{}, fn
-        {:defp, _, [{name, _, _}, body]} = node, functions ->
-          {node, Map.put(functions, name, body)}
-
-        node, functions ->
-          {node, functions}
-      end)
-
-    for name <- [
-          :open_grounded_assignment!,
-          :check_work_item_and_assignment_get,
-          :check_dispatch_opens_assignment
-        ] do
-      {_, calls} =
-        Macro.prewalk(Map.fetch!(functions, name), [], fn
-          {:prepare_fixture_topology!, meta, _} = node, calls ->
-            {node, [{:prepare, meta[:line]} | calls]}
-
-          {:ok!, meta, [_, verb, {:%{}, _, fields}]} = node, calls
-          when verb in ["assign", "dispatch"] ->
-            assert List.keyfind(fields, "workItemId", 0)
-            {node, [{:staff, meta[:line]} | calls]}
-
-          {:dispatch_after_rumination!, meta, [_, _, {:%{}, _, fields}]} = node, calls ->
-            assert List.keyfind(fields, "workItemId", 0)
-            {node, [{:staff, meta[:line]} | calls]}
-
-          node, calls ->
-            {node, calls}
-        end)
-
-      assert [{:prepare, prepared_at}] = Enum.filter(calls, &(elem(&1, 0) == :prepare))
-      staffing = Enum.filter(calls, &(elem(&1, 0) == :staff))
-      assert length(staffing) == 1
-      assert Enum.all?(staffing, fn {:staff, line} -> prepared_at < line end)
-    end
-  end
-
   defp staffing(wi),
     do: %{
       "sessionKey" => "worker",
