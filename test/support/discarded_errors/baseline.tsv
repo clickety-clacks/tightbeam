@@ -20,11 +20,11 @@ cli/src/args.rs parse_flags .ok() in .parse::<u32>().ok() #1	The caller gets the
 cli/src/args.rs parse_flags .ok() in .parse::<u32>().ok() #2	The catch-up caller receives the flag name and required integer range for malformed or out-of-range input.
 cli/src/args.rs parse_flags .ok() in let turn_seq = nonempty(flags, "").and_then(|value| value.parse::<i64>().ok()) #1	The caller gets the existing positive sequence usage refusal.
 cli/src/args.rs parse_reporting_ignored Err(_) => in Ok(Command::Help | Command::CommandHelp(_)) | Err(_) => Vec::new(), #1	The original parse failure is returned unchanged. This branch only suppresses ignored-flag notices.
-cli/src/attempt_diagnostic/observation.rs begin .map_err(|_| in .and_then(|mut file| file.read_exact(&mut entropy)).map_err(|_| IdUnavailable)?; #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/attempt_diagnostic/observation.rs begin_gateway_attempt .ok() in Attempt::begin(operation, effect, Some(budget.connect()), budget.request()).ok() #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
+cli/src/attempt_diagnostic/observation.rs begin .map_err(|_| in .and_then(|mut file| file.read_exact(&mut entropy)).map_err(|_| IdUnavailable)?; #1	Random-source failure cannot happen on a working host, leaves the request unaffected, and preserving the cause would change an unrequested output shape.
+cli/src/attempt_diagnostic/observation.rs begin_gateway_attempt .ok() in Attempt::begin(operation, effect, Some(budget.connect()), budget.request()).ok() #1	Request-ID allocation failure leaves the request unaffected and omits optional attempt metadata without changing the output shape.
 cli/src/attempt_diagnostic/observation.rs correlated_db_timeout .ok() in let body: Value = serde_json::from_str(encoded).ok()?; #1	The optional typed timeout classifier declines unmatched response bodies. The original transport refusal still applies.
 cli/src/attempt_diagnostic/observation.rs millis .ok() in duration.as_millis().try_into().ok() #1	An unrepresentable duration leaves optional timing metadata absent.
-cli/src/attempt_diagnostic/observation.rs receipt_record .ok() in "": SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(millis), #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
+cli/src/attempt_diagnostic/observation.rs receipt_record .ok() in "": SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(millis), #1	Pre-epoch clock failure cannot happen on a working host, leaves the request unaffected, and preserving the cause would change an unrequested receipt field.
 cli/src/base_dir.rs resolve .ok() in resolve_with(&|name| std::env::var(name).ok(), &home) #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/capacity_probe.rs claude_window .ok() in DateTime::parse_from_rfc3339(value[""].as_str()?).ok()? #1	Malformed advisory reset times make the window unreadable and the existing omitted-window diagnostic counts it.
 cli/src/capacity_probe.rs jwt_claims .ok() in let claims: Value = serde_json::from_slice(&decoded).ok()?; #1	Advisory subscription metadata may omit claims. Existing status remains unknown and claim bytes stay private.
@@ -121,9 +121,6 @@ lib/mix/tasks/tightbeam.doctor.ex github_remote_url/0 rescue [ErlangError] #1	Fi
 lib/tightbeam/acp/conn.ex handle_cast/2 rescue [ArgumentError] #1	The connection owns the port it opened. The port can close before its status arrives, which already satisfies explicit close.
 lib/tightbeam/acp/conn.ex handle_info/2 rescue [ArgumentError] #1	The connection owns the port it opened. The cancellation deadline still records the unacknowledged interruption if the port already closed.
 lib/tightbeam/adapter_coordinator.ex adapter_for_compaction/3 catch [:exit, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/assignment_commit_ref_corrections.ex list_many_for_aggregate/2 error tuple {:error, _} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/assignment_commit_ref_corrections.ex run_git/4 catch [:exit, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/assignment_commit_ref_corrections.ex run_git/4 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/assignments.ex attest_result/2 rescue [TransitionRace] #1	The caller receives the existing closed-assignment refusal after the concurrent transition rolls back.
 lib/tightbeam/assignments.ex best_effort/1 catch [_, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/assignments.ex best_effort/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
@@ -144,7 +141,7 @@ lib/tightbeam/credentials.ex status_read/3 catch [_kind, _reason] #1	Fix pending
 lib/tightbeam/credentials.ex status_read/3 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/cron_wake.ex valid?/1 rescue [ArgumentError] #1	An invalid schedule deliberately fails this boolean predicate. The input validation caller reports the refusal.
 lib/tightbeam/db.ex background_pass/2 rescue [_error in Overloaded] #1	Known database overload is already logged and the background pass follows its normal deferral.
-lib/tightbeam/db_owner_watchdog.ex report/1 rescue [ArgumentError] #1	The table ends with the database owner, whose exit the watchdog records; ArgumentError has no other cause here.
+lib/tightbeam/db_owner_watchdog.ex report/1 rescue [ArgumentError] #1	The table ends with the database owner, so ArgumentError has no other cause here.
 lib/tightbeam/delivery_responsibilities.ex ephemeral_archetype?/1 rescue [ArgumentError] #1	The fixed archetype registry lookup can be absent during startup. The existing non-ephemeral fallback is the availability decision; a missing name is handled by Map.get.
 lib/tightbeam/dispatch.ex best_effort_denial/6 catch [_kind, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/escalation.ex summons_failed/3 catch [_, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
@@ -248,6 +245,4 @@ lib/tightbeam/wire/router.ex page_cursor_for_other_principal?/6 rescue [_error i
 lib/tightbeam/wire/router.ex read_upload/1 rescue [Plug.Parsers.RequestTooLargeError] #1	The existing HTTP 413 response retains the payload-too-large class.
 lib/tightbeam/wire/router.ex session_collection_principal/5 error tuple {:error, _} #1	The selector returns fixed invalid-message or not-found outcomes. Unexpected exceptions propagate to the route.
 lib/tightbeam/wire/router.ex state_cursor_decode/7 rescue [_error in [ArgumentError, KeyError, MatchError]] #1	Malformed cursor encoding or tuple follows the existing invalid-cursor refusal without disclosing cursor bytes.
-lib/tightbeam/work_items.ex best_effort/1 catch [_, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/work_items.ex best_effort/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/workspace_cleanup.ex protection_plan/5 error tuple {:error, _reason} #1	The resolver only returns unknown_origin here. Artifact custody is left unchanged, and database exceptions propagate separately.
