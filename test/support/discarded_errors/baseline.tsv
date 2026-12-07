@@ -37,7 +37,6 @@ cli/src/capacity_probe/native.rs send .map_err(|_| in let mut bytes = serde_json
 cli/src/ceremonies.rs a_fresh_delivery_file_is_created_private_0600 .ok() in let mode = fs::metadata(&path).ok() #1	The test compares the mode to the required private mode and fails if the metadata lookup returns no value.
 cli/src/ceremonies.rs cancellation_diagnostic .ok() in .last().and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok()); #1	Malformed optional cancellation metadata still yields a fixed warning and preserves the primary failure without exposing the envelope.
 cli/src/ceremonies.rs joined_pipe Err(_) => in Err(_) => PipeOutput { #1	The result already identifies which reader thread panicked. The arbitrary panic payload can contain onboarding data.
-cli/src/ceremonies.rs onboard_antigravity Err(_) => in Err(_) => Err("".into()), #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/ceremonies.rs stable_version_components .ok() in let first = parts.next()?.parse().ok()?; #1	The optional stable-version parser deliberately declines malformed version shapes.
 cli/src/ceremonies.rs stable_version_components .ok() in let second = parts.next()?.parse().ok()?; #1	The optional stable-version parser deliberately declines malformed version shapes.
 cli/src/ceremonies.rs stable_version_components .ok() in let third = parts.next()?.parse().ok()?; #1	The optional stable-version parser deliberately declines malformed version shapes.

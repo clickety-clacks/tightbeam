@@ -535,12 +535,22 @@ defmodule Tightbeam.Acp.Adapter do
           {:error, reason} -> raise ArgumentError, "Antigravity CLI launch refused: #{reason}"
         end
 
-      {:ok, %{binary: binary, home: home, cli_bin: cli_bin}} ->
-        with {:ok, launch} <- Antigravity.interactive_cli_launch(binary, home, cli_bin),
+      {:ok, %{binary: binary, home: home, cli_bin: cli_bin} = config} ->
+        env_opts = [
+          path: Map.get(config, :path),
+          base_dir: Map.get(config, :base_dir),
+          gh_config_dir: Map.get(config, :gh_config_dir)
+        ]
+
+        with {:ok, launch} <- Antigravity.interactive_cli_launch(binary, home, cli_bin, env_opts),
              {:ok, command} <- checked_managed_command(opts, launch[:cmd]) do
           {command, []}
         else
-          {:error, reason} -> raise ArgumentError, "Antigravity CLI launch refused: #{reason}"
+          {:error, {code, detail}} ->
+            raise ArgumentError, "Antigravity CLI launch refused: #{code}: #{detail}"
+
+          {:error, reason} ->
+            raise ArgumentError, "Antigravity CLI launch refused: #{reason}"
         end
 
       {:ok, _invalid} ->
