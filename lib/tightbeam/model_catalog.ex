@@ -458,10 +458,12 @@ defmodule Tightbeam.ModelCatalog do
   end
 
   def handle_info({:catalog_result, key, version, message}, state) do
-    if Map.get(state.versions, key, 0) == version,
-      do:
-        {:noreply, enqueue_background({:info, {:catalog_result, key, version, message}}, state)},
-      else: {:noreply, state}
+    if Map.get(state.versions, key, 0) == version do
+      {:noreply, enqueue_background({:info, {:catalog_result, key, version, message}}, state)}
+    else
+      log_superseded_refresh_failure(message)
+      {:noreply, state}
+    end
   end
 
   def handle_info(message, state) when message in [:refresh_due, :resume_terminal_recoveries],
@@ -552,9 +554,12 @@ defmodule Tightbeam.ModelCatalog do
   defp catalog_uses_provider?(module, provider), do: module.credential_provider() == provider
 
   defp background_info({:catalog_result, key, version, message}, state) do
-    if Map.get(state.versions, key, 0) == version,
-      do: background_info(message, state),
-      else: {:noreply, state}
+    if Map.get(state.versions, key, 0) == version do
+      background_info(message, state)
+    else
+      log_superseded_refresh_failure(message)
+      {:noreply, state}
+    end
   end
 
   defp background_info(:refresh_due, state), do: {:noreply, refresh_due(state)}
@@ -642,6 +647,13 @@ defmodule Tightbeam.ModelCatalog do
       _ ->
         case state.entries[key] do
           nil ->
+            unless optional_harness_absence?(harness, reason) do
+              Logger.warning(
+                "model catalog #{harness} on #{host} refresh failed with absent cache entry: " <>
+                  ErrorDiagnostic.log_summary(:error, reason)
+              )
+            end
+
             {:noreply, state}
 
           cache ->
@@ -1176,6 +1188,18 @@ defmodule Tightbeam.ModelCatalog do
         :unavailable
     end
   end
+
+  defp log_superseded_refresh_failure({:catalog_refresh, {host, harness}, {:error, reason}}) do
+    unless reason == :subscription_catalog_unavailable or
+             optional_harness_absence?(harness, reason) do
+      Logger.warning(
+        "model catalog #{harness} on #{host} superseded refresh failed: " <>
+          ErrorDiagnostic.log_summary(:error, reason)
+      )
+    end
+  end
+
+  defp log_superseded_refresh_failure(_message), do: :ok
 
   defp catalog_call_cause({{%{__exception__: true} = error, stack}, {GenServer, :call, _}})
        when is_list(stack),

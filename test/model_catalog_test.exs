@@ -3117,6 +3117,53 @@ defmodule Tightbeam.ModelCatalogTest do
     end
   end
 
+  test "superseded and absent-cache refresh failures log sanitized causes without payload leakage",
+       ctx do
+    catalog =
+      start_catalog(ctx,
+        ttl_ms: :timer.minutes(15),
+        now: fn -> 0 end,
+        credential_status: fn _provider -> :onboarded end
+      )
+
+    await_fresh(catalog, "claude")
+
+    superseded_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(
+          catalog,
+          {:catalog_result, {@host, "claude"}, 999,
+           {:catalog_refresh, {@host, "claude"}, {:error, {:timeout, "secret-superseded-token"}}}}
+        )
+
+        _ = :sys.get_state(catalog, 60_000)
+      end)
+
+    assert superseded_log =~ "model catalog claude on #{@host} superseded refresh failed:"
+    assert superseded_log =~ "timeout"
+    refute superseded_log =~ "secret-superseded-token"
+
+    absent_key = {"absent-host", "claude"}
+
+    absent_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(
+          catalog,
+          {:catalog_result, absent_key, 0,
+           {:catalog_refresh, absent_key, {:error, {:closed, "secret-absent-token"}}}}
+        )
+
+        _ = :sys.get_state(catalog, 60_000)
+        await(fn -> :sys.get_state(catalog, 60_000).background == nil end)
+      end)
+
+    assert absent_log =~
+             "model catalog claude on absent-host refresh failed with absent cache entry:"
+
+    assert absent_log =~ "closed"
+    refute absent_log =~ "secret-absent-token"
+  end
+
   defp await(_fun, 0), do: flunk("condition did not become true")
   defp unique_name(label), do: String.to_atom("#{label}_#{System.unique_integer([:positive])}")
 
