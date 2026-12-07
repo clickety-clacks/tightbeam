@@ -1923,15 +1923,21 @@ defmodule Tightbeam.Assignments do
   end
 
   defp finalize_created_assignment(call, assignment, delivery) do
-    best_effort(fn -> notify(call, :on_assignment_change, assignment.id, nil) end)
+    best_effort(:on_assignment_change, fn ->
+      notify(call, :on_assignment_change, assignment.id, nil)
+    end)
 
     if assignment.workItemId do
-      best_effort(fn ->
+      best_effort(:on_work_item_change, fn ->
         notify(call, :on_work_item_change, assignment.workItemId, "composition")
       end)
     end
 
-    if delivery, do: best_effort(fn -> notify(call, :on_dispatch_delivery, delivery, nil) end)
+    if delivery,
+      do:
+        best_effort(:on_dispatch_delivery, fn ->
+          notify(call, :on_dispatch_delivery, delivery, nil)
+        end)
 
     assignment
   end
@@ -2036,7 +2042,11 @@ defmodule Tightbeam.Assignments do
          {:ok, call} <- prepare_attest_commit_refs(db, call) do
       assignment_id = call.params[:assignment_id]
       call = Tightbeam.ArtifactEvidence.prepare(db, call)
-      from = best_effort_value(fn -> Tightbeam.WorkState.status(db, assignment_id) end)
+
+      from =
+        best_effort_value(:work_state_status, fn ->
+          Tightbeam.WorkState.status(db, assignment_id)
+        end)
 
       snapshot = Rules.effective_snapshot()
 
@@ -2079,7 +2089,10 @@ defmodule Tightbeam.Assignments do
       if not Map.has_key?(result, :code) and not Map.get(result, :replayed, false) and
            match?({:ok, _}, from) do
         {:ok, from} = from
-        best_effort(fn -> notify(call, :on_assignment_change, assignment_id, from) end)
+
+        best_effort(:on_assignment_change, fn ->
+          notify(call, :on_assignment_change, assignment_id, from)
+        end)
       end
 
       result
@@ -2101,7 +2114,11 @@ defmodule Tightbeam.Assignments do
   defp revoke_result(db, call) do
     with :ok <- principal_allowed(call.principal, "revoke-assignment") do
       assignment_id = call.params[:assignment_id]
-      from = best_effort_value(fn -> Tightbeam.WorkState.status(db, assignment_id) end)
+
+      from =
+        best_effort_value(:work_state_status, fn ->
+          Tightbeam.WorkState.status(db, assignment_id)
+        end)
 
       result =
         transaction_with_row_commits(
@@ -2123,7 +2140,10 @@ defmodule Tightbeam.Assignments do
       if not Map.has_key?(result, :code) and not Map.get(result, :revocation_replayed, false) and
            match?({:ok, _}, from) do
         {:ok, from} = from
-        best_effort(fn -> notify(call, :on_assignment_change, assignment_id, from) end)
+
+        best_effort(:on_assignment_change, fn ->
+          notify(call, :on_assignment_change, assignment_id, from)
+        end)
       end
 
       result |> Map.delete(:revocation_replayed) |> warn_non_owner_assignment(db, call)
@@ -2142,7 +2162,11 @@ defmodule Tightbeam.Assignments do
     with :ok <- principal_allowed(call.principal, "reopen-assignment"),
          :ok <- valid_reopen_reason(call.params[:reason]) do
       assignment_id = call.params[:assignment_id]
-      from = best_effort_value(fn -> Tightbeam.WorkState.status(db, assignment_id) end)
+
+      from =
+        best_effort_value(:work_state_status, fn ->
+          Tightbeam.WorkState.status(db, assignment_id)
+        end)
 
       result =
         transaction_with_row_commits(
@@ -2162,7 +2186,10 @@ defmodule Tightbeam.Assignments do
 
       if not Map.has_key?(result, :code) and match?({:ok, _}, from) do
         {:ok, prior_state} = from
-        best_effort(fn -> notify(call, :on_assignment_change, assignment_id, prior_state) end)
+
+        best_effort(:on_assignment_change, fn ->
+          notify(call, :on_assignment_change, assignment_id, prior_state)
+        end)
       end
 
       warn_non_owner_assignment(result, db, call)
@@ -2197,8 +2224,18 @@ defmodule Tightbeam.Assignments do
               case DB.query(db, "SELECT ownerUserId FROM sessions WHERE sessionKey = ?1", [
                      session
                    ]) do
-                {:ok, [[user]]} -> user
-                _ -> nil
+                {:ok, [[user]]} ->
+                  user
+
+                {:ok, _} ->
+                  nil
+
+                {:error, reason} ->
+                  Logger.warning(
+                    "Assignment non-owner warning caller lookup failed (#{error_class(reason)})"
+                  )
+
+                  nil
               end
 
             _ ->
@@ -2215,7 +2252,11 @@ defmodule Tightbeam.Assignments do
           result
         end
 
-      _ ->
+      {:ok, _} ->
+        result
+
+      {:error, reason} ->
+        Logger.warning("Assignment non-owner warning lookup failed (#{error_class(reason)})")
         result
     end
   end
@@ -4055,7 +4096,12 @@ defmodule Tightbeam.Assignments do
     try do
       Wakes.fire_matching(scheduler, fact_id)
     catch
-      :exit, _unavailable_scheduler -> :ok
+      :exit, reason ->
+        Logger.warning(
+          "Assignment attest condition fact delivery failed to notify scheduler (#{exit_class(reason)})"
+        )
+
+        :ok
     end
 
     Map.delete(result, :condition_fact_deliveries)
@@ -4484,7 +4530,12 @@ defmodule Tightbeam.Assignments do
             _ -> {:skip, :missing_or_invalid_decision_wake}
           end
         rescue
-          _ -> {:skip, :missing_or_invalid_decision_wake}
+          error ->
+            Logger.warning(
+              "Assignment cannot-proceed disposition wake context lookup failed with exception (#{inspect(error.__struct__)})"
+            )
+
+            {:skip, :missing_or_invalid_decision_wake}
         end
 
       _ ->
@@ -4956,7 +5007,9 @@ defmodule Tightbeam.Assignments do
   end
 
   defp append_substrate(txn, session_key, text) do
-    best_effort(fn -> Projection.append_substrate_in_txn(txn, session_key, text) end)
+    best_effort(:append_substrate, fn ->
+      Projection.append_substrate_in_txn(txn, session_key, text)
+    end)
   end
 
   defp insert_attest(txn, call, assignment_id, allow_closed \\ false) do
@@ -5823,25 +5876,56 @@ defmodule Tightbeam.Assignments do
     Map.get(call, key, fn _, _ -> :ok end).(first, second)
   end
 
-  defp best_effort(fun) do
+  defp best_effort(stage, fun) do
     try do
       fun.()
     rescue
-      _ -> :ok
+      error ->
+        Logger.warning(
+          "Assignment #{stage} callback failed with exception (#{inspect(error.__struct__)})"
+        )
+
+        :ok
     catch
-      _, _ -> :ok
+      kind, reason ->
+        Logger.warning(
+          "Assignment #{stage} callback failed (#{kind}: #{caught_reason_class(kind, reason)})"
+        )
+
+        :ok
     end
   end
 
-  defp best_effort_value(fun) do
+  defp best_effort_value(stage, fun) do
     try do
       {:ok, fun.()}
     rescue
-      _ -> :error
+      error ->
+        Logger.warning(
+          "Assignment #{stage} lookup failed with exception (#{inspect(error.__struct__)})"
+        )
+
+        :error
     catch
-      _, _ -> :error
+      kind, reason ->
+        Logger.warning(
+          "Assignment #{stage} lookup failed (#{kind}: #{caught_reason_class(kind, reason)})"
+        )
+
+        :error
     end
   end
+
+  defp caught_reason_class(:exit, reason), do: exit_class(reason)
+  defp caught_reason_class(_kind, reason), do: error_class(reason)
+
+  defp exit_class({reason, {GenServer, :call, _}}), do: exit_class(reason)
+  defp exit_class(reason), do: error_class(reason)
+
+  defp error_class(%{__exception__: true} = error), do: inspect(error.__struct__)
+  defp error_class(reason) when is_atom(reason), do: reason
+  defp error_class({tag, _detail}) when is_atom(tag), do: tag
+  defp error_class(_reason), do: :unclassified
 
   defp opened_assignment_commits(txn, result, call, verb, owner) do
     assignment =
