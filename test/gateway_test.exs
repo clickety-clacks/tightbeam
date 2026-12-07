@@ -18555,6 +18555,54 @@ defmodule Tightbeam.GatewayTest do
                  }
                })
              ]
+
+    looped =
+      Tightbeam.Assets.put(
+        ctx.db,
+        ctx.catalog_base,
+        owner,
+        "application/octet-stream",
+        "looped.bin",
+        <<4, 5, 6>>
+      )
+
+    looped_path = Tightbeam.Assets.file_path(ctx.catalog_base, looped.asset_id)
+    File.rm!(looped_path)
+    File.ln_s!(Path.basename(looped_path), looped_path)
+
+    looped_post =
+      rest_post(ctx, "tbc_test", %{
+        verb: "post",
+        asUser: owner,
+        sessionKey: "k1",
+        params: %{
+          clientMessageId: "c_unreadable_stored_bytes",
+          deviceId: "chat_test",
+          content: "the stored bytes cannot be inspected",
+          attachments: [attachment_ref(looped, "looped.bin")]
+        }
+      })
+
+    assert looped_post.status == 200
+
+    looped_message_id =
+      rest_post_message_id!(ctx.db, "k1", "chat_test", "c_unreadable_stored_bytes")
+
+    log =
+      capture_log(fn ->
+        looped_prompt =
+          Gateway.prepare_turn_prompt_content(
+            ctx.db,
+            %{seq: -1, message_id: looped_message_id, prompt: ""},
+            Org.get(ctx.db, "k1"),
+            gateway_config(ctx.catalog_base, ctx.db, 0)
+          )
+
+        assert looped_prompt.content =~ "stored attachment bytes could not be read"
+      end)
+
+    assert log =~ "Attachment original file stat failed (eloop)"
+    refute log =~ looped.asset_id
   end
 
   test "a failed workspace transfer replaces a favorable assessment with its persisted reason",

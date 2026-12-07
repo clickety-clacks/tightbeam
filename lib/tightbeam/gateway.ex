@@ -4048,7 +4048,9 @@ defmodule Tightbeam.Gateway do
           }
         )
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        Logger.warning("Attachment inline image stat failed (#{reason})")
+
         attachment_entry(
           message,
           label <> "unavailable: the stored attachment bytes could not be read.",
@@ -4062,6 +4064,12 @@ defmodule Tightbeam.Gateway do
         )
     end
   end
+
+  # Only the reason's class: an atom, or the tag of a tagged tuple. Never a
+  # path, host output or file content.
+  defp attachment_failure_class(reason) when is_atom(reason), do: reason
+  defp attachment_failure_class({tag, _detail}) when is_atom(tag), do: tag
+  defp attachment_failure_class(_reason), do: :unclassified
 
   defp prepare_original_file(config, session, message, label, asset, filename, asset_id, index) do
     source = Assets.file_path(config.base_dir, asset_id)
@@ -4080,7 +4088,11 @@ defmodule Tightbeam.Gateway do
               nil
             )
 
-          {:error, _reason} ->
+          {:error, reason} ->
+            Logger.warning(
+              "Attachment transfer to the agent workspace failed (#{attachment_failure_class(reason)})"
+            )
+
             attachment_entry(
               message,
               label <>
@@ -4131,7 +4143,9 @@ defmodule Tightbeam.Gateway do
           }
         )
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        Logger.warning("Attachment original file stat failed (#{reason})")
+
         attachment_entry(
           message,
           label <> "unavailable: the stored attachment bytes could not be read.",
