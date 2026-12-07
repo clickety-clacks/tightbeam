@@ -567,8 +567,18 @@ where
         .stderr(Stdio::inherit());
     match run(command) {
         Ok(status) if status.success() => Ok(()),
-        Ok(_) => Err("Antigravity sign-in did not complete. Retry on the execution host.".into()),
-        Err(_) => Err("Could not start Antigravity sign-in on the execution host.".into()),
+        Ok(status) => match status.code() {
+            Some(code) => Err(format!(
+                "Antigravity sign-in did not complete (exit {code}). Retry on the execution host."
+            )),
+            None => Err(
+                "Antigravity sign-in did not complete (terminated by signal). Retry on the execution host."
+                    .into(),
+            ),
+        },
+        Err(error) => Err(format!(
+            "Could not start Antigravity sign-in on the execution host: {error}"
+        )),
     }
 }
 
@@ -3879,6 +3889,158 @@ mod tests {
             |_| panic!("server refusal must not launch"),
         );
         assert_eq!(refusal.unwrap_err(), "Antigravity is disabled");
+
+        let spawn_err = onboard_antigravity(
+            &identity,
+            &endpoint,
+            Some("fixture-target"),
+            true,
+            |_, _, _| {
+                Ok(Some(serde_json::json!({
+                    "status": "native_login", "machine": "fixture-target",
+                    "binary": "/fixture/antigravity/agy", "home": "/fixture/antigravity/home"
+                })))
+            },
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "python3 missing",
+                ))
+            },
+        );
+        let spawn_err = spawn_err.unwrap_err();
+        assert!(spawn_err.contains("python3 missing"), "got: {spawn_err}");
+
+        let exit_err = onboard_antigravity(
+            &identity,
+            &endpoint,
+            Some("fixture-target"),
+            true,
+            |_, _, _| {
+                Ok(Some(serde_json::json!({
+                    "status": "native_login", "machine": "fixture-target",
+                    "binary": "/fixture/antigravity/agy", "home": "/fixture/antigravity/home"
+                })))
+            },
+            |_| {
+                ProcessCommand::new("/bin/sh")
+                    .args(["-c", "exit 42"])
+                    .status()
+            },
+        );
+        let exit_err = exit_err.unwrap_err();
+        assert!(exit_err.contains("exit 42"), "got: {exit_err}");
+    }
+
+    #[test]
+    fn embedded_antigravity_target_runtime_tolerates_omitted_defaults_and_reports_concrete_errors()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tb-agy-runtime-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = dir.join("home");
+        let config = home.join(".gemini").join("antigravity-cli");
+        let settings = config.join("settings.json");
+        let binary = dir.join("agy");
+        std::fs::create_dir_all(&config).unwrap();
+        for p in [&dir, &home, &home.join(".gemini"), &config] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let content = b"#!/bin/sh\nexit 0\n";
+        std::fs::write(&binary, content).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let digest_out = ProcessCommand::new("/usr/bin/python3")
+            .args([
+                "-I",
+                "-c",
+                "import hashlib, platform, sys; cpu={'aarch64':'arm64','arm64':'arm64','amd64':'x86_64'}.get(platform.machine().lower(), platform.machine().lower()); print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest()); print(f'{platform.system().lower()}_{cpu}')",
+                binary.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(digest_out.status.success());
+        let stdout = String::from_utf8(digest_out.stdout).unwrap();
+        let mut lines = stdout.lines();
+        let digest = lines.next().unwrap();
+        let host_platform = lines.next().unwrap();
+
+        let request = serde_json::json!({
+            "binary": binary.to_str().unwrap(),
+            "home": home.to_str().unwrap(),
+            "pins": {
+                digest: {"platform": host_platform, "version": "1.5.22", "args": ["acp"]}
+            },
+            "settings": {
+                "agentMode": "",
+                "allowNonWorkspaceAccess": false,
+                "enableTerminalSandbox": false,
+                "toolPermission": "strict"
+            }
+        });
+
+        let run_probe = || {
+            ProcessCommand::new("/usr/bin/python3")
+                .args([
+                    "-I",
+                    "-c",
+                    include_str!("../../priv/antigravity/target_runtime.py"),
+                    "probe",
+                    &request.to_string(),
+                ])
+                .output()
+                .unwrap()
+        };
+
+        // Omitted default-false booleans + normal extra runtime fields pass
+        std::fs::write(
+            &settings,
+            r#"{"agentMode":"","toolPermission":"strict","selectedModel":"gemini-test"}"#,
+        )
+        .unwrap();
+        let ok = run_probe();
+        assert!(
+            ok.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+
+        // Security violation reports exact key in JSON error
+        std::fs::write(
+            &settings,
+            r#"{"toolPermission":"strict","allowNonWorkspaceAccess":true}"#,
+        )
+        .unwrap();
+        let bad = run_probe();
+        assert!(!bad.status.success());
+        let payload: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap()
+                .contains("allowNonWorkspaceAccess"),
+            "payload: {payload}"
+        );
+
+        // Non-private directory reports mode in JSON error
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let perm = run_probe();
+        assert!(!perm.status.success());
+        let payload: serde_json::Value = serde_json::from_slice(&perm.stdout).unwrap();
+        assert!(
+            payload["error"].as_str().unwrap().contains("0755"),
+            "payload: {payload}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

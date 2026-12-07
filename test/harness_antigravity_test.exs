@@ -104,7 +104,8 @@ defmodule Tightbeam.Harness.AntigravityTest do
     request = Map.merge(paths, %{pins: %{binary_hash => pin}, releases: %{platform => release}})
     wrong = put_in(request, [:releases, platform, :sha512], String.duplicate("0", 128))
 
-    assert {:error, :unverified_antigravity_target} = Target.provision(nil, wrong)
+    assert {:error, {:unverified_antigravity_target, detail}} = Target.provision(nil, wrong)
+    assert detail =~ "archive checksum mismatch"
     refute File.exists?(paths.binary)
     assert {:ok, %{}} = Target.provision(nil, request)
     assert File.read!(paths.binary) == content
@@ -210,7 +211,7 @@ defmodule Tightbeam.Harness.AntigravityTest do
   end
 
   @tag :tmp_dir
-  test "the dedicated CLI profile is sandbox-off with review and preserves conflicting settings",
+  test "the dedicated CLI profile accepts omitted default-false booleans and runtime fields while refusing security violations with concrete reasons",
        %{tmp_dir: root} do
     home = Path.join(root, "home")
     gemini = Path.join(home, ".gemini")
@@ -232,30 +233,354 @@ defmodule Tightbeam.Harness.AntigravityTest do
            }
 
     assert :ok = Antigravity.prepare_cli_home(home)
-    original = ~s({"agentMode":"auto","enableTerminalSandbox":true})
-    File.write!(settings, original)
 
-    assert {:error, :antigravity_cli_settings_unverified} = Antigravity.prepare_cli_home(home)
-    assert File.read!(settings) == original
+    # agy omits default-false booleans (and empty agentMode) via Go omitempty
+    for omitted <- [
+          ~s({"agentMode":"","toolPermission":"strict"}),
+          ~s({"toolPermission":"strict"})
+        ] do
+      File.write!(settings, omitted)
+      assert :ok = Antigravity.prepare_cli_home(home)
+      assert File.read!(settings) == omitted
+    end
 
-    superset =
+    # agy also persists normal runtime fields alongside the required security settings
+    with_runtime_fields =
       %{
         "agentMode" => "",
-        "allowNonWorkspaceAccess" => false,
-        "enableTerminalSandbox" => false,
         "toolPermission" => "strict",
-        "permissions" => %{"allow" => ["command(fixture)"]}
+        "selectedModel" => "gemini-test",
+        "ui" => %{"theme" => "dark"}
       }
       |> JSON.encode!()
 
-    File.write!(settings, superset)
-    assert {:error, :antigravity_cli_settings_unverified} = Antigravity.prepare_cli_home(home)
-    assert File.read!(settings) == superset
+    File.write!(settings, with_runtime_fields)
+    assert :ok = Antigravity.prepare_cli_home(home)
+    assert File.read!(settings) == with_runtime_fields
+
+    # Genuine security violations fail with the exact offending key and preserve the file
+    for {payload, expected_key} <- [
+          {~s({"agentMode":"auto","toolPermission":"strict"}), "agentMode"},
+          {~s({"agentMode":"","toolPermission":"auto"}), "toolPermission"},
+          {~s({"agentMode":""}), "toolPermission"},
+          {~s({"agentMode":"","toolPermission":"strict","allowNonWorkspaceAccess":true}),
+           "allowNonWorkspaceAccess"},
+          {~s({"agentMode":"","toolPermission":"strict","enableTerminalSandbox":true}),
+           "enableTerminalSandbox"},
+          {~s({"agentMode":"","toolPermission":"strict","allowNonWorkspaceAccess":"false"}),
+           "allowNonWorkspaceAccess"},
+          {~s({"agentMode":"","toolPermission":"strict","enableTerminalSandbox":0}),
+           "enableTerminalSandbox"}
+        ] do
+      File.write!(settings, payload)
+
+      assert {:error, {:antigravity_cli_settings_unverified, detail}} =
+               Antigravity.prepare_cli_home(home)
+
+      assert detail =~ expected_key
+      assert File.read!(settings) == payload
+    end
+
+    # Invalid JSON and non-object JSON report their concrete failure reason
+    File.write!(settings, "{not-json")
+
+    assert {:error, {:antigravity_cli_settings_unverified, invalid_json}} =
+             Antigravity.prepare_cli_home(home)
+
+    assert invalid_json =~ "invalid JSON"
+
+    File.write!(settings, "[]")
+
+    assert {:error, {:antigravity_cli_settings_unverified, non_object}} =
+             Antigravity.prepare_cli_home(home)
+
+    assert non_object =~ "JSON object"
+
+    # Symlink settings.json is refused as a symlink
+    real_target = Path.join(root, "real-settings.json")
+    File.write!(real_target, ~s({"toolPermission":"strict"}))
+    File.rm!(settings)
+    File.ln_s!(real_target, settings)
+
+    assert {:error, {:antigravity_cli_settings_unverified, symlink_detail}} =
+             Antigravity.prepare_cli_home(home)
+
+    assert symlink_detail =~ "symlink"
+    File.rm!(settings)
+
+    # Non-private permissions report the exact path and octal mode
+    File.chmod!(config, 0o755)
+
+    assert {:error, {:antigravity_cli_settings_unverified, perm_detail}} =
+             Antigravity.prepare_cli_home(home)
+
+    assert perm_detail =~ config
+    assert perm_detail =~ "0755"
+    File.chmod!(config, 0o700)
+
+    # Non-absolute / unconfigured home reports the concrete cause
+    assert {:error, {:antigravity_cli_settings_unverified, rel_detail}} =
+             Antigravity.prepare_cli_home("relative/home")
+
+    assert rel_detail =~ "absolute"
+
+    # verify_native_home (the local native_ready profile check) surfaces concrete refusal messages
+    File.write!(settings, ~s({"agentMode":"","toolPermission":"strict","extraField":123}))
+    assert :ok = Antigravity.verify_native_home(home)
+
+    File.write!(settings, ~s({"agentMode":"","toolPermission":"auto"}))
+
+    assert {:error, %{code: "unverified_antigravity_native_home", message: msg}} =
+             Antigravity.verify_native_home(home)
+
+    assert msg =~ "toolPermission"
+    assert msg =~ ~s("auto")
+
+    File.chmod!(config, 0o755)
+
+    assert {:error, %{code: "unverified_antigravity_native_home", message: perm_msg}} =
+             Antigravity.verify_native_home(home)
+
+    assert perm_msg =~ "0755"
+    assert perm_msg =~ config
+    File.chmod!(config, 0o700)
+
+    assert {:error, %{code: "unverified_antigravity_native_home", message: missing_msg}} =
+             Antigravity.verify_native_home(Path.join(root, "missing-home"))
+
+    assert missing_msg =~ "does not exist"
+
+    assert {:error, %{code: "unverified_antigravity_native_home", message: unconfigured_msg}} =
+             Antigravity.verify_native_home(nil)
+
+    assert unconfigured_msg =~ "not configured"
+  end
+
+  @tag :tmp_dir
+  test "satellite probe and prepare_login share settings tolerance and surface concrete failure reasons",
+       %{tmp_dir: root} do
+    alias Tightbeam.Harness.Antigravity.Target
+
+    old_interactive = Application.get_env(:tightbeam, :antigravity_interactive)
+    Application.put_env(:tightbeam, :antigravity_interactive, true)
+
+    on_exit(fn ->
+      if is_nil(old_interactive),
+        do: Application.delete_env(:tightbeam, :antigravity_interactive),
+        else: Application.put_env(:tightbeam, :antigravity_interactive, old_interactive)
+    end)
+
+    paths = Antigravity.managed_paths(root)
+    home = paths.home
+    config = Path.join([home, ".gemini", "antigravity-cli"])
+    settings = Path.join(config, "settings.json")
+
+    for dir <- [Path.dirname(paths.binary), home, Path.dirname(config), config] do
+      File.mkdir_p!(dir)
+      File.chmod!(dir, 0o700)
+    end
+
+    content = "#!/bin/sh\nexit 0\n"
+    File.write!(paths.binary, content)
+    File.chmod!(paths.binary, 0o700)
+
+    {os, 0} = System.cmd("uname", ["-s"])
+    {cpu, 0} = System.cmd("uname", ["-m"])
+    cpu = String.trim(cpu)
+    cpu = if cpu == "aarch64", do: "arm64", else: cpu
+    platform = String.downcase(String.trim(os)) <> "_" <> cpu
+    digest = :crypto.hash(:sha256, content) |> Base.encode16(case: :lower)
+
+    request = %{
+      binary: paths.binary,
+      home: home,
+      pins: %{digest => %{platform: platform, version: "1.5.22", args: ["acp"]}},
+      settings: %{
+        "agentMode" => "",
+        "allowNonWorkspaceAccess" => false,
+        "enableTerminalSandbox" => false,
+        "toolPermission" => "strict"
+      }
+    }
+
+    destination = "fixture@worker"
+
+    local_exec = fn argv ->
+      [_destination, "exec" | command] = Enum.drop_while(argv, &(&1 != destination))
+      System.cmd("/bin/sh", ["-c", "exec " <> Enum.join(command, " ")])
+    end
+
+    # Omitted default-false booleans + normal runtime fields pass probe and prepare_login
+    rewritten = ~s({"agentMode":"","toolPermission":"strict","selectedModel":"gemini-test"})
+    File.write!(settings, rewritten)
+    assert {:ok, %{"version" => "1.5.22"}} = Target.run(destination, "probe", request, local_exec)
+    assert {:ok, %{}} = Target.run(destination, "prepare_login", request, local_exec)
+    assert File.read!(settings) == rewritten
+
+    # Genuine security violation surfaces exact key in error detail
+    File.write!(settings, ~s({"toolPermission":"strict","enableTerminalSandbox":true}))
+
+    assert {:error, {:unverified_antigravity_target, sandbox_detail}} =
+             Target.run(destination, "probe", request, local_exec)
+
+    assert sandbox_detail =~ "enableTerminalSandbox"
+
+    # Invalid JSON surfaces concrete reason
+    File.write!(settings, "{invalid")
+
+    assert {:error, {:unverified_antigravity_target, json_detail}} =
+             Target.run(destination, "probe", request, local_exec)
+
+    assert json_detail =~ "invalid JSON"
+
+    # Symlink settings.json surfaces symlink reason
+    real_target = Path.join(root, "linked-settings.json")
+    File.write!(real_target, ~s({"toolPermission":"strict"}))
+    File.rm!(settings)
+    File.ln_s!(real_target, settings)
+
+    assert {:error, {:unverified_antigravity_target, link_detail}} =
+             Target.run(destination, "probe", request, local_exec)
+
+    assert link_detail =~ "symlink"
+    File.rm!(settings)
+
+    # Non-private directory surfaces octal mode and path, and native_ready surfaces it in message
+    File.chmod!(config, 0o755)
+
+    assert {:error, {:unverified_antigravity_target, mode_detail}} =
+             Target.run(destination, "probe", request, local_exec)
+
+    assert mode_detail =~ config
+    assert mode_detail =~ "0755"
+
+    satellite_target = %{
+      host_config: %{base_dir: root, ssh: destination},
+      sh: fn _argv -> {JSON.encode!(%{error: mode_detail}), 1} end
+    }
+
+    assert {:error, %{code: "unverified_antigravity_target", message: satellite_msg}} =
+             Antigravity.native_ready(satellite_target)
+
+    assert satellite_msg =~ "0755"
+    assert satellite_msg =~ config
+    File.chmod!(config, 0o700)
   end
 
   test "the real interactive CLI launch is off by default" do
     assert {:error, :antigravity_interactive_disabled} =
              Antigravity.interactive_cli_launch("/fixture/agy", "/fixture/home")
+  end
+
+  test "launch_environment threads host PATH, base_dir and GH_CONFIG_DIR while keeping home isolation" do
+    argv =
+      Antigravity.satellite_command(%{
+        destination: "fixture@worker",
+        binary: "/fixture/agy",
+        home: "/fixture/antigravity/home",
+        cli_bin: "/fixture/base/bin",
+        base_dir: "/fixture/base",
+        path: "/fixture/base/bin:/fixture/tools/bin:/usr/local/bin:/usr/bin:/bin"
+      })
+
+    request =
+      argv
+      |> List.last()
+      |> String.slice(1..-2//1)
+      |> String.replace("'\\''", "'")
+      |> JSON.decode!()
+
+    env = request["environment"]
+
+    assert env["PATH"] == "/fixture/base/bin:/fixture/tools/bin:/usr/local/bin:/usr/bin:/bin"
+    assert env["TIGHTBEAM_BASE_DIR"] == "/fixture/base"
+    assert env["TIGHTBEAM_HOME"] == "/fixture/base"
+    assert env["GH_CONFIG_DIR"] == "/fixture/base/auth/github/gh"
+    assert env["HOME"] == "/fixture/antigravity/home"
+    assert env["XDG_CONFIG_HOME"] == "/fixture/antigravity/home/config"
+    assert env["XDG_CACHE_HOME"] == "/fixture/antigravity/home/cache"
+    assert env["XDG_STATE_HOME"] == "/fixture/antigravity/home/state"
+    assert env["XDG_DATA_HOME"] == "/fixture/antigravity/home/data"
+    assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+    assert env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "true"
+  end
+
+  @tag :tmp_dir
+  test "prepare_launch threads host adapter PATH, TIGHTBEAM_BASE_DIR and GH_CONFIG_DIR on satellites",
+       %{tmp_dir: local} do
+    old = Application.get_env(:tightbeam, :antigravity_interactive)
+    Application.put_env(:tightbeam, :antigravity_interactive, true)
+
+    on_exit(fn ->
+      if is_nil(old),
+        do: Application.delete_env(:tightbeam, :antigravity_interactive),
+        else: Application.put_env(:tightbeam, :antigravity_interactive, old)
+    end)
+
+    destination = "fixture@worker"
+    remote_base = "/fixture-remote/base"
+    remote_path = "/fixture-remote/bin:/fixture-remote/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+    target = %{
+      host_config: %{
+        base_dir: remote_base,
+        ssh: destination,
+        cli_bin: "/fixture-remote/bin",
+        toolchain_dirs: ["/fixture-remote/.local/bin"]
+      },
+      base_dir: local,
+      sh: fn _argv -> {~s({"version":"1.5.22"}), 0} end
+    }
+
+    opts = [
+      common_env: [
+        {"TIGHTBEAM_HOME", local},
+        {"PATH", remote_path},
+        {"GH_CONFIG_DIR", Tightbeam.GithubAuth.config_dir(local)}
+      ],
+      remote_env: [
+        "TIGHTBEAM_HOME=#{remote_base}",
+        "PATH=#{remote_path}",
+        "GH_CONFIG_DIR='#{Tightbeam.GithubAuth.config_dir(remote_base)}'"
+      ]
+    ]
+
+    assert {:ok, launch} = Antigravity.prepare_launch(target, nil, opts)
+    cli = launch[:antigravity_cli]
+    assert cli.base_dir == remote_base
+    assert cli.path == remote_path
+    assert cli.gh_config_dir == Tightbeam.GithubAuth.config_dir(remote_base)
+
+    request =
+      launch[:cmd]
+      |> List.last()
+      |> String.slice(1..-2//1)
+      |> String.replace("'\\''", "'")
+      |> JSON.decode!()
+
+    assert request["environment"]["PATH"] == remote_path
+    assert request["environment"]["TIGHTBEAM_BASE_DIR"] == remote_base
+    assert request["environment"]["TIGHTBEAM_HOME"] == remote_base
+    assert request["environment"]["GH_CONFIG_DIR"] == Tightbeam.GithubAuth.config_dir(remote_base)
+    assert request["environment"]["HOME"] == Antigravity.managed_paths(remote_base).home
+  end
+
+  test "resolve_launch_path preserves adapter PATH and ensures cli_bin is present" do
+    assert Antigravity.resolve_launch_path(
+             "/fixture/cli/bin",
+             "/fixture/cli/bin:/fixture/tools/bin:/usr/bin:/bin"
+           ) == "/fixture/cli/bin:/fixture/tools/bin:/usr/bin:/bin"
+
+    assert Antigravity.resolve_launch_path(
+             "/fixture/cli/bin",
+             "/fixture/tools/bin:/usr/bin:/bin"
+           ) == "/fixture/cli/bin:/fixture/tools/bin:/usr/bin:/bin"
+
+    assert Antigravity.resolve_launch_path("/fixture/cli/bin", "/fixture/cli/bin:") ==
+             "/fixture/cli/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+    assert Antigravity.resolve_launch_path("/fixture/cli/bin", nil) ==
+             "/fixture/cli/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   end
 
   test "agy launches read the sign-in token from file storage, not the OS keyring" do

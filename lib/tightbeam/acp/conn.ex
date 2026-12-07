@@ -818,8 +818,21 @@ defmodule Tightbeam.Acp.Conn do
       spawn(fn ->
         option_id =
           try do
-            if Tightbeam.Harness.Antigravity.Rails.allow?(call, cwd, home, cli_bin, rails[:destination]),
-              do: option_id
+            rail_env_opts = [
+              path: Map.get(rails, :path),
+              base_dir: Map.get(rails, :base_dir),
+              gh_config_dir: Map.get(rails, :gh_config_dir)
+            ]
+
+            if Tightbeam.Harness.Antigravity.Rails.allow?(
+                 call,
+                 cwd,
+                 home,
+                 cli_bin,
+                 rails[:destination],
+                 rail_env_opts
+               ),
+               do: option_id
           rescue
             error ->
               Logger.warning(
