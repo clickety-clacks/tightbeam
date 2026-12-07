@@ -1,0 +1,570 @@
+defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
+  use Tightbeam.TestCase, async: false
+
+  alias Tightbeam.{
+    Archetypes,
+    ConnRegistry,
+    DB,
+    Devices,
+    Gateway,
+    HarnessHealth,
+    HarnessProcess,
+    Identity,
+    LaneManager,
+    Ledger,
+    Model,
+    Org,
+    Projection,
+    RateLimitReset,
+    Schema,
+    Wakes
+  }
+
+  alias Tightbeam.Acp.Adapter
+  alias Tightbeam.GatewayTurnFixture.CoordinatorStub
+
+  @host "testhost"
+  @user "tester"
+  @model "gemini-test"
+  @adapter_key {:antigravity, "shared", @host}
+  @quota_chunk "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27m52s.\n"
+
+  @fake_acp ~S"""
+  const fs = require("node:fs");
+  const rl = require("node:readline").createInterface({ input: process.stdin });
+  const capturePath = process.env.CAPTURE_PATH;
+  const quotaChunk = process.env.QUOTA_CHUNK;
+  let nextSession = 1;
+
+  const send = (obj) => {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\n");
+  };
+
+  const record = (entry) => {
+    fs.appendFileSync(capturePath, JSON.stringify(entry) + "\n");
+  };
+
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.id === undefined) return;
+
+    if (msg.method === "initialize") {
+      send({
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { close: {} },
+            _meta: { antigravity: { systemPrompt: { append: true } } }
+          }
+        }
+      });
+      return;
+    }
+
+    if (msg.method === "session/new") {
+      const sid = "agy-sess-" + nextSession++;
+      send({
+        id: msg.id,
+        result: {
+          sessionId: sid,
+          configOptions: [
+            {
+              id: "model",
+              currentValue: "gemini-test",
+              options: [{ value: "gemini-test", name: "Gemini Test" }]
+            }
+          ]
+        }
+      });
+      return;
+    }
+
+    if (msg.method === "session/load") {
+      send({
+        id: msg.id,
+        result: {
+          configOptions: [
+            {
+              id: "model",
+              currentValue: "gemini-test",
+              options: [{ value: "gemini-test", name: "Gemini Test" }]
+            }
+          ]
+        }
+      });
+      return;
+    }
+
+    if (msg.method === "session/set_config_option" || msg.method === "session/close") {
+      send({ id: msg.id, result: {} });
+      return;
+    }
+
+    if (msg.method === "session/prompt") {
+      const sid = msg.params.sessionId;
+      const promptText = (msg.params.prompt || [])
+        .map((part) => part.text || "")
+        .join("\n");
+      record({ method: "session/prompt", sessionId: sid, prompt: promptText });
+
+      if (promptText.includes("TRIGGER_QUOTA_WARNING")) {
+        send({
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: quotaChunk }
+            }
+          }
+        });
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+        return;
+      }
+
+      if (promptText.includes("TRIGGER_JSONRPC_QUOTA_ERROR")) {
+        send({
+          id: msg.id,
+          error: {
+            code: -32000,
+            message: "RESOURCE_EXHAUSTED: Individual quota reached. Resets in 1h2m3s."
+          }
+        });
+        return;
+      }
+
+      if (promptText.includes("TRIGGER_PROSE_MENTION")) {
+        const prose =
+          "I checked the logs and saw:\n" +
+          quotaChunk.trim() +
+          "\nThat message comes from an upstream quota limit.";
+        send({
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: prose }
+            }
+          }
+        });
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+        return;
+      }
+
+      send({
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "delivered after reset" }
+          }
+        }
+      });
+      send({ id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    send({ id: msg.id, result: {} });
+  });
+  """
+
+  defmodule CatalogStub do
+    use GenServer
+
+    def start_link(entries), do: GenServer.start_link(__MODULE__, entries)
+    def init(entries), do: {:ok, entries}
+
+    def handle_call({:models, host, harness}, _from, entries),
+      do: {:reply, {:ok, Map.get(entries, {host, harness}, [])}, entries}
+
+    def handle_call(_msg, _from, entries), do: {:reply, :ok, entries}
+  end
+
+  setup do
+    saved_env =
+      for key <- [
+            :base_dir,
+            :autostart,
+            :local_host_name,
+            :antigravity_interactive,
+            :antigravity_cli,
+            :antigravity_native_home
+          ],
+          into: %{} do
+        {key, Application.fetch_env(:tightbeam, key)}
+      end
+
+    nonce = System.unique_integer([:positive])
+    scratch = Path.join(System.tmp_dir!(), "antigravity-quota-e2e-#{nonce}")
+    runtime = Tightbeam.GuardRuntimeFixture.prepare!(scratch, "antigravity_quota_unused.exs")
+    base = runtime.base
+
+    on_exit(fn ->
+      Enum.each(saved_env, fn
+        {key, {:ok, value}} -> Application.put_env(:tightbeam, key, value)
+        {key, :error} -> Application.delete_env(:tightbeam, key)
+      end)
+
+      File.rm_rf!(scratch)
+    end)
+
+    db_name = :"agy_quota_e2e_db_#{nonce}"
+
+    db =
+      start_supervised!(
+        {DB,
+         path: Path.join(base, "state.db"),
+         payload_root: runtime.payload,
+         name: db_name,
+         guard_inputs: []},
+        id: db_name
+      )
+
+    :ok = DB.assert_base_admitted!(db, base)
+    :initialized = Identity.init!(base)
+    :ok = Schema.ensure_all(db)
+    _ = Archetypes.load!(base)
+    Devices.add_user(db, @user, true)
+
+    bin_dir = Path.join(base, "bin")
+    File.mkdir_p!(bin_dir)
+
+    for name <- ["claude", "codex", "cursor", "pi", "fixture"] do
+      path = Path.join(bin_dir, name)
+      File.write!(path, "#!/bin/sh\necho fixture-only\n")
+      File.chmod!(path, 0o755)
+    end
+
+    fake_script = Path.join(base, "fake_antigravity_acp.js")
+    capture_path = Path.join(base, "captured_prompts.jsonl")
+    File.write!(fake_script, @fake_acp)
+
+    Application.put_env(:tightbeam, :base_dir, base)
+    Application.put_env(:tightbeam, :autostart, false)
+    Application.put_env(:tightbeam, :local_host_name, @host)
+    Application.put_env(:tightbeam, :antigravity_interactive, true)
+    Application.put_env(:tightbeam, :antigravity_cli, "/fixture/agy")
+    Application.put_env(:tightbeam, :antigravity_native_home, "/fixture/antigravity/home")
+
+    start_supervised!({ConnRegistry, name: ConnRegistry})
+    start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
+    start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
+
+    lane_sup = :"agy_quota_lane_sup_#{nonce}"
+    start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: lane_sup})
+
+    adapter =
+      start_supervised!(
+        {Adapter,
+         harness: :antigravity,
+         cmd: [System.find_executable("node"), fake_script],
+         env: [{"CAPTURE_PATH", capture_path}, {"QUOTA_CHUNK", @quota_chunk}],
+         cwd: base,
+         db: db}
+      )
+
+    start_supervised!({CoordinatorStub, adapter})
+
+    catalog =
+      start_supervised!(
+        {CatalogStub,
+         %{
+           {@host, "antigravity"} => [
+             %{
+               family: @model,
+               context: nil,
+               display_name: "Gemini Test",
+               name: "Gemini Test",
+               efforts: [],
+               max_input_tokens: 200_000,
+               capabilities: %{},
+               provider: :antigravity
+             }
+           ]
+         }}
+      )
+
+    config = %{
+      base_dir: base,
+      cwd: base,
+      db: db,
+      port: 0,
+      default_harness: :antigravity,
+      default_model: Model.new(@model),
+      max_live_sessions_per_user: 50,
+      wake_tick_ms: 1_000,
+      onboarding_lease_ms: 1_800_000,
+      model_catalog: catalog,
+      credential_status: fn _provider, _machine -> :onboarded end,
+      patch_adapter: fn _harness, _path -> :ok end
+    }
+
+    {Tightbeam.LaneManager, gateway_lane_opts} =
+      config
+      |> Gateway.children()
+      |> Enum.find(&match?({Tightbeam.LaneManager, _}, &1))
+
+    runner = Keyword.fetch!(gateway_lane_opts, :runner)
+    on_terminal = Keyword.fetch!(gateway_lane_opts, :on_terminal)
+
+    owner = self()
+
+    lane_manager =
+      start_supervised!(
+        {LaneManager,
+         db: db,
+         lane_sup: lane_sup,
+         task_sup: Tightbeam.TurnTaskSupervisor,
+         wake_scheduler: Tightbeam.WakeScheduler,
+         runner: runner,
+         on_terminal: fn session_key, seq ->
+           on_terminal.(session_key, seq)
+           send(owner, {:turn_terminal, session_key, seq})
+         end,
+         interval: 60_000,
+         name: Tightbeam.LaneManager}
+      )
+
+    for key <- ["agy-1", "agy-2"] do
+      Org.create(db, %{
+        session_key: key,
+        display_name: key,
+        owner_user_id: @user,
+        origin: "user:#{@user}",
+        archetype: "default",
+        host: @host,
+        harness: "antigravity",
+        provider: "antigravity",
+        model: Model.new(@model)
+      })
+    end
+
+    %{
+      db: db,
+      base: base,
+      capture_path: capture_path,
+      lane_manager: lane_manager
+    }
+  end
+
+  test "quota warning chunk fails the turn, fences Antigravity until reset, and normal prose mentioning quota delivers without fencing",
+       ctx do
+    # 1. Negative case: normal assistant prose discussing "Individual quota reached"
+    # delivers cleanly and must NOT raise a fence or schedule a reset wake.
+    prose_seq = enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", "TRIGGER_PROSE_MENTION")
+    assert_receive {:turn_terminal, "agy-1", ^prose_seq}, 10_000
+
+    assert {:ok, [["delivered", nil]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [prose_seq])
+
+    assert Enum.any?(
+             Projection.list_after(ctx.db, "agy-1", nil, 50),
+             &(&1.role == "assistant" and String.contains?(&1.content, "Individual quota reached"))
+           )
+
+    refute HarnessProcess.parked?(ctx.db, @adapter_key)
+    assert open_incidents(ctx.db) == []
+    assert rate_limit_reset_wakes(ctx.db) == []
+
+    # 2. Positive case: Antigravity streams only the "⚠ Individual quota reached..."
+    # warning chunk with stopReason "end_turn". The adapter must convert it to a typed
+    # rate-limit failure, open an authoritative incident, fence the adapter, and
+    # schedule RateLimitReset at observed_at + 27m52s.
+    delivered_replies_before =
+      ctx.db
+      |> Projection.list_after("agy-1", nil, 50)
+      |> Enum.count(
+        &(&1.role == "assistant" and not String.starts_with?(&1.content, "[turn failed]"))
+      )
+
+    quota_seq = enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", "TRIGGER_QUOTA_WARNING")
+    assert_receive {:turn_terminal, "agy-1", ^quota_seq}, 10_000
+
+    assert {:ok, [["failed", error]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [quota_seq])
+
+    assert is_binary(error)
+    assert error =~ "Individual quota reached"
+    assert error =~ "Resets in 27m52s."
+
+    messages_after = Projection.list_after(ctx.db, "agy-1", nil, 50)
+
+    delivered_replies_after =
+      Enum.count(
+        messages_after,
+        &(&1.role == "assistant" and not String.starts_with?(&1.content, "[turn failed]"))
+      )
+
+    assert delivered_replies_after == delivered_replies_before
+
+    assert Enum.any?(
+             messages_after,
+             &(String.starts_with?(&1.content, "[turn failed]") and
+                 String.contains?(&1.content, "Individual quota reached"))
+           )
+
+    assert [[incident_id, "antigravity", @host, "rate-limit-dead", "open"]] =
+             open_incidents(ctx.db)
+
+    assert {:ok, [["authoritative-provider", observed_at]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT evidenceKind, observedAt FROM harness_health_observations
+               WHERE incidentId=?1
+               """,
+               [incident_id]
+             )
+
+    expected_reset_at = observed_at + (27 * 60 + 52) * 1_000
+    assert HarnessProcess.parked?(ctx.db, @adapter_key)
+
+    assert [[wake_id, "pending", ^expected_reset_at]] = rate_limit_reset_wakes(ctx.db)
+
+    assert {:ok, {:deferred, :before_reset}} =
+             RateLimitReset.release(ctx.db, %{wake_id: wake_id})
+
+    assert HarnessProcess.parked?(ctx.db, @adapter_key)
+
+    # 3. Subsequent turns on Antigravity must stay queued and NOT dispatch into the
+    # fenced ACP adapter before reset.
+    prompt_count_before_hold = length(captured_prompts(ctx.capture_path))
+
+    queued_seq = enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-2", "AFTER_RESET_WORK")
+    [{lane_pid, _}] = Registry.lookup(Tightbeam.LaneRegistry, "agy-2")
+    _ = :sys.get_state(lane_pid)
+
+    assert {:ok, [["queued"]]} =
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [queued_seq])
+
+    assert length(captured_prompts(ctx.capture_path)) == prompt_count_before_hold
+
+    # 4. Once the scheduled reset deadline arrives, the wake releases the fence,
+    # the queued turn dispatches and delivers, and the open incident resolves.
+    past = System.system_time(:millisecond) - 1_000
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "UPDATE wakes SET dueAt=?1 WHERE wakeId=?2", [past, wake_id])
+
+    start_supervised!(
+      {Wakes,
+       db: ctx.db,
+       name: Tightbeam.WakeScheduler,
+       deliver: fn _ -> :retry end,
+       internal_consumers: %{"rate_limit_reset" => &RateLimitReset.release(ctx.db, &1)}}
+    )
+
+    assert_receive {:turn_terminal, "agy-2", ^queued_seq}, 10_000
+
+    refute HarnessProcess.parked?(ctx.db, @adapter_key)
+    assert [[wake_id, "fired", past]] == rate_limit_reset_wakes(ctx.db)
+
+    assert {:ok, [["delivered", nil]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [queued_seq])
+
+    assert Enum.any?(
+             Projection.list_after(ctx.db, "agy-2", nil, 50),
+             &(&1.role == "assistant" and &1.content == "delivered after reset")
+           )
+
+    assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+  end
+
+  test "direct ACP JSON-RPC quota error fences Antigravity and schedules reset from relative duration",
+       ctx do
+    seq = enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", "TRIGGER_JSONRPC_QUOTA_ERROR")
+    assert_receive {:turn_terminal, "agy-1", ^seq}, 10_000
+
+    assert {:ok, [["failed", error]]} =
+             DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [seq])
+
+    assert error =~ "RESOURCE_EXHAUSTED"
+    assert error =~ "Resets in 1h2m3s."
+
+    assert [[incident_id, "antigravity", @host, "rate-limit-dead", "open"]] =
+             open_incidents(ctx.db)
+
+    assert {:ok, [["authoritative-provider", observed_at]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT evidenceKind, observedAt FROM harness_health_observations
+               WHERE incidentId=?1
+               """,
+               [incident_id]
+             )
+
+    expected_reset_at = observed_at + (1 * 3_600 + 2 * 60 + 3) * 1_000
+    assert HarnessProcess.parked?(ctx.db, @adapter_key)
+    assert [[_wake_id, "pending", ^expected_reset_at]] = rate_limit_reset_wakes(ctx.db)
+  end
+
+  defp enqueue_and_dispatch(db, lane_manager, session_key, content) do
+    {:appended, message} =
+      Projection.append(db, %{
+        session_key: session_key,
+        role: "user",
+        sender: "user:#{@user}",
+        content: content,
+        attachments: []
+      })
+
+    {:ok, seq} =
+      Ledger.enqueue(db, %{
+        session_key: session_key,
+        message_id: message.id,
+        origin: "user:#{@user}",
+        prompt: content
+      })
+
+    :ok = LaneManager.ensure_lane(lane_manager, session_key)
+    seq
+  end
+
+  defp open_incidents(db) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT id, harness, host, failureClass, state
+        FROM harness_health_incidents
+        WHERE state='open'
+        ORDER BY openedAt ASC, id ASC
+        """
+      )
+
+    rows
+  end
+
+  defp rate_limit_reset_wakes(db) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT wakeId, state, dueAt
+        FROM wakes
+        WHERE consumer='rate_limit_reset'
+        ORDER BY createdAt ASC, wakeId ASC
+        """
+      )
+
+    rows
+  end
+
+  defp captured_prompts(path) do
+    case File.read(path) do
+      {:ok, body} ->
+        body
+        |> String.split("\n", trim: true)
+        |> Enum.map(&JSON.decode!/1)
+
+      {:error, :enoent} ->
+        []
+    end
+  end
+end

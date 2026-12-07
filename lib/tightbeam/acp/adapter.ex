@@ -1909,10 +1909,16 @@ defmodule Tightbeam.Acp.Adapter do
           stop_reason = response["stopReason"] || "unknown"
           reply = %{stop_reason: stop_reason, text: text, messages: messages}
 
-          if stop_reason == "refusal" and is_nil(state.prompts[sid][:non_refusal_output]) do
-            {:ok, Map.put(reply, :work_outcome, :did_not_perform)}
-          else
-            {:ok, reply}
+          case prompt_result_error(state.harness, reply) do
+            {:error, reason} ->
+              {:error, reason}
+
+            nil ->
+              if stop_reason == "refusal" and is_nil(state.prompts[sid][:non_refusal_output]) do
+                {:ok, Map.put(reply, :work_outcome, :did_not_perform)}
+              else
+                {:ok, reply}
+              end
           end
 
         {:error, reason} ->
@@ -1929,6 +1935,15 @@ defmodule Tightbeam.Acp.Adapter do
     }
 
     next_prompt(state, sid)
+  end
+
+  defp prompt_result_error(harness, reply) do
+    module = adapter_harness(harness)
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :prompt_result_error, 1) do
+      module.prompt_result_error(reply)
+    end
   end
 
   defp next_prompt(state, sid) do

@@ -106,6 +106,55 @@ defmodule Tightbeam.HarnessFailureEvidenceTest do
              assess(:claude, reason, :turn)
   end
 
+  test "Antigravity quota evidence is authoritative with relative reset durations" do
+    for {duration, expected_ms} <- [
+          {"27m52s", (27 * 60 + 52) * 1_000},
+          {"1h2m3s", (3_600 + 2 * 60 + 3) * 1_000},
+          {"45s", 45_000},
+          {"2h", 7_200_000},
+          {"1d2h3m", (86_400 + 2 * 3_600 + 3 * 60) * 1_000}
+        ] do
+      typed = %{
+        "code" => -32_000,
+        "message" =>
+          "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in #{duration}.",
+        "data" => %{"errorKind" => "rate_limit", "reason" => "RESOURCE_EXHAUSTED"}
+      }
+
+      expected = @at + expected_ms
+
+      assert %{
+               class: "rate-limit-dead",
+               authoritative?: true,
+               account_quota?: true,
+               scope: :account,
+               reset_at: ^expected,
+               replay_class: "rate-limit-dead"
+             } = assess(:antigravity, typed, :turn)
+    end
+
+    raw_rpc = %{
+      "code" => -32_000,
+      "message" => "RESOURCE_EXHAUSTED: Individual quota reached. Resets in 45s."
+    }
+
+    expected_rpc = @at + 45_000
+
+    assert %{
+             class: "rate-limit-dead",
+             authoritative?: true,
+             account_quota?: true,
+             scope: :account,
+             reset_at: ^expected_rpc
+           } = assess(:antigravity, raw_rpc, :turn)
+
+    assert FailureEvidence.classify_turn_failure("Individual quota reached. Resets in 27m52s.") ==
+             "rate-limit-dead"
+
+    assert FailureEvidence.scope("Individual quota reached.", "gemini-test") == :account
+    assert FailureEvidence.scope("Rate limited, resets in 27m52s.", "gemini-test") == :account
+  end
+
   defp assess(harness, reason, origin) do
     Harness.assess_failure(harness, reason, %{
       origin: origin,

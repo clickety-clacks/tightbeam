@@ -145,10 +145,13 @@ defmodule Tightbeam.Harness do
   @type provider_failure_evidence :: %{
           optional(:class) => String.t(),
           optional(:authoritative?) => boolean(),
+          optional(:account_quota?) => boolean(),
           optional(:adapter_retry?) => boolean(),
           optional(:reset_at) => integer() | nil
         }
 
+  @doc "Inspect an otherwise-ok ACP prompt reply for a harness-emitted terminal error notice."
+  @callback prompt_result_error(map()) :: {:error, term()} | nil
   @doc "Interpret the registered provider's terminal error, without changing durable state."
   @callback failure_evidence(term(), failure_context()) :: provider_failure_evidence()
   @callback reset_deadline(term(), integer()) :: integer() | nil
@@ -172,6 +175,7 @@ defmodule Tightbeam.Harness do
                       route_credential_providers: 1,
                       historical_credential_provider: 1,
                       route_credential_names: 3,
+                      prompt_result_error: 1,
                       failure_evidence: 2,
                       reset_deadline: 2,
                       conversation_directory: 0,
