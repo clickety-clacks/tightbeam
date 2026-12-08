@@ -594,8 +594,9 @@ pub(crate) fn load_optional(context: Option<CommandContext>) -> Option<HarnessCa
         Ok(catalog) => Some(catalog),
         Err(reason) => {
             // The same reason other commands print when the catalog is
-            // unavailable. Help still renders on stdout without harness entries.
-            eprintln!("tightbeam: {reason}; harness-specific help is omitted");
+            // unavailable. Help wording goes first, so a machine JSON line that
+            // follows the human line stays whole. Help still renders on stdout.
+            eprintln!("tightbeam: harness-specific help is omitted; {reason}");
             None
         }
     }
