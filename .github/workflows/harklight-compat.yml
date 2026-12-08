@@ -1,0 +1,138 @@
+name: Harklight compatibility
+
+# One cell of the Tightbeam × Harklight Agent × Harklight Server compatibility matrix.
+# Release workflows call this once per cell (Tightbeam's release candidate, the Agent's release) and
+# compute their compatibility line from the cells that passed (compat/harklight/declare.mjs). A job
+# that cannot call a workflow (the Server's single publish job) uses the action in compat/harklight
+# directly. Each input comes either from a workflow artifact in the calling run or from a public
+# release, and is checked against its SHA256SUMS. The harness in compat/harklight runs a real Server
+# with throwaway accounts, a scratch TIGHTBEAM_BASE_DIR, a real gateway and the real Agent.
+# Run it by hand with workflow_dispatch; pull requests that change the check run the current releases.
+
+on:
+  workflow_call:
+    inputs:
+      harness_ref:
+        description: Commit or tag of clickety-clacks/tightbeam whose compat/harklight harness runs the cell.
+        required: true
+        type: string
+      label:
+        description: Names this cell's result artifact (harklight-compat-<label>); unique within the calling run.
+        required: true
+        type: string
+      tightbeam_release:
+        description: Tightbeam release tag, or "latest". Ignored when tightbeam_artifact is set.
+        required: false
+        type: string
+        default: latest
+      tightbeam_artifact:
+        description: Artifact in the calling run holding the Linux package and its SHA256SUMS.
+        required: false
+        type: string
+        default: ""
+      agent_release:
+        description: Harklight Agent release tag, or "latest". Ignored when agent_artifact is set.
+        required: false
+        type: string
+        default: latest
+      agent_artifact:
+        description: Artifact in the calling run holding the x86_64 Linux Agent tarball and its SHA256SUMS.
+        required: false
+        type: string
+        default: ""
+      server_release:
+        description: Harklight Server release tag, or "latest". Ignored when server_artifact is set.
+        required: false
+        type: string
+        default: latest
+      server_artifact:
+        description: Artifact in the calling run holding the Server tarball and its SHA256SUMS.
+        required: false
+        type: string
+        default: ""
+      report_only:
+        description: Let a failing cell show red without failing the calling run.
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      tightbeam_release:
+        description: Tightbeam release tag, or "latest"
+        required: true
+        default: latest
+      agent_release:
+        description: Harklight Agent release tag, or "latest"
+        required: true
+        default: latest
+      server_release:
+        description: Harklight Server release tag, or "latest"
+        required: true
+        default: latest
+  pull_request:
+    paths:
+      - compat/harklight/**
+      - .github/workflows/harklight-compat.yml
+
+permissions:
+  contents: read
+
+jobs:
+  cell:
+    name: Tightbeam × Harklight Agent × Harklight Server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: ${{ inputs.report_only == true }}
+    concurrency:
+      # A called cell (it always has a label) is unique per calling run; a newer dispatch or pull request
+      # push supersedes an older one.
+      group: ${{ inputs.label != '' && format('harklight-compat-{0}-{1}', github.run_id, inputs.label) || format('harklight-compat-{0}', github.ref) }}
+      cancel-in-progress: true
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: clickety-clacks/tightbeam
+          ref: ${{ inputs.harness_ref || github.sha }}
+          sparse-checkout: compat/harklight
+          persist-credentials: false
+          path: harness
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: actions/download-artifact@v4
+        if: inputs.tightbeam_artifact != ''
+        with:
+          name: ${{ inputs.tightbeam_artifact }}
+          path: inputs/tightbeam
+      - uses: actions/download-artifact@v4
+        if: inputs.agent_artifact != ''
+        with:
+          name: ${{ inputs.agent_artifact }}
+          path: inputs/harklight-agent
+      - uses: actions/download-artifact@v4
+        if: inputs.server_artifact != ''
+        with:
+          name: ${{ inputs.server_artifact }}
+          path: inputs/harklight-server
+
+      - name: Run the cell
+        id: cell
+        uses: ./harness/compat/harklight
+        with:
+          label: ${{ inputs.label || 'dispatch' }}
+          tightbeam-release: ${{ inputs.tightbeam_release || 'latest' }}
+          tightbeam-dir: ${{ inputs.tightbeam_artifact != '' && format('{0}/inputs/tightbeam', github.workspace) || '' }}
+          agent-release: ${{ inputs.agent_release || 'latest' }}
+          agent-dir: ${{ inputs.agent_artifact != '' && format('{0}/inputs/harklight-agent', github.workspace) || '' }}
+          server-release: ${{ inputs.server_release || 'latest' }}
+          server-dir: ${{ inputs.server_artifact != '' && format('{0}/inputs/harklight-server', github.workspace) || '' }}
+
+      - name: Fail when any operation failed
+        if: steps.cell.outputs.passed != 'true'
+        run: |
+          echo "The failing operations are named in the annotations and the job summary." >&2
+          exit 1
