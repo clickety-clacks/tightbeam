@@ -62,7 +62,7 @@ defmodule Tightbeam.HarklightHub do
 
   # Nothing can be applied while these last, so the stream stops and tries
   # again. A row whose send has not settled is kept instead; any other refusal
-  # is the row's.
+  # or failure is the row's, and never holds up the account.
   @later ~w(capture_unavailable harklight_message_lookup_failed)
   @unsettled "harklight_send_pending"
 
@@ -90,6 +90,10 @@ defmodule Tightbeam.HarklightHub do
   catch
     :exit, _ -> :in_progress
   end
+
+  @doc "How long a stream that stopped waits before its next start; `:last` is the longest wait."
+  def retry_delay(:last), do: List.last(@retry_delays)
+  def retry_delay(attempt), do: Enum.at(@retry_delays, attempt, List.last(@retry_delays))
 
   @doc "A conversation registered a message: rows kept for it are applied."
   def registered(hub, handle), do: GenServer.cast(hub, {:registered, handle})
@@ -550,7 +554,17 @@ defmodule Tightbeam.HarklightHub do
   defp apply_rows(_state, [], _mode), do: :ok
 
   defp apply_rows(state, [row | rest], mode) do
-    with :ok <- apply_row(state, row, mode), do: apply_rows(state, rest, mode)
+    with :ok <- own_row(fn -> apply_row(state, row, mode) end),
+         do: apply_rows(state, rest, mode)
+  end
+
+  # A row that raises is that row's as well: it is logged and passed over.
+  defp own_row(apply) do
+    apply.()
+  rescue
+    error ->
+      HarklightFailures.log_local_failure("shared feed row", HarklightFailures.local_class(error))
+      :ok
   end
 
   defp apply_row(state, %{"rev" => rev} = row, mode) do
@@ -635,24 +649,26 @@ defmodule Tightbeam.HarklightHub do
 
   defp apply_kept_row(state, handle, rev, kind, row) do
     applied =
-      case followed(state, handle, row) do
-        {:ok, handle, row} ->
-          case HarklightWakes.capture_shared(state.db, handle, rev, [row], :recovered) do
-            :ok -> :ok
-            {:error, @unsettled} -> :kept
-            {:error, reason} when reason in @later -> {:error, reason}
-            {:error, reason} -> passed_over(handle, reason)
-          end
+      own_row(fn ->
+        case followed(state, handle, row) do
+          {:ok, handle, row} ->
+            case HarklightWakes.capture_shared(state.db, handle, rev, [row], :recovered) do
+              :ok -> :ok
+              {:error, @unsettled} -> :kept
+              {:error, reason} when reason in @later -> {:error, reason}
+              {:error, reason} -> passed_over(handle, reason)
+            end
 
-        {:keep, _handle, _row} ->
-          :kept
+          {:keep, _handle, _row} ->
+            :kept
 
-        :pass ->
-          :ok
+          :pass ->
+            :ok
 
-        {:error, _} = error ->
-          error
-      end
+          {:error, _} = error ->
+            error
+        end
+      end)
 
     case applied do
       :ok ->

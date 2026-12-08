@@ -4725,6 +4725,76 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   @tag shared_feed: true
+  test "with the shared feed, a row whose capture fails is passed over: another conversation's " <>
+         "Chat still arrives, and the stream does not stop or read the row again",
+       %{db: db, main: main, session: session} do
+    other = second_conversation!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    :ok = HarklightWakes.capture_feed(db, @second_handle, 8, [], :live)
+
+    # The second conversation's answer cannot be stored, every time it is tried.
+    assert :ok =
+             DB.execute(db, """
+             CREATE TRIGGER poison_row BEFORE INSERT ON harklight_wake_entries
+             WHEN NEW.messageId='request-two'
+             BEGIN SELECT RAISE(ABORT,'poison row'); END;
+             """)
+
+    rows =
+      Enum.map_join(
+        [second_answer(9), feed_chat(10, "request", "after-poison")],
+        " ",
+        &"'#{JSON.encode!(&1)}'"
+      )
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit')
+          printf '%s\n' #{rows} '{"kind":"caught_up","rev":10}' ;;
+        'listen --follow --all-sessions --after 10 --on-expired exit')
+          printf '%s\n' '{"kind":"caught_up","rev":10}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+
+        assert eventually(fn ->
+                 delivered_kinds(db, session) == [[@handle, "discussion"]]
+               end)
+
+        assert eventually(fn ->
+                 DB.query(db, "SELECT rev FROM harklight_account_feeds") == {:ok, [[10]]}
+               end)
+
+        # A gateway start continues past the row.
+        :ok = stop_supervised(HarklightWakes)
+        start_supervised!({HarklightWakes, db: db})
+
+        assert eventually(fn ->
+                 File.read!(agent <> ".calls") == """
+                 listen --follow --all-sessions --after 8 --on-expired exit
+                 listen --follow --all-sessions --after 10 --on-expired exit
+                 """
+               end)
+      end)
+
+    refute log =~ "Harklight shared feed stopped"
+    assert log =~ "shared feed row"
+    assert delivered_kinds(db, other) == []
+    assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_account_feed_kept")
+  end
+
+  @tag shared_feed: true
   test "with the shared feed, a first start with a conversation that never saved a position " <>
          "starts from the beginning, and a conversation with a position applies only what is past it",
        %{db: db, main: main, session: session} do
