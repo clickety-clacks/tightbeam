@@ -245,6 +245,8 @@ class World:
         self.trace.flush()
 
     def run(self, argv, env=None, cwd=None, input=None, timeout=240):
+        if None in argv:
+            raise NotSent(f"{os.path.basename(str(argv[0]))} {' '.join(str(a) for a in argv[1:2])} needs a message or value that an earlier step did not produce")
         p = subprocess.run(argv, env=env, cwd=cwd or self.work, input=input, capture_output=True, text=True, timeout=timeout,
                            stdin=None if input is not None else subprocess.DEVNULL)
         self.log("$", " ".join(argv)[:700], "\n rc", p.returncode, "\n out", p.stdout[:5000], "\n err", p.stderr[:2000])
@@ -611,9 +613,16 @@ def is_terminal(item):
     return lambda e: (e.get("entry") or {}).get("kind") == "terminal" and e.get("item_id") == item
 
 
+class NotSent(Exception):
+    """A step needs a message (or a value from one) that an earlier failed send did not produce."""
+
+
 def step(R, op, fn):
     try:
         return fn()
+    except NotSent as e:
+        R.w_log(traceback.format_exc())
+        R.skip(op, f"not attempted: {e}")
     except Exception as e:
         R.w_log(traceback.format_exc())
         R.check(op, False, f"harness step raised {type(e).__name__}: {e}")
@@ -880,10 +889,13 @@ def settle_never_started(g):
     ok, d, raw = g.send("--type", "request", "--title", "server down anchor", "--choices-json", CHOICES)
     h, item = d.get("handle"), d.get("messageId")
     g.w.server_stop()
-    ok, d, raw = g.send("--type", "fyi", "--title", "send while down")
-    op, first = d.get("opId"), d.get("outcome")
-    rc, d2, raw2 = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "revise while down")
-    g.w.server_start(g.w.srv_dir)
+    try:
+        ok, d, raw = g.send("--type", "fyi", "--title", "send while down")
+        op, first = d.get("opId"), d.get("outcome")
+        rc, d2, raw2 = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "revise while down")
+    finally:
+        # Later steps need the Server whatever happened here.
+        g.w.server_start(g.w.srv_dir)
     rc, d3, raw = g.tb("harklight-settle", "--op-id", op)
     g.R.check("settle", rc == 0 and d3.get("outcome") == "committed", f"send with Server down: first={first}, settle rc={rc} outcome={d3.get('outcome')}" + ("" if rc == 0 else " " + raw))
     rc, d4, raw = g.tb("harklight-settle", "--message", item)
@@ -1113,6 +1125,8 @@ def scenario_legacy(w, name, flags, op):
         for m in msgs:
             ok, d, raw = g.send("--type", "fyi", "--title", "record to become legacy")
             records.append((m, d.get("messageId"), d.get("handle")))
+        if not needs(R, [op], "the message to make legacy", *[item for _, item, _ in records]):
+            return
         g.stop()
         c = sqlite3.connect(f"{g.base}/state.db")
         tables = [t for (t,) in c.execute("select name from sqlite_master where type='table' and name like 'harklight%'")]
