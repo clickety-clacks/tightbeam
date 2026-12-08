@@ -27,7 +27,11 @@ pub(crate) fn url(vendor_url: &str) -> Result<String, String> {
 fn rewrite(value: &str, vendor_url: &str) -> Result<String, String> {
     let mut seen: Vec<&str> = Vec::new();
     let mut rewritten = None;
-    for pair in value.split(',').map(str::trim).filter(|pair| !pair.is_empty()) {
+    for pair in value
+        .split(',')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+    {
         let invalid = || {
             format!(
                 "{ENV} must be comma-separated provider=http(s)-base-url pairs with providers \
