@@ -12,6 +12,7 @@ defmodule Tightbeam.HarklightWakes do
     ErrorDiagnostic,
     HarklightAccounts,
     HarklightAgent,
+    HarklightCompatibility,
     HarklightFailures,
     HarklightFeedPosition,
     HarklightHoldReason,
@@ -2613,9 +2614,15 @@ defmodule Tightbeam.HarklightWakes do
     state = note_write_outcome(state, result, "listener failure projection")
 
     case result do
-      {:ok, [_, _, _, _] = row} -> arm_outage(state, row)
-      {:ok, :ok} -> cancel_outage_timer(state, handle)
-      _ -> state
+      {:ok, [outage_handle, episode, _, _] = row} ->
+        HarklightCompatibility.incompatibility_seen(state.db, outage_handle, episode)
+        arm_outage(state, row)
+
+      {:ok, :ok} ->
+        cancel_outage_timer(state, handle)
+
+      _ ->
+        state
     end
   end
 
@@ -4799,8 +4806,19 @@ defmodule Tightbeam.HarklightWakes do
           {:ok, output, 0} ->
             answer =
               case Regex.run(~r/(\d+\.\d+\.\d+)/, output) do
-                [_, version] -> Version.compare(version, "0.2.4") != :lt
-                nil -> false
+                [_, version] ->
+                  HarklightCompatibility.remember_agent_version(executable, identity, version)
+                  HarklightCompatibility.agent_version_seen(
+                    feed.db,
+                    feed.handle,
+                    executable,
+                    version
+                  )
+
+                  Version.compare(version, "0.2.4") != :lt
+
+                nil ->
+                  false
               end
 
             :persistent_term.put(key, {identity, answer})

@@ -220,6 +220,7 @@ edges Tightbeam.HarklightAgentActions
 edges Tightbeam.HarklightBounces
 edges Tightbeam.HarklightBriefings
 edges Tightbeam.HarklightChild
+edges Tightbeam.HarklightCompatibility
 edges Tightbeam.HarklightFailures
 edges Tightbeam.HarklightFeedCustody
 edges Tightbeam.HarklightFocus

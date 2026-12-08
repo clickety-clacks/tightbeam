@@ -13,6 +13,8 @@ defmodule Tightbeam.HarklightFailures do
   @invalid_listen_records ["invalid agent change or cursor", "invalid agent snapshot"]
   @unexpected_response "server sent an unexpected response"
   @read_failure ~r/\A([a-z-]+): server returned HTTP 500: Some\("internal_error"\) \(request ID #{@request_id}\)\z/
+  @tls_refusal ~r/invalid peer certificate|fatal alert|handshake|certificate (?:required|unknown|revoked|expired)|bad ?certificate|unknown ?ca\b|enrolled CA/i
+  @unknown_agent_argument ~r/unexpected argument|unrecognized subcommand|unknown command/i
 
   def ensure_schema(db) do
     DB.execute(db, """
@@ -264,6 +266,32 @@ defmodule Tightbeam.HarklightFailures do
     |> List.wrap()
     |> Enum.any?(&(&1 =~ ~r/server returned HTTP (401: .*unauthorized|403: .*forbidden)/))
   end
+
+  # A stopped listener whose diagnostic shows Tightbeam, the Agent and the
+  # Server disagree, rather than a transient outage. Returns what disagrees.
+  def incompatibility(diagnostic) when is_binary(diagnostic) do
+    cond do
+      diagnostic =~ "reason_code=unsupported_version" ->
+        "the Server does not support this Agent version (unsupported_version)"
+
+      diagnostic =~ "reason_code=no_pending_route" ->
+        "the Agent or the Server lacks the pending read this Tightbeam uses (no_pending_route)"
+
+      diagnostic =~ "invalid_request" ->
+        "the Server refused a request as invalid_request"
+
+      Regex.match?(@tls_refusal, diagnostic) ->
+        "the Server refused the connection's TLS certificate"
+
+      Regex.match?(@unknown_agent_argument, diagnostic) ->
+        "the Agent did not recognize a command or flag"
+
+      true ->
+        nil
+    end
+  end
+
+  def incompatibility(_diagnostic), do: nil
 
   def classify_agent_output({:pending_options_refused, status, output}) do
     status == 2 and Regex.match?(~r/unexpected argument '--(?:pending|prepare|resume)'/, output)
