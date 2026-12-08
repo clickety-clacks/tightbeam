@@ -125,12 +125,6 @@ lib/tightbeam/assignment_commit_ref_corrections.ex list_many_for_aggregate/2 err
 lib/tightbeam/assignment_commit_ref_corrections.ex run_git/4 catch [:exit, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/assignment_commit_ref_corrections.ex run_git/4 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/assignments.ex attest_result/2 rescue [TransitionRace] #1	The caller receives the existing closed-assignment refusal after the concurrent transition rolls back.
-lib/tightbeam/assignments.ex best_effort/1 catch [_, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/assignments.ex best_effort/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/assignments.ex best_effort_value/1 catch [_, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/assignments.ex best_effort_value/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/assignments.ex cannot_proceed_disposition_context_in_txn/4 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/assignments.ex complete_attest_condition_fact_deliveries/3 catch [:exit, _unavailable_scheduler] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/assignments.ex reopen_result/2 rescue [TransitionRace] #1	The caller receives the classified concurrent transition refusal with a retry instruction.
 lib/tightbeam/assignments.ex revoke_result/2 rescue [TransitionRace] #1	The caller receives the existing closed-assignment refusal after the concurrent transition rolls back.
 lib/tightbeam/credentials.ex capture_sessions/2 catch [_, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.

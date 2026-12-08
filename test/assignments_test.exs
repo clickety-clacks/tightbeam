@@ -9734,6 +9734,88 @@ defmodule Tightbeam.AssignmentsTest do
     assert snapshot.() == before_settled_reads
   end
 
+  test "best-effort callbacks log stage and failure class without assignment or payload data",
+       ctx do
+    raise_call =
+      assign_call({:user, "carla"}, "callback raise")
+      |> Map.put(:on_assignment_change, fn _id, _from ->
+        raise RuntimeError, "secret-assign-payload"
+      end)
+
+    raise_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assignment = handle(ctx, "assign", raise_call)
+        send(self(), {:assigned, assignment.id})
+      end)
+
+    assert_receive {:assigned, raised_id}
+
+    assert raise_log =~
+             "Assignment on_assignment_change callback failed with exception (RuntimeError)"
+
+    refute raise_log =~ "secret-assign-payload"
+    refute raise_log =~ raised_id
+
+    exit_call =
+      assign_call({:user, "carla"}, "callback exit")
+      |> Map.put(:on_assignment_change, fn _id, _from ->
+        exit({:timeout, {GenServer, :call, [:secret_cb]}})
+      end)
+
+    exit_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assignment = handle(ctx, "assign", exit_call)
+        send(self(), {:assigned_exit, assignment.id})
+      end)
+
+    assert_receive {:assigned_exit, exited_id}
+    assert exit_log =~ "Assignment on_assignment_change callback failed (exit: timeout)"
+    refute exit_log =~ "secret_cb"
+    refute exit_log =~ exited_id
+
+    throw_call =
+      assign_call({:user, "carla"}, "callback throw")
+      |> Map.put(:on_assignment_change, fn _id, _from ->
+        throw({:bad_cb, "secret-throw"})
+      end)
+
+    throw_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assignment = handle(ctx, "assign", throw_call)
+        send(self(), {:assigned_throw, assignment.id})
+      end)
+
+    assert_receive {:assigned_throw, thrown_id}
+    assert throw_log =~ "Assignment on_assignment_change callback failed (throw: bad_cb)"
+    refute throw_log =~ "secret-throw"
+    refute throw_log =~ thrown_id
+  end
+
+  test "completion logs unavailable wake scheduler exit class while preserving durable settlement",
+       ctx do
+    assignment = handle(ctx, "assign", assign_call({:user, "carla"}, "scheduler exit"))
+    missing_scheduler = :"missing_scheduler_#{System.unique_integer([:positive])}"
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        result =
+          handle(
+            ctx,
+            "attest",
+            attest_call({:session, "holder"}, assignment.id, "completion")
+            |> Map.put(:wake_scheduler, missing_scheduler)
+          )
+
+        assert result.fact.kind == "assignment-landed"
+        assert result.fact.scope == assignment.id
+      end)
+
+    assert log =~
+             "Assignment attest condition fact delivery failed to notify scheduler (noproc)"
+
+    refute log =~ Atom.to_string(missing_scheduler)
+  end
+
   defp seed_file_artifact(
          db,
          work_item_id,
