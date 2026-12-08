@@ -272,7 +272,8 @@ jobs:
             candidate_workflow=$(jq -er '.candidate.workflow' "$GITHUB_WORKSPACE/candidate-stage/release-provenance.json")
             candidate_workflow_sha=$(jq -er '.candidate.workflow_sha' "$GITHUB_WORKSPACE/candidate-stage/release-provenance.json")
             publication_workflow="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            jq -n --arg repository "$GITHUB_REPOSITORY" --arg tag "$RELEASE_TAG" --arg commit "$CANDIDATE_SHA" --arg candidate_run "$CANDIDATE_RUN_ID" --arg candidate_workflow "$candidate_workflow" --arg candidate_workflow_sha "$candidate_workflow_sha" --arg ci_run "$CANDIDATE_CI_RUN_ID" --arg manifest_sha "$manifest_sha" --arg install_approval_sha "$INSTALL_APPROVED_SHA" --arg soak_outcome "$SOAK_OUTCOME" --arg soak_sha "$SOAKED_SHA" --arg publication_run "$GITHUB_RUN_ID" --arg publication_workflow "$publication_workflow" --arg darwin "$darwin" --arg linux "$linux" '
+            harklight_agent=$(jq -c '.harklight_agent // null' "$GITHUB_WORKSPACE/candidate-stage/release-provenance.json")
+            jq -n --argjson harklight_agent "$harklight_agent" --arg repository "$GITHUB_REPOSITORY" --arg tag "$RELEASE_TAG" --arg commit "$CANDIDATE_SHA" --arg candidate_run "$CANDIDATE_RUN_ID" --arg candidate_workflow "$candidate_workflow" --arg candidate_workflow_sha "$candidate_workflow_sha" --arg ci_run "$CANDIDATE_CI_RUN_ID" --arg manifest_sha "$manifest_sha" --arg install_approval_sha "$INSTALL_APPROVED_SHA" --arg soak_outcome "$SOAK_OUTCOME" --arg soak_sha "$SOAKED_SHA" --arg publication_run "$GITHUB_RUN_ID" --arg publication_workflow "$publication_workflow" --arg darwin "$darwin" --arg linux "$linux" '
               {
                 format: "tightbeam-release-provenance/v1",
                 repository: $repository,
@@ -290,7 +291,7 @@ jobs:
                 publication: {run_id: $publication_run, workflow: $publication_workflow},
                 assets: [$darwin, $linux, "release-candidate-manifest.json"],
                 checksums: "SHA256SUMS"
-              }
+              } + (if $harklight_agent == null then {} else {harklight_agent: $harklight_agent} end)
             ' > release-provenance.json
           )
 
