@@ -36,31 +36,32 @@ fn program() -> Result<PathBuf, String> {
 
 /// With no identity directory configured by environment or flag, target the
 /// same directories the gateway uses, under its base directory.
-fn use_own_directories(command: &mut Command, args: &[String]) {
+fn use_own_directories(command: &mut Command, args: &[String]) -> Result<(), String> {
     let flagged = args
         .iter()
         .any(|arg| arg == "--identity-dir" || arg.starts_with("--identity-dir="));
     if flagged || std::env::var_os("HARKLIGHT_IDENTITY_DIR").is_some() {
-        return;
+        return Ok(());
     }
     // The CLI copy in a base directory belongs to that organization.
-    let base = std::env::var_os("TIGHTBEAM_BASE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let cli = std::env::current_exe().ok()?;
-            let parent = std::fs::canonicalize(cli)
-                .ok()?
-                .parent()?
-                .parent()?
-                .to_owned();
-            parent.join("gateway.json").is_file().then_some(parent)
-        })
-        .unwrap_or_else(crate::base_dir::resolve);
+    let base = match std::env::var_os("TIGHTBEAM_BASE_DIR") {
+        Some(base) => PathBuf::from(base),
+        None => {
+            let cli = std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .map_err(|error| error.to_string())?;
+            cli.parent()
+                .and_then(Path::parent)
+                .filter(|parent| parent.join("gateway.json").is_file())
+                .map_or_else(crate::base_dir::resolve, Path::to_owned)
+        }
+    };
     let root = base.join("harklight");
     command.env("HARKLIGHT_IDENTITY_DIR", root.join("identity"));
     if std::env::var_os("HARKLIGHT_AGENT_STATE_DIR").is_none() {
         command.env("HARKLIGHT_AGENT_STATE_DIR", root.join("state"));
     }
+    Ok(())
 }
 
 /// Returns only when the Agent could not be started.
@@ -68,7 +69,9 @@ pub fn run(args: &[String]) -> String {
     match program() {
         Ok(program) => {
             let mut command = Command::new(&program);
-            use_own_directories(&mut command, args);
+            if let Err(error) = use_own_directories(&mut command, args) {
+                return error;
+            }
             let error = command.args(args).exec();
             format!("{}: {error}", program.display())
         }
