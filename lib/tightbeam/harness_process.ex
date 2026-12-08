@@ -1239,7 +1239,9 @@ defmodule Tightbeam.HarnessProcess do
           reason
         )
 
-      {:error, _identity_reason} ->
+      # A read that timed out is no more an identity than one that failed;
+      # both wait out the identity window before the row is left unidentified.
+      {status, _identity_reason} when status in [:error, :pending] ->
         case recover_identity_until(db, row, deadline(identity_wait_ms())) do
           {:ok, recovered} -> reconcile_boot_row(db, recovered, reason)
           {:error, reason} -> unidentified(db, row, reason)
@@ -1982,8 +1984,7 @@ defmodule Tightbeam.HarnessProcess do
     remaining_ms = max(deadline - System.monotonic_time(:millisecond), 0)
 
     if remaining_ms == 0 do
-      terminate_command_port(port)
-      {:error, :timeout}
+      command_deadline_passed(port, output)
     else
       receive do
         {^port, {:data, bytes}} ->
@@ -1994,6 +1995,7 @@ defmodule Tightbeam.HarnessProcess do
 
         {:tightbeam_shutdown_cancel, _coordinator} ->
           terminate_command_port(port)
+          _ = drain_command_port(port, output)
           # The caller's outer deadline, rather than this command's normal
           # five-second command deadline, caused the cancellation. The park
           # path already treats a command timeout as an unconfirmed signal;
@@ -2001,9 +2003,44 @@ defmodule Tightbeam.HarnessProcess do
           {:error, :timeout}
       after
         remaining_ms ->
-          terminate_command_port(port)
-          {:error, :timeout}
+          command_deadline_passed(port, output)
       end
+    end
+  end
+
+  # The port belongs to the calling process, which at boot is the adapter
+  # coordinator. Output the command produced while it was being stopped (a
+  # remote `cat` reporting a missing identity file, say) is already in that
+  # process's mailbox, and closing the port does not remove it; left there it
+  # reaches the coordinator's handle_info/2 as an unknown message. Take it
+  # here. A command that finished before it was stopped keeps its own result.
+  defp command_deadline_passed(port, output) do
+    terminate_command_port(port)
+
+    case drain_command_port(port, output) do
+      {:exited, output, status} -> {output, status}
+      :stopped -> {:error, :timeout}
+    end
+  end
+
+  defp drain_command_port(port, output) do
+    receive do
+      {^port, {:data, bytes}} ->
+        drain_command_port(port, [bytes | output])
+
+      {^port, {:exit_status, status}} ->
+        drain_command_port_messages(port)
+        {:exited, output |> Enum.reverse() |> IO.iodata_to_binary(), status}
+    after
+      0 -> :stopped
+    end
+  end
+
+  defp drain_command_port_messages(port) do
+    receive do
+      {^port, _message} -> drain_command_port_messages(port)
+    after
+      0 -> :ok
     end
   end
 
