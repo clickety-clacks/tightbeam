@@ -94,6 +94,11 @@ enabled = false
 [feedback]
 enabled = false
 
+# Without these, codex tries github.com and chatgpt.com in the background.
+[features]
+plugins = false
+apps = false
+
 [model_providers.e2e-fake]
 name = "e2e-fake"
 base_url = "http://127.0.0.1:$FAKE_MODEL_PORT/v1"
