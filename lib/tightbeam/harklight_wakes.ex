@@ -4508,7 +4508,7 @@ defmodule Tightbeam.HarklightWakes do
   # The listener runs on the Harklight account its conversation was sent on.
   defp feed_account_env(db, handle) do
     with {:ok, account} <- HarklightAccounts.for_handle(db, handle),
-         do: HarklightAccounts.env(account)
+         do: HarklightAccounts.agent_env(account)
   end
 
   defp ensure_feed_item_ids(db, handle) do

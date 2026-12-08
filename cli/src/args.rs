@@ -1148,6 +1148,8 @@ COMMANDS:
   harklight-agent <args>...
       Run the Harklight Agent bundled with this Tightbeam, for example to connect
       an account. A source build runs the harklight-agent on PATH.
+      Without HARKLIGHT_IDENTITY_DIR it uses the identity and state directories
+      under <base-dir>/harklight, as the gateway does.
   harklight-revise --message <id> --base-revision <n> --title <text>
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
       For a message with no Tightbeam send record, --session <handle> names

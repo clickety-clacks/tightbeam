@@ -66,7 +66,7 @@ def enroll(root, label, sender):
             "HARKLIGHT_AGENT_STATE_DIR": str(root / f"{label}-journal")}
 
 
-def main(archive, root):
+def main(archive, root, configured):
     spec = importlib.util.spec_from_file_location("gateway_smoke", PACKAGING / "gateway-smoke.py")
     smoke = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(smoke)
@@ -111,9 +111,13 @@ def main(archive, root):
     if SERVER_MODE:
         env["HARKLIGHT_CA_FILE"] = str(Path.cwd() / "server-state/tls/ca.pem")
         env["HARKLIGHT_DEVICE_PORT"] = os.environ["ATTENTION_SERVER_PORT"]
-        default = enroll(root, "default", "app:default-e2e")
+        if configured:
+            env.update(enroll(root, "default", "app:default-e2e"))
+        else:
+            # No directories are configured, so Tightbeam's own are used.
+            (root / "base/harklight").mkdir(mode=0o700)
+            enroll(root / "base/harklight", "identity", "app:default-e2e")
         hosted = enroll(root, "hosted", "app:hosted-e2e")
-        env.update(default)
         env["TIGHTBEAM_HARKLIGHT_ACCOUNTS"] = json.dumps({"hosted": hosted})
 
     # The CLI, directly and through a command link like the one setup installs.
@@ -162,7 +166,16 @@ def main(archive, root):
 
             if SERVER_MODE:
                 send("app:default-e2e")
-                print("PASS default connection sends with its existing directories")
+                if configured:
+                    assert any(Path(env["HARKLIGHT_AGENT_STATE_DIR"]).iterdir()), "no journal"
+                    assert not (root / "base/harklight").exists()
+                    print("PASS a configured identity directory is used unchanged")
+                else:
+                    assert any((root / "base/harklight/state").iterdir()), "no own journal"
+                    # Neither CLI is given a directory.
+                    for command in (cli, root / "base/bin/tightbeam"):
+                        run([command, "harklight-agent", "capabilities"], env, root)
+                    print("PASS default connection uses Tightbeam's own directories")
                 send("app:hosted-e2e", "--account", "hosted")
                 assert any(Path(hosted["HARKLIGHT_AGENT_STATE_DIR"]).iterdir()), "no hosted journal"
                 run([cli, "harklight-agent", "capabilities"], dict(env, **hosted), root)
@@ -182,6 +195,8 @@ def main(archive, root):
             assert "bundled Harklight Agent is missing" in output, output
             print("PASS a missing bundled Agent is reported, with no PATH fallback")
 
+    own = [path for path in (root / "home").rglob("*harklight*")]
+    assert not own, f"the person's Harklight directories were touched: {own}"
     assert not used.exists(), "the PATH harklight-agent was run: " + used.read_text()
     assert decoy.read_bytes() == decoy_bytes
     print("PASS the harklight-agent on PATH was never run or changed")
@@ -189,5 +204,6 @@ def main(archive, root):
 
 if __name__ == "__main__":
     archive = Path(sys.argv[1]).resolve()
-    with tempfile.TemporaryDirectory() as scratch:
-        main(archive, Path(scratch).resolve())
+    for configured in (False, True) if SERVER_MODE else (False,):
+        with tempfile.TemporaryDirectory() as scratch:
+            main(archive, Path(scratch).resolve(), configured)

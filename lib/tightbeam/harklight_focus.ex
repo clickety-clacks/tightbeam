@@ -14,7 +14,7 @@ defmodule Tightbeam.HarklightFocus do
   use GenServer
   require Logger
 
-  alias Tightbeam.{DB, HarklightAgent, HarklightChild, Wakes}
+  alias Tightbeam.{DB, HarklightAccounts, HarklightAgent, HarklightChild, Wakes}
   alias Tightbeam.DB.Txn
 
   @subscription_ms 30 * 60_000
@@ -313,12 +313,13 @@ defmodule Tightbeam.HarklightFocus do
 
   defp ensure_port(state) do
     with executable when is_binary(executable) <- HarklightAgent.find_executable(),
+         {:ok, env} <- HarklightAccounts.agent_env(nil),
          {:ok, port, initial} <-
            HarklightChild.open(
              {:harklight_focus},
              executable,
              ["focus", "--follow"],
-             state.child_opts
+             Keyword.put(state.child_opts, :env, env)
            ),
          # The wrapper starts forwarding the Agent's output once released.
          :ok <- release(port) do

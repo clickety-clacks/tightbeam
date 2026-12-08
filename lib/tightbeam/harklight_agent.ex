@@ -32,7 +32,7 @@ defmodule Tightbeam.HarklightAgent do
   def runner(opts, missing_error) do
     account = Keyword.get(opts, :harklight_account)
 
-    with {:ok, env} <- HarklightAccounts.env(account) do
+    with {:ok, env} <- HarklightAccounts.agent_env(account) do
       case Keyword.get(opts, :runner) do
         fun when is_function(fun, 1) ->
           {:ok, fun}
