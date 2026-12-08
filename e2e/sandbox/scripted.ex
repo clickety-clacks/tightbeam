@@ -24,7 +24,6 @@ defmodule Tightbeam.E2E.Scripted do
   text reply "OK", and the codex adapter's wiring probe is always answered.
   """
 
-
   # Each sandbox has its own network namespace, so the same port is free in
   # every one of them.
   @fake_port 18_080
@@ -75,7 +74,8 @@ defmodule Tightbeam.E2E.Scripted do
       if code == 0 do
         {:ok, %{template: Path.join(root, "base"), root: root}}
       else
-        {:not_run, "the scripted template base could not be prepared (exit #{code}); see #{root}/template-base.log"}
+        {:not_run,
+         "the scripted template base could not be prepared (exit #{code}); see #{root}/template-base.log"}
       end
     end
   end
@@ -222,8 +222,11 @@ defmodule Tightbeam.E2E.Scripted do
 
   defp tools do
     case Enum.reject(~w(bash unshare ip python3), &System.find_executable/1) do
-      [] -> :ok
-      missing -> {:not_run, "needs network sandbox tools: #{Enum.join(missing, ", ")} not on PATH"}
+      [] ->
+        :ok
+
+      missing ->
+        {:not_run, "needs network sandbox tools: #{Enum.join(missing, ", ")} not on PATH"}
     end
   end
 
@@ -231,8 +234,12 @@ defmodule Tightbeam.E2E.Scripted do
     case System.cmd("unshare", ["--user", "--map-root-user", "--net", "--mount", "true"],
            stderr_to_stdout: true
          ) do
-      {_, 0} -> :ok
-      {out, _} -> {:not_run, "needs network sandbox: unprivileged namespaces unavailable: #{String.trim(out)}"}
+      {_, 0} ->
+        :ok
+
+      {out, _} ->
+        {:not_run,
+         "needs network sandbox: unprivileged namespaces unavailable: #{String.trim(out)}"}
     end
   end
 

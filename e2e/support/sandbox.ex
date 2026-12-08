@@ -117,8 +117,9 @@ defmodule Tightbeam.E2E.Sandbox do
                  gateway.log_path,
                  "#{harness.name} on #{E2E.machine()}"
                ),
-              do: sandbox,
-              else: raise("gateway is not ready to run #{harness.name} turns (not_ready): #{detail}")
+               do: sandbox,
+               else:
+                 raise("gateway is not ready to run #{harness.name} turns (not_ready): #{detail}")
 
           {:error, {kind, detail}} ->
             raise "gateway is not ready to run #{harness.name} turns (#{kind}): #{detail}"
