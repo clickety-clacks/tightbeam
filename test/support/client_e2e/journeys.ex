@@ -580,6 +580,26 @@ defmodule Tightbeam.ClientE2E.Journeys do
         await_post_paths(ctx.base_dir, ctx.main_key, ids, ctx.turn_wait_ms)
       end)
 
+    # A batch counts as delivered once its carrier turn is handed to the lane;
+    # read each queued post again once that carrier turn has finished.
+    observations =
+      if timed_out?,
+        do: observations,
+        else:
+          Map.new(observations, fn {id, observation} ->
+            if observation.staged_members == [],
+              do: {id, observation},
+              else:
+                {id,
+                 await_carrier_settled(
+                   ctx.base_dir,
+                   ctx.main_key,
+                   id,
+                   observation,
+                   ctx.turn_wait_ms
+                 )}
+          end)
+
     # Batch carrier replies are not correlated to any one source post. Read
     # through the settled indicator sequence after every persisted delivery
     # path is terminal, rather than waiting for one reply per source id.
