@@ -8998,6 +8998,7 @@ mod tests {
                 "people-event",
                 "people-lookup",
                 "people-wait",
+                "harklight-agent",
                 "harklight-send",
                 "harklight-progress",
                 "harklight-revise",
