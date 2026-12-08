@@ -13,7 +13,7 @@ defmodule Tightbeam.Identity do
 
   require Logger
 
-  alias Tightbeam.{Archetypes, Credentials, Harness}
+  alias Tightbeam.{Archetypes, Credentials, ErrorDiagnostic, Harness}
   alias Tightbeam.Harness.Support
   alias Tightbeam.Identity.{Provenance, Renderer}
   alias Tightbeam.RowReactions.Plan
@@ -364,7 +364,7 @@ defmodule Tightbeam.Identity do
         File.rename!(candidate, identity_dir)
         :initialized
       after
-        File.rm_rf(candidate)
+        observe_identity_cleanup(File.rm_rf(candidate), "remove initialization candidate")
       end
     end
   end
@@ -497,10 +497,36 @@ defmodule Tightbeam.Identity do
       export_law!(dir, ["read-tree", revision], env)
       export_law!(dir, ["checkout-index", "--all", "--prefix=#{tree}/"], env)
       load.(snapshot, revision)
-    after
-      File.rm_rf!(snapshot)
+    catch
+      kind, reason ->
+        stacktrace = __STACKTRACE__
+        cleanup_failed_identity_export!(snapshot, kind, reason)
+        :erlang.raise(kind, reason, stacktrace)
+    else
+      result ->
+        File.rm_rf!(snapshot)
+        result
     end
   end
+
+  defp cleanup_failed_identity_export!(snapshot, kind, reason) do
+    File.rm_rf!(snapshot)
+  catch
+    cleanup_kind, cleanup_reason ->
+      stacktrace = __STACKTRACE__
+
+      Logger.warning(
+        "Published identity export cleanup failed (#{export_failure_summary(cleanup_kind, cleanup_reason)}); " <>
+          "previous export failed (#{export_failure_summary(kind, reason)})"
+      )
+
+      :erlang.raise(cleanup_kind, cleanup_reason, stacktrace)
+  end
+
+  defp export_failure_summary(:error, %File.Error{reason: reason}) when is_atom(reason),
+    do: "error File.Error/#{reason}"
+
+  defp export_failure_summary(kind, reason), do: ErrorDiagnostic.log_summary(kind, reason)
 
   defp export_law!(dir, args, env) do
     case System.cmd("git", args, cd: dir, env: env, stderr_to_stdout: true) do
@@ -705,7 +731,7 @@ defmodule Tightbeam.Identity do
 
         snapshot
       after
-        File.rm_rf(stage_cwd)
+        observe_identity_cleanup(File.rm_rf(stage_cwd), "remove materialization stage")
       end
     end
   end
@@ -817,7 +843,7 @@ defmodule Tightbeam.Identity do
         validate_candidate_tree!(dir, expected_prior)
       rescue
         error ->
-          Enum.each(paths, &File.rm/1)
+          Enum.each(paths, &observe_identity_cleanup(File.rm(&1), "remove scaffold file"))
           reraise error, __STACKTRACE__
       end
 
@@ -913,7 +939,10 @@ defmodule Tightbeam.Identity do
         {relative, File.read!(path)}
       end)
 
-    Enum.each(removable, &File.rm(Path.join(dir, &1)))
+    Enum.each(removable, fn relative ->
+      observe_identity_cleanup(File.rm(Path.join(dir, relative)), "remove unlearned bundle file")
+    end)
+
     receipt_path = receipt_path(name)
     receipt_bytes = File.read!(Path.join(dir, receipt_path))
     File.rm!(Path.join(dir, receipt_path))
@@ -1471,7 +1500,9 @@ defmodule Tightbeam.Identity do
     |> Enum.uniq()
     |> Enum.sort()
   rescue
-    _error -> ["installed kungfu comparison unavailable"]
+    error ->
+      Logger.warning("Installed kungfu comparison failed (#{inspect(error.__struct__)})")
+      ["installed kungfu comparison unavailable"]
   end
 
   @doc false
@@ -1505,7 +1536,9 @@ defmodule Tightbeam.Identity do
       []
     end
   rescue
-    _error -> ["#{path} (live rule entries could not be inspected)"]
+    error ->
+      Logger.warning("Live rule entry inspection failed (#{inspect(error.__struct__)})")
+      ["#{path} (live rule entries could not be inspected)"]
   end
 
   defp law_file_path?(path) do
@@ -1934,7 +1967,7 @@ defmodule Tightbeam.Identity do
           raise "git #{Enum.join(args, " ")} failed (#{status}): #{output}"
       end
     after
-      File.rm(input_path)
+      observe_identity_cleanup(File.rm(input_path), "remove Git input")
     end
   end
 
@@ -3096,9 +3129,31 @@ defmodule Tightbeam.Identity do
   end
 
   defp restore_target!(path, :absent) do
-    File.rm(path)
-    File.rmdir(Path.dirname(path))
+    observe_identity_cleanup(File.rm(path), "remove rollback file")
+
+    observe_identity_cleanup(File.rmdir(Path.dirname(path)), "remove rollback directory", [
+      :enoent,
+      :enotempty,
+      :eexist
+    ])
   end
+
+  defp observe_identity_cleanup(result, operation, expected \\ [:enoent])
+
+  defp observe_identity_cleanup({:error, reason, _path} = result, operation, expected) do
+    observe_identity_cleanup({:error, reason}, operation, expected)
+    result
+  end
+
+  defp observe_identity_cleanup({:error, reason} = result, operation, expected) do
+    unless reason in expected do
+      Logger.warning("Identity cleanup could not #{operation} (#{reason})")
+    end
+
+    result
+  end
+
+  defp observe_identity_cleanup(result, _operation, _expected), do: result
 
   defp edit_message(archetype, :guidance), do: "identity: edit #{archetype} guidance"
   defp edit_message(archetype, :manifest), do: "identity: edit #{archetype} manifest"

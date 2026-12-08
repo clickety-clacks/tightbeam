@@ -467,8 +467,14 @@ defmodule Tightbeam.IdentityTest do
     malformed = git!(dir, ["rev-parse", "HEAD"])
     git!(dir, ["update-ref", "refs/heads/tightbeam/live", malformed])
 
-    assert Identity.status(ctx.base).missing_installed_kungfu ==
-             ["#{path} (live rule entries could not be inspected)"]
+    inspection_log =
+      capture_log(fn ->
+        assert Identity.status(ctx.base).missing_installed_kungfu ==
+                 ["#{path} (live rule entries could not be inspected)"]
+      end)
+
+    assert inspection_log =~ "Live rule entry inspection failed ("
+    refute inspection_log =~ "name = broken"
 
     assert capture_log(fn ->
              assert :ok = Tightbeam.Gateway.warn_missing_installed_kungfu(ctx.base)
@@ -624,6 +630,43 @@ defmodule Tightbeam.IdentityTest do
     Identity.provision!(ctx.base, "agentic-engineering.coder", :codex, cwd)
     refute File.exists?(Path.join(cwd, ".codex/skills/tightbeam__role-skill"))
     assert File.read!(Path.join(cwd, ".codex/skills/role-skill/SKILL.md")) == "product"
+  end
+
+  test "materialization logs local stage cleanup failure while returning the snapshot", ctx do
+    private = "private-materialized-skill"
+    snapshot = %{skills: %{"fixture" => private}}
+    session = "fixture-session"
+    stage = Path.join([ctx.base, "staging", "fixture-peer", "session-identity", session])
+
+    run = fn
+      ["rsync" | _] ->
+        on_exit(fn -> File.chmod(stage, 0o700) end)
+        File.chmod!(stage, 0o500)
+        {"", 0}
+
+      ["ssh" | _] ->
+        {"", 0}
+    end
+
+    target = %{
+      base_dir: ctx.base,
+      host_name: "fixture-peer",
+      host_config: %{ssh: "fixture@peer"},
+      session_key: session,
+      sh: run
+    }
+
+    {result, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        Identity.materialize_for_harness!(target, snapshot, "/fixture/workspace", ".codex/skills")
+      end)
+
+    assert result == snapshot
+    assert {:error, reason, _path} = File.rm_rf(stage)
+    assert log =~ "Identity cleanup could not remove materialization stage (#{reason})"
+    refute log =~ ctx.base
+    refute log =~ private
+    refute log =~ session
   end
 
   test "real repo exclusion hides only reserved materialized skills", ctx do
@@ -1626,6 +1669,34 @@ defmodule Tightbeam.IdentityTest do
 
     assert message =~ "nothing changed live"
     assert Identity.live_revision!(ctx.base) == divergent
+  end
+
+  test "identity export cleanup records both failures and preserves exception precedence", ctx do
+    assert :initialized = Identity.init!(ctx.base)
+    revision = Identity.live_revision!(ctx.base)
+    private = "private-export-loader-data"
+
+    assert_raise ArgumentError, private, fn ->
+      Identity.with_law_revision!(ctx.base, revision, fn _snapshot, ^revision ->
+        raise ArgumentError, private
+      end)
+    end
+
+    {error, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        assert_raise File.Error, fn ->
+          Identity.with_law_revision!(ctx.base, revision, fn snapshot, ^revision ->
+            on_exit(fn -> File.chmod(snapshot, 0o700) end)
+            File.chmod!(snapshot, 0o500)
+            raise ArgumentError, private
+          end)
+        end
+      end)
+
+    assert log =~ "Published identity export cleanup failed (error File.Error/#{error.reason})"
+    assert log =~ "previous export failed (error ArgumentError: exception raised)"
+    refute log =~ private
+    refute log =~ ctx.base
   end
 
   test "pending recovery loads published law and runs published checks without changing the merge",
