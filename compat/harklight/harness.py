@@ -1235,11 +1235,13 @@ def scenario_upgrade(w):
 QUIET_S = 15 * 60
 QUIET_REQUIRED = ["open.listening", "answer.delivered", "chat.early", "chat.late", "window.listening",
                   "quiet.no_listeners", "quiet.finished", "server.chat_closed", "start.no_listeners",
-                  "start.left_over_finished", "reopen.listening", "reopen.answer_delivered"]
+                  "start.left_over_finished", "reopen.listening", "reopen.answer_delivered",
+                  "down.chat_delivered", "down.finished"]
 
 
 def scenario_quiet(w):
-    """A conversation stops being listened to once nothing more can arrive in it. Takes about twenty minutes."""
+    """A conversation stops being listened to once nothing more can arrive in it, and never with part of its feed
+    unread. Takes about thirty-five minutes."""
     g = Gateway(w, "quiet")
     R = g.R
 
@@ -1293,12 +1295,13 @@ def scenario_quiet(w):
         time.sleep(30)
         R.check("start.no_listeners", not g.listeners(), f"after a gateway start: listener processes={len(g.listeners())}")
 
-        # What a gateway from before this rule leaves behind: ended long ago, still marked active.
+        # What a gateway from before this rule leaves behind: ended long ago, still marked active. Each is
+        # started once, read to its end and finished.
         g.stop()
         g.db("UPDATE harklight_wake_handles SET state='active' WHERE state='complete'", write=True)
         before = states()
         g.start()
-        time.sleep(30)
+        g.wait(lambda: not g.listeners() and states() == {"complete": n}, 90, every=5)
         R.check("start.left_over_finished", before == {"active": n} and not g.listeners() and states() == {"complete": n},
                 f"left-over active conversations={before.get('active')}; after a gateway start: listener processes={len(g.listeners())}, states={states()}")
 
@@ -1309,6 +1312,22 @@ def scenario_quiet(w):
         rc, d, raw = g.person("answer", "--item-id", again[1], "--request-revision", "1", "--choice", "choice-1")
         got = g.wait_event(h, is_terminal(again[1]))
         R.check("reopen.answer_delivered", rc == 0 and len(got) == 1, f"its answer: rc={rc}, turns carrying it={len(got)}")
+
+        # A conversation that passes the delay while the gateway is down is read to its end at the next start:
+        # Chat sent inside the Server's window during the downtime arrives, and then the conversation finishes.
+        answered = time.time()
+        g.stop()
+        text = f"chat-while-down-{uuid.uuid4().hex[:8]}"
+        rc, d, raw = g.person("person-reply", "--item-id", again[1], "--text", text)
+        time.sleep(max(answered + QUIET_S + 30 - time.time(), 0))
+        down = time.time() - answered
+        g.start()
+        got = g.wait_event(h, is_chat(text), 120)
+        R.check("down.chat_delivered", rc == 0 and len(got) == 1,
+                f"Chat sent in the Server's window while the gateway was down for {down:.0f}s: person-reply rc={rc}, turns of the sending session carrying it after the start={len(got)}")
+        g.wait(lambda: not g.listeners() and states() == {"complete": n}, 120, every=5)
+        R.check("down.finished", not g.listeners() and states() == {"complete": n},
+                f"after it was read: listener processes={len(g.listeners())}, states={states()}")
     finally:
         g.stop()
 
