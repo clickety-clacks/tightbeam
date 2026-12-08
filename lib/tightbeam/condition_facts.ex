@@ -111,6 +111,14 @@ defmodule Tightbeam.ConditionFacts do
   end
 
   @doc false
+  def recorded_message(%{fact_id: fact_id, kind: kind, scope: scope}) do
+    scope_text = if is_binary(scope), do: ", scope #{scope}", else: ""
+
+    "recorded fact #{fact_id} (kind #{kind}#{scope_text}); " <>
+      "waiters on this kind/scope will wake"
+  end
+
+  @doc false
   def wake_hint(kind, scope) when is_binary(kind) do
     scope_arg = if is_binary(scope), do: " --when-scope #{shell_quote(scope)}", else: ""
 
@@ -734,16 +742,23 @@ defmodule Tightbeam.ConditionFacts do
   def latest(db, kind, scope \\ nil) do
     {sql, params} =
       if is_nil(scope) do
-        {"SELECT id, ts, kind, scope, origin FROM condition_facts WHERE kind = ?1 ORDER BY id DESC LIMIT 1",
+        {"SELECT id, ts, kind, scope, origin, payload FROM condition_facts WHERE kind = ?1 ORDER BY id DESC LIMIT 1",
          [kind]}
       else
-        {"SELECT id, ts, kind, scope, origin FROM condition_facts INDEXED BY condition_facts_match WHERE kind = ?1 AND scope = ?2 ORDER BY id DESC LIMIT 1",
+        {"SELECT id, ts, kind, scope, origin, payload FROM condition_facts INDEXED BY condition_facts_match WHERE kind = ?1 AND scope = ?2 ORDER BY id DESC LIMIT 1",
          [kind, scope]}
       end
 
     case DB.query(db, sql, params) do
-      {:ok, [[id, ts, fact_kind, fact_scope, origin]]} ->
-        %{id: id, ts: ts, kind: fact_kind, scope: fact_scope, origin: origin}
+      {:ok, [[id, ts, fact_kind, fact_scope, origin, payload]]} ->
+        %{
+          id: id,
+          ts: ts,
+          kind: fact_kind,
+          scope: fact_scope,
+          origin: origin,
+          payload: payload && JSON.decode!(payload)
+        }
 
       {:ok, []} ->
         nil

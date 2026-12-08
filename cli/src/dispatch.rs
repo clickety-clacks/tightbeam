@@ -196,13 +196,16 @@ fn build_identity_apply_step_request(identity: &Identity, cursor: Option<&str>) 
     request(identity, "identity-apply", vec![], params)
 }
 
-pub(crate) fn facts_read_request(identity: &Identity, kind: &str) -> RequestSpec {
-    request(
-        identity,
-        "facts-read",
-        vec![],
-        vec![string_field("kind", kind)],
-    )
+pub(crate) fn facts_read_request(
+    identity: &Identity,
+    kind: &str,
+    scope: Option<&str>,
+) -> RequestSpec {
+    let mut params = vec![string_field("kind", kind)];
+    if let Some(scope) = scope {
+        params.push(string_field("scope", scope));
+    }
+    request(identity, "facts-read", vec![], params)
 }
 
 /// Build the dispatch request without performing discovery or network I/O.
@@ -333,6 +336,11 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             Ok(request(identity, "condition", vec![], params))
         }
+        Command::FactGet {
+            identity,
+            kind,
+            scope,
+        } => Ok(facts_read_request(identity, kind, scope.as_deref())),
         Command::FactDemand { identity, prefixes } => Ok(request(
             identity,
             "fact-demand",
@@ -4869,6 +4877,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         Command::PeopleMessage { .. } => Some(&Identity::Session),
         Command::Wake { identity, .. }
         | Command::Condition { identity, .. }
+        | Command::FactGet { identity, .. }
         | Command::FactDemand { identity, .. }
         | Command::FactProducerClaim { identity, .. }
         | Command::FactProducers { identity }
@@ -5567,10 +5576,6 @@ mod tests {
                         }
                         _ => build_request(&command),
                     })
-                }
-                // First-run polls the gateway through this internal helper.
-                None if expected == "facts-read" => {
-                    Ok(facts_read_request(&Identity::Session, "fixture"))
                 }
                 None => Err("missing CLI arguments".to_owned()),
             };
