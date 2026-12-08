@@ -667,11 +667,7 @@ defmodule Tightbeam.Acp.Adapter do
     # translate. Naming it explicitly is what carries the spawn error out.
     with {:ok, %{"protocolVersion" => 1} = initialize} <-
            Conn.initialize(conn, timeout: :infinity),
-         :ok <-
-           if(harness == :antigravity,
-             do: Tightbeam.Harness.Antigravity.test_provider_sign_in(conn, timeout: :infinity),
-             else: :ok
-           ) do
+         :ok <- test_provider_sign_in(adapter_harness(harness), conn) do
       {:ok, initialize}
     end
     |> case do
@@ -700,6 +696,14 @@ defmodule Tightbeam.Acp.Adapter do
            Keyword.get(opts, :harness_process_satellite_host)
          ), state}
     end
+  end
+
+  # TIGHTBEAM_TEST_PROVIDER_BASE_URLS: a harness that signs in differently under
+  # the test setting exports test_provider_sign_in/2.
+  defp test_provider_sign_in(module, conn) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :test_provider_sign_in, 2),
+      do: module.test_provider_sign_in(conn, timeout: :infinity),
+      else: :ok
   end
 
   defp advertised_reopen_method(capabilities) do

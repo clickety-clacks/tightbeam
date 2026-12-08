@@ -58,7 +58,7 @@ defmodule Tightbeam.ProviderEndpoints do
 
   @doc "The configured base URLs, or an empty map when the setting is unset."
   @spec configured() :: %{String.t() => String.t()}
-  def configured, do: Tightbeam.FeatureFlags.read(:test_provider_base_urls) || %{}
+  def configured, do: Application.get_env(:tightbeam, :test_provider_base_urls) || %{}
 
   @doc """
   The URL Tightbeam should call for a vendor URL written in the code. Returns

@@ -19,10 +19,13 @@ const VENDOR_ORIGINS: &[(&str, &[&str])] = &[
 
 /// The URL to call for a vendor URL written in the code.
 pub(crate) fn url(vendor_url: &str) -> Result<String, String> {
-    match std::env::var(ENV) {
-        Ok(value) => rewrite(&value, vendor_url),
-        Err(_) => Ok(vendor_url.to_owned()),
-    }
+    let Some(value) = std::env::var_os(ENV) else {
+        return Ok(vendor_url.to_owned());
+    };
+    let value = value
+        .into_string()
+        .map_err(|raw| format!("{ENV} is not valid UTF-8: {raw:?}"))?;
+    rewrite(&value, vendor_url)
 }
 
 fn rewrite(value: &str, vendor_url: &str) -> Result<String, String> {
@@ -45,7 +48,8 @@ fn rewrite(value: &str, vendor_url: &str) -> Result<String, String> {
             .find(|(name, _)| *name == provider)
             .map(|(_, origins)| *origins)
             .ok_or_else(invalid)?;
-        let parsed = url::Url::parse(base).map_err(|_| invalid())?;
+        let parsed =
+            url::Url::parse(base).map_err(|error| format!("{} ({error})", invalid()))?;
         if !matches!(parsed.scheme(), "http" | "https")
             || parsed.host_str().is_none_or(str::is_empty)
             || seen.contains(&provider)
