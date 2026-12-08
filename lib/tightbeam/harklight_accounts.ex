@@ -42,19 +42,20 @@ defmodule Tightbeam.HarklightAccounts do
   end
 
   @doc """
-  The environment an Agent call runs with. A gateway with no configured
-  identity directory uses Tightbeam's own directories under its base
-  directory, never the Agent's defaults. These are set per call and are not
-  exported to sessions.
+  The environment an Agent call runs with. When neither the gateway nor the
+  account configures an identity directory, Tightbeam supplies its own
+  identity and state directories under its base directory. What an account
+  says wins, including `null`. These are set per call and are not exported to
+  sessions.
   """
   def agent_env(account) do
     with {:ok, settings} <- env(account) do
-      merged =
-        Map.merge(Map.new(own_directories()), Map.new(settings), fn _key, own, value ->
-          value || own
-        end)
+      own =
+        if List.keymember?(settings, "HARKLIGHT_IDENTITY_DIR", 0),
+          do: [],
+          else: own_directories()
 
-      {:ok, Map.to_list(merged)}
+      {:ok, Map.to_list(Map.merge(Map.new(own), Map.new(settings)))}
     end
   end
 

@@ -34,10 +34,13 @@ fn program() -> Result<PathBuf, String> {
     local_bundled_agent(&cli)
 }
 
-/// With no identity directory configured, target the same directories the
-/// gateway uses, under its base directory. The Agent's flags still win.
-fn use_own_directories(command: &mut Command) {
-    if std::env::var_os("HARKLIGHT_IDENTITY_DIR").is_some() {
+/// With no identity directory configured by environment or flag, target the
+/// same directories the gateway uses, under its base directory.
+fn use_own_directories(command: &mut Command, args: &[String]) {
+    let flagged = args
+        .iter()
+        .any(|arg| arg == "--identity-dir" || arg.starts_with("--identity-dir="));
+    if flagged || std::env::var_os("HARKLIGHT_IDENTITY_DIR").is_some() {
         return;
     }
     // The CLI copy in a base directory belongs to that organization.
@@ -65,7 +68,7 @@ pub fn run(args: &[String]) -> String {
     match program() {
         Ok(program) => {
             let mut command = Command::new(&program);
-            use_own_directories(&mut command);
+            use_own_directories(&mut command, args);
             let error = command.args(args).exec();
             format!("{}: {error}", program.display())
         }
