@@ -88,7 +88,14 @@ defmodule Tightbeam.HarklightHub do
   def retry(hub) do
     GenServer.call(hub, :retry, 2_000)
   catch
-    :exit, _ -> :in_progress
+    # The stream is in a read or already gone; it is tried again by itself.
+    :exit, reason ->
+      HarklightFailures.log_local_failure(
+        "shared feed retry",
+        HarklightFailures.local_class(reason)
+      )
+
+      :in_progress
   end
 
   @doc "How long a stream that stopped waits before its next start; `:last` is the longest wait."
@@ -478,8 +485,12 @@ defmodule Tightbeam.HarklightHub do
     opts = Keyword.put(state.child_opts, :env, state.env)
 
     case HarklightChild.open({:account, key(state.account), :read}, state.executable, args, opts) do
-      {:ok, port, initial} -> HarklightChild.collect(port, initial)
-      {:error, _} -> {"", 1}
+      {:ok, port, initial} ->
+        HarklightChild.collect(port, initial)
+
+      {:error, reason} ->
+        Logger.warning("Harklight shared feed read did not start (#{inspect(reason)}).")
+        {"", 1}
     end
   end
 
@@ -498,8 +509,8 @@ defmodule Tightbeam.HarklightHub do
         state = %{state | port: port, buffer: "", expired: false, diagnostics: []}
         handle_info({port, {:data, initial}}, state)
 
-      {:error, _} ->
-        {:noreply, later(state, "listener_failed")}
+      {:error, reason} ->
+        {:noreply, later(state, {"listener_failed", inspect(reason)})}
     end
   end
 
@@ -540,8 +551,13 @@ defmodule Tightbeam.HarklightHub do
       {:ok, _} ->
         {:error, "unexpected_feed_record"}
 
-      {:error, _} ->
+      {:error, reason} ->
         if line =~ ~r/[{}]/ do
+          HarklightFailures.log_local_failure(
+            "shared feed line decode",
+            HarklightFailures.local_class(reason)
+          )
+
           {:error, "invalid_listener_line"}
         else
           {:ok, %{state | diagnostics: Enum.take([line | state.diagnostics], 3)}}

@@ -4130,7 +4130,8 @@ defmodule Tightbeam.HarklightWakes do
             start_hub(state, account)
         end
 
-      {:error, _} ->
+      # The lookup logged why; the conversation is followed once it answers.
+      {:error, "harklight_account_unavailable"} ->
         Process.send_after(self(), {:follow_shared, handle, mode}, pending_retry_delay(state))
         state
     end
