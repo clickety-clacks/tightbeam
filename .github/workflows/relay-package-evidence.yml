@@ -16,6 +16,8 @@ on:
       - "packaging/stage-harklight-agent.sh"
       - "cli/src/harklight_agent.rs"
       - "lib/tightbeam/harklight_agent.ex"
+      - "lib/tightbeam/harklight_accounts.ex"
+      - "lib/tightbeam/harklight_connection.ex"
       - "priv/guidance/operating-manual.md"
 
 permissions:

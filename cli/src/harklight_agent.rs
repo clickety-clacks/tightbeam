@@ -34,11 +34,45 @@ fn program() -> Result<PathBuf, String> {
     local_bundled_agent(&cli)
 }
 
+/// With no identity directory configured by environment or flag, target the
+/// same directories the gateway uses, under its base directory.
+fn use_own_directories(command: &mut Command, args: &[String]) -> Result<(), String> {
+    let flagged = args
+        .iter()
+        .any(|arg| arg == "--identity-dir" || arg.starts_with("--identity-dir="));
+    if flagged || std::env::var_os("HARKLIGHT_IDENTITY_DIR").is_some() {
+        return Ok(());
+    }
+    // The CLI copy in a base directory belongs to that organization.
+    let base = match std::env::var_os("TIGHTBEAM_BASE_DIR") {
+        Some(base) => PathBuf::from(base),
+        None => {
+            let cli = std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .map_err(|error| error.to_string())?;
+            cli.parent()
+                .and_then(Path::parent)
+                .filter(|parent| parent.join("gateway.json").is_file())
+                .map_or_else(crate::base_dir::resolve, Path::to_owned)
+        }
+    };
+    let root = base.join("harklight");
+    command.env("HARKLIGHT_IDENTITY_DIR", root.join("identity"));
+    if std::env::var_os("HARKLIGHT_AGENT_STATE_DIR").is_none() {
+        command.env("HARKLIGHT_AGENT_STATE_DIR", root.join("state"));
+    }
+    Ok(())
+}
+
 /// Returns only when the Agent could not be started.
 pub fn run(args: &[String]) -> String {
     match program() {
         Ok(program) => {
-            let error = Command::new(&program).args(args).exec();
+            let mut command = Command::new(&program);
+            if let Err(error) = use_own_directories(&mut command, args) {
+                return error;
+            }
+            let error = command.args(args).exec();
             format!("{}: {error}", program.display())
         }
         Err(error) => error,

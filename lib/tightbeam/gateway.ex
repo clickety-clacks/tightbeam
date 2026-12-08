@@ -180,6 +180,9 @@ defmodule Tightbeam.Gateway do
     {cli_token, cli_bin, defaults} =
       StartupPhase.run(:provision_gateway, fn -> provision_gateway!(config, preparation) end)
 
+    # Before any Harklight child below can run the Agent.
+    :ok = Tightbeam.HarklightConnection.adopt(db, config.base_dir)
+
     # Bubble recognition stays outside the lane transaction; it can enqueue
     # turns and therefore must not run synchronously inside LaneManager.
     on_terminal = fn _session_key, seq ->
