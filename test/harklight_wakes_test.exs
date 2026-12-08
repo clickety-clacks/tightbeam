@@ -245,6 +245,19 @@ defmodule Tightbeam.HarklightWakesTest do
       end)
     end
 
+    if tags[:shared_feed] do
+      flag = :harklight_shared_feed
+      previous = Application.fetch_env(:tightbeam, flag)
+      Application.put_env(:tightbeam, flag, true)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, flag, value)
+          :error -> Application.delete_env(:tightbeam, flag)
+        end
+      end)
+    end
+
     if tags[:focus_optin] do
       flag = :harklight_focus_optin
       previous = Application.fetch_env(:tightbeam, flag)
@@ -4310,6 +4323,233 @@ defmodule Tightbeam.HarklightWakesTest do
     assert eventually(fn ->
              handle_state.() == {:ok, [["complete"]]} and not os_process_alive?(listener)
            end)
+  end
+
+  # One Harklight stream per account: every conversation is followed on it.
+  @second_handle "2f6d1c9a-5b7e-4d3a-9c41-8e0b6a7d5f12"
+
+  defp second_conversation!(db, main) do
+    other = follower_session(db, main, "agent:origin:two")
+    op = "0bdb87a0-3a09-4f61-bff4-9a4a704324d1"
+
+    payload =
+      @payload
+      |> String.replace(@handle, @second_handle)
+      |> String.replace(~s("message_id":"request"), ~s("message_id":"request-two"))
+
+    result =
+      @result
+      |> String.replace(@handle, @second_handle)
+      |> String.replace("request", "request-two")
+
+    call = %{
+      session_key: other.session_key,
+      principal: {:session, other.session_key},
+      transport_session_key: other.session_key,
+      params: %{
+        harklight_handle: @second_handle,
+        harklight_sender_id: "sender",
+        harklight_message_id: "request-two"
+      }
+    }
+
+    assert %{state: "pending"} = HarklightWakes.prepare_send(db, call, op, payload)
+
+    assert %{state: "registered"} =
+             HarklightWakes.bind_send(
+               db,
+               call,
+               op,
+               payload,
+               result,
+               @second_handle,
+               "sender",
+               "request-two"
+             )
+
+    other
+  end
+
+  defp second_answer(rev) do
+    native_answer(rev)
+    |> put_in(["data", "session"], @second_handle)
+    |> put_in(["data", "item_id"], "request-two")
+  end
+
+  defp delivered_kinds(db, session) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT e.handle,e.entryKind FROM harklight_wake_deliveries d
+        JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId
+        WHERE d.sessionKey=?1 ORDER BY e.feedCursor
+        """,
+        [session.session_key]
+      )
+
+    rows
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, conversations of different sessions are followed on one stream " <>
+         "and a gateway start continues from the account's position",
+       %{db: db, main: main, session: session} do
+    other = second_conversation!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    :ok = HarklightWakes.capture_feed(db, @second_handle, 12, [], :live)
+
+    # A conversation on this identity that this gateway did not open: a session
+    # that runs the Agent itself. Its rows arrive on the stream too.
+    stranger = "9a3b6c1d-2e4f-4a5b-8c7d-0e1f2a3b4c5d"
+
+    stranger_answer =
+      native_answer(14)
+      |> put_in(["data", "session"], stranger)
+      |> put_in(["data", "item_id"], "stranger-item")
+
+    stranger_item =
+      JSON.encode!(%{"message" => %{"item_id" => "stranger-item", "session" => stranger}})
+
+    rows =
+      Enum.map_join(
+        [
+          native_answer(9),
+          feed_chat(10, "request", "after-answer"),
+          second_answer(13),
+          stranger_answer,
+          feed_chat(15, "stranger-item", "stranger-chat")
+        ],
+        " ",
+        &"'#{JSON.encode!(&1)}'"
+      )
+
+    later = JSON.encode!(feed_chat(16, "request-two", "after-start"))
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit')
+          printf '%s\n' #{rows} '{"kind":"caught_up","rev":15}' ;;
+        'listen --follow --all-sessions --after 15 --on-expired exit')
+          printf '%s\n' '#{later}' '{"kind":"caught_up","rev":16}' ;;
+        'message-get --item-id stranger-item')
+          printf '%s\n' '#{stranger_item}'; exit 0 ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+    start_supervised!({HarklightWakes, db: db})
+    position = fn -> DB.query(db, "SELECT account,rev FROM harklight_account_feeds") end
+    assert eventually(fn -> position.() == {:ok, [["", 15]]} end)
+
+    assert delivered_kinds(db, session) == [[@handle, "terminal"], [@handle, "discussion"]]
+    assert delivered_kinds(db, other) == [[@second_handle, "terminal"]]
+
+    # The second conversation's position was ahead of the stream's start, and
+    # nothing before it was applied again.
+    assert {:ok, [[@second_handle, 13], [@handle, 10]]} =
+             DB.query(db, "SELECT handle,rev FROM harklight_feed_checkpoints ORDER BY handle")
+
+    # The conversation this gateway does not follow is passed over: looked up to
+    # find whose it is, then not captured, not acknowledged and not taken over.
+    assert {:ok, [[@second_handle], [@handle]]} =
+             DB.query(db, "SELECT handle FROM harklight_wake_handles ORDER BY handle")
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               db,
+               "SELECT count(*) FROM harklight_wake_entries WHERE handle NOT IN (?1,?2)",
+               [@handle, @second_handle]
+             )
+
+    first_call =
+      "listen --follow --all-sessions --after 8 --on-expired exit\n" <>
+        "message-get --item-id stranger-item\n"
+
+    assert File.read!(agent <> ".calls") == first_call
+
+    :ok = stop_supervised(HarklightWakes)
+    start_supervised!({HarklightWakes, db: db})
+    assert eventually(fn -> position.() == {:ok, [["", 16]]} end)
+
+    assert delivered_kinds(db, other) == [
+             [@second_handle, "terminal"],
+             [@second_handle, "discussion"]
+           ]
+
+    assert File.read!(agent <> ".calls") ==
+             first_call <> "listen --follow --all-sessions --after 15 --on-expired exit\n"
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, an expired position is recovered across all sessions", %{
+    db: db,
+    main: main,
+    session: session
+  } do
+    other = second_conversation!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    # The recovery is served every waiting row of the identity, including one of
+    # a conversation this gateway does not follow; that one is passed over.
+    stranger =
+      native_answer(20) |> put_in(["data", "session"], "9a3b6c1d-2e4f-4a5b-8c7d-0e1f2a3b4c5d")
+
+    waiting =
+      Enum.map_join(
+        [feed_chat(21, "request", "while-expired"), stranger, second_answer(19)],
+        " ",
+        &"'#{JSON.encode!(&1)}'"
+      )
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit')
+          printf '%s\n' '{"kind":"cursor_expired","rev":8}'; exit 2 ;;
+        'read --all-sessions --pending --prepare')
+          printf '%s\n' '{"kind":"baseline_prepared","session":null,"rev":30,"token":"page","answers":"all"}'
+          exit 0 ;;
+        'read --all-sessions --pending --resume page')
+          printf '%s\n' '{"kind":"baseline","rev":30}' #{waiting} '{"kind":"baseline_complete","rev":30}'
+          exit 0 ;;
+        'listen --follow --all-sessions --after 30 --on-expired exit')
+          printf '%s\n' '{"kind":"caught_up","rev":30}'
+          exec sleep 300 ;;
+        *) exit 2 ;;
+      esac
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+    start_supervised!({HarklightWakes, db: db})
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT rev,recoveryToken FROM harklight_account_feeds") ==
+               {:ok, [[30, nil]]} and
+               File.read!(agent <> ".calls") =~ "--after 30"
+           end)
+
+    assert delivered_kinds(db, session) == [[@handle, "discussion"]]
+    assert delivered_kinds(db, other) == [[@second_handle, "terminal"]]
+
+    assert {:ok, [[@second_handle], [@handle]]} =
+             DB.query(db, "SELECT handle FROM harklight_wake_handles ORDER BY handle")
+
+    assert File.read!(agent <> ".calls") == """
+           listen --follow --all-sessions --after 8 --on-expired exit
+           read --all-sessions --pending --prepare
+           read --all-sessions --pending --resume page
+           listen --follow --all-sessions --after 30 --on-expired exit
+           """
   end
 
   defp os_process_alive?(os_pid) do

@@ -291,7 +291,8 @@ defmodule Tightbeam.HarklightWakes do
          :ok <- HarklightLifecycle.ensure_schema(db),
          :ok <- Tightbeam.HarklightReceipts.ensure_schema(db),
          :ok <- Tightbeam.HarklightBriefings.ensure_schema(db),
-         :ok <- Tightbeam.HarklightBounces.ensure_schema(db) do
+         :ok <- Tightbeam.HarklightBounces.ensure_schema(db),
+         :ok <- Tightbeam.HarklightHub.ensure_schema(db) do
       backfill_pending_supersedes(db)
     end
   end
@@ -1605,6 +1606,8 @@ defmodule Tightbeam.HarklightWakes do
        quiet_after: Keyword.get(opts, :quiet_after_ms, @quiet_after),
        quiet_timers: %{},
        caught_up: MapSet.new(),
+       hubs: %{},
+       hub_refs: %{},
        transport_failures: %{},
        cooldown_until: nil,
        cooldown_level: 0,
@@ -1798,6 +1801,29 @@ defmodule Tightbeam.HarklightWakes do
     {:noreply, finish_listener_command(state, request, from, {:error, :reader_exited})}
   end
 
+  def handle_info({:follow_shared, handle}, state),
+    do: {:noreply, follow_shared(state, handle)}
+
+  def handle_info({:start_hub, account}, state) do
+    if Map.has_key?(state.hubs, Tightbeam.HarklightHub.key(account)),
+      do: {:noreply, state},
+      else: {:noreply, start_hub(state, account)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state)
+      when is_map_key(state.hub_refs, ref) do
+    {account, hub_refs} = Map.pop(state.hub_refs, ref)
+    log_listener_exit("shared feed", reason)
+    Process.send_after(self(), {:start_hub, account}, @feed_read_retry_delay)
+
+    {:noreply,
+     %{
+       state
+       | hub_refs: hub_refs,
+         hubs: Map.delete(state.hubs, Tightbeam.HarklightHub.key(account))
+     }}
+  end
+
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     case Map.pop(state.gone_tasks, ref) do
       {handle, tasks} when is_binary(handle) ->
@@ -1945,7 +1971,8 @@ defmodule Tightbeam.HarklightWakes do
     case Enum.find(state.workers, fn {_handle, worker} -> worker == pid end) do
       {handle, ^pid} when is_map_key(state.launch_owners, handle) ->
         if state.launch_owners[handle] == token,
-          do: {:noreply, state |> not_reading(handle) |> apply_feed_result(handle, token, result)},
+          do:
+            {:noreply, state |> not_reading(handle) |> apply_feed_result(handle, token, result)},
           else: {:noreply, state}
 
       _ ->
@@ -2024,6 +2051,9 @@ defmodule Tightbeam.HarklightWakes do
   # a listener that stops takes the timer with it, and the next one sets it
   # when it has caught up. A capture, a committed end, a recovery or a fresh
   # start re-reads it.
+  #
+  # On the shared stream no conversation has a listener of its own, so none of
+  # these timers is ever set.
   defp arm_quiet(state, handle) do
     state = cancel_quiet(state, handle)
 
@@ -4059,12 +4089,52 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp start_worker(state, handle, mode \\ :existing) do
-    if Map.has_key?(state.owner_holds, handle) or exit_custody_unresolved?(state, handle) or
-         (mode != :retry and owner_restart_exhausted?(state, handle)) do
-      state
-    else
-      start_allowed_worker(state, handle, mode)
+    cond do
+      # The conversation is followed on its account's one stream.
+      Tightbeam.HarklightHub.enabled?() ->
+        follow_shared(state, handle)
+
+      Map.has_key?(state.owner_holds, handle) or exit_custody_unresolved?(state, handle) or
+          (mode != :retry and owner_restart_exhausted?(state, handle)) ->
+        state
+
+      true ->
+        start_allowed_worker(state, handle, mode)
     end
+  end
+
+  defp follow_shared(state, handle) do
+    case Tightbeam.HarklightAccounts.for_handle(state.db, handle) do
+      {:ok, account} ->
+        key = Tightbeam.HarklightHub.key(account)
+
+        case state.hubs[key] do
+          hub when is_pid(hub) ->
+            state
+
+          nil ->
+            start_hub(state, account)
+        end
+
+      {:error, _} ->
+        Process.send_after(self(), {:follow_shared, handle}, pending_retry_delay(state))
+        state
+    end
+  end
+
+  defp start_hub(state, account) do
+    {:ok, hub} =
+      Tightbeam.HarklightHub.start_link(
+        db: state.db,
+        account: account,
+        child_opts: state.child_opts
+      )
+
+    %{
+      state
+      | hubs: Map.put(state.hubs, Tightbeam.HarklightHub.key(account), hub),
+        hub_refs: Map.put(state.hub_refs, Process.monitor(hub), account)
+    }
   end
 
   defp exit_custody_unresolved?(state, handle),
@@ -4367,6 +4437,22 @@ defmodule Tightbeam.HarklightWakes do
     cond do
       result == {:ok, [["active"]]} and join_listener_start?(state, handle, kind) ->
         join_listener_start(state, handle, from)
+
+      # The conversation is on its account's stream; the retry is that stream's.
+      Tightbeam.HarklightHub.enabled?() and
+          result in [{:ok, [["unavailable"]]}, {:ok, [["active"]]}] ->
+        state = follow_shared(state, handle)
+
+        reply =
+          with {:ok, account} <- Tightbeam.HarklightAccounts.for_handle(state.db, handle),
+               hub when is_pid(hub) <- state.hubs[Tightbeam.HarklightHub.key(account)] do
+            Tightbeam.HarklightHub.retry(hub)
+          else
+            _ -> :in_progress
+          end
+
+        GenServer.reply(from, reply)
+        state
 
       retry_in_progress?(state, handle) ->
         GenServer.reply(from, :in_progress)
@@ -5851,6 +5937,31 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  @doc false
+  # Rows the account's shared stream routed to this conversation.
+  def capture_shared(db, handle, rev, frames, mode) do
+    with {:ok, _} <- capture_feed_result(db, handle, rev, frames, mode) do
+      Tightbeam.HarklightBounces.captured(frames)
+      :ok
+    end
+  end
+
+  @doc false
+  # The Server no longer knows this conversation's pending read.
+  def drop_pending_open(db, handle, token) do
+    case DB.query(db, "DELETE FROM harklight_pending_opens WHERE handle=?1 AND token=?2", [
+           handle,
+           token
+         ]) do
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("shared feed pending-open write", reason)
+        {:error, "capture_unavailable"}
+    end
+  end
+
   defp capture_feed_result(
          db,
          handle,
@@ -5861,7 +5972,8 @@ defmodule Tightbeam.HarklightWakes do
          check \\ fn _txn -> :ok end
        )
        when is_integer(rev) and rev >= 0 and
-              (mode in [:baseline, :live] or (is_tuple(mode) and elem(mode, 0) == :pending)) do
+              (mode in [:baseline, :live, :recovered] or
+                 (is_tuple(mode) and elem(mode, 0) == :pending)) do
     case DB.transaction(db, fn txn ->
            :ok = check.(txn)
 
@@ -5921,13 +6033,15 @@ defmodule Tightbeam.HarklightWakes do
                end
              end)
 
+             # A row an account's recovery found may be older than this
+             # conversation's position.
              Txn.q(
                txn,
                """
                INSERT INTO harklight_feed_checkpoints(handle,rev) VALUES(?1,?2)
                ON CONFLICT(handle) DO UPDATE SET rev=excluded.rev
                """,
-               [handle, rev]
+               [handle, if(mode == :recovered, do: max(rev, previous), else: rev)]
              )
 
              with {:pending, token} <- mode,
