@@ -565,17 +565,20 @@ fn collect_linux(
     })?;
     let pids_scanned = pids.len();
     let mut pids_env_unreadable = 0usize;
+    let mut stat_unparseable = 0usize;
     let mut failures = BTreeMap::new();
     let mut processes = Vec::new();
     for pid in pids {
         if pid == own_pid {
             continue;
         }
-        let first = match observe_proc_read(io.proc_read(pid, "stat"), "stat", &mut failures)
-            .and_then(|bytes| parse_stat(&bytes))
-        {
-            Some(value) => value,
-            None => continue,
+        let Some(bytes) = observe_proc_read(io.proc_read(pid, "stat"), "stat", &mut failures)
+        else {
+            continue;
+        };
+        let Some(first) = parse_stat(&bytes) else {
+            stat_unparseable += 1;
+            continue;
         };
         let (token, evidence) = match io.proc_read(pid, "environ") {
             Ok(bytes) => {
@@ -615,9 +618,17 @@ fn collect_linux(
         }
         let executable = observe_proc_read(io.proc_read_link(pid, "exe"), "exe", &mut failures);
         let cwd = observe_proc_read(io.proc_read_link(pid, "cwd"), "cwd", &mut failures);
-        let stable = observe_proc_read(io.proc_read(pid, "stat"), "stat recheck", &mut failures)
-            .and_then(|bytes| parse_stat(&bytes))
-            .is_some_and(|(_, _, start)| start == first.2);
+        let stable =
+            match observe_proc_read(io.proc_read(pid, "stat"), "stat recheck", &mut failures) {
+                Some(bytes) => match parse_stat(&bytes) {
+                    Some((_, _, start)) => start == first.2,
+                    None => {
+                        stat_unparseable += 1;
+                        false
+                    }
+                },
+                None => false,
+            };
         if !stable {
             continue;
         }
@@ -639,14 +650,23 @@ fn collect_linux(
         pids_scanned,
         pids_env_unreadable: Some(pids_env_unreadable),
         processes,
-        notes: failures
-            .into_iter()
-            .map(|((operation, reason), count)| {
-                format!("proc {operation} read failed ({reason}), count={count}")
-            })
-            .collect(),
+        notes: linux_notes(failures, stat_unparseable),
         collection_failure: None,
     })
+}
+
+fn linux_notes(
+    failures: BTreeMap<(&'static str, String), usize>,
+    stat_unparseable: usize,
+) -> Vec<String> {
+    let mut notes = failures
+        .into_iter()
+        .map(|((operation, reason), count)| {
+            format!("proc {operation} read failed ({reason}), count={count}")
+        })
+        .collect();
+    note_unparseable_rows(&mut notes, "proc stat", stat_unparseable);
+    notes
 }
 
 fn bounded_tokens(line: &[u8]) -> Vec<Vec<u8>> {
@@ -1684,10 +1704,16 @@ pub fn run(
     add_elapsed(&io, &mut raw);
     let hostname = hostname(&io, &mut raw.notes);
     let base_dir = inspect_base_dir(&io, &resolved_base_dir, &mut raw.notes);
-    let machine = std::env::var("TIGHTBEAM_MACHINE")
-        .ok()
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| hostname.clone());
+    let machine = match std::env::var("TIGHTBEAM_MACHINE") {
+        Ok(name) if !name.is_empty() => name,
+        Ok(_) | Err(std::env::VarError::NotPresent) => hostname.clone(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            probe_warning(format_args!(
+                "doctor: TIGHTBEAM_MACHINE is not valid Unicode; using the hostname"
+            ));
+            hostname.clone()
+        }
+    };
     let mut report = assemble(raw, probed_at_ms, 0, hostname, base_dir);
     report.credential_health = inspect_credential_health(&resolved_base_dir, Some(&machine));
     report.collection_ms = u64::try_from(monotonic.elapsed().as_millis()).unwrap_or(u64::MAX);
