@@ -900,7 +900,8 @@ defmodule Tightbeam.ClientE2E.Journeys do
     %{
       history_rows: Substrate.human_post_rows(base_dir, session_key, client_message_id),
       direct_turn: Substrate.turn_for_client_message(base_dir, client_message_id),
-      staged_members: Substrate.staged_post_members(base_dir, session_key, client_message_id)
+      staged_members: Substrate.staged_post_members(base_dir, session_key, client_message_id),
+      queued_sources: Substrate.queued_post_sources(base_dir, session_key, client_message_id)
     }
   end
 
@@ -926,7 +927,8 @@ defmodule Tightbeam.ClientE2E.Journeys do
 
     cond do
       observation.history_rows != [] and
-          (observation.direct_turn != nil or observation.staged_members != []) ->
+          (observation.direct_turn != nil or observation.staged_members != [] or
+             observation.queued_sources != []) ->
         {:ok, observation}
 
       System.monotonic_time(:millisecond) >= deadline ->
@@ -992,26 +994,52 @@ defmodule Tightbeam.ClientE2E.Journeys do
           # for six times the observer's one-turn wait.
           deadline = System.monotonic_time(:millisecond) + ctx.turn_wait_ms
 
-          Enum.reduce([b_id, slow_id, done_id], ctx, fn id, ctx ->
-            ctx
-            |> await_frame_into(
-              watermark,
-              deadline,
-              &(&1["type"] == "message" and &1["role"] == "assistant" and
-                  &1["replyToClientMessageId"] == id)
-            )
-            |> await_frame_into(
-              watermark,
-              deadline,
-              &(&1["type"] == "event" and &1["event"] == "prompt_turn_state" and
-                  get_in(&1, ["payload", "messageId"]) == id and
-                  get_in(&1, ["payload", "terminalState"]) == true)
-            )
-          end)
+          Enum.reduce(
+            [{b_id, session_key}, {slow_id, ctx.main_key}, {done_id, ctx.main_key}],
+            ctx,
+            fn {id, key}, ctx ->
+              ctx
+              |> await_frame_into(
+                watermark,
+                deadline,
+                &(&1["type"] == "message" and &1["role"] == "assistant" and
+                    (&1["replyToClientMessageId"] == id or
+                       carrier_reply_for?(ctx.base_dir, key, id, &1)))
+              )
+              |> await_frame_into(
+                watermark,
+                deadline,
+                &(&1["type"] == "event" and &1["event"] == "prompt_turn_state" and
+                    get_in(&1, ["payload", "terminalState"]) == true and
+                    (get_in(&1, ["payload", "messageId"]) == id or
+                       carrier_message_id?(
+                         ctx.base_dir,
+                         key,
+                         id,
+                         get_in(&1, ["payload", "messageId"])
+                       )))
+              )
+            end
+          )
           |> settle()
         end)
 
-      frames = SimClient.frames_since(ctx.client, watermark)
+      posts = [
+        %{id: slow_id, session_key: ctx.main_key},
+        %{id: b_id, session_key: session_key},
+        %{id: done_id, session_key: ctx.main_key}
+      ]
+
+      # A post made to Main while its slow turn runs is queued and delivered in
+      # a notice batch: its reply and turn state name the carrier's message,
+      # not the post. Map each carrier back to the post it delivered, through
+      # the post's own source wake, so every check below reads it by identity.
+      carriers = carrier_aliases(ctx.base_dir, posts)
+
+      frames =
+        ctx.client
+        |> SimClient.frames_since(watermark)
+        |> Enum.map(&alias_carrier_frame(&1, carriers))
 
       reply_order =
         for f <- frames,
@@ -1026,12 +1054,6 @@ defmodule Tightbeam.ClientE2E.Journeys do
               &1["replyToClientMessageId"] == b_id)
         )
 
-      posts = [
-        %{id: slow_id, session_key: ctx.main_key},
-        %{id: b_id, session_key: session_key},
-        %{id: done_id, session_key: ctx.main_key}
-      ]
-
       # EVERY reply, not just Smoke B's, and BEFORE the concurrency gate: a
       # bubble in the wrong stream is a defect whatever the lanes did, and the
       # delivery oracle that also checks it is only reached once the substrate
@@ -1039,7 +1061,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
       cross_talk = wrong_stream_replies(frames, posts)
 
       turns =
-        Enum.map([slow_id, b_id, done_id], &Substrate.turn_for_client_message(ctx.base_dir, &1))
+        Enum.map(
+          posts,
+          &Substrate.delivery_turn_for_client_message(ctx.base_dir, &1.session_key, &1.id)
+        )
 
       [slow_turn, b_turn, done_turn] = turns
 
@@ -1077,7 +1102,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       # interval. Publication does NOT ride commit order and this row no longer
       # pretends it does: delivery is a hint, and what the row asserts is that
       # every frame carries the store seq that lets the client settle order.
-      expected = expected_deliveries(ctx.base_dir, posts)
+      expected = expected_deliveries(ctx.base_dir, posts, carriers)
 
       row =
         cond do
@@ -1419,11 +1444,63 @@ defmodule Tightbeam.ClientE2E.Journeys do
     queued_while_running?(b_turn, slow_turn) or queued_while_running?(done_turn, b_turn)
   end
 
+  # A queued post's carrier turn is created at release; its `enqueuedAt` is
+  # when the post itself was accepted.
+  defp queued_while_running?(%{"enqueuedAt" => queued}, %{"endedAt" => ended})
+       when is_integer(queued) and is_integer(ended),
+       do: queued < ended
+
   defp queued_while_running?(%{"createdAt" => created}, %{"endedAt" => ended})
        when is_integer(created) and is_integer(ended),
        do: created < ended
 
   defp queued_while_running?(_later, _earlier), do: false
+
+  # %{carrier messageId => clientMessageId} for each post that was delivered
+  # by a notice-batch carrier rather than a turn of its own. The link is the
+  # post's own source wake, which records the turn that delivered it.
+  defp carrier_aliases(base_dir, posts) do
+    for %{id: id, session_key: key} <- posts,
+        is_nil(Substrate.turn_for_client_message(base_dir, id)),
+        turn = Substrate.delivery_turn_for_client_message(base_dir, key, id),
+        is_map(turn) and is_binary(turn["messageId"]),
+        into: %{},
+        do: {turn["messageId"], id}
+  end
+
+  # A carrier's reply and turn-state frames name the carrier's message; give
+  # them the client id of the post that carrier delivered.
+  defp alias_carrier_frame(frame, carriers) do
+    cond do
+      assistant_reply?(frame) and frame["replyToClientMessageId"] in [nil, ""] and
+          is_map_key(carriers, frame["replyToMessageId"]) ->
+        Map.put(frame, "replyToClientMessageId", carriers[frame["replyToMessageId"]])
+
+      frame["type"] == "event" and frame["event"] == "prompt_turn_state" and
+          is_map_key(carriers, get_in(frame, ["payload", "messageId"])) ->
+        put_in(frame, ["payload", "messageId"], carriers[get_in(frame, ["payload", "messageId"])])
+
+      true ->
+        frame
+    end
+  end
+
+  defp carrier_reply_for?(base_dir, session_key, id, frame) do
+    is_binary(frame["replyToMessageId"]) and
+      carrier_message_id?(base_dir, session_key, id, frame["replyToMessageId"])
+  end
+
+  # Whether `message_id` is the message of the carrier turn that delivered the
+  # queued post `id` (never true for a post delivered by its own turn).
+  defp carrier_message_id?(_base_dir, _session_key, _id, nil), do: false
+
+  defp carrier_message_id?(base_dir, session_key, id, message_id) do
+    is_nil(Substrate.turn_for_client_message(base_dir, id)) and
+      match?(
+        %{"messageId" => ^message_id},
+        Substrate.delivery_turn_for_client_message(base_dir, session_key, id)
+      )
+  end
 
   # Every post with ANY assistant frame answering it in a stream it was not
   # posted to. All of its frames and not just the first: a second bubble for the
@@ -1485,17 +1562,26 @@ defmodule Tightbeam.ClientE2E.Journeys do
 
   # Each post paired with the stream it went to, the `messages.seq` of the reply
   # the store holds for it, and its turn row's own interval.
-  defp expected_deliveries(base_dir, posts) do
+  defp expected_deliveries(base_dir, posts, carriers \\ %{}) do
     session_keys = posts |> Enum.map(& &1.session_key) |> Enum.uniq()
 
     committed =
       session_keys
       |> Enum.flat_map(&Substrate.messages(base_dir, &1))
+      |> Enum.map(fn row ->
+        id = Map.get(carriers, row["replyToMessageId"])
+
+        if id && row["replyToClientMessageId"] in [nil, ""],
+          do: Map.put(row, "replyToClientMessageId", id),
+          else: row
+      end)
       |> Enum.filter(&is_binary(&1["replyToClientMessageId"]))
       |> Map.new(&{&1["replyToClientMessageId"], {&1["seq"], &1["timestamp"]}})
 
     Enum.map(posts, fn post ->
-      turn = Substrate.turn_for_client_message(base_dir, post.id) || %{}
+      turn =
+        Substrate.delivery_turn_for_client_message(base_dir, post.session_key, post.id) || %{}
+
       {seq, committed_at} = Map.get(committed, post.id, {nil, nil})
 
       Map.merge(post, %{
@@ -1914,12 +2000,16 @@ defmodule Tightbeam.ClientE2E.Journeys do
         (is_nil(first_before_restart["endedAt"]) or
            first_before_restart["endedAt"] > second_history["timestamp"])
 
-    staged_member = List.first(admission.staged_members)
+    # A post queued behind a running turn is, until its batch is released, one
+    # pending source wake carrying the post's identity. The batch and its
+    # membership are created only at release, together with the carrier turn,
+    # so before the restart there is no membership to read.
+    source = List.first(admission.queued_sources)
 
     stage_pending? =
-      length(admission.staged_members) == 1 and is_nil(admission.direct_turn) and
-        staged_member["memberState"] in ["active", "included"] and
-        staged_member["batchState"] in ["open", "sealed", "delivery_pending"]
+      length(admission.queued_sources) == 1 and is_nil(admission.direct_turn) and
+        admission.staged_members == [] and source["state"] == "pending" and
+        is_nil(source["deliveredTurnSeq"]) and source["deviceId"] == ctx.client.device_id
 
     cond do
       not first_busy_at_acceptance? ->
@@ -1947,17 +2037,21 @@ defmodule Tightbeam.ClientE2E.Journeys do
          Scorecard.fail(
            "15",
            "restart queue survival",
-           "TWO did not have exactly one pending persisted batch membership before restart: " <>
-             inspect(admission.staged_members),
+           "TWO was not exactly one pending queued post (source wake, no batch yet) " <>
+             "before restart: " <>
+             inspect(%{
+               queued_sources: admission.queued_sources,
+               staged_members: admission.staged_members
+             }),
            journey: "J7"
          )}
 
       true ->
-        j7_restart_and_verify_staged_post(ctx, first, second, second_history, staged_member)
+        j7_restart_and_verify_staged_post(ctx, first, second, second_history, source)
     end
   end
 
-  defp j7_restart_and_verify_staged_post(ctx, first, second, original_history, original_member) do
+  defp j7_restart_and_verify_staged_post(ctx, first, second, original_history, original_source) do
     first_before_signal = Substrate.turn_for_client_message(ctx.base_dir, first)
 
     if is_nil(first_before_signal) or
@@ -2058,8 +2152,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
                     member["clientMessageId"] != second or
                     member["historyClientMessageId"] != second or
                     member["historyMessageId"] != history["id"] or
-                    member["memberId"] != original_member["memberId"] or
-                      member["batchId"] != original_member["batchId"] ->
+                      member["sourceWakeId"] != original_source["wakeId"] ->
                     Scorecard.fail(
                       "15",
                       "restart queue survival",
