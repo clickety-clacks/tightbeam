@@ -4732,12 +4732,14 @@ defmodule Tightbeam.HarklightWakesTest do
     :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
     :ok = HarklightWakes.capture_feed(db, @second_handle, 8, [], :live)
 
-    # The second conversation's answer cannot be stored, every time it is tried.
+    # The second conversation's answer breaks a constraint every time it is
+    # stored.
     assert :ok =
              DB.execute(db, """
+             CREATE TABLE poison(x INTEGER NOT NULL);
              CREATE TRIGGER poison_row BEFORE INSERT ON harklight_wake_entries
              WHEN NEW.messageId='request-two'
-             BEGIN SELECT RAISE(ABORT,'poison row'); END;
+             BEGIN INSERT INTO poison(x) VALUES(NULL); END;
              """)
 
     rows =
@@ -4789,9 +4791,65 @@ defmodule Tightbeam.HarklightWakesTest do
       end)
 
     refute log =~ "Harklight shared feed stopped"
-    assert log =~ "shared feed row"
+
+    # The row that was not delivered can be found from the log.
+    assert log =~
+             "Harklight shared feed row passed over (capture_failed) " <>
+               "handle=#{@second_handle} rev=9 item=request-two."
+
+    assert log =~
+             ~r/Harklight shared feed capture handle=#{@second_handle} rev=9 item=request-two failed \(\S+\)/
+
     assert delivered_kinds(db, other) == []
     assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_account_feed_kept")
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a database failure that is not the row's stops the stream and the " <>
+         "row is delivered once the database answers again",
+       %{db: db, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    # The database refuses the write for a reason of its own, as a full or
+    # unreadable disk does.
+    assert :ok =
+             DB.execute(db, """
+             CREATE TRIGGER database_failure BEFORE INSERT ON harklight_wake_entries
+             BEGIN SELECT RAISE(ABORT,'disk I/O error'); END;
+             """)
+
+    chat = JSON.encode!(feed_chat(9, "request", "kept-for-later"))
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit')
+          printf '%s\n' '#{chat}' '{"kind":"caught_up","rev":9}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+        Process.sleep(1_500)
+
+        # Nothing was skipped: the position has not moved past the row.
+        assert DB.query(db, "SELECT rev FROM harklight_account_feeds") == {:ok, [[8]]}
+        assert delivered_kinds(db, session) == []
+
+        assert :ok = DB.execute(db, "DROP TRIGGER database_failure")
+
+        assert eventually(fn ->
+                 delivered_kinds(db, session) == [[@handle, "discussion"]]
+               end)
+      end)
+
+    assert log =~ "Harklight shared feed stopped (capture_unavailable)"
+    refute log =~ "passed over"
   end
 
   @tag shared_feed: true

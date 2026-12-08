@@ -432,7 +432,7 @@ defmodule Tightbeam.HarklightHub do
               {:error, reason}
 
             {:error, reason} ->
-              passed_over(handle, reason)
+              passed_over(handle, %{"rev" => rev}, reason)
           end
         end
 
@@ -554,17 +554,15 @@ defmodule Tightbeam.HarklightHub do
   defp apply_rows(_state, [], _mode), do: :ok
 
   defp apply_rows(state, [row | rest], mode) do
-    with :ok <- own_row(fn -> apply_row(state, row, mode) end),
+    with :ok <- own_row(nil, row, fn -> apply_row(state, row, mode) end),
          do: apply_rows(state, rest, mode)
   end
 
   # A row that raises is that row's as well: it is logged and passed over.
-  defp own_row(apply) do
+  defp own_row(handle, row, apply) do
     apply.()
   rescue
-    error ->
-      HarklightFailures.log_local_failure("shared feed row", HarklightFailures.local_class(error))
-      :ok
+    error -> passed_over(handle, row, inspect(error.__struct__))
   end
 
   defp apply_row(state, %{"rev" => rev} = row, mode) do
@@ -579,7 +577,7 @@ defmodule Tightbeam.HarklightHub do
             :ok -> :ok
             {:error, @unsettled} -> keep_rows(state, handle, [row])
             {:error, reason} when reason in @later -> {:error, reason}
-            {:error, reason} -> passed_over(handle, reason)
+            {:error, reason} -> passed_over(handle, row, reason)
           end
         end
 
@@ -649,14 +647,14 @@ defmodule Tightbeam.HarklightHub do
 
   defp apply_kept_row(state, handle, rev, kind, row) do
     applied =
-      own_row(fn ->
+      own_row(handle, row, fn ->
         case followed(state, handle, row) do
           {:ok, handle, row} ->
             case HarklightWakes.capture_shared(state.db, handle, rev, [row], :recovered) do
               :ok -> :ok
               {:error, @unsettled} -> :kept
               {:error, reason} when reason in @later -> {:error, reason}
-              {:error, reason} -> passed_over(handle, reason)
+              {:error, reason} -> passed_over(handle, row, reason)
             end
 
           {:keep, _handle, _row} ->
@@ -705,11 +703,20 @@ defmodule Tightbeam.HarklightHub do
   defp carries?(_row), do: false
 
   # A row a conversation refuses is that row's: the stream goes on for the
-  # others.
-  defp passed_over(_handle, "harklight_origin_unavailable"), do: :ok
+  # others. The row is an answer or Chat that was not delivered, so the line
+  # says which one.
+  defp passed_over(handle, row, reason) do
+    data = is_map(row) && row["data"]
+    item = is_map(data) && data["item_id"]
+    handle = handle || (is_map(data) && data["session"])
 
-  defp passed_over(_handle, reason) do
-    HarklightFailures.log_local_failure("shared feed row", reason)
+    Logger.warning(
+      "Harklight shared feed row passed over (#{reason}) " <>
+        "handle=#{if is_binary(handle), do: handle, else: "unknown"} " <>
+        "rev=#{if is_map(row) and is_integer(row["rev"]), do: row["rev"], else: "unknown"} " <>
+        "item=#{if is_binary(item), do: item, else: "unknown"}."
+    )
+
     :ok
   end
 
@@ -732,8 +739,15 @@ defmodule Tightbeam.HarklightHub do
           row = if row["kind"] == "entry", do: Map.put(row, "item", message), else: row
           followed(state, session, row)
         else
-          {:ok, _} -> :pass
-          other -> other
+          {:ok, _} ->
+            :pass
+
+          :not_found ->
+            passed_over(nil, row, "item_not_found")
+            :pass
+
+          error ->
+            error
         end
 
       {:error, reason} ->
@@ -783,8 +797,7 @@ defmodule Tightbeam.HarklightHub do
                &1
              )
            ) do
-          HarklightFailures.log_local_failure("shared feed message lookup", "item_not_found")
-          :pass
+          :not_found
         else
           {:error, "harklight_message_lookup_failed"}
         end

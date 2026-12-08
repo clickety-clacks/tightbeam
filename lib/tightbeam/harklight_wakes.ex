@@ -5972,7 +5972,13 @@ defmodule Tightbeam.HarklightWakes do
         {:error, reason}
 
       {:error, reason} ->
-        HarklightFailures.log_db_failure("shared feed capture", reason)
+        items =
+          for %{"data" => %{"item_id" => item}} <- frames, is_binary(item), uniq: true, do: item
+
+        HarklightFailures.log_db_failure(
+          "shared feed capture handle=#{handle} rev=#{rev} item=#{Enum.join(items, ",")}",
+          reason
+        )
 
         if database_unavailable?(reason),
           do: {:error, "capture_unavailable"},
@@ -5980,11 +5986,15 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp database_unavailable?(%MatchError{term: {:error, error}}),
-    do: database_unavailable?(error)
+  # A failure of the database itself (full, unreadable, read-only, locked,
+  # overloaded, out of time) is never a row's: skipping the row would lose an
+  # answer or Chat. Only a constraint the row itself breaks is.
+  defp database_unavailable?(%kind{term: {:error, error}} = wrapped)
+       when kind in [MatchError, CaseClauseError],
+       do: DB.transient_error?(wrapped) or (is_exception(error) and database_unavailable?(error))
 
-  defp database_unavailable?(%CaseClauseError{term: {:error, error}}),
-    do: database_unavailable?(error)
+  defp database_unavailable?(%DB.Error{message: message}),
+    do: not (is_binary(message) and message =~ "constraint failed")
 
   defp database_unavailable?(%DB.Overloaded{}), do: true
   defp database_unavailable?(%DB.Timeout{}), do: true
