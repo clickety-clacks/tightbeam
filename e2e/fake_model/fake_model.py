@@ -286,15 +286,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         self._record("models")
+        # One entry shape that both Anthropic and OpenAI clients accept. Tightbeam
+        # keeps an Anthropic entry only with max_input_tokens and
+        # capabilities.effort.
+        effort = {"supported": True, **{level: {"supported": True} for level in ("low", "medium", "high")}}
         models = [
             {"id": m, "type": "model", "display_name": m, "created_at": "2026-01-01T00:00:00Z",
-             "object": "model", "created": 1767225600, "owned_by": "e2e"}
+             "object": "model", "created": 1767225600, "owned_by": "e2e",
+             "max_input_tokens": 200000, "max_tokens": 32000, "capabilities": {"effort": effort}}
             for m in self.script["models"]
         ]
         if path == "/v1/models":
             return self._json(200, {
                 "object": "list",
                 "data": models,
+                "models": [],
                 "has_more": False,
                 "first_id": models[0]["id"] if models else None,
                 "last_id": models[-1]["id"] if models else None,
