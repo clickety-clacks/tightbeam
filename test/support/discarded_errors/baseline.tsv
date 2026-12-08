@@ -199,9 +199,6 @@ lib/tightbeam/identity.ex product_snapshot_metadata_if_present/2 rescue [_] #1	M
 lib/tightbeam/lane_manager.ex handle_call/3 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/live_base_payload.ex log_cleanup_failure/3 catch [_, _] #1	The warning is best effort so a secondary stderr failure cannot mask the original manifest cleanup exception or its stacktrace.
 lib/tightbeam/local_openai/providers.ex hollow_reason/1 error tuple {:error, _} #1	The decoder returns a controlled textual reason on every error. The fallback covers an otherwise unreachable value type.
-lib/tightbeam/model_catalog.ex persist_terminal_incident/2 catch [_kind, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/model_catalog.ex persist_terminal_incident/2 rescue [_error] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/model_catalog.ex safe_call/2 catch [:exit, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/productions/catalog_rederive.ex parse_scope/1 rescue [ArgumentError] #1	Unknown provider text raises during existing-atom conversion and is already recorded as unrecognized scope.
 lib/tightbeam/rail_script.ex refusal_diagnostic/2 ignored wrapper stderr #1	The nil fallback keeps mixed child stderr out of script-error and timeout results. #1151 logs recognized wrapper causes separately before cleanup.
 lib/tightbeam/recognition/failure.ex exception_name?/1 rescue [ArgumentError] #1	An unknown atom name is an expected negative classification of a stored label. The enclosing readback returns unknown class or omits the unrecognized code.
