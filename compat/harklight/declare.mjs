@@ -2,17 +2,19 @@
 // A cell that failed or was not run is left out; nothing here is written by hand.
 //
 // Usage: node compat/harklight/declare.mjs <tightbeam|harklight-agent|harklight-server> <version> <results dir> <compatibility.json out>
-// Reads every cell.json under <results dir> (written by .github/workflows/harklight-compat.yml),
-// writes compatibility.json and prints the release-notes line.
+// Reads every cell.json under <results dir> (written by compat/harklight/action.yml), writes
+// compatibility.json and prints the release-notes line.
 import fs from 'node:fs';
 import path from 'node:path';
 
-const NAMES = { tightbeam: 'Tightbeam', 'harklight-agent': 'Harklight Agent', 'harklight-server': 'Harklight Server' };
+// Product name on the command line → key in cell.json and compatibility.json, and its display name.
+const KEYS = { tightbeam: 'tightbeam', 'harklight-agent': 'harklightAgent', 'harklight-server': 'harklightServer' };
+const NAMES = { tightbeam: 'Tightbeam', harklightAgent: 'Harklight Agent', harklightServer: 'Harklight Server' };
 // What each product declares, in the order its line names them.
 const OTHERS = {
-  tightbeam: ['harklight-agent', 'harklight-server'],
-  'harklight-agent': ['tightbeam', 'harklight-server'],
-  'harklight-server': ['harklight-agent', 'tightbeam'],
+  tightbeam: ['harklightAgent', 'harklightServer'],
+  harklightAgent: ['tightbeam', 'harklightServer'],
+  harklightServer: ['harklightAgent', 'tightbeam'],
 };
 
 const parts = version => version.split('.').map(Number);
@@ -32,9 +34,10 @@ export function readCells(resultsDir) {
 }
 
 export function declare(product, version, cells) {
-  const others = OTHERS[product];
-  if (!others) throw new Error(`Unknown product ${product}.`);
-  const passed = cells.filter(cell => cell.passed === true && cell.versions?.[product] === version);
+  const key = KEYS[product];
+  if (!key) throw new Error(`Unknown product ${product}.`);
+  const others = OTHERS[key];
+  const passed = cells.filter(cell => cell.passed === true && cell.versions?.[key] === version);
   const supported = Object.fromEntries(others.map(other => [other,
     [...new Set(passed.map(cell => cell.versions[other]).filter(Boolean))].sort(byVersion)]));
   const list = versions => (versions.length ? versions.join(', ') : 'None verified');
