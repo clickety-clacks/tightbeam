@@ -576,7 +576,24 @@ defmodule Tightbeam.Harness.Antigravity do
         do: [{"TIGHTBEAM_BASE_DIR", base_dir}, {"TIGHTBEAM_HOME", base_dir}],
         else: []
       ) ++
-      if(gh_config_dir, do: [{"GH_CONFIG_DIR", gh_config_dir}], else: [])
+      if(gh_config_dir, do: [{"GH_CONFIG_DIR", gh_config_dir}], else: []) ++
+      Tightbeam.ProviderEndpoints.gemini_env()
+  end
+
+  @doc """
+  With a test `gemini` base configured (`TIGHTBEAM_TEST_PROVIDER_BASE_URLS`), sign
+  in with the CLI's API-key method after `initialize`. Otherwise the native
+  Google sign-in is used and nothing is sent.
+  """
+  def test_provider_sign_in(conn, opts) do
+    if Tightbeam.ProviderEndpoints.gemini?() do
+      case Tightbeam.Acp.Conn.request(conn, "authenticate", %{methodId: "gemini-api-key"}, opts) do
+        {:ok, _} -> :ok
+        error -> error
+      end
+    else
+      :ok
+    end
   end
 
   @doc false

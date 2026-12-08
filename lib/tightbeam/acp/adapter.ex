@@ -665,7 +665,16 @@ defmodule Tightbeam.Acp.Adapter do
     # A binary that cannot execute still opens the port (the spawn is `sh -c`),
     # so the failure surfaces HERE as {:error, :closed} — no exception to
     # translate. Naming it explicitly is what carries the spawn error out.
-    case Conn.initialize(conn, timeout: :infinity) do
+    with {:ok, %{"protocolVersion" => 1} = initialize} <-
+           Conn.initialize(conn, timeout: :infinity),
+         :ok <-
+           if(harness == :antigravity,
+             do: Tightbeam.Harness.Antigravity.test_provider_sign_in(conn, timeout: :infinity),
+             else: :ok
+           ) do
+      {:ok, initialize}
+    end
+    |> case do
       {:ok, %{"protocolVersion" => 1} = initialize} ->
         state =
           if preserve_native_policy do

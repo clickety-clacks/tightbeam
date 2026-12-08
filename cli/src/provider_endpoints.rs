@@ -7,13 +7,14 @@
 //!
 //! The value is comma-separated `provider=base-url` pairs. `anthropic` replaces
 //! `https://api.anthropic.com`; `openai` replaces `https://api.openai.com` and
-//! `https://chatgpt.com`.
+//! `https://chatgpt.com`; `gemini` is accepted for the gateway's Antigravity launch.
 
 pub(crate) const ENV: &str = "TIGHTBEAM_TEST_PROVIDER_BASE_URLS";
 
 const VENDOR_ORIGINS: &[(&str, &[&str])] = &[
     ("anthropic", &["https://api.anthropic.com"]),
     ("openai", &["https://api.openai.com", "https://chatgpt.com"]),
+    ("gemini", &["https://generativelanguage.googleapis.com"]),
 ];
 
 /// The URL to call for a vendor URL written in the code.
@@ -35,7 +36,7 @@ fn rewrite(value: &str, vendor_url: &str) -> Result<String, String> {
         let invalid = || {
             format!(
                 "{ENV} must be comma-separated provider=http(s)-base-url pairs with providers \
-                 from anthropic, openai, each at most once; got {pair:?}"
+                 from anthropic, openai, gemini, each at most once; got {pair:?}"
             )
         };
         let (provider, base) = pair.split_once('=').ok_or_else(invalid)?;

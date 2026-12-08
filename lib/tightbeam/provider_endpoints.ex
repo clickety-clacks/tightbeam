@@ -16,14 +16,21 @@ defmodule Tightbeam.ProviderEndpoints do
   * `openai` replaces `https://api.openai.com` and `https://chatgpt.com` in
     Tightbeam's own Codex calls (model lists and liveness) and is given to
     harness processes as `OPENAI_BASE_URL` with `/v1` appended.
+  * `gemini` is given to Antigravity as `GOOGLE_GEMINI_BASE_URL`, with the
+    placeholder `GEMINI_API_KEY` below, and Tightbeam signs Antigravity in with
+    its API-key method instead of the Google sign-in.
 
   The `tightbeam` CLI reads the same variable for its onboarding key validation.
   """
 
   @vendor_origins %{
     "anthropic" => ["https://api.anthropic.com"],
-    "openai" => ["https://api.openai.com", "https://chatgpt.com"]
+    "openai" => ["https://api.openai.com", "https://chatgpt.com"],
+    "gemini" => ["https://generativelanguage.googleapis.com"]
   }
+
+  # The fake model server does not check keys; Antigravity requires one to be set.
+  @gemini_placeholder_key "tightbeam-test-provider"
 
   @doc "Parse the setting's value. Refuses anything it does not understand."
   @spec parse!(String.t(), String.t()) :: %{String.t() => String.t()}
@@ -64,6 +71,22 @@ defmodule Tightbeam.ProviderEndpoints do
       end)
     end)
   end
+
+  @doc "Antigravity's launch variables for a configured `gemini` base, else none."
+  @spec gemini_env() :: [{String.t(), String.t()}]
+  def gemini_env do
+    case configured() do
+      %{"gemini" => base} ->
+        [{"GOOGLE_GEMINI_BASE_URL", base <> "/"}, {"GEMINI_API_KEY", @gemini_placeholder_key}]
+
+      _ ->
+        []
+    end
+  end
+
+  @doc "Whether Antigravity signs in with its API-key method."
+  @spec gemini?() :: boolean()
+  def gemini?, do: Map.has_key?(configured(), "gemini")
 
   @doc "Environment variables that point harness CLIs at the configured bases."
   @spec harness_env() :: [{String.t(), String.t()}]
