@@ -71,11 +71,15 @@ Do not build a release candidate until all three gates hold.
    metadata for the later publication step; this workflow creates no Git tag
    or GitHub Release.
 
-The publisher accepts only a successful manual candidate run from `main`.
-Legacy candidate-branch runs are not eligible for publication. Staging and
-publication check that the exact selected candidate is still in the fetched
-canonical `main` history. New commits on `main` can land while it is tested and
-soaked.
+The publisher accepts a successful manual candidate run from `main` or from a
+`release-candidate/*` branch, and takes the candidate's ref from that run. For
+a `main` candidate, staging and publication check that the exact selected
+candidate is still in the fetched canonical `main` history; new commits on
+`main` can land while it is tested and soaked. A `release-candidate/*`
+candidate must still be the exact head of its branch, its workflow SHA must
+equal its source SHA, and its embedded provenance must name the same protected
+base as its proof. Either way, the published packages are the exact candidate
+bytes.
 
 A failed check does not produce an eligible candidate. Fix the source through
 a reviewed change to `main`, then dispatch a new candidate for the new exact
