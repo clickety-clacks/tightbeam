@@ -41,14 +41,19 @@ export function declare(product, version, cells) {
   const supported = Object.fromEntries(others.map(other => [other,
     [...new Set(passed.map(cell => cell.versions[other]).filter(Boolean))].sort(byVersion)]));
   const list = versions => (versions.length ? versions.join(', ') : 'None verified');
+  // A Tightbeam package that ships its own Agent says which; whether it passed shows in the list above.
+  const ships = [...new Set(cells.filter(cell => cell.bundledAgent === true && cell.versions?.[key] === version)
+    .map(cell => cell.versions.harklightAgent).filter(Boolean))];
   const line = `Compatible with ${NAMES[others[0]]}: ${list(supported[others[0]])}. ` +
-    `${NAMES[others[1]]}: ${list(supported[others[1]])}.`;
+    `${NAMES[others[1]]}: ${list(supported[others[1]])}.` +
+    (ships.length ? ` Ships Harklight Agent: ${ships.join(', ')}.` : '');
   const compatibility = {
     format: 'harklight-compatibility/v1',
     product,
     version,
     statement: line,
     ...Object.fromEntries(others.map(other => [other, { supportedVersions: supported[other] }])),
+    ...(ships.length ? { shipsHarklightAgent: ships[0] } : {}),
     tested: passed.map(cell => ({ versions: cell.versions, run: cell.run })),
   };
   return { line, compatibility };

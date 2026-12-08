@@ -4,7 +4,9 @@
 Everything is real except the language model: a published (or candidate) Tightbeam package runs a
 scratch gateway, a published Server runs with throwaway accounts, and a session on Tightbeam's
 local-model provider is answered by a tiny fake model, so no login is needed. Every harklight-agent
-call the gateway makes passes through a recording shim.
+call the gateway makes passes through a recording shim, which runs the Agent named by --agent-binary.
+A package that ships its own Agent (libexec/harklight-agent) runs only that file, so in this scratch
+copy of the package that file is replaced by a hand-off to the shim.
 
 Exit 0 only when every operation passed. An operation that could not be run is "not_run" and fails
 the run.
@@ -69,22 +71,23 @@ class Results:
         return bool(ok)
 
     def skip(self, op, reason):
-        """Records why an operation could not be attempted; it stays not_run and still fails the run."""
+        """Records why an attempt at an operation could not be made; its row is not_run and fails the run,
+        even when other checks of the same operation passed."""
         reason = f"[{self.scope}] {reason}" if self.scope else reason
         self.skipped.setdefault(op, reason)
         print(f"COMPAT {op} NOT_RUN {reason[:400]}", flush=True)
         self.write()
 
     def operations(self):
+        # A row passes only when it has checks, all of them passed, and no attempt at it was skipped: an
+        # operation partly never attempted must not pass on the strength of its other checks.
         rows = []
-        for name in self.required + sorted(set(self.checks) - set(self.required)):
-            c = self.checks.get(name)
-            if not c:
-                rows.append({"name": name, "status": "not_run", "detail": self.skipped.get(name, "no check ran"), "checks": []})
-                continue
+        for name in self.required + sorted((set(self.checks) | set(self.skipped)) - set(self.required)):
+            c = self.checks.get(name, [])
             bad = [d for ok, d in c if not ok]
-            rows.append({"name": name, "status": "fail" if bad else "pass", "detail": bad[0] if bad else "",
-                         "checks": [{"pass": ok, "detail": d} for ok, d in c]})
+            status = "fail" if bad else "not_run" if not c or name in self.skipped else "pass"
+            detail = bad[0] if bad else self.skipped.get(name, "no check ran") if status == "not_run" else ""
+            rows.append({"name": name, "status": status, "detail": detail, "checks": [{"pass": ok, "detail": d} for ok, d in c]})
         return rows
 
     def passed(self):
@@ -261,6 +264,25 @@ class World:
         self.tb_dir = untar(os.path.abspath(self.a.tightbeam_package), f"{w}/tightbeam")
         self.srv_dir = untar(os.path.abspath(self.a.server_tarball), f"{w}/server")
         self.TB = f"{self.tb_dir}/bin/tightbeam"
+        bundled = f"{self.tb_dir}/libexec/harklight-agent"
+        bundled_version = None
+        if os.path.exists(bundled):
+            bundled_version = self.run([bundled, "--version"], env=self.base_env())[1].split()[-1]
+            # A packaged gateway runs only this file, never PATH. Hand it to the recording shim on the
+            # gateway's PATH, which runs --agent-binary, so the cell tests the Agent it names.
+            os.remove(bundled)
+            with open(bundled, "w") as f:
+                f.write("""#!/bin/bash
+self=$(readlink -f "$0")
+IFS=: read -ra dirs <<<"$PATH"
+for d in "${dirs[@]}"; do
+  f="$d/harklight-agent"
+  if [[ -x "$f" && "$(readlink -f "$f")" != "$self" ]]; then exec "$f" "$@"; fi
+done
+echo "compat: no recording shim for harklight-agent on PATH" >&2
+exit 127
+""")
+            os.chmod(bundled, 0o755)
         prov = parse(open(f"{self.tb_dir}/release-provenance.json").read()) if os.path.exists(f"{self.tb_dir}/release-provenance.json") else None
         if not prov:
             prov = parse(open(f"{self.tb_dir}/setup-build.json").read())
@@ -271,6 +293,8 @@ class World:
         if self.baseline:
             extra["baseline_agent"] = v(self.baseline)
         extra["person_side_agent"] = v(self.person_bin)
+        if bundled_version:
+            extra["bundled_agent"] = bundled_version
         for k, val in list(self.R.versions.items()) + list(extra.items()):
             print(f"COMPAT VERSION {k} {val}", flush=True)
         self.R.versions.update(extra)

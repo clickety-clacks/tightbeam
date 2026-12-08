@@ -863,8 +863,6 @@ jobs:
       - id: window
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        # Hook for the bundled Agent (wi_9c5862d4): once the package ships harklight-agent, add a
-        # cell here that takes the Agent from the candidate package instead of a release.
         run: |
           set -euo pipefail
           agents=$(node compat/harklight/window.mjs harklight-agent)
@@ -885,5 +883,18 @@ jobs:
       label: candidate-agent-${{ matrix.agent.version }}-server-current
       tightbeam_artifact: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
       agent_release: ${{ matrix.agent.tag }}
+      server_release: latest
+      report_only: true
+
+  # The Agent the candidate ships in libexec/harklight-agent, against the current Server. Flag only too.
+  harklight-compat-bundled:
+    needs: [metadata, proof-linux]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' }}
+    uses: ./.github/workflows/harklight-compat.yml
+    with:
+      harness_ref: ${{ github.workflow_sha }}
+      label: candidate-agent-bundled-server-current
+      tightbeam_artifact: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
+      agent_release: bundled
       server_release: latest
       report_only: true

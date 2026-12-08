@@ -31,7 +31,7 @@ on:
         type: string
         default: ""
       agent_release:
-        description: Harklight Agent release tag, or "latest". Ignored when agent_artifact is set.
+        description: Harklight Agent release tag, "latest", or "bundled" for the Agent the Tightbeam package ships. Ignored when agent_artifact is set.
         required: false
         type: string
         default: latest
