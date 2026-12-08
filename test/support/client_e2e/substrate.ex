@@ -271,12 +271,35 @@ defmodule Tightbeam.ClientE2E.Substrate do
   """
   @spec turn_by_wake_id(base_dir(), String.t()) :: map() | nil
   def turn_by_wake_id(base_dir, wake_id) do
-    base_dir
-    |> query("""
-    SELECT seq, status, wakeId, messageId, origin, error
-    FROM turns WHERE wakeId = #{quote_string(wake_id)}
-    """)
-    |> List.first()
+    direct =
+      base_dir
+      |> query("""
+      SELECT seq, status, wakeId, messageId, origin, error
+      FROM turns WHERE wakeId = #{quote_string(wake_id)}
+      """)
+      |> List.first()
+
+    direct || carrier_turn(base_dir, wake_id)
+  end
+
+  # Under notice batching a wake can be delivered inside a batch whose turn
+  # carries the batch's own wakeId. The wake's row records the turn that
+  # delivered it (`deliveredTurnSeq`); that turn is returned with
+  # `deliveredWakeId` set to the dispatched id. Gateways older than that
+  # column never batch, so they have no carrier turn to find.
+  defp carrier_turn(base_dir, wake_id) do
+    recorded? =
+      query(base_dir, "SELECT 1 AS present FROM pragma_table_info('wakes') WHERE name = 'deliveredTurnSeq'") != []
+
+    if recorded? do
+      base_dir
+      |> query("""
+      SELECT t.seq, t.status, t.wakeId, t.messageId, t.origin, t.error, w.wakeId AS deliveredWakeId
+      FROM wakes w JOIN turns t ON t.seq = w.deliveredTurnSeq
+      WHERE w.wakeId = #{quote_string(wake_id)}
+      """)
+      |> List.first()
+    end
   end
 
   @doc """

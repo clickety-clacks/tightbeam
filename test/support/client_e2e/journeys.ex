@@ -2219,7 +2219,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
   delivered turn?
 
   Every leg correlates on identity, never on "some wake-bearing row": the turn
-  row carries the wakeId that was dispatched, that turn names the message it
+  row carries the wakeId that was dispatched (or, when the wake was delivered
+  in a notice batch, the dispatched wake's own row records that turn as its
+  delivery), that turn names the message it
   delivered, that message arrived sender-tagged (provenance from the `sender`
   field, not text parsing), a reply correlated to that message, and the turn
   reached `delivered`.
@@ -2244,7 +2246,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       is_nil(turn) ->
         "no turn row was ever created for wake #{observed.wake_id}"
 
-      turn["wakeId"] != observed.wake_id ->
+      turn["wakeId"] != observed.wake_id and turn["deliveredWakeId"] != observed.wake_id ->
         "turn row carries wakeId #{inspect(turn["wakeId"])}, " <>
           "not the dispatched #{inspect(observed.wake_id)}"
 
