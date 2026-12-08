@@ -7,6 +7,7 @@ A different harklight-agent sits first on PATH throughout and records any use.
 Run inside named-relay/setup-release.sh to also send through the default
 connection and a named account against that disposable Harklight Server.
 """
+from contextlib import closing
 import importlib.util
 import json
 import os
@@ -14,10 +15,12 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 PACKAGING = Path(__file__).resolve().parents[2]
 SERVER_MODE = "ATTENTION_SERVER_PORT" in os.environ
@@ -40,8 +43,8 @@ def run(args, env, cwd, expect=0):
     return output
 
 
-def enroll(root, label, sender):
-    """Enroll one disposable identity allowed to send only as `sender`."""
+def enroll(root, label, sender=None):
+    """Enroll one disposable identity, allowed to send only as `sender`."""
     sandbox = Path.cwd()
     server = next(sandbox.glob("harklight-server-*/bin/harklight"))
     state = sandbox / "server-state"
@@ -57,7 +60,7 @@ def enroll(root, label, sender):
                     "--ca", state / "tls/ca.pem", "--cert", state / "owner/identity.pem",
                     "--key", state / "owner/identity.key",
                     "--person", (state / "person-id").read_text().strip(),
-                    "--code", code, "--senders", sender],
+                    "--code", code, *(["--senders", sender] if sender else [])],
                    input="APPROVE\n", check=True, text=True, capture_output=True, timeout=60)
     subprocess.run([server, "enroll", "status", *endpoint,
                     "--device-port", os.environ["ATTENTION_SERVER_PORT"]],
@@ -66,21 +69,91 @@ def enroll(root, label, sender):
             "HARKLIGHT_AGENT_STATE_DIR": str(root / f"{label}-journal")}
 
 
-def main(archive, root, configured):
+def snapshot(root):
+    """Every file under `root` with its bytes and mode."""
+    return {str(path.relative_to(root)): (path.stat().st_mode & 0o777,
+                                          path.read_bytes() if path.is_file() else None)
+            for path in sorted(root.rglob("*"))}
+
+
+def reply(identity, item):
+    """The person answers from their own enrolled device."""
+    port = os.environ["ATTENTION_SERVER_PORT"]
+    subprocess.run(
+        ["curl", "--silent", "--show-error", "--fail", "--max-time", "20",
+         "--cacert", Path.cwd() / "server-state/tls/ca.pem",
+         "--cert", identity / "identity.pem", "--key", identity / "identity.key",
+         "-H", "Harklight-Features: shared_messages", "-H", f"Idempotency-Key: {uuid.uuid4()}",
+         "-H", "Content-Type: application/json", "--data", json.dumps({"text": "After upgrade"}),
+         f"https://localhost:{port}/v2/items/{item}/replies"],
+        check=True, capture_output=True, timeout=30)
+
+
+def default_directories(archive, root):
+    """Upgrade an install that used the Agent's default directories, and a fresh one."""
+    package, env, port, smoke = install(archive, root)
+    env["HARKLIGHT_CA_FILE"] = str(Path.cwd() / "server-state/tls/ca.pem")
+    env["HARKLIGHT_DEVICE_PORT"] = os.environ["ATTENTION_SERVER_PORT"]
+    identity = root / "home/.local/share/harklight-agent/identity"
+    state = root / "home/.local/state/harklight-agent"
+    identity.parent.mkdir(parents=True)
+    enroll(identity.parent, "identity", "app:default-e2e")
+    receiver = Path(enroll(root, "receiver")["HARKLIGHT_IDENTITY_DIR"])
+    gateway = package / "bin/tightbeam-gateway"
+    cli = package / "bin/tightbeam"
+    copied = root / "base/harklight/identity"
+    expected = json.loads((package / "package.json").read_text())["version"]
+    session = root / "session"
+
+    def delivered():
+        database = (root / "base/state.db").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(database, uri=True)) as connection:
+            return connection.execute("SELECT count(*) FROM harklight_wake_deliveries").fetchone()[0]
+
+    def boot(extra, log):
+        return smoke.start_gateway(gateway, root, dict(env, **extra), port,
+                                   shutil.which("lsof"), log, expected)
+
+    with (root / "gateway.private.log").open("wb") as log:
+        seed_session(gateway, root, env)
+        # A fresh install beside the person's own enrollment takes nothing.
+        with boot({}, log):
+            assert not copied.joinpath("enrollment.json").exists(), "a fresh install copied it"
+            assert not (root / "base/harklight/state").exists(), "a fresh install copied it"
+        print("PASS a fresh install copies nothing from the person's enrollment")
+
+        # Before the upgrade the gateway used these same default directories.
+        before = {"HARKLIGHT_IDENTITY_DIR": str(identity), "HARKLIGHT_AGENT_STATE_DIR": str(state)}
+        with boot(before, log):
+            sent = json.loads(run([cli, "harklight-send", "--session", "new",
+                                   "--sender-id", "app:default-e2e", "--type", "request",
+                                   "--reply", "--title", "Before upgrade", "--body", "synthetic"],
+                                  dict(env, **before), session))
+            item = sent.get("result", sent)["messageId"]
+        originals = (snapshot(identity), snapshot(state))
+
+        with boot({}, log):
+            assert (copied / "enrollment.json").read_bytes() == \
+                (identity / "enrollment.json").read_bytes()
+            assert copied.stat().st_mode & 0o777 == identity.stat().st_mode & 0o777
+            assert (copied / "identity.key").stat().st_mode & 0o777 == 0o600
+            assert any((root / "base/harklight/state").iterdir()), "journal not copied"
+            assert (snapshot(identity), snapshot(state)) == originals, "originals changed"
+            already = delivered()
+            reply(receiver, item)
+            wait_for(lambda: delivered() > already, 60, "the existing conversation's reply")
+        assert (snapshot(identity), snapshot(state)) == originals, "originals changed"
+        print("PASS an upgraded install copies the connection and receives the reply")
+
+
+def install(archive, root):
+    """Extract the package beside a different harklight-agent on PATH."""
     spec = importlib.util.spec_from_file_location("gateway_smoke", PACKAGING / "gateway-smoke.py")
     smoke = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(smoke)
     subprocess.run([sys.executable, PACKAGING / "extract-payload.py", archive, root],
                    check=True, timeout=60)
     package = root / "tightbeam"
-    cli = package / "bin/tightbeam"
-    gateway = package / "bin/tightbeam-gateway"
-    agent = package / "libexec/harklight-agent"
-    record = json.loads(agent.with_name("harklight-agent.json").read_text())
-    version = "harklight-agent " + record["version"]
-    assert "MIT License" in agent.with_name("harklight-agent-LICENSE").read_text()
-    assert agent.is_file() and os.access(agent, os.X_OK), "package has no bundled Agent"
-    assert not (package / "bin/harklight-agent").exists(), "bundled Agent is in a PATH directory"
     for name in ("home", "base", "tmp", "tools", "decoy"):
         (root / name).mkdir(mode=0o700)
 
@@ -89,7 +162,6 @@ def main(archive, root, configured):
     decoy = root / "decoy/harklight-agent"
     decoy.write_text(f'#!/bin/sh\necho "$@" >>"{used}"\necho harklight-agent 9.9.9-decoy\n')
     decoy.chmod(0o700)
-    decoy_bytes = decoy.read_bytes()
     discovery = root / "tools/claude"
     discovery.write_text('#!/bin/sh\ncase "$1" in --version) echo "2.1.280";; *) exit 64;; esac\n')
     discovery.chmod(0o700)
@@ -108,6 +180,33 @@ def main(archive, root, configured):
         "BUNDLED_PROOF_ROOT": str(root), "BUNDLED_PROOF_URL": f"http://127.0.0.1:{port}",
         "BUNDLED_PROOF_SEED": str(Path(__file__).with_name("seed.exs").resolve()),
     }
+    return package, env, port, smoke
+
+
+def seed_session(gateway, root, env):
+    descriptor = root / "base/gateway.json"
+    descriptor.touch(mode=0o600, exist_ok=False)
+    descriptor.write_text(json.dumps({"cliToken": "tbc_" + secrets.token_urlsafe(24)}))
+    run([gateway, "eval", """
+      {:ok, _} = Application.ensure_all_started(:tightbeam)
+      Code.require_file(System.fetch_env!("BUNDLED_PROOF_SEED"))
+      :ok = Application.stop(:tightbeam)
+    """], env, root)
+
+
+def main(archive, root, configured):
+    package, env, port, smoke = install(archive, root)
+    cli = package / "bin/tightbeam"
+    gateway = package / "bin/tightbeam-gateway"
+    agent = package / "libexec/harklight-agent"
+    record = json.loads(agent.with_name("harklight-agent.json").read_text())
+    version = "harklight-agent " + record["version"]
+    used = root / "decoy-used"
+    decoy = root / "decoy/harklight-agent"
+    decoy_bytes = decoy.read_bytes()
+    assert agent.is_file() and os.access(agent, os.X_OK), "package has no bundled Agent"
+    assert not (package / "bin/harklight-agent").exists(), "bundled Agent is in a PATH directory"
+    assert "MIT License" in agent.with_name("harklight-agent-LICENSE").read_text()
     if SERVER_MODE:
         env["HARKLIGHT_CA_FILE"] = str(Path.cwd() / "server-state/tls/ca.pem")
         env["HARKLIGHT_DEVICE_PORT"] = os.environ["ATTENTION_SERVER_PORT"]
@@ -128,14 +227,6 @@ def main(archive, root, configured):
         assert output.strip() == version, output
     print(f"PASS tightbeam harklight-agent runs the bundled {version}")
 
-    descriptor = root / "base/gateway.json"
-    descriptor.touch(mode=0o600, exist_ok=False)
-    descriptor.write_text(json.dumps({"cliToken": "tbc_" + secrets.token_urlsafe(24)}))
-    seed = """
-      {:ok, _} = Application.ensure_all_started(:tightbeam)
-      Code.require_file(System.fetch_env!("BUNDLED_PROOF_SEED"))
-      :ok = Application.stop(:tightbeam)
-    """
     session = root / "session"
     expected = json.loads((package / "package.json").read_text())["version"]
 
@@ -150,7 +241,7 @@ def main(archive, root, configured):
         return output
 
     with (root / "gateway.private.log").open("wb") as log:
-        run([gateway, "eval", seed], env, root)
+        seed_session(gateway, root, env)
         with smoke.start_gateway(gateway, root, env, port, shutil.which("lsof"), log, expected):
             # Agent sessions run the copy of the CLI in the base directory.
             copied = root / "base/libexec/harklight-agent"
@@ -207,3 +298,6 @@ if __name__ == "__main__":
     for configured in (False, True) if SERVER_MODE else (False,):
         with tempfile.TemporaryDirectory() as scratch:
             main(archive, Path(scratch).resolve(), configured)
+    if SERVER_MODE:
+        with tempfile.TemporaryDirectory() as scratch:
+            default_directories(archive, Path(scratch).resolve())
