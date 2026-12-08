@@ -1,4 +1,4 @@
-// Runs the real PiAcpSession and PiRpcProcess classes from a pi-acp@0.0.34
+// Runs the real PiAcpSession and PiRpcProcess classes from a pi-acp@0.0.35
 // dist/index.js (pristine or Tightbeam-patched) against synthetic Pi RPC event
 // streams. No Pi process, model or provider is involved.
 //
@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 // Verbatim subset of @agentclientprotocol/sdk@0.26.0 dist/acp.js RequestError,
-// the class pi-acp@0.0.34 imports. Its connection serializes a thrown
+// the class pi-acp@0.0.35 imports. Its connection serializes a thrown
 // RequestError as the JSON-RPC error { code, message, data }.
 const sdkStub = `
 class RequestError extends Error {
