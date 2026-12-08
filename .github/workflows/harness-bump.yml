@@ -1,0 +1,76 @@
+# Every Tightbeam release should bundle the newest harnesses. When upstream
+# publishes a newer version of a gated harness, this opens a PR that moves the
+# pin to it, so CI tests the new version and its patch anchors before a
+# release candidate checks freshness.
+name: harness bump
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: harness-bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        harness: [claude, codex, pi, cursor]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HARNESS: ${{ matrix.harness }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Open a PR when upstream is newer than the pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          result=$(python3 scripts/check_harness_freshness.py bump "$HARNESS")
+          echo "$result"
+          from=$(jq -er .from <<< "$result")
+          to=$(jq -er .to <<< "$result")
+          if [ "$from" = "$to" ]; then
+            echo "$HARNESS is at upstream newest $to" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          branch="harness-bump/$HARNESS-$to"
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            echo "$branch already exists; leaving its PR as it is" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "Bump the $HARNESS harness pin from $from to $to"
+          git push origin "$branch"
+          remaining=$(git grep -n -F "$from" -- lib cli/src test packaging docs priv || true)
+          {
+            echo "Upstream published $HARNESS $to; Tightbeam pins $from. This moves the pin sites to $to so CI can test it."
+            echo
+            echo "If CI fails, the adapter's patch anchors or tests need updating for $to on this branch before merge. Other references to $from that may need review:"
+            echo
+            echo '```'
+            if [ -n "$remaining" ]; then echo "$remaining"; else echo "(none)"; fi
+            echo '```'
+            echo
+            echo "Opened by the harness bump workflow."
+          } > "$RUNNER_TEMP/body.md"
+          gh pr create --base main --head "$branch" \
+            --title "Bump the $HARNESS harness to $to" --body-file "$RUNNER_TEMP/body.md"
+          # A PR opened with the workflow token does not start pull_request
+          # workflows, so run CI on the branch head directly.
+          gh workflow run ci.yml --ref "$branch" -f candidate_sha="$(git rev-parse HEAD)"
+          echo "Opened $branch ($from -> $to)" >> "$GITHUB_STEP_SUMMARY"
