@@ -336,6 +336,7 @@ defmodule Tightbeam.Gateway do
           identity_staleness_check: fn -> emit_identity_staleness_alarm(db) end,
           identity_staleness_interval_ms: @identity_staleness_interval_ms,
           name: Tightbeam.WakeScheduler},
+         {Tightbeam.FileHandleWatch, db: db},
          {Tightbeam.HarklightReceipts, db: db},
          {Tightbeam.HarklightBounces, db: db, runner: Map.get(config, :harklight_bounce_runner)},
          {Tightbeam.HarklightWakes,

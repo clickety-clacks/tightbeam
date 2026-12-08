@@ -31,6 +31,7 @@ features can add runtime children.
     - `Tightbeam.TurnObservations`
     - `Tightbeam.ListenerLifecycle`
     - `Tightbeam.WakeScheduler`
+    - `Tightbeam.FileHandleWatch`
     - `Tightbeam.HarklightReceipts`
     - `Tightbeam.HarklightBounces`
     - `Tightbeam.HarklightWakes`
