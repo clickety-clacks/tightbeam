@@ -2089,6 +2089,69 @@ defmodule Tightbeam.IdentityTest do
     refute File.exists?(absolute)
   end
 
+  test "learning uncle-enzo and then unlearning agentic-engineering works while both claim a shared skill",
+       ctx do
+    # Both bundles ship the human-communication skill with the same bytes.
+    shipped = Application.app_dir(:tightbeam, "priv/kungfu/uncle-enzo/skills/human-communication")
+    File.cp_r!(shipped, Path.join(ctx.source, "skills/human-communication"))
+    learn_test_bundle!(ctx)
+    dir = Path.join(ctx.base, "identity")
+
+    shared = [
+      "skills/human-communication/LICENSE-asd-ste100-skill",
+      "skills/human-communication/SKILL.md"
+    ]
+
+    # The organization has its own copy of a file uncle-enzo also ships, so the
+    # learn stops on a conflict and is finished with a resolve.
+    own_path = "guidance/exec.md"
+    File.write!(Path.join(dir, own_path), "org-authored guidance")
+    git!(dir, ["add", "--", own_path])
+    git!(dir, ["commit", "-m", "identity: add organization guidance"], "operator")
+
+    assert {:conflict, [^own_path]} = learn!(ctx.base, "uncle-enzo", "operator")
+    File.write!(Path.join(dir, own_path), "org-authored guidance")
+    git!(dir, ["add", "--", own_path])
+    assert resolve_relearn!(ctx.base, "operator")
+
+    receipt_paths = fn name ->
+      dir
+      |> Path.join("kungfu/#{name}/installed.toml")
+      |> File.read!()
+      |> Toml.decode!()
+      |> Map.fetch!("paths")
+    end
+
+    # Between the two documented steps both receipts list the shared files.
+    for name <- ["agentic-engineering", "uncle-enzo"], path <- shared do
+      assert path in receipt_paths.(name)
+    end
+
+    assert {:ok, _revision} = relearn!(ctx.base, "operator")
+
+    # The upgrade rule check and a start whose conversion is not yet recorded
+    # both read this state and must not stop on the shared files.
+    assert Tightbeam.RulePreflight.run(ctx.base, :pending_upgrade).complete
+    db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
+    :ok = Tightbeam.Schema.ensure_all(db)
+
+    assert %{"status" => "complete"} =
+             Tightbeam.Identity.RailScopeMigration.run!(ctx.base, db)
+
+    for name <- ["agentic-engineering", "uncle-enzo"], path <- shared do
+      assert path in receipt_paths.(name)
+    end
+
+    assert unlearn!(ctx.base, "agentic-engineering", "operator")
+    refute File.exists?(Path.join(dir, "kungfu/agentic-engineering/installed.toml"))
+
+    for path <- shared do
+      assert File.read!(Path.join(dir, path)) == File.read!(Path.join(shipped, Path.basename(path)))
+      assert path in receipt_paths.("uncle-enzo")
+      assert Provenance.owner_for_path(ctx.base, path) == {:kungfu, "uncle-enzo"}
+    end
+  end
+
   test "an independently authored add/add winner is not receipted and survives unlearn", ctx do
     learn_test_bundle!(ctx)
     dir = Path.join(ctx.base, "identity")
