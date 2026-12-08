@@ -165,6 +165,12 @@ defmodule Tightbeam.Harness.Claude do
       meta: session_meta(session, guidance),
       permission_mode: "bypassPermissions",
       effort_config: "effort",
+      # From 0.108.1, claude-agent-acp ends a turn at its result for a client
+      # that declares subagents, while background subagents the turn started
+      # still run; their follow-up reply then arrives with no turn open. Tight
+      # Beam reads none of the child-session events that capability buys, so
+      # it is not declared, and the adapter holds the turn until the follow-up.
+      declare_subagents: false,
       resident_model_switch: :fork,
       canonical_model_prefixes: ["claude-"]
     }
