@@ -97,14 +97,17 @@ in every sandbox gateway. `targeted` runs only the changed and named areas.
 
 ### Pi and Cursor
 
-Pi and Cursor are not tested by this harness. Their adapter files, pins and
-launchers map to `manual:pi` and `manual:cursor`. When the change range
-touches them (for `full`, the changes since the previous release tag), the
-summary opens with **Needs a real signed-in Pi/Cursor test**, naming the
-harness, files and package sha256, and `e2e-result.json` carries the same
-under `manual_checks`. It never affects pass or fail. Whoever records the
-result passes it to the release owner, so someone with a signed-in Pi or
-Cursor can test that package.
+Pi and Cursor are not tested by this harness; their currently shipped
+versions are already cleared. Their adapter code, version pins, patches and
+launchers map to `manual:pi` and `manual:cursor` (the shared harness registry
+counts only when the Pi or Cursor entry itself changes). When the change range
+modifies one of those (for `full`, the changes since the previous release
+tag), the summary opens with **Needs a real signed-in Pi/Cursor test**,
+naming the harness, files and package sha256, and `e2e-result.json` carries
+the same under `manual_checks`. Nothing else raises it: not a full run on its
+own, and not an unchanged version. It never affects pass or fail. Whoever
+records the result passes it to the release owner, so someone with a
+signed-in Pi or Cursor can test that package.
 
 ## Sandboxes
 

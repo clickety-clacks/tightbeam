@@ -18,13 +18,19 @@ defmodule Tightbeam.E2E.Select do
 
   @areas_path "e2e/areas.toml"
   @flags_doc "docs/feature-flags.md"
+  @registry_path "priv/harness_registry.json"
 
   @doc "Parses an areas.toml document into `%{name => %{paths: [...], manual: bool}}`."
   def parse_areas!(text) do
     {:ok, doc} = Toml.decode(text)
 
     for {name, area} <- Map.fetch!(doc, "area"), into: %{} do
-      {name, %{paths: Map.get(area, "paths", []), manual: Map.get(area, "manual", false)}}
+      {name,
+       %{
+         paths: Map.get(area, "paths", []),
+         manual: Map.get(area, "manual", false),
+         registry_entry: Map.get(area, "registry_entry")
+       }}
     end
   end
 
@@ -79,13 +85,17 @@ defmodule Tightbeam.E2E.Select do
         true -> {nil, nil}
       end
 
-    {changed, areas_map, areas_source, diff_warnings} =
+    {changed, areas_map, areas_source, diff_warnings, ends} =
       case range do
-        nil -> {[], current_areas!(repo_root), "working tree", []}
+        nil -> {[], current_areas!(repo_root), "working tree", [], nil}
         range -> changed_paths(repo_root, range)
       end
 
-    touched = touched_areas(changed, areas_map)
+    touched =
+      changed
+      |> touched_areas(areas_map)
+      |> only_changed_registry_entries(areas_map, repo_root, ends)
+
     changed_tested = touched |> Map.keys() |> Enum.filter(&(&1 in tested_areas))
 
     {areas, flag_env} =
@@ -161,6 +171,45 @@ defmodule Tightbeam.E2E.Select do
   defp current_areas!(repo_root),
     do: repo_root |> Path.join(@areas_path) |> File.read!() |> parse_areas!()
 
+  # The harness registry holds every harness's entry in one file. An area with
+  # `registry_entry` counts that file only when its own entry changed, so
+  # another harness's edit does not select it (Pi/Cursor banner: only a change
+  # to their own adapter code, pins or patches raises it).
+  defp only_changed_registry_entries(touched, _areas_map, _repo_root, nil), do: touched
+
+  defp only_changed_registry_entries(touched, areas_map, repo_root, {from, to}) do
+    touched
+    |> Enum.map(fn {name, files} ->
+      entry = get_in(areas_map, [name, :registry_entry])
+
+      files =
+        Enum.reject(files, fn file ->
+          file == @registry_path and entry != nil and
+            registry_entry(repo_root, from, entry) == registry_entry(repo_root, to, entry)
+        end)
+
+      {name, files}
+    end)
+    |> Enum.reject(fn {_name, files} -> files == [] end)
+    |> Map.new()
+  end
+
+  defp registry_entry(repo_root, commit, id) do
+    case System.cmd("git", ["show", "#{commit}:#{@registry_path}"],
+           cd: repo_root,
+           stderr_to_stdout: true
+         ) do
+      {text, 0} ->
+        case JSON.decode(text) do
+          {:ok, entries} when is_list(entries) -> Enum.find(entries, &(&1["id"] == id))
+          _ -> {:unreadable, text}
+        end
+
+      _ ->
+        nil
+    end
+  end
+
   defp changed_paths(repo_root, range) do
     [base, head] =
       case String.split(range, "..", parts: 2) do
@@ -189,13 +238,13 @@ defmodule Tightbeam.E2E.Select do
            stderr_to_stdout: true
          ) do
       {text, 0} ->
-        {paths, parse_areas!(text), "base #{merge_base}", []}
+        {paths, parse_areas!(text), "base #{merge_base}", [], {merge_base, head}}
 
       _ ->
         {paths, current_areas!(repo_root), "working tree",
          [
            "the base commit #{merge_base} has no #{@areas_path}; areas were mapped with this checkout's copy"
-         ]}
+         ], {merge_base, head}}
     end
   end
 

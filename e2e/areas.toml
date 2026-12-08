@@ -131,8 +131,11 @@ paths = [
 
 [area."manual:pi"]
 manual = true
-# priv/harness_registry.json carries every harness's adapter pin, so a change
-# to it raises the banner even when only another harness's pin moved.
+# The banner fires only when a change touches Pi's own adapter code, pins,
+# patches or launcher. Their currently shipped versions are already cleared.
+# priv/harness_registry.json holds every harness's entry; it counts only when
+# the "pi" entry itself changed.
+registry_entry = "pi"
 paths = [
   "lib/tightbeam/harness/pi.ex",
   "lib/tightbeam/pi_provider.ex",
@@ -143,6 +146,7 @@ paths = [
 
 [area."manual:cursor"]
 manual = true
+registry_entry = "cursor"
 paths = [
   "lib/tightbeam/harness/cursor.ex",
   "lib/tightbeam/harness/cursor_rails.ex",
