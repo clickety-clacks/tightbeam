@@ -295,6 +295,34 @@ jobs:
           )
 
       - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      # The Harklight compatibility statement lists only the cells that passed in the candidate run.
+      # It becomes the compatibility.json asset and a line in the release notes; with no passing cell
+      # (or a candidate that predates the check) it reads "None verified".
+      - name: Compute Harklight compatibility from the candidate run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tooling="$RUNNER_TEMP/compat-tooling"
+          results="$RUNNER_TEMP/compat-results"
+          mkdir -p "$tooling" "$results"
+          git archive "$GITHUB_WORKFLOW_SHA" compat/harklight | tar -x -C "$tooling"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.expired | not) | .name | select(startswith("harklight-compat-candidate-"))' |
+            while IFS= read -r name; do
+              gh run download "$CANDIDATE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$results/$name"
+            done
+          identity=${RELEASE_TAG#v}
+          line=$(node "$tooling/compat/harklight/declare.mjs" tightbeam "${identity%%+*}" "$results" "$RUNNER_TEMP/release/compatibility.json")
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-node@v6
         if: steps.channels.outputs.enabled == 'true'
         with:
           node-version: "24"
@@ -424,10 +452,17 @@ jobs:
         run: |
           identity=${RELEASE_TAG#v}
           notes="release-tooling/docs/releases/${identity%%+*}.md"
+          line=
           if [[ -f "$notes" ]]; then
             line=$(sed -n '/^Direct upgrades\{0,1\}: /{p;q;}' "$notes")
-            echo "line=$line" >> "$GITHUB_OUTPUT"
           fi
+          compatibility=$(jq -er .statement release/compatibility.json)
+          {
+            echo "line<<RELEASE_NOTES_END"
+            if [[ -n "$line" ]]; then printf '%s\n\n' "$line"; fi
+            printf '%s\n' "$compatibility"
+            echo "RELEASE_NOTES_END"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Create the GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -446,6 +481,7 @@ jobs:
             release/release-candidate-manifest.json
             release/SHA256SUMS
             release/release-provenance.json
+            release/compatibility.json
 
       - name: Report legacy candidate publication
         if: needs.prepare.outputs.install_channels != 'true'
@@ -498,10 +534,17 @@ jobs:
           [[ "$tarball" == "tightbeam-$version.tgz" ]]
           identity=${tag#v}
           notes="docs/releases/${identity%%+*}.md"
+          UPGRADE_NOTES=
           if [[ -f "$notes" ]]; then
             UPGRADE_NOTES=$(sed -n '/^Direct upgrades\{0,1\}: /{p;q;}' "$notes")
-            export UPGRADE_NOTES
           fi
+          compatibility=$(jq -er .statement payload/release/compatibility.json)
+          if [[ -n "$UPGRADE_NOTES" ]]; then
+            UPGRADE_NOTES=$(printf '%s\n\n%s' "$UPGRADE_NOTES" "$compatibility")
+          else
+            UPGRADE_NOTES=$compatibility
+          fi
+          export UPGRADE_NOTES
           mkdir receipts
           env -u NODE_AUTH_TOKEN bash packaging/publish-release-assets.sh stage payload > receipts/github.json
           bash packaging/publish-npm-install-channel.sh stage "payload/$tarball" "$version" "$previous" > receipts/npm.json
