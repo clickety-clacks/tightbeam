@@ -5989,17 +5989,26 @@ defmodule Tightbeam.HarklightWakes do
   # A failure of the database itself (full, unreadable, read-only, locked,
   # overloaded, out of time) is never a row's: skipping the row would lose an
   # answer or Chat. Only a constraint the row itself breaks is.
+  # The database reports some failures (a commit, a statement it cannot
+  # prepare) as its own message inside a failed match.
   defp database_unavailable?(%kind{term: {:error, error}} = wrapped)
-       when kind in [MatchError, CaseClauseError],
-       do: DB.transient_error?(wrapped) or (is_exception(error) and database_unavailable?(error))
+       when kind in [MatchError, CaseClauseError] do
+    cond do
+      DB.transient_error?(wrapped) -> true
+      is_binary(error) -> not constraint_failure?(error)
+      true -> is_exception(error) and database_unavailable?(error)
+    end
+  end
 
-  defp database_unavailable?(%DB.Error{message: message}),
-    do: not (is_binary(message) and message =~ "constraint failed")
+  defp database_unavailable?(%DB.Error{message: message}), do: not constraint_failure?(message)
 
   defp database_unavailable?(%DB.Overloaded{}), do: true
   defp database_unavailable?(%DB.Timeout{}), do: true
   defp database_unavailable?(%DB.DeadlineExceeded{}), do: true
   defp database_unavailable?(error), do: not is_exception(error) or DB.transient_error?(error)
+
+  defp constraint_failure?(message),
+    do: is_binary(message) and message =~ "constraint failed"
 
   @doc false
   # The Server no longer knows this conversation's pending read.

@@ -4804,18 +4804,28 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_account_feed_kept")
   end
 
-  @tag shared_feed: true
-  test "with the shared feed, a database failure that is not the row's stops the stream and the " <>
-         "row is delivered once the database answers again",
-       %{db: db, session: session} do
+  # The database refuses the write for a reason of its own, as a full or
+  # unreadable disk does: once as a statement that fails, once as a statement
+  # the database cannot prepare, which it reports as its own message.
+  for {failure, statement} <- [
+        {"a statement that fails", "SELECT RAISE(ABORT,'disk I/O error')"},
+        {"a statement that cannot be prepared", "INSERT INTO missing_table VALUES(1)"}
+      ] do
+    @tag shared_feed: true
+    test "with the shared feed, a database failure that is not the row's (#{failure}) stops the " <>
+           "stream and the row is delivered once the database answers again",
+         %{db: db, session: session} do
+      database_failure_stops_the_stream(db, session, unquote(statement))
+    end
+  end
+
+  defp database_failure_stops_the_stream(db, session, statement) do
     :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
 
-    # The database refuses the write for a reason of its own, as a full or
-    # unreadable disk does.
     assert :ok =
              DB.execute(db, """
              CREATE TRIGGER database_failure BEFORE INSERT ON harklight_wake_entries
-             BEGIN SELECT RAISE(ABORT,'disk I/O error'); END;
+             BEGIN #{statement}; END;
              """)
 
     chat = JSON.encode!(feed_chat(9, "request", "kept-for-later"))
