@@ -144,8 +144,19 @@ defmodule Tightbeam.StaleTurnSettlement do
                adapter_gen,
                owner_scope
              ) do
-          {:ok, result} -> result
-          {:error, reason} -> fence_refused(reason)
+          # A crash inside the callback comes back as its own result. It is
+          # not a refusal the caller can read, so it becomes ambiguous.
+          {:ok, {:error, {:callback_exception, exception, _stacktrace}}} ->
+            ambiguous_after(:settle_callback, :error, exception)
+
+          {:ok, {:error, {:callback_exit, kind, reason}}} ->
+            ambiguous_after(:settle_callback, kind, reason)
+
+          {:ok, result} ->
+            result
+
+          {:error, reason} ->
+            fence_refused(reason)
         end
 
       {:terminal, result} ->
@@ -525,13 +536,6 @@ defmodule Tightbeam.StaleTurnSettlement do
       ambiguous_logged(
         :generation_fence,
         "callback_exit: #{ErrorDiagnostic.log_summary(:exit, reason)}"
-      )
-
-  defp fence_refused({:callback_exit, kind, reason}),
-    do:
-      ambiguous_logged(
-        :generation_fence,
-        "callback_exit: #{ErrorDiagnostic.log_summary(kind, reason)}"
       )
 
   defp fence_refused({:coordinator_unavailable, reason}),
