@@ -1,0 +1,306 @@
+defmodule Tightbeam.E2E.Sandbox do
+  @moduledoc """
+  One throwaway Tightbeam installation per test.
+
+  Each test gets its own directory with a scratch `home/`, `tmp/` and `base/`
+  (the `TIGHTBEAM_BASE_DIR`) and a reserved loopback port. The gateway is the
+  package under test, started with `bin/tightbeam-gateway` from the extracted
+  package, and stopped with the packaged `tightbeam-gateway stop` against the
+  sandbox base. Inherited `TIGHTBEAM_*` and `RELEASE_*` variables were removed
+  from the whole run before it started; `RELEASE_NODE` and `TIGHTBEAM_NODE`
+  are also unset for each gateway.
+
+  The ACP adapters are not copied in: the gateway installs them with npm at
+  boot, as it does for a user. A run-wide npm cache only avoids downloading
+  the same tarballs once per test.
+
+  The model source decides what goes into the sandbox's harness home: a
+  real leg gets the harness's test credential from `TB_E2E_KEYS` (same host,
+  never back); a scripted leg gets the scripted model server's placeholder
+  credential, environment and seeded files (`Tightbeam.E2E.ModelSource`).
+  Evidence of a failed test is kept by `Tightbeam.E2E.Recorder`; a passed test's directory is removed.
+  """
+
+  alias Tightbeam.ClientE2E.LegGateway
+  alias Tightbeam.E2E
+  alias Tightbeam.E2E.Harnesses
+
+  @table :tightbeam_e2e_sandboxes
+
+  @doc "Creates the run-wide sandbox registry. Called once by e2e/run.exs."
+  def init_registry, do: :ets.new(@table, [:named_table, :public, :set])
+
+  @doc "The registry key for a test: {module, test name, harness, model source}."
+  def key(module, name, harness, source), do: {module, name, harness, source}
+
+  @doc "The sandbox registered for `key`, or nil."
+  def lookup(key) do
+    case :ets.lookup(@table, key) do
+      [{^key, sandbox}] -> sandbox
+      [] -> nil
+    end
+  end
+
+  @doc """
+  Creates the sandbox for the running test, boots the packaged gateway in it,
+  and waits until the gateway's own boot summary says the harness can run
+  turns. Registers teardown with `on_exit`.
+
+  Returns the sandbox map, with `:gateway` set when boot succeeded. A failed
+  boot raises after the sandbox is registered, so its evidence is kept.
+  """
+  def start!(context) do
+    config = E2E.config()
+    harness = E2E.harness!(context.harness)
+    source = context.source
+    key = key(context.module, context.test, harness.name, source)
+    slug = slug(context.module, context.test, harness.name, source)
+    dir = Path.join([config.run_root, "tests", slug])
+
+    if File.exists?(dir), do: raise("sandbox #{dir} already exists")
+
+    for sub <- ~w(home tmp base), do: File.mkdir_p!(Path.join(dir, sub))
+    File.chmod!(dir, 0o700)
+
+    sandbox = %{
+      key: key,
+      slug: slug,
+      dir: dir,
+      home: Path.join(dir, "home"),
+      tmp: Path.join(dir, "tmp"),
+      base: Path.join(dir, "base"),
+      port: reserve_port(),
+      harness: harness,
+      source: source,
+      package: config.package.dir,
+      gateway: nil
+    }
+
+    :ets.insert(@table, {key, sandbox})
+    ExUnit.Callbacks.on_exit({:sandbox, key}, fn -> stop(key) end)
+
+    place_model_source!(sandbox, config)
+    place_cli!(sandbox)
+
+    boot_opts = [
+      package_dir: sandbox.package,
+      repo_root: dir,
+      env: gateway_env(sandbox, config),
+      boot_timeout_ms: 180_000
+    ]
+
+    case LegGateway.boot(sandbox.base, sandbox.port, boot_opts) do
+      {:ok, gateway} ->
+        sandbox = put_gateway(sandbox, gateway)
+
+        case LegGateway.await_runnable(gateway, harness.name, E2E.machine(),
+               timeout_ms: 900_000,
+               progress: fn _ -> :ok end
+             ) do
+          :ok ->
+            sandbox
+
+          {:error, {kind, detail}} ->
+            raise "gateway is not ready to run #{harness.name} turns (#{kind}): #{detail}"
+        end
+
+      {:error, reason, gateway} ->
+        put_gateway(sandbox, gateway)
+        raise "packaged gateway did not come up on port #{sandbox.port}: #{inspect(reason)}"
+    end
+  end
+
+  @doc "Records the gateway handle currently running in the sandbox."
+  def put_gateway(sandbox, gateway) do
+    sandbox = %{sandbox | gateway: gateway}
+    :ets.insert(@table, {sandbox.key, sandbox})
+    sandbox
+  end
+
+  @doc """
+  Restarts the sandbox gateway with the packaged lifecycle: `stop`, wait for
+  the process to exit, then start the same package on the same base and port.
+  Returns `{:ok, sandbox}` with the new gateway, or `{:error, reason}`.
+  """
+  def restart(sandbox) do
+    old = sandbox.gateway
+
+    with :ok <- packaged_stop(sandbox) do
+      case LegGateway.boot(sandbox.base, sandbox.port, old.boot_opts) do
+        {:ok, gateway} ->
+          sandbox = put_gateway(sandbox, gateway)
+
+          cond do
+            gateway.os_pid == old.os_pid -> {:error, {:same_pid, old.os_pid}}
+            true -> {:ok, sandbox}
+          end
+
+        {:error, reason, gateway} ->
+          put_gateway(sandbox, gateway)
+          {:error, {:restart_boot_failed, reason}}
+      end
+    end
+  end
+
+  @doc "Stops the sandbox gateway (test teardown). The directory is left for the recorder."
+  def stop(key) do
+    case lookup(key) do
+      %{gateway: nil} ->
+        :ok
+
+      %{gateway: _} = sandbox ->
+        result = packaged_stop(sandbox)
+        File.write!(Path.join(sandbox.dir, "teardown.txt"), "packaged stop: #{inspect(result)}\n")
+        :ok
+
+      nil ->
+        :ok
+    end
+  end
+
+  # `tightbeam-gateway stop` against the sandbox base, then the adapters the
+  # gateway started (they do not exit with it). Falls back to the leg
+  # gateway's identity-gated SIGTERM if the packaged stop refuses.
+  defp packaged_stop(%{gateway: gateway} = sandbox) do
+    descendants =
+      if LegGateway.ours?(gateway), do: LegGateway.capture_tree(gateway.os_pid), else: []
+
+    {out, code} =
+      System.cmd(Path.join(sandbox.package, "bin/tightbeam-gateway"), ["stop"],
+        env: [
+          {"TIGHTBEAM_BASE_DIR", sandbox.base},
+          {"RELEASE_NODE", nil},
+          {"TIGHTBEAM_NODE", nil}
+        ],
+        cd: sandbox.dir,
+        stderr_to_stdout: true
+      )
+
+    result =
+      if code == 0 do
+        await_exit(gateway, 60_000)
+      else
+        {:error, {:packaged_stop_refused, code, String.trim(out)}}
+      end
+
+    result =
+      case result do
+        :ok ->
+          :ok
+
+        error ->
+          # Still alive after the packaged stop: signal it by its captured
+          # identity so the sandbox never outlives its test.
+          _ = LegGateway.teardown(gateway, remove: false)
+          error
+      end
+
+    if gateway.port_ref && Port.info(gateway.port_ref), do: Port.close(gateway.port_ref)
+    # Only the adapters still running; most exit with the gateway.
+    descendants
+    |> Enum.filter(fn {pid, command} -> LegGateway.process_command(pid) == command end)
+    |> LegGateway.reap_descendants(10_000)
+
+    result
+  end
+
+  defp await_exit(gateway, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+
+    Stream.repeatedly(fn ->
+      cond do
+        not LegGateway.ours?(gateway) -> :ok
+        System.monotonic_time(:millisecond) > deadline -> {:error, :still_running}
+        true -> Process.sleep(250) && nil
+      end
+    end)
+    |> Enum.find(& &1)
+  end
+
+  defp gateway_env(sandbox, config) do
+    h = sandbox.harness
+
+    [
+      {"HOME", sandbox.home},
+      {"TMPDIR", sandbox.tmp},
+      {"npm_config_cache", Path.join(config.run_root, "npm-cache")},
+      {"TIGHTBEAM_LOCAL_HOST_NAME", E2E.machine()},
+      {"TIGHTBEAM_DEFAULT_HARNESS", h.name},
+      {"TIGHTBEAM_DEFAULT_MODEL", h.model},
+      {"TIGHTBEAM_DEFAULT_EFFORT", h.effort}
+    ] ++ Enum.to_list(source_env(sandbox, config)) ++ Enum.to_list(config.selection.flag_env)
+  end
+
+  defp source_env(%{source: "scripted"}, config), do: config.scripted.env
+  defp source_env(_sandbox, _config), do: %{}
+
+  # A real leg gets the harness's test credential; a scripted leg gets the
+  # scripted server's placeholder credential and its seeded files.
+  defp place_model_source!(%{source: "real", harness: h} = sandbox, _config) do
+    place_credential!(sandbox, Path.join(h.keys_dir, Harnesses.credential_file(h.name)), h.kind)
+  end
+
+  defp place_model_source!(%{source: "scripted", harness: h, base: base} = sandbox, config) do
+    scripted = config.scripted
+
+    case scripted.credentials[h.name] do
+      %{"file" => file, "kind" => kind} -> place_credential!(sandbox, file, kind)
+      _ -> :ok
+    end
+
+    for %{"from" => from, "to" => to} <- scripted.base_files do
+      target = Path.join(base, to)
+      File.mkdir_p!(Path.dirname(target))
+      File.cp_r!(from, target)
+    end
+  end
+
+  # homes/<machine>/<harness>/<credential file> plus the same home's metadata,
+  # which records the credential kind (docs/ONBOARDING.md).
+  defp place_credential!(%{harness: h, base: base}, source_file, kind) do
+    home = Path.join([base, "homes", E2E.machine(), h.name])
+    File.mkdir_p!(Path.join(home, ".tightbeam"))
+    target = Path.join(home, Harnesses.credential_file(h.name))
+    File.cp!(source_file, target)
+    File.chmod!(target, 0o600)
+
+    File.write!(
+      Path.join([home, ".tightbeam", "credential.json"]),
+      JSON.encode!(%{"onboarded" => true, "kind" => kind})
+    )
+  end
+
+  # The packaged CLI, where the gateway's catalog preflight looks for it.
+  defp place_cli!(%{base: base, package: package}) do
+    bin = Path.join(base, "bin")
+    File.mkdir_p!(bin)
+    File.cp!(Path.join(package, "bin/tightbeam"), Path.join(bin, "tightbeam"))
+    File.chmod!(Path.join(bin, "tightbeam"), 0o755)
+  end
+
+  defp reserve_port do
+    {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1}, reuseaddr: true)
+    {:ok, port} = :inet.port(socket)
+    :gen_tcp.close(socket)
+    port
+  end
+
+  @doc "A filesystem-safe id for one test on one leg."
+  def slug(module, name, harness, source) do
+    area =
+      module
+      |> Module.split()
+      |> List.last()
+      |> Macro.underscore()
+
+    test =
+      name
+      |> to_string()
+      |> String.replace_prefix("test ", "")
+      |> String.replace(~r/[^A-Za-z0-9]+/, "-")
+      |> String.trim("-")
+      |> String.slice(0, 60)
+
+    "#{area}-#{test}-#{harness}-#{source}"
+  end
+end

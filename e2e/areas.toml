@@ -1,0 +1,151 @@
+# End-to-end areas: which repository paths select which e2e area.
+#
+# scripts/e2e.sh reads this file from the BASE commit of a --change range, the
+# same way scripts/ci_pr_mac_scope.py judges from the base, so a change cannot
+# rewrite the map that selects its own tests. Review edits here like code.
+#
+# Globs: `*` matches within one path segment, `**` matches across segments.
+# A path may select several areas. A changed path that matches no area selects
+# nothing beyond what the selection itself adds (core, for `major`).
+#
+# Each tested area has ExUnit tests in e2e/ tagged `area: "<name>"`. An area
+# here with no tests (for example `harklight`, reserved for the Harklight
+# compatibility suite) is reported as selected-without-tests, never as passed.
+#
+# `manual = true` areas have no tests at all. Pi and Cursor are excluded from
+# automated testing (operator ruling). When a run's change range touches one,
+# the result opens with a "Needs a real signed-in Pi/Cursor test" banner. That
+# banner never affects pass or fail.
+
+[area.core]
+# Boot and pair, one real turn per harness, restart, one wake. Always part of
+# `major` and `full`; never part of plain `targeted` unless asked by --area.
+paths = [
+  "packaging/tightbeam-gateway",
+  "packaging/assemble.sh",
+  "lib/tightbeam/application.ex",
+  "lib/tightbeam/boot.ex",
+  "lib/tightbeam/gateway.ex",
+  "config/runtime.exs",
+]
+
+[area.converse]
+paths = [
+  "lib/tightbeam/harness.ex",
+  "lib/tightbeam/harness/**",
+  "lib/tightbeam/acp/**",
+  "lib/tightbeam/spinup.ex",
+  "lib/tightbeam/spinup/**",
+  "lib/tightbeam/turn_*.ex",
+  "lib/tightbeam/session_lane.ex",
+  "lib/tightbeam/credentials.ex",
+  "lib/tightbeam/homes.ex",
+  "lib/tightbeam/readiness.ex",
+  "lib/tightbeam/wire/**",
+  "lib/tightbeam/transcript.ex",
+  "priv/harness_registry.json",
+]
+
+[area.streams]
+paths = [
+  "lib/tightbeam/wire/**",
+  "lib/tightbeam/session_store.ex",
+  "lib/tightbeam/retirements.ex",
+  "lib/tightbeam/projection.ex",
+  "lib/tightbeam/devices.ex",
+]
+
+[area.cancel]
+paths = [
+  "lib/tightbeam/harness/**",
+  "lib/tightbeam/acp/**",
+  "lib/tightbeam/session_lane.ex",
+  "lib/tightbeam/turn_lifecycle.ex",
+  "lib/tightbeam/harness_process.ex",
+]
+
+[area.queueing]
+paths = [
+  "lib/tightbeam/session_lane.ex",
+  "lib/tightbeam/lane_manager.ex",
+  "lib/tightbeam/delivery.ex",
+  "lib/tightbeam/delivery/**",
+  "lib/tightbeam/notice_*.ex",
+  "lib/tightbeam/queued_message_suppression.ex",
+]
+
+[area.concurrency]
+paths = [
+  "lib/tightbeam/lane_manager.ex",
+  "lib/tightbeam/session_lane.ex",
+  "lib/tightbeam/db.ex",
+  "lib/tightbeam/db/**",
+  "lib/tightbeam/db_*.ex",
+]
+
+[area.slash-commands]
+paths = [
+  "lib/tightbeam/harness/**",
+  "lib/tightbeam/acp/**",
+  "lib/tightbeam/model.ex",
+  "lib/tightbeam/model_catalog.ex",
+  "lib/tightbeam/running_model.ex",
+  "lib/tightbeam/known_models.ex",
+  "lib/tightbeam/known_models/**",
+  "priv/known-models-v1.json",
+]
+
+[area.restart-recovery]
+paths = [
+  "lib/tightbeam/boot.ex",
+  "lib/tightbeam/application.ex",
+  "lib/tightbeam/startup_phase.ex",
+  "lib/tightbeam/stale_turn_settlement.ex",
+  "lib/tightbeam/harness_process*.ex",
+  "lib/tightbeam/schema.ex",
+  "lib/tightbeam/schema/**",
+  "lib/tightbeam/db/**",
+  "lib/tightbeam/live_base_*.ex",
+  "packaging/tightbeam-gateway",
+]
+
+[area.wakes]
+paths = [
+  "lib/tightbeam/wakes.ex",
+  "lib/tightbeam/wake_*.ex",
+  "lib/tightbeam/cron_wake.ex",
+  "lib/tightbeam/notice_*.ex",
+  "lib/tightbeam/condition_facts.ex",
+  "lib/tightbeam/dispatch.ex",
+]
+
+[area.harklight]
+# Reserved for the Harklight compatibility suite (real Server and the
+# Harklight Agent bundled in the package). No tests yet.
+paths = [
+  "lib/tightbeam/harklight_*.ex",
+  "lib/tightbeam/bundled_harklight_agent.ex",
+  "cli/src/harklight_*.rs",
+  "packaging/stage-harklight-agent.sh",
+]
+
+[area."manual:pi"]
+manual = true
+# priv/harness_registry.json carries every harness's adapter pin, so a change
+# to it raises the banner even when only another harness's pin moved.
+paths = [
+  "lib/tightbeam/harness/pi.ex",
+  "lib/tightbeam/pi_provider.ex",
+  "lib/tightbeam/pi_provider/**",
+  "priv/pi-launcher.cjs",
+  "priv/harness_registry.json",
+]
+
+[area."manual:cursor"]
+manual = true
+paths = [
+  "lib/tightbeam/harness/cursor.ex",
+  "lib/tightbeam/harness/cursor_rails.ex",
+  "cli/src/cursor_*.rs",
+  "priv/harness_registry.json",
+]

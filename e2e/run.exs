@@ -1,0 +1,281 @@
+# The e2e harness driver. Run it through scripts/e2e.sh, which prepares the
+# environment; see docs/E2E.md.
+#
+#   mix run --no-start e2e/run.exs --package <src> --select <sel> [--change BASE..HEAD]
+#       [--area a,b] [--jobs N] [--out DIR]
+#
+# Exit status: 0 passed, 1 a test failed, 2 refused (bad arguments or package
+# intake), 3 nothing ran (no harness had working credentials).
+
+Code.require_file("../test/support/load_client_e2e.exs", __DIR__)
+
+e2e_root = __DIR__
+
+{:ok, _modules, _warnings} =
+  Kernel.ParallelCompiler.compile(Path.wildcard(Path.join(e2e_root, "support/*.ex")),
+    return_diagnostics: true
+  )
+
+defmodule Tightbeam.E2E.Runner do
+  alias Tightbeam.E2E
+  alias Tightbeam.E2E.{Harnesses, ModelSource, Package, Recorder, Results, Sandbox, Select}
+
+  @switches [
+    package: :string,
+    select: :string,
+    change: :string,
+    area: :string,
+    jobs: :integer,
+    out: :string
+  ]
+
+  def main(argv, e2e_root) do
+    started_at = DateTime.utc_now() |> DateTime.to_iso8601()
+    repo_root = Path.expand("..", e2e_root)
+
+    {opts, rest, invalid} = OptionParser.parse(argv, strict: @switches)
+
+    if rest != [] or invalid != [] or is_nil(opts[:package]) or is_nil(opts[:select]) do
+      usage(
+        "usage: scripts/e2e.sh --package <candidate:RUN_ID|tag:vX.Y.Z+N|file:PATH.tgz|build:GIT_SHA> " <>
+          "--select <full|major|flag:NAME|targeted> [--change BASE..HEAD] [--area a,b] [--jobs N] [--out DIR]" <>
+          if(invalid != [] or rest != [],
+            do: " (unrecognized: #{inspect(invalid ++ rest)})",
+            else: ""
+          )
+      )
+    end
+
+    run_id = "#{System.os_time(:second)}-#{System.unique_integer([:positive])}"
+    out_dir = Path.expand(opts[:out] || Path.join(repo_root, "_build/e2e/#{run_id}"))
+
+    scratch =
+      System.get_env("TB_E2E_SCRATCH") || System.get_env("RUNNER_TEMP") || System.tmp_dir!()
+
+    run_root = Path.join(Path.expand(scratch), "e2e-#{run_id}")
+    File.mkdir_p!(run_root)
+    File.chmod!(run_root, 0o700)
+    File.mkdir_p!(out_dir)
+
+    code =
+      try do
+        run(opts, repo_root, e2e_root, out_dir, run_root, started_at)
+      catch
+        {:refuse, message} ->
+          IO.puts(:stderr, "e2e: " <> message)
+          2
+      after
+        File.rm_rf(run_root)
+      end
+
+    System.halt(code)
+  end
+
+  defp run(opts, repo_root, e2e_root, out_dir, run_root, started_at) do
+    areas_flag =
+      opts[:area] |> to_string() |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
+
+    test_files = Path.wildcard(Path.join(e2e_root, "*_test.exs"))
+    tested_areas = tested_areas(test_files)
+
+    package =
+      try do
+        Package.resolve!(opts[:package], run_root, repo_root)
+      rescue
+        error -> refuse("package intake refused: #{Exception.message(error)}")
+      end
+
+    IO.puts(
+      "e2e: package #{package.source} #{Path.basename(package.tarball)} sha256 #{package.sha256}"
+    )
+
+    selection =
+      try do
+        Select.resolve!(
+          [select: opts[:select], change: opts[:change], area: areas_flag],
+          repo_root,
+          package,
+          tested_areas
+        )
+      rescue
+        error -> refuse("selection refused: #{Exception.message(error)}")
+      end
+
+    for m <- selection.manual do
+      IO.puts(
+        "e2e: NEEDS A REAL SIGNED-IN #{String.upcase(m.harness)} TEST: #{Enum.join(m.files, ", ")}"
+      )
+    end
+
+    IO.puts("e2e: selection #{selection.kind} areas #{Enum.join(selection.areas, ",")}")
+
+    harnesses = Harnesses.resolve()
+
+    # Scripted legs are the default for every area. Real signed-in legs run
+    # only in `full`: one real turn per harness with its test credential.
+    scripted =
+      if Enum.any?(harnesses, &(&1.available == :ok)),
+        do: ModelSource.start_scripted(repo_root, run_root),
+        else: {:error, "no harness available"}
+
+    legs =
+      for h <- harnesses,
+          source <- ["scripted", "real"],
+          source == "scripted" or selection.kind == "full" do
+        status =
+          with :ok <- h.available,
+               :ok <- leg_ready(source, h, scripted, run_root) do
+            :run
+          end
+
+        case status do
+          :run ->
+            %{harness: h.name, source: source, status: :run, reason: nil}
+
+          {:not_run, reason} ->
+            %{harness: h.name, source: source, status: :not_run, reason: reason}
+        end
+      end
+
+    harnesses =
+      Enum.map(harnesses, fn h ->
+        real =
+          Enum.find(legs, &(&1.harness == h.name and &1.source == "real" and &1.status == :run))
+
+        if real, do: %{h | kind: real_kind(h)}, else: h
+      end)
+
+    for leg <- legs do
+      h = Enum.find(harnesses, &(&1.name == leg.harness))
+
+      IO.puts(
+        "e2e: #{leg.harness} (#{h.cli_version || "absent"}) #{leg.source}: #{leg.status}" <>
+          if(leg.reason, do: " — " <> leg.reason, else: "")
+      )
+    end
+
+    config = %{
+      package: package,
+      selection: selection,
+      harnesses: harnesses,
+      legs: legs,
+      scripted: scripted_descriptor(scripted),
+      run_root: run_root,
+      out_dir: out_dir,
+      host: host(),
+      checkout_commit: git(repo_root, ["rev-parse", "HEAD"]),
+      github_run: github_run(),
+      warnings: []
+    }
+
+    E2E.put_config(config)
+    Sandbox.init_registry()
+    Recorder.init_table()
+
+    try do
+      if Enum.any?(legs, &(&1.status == :run)) and selection.areas != [] do
+        jobs = opts[:jobs] || max(1, div(System.schedulers_online(), 4))
+
+        ExUnit.start(
+          autorun: false,
+          max_cases: jobs,
+          timeout: 45 * 60_000,
+          exclude: [:test],
+          include: Enum.map(selection.areas, &{:area, &1}),
+          formatters: [ExUnit.CLIFormatter, Recorder]
+        )
+
+        Enum.each(test_files, &Code.require_file/1)
+        ExUnit.run()
+      end
+    after
+      ModelSource.stop_scripted(config.scripted)
+    end
+
+    result = Results.write!(config, Recorder.results(), started_at)
+    IO.puts("\n" <> File.read!(Path.join(out_dir, "summary.md")))
+    IO.puts("e2e: result #{result.status}; written to #{out_dir}")
+
+    case result.status do
+      "passed" -> 0
+      "failed" -> 1
+      "nothing_run" -> 3
+    end
+  end
+
+  defp leg_ready("scripted", _h, {:ok, _}, _run_root), do: :ok
+  defp leg_ready("scripted", _h, {:error, reason}, _run_root), do: {:not_run, reason}
+
+  defp leg_ready("real", h, _scripted, run_root) do
+    case Harnesses.real_credential(h, run_root) do
+      {:ok, _kind} -> :ok
+      other -> other
+    end
+  end
+
+  defp scripted_descriptor({:ok, descriptor}), do: descriptor
+  defp scripted_descriptor(_), do: nil
+
+  defp real_kind(h) do
+    case File.read(Path.join(h.keys_dir, "kind")) do
+      {:ok, kind} -> String.trim(kind)
+      _ -> nil
+    end
+  end
+
+  # Areas that have tests: the `area:` of every `use Tightbeam.E2E.Case`.
+  defp tested_areas(files) do
+    files
+    |> Enum.flat_map(fn file ->
+      Regex.scan(~r/use Tightbeam\.E2E\.Case, area: "([^"]+)"/, File.read!(file),
+        capture: :all_but_first
+      )
+    end)
+    |> List.flatten()
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  defp host do
+    {os_family, os_name} = :os.type()
+    version = :os.version()
+
+    %{
+      os: "#{os_name}",
+      arch: Package.platform() |> String.split("-", parts: 2) |> List.last(),
+      os_version:
+        if(is_tuple(version),
+          do: version |> Tuple.to_list() |> Enum.join("."),
+          else: to_string(version)
+        ),
+      family: os_family
+    }
+    |> Map.delete(:family)
+  end
+
+  defp github_run do
+    with server when is_binary(server) <- System.get_env("GITHUB_SERVER_URL"),
+         repo when is_binary(repo) <- System.get_env("GITHUB_REPOSITORY"),
+         id when is_binary(id) <- System.get_env("GITHUB_RUN_ID") do
+      "#{server}/#{repo}/actions/runs/#{id}"
+    else
+      _ -> nil
+    end
+  end
+
+  defp git(repo_root, args) do
+    case System.cmd("git", args, cd: repo_root, stderr_to_stdout: true) do
+      {out, 0} -> String.trim(out)
+      _ -> nil
+    end
+  end
+
+  defp usage(message) do
+    IO.puts(:stderr, "e2e: " <> message)
+    System.halt(2)
+  end
+
+  defp refuse(message), do: throw({:refuse, message})
+end
+
+Tightbeam.E2E.Runner.main(System.argv(), e2e_root)

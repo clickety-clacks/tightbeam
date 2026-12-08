@@ -81,6 +81,27 @@ A failed check does not produce an eligible candidate. Fix the source through
 a reviewed change to `main`, then dispatch a new candidate for the new exact
 SHA. Never repair or reuse a failed candidate run.
 
+## Run the full e2e suite on the candidate
+
+After `release-candidate.yml` succeeds, and before the install description for
+that candidate goes to the user, dispatch the end-to-end harness against the
+candidate's exact bytes:
+
+```sh
+gh workflow run e2e.yml -f package=candidate:<candidate-run-id> -f select=full
+```
+
+It runs separately from the candidate build, so a provider outage during a
+journey cannot fail the candidate run. [E2E.md](E2E.md) describes the result.
+The dispatcher records the outcome as a Tightbeam fact,
+`tightbeam-e2e-full-passed` or `tightbeam-e2e-full-failed`, scoped to the
+candidate's Linux tgz sha256, with the e2e run ID, the candidate commit and a
+link to the summary. A candidate whose full e2e run failed does not go to the
+user for install approval; fix the source and build a new candidate. A
+harness reported "not run" and the "Needs a real signed-in Pi/Cursor test"
+banner do not fail the run; whoever records the result sends the banner to
+the release owner and the product's executive.
+
 ## Approve, install, and soak the exact candidate
 
 After the user separately approves installing that exact candidate SHA,
