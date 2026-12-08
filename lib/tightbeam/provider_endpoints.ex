@@ -14,13 +14,14 @@ defmodule Tightbeam.ProviderEndpoints do
     calls (model list, API-key liveness, OAuth profile) and is given to Claude
     harness processes as `ANTHROPIC_BASE_URL`.
   * `openai` replaces `https://api.openai.com` and `https://chatgpt.com` in
-    Tightbeam's own Codex calls (model lists and liveness) and is given to
-    harness processes as `OPENAI_BASE_URL` with `/v1` appended.
+    Tightbeam's own Codex calls (model lists and liveness). Codex's own model
+    traffic follows its `config.toml`, which the test sandbox writes.
   * `gemini` is given to Antigravity as `GOOGLE_GEMINI_BASE_URL`, with the
     placeholder `GEMINI_API_KEY` below, and Tightbeam signs Antigravity in with
     its API-key method instead of the Google sign-in.
 
   The `tightbeam` CLI reads the same variable for its onboarding key validation.
+  `GET /version` lists `test-provider-base-urls-v1` in builds that support it.
   """
 
   @vendor_origins %{
@@ -89,19 +90,12 @@ defmodule Tightbeam.ProviderEndpoints do
   @spec gemini?() :: boolean()
   def gemini?, do: Map.has_key?(configured(), "gemini")
 
-  @doc "Environment variables that point harness CLIs at the configured bases."
+  @doc "`ANTHROPIC_BASE_URL` for harness processes when an `anthropic` base is configured."
   @spec harness_env() :: [{String.t(), String.t()}]
   def harness_env do
-    configured = configured()
-
-    Enum.flat_map(
-      [{"anthropic", "ANTHROPIC_BASE_URL", ""}, {"openai", "OPENAI_BASE_URL", "/v1"}],
-      fn {provider, name, suffix} ->
-        case configured do
-          %{^provider => base} -> [{name, base <> suffix}]
-          _ -> []
-        end
-      end
-    )
+    case configured() do
+      %{"anthropic" => base} -> [{"ANTHROPIC_BASE_URL", base}]
+      _ -> []
+    end
   end
 end
