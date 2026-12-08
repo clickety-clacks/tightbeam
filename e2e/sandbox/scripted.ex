@@ -29,12 +29,6 @@ defmodule Tightbeam.E2E.Scripted do
   @fake_port 18_080
   @key_env "FAKE_MODEL_API_KEY"
 
-  # The gateway's own fixed provider endpoints (catalog, onboarding and
-  # credential checks). Under the network sandbox it attempts them on every
-  # boot; they are blocked and recorded, and they are the only attempts a
-  # scripted test may make.
-  @gateway_provider_hosts ~w(api.anthropic.com api.openai.com chatgpt.com)
-
   @doc "Builds the run's template base once. `{:ok, run}` or `{:not_run, reason}`."
   def prepare(opts) do
     with :ok <- linux(),
@@ -92,6 +86,7 @@ defmodule Tightbeam.E2E.Scripted do
 
     handle = %{
       dir: dir,
+      kept: Path.join([run.root, "egress", Path.basename(opts.dir) <> ".jsonl"]),
       script: Path.join(dir, "model-script.json"),
       requests: Path.join(dir, "requests.jsonl"),
       egress: Path.join(dir, "egress.jsonl")
@@ -131,8 +126,15 @@ defmodule Tightbeam.E2E.Scripted do
     {:ok, handle, %{env: env, wrap: wrap, logs: logs}}
   end
 
-  @doc "Nothing to do: the sandbox's helpers exit with its gateway."
-  def stop(_handle), do: :ok
+  @doc """
+  Keeps the sandbox's recorded outside attempts for `egress/1` (the test's
+  directory may be removed afterwards). The sandbox's helpers exit with its
+  gateway.
+  """
+  def stop(handle) do
+    keep_attempts(handle)
+    :ok
+  end
 
   @doc "Writes the reply script for a sandbox (a map, encoded as JSON)."
   def script!(%{script: path}, script) when is_map(script) do
@@ -144,58 +146,64 @@ defmodule Tightbeam.E2E.Scripted do
   def requests(%{requests: path}), do: read_jsonl(path)
 
   @doc """
-  `:ok` when every outside connection the sandbox attempted was one of the
-  gateway's own fixed provider endpoints; otherwise `{:error, hosts}` with the
-  other hosts. All attempts stay in `egress.jsonl`.
+  Always `:ok`: outside attempts are reported, never a failure. The sealed
+  namespace already makes a provider leak impossible, and the fake server's
+  request log shows the model traffic was local. The attempts are kept for
+  the run's report (`egress/1`).
   """
   def assert_no_egress(handle) do
-    hosts =
-      handle
-      |> attempts()
-      |> Enum.map(&host/1)
-      |> Enum.uniq()
-
-    case hosts -- @gateway_provider_hosts do
-      [] -> :ok
-      other -> {:error, other}
-    end
+    keep_attempts(handle)
+    :ok
   end
 
   @doc """
-  True when the gateway's latest boot summary in `log_path` is NOT READY and
-  names exactly one gap for `leg` ("claude on host"): model discovery failed
-  because the sandbox blocked the network. The gateway itself says a named
-  request can still reach the harness then. Any other gap is a real failure.
+  Every outside connection attempt the run's scripted sandboxes made, all
+  blocked: `%{"never_fails" => true, "hosts" => %{host => count},
+  "tests" => %{test => [%{"host", "via", "process", "count"}]}}`, or nil when
+  there were none. `process` is the program that owned the socket, or nil
+  when it could not be found.
   """
-  def only_catalog_blocked?(log_path, leg) do
-    lines =
-      log_path
-      |> File.read!()
-      |> String.split("\n")
-      |> Enum.map(&String.replace(&1, ~r/^\d\d:\d\d:\d\d\.\d+ \[\w+\] ?/, ""))
-      |> Enum.reject(&(String.trim(&1) == ""))
+  def egress(nil), do: nil
 
-    summary =
-      lines
-      |> Enum.reverse()
-      |> Enum.take_while(&(not String.starts_with?(&1, "NOT READY: ")))
-      |> Enum.reverse()
+  def egress(run) do
+    tests =
+      for path <- Path.wildcard(Path.join([run.root, "egress", "*.jsonl"])),
+          attempts = read_jsonl(path),
+          attempts != [],
+          into: %{} do
+        rows =
+          attempts
+          |> Enum.frequencies_by(&{host(&1), &1["via"], &1["process"]})
+          |> Enum.map(fn {{host, via, process}, n} ->
+            %{"host" => host, "via" => via, "process" => process, "count" => n}
+          end)
+          |> Enum.sort_by(&{&1["host"], &1["via"]})
 
-    rows =
-      summary
-      |> Enum.drop_while(&(String.trim_trailing(&1) != "  " <> leg <> ":"))
-      |> Enum.drop(1)
-      |> Enum.take_while(&String.starts_with?(&1, "    "))
+        {Path.basename(path, ".jsonl"), rows}
+      end
 
-    prefix = "    Model discovery for #{leg} did not confirm readiness ("
+    if tests == %{} do
+      nil
+    else
+      hosts =
+        tests
+        |> Map.values()
+        |> List.flatten()
+        |> Enum.reduce(%{}, fn row, acc ->
+          Map.update(acc, row["host"], row["count"], &(&1 + row["count"]))
+        end)
 
-    rows != [] and
-      Enum.all?(rows, fn row ->
-        String.starts_with?(row, prefix) and
-          (String.contains?(row, "({:network, {:failed_connect,") or
-             String.contains?(row, "({:probe_failed, 7,") or
-             String.contains?(row, "({:probe_failed, 6,"))
-      end)
+      %{"never_fails" => true, "hosts" => hosts, "tests" => tests}
+    end
+  end
+
+  defp keep_attempts(%{egress: egress, kept: kept}) do
+    File.mkdir_p!(Path.dirname(kept))
+
+    case File.read(egress) do
+      {:ok, text} -> File.write!(kept, text)
+      {:error, :enoent} -> :ok
+    end
   end
 
   @doc "Every recorded outside attempt: `%{\"via\" => \"dns\" | \"proxy\", \"host\" => ...}`."

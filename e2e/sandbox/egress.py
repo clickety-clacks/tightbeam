@@ -9,10 +9,14 @@ Runs inside the sandbox's network namespace. Nothing it receives is forwarded:
     HTTP(S)_PROXY.
 
 Usage: egress.py --log EGRESS.jsonl --proxy-port PORT
-Each attempt is one JSON line: {"t", "via": "dns"|"proxy", "host"}.
+Each attempt is one JSON line: {"t", "via": "dns"|"proxy", "host", "process"}.
+"process" names the program that owned the connecting socket (from /proc),
+or is null when it could not be found.
 """
 import argparse
+import glob
 import json
+import os
 import socket
 import socketserver
 import struct
@@ -24,9 +28,43 @@ LOG = None
 LOCK = threading.Lock()
 
 
-def record(via, host):
+def socket_inode(table, port):
+    """Inode of the 127.0.0.1:port socket in /proc/net/<table> (this namespace)."""
+    try:
+        with open("/proc/net/" + table) as f:
+            next(f)
+            for line in f:
+                fields = line.split()
+                local = fields[1]
+                if local.endswith(":%04X" % port) and local.startswith("0100007F"):
+                    return fields[9]
+    except OSError:
+        pass
+    return None
+
+
+def process_of(table, port):
+    inode = socket_inode(table, port)
+    if not inode:
+        return None
+    target = "socket:[%s]" % inode
+    for fd in glob.glob("/proc/[0-9]*/fd/*"):
+        try:
+            if os.readlink(fd) == target:
+                pid = fd.split("/")[2]
+                with open("/proc/%s/cmdline" % pid, "rb") as f:
+                    argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+                # Name the program, not its arguments (they may carry secrets).
+                names = [os.path.basename(a) for a in argv[:2]]
+                return " ".join(names) if names else None
+        except OSError:
+            continue
+    return None
+
+
+def record(via, host, process=None):
     with LOCK:
-        LOG.write(json.dumps({"t": time.time(), "via": via, "host": host}) + "\n")
+        LOG.write(json.dumps({"t": time.time(), "via": via, "host": host, "process": process}) + "\n")
         LOG.flush()
 
 
@@ -52,7 +90,7 @@ class Udp(socketserver.BaseRequestHandler):
     def handle(self):
         packet, sock = self.request
         name, _ = qname(packet)
-        record("dns", name)
+        record("dns", name, process_of("udp", self.client_address[1]))
         reply = refused(packet)
         if reply:
             sock.sendto(reply, self.client_address)
@@ -65,7 +103,7 @@ class Tcp(socketserver.StreamRequestHandler):
             return
         packet = self.rfile.read(struct.unpack("!H", head)[0])
         name, _ = qname(packet)
-        record("dns", name)
+        record("dns", name, process_of("tcp", self.client_address[1]))
         reply = refused(packet)
         if reply:
             self.wfile.write(struct.pack("!H", len(reply)) + reply)
@@ -78,7 +116,7 @@ class Proxy(socketserver.StreamRequestHandler):
             target = line[1]
             if "://" in target:
                 target = target.split("://", 1)[1].split("/", 1)[0]
-            record("proxy", target)
+            record("proxy", target, process_of("tcp", self.client_address[1]))
         self.wfile.write(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
 
 
