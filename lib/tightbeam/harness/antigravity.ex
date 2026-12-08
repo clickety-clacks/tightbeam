@@ -323,6 +323,149 @@ defmodule Tightbeam.Harness.Antigravity do
   @impl true
   def classify_subagent_event(_event), do: :skip
 
+  @relative_duration "(?:\\d+(?:\\.\\d+)?(?:ms|[dhms])(?![a-z])(?:[ \\t]+(?=\\d))?)+(?![a-z0-9]|[ \\t]+\\d|\\.\\d)"
+  @quota_warning_notice ~r/\A⚠\x{FE0F}?[ \t]+Individual quota reached(?:[.!]?(?:[ \t]+Please upgrade your subscription to increase your limits[.!]?)?(?:[ \t]+Resets in[ \t]+#{@relative_duration}[.!]?)?|[.!][ \t]+[^\r\n]+?[ \t]+Resets in[ \t]+#{@relative_duration}[.!]?)\z/iu
+  @relative_reset ~r/\bresets[ \t]+in[ \t]+(?<duration>#{@relative_duration})/i
+  @duration_segment ~r/(\d+(?:\.\d+)?)(ms|[dhms])/i
+
+  @impl true
+  def prompt_result_error(%{
+        stop_reason: "end_turn",
+        messages: [%{text: text}],
+        non_text_work?: false
+      })
+      when is_binary(text) do
+    trimmed = String.trim(text)
+
+    if Regex.match?(@quota_warning_notice, trimmed) do
+      {:error,
+       %{
+         "code" => -32_000,
+         "message" => trimmed,
+         "data" => %{
+           "errorKind" => "rate_limit",
+           "reason" => "RESOURCE_EXHAUSTED"
+         }
+       }}
+    end
+  end
+
+  def prompt_result_error(_reply), do: nil
+
+  @impl true
+  def failure_evidence(reason, context) when is_map(reason) or is_binary(reason) do
+    cond do
+      antigravity_quota_error?(reason) ->
+        %{
+          class: "rate-limit-dead",
+          authoritative?: true,
+          account_quota?: true,
+          reset_at: reset_deadline(reason, context.observed_at)
+        }
+
+      rate_limit_error_kind?(reason) ->
+        %{
+          class: "rate-limit-dead",
+          reset_at: reset_deadline(reason, context.observed_at)
+        }
+
+      true ->
+        %{}
+    end
+  end
+
+  def failure_evidence(_reason, _context), do: %{}
+
+  @impl true
+  def reset_deadline(reason, observed_at)
+      when (is_map(reason) or is_binary(reason)) and is_integer(observed_at) do
+    if antigravity_rate_limit_error?(reason) do
+      parse_relative_reset(error_text(reason), observed_at)
+    end
+  end
+
+  def reset_deadline(_reason, _observed_at), do: nil
+
+  defp rate_limit_error_kind?(%{"data" => %{"errorKind" => "rate_limit"}}), do: true
+  defp rate_limit_error_kind?(%{data: %{errorKind: "rate_limit"}}), do: true
+  defp rate_limit_error_kind?(%{data: %{"errorKind" => "rate_limit"}}), do: true
+  defp rate_limit_error_kind?(_), do: false
+
+  defp antigravity_rate_limit_error?(reason),
+    do: rate_limit_error_kind?(reason) or antigravity_quota_error?(reason)
+
+  defp antigravity_quota_error?(reason) when is_map(reason) or is_binary(reason) do
+    text = reason |> error_text() |> String.downcase()
+
+    String.contains?(text, "individual quota reached") or
+      String.contains?(text, "resource_exhausted")
+  end
+
+  defp antigravity_quota_error?(_), do: false
+
+  defp error_text(reason) when is_binary(reason), do: reason
+
+  defp error_text(%{} = reason) do
+    message = Map.get(reason, "message") || Map.get(reason, :message)
+    data = Map.get(reason, "data") || Map.get(reason, :data)
+
+    [message | extract_data_text(data)]
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join(" ")
+  end
+
+  defp extract_data_text(data) when is_binary(data), do: [data]
+
+  defp extract_data_text(data) when is_map(data) do
+    [
+      Map.get(data, "message") || Map.get(data, :message),
+      Map.get(data, "details") || Map.get(data, :details),
+      Map.get(data, "reason") || Map.get(data, :reason),
+      Map.get(data, "status") || Map.get(data, :status),
+      Map.get(data, "error") || Map.get(data, :error)
+    ]
+    |> Enum.flat_map(fn
+      value when is_binary(value) -> [value]
+      value when is_map(value) -> extract_data_text(value)
+      _ -> []
+    end)
+  end
+
+  defp extract_data_text(_), do: []
+
+  defp parse_relative_reset(text, observed_at) do
+    case Regex.named_captures(@relative_reset, text) do
+      %{"duration" => duration} ->
+        total_ms =
+          Regex.scan(@duration_segment, duration, capture: :all_but_first)
+          |> Enum.reduce(0, fn [amount, unit], acc ->
+            acc + duration_segment_ms(amount, String.downcase(unit))
+          end)
+
+        if total_ms > 0, do: observed_at + total_ms, else: nil
+
+      nil ->
+        nil
+    end
+  end
+
+  defp duration_segment_ms(amount, unit) do
+    multiplier =
+      case unit do
+        "d" -> 86_400_000
+        "h" -> 3_600_000
+        "m" -> 60_000
+        "s" -> 1_000
+        "ms" -> 1
+      end
+
+    if String.contains?(amount, ".") do
+      amount |> String.to_float() |> Kernel.*(multiplier) |> ceil()
+    else
+      String.to_integer(amount) * multiplier
+    end
+  end
+
   @runtimes %{
     cli:
       Enum.map(@releases, fn row ->
