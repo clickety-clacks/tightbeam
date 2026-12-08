@@ -1174,6 +1174,9 @@ COMMANDS:
   harklight-retry (--all | --message <id> | --session <handle>)
       Retry the bounded listener start for unavailable unanswered conversations.
       Use --session to resume a paused feed from its last saved checkpoint.
+  harklight-show --message <id> [--chat]
+      Open a message you sent, or with --chat its chat, on the user's Harklight app.
+      The result names the device and says whether it was sent or is held for it.
   harklight-focus
       Show what the user is looking at in Harklight right now and when it last changed.
   harklight-focus-subscribe
@@ -9007,6 +9010,7 @@ mod tests {
                 "harklight-follow",
                 "harklight-listener-restore",
                 "harklight-retry",
+                "harklight-show",
                 "harklight-focus",
                 "harklight-focus-subscribe",
                 "harklight-read",
