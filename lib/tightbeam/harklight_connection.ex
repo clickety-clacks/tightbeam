@@ -7,7 +7,7 @@ defmodule Tightbeam.HarklightConnection do
   last, so a failed or partial copy is made again at the next start.
   """
 
-  alias Tightbeam.{DB, HarklightAccounts}
+  alias Tightbeam.DB
 
   require Logger
 
@@ -47,13 +47,17 @@ defmodule Tightbeam.HarklightConnection do
       LIMIT 1
       """)
 
-    followed != [] or
-      Enum.any?(accounts, fn [account] ->
-        case HarklightAccounts.env(account) do
-          {:ok, settings} -> not List.keymember?(settings, "HARKLIGHT_IDENTITY_DIR", 0)
-          {:error, _} -> false
-        end
-      end)
+    followed != [] or Enum.any?(accounts, fn [account] -> default_identity?(account) end)
+  end
+
+  # Read from configuration: HarklightAccounts is a higher layer than this one.
+  defp default_identity?(nil), do: true
+
+  defp default_identity?(account) do
+    case Application.get_env(:tightbeam, :harklight_accounts, %{}) do
+      %{^account => %{} = settings} -> not Map.has_key?(settings, "HARKLIGHT_IDENTITY_DIR")
+      _ -> false
+    end
   end
 
   defp copy(root) do
