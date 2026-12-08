@@ -29,7 +29,10 @@ optional/harklight-people-relay and copy the code into your account.
     install -d -m 0700 "$(dirname "$config")"
     cp -R source/. "$runtime/"
     install -d -m 0755 "$runtime/libexec"
-    printf '#!/bin/sh\nexec tightbeam harklight-agent "$@"\n' >"$runtime/libexec/harklight-agent"
+    printf '%s\n' '#!/bin/sh' \
+      '# Leave this directory out of PATH so the launcher cannot find itself.' \
+      'PATH=$(printf %s "$PATH" | tr : "\n" | grep -Fxv -- "$(dirname -- "$0")" | paste -sd : -)' \
+      'exec tightbeam harklight-agent "$@"' >"$runtime/libexec/harklight-agent"
     chmod 0755 "$runtime/libexec/harklight-agent"
 
 The relay finds that launcher first and it runs the Agent bundled with the

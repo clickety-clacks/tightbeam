@@ -94,7 +94,10 @@ install -d -m 0700 "$(dirname "$config")" "$state" "$root/agent"
 cp -R "$relay/source/." "$runtime/"
 # The Agent launcher from the relay README. The unit starts only if it works.
 install -d -m 0755 "$runtime/libexec"
-printf '#!/bin/sh\nexec tightbeam harklight-agent "$@"\n' >"$runtime/libexec/harklight-agent"
+printf '%s\n' '#!/bin/sh' \
+  '# Leave this directory out of PATH so the launcher cannot find itself.' \
+  'PATH=$(printf %s "$PATH" | tr : "\n" | grep -Fxv -- "$(dirname -- "$0")" | paste -sd : -)' \
+  'exec tightbeam harklight-agent "$@"' >"$runtime/libexec/harklight-agent"
 chmod 0755 "$runtime/libexec/harklight-agent"
 install -m 0600 "$relay/source/config.example.json" "$config"
 printf 'synthetic database\n' > "$state/relay.db"

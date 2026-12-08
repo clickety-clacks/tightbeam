@@ -13,13 +13,10 @@ pub fn bundled_path(cli: &Path) -> Option<PathBuf> {
     Some(cli.parent()?.parent()?.join("libexec/harklight-agent"))
 }
 
-fn program() -> Result<PathBuf, String> {
-    if !BUNDLED {
-        return Ok(PathBuf::from("harklight-agent"));
-    }
-    let cli = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .map_err(|error| error.to_string())?;
+/// This installation's Agent. `cli` may be a command link, which macOS
+/// reports unresolved as the current executable.
+pub fn local_bundled_agent(cli: &Path) -> Result<PathBuf, String> {
+    let cli = std::fs::canonicalize(cli).map_err(|error| error.to_string())?;
     match bundled_path(&cli) {
         Some(path) if path.is_file() => Ok(path),
         path => Err(format!(
@@ -27,6 +24,14 @@ fn program() -> Result<PathBuf, String> {
             path.unwrap_or(cli).display()
         )),
     }
+}
+
+fn program() -> Result<PathBuf, String> {
+    if !BUNDLED {
+        return Ok(PathBuf::from("harklight-agent"));
+    }
+    let cli = std::env::current_exe().map_err(|error| error.to_string())?;
+    local_bundled_agent(&cli)
 }
 
 /// Returns only when the Agent could not be started.

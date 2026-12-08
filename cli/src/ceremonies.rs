@@ -3198,10 +3198,9 @@ fn ship_current_cli(
         status: None,
         timed_out: false,
     })?;
-    if crate::harklight_agent::BUNDLED
-        && let Some(agent) =
-            crate::harklight_agent::bundled_path(&executable).filter(|agent| agent.is_file())
-    {
+    if crate::harklight_agent::BUNDLED {
+        let agent =
+            crate::harklight_agent::local_bundled_agent(&executable).map_err(exec_failure)?;
         ship_harklight_agent(io, dry_run, ssh_dest, cli_bin, &agent)?;
     }
     ship_cli_binary(
