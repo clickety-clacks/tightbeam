@@ -1284,8 +1284,12 @@ def main():
     ap.add_argument("--baseline-agent-binary", help="also run the in-place upgrade from this Agent, and back")
     ap.add_argument("--person-binary", help="Agent used to act as the person (default: the one under test; needs the person commands)")
     ap.add_argument("--pi-prefix", help="existing npm prefix that already has the pi CLI")
+    ap.add_argument("--sender-prefix", default="", help="prefix for the sender ids the run uses, e.g. app:tightbeam-e2e/<run-id>/ (senders become <prefix>compat and <prefix>legacy)")
     ap.add_argument("--only", help="comma-separated scenarios (debugging; the run then cannot pass)")
     a = ap.parse_args()
+    if a.sender_prefix:
+        global SENDER, LEGACY_SENDER
+        SENDER, LEGACY_SENDER = f"{a.sender_prefix}compat", f"{a.sender_prefix}legacy"
     if os.path.exists(a.out) and os.listdir(a.out):
         sys.exit("--out must be a new or empty directory")
     os.makedirs(a.out, exist_ok=True)
