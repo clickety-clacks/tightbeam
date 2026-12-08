@@ -99,16 +99,28 @@ def pinned(root, entry):
 
 
 def antigravity_row(root):
-    # No public newest-version feed is known for the Antigravity CLI, so its
-    # manifest stays hand-curated and is reported without being gated.
+    # Antigravity publishes no newest-version feed, so it is exempt from the
+    # gate and the bump job. Each release instead names the version it was
+    # tested with, taken from the hand-curated manifest.
     manifest = json.loads((root / "priv/antigravity/releases.json").read_text())
-    versions = sorted({f"{row['platform']} {row['version']}" for row in manifest if "url" in row})
+    platforms = {}
+    for row in manifest:
+        if "url" in row:
+            platforms.setdefault(row["version"], []).append(row["platform"])
+    if not platforms:
+        raise RuntimeError("priv/antigravity/releases.json names no managed release")
+    tested = "; ".join(
+        f"{version} ({', '.join(sorted(names))})"
+        for version, names in sorted(platforms.items(), reverse=True)
+    )
     return {
         "harness": "antigravity",
-        "upstream": "no upstream feed, hand-curated",
-        "pinned": ", ".join(versions),
+        "upstream": "no upstream feed; newer versions can't be checked automatically",
+        "pinned": tested,
         "gated": False,
         "status": "hand-curated",
+        "release_note": f"Antigravity (agy): tested with {tested}. Antigravity publishes no "
+        "version feed, so newer Antigravity versions can't be checked automatically.",
     }
 
 

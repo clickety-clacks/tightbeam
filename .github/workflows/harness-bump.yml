@@ -25,7 +25,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        harness: [claude, codex, pi, cursor]
+        # codex rejoins once the Codex 2.x migration (#1341) lands.
+        harness: [claude, pi, cursor]
     env:
       GH_TOKEN: ${{ github.token }}
       HARNESS: ${{ matrix.harness }}
