@@ -1332,8 +1332,8 @@ def scenario_quiet(w):
         g.stop()
 
 
-SHARED_REQUIRED = ["one_stream.open", "one_stream.grows", "one_stream.answers", "one_stream.calls",
-                   "chat.in_window", "start.catch_up", "recovery.two_sessions", "server.chat_closed", "one_stream.end"]
+SHARED_REQUIRED = ["one_stream.open", "one_stream.grows", "one_stream.answers", "one_stream.calls", "chat.in_window",
+                   "one_stream.accounts", "start.catch_up", "recovery.two_sessions", "server.chat_closed", "one_stream.end"]
 
 
 def gateway_fds(g):
@@ -1369,7 +1369,7 @@ def listener_args(g):
 def scenario_shared(w):
     """One Harklight stream per account: conversations of several sessions share one listener process, and its
     count and the gateway's open file handles stay flat as conversations are added. Takes about fifteen minutes."""
-    g = Gateway(w, "shared", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"])
+    g = Gateway(w, "shared", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"], accounts=True)
     R = g.R
     g.start()
     try:
@@ -1420,15 +1420,29 @@ def scenario_shared(w):
         R.check("chat.in_window", rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
                 f"Chat after an answer, inside the Server's window: rc={rc}, turns of the sending session carrying it={len(got)}")
 
+        # A second account is a second connection, with a stream of its own.
+        ok, d, raw = g.send("--type", "request", "--title", "shared second account", "--body", "pick", "--choices-json", CHOICES, "--reply",
+                            "--account", "second")
+        assert ok, f"send --account failed: {raw}"
+        second = (g.key, d["handle"], d["messageId"])
+        g.wait(lambda: len(streams()) == 2, 90)
+        rc, text, raw = chat(second, "second-account")
+        got = heard(second, is_chat(text))
+        positions = g.db("SELECT account FROM harklight_account_feeds ORDER BY account")
+        R.check("one_stream.accounts", rc == 0 and len(got) == 1 and len(streams()) == 2 and not scoped() and [p[0] for p in positions] == ["", "second"],
+                f"two accounts: all-sessions stream processes={len(streams())}, per-conversation={len(scoped())}, "
+                f"Chat on the second account delivered={len(got)}, saved positions for accounts={[p[0] for p in positions]}")
+
         # Chat sent while the gateway is down arrives once after its start.
         g.stop()
         rc, text, raw = chat(convs[7], "while-down")
         g.start()
         got = heard(convs[7], is_chat(text), 90)
-        R.check("start.catch_up", rc == 0 and len(got) == 1 and len(g.listeners()) == 1 and not scoped(),
+        R.check("start.catch_up", rc == 0 and len(got) == 1 and len(g.listeners()) == 2 and not scoped(),
                 f"Chat sent while the gateway was down: turns carrying it={len(got)}; {shape()}")
 
         # A position the Server cannot serve: what waits in two sessions' conversations is recovered in one read.
+        # The Server refuses a position outside what it retains, ahead of it or aged out, the same way.
         g.stop()
         g.db("UPDATE harklight_account_feeds SET rev=999999999", write=True)
         rc1, text, raw = chat(convs[8], "while-expired")
@@ -1436,8 +1450,9 @@ def scenario_shared(w):
         g.start()
         one = heard(convs[8], is_chat(text), 90)
         two = heard(convs[13], is_terminal(convs[13][2]), 90)
-        position = g.db("SELECT rev,recoveryToken FROM harklight_account_feeds")
-        recovered = len(position) == 1 and position[0][0] is not None and position[0][0] < 999999999 and position[0][1] is None
+        g.wait(lambda: all(p[0] not in (None, 999999999) for p in g.db("SELECT rev FROM harklight_account_feeds")), 60)
+        position = g.db("SELECT rev,recoveryToken FROM harklight_account_feeds ORDER BY account")
+        recovered = len(position) == 2 and all(p[0] is not None and p[0] < 999999999 and p[1] is None for p in position)
         R.check("recovery.two_sessions", rc1 == 0 and rc2 == 0 and len(one) == 1 and len(two) == 1 and recovered and convs[8][0] != convs[13][0],
                 f"after an unservable position: chat delivered={len(one)}, another session's answer delivered={len(two)}, position afterwards={position}")
 
@@ -1446,7 +1461,7 @@ def scenario_shared(w):
         rc, text, raw = chat(convs[0], "after-close")
         R.check("server.chat_closed", rc != 0, f"the Server refuses Chat after its window: rc={rc} {raw[:200]}")
         ids = [e["event_id"] for key, directory in sessions for e in g.events(key=key)]
-        R.check("one_stream.end", len(g.listeners()) == 1 and not scoped() and len(ids) == len(set(ids)),
+        R.check("one_stream.end", len(g.listeners()) == 2 and not scoped() and len(ids) == len(set(ids)),
                 f"{shape()}; events delivered={len(ids)}, distinct={len(set(ids))}")
     finally:
         g.stop()
