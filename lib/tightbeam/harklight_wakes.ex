@@ -4122,8 +4122,12 @@ defmodule Tightbeam.HarklightWakes do
 
         case state.hubs[key] do
           hub when is_pid(hub) ->
-            # A message that registered may have rows the stream kept for it.
-            if mode == :new_request, do: Tightbeam.HarklightHub.registered(hub, handle)
+            # A message that registered, or a session that came back, may have
+            # rows the stream kept for the conversation. A gateway start applies
+            # them when the stream opens.
+            if mode not in [:startup, :fenced],
+              do: Tightbeam.HarklightHub.registered(hub, handle)
+
             state
 
           nil ->

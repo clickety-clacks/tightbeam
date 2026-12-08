@@ -61,10 +61,13 @@ defmodule Tightbeam.HarklightHub do
   @retry_delays [250, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 300_000]
 
   # Nothing can be applied while these last, so the stream stops and tries
-  # again. A row whose send has not settled is kept instead; any other refusal
-  # or failure is the row's, and never holds up the account.
+  # again. A row whose send has not settled, or whose conversation's session is
+  # away, is kept instead; any other refusal or failure is the row's, and never
+  # holds up the account.
   @later ~w(capture_unavailable harklight_message_lookup_failed)
   @unsettled "harklight_send_pending"
+  # The conversation's session cannot be given the row now; it may come back.
+  @away "harklight_origin_unavailable"
 
   # The account a conversation's sends went out on; '' is the default.
   @account_sql """
@@ -102,7 +105,7 @@ defmodule Tightbeam.HarklightHub do
   def retry_delay(:last), do: List.last(@retry_delays)
   def retry_delay(attempt), do: Enum.at(@retry_delays, attempt, List.last(@retry_delays))
 
-  @doc "A conversation registered a message: rows kept for it are applied."
+  @doc "A conversation registered a message or its session came back: rows kept for it are applied."
   def registered(hub, handle), do: GenServer.cast(hub, {:registered, handle})
 
   @impl true
@@ -431,7 +434,7 @@ defmodule Tightbeam.HarklightHub do
               :ok
 
             # The rows were served to this read only, so they are kept row by row.
-            {:error, @unsettled} ->
+            {:error, reason} when reason in [@unsettled, @away] ->
               with :ok <- keep_rows(state, handle, rows),
                    do: HarklightWakes.drop_pending_open(state.db, handle, token)
 
@@ -591,7 +594,7 @@ defmodule Tightbeam.HarklightHub do
         with :ok <- apply_kept(state, handle) do
           case HarklightWakes.capture_shared(state.db, handle, rev, [row], mode) do
             :ok -> :ok
-            {:error, @unsettled} -> keep_rows(state, handle, [row])
+            {:error, reason} when reason in [@unsettled, @away] -> keep_rows(state, handle, [row])
             {:error, reason} when reason in @later -> {:error, reason}
             {:error, reason} -> passed_over(handle, row, reason)
           end
@@ -635,8 +638,9 @@ defmodule Tightbeam.HarklightHub do
   end
 
   # Applies, in order, what was kept for one conversation or for all of them. A
-  # row whose send is still not settled stays; a row of a send that failed is
-  # nobody's and is dropped.
+  # row whose send is still not settled, or whose session is still away, stays;
+  # a row of a send that failed or of a finished conversation is nobody's and
+  # is dropped.
   defp apply_kept(state, which) do
     {filter, args} = if which == :all, do: {"", []}, else: {" AND handle=?2", [which]}
 
@@ -668,7 +672,7 @@ defmodule Tightbeam.HarklightHub do
           {:ok, handle, row} ->
             case HarklightWakes.capture_shared(state.db, handle, rev, [row], :recovered) do
               :ok -> :ok
-              {:error, @unsettled} -> :kept
+              {:error, reason} when reason in [@unsettled, @away] -> :kept
               {:error, reason} when reason in @later -> {:error, reason}
               {:error, reason} -> passed_over(handle, row, reason)
             end
