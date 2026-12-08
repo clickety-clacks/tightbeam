@@ -92,6 +92,7 @@ defmodule Tightbeam.E2E.Results do
       github_run: config.github_run,
       manual_checks: manual,
       drift: Map.get(config, :drift),
+      egress: Map.get(config, :egress),
       warnings: config.warnings ++ selection.warnings,
       counts: %{
         pass: Enum.count(all_tests, &(&1.status == "pass")),
@@ -249,8 +250,27 @@ defmodule Tightbeam.E2E.Results do
       | --- | --- | --- | --- | --- | --- | --- |
       #{rows}
       #{if r.drift, do: "\nDrift between real and scripted replies (never fails the run):\n\n```json\n" <> JSON.encode!(r.drift) <> "\n```\n", else: ""}
+      #{egress_section(r.egress)}
       #{if warnings != "", do: "\nWarnings:\n" <> warnings, else: ""}
       """
+  end
+
+  defp egress_section(nil), do: ""
+
+  defp egress_section(%{"tests" => tests}) do
+    rows =
+      for {test, attempts} <- Enum.sort(tests), a <- attempts do
+        "| #{escape(test)} | #{escape(a["host"])} | #{a["via"]} | #{escape(a["process"] || "unknown")} | #{a["count"]} |"
+      end
+
+    """
+
+    Outside connection attempts (blocked, never fail):
+
+    | Test | Host | Via | Process | Count |
+    | --- | --- | --- | --- | --- |
+    #{Enum.join(rows, "\n")}
+    """
   end
 
   defp escape(text), do: String.replace(text, "|", "\\|")
