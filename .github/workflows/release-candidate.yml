@@ -644,6 +644,31 @@ jobs:
           path: evidence
           merge-multiple: true
 
+      # Every release should carry the newest harnesses. This reports each
+      # gated harness pin against upstream newest into the proof evidence.
+      # Set ENFORCE_HARNESS_FRESHNESS to "true" to fail the candidate when a
+      # gated pin is behind or the check cannot run.
+      - name: Report harness freshness against upstream newest
+        env:
+          ENFORCE_HARNESS_FRESHNESS: "false"
+        shell: bash
+        run: |
+          set +e
+          python3 "$RUNNER_TEMP/release-tooling/scripts/check_harness_freshness.py" check \
+            --root . --output evidence/harness-freshness.json | tee "$RUNNER_TEMP/harness-freshness.txt"
+          status=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "### Harness freshness (exit $status; enforced: $ENFORCE_HARNESS_FRESHNESS)"
+            echo '```'
+            cat "$RUNNER_TEMP/harness-freshness.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ]; then
+            echo "::warning::harness freshness check exited $status; see the step summary"
+            if [ "$ENFORCE_HARNESS_FRESHNESS" = true ]; then exit "$status"; fi
+          fi
+
       - name: Create and verify the complete proof manifest
         env:
           CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
@@ -677,6 +702,7 @@ jobs:
             sha256sum release-candidate-manifest.json
             if [ -f ci-run.json ]; then sha256sum ci-run.json; fi
             if [ -f targeted-tests.json ]; then sha256sum targeted-tests.json; fi
+            if [ -f harness-freshness.json ]; then sha256sum harness-freshness.json; fi
           ) > evidence/SHA256SUMS
 
       - name: Create the selector-ready staging payload
@@ -742,6 +768,7 @@ jobs:
             evidence/release-candidate-manifest.json
             evidence/ci-run.json
             evidence/targeted-tests.json
+            evidence/harness-freshness.json
             evidence/SHA256SUMS
             evidence/packages/
             evidence/toolchains/
