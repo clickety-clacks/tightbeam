@@ -26,3 +26,15 @@ Network: the npm registry (the pi CLI, and the harness adapters the gateway inst
 Output: `OUT/result.json`, one `COMPAT <operation> PASS|FAIL <detail>` line per check, `OUT/logs/`.
 Exit 0 only if every operation passed; an operation that did not run counts against the result.
 Without `--legacy-dir` the two pre-0.2 message rows are `not_run`.
+
+## Long scenarios
+
+`--scenario NAME` runs one long scenario instead of the compatibility set, with its own operations.
+The compatibility cells never run these.
+
+- `quiet-conversations` (about twenty minutes): several conversations are opened and answered. Chat
+  right after an answer and nine minutes after it reaches the sending session; fifteen minutes after
+  the last answer every listener process is gone and the conversations are finished; a gateway start
+  starts no listener, also for conversations an earlier gateway left marked active; a new request in
+  a finished conversation listens again and its answer is delivered. Listener processes are counted
+  with `ps`.
