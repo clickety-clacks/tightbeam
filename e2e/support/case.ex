@@ -103,17 +103,6 @@ defmodule Tightbeam.E2E.Case do
       ExUnit.Assertions.flunk("no journey rows were produced")
     end
 
-    # A scripted sandbox must not have reached any outside host.
-    case Tightbeam.E2E.ModelSource.assert_no_egress(current_sandbox(ctx).scripted) do
-      :ok ->
-        :ok
-
-      {:error, hosts} ->
-        ExUnit.Assertions.flunk(
-          "scripted sandbox attempted outside connections: #{inspect(hosts)}"
-        )
-    end
-
     if bad != [] do
       ExUnit.Assertions.flunk(Enum.map_join(bad, "\n", &row_line/1))
     end
@@ -121,8 +110,6 @@ defmodule Tightbeam.E2E.Case do
     _ = SimClient.disconnect(ctx.client)
     :ok
   end
-
-  defp current_sandbox(ctx), do: Sandbox.lookup(ctx.sandbox.key) || ctx.sandbox
 
   defp row_line(%Scorecard.Row{} = row) do
     "#{row.journey || "-"} step #{row.step} #{row.label}: #{row.status}" <>

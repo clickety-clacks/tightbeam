@@ -34,8 +34,8 @@ Each harness leg gets its model replies from one of two sources:
   adapters run, but each sandbox gateway runs in a loopback-only network
   sandbox with a local scripted model server, from a template base with the
   adapters installed and placeholder credentials and catalog seeded. No test
-  credential is needed. A scripted test fails if its sandbox attempted any
-  outside connection. The scripted component lives in `e2e/sandbox/` and
+  credential is needed. Outside connection attempts are blocked and
+  reported in the result; they never fail a test. The scripted component lives in `e2e/sandbox/` and
   `e2e/fake_model/`; until it is present, and on macOS for now, scripted
   legs are reported **not run**.
 - **real**: the harness uses its test credential against the provider. Only

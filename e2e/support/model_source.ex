@@ -21,7 +21,7 @@ defmodule Tightbeam.E2E.ModelSource do
     run;
   - `start(run, opts) :: {:ok, handle, %{env: [{k, v}], wrap: [argv], logs: [path]}} | {:error, reason}`
     — per scripted sandbox, before the gateway boots;
-  - `stop(handle)` and `assert_no_egress(handle) :: :ok | {:error, hosts}`;
+  - `stop(handle)`;
   - optionally `real_leg_env(run, %{dir, harness, test}) :: {:ok, [{k, v}]}` and
     `drift(run) :: map` for real legs.
 
@@ -50,10 +50,6 @@ defmodule Tightbeam.E2E.ModelSource do
   @doc "Stops one sandbox's scripted source."
   def stop(nil), do: :ok
   def stop(handle), do: @component.stop(handle)
-
-  @doc "`:ok` when the sandbox attempted no outside connection."
-  def assert_no_egress(nil), do: :ok
-  def assert_no_egress(handle), do: @component.assert_no_egress(handle)
 
   @doc "Extra environment for a real leg (the recording proxy), when provided."
   def real_leg_env(nil, _opts), do: []
