@@ -161,8 +161,8 @@ defmodule Tightbeam.E2E.Scripted do
   Codex: nothing. The real codex leg runs exactly as production does; its
   shapes are recorded by one extra codex turn in `drift/1` instead.
   """
-  def real_leg_env(run, %{dir: dir, harness: "claude"}) do
-    out = Path.join([run.root, "recordings", Path.basename(dir)])
+  def real_leg_env(run, %{dir: dir, harness: "claude"} = opts) do
+    out = Path.join([run.root, "recordings", Map.get(opts, :test, Path.basename(dir))])
 
     case recorder("https://api.anthropic.com", out) do
       {:ok, _recorder, port} -> {:ok, [{"ANTHROPIC_BASE_URL", "http://127.0.0.1:#{port}"}]}
