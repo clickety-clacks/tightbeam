@@ -15,11 +15,15 @@
 #   - HTTP(S)_PROXY pointing at a sink that records proxied targets;
 #   - the fake model server (fake_model.py) on 127.0.0.1:<fake-port>, when asked;
 #   - its own user id, not root.
-# Every outside attempt the stub or sink sees is a line in DIR/egress.jsonl.
+# Each name lookup and proxied request is a line in DIR/egress.jsonl. A
+# direct connection to an IP address fails too, but leaves no record.
 #
-# The command's 127.0.0.1:<expose> port is relayed through DIR/expose.sock to
-# the same port on the host's loopback, so callers outside reach the gateway
-# as usual. Nothing else crosses.
+# The command's 127.0.0.1:<expose> port is relayed through a Unix socket (in
+# a short directory under /tmp: socket paths are limited to about 100 bytes,
+# and DIR may be deeper than that) to the same port on the host's loopback,
+# so callers outside reach the gateway as usual. No other network path
+# crosses; the filesystem, including the host's file-based Unix sockets, is
+# the host's. The relays' errors go to DIR/relay-*.out.
 #
 # Needs: util-linux unshare with --map-user (2.38+), iproute2 `ip`, python3,
 # and unprivileged user namespaces enabled. SIGTERM stops the command (the
@@ -73,14 +77,16 @@ case "$stage" in
     # Host side: the outside half of the port relay, then the namespaces.
     mkdir -p "$dir"
     touch "$dir/egress.jsonl"  # appended across restarts of the same sandbox
-    python3 -I "$here/relay.py" tcp-to-unix "$expose" "$dir/expose.sock" & helpers+=($!)
-    trap 'stop; exit 143' TERM INT
-    LOOPBACK_NS_STAGE=netns LOOPBACK_NS_UID="$(id -u)" LOOPBACK_NS_GID="$(id -g)" \
+    sockdir=$(mktemp -d /tmp/lns.XXXXXX)
+    python3 -I "$here/relay.py" tcp-to-unix "$expose" "$sockdir/expose.sock" 2> "$dir/relay-outside.out" & helpers+=($!)
+    trap 'stop; rm -rf "$sockdir"; exit 143' TERM INT
+    LOOPBACK_NS_STAGE=netns LOOPBACK_NS_UID="$(id -u)" LOOPBACK_NS_GID="$(id -g)" LOOPBACK_NS_SOCK="$sockdir/expose.sock" \
       unshare --user --map-root-user --net --mount --propagation private \
       "$0" "${args[@]}" -- "$@" & child=$!
     set +e; wait "$child"; status=$?; set -e
     child=""
     stop
+    rm -rf "$sockdir"
     exit "$status"
     ;;
   netns)
@@ -88,12 +94,19 @@ case "$stage" in
     # recorders, the inside half of the relay, the fake model server.
     ip link set lo up
     printf 'nameserver 127.0.0.1\noptions attempts:1 timeout:1\n' > "$dir/resolv.conf"
-    if [ -e /etc/resolv.conf ]; then mount --bind "$dir/resolv.conf" /etc/resolv.conf; fi
+    # /etc/resolv.conf is often a symlink into /run/systemd/resolve, which is
+    # about to be hidden, so find its real path first and put the stub's
+    # resolv.conf there afterwards.
+    resolv=$(readlink -f /etc/resolv.conf || true)
     for hidden in /run/systemd/resolve /run/nscd; do
       if [ -d "$hidden" ]; then mount -t tmpfs tmpfs "$hidden"; fi
     done
+    case "$resolv" in
+      /run/systemd/resolve/*|/run/nscd/*) cp "$dir/resolv.conf" "$resolv" ;;
+      ?*) if [ -e "$resolv" ]; then mount --bind "$dir/resolv.conf" "$resolv"; fi ;;
+    esac
     python3 -I "$here/egress.py" --log "$dir/egress.jsonl" --proxy-port "$proxy_port" > "$dir/egress.out" 2>&1 & helpers+=($!)
-    python3 -I "$here/relay.py" unix-to-tcp "$dir/expose.sock" "$expose" & helpers+=($!)
+    python3 -I "$here/relay.py" unix-to-tcp "$LOOPBACK_NS_SOCK" "$expose" 2> "$dir/relay-inside.out" & helpers+=($!)
     if [ -n "$fake_port" ]; then
       python3 -I "$fake_model" --port "$fake_port" --script "$fake_script" --log "$fake_log" \
         > "$dir/fake_model.out" 2>&1 & helpers+=($!)
@@ -105,7 +118,7 @@ case "$stage" in
     trap 'stop; exit 143' TERM INT
     proxy="http://127.0.0.1:$proxy_port"
     unshare --user --map-user="$LOOPBACK_NS_UID" --map-group="$LOOPBACK_NS_GID" -- \
-      env -u LOOPBACK_NS_STAGE -u LOOPBACK_NS_UID -u LOOPBACK_NS_GID \
+      env -u LOOPBACK_NS_STAGE -u LOOPBACK_NS_UID -u LOOPBACK_NS_GID -u LOOPBACK_NS_SOCK \
       HTTPS_PROXY="$proxy" HTTP_PROXY="$proxy" https_proxy="$proxy" http_proxy="$proxy" \
       NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
       "$@" & child=$!

@@ -32,7 +32,12 @@ defmodule Tightbeam.E2E.Scripted do
   @fake_port 18_080
   @key_env "FAKE_MODEL_API_KEY"
 
-  @doc "Builds the run's template base once. `{:ok, run}` or `{:not_run, reason}`."
+  @doc """
+  Builds the run's template base once. `{:ok, run}`; `{:not_run, reason}`
+  only when this platform cannot host scripted legs (not Linux); otherwise
+  `{:error, reason}` (a missing tool, namespaces unavailable, or the template
+  failing to build), which fails the run.
+  """
   def prepare(opts) do
     with :ok <- linux(),
          :ok <- tools(),
@@ -71,8 +76,9 @@ defmodule Tightbeam.E2E.Scripted do
       if code == 0 do
         {:ok, %{template: Path.join(root, "base"), root: root}}
       else
-        {:not_run,
-         "the scripted template base could not be prepared (exit #{code}); see #{root}/template-base.log"}
+        {:error,
+         "the scripted template base could not be prepared (exit #{code}): " <>
+           String.slice(out, -800, 800)}
       end
     end
   end
@@ -85,11 +91,11 @@ defmodule Tightbeam.E2E.Scripted do
   def start(run, opts) do
     dir = Path.join(opts.dir, "scripted")
     File.mkdir_p!(dir)
-    {_, 0} = System.cmd("cp", ["-a", run.template <> "/.", opts.base])
+    copy_template!(run.template, opts.base)
 
     handle = %{
       dir: dir,
-      kept: Path.join([run.root, "egress", Path.basename(opts.dir) <> ".jsonl"]),
+      kept: Path.join([run.root, "egress", opts.test <> ".jsonl"]),
       script: Path.join(dir, "model-script.json"),
       requests: Path.join(dir, "requests.jsonl"),
       egress: Path.join(dir, "egress.jsonl")
@@ -125,7 +131,9 @@ defmodule Tightbeam.E2E.Scripted do
       handle.requests,
       handle.egress,
       Path.join(dir, "fake_model.out"),
-      Path.join(dir, "egress.out")
+      Path.join(dir, "egress.out"),
+      Path.join(dir, "relay-outside.out"),
+      Path.join(dir, "relay-inside.out")
     ]
 
     {:ok, handle, %{env: env, wrap: wrap, logs: logs}}
@@ -276,7 +284,7 @@ defmodule Tightbeam.E2E.Scripted do
         :ok
 
       missing ->
-        {:not_run, "needs network sandbox tools: #{Enum.join(missing, ", ")} not on PATH"}
+        {:error, "the network sandbox needs #{Enum.join(missing, ", ")} on PATH"}
     end
   end
 
@@ -288,8 +296,26 @@ defmodule Tightbeam.E2E.Scripted do
         :ok
 
       {out, _} ->
-        {:not_run,
-         "needs network sandbox: unprivileged namespaces unavailable: #{String.trim(out)}"}
+        {:error, "the network sandbox needs unprivileged namespaces: #{String.trim(out)}"}
+    end
+  end
+
+  # The installed adapters are most of the template (hundreds of MB) and are
+  # only read, so each sandbox hard-links them; the small credential and
+  # config homes, which the gateway writes, are copied.
+  defp copy_template!(template, base) do
+    File.mkdir_p!(base)
+
+    for entry <- File.ls!(template) do
+      args = if entry == "adapters", do: ["-al"], else: ["-a"]
+
+      case System.cmd("cp", args ++ [Path.join(template, entry), base], stderr_to_stdout: true) do
+        {_, 0} ->
+          :ok
+
+        {out, code} ->
+          raise "copying the scripted template's #{entry} failed (exit #{code}): #{out}"
+      end
     end
   end
 
