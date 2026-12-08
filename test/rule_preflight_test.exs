@@ -189,6 +189,51 @@ defmodule Tightbeam.RulePreflightTest do
     assert log =~ ~s(rule "orphaned-topology": unknown kungfu "removed")
   end
 
+  test "two kungfu that ship the same skill file do not stop a pending upgrade", %{base: base} do
+    dir = Path.join(base, "identity")
+    default = File.read!(Path.join(dir, "archetypes/default.toml"))
+    shared = "skills/human-communication/SKILL.md"
+    write!(dir, shared, "---\nname: human-communication\ndescription: fixture\n---\n")
+
+    for {kungfu, archetype} <- [{"agentic-engineering", "coder"}, {"uncle-enzo", "exec"}] do
+      write!(
+        dir,
+        "archetypes/#{archetype}.toml",
+        String.replace(default, ~s(name = "default"), ~s(name = "#{archetype}"))
+      )
+
+      write!(dir, "kungfu/#{kungfu}/manifest.toml", """
+      name = "#{kungfu}"
+      root_archetype = "#{archetype}"
+      purpose = "Exercise two kungfu that ship one skill."
+      """)
+
+      write!(dir, "kungfu/#{kungfu}/installed.toml", """
+      name = "#{kungfu}"
+      paths = ["archetypes/#{archetype}.toml", "#{shared}"]
+      """)
+    end
+
+    revision = commit_live!(dir)
+
+    report = RulePreflight.run(base, :pending_upgrade)
+    assert report.complete
+    assert git!(dir, ["rev-parse", "main"]) == revision
+
+    db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
+    :ok = Tightbeam.Schema.ensure_all(db)
+
+    assert %{"status" => "complete", "result_revision" => published} =
+             Tightbeam.Identity.RailScopeMigration.run!(base, db)
+
+    assert Identity.live_revision!(base) == published
+    assert File.regular?(Path.join(dir, shared))
+
+    for kungfu <- ["agentic-engineering", "uncle-enzo"] do
+      assert File.read!(Path.join(dir, "kungfu/#{kungfu}/installed.toml")) =~ shared
+    end
+  end
+
   test "publishing resolves nameless archetypes by their filenames", %{base: base} do
     dir = Path.join(base, "identity")
     live = Identity.live_revision!(base)
