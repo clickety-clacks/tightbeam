@@ -88,7 +88,8 @@ defmodule Tightbeam.Acp.Adapter do
     operation_queue: [],
     context_usage: %{},
     tool_turns: %{},
-    pending_tool_calls: %{}
+    pending_tool_calls: %{},
+    compaction_tool_calls: MapSet.new()
   ]
 
   ## Client
@@ -1022,6 +1023,7 @@ defmodule Tightbeam.Acp.Adapter do
             context_usage: Map.delete(state.context_usage, sid),
             tool_turns: Map.delete(state.tool_turns, sid),
             pending_tool_calls: drop_pending_tool_calls(state.pending_tool_calls, sid),
+            compaction_tool_calls: drop_compaction_tool_calls(state.compaction_tool_calls, sid),
             unprompted: MapSet.delete(state.unprompted, sid),
             switchable_models: Map.delete(state.switchable_models, sid),
             config_options: Map.delete(state.config_options, sid),
@@ -1780,6 +1782,7 @@ defmodule Tightbeam.Acp.Adapter do
     state = remember_context_usage(state, sid, update)
     state = record_tool_call(state, sid, update)
     state = remember_non_refusal_output(state, sid, update)
+    state = track_compaction_tool_call(state, sid, update)
 
     if update["sessionUpdate"] == "agent_message_chunk" do
       text = get_in(update, ["content", "text"])
@@ -2524,7 +2527,7 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp remember_non_refusal_output(state, sid, %{"sessionUpdate" => kind} = update)
        when kind in ["tool_call", "tool_call_update"] do
-    if Tightbeam.ToolCalls.context_compaction?(update) do
+    if compaction_tool_call?(state, sid, update) do
       state
     else
       root_sid = Map.get(state.subagent_roots, sid, sid)
@@ -2569,13 +2572,21 @@ defmodule Tightbeam.Acp.Adapter do
         Map.get(pending, :context_usage_before) ||
           context_usage_label(state.context_usage[sid])
 
-      context_compaction? = Tightbeam.ToolCalls.context_compaction?(update)
+      context_compaction? = compaction_tool_call?(state, sid, update)
 
       compaction_from =
         Map.get(pending, :compaction_from) ||
           if(context_compaction?, do: context_usage_before, else: nil)
 
-      fields = Tightbeam.ToolCalls.normalize_notification(update)
+      output = Map.get(pending, :output, "") <> Tightbeam.ToolCalls.command_output_chunk(update)
+      terminal? = Tightbeam.ToolCalls.terminal_status?(update["status"])
+
+      fields =
+        if terminal?,
+          do: update |> Tightbeam.ToolCalls.with_command_output(output),
+          else: update
+
+      fields = Tightbeam.ToolCalls.normalize_notification(fields)
       pending_fields = Map.get(pending, :fields, %{})
 
       known? = Map.has_key?(state.pending_tool_calls, key)
@@ -2586,7 +2597,8 @@ defmodule Tightbeam.Acp.Adapter do
         # first sight and terminal updates take the database writer.
         pending = %{
           fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
-          context_usage_before: context_usage_before
+          context_usage_before: context_usage_before,
+          output: output
         }
 
         pending =
@@ -2606,7 +2618,7 @@ defmodule Tightbeam.Acp.Adapter do
                compaction_from
              ) do
           {:ok, :started} ->
-            pending = %{fields: %{}, context_usage_before: context_usage_before}
+            pending = %{fields: %{}, context_usage_before: context_usage_before, output: output}
 
             pending =
               if compaction_from,
@@ -2618,7 +2630,8 @@ defmodule Tightbeam.Acp.Adapter do
           {:ok, :buffered} ->
             pending = %{
               fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
-              context_usage_before: context_usage_before
+              context_usage_before: context_usage_before,
+              output: output
             }
 
             pending =
@@ -2654,6 +2667,38 @@ defmodule Tightbeam.Acp.Adapter do
     do: "#{used}/#{size} tokens"
 
   defp context_usage_label(_observation), do: "unknown"
+
+  defp compaction_tool_call?(state, sid, update) do
+    Tightbeam.ToolCalls.context_compaction?(update) or
+      MapSet.member?(state.compaction_tool_calls, compaction_key(state, sid, update))
+  end
+
+  # codex-acp 2.x identifies a compaction only on its starting tool call, so the
+  # tool call ID is remembered until that tool call reaches a terminal status.
+  defp track_compaction_tool_call(state, sid, %{"sessionUpdate" => kind} = update)
+       when kind in ["tool_call", "tool_call_update"] do
+    key = compaction_key(state, sid, update)
+
+    cond do
+      Tightbeam.ToolCalls.terminal_status?(update["status"]) ->
+        update_in(state.compaction_tool_calls, &MapSet.delete(&1, key))
+
+      Tightbeam.ToolCalls.context_compaction?(update) ->
+        update_in(state.compaction_tool_calls, &MapSet.put(&1, key))
+
+      true ->
+        state
+    end
+  end
+
+  defp track_compaction_tool_call(state, _sid, _update), do: state
+
+  defp compaction_key(state, sid, update),
+    do: {Map.get(state.subagent_roots, sid, sid), update["toolCallId"]}
+
+  defp drop_compaction_tool_calls(compaction_tool_calls, sid) do
+    MapSet.reject(compaction_tool_calls, fn {root_sid, _tool_call_id} -> root_sid == sid end)
+  end
 
   defp drop_pending_tool_calls(pending_tool_calls, sid) do
     Map.reject(pending_tool_calls, fn {{root_sid, _tool_call_id}, _pending} -> root_sid == sid end)

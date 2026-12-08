@@ -473,10 +473,65 @@ defmodule Tightbeam.ToolCalls do
   def status(update), do: update["status"]
 
   @doc false
-  def context_compaction?(%{"_meta" => meta}) when is_map(meta),
-    do: contains_context_compaction?(meta)
+  def context_compaction?(update) when is_map(update),
+    do: contains_context_compaction?(update["_meta"]) or codex_compaction_start?(update)
 
   def context_compaction?(_update), do: false
+
+  # codex-acp 2.x marks compaction with `_meta.contextCompaction` only for JetBrains
+  # AIR clients. Any other client sees a "think" tool call with this fixed title
+  # when compaction starts, and later updates for it carry only the toolCallId.
+  defp codex_compaction_start?(%{
+         "sessionUpdate" => "tool_call",
+         "kind" => "think",
+         "title" => "Compact conversation"
+       }),
+       do: true
+
+  defp codex_compaction_start?(_update), do: false
+
+  @doc """
+  The command output chunk carried by one tool-call update. codex-acp 2.x streams
+  a command's output only in `_meta.terminal_output_delta` chunks.
+  """
+  def command_output_chunk(update) do
+    case get_in(update, ["_meta", "terminal_output_delta", "data"]) do
+      data when is_binary(data) -> data
+      _ -> ""
+    end
+  end
+
+  @doc """
+  Record a command's streamed output in its terminal update's `rawOutput` as
+  `formatted_output`, the field codex-acp 1.x completed commands with. 2.x ends a
+  command with `{exit_code}` or no `rawOutput` at all. An update that already
+  carries `formatted_output`, or a command with no output, is left unchanged.
+  """
+  def with_command_output(update, ""), do: update
+
+  def with_command_output(update, output) when is_binary(output) do
+    case update["rawOutput"] do
+      %{"formatted_output" => _} ->
+        update
+
+      raw when is_map(raw) or is_nil(raw) ->
+        exit_code =
+          case raw do
+            %{"exit_code" => code} -> code
+            _ -> get_in(update, ["_meta", "terminal_exit", "exit_code"])
+          end
+
+        raw_output =
+          (raw || %{})
+          |> Map.put("formatted_output", output)
+          |> then(&if(is_nil(exit_code), do: &1, else: Map.put(&1, "exit_code", exit_code)))
+
+        Map.put(update, "rawOutput", raw_output)
+
+      _other ->
+        update
+    end
+  end
 
   @doc "Observe one ACP tool notification, persisting only start and terminal commits."
   @spec observe(DB.server(), String.t(), integer(), String.t(), map(), map(), String.t() | nil) ::
