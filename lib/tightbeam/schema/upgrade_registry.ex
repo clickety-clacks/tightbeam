@@ -92,6 +92,19 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
          "The previous release reads by requestId and can still upsert it. Its inserts receive the legacy binding key by default."}
     },
     %{
+      id: :harklight_briefing_multi_binding,
+      domain: :harklight_briefing_storage,
+      domain_reason:
+        "The rebuild changes only the briefing ledger key; the previous release already reads and writes it by request and binding.",
+      predecessor: "harklight-briefing-binding-key/v1",
+      target: "harklight-briefing-multi-binding/v1",
+      phase: :harklight_briefing_storage,
+      transformation: :apply_multi_binding_upgrade,
+      previous_release:
+        {:starts,
+         "+7322 reads, updates and inserts briefings by request and binding, settles each binding's send and Chat thread, and does not recreate request-only uniqueness. It admits a second binding only with its flag on. Releases before +7322 upsert by requestId alone and are not supported on this table."}
+    },
+    %{
       id: :command_execution_storage_v1,
       domain: :command_execution_storage,
       domain_reason:

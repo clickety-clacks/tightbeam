@@ -2993,6 +2993,91 @@ defmodule Tightbeam.Schema do
     end
   end
 
+  @harklight_briefing_columns "requestId,ownerUserId,state,disposition,actorSessionKey,sessionKey,wakeId,sendOpId,handle,senderId,messageId,createdAt,updatedAt,bindingKey"
+
+  @doc false
+  def apply_multi_binding_upgrade(db) do
+    marker = "harklight-briefing-multi-binding/v1"
+
+    case DB.migration_transaction(db, :harklight_briefing_multi_binding, [], [], fn txn ->
+           case Txn.q(
+                  txn,
+                  "SELECT 1 FROM supervision_liveness_migrations WHERE migrationId=?1",
+                  [marker]
+                ) do
+             [[1]] ->
+               :ok
+
+             [] ->
+               :ok =
+                 Txn.exec(txn, """
+                 CREATE TABLE harklight_decision_briefings_multi_binding (
+                   requestId TEXT NOT NULL,
+                   ownerUserId TEXT NOT NULL,
+                   state TEXT NOT NULL CHECK(state IN (
+                     'staged','reuse_staged','admitted','reserved','pending','bound',
+                     'reused','unresolved','excluded'
+                   )),
+                   disposition TEXT NOT NULL,
+                   actorSessionKey TEXT,
+                   sessionKey TEXT,
+                   wakeId TEXT,
+                   sendOpId TEXT,
+                   handle TEXT,
+                   senderId TEXT,
+                   messageId TEXT,
+                   createdAt INTEGER NOT NULL,
+                   updatedAt INTEGER NOT NULL,
+                   bindingKey TEXT NOT NULL DEFAULT 'legacy',
+                   PRIMARY KEY(requestId,bindingKey)
+                 )
+                 """)
+
+               :ok =
+                 Txn.exec(
+                   txn,
+                   "INSERT INTO harklight_decision_briefings_multi_binding(#{@harklight_briefing_columns}) SELECT #{@harklight_briefing_columns} FROM harklight_decision_briefings"
+                 )
+
+               [[rows]] = Txn.q(txn, "SELECT count(*) FROM harklight_decision_briefings")
+               :ok = Txn.exec(txn, "DROP TABLE harklight_decision_briefings")
+
+               :ok =
+                 Txn.exec(
+                   txn,
+                   "ALTER TABLE harklight_decision_briefings_multi_binding RENAME TO harklight_decision_briefings"
+                 )
+
+               :ok =
+                 Txn.exec(txn, """
+                 CREATE UNIQUE INDEX harklight_decision_briefings_operation
+                   ON harklight_decision_briefings(sendOpId) WHERE sendOpId IS NOT NULL
+                 """)
+
+               :ok =
+                 Txn.exec(txn, """
+                 CREATE INDEX harklight_decision_briefings_thread
+                   ON harklight_decision_briefings(handle,senderId,messageId)
+                 """)
+
+               Txn.q(
+                 txn,
+                 """
+                 INSERT INTO supervision_liveness_migrations
+                   (migrationId,appliedAt,affectedRows,cause,principal)
+                 VALUES(?1,?2,?3,'release_upgrade','process:tightbeam')
+                 """,
+                 [marker, System.system_time(:millisecond), rows]
+               )
+
+               :ok
+           end
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, error} -> raise error
+    end
+  end
+
   defp ensure_harness_process_storage(db) do
     run_storage_steps(db, @harness_process_upgrade_phase, __MODULE__)
   end
