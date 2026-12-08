@@ -103,7 +103,7 @@ defmodule Tightbeam.CursorRegistrationTest do
 
     assert {"CURSOR_API_KEY", "secret"} in plan[:env]
     assert {"AGENT_CLI_CREDENTIAL_STORE", "memory"} in plan[:env]
-    assert plan[:cmd] == ["/tmp/2026.08.11-e8db854/cursor-agent", "acp"]
+    assert plan[:cmd] == ["/tmp/2026.12.04-3564be9/cursor-agent", "acp"]
     refute Enum.join(plan[:cmd], " ") =~ "security"
     refute Enum.join(plan[:cmd], " ") =~ "secret"
   end
@@ -121,7 +121,7 @@ defmodule Tightbeam.CursorRegistrationTest do
     bundle = File.read!(bundle_path)
 
     assert Path.basename(Path.dirname(canonical)) == Cursor.adapter_version()
-    assert sha256(canonical) == "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+    assert sha256(canonical) == "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
 
     assert sha256(bundle_path) == Cursor.bundle_sha256_for_host!()
 
@@ -305,7 +305,7 @@ defmodule Tightbeam.CursorRegistrationTest do
 
   test "Cursor launch bypasses a tampered operator-writable managed shim" do
     base = Path.join(System.tmp_dir!(), "cursor-shim-#{System.unique_integer([:positive])}")
-    launcher = Path.join([base, "2026.08.11-e8db854", "cursor-agent"])
+    launcher = Path.join([base, "2026.12.04-3564be9", "cursor-agent"])
     shim = Path.join(base, "cursor-agent-acp")
     File.mkdir_p!(Path.dirname(launcher))
     File.write!(launcher, "launcher")
@@ -404,7 +404,7 @@ defmodule Tightbeam.CursorRegistrationTest do
         | sha256: fn path ->
             if Path.basename(path) == "index.js",
               do: "wrong",
-              else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+              else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
           end
       }
     ]
@@ -429,7 +429,7 @@ defmodule Tightbeam.CursorRegistrationTest do
         | sha256: fn path ->
             if Path.basename(path) == "index.js",
               do: "damaged-bundle",
-              else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+              else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
           end
       }
     ]
@@ -454,7 +454,7 @@ defmodule Tightbeam.CursorRegistrationTest do
               {"", 1}
 
             command =~ "realpath" ->
-              {"/remote/2026.08.11-e8db854/cursor-agent\n", 0}
+              {"/remote/2026.12.04-3564be9/cursor-agent\n", 0}
 
             failure == :launcher_hash and command =~ "cursor-agent" ->
               {"bad\n", 0}
@@ -463,7 +463,7 @@ defmodule Tightbeam.CursorRegistrationTest do
               {"bad\n", 0}
 
             command =~ "cursor-agent" ->
-              {"eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831\n", 0}
+              {"db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735\n", 0}
 
             command =~ "index.js" ->
               {Cursor.bundle_sha256_for_host!() <> "\n", 0}
@@ -523,7 +523,7 @@ defmodule Tightbeam.CursorRegistrationTest do
   end
 
   defp cursor_target do
-    version_dir = "/tmp/2026.08.11-e8db854"
+    version_dir = "/tmp/2026.12.04-3564be9"
 
     %{
       base_dir: "/tmp",
@@ -534,7 +534,7 @@ defmodule Tightbeam.CursorRegistrationTest do
       sha256: fn path ->
         if Path.basename(path) == "index.js",
           do: Cursor.bundle_sha256_for_host!(),
-          else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+          else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
       end,
       verify_adapter_shim: fn _shim, _launcher -> :ok end
     }

@@ -685,7 +685,7 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
       first = Model.new("synthetic-first", effort: "low")
       session_key = "pi-typed-prompt-failure"
 
-      # The JSON-RPC error the patched pi-acp 0.0.34 sends after retry exhaustion.
+      # The JSON-RPC error the patched pi-acp 0.0.35 sends after retry exhaustion.
       exhausted = %{
         "code" => -32_603,
         "message" => "Internal error: pi retry exhausted after 4 attempts: Request timed out.",
