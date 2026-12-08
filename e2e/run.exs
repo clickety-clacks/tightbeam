@@ -5,14 +5,18 @@
 #       [--area a,b] [--jobs N] [--out DIR]
 #
 # Exit status: 0 passed, 1 a test failed, 2 refused (bad arguments or package
-# intake), 3 nothing ran (no harness had working credentials).
+# intake), 3 nothing ran (no leg could run).
 
 Code.require_file("../test/support/load_client_e2e.exs", __DIR__)
 
 e2e_root = __DIR__
 
+# The harness's own support, plus the scripted model component's helper
+# (e2e/sandbox) when it is part of the checkout.
 {:ok, _modules, _warnings} =
-  Kernel.ParallelCompiler.compile(Path.wildcard(Path.join(e2e_root, "support/*.ex")),
+  Kernel.ParallelCompiler.compile(
+    Path.wildcard(Path.join(e2e_root, "support/*.ex")) ++
+      Path.wildcard(Path.join(e2e_root, "sandbox/*.ex")),
     return_diagnostics: true
   )
 
@@ -115,8 +119,15 @@ defmodule Tightbeam.E2E.Runner do
     # only in `full`: one real turn per harness with its test credential.
     scripted =
       if Enum.any?(harnesses, &(&1.available == :ok)),
-        do: ModelSource.start_scripted(repo_root, run_root),
-        else: {:error, "no harness available"}
+        do:
+          ModelSource.prepare(%{
+            package_dir: package.dir,
+            run_root: run_root,
+            machine: E2E.machine(),
+            harnesses: for(h <- harnesses, h.available == :ok, do: h.name),
+            npm_cache: Path.join(run_root, "npm-cache")
+          }),
+        else: {:not_run, "no harness available"}
 
     legs =
       for h <- harnesses,
@@ -172,26 +183,23 @@ defmodule Tightbeam.E2E.Runner do
     Sandbox.init_registry()
     Recorder.init_table()
 
-    try do
-      if Enum.any?(legs, &(&1.status == :run)) and selection.areas != [] do
-        jobs = opts[:jobs] || max(1, div(System.schedulers_online(), 4))
+    if Enum.any?(legs, &(&1.status == :run)) and selection.areas != [] do
+      jobs = opts[:jobs] || max(1, div(System.schedulers_online(), 4))
 
-        ExUnit.start(
-          autorun: false,
-          max_cases: jobs,
-          timeout: 45 * 60_000,
-          exclude: [:test],
-          include: Enum.map(selection.areas, &{:area, &1}),
-          formatters: [ExUnit.CLIFormatter, Recorder]
-        )
+      ExUnit.start(
+        autorun: false,
+        max_cases: jobs,
+        timeout: 45 * 60_000,
+        exclude: [:test],
+        include: Enum.map(selection.areas, &{:area, &1}),
+        formatters: [ExUnit.CLIFormatter, Recorder]
+      )
 
-        Enum.each(test_files, &Code.require_file/1)
-        ExUnit.run()
-      end
-    after
-      ModelSource.stop_scripted(config.scripted)
+      Enum.each(test_files, &Code.require_file/1)
+      ExUnit.run()
     end
 
+    config = Map.put(config, :drift, ModelSource.drift(config.scripted))
     result = Results.write!(config, Recorder.results(), started_at)
     IO.puts("\n" <> File.read!(Path.join(out_dir, "summary.md")))
     IO.puts("e2e: result #{result.status}; written to #{out_dir}")
@@ -204,7 +212,7 @@ defmodule Tightbeam.E2E.Runner do
   end
 
   defp leg_ready("scripted", _h, {:ok, _}, _run_root), do: :ok
-  defp leg_ready("scripted", _h, {:error, reason}, _run_root), do: {:not_run, reason}
+  defp leg_ready("scripted", _h, {:not_run, reason}, _run_root), do: {:not_run, reason}
 
   defp leg_ready("real", h, _scripted, run_root) do
     case Harnesses.real_credential(h, run_root) do
@@ -213,7 +221,7 @@ defmodule Tightbeam.E2E.Runner do
     end
   end
 
-  defp scripted_descriptor({:ok, descriptor}), do: descriptor
+  defp scripted_descriptor({:ok, run}), do: run
   defp scripted_descriptor(_), do: nil
 
   defp real_kind(h) do

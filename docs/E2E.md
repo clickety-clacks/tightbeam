@@ -31,14 +31,18 @@ It never blocks pull request merges, commits or test deploys.
 Each harness leg gets its model replies from one of two sources:
 
 - **scripted** (the default for every area): the real harness CLIs and ACP
-  adapters run, but their model requests go to a local scripted model server,
-  and the model catalog is seeded in each sandbox. No test credential is
-  needed. The scripted server is its own component under
-  `e2e/model_server/`; until it is present, scripted legs are reported
-  **not run**.
+  adapters run, but each sandbox gateway runs in a loopback-only network
+  sandbox with a local scripted model server, from a template base with the
+  adapters installed and placeholder credentials and catalog seeded. No test
+  credential is needed. A scripted test fails if its sandbox attempted any
+  outside connection. The scripted component lives in `e2e/sandbox/` and
+  `e2e/fake_model/`; until it is present, and on macOS for now, scripted
+  legs are reported **not run**.
 - **real**: the harness uses its test credential against the provider. Only
   `full` runs real legs: one real signed-in turn per harness, with the
-  provider's real catalog and credential check.
+  provider's real catalog and credential check. The turn's traffic passes
+  through a recorder, and the result reports drift between the real and
+  scripted replies under `drift`; drift never fails the run.
 
 ## Running it
 

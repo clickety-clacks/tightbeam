@@ -83,6 +83,7 @@ defmodule Tightbeam.E2E.Results do
       checkout_commit: config.checkout_commit,
       github_run: config.github_run,
       manual_checks: manual,
+      drift: Map.get(config, :drift),
       warnings: config.warnings ++ selection.warnings,
       counts: %{
         pass: Enum.count(all_tests, &(&1.status == "pass")),
@@ -202,6 +203,7 @@ defmodule Tightbeam.E2E.Results do
       | Area | Test | Harness | Model source | Result | Time | Detail |
       | --- | --- | --- | --- | --- | --- | --- |
       #{rows}
+      #{if r.drift, do: "\nDrift between real and scripted replies (never fails the run):\n\n```json\n" <> JSON.encode!(r.drift) <> "\n```\n", else: ""}
       #{if warnings != "", do: "\nWarnings:\n" <> warnings, else: ""}
       """
   end

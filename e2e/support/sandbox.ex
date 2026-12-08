@@ -23,7 +23,7 @@ defmodule Tightbeam.E2E.Sandbox do
 
   alias Tightbeam.ClientE2E.LegGateway
   alias Tightbeam.E2E
-  alias Tightbeam.E2E.Harnesses
+  alias Tightbeam.E2E.{Harnesses, ModelSource}
 
   @table :tightbeam_e2e_sandboxes
 
@@ -73,19 +73,24 @@ defmodule Tightbeam.E2E.Sandbox do
       harness: harness,
       source: source,
       package: config.package.dir,
-      gateway: nil
+      gateway: nil,
+      scripted: nil,
+      source_env: [],
+      wrap: [],
+      logs: []
     }
 
     :ets.insert(@table, {key, sandbox})
     ExUnit.Callbacks.on_exit({:sandbox, key}, fn -> stop(key) end)
 
-    place_model_source!(sandbox, config)
+    sandbox = place_model_source!(sandbox, config, context)
     place_cli!(sandbox)
 
     boot_opts = [
       package_dir: sandbox.package,
       repo_root: dir,
       env: gateway_env(sandbox, config),
+      wrap: sandbox.wrap,
       boot_timeout_ms: 180_000
     ]
 
@@ -145,11 +150,13 @@ defmodule Tightbeam.E2E.Sandbox do
   @doc "Stops the sandbox gateway (test teardown). The directory is left for the recorder."
   def stop(key) do
     case lookup(key) do
-      %{gateway: nil} ->
+      %{gateway: nil} = sandbox ->
+        ModelSource.stop(sandbox.scripted)
         :ok
 
       %{gateway: _} = sandbox ->
         result = packaged_stop(sandbox)
+        ModelSource.stop(sandbox.scripted)
         File.write!(Path.join(sandbox.dir, "teardown.txt"), "packaged stop: #{inspect(result)}\n")
         :ok
 
@@ -228,30 +235,40 @@ defmodule Tightbeam.E2E.Sandbox do
       {"TIGHTBEAM_DEFAULT_HARNESS", h.name},
       {"TIGHTBEAM_DEFAULT_MODEL", h.model},
       {"TIGHTBEAM_DEFAULT_EFFORT", h.effort}
-    ] ++ Enum.to_list(source_env(sandbox, config)) ++ Enum.to_list(config.selection.flag_env)
+    ] ++ sandbox.source_env ++ Enum.to_list(config.selection.flag_env)
   end
 
-  defp source_env(%{source: "scripted"}, config), do: config.scripted.env
-  defp source_env(_sandbox, _config), do: %{}
-
-  # A real leg gets the harness's test credential; a scripted leg gets the
-  # scripted server's placeholder credential and its seeded files.
-  defp place_model_source!(%{source: "real", harness: h} = sandbox, _config) do
+  # A real leg gets the harness's test credential (and the recorder's
+  # environment, when the scripted component provides one). A scripted leg
+  # gets the scripted component's template base, network sandbox and model
+  # server, started before the gateway boots.
+  defp place_model_source!(%{source: "real", harness: h} = sandbox, config, _context) do
     place_credential!(sandbox, Path.join(h.keys_dir, Harnesses.credential_file(h.name)), h.kind)
+
+    env =
+      ModelSource.real_leg_env(config.scripted, %{dir: sandbox.dir, harness: h.name})
+
+    %{sandbox | source_env: env}
   end
 
-  defp place_model_source!(%{source: "scripted", harness: h, base: base} = sandbox, config) do
-    scripted = config.scripted
+  defp place_model_source!(%{source: "scripted", harness: h} = sandbox, config, context) do
+    opts = %{
+      dir: sandbox.dir,
+      base: sandbox.base,
+      port: sandbox.port,
+      harness: h.name,
+      area: context[:area],
+      test: sandbox.slug
+    }
 
-    case scripted.credentials[h.name] do
-      %{"file" => file, "kind" => kind} -> place_credential!(sandbox, file, kind)
-      _ -> :ok
-    end
+    case ModelSource.start(config.scripted, opts) do
+      {:ok, handle, %{env: env, wrap: wrap, logs: logs}} ->
+        sandbox = %{sandbox | scripted: handle, source_env: env, wrap: wrap, logs: logs}
+        :ets.insert(@table, {sandbox.key, sandbox})
+        sandbox
 
-    for %{"from" => from, "to" => to} <- scripted.base_files do
-      target = Path.join(base, to)
-      File.mkdir_p!(Path.dirname(target))
-      File.cp_r!(from, target)
+      {:error, reason} ->
+        raise "scripted model source did not start: #{inspect(reason)}"
     end
   end
 

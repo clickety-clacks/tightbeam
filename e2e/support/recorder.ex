@@ -91,6 +91,11 @@ defmodule Tightbeam.E2E.Recorder do
     dest = Path.join(out, rel)
     File.mkdir_p!(dest)
 
+    # The scripted model component's request and egress logs.
+    for path <- sandbox.logs, File.regular?(path) do
+      File.cp!(path, Path.join(dest, Path.basename(path)))
+    end
+
     for name <- ~w(rows.txt teardown.txt) do
       src = Path.join(sandbox.dir, name)
       if File.regular?(src), do: File.cp!(src, Path.join(dest, name))

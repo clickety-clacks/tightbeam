@@ -1,75 +1,71 @@
 defmodule Tightbeam.E2E.ModelSource do
   @moduledoc """
-  Where a leg's model replies come from.
+  Where a leg's model replies come from, and the seam to the scripted model
+  component.
 
   - `scripted` (the default for every area): the real harness CLIs and the
-    real ACP adapters run, but their model requests go to a local scripted
-    model server, and the model catalog is seeded in each sandbox. No test
-    credential is needed.
+    real ACP adapters run, but each sandbox gateway runs in a loopback-only
+    network sandbox with a local scripted model server, from a template base
+    with seeded credentials and catalog. No test credential is needed.
   - `real`: the harness uses its test credential (`TB_E2E_KEYS`) against the
     provider. Only `full` runs real legs: one real signed-in turn per harness.
+    Its turn traffic may pass through the scripted component's recorder,
+    which reports drift between real and scripted replies.
 
-  The scripted server is its own component. The harness starts it once per
-  run through `e2e/model_server/start --out <dir>` and stops it with
-  `e2e/model_server/start --stop --out <dir>`. `start` returns once the
-  server is ready and has written `<dir>/model-source.json`:
+  The scripted component lives in `e2e/sandbox/` and `e2e/fake_model/` and
+  provides `Tightbeam.E2E.Scripted` with:
 
-      {
-        "env": {"NAME": "value"},
-        "credentials": {"claude": {"kind": "api_key", "file": "/abs/path"}},
-        "base_files": [{"from": "/abs/path", "to": "path/relative/to/base"}]
-      }
+  - `prepare(opts) :: {:ok, run} | {:not_run, reason}` — once per run;
+  - `start(run, opts) :: {:ok, handle, %{env: [{k, v}], wrap: [argv], logs: [path]}} | {:error, reason}`
+    — per scripted sandbox, before the gateway boots;
+  - `stop(handle)` and `assert_no_egress(handle) :: :ok | {:error, hosts}`;
+  - optionally `real_leg_env(run, opts) :: {:ok, [{k, v}]}` and
+    `drift(run) :: map` for real legs.
 
-  - `env` is added to every scripted sandbox gateway's environment (for
-    example the provider base URLs the harness processes should use);
-  - `credentials` names, per harness, the placeholder credential to place in
-    the sandbox's harness home, with its kind;
-  - `base_files` are copied into each sandbox base before boot (for example
-    the seeded model catalog).
-
-  Until that component exists, scripted legs are reported `not_run` with the
-  reason.
+  Until that module is part of the checkout, scripted legs are `not_run`.
   """
 
-  @start "e2e/model_server/start"
+  @component Tightbeam.E2E.Scripted
 
-  @doc "Starts the scripted model server for the run, or explains why it cannot."
-  def start_scripted(repo_root, run_root) do
-    start = Path.join(repo_root, @start)
-    out = Path.join(run_root, "model-source")
-
-    if File.regular?(start) do
-      File.mkdir_p!(out)
-
-      case System.cmd(start, ["--out", out], cd: repo_root, stderr_to_stdout: true) do
-        {_, 0} ->
-          with {:ok, bytes} <- File.read(Path.join(out, "model-source.json")),
-               {:ok, %{} = descriptor} <- JSON.decode(bytes) do
-            {:ok,
-             %{
-               out: out,
-               start: start,
-               env: Map.get(descriptor, "env", %{}),
-               credentials: Map.get(descriptor, "credentials", %{}),
-               base_files: Map.get(descriptor, "base_files", [])
-             }}
-          else
-            _ -> {:error, "#{@start} wrote no readable model-source.json"}
-          end
-
-        {output, code} ->
-          {:error, "#{@start} failed (exit #{code}): #{String.slice(output, -600, 600)}"}
-      end
+  @doc "Prepares the scripted source for the run, or explains why it cannot run."
+  def prepare(opts) do
+    if Code.ensure_loaded?(@component) do
+      @component.prepare(opts)
     else
-      {:error, "the scripted model server (#{@start}) is not part of this checkout yet"}
+      {:not_run,
+       "the scripted model server (e2e/sandbox, e2e/fake_model) is not part of this checkout yet"}
     end
   end
 
-  @doc "Stops the scripted model server."
-  def stop_scripted(%{start: start, out: out}) do
-    System.cmd(start, ["--stop", "--out", out], stderr_to_stdout: true)
-    :ok
+  @doc "Starts the scripted source for one sandbox."
+  def start(run, opts), do: @component.start(run, opts)
+
+  @doc "Stops one sandbox's scripted source."
+  def stop(nil), do: :ok
+  def stop(handle), do: @component.stop(handle)
+
+  @doc "`:ok` when the sandbox attempted no outside connection."
+  def assert_no_egress(nil), do: :ok
+  def assert_no_egress(handle), do: @component.assert_no_egress(handle)
+
+  @doc "Extra environment for a real leg (the recording proxy), when provided."
+  def real_leg_env(nil, _opts), do: []
+
+  def real_leg_env(run, opts) do
+    if function_exported?(@component, :real_leg_env, 2) do
+      case @component.real_leg_env(run, opts) do
+        {:ok, env} -> env
+        _ -> []
+      end
+    else
+      []
+    end
   end
 
-  def stop_scripted(_), do: :ok
+  @doc "Drift between real and scripted replies, when provided."
+  def drift(nil), do: nil
+
+  def drift(run) do
+    if function_exported?(@component, :drift, 1), do: @component.drift(run), else: nil
+  end
 end
