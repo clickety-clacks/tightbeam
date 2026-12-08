@@ -124,7 +124,8 @@ A failed test's logs and a copy of its `state.db` are kept under
 
 A `tb-e2e` host needs, on the runner user's PATH: the Erlang and Elixir
 versions in `.tool-versions`, Rust per `rust-toolchain.toml`, node and npm,
-python3, git, `gh`, `sqlite3`, and current `claude` and `codex` CLIs.
+python3, git, `gh`, `sqlite3`, `shasum` (used when assembling a `build:`
+package), and current `claude` and `codex` CLIs.
 `$HOME/.config/tightbeam-test/env.sh` is sourced when present.
 
 Test credentials live in an owner-only directory named by `TB_E2E_KEYS`:

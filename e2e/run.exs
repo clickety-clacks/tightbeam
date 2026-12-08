@@ -84,7 +84,7 @@ defmodule Tightbeam.E2E.Runner do
 
     package =
       try do
-        Package.resolve!(opts[:package], run_root, repo_root)
+        Package.resolve!(opts[:package], run_root, repo_root, out_dir)
       rescue
         error -> refuse("package intake refused: #{Exception.message(error)}")
       end

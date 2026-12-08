@@ -51,7 +51,7 @@ defmodule Tightbeam.E2E.Package do
   end
 
   @doc "Resolves, verifies and extracts `spec` under `work_dir`."
-  def resolve!(spec, work_dir, repo_root) do
+  def resolve!(spec, work_dir, repo_root, out_dir) do
     {kind, ref} =
       case String.split(spec, ":", parts: 2) do
         [kind, ref] when kind in ~w(candidate tag file build) and ref != "" ->
@@ -67,7 +67,7 @@ defmodule Tightbeam.E2E.Package do
     File.mkdir_p!(download)
 
     package =
-      fetch!(kind, ref, download, repo_root, platform)
+      fetch!(kind, ref, download, repo_root, platform, out_dir)
       |> Map.merge(%{source: spec, kind: kind, ref: ref, platform: platform})
 
     package = %{package | sha256: sha256_file(package.tarball)}
@@ -80,7 +80,7 @@ defmodule Tightbeam.E2E.Package do
     extract!(package, work_dir, repo_root)
   end
 
-  defp fetch!("candidate", run_id, download, _repo_root, platform) do
+  defp fetch!("candidate", run_id, download, _repo_root, platform, _out_dir) do
     unless run_id =~ ~r/^\d+$/,
       do: raise(ArgumentError, "candidate run id must be numeric: #{run_id}")
 
@@ -109,7 +109,7 @@ defmodule Tightbeam.E2E.Package do
     sums_package(download, platform, true)
   end
 
-  defp fetch!("tag", tag, download, _repo_root, platform) do
+  defp fetch!("tag", tag, download, _repo_root, platform, _out_dir) do
     gh!([
       "release",
       "download",
@@ -129,7 +129,7 @@ defmodule Tightbeam.E2E.Package do
     sums_package(download, platform, true)
   end
 
-  defp fetch!("file", path, _download, _repo_root, _platform) do
+  defp fetch!("file", path, _download, _repo_root, _platform, _out_dir) do
     path = Path.expand(path)
     unless File.regular?(path), do: raise("no package file at #{path}")
     sums = Path.join(Path.dirname(path), "SHA256SUMS")
@@ -145,12 +145,23 @@ defmodule Tightbeam.E2E.Package do
     }
   end
 
-  defp fetch!("build", sha, download, repo_root, _platform) do
+  defp fetch!("build", sha, download, repo_root, _platform, out_dir) do
     unless sha =~ ~r/^[0-9a-f]{7,40}$/,
       do: raise(ArgumentError, "build: needs a git sha, got #{sha}")
 
     clone = Path.join(download, "build-clone")
-    run!("git", ["clone", "--quiet", "--no-checkout", repo_root, clone], download)
+
+    run!(
+      "sh",
+      [
+        "-c",
+        "umask 022 && exec git clone --quiet --no-checkout \"$1\" \"$2\"",
+        "sh",
+        repo_root,
+        clone
+      ],
+      download
+    )
 
     # The commit may exist only on the remote (a branch not fetched here).
     case System.cmd("git", ["cat-file", "-e", sha <> "^{commit}"],
@@ -161,9 +172,30 @@ defmodule Tightbeam.E2E.Package do
       _ -> run!("git", ["fetch", "--quiet", "https://github.com/#{repository()}.git", sha], clone)
     end
 
-    run!("git", ["checkout", "--quiet", "--detach", sha], clone)
+    # packaging/assemble.sh requires umask 022 and group-unwritable files in
+    # the checkout, so check out and assemble under that umask whatever the
+    # runner's default is.
+    run!("sh", ["-c", "umask 022 && git checkout --quiet --detach \"$1\"", "sh", sha], clone)
     IO.puts("e2e: assembling build:#{sha} in a scratch clone (never release evidence)")
-    run!("sh", ["packaging/assemble.sh"], clone)
+    # The whole assembly log goes to OUT: a failure's cause is often far above
+    # the compiler warnings at its end.
+    log = Path.join(out_dir, "build-assemble.log")
+
+    case System.cmd(
+           "sh",
+           ["-c", "umask 022 && mix deps.get && exec sh packaging/assemble.sh"],
+           cd: clone,
+           stderr_to_stdout: true
+         ) do
+      {output, 0} ->
+        File.write!(log, output)
+
+      {output, code} ->
+        File.write!(log, output)
+
+        raise "packaging/assemble.sh failed (exit #{code}); full log: #{log}\n" <>
+                (output |> String.split("\n") |> Enum.take(-8) |> Enum.join("\n"))
+    end
 
     [tarball] = Path.wildcard(Path.join(clone, "_build/npm/tightbeam-*.tgz"))
     %__MODULE__{tarball: tarball, sums_verified: false, release_evidence: false}
