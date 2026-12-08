@@ -23,10 +23,57 @@ Configure model, effort, and context window as separate fields. The model and an
 | `TIGHTBEAM_DEFAULT_MODEL` | The default model for new sessions. Use a model available in the default harness. |
 | `TIGHTBEAM_DEFAULT_EFFORT` | The default reasoning effort for models with effort tiers. |
 | `TIGHTBEAM_DEFAULT_CONTEXT` | The default context-window variant where the model offers a choice. |
-| `TIGHTBEAM_HARKLIGHT_ACCOUNTS` | Named Harklight connections for `tightbeam harklight-send --account <name>`, as a JSON object of name to the Harklight Agent environment for that connection, for example `{"hosted":{"HARKLIGHT_IDENTITY_DIR":"/path","HARKLIGHT_CA_FILE":"/path/ca.pem","HARKLIGHT_DEVICE_PORT":"18443","HARKLIGHT_AGENT_STATE_DIR":"/path/state"}}`. Each setting applies over the gateway's own environment, which stays the default connection; `null` removes an inherited variable. Give each connection its own state directory. When neither the gateway nor the account configures `HARKLIGHT_IDENTITY_DIR`, Agent calls and `tightbeam harklight-agent` use `<base-dir>/harklight/identity` and `<base-dir>/harklight/state`, never the Agent's default directories. |
+| `TIGHTBEAM_HARKLIGHT_ACCOUNTS` | Named Harklight connections for `tightbeam harklight-send --account <name>`, as a JSON object of name to the Harklight Agent environment for that connection, for example `{"hosted":{"HARKLIGHT_IDENTITY_DIR":"/path","HARKLIGHT_CA_FILE":"/path/ca.pem","HARKLIGHT_DEVICE_PORT":"18443","HARKLIGHT_AGENT_STATE_DIR":"/path/state"}}`. Each setting applies over the gateway's own environment, which stays the default connection; `null` removes an inherited variable. Give each connection its own identity and state directories; see [Connecting Harklight](#connecting-harklight). When neither the gateway nor the account configures `HARKLIGHT_IDENTITY_DIR`, Agent calls and `tightbeam harklight-agent` use `<base-dir>/harklight/identity` and `<base-dir>/harklight/state`, never the Agent's default directories. |
 | `TIGHTBEAM_COORDINATOR_HOLD_DECISIONS` | Set to `false` to suppress decision requests when usage limits or harness holds stop all active coordinators. |
 
 Use a separate base directory and port for each gateway on the same machine. See [Satellite hosts](SATELLITE.md) to add a machine to an existing gateway and [Feature flags](feature-flags.md) for controls on shipped features.
+
+## Connecting Harklight
+
+Tightbeam has its own Harklight identity and state directories,
+`<base directory>/harklight/identity` and `<base directory>/harklight/state`,
+separate from the ones a `harklight-agent` you run yourself uses. The gateway
+and `tightbeam harklight-agent` use them unless `HARKLIGHT_IDENTITY_DIR` is
+set. A packaged Tightbeam includes the Agent, so there is nothing else to
+install.
+
+On the gateway's machine, as the user the gateway runs as, connect with the
+full invitation link. For a base directory other than the default, set
+`TIGHTBEAM_BASE_DIR`:
+
+```sh
+env -u HARKLIGHT_CA_FILE -u HARKLIGHT_DEVICE_PORT \
+  tightbeam harklight-agent setup '<invitation link>'
+```
+
+Then set this in the gateway service's environment, with the full path written
+out, and restart the gateway with its service manager:
+
+```
+HARKLIGHT_CA_FILE=<base directory>/harklight/identity/invitation-ca.pem
+```
+
+For a connection you enrolled without an invitation, set `HARKLIGHT_CA_FILE`
+to the CA file you enrolled with. Agent sessions the gateway starts on its own
+machine inherit it.
+
+A gateway that already sets `HARKLIGHT_IDENTITY_DIR` keeps using that
+directory. One that used the Agent's default directories before this has its
+connection copied into Tightbeam's directories at its first start; see the
+release notes for what that means and how to connect it separately.
+
+For a named connection in `TIGHTBEAM_HARKLIGHT_ACCOUNTS`, give it its own
+directories and name them in that connection's settings:
+
+```sh
+dir="${TIGHTBEAM_BASE_DIR:-${TIGHTBEAM_HOME:-$HOME/.tightbeam}}/harklight/hosted"
+env -u HARKLIGHT_CA_FILE -u HARKLIGHT_DEVICE_PORT tightbeam harklight-agent \
+  --identity-dir "$dir/identity" --state-dir "$dir/state" \
+  setup '<invitation link>'
+```
+
+Set `HARKLIGHT_CA_FILE` there too, and `"HARKLIGHT_DEVICE_PORT": null` so the
+connection uses the port saved at setup and not the default connection's.
 
 ## Antigravity terminal commands
 

@@ -107,6 +107,10 @@ tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
   --choices-json '["Proceed", "Defer"]' --reply
 ```
 
+When you connect a gateway to Harklight, give Tightbeam its own identity and
+state directories, never `harklight-agent`'s defaults, which belong to the
+`harklight-agent` that the person or their own agents run.
+
 When the gateway has more than one Harklight connection, add
 `--account <name>` to send on a named one; without it, a new conversation
 uses the default connection. Later commands for that message or
