@@ -73,9 +73,6 @@ cli/src/harness_process.rs group .ok() in .parse::<i32>().ok() #1	The existing i
 cli/src/harness_process.rs launch_step .ok() in if std::env::var("").ok().as_deref() == Some(_step) { #1	The test-only failure injection variable is optional. An absent value leaves the normal launch path in place.
 cli/src/harness_process.rs parse_proc_starttime .ok() in crate::process_tree::parse_proc_stat(4242, std::str::from_utf8(stat).ok()?) #1	The test-only parser rejects invalid fixture bytes as no start time.
 cli/src/harness_process.rs tracked_group_only .ok() in .parse::<i32>().ok() #1	The existing input refusal requires a positive process group integer.
-cli/src/harnesses.rs cached_catalog .ok() in .ok().and_then(|encoded| parse(&encoded).ok()) #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/harnesses.rs cached_catalog .ok() in fs::read_to_string(base_dir.join("")).ok() #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/harnesses.rs load_optional .ok() in load_with_context(context).ok() #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/probe.rs command .map_err(|_| in .join().map_err(|_| CommandFailure::Failed("".to_owned()))? #1	The returned failure already names the panic class and reader stream. Omit the arbitrary panic payload.
 cli/src/probe.rs command .map_err(|_| in .join().map_err(|_| CommandFailure::Failed("".to_owned()))? #2	The returned failure already names the panic class and reader stream. Omit the arbitrary panic payload.
 cli/src/probe.rs darwin_process_start_time .map_err(|_| in let pid = libc::c_int::try_from(pid).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, ""))?; #1	The returned InvalidInput error identifies the exact PID bound without exposing process details.

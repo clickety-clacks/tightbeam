@@ -289,9 +289,41 @@ pub(crate) fn load_for_doctor(base_dir: &Path) -> DoctorCatalog {
 }
 
 fn cached_catalog(base_dir: &Path) -> Option<HarnessCatalog> {
-    fs::read_to_string(base_dir.join("harnesses.json"))
-        .ok()
-        .and_then(|encoded| parse(&encoded).ok())
+    let encoded = match fs::read_to_string(base_dir.join("harnesses.json")) {
+        Ok(encoded) => encoded,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!(
+                "Cached harness catalog unreadable ({:?}); not using it",
+                error.kind()
+            );
+            return None;
+        }
+    };
+    match decode_local_catalog(&encoded) {
+        Ok(catalog) => Some(catalog),
+        Err(diagnostic) => {
+            eprintln!("Cached harness catalog rejected {diagnostic}; not using it");
+            None
+        }
+    }
+}
+
+/// Decode a catalog file written to the base directory. The error names only
+/// the JSON error class and position, or the row parser's fixed schema text.
+fn decode_local_catalog(encoded: &str) -> Result<HarnessCatalog, String> {
+    match serde_json::from_str::<Vec<Value>>(encoded) {
+        // The row parser's schema errors contain only fixed field names and text.
+        Ok(rows) => {
+            parse_registry_rows(rows, false).map_err(|reason| format!("(schema): {reason}"))
+        }
+        Err(error) => Err(format!(
+            "({:?}): invalid JSON at line {}, column {}",
+            error.classify(),
+            error.line(),
+            error.column()
+        )),
+    }
 }
 
 fn offline_doctor_catalog(cached: Option<HarnessCatalog>, reason: String) -> DoctorCatalog {
@@ -358,18 +390,9 @@ fn load_from_with_diagnostics(
     let path = base_dir.join("harnesses.json");
     match fs::read_to_string(&path) {
         Ok(encoded) => {
-            let diagnostic = match serde_json::from_str::<Vec<Value>>(&encoded) {
-                Ok(rows) => match parse_registry_rows(rows, false) {
-                    Ok(catalog) => return Ok(catalog),
-                    // The row parser's schema errors contain only fixed field names and text.
-                    Err(reason) => format!("(schema): {reason}"),
-                },
-                Err(error) => format!(
-                    "({:?}): invalid JSON at line {}, column {}",
-                    error.classify(),
-                    error.line(),
-                    error.column()
-                ),
+            let diagnostic = match decode_local_catalog(&encoded) {
+                Ok(catalog) => return Ok(catalog),
+                Err(diagnostic) => diagnostic,
             };
             drop(writeln!(
                 diagnostics,
@@ -567,7 +590,15 @@ fn load_with_context(context: Option<CommandContext>) -> Result<HarnessCatalog, 
 }
 
 pub(crate) fn load_optional(context: Option<CommandContext>) -> Option<HarnessCatalog> {
-    load_with_context(context).ok()
+    match load_with_context(context) {
+        Ok(catalog) => Some(catalog),
+        Err(reason) => {
+            // The same reason other commands print when the catalog is
+            // unavailable. Help still renders on stdout without harness entries.
+            eprintln!("tightbeam: {reason}; harness-specific help is omitted");
+            None
+        }
+    }
 }
 
 pub(crate) fn catalog_for(
