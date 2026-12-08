@@ -2146,7 +2146,9 @@ defmodule Tightbeam.IdentityTest do
     refute File.exists?(Path.join(dir, "kungfu/agentic-engineering/installed.toml"))
 
     for path <- shared do
-      assert File.read!(Path.join(dir, path)) == File.read!(Path.join(shipped, Path.basename(path)))
+      assert File.read!(Path.join(dir, path)) ==
+               File.read!(Path.join(shipped, Path.basename(path)))
+
       assert path in receipt_paths.("uncle-enzo")
       assert Provenance.owner_for_path(ctx.base, path) == {:kungfu, "uncle-enzo"}
     end
