@@ -73,7 +73,9 @@ defmodule Tightbeam.HarklightCompatibility do
       customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
     ]
 
-    case :httpc.request(:get, {String.to_charlist(url), []},
+    case :httpc.request(
+           :get,
+           {String.to_charlist(url), []},
            [ssl: ssl, timeout: 10_000, connect_timeout: 5_000, autoredirect: true],
            body_format: :binary
          ) do
@@ -163,11 +165,11 @@ defmodule Tightbeam.HarklightCompatibility do
   # One report per outage episode, to the conversation owner's Main. The
   # conversation's receiver is told separately, as before.
   def incompatibility_seen(db, handle, episode) do
-    Task.start(fn -> incompatibility_notice(db, handle, episode) end)
+    Task.start(fn -> outage_incompatibility(db, handle, episode) end)
     :ok
   end
 
-  defp incompatibility_notice(db, handle, episode) do
+  defp outage_incompatibility(db, handle, episode) do
     case DB.query(
            db,
            """
@@ -179,22 +181,14 @@ defmodule Tightbeam.HarklightCompatibility do
          ) do
       {:ok, [[session, error, operation, diagnostic]]} ->
         if kind = HarklightFailures.incompatibility(diagnostic) do
-          {executable, version} = agent_version()
-          version = version || "version unknown"
-          executable = executable || "unknown path"
-
-          prompt =
-            "Harklight incompatibility report: listening for conversation #{handle} " <>
-              "(session #{session}) stopped with #{error}, which indicates an incompatibility " <>
-              "rather than an outage: #{kind}. " <>
-              "Agent: harklight-agent #{version} at #{executable}. " <>
-              "Server version: not reported to Tightbeam. " <>
-              "Failing operation: #{operation || "unknown"}. " <>
-              "Diagnostic: #{diagnostic}. " <>
-              "Tested Agent versions: #{tested_line()}. " <>
-              "The conversation's receiver has its own notice; automatic recovery continues."
-
-          report(db, handle, "w_harklight_incompatible_" <> episode, "blocker", prompt)
+          incompatibility_report(db, handle, episode, %{
+            session: session,
+            state: "stopped with #{error}",
+            kind: kind,
+            operation: operation,
+            diagnostic: diagnostic,
+            closing: "The receiver has its own notice; automatic recovery continues."
+          })
         end
 
       _ ->
@@ -202,6 +196,52 @@ defmodule Tightbeam.HarklightCompatibility do
     end
   catch
     kind, reason -> log_failure("incompatibility notice", kind, reason)
+  end
+
+  # A following Agent retries a refused connection without stopping, so no
+  # outage starts. The listener reports it once per reconnect episode.
+  def reconnect_incompatibility_seen(db, handle, episode, kind, diagnostic) do
+    Task.start(fn -> reconnect_incompatibility(db, handle, episode, kind, diagnostic) end)
+    :ok
+  end
+
+  defp reconnect_incompatibility(db, handle, episode, kind, diagnostic) do
+    sql = "SELECT sessionKey FROM harklight_wake_handles WHERE handle=?1"
+
+    case DB.query(db, sql, [handle]) do
+      {:ok, [[session]]} ->
+        incompatibility_report(db, handle, episode, %{
+          session: session,
+          state: "keeps failing while the Agent reconnects",
+          kind: kind,
+          operation: "listen",
+          diagnostic: diagnostic,
+          closing: "The Agent keeps retrying; nothing has stopped the conversation."
+        })
+
+      _ ->
+        :ok
+    end
+  catch
+    kind, reason -> log_failure("incompatibility notice", kind, reason)
+  end
+
+  defp incompatibility_report(db, handle, episode, details) do
+    {executable, version} = agent_version()
+    version = version || "version unknown"
+    executable = executable || "unknown path"
+
+    prompt =
+      "Harklight incompatibility report: listening for conversation #{handle} " <>
+        "(session #{details.session}) #{details.state}, which indicates an incompatibility " <>
+        "rather than an outage: #{details.kind}. " <>
+        "Agent: harklight-agent #{version} at #{executable}. " <>
+        "Server version: not reported to Tightbeam. " <>
+        "Failing operation: #{details.operation || "unknown"}. " <>
+        "Diagnostic: #{details.diagnostic}. " <>
+        "Tested Agent versions: #{tested_line()}. " <> details.closing
+
+    report(db, handle, "w_harklight_incompatible_" <> episode, "blocker", prompt)
   end
 
   defp report(db, handle, wake_id, class, prompt) do

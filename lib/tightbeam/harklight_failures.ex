@@ -13,7 +13,10 @@ defmodule Tightbeam.HarklightFailures do
   @invalid_listen_records ["invalid agent change or cursor", "invalid agent snapshot"]
   @unexpected_response "server sent an unexpected response"
   @read_failure ~r/\A([a-z-]+): server returned HTTP 500: Some\("internal_error"\) \(request ID #{@request_id}\)\z/
-  @tls_refusal ~r/invalid peer certificate|fatal alert|handshake|certificate (?:required|unknown|revoked|expired)|bad ?certificate|unknown ?ca\b|enrolled CA/i
+  # A refusal of a certificate or of this Agent's identity, not a connection
+  # that merely dropped during TLS setup.
+  @certificate_refusal ~r/invalid peer certificate|certificate expired|certificate not valid yet|fatal alert: (?:BadCertificate|UnsupportedCertificate|CertificateRevoked|CertificateExpired|CertificateUnknown|CertificateRequired|UnknownCA|AccessDenied)|enrolled CA/
+  @identity_refusal "this identity is not accepted"
   @unknown_agent_argument ~r/unexpected argument|unrecognized subcommand|unknown command/i
 
   def ensure_schema(db) do
@@ -280,8 +283,11 @@ defmodule Tightbeam.HarklightFailures do
       diagnostic =~ "invalid_request" ->
         "the Server refused a request as invalid_request"
 
-      Regex.match?(@tls_refusal, diagnostic) ->
-        "the Server refused the connection's TLS certificate"
+      Regex.match?(@certificate_refusal, diagnostic) ->
+        "the connection was refused over a TLS certificate"
+
+      diagnostic =~ @identity_refusal ->
+        "the Server did not accept this Agent's identity certificate"
 
       Regex.match?(@unknown_agent_argument, diagnostic) ->
         "the Agent did not recognize a command or flag"
@@ -292,6 +298,15 @@ defmodule Tightbeam.HarklightFailures do
   end
 
   def incompatibility(_diagnostic), do: nil
+
+  # A following Agent retries a refused connection itself and only says so:
+  # `listen: <detail>; reconnecting` until `listen: live updates resumed`.
+  def reconnect_incompatibility(line) do
+    case Regex.run(~r/\Alisten: (.+); reconnecting\z/, String.trim(line)) do
+      [_, detail] -> incompatibility(detail)
+      nil -> if String.trim(line) == "listen: live updates resumed", do: :resumed
+    end
+  end
 
   def classify_agent_output({:pending_options_refused, status, output}) do
     status == 2 and Regex.match?(~r/unexpected argument '--(?:pending|prepare|resume)'/, output)

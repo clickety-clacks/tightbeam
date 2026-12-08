@@ -5810,6 +5810,7 @@ defmodule Tightbeam.HarklightWakesTest do
     # A gateway restart asks the same Agent again and tells nobody twice.
     :ok = stop_supervised(HarklightWakes)
     :persistent_term.erase({HarklightWakes, :pending_agent, agent})
+
     probes = fn ->
       Enum.count(String.split(File.read!(agent <> ".calls"), "\n"), &(&1 == "--version"))
     end
@@ -5888,9 +5889,6 @@ defmodule Tightbeam.HarklightWakesTest do
         {:invalid_request, 2,
          ~s|server returned HTTP 400: Some("invalid_request") (request ID None)|,
          "invalid_request"},
-        {:certificate_refusal, 1,
-         "server request via configured address localhost failed: " <>
-           "invalid peer certificate: UnknownIssuer", "TLS certificate"},
         {:unknown_flag, 2, "error: unexpected argument '--after' found",
          "did not recognize a command or flag"}
       ] do
@@ -5943,6 +5941,79 @@ defmodule Tightbeam.HarklightWakesTest do
 
       assert receiver_prompt =~ "Automatic recovery continues."
     end
+  end
+
+  # A following Agent never exits on these: it prints what failed with
+  # "; reconnecting", repeats an identity refusal on every attempt, and prints
+  # "live updates resumed" once it is through. This is that output.
+  for {name, line, kind} <- [
+        {:identity_refusal,
+         "listen: this identity is not accepted (revoked or never enrolled); reconnecting",
+         "did not accept this Agent's identity certificate"},
+        {:certificate_refusal,
+         "listen: server request via configured address localhost failed: " <>
+           "error sending request: client error (Connect): " <>
+           "invalid peer certificate: UnknownIssuer; reconnecting", "TLS certificate"}
+      ] do
+    @reconnect_line line
+    @reconnect_kind kind
+
+    test "a reconnecting #{name} wakes Main once per episode", %{db: db, main: main} do
+      :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+      compatibility_statement!(["0.2.17"])
+
+      fake_harklight_agent!("""
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      for attempt in 1 2 3 4; do
+        printf '%s\n' '#{@reconnect_line}' >&2
+        sleep 0.05
+      done
+      touch "$0.first"
+      while [ ! -e "$0.resume" ]; do sleep 0.02; done
+      printf '%s\n' 'listen: live updates resumed' >&2
+      printf '%s\n' '#{@reconnect_line}' >&2
+      touch "$0.second"
+      exec sleep 30
+      """)
+
+      agent = System.find_executable("harklight-agent")
+      main_key = main.session_key
+      reports = fn -> main_wakes(db, "w_harklight_incompatible_%") end
+      start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+
+      assert eventually(fn -> File.exists?(agent <> ".first") and reports.() != [] end)
+      refute eventually(fn -> length(reports.()) > 1 end, 30)
+      assert [[^main_key, "blocker", prompt]] = reports.()
+      assert prompt =~ "keeps failing while the Agent reconnects"
+      assert prompt =~ @reconnect_kind
+      assert prompt =~ "Agent: harklight-agent 0.2.3 at #{agent}."
+      assert prompt =~ "Failing operation: listen."
+      assert prompt =~ "Tested Agent versions: 0.2.17."
+
+      # The listener was never stopped: no outage, no receiver notice.
+      assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_listener_outages")
+      assert main_wakes(db, "w_harklight_notice_%") == []
+
+      # After the Agent got through, the same refusal is a new episode.
+      File.touch!(agent <> ".resume")
+      assert eventually(fn -> File.exists?(agent <> ".second") and length(reports.()) == 2 end)
+    end
+  end
+
+  test "a connection that drops during TLS setup does not wake Main", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    fake_harklight_agent!("""
+    printf '%s\n' '{"kind":"caught_up","rev":8}'
+    printf '%s\n' 'listen: server request via configured address localhost failed: error sending request: client error (Connect): received fatal alert: HandshakeFailure: tls handshake eof; reconnecting' >&2
+    touch "$0.printed"
+    exec sleep 30
+    """)
+
+    agent = System.find_executable("harklight-agent")
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+    assert eventually(fn -> File.exists?(agent <> ".printed") end)
+    refute eventually(fn -> main_wakes(db, "w_harklight_incompatible_%") != [] end, 30)
   end
 
   test "an ordinary outage does not wake Main", %{db: db} do
