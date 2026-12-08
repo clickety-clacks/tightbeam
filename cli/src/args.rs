@@ -1145,6 +1145,9 @@ COMMANDS:
       Pin a file's bytes. At capacity, --allow-unpinned explicitly records a pointer instead.
   artifacts [--work-item <workItemId>] [--session <key>]
       List artifact rows matching every supplied exact filter.
+  harklight-agent <args>...
+      Run the Harklight Agent bundled with this Tightbeam, for example to connect
+      an account. A source build runs the harklight-agent on PATH.
   harklight-revise --message <id> --base-revision <n> --title <text>
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
       For a message with no Tightbeam send record, --session <handle> names

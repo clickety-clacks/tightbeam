@@ -12,6 +12,11 @@ on:
       - "packaging/stage-optional-relay.sh"
       - "packaging/smoke/relay-*"
       - "packaging/smoke/named-relay/**"
+      - "packaging/smoke/bundled-agent/**"
+      - "packaging/harklight-agent.pin"
+      - "packaging/stage-harklight-agent.sh"
+      - "cli/src/harklight_agent.rs"
+      - "lib/tightbeam/harklight_agent.ex"
       - "priv/guidance/operating-manual.md"
 
 permissions:
@@ -74,7 +79,25 @@ jobs:
             bash packaging/smoke/relay-install-boundary.sh "$archive"
           done | tee "$RUNNER_TEMP/relay-boundary.log"
 
-      - name: Pair the packaged group relay with released Agent and Server
+      - name: The package runs its own Harklight Agent, not the one on PATH
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          for archive in _build/npm/tightbeam-*.tgz; do
+            python3 packaging/smoke/bundled-agent/bundled-agent.py "$archive"
+          done | tee "$RUNNER_TEMP/bundled-agent.log"
+
+      - name: The package runs its own Harklight Agent with default and named accounts
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for archive in _build/npm/tightbeam-*.tgz; do
+            bash packaging/smoke/bundled-agent/run-named-account.sh "$archive"
+          done | tee "$RUNNER_TEMP/bundled-agent.log"
+
+      - name: Pair the packaged group relay with the bundled Agent and released Server
         if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -88,7 +111,6 @@ jobs:
             local scenario_exit=$1
             test "$(grep '^archive SHA-256 ' "$pair_log")" = "archive SHA-256 $archive_sha"
             grep -Fx 'server/harklight-server-0.2.34-linux-x86_64.tar.gz: OK' "$pair_log"
-            grep -Fx 'agent/harklight-agent-0.2.11-x86_64-unknown-linux-gnu.tar.gz: OK' "$pair_log"
             grep -q '^Disposable self-hosted Server listening on loopback ports ' "$pair_log"
             grep -q '^packaged gateway .*: verified owned process and sole loopback listener$' "$pair_log"
             grep -Fx 'PASS bounded authenticated packaged people-wait' "$pair_log"
@@ -116,7 +138,7 @@ jobs:
               >"$pair_log" 2>&1 || status=$?
             {
               printf 'Failure fixture observed exit=%s\n' "$status"
-              sed -nE '/^(archive SHA-256 |(server|agent)\/harklight-[^ ]+\.tar\.gz: OK$|Disposable self-hosted Server listening |packaged gateway .*: verified owned process and sole loopback listener$|PASS bounded authenticated packaged people-wait$|PAIR_(FAULT|TEARDOWN|TEARDOWN_SCOPE|CLEANUP) )/p' "$pair_log"
+              sed -nE '/^(archive SHA-256 |server\/harklight-[^ ]+\.tar\.gz: OK$|Disposable self-hosted Server listening |packaged gateway .*: verified owned process and sole loopback listener$|PASS bounded authenticated packaged people-wait$|PAIR_(FAULT|TEARDOWN|TEARDOWN_SCOPE|CLEANUP) )/p' "$pair_log"
             } | tee -a "$RUNNER_TEMP/relay-pair-failure.log"
             if [[ "$status" == 124 || "$status" == 137 ]]; then
               echo "::error::Failure fixture was timed out or killed. Detached-process cleanup is unverified."
@@ -134,5 +156,6 @@ jobs:
           path: |
             ${{ runner.temp }}/relay-archive.log
             ${{ runner.temp }}/relay-boundary.log
+            ${{ runner.temp }}/bundled-agent.log
             ${{ runner.temp }}/relay-pair.log
             ${{ runner.temp }}/relay-pair-failure.log

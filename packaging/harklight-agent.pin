@@ -1,0 +1,6 @@
+# The Harklight Agent release every Tightbeam package carries. To change the
+# version, edit these three lines: the checksums are that release's SHA256SUMS
+# rows for the two platforms Tightbeam packages.
+HARKLIGHT_AGENT_VERSION=0.2.17
+HARKLIGHT_AGENT_SHA256_LINUX_X86_64=693be7e39d4ac3b193c14220b92f22430e6e292df881cfacf0f8857ee1d0d7f7
+HARKLIGHT_AGENT_SHA256_DARWIN_AARCH64=6607b82a231fdaff37e99c85975a0f83b5699c9522b83cf9c253236a1ea0eeda

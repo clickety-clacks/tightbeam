@@ -19,6 +19,7 @@ mod cursor_rails;
 mod dispatch;
 mod first_run;
 mod github_auth;
+mod harklight_agent;
 mod harklight_child;
 mod harness_process;
 mod harnesses;
@@ -59,6 +60,11 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+
+    if args.first().is_some_and(|arg| arg == "harklight-agent") {
+        eprintln!("{}", harklight_agent::run(&args[1..]));
+        std::process::exit(1);
     }
 
     if args.first().is_some_and(|arg| arg == "harklight-child") {

@@ -3066,7 +3066,7 @@ defmodule Tightbeam.HarklightWakes do
     else
       nil ->
         Logger.warning(
-          "Harklight origin #{handle} could not be marked gone: harklight-agent is unavailable"
+          "Harklight origin #{handle} could not be marked gone: #{HarklightAgent.missing_message()}"
         )
 
       {:error, code} ->
@@ -6422,7 +6422,7 @@ defmodule Tightbeam.HarklightWakes do
        ) do
     action_instruction(handle, event) <>
       "Reply with `tightbeam harklight-reply --handle #{handle} --request #{message} --in-reply-to #{event} --body <reply> [--op-id <uuid>]`. If the outcome is uncertain, retry the same command with unchanged inputs and the operation ID returned in the response. " <>
-      "Report actual attachment transfer or use with #{agent}harklight-agent file-use --item-id #{item} --entry-id #{entry} --file-id <file> and the applicable outcome."
+      "Report actual attachment transfer or use with #{agent}tightbeam harklight-agent file-use --item-id #{item} --entry-id #{entry} --file-id <file> and the applicable outcome."
   end
 
   defp handling_instruction(
