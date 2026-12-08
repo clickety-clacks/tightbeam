@@ -178,7 +178,10 @@ defmodule Tightbeam.RulesBuiltinDefaultTest do
     refute File.exists?(Path.join(ctx.dir, @recovery_path))
     before = repo_state(ctx.dir)
     Devices.add_user(ctx.db, @owner, true)
-    {:ok, []} = DB.query(ctx.db, "INSERT INTO hosts (name,baseDir) VALUES (?1,?2)", [@host, ctx.base])
+
+    {:ok, []} =
+      DB.query(ctx.db, "INSERT INTO hosts (name,baseDir) VALUES (?1,?2)", [@host, ctx.base])
+
     session = Org.personal_session_key(@owner)
 
     Org.create(ctx.db, %{
@@ -200,7 +203,13 @@ defmodule Tightbeam.RulesBuiltinDefaultTest do
     incident = usage_limit_hold(ctx.db, session)
     assert schedules(ctx.db, incident) == []
     retry = Gateway.handlers(%{db: ctx.db, wake_tick_ms: 1_000})["harness-health-retry"]
-    call = %{origin: "user:" <> @owner, principal: {:user, @owner}, params: %{incident_id: incident}}
+
+    call = %{
+      origin: "user:" <> @owner,
+      principal: {:user, @owner},
+      params: %{incident_id: incident}
+    }
+
     assert %{code: "recovery_retry_refused"} = retry.(call)
 
     # The gateway loads its law at start. The open hold gets its check cycle
@@ -211,7 +220,10 @@ defmodule Tightbeam.RulesBuiltinDefaultTest do
       end)
 
     assert log =~ "built-in default rule #{@recovery} is in use"
-    assert %{name: @recovery, settings: %{"interval_ms" => 120_000}} = Rules.reaction_policy(@recovery)
+
+    assert %{name: @recovery, settings: %{"interval_ms" => 120_000}} =
+             Rules.reaction_policy(@recovery)
+
     assert [[cycle, "pending"]] = schedules(ctx.db, incident)
     assert %{status: "probe_scheduled", cycle_id: ^cycle} = retry.(call)
     assert repo_state(ctx.dir) == before
@@ -233,7 +245,9 @@ defmodule Tightbeam.RulesBuiltinDefaultTest do
     log = capture_log(fn -> assert "own-recovery" in reaction_names(ctx.base, true) end)
 
     refute log =~ "built-in default rule #{@recovery}"
-    assert %{name: "own-recovery", settings: %{"interval_ms" => 300_000}} = Rules.reaction_policy(@recovery)
+
+    assert %{name: "own-recovery", settings: %{"interval_ms" => 300_000}} =
+             Rules.reaction_policy(@recovery)
   end
 
   test "without the option the loader adds nothing", ctx do
@@ -276,7 +290,8 @@ defmodule Tightbeam.RulesBuiltinDefaultTest do
         prompt: "fixture"
       })
 
-    {:ok, []} = DB.query(db, "UPDATE turns SET status='failed',model=?2 WHERE seq=?1", [seq, @model])
+    {:ok, []} =
+      DB.query(db, "UPDATE turns SET status='failed',model=?2 WHERE seq=?1", [seq, @model])
 
     assert {:opened, %{id: incident}} =
              HarnessHealth.observe(db, %{
