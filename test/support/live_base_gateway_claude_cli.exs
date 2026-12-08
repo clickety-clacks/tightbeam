@@ -102,10 +102,10 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
   File.rm!(codex)
 
   # The installed launch path works without a standalone Claude on PATH.
-  write_executable.(bundled_cli, "echo '2.1.321 (Claude Code)'")
+  write_executable.(bundled_cli, "echo '2.1.337 (Claude Code)'")
   assert {:ok, [:claude]} = Gateway.preflight(cold_config)
 
-  assert {:ok, %{bin: ^bundled_cli, version: "2.1.321"}} =
+  assert {:ok, %{bin: ^bundled_cli, version: "2.1.337"}} =
            Placement.harness_binary_probe(:claude, cold_config)
 
   assert %{binary: :runnable, adapter: :present} =
@@ -207,7 +207,7 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
     write_executable.(path_cli, "echo '2.1.322 (Claude Code)'")
     reconcile = "must be reconciled to #{Claude.adapter_version()}"
 
-    for version <- ~w(0.59.0 0.66.0 0.73.0 0.79.0 0.81.0) do
+    for version <- ~w(0.59.0 0.66.0 0.73.0 0.79.0 0.81.0 0.102.0) do
       File.write!(manifest, manifest_contents.(version))
       assert {:ok, [:claude]} = Gateway.preflight(cold_config)
 
@@ -265,8 +265,10 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
       Gateway.preflight(cold_config)
     end
 
-    File.write!(manifest, manifest_contents.("0.81.0"))
-    assert {:ok, [:claude]} = Gateway.preflight(cold_config)
+    for version <- ~w(0.81.0 0.102.0) do
+      File.write!(manifest, manifest_contents.(version))
+      assert {:ok, [:claude]} = Gateway.preflight(cold_config)
+    end
 
     assert_raise RuntimeError, ~r/claude_cli_unready.*must be reconciled/, fn ->
       Gateway.preflight(override_target)
@@ -278,7 +280,7 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
       sh: fn ["/bin/sh", "-c", command] ->
         assert command =~ "#{Claude.install_package()}@#{Claude.adapter_version()}"
         File.write!(manifest, manifest_contents.(Claude.adapter_version()))
-        write_executable.(bundled_cli, "echo '2.1.321 (Claude Code)'")
+        write_executable.(bundled_cli, "echo '2.1.337 (Claude Code)'")
         {"fixture upgraded managed package", 0}
       end
     }
@@ -290,7 +292,7 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
 
     assert {:ok, [:claude]} = Gateway.preflight(cold_config)
 
-    assert {:ok, %{bin: ^bundled_cli, version: "2.1.321"}} =
+    assert {:ok, %{bin: ^bundled_cli, version: "2.1.337"}} =
              Placement.harness_binary_probe(:claude, cold_config)
 
     write_executable.(path_cli, "echo '2.1.322 (Claude Code)'")

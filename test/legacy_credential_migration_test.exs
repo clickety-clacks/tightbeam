@@ -573,7 +573,7 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
           "claude-agent-acp"
         ])
 
-      bundle = Path.join([package, "dist", "acp-agent.js"])
+      bundle = Path.join([package, "dist", "v1", "acp-agent.js"])
       File.mkdir_p!(Path.dirname(bundle))
 
       File.write!(
@@ -632,6 +632,7 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
         "@agentclientprotocol",
         "claude-agent-acp",
         "dist",
+        "v1",
         "acp-agent.js"
       ])
 

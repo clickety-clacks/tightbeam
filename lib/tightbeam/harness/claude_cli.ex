@@ -6,7 +6,9 @@ defmodule Tightbeam.Harness.ClaudeCli do
   # Existing standalone CLIs must meet Anthropic's minimum for Opus 5.5.
   @floor "2.1.280"
   @managed_upgrade_versions ~w(0.59.0 0.66.0 0.73.0 0.79.0)
-  @previous_bundle_version "0.81.0"
+  # Earlier managed pins whose bundled CLI meets the floor, mapped to the module
+  # that exports their CLI resolver.
+  @previous_bundles %{"0.81.0" => "dist/acp-agent.js", "0.102.0" => "dist/claude-cli.js"}
   @timeout_ms 10_000
   @selection_env_names ["PATH", "CLAUDE_CODE_EXECUTABLE"]
 
@@ -47,9 +49,8 @@ defmodule Tightbeam.Harness.ClaudeCli do
       supported: order > 0 || (order === 0 && !version[5]) };
   }
 
-  async function checkBundle(dir, pinned) {
+  async function checkBundle(dir, module) {
     // Import the same resolver used by the adapter, without starting ACP.
-    const module = pinned ? 'dist/claude-cli.js' : 'dist/acp-agent.js';
     try {
       const { claudeCliPath } = await import(pathToFileURL(path.join(dir, module)).href);
       return checkCli(await claudeCliPath(), 'bundle');
@@ -75,15 +76,15 @@ defmodule Tightbeam.Harness.ClaudeCli do
     const pinned = pkg.version === expected;
 
     // Let managed predecessors reach the existing installer at boot. Older
-    // pins need a standalone CLI; the outgoing pin has a supported bundle.
-    const previousBundle = pkg.version === previousBundleVersion;
+    // pins need a standalone CLI; earlier bundled pins have a supported bundle.
+    const previousBundle = Object.hasOwn(previousBundles, pkg.version);
     if (managedUpgrade && (previousBundle || managedUpgradeVersions.includes(pkg.version)) &&
         dir === fs.realpathSync(path.join(path.dirname(adapter), '..', packageName))) {
       let cli = override !== undefined
         ? checkCli(override, 'override')
         : checkCli(lookup('claude'), 'path');
       if (previousBundle && override === undefined && !cli.supported) {
-        cli = await checkBundle(dir, false);
+        cli = await checkBundle(dir, previousBundles[pkg.version]);
       }
       return { ...cli, pinned, managedUpgrade: true };
     }
@@ -94,7 +95,8 @@ defmodule Tightbeam.Harness.ClaudeCli do
     const cliOnPath = checkCli(lookup('claude'), 'path');
     if (cliOnPath.supported) return { ...cliOnPath, pinned };
 
-    return { ...await checkBundle(dir, pinned), pinned };
+    // The pin exports its resolver from claude-cli.js; 0.59.0 from acp-agent.js.
+    return { ...await checkBundle(dir, pinned ? 'dist/claude-cli.js' : 'dist/acp-agent.js'), pinned };
   }
 
   inspectLaunch()
@@ -138,7 +140,7 @@ defmodule Tightbeam.Harness.ClaudeCli do
     "const packageName = #{JSON.encode!(Claude.install_package())};\n" <>
       "const expected = #{JSON.encode!(Claude.adapter_version())};\n" <>
       "const managedUpgradeVersions = #{JSON.encode!(@managed_upgrade_versions)};\n" <>
-      "const previousBundleVersion = #{JSON.encode!(@previous_bundle_version)};\n" <>
+      "const previousBundles = #{JSON.encode!(@previous_bundles)};\n" <>
       "const floor = #{JSON.encode!(@floor)};\n" <> @probe
   end
 

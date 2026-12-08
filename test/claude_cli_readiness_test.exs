@@ -76,7 +76,7 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
   end
 
   test "a supported bundle is used when PATH has no supported CLI", ctx do
-    write_cli(ctx.bundled, "2.1.321")
+    write_cli(ctx.bundled, "2.1.337")
     write_cli(ctx.path_cli, "2.1.280-dev")
     assert {:ok, opts} = ClaudeCli.prepare_launch(local_opts(ctx), "local", &run/1)
     assert launch_pin(opts) == ctx.bundled
@@ -112,7 +112,7 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
   end
 
   test "an old explicit override is refused even when the bundle is supported", ctx do
-    write_cli(ctx.bundled, "2.1.321")
+    write_cli(ctx.bundled, "2.1.337")
     override = Path.join(ctx.root, "old")
     write_cli(override, "2.1.207")
 
@@ -121,7 +121,7 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
     assert message =~ "CLAUDE_CODE_EXECUTABLE override reports 2.1.207"
   end
 
-  test "the outgoing managed bundle can boot to reconciliation but cannot launch", ctx do
+  test "an earlier managed bundle can boot to reconciliation but cannot launch", ctx do
     write_package(ctx.manifest, "0.81.0")
     File.write!(ctx.legacy_resolver, ctx.resolver)
     write_cli(ctx.bundled, "2.1.280")
@@ -140,6 +140,22 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
     assert {:error, %{message: message}} =
              ClaudeCli.probe([{:managed_upgrade, true} | opts], "local", &run/1)
 
+    assert message =~ "must be reconciled to #{Claude.adapter_version()}"
+  end
+
+  test "the outgoing managed bundle resolves its CLI from claude-cli.js", ctx do
+    # 0.102.0 exports its resolver only from dist/claude-cli.js.
+    write_package(ctx.manifest, "0.102.0")
+    refute File.exists?(ctx.legacy_resolver)
+    write_cli(ctx.bundled, "2.1.321")
+
+    opts = local_opts(ctx)
+    bundled = ctx.bundled
+
+    assert {:ok, %{bin: ^bundled, version: "2.1.321"}} =
+             ClaudeCli.probe([{:managed_upgrade, true} | opts], "local", &run/1)
+
+    assert {:error, %{message: message}} = ClaudeCli.prepare_launch(opts, "local", &run/1)
     assert message =~ "must be reconciled to #{Claude.adapter_version()}"
   end
 
