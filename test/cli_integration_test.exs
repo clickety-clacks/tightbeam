@@ -692,6 +692,90 @@ defmodule Tightbeam.CliIntegrationTest do
     assert Org.get(ctx.db, "cli-worker").display_name == "  New Worker  "
   end
 
+  test "real CLI fact-get reads without recording and condition says that it records", ctx do
+    test_pid = self()
+
+    start_supervised!(
+      {Wakes,
+       db: ctx.db,
+       name: Tightbeam.WakeScheduler,
+       tick_ms: 60_000,
+       deliver: fn delivery -> send(test_pid, {:fact_wake_delivery, delivery}) end}
+    )
+
+    # Stdout only: the CLI may add wait advice on stderr.
+    run = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir) end
+
+    facts = fn ->
+      {:ok, [[count]]} =
+        DB.query(ctx.db, "SELECT count(*) FROM condition_facts WHERE kind='build.ready'")
+
+      count
+    end
+
+    read = fn args ->
+      assert {output, 0} = run.(["fact-get", "--kind", "build.ready"] ++ args)
+      JSON.decode!(output)
+    end
+
+    assert {waiting, 0} =
+             run.([
+               "wake",
+               "--session",
+               "cli-holder",
+               "--when-fact",
+               "build.ready",
+               "--when-scope",
+               "app",
+               "--fallback-after",
+               "2h",
+               "--wait-reason",
+               "Waiting for the build",
+               "--prompt",
+               "read the build"
+             ])
+
+    wake_id = JSON.decode!(waiting)["wakeId"]
+
+    assert read.(["--scope", "app"]) == %{"exists" => false, "fact" => nil}
+    assert read.([]) == %{"exists" => false, "fact" => nil}
+    assert facts.() == 0
+    assert Wakes.get(ctx.db, wake_id).state == "pending"
+
+    assert {filed, 0} = run.(["condition", "--kind", "build.ready", "--scope", "app"])
+    assert %{"factId" => fact_id, "ts" => ts, "message" => message} = JSON.decode!(filed)
+
+    assert message ==
+             "recorded fact #{fact_id} (kind build.ready, scope app); " <>
+               "waiters on this kind/scope will wake"
+
+    assert Wakes.get(ctx.db, wake_id).state == "fired"
+
+    recorded = %{
+      "exists" => true,
+      "fact" => %{
+        "id" => fact_id,
+        "ts" => ts,
+        "kind" => "build.ready",
+        "scope" => "app",
+        "origin" => "agent:cli-holder",
+        "payload" => nil
+      }
+    }
+
+    assert read.(["--scope", "app"]) == recorded
+    assert read.([]) == recorded
+    assert read.(["--scope", "other"]) == %{"exists" => false, "fact" => nil}
+    assert facts.() == 1
+
+    assert {help, 0} = run.(["help", "condition"])
+    assert help =~ "RECORDS a fact"
+    assert help =~ "use fact-get"
+    assert {read_help, 0} = run.(["fact-get", "--help"])
+    assert read_help =~ "Read-only: it records nothing."
+    assert facts.() == 1
+  end
+
   test "typed consequence crosses the real CLI wire with authenticated assignment custody", ctx do
     start_supervised!(
       {Wakes,
@@ -806,6 +890,18 @@ defmodule Tightbeam.CliIntegrationTest do
              DB.query(ctx.db, "SELECT reminderState FROM assignments WHERE id=?1", [assignment])
 
     assert JSON.decode!(state)["currentConsequence"] == payload
+
+    assert {read, 0} =
+             run.([
+               "fact-get",
+               "--kind",
+               "obligation-consequence-changed",
+               "--scope",
+               assignment
+             ])
+
+    assert %{"exists" => true, "fact" => %{"id" => ^fact_id, "payload" => ^payload}} =
+             JSON.decode!(read)
   end
 
   test "real CLI scheduled wakes retain their assignment link", ctx do

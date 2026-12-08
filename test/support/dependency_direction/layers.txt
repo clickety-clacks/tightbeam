@@ -27,6 +27,7 @@ core Tightbeam.CommandExecutions
 core Tightbeam.ConditionFacts
 core Tightbeam.Ephemeral
 core Tightbeam.ExecutionMap
+core Tightbeam.FileHandleWatch
 core Tightbeam.FirstRunTour
 core Tightbeam.Gateway
 core Tightbeam.HarnessSwitchContext

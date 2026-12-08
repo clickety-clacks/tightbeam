@@ -79,14 +79,15 @@ defmodule Tightbeam.FeatureFlags do
               @late_startup ++
               [{"rail_sweep_cleanup", :rail_sweep_cleanup, nil, false, :data, nil}]
 
-  @entries Map.new(@settings, fn {name, key, env, default, storage, _parser} ->
+  @entries Map.new(@settings, fn {name, key, env, default, storage, parser} ->
              {key,
               %{
                 name: name,
                 config_key: key,
                 environment_key: env,
                 default: default,
-                storage: storage
+                storage: storage,
+                parser: parser
               }}
            end)
 

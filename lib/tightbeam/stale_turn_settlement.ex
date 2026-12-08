@@ -18,6 +18,9 @@ defmodule Tightbeam.StaleTurnSettlement do
 
   alias Tightbeam.Acp.{Adapter, Conn}
   alias Tightbeam.DB.Txn
+  alias Tightbeam.ErrorDiagnostic
+
+  require Logger
 
   defmodule FenceLost do
     @moduledoc false
@@ -142,7 +145,7 @@ defmodule Tightbeam.StaleTurnSettlement do
                owner_scope
              ) do
           {:ok, result} -> result
-          {:error, _reason} -> ambiguous()
+          {:error, reason} -> fence_refused(reason)
         end
 
       {:terminal, result} ->
@@ -228,7 +231,7 @@ defmodule Tightbeam.StaleTurnSettlement do
          end) do
       {:ok, {:ok, result}} -> {:terminal, result}
       {:ok, {:error, refusal}} -> {:error, refusal}
-      {:error, _reason} -> ambiguous()
+      {:error, reason} -> ambiguous_after(:replay_lookup, :error, reason)
     end
   end
 
@@ -272,8 +275,8 @@ defmodule Tightbeam.StaleTurnSettlement do
       {:error, %FenceLost{}} ->
         ambiguous()
 
-      {:error, _reason} ->
-        ambiguous()
+      {:error, reason} ->
+        ambiguous_after(:commit, :error, reason)
     end
   end
 
@@ -494,8 +497,51 @@ defmodule Tightbeam.StaleTurnSettlement do
       _ -> ambiguous()
     end
   catch
-    :exit, _ -> ambiguous()
+    :exit, {:noproc, _} -> ambiguous()
+    :exit, :noproc -> ambiguous()
+    :exit, reason -> ambiguous_after(:adapter_conn, :exit, reason)
   end
+
+  # The outcome stays ambiguous; only the stage and a safe cause class are
+  # logged, never session, request or row data.
+  defp ambiguous_after(stage, kind, reason),
+    do: ambiguous_logged(stage, ErrorDiagnostic.log_summary(kind, reason))
+
+  defp ambiguous_logged(stage, cause) do
+    Logger.warning("stale turn settlement #{stage} failed (#{cause}); settlement is ambiguous")
+    ambiguous()
+  end
+
+  # The route moving to another generation, or the owner going away, is the
+  # ordinary race this fence exists for, like FenceLost: no warning.
+  defp fence_refused(:generation_unavailable), do: ambiguous()
+  defp fence_refused(:owner_lost), do: ambiguous()
+
+  defp fence_refused(:callback_timeout),
+    do: ambiguous_logged(:generation_fence, "callback_timeout")
+
+  defp fence_refused({:callback_exit, reason}),
+    do:
+      ambiguous_logged(
+        :generation_fence,
+        "callback_exit: #{ErrorDiagnostic.log_summary(:exit, reason)}"
+      )
+
+  defp fence_refused({:callback_exit, kind, reason}),
+    do:
+      ambiguous_logged(
+        :generation_fence,
+        "callback_exit: #{ErrorDiagnostic.log_summary(kind, reason)}"
+      )
+
+  defp fence_refused({:coordinator_unavailable, reason}),
+    do:
+      ambiguous_logged(
+        :generation_fence,
+        "coordinator_unavailable: #{ErrorDiagnostic.log_summary(:exit, reason)}"
+      )
+
+  defp fence_refused(reason), do: ambiguous_after(:generation_fence, :error, reason)
 
   defp result(request, status, won, replayed, message_id, stored_error) do
     %{
