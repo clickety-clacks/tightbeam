@@ -1,7 +1,7 @@
 defmodule Tightbeam.HarklightAgent do
   @moduledoc false
 
-  alias Tightbeam.{HarklightAccounts, HarklightChild}
+  alias Tightbeam.{BundledHarklightAgent, HarklightAccounts, HarklightChild}
 
   # A packaged Tightbeam runs only the Agent it ships, never one on PATH. A
   # source checkout has no payload and finds harklight-agent on PATH.
@@ -12,21 +12,8 @@ defmodule Tightbeam.HarklightAgent do
     end
   end
 
-  @doc "Where this installation's bundled Agent belongs; nil in a source checkout."
-  def bundled_path(app \\ Application.app_dir(:tightbeam)) do
-    lib = Path.dirname(app)
-    release = Path.dirname(lib)
-
-    if Path.basename(lib) == "lib" and Path.basename(release) == "release",
-      do: Path.join([Path.dirname(release), "libexec", "harklight-agent"])
-  end
-
-  def missing_message do
-    case bundled_path() do
-      nil -> "harklight-agent is not installed."
-      path -> "Tightbeam's bundled Harklight Agent is missing: #{path}"
-    end
-  end
+  defdelegate bundled_path, to: BundledHarklightAgent, as: :path
+  defdelegate missing_message, to: BundledHarklightAgent
 
   # `:harklight_account` names the connection; absent or nil is the default.
   def runner(opts, missing_error) do

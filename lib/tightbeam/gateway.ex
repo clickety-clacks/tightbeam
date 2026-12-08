@@ -3621,7 +3621,7 @@ defmodule Tightbeam.Gateway do
   # The copied CLI runs `tightbeam harklight-agent` from `../libexec`, so the
   # packaged Agent travels with it. libexec is on no PATH.
   defp install_bundled_harklight_agent(base_dir) do
-    if source = Tightbeam.HarklightAgent.bundled_path() do
+    if source = Tightbeam.BundledHarklightAgent.path() do
       destination = Path.join([base_dir, "libexec", "harklight-agent"])
       File.mkdir_p!(Path.dirname(destination))
       # Removed first for the same code-signature reason as the CLI above.
@@ -3631,7 +3631,7 @@ defmodule Tightbeam.Gateway do
         File.cp!(source, destination)
         File.chmod!(destination, 0o755)
       else
-        Logger.warning(Tightbeam.HarklightAgent.missing_message())
+        Logger.warning(Tightbeam.BundledHarklightAgent.missing_message())
       end
     end
   end
