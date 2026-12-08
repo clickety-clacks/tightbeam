@@ -8,8 +8,8 @@ Use Server 0.2.34 or later for the group-capable relay.
 The Server must explicitly enable groups for group operations. Use the compatible Tightbeam CLI and gateway with the authenticated
 people-wait readiness capability. Keep the
 normal tightbeam executable on the relay's PATH. The steps below give the
-relay its own copy of the bundled Agent, which does not use or change any
-harklight-agent you installed yourself.
+relay a private launcher for the bundled Agent, which does not use or change
+any harklight-agent you installed yourself.
 
 The upstream relay source, license, Git identity, and file checksums are
 in source/. The examples and service definitions shipped there are inert.
@@ -29,10 +29,12 @@ optional/harklight-people-relay and copy the code into your account.
     install -d -m 0700 "$(dirname "$config")"
     cp -R source/. "$runtime/"
     install -d -m 0755 "$runtime/libexec"
-    install -m 0755 ../../libexec/harklight-agent "$runtime/libexec/harklight-agent"
+    printf '#!/bin/sh\nexec tightbeam harklight-agent "$@"\n' >"$runtime/libexec/harklight-agent"
+    chmod 0755 "$runtime/libexec/harklight-agent"
 
-Repeat the last command after upgrading Tightbeam, then restart the relay,
-to move the relay to the newly bundled Agent.
+The relay finds that launcher first and it runs the Agent bundled with the
+tightbeam on the relay's PATH, so an upgraded Tightbeam is used the next time
+the relay starts an Agent command. That tightbeam must be a packaged install.
 
 If the config does not already exist, copy source/config.example.json to
 the config path with mode 0600. Edit the config to point to the existing
@@ -44,9 +46,9 @@ the state database and its Agent journal outside the copied code directory.
 The archive's systemd/ directory holds a user service template. It expects
 the paths shown above and creates the private state directory under the
 user service manager's state root (normally ~/.local/state). It looks
-for Tightbeam in ~/.local/bin and standard system locations, and runs only
-the Agent copied into the code directory's libexec/. It refuses to start
-without that copy. If it needs a different executable search path, set PATH
+for Tightbeam in ~/.local/bin and standard system locations, and runs the
+Agent only through the code directory's libexec/ launcher. It refuses to
+start if the launcher or Tightbeam's bundled Agent is missing. If it needs a different executable search path, set PATH
 in a user-service override and keep that libexec/ directory first.
 
 To install the template without starting the relay, run these commands

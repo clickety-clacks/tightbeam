@@ -76,10 +76,9 @@ def main(archive, root):
     cli = package / "bin/tightbeam"
     gateway = package / "bin/tightbeam-gateway"
     agent = package / "libexec/harklight-agent"
-    pin = dict(line.split("=", 1) for line in
-               (PACKAGING / "harklight-agent.pin").read_text().splitlines()
-               if line.startswith("HARKLIGHT_"))
-    version = "harklight-agent " + pin["HARKLIGHT_AGENT_VERSION"]
+    record = json.loads(agent.with_name("harklight-agent.json").read_text())
+    version = "harklight-agent " + record["version"]
+    assert "MIT License" in agent.with_name("harklight-agent-LICENSE").read_text()
     assert agent.is_file() and os.access(agent, os.X_OK), "package has no bundled Agent"
     assert not (package / "bin/harklight-agent").exists(), "bundled Agent is in a PATH directory"
     for name in ("home", "base", "tmp", "tools", "decoy"):

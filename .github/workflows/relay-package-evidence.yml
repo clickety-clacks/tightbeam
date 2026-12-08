@@ -13,7 +13,6 @@ on:
       - "packaging/smoke/relay-*"
       - "packaging/smoke/named-relay/**"
       - "packaging/smoke/bundled-agent/**"
-      - "packaging/harklight-agent.pin"
       - "packaging/stage-harklight-agent.sh"
       - "cli/src/harklight_agent.rs"
       - "lib/tightbeam/harklight_agent.ex"
