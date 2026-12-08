@@ -76,20 +76,9 @@ cli/src/harness_process.rs tracked_group_only .ok() in .parse::<i32>().ok() #1	T
 cli/src/harnesses.rs cached_catalog .ok() in .ok().and_then(|encoded| parse(&encoded).ok()) #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/harnesses.rs cached_catalog .ok() in fs::read_to_string(base_dir.join("")).ok() #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/harnesses.rs load_optional .ok() in load_with_context(context).ok() #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/probe.rs add_elapsed Err(_) => in Err(_) => { #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/probe.rs collect_darwin Err(_) => in Err(_) => note_identity_failure(&mut notes, process.pid), #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/probe.rs collect_linux .map_err(|_| in .proc_pids().map_err(|_| "".to_owned())?; #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/probe.rs collect_linux .ok() in .proc_read(pid, "").ok() #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/probe.rs collect_linux .ok() in .proc_read(pid, "").ok() #2	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/probe.rs collect_linux .ok() in let cwd = io.proc_read_link(pid, "").ok(); #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/probe.rs collect_linux .ok() in let executable = io.proc_read_link(pid, "").ok(); #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/probe.rs collect_linux Err(_) => in Err(_) => None, #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/probe.rs collect_linux Err(_) => in Err(_) => { #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/probe.rs command .map_err(|_| in .join().map_err(|_| CommandFailure::Failed("".to_owned()))? #1	The returned failure already names the panic class and reader stream. Omit the arbitrary panic payload.
 cli/src/probe.rs command .map_err(|_| in .join().map_err(|_| CommandFailure::Failed("".to_owned()))? #2	The returned failure already names the panic class and reader stream. Omit the arbitrary panic payload.
 cli/src/probe.rs darwin_process_start_time .map_err(|_| in let pid = libc::c_int::try_from(pid).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, ""))?; #1	The returned InvalidInput error identifies the exact PID bound without exposing process details.
-cli/src/probe.rs inspect_anthropic_login Err(_) => in Err(_) => return credential_health(""), #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/probe.rs inspect_base_dir Err(_) => in Err(_) => { #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/probe.rs parse_etime .ok() in .collect::<Result<Vec<_>, _>>().ok()?; #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/probe.rs parse_etime .ok() in let value = std::str::from_utf8(value).ok()?; #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/probe.rs parse_etime_output .ok() in .ok().and_then(|value| value.parse::<u32>().ok()), #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
@@ -106,8 +95,8 @@ cli/src/probe.rs parse_stat .ok() in std::str::from_utf8(fields.get(19)?).ok()?.
 cli/src/probe.rs parse_stat .ok() in std::str::from_utf8(fields.get(19)?).ok()?.parse().ok()?, #2	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/probe.rs parse_stat .ok() in std::str::from_utf8(fields.get(2)?).ok()?.parse().ok()?, #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/probe.rs parse_stat .ok() in std::str::from_utf8(fields.get(2)?).ok()?.parse().ok()?, #2	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
+cli/src/probe.rs report_reader_cleanup Err(_panic_payload) => in Err(_panic_payload) => probe_warning(format_args!( #1	The cleanup warning already names the panic class and operation. Omit the arbitrary panic payload.
 cli/src/probe.rs run .ok() in let machine = std::env::var("").ok() #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-cli/src/probe.rs status_for Err(_) => in Err(_) => "", #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/probe.rs token_fields .ok() in .and_then(base64url_decode).and_then(|bytes| String::from_utf8(bytes).ok()); #1	Invalid lineage encoding omits the optional decoded lineage. The diagnostic must never include token bytes.
 cli/src/session_connect.rs decode_input_line Err(_) => in Err(_) => Input::InvalidUtf8, #1	The existing invalid UTF-8 response preserves the input error class without logging the input.
 cli/src/session_connect.rs exit_status .ok() in .strip_prefix(SIGNAL_EXIT_PREFIX).and_then(|status| status.parse().ok()) #1	The sentinel producer formats an integer. If the sentinel does not parse, the caller retains the original error for ordinary handling.
