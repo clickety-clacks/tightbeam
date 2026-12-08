@@ -18,10 +18,13 @@ defmodule Tightbeam.E2E.Scripted do
 
   ## Scripting replies
 
-  A test writes its reply script with `script!/2` (format in
-  `e2e/fake_model/fake_model.py`). The server reads the file on every request,
-  so the script can change during a test. Without one, every request gets the
-  text reply "OK", and the codex adapter's wiring probe is always answered.
+  Every sandbox starts with `e2e/fake_model/journeys.json`: the replies the
+  client_e2e journeys need (a `uname -s` tool call, slow turns to cancel,
+  interrupt or overlap, the exact words they ask for), and "OK" otherwise.
+  A test may replace it with `script!/2` (format in
+  `e2e/fake_model/fake_model.py`). The server reads the file on every
+  request, so the script can change during a test. The codex adapter's
+  wiring probe is always answered.
   """
 
   # Each sandbox has its own network namespace, so the same port is free in
@@ -91,6 +94,8 @@ defmodule Tightbeam.E2E.Scripted do
       requests: Path.join(dir, "requests.jsonl"),
       egress: Path.join(dir, "egress.jsonl")
     }
+
+    File.cp!(script("fake_model/journeys.json"), handle.script)
 
     env = [
       {"ANTHROPIC_BASE_URL", "http://127.0.0.1:#{@fake_port}"},
@@ -204,6 +209,43 @@ defmodule Tightbeam.E2E.Scripted do
       {:ok, text} -> File.write!(kept, text)
       {:error, :enoent} -> :ok
     end
+  end
+
+  @doc """
+  True when the gateway's latest boot summary in `log_path` is NOT READY and
+  names exactly one gap for `leg` ("claude on host"): model discovery failed
+  because the sandbox blocked the network. The gateway itself says a named
+  request can still reach the harness then. Any other gap is a real failure.
+  """
+  def only_catalog_blocked?(log_path, leg) do
+    lines =
+      log_path
+      |> File.read!()
+      |> String.split("\n")
+      |> Enum.map(&String.replace(&1, ~r/^\d\d:\d\d:\d\d\.\d+ \[\w+\] ?/, ""))
+      |> Enum.reject(&(String.trim(&1) == ""))
+
+    summary =
+      lines
+      |> Enum.reverse()
+      |> Enum.take_while(&(not String.starts_with?(&1, "NOT READY: ")))
+      |> Enum.reverse()
+
+    rows =
+      summary
+      |> Enum.drop_while(&(String.trim_trailing(&1) != "  " <> leg <> ":"))
+      |> Enum.drop(1)
+      |> Enum.take_while(&String.starts_with?(&1, "    "))
+
+    prefix = "    Model discovery for #{leg} did not confirm readiness ("
+
+    rows != [] and
+      Enum.all?(rows, fn row ->
+        String.starts_with?(row, prefix) and
+          (String.contains?(row, "({:network, {:failed_connect,") or
+             String.contains?(row, "({:probe_failed, 7,") or
+             String.contains?(row, "({:probe_failed, 6,"))
+      end)
   end
 
   @doc "Every recorded outside attempt: `%{\"via\" => \"dns\" | \"proxy\", \"host\" => ...}`."

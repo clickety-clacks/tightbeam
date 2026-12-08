@@ -38,6 +38,9 @@ A rule matches when its "when.text" occurs in the latest user-authored text of
 the request. The first matching rule wins; otherwise "default" applies.
 
   reply.text   answer with that text.
+  reply.slow   with reply.text: take that many seconds, streaming the text a
+               line at a time (a turn long enough to cancel, interrupt or
+               overlap). A plain JSON reply waits, then answers.
   reply.shell  answer with one shell tool call running that command, in the
                form the request's tools call for (Anthropic Bash; Responses
                exec_command function, code-mode exec, or shell function; Chat
@@ -108,6 +111,16 @@ def stringify(value):
             if key in value:
                 return stringify(value[key])
     return json.dumps(value)
+
+
+def pieces(reply):
+    """(text piece, seconds to wait after it) for a text reply."""
+    text = reply.get("text", "")
+    slow = float(reply.get("slow") or 0)
+    parts = text.splitlines(keepends=True) if slow > 0 else []
+    if not parts:
+        return [(text, 0)]
+    return [(part, slow / len(parts)) for part in parts]
 
 
 class Request:
@@ -294,6 +307,13 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "unknown path"}})
 
     def do_POST(self):
+        try:
+            self._post()
+        except (BrokenPipeError, ConnectionResetError):
+            # The client went away mid-reply, e.g. a canceled turn.
+            self.close_connection = True
+
+    def _post(self):
         path = self.path.split("?")[0]
         if path == "/v1/messages":
             return self._anthropic(Request("anthropic", self._body()))
@@ -328,6 +348,7 @@ class Handler(BaseHTTPRequestHandler):
         message_id = "msg_" + uuid.uuid4().hex[:24]
         usage = {"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
         if not req.body.get("stream"):
+            time.sleep(float(reply.get("slow") or 0) if kind == "text" else 0)
             return self._json(200, {"id": message_id, "type": "message", "role": "assistant", "model": req.model,
                                     "content": blocks, "stop_reason": stop, "stop_sequence": None, "usage": usage})
         self._sse_open()
@@ -338,8 +359,10 @@ class Handler(BaseHTTPRequestHandler):
             if block["type"] == "text":
                 self._event("content_block_start", {"type": "content_block_start", "index": index,
                                                     "content_block": {"type": "text", "text": ""}})
-                self._event("content_block_delta", {"type": "content_block_delta", "index": index,
-                                                    "delta": {"type": "text_delta", "text": block["text"]}})
+                for piece, wait in pieces(reply):
+                    self._event("content_block_delta", {"type": "content_block_delta", "index": index,
+                                                        "delta": {"type": "text_delta", "text": piece}})
+                    time.sleep(wait)
             else:
                 self._event("content_block_start", {"type": "content_block_start", "index": index,
                                                     "content_block": dict(block, input={})})
@@ -392,9 +415,11 @@ class Handler(BaseHTTPRequestHandler):
         self._event("response.output_item.added", {"type": "response.output_item.added", "sequence_number": next(seq),
                                                    "output_index": 0, "item": added})
         if item["type"] == "message":
-            self._event("response.output_text.delta", {"type": "response.output_text.delta", "sequence_number": next(seq),
-                                                       "item_id": item["id"], "output_index": 0, "content_index": 0,
-                                                       "delta": item["content"][0]["text"]})
+            for piece, wait in pieces(reply):
+                self._event("response.output_text.delta", {"type": "response.output_text.delta",
+                                                           "sequence_number": next(seq), "item_id": item["id"],
+                                                           "output_index": 0, "content_index": 0, "delta": piece})
+                time.sleep(wait)
         self._event("response.output_item.done", {"type": "response.output_item.done", "sequence_number": next(seq),
                                                   "output_index": 0, "item": item})
         self._event("response.completed", {"type": "response.completed", "sequence_number": next(seq),
@@ -421,6 +446,7 @@ class Handler(BaseHTTPRequestHandler):
             message, finish = {"role": "assistant", "content": reply.get("text", "")}, "stop"
         base = {"id": chat_id, "created": int(time.time()), "model": req.model}
         if not req.body.get("stream"):
+            time.sleep(float(reply.get("slow") or 0) if kind == "text" else 0)
             return self._json(200, dict(base, object="chat.completion", usage=usage, choices=[
                 {"index": 0, "message": message, "finish_reason": finish}]))
         chunk = dict(base, object="chat.completion.chunk")
@@ -428,10 +454,12 @@ class Handler(BaseHTTPRequestHandler):
         self._data(dict(chunk, choices=[{"index": 0, "delta": {"role": "assistant", "content": ""},
                                          "finish_reason": None}]))
         if kind == "shell":
-            delta = {"tool_calls": [dict(message["tool_calls"][0], index=0)]}
+            self._data(dict(chunk, choices=[{"index": 0, "delta": {"tool_calls": [dict(message["tool_calls"][0], index=0)]},
+                                             "finish_reason": None}]))
         else:
-            delta = {"content": message["content"]}
-        self._data(dict(chunk, choices=[{"index": 0, "delta": delta, "finish_reason": None}]))
+            for piece, wait in pieces(reply):
+                self._data(dict(chunk, choices=[{"index": 0, "delta": {"content": piece}, "finish_reason": None}]))
+                time.sleep(wait)
         self._data(dict(chunk, choices=[{"index": 0, "delta": {}, "finish_reason": finish}]))
         if (req.body.get("stream_options") or {}).get("include_usage"):
             self._data(dict(chunk, choices=[], usage=usage))
@@ -456,9 +484,18 @@ class Handler(BaseHTTPRequestHandler):
                 "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
                 "modelVersion": req.model, "responseId": uuid.uuid4().hex[:24]}
         if not stream:
+            time.sleep(float(reply.get("slow") or 0) if kind == "text" else 0)
             return self._json(200, body)
         self._sse_open()
-        self._data(body)
+        if kind == "shell":
+            return self._data(body)
+        chunks = pieces(reply)
+        for n, (piece, wait) in enumerate(chunks):
+            candidate = {"content": {"role": "model", "parts": [{"text": piece}]}, "index": 0}
+            if n == len(chunks) - 1:
+                candidate["finishReason"] = "STOP"
+            self._data(dict(body, candidates=[candidate]))
+            time.sleep(wait)
 
 
 def main(argv):
