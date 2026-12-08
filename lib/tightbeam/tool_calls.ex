@@ -478,7 +478,7 @@ defmodule Tightbeam.ToolCalls do
 
   def context_compaction?(_update), do: false
 
-  # codex-acp 2.x marks compaction with `_meta.contextCompaction` only for JetBrains
+  # The Codex adapter (2.x) marks compaction with `_meta.contextCompaction` only for JetBrains
   # AIR clients. Any other client sees a "think" tool call with this fixed title
   # when compaction starts, and later updates for it carry only the toolCallId.
   defp codex_compaction_start?(%{
@@ -491,8 +491,8 @@ defmodule Tightbeam.ToolCalls do
   defp codex_compaction_start?(_update), do: false
 
   @doc """
-  The command output chunk carried by one tool-call update. codex-acp 2.x streams
-  a command's output only in `_meta.terminal_output_delta` chunks.
+  The command output chunk carried by one tool-call update. The Codex adapter (2.x)
+  streams a command's output only in `_meta.terminal_output_delta` chunks.
   """
   def command_output_chunk(update) do
     case get_in(update, ["_meta", "terminal_output_delta", "data"]) do
@@ -503,7 +503,7 @@ defmodule Tightbeam.ToolCalls do
 
   @doc """
   Record a command's streamed output in its terminal update's `rawOutput` as
-  `formatted_output`, the field codex-acp 1.x completed commands with. 2.x ends a
+  `formatted_output`, the field the 1.x Codex adapter completed commands with. 2.x ends a
   command with `{exit_code}` or no `rawOutput` at all. An update that already
   carries `formatted_output`, or a command with no output, is left unchanged.
   """

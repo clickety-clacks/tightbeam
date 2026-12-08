@@ -2597,9 +2597,9 @@ defmodule Tightbeam.Acp.Adapter do
         # first sight and terminal updates take the database writer.
         pending = %{
           fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
-          context_usage_before: context_usage_before,
-          output: output
+          context_usage_before: context_usage_before
         }
+        |> put_pending_output(output)
 
         pending =
           if compaction_from,
@@ -2618,7 +2618,8 @@ defmodule Tightbeam.Acp.Adapter do
                compaction_from
              ) do
           {:ok, :started} ->
-            pending = %{fields: %{}, context_usage_before: context_usage_before, output: output}
+            pending =
+              put_pending_output(%{fields: %{}, context_usage_before: context_usage_before}, output)
 
             pending =
               if compaction_from,
@@ -2630,9 +2631,9 @@ defmodule Tightbeam.Acp.Adapter do
           {:ok, :buffered} ->
             pending = %{
               fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
-              context_usage_before: context_usage_before,
-              output: output
+              context_usage_before: context_usage_before
             }
+            |> put_pending_output(output)
 
             pending =
               if compaction_from,
@@ -2673,7 +2674,10 @@ defmodule Tightbeam.Acp.Adapter do
       MapSet.member?(state.compaction_tool_calls, compaction_key(state, sid, update))
   end
 
-  # codex-acp 2.x identifies a compaction only on its starting tool call, so the
+  defp put_pending_output(pending, ""), do: pending
+  defp put_pending_output(pending, output), do: Map.put(pending, :output, output)
+
+  # The Codex adapter (2.x) identifies a compaction only on its starting tool call, so the
   # tool call ID is remembered until that tool call reaches a terminal status.
   defp track_compaction_tool_call(state, sid, %{"sessionUpdate" => kind} = update)
        when kind in ["tool_call", "tool_call_update"] do
