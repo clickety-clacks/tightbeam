@@ -1801,8 +1801,8 @@ defmodule Tightbeam.HarklightWakes do
     {:noreply, finish_listener_command(state, request, from, {:error, :reader_exited})}
   end
 
-  def handle_info({:follow_shared, handle}, state),
-    do: {:noreply, follow_shared(state, handle)}
+  def handle_info({:follow_shared, handle, mode}, state),
+    do: {:noreply, follow_shared(state, handle, mode)}
 
   def handle_info({:start_hub, account}, state) do
     if Map.has_key?(state.hubs, Tightbeam.HarklightHub.key(account)),
@@ -4092,7 +4092,7 @@ defmodule Tightbeam.HarklightWakes do
     cond do
       # The conversation is followed on its account's one stream.
       Tightbeam.HarklightHub.enabled?() ->
-        follow_shared(state, handle)
+        follow_shared(state, handle, mode)
 
       Map.has_key?(state.owner_holds, handle) or exit_custody_unresolved?(state, handle) or
           (mode != :retry and owner_restart_exhausted?(state, handle)) ->
@@ -4103,13 +4103,15 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp follow_shared(state, handle) do
+  defp follow_shared(state, handle, mode) do
     case Tightbeam.HarklightAccounts.for_handle(state.db, handle) do
       {:ok, account} ->
         key = Tightbeam.HarklightHub.key(account)
 
         case state.hubs[key] do
           hub when is_pid(hub) ->
+            # A message that registered may have rows the stream kept for it.
+            if mode == :new_request, do: Tightbeam.HarklightHub.registered(hub, handle)
             state
 
           nil ->
@@ -4117,7 +4119,7 @@ defmodule Tightbeam.HarklightWakes do
         end
 
       {:error, _} ->
-        Process.send_after(self(), {:follow_shared, handle}, pending_retry_delay(state))
+        Process.send_after(self(), {:follow_shared, handle, mode}, pending_retry_delay(state))
         state
     end
   end
@@ -4441,7 +4443,7 @@ defmodule Tightbeam.HarklightWakes do
       # The conversation is on its account's stream; the retry is that stream's.
       Tightbeam.HarklightHub.enabled?() and
           result in [{:ok, [["unavailable"]]}, {:ok, [["active"]]}] ->
-        state = follow_shared(state, handle)
+        state = follow_shared(state, handle, :retry)
 
         reply =
           with {:ok, account} <- Tightbeam.HarklightAccounts.for_handle(state.db, handle),
