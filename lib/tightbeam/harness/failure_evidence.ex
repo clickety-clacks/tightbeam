@@ -396,7 +396,7 @@ defmodule Tightbeam.Harness.FailureEvidence do
 
   # A stated reset time ("resets 6:30pm (UTC)") or relative reset countdown
   # ("resets in 27m52s") belongs to a plan window.
-  @plan_reset ~r/\bresets\s+(?:[a-z]{3}\s+\d|\d|in\s+\d+(?:\.\d+)?(?:ms|[dhms])(?![a-z]))/
+  @plan_reset ~r/\bresets(?:\s+(?:[a-z]{3}\s+\d|\d)|[ \t]+in[ \t]+(?:\d+(?:\.\d+)?(?:ms|[dhms])(?![a-z])(?:[ \t]+(?=\d))?)+(?![a-z0-9]|[ \t]+\d|\.\d))/
 
   @doc """
   The scope of a `rate-limit-dead` failure on a turn that ran on `model`.

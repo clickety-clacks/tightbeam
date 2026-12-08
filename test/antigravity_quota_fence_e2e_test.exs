@@ -110,6 +110,75 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
         .join("\n");
       record({ method: "session/prompt", sessionId: sid, prompt: promptText });
 
+      if (promptText.includes("TRIGGER_TOOL_THEN_QUOTA")) {
+        send({
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-side-effect",
+              title: "shell",
+              status: "completed"
+            }
+          }
+        });
+        send({
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: quotaChunk }
+            }
+          }
+        });
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+        return;
+      }
+
+      if (promptText.includes("TRIGGER_NON_END_TURN_QUOTA")) {
+        send({
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: quotaChunk }
+            }
+          }
+        });
+        send({ id: msg.id, result: { stopReason: "max_tokens" } });
+        return;
+      }
+
+      if (promptText.includes("TRIGGER_MULTI_MESSAGE_QUOTA")) {
+        send({
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "msg-1",
+              content: { type: "text", text: "" }
+            }
+          }
+        });
+        send({
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: "msg-2",
+              content: { type: "text", text: quotaChunk }
+            }
+          }
+        });
+        send({ id: msg.id, result: { stopReason: "end_turn" } });
+        return;
+      }
+
       if (promptText.includes("TRIGGER_QUOTA_WARNING")) {
         send({
           method: "session/update",
@@ -502,6 +571,25 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     expected_reset_at = observed_at + (1 * 3_600 + 2 * 60 + 3) * 1_000
     assert HarnessProcess.parked?(ctx.db, @adapter_key)
     assert [[_wake_id, "pending", ^expected_reset_at]] = rate_limit_reset_wakes(ctx.db)
+  end
+
+  test "turn with prior tool execution, non-end_turn stop_reason, or multiple messages is not converted into a replayable rate-limit failure",
+       ctx do
+    for prompt <- [
+          "TRIGGER_TOOL_THEN_QUOTA",
+          "TRIGGER_NON_END_TURN_QUOTA",
+          "TRIGGER_MULTI_MESSAGE_QUOTA"
+        ] do
+      seq = enqueue_and_dispatch(ctx.db, ctx.lane_manager, "agy-1", prompt)
+      assert_receive {:turn_terminal, "agy-1", ^seq}, 10_000
+
+      assert {:ok, [["delivered", nil]]} =
+               DB.query(ctx.db, "SELECT status, error FROM turns WHERE seq=?1", [seq])
+    end
+
+    refute HarnessProcess.parked?(ctx.db, @adapter_key)
+    assert open_incidents(ctx.db) == []
+    assert rate_limit_reset_wakes(ctx.db) == []
   end
 
   defp enqueue_and_dispatch(db, lane_manager, session_key, content) do

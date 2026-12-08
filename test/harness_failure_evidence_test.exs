@@ -148,11 +148,65 @@ defmodule Tightbeam.HarnessFailureEvidenceTest do
              reset_at: ^expected_rpc
            } = assess(:antigravity, raw_rpc, :turn)
 
+    expected_text = @at + (27 * 60 + 52) * 1_000
+
+    assert %{
+             class: "rate-limit-dead",
+             authoritative?: true,
+             account_quota?: true,
+             scope: :account,
+             reset_at: ^expected_text
+           } =
+             assess(
+               :antigravity,
+               "Individual quota reached. Resets in 27m52s.",
+               :turn
+             )
+
+    atom_map = %{
+      code: -32_000,
+      message: "Individual quota reached. Resets in 2h.",
+      data: %{reason: "RESOURCE_EXHAUSTED"}
+    }
+
+    expected_atom = @at + 7_200_000
+
+    assert %{
+             class: "rate-limit-dead",
+             authoritative?: true,
+             account_quota?: true,
+             scope: :account,
+             reset_at: ^expected_atom
+           } = assess(:antigravity, atom_map, :turn)
+
+    for malformed <- [
+          "Individual quota reached. Resets in 27m52sec.",
+          "Individual quota reached. Resets in 1h2x.",
+          "Individual quota reached. Resets in 27m52.",
+          "Individual quota reached. Resets in 27m 52sec.",
+          "Individual quota reached. Resets in 27m 52.",
+          "Individual quota reached. Resets in\n27m52s.",
+          "Individual quota reached. Resets in 0s."
+        ] do
+      assert %{
+               class: "rate-limit-dead",
+               authoritative?: true,
+               account_quota?: true,
+               reset_at: nil
+             } = assess(:antigravity, malformed, :turn)
+    end
+
     assert FailureEvidence.classify_turn_failure("Individual quota reached. Resets in 27m52s.") ==
              "rate-limit-dead"
 
     assert FailureEvidence.scope("Individual quota reached.", "gemini-test") == :account
     assert FailureEvidence.scope("Rate limited, resets in 27m52s.", "gemini-test") == :account
+
+    assert FailureEvidence.scope("Rate limited, resets in 27m52sec.", "gemini-test") ==
+             {:model, "gemini-test"}
+
+    assert FailureEvidence.scope("Rate limited, resets in\n27m52s.", "gemini-test") ==
+             {:model, "gemini-test"}
   end
 
   defp assess(harness, reason, origin) do

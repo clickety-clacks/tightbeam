@@ -321,13 +321,18 @@ defmodule Tightbeam.Harness.Antigravity do
   @impl true
   def classify_subagent_event(_event), do: :skip
 
-  @relative_duration "(?:\\d+(?:\\.\\d+)?(?:ms|[dhms])(?![a-z])(?:\\s+(?=\\d))?)+"
-  @quota_warning_notice ~r/\A⚠\x{FE0F}?\s+Individual quota reached(?:[.!]?(?:\s+Please upgrade your subscription to increase your limits[.!]?)?(?:\s+Resets in\s+#{@relative_duration}[.!]?)?|[.!]\s+[^\r\n]+?\s+Resets in\s+#{@relative_duration}[.!]?)\z/iu
-  @relative_reset ~r/\bresets\s+in\s+(?<duration>#{@relative_duration})/i
+  @relative_duration "(?:\\d+(?:\\.\\d+)?(?:ms|[dhms])(?![a-z])(?:[ \\t]+(?=\\d))?)+(?![a-z0-9]|[ \\t]+\\d|\\.\\d)"
+  @quota_warning_notice ~r/\A⚠\x{FE0F}?[ \t]+Individual quota reached(?:[.!]?(?:[ \t]+Please upgrade your subscription to increase your limits[.!]?)?(?:[ \t]+Resets in[ \t]+#{@relative_duration}[.!]?)?|[.!][ \t]+[^\r\n]+?[ \t]+Resets in[ \t]+#{@relative_duration}[.!]?)\z/iu
+  @relative_reset ~r/\bresets[ \t]+in[ \t]+(?<duration>#{@relative_duration})/i
   @duration_segment ~r/(\d+(?:\.\d+)?)(ms|[dhms])/i
 
   @impl true
-  def prompt_result_error(%{text: text}) when is_binary(text) do
+  def prompt_result_error(%{
+        stop_reason: "end_turn",
+        messages: [%{text: text}],
+        non_text_work?: false
+      })
+      when is_binary(text) do
     trimmed = String.trim(text)
 
     if Regex.match?(@quota_warning_notice, trimmed) do
@@ -346,7 +351,7 @@ defmodule Tightbeam.Harness.Antigravity do
   def prompt_result_error(_reply), do: nil
 
   @impl true
-  def failure_evidence(reason, context) when is_map(reason) do
+  def failure_evidence(reason, context) when is_map(reason) or is_binary(reason) do
     cond do
       antigravity_quota_error?(reason) ->
         %{
@@ -356,7 +361,7 @@ defmodule Tightbeam.Harness.Antigravity do
           reset_at: reset_deadline(reason, context.observed_at)
         }
 
-      match?(%{"data" => %{"errorKind" => "rate_limit"}}, reason) ->
+      rate_limit_error_kind?(reason) ->
         %{
           class: "rate-limit-dead",
           reset_at: reset_deadline(reason, context.observed_at)
@@ -370,7 +375,8 @@ defmodule Tightbeam.Harness.Antigravity do
   def failure_evidence(_reason, _context), do: %{}
 
   @impl true
-  def reset_deadline(reason, observed_at) when is_map(reason) and is_integer(observed_at) do
+  def reset_deadline(reason, observed_at)
+      when (is_map(reason) or is_binary(reason)) and is_integer(observed_at) do
     if antigravity_rate_limit_error?(reason) do
       parse_relative_reset(error_text(reason), observed_at)
     end
@@ -378,10 +384,15 @@ defmodule Tightbeam.Harness.Antigravity do
 
   def reset_deadline(_reason, _observed_at), do: nil
 
-  defp antigravity_rate_limit_error?(%{"data" => %{"errorKind" => "rate_limit"}}), do: true
-  defp antigravity_rate_limit_error?(reason), do: antigravity_quota_error?(reason)
+  defp rate_limit_error_kind?(%{"data" => %{"errorKind" => "rate_limit"}}), do: true
+  defp rate_limit_error_kind?(%{data: %{errorKind: "rate_limit"}}), do: true
+  defp rate_limit_error_kind?(%{data: %{"errorKind" => "rate_limit"}}), do: true
+  defp rate_limit_error_kind?(_), do: false
 
-  defp antigravity_quota_error?(%{} = reason) do
+  defp antigravity_rate_limit_error?(reason),
+    do: rate_limit_error_kind?(reason) or antigravity_quota_error?(reason)
+
+  defp antigravity_quota_error?(reason) when is_map(reason) or is_binary(reason) do
     text = reason |> error_text() |> String.downcase()
 
     String.contains?(text, "individual quota reached") or
@@ -390,8 +401,13 @@ defmodule Tightbeam.Harness.Antigravity do
 
   defp antigravity_quota_error?(_), do: false
 
+  defp error_text(reason) when is_binary(reason), do: reason
+
   defp error_text(%{} = reason) do
-    [reason["message"] | extract_data_text(reason["data"])]
+    message = Map.get(reason, "message") || Map.get(reason, :message)
+    data = Map.get(reason, "data") || Map.get(reason, :data)
+
+    [message | extract_data_text(data)]
     |> Enum.filter(&is_binary/1)
     |> Enum.join(" ")
   end
@@ -399,7 +415,13 @@ defmodule Tightbeam.Harness.Antigravity do
   defp extract_data_text(data) when is_binary(data), do: [data]
 
   defp extract_data_text(data) when is_map(data) do
-    [data["message"], data["details"], data["reason"], data["status"], data["error"]]
+    [
+      Map.get(data, "message") || Map.get(data, :message),
+      Map.get(data, "details") || Map.get(data, :details),
+      Map.get(data, "reason") || Map.get(data, :reason),
+      Map.get(data, "status") || Map.get(data, :status),
+      Map.get(data, "error") || Map.get(data, :error)
+    ]
     |> Enum.flat_map(fn
       value when is_binary(value) -> [value]
       value when is_map(value) -> extract_data_text(value)
