@@ -18,6 +18,9 @@ defmodule Tightbeam.StaleTurnSettlement do
 
   alias Tightbeam.Acp.{Adapter, Conn}
   alias Tightbeam.DB.Txn
+  alias Tightbeam.ErrorDiagnostic
+
+  require Logger
 
   defmodule FenceLost do
     @moduledoc false
@@ -142,7 +145,7 @@ defmodule Tightbeam.StaleTurnSettlement do
                owner_scope
              ) do
           {:ok, result} -> result
-          {:error, _reason} -> ambiguous()
+          {:error, reason} -> ambiguous_after(:generation_fence, :error, reason)
         end
 
       {:terminal, result} ->
@@ -228,7 +231,7 @@ defmodule Tightbeam.StaleTurnSettlement do
          end) do
       {:ok, {:ok, result}} -> {:terminal, result}
       {:ok, {:error, refusal}} -> {:error, refusal}
-      {:error, _reason} -> ambiguous()
+      {:error, reason} -> ambiguous_after(:replay_lookup, :error, reason)
     end
   end
 
@@ -272,8 +275,8 @@ defmodule Tightbeam.StaleTurnSettlement do
       {:error, %FenceLost{}} ->
         ambiguous()
 
-      {:error, _reason} ->
-        ambiguous()
+      {:error, reason} ->
+        ambiguous_after(:commit, :error, reason)
     end
   end
 
@@ -494,7 +497,19 @@ defmodule Tightbeam.StaleTurnSettlement do
       _ -> ambiguous()
     end
   catch
-    :exit, _ -> ambiguous()
+    :exit, {:noproc, _} -> ambiguous()
+    :exit, :noproc -> ambiguous()
+    :exit, reason -> ambiguous_after(:adapter_conn, :exit, reason)
+  end
+
+  # The outcome stays ambiguous; only the stage and a safe cause class are
+  # logged, never session, request or row data.
+  defp ambiguous_after(stage, kind, reason) do
+    Logger.warning(
+      "stale turn settlement #{stage} failed (#{ErrorDiagnostic.log_summary(kind, reason)}); settlement is ambiguous"
+    )
+
+    ambiguous()
   end
 
   defp result(request, status, won, replayed, message_id, stored_error) do
