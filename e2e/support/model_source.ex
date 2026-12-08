@@ -22,7 +22,7 @@ defmodule Tightbeam.E2E.ModelSource do
   - `start(run, opts) :: {:ok, handle, %{env: [{k, v}], wrap: [argv], logs: [path]}} | {:error, reason}`
     — per scripted sandbox, before the gateway boots;
   - `stop(handle)` and `assert_no_egress(handle) :: :ok | {:error, hosts}`;
-  - optionally `real_leg_env(run, opts) :: {:ok, [{k, v}]}` and
+  - optionally `real_leg_env(run, %{dir, harness, test}) :: {:ok, [{k, v}]}` and
     `drift(run) :: map` for real legs.
 
   Until that module is part of the checkout, scripted legs are `not_run`.

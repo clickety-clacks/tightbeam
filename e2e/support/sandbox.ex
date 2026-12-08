@@ -252,7 +252,11 @@ defmodule Tightbeam.E2E.Sandbox do
     place_credential!(sandbox, Path.join(h.keys_dir, Harnesses.credential_file(h.name)), h.kind)
 
     env =
-      ModelSource.real_leg_env(config.scripted, %{dir: sandbox.dir, harness: h.name})
+      ModelSource.real_leg_env(config.scripted, %{
+        dir: sandbox.dir,
+        harness: h.name,
+        test: sandbox.slug
+      })
 
     %{sandbox | source_env: env}
   end
