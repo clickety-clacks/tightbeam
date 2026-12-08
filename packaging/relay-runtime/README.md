@@ -41,7 +41,8 @@ the relay starts an Agent command. That tightbeam must be a packaged install.
 
 If the config does not already exist, copy source/config.example.json to
 the config path with mode 0600. Edit the config to point to the existing
-Agent connection and authorized sender. Keep the config, the connection,
+Agent connection and authorized sender. Use the connection Tightbeam owns, not
+`harklight-agent`'s default directory. Keep the config, the connection,
 the state database and its Agent journal outside the copied code directory.
 
 ### Linux
