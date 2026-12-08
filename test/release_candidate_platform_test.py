@@ -290,6 +290,7 @@ else: raise SystemExit('unexpected API request: '+path)
         # The soak install of the unpublished branch candidate.
         output, _ = self.render_install('candidate-soak')
         self.launcher_proof_check(output, verify_hash=True)
+        self.assertIn(f'unpublished candidate built from {branch} at', (output / 'install-sheet.md').read_text())
 
         # Publication derives the ref from the candidate run; nothing supplies it.
         del env['CANDIDATE_REF']
@@ -397,6 +398,7 @@ else: raise SystemExit('unexpected API request: '+path)
         package = next(self.stage.glob('*.tgz'))
         self.assertEqual((output / package.name).read_bytes(), package.read_bytes())
         self.assertIn('Candidate workflow run 12345', (output / 'install-sheet.md').read_text())
+        self.assertIn('unpublished candidate built from main at', (output / 'install-sheet.md').read_text())
         self.launcher_proof_check(output)
 
     def test_launcher_rejects_wrong_linux_proof_scope_and_identity(self):
