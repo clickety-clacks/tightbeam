@@ -1,9 +1,12 @@
 # Release train
 
 This document describes the current release path. `main` is the only
-long-lived development branch. Release changes land through reviewed pull
-requests to `main`, and each release candidate is built from the exact current
-`main` commit.
+long-lived development branch, and release changes land through reviewed pull
+requests to `main`. Each release is cut from a `release-candidate/*` branch
+created at a recent `main` commit. The candidate's CI and full tests run on
+that branch, so later merges to `main` cannot cancel them. The exact candidate
+bytes that soak are the bytes published from it. The publisher also still
+accepts a candidate built directly from the `main` tip.
 
 ## Prepare the release commit
 
@@ -43,19 +46,33 @@ Do not build a release candidate until all three gates hold.
 
 ## Build the final unpublished candidate
 
-1. Select the reviewed commit at the current `main` tip and record its full
-   40-character SHA.
-2. Manually dispatch `.github/workflows/release-candidate.yml` on `main`, using
-   `candidate_branch=main` and that exact SHA. The full macOS test runs on the
-   hosted `macos-latest` runner by default. Set `darwin_test_runner` to
+1. Select a recent reviewed `main` commit and record its full 40-character
+   SHA. Create a release branch at it, named
+   `release-candidate/<version>-<short-sha>`, for example
+   `git push origin <sha>:refs/heads/release-candidate/0.1.18-1a2b3c4d`.
+   Push nothing more to that branch after its candidate run starts: the
+   publisher accepts a branch candidate only while it is still the exact head
+   of its branch.
+2. Manually dispatch `.github/workflows/release-candidate.yml` from that
+   branch, using `candidate_branch=<the branch name>` and the branch head SHA.
+   A branch candidate always runs the full tests; the `ci` and `targeted` test
+   modes apply only to `main` candidates. A push to the branch also starts a
+   run, but only a manual run from the branch stages a candidate that can be
+   installed and published. The full macOS test runs on the hosted
+   `macos-latest` runner by default. Set `darwin_test_runner` to
    `self-hosted-tb-macos` to run it on the self-hosted `tb-macos` runner
-   instead; the workflow accepts that choice only for a manual run of `main`
-   dispatched from this repository's `main`, and fails otherwise.
-3. The workflow checks that the dispatched SHA is the current `main` tip, runs
+   instead; the workflow accepts that choice only for a manual run from the
+   exact candidate branch head, or of `main` dispatched from this repository's
+   `main`, and fails otherwise.
+
+   To build a candidate directly from `main` instead, dispatch the workflow
+   on `main` with `candidate_branch=main` and the exact `main` tip SHA.
+3. The workflow checks that the dispatched SHA is the head of the candidate
+   branch (for a `main` candidate, the current `main` tip), runs
    the full Linux release test gate, builds the Linux package, verifies its
    evidence, and uploads `release-candidate-proof-<sha>-linux-x86_64` with the
    canonical manifest, `SHA256SUMS`, package and supporting build evidence.
-   For the first install from `main`, use
+   For the first install, use
    `release-candidate-stage-<sha>-linux-x86_64` after the Linux test, package,
    proof and installer setup jobs pass; they do not wait for Darwin.
    The stage contains selector-ready package
@@ -146,8 +163,9 @@ from `main` with these values:
 
 The publisher requires the approval SHA and soaked SHA to equal the candidate
 SHA. It verifies that the selected run completed successfully as a manual
-dispatch from `main`, and checks the run, source SHA, proof manifest, and
-`SHA256SUMS`. It downloads both artifacts from that exact run, verifies the
+dispatch of the candidate workflow, takes the candidate's ref from that run's
+branch (`main` or `release-candidate/*`), and checks the run, ref, source SHA,
+proof manifest, and `SHA256SUMS` against it. It downloads both artifacts from that exact run, verifies the
 selector-ready stage against the proof, and copies those package files into the
 release payload without rebuilding them. It rechecks the payload before
 creating the GitHub Release. The provenance records the candidate run,
@@ -158,7 +176,9 @@ same native package bytes, candidate manifest, checksums, and provenance.
 Use an unused tag exactly in the form
 `v<major>.<minor>.<patch>+<build>`. Its version must match
 `cli/Cargo.toml`; <build> is `git rev-list --count <candidate-sha>`. The tag
-must point to the exact selected candidate in `main` history. The publisher validates these
+must point to the exact selected candidate: the head of its
+`release-candidate/*` branch, or a commit in `main` history for a `main`
+candidate. The publisher validates these
 conditions and creates the release tag and GitHub Release together. Do not
 create the tag separately. Never update, delete, or reuse a release tag.
 
