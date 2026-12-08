@@ -1239,13 +1239,20 @@ defmodule Tightbeam.HarnessProcess do
           reason
         )
 
+      {:error, _identity_reason} ->
+        recover_boot_identity_until(db, row, reason)
+
       # A read that timed out is no more an identity than one that failed;
       # both wait out the identity window before the row is left unidentified.
-      {status, _identity_reason} when status in [:error, :pending] ->
-        case recover_identity_until(db, row, deadline(identity_wait_ms())) do
-          {:ok, recovered} -> reconcile_boot_row(db, recovered, reason)
-          {:error, reason} -> unidentified(db, row, reason)
-        end
+      {:pending, _identity_read} ->
+        recover_boot_identity_until(db, row, reason)
+    end
+  end
+
+  defp recover_boot_identity_until(db, row, reason) do
+    case recover_identity_until(db, row, deadline(identity_wait_ms())) do
+      {:ok, recovered} -> reconcile_boot_row(db, recovered, reason)
+      {:error, reason} -> unidentified(db, row, reason)
     end
   end
 
