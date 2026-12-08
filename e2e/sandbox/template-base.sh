@@ -54,7 +54,8 @@ python3 -I -c 'import json, secrets; print(json.dumps({"cliToken": "tbc_" + secr
 chmod 600 "$boot/base/gateway.json"
 
 gateway_env=(env -i PATH="$PATH" HOME="$boot/home" TMPDIR="$boot/tmp" LC_ALL=C
-  TIGHTBEAM_BASE_DIR="$boot/base" TIGHTBEAM_PORT="$port" TIGHTBEAM_LOCAL_HOST_NAME="$host")
+  TIGHTBEAM_BASE_DIR="$boot/base" TIGHTBEAM_PORT="$port" TIGHTBEAM_LOCAL_HOST_NAME="$host"
+  ${npm_config_cache:+npm_config_cache="$npm_config_cache"})
 "${gateway_env[@]}" "$pkg/bin/tightbeam-gateway" start > "$boot/gateway.log" 2>&1 &
 gw=$!
 adapters_done() { grep -q "ACP adapter install into .* complete" "$boot/gateway.log"; }

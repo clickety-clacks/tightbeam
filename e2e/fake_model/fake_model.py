@@ -14,6 +14,9 @@ Endpoints:
 
 Usage: fake_model.py --port PORT --script RULES.json --log REQUESTS.jsonl
 
+The script file is read on every request, so a test may write or replace it
+at any point; a missing file means the default reply "OK" for everything.
+
 Script format (JSON):
   {
     "models": ["claude-sonnet-5"],
@@ -61,8 +64,11 @@ GATE_RULE = {
 
 
 def load_script(path):
-    with open(path) as f:
-        script = json.load(f)
+    try:
+        with open(path) as f:
+            script = json.load(f)
+    except FileNotFoundError:
+        script = {}
     if not isinstance(script, dict):
         raise SystemExit("fake_model: script must be a JSON object")
     script.setdefault("rules", [])
@@ -171,8 +177,12 @@ def choose(script, req):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    script = None
+    script_path = None
     log_file = None
+
+    @property
+    def script(self):
+        return load_script(self.script_path)
 
     def log_message(self, *args):
         pass
@@ -344,7 +354,7 @@ def main(argv):
     parser.add_argument("--script", required=True)
     parser.add_argument("--log", required=True)
     args = parser.parse_args(argv)
-    Handler.script = load_script(args.script)
+    Handler.script_path = args.script
     Handler.log_file = open(args.log, "a")
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.daemon_threads = True

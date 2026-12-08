@@ -109,6 +109,17 @@ defmodule Tightbeam.E2E.Sandbox do
           :ok ->
             sandbox
 
+          {:error, {:not_ready, detail}} when source == "scripted" ->
+            # In the network sandbox the gateway's catalog lookups are blocked,
+            # so boot never confirms readiness from a catalog. That gap alone
+            # is expected; any other gap still fails the test.
+            if Tightbeam.E2E.Scripted.only_catalog_blocked?(
+                 gateway.log_path,
+                 "#{harness.name} on #{E2E.machine()}"
+               ),
+              do: sandbox,
+              else: raise("gateway is not ready to run #{harness.name} turns (not_ready): #{detail}")
+
           {:error, {kind, detail}} ->
             raise "gateway is not ready to run #{harness.name} turns (#{kind}): #{detail}"
         end

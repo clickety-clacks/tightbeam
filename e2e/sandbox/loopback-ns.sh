@@ -72,7 +72,7 @@ case "$stage" in
   outer)
     # Host side: the outside half of the port relay, then the namespaces.
     mkdir -p "$dir"
-    : > "$dir/egress.jsonl"
+    touch "$dir/egress.jsonl"  # appended across restarts of the same sandbox
     python3 -I "$here/relay.py" tcp-to-unix "$expose" "$dir/expose.sock" & helpers+=($!)
     trap 'stop; exit 143' TERM INT
     LOOPBACK_NS_STAGE=netns LOOPBACK_NS_UID="$(id -u)" LOOPBACK_NS_GID="$(id -g)" \
