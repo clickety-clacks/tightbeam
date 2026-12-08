@@ -256,12 +256,14 @@ defmodule Tightbeam.HarklightWakes do
     do: Tightbeam.FeatureFlags.read(:harklight_pending_open_enabled)
 
   # A conversation that listens by itself: held and stopped ones keep their
-  # record until their own recovery.
+  # record until their own recovery, and one in an outage has not been read
+  # since the outage began.
   defp unheld_sql do
     """
     h.state='active' AND #{choice_sql()} IS NULL
     AND NOT EXISTS(SELECT 1 FROM harklight_feed_stops s WHERE s.handle=h.handle)
     AND NOT EXISTS(SELECT 1 FROM harklight_feed_pauses p WHERE p.handle=h.handle)
+    AND NOT EXISTS(SELECT 1 FROM harklight_listener_outages o WHERE o.handle=h.handle)
     """
   end
 
@@ -1602,6 +1604,7 @@ defmodule Tightbeam.HarklightWakes do
        feed_steady_delay: Keyword.get(opts, :feed_steady_delay_ms, @feed_steady_delay),
        quiet_after: Keyword.get(opts, :quiet_after_ms, @quiet_after),
        quiet_timers: %{},
+       caught_up: MapSet.new(),
        transport_failures: %{},
        cooldown_until: nil,
        cooldown_level: 0,
@@ -1616,9 +1619,7 @@ defmodule Tightbeam.HarklightWakes do
 
   @impl true
   def handle_info(:restore, %{db: db, restore_task: nil} = state) do
-    now = state.wall_now.()
-    quiet_before = now - state.quiet_after
-    task = Task.async(fn -> read_restore(db, quiet_before, now) end)
+    task = Task.async(fn -> read_restore(db) end)
     {:noreply, %{state | restore_task: task.ref}}
   end
 
@@ -1764,7 +1765,7 @@ defmodule Tightbeam.HarklightWakes do
          not MapSet.member?(state.stopping, handle) and not MapSet.member?(state.restart, handle) do
       case DB.refusable(fn -> Outage.finish(state.db, handle, true, state.wall_now.()) end) do
         {:ok, _} ->
-          {:noreply, confirm_feed_recovery(state, handle)}
+          {:noreply, state |> confirm_feed_recovery(handle) |> arm_quiet(handle)}
 
         {:error, reason} ->
           HarklightFailures.log_db_failure("listener steady outage completion", reason)
@@ -1877,7 +1878,7 @@ defmodule Tightbeam.HarklightWakes do
   def handle_info({:feed_ready_recorded, pid, handle, token}, state) do
     if state.workers[handle] == pid and state.launch_owners[handle] == token and
          not MapSet.member?(state.stopping, handle) and not MapSet.member?(state.restart, handle) do
-      {:noreply, state |> note_feed_ready(handle) |> arm_quiet(handle) |> admit_feed()}
+      {:noreply, state |> note_feed_ready(handle) |> caught_up(handle) |> admit_feed()}
     else
       {:noreply, state}
     end
@@ -1924,7 +1925,7 @@ defmodule Tightbeam.HarklightWakes do
   def handle_info({:feed_recovered, pid, handle, token}, state) do
     if state.workers[handle] == pid and state.launch_owners[handle] == token and
          not MapSet.member?(state.stopping, handle) and not MapSet.member?(state.restart, handle) do
-      {:noreply, confirm_feed_recovery(state, handle)}
+      {:noreply, state |> confirm_feed_recovery(handle) |> arm_quiet(handle)}
     else
       {:noreply, state}
     end
@@ -1944,7 +1945,7 @@ defmodule Tightbeam.HarklightWakes do
     case Enum.find(state.workers, fn {_handle, worker} -> worker == pid end) do
       {handle, ^pid} when is_map_key(state.launch_owners, handle) ->
         if state.launch_owners[handle] == token,
-          do: {:noreply, apply_feed_result(state, handle, token, result)},
+          do: {:noreply, state |> not_reading(handle) |> apply_feed_result(handle, token, result)},
           else: {:noreply, state}
 
       _ ->
@@ -1956,11 +1957,10 @@ defmodule Tightbeam.HarklightWakes do
   # when its manager crashes.
   def handle_info({:EXIT, _pid, _reason}, state), do: {:noreply, state}
 
-  # Conversations that went quiet are completed before anything is started, so
-  # none of them gets a listener.
-  defp read_restore(db, quiet_before, now) do
-    with {:ok, _} <- complete_quiet(db, nil, quiet_before, now),
-         {:ok, rows} <-
+  # A conversation that went quiet while the gateway was down is started like
+  # the others: its feed is read to the end first, and catching up finishes it.
+  defp read_restore(db) do
+    with {:ok, rows} <-
            DB.query(
              db,
              """
@@ -2012,16 +2012,30 @@ defmodule Tightbeam.HarklightWakes do
     {:noreply, state}
   end
 
+  defp caught_up(state, handle),
+    do: arm_quiet(%{state | caught_up: MapSet.put(state.caught_up, handle)}, handle)
+
+  defp not_reading(state, handle),
+    do: cancel_quiet(%{state | caught_up: MapSet.delete(state.caught_up, handle)}, handle)
+
   # One timer per conversation whose requests have all ended, due when it goes
-  # quiet. A capture, a committed end or a fresh start re-reads it.
+  # quiet. It runs only while the conversation's listener has caught up and is
+  # reading, so a conversation is never finished with part of its feed unread:
+  # a listener that stops takes the timer with it, and the next one sets it
+  # when it has caught up. A capture, a committed end, a recovery or a fresh
+  # start re-reads it.
   defp arm_quiet(state, handle) do
     state = cancel_quiet(state, handle)
 
-    case DB.query(
-           state.db,
-           "SELECT #{@conversation_ended_sql} FROM harklight_wake_handles h WHERE h.handle=?1 AND #{unheld_sql()}",
-           [handle]
-         ) do
+    case MapSet.member?(state.caught_up, handle) &&
+           DB.query(
+             state.db,
+             "SELECT #{@conversation_ended_sql} FROM harklight_wake_handles h WHERE h.handle=?1 AND #{unheld_sql()}",
+             [handle]
+           ) do
+      false ->
+        state
+
       {:ok, [[ended]]} when is_integer(ended) ->
         token = make_ref()
         delay = max(ended + state.quiet_after - state.wall_now.(), 0)
@@ -2048,9 +2062,9 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  # Completes the conversations (or the one named) whose last request ended at
-  # or before `before`, and returns them. Decided and written in one
-  # transaction, so a request registered meanwhile keeps its conversation open.
+  # Completes the conversation if its last request ended at or before `before`,
+  # and returns it. Decided and written in one transaction, so a request
+  # registered meanwhile keeps its conversation open.
   defp complete_quiet(db, handle, before, now) do
     DB.transaction(db, fn txn ->
       rows =
@@ -2058,9 +2072,7 @@ defmodule Tightbeam.HarklightWakes do
           txn,
           """
           SELECT h.handle FROM harklight_wake_handles h
-          WHERE #{unheld_sql()} AND #{@conversation_ended_sql}<=?1
-            AND (?2 IS NULL OR h.handle=?2)
-          ORDER BY h.createdAt,h.handle
+          WHERE h.handle=?2 AND #{unheld_sql()} AND #{@conversation_ended_sql}<=?1
           """,
           [before, handle]
         )
@@ -2087,6 +2099,7 @@ defmodule Tightbeam.HarklightWakes do
         deferred_read = MapSet.member?(state.restart, {handle, :deferred_read})
         {deferred_start, deferred_starts} = Map.pop(state.deferred_starts, handle)
         launched? = Map.has_key?(state.launch_owners, handle)
+        state = not_reading(state, handle)
 
         state = %{
           state
@@ -3610,7 +3623,7 @@ defmodule Tightbeam.HarklightWakes do
       case result do
         :ok ->
           arm_feed_steady(state, handle, elem(from, 0))
-          state |> note_feed_ready(handle) |> arm_quiet(handle)
+          state |> note_feed_ready(handle) |> caught_up(handle)
 
         {:error, "feed_state_unavailable"} ->
           observe_feed_failure(state, handle, "feed_state_unavailable")

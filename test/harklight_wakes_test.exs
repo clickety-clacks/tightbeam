@@ -4168,34 +4168,117 @@ defmodule Tightbeam.HarklightWakesTest do
     refute eventually(fn -> handle_state.() != {:ok, [["active"]]} end, 200)
   end
 
-  test "a gateway start listens to a conversation inside the quiet delay and completes one past it",
-       %{db: db} do
+  test "a gateway start listens to a conversation inside the quiet delay; one past it is read " <>
+         "to its end first, so Chat sent while the gateway was down arrives, and then finishes",
+       %{db: db, session: session} do
     :ok = HarklightWakes.capture_feed(db, @handle, 9, [native_answer(9)], :live)
+    chat = JSON.encode!(feed_chat(10, "request", "while-down"))
 
     fake_harklight_agent!("""
     printf '%s\n' "$*" >> "$0.calls"
-    printf '%s\n' '{"kind":"caught_up","rev":9}'
+    printf '%s\n' "$$" > "$0.pid"
+    if [ -e "$0.chat" ]; then
+      printf '%s\n' '#{chat}' '{"kind":"caught_up","rev":10}'
+    else
+      printf '%s\n' '{"kind":"caught_up","rev":9}'
+    fi
     exec sleep 300
     """)
 
     agent = System.find_executable("harklight-agent")
-    only_call = "listen --follow --session #{@handle} --after 9\n"
+    call = "listen --follow --session #{@handle} --after 9\n"
+    handle_state = fn -> DB.query(db, "SELECT state FROM harklight_wake_handles") end
 
     # Just answered: Chat can still arrive.
     start_supervised!({HarklightWakes, db: db})
-    assert eventually(fn -> File.read(agent <> ".calls") == {:ok, only_call} end)
+    assert eventually(fn -> File.read(agent <> ".calls") == {:ok, call} end)
     :ok = stop_supervised(HarklightWakes)
-    assert {:ok, [["active"]]} = DB.query(db, "SELECT state FROM harklight_wake_handles")
+    assert {:ok, [["active"]]} = handle_state.()
 
-    # An hour later nothing can.
+    # Chat is sent inside the Server's window while the gateway is down, and the
+    # gateway comes back an hour later.
+    File.touch!(agent <> ".chat")
     later = fn -> System.system_time(:millisecond) + 3_600_000 end
     start_supervised!({HarklightWakes, db: db, wall_now: later})
 
     assert eventually(fn ->
-             DB.query(db, "SELECT state FROM harklight_wake_handles") == {:ok, [["complete"]]}
+             handle_state.() == {:ok, [["complete"]]} and
+               not os_process_alive?(String.trim(File.read!(agent <> ".pid")))
            end)
 
-    refute eventually(fn -> File.read!(agent <> ".calls") != only_call end, 20)
+    assert {:ok, [[session.session_key]]} ==
+             DB.query(db, """
+             SELECT d.sessionKey FROM harklight_wake_deliveries d
+             JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId
+             WHERE e.entryKind='discussion'
+             """)
+
+    assert File.read!(agent <> ".calls") == call <> call
+    assert {:ok, [[10]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
+  end
+
+  test "a conversation whose listener is in an outage past the quiet delay is not finished; " <>
+         "Chat sent during the outage arrives after recovery, and then it finishes",
+       %{db: db, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 9, [native_answer(9)], :live)
+    chat = JSON.encode!(feed_chat(10, "request", "during-outage"))
+
+    fake_harklight_agent!("""
+    printf '%s\n' "$*" >> "$0.calls"
+    if [ -e "$0.up" ]; then
+      printf '%s\n' "$$" > "$0.pid"
+      printf '%s\n' '#{chat}' '{"kind":"caught_up","rev":10}'
+      exec sleep 300
+    fi
+    if [ ! -e "$0.failed" ]; then
+      : > "$0.failed"
+      printf '%s\n' '{"kind":"caught_up","rev":9}'
+      sleep 0.2
+    fi
+    printf '%s\n' 'server returned HTTP 503: Some("retry_later") (request ID Some("transient-feed"))' >&2
+    exit 1
+    """)
+
+    agent = System.find_executable("harklight-agent")
+    calls = fn -> File.read!(agent <> ".calls") |> String.split("\n", trim: true) |> length() end
+    handle_state = fn -> DB.query(db, "SELECT state FROM harklight_wake_handles") end
+
+    start_supervised!(
+      {HarklightWakes,
+       db: db,
+       quiet_after_ms: 600,
+       retry_delays: [50],
+       retry_jitter: false,
+       feed_cooldown_base_ms: 50,
+       feed_cooldown_max_ms: 100,
+       feed_steady_delay_ms: 50}
+    )
+
+    # The listener caught up, then failed, and its retries fail too.
+    assert eventually(fn -> File.exists?(agent <> ".calls") and calls.() >= 3 end)
+
+    # Past the quiet delay, with the listener still down, the conversation is open.
+    Process.sleep(1_000)
+    assert {:ok, [[state]]} = handle_state.()
+    assert state != "complete"
+    assert {:ok, [[9]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
+
+    File.touch!(agent <> ".up")
+
+    assert eventually(fn ->
+             DB.query(db, """
+             SELECT d.sessionKey FROM harklight_wake_deliveries d
+             JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId
+             WHERE e.entryKind='discussion'
+             """) == {:ok, [[session.session_key]]}
+           end)
+
+    assert eventually(fn ->
+             handle_state.() == {:ok, [["complete"]]} and
+               not os_process_alive?(String.trim(File.read!(agent <> ".pid")))
+           end)
+
+    assert {:ok, [[10]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
   end
 
   test "a conversation listens while its request is open and stops after the request is retracted",
