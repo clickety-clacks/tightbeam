@@ -38,3 +38,9 @@ The compatibility cells never run these.
   starts no listener, also for conversations an earlier gateway left marked active; a new request in
   a finished conversation listens again and its answer is delivered. Listener processes are counted
   with `ps`.
+- `shared-feed` (about fifteen minutes, needs Agent 0.2.19 or newer): the gateway runs with
+  `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`. Three sessions open eighteen conversations; there is one
+  listener process throughout and the gateway's open file handles do not grow with them. Answers
+  and Chat reach the session that sent the request, Chat sent while the gateway was down arrives
+  once, what waits in two sessions after an unservable position is recovered in one all-sessions
+  read, and after the Server's Chat window it refuses further Chat.

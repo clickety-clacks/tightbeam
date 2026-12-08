@@ -1313,7 +1313,127 @@ def scenario_quiet(w):
         g.stop()
 
 
-LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet)}
+SHARED_REQUIRED = ["one_stream.open", "one_stream.grows", "one_stream.answers", "one_stream.calls",
+                   "chat.in_window", "start.catch_up", "recovery.two_sessions", "server.chat_closed", "one_stream.end"]
+
+
+def gateway_fds(g):
+    """Open file handles of the gateway's runtime process."""
+    most = 0
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                if os.readlink(f"/proc/{pid}/exe").endswith("beam.smp") and f"={g.d}/".encode() in open(f"/proc/{pid}/environ", "rb").read():
+                    most = max(most, len(os.listdir(f"/proc/{pid}/fd")))
+            except OSError:
+                pass
+    return most
+
+
+def listener_args(g):
+    """Arguments of this gateway's Agent listener processes, from ps: it holds for an Agent the package carries too,
+    which the call log does not see."""
+    out = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True).stdout
+    res = []
+    for line in out.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        exe, _, rest = args.partition(" ")
+        if rest.startswith("listen --follow") and "harklight-agent" in exe and "tightbeam" not in os.path.basename(exe):
+            try:
+                if f"={g.d}/".encode() in open(f"/proc/{pid}/environ", "rb").read():
+                    res.append(rest)
+            except OSError:
+                pass
+    return res
+
+
+def scenario_shared(w):
+    """One Harklight stream per account: conversations of several sessions share one listener process, and its
+    count and the gateway's open file handles stay flat as conversations are added. Takes about fifteen minutes."""
+    g = Gateway(w, "shared", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"])
+    R = g.R
+    g.start()
+    try:
+        g.setup_org()
+        sessions = [(g.key, g.session_dir)] + [g.spawn(f"compat sender {i}", f"compat-sender-{i}") for i in (2, 3)]
+
+        def request(n, title):
+            key, directory = sessions[n]
+            ok, d, raw = g.send("--type", "request", "--title", title, "--body", "pick", "--choices-json", CHOICES, "--reply", session_dir=directory)
+            assert ok, f"send failed: {raw}"
+            return key, d["handle"], d["messageId"]
+
+        def heard(conv, pred, seconds=60):
+            key, handle, item = conv
+            return g.wait_event(handle, pred, seconds, key=key)
+
+        def chat(conv, label):
+            text = f"{label}-{uuid.uuid4().hex[:8]}"
+            rc, d, raw = g.person("person-reply", "--item-id", conv[2], "--text", text)
+            return rc, text, raw
+
+        streams = lambda: [a for a in listener_args(g) if a.startswith("listen --follow --all-sessions ")]
+        scoped = lambda: [a for a in listener_args(g) if a.startswith("listen --follow --session ")]
+        shape = lambda: f"listener processes={len(g.listeners())}, gateway open file handles={gateway_fds(g)}"
+
+        convs = [request(n, f"shared {n}-{i}") for n in range(3) for i in range(2)]
+        g.wait(lambda: len(g.listeners()) == 1, 90)
+        time.sleep(10)
+        listeners, fds = len(g.listeners()), gateway_fds(g)
+        R.check("one_stream.open", listeners == 1 and fds > 0, f"{len(convs)} conversations from {len(sessions)} sessions: {shape()}")
+
+        convs += [request(n, f"shared more {n}-{i}") for n in range(3) for i in range(4)]
+        time.sleep(10)
+        R.check("one_stream.grows", len(g.listeners()) == 1 and abs(gateway_fds(g) - fds) <= 3,
+                f"{len(convs)} conversations: {shape()} (was {fds} with 6)")
+
+        answered = time.time()
+        got = 0
+        for conv in (convs[0], convs[2], convs[4]):
+            rc, d, raw = g.person("answer", "--item-id", conv[2], "--request-revision", "1", "--choice", "choice-1")
+            got += rc == 0 and len(heard(conv, is_terminal(conv[2]))) == 1
+        R.check("one_stream.answers", got == 3, f"answers that reached the session that sent the request={got} of 3")
+        R.check("one_stream.calls", len(streams()) == 1 and not scoped(),
+                f"all-sessions stream processes={len(streams())}, per-conversation listener processes={len(scoped())}")
+
+        rc, text, raw = chat(convs[0], "chat-after-answer")
+        got = heard(convs[0], is_chat(text))
+        R.check("chat.in_window", rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
+                f"Chat after an answer, inside the Server's window: rc={rc}, turns of the sending session carrying it={len(got)}")
+
+        # Chat sent while the gateway is down arrives once after its start.
+        g.stop()
+        rc, text, raw = chat(convs[7], "while-down")
+        g.start()
+        got = heard(convs[7], is_chat(text), 90)
+        R.check("start.catch_up", rc == 0 and len(got) == 1 and len(g.listeners()) == 1 and not scoped(),
+                f"Chat sent while the gateway was down: turns carrying it={len(got)}; {shape()}")
+
+        # A position the Server cannot serve: what waits in two sessions' conversations is recovered in one read.
+        g.stop()
+        g.db("UPDATE harklight_account_feeds SET rev=999999999", write=True)
+        rc1, text, raw = chat(convs[8], "while-expired")
+        rc2, d, raw = g.person("answer", "--item-id", convs[13][2], "--request-revision", "1", "--choice", "choice-1")
+        g.start()
+        one = heard(convs[8], is_chat(text), 90)
+        two = heard(convs[13], is_terminal(convs[13][2]), 90)
+        position = g.db("SELECT rev,recoveryToken FROM harklight_account_feeds")
+        recovered = len(position) == 1 and position[0][0] is not None and position[0][0] < 999999999 and position[0][1] is None
+        R.check("recovery.two_sessions", rc1 == 0 and rc2 == 0 and len(one) == 1 and len(two) == 1 and recovered and convs[8][0] != convs[13][0],
+                f"after an unservable position: chat delivered={len(one)}, another session's answer delivered={len(two)}, position afterwards={position}")
+
+        # Once the Server closes Chat on an answered message nothing more can arrive for it.
+        time.sleep(max(answered + 10 * 60 + 45 - time.time(), 0))
+        rc, text, raw = chat(convs[0], "after-close")
+        R.check("server.chat_closed", rc != 0, f"the Server refuses Chat after its window: rc={rc} {raw[:200]}")
+        ids = [e["event_id"] for key, directory in sessions for e in g.events(key=key)]
+        R.check("one_stream.end", len(g.listeners()) == 1 and not scoped() and len(ids) == len(set(ids)),
+                f"{shape()}; events delivered={len(ids)}, distinct={len(set(ids))}")
+    finally:
+        g.stop()
+
+
+LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": (SHARED_REQUIRED, scenario_shared)}
 
 
 def main():
