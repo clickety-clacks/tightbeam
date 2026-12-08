@@ -1075,15 +1075,27 @@ defmodule Tightbeam.HarklightSend do
          runner,
          %{request: %{"message" => %{"message_id" => legacy_id}}} = record
        ) do
-    with {:ok, message} <-
-           read_change_item(runner, HarklightAgent.message_get_args(record.sender_id, legacy_id)) do
+    with {:ok, found} <-
+           read_change_item(
+             runner,
+             HarklightAgent.message_get_args(record.sender_id, legacy_id),
+             true
+           ),
+         {:ok, message} <- read_sent_item(runner, found) do
       if message["session"] == record.handle and message["sender"] == record.sender_id,
         do: {:ok, message["item_id"]},
         else: {:error, "harklight_result_mismatch"}
     end
   end
 
-  defp read_change_item(runner, args) do
+  # Agent 0.2.7 and later answer a sender-qualified lookup with the account view,
+  # which names the item. Read that item for the sent message and its session.
+  defp read_sent_item(runner, %{"view" => "account", "item_id" => item_id}),
+    do: read_change_item(runner, HarklightAgent.message_get_args(item_id))
+
+  defp read_sent_item(_runner, message), do: {:ok, message}
+
+  defp read_change_item(runner, args, account_view? \\ HarklightItemIds.enabled?()) do
     case runner.(args) do
       {output, 0} ->
         case JSON.decode(output) do
@@ -1093,8 +1105,8 @@ defmodule Tightbeam.HarklightSend do
 
           {:ok, %{"view" => "account", "item" => %{"item_id" => item} = message}}
           when is_binary(item) and item != "" ->
-            if HarklightItemIds.enabled?(),
-              do: {:ok, message},
+            if account_view?,
+              do: {:ok, Map.put(message, "view", "account")},
               else: {:error, "harklight_result_mismatch"}
 
           _ ->
