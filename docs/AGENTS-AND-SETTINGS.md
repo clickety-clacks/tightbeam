@@ -37,11 +37,12 @@ Tightbeam does not choose directories for you. A gateway with no
 `HARKLIGHT_IDENTITY_DIR` uses the Agent's defaults.
 
 On the gateway's machine, as the user the gateway runs as, connect with new
-directories under the Tightbeam base directory. This needs Harklight Agent
+directories under the Tightbeam base directory (agent sessions receive it as
+`TIGHTBEAM_HOME`). This needs Harklight Agent
 0.2.6 or later and the full invitation link:
 
 ```sh
-dir="${TIGHTBEAM_BASE_DIR:-$HOME/.tightbeam}/harklight"
+dir="${TIGHTBEAM_BASE_DIR:-${TIGHTBEAM_HOME:-$HOME/.tightbeam}}/harklight"
 env -u HARKLIGHT_CA_FILE -u HARKLIGHT_DEVICE_PORT harklight-agent \
   --identity-dir "$dir/identity" --state-dir "$dir/state" \
   setup '<invitation link>'
