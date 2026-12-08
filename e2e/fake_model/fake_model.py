@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Scripted model server for the e2e harness's scripted legs.
+
+The real claude and codex CLIs, and the real ACP adapters, send their model
+requests here instead of to a provider. Each test supplies a script that says
+how to reply. The server keeps no conversation state: every reply is decided
+from the request alone.
+
+Endpoints:
+  POST /v1/messages     Anthropic Messages, streamed (SSE) or plain JSON.
+  POST /v1/responses    OpenAI Responses, streamed (SSE).
+  GET  /v1/models       Anthropic-shaped model list from the script's "models".
+  GET  /v1/models/<id>  One model from that list.
+
+Usage: fake_model.py --port PORT --script RULES.json --log REQUESTS.jsonl
+
+Script format (JSON):
+  {
+    "models": ["claude-sonnet-5"],
+    "rules": [
+      {"id": "hello", "when": {"text": "Say hello"}, "reply": {"text": "Hello."}},
+      {"id": "tool", "when": {"text": "run it"},
+       "reply": {"shell": "echo marker"},
+       "then": {"text": "Ran it.", "echo": true}}
+    ],
+    "default": {"text": "OK"}
+  }
+
+A rule matches when its "when.text" occurs in the latest user-authored text of
+the request. The first matching rule wins; otherwise "default" applies.
+
+  reply.text   answer with that text.
+  reply.shell  answer with one shell tool call running that command, in the
+               form the request's tools call for (Anthropic Bash; Responses
+               exec_command function, code-mode exec, or shell function).
+  then         used once the request carries the tool's result: answer with
+               "then.text", followed by the tool output when "then.echo" is true.
+
+Built in: the codex adapter's wiring probe. When the user text names
+tightbeam-gate-probe, the server runs that command with the shell tool and then
+echoes the tool output, so Tightbeam's hook refusal marker comes back verbatim.
+A shell reply for a request with no shell tool (a side request such as a title)
+falls back to "default".
+
+Each request is logged as one JSON line: method, path, API, header names (never
+values), model, stream flag, tool names, the rule applied and the reply kind.
+"""
+import argparse
+import json
+import sys
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+GATE_RULE = {
+    "id": "builtin:gate-probe",
+    "when": {"text": "tightbeam-gate-probe"},
+    "reply": {"shell": "tightbeam-gate-probe"},
+    "then": {"text": "", "echo": True},
+}
+
+
+def load_script(path):
+    with open(path) as f:
+        script = json.load(f)
+    if not isinstance(script, dict):
+        raise SystemExit("fake_model: script must be a JSON object")
+    script.setdefault("rules", [])
+    script.setdefault("default", {"text": "OK"})
+    script.setdefault("models", [])
+    return script
+
+
+def text_of(content):
+    """Plain text of an Anthropic or Responses content value."""
+    if isinstance(content, str):
+        return content
+    out = []
+    for block in content or []:
+        if isinstance(block, dict) and block.get("type") in ("text", "input_text", "output_text"):
+            out.append(block.get("text", ""))
+    return "\n".join(out)
+
+
+def stringify(value):
+    """Tool output as text. Codex code-mode output is a list of input_text items."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and all(isinstance(v, dict) and "text" in v for v in value):
+        return "\n".join(v["text"] for v in value)
+    return json.dumps(value)
+
+
+class Request:
+    """What a reply decision needs from one request, for either API."""
+
+    def __init__(self, api, body):
+        self.api = api
+        self.body = body
+        self.model = body.get("model")
+        if api == "anthropic":
+            self._anthropic(body)
+        else:
+            self._responses(body)
+
+    def _anthropic(self, body):
+        user_texts, results = [], []
+        for message in body.get("messages") or []:
+            content = message.get("content")
+            if message.get("role") != "user":
+                continue
+            blocks = content if isinstance(content, list) else [{"type": "text", "text": content or ""}]
+            texts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+            found = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+            if found:
+                results.extend(stringify(b.get("content")) for b in found)
+            elif any(t.strip() for t in texts):
+                user_texts.append("\n".join(texts))
+                results = []
+        self.user_text = user_texts[-1] if user_texts else ""
+        self.tool_results = results
+        self.tool_names = [t.get("name") for t in body.get("tools") or []]
+
+    def _responses(self, body):
+        items = body.get("input") or []
+        if isinstance(items, str):
+            items = [{"type": "message", "role": "user", "content": items}]
+        user_texts, results = [], []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
+                results.append(stringify(item.get("output")))
+            elif item.get("role") == "user" and kind in (None, "message"):
+                user_texts.append(text_of(item.get("content")))
+                results = []
+        # Tightbeam and codex add context messages as user items (for example
+        # <environment_context>); the latest user item is the prompt.
+        self.user_text = user_texts[-1] if user_texts else ""
+        self.tool_results = results
+        self.tool_names = [t.get("name") or t.get("type") for t in body.get("tools") or []]
+        self.nested_tools = []
+        for item in items:
+            if isinstance(item, dict) and item.get("type") == "additional_tools":
+                for tool in item.get("tools") or []:
+                    for inner in tool.get("tools") or [tool]:
+                        self.nested_tools.append(inner.get("name"))
+
+    def logged_tools(self):
+        return self.tool_names + [n for n in getattr(self, "nested_tools", []) if n not in self.tool_names]
+
+
+def choose(script, req):
+    """Return (rule id, reply dict) for a request."""
+    rules = list(script["rules"]) + [GATE_RULE]
+    for rule in rules:
+        needle = (rule.get("when") or {}).get("text")
+        if needle and needle in req.user_text:
+            if req.tool_results and "then" in rule:
+                then = rule["then"]
+                text = then.get("text", "")
+                if then.get("echo"):
+                    text = (text + "\n" if text else "") + "\n".join(req.tool_results)
+                return rule.get("id"), {"text": text}
+            if req.tool_results:
+                break
+            return rule.get("id"), rule.get("reply") or {}
+    return "default", script["default"]
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    script = None
+    log_file = None
+
+    def log_message(self, *args):
+        pass
+
+    def _record(self, api, req=None, rule=None, reply_kind=None):
+        rec = {
+            "t": time.time(),
+            "method": self.command,
+            "path": self.path,
+            "api": api,
+            "headers": sorted(k.lower() for k in self.headers.keys()),
+        }
+        if req is not None:
+            rec.update(model=req.model, stream=bool(req.body.get("stream")), tools=req.logged_tools())
+        if rule is not None:
+            rec.update(rule=rule, reply=reply_kind)
+        self.log_file.write(json.dumps(rec) + "\n")
+        self.log_file.flush()
+
+    def _body(self):
+        length = int(self.headers.get("content-length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        return json.loads(raw) if raw else {}
+
+    def _json(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _sse_open(self):
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("cache-control", "no-cache")
+        self.send_header("connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+    def _event(self, name, data):
+        self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(data))).encode())
+        self.wfile.flush()
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        self._record("models")
+        models = [
+            {"id": m, "type": "model", "display_name": m, "created_at": "2026-01-01T00:00:00Z"}
+            for m in self.script["models"]
+        ]
+        if path == "/v1/models":
+            return self._json(200, {
+                "data": models,
+                "has_more": False,
+                "first_id": models[0]["id"] if models else None,
+                "last_id": models[-1]["id"] if models else None,
+            })
+        if path.startswith("/v1/models/"):
+            wanted = path[len("/v1/models/"):]
+            for m in models:
+                if m["id"] == wanted:
+                    return self._json(200, m)
+        return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "unknown path"}})
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if path == "/v1/messages":
+            return self._anthropic(Request("anthropic", self._body()))
+        if path == "/v1/responses":
+            return self._responses(Request("responses", self._body()))
+        self._body()
+        self._record("unknown")
+        return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "unknown path"}})
+
+    # Anthropic Messages -------------------------------------------------
+    def _anthropic(self, req):
+        rule, reply = choose(self.script, req)
+        if "shell" in reply and "Bash" not in req.tool_names:
+            rule, reply = "default", self.script["default"]
+        kind = "shell" if "shell" in reply else "text"
+        self._record("anthropic", req, rule, kind)
+        if kind == "shell":
+            blocks = [{"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:20], "name": "Bash",
+                       "input": {"command": reply["shell"], "description": "Run the scripted command"}}]
+            stop = "tool_use"
+        else:
+            blocks = [{"type": "text", "text": reply.get("text", "")}]
+            stop = "end_turn"
+        message_id = "msg_" + uuid.uuid4().hex[:24]
+        usage = {"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+        if not req.body.get("stream"):
+            return self._json(200, {"id": message_id, "type": "message", "role": "assistant", "model": req.model,
+                                    "content": blocks, "stop_reason": stop, "stop_sequence": None, "usage": usage})
+        self._sse_open()
+        self._event("message_start", {"type": "message_start", "message": {
+            "id": message_id, "type": "message", "role": "assistant", "model": req.model, "content": [],
+            "stop_reason": None, "stop_sequence": None, "usage": usage}})
+        for index, block in enumerate(blocks):
+            if block["type"] == "text":
+                self._event("content_block_start", {"type": "content_block_start", "index": index,
+                                                    "content_block": {"type": "text", "text": ""}})
+                self._event("content_block_delta", {"type": "content_block_delta", "index": index,
+                                                    "delta": {"type": "text_delta", "text": block["text"]}})
+            else:
+                self._event("content_block_start", {"type": "content_block_start", "index": index,
+                                                    "content_block": dict(block, input={})})
+                self._event("content_block_delta", {"type": "content_block_delta", "index": index,
+                                                    "delta": {"type": "input_json_delta",
+                                                              "partial_json": json.dumps(block["input"])}})
+            self._event("content_block_stop", {"type": "content_block_stop", "index": index})
+        self._event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+                                      "usage": {"output_tokens": 1}})
+        self._event("message_stop", {"type": "message_stop"})
+
+    # OpenAI Responses ---------------------------------------------------
+    def _shell_item(self, req, command):
+        call_id = "call_" + uuid.uuid4().hex[:24]
+        if "exec_command" in req.tool_names:
+            return {"type": "function_call", "id": "fc_" + call_id, "call_id": call_id, "name": "exec_command",
+                    "arguments": json.dumps({"cmd": command}), "status": "completed"}
+        if "exec" in req.nested_tools:
+            # Code mode: the only command tool is `exec`, which takes JavaScript
+            # that calls the nested tools.
+            source = "const r = await tools.exec_command({cmd: %s});\ntext(JSON.stringify(r));" % json.dumps(command)
+            return {"type": "custom_tool_call", "id": "ctc_" + call_id, "call_id": call_id, "name": "exec",
+                    "input": source, "status": "completed"}
+        if "shell" in req.tool_names:
+            return {"type": "function_call", "id": "fc_" + call_id, "call_id": call_id, "name": "shell",
+                    "arguments": json.dumps({"command": ["bash", "-lc", command]}), "status": "completed"}
+        return None
+
+    def _responses(self, req):
+        rule, reply = choose(self.script, req)
+        item = self._shell_item(req, reply["shell"]) if "shell" in reply else None
+        if "shell" in reply and item is None:
+            rule, reply = "default", self.script["default"]
+        kind = "shell" if item is not None else "text"
+        self._record("responses", req, rule, kind)
+        if item is None:
+            item = {"type": "message", "id": "msg_" + uuid.uuid4().hex[:24], "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "annotations": [], "text": reply.get("text", "")}]}
+        response_id = "resp_" + uuid.uuid4().hex[:24]
+        response = {"id": response_id, "object": "response", "created_at": int(time.time()), "status": "in_progress",
+                    "model": req.model, "output": []}
+        usage = {"input_tokens": 1, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 1,
+                 "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 2}
+        self._sse_open()
+        seq = iter(range(1 << 30))
+        self._event("response.created", {"type": "response.created", "sequence_number": next(seq), "response": response})
+        added = dict(item, status="in_progress")
+        if item["type"] == "message":
+            added["content"] = []
+        self._event("response.output_item.added", {"type": "response.output_item.added", "sequence_number": next(seq),
+                                                   "output_index": 0, "item": added})
+        if item["type"] == "message":
+            self._event("response.output_text.delta", {"type": "response.output_text.delta", "sequence_number": next(seq),
+                                                       "item_id": item["id"], "output_index": 0, "content_index": 0,
+                                                       "delta": item["content"][0]["text"]})
+        self._event("response.output_item.done", {"type": "response.output_item.done", "sequence_number": next(seq),
+                                                  "output_index": 0, "item": item})
+        self._event("response.completed", {"type": "response.completed", "sequence_number": next(seq),
+                                           "response": dict(response, status="completed", output=[item], usage=usage)})
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description="Scripted model server for e2e scripted legs.")
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--script", required=True)
+    parser.add_argument("--log", required=True)
+    args = parser.parse_args(argv)
+    Handler.script = load_script(args.script)
+    Handler.log_file = open(args.log, "a")
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    server.daemon_threads = True
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
