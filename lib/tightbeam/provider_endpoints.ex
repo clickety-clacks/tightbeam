@@ -41,7 +41,8 @@ defmodule Tightbeam.ProviderEndpoints do
       with [provider, base] <- String.split(String.trim(pair), "=", parts: 2),
            true <- Map.has_key?(@vendor_origins, provider),
            false <- Map.has_key?(acc, provider),
-           %URI{scheme: scheme, host: host} when scheme in ["http", "https"] and host not in [nil, ""] <-
+           %URI{scheme: scheme, host: host}
+           when scheme in ["http", "https"] and host not in [nil, ""] <-
              URI.parse(base) do
         Map.put(acc, provider, String.trim_trailing(base, "/"))
       else

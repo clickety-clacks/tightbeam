@@ -131,6 +131,7 @@ defmodule Tightbeam.FeatureFlags do
 
   defp parse(value, :provider_base_urls, env),
     do: {:ok, Tightbeam.ProviderEndpoints.parse!(value, env)}
+
   defp parse("false", :enable_only, _env), do: :ignore
 
   defp parse("true", type, _env) when type in [:boolean, :enable_only, :numeric_boolean],

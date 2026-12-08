@@ -62,8 +62,7 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
     with {:initialize, {:ok, initialized}} <-
            {:initialize, Conn.initialize(conn, timeout: @timeout)},
          {:test_provider_sign_in, :ok} <-
-           {:test_provider_sign_in,
-            Antigravity.test_provider_sign_in(conn, timeout: @timeout)},
+           {:test_provider_sign_in, Antigravity.test_provider_sign_in(conn, timeout: @timeout)},
          {:close_capability, {:ok, %{close: true}}} <-
            {:close_capability, Antigravity.capabilities(initialized)},
          {:session_new, {:ok, %{"sessionId" => sid} = result}} when is_binary(sid) <-
