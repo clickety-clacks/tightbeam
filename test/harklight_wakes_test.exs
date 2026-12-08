@@ -25,6 +25,19 @@ defmodule Tightbeam.HarklightWakesTest do
     Wakes
   }
 
+  # Serves one release's compatibility.json as the release download does.
+  defmodule CompatibilityStatementPlug do
+    def init(opts), do: opts
+
+    def call(conn, {path, body, parent}) do
+      send(parent, :statement_fetched)
+
+      if body && URI.decode(conn.request_path) == path,
+        do: Plug.Conn.send_resp(conn, 200, body),
+        else: Plug.Conn.send_resp(conn, 404, "Not Found")
+    end
+  end
+
   # Refuses the listener's active-state write as an overloaded database would,
   # a given number of times, and forwards everything else to the real owner.
   defmodule FeedStateOverloadDB do
@@ -5724,6 +5737,298 @@ defmodule Tightbeam.HarklightWakesTest do
     System.cmd("pkill", ["-KILL", "-f", "^#{sleep} #{seconds}$"])
     assert {:ok, next, _} = Tightbeam.HarklightChild.open(key, sleep, [seconds], opts)
     Tightbeam.HarklightChild.request_stop(next)
+  end
+
+  # Publishes a release's compatibility.json on a local server standing in for
+  # the release download, and makes the gateway that release. With nil
+  # versions the release has no statement.
+  defp compatibility_statement!(versions) do
+    tag = "v0.1.99+#{System.unique_integer([:positive])}"
+    body = versions && JSON.encode!(%{"harklightAgent" => %{"supportedVersions" => versions}})
+    plug = {CompatibilityStatementPlug, {"/#{tag}/compatibility.json", body, self()}}
+
+    server =
+      start_supervised!({Bandit, plug: plug, port: 0, ip: {127, 0, 0, 1}, startup_log: false})
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+
+    for {key, value} <- [
+          harklight_release_tag: tag,
+          harklight_compatibility_releases: "http://127.0.0.1:#{port}"
+        ] do
+      previous = Application.fetch_env(:tightbeam, key)
+      Application.put_env(:tightbeam, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, key, value)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+    end
+
+    tag
+  end
+
+  defp main_wakes(db, pattern) do
+    {:ok, rows} =
+      DB.query(db, "SELECT sessionKey,class,prompt FROM wakes WHERE wakeId LIKE ?1", [pattern])
+
+    rows
+  end
+
+  test "an untested Agent version wakes Main once per version", %{db: db, main: main} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    compatibility_statement!(["0.2.16", "0.2.17"])
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      exec sleep 30
+      """,
+      "0.2.9",
+      log_version: true
+    )
+
+    agent = System.find_executable("harklight-agent")
+    main_key = main.session_key
+    untested = fn -> main_wakes(db, "w_harklight_agent_untested_%") end
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+
+    assert eventually(fn -> length(untested.()) == 1 end)
+    assert [[^main_key, "fyi", prompt]] = untested.()
+    assert prompt =~ "harklight-agent 0.2.9 at #{agent}"
+    assert prompt =~ "not yet verified"
+    assert prompt =~ "Tested Agent versions: 0.2.16, 0.2.17."
+    assert prompt =~ "not a known failure"
+
+    # Listening was not held back by it.
+    assert eventually(fn ->
+             DB.query(db, "SELECT state FROM harklight_wake_handles") == {:ok, [["active"]]}
+           end)
+
+    # A gateway restart asks the same Agent again and tells nobody twice.
+    :ok = stop_supervised(HarklightWakes)
+    :persistent_term.erase({HarklightWakes, :pending_agent, agent})
+
+    probes = fn ->
+      Enum.count(String.split(File.read!(agent <> ".calls"), "\n"), &(&1 == "--version"))
+    end
+
+    asked = probes.()
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+    assert eventually(fn -> probes.() > asked end)
+    refute eventually(fn -> length(untested.()) != 1 end, 30)
+
+    # The statement was fetched once and then read from the base dir.
+    assert_received :statement_fetched
+    refute_received :statement_fetched
+
+    # Replacing the Agent with another untested version tells Main again.
+    :ok = stop_supervised(HarklightWakes)
+    replaced = String.replace(File.read!(agent), "agent 0.2.9'", "agent 0.2.10'")
+    File.write!(agent, replaced)
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+    assert eventually(fn -> length(untested.()) == 2 end)
+    assert Enum.any?(untested.(), fn [_, _, prompt] -> prompt =~ "harklight-agent 0.2.10 at" end)
+  end
+
+  test "a tested Agent version wakes nobody", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    compatibility_statement!(["0.2.9"])
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      exec sleep 30
+      """,
+      "0.2.9",
+      log_version: true
+    )
+
+    agent = System.find_executable("harklight-agent")
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+
+    assert eventually(fn ->
+             File.exists?(agent <> ".calls") and File.read!(agent <> ".calls") =~ "--version"
+           end)
+
+    refute eventually(fn -> main_wakes(db, "w_harklight_agent_untested_%") != [] end, 30)
+  end
+
+  test "without a published compatibility statement every Agent version is untested", %{
+    db: db,
+    main: main
+  } do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      exec sleep 30
+      """,
+      "0.2.17"
+    )
+
+    tag = compatibility_statement!(nil)
+    main_key = main.session_key
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+    assert eventually(fn -> main_wakes(db, "w_harklight_agent_untested_%") != [] end)
+
+    assert [[^main_key, "fyi", prompt]] = main_wakes(db, "w_harklight_agent_untested_%")
+    assert prompt =~ "harklight-agent 0.2.17 at"
+    assert prompt =~ "not yet verified"
+    assert prompt =~ "(no compatibility statement found for Tightbeam #{tag})."
+    assert prompt =~ "Tested Agent versions: none."
+  end
+
+  for {name, status, output, kind} <- [
+        {:unsupported_version, 5,
+         ~s|server returned HTTP 400: Some("unsupported") (request ID None)|,
+         "unsupported_version"},
+        {:invalid_request, 2,
+         ~s|server returned HTTP 400: Some("invalid_request") (request ID None)|,
+         "invalid_request"},
+        {:unknown_flag, 2, "error: unexpected argument '--after' found",
+         "did not recognize a command or flag"}
+      ] do
+    @incompatible_status status
+    @incompatible_output output
+    @incompatible_kind kind
+
+    test "incompatibility #{name} wakes Main once per episode", %{
+      db: db,
+      main: main,
+      session: session
+    } do
+      :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+      compatibility_statement!(["0.2.17"])
+
+      fake_harklight_agent!("""
+      printf '%s\n' "$*" >> "$0.calls"
+      printf '%s\n' '#{@incompatible_output}'
+      exit #{@incompatible_status}
+      """)
+
+      agent = System.find_executable("harklight-agent")
+      calls = fn -> String.split(File.read!(agent <> ".calls"), "\n", trim: true) end
+      main_key = main.session_key
+      origin = session.session_key
+
+      opts = [db: db, retry_delays: [20], feed_start_spacing_ms: 1, outage_notice_delay_ms: 0]
+      start_supervised!({HarklightWakes, opts})
+
+      await_notice!(db)
+      assert eventually(fn -> main_wakes(db, "w_harklight_incompatible_%") != [] end)
+
+      # Several more failed attempts in the same episode add no report.
+      attempts = length(calls.())
+      assert eventually(fn -> length(calls.()) >= attempts + 3 end)
+      assert [[^main_key, "blocker", prompt]] = main_wakes(db, "w_harklight_incompatible_%")
+      assert prompt =~ "Harklight incompatibility report"
+      assert prompt =~ @handle
+      assert prompt =~ @incompatible_kind
+      assert prompt =~ "Agent: harklight-agent 0.2.3 at #{agent}."
+      assert prompt =~ "Failing operation: listen."
+      assert prompt =~ "Tested Agent versions: 0.2.17."
+
+      # The conversation's receiver keeps its own notice, unchanged.
+      assert {:ok, [[^origin, receiver_prompt]]} =
+               DB.query(
+                 db,
+                 "SELECT sessionKey,prompt FROM wakes WHERE wakeId LIKE 'w_harklight_notice_%'"
+               )
+
+      assert receiver_prompt =~ "Automatic recovery continues."
+    end
+  end
+
+  # A following Agent never exits on these: it prints what failed with
+  # "; reconnecting", repeats an identity refusal on every attempt, and prints
+  # "live updates resumed" once it is through. This is that output.
+  for {name, line, kind} <- [
+        {:identity_refusal,
+         "listen: this identity is not accepted (revoked or never enrolled); reconnecting",
+         "did not accept this Agent's identity certificate"},
+        {:certificate_refusal,
+         "listen: server request via configured address localhost failed: " <>
+           "error sending request: client error (Connect): " <>
+           "invalid peer certificate: UnknownIssuer; reconnecting", "TLS certificate"}
+      ] do
+    @reconnect_line line
+    @reconnect_kind kind
+
+    test "a reconnecting #{name} wakes Main once per episode", %{db: db, main: main} do
+      :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+      compatibility_statement!(["0.2.17"])
+
+      fake_harklight_agent!("""
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      for attempt in 1 2 3 4; do
+        printf '%s\n' '#{@reconnect_line}' >&2
+        sleep 0.05
+      done
+      touch "$0.first"
+      while [ ! -e "$0.resume" ]; do sleep 0.02; done
+      printf '%s\n' 'listen: live updates resumed' >&2
+      printf '%s\n' '#{@reconnect_line}' >&2
+      touch "$0.second"
+      exec sleep 30
+      """)
+
+      agent = System.find_executable("harklight-agent")
+      main_key = main.session_key
+      reports = fn -> main_wakes(db, "w_harklight_incompatible_%") end
+      start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+
+      assert eventually(fn -> File.exists?(agent <> ".first") and reports.() != [] end)
+      refute eventually(fn -> length(reports.()) > 1 end, 30)
+      assert [[^main_key, "blocker", prompt]] = reports.()
+      assert prompt =~ "keeps failing while the Agent reconnects"
+      assert prompt =~ @reconnect_kind
+      assert prompt =~ "Agent: harklight-agent 0.2.3 at #{agent}."
+      assert prompt =~ "Failing operation: listen."
+      assert prompt =~ "Tested Agent versions: 0.2.17."
+
+      # The listener was never stopped: no outage, no receiver notice.
+      assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_listener_outages")
+      assert main_wakes(db, "w_harklight_notice_%") == []
+
+      # After the Agent got through, the same refusal is a new episode.
+      File.touch!(agent <> ".resume")
+      assert eventually(fn -> File.exists?(agent <> ".second") and length(reports.()) == 2 end)
+    end
+  end
+
+  test "a connection that drops during TLS setup does not wake Main", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    fake_harklight_agent!("""
+    printf '%s\n' '{"kind":"caught_up","rev":8}'
+    printf '%s\n' 'listen: server request via configured address localhost failed: error sending request: client error (Connect): received fatal alert: HandshakeFailure: tls handshake eof; reconnecting' >&2
+    touch "$0.printed"
+    exec sleep 30
+    """)
+
+    agent = System.find_executable("harklight-agent")
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+    assert eventually(fn -> File.exists?(agent <> ".printed") end)
+    refute eventually(fn -> main_wakes(db, "w_harklight_incompatible_%") != [] end, 30)
+  end
+
+  test "an ordinary outage does not wake Main", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    fake_harklight_agent!("""
+    printf '%s\n' 'server request via configured address localhost failed: connection lost'
+    exit 1
+    """)
+
+    opts = [db: db, retry_delays: [20], feed_start_spacing_ms: 1, outage_notice_delay_ms: 0]
+    start_supervised!({HarklightWakes, opts})
+
+    await_notice!(db)
+    refute eventually(fn -> main_wakes(db, "w_harklight_incompatible_%") != [] end, 30)
   end
 
   test "a feed that keeps catching up and ending is still reported", %{db: db} do
