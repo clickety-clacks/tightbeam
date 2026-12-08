@@ -61,33 +61,28 @@ defmodule Tightbeam.HarklightBriefingsTest do
     request = open_request(ctx, "Choose one route?")
     request_id = request.id
 
-    assert {:ok, [[table_ddl]]} =
+    # Schema boot ran the registered rebuild, so the ledger is keyed by
+    # request and binding and the multi-binding marker is recorded.
+    assert {:ok, [["requestId", 1], ["bindingKey", 2]]} =
              DB.query(
                ctx.db,
-               "SELECT sql FROM sqlite_schema WHERE name='harklight_decision_briefings'"
+               """
+               SELECT name,pk FROM pragma_table_info('harklight_decision_briefings')
+               WHERE pk>0 ORDER BY pk
+               """
              )
 
-    multi_binding_ddl =
-      table_ddl
-      |> String.replace("requestId TEXT PRIMARY KEY", "requestId TEXT NOT NULL")
-      |> String.replace(
-        "bindingKey TEXT NOT NULL DEFAULT 'legacy'",
-        "bindingKey TEXT NOT NULL DEFAULT 'legacy', PRIMARY KEY(requestId,bindingKey)"
-      )
-
-    assert :ok = DB.execute(ctx.db, "DROP TABLE harklight_decision_briefings")
-    assert :ok = DB.execute(ctx.db, multi_binding_ddl)
-    assert :ok = HarklightBriefings.ensure_schema(ctx.db)
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT 1 FROM supervision_liveness_migrations
+               WHERE migrationId='harklight-briefing-multi-binding/v1'
+               """
+             )
 
     receiver_b = ctx.compiler.session_key
     receiver_a = if topology == :same_compiler, do: receiver_b, else: ctx.consumer.session_key
-
-    assert :ok =
-             DB.execute(ctx.db, """
-             INSERT INTO supervision_liveness_migrations
-               (migrationId,appliedAt,affectedRows,cause,principal)
-             VALUES ('harklight-briefing-multi-binding/v1',1,0,'release_upgrade','process:tightbeam')
-             """)
 
     set_multi_binding_for_test(true)
 
@@ -267,6 +262,52 @@ defmodule Tightbeam.HarklightBriefingsTest do
 
     assert %{ok: true, requests: [%{state: "reused", wake_id: ^wake, send_op_id: ^operation}]} =
              catchup(ctx, 1)
+  end
+
+  test "the migrated ledger admits a second binding only with the flag on", ctx do
+    set_multi_binding_for_test(false)
+    request = open_request(ctx, "Choose one route?")
+
+    [first, second] =
+      for {rule, session_key} <- [
+            {"rule-a", ctx.consumer.session_key},
+            {"rule-b", ctx.compiler.session_key}
+          ] do
+        load_briefing_rule(ctx, session_key, rule)
+        {_action, wake} = deliver_filing_notice(ctx, request.id, rule, session_key)
+        %{session_call(session_key) | params: %{filing_wake_id: wake}}
+      end
+
+    assert {:ok, %{action: :start, op_id: first_op}} =
+             HarklightBriefings.reserve_send(ctx.db, first, request.id)
+
+    assert {:error, "harklight_briefing_association_unresolved",
+            "this release cannot admit a second binding for the request"} =
+             HarklightBriefings.reserve_send(ctx.db, second, request.id)
+
+    assert {:ok, [["legacy", ^first_op]]} =
+             DB.query(
+               ctx.db,
+               "SELECT bindingKey,sendOpId FROM harklight_decision_briefings WHERE requestId=?1",
+               [request.id]
+             )
+
+    Application.put_env(:tightbeam, :harklight_multi_binding, true)
+
+    assert {:ok, %{action: :start, op_id: second_op}} =
+             HarklightBriefings.reserve_send(ctx.db, second, request.id)
+
+    refute second_op == first_op
+
+    assert {:ok, [[_action_key, ^second_op], ["legacy", ^first_op]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT bindingKey,sendOpId FROM harklight_decision_briefings
+               WHERE requestId=?1 ORDER BY bindingKey='legacy'
+               """,
+               [request.id]
+             )
   end
 
   defp set_multi_binding_for_test(enabled) do

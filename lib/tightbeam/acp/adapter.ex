@@ -1908,11 +1908,18 @@ defmodule Tightbeam.Acp.Adapter do
         {:ok, response} ->
           stop_reason = response["stopReason"] || "unknown"
           reply = %{stop_reason: stop_reason, text: text, messages: messages}
+          prompt_meta = Map.put(reply, :non_text_work?, state.prompts[sid][:non_text_work] == true)
 
-          if stop_reason == "refusal" and is_nil(state.prompts[sid][:non_refusal_output]) do
-            {:ok, Map.put(reply, :work_outcome, :did_not_perform)}
-          else
-            {:ok, reply}
+          case prompt_result_error(state.harness, prompt_meta) do
+            {:error, reason} ->
+              {:error, reason}
+
+            nil ->
+              if stop_reason == "refusal" and is_nil(state.prompts[sid][:non_refusal_output]) do
+                {:ok, Map.put(reply, :work_outcome, :did_not_perform)}
+              else
+                {:ok, reply}
+              end
           end
 
         {:error, reason} ->
@@ -1929,6 +1936,15 @@ defmodule Tightbeam.Acp.Adapter do
     }
 
     next_prompt(state, sid)
+  end
+
+  defp prompt_result_error(harness, reply) do
+    module = adapter_harness(harness)
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :prompt_result_error, 1) do
+      module.prompt_result_error(reply)
+    end
   end
 
   defp next_prompt(state, sid) do
@@ -2360,8 +2376,20 @@ defmodule Tightbeam.Acp.Adapter do
 
     case adapter_harness(state.harness).classify_subagent_event(update) do
       {:subagent_start, %{subagent_ref: child_sid}} when is_binary(child_sid) ->
-        state = mark_non_refusal_output(state, root_sid)
+        state =
+          state
+          |> mark_non_refusal_output(root_sid)
+          |> mark_non_text_work(root_sid)
+
         {root_sid, put_in(state.subagent_roots[child_sid], root_sid)}
+
+      {:subagent_start, _} ->
+        state =
+          state
+          |> mark_non_refusal_output(root_sid)
+          |> mark_non_text_work(root_sid)
+
+        {root_sid, state}
 
       _other ->
         {root_sid, state}
@@ -2479,11 +2507,18 @@ defmodule Tightbeam.Acp.Adapter do
          } = update
        )
        when is_map(content) do
-    if get_in(update, ["_meta", "tightbeam.dev/providerRefusal"]) == true or
-         match?(%{"type" => "text", "text" => ""}, content) do
-      state
-    else
-      mark_non_refusal_output(state, sid)
+    cond do
+      get_in(update, ["_meta", "tightbeam.dev/providerRefusal"]) == true or
+          match?(%{"type" => "text", "text" => ""}, content) ->
+        state
+
+      match?(%{"type" => "text", "text" => text} when is_binary(text), content) ->
+        mark_non_refusal_output(state, sid)
+
+      true ->
+        state
+        |> mark_non_refusal_output(sid)
+        |> mark_non_text_work(sid)
     end
   end
 
@@ -2492,7 +2527,11 @@ defmodule Tightbeam.Acp.Adapter do
     if Tightbeam.ToolCalls.context_compaction?(update) do
       state
     else
-      mark_non_refusal_output(state, Map.get(state.subagent_roots, sid, sid))
+      root_sid = Map.get(state.subagent_roots, sid, sid)
+
+      state
+      |> mark_non_refusal_output(root_sid)
+      |> mark_non_text_work(root_sid)
     end
   end
 
@@ -2503,6 +2542,14 @@ defmodule Tightbeam.Acp.Adapter do
       nil -> state
       %{non_refusal_output: true} -> state
       _prompt -> put_in(state.prompts[sid][:non_refusal_output], true)
+    end
+  end
+
+  defp mark_non_text_work(state, sid) do
+    case state.prompts[sid] do
+      nil -> state
+      %{non_text_work: true} -> state
+      _prompt -> put_in(state.prompts[sid][:non_text_work], true)
     end
   end
 

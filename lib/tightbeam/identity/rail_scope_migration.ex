@@ -486,8 +486,10 @@ defmodule Tightbeam.Identity.RailScopeMigration do
     |> Map.new(fn {path, names} -> {path, Enum.uniq(names) |> Enum.sort()} end)
   end
 
+  # Two kungfu may ship the same file, a shared skill for example. The migration
+  # needs a single owner only for a path it moves or rewrites under that owner.
   defp duplicate_claim_stops(claims) do
-    for {path, owners} <- Enum.sort(claims), length(owners) > 1 do
+    for {path, owners} <- Enum.sort(claims), length(owners) > 1, owner_scoped_path?(path) do
       stop(
         "receipt",
         path,
@@ -1698,6 +1700,15 @@ defmodule Tightbeam.Identity.RailScopeMigration do
       _ ->
         false
     end
+  end
+
+  defp owner_scoped_path?(path) do
+    manifest_path?(path) or
+      case Path.split(path) do
+        [kind | _] when kind in ["archetypes", "rules", "rails"] -> true
+        ["kungfu", _name, kind | _] when kind in ["archetypes", "rules", "rails"] -> true
+        _ -> false
+      end
   end
 
   defp manifest_path?(path) do

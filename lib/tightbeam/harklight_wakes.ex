@@ -12,6 +12,7 @@ defmodule Tightbeam.HarklightWakes do
     ErrorDiagnostic,
     HarklightAccounts,
     HarklightAgent,
+    HarklightCompatibility,
     HarklightFailures,
     HarklightFeedPosition,
     HarklightHoldReason,
@@ -2613,9 +2614,15 @@ defmodule Tightbeam.HarklightWakes do
     state = note_write_outcome(state, result, "listener failure projection")
 
     case result do
-      {:ok, [_, _, _, _] = row} -> arm_outage(state, row)
-      {:ok, :ok} -> cancel_outage_timer(state, handle)
-      _ -> state
+      {:ok, [outage_handle, episode, _, _] = row} ->
+        HarklightCompatibility.incompatibility_seen(state.db, outage_handle, episode)
+        arm_outage(state, row)
+
+      {:ok, :ok} ->
+        cancel_outage_timer(state, handle)
+
+      _ ->
+        state
     end
   end
 
@@ -3066,7 +3073,7 @@ defmodule Tightbeam.HarklightWakes do
     else
       nil ->
         Logger.warning(
-          "Harklight origin #{handle} could not be marked gone: harklight-agent is unavailable"
+          "Harklight origin #{handle} could not be marked gone: #{HarklightAgent.missing_message()}"
         )
 
       {:error, code} ->
@@ -4508,7 +4515,7 @@ defmodule Tightbeam.HarklightWakes do
   # The listener runs on the Harklight account its conversation was sent on.
   defp feed_account_env(db, handle) do
     with {:ok, account} <- HarklightAccounts.for_handle(db, handle),
-         do: HarklightAccounts.env(account)
+         do: HarklightAccounts.agent_env(account)
   end
 
   defp ensure_feed_item_ids(db, handle) do
@@ -4799,8 +4806,20 @@ defmodule Tightbeam.HarklightWakes do
           {:ok, output, 0} ->
             answer =
               case Regex.run(~r/(\d+\.\d+\.\d+)/, output) do
-                [_, version] -> Version.compare(version, "0.2.4") != :lt
-                nil -> false
+                [_, version] ->
+                  HarklightCompatibility.remember_agent_version(executable, identity, version)
+
+                  HarklightCompatibility.agent_version_seen(
+                    feed.db,
+                    feed.handle,
+                    executable,
+                    version
+                  )
+
+                  Version.compare(version, "0.2.4") != :lt
+
+                nil ->
+                  false
               end
 
             :persistent_term.put(key, {identity, answer})
@@ -5121,6 +5140,33 @@ defmodule Tightbeam.HarklightWakes do
 
   defp drained_baseline(_, _), do: :unverified
 
+  # A following Agent retries a refused certificate or identity itself, so the
+  # listener never stops. Main hears of it once until the Agent says live
+  # updates resumed.
+  defp observe_reconnect(feed, line) do
+    case HarklightFailures.reconnect_incompatibility(line) do
+      :resumed ->
+        Map.delete(feed, :reconnect_episode)
+
+      kind when is_binary(kind) and not is_map_key(feed, :reconnect_episode) ->
+        episode = Tightbeam.Id.uuid4()
+        diagnostic = sanitize_refusal_output(line)
+
+        HarklightCompatibility.reconnect_incompatibility_seen(
+          feed.db,
+          feed.handle,
+          episode,
+          kind,
+          diagnostic
+        )
+
+        Map.put(feed, :reconnect_episode, episode)
+
+      _ ->
+        feed
+    end
+  end
+
   # Keep outcome evidence independently of the bounded, redacted log buffer.
   # The wrapper can mask a natural exit, but cannot turn stderr into silence.
   defp observe_feed_diagnostic({:terminal, _} = evidence, _line), do: evidence
@@ -5279,6 +5325,7 @@ defmodule Tightbeam.HarklightWakes do
           {:error, "invalid_listener_line", diagnostics}
         else
           evidence = observe_feed_diagnostic(feed.diagnostic_evidence, diagnostic_line)
+          feed = observe_reconnect(feed, diagnostic_line)
 
           {:ok, append_diagnostic(diagnostics, diagnostic_line),
            %{feed | diagnostic_evidence: evidence}}
@@ -6422,7 +6469,7 @@ defmodule Tightbeam.HarklightWakes do
        ) do
     action_instruction(handle, event) <>
       "Reply with `tightbeam harklight-reply --handle #{handle} --request #{message} --in-reply-to #{event} --body <reply> [--op-id <uuid>]`. If the outcome is uncertain, retry the same command with unchanged inputs and the operation ID returned in the response. " <>
-      "Report actual attachment transfer or use with #{agent}harklight-agent file-use --item-id #{item} --entry-id #{entry} --file-id <file> and the applicable outcome."
+      "Report actual attachment transfer or use with #{agent}tightbeam harklight-agent file-use --item-id #{item} --entry-id #{entry} --file-id <file> and the applicable outcome."
   end
 
   defp handling_instruction(

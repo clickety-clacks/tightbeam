@@ -1049,12 +1049,12 @@ defmodule Tightbeam.PlacementTest do
       cursor_rails_publisher: @release_binary,
       credential_kind: :api_key,
       harness_target_overrides: %{
-        find_executable: fn _ -> Path.join([base_dir, "2026.08.11-e8db854", "cursor-agent"]) end,
+        find_executable: fn _ -> Path.join([base_dir, "2026.12.04-3564be9", "cursor-agent"]) end,
         realpath: fn path -> {:ok, path} end,
         sha256: fn path ->
           if Path.basename(path) == "index.js",
             do: Tightbeam.Harness.Cursor.bundle_sha256_for_host!(),
-            else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+            else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
         end,
         verify_adapter_shim: fn _shim, _launcher -> :ok end
       }
@@ -1070,7 +1070,7 @@ defmodule Tightbeam.PlacementTest do
 
       if module.id() == :cursor do
         assert opts[:cmd] == [binary, "acp"]
-        assert Path.basename(Path.dirname(binary)) == "2026.08.11-e8db854"
+        assert Path.basename(Path.dirname(binary)) == "2026.12.04-3564be9"
       else
         assert String.ends_with?(
                  binary,
@@ -1139,14 +1139,14 @@ defmodule Tightbeam.PlacementTest do
       cursor_rails_publisher: @release_binary,
       credential_kind: :api_key,
       harness_target_overrides: %{
-        find_executable: fn _ -> Path.join([base_dir, "2026.08.11-e8db854", "cursor-agent"]) end,
+        find_executable: fn _ -> Path.join([base_dir, "2026.12.04-3564be9", "cursor-agent"]) end,
         realpath: fn path -> {:ok, path} end,
         sha256: fn path ->
           File.write!(hooks_path, "tampered-after-projection")
 
           if Path.basename(path) == "index.js",
             do: Tightbeam.Harness.Cursor.bundle_sha256_for_host!(),
-            else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+            else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
         end,
         verify_adapter_shim: fn _shim, _launcher -> :ok end
       }
@@ -1269,12 +1269,12 @@ defmodule Tightbeam.PlacementTest do
       cursor_rails_publisher: @release_binary,
       credential_kind: :api_key,
       harness_target_overrides: %{
-        find_executable: fn _ -> Path.join([base_dir, "2026.08.11-e8db854", "cursor-agent"]) end,
+        find_executable: fn _ -> Path.join([base_dir, "2026.12.04-3564be9", "cursor-agent"]) end,
         realpath: fn path -> {:ok, path} end,
         sha256: fn path ->
           if Path.basename(path) == "index.js",
             do: Tightbeam.Harness.Cursor.bundle_sha256_for_host!(),
-            else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+            else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
         end,
         verify_adapter_shim: fn _shim, _launcher -> :ok end
       }
@@ -1393,12 +1393,12 @@ defmodule Tightbeam.PlacementTest do
       cursor_execution_home: execution_home,
       cursor_rails_publisher: @release_binary,
       harness_target_overrides: %{
-        find_executable: fn _ -> Path.join([base_dir, "2026.08.11-e8db854", "cursor-agent"]) end,
+        find_executable: fn _ -> Path.join([base_dir, "2026.12.04-3564be9", "cursor-agent"]) end,
         realpath: fn path -> {:ok, path} end,
         sha256: fn path ->
           if Path.basename(path) == "index.js",
             do: Tightbeam.Harness.Cursor.bundle_sha256_for_host!(),
-            else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+            else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
         end,
         verify_adapter_shim: fn _shim, _launcher -> :ok end
       }

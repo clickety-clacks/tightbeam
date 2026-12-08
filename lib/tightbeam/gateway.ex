@@ -180,6 +180,9 @@ defmodule Tightbeam.Gateway do
     {cli_token, cli_bin, defaults} =
       StartupPhase.run(:provision_gateway, fn -> provision_gateway!(config, preparation) end)
 
+    # Before any Harklight child below can run the Agent.
+    :ok = Tightbeam.HarklightConnection.adopt(db, config.base_dir)
+
     # Bubble recognition stays outside the lane transaction; it can enqueue
     # turns and therefore must not run synchronously inside LaneManager.
     on_terminal = fn _session_key, seq ->
@@ -3609,9 +3612,28 @@ defmodule Tightbeam.Gateway do
     end
 
     File.chmod!(wrapper, 0o755)
+    install_bundled_harklight_agent(base_dir)
     Enum.each(Harness.all(), fn module -> :ok = module.install_cli_projection(bin_dir) end)
 
     bin_dir
+  end
+
+  # The copied CLI runs `tightbeam harklight-agent` from `../libexec`, so the
+  # packaged Agent travels with it. libexec is on no PATH.
+  defp install_bundled_harklight_agent(base_dir) do
+    if source = Tightbeam.BundledHarklightAgent.path() do
+      destination = Path.join([base_dir, "libexec", "harklight-agent"])
+      File.mkdir_p!(Path.dirname(destination))
+      # Removed first for the same code-signature reason as the CLI above.
+      File.rm(destination)
+
+      if File.regular?(source) do
+        File.cp!(source, destination)
+        File.chmod!(destination, 0o755)
+      else
+        Logger.warning(Tightbeam.BundledHarklightAgent.missing_message())
+      end
+    end
   end
 
   # `bin/tightbeam` still EXISTS when the CLI was not built, because its absence

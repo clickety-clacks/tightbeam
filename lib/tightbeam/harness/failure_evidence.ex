@@ -148,6 +148,7 @@ defmodule Tightbeam.Harness.FailureEvidence do
         "ratelimit",
         "too many requests",
         "quota exceeded",
+        "quota reached",
         "usage limit",
         "weekly limit",
         "http 429",
@@ -387,13 +388,15 @@ defmodule Tightbeam.Harness.FailureEvidence do
     "monthly limit",
     "quota exceeded",
     "quota_exceeded",
+    "quota reached",
     "insufficient_quota",
     "extra usage",
     "limit reached"
   ]
 
-  # A stated reset time ("resets 6:30pm (UTC)") belongs to a plan window.
-  @plan_reset ~r/\bresets\s+(?:[a-z]{3}\s+\d|\d)/
+  # A stated reset time ("resets 6:30pm (UTC)") or relative reset countdown
+  # ("resets in 27m52s") belongs to a plan window.
+  @plan_reset ~r/\bresets(?:\s+(?:[a-z]{3}\s+\d|\d)|[ \t]+in[ \t]+(?:\d+(?:\.\d+)?(?:ms|[dhms])(?![a-z])(?:[ \t]+(?=\d))?)+(?![a-z0-9]|[ \t]+\d|\.\d))/
 
   @doc """
   The scope of a `rate-limit-dead` failure on a turn that ran on `model`.
