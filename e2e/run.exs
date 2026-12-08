@@ -5,7 +5,8 @@
 #       [--area a,b] [--jobs N] [--out DIR]
 #
 # Exit status: 0 passed, 1 a test failed, 2 refused (bad arguments or package
-# intake), 3 nothing ran (no leg could run).
+# intake), 3 not a pass with nothing failed: nothing ran, or a `full` run
+# skipped a leg for a reason other than a missing real credential.
 
 Code.require_file("../test/support/load_client_e2e.exs", __DIR__)
 
@@ -56,7 +57,11 @@ defmodule Tightbeam.E2E.Runner do
     scratch =
       System.get_env("TB_E2E_SCRATCH") || System.get_env("RUNNER_TEMP") || System.tmp_dir!()
 
-    run_root = Path.join(Path.expand(scratch), "e2e-#{run_id}")
+    # scripts/e2e.sh creates the run root, so it can stop what is left under it
+    # if the run is interrupted.
+    run_root =
+      System.get_env("TB_E2E_RUN_ROOT") || Path.join(Path.expand(scratch), "e2e-#{run_id}")
+
     File.mkdir_p!(run_root)
     File.chmod!(run_root, 0o700)
     File.mkdir_p!(out_dir)
@@ -141,10 +146,25 @@ defmodule Tightbeam.E2E.Runner do
 
         case status do
           :run ->
-            %{harness: h.name, source: source, status: :run, reason: nil}
+            %{harness: h.name, source: source, status: :run, reason: nil, no_credential: false}
+
+          {:not_run, reason, :no_credential} ->
+            %{
+              harness: h.name,
+              source: source,
+              status: :not_run,
+              reason: reason,
+              no_credential: true
+            }
 
           {:not_run, reason} ->
-            %{harness: h.name, source: source, status: :not_run, reason: reason}
+            %{
+              harness: h.name,
+              source: source,
+              status: :not_run,
+              reason: reason,
+              no_credential: false
+            }
         end
       end
 
@@ -207,6 +227,7 @@ defmodule Tightbeam.E2E.Runner do
     case result.status do
       "passed" -> 0
       "failed" -> 1
+      "incomplete" -> 3
       "nothing_run" -> 3
     end
   end
@@ -214,10 +235,12 @@ defmodule Tightbeam.E2E.Runner do
   defp leg_ready("scripted", _h, {:ok, _}, _run_root), do: :ok
   defp leg_ready("scripted", _h, {:not_run, reason}, _run_root), do: {:not_run, reason}
 
+  # A real leg without a working test credential is the one kind of leg that
+  # may be skipped without stopping a full run from passing.
   defp leg_ready("real", h, _scripted, run_root) do
     case Harnesses.real_credential(h, run_root) do
       {:ok, _kind} -> :ok
-      other -> other
+      {:not_run, reason} -> {:not_run, reason, :no_credential}
     end
   end
 

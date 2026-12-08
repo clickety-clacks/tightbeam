@@ -7,7 +7,8 @@
 #     [--jobs N] [--out DIR]
 #
 # Writes OUT/e2e-result.json and OUT/summary.md. Exit: 0 passed, 1 a test
-# failed, 2 refused (arguments or package intake), 3 nothing ran.
+# failed, 2 refused (arguments or package intake), 3 not a pass with nothing
+# failed (nothing ran, or a full run was incomplete).
 set -eu
 
 # Test hosts may keep their toolchain PATH here for non-interactive shells.
@@ -24,4 +25,49 @@ for name in $(env | awk -F= '/^(TIGHTBEAM|RELEASE)_[A-Za-z0-9_]*=/ {print $1}');
 done
 
 mix deps.get >/dev/null
-exec mix run --no-start e2e/run.exs "$@"
+
+# The run's scratch directory. Each sandbox gateway runs in its own session,
+# so it would outlive an interrupted harness (a cancelled workflow, a timeout,
+# a kill). On interruption this script stops every sandbox gateway with its
+# packaged stop, ends anything still running from the run directory, and
+# removes it.
+scratch="${TB_E2E_SCRATCH:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
+mkdir -p "$scratch"
+TB_E2E_RUN_ROOT=$(mktemp -d "$scratch/e2e-XXXXXX")
+export TB_E2E_RUN_ROOT
+child=
+
+stop_leftovers() {
+  gateway="$TB_E2E_RUN_ROOT/package/tightbeam/bin/tightbeam-gateway"
+  for state in "$TB_E2E_RUN_ROOT"/tests/*/base/gateway.json; do
+    [ -f "$state" ] && [ -x "$gateway" ] || continue
+    TIGHTBEAM_BASE_DIR=$(dirname "$state") "$gateway" stop >/dev/null 2>&1 || true
+  done
+  pkill -TERM -f "$TB_E2E_RUN_ROOT/" 2>/dev/null || true
+  sleep 5
+  pkill -KILL -f "$TB_E2E_RUN_ROOT/" 2>/dev/null || true
+}
+
+interrupted() {
+  trap '' INT TERM HUP
+  echo "e2e: interrupted; stopping the sandbox gateways" >&2
+  if [ -n "$child" ]; then
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  stop_leftovers
+  rm -rf "$TB_E2E_RUN_ROOT"
+  exit "$1"
+}
+
+trap 'interrupted 130' INT
+trap 'interrupted 143' TERM
+trap 'interrupted 129' HUP
+
+set +e
+mix run --no-start e2e/run.exs "$@" &
+child=$!
+wait "$child"
+status=$?
+rm -rf "$TB_E2E_RUN_ROOT"
+exit "$status"

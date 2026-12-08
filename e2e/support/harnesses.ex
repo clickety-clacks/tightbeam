@@ -136,27 +136,49 @@ defmodule Tightbeam.E2E.Harnesses do
     File.rm_rf(Path.join(scratch, "probe-#{harness.name}"))
   end
 
-  defp probe_command(%{name: "claude", kind: "api_key"} = h, work) do
-    key = h.keys_dir |> Path.join(credential_file("claude")) |> File.read!() |> String.trim()
+  # The probe runs with a scratch HOME and TMPDIR, and the CLI's config
+  # directory is a scratch copy holding only the credential, so the CLI's
+  # working state never lands in $TB_E2E_KEYS, which is only read.
+  defp probe_command(h, work) do
+    home = Path.join(work, "home")
+    tmp = Path.join(work, "tmp")
     config = Path.join(work, "config")
-    File.mkdir_p!(config)
+    for dir <- [home, tmp, config], do: File.mkdir_p!(dir)
+    base = [{"HOME", home}, {"TMPDIR", tmp}]
+    {cmd, args, env} = probe_cli(h, config)
+    {cmd, args, base ++ env}
+  end
+
+  defp probe_cli(%{name: "claude", kind: "api_key"} = h, config) do
+    key = h.keys_dir |> Path.join(credential_file("claude")) |> File.read!() |> String.trim()
 
     {"claude", ["-p", "Reply with the single word OK.", "--model", h.model],
      [{"CLAUDE_CONFIG_DIR", config}, {"ANTHROPIC_API_KEY", key}, {"CLAUDE_CODE_OAUTH_TOKEN", nil}]}
   end
 
-  defp probe_command(%{name: "claude"} = h, _work) do
+  defp probe_cli(%{name: "claude"} = h, config) do
+    copy_credential!(h, config)
+
     {"claude", ["-p", "Reply with the single word OK.", "--model", h.model],
      [
-       {"CLAUDE_CONFIG_DIR", h.keys_dir},
+       {"CLAUDE_CONFIG_DIR", config},
        {"ANTHROPIC_API_KEY", nil},
        {"CLAUDE_CODE_OAUTH_TOKEN", nil}
      ]}
   end
 
-  defp probe_command(%{name: "codex"} = h, _work) do
+  defp probe_cli(%{name: "codex"} = h, config) do
+    copy_credential!(h, config)
+
     {"codex", ["exec", "--skip-git-repo-check", "-m", h.model, "Reply with the single word OK."],
-     [{"CODEX_HOME", h.keys_dir}, {"OPENAI_API_KEY", nil}]}
+     [{"CODEX_HOME", config}, {"OPENAI_API_KEY", nil}]}
+  end
+
+  defp copy_credential!(h, config) do
+    file = credential_file(h.name)
+    target = Path.join(config, file)
+    File.cp!(Path.join(h.keys_dir, file), target)
+    File.chmod!(target, 0o600)
   end
 
   defp tail(out) do

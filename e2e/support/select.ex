@@ -103,8 +103,12 @@ defmodule Tightbeam.E2E.Select do
         "full" -> {tested_areas, %{}}
         "major" -> {Enum.uniq(["core" | changed_tested ++ extra]), %{}}
         "targeted" -> {Enum.uniq(if(change, do: changed_tested, else: []) ++ extra), %{}}
-        "flag" -> flag_areas!(repo_root, flag, tested_areas, extra)
+        "flag" -> flag_areas!(repo_root, flag, extra)
       end
+
+    # A flag may list an area that has no tests yet: what exists runs, and the
+    # missing area is reported.
+    {areas, flag_untested} = Enum.split_with(areas, &(&1 in tested_areas))
 
     # Areas the map names that have no tests yet (e.g. the reserved Harklight
     # slot) are reported, never counted as passed.
@@ -118,6 +122,8 @@ defmodule Tightbeam.E2E.Select do
         _ ->
           touched |> Map.keys() |> Enum.reject(&(&1 in tested_areas or manual?(&1, areas_map)))
       end
+      |> Enum.concat(flag_untested)
+      |> Enum.uniq()
 
     manual =
       for {name, files} <- touched, manual?(name, areas_map) do
@@ -248,27 +254,71 @@ defmodule Tightbeam.E2E.Select do
     end
   end
 
-  # For `full`: from the newest release tag before the package's commit to the
-  # package's commit, so the banner covers everything this release would ship.
+  # For `full`: from the previous published release (not a pre-release, such
+  # as a failed candidate's tag) to the package's commit, so the banner covers
+  # everything this release would ship. The previous published release is the
+  # newest one the package's commit does not come before; it need not be an
+  # ancestor (releases have been cut from version branches), since
+  # `tag..commit` is what the package has that the release did not.
   defp release_range(repo_root, package) do
     commit = package.commit
 
-    if is_nil(commit) do
-      {nil, "the package names no source commit, so the Pi/Cursor change check could not run"}
+    with {:commit, c} when is_binary(c) <- {:commit, commit},
+         :ok <- ensure_commit(repo_root, commit),
+         {:ok, published} <- published_releases(),
+         {:ok, tag} <- previous_published(repo_root, commit, published) do
+      {"#{tag}..#{commit}", nil}
     else
-      ensure_commit(repo_root, commit)
+      {:commit, nil} ->
+        {nil, "the package names no source commit, so the Pi/Cursor change check could not run"}
 
-      case System.cmd("git", ["describe", "--tags", "--abbrev=0", "--match", "v*", commit <> "^"],
-             cd: repo_root,
-             stderr_to_stdout: true
-           ) do
-        {tag, 0} ->
-          {"#{String.trim(tag)}..#{commit}", nil}
+      {:error, why} ->
+        {nil, "#{why}; the Pi/Cursor change check could not run"}
+    end
+  end
 
-        {out, _} ->
-          {nil,
-           "no previous release tag before #{commit} (#{String.trim(out)}); the Pi/Cursor change check could not run"}
-      end
+  defp published_releases do
+    case System.cmd(
+           "gh",
+           [
+             "release",
+             "list",
+             "-R",
+             Tightbeam.E2E.Package.repository(),
+             "--exclude-pre-releases",
+             "--exclude-drafts",
+             "--limit",
+             "1000",
+             "--json",
+             "tagName",
+             "--jq",
+             ".[].tagName"
+           ],
+           stderr_to_stdout: true
+         ) do
+      # Newest first.
+      {out, 0} -> {:ok, String.split(out, "\n", trim: true)}
+      {out, _} -> {:error, "could not list published releases (#{String.trim(out)})"}
+    end
+  rescue
+    error -> {:error, "could not list published releases (#{Exception.message(error)})"}
+  end
+
+  defp previous_published(repo_root, commit, published) do
+    Enum.find(published, fn tag ->
+      {_, code} =
+        System.cmd("git", ["merge-base", "--is-ancestor", commit, tag],
+          cd: repo_root,
+          stderr_to_stdout: true
+        )
+
+      # 1: the commit is not in that release. 0 (it is) or an error (the tag
+      # is not here) rules the tag out.
+      code == 1
+    end)
+    |> case do
+      nil -> {:error, "no published release before #{commit}"}
+      tag -> {:ok, tag}
     end
   end
 
@@ -292,7 +342,7 @@ defmodule Tightbeam.E2E.Select do
   end
 
   # The flag register's "E2e areas" column, read from this checkout.
-  defp flag_areas!(repo_root, flag, tested_areas, extra) do
+  defp flag_areas!(repo_root, flag, extra) do
     doc = File.read!(Path.join(repo_root, @flags_doc))
 
     row =
@@ -315,11 +365,6 @@ defmodule Tightbeam.E2E.Select do
       |> Enum.at(index, "")
       |> String.split(~r/[,\s`]+/, trim: true)
       |> Enum.reject(&(&1 in ["—", "-", "None"]))
-
-    unknown = areas -- tested_areas
-
-    if unknown != [],
-      do: raise("flag #{flag} lists areas without tests: #{Enum.join(unknown, ", ")}")
 
     if areas == [] and extra == [],
       do: raise(ArgumentError, "flag #{flag} lists no E2e areas in #{@flags_doc}")
@@ -344,15 +389,27 @@ defmodule Tightbeam.E2E.Select do
   end
 
   # The flag's startup environment variable, from the code register, set to
-  # its "on" value.
+  # the "on" value its own parser accepts. Settings that are not on/off
+  # switches (a mode, a cap, a raw value) have no single "on" value.
   defp flag_env!(flag) do
     entry =
       Enum.find(Tightbeam.FeatureFlags.register(), &(&1.name == flag)) ||
         raise ArgumentError, "flag #{flag} is not in Tightbeam.FeatureFlags.register/0"
 
-    case entry.environment_key do
-      nil -> raise ArgumentError, "flag #{flag} has no startup environment variable to turn it on"
-      env -> %{env => if(env == "TIGHTBEAM_PI_TYPED_TURN_FAILURES", do: "1", else: "true")}
+    env =
+      entry.environment_key ||
+        raise ArgumentError, "flag #{flag} has no startup environment variable to turn it on"
+
+    case entry.parser do
+      parser when parser in [:boolean, :enable_only] ->
+        %{env => "true"}
+
+      parser when parser in [:numeric_boolean, :one_only] ->
+        %{env => "1"}
+
+      parser ->
+        raise ArgumentError,
+              "flag #{flag} is a #{inspect(parser)} setting, not an on/off switch; flag: selection covers on/off switches only"
     end
   end
 

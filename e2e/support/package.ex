@@ -11,7 +11,8 @@ defmodule Tightbeam.E2E.Package do
   - `tag:<vX.Y.Z+N>` — the published release asset, checked against the
     release's `SHA256SUMS`.
   - `file:<path.tgz>` — a local tarball. It is hashed; when a `SHA256SUMS`
-    sits beside it and lists it, it is checked against that too.
+    sits beside it and lists it, it is checked against that too. A local file
+    is never release evidence: only `candidate:` and `tag:` packages are.
   - `build:<git-sha>` — assembled from that commit with `packaging/assemble.sh`
     in a scratch clone. Never valid release evidence; the result says so.
 
@@ -141,7 +142,7 @@ defmodule Tightbeam.E2E.Package do
     %__MODULE__{
       tarball: path,
       sums_verified: if(listed?, do: :pending, else: false),
-      release_evidence: listed?
+      release_evidence: false
     }
   end
 

@@ -18,7 +18,7 @@
 # banner never affects pass or fail.
 
 [area.core]
-# Boot and pair, one real turn per harness, restart, one wake. Always part of
+# Boot and pair, one turn per harness, restart, one wake. Always part of
 # `major` and `full`; never part of plain `targeted` unless asked by --area.
 paths = [
   "packaging/tightbeam-gateway",

@@ -14,7 +14,7 @@ defmodule Tightbeam.E2E.CoreTest do
     assert_rows(ctx, rows)
   end
 
-  test "one real turn", context do
+  test "one turn", context do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
 

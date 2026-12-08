@@ -289,7 +289,10 @@ defmodule Tightbeam.ClientE2E.Substrate do
   # column never batch, so they have no carrier turn to find.
   defp carrier_turn(base_dir, wake_id) do
     recorded? =
-      query(base_dir, "SELECT 1 AS present FROM pragma_table_info('wakes') WHERE name = 'deliveredTurnSeq'") != []
+      query(
+        base_dir,
+        "SELECT 1 AS present FROM pragma_table_info('wakes') WHERE name = 'deliveredTurnSeq'"
+      ) != []
 
     if recorded? do
       base_dir

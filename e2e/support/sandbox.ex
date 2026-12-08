@@ -175,6 +175,8 @@ defmodule Tightbeam.E2E.Sandbox do
     {out, code} =
       System.cmd(Path.join(sandbox.package, "bin/tightbeam-gateway"), ["stop"],
         env: [
+          {"HOME", sandbox.home},
+          {"TMPDIR", sandbox.tmp},
           {"TIGHTBEAM_BASE_DIR", sandbox.base},
           {"RELEASE_NODE", nil},
           {"TIGHTBEAM_NODE", nil}

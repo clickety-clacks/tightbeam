@@ -6,12 +6,17 @@ defmodule Tightbeam.E2E.Results do
 
   - `passed` — at least one test ran and none failed;
   - `failed` — any test failed;
-  - `nothing_run` — no test ran (for example, no harness had working
-    credentials). This is not a pass.
+  - `incomplete` — a `full` run in which a leg did not run for a reason
+    other than a missing real credential (for example, the scripted model
+    server could not start on this host). Nothing failed, but the suite did
+    not run, so this is not a pass;
+  - `nothing_run` — no test ran. This is not a pass.
 
-  A leg that cannot run (a real leg without working credentials, or scripted
-  legs before the scripted model server exists) is `not_run` with its reason
-  and does not fail the run. The Pi/Cursor banner never affects the status.
+  A leg that cannot run is `not_run` with its reason. A real leg without a
+  working test credential never stops a run from passing; in `full`, any other
+  leg that did not run makes the run `incomplete`. Outside `full`, a leg that
+  did not run is reported but does not change the status. The Pi/Cursor
+  banner never affects the status.
   """
 
   @format "tightbeam-e2e-result/v1"
@@ -26,6 +31,7 @@ defmodule Tightbeam.E2E.Results do
       cond do
         Enum.any?(ran, &(&1.status == "fail")) -> "failed"
         ran == [] -> "nothing_run"
+        blocking_legs(config) != [] -> "incomplete"
         true -> "passed"
       end
 
@@ -57,9 +63,11 @@ defmodule Tightbeam.E2E.Results do
         sha256_verified_against_sums: package.sums_verified,
         release_evidence: package.release_evidence,
         release_evidence_note:
-          if(package.kind == "build",
-            do: "assembled from a commit by this run; never valid release evidence"
-          ),
+          case package.kind do
+            "build" -> "assembled from a commit by this run; never valid release evidence"
+            "file" -> "a local file; only candidate: and tag: packages are release evidence"
+            _ -> nil
+          end,
         platform: package.platform,
         version: package.version,
         commit: package.commit,
@@ -99,6 +107,13 @@ defmodule Tightbeam.E2E.Results do
     result
   end
 
+  # In `full`, every leg must run for the run to pass, except a real leg whose
+  # harness has no working test credential (operator ruling).
+  defp blocking_legs(%{selection: %{kind: "full"}, legs: legs}),
+    do: Enum.filter(legs, &(&1.status == :not_run and not &1.no_credential))
+
+  defp blocking_legs(_config), do: []
+
   # A leg that did not run records a not_run row per area it would have
   # covered, so the summary shows exactly what was not tested.
   defp not_run_tests(config) do
@@ -127,7 +142,8 @@ defmodule Tightbeam.E2E.Results do
       harness: leg.harness,
       model_source: leg.source,
       status: Atom.to_string(leg.status),
-      reason: leg.reason
+      reason: leg.reason,
+      missing_real_credential: leg.no_credential
     }
   end
 
@@ -156,17 +172,40 @@ defmodule Tightbeam.E2E.Results do
         """
       end
 
+    incomplete =
+      if r.status == "incomplete",
+        do: [
+          "> [!CAUTION]\n> **Full run incomplete: not a pass.** Nothing failed, but the legs marked below did not run, so the full suite was not run on this package.\n"
+        ],
+        else: []
+
     not_run =
       for leg <- r.legs, leg.status == "not_run" do
-        "> [!CAUTION]\n> **#{leg.harness} (#{leg.model_source}): NOT RUN** — #{leg.reason}\n"
+        effect =
+          cond do
+            leg.missing_real_credential -> " (no working real credential; does not stop a pass)"
+            r.selection.kind == "full" -> " (stops this full run from passing)"
+            true -> ""
+          end
+
+        "> [!CAUTION]\n> **#{leg.harness} (#{leg.model_source}): NOT RUN**#{effect} — #{leg.reason}\n"
       end
 
     build_note =
-      if r.package.kind == "build",
-        do: [
-          "> [!NOTE]\n> Package built from a commit by this run (`#{r.package.source}`). Never valid release evidence.\n"
-        ],
-        else: []
+      case r.package.kind do
+        "build" ->
+          [
+            "> [!NOTE]\n> Package built from a commit by this run (`#{r.package.source}`). Never valid release evidence.\n"
+          ]
+
+        "file" ->
+          [
+            "> [!NOTE]\n> Package from a local file (`#{r.package.source}`). Not release evidence: only `candidate:` and `tag:` packages are.\n"
+          ]
+
+        _ ->
+          []
+      end
 
     rows =
       Enum.map_join(r.tests, "\n", fn t ->
@@ -183,7 +222,7 @@ defmodule Tightbeam.E2E.Results do
 
     warnings = Enum.map_join(r.warnings, "\n", &"- #{&1}")
 
-    Enum.join(banner ++ not_run ++ build_note, "\n") <>
+    Enum.join(banner ++ incomplete ++ not_run ++ build_note, "\n") <>
       """
 
       # Tightbeam e2e: #{String.upcase(r.status)}

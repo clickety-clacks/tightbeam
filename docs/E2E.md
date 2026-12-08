@@ -53,9 +53,10 @@ gh workflow run e2e.yml -f package=candidate:<run-id> -f select=full
 gh workflow run e2e.yml -f package=build:<sha> -f select=major -f change=<base>..<sha> -f platforms=linux
 ```
 
-Some test hosts are shared with Harklight's e2e runs, and the two products'
-e2e jobs take turns there. Before dispatching, check that no Harklight e2e job
-is running on a shared host, and wait for it to finish if one is.
+Outside `full`, a platform job whose run did not pass without anything
+failing (exit 3, for example scripted legs on macOS before they can run there)
+ends with a warning instead of a red job. A `full` run that did not pass is
+always a red job. The status in `e2e-result.json` is the verdict either way.
 
 Directly on a test host, for debugging (never on a production host):
 
@@ -67,9 +68,11 @@ Options:
 
 - `--package` — `candidate:<release-candidate.yml run id>` (the stage
   artifact, checked against its `SHA256SUMS`), `tag:<vX.Y.Z+N>` (the release
-  assets, checked against the release's `SHA256SUMS`), `file:<path.tgz>`, or
-  `build:<git sha>` (assembled from that commit in a scratch clone; never valid
-  release evidence, and the result says so).
+  assets, checked against the release's `SHA256SUMS`), `file:<path.tgz>` (a
+  local tarball, checked against a `SHA256SUMS` beside it when there is one),
+  or `build:<git sha>` (assembled from that commit in a scratch clone). Only
+  `candidate:` and `tag:` packages are release evidence; the result says so
+  for the others.
 - `--select` — `full`, `major`, `flag:<name>` or `targeted`.
 - `--change BASE..HEAD` — the change whose paths select areas.
 - `--area a,b` — areas to add.
@@ -82,7 +85,7 @@ Each test belongs to an area. `e2e/areas.toml` maps repository paths to areas;
 a change selects the areas its paths match, using the base commit's copy of
 the map.
 
-- **core**: boot and pair, one real turn, a packaged stop and start, one wake.
+- **core**: boot and pair, one turn, a packaged stop and start, one wake; in `full`, also one real signed-in turn per harness.
   Part of `major` and `full`.
 - **converse, streams, cancel, queueing, concurrency, slash-commands,
   restart-recovery, wakes**: the client journeys J1–J8 of
@@ -93,7 +96,11 @@ the map.
 `full` runs every area on every harness, plus the real legs. `major`
 runs the changed areas plus core. `flag:<name>` runs the areas listed in the
 **E2e areas** column of [feature-flags.md](feature-flags.md), with that flag on
-in every sandbox gateway. `targeted` runs only the changed and named areas.
+in every sandbox gateway (`true`, or `1` for a flag whose parser takes `1`); a
+listed area that has no tests yet is reported, and the rest run. A setting
+that is not an on/off switch (a mode, a cap, a raw value) has no single "on"
+value, so `flag:` refuses it. `targeted` runs
+only the changed and named areas.
 
 ### Pi and Cursor
 
@@ -101,8 +108,8 @@ Pi and Cursor are not tested by this harness; their currently shipped
 versions are already cleared. Their adapter code, version pins, patches and
 launchers map to `manual:pi` and `manual:cursor` (the shared harness registry
 counts only when the Pi or Cursor entry itself changes). When the change range
-modifies one of those (for `full`, the changes since the previous release
-tag), the summary opens with **Needs a real signed-in Pi/Cursor test**,
+modifies one of those (for `full`, the changes since the previous published
+release, skipping pre-release tags such as a failed candidate's), the summary opens with **Needs a real signed-in Pi/Cursor test**,
 naming the harness, files and package sha256, and `e2e-result.json` carries
 the same under `manual_checks`. Nothing else raises it: not a full run on its
 own, and not an unchanged version. It never affects pass or fail. Whoever
@@ -118,7 +125,10 @@ started from the extracted package with `bin/tightbeam-gateway` and stopped
 with the packaged `tightbeam-gateway stop` against the sandbox base. The
 gateway installs its ACP adapters with npm at boot, as it does for a user.
 A failed test's logs and a copy of its `state.db` are kept under
-`OUT/evidence/`; credential homes are never copied out.
+`OUT/evidence/`; credential homes are never copied out. If the run is
+interrupted (a cancelled workflow, a timeout, a kill), `scripts/e2e.sh` stops
+every sandbox gateway with its packaged stop, ends anything still running from
+the run's scratch directory, and removes it.
 
 ## Test hosts
 
@@ -137,15 +147,22 @@ $TB_E2E_KEYS/codex/auth.json            Codex credential
 $TB_E2E_KEYS/codex/kind                 subscription or api_key
 ```
 
-These are used only by real legs. Use test accounts only. Before a run with
-real legs, each harness makes one minimal request through its own CLI with
-that credential. A real leg whose credential is missing, rejected or out of
-quota is reported **not run** with the CLI's own message, prominently, and
-does not fail the run. Models default to the
-cheapest that can run a turn; override with `TB_E2E_MODEL_<HARNESS>` and
-`TB_E2E_EFFORT_<HARNESS>`. `TB_E2E_HARNESSES=claude` limits a run to listed
-harnesses. Scratch space is `TB_E2E_SCRATCH`, else the runner's temp
-directory.
+These are used only by real legs, and only read. Use test accounts only.
+Before a run with real legs, each harness makes one minimal request through
+its own CLI, from a scratch home with a scratch copy of the credential. A real
+leg whose credential is missing, rejected or out of quota is reported **not
+run** with the CLI's own message, prominently, and does not stop the run from
+passing.
+
+Environment settings:
+
+- `TB_E2E_MODEL_<HARNESS>` and `TB_E2E_EFFORT_<HARNESS>` (for example
+  `TB_E2E_MODEL_CLAUDE`) choose each harness's model and effort. The defaults
+  are the cheapest models that can run a turn.
+- `TB_E2E_HARNESSES=claude` limits a run to the listed harnesses. In `full`,
+  an excluded harness's legs are not run, so the run is `incomplete`.
+- `TB_E2E_SCRATCH` is where sandboxes go; otherwise the runner's temp
+  directory.
 
 ## Moving unit tests to e2e tests
 
@@ -166,10 +183,19 @@ area, harness, model source, result (`pass`, `fail` or `not_run`), duration and 
 path, and the Pi/Cursor banner. `OUT/summary.md` is the same for people; the
 workflow also shows it on the run page and uploads `OUT` as an artifact.
 
-The run's status is `passed` (something ran and nothing failed), `failed`,
-or `nothing_run` (no leg could run, which is not a pass).
-`scripts/e2e.sh` exits 0, 1 or 3 respectively, and 2 when it refuses its
-arguments or the package.
+The run's status is one of:
+
+- `passed`: something ran and nothing failed; in `full`, every leg ran except
+  real legs without a working test credential;
+- `failed`: a test failed;
+- `incomplete`: a `full` run in which nothing failed, but a leg did not run
+  for another reason (for example, scripted legs that cannot run on this
+  host). Not a pass;
+- `nothing_run`: no test ran. Not a pass.
+
+Each leg that did not run is listed at the top of the summary with its reason.
+`scripts/e2e.sh` exits 0 for `passed`, 1 for `failed`, 3 for `incomplete` or
+`nothing_run`, and 2 when it refuses its arguments or the package.
 
 For a release candidate, the dispatcher records the Tightbeam fact
 `tightbeam-e2e-full-passed` or `tightbeam-e2e-full-failed`, scoped to the
