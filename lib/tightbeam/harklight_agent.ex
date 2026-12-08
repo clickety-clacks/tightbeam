@@ -1,9 +1,19 @@
 defmodule Tightbeam.HarklightAgent do
   @moduledoc false
 
-  alias Tightbeam.{HarklightAccounts, HarklightChild}
+  alias Tightbeam.{BundledHarklightAgent, HarklightAccounts, HarklightChild}
 
-  def find_executable, do: System.find_executable("harklight-agent")
+  # A packaged Tightbeam runs only the Agent it ships, never one on PATH. A
+  # source checkout has no payload and finds harklight-agent on PATH.
+  def find_executable do
+    case bundled_path() do
+      nil -> System.find_executable("harklight-agent")
+      path -> if File.regular?(path), do: path
+    end
+  end
+
+  defdelegate bundled_path, to: BundledHarklightAgent, as: :path
+  defdelegate missing_message, to: BundledHarklightAgent
 
   # `:harklight_account` names the connection; absent or nil is the default.
   def runner(opts, missing_error) do

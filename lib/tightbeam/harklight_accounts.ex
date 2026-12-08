@@ -70,7 +70,7 @@ defmodule Tightbeam.HarklightAccounts do
   end
 
   @doc """
-  The shell prefix that runs `harklight-agent` with an account's settings, for
+  The shell prefix that runs `tightbeam harklight-agent` with an account's settings, for
   a command an agent is told to run itself. Empty for the default connection.
   """
   def shell_env_prefix(account) do

@@ -1260,7 +1260,7 @@ defmodule Tightbeam.HarklightSend do
       failure(
         command,
         "harklight_message_unknown",
-        "Tightbeam has no send record and does not know this message's Harklight session. Use raw harklight-agent.",
+        "Tightbeam has no send record and does not know this message's Harklight session. Use `tightbeam harklight-agent`.",
         "refused",
         %{message_id: message}
       )
@@ -1280,7 +1280,8 @@ defmodule Tightbeam.HarklightSend do
       "The send is unresolved and no subscription is open yet. Run tightbeam harklight-settle --op-id #{id} to recover the original send."
 
   defp early_reason("harklight_cli_missing"),
-    do: "Harklight Agent could not be run, so nothing was sent."
+    do:
+      "Harklight Agent could not be run, so nothing was sent. #{HarklightAgent.missing_message()}"
 
   defp early_reason("harklight_type_required"),
     do:

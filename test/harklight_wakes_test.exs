@@ -13312,7 +13312,7 @@ defmodule Tightbeam.HarklightWakesTest do
              )
 
     assert prompt =~
-             "with env HARKLIGHT_IDENTITY_DIR='/hosted-identity' harklight-agent file-use --item-id hosted-item"
+             "with env HARKLIGHT_IDENTITY_DIR='/hosted-identity' tightbeam harklight-agent file-use --item-id hosted-item"
 
     turn = native_dispatch(db, call.session_key, event, true, false)
 

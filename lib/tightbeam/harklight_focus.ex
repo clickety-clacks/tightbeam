@@ -121,7 +121,7 @@ defmodule Tightbeam.HarklightFocus do
         end
 
       {:error, "harklight_cli_missing"} ->
-        %{code: "harklight_cli_missing", message: "harklight-agent is not installed."}
+        %{code: "harklight_cli_missing", message: HarklightAgent.missing_message()}
     end
   end
 
@@ -331,7 +331,10 @@ defmodule Tightbeam.HarklightFocus do
         schedule_restart(state)
 
       nil ->
-        Logger.warning("Harklight focus follower not started: harklight-agent is not installed")
+        Logger.warning(
+          "Harklight focus follower not started: #{HarklightAgent.missing_message()}"
+        )
+
         schedule_restart(state)
 
       {:error, reason} ->
