@@ -7,22 +7,113 @@ defmodule Tightbeam.HarklightCompatibility do
 
   require Logger
 
-  alias Tightbeam.{DB, HarklightAgent, HarklightFailures, Org, Wakes}
+  alias Tightbeam.{BaseDir, DB, HarklightAgent, HarklightFailures, LiveBaseRelease, Org, Wakes}
   alias Tightbeam.DB.Txn
 
-  # The release writes the Agent versions its compatibility run passed. A
-  # package without it (a development build or an older release) has tested none.
-  def tested_agent_versions do
-    path =
-      Application.get_env(:tightbeam, :harklight_compatibility_path) ||
-        Application.app_dir(:tightbeam, "priv/compatibility.json")
+  @releases "https://github.com/clickety-clacks/tightbeam/releases/download"
 
+  # The Agent versions this Tightbeam release was tested with, and why none are
+  # known when the statement cannot be read. The statement is the release's
+  # compatibility.json asset, fetched once per release and kept in the base
+  # dir. The Agent the package carries counts as tested without it.
+  def tested_agent_versions do
+    bundled = bundled_agent_versions()
+
+    case statement() do
+      {:ok, versions} -> {Enum.uniq(versions ++ bundled), nil}
+      {:error, why} -> {bundled, why}
+    end
+  end
+
+  defp statement do
+    case release_tag() do
+      nil ->
+        {:error, "this Tightbeam is not a published release with a compatibility statement"}
+
+      tag ->
+        cache = Path.join([BaseDir.configured(), "harklight-compatibility", tag <> ".json"])
+
+        with :error <- read_statement(cache),
+             {:ok, body} <- fetch_statement(tag),
+             {:ok, versions} <- decode_statement(body) do
+          with :ok <- File.mkdir_p(Path.dirname(cache)), do: File.write(cache, body)
+          {:ok, versions}
+        else
+          {:ok, versions} -> {:ok, versions}
+          _ -> {:error, "no compatibility statement found for Tightbeam #{tag}"}
+        end
+    end
+  end
+
+  defp read_statement(path) do
     with {:ok, body} <- File.read(path),
-         {:ok, %{"harklightAgent" => %{"supportedVersions" => versions}}} <- JSON.decode(body),
+         {:ok, versions} <- decode_statement(body) do
+      {:ok, versions}
+    else
+      _ -> :error
+    end
+  end
+
+  defp decode_statement(body) do
+    with {:ok, %{"harklightAgent" => %{"supportedVersions" => versions}}} <- JSON.decode(body),
          true <- is_list(versions) do
-      Enum.filter(versions, &is_binary/1)
+      {:ok, Enum.filter(versions, &is_binary/1)}
+    else
+      _ -> :error
+    end
+  end
+
+  defp fetch_statement(tag) do
+    base = Application.get_env(:tightbeam, :harklight_compatibility_releases, @releases)
+    url = "#{base}/#{URI.encode(tag, &URI.char_unreserved?/1)}/compatibility.json"
+
+    ssl = [
+      verify: :verify_peer,
+      cacerts: :public_key.cacerts_get(),
+      customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
+    ]
+
+    case :httpc.request(:get, {String.to_charlist(url), []},
+           [ssl: ssl, timeout: 10_000, connect_timeout: 5_000, autoredirect: true],
+           body_format: :binary
+         ) do
+      {:ok, {{_, 200, _}, _, body}} -> {:ok, body}
+      _ -> :error
+    end
+  end
+
+  # The packaged release's own tag, from the provenance it ships with.
+  defp release_tag do
+    case Application.get_env(:tightbeam, :harklight_release_tag) do
+      nil -> provenance_tag()
+      tag -> tag
+    end
+  end
+
+  defp provenance_tag do
+    with path when is_binary(path) <- package_file("release-provenance.json"),
+         {:ok, body} <- File.read(path),
+         {:ok, %{"tag" => tag}} when is_binary(tag) <- JSON.decode(body) do
+      tag
+    else
+      _ -> nil
+    end
+  end
+
+  defp bundled_agent_versions do
+    with path when is_binary(path) <- package_file("libexec/harklight-agent.json"),
+         {:ok, body} <- File.read(path),
+         {:ok, %{"version" => version}} when is_binary(version) <- JSON.decode(body) do
+      [version]
     else
       _ -> []
+    end
+  end
+
+  defp package_file(name) do
+    case LiveBaseRelease.provenance_path(Application.app_dir(:tightbeam)) do
+      nil -> nil
+      provenance -> Path.join(Path.dirname(provenance), name)
     end
   end
 
@@ -52,14 +143,14 @@ defmodule Tightbeam.HarklightCompatibility do
   end
 
   defp untested_agent_notice(db, handle, executable, version) do
-    tested = tested_agent_versions()
+    {tested, why} = tested_agent_versions()
 
     unless version in tested do
       wake_id = "w_harklight_agent_untested_" <> digest([executable, version])
 
       prompt =
         "Harklight Agent compatibility heads-up: the installed harklight-agent #{version} " <>
-          "at #{executable} is not yet verified with this Tightbeam release. " <>
+          "at #{executable} is not yet verified with this Tightbeam release#{because(why)}. " <>
           "Tested Agent versions: #{listed(tested)}. " <>
           "This is not a known failure. Harklight keeps working and nothing was stopped."
 
@@ -100,7 +191,7 @@ defmodule Tightbeam.HarklightCompatibility do
               "Server version: not reported to Tightbeam. " <>
               "Failing operation: #{operation || "unknown"}. " <>
               "Diagnostic: #{diagnostic}. " <>
-              "Tested Agent versions: #{listed(tested_agent_versions())}. " <>
+              "Tested Agent versions: #{tested_line()}. " <>
               "The conversation's receiver has its own notice; automatic recovery continues."
 
           report(db, handle, "w_harklight_incompatible_" <> episode, "blocker", prompt)
@@ -170,8 +261,16 @@ defmodule Tightbeam.HarklightCompatibility do
     end
   end
 
-  defp listed([]), do: "none recorded in this package"
+  defp tested_line do
+    {tested, why} = tested_agent_versions()
+    listed(tested) <> because(why)
+  end
+
+  defp listed([]), do: "none"
   defp listed(versions), do: Enum.join(versions, ", ")
+
+  defp because(nil), do: ""
+  defp because(why), do: " (#{why})"
 
   defp digest(parts) do
     :crypto.hash(:sha256, Enum.join(parts, "\n"))

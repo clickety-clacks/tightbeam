@@ -25,6 +25,19 @@ defmodule Tightbeam.HarklightWakesTest do
     Wakes
   }
 
+  # Serves one release's compatibility.json as the release download does.
+  defmodule CompatibilityStatementPlug do
+    def init(opts), do: opts
+
+    def call(conn, {path, body, parent}) do
+      send(parent, :statement_fetched)
+
+      if body && URI.decode(conn.request_path) == path,
+        do: Plug.Conn.send_resp(conn, 200, body),
+        else: Plug.Conn.send_resp(conn, 404, "Not Found")
+    end
+  end
+
   # Refuses the listener's active-state write as an overloaded database would,
   # a given number of times, and forwards everything else to the real owner.
   defmodule FeedStateOverloadDB do
@@ -5726,26 +5739,35 @@ defmodule Tightbeam.HarklightWakesTest do
     Tightbeam.HarklightChild.request_stop(next)
   end
 
+  # Publishes a release's compatibility.json on a local server standing in for
+  # the release download, and makes the gateway that release. With nil
+  # versions the release has no statement.
   defp compatibility_statement!(versions) do
-    path =
-      Path.join(System.tmp_dir!(), "compatibility-#{System.unique_integer([:positive])}.json")
+    tag = "v0.1.99+#{System.unique_integer([:positive])}"
+    body = versions && JSON.encode!(%{"harklightAgent" => %{"supportedVersions" => versions}})
+    plug = {CompatibilityStatementPlug, {"/#{tag}/compatibility.json", body, self()}}
 
-    if versions do
-      statement = %{"harklightAgent" => %{"supportedVersions" => versions}}
-      File.write!(path, JSON.encode!(statement))
+    server =
+      start_supervised!({Bandit, plug: plug, port: 0, ip: {127, 0, 0, 1}, startup_log: false})
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+
+    for {key, value} <- [
+          harklight_release_tag: tag,
+          harklight_compatibility_releases: "http://127.0.0.1:#{port}"
+        ] do
+      previous = Application.fetch_env(:tightbeam, key)
+      Application.put_env(:tightbeam, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, key, value)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
     end
 
-    previous = Application.fetch_env(:tightbeam, :harklight_compatibility_path)
-    Application.put_env(:tightbeam, :harklight_compatibility_path, path)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :harklight_compatibility_path, value)
-        :error -> Application.delete_env(:tightbeam, :harklight_compatibility_path)
-      end
-
-      File.rm(path)
-    end)
+    tag
   end
 
   defp main_wakes(db, pattern) do
@@ -5797,6 +5819,10 @@ defmodule Tightbeam.HarklightWakesTest do
     assert eventually(fn -> probes.() > asked end)
     refute eventually(fn -> length(untested.()) != 1 end, 30)
 
+    # The statement was fetched once and then read from the base dir.
+    assert_received :statement_fetched
+    refute_received :statement_fetched
+
     # Replacing the Agent with another untested version tells Main again.
     :ok = stop_supervised(HarklightWakes)
     replaced = String.replace(File.read!(agent), "agent 0.2.9'", "agent 0.2.10'")
@@ -5829,12 +5855,11 @@ defmodule Tightbeam.HarklightWakesTest do
     refute eventually(fn -> main_wakes(db, "w_harklight_agent_untested_%") != [] end, 30)
   end
 
-  test "without a compatibility statement every Agent version is untested", %{
+  test "without a published compatibility statement every Agent version is untested", %{
     db: db,
     main: main
   } do
     :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
-    compatibility_statement!(nil)
 
     fake_harklight_agent!(
       """
@@ -5844,13 +5869,16 @@ defmodule Tightbeam.HarklightWakesTest do
       "0.2.17"
     )
 
+    tag = compatibility_statement!(nil)
     main_key = main.session_key
     start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
     assert eventually(fn -> main_wakes(db, "w_harklight_agent_untested_%") != [] end)
 
     assert [[^main_key, "fyi", prompt]] = main_wakes(db, "w_harklight_agent_untested_%")
     assert prompt =~ "harklight-agent 0.2.17 at"
-    assert prompt =~ "Tested Agent versions: none recorded in this package."
+    assert prompt =~ "not yet verified"
+    assert prompt =~ "(no compatibility statement found for Tightbeam #{tag})."
+    assert prompt =~ "Tested Agent versions: none."
   end
 
   for {name, status, output, kind} <- [
