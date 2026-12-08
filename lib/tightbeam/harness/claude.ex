@@ -313,7 +313,7 @@ defmodule Tightbeam.Harness.Claude do
     }
     const token = credential.claudeAiOauth && credential.claudeAiOauth.accessToken;
     if (!token) process.exit(1);
-    fetch("https://api.anthropic.com/api/oauth/profile", {
+    fetch(#{JSON.encode!(Tightbeam.ProviderEndpoints.url("https://api.anthropic.com/api/oauth/profile"))}, {
       headers: {Authorization: `Bearer ${token}`}
     }).then(response => {
       process.stdout.write(JSON.stringify({status: response.status}));
@@ -334,7 +334,7 @@ defmodule Tightbeam.Harness.Claude do
     script = """
     const fs = require("node:fs");
     const credential = fs.readFileSync(process.argv[1], "utf8").trim();
-    fetch("https://api.anthropic.com/v1/models?limit=1", {
+    fetch(#{JSON.encode!(Tightbeam.ProviderEndpoints.url("https://api.anthropic.com/v1/models?limit=1"))}, {
       headers: {
         [process.argv[2]]: credential,
         "anthropic-version": "2023-06-01"
@@ -513,7 +513,7 @@ defmodule Tightbeam.Harness.Claude do
       exec 2>&1
       set -eu
       exec #{Support.shell_quote(cli_path(state))} catalog-probe anthropic api_key \
-        #{Support.shell_quote(credential_path)} #{Support.shell_quote("#{@api_base}#{path}")}
+        #{Support.shell_quote(credential_path)} #{Support.shell_quote(Tightbeam.ProviderEndpoints.url(@api_base <> path))}
       """
 
       host = if dest, do: Map.get(state, :host_name) || dest
@@ -866,7 +866,7 @@ defmodule Tightbeam.Harness.Claude do
   end
 
   defp http_get(path, headers) do
-    url = String.to_charlist(@api_base <> path)
+    url = String.to_charlist(Tightbeam.ProviderEndpoints.url(@api_base <> path))
 
     ssl = [
       verify: :verify_peer,

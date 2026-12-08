@@ -50,7 +50,9 @@ defmodule Tightbeam.FeatureFlags do
     {"harklight_postclose_chat_clause", :harklight_postclose_chat_clause,
      "TIGHTBEAM_HARKLIGHT_POSTCLOSE_CHAT_CLAUSE", false, :none, :boolean},
     {"provider_accounts_enabled", :provider_accounts_enabled,
-     "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", false, :schema, :numeric_boolean}
+     "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", false, :schema, :numeric_boolean},
+    {"TIGHTBEAM_TEST_PROVIDER_BASE_URLS", :test_provider_base_urls,
+     "TIGHTBEAM_TEST_PROVIDER_BASE_URLS", nil, :none, :provider_base_urls}
   ]
   @late_startup [
     {"TIGHTBEAM_WORK_ITEM_FOLLOWTHROUGH_ENABLED", :work_item_followthrough_enabled,
@@ -126,6 +128,9 @@ defmodule Tightbeam.FeatureFlags do
   defp parse("1", :one_only, _env), do: {:ok, true}
   defp parse(_value, :one_only, _env), do: :ignore
   defp parse(value, :raw, _env), do: {:ok, value}
+
+  defp parse(value, :provider_base_urls, env),
+    do: {:ok, Tightbeam.ProviderEndpoints.parse!(value, env)}
   defp parse("false", :enable_only, _env), do: :ignore
 
   defp parse("true", type, _env) when type in [:boolean, :enable_only, :numeric_boolean],

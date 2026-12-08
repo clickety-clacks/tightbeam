@@ -28,6 +28,7 @@ mod lease;
 mod onboard_emit;
 mod preflight;
 mod probe;
+mod provider_endpoints;
 mod process_tree;
 mod rail_action;
 mod session_connect;
