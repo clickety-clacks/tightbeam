@@ -12,7 +12,7 @@ dir=${2:?directory}
 release=${3:-}
 
 case "$product" in
-  tightbeam) repository=clickety-clacks/tightbeam; pattern='tightbeam-*-linux-x86_64-*.tgz' ;;
+  tightbeam) repository=clickety-clacks/tightbeam; pattern='tightbeam-*-linux-x86_64*.tgz' ;;
   harklight-agent) repository=clickety-clacks/harklight-agent; pattern='harklight-agent-*-x86_64-unknown-linux-gnu.tar.gz' ;;
   harklight-server) repository=clickety-clacks/harklight-server; pattern='harklight-server-*-linux-x86_64.tar.gz' ;;
   *) echo "unknown product: $product" >&2; exit 64 ;;
@@ -49,7 +49,8 @@ echo "file=$file"
 echo "tag=$tag"
 case "$product" in
   tightbeam)
-    version=$(sed -E 's/^tightbeam-([0-9]+\.[0-9]+\.[0-9]+)-linux-x86_64-.*$/\1/' <<<"$name")
+    # The candidate's own package is tightbeam-<v>-linux-x86_64.tgz; a release asset adds -<build>.
+    version=$(sed -E 's/^tightbeam-([0-9]+\.[0-9]+\.[0-9]+)-linux-x86_64(-.*)?\.tgz$/\1/' <<<"$name")
     ;;
   harklight-server)
     version=$(sed -E 's/^harklight-server-([0-9]+\.[0-9]+\.[0-9]+)-linux-x86_64\.tar\.gz$/\1/' <<<"$name")

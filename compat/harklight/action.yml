@@ -15,7 +15,7 @@ inputs:
     description: Tightbeam release tag or "latest". Ignored when tightbeam-dir is set.
     default: latest
   tightbeam-dir:
-    description: Directory holding tightbeam-*-linux-x86_64-*.tgz and its SHA256SUMS.
+    description: Directory holding tightbeam-*-linux-x86_64*.tgz (the candidate package or a release asset) and its SHA256SUMS.
     default: ""
   agent-release:
     description: Harklight Agent release tag or "latest". Ignored when agent-dir is set.
