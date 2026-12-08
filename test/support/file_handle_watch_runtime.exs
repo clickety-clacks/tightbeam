@@ -163,6 +163,25 @@ if File.exists?("/proc/self/limits") do
   assert warnings.(5_000), "no warning after a second crossing"
   assert length(await_facts.(2)) == 2
   Enum.each(held, &(:ok = :file.close(&1)))
+  Process.sleep(500)
+
+  # A jump straight to exhaustion, where listing the handles itself fails,
+  # still warns and files the fact.
+  exhaust = fn exhaust, held ->
+    case :file.open(Path.join(base, "state.db"), [:raw, :read]) do
+      {:ok, fd} -> exhaust.(exhaust, [fd | held])
+      {:error, :emfile} -> held
+    end
+  end
+
+  held = exhaust.(exhaust, [])
+  text = warnings.(5_000)
+  Enum.each(held, &(:ok = :file.close(&1)))
+
+  assert text ==
+           "gateway open file handles at unknown (emfile) of soft limit #{limit} (above 80%)"
+
+  assert length(await_facts.(3)) == 3
 else
   assert Process.whereis(Tightbeam.FileHandleWatch) == nil
 end

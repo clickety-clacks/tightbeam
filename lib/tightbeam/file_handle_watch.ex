@@ -7,7 +7,9 @@ defmodule Tightbeam.FileHandleWatch do
   Nothing announces a change in the handle count, so this is a slow periodic
   check. Each check lists `/proc/self/fd` and reads the soft limit from
   `/proc/self/limits`. Where those do not exist, as on macOS, the watch does
-  not start.
+  not start. If listing fails because the process or system is out of file
+  handles, the check counts as above the threshold with the count unknown,
+  using the last limit read.
 
   Each crossing logs one warning naming the count and the limit, and files one
   `gateway.file-handles-high` condition fact (scope `gateway`). The watch
@@ -32,18 +34,13 @@ defmodule Tightbeam.FileHandleWatch do
   @impl true
   def init(opts) do
     if File.exists?(@limits) and File.dir?(@fd_dir) do
-      interval =
-        Keyword.get_lazy(opts, :interval_ms, fn ->
-          Application.get_env(:tightbeam, :file_handle_check_ms, @interval_ms)
-        end)
-
       send(self(), :check)
 
       {:ok,
        %{
          db: Keyword.fetch!(opts, :db),
-         scheduler: Keyword.get(opts, :scheduler, Tightbeam.WakeScheduler),
-         interval: interval,
+         interval: Application.get_env(:tightbeam, :file_handle_check_ms, @interval_ms),
+         limit: nil,
          above?: false
        }}
     else
@@ -58,14 +55,24 @@ defmodule Tightbeam.FileHandleWatch do
   end
 
   defp check(state) do
-    case sample() do
-      {:ok, open, limit} ->
+    limit = soft_limit() || state.limit
+
+    case {File.ls(@fd_dir), limit} do
+      {_, nil} ->
+        state
+
+      {{:ok, entries}, limit} ->
+        open = length(entries)
         above? = open * 100 > limit * @threshold_percent
         if above? and not state.above?, do: report(state, open, limit)
-        %{state | above?: above?}
+        %{state | limit: limit, above?: above?}
 
-      :unavailable ->
-        state
+      {{:error, reason}, limit} when reason in [:emfile, :enfile] ->
+        if not state.above?, do: report(state, "unknown (#{reason})", limit)
+        %{state | limit: limit, above?: true}
+
+      {{:error, _reason}, limit} ->
+        %{state | limit: limit}
     end
   end
 
@@ -76,7 +83,7 @@ defmodule Tightbeam.FileHandleWatch do
     )
 
     try do
-      case ConditionFacts.file(state.db, state.scheduler, %{
+      case ConditionFacts.file(state.db, Tightbeam.WakeScheduler, %{
              kind: @fact_kind,
              scope: @fact_scope,
              origin: "process:tightbeam"
@@ -90,14 +97,12 @@ defmodule Tightbeam.FileHandleWatch do
     end
   end
 
-  @doc false
-  def sample do
-    with {:ok, entries} <- File.ls(@fd_dir),
-         {:ok, limits} <- File.read(@limits),
+  defp soft_limit do
+    with {:ok, limits} <- File.read(@limits),
          [_, soft] <- Regex.run(~r/^Max open files\s+(\d+)\s/m, limits) do
-      {:ok, length(entries), String.to_integer(soft)}
+      String.to_integer(soft)
     else
-      _ -> :unavailable
+      _ -> nil
     end
   end
 end
