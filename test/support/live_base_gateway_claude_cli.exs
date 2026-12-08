@@ -86,7 +86,7 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
   assert missing =~ "ensure it is on PATH"
   refute File.exists?(Path.join(fresh_base, "state.db"))
 
-  write_executable.(path_cli, "echo '2.1.322 (Claude Code)'")
+  write_executable.(path_cli, "echo '2.1.337 (Claude Code)'")
   assert {:ok, [:claude]} = Gateway.preflight(fresh)
   File.rm!(path_cli)
   refute File.exists?(Path.join(fresh_base, "state.db"))
@@ -128,7 +128,7 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
 
   File.ln_s!(entry, installed)
 
-  write_executable.(path_cli, "echo '2.1.322 (Claude Code)'")
+  write_executable.(path_cli, "echo '2.1.337 (Claude Code)'")
 
   missing_override =
     put_in(override_target.harness_target_overrides.adapter_binary, entry <> ".missing")
@@ -143,7 +143,7 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
   System.put_env("CLAUDE_CODE_EXECUTABLE", old)
 
   assert_raise RuntimeError,
-               ~r/CLAUDE_CODE_EXECUTABLE override reports 2.1.207.*2.1.280 or newer/,
+               ~r/CLAUDE_CODE_EXECUTABLE override reports 2.1.207.*2.1.328 or newer/,
                fn ->
                  Gateway.preflight(cold_config)
                end
@@ -204,7 +204,7 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
 
     # Historical managed pins can boot to the installer with a usable
     # standalone CLI. Running readiness still requires the current pin.
-    write_executable.(path_cli, "echo '2.1.322 (Claude Code)'")
+    write_executable.(path_cli, "echo '2.1.337 (Claude Code)'")
     reconcile = "must be reconciled to #{Claude.adapter_version()}"
 
     for version <- ~w(0.59.0 0.66.0 0.73.0 0.79.0 0.81.0 0.102.0) do
@@ -295,7 +295,7 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, config: config, db: db} ->
     assert {:ok, %{bin: ^bundled_cli, version: "2.1.337"}} =
              Placement.harness_binary_probe(:claude, cold_config)
 
-    write_executable.(path_cli, "echo '2.1.322 (Claude Code)'")
+    write_executable.(path_cli, "echo '2.1.337 (Claude Code)'")
     assert {:ok, _} = Placement.set_toolchain_dirs(db, "testhost", [bin], "test")
     System.put_env("PATH", guarded_path)
     assert {:ok, adapter, _generation} = AdapterCoordinator.adapter_for(coordinator, key)

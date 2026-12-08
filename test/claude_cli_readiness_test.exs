@@ -86,7 +86,7 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
   end
 
   test "a supported PATH CLI is passed to ACP for local and satellite launches", ctx do
-    write_cli(ctx.path_cli, "2.1.322")
+    write_cli(ctx.path_cli, "2.1.337")
     write_cli(ctx.bundled, "2.1.207")
 
     assert {:ok, opts} = ClaudeCli.prepare_launch(local_opts(ctx), "local", &run/1)
@@ -98,9 +98,9 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
 
   test "a valid override takes precedence over a supported PATH CLI", ctx do
     write_cli(ctx.bundled, "2.1.207")
-    write_cli(ctx.path_cli, "2.1.322")
+    write_cli(ctx.path_cli, "2.1.337")
     override = Path.join(ctx.root, "custom cli")
-    write_cli(override, "2.1.322")
+    write_cli(override, "2.1.337")
 
     opts = local_opts(ctx, [{"CLAUDE_CODE_EXECUTABLE", override}])
     assert {:ok, opts} = ClaudeCli.prepare_launch(opts, "local", &run/1)
@@ -109,6 +109,30 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
     opts = satellite_opts(ctx, ["CLAUDE_CODE_EXECUTABLE=" <> Support.shell_quote(override)])
     assert {:ok, opts} = ClaudeCli.prepare_launch(opts, "satellite", &satellite/1)
     assert launch_pin(opts) == override
+  end
+
+  # The pinned adapter starts sessions only with Claude Code 2.1.328 or newer: an
+  # older executable exits at session/new on the settings it is handed over stdin.
+  test "a PATH CLI older than the pinned adapter needs falls back to the bundle", ctx do
+    write_cli(ctx.path_cli, "2.1.322")
+    write_cli(ctx.bundled, "2.1.337")
+
+    assert {:ok, opts} = ClaudeCli.prepare_launch(local_opts(ctx), "local", &run/1)
+    assert launch_pin(opts) == ctx.bundled
+
+    assert {:ok, opts} = ClaudeCli.prepare_launch(satellite_opts(ctx), "satellite", &satellite/1)
+    assert launch_pin(opts) == ctx.bundled
+  end
+
+  test "an override older than the pinned adapter needs is refused, naming its floor", ctx do
+    write_cli(ctx.bundled, "2.1.337")
+    override = Path.join(ctx.root, "older")
+    write_cli(override, "2.1.322")
+
+    opts = local_opts(ctx, [{"CLAUDE_CODE_EXECUTABLE", override}])
+    assert {:error, %{message: message}} = ClaudeCli.prepare_launch(opts, "local", &run/1)
+    assert message =~ "CLAUDE_CODE_EXECUTABLE override reports 2.1.322"
+    assert message =~ "2.1.328 or newer"
   end
 
   test "an old explicit override is refused even when the bundle is supported", ctx do
@@ -161,7 +185,7 @@ defmodule Tightbeam.Harness.ClaudeCliReadinessTest do
 
   test "a JavaScript override is checked using Node like the SDK launches it", ctx do
     override = Path.join(ctx.root, "claude.mjs")
-    File.write!(override, "console.log('2.1.322 (Claude Code)');\n")
+    File.write!(override, "console.log('2.1.337 (Claude Code)');\n")
 
     opts = local_opts(ctx, [{"CLAUDE_CODE_EXECUTABLE", override}])
     assert {:ok, opts} = ClaudeCli.prepare_launch(opts, "local", &run/1)
