@@ -1131,8 +1131,9 @@ defmodule Tightbeam.Gateway do
                 {fact, filed?} ->
                   fact =
                     if is_map(fact) and is_integer(fact[:fact_id]) do
-                      Map.put(
-                        fact,
+                      fact
+                      |> Map.put(:message, ConditionFacts.recorded_message(fact))
+                      |> Map.put(
                         :condition_wake_hint,
                         ConditionFacts.wake_hint(fact.kind, fact.scope)
                       )

@@ -128,6 +128,11 @@ pub enum Command {
         idempotency_key: Option<String>,
         payload: Option<String>,
     },
+    FactGet {
+        identity: Identity,
+        kind: String,
+        scope: Option<String>,
+    },
     FactDemand {
         identity: Identity,
         prefixes: Vec<String>,
@@ -1090,10 +1095,17 @@ COMMANDS:
 
   condition --kind <kind> [--scope <scope>] [--key <idempotencyKey>]
             [--payload '<JSON object>']
-      File an observable fact. Matching condition wakes receive the fact as a new
-      notification turn; they never resume or replay prior work.
+      RECORDS a fact. This is not a way to check for one: running it files the
+      fact, and a filed fact cannot be retracted. Matching condition wakes
+      receive the fact as a new notification turn; they never resume or replay
+      prior work. To check whether a fact has been recorded, use fact-get.
       --payload is for gateway-defined structured facts with kind-specific
       validation. Omit it when filing an ordinary custom fact.
+
+  fact-get --kind <kind> [--scope <scope>]
+      Check whether a fact has been recorded. Read-only: it records nothing.
+      Prints exists and the latest matching fact with its id, time (ts, epoch
+      milliseconds), origin and payload. Without --scope, any scope matches.
 
   fact-demand [--kind-prefix <prefix>]...
       List distinct fact kinds and scopes demanded by pending condition waits.
@@ -3074,6 +3086,17 @@ fn parse_flags(
                 scope: nonempty(flags, "scope"),
                 idempotency_key: nonempty(flags, "key"),
                 payload: nonempty(flags, "payload"),
+            })
+        }
+        "fact-get" => {
+            closed_command_flags("fact-get", flags, &["kind", "scope"])?;
+            if parsed.positional.len() != 1 {
+                return Err("usage: tightbeam fact-get --kind <kind> [--scope <scope>]".to_owned());
+            }
+            Ok(Command::FactGet {
+                identity: identity(flags)?,
+                kind: nonempty(flags, "kind").ok_or("--kind is required")?,
+                scope: nonempty(flags, "scope"),
             })
         }
         "fact-demand" => {
@@ -8973,6 +8996,7 @@ mod tests {
                 "breathing",
                 "cancel-wake",
                 "condition",
+                "fact-get",
                 "fact-demand",
                 "fact-producer-claim",
                 "fact-producers",
