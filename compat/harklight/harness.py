@@ -57,6 +57,7 @@ UPGRADE_REQUIRED = ["upgrade.hot_swap", "upgrade.restart", "upgrade.journaled_op
 class Results:
     def __init__(self, out, required):
         self.out, self.required, self.checks = out, required, {}
+        self.skipped = {}
         self.versions = {}
         self.scope = ""
 
@@ -67,12 +68,19 @@ class Results:
         self.write()
         return bool(ok)
 
+    def skip(self, op, reason):
+        """Records why an operation could not be attempted; it stays not_run and still fails the run."""
+        reason = f"[{self.scope}] {reason}" if self.scope else reason
+        self.skipped.setdefault(op, reason)
+        print(f"COMPAT {op} NOT_RUN {reason[:400]}", flush=True)
+        self.write()
+
     def operations(self):
         rows = []
         for name in self.required + sorted(set(self.checks) - set(self.required)):
             c = self.checks.get(name)
             if not c:
-                rows.append({"name": name, "status": "not_run", "detail": "no check ran", "checks": []})
+                rows.append({"name": name, "status": "not_run", "detail": self.skipped.get(name, "no check ran"), "checks": []})
                 continue
             bad = [d for ok, d in c if not ok]
             rows.append({"name": name, "status": "fail" if bad else "pass", "detail": bad[0] if bad else "",
@@ -611,8 +619,18 @@ def step(R, op, fn):
         R.check(op, False, f"harness step raised {type(e).__name__}: {e}")
 
 
+def needs(R, ops, what, *values):
+    if all(v is not None for v in values):
+        return True
+    for op in ops:
+        R.skip(op, f"not attempted: {what} was not sent")
+    return False
+
+
 def chat_roundtrip(g, h, item, wake_op="listen.chat_wake"):
     R = g.R
+    if not needs(R, [wake_op, "ack", "reply", "receipt"], "the message to chat on", h, item):
+        return None
     text = f"chat-{uuid.uuid4().hex[:8]}"
     rc, d, raw = g.person("person-reply", "--item-id", item, "--text", text)
     got = g.wait_event(h, is_chat(text))
@@ -636,6 +654,8 @@ def chat_roundtrip(g, h, item, wake_op="listen.chat_wake"):
 
 def terminal_roundtrip(g, h, item, status, answer_args, wake_op):
     R = g.R
+    if not needs(R, [wake_op, "ack", "result"], "the message to answer", h, item):
+        return None
     rc, d, raw = g.person("answer", "--item-id", item, "--request-revision", "1", *answer_args)
     got = g.wait_event(h, is_terminal(item))
     if not R.check(wake_op, rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
@@ -670,7 +690,8 @@ def sends(g):
     one("progress", "send.progress", ["--type", "progress", "--title", "progress", "--progress", "10", "--progress-stage", "Build"],
         lambda m: ((m.get("progress") or {}).get("percent") == 10, f"server progress={(m.get('progress') or {}).get('percent')}"))
     R.check("capabilities.local", bool(g.calls(r"^capabilities --local")), f"calls={[rc for rc, _ in g.calls(r'^capabilities --local')]} (exit 2 means the Agent has no such command and Tightbeam sends an FYI carrier)")
-    progress_update(g, c["progress"][1], 50)
+    if needs(R, ["progress.update"], "the progress message (send.progress)", c["progress"][1]):
+        progress_update(g, c["progress"][1], 50)
     return c
 
 
@@ -951,22 +972,23 @@ def scenario_default(w):
         g.setup_org()
         c = {}
         step(R, "send.fyi", lambda: c.update(sends(g)))
-        h, item = c["choices"]
+        h, item = c.get("choices", (None, None))
         step(R, "listen.chat_wake", lambda: chat_roundtrip(g, h, item))
         ls = g.listeners()
         R.check("listen.chat_wake", bool(ls) and set(ls) == {os.path.realpath(w.agent)}, f"listen processes={len(ls)}, all the Agent under test={set(ls) == {os.path.realpath(w.agent)}}")
         step(R, "listen.answer_wake", lambda: terminal_roundtrip(g, h, item, "applied", ["--choice", "choice-1"], "listen.answer_wake"))
         step(R, "listen.chat_wake", lambda: chat_roundtrip(g, h, item))  # chat after the answer
-        step(R, "listen.reply_wake", lambda: terminal_roundtrip(g, *c["open"], "received", ["--comment", "written"], "listen.reply_wake"))
+        step(R, "listen.reply_wake", lambda: terminal_roundtrip(g, *c.get("open", (None, None)), "received", ["--comment", "written"], "listen.reply_wake"))
         R.check("receipt", bool(g.calls(r"^receipt --item-id \S+ --agent ")), "receipt for an answer (no entry id) observed")
-        step(R, "listen.seen_wake", lambda: terminal_roundtrip(g, *c["fyi"], "received", ["--choice", "seen"], "listen.seen_wake"))
+        step(R, "listen.seen_wake", lambda: terminal_roundtrip(g, *c.get("fyi", (None, None)), "received", ["--choice", "seen"], "listen.seen_wake"))
         saved = {}
         step(R, "files", lambda: saved.update(x=send_extras(g)))
         step(R, "revise", lambda: revise_retract(g))
         step(R, "message_get.item", lambda: unrecorded(g))
         step(R, "settle", lambda: Lost(g).settle())
         step(R, "settle", lambda: settle_never_started(g))
-        step(R, "listen.restart_catchup", lambda: restart_and_cursors(g, *saved["x"]))
+        if needs(R, ["listen.restart_catchup", "listen.snapshot", "listen.after", "listen.expired_cursor"], "the message from the files step", *saved.get("x", (None, None))):
+            step(R, "listen.restart_catchup", lambda: restart_and_cursors(g, *saved["x"]))
         step(R, "receipt.rerouted", lambda: rerouted_and_session_end(g))
         step(R, "advisory_ack", lambda: bounce(g))
         step(R, "messages.list", lambda: paging(g))
@@ -986,7 +1008,7 @@ def scenario_optin(w):
         g.setup_org()
         c = {}
         step(R, "send.fyi", lambda: c.update(sends(g)))
-        h, item = c["choices"]
+        h, item = c.get("choices", (None, None))
         step(R, "listen.chat_wake", lambda: chat_roundtrip(g, h, item))
         step(R, "listen.answer_wake", lambda: terminal_roundtrip(g, h, item, "applied", ["--choice", "choice-1"], "listen.answer_wake"))
         step(R, "listen.chat_wake", lambda: chat_roundtrip(g, h, item))
@@ -1007,7 +1029,8 @@ def scenario_optin(w):
             rc, d, raw = g.tb("harklight-focus-subscribe")
             ls = g.calls(r"^focus --follow")
             R.check("focus.follow", rc == 0 and d.get("subscribed") is True and bool(ls), f"subscribe rc={rc}; focus --follow running={bool(ls)}")
-            report_focus(g, c["choices"][1])
+            if needs(R, ["focus.follow"], "the request with choices (send.request_choices)", item):
+                report_focus(g, item)
         step(R, "focus", focus)
     finally:
         g.stop()
@@ -1049,7 +1072,8 @@ def scenario_pending(w):
         step(R, "listen.answer_wake", lambda: terminal_roundtrip(g, h, item, "applied", ["--choice", "choice-1"], "listen.answer_wake"))
         ok, d, raw = g.send("--type", "request", "--title", "pending expiry", "--choices-json", CHOICES)
         h, item = d.get("handle"), d.get("messageId")
-        step(R, "listen.restart_catchup", lambda: restart_and_cursors_pending(g, h, item))
+        if needs(R, ["listen.restart_catchup"], "the pending-expiry request", h, item):
+            step(R, "listen.restart_catchup", lambda: restart_and_cursors_pending(g, h, item))
         v = [c for c, _ in g.calls(r"^--version")]
         R.check("pending.version_probe", "0" in v, f"--version exits={v}")
         modern = tuple(int(x) for x in R.versions["agent"].split(".")) >= (0, 2, 4)
