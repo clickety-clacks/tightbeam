@@ -125,10 +125,11 @@ started from the extracted package with `bin/tightbeam-gateway` and stopped
 with the packaged `tightbeam-gateway stop` against the sandbox base. The
 gateway installs its ACP adapters with npm at boot, as it does for a user.
 A failed test's logs and a copy of its `state.db` are kept under
-`OUT/evidence/`; credential homes are never copied out. If the run is
-interrupted (a cancelled workflow, a timeout, a kill), `scripts/e2e.sh` stops
-every sandbox gateway with its packaged stop, ends anything still running from
-the run's scratch directory, and removes it.
+`OUT/evidence/`; credential homes are never copied out. Whenever the harness
+ends, including when it is interrupted (a cancelled workflow, a timeout) or
+dies on its own, `scripts/e2e.sh` stops any sandbox gateway still running with
+its packaged stop, ends anything still running from the run's scratch
+directory, and removes it.
 
 ## Test hosts
 
@@ -187,7 +188,8 @@ The run's status is one of:
 
 - `passed`: something ran and nothing failed; in `full`, every leg ran except
   real legs without a working test credential;
-- `failed`: a test failed;
+- `failed`: a test failed, or the scripted model source failed to prepare
+  (in any selection);
 - `incomplete`: a `full` run in which nothing failed, but a leg did not run
   for another reason (for example, scripted legs that cannot run on this
   host). Not a pass;

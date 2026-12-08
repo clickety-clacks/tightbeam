@@ -55,7 +55,11 @@ defmodule Tightbeam.E2E.Sandbox do
     source = context.source
     key = key(context.module, context.test, harness.name, source)
     slug = slug(context.module, context.test, harness.name, source)
-    dir = Path.join([config.run_root, "tests", slug])
+    # A short directory name: the slug can be long, and sockets inside the
+    # sandbox must stay under the Unix socket path limit. Evidence and results
+    # are still named by the slug.
+    dir =
+      Path.join([config.run_root, "tests", "t#{System.unique_integer([:positive, :monotonic])}"])
 
     if File.exists?(dir), do: raise("sandbox #{dir} already exists")
 
