@@ -62,14 +62,21 @@ runs:
           if [[ -n "$dir" ]]; then
             bash "$GITHUB_ACTION_PATH/fetch-input.sh" "$product" "$dir"
           else
-            bash "$GITHUB_ACTION_PATH/fetch-input.sh" "$product" "$WORK/inputs/$product" "${release:-latest}"
+            bash "$GITHUB_ACTION_PATH/fetch-input.sh" "$product" "$WORK/inputs/$prefix" "${release:-latest}"
           fi | sed "s/^/${prefix}_/"
         }
         {
           fetch tightbeam "$TIGHTBEAM_DIR" "$TIGHTBEAM_RELEASE" tightbeam
           fetch harklight-agent "$AGENT_DIR" "$AGENT_RELEASE" agent
           fetch harklight-server "$SERVER_DIR" "$SERVER_RELEASE" server
+          # An Agent release older than the current one may lack the commands that act as the person, so
+          # the current release plays the person for it.
+          if [[ -z "$AGENT_DIR" && "${AGENT_RELEASE:-latest}" != latest ]]; then
+            fetch harklight-agent "" latest person
+          fi
         } | tee -a "$GITHUB_OUTPUT"
+        # The older releases that create pre-0.2 messages for the message_get.sender_message rows.
+        bash "$GITHUB_ACTION_PATH/fetch.sh" --legacy "$WORK/legacy" >&2
 
     - name: Run the harness
       id: harness
@@ -80,13 +87,18 @@ runs:
         TIGHTBEAM_PACKAGE: ${{ steps.inputs.outputs.tightbeam_file }}
         AGENT_BINARY: ${{ steps.inputs.outputs.agent_binary }}
         SERVER_TARBALL: ${{ steps.inputs.outputs.server_file }}
+        PERSON_BINARY: ${{ steps.inputs.outputs.person_binary }}
       run: |
         set +e
+        person=()
+        [[ -n "$PERSON_BINARY" ]] && person=(--person-binary "$PERSON_BINARY")
         echo "Tightbeam ${{ steps.inputs.outputs.tightbeam_version }} × Harklight Agent ${{ steps.inputs.outputs.agent_version }} × Harklight Server ${{ steps.inputs.outputs.server_version }}"
         bash "$GITHUB_ACTION_PATH/run.sh" \
           --tightbeam-package "$TIGHTBEAM_PACKAGE" \
           --agent-binary "$AGENT_BINARY" \
           --server-tarball "$SERVER_TARBALL" \
+          --legacy-dir "$WORK/legacy" \
+          "${person[@]}" \
           --out "$WORK/out"
         echo "exit=$?" >> "$GITHUB_OUTPUT"
 

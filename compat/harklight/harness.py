@@ -1,0 +1,1248 @@
+#!/usr/bin/env python3
+"""Released Tightbeam x harklight-agent x Harklight Server, end to end.
+
+Everything is real except the language model: a published (or candidate) Tightbeam package runs a
+scratch gateway, a published Server runs with throwaway accounts, and a session on Tightbeam's
+local-model provider is answered by a tiny fake model, so no login is needed. Every harklight-agent
+call the gateway makes passes through a recording shim.
+
+Exit 0 only when every operation passed. An operation that could not be run is "not_run" and fails
+the run.
+"""
+import argparse
+import asyncio
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import traceback
+import uuid
+import http.server
+
+PI_PACKAGE = "@earendil-works/pi-coding-agent@1.8.0"
+SENDER = "compat"
+LEGACY_SENDER = "app:compat"
+CHOICES = '["Proceed","Defer"]'
+BIG = "x " * 20000
+
+# The operations every run must prove. Names are stable: CI reports them.
+REQUIRED = [
+    "setup",
+    "send.fyi", "send.request_choices", "send.reply", "send.progress", "send.all_options", "send.answer_ui",
+    "progress.update", "capabilities.local",
+    "listen.snapshot", "listen.after", "listen.expired_cursor", "listen.restart_catchup",
+    "listen.reply_wake", "listen.answer_wake", "listen.chat_wake", "listen.seen_wake",
+    "pending.version_probe", "pending.read_prepare_resume", "pending.listen_on_expired_exit",
+    "ack", "reply", "result", "receipt", "receipt.rerouted",
+    "revise", "revise.choices", "retract",
+    "settle", "journal_id", "retry.unrecorded", "reply.retry",
+    "session.end",
+    "message_get.item", "message_get.sender_message", "message_get.sender_message_item_id_matching",
+    "messages.list", "advisory_ack",
+    "focus", "focus.follow",
+    "files", "supersedes", "account.named",
+]
+UPGRADE_REQUIRED = ["upgrade.hot_swap", "upgrade.restart", "upgrade.journaled_ops", "upgrade.rollback"]
+
+
+# ---------------------------------------------------------------- results
+class Results:
+    def __init__(self, out, required):
+        self.out, self.required, self.checks = out, required, {}
+        self.versions = {}
+        self.scope = ""
+
+    def check(self, op, ok, detail):
+        detail = f"[{self.scope}] {detail}" if self.scope else detail
+        self.checks.setdefault(op, []).append((bool(ok), detail))
+        print(f"COMPAT {op} {'PASS' if ok else 'FAIL'} {detail[:400]}", flush=True)
+        self.write()
+        return bool(ok)
+
+    def operations(self):
+        rows = []
+        for name in self.required + sorted(set(self.checks) - set(self.required)):
+            c = self.checks.get(name)
+            if not c:
+                rows.append({"name": name, "status": "not_run", "detail": "no check ran", "checks": []})
+                continue
+            bad = [d for ok, d in c if not ok]
+            rows.append({"name": name, "status": "fail" if bad else "pass", "detail": bad[0] if bad else "",
+                         "checks": [{"pass": ok, "detail": d} for ok, d in c]})
+        return rows
+
+    def passed(self):
+        return all(r["status"] == "pass" for r in self.operations())
+
+    def write(self):
+        with open(f"{self.out}/result.json", "w") as f:
+            json.dump({"versions": self.versions, "operations": self.operations(), "passed": self.passed()}, f, indent=1)
+
+
+# ---------------------------------------------------------------- small servers
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def listening(port):
+    s = socket.socket()
+    s.settimeout(0.5)
+    try:
+        s.connect(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def start_fake_model(port, logpath):
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def j(self, o):
+            b = json.dumps(o).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self):
+            self.j({"object": "list", "data": [{"id": "echo", "object": "model", "context_length": 128000}]})
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with open(logpath, "a") as f:
+                f.write(json.dumps({"at": time.time(), "last": req.get("messages", [])[-1:]}) + "\n")
+            base = {"id": "x", "created": int(time.time()), "model": "echo"}
+            if not req.get("stream"):
+                return self.j(dict(base, object="chat.completion", choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}], usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for d, fin in (({"role": "assistant", "content": "ok"}, None), ({}, "stop")):
+                c = dict(base, object="chat.completion.chunk", choices=[{"index": 0, "delta": d, "finish_reason": fin}])
+                self.wfile.write(("data: " + json.dumps(c) + "\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+
+class LossyProxy:
+    """TCP pass-through. While .drop is set, a connection that carried a large request upstream gets
+    no further bytes back: the Server commits and the client never hears."""
+
+    def __init__(self, port, target):
+        self.drop = False
+        ready = threading.Event()
+
+        async def handle(cr, cw):
+            try:
+                sr, sw = await asyncio.open_connection("127.0.0.1", target)
+            except OSError:
+                cw.close()
+                return
+            sent = [0]
+
+            async def up():
+                while d := await cr.read(65536):
+                    sent[0] += len(d)
+                    sw.write(d)
+                    await sw.drain()
+
+            async def down():
+                while d := await sr.read(65536):
+                    if self.drop and sent[0] > 15000:
+                        await asyncio.sleep(2)
+                        return
+                    cw.write(d)
+                    await cw.drain()
+
+            tasks = [asyncio.create_task(up()), asyncio.create_task(down())]
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in tasks:
+                t.cancel()
+            cw.close()
+            sw.close()
+
+        async def main():
+            async with await asyncio.start_server(handle, "127.0.0.1", port) as s:
+                ready.set()
+                await s.serve_forever()
+
+        threading.Thread(target=lambda: asyncio.run(main()), daemon=True).start()
+        ready.wait(10)
+
+    def __enter__(self):
+        self.drop = True
+
+    def __exit__(self, *a):
+        self.drop = False
+
+
+def parse(s):
+    try:
+        return json.loads(s)
+    except Exception:
+        return None
+
+
+def json_lines(s):
+    return [j for j in (parse(x) for x in s.splitlines()) if isinstance(j, dict)]
+
+
+def untar(archive, dest):
+    os.makedirs(dest)
+    with tarfile.open(archive) as t:
+        t.extractall(dest, filter="tar")
+    entries = os.listdir(dest)
+    assert len(entries) == 1, f"unexpected archive layout in {archive}: {entries}"
+    return f"{dest}/{entries[0]}"
+
+
+# ---------------------------------------------------------------- the world
+class World:
+    def __init__(self, a):
+        self.a = a
+        self.out = os.path.abspath(a.out)
+        self.work, self.logs = f"{self.out}/work", f"{self.out}/logs"
+        os.makedirs(self.logs)
+        os.makedirs(f"{self.work}/home")
+        self.trace = open(f"{self.logs}/trace.log", "a")
+        self.R = Results(self.out, REQUIRED + (UPGRADE_REQUIRED if a.baseline_agent_binary else []))
+        self.agent = os.path.abspath(a.agent_binary)
+        self.person_bin = os.path.abspath(a.person_binary or a.agent_binary)
+        self.baseline = a.baseline_agent_binary and os.path.abspath(a.baseline_agent_binary)
+        self.server_proc = None
+        self.legacy = None
+        self.n = 0
+
+    def log(self, *x):
+        self.trace.write(time.strftime("%H:%M:%S ") + " ".join(str(v) for v in x) + "\n")
+        self.trace.flush()
+
+    def run(self, argv, env=None, cwd=None, input=None, timeout=240):
+        p = subprocess.run(argv, env=env, cwd=cwd or self.work, input=input, capture_output=True, text=True, timeout=timeout,
+                           stdin=None if input is not None else subprocess.DEVNULL)
+        self.log("$", " ".join(argv)[:700], "\n rc", p.returncode, "\n out", p.stdout[:5000], "\n err", p.stderr[:2000])
+        return p.returncode, p.stdout, p.stderr
+
+    def base_env(self, **extra):
+        return dict({"HOME": f"{self.work}/home", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, **extra)
+
+    # ---- setup
+    def prepare(self):
+        w = self.work
+        self.tb_dir = untar(os.path.abspath(self.a.tightbeam_package), f"{w}/tightbeam")
+        self.srv_dir = untar(os.path.abspath(self.a.server_tarball), f"{w}/server")
+        self.TB = f"{self.tb_dir}/bin/tightbeam"
+        prov = parse(open(f"{self.tb_dir}/release-provenance.json").read()) if os.path.exists(f"{self.tb_dir}/release-provenance.json") else None
+        if not prov:
+            prov = parse(open(f"{self.tb_dir}/setup-build.json").read())
+        info = dict(line.split("=", 1) for line in open(f"{self.srv_dir}/BUILD_INFO").read().splitlines() if "=" in line)
+        v = lambda b: self.run([b, "--version"], env=self.base_env())[1].split()[-1]
+        self.R.versions = {"tightbeam": prov.get("tag", "?").lstrip("v"), "agent": v(self.agent), "server": info["version"]}
+        extra = {"tightbeam_commit": prov.get("commit")}
+        if self.baseline:
+            extra["baseline_agent"] = v(self.baseline)
+        extra["person_side_agent"] = v(self.person_bin)
+        for k, val in list(self.R.versions.items()) + list(extra.items()):
+            print(f"COMPAT VERSION {k} {val}", flush=True)
+        self.R.versions.update(extra)
+
+        pi = self.a.pi_prefix and os.path.abspath(self.a.pi_prefix)
+        if not pi:
+            pi = f"{w}/pi"
+            rc, out, err = self.run(["npm", "install", "--prefix", pi, PI_PACKAGE], env=dict(os.environ, HOME=f"{w}/home"))
+            assert rc == 0, "npm install of the pi CLI failed: " + err[-500:]
+        self.pi_bin = f"{pi}/node_modules/.bin"
+
+        self.ports = {k: free_port() for k in ("device", "enroll", "owner", "proxy", "gateway", "model", "origin")}
+        self.model_log = f"{self.logs}/model-requests.log"
+        open(self.model_log, "w").close()
+        start_fake_model(self.ports["model"], self.model_log)
+        self.state = f"{w}/hl"
+        self.ca = f"{self.state}/tls/ca.pem"
+        if self.a.legacy_dir:
+            try:
+                self.make_legacy(os.path.abspath(self.a.legacy_dir))
+            except Exception as e:
+                self.log(traceback.format_exc())
+                self.R.check("message_get.sender_message", False, f"could not create a protocol-0.1 message: {e}")
+                shutil.rmtree(self.state, ignore_errors=True)
+        if not os.path.exists(self.state):
+            self.bootstrap(self.srv_dir)
+        self.server_start(self.srv_dir)
+        self.proxy = LossyProxy(self.ports["proxy"], self.ports["device"])
+        self.person_identity = f"{w}/person/identity"
+        self.enroll(self.person_identity, "compat person")
+        self.penv = self.hl_env(self.person_identity, f"{w}/person/state", self.ports["device"])
+
+    def bootstrap(self, srv):
+        rc, out, err = self.run([f"{srv}/bin/harklight-bootstrap", self.state, "localhost"], env=self.base_env())
+        assert rc == 0, "Server bootstrap failed: " + err[-500:]
+        env = open(f"{self.state}/server.env").read()
+        for var, key in (("PORT", "device"), ("ENROLL_PORT", "enroll"), ("OWNER_PORT", "owner")):
+            env = re.sub(rf"ATTENTION_SERVER_{var}=\d+", f"ATTENTION_SERVER_{var}={self.ports[key]}", env)
+        open(f"{self.state}/server.env", "w").write(env + "export RELEASE_DISTRIBUTION=none\n")
+
+    def server_start(self, srv, extra=""):
+        log = open(f"{self.logs}/server.log", "a")
+        self.server_proc = subprocess.Popen(
+            ["bash", "-c", f'set -a; . "{self.state}/server.env"; {extra} exec "{srv}/bin/attention_server" start'],
+            env=self.base_env(), stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(90):
+            if listening(self.ports["device"]):
+                time.sleep(3)
+                return
+            if self.server_proc.poll() is not None:
+                break
+            time.sleep(1)
+        raise RuntimeError("Harklight Server did not start; see logs/server.log")
+
+    def server_stop(self):
+        p = self.server_proc
+        if p and p.poll() is None:
+            os.killpg(p.pid, signal.SIGTERM)
+            try:
+                p.wait(40)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+        for _ in range(40):
+            if not listening(self.ports["device"]):
+                return
+            time.sleep(1)
+
+    def enroll(self, directory, label, srv=None, senders=None):
+        srv = srv or self.srv_dir
+        tool, env = f"{srv}/bin/harklight", self.base_env()
+        os.makedirs(os.path.dirname(directory), exist_ok=True)
+        conn = ["--connect", "127.0.0.1", "--name", "localhost"]
+        rc, out, err = self.run([tool, "enroll", "start", "--directory", directory, *conn, "--port", str(self.ports["enroll"]), "--ca", self.ca, "--label", label], env=env)
+        code = re.search(r"approval code: (\w+)", out + err).group(1)
+        person = open(f"{self.state}/person-id").read().strip()
+        approve = [tool, "owner", "approve", *conn, "--port", str(self.ports["owner"]), "--ca", self.ca, "--cert", f"{self.state}/owner/identity.pem",
+                   "--key", f"{self.state}/owner/identity.key", "--person", person, "--code", code]
+        if senders:
+            approve += ["--senders", senders]
+        self.run(approve, env=env, input="APPROVE\n")
+        portflag = "--relay-port" if senders else "--device-port"
+        rc, out, err = self.run([tool, "enroll", "status", "--directory", directory, *conn, "--port", str(self.ports["enroll"]), portflag, str(self.ports["device"]), "--ca", self.ca], env=env)
+        assert "approved" in out, "enrollment was not approved: " + (out + err)[-300:]
+
+    def hl_env(self, identity, state, port):
+        return self.base_env(HARKLIGHT_IDENTITY_DIR=identity, HARKLIGHT_CA_FILE=self.ca,
+                             HARKLIGHT_DEVICE_PORT=str(port), HARKLIGHT_AGENT_STATE_DIR=state)
+
+    def make_legacy(self, d):
+        """Real protocol-0.1 messages: old Server + old Agent, then the documented upgrade to the target Server."""
+        w = f"{self.work}/legacy"
+        files = os.listdir(d)
+        pick = lambda pat: f"{d}/" + next(f for f in files if re.fullmatch(pat, f))
+        old = untar(pick(r"harklight-server-0\.1\..*\.tar\.gz"), f"{w}/s-old")
+        oa = untar(pick(r"harklight-agent-0\.1\..*\.tar\.gz"), f"{w}/a-old") + "/harklight-agent"
+        bridge = untar(pick(r"harklight-server-0\.2\.16-.*\.tar\.gz"), f"{w}/s-bridge")
+        self.bootstrap(old)
+        origin = f"export ATTENTION_SERVER_ORIGIN_PORT={self.ports['origin']} ATTENTION_SERVER_ORIGIN_BIND=127.0.0.1;"
+        self.server_start(old, origin)
+        identity = f"{w}/identity"
+        self.enroll(identity, "compat legacy", srv=old, senders=LEGACY_SENDER)
+        env = self.hl_env(identity, f"{w}/old-state", self.ports["device"])
+        env["HARKLIGHT_ORIGIN_PORT"] = str(self.ports["origin"])
+        msgs = []
+        for i in range(4):
+            rc, out, err = self.run([oa, "send", "--session", "new", "--route", "other", "--sender-id", LEGACY_SENDER, "--title", f"legacy {i}", "--body", "protocol 0.1", "--type", "fyi"], env=env)
+            j = json_lines(out)[-1]
+            msgs.append({"message_id": j["request"], "session": j["session"]})
+        self.server_stop()
+        self.server_start(bridge)
+        self.server_stop()
+        rc, out, err = self.run([f"{self.srv_dir}/bin/harklight", "store", "convert-stopped", f"{self.state}/relay.sqlite3"], env=self.base_env(ATTENTION_SERVER_ENABLE="0"))
+        assert rc == 0, "store conversion failed: " + (out + err)[-400:]
+        self.legacy = {"identity": identity, "messages": msgs}
+
+    def cleanup(self):
+        try:
+            self.server_stop()
+        finally:
+            me = {os.getpid(), os.getppid()}
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                for pid in subprocess.run(["pgrep", "-f", self.work], capture_output=True, text=True).stdout.split():
+                    if int(pid) not in me:
+                        try:
+                            os.kill(int(pid), sig)
+                        except OSError:
+                            pass
+                time.sleep(3)
+
+
+# ---------------------------------------------------------------- one gateway with its own account state
+class Gateway:
+    def __init__(self, w, name, flags=(), identity=None, accounts=False):
+        self.w, self.R, self.name = w, w.R, name
+        w.R.scope = name
+        w.n += 1
+        d = self.d = f"{w.work}/gw/{name}"
+        os.makedirs(f"{d}/shim")
+        self.base = f"{d}/tb-base"
+        self.calls_log = f"{w.logs}/{name}-agent-calls.log"
+        open(self.calls_log, "w").close()
+        self.identity = identity or f"{d}/identity"
+        if not identity:
+            w.enroll(self.identity, f"compat {name}")
+        self.state = f"{d}/state"
+        self.hlenv = w.hl_env(self.identity, self.state, w.ports["proxy"])
+        self.flags = list(flags)
+        if accounts:
+            w.enroll(f"{d}/identity2", f"compat {name} second")
+            acct = {"second": {"HARKLIGHT_IDENTITY_DIR": f"{d}/identity2", "HARKLIGHT_CA_FILE": w.ca,
+                               "HARKLIGHT_DEVICE_PORT": str(w.ports["device"]), "HARKLIGHT_AGENT_STATE_DIR": f"{d}/state2"}}
+            self.flags.append("TIGHTBEAM_HARKLIGHT_ACCOUNTS=" + json.dumps(acct, separators=(",", ":")))
+        self.proc = None
+        self.session_dir = self.key = None
+        self.shim = f"{d}/shim/harklight-agent"
+        self.agent = None
+        self.use(w.agent)
+
+    # The shim stands where an installed binary would; replacing it is replacing the installed binary.
+    def use(self, binary):
+        self.agent = binary
+        text = f"""#!/bin/bash
+real='{binary}'
+line="$*"; line=${{line//$'\\n'/ }}; line=${{line:0:400}}
+case " $* " in *" --follow "*) echo "start - $line" >>'{self.calls_log}'; exec "$real" "$@";; esac
+"$real" "$@"; rc=$?
+echo "done $rc $line" >>'{self.calls_log}'
+exit $rc
+"""
+        tmp = self.shim + ".new"
+        open(tmp, "w").write(text)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, self.shim)
+
+    def calls(self, pattern):
+        """(exit status or '-', argv) for recorded Agent calls matching the regex."""
+        out = []
+        for line in open(self.calls_log):
+            kind, rc, args = line.rstrip("\n").split(" ", 2)
+            if re.search(pattern, args):
+                out.append((rc, args))
+        return out
+
+    def env(self):
+        node = os.path.dirname(shutil.which("node"))
+        path = ":".join([f"{self.w.tb_dir}/bin", f"{self.d}/shim", self.w.pi_bin, node, "/usr/local/bin", "/usr/bin", "/bin"])
+        env = dict(self.hlenv, PATH=path, TIGHTBEAM_BASE_DIR=self.base, TIGHTBEAM_PORT=str(self.w.ports["gateway"]),
+                   TIGHTBEAM_LOOPBACK_ONLY="1", TIGHTBEAM_LOCAL_HOST_NAME="compat",
+                   TIGHTBEAM_ADVERTISED_URL=f"ws://127.0.0.1:{self.w.ports['gateway']}")
+        env.update(f.split("=", 1) for f in self.flags)
+        return env
+
+    def start(self):
+        log = open(f"{self.w.logs}/{self.name}-gateway.log", "a")
+        self.proc = subprocess.Popen([f"{self.w.tb_dir}/bin/tightbeam-gateway"], env=self.env(), cwd=self.d,
+                                     stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(120):
+            if listening(self.w.ports["gateway"]):
+                time.sleep(4)
+                return
+            if self.proc.poll() is not None:
+                break
+            time.sleep(1)
+        raise RuntimeError(f"gateway did not start; see logs/{self.name}-gateway.log")
+
+    def stop(self):
+        p = self.proc
+        if p and p.poll() is None:
+            p.send_signal(signal.SIGTERM)
+            try:
+                p.wait(90)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+        for _ in range(60):
+            if not listening(self.w.ports["gateway"]):
+                break
+            time.sleep(1)
+        time.sleep(3)
+
+    def admin(self, *args):
+        env = self.w.base_env(TIGHTBEAM_BASE_DIR=self.base)
+        return self.w.run([self.w.TB, *args, "--as-user", "compat"], env=env)
+
+    def setup_org(self):
+        self.w.run([self.w.TB, "add-user", "compat", "--admin"], env=self.w.base_env(TIGHTBEAM_BASE_DIR=self.base))
+        self.admin("onboard", "local-openai", "--name", "fake", "--endpoint", f"http://127.0.0.1:{self.w.ports['model']}/v1", "--owner", "compat")
+        self.key, self.session_dir = self.spawn("compat receiver", "compat-receiver")
+
+    def workdirs(self):
+        root = f"{self.base}/work"
+        return {f"{root}/{d}" for d in os.listdir(root) if os.path.exists(f"{root}/{d}/.tightbeam-session")} if os.path.isdir(root) else set()
+
+    def spawn(self, display, name):
+        before = self.workdirs()
+        for _ in range(48):
+            rc, out, err = self.admin("spawn", "--display", display, "--name", name, "--harness", "pi", "--model", "fake/echo")
+            if rc == 0:
+                break
+            time.sleep(5)
+        assert rc == 0, "could not create a session: " + err[-600:]
+        key = parse(out)["sessionKey"]
+        self.admin("wake", "--session", key, "--prompt", "start")
+        for _ in range(90):
+            new = self.workdirs() - before
+            if new:
+                time.sleep(3)
+                return key, new.pop()
+            time.sleep(2)
+        raise RuntimeError("session workdir did not appear")
+
+    def tb(self, *args, session_dir=None):
+        """A Tightbeam command run by the scratch session itself."""
+        env = self.w.base_env(TIGHTBEAM_BASE_DIR=self.base, PATH=f"{self.d}/shim:/usr/bin:/bin")
+        rc, out, err = self.w.run([self.w.TB, *args], env=env, cwd=session_dir or self.session_dir)
+        d = parse(out)
+        if d is None:  # refusals and unresolved outcomes are a JSON line on stderr
+            d = next((j["error"] for j in json_lines(err) if "error" in j), {})
+        return rc, d, " ".join((out + err).split())[:300]
+
+    def cli(self, *args):
+        """The Agent under test, called directly the way the session's wake prompt tells it to."""
+        return self.w.run([self.agent, *args], env=self.hlenv)
+
+    def person(self, *args):
+        rc, out, err = self.w.run([self.w.person_bin, *args], env=self.w.penv)
+        return rc, parse(out) or {}, " ".join((out + err).split())[:300]
+
+    def item(self, item):
+        rc, d, raw = self.person("item-get", "--item-id", item, "--entries")
+        return ((d.get("item") or {}).get("item")) or {}, ((d.get("entries") or {}).get("entries")) or []
+
+    def events(self, handle=None, key=None):
+        env = self.w.base_env(TIGHTBEAM_BASE_DIR=self.base)
+        p = subprocess.run([self.w.TB, "transcript", "--session", key or self.key, "--limit", "500", "--format", "text", "--as-user", "compat"],
+                           env=env, cwd=self.w.work, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        out = []
+        for line in p.stdout.splitlines():
+            s = line.strip()
+            if s.startswith("{") and '"event_id"' in s:
+                e = parse(s)
+                if e and (handle is None or e.get("session_handle") == handle):
+                    out.append(e)
+        return out
+
+    def wait(self, fn, seconds=60, every=2):
+        end = time.time() + seconds
+        while True:
+            v = fn()
+            if v or time.time() > end:
+                return v
+            time.sleep(every)
+
+    def wait_event(self, handle, pred, seconds=60, key=None):
+        found = lambda: [e for e in self.events(handle, key) if pred(e)]
+        if not self.wait(found, seconds):
+            return []
+        time.sleep(3)
+        return found()
+
+    def model_saw(self, text):
+        return text in open(self.w.model_log).read()
+
+    def listeners(self):
+        out = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True).stdout
+        res = []
+        for line in out.splitlines():
+            pid, _, args = line.strip().partition(" ")
+            exe, _, rest = args.partition(" ")
+            if rest.startswith("listen --follow") and "harklight-agent" in exe and "tightbeam" not in os.path.basename(exe):
+                try:
+                    real = os.readlink(f"/proc/{pid}/exe")
+                    mine = f"={self.d}/".encode() in open(f"/proc/{pid}/environ", "rb").read()
+                except OSError:
+                    continue
+                if mine:
+                    res.append(real)
+        return res
+
+    def send(self, *args, session="new", session_dir=None):
+        rc, d, raw = self.tb("harklight-send", "--session", session, "--sender-id", SENDER, *args, session_dir=session_dir)
+        return rc == 0 and d.get("outcome") == "committed", d, raw
+
+    def db(self, sql, args=(), write=False):
+        c = sqlite3.connect(f"{self.base}/state.db", timeout=30)
+        try:
+            rows = c.execute(sql, args).fetchall()
+            if write:
+                c.commit()
+            return rows
+        finally:
+            c.close()
+
+
+# ---------------------------------------------------------------- steps
+def is_chat(text):
+    return lambda e: (e.get("entry") or {}).get("text") == text
+
+
+def is_terminal(item):
+    return lambda e: (e.get("entry") or {}).get("kind") == "terminal" and e.get("item_id") == item
+
+
+def step(R, op, fn):
+    try:
+        return fn()
+    except Exception as e:
+        R.w_log(traceback.format_exc())
+        R.check(op, False, f"harness step raised {type(e).__name__}: {e}")
+
+
+def chat_roundtrip(g, h, item, wake_op="listen.chat_wake"):
+    R = g.R
+    text = f"chat-{uuid.uuid4().hex[:8]}"
+    rc, d, raw = g.person("person-reply", "--item-id", item, "--text", text)
+    got = g.wait_event(h, is_chat(text))
+    if not R.check(wake_op, rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
+                   f"person chat: person-reply rc={rc}, turns carrying it={len(got)}" + ("" if rc == 0 else " " + raw)):
+        return None
+    ev = got[0]["event_id"]
+    rc, d, raw = g.tb("harklight-read", "--handle", h)
+    R.check("ack", rc == 0 and text in d.get("output", ""), f"harklight-read of the delivered chat rc={rc}")
+    rc, d, raw = g.tb("harklight-ack", "--handle", h, "--event", ev)
+    R.check("ack", rc == 0 and d.get("outcome") == "acknowledged", f"harklight-ack chat rc={rc} {d.get('outcome')}")
+    handed = g.wait(lambda: [e for e in g.item(item)[1] if e.get("text") == text and (e.get("delivery") or {}).get("outcome") == "handed"], 30)
+    R.check("receipt", bool(handed) and bool(g.calls(r"^receipt --item-id \S+ --entry-id \S+ --agent ")),
+            f"chat entry shows handed to the person={bool(handed)}")
+    body = f"origin-reply-{uuid.uuid4().hex[:8]}"
+    rc, d, raw = g.tb("harklight-reply", "--handle", h, "--request", item, "--in-reply-to", ev, "--body", body)
+    seen = any(e.get("text") == body and e.get("author") == "origin" for e in g.item(item)[1])
+    R.check("reply", rc == 0 and d.get("outcome") == "committed" and seen, f"rc={rc} outcome={d.get('outcome')} person sees it={seen}" + ("" if rc == 0 else " " + raw))
+    return ev
+
+
+def terminal_roundtrip(g, h, item, status, answer_args, wake_op):
+    R = g.R
+    rc, d, raw = g.person("answer", "--item-id", item, "--request-revision", "1", *answer_args)
+    got = g.wait_event(h, is_terminal(item))
+    if not R.check(wake_op, rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
+                   f"person answer {answer_args}: rc={rc}, turns carrying it={len(got)}" + ("" if rc == 0 else " " + raw)):
+        return None
+    ev = got[0]["event_id"]
+    rc, d, raw = g.tb("harklight-ack", "--handle", h, "--event", ev)
+    R.check("ack", rc == 0 and d.get("outcome") == "acknowledged", f"harklight-ack answer rc={rc}")
+    time.sleep(4)
+    rc, d, raw = g.tb("harklight-result", "--handle", h, "--request", item, "--in-reply-to", ev, "--status", status)
+    res = (g.item(item)[0].get("result") or {}).get("status")
+    R.check("result", rc == 0 and d.get("outcome") == "committed" and res == status, f"{status}: rc={rc} outcome={d.get('outcome')} server result={res}" + ("" if rc == 0 else " " + raw))
+    return ev
+
+
+def sends(g):
+    R, c = g.R, {}
+
+    def one(key, op, args, verify):
+        ok, d, raw = g.send(*args)
+        c[key] = (d.get("handle"), d.get("messageId"))
+        it = g.item(d.get("messageId"))[0] if ok else {}
+        good, what = verify(it.get("message") or {})
+        R.check(op, ok and good, f"outcome={d.get('outcome')} {what}" + ("" if ok else " " + raw))
+
+    labels = lambda m: [a.get("label") for a in (m.get("answer_ui") or {}).get("actions", [])]
+    one("fyi", "send.fyi", ["--type", "fyi", "--title", "fyi", "--body", "note"], lambda m: (m.get("message_type") == "fyi", f"server type={m.get('message_type')}"))
+    one("choices", "send.request_choices", ["--type", "request", "--title", "choices", "--body", "pick", "--choices-json", CHOICES, "--reply"],
+        lambda m: (labels(m)[:2] == ["Proceed", "Defer"], f"server choices={labels(m)}"))
+    one("open", "send.reply", ["--type", "request", "--title", "open", "--body", "why?", "--reply"],
+        lambda m: ([a.get("kind") for a in (m.get("answer_ui") or {}).get("actions", [])] == ["text"], "server action is a text reply"))
+    one("progress", "send.progress", ["--type", "progress", "--title", "progress", "--progress", "10", "--progress-stage", "Build"],
+        lambda m: ((m.get("progress") or {}).get("percent") == 10, f"server progress={(m.get('progress') or {}).get('percent')}"))
+    R.check("capabilities.local", bool(g.calls(r"^capabilities --local")), f"calls={[rc for rc, _ in g.calls(r'^capabilities --local')]} (exit 2 means the Agent has no such command and Tightbeam sends an FYI carrier)")
+    progress_update(g, c["progress"][1], 50)
+    return c
+
+
+def progress_update(g, item, pct):
+    rc, d, raw = g.tb("harklight-progress", "--message", item, "--percent", str(pct), "--stage", "Verification", "--note", "n")
+    p = (g.item(item)[0].get("message") or {}).get("progress") or {}
+    g.R.check("progress.update", rc == 0 and d.get("outcome") == "committed" and p.get("percent") == pct,
+              f"rc={rc} outcome={d.get('outcome')} server percent={p.get('percent')}" + ("" if rc == 0 else " " + raw))
+
+
+def send_extras(g):
+    R = g.R
+    note = f"{g.d}/note.txt"
+    open(note, "w").write("attachment bytes\n")
+    ok, d, raw = g.send("--type", "request", "--title", "all options", "--body", "b", "--choices-json", CHOICES, "--reply", "--kind", "blocker",
+                        "--importance", "high", "--stake", "money", "--by-when", "2030-01-01T00:00:00Z")
+    m = (g.item(d.get("messageId"))[0].get("message") or {}) if ok else {}
+    argv = g.calls(r"^send --prepare .*--kind blocker.*--importance high --stake money --by-when ")
+    R.check("send.all_options", ok and bool(argv), f"kind/importance/stake/by-when: outcome={d.get('outcome')} stored stake={m.get('stake')}" + ("" if ok else " " + raw))
+    ok, d, raw = g.send("--type", "progress", "--title", "progress with note", "--progress", "5", "--progress-stage", "S", "--progress-note", "why")
+    p = ((g.item(d.get("messageId"))[0].get("message") or {}).get("progress") or {}) if ok else {}
+    R.check("send.all_options", ok and p.get("note") == "why", f"--progress-note: outcome={d.get('outcome')} note={p.get('note')}" + ("" if ok else " " + raw))
+    ui = f"{g.d}/answer-ui.json"
+    json.dump({"schema": "attention-client.ui/1", "requires": ["scene/1", "result/1", "text/1"], "illustrations": [],
+               "inputs": [{"kind": "text", "id": "reply", "label": "Reply"}], "open": {"kind": "input", "id": "reply", "layout": "editor"},
+               "resolved": {"kind": "text", "text": "Done", "style": "body"},
+               "submission": {"label": "Send", "result": {"kind": "input", "id": "reply"}}}, open(ui, "w"))
+    ok, d, raw = g.send("--type", "request", "--title", "custom ui", "--answer-ui", ui)
+    schema = (((g.item(d.get("messageId"))[0].get("message") or {}).get("answer_ui") or {}).get("schema")) if ok else None
+    R.check("send.answer_ui", ok and schema == "attention-client.ui/1", f"outcome={d.get('outcome')} server schema={schema}" + ("" if ok else " " + raw))
+    # supersedes + file out
+    ok, d, raw = g.send("--type", "request", "--title", "to be superseded", "--choices-json", CHOICES)
+    h, old = d.get("handle"), d.get("messageId")
+    ok, d, raw = g.send("--type", "request", "--title", "replacement", "--choices-json", CHOICES, "--supersedes", old, "--files-json", json.dumps([note]), session=h)
+    new = d.get("messageId")
+    term = (g.item(old)[0].get("terminal") or {}).get("state") if ok else None
+    R.check("supersedes", ok and term == "superseded", f"outcome={d.get('outcome')} old item state={term}" + ("" if ok else " " + raw))
+    files = (g.item(new)[0].get("files") or []) if ok else []
+    got = None
+    if files:
+        fid = files[0].get("file_id")
+        rc, out, err = g.cli("file-get", "--file-id", fid, "--output", f"{g.d}/fetched-out.txt")
+        got = rc == 0 and open(f"{g.d}/fetched-out.txt").read() == "attachment bytes\n"
+    R.check("files", ok and got, f"file sent with the message and fetched back identical={got}")
+    # file in: person attaches to chat; the session fetches it and reports use
+    rc, d, raw = g.person("person-reply", "--item-id", new, "--text", "with a file", "--file", note)
+    got = g.wait_event(h, is_chat("with a file"))
+    f = ((got[0].get("data") or {}).get("files") or []) if got else []
+    if not f:
+        R.check("files", False, f"incoming chat file not delivered: person rc={rc} turns={len(got)} {raw}")
+    else:
+        fid, entry = f[0].get("file_id"), got[0]["data"]["entry_id"]
+        rc1, out, err1 = g.cli("file-get", "--file-id", fid, "--output", f"{g.d}/fetched-in.txt")
+        rc2, out, err2 = g.cli("file-use", "--item-id", new, "--entry-id", entry, "--file-id", fid, "--transferred", "--used")
+        R.check("files", rc1 == 0 and rc2 == 0, f"incoming file: file-get rc={rc1}, file-use rc={rc2} {(err1 + err2)[-200:]}")
+    return h, new
+
+
+def revise_retract(g):
+    R = g.R
+    ok, d, raw = g.send("--type", "request", "--title", "revise me", "--body", "b", "--choices-json", CHOICES)
+    h, item = d.get("handle"), d.get("messageId")
+    rc, d2, raw = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "revised")
+    t = (g.item(item)[0].get("message") or {}).get("title")
+    R.check("revise", rc == 0 and t == "revised", f"rc={rc} outcome={d2.get('outcome')} server title={t!r}" + ("" if rc == 0 else " " + raw))
+    rc, d2, raw = g.tb("harklight-revise", "--message", item, "--base-revision", "2", "--title", "new choices", "--body", "b2", "--choices-json", '["Red","Blue"]')
+    m = g.item(item)[0].get("message") or {}
+    labels = [a.get("label") for a in (m.get("answer_ui") or {}).get("actions", [])]
+    R.check("revise.choices", rc == 0 and labels[:2] == ["Red", "Blue"], f"--body/--choice: rc={rc} server choices={labels}" + ("" if rc == 0 else " " + raw))
+    # The Agent refuses to leave a typed request with no way to answer, and Tightbeam cannot pass --reply on revise.
+    # This refusal is the expected result of --clear-choices; every Agent that can still send requires a type.
+    rc, d2, raw = g.tb("harklight-revise", "--message", item, "--base-revision", "3", "--title", "no choices", "--clear-choices")
+    R.check("revise.choices", d2.get("outcome") == "refused" and "at least one choice or a reply" in (d2.get("reason") or ""),
+            f"--clear-choices on a typed request is refused by the Agent: outcome={d2.get('outcome')} reason={d2.get('reason')}")
+    # revise and retract naming the chat entry they answer
+    ok, d, raw = g.send("--type", "request", "--title", "chat then change", "--choices-json", CHOICES)
+    h, item = d.get("handle"), d.get("messageId")
+    g.person("person-reply", "--item-id", item, "--text", "please change")
+    got = g.wait_event(h, is_chat("please change"))
+    entry = got[0]["data"]["entry_id"] if got else "e0"
+    rc, d2, raw = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "changed as asked", "--in-reply-to", entry)
+    R.check("revise", rc == 0, f"--in-reply-to: rc={rc} outcome={d2.get('outcome')}" + ("" if rc == 0 else " " + raw))
+    g.person("person-reply", "--item-id", item, "--text", "never mind")
+    got = g.wait_event(h, is_chat("never mind"))
+    entry = got[0]["data"]["entry_id"] if got else "e0"
+    rc, d3, raw = g.tb("harklight-retract", "--message", item, "--in-reply-to", entry)
+    term = (g.item(item)[0].get("terminal") or {}).get("state")
+    R.check("retract", rc == 0 and term == "retracted", f"--in-reply-to: rc={rc} outcome={d3.get('outcome')} server state={term}" + ("" if rc == 0 else " " + raw))
+    ok, d, raw = g.send("--type", "fyi", "--title", "retract me")
+    item = d.get("messageId")
+    rc, d3, raw = g.tb("harklight-retract", "--message", item)
+    term = (g.item(item)[0].get("terminal") or {}).get("state")
+    R.check("retract", rc == 0 and term == "retracted", f"rc={rc} outcome={d3.get('outcome')} server state={term}" + ("" if rc == 0 else " " + raw))
+    R.check("journal_id", bool(g.calls(r"^journal-id")) and all(rc == "0" for rc, _ in g.calls(r"^journal-id")), f"journal-id calls={len(g.calls(r'^journal-id'))}")
+
+
+def unrecorded(g):
+    """A message Tightbeam has no record of: it must read it with message-get --item-id, and settle it by operation ID alone."""
+    R = g.R
+    ok, d, raw = g.send("--type", "fyi", "--title", "anchor")
+    h = d.get("handle")
+    rc, out, err = g.cli("send", "--session", h, "--sender-id", SENDER, "--type", "fyi", "--title", "unrecorded")
+    item = next((j["item_id"] for j in json_lines(out) if j.get("item_id")), None)
+    rc, d2, raw = g.tb("harklight-retract", "--message", item, "--session", h)
+    term = (g.item(item)[0].get("terminal") or {}).get("state")
+    called = [c for c, _ in g.calls(rf"^message-get --item-id {item}")]
+    R.check("message_get.item", rc == 0 and term == "retracted" and "0" in called, f"retract of an unrecorded message: rc={rc} server state={term} message-get exit={called}" + ("" if rc == 0 else " " + raw))
+    op = str(uuid.uuid4())
+    with g.w.proxy:
+        rc, out, err = g.cli("send", "--session", h, "--sender-id", SENDER, "--type", "fyi", "--title", "lost direct send", "--body", BIG, "--op-id", op)
+    first = rc
+    rc, d3, raw = g.tb("harklight-settle", "--message", "unknown-message", "--op-id", op)
+    forms = g.calls(rf"^retry --op-id {op}$")
+    R.check("retry.unrecorded", first != 0 and rc == 0 and d3.get("outcome") == "committed" and bool(forms),
+            f"direct send lost its response (exit {first}); settle --op-id rc={rc} outcome={d3.get('outcome')}" + ("" if rc == 0 else " " + raw))
+
+
+class Lost:
+    """Operations whose responses are lost now and settled later, possibly by another Agent version."""
+
+    def __init__(self, g):
+        self.g = g
+        ok, d, raw = g.send("--type", "request", "--title", "lost-revise anchor", "--choices-json", CHOICES)
+        self.item = d.get("messageId")
+        with g.w.proxy:
+            rc, d2, raw = g.tb("harklight-revise", "--message", self.item, "--base-revision", "1", "--title", "lost revise", "--body", BIG)
+        self.revise_outcome = d2.get("outcome")
+        with g.w.proxy:
+            ok, d3, raw = g.send("--type", "fyi", "--title", "lost send", "--body", BIG)
+        self.send_op, self.send_outcome = d3.get("opId"), d3.get("outcome")
+        ok, d, raw = g.send("--type", "request", "--title", "lost-reply anchor", "--choices-json", CHOICES)
+        h, self.reply_item = d.get("handle"), d.get("messageId")
+        text = f"for-lost-reply-{uuid.uuid4().hex[:6]}"
+        g.person("person-reply", "--item-id", self.reply_item, "--text", text)
+        ev = g.wait_event(h, is_chat(text))[0]["event_id"]
+        g.tb("harklight-ack", "--handle", h, "--event", ev)
+        self.body = ("lost reply " + BIG[:20000]).strip()
+        self.args = ["harklight-reply", "--handle", h, "--request", self.reply_item, "--in-reply-to", ev, "--body", self.body]
+        with g.w.proxy:
+            rc, d4, raw = g.tb(*self.args)
+        self.reply_op, self.reply_outcome = d4.get("opId"), d4.get("outcome")
+
+    def settle(self, settle_op="settle", reply_op="reply.retry"):
+        g, R = self.g, self.g.R
+        rc, d, raw = g.tb("harklight-settle", "--message", self.item)
+        t = (g.item(self.item)[0].get("message") or {}).get("title")
+        R.check(settle_op, self.revise_outcome == "outcome_unknown" and rc == 0 and d.get("outcome") == "committed" and t == "lost revise",
+                f"revise with lost response: first={self.revise_outcome}, settle rc={rc} outcome={d.get('outcome')} title={t!r}" + ("" if rc == 0 else " " + raw))
+        rc, d, raw = g.tb("harklight-settle", "--op-id", self.send_op)
+        # after a restart the gateway may already have settled it itself, with its own successful retry
+        itself = d.get("code") == "harklight_already_settled" and any(c == "0" for c, _ in g.calls(rf"^retry --op-id {self.send_op}"))
+        R.check(settle_op, self.send_outcome == "outcome_unknown" and (itself or (rc == 0 and d.get("outcome") == "committed")),
+                f"send with lost response: first={self.send_outcome}, " + ("already settled by the gateway's own retry" if itself else f"settle rc={rc} outcome={d.get('outcome')}" + ("" if rc == 0 else " " + raw)))
+        rc, d, raw = g.tb(*self.args, "--op-id", self.reply_op)
+        n = sum((e.get("text") or "").strip() == self.body for e in g.item(self.reply_item)[1])
+        R.check(reply_op, rc == 0 and d.get("outcome") == "committed" and n == 1,
+                f"reply with lost response: first={self.reply_outcome}, retry rc={rc} outcome={d.get('outcome')} copies={n}" + ("" if rc == 0 else " " + raw))
+        if settle_op == "settle":
+            R.check("settle", bool(g.calls(r"^retry --op-id \S+ --journal-id ")), "retry --op-id --journal-id observed")
+
+
+def restart_and_cursors(g, h, item):
+    R = g.R
+    g.stop()
+    text = f"while-down-{uuid.uuid4().hex[:6]}"
+    g.person("person-reply", "--item-id", item, "--text", text)
+    g.start()
+    got = g.wait_event(h, is_chat(text), 90)
+    R.check("listen.restart_catchup", len(got) == 1, f"chat sent while the gateway was down: turns carrying it={len(got)}")
+    after = g.calls(rf"^listen --follow --session {h} --after \d+$")
+    R.check("listen.after", bool(after) and len(got) == 1, f"listen --after observed={bool(after)} and delivered={len(got)}")
+    R.check("listen.snapshot", bool(g.calls(r"^listen --follow --session \S+ --snapshot")), "listen --snapshot observed on first open; its deliveries are the wake rows")
+    # a position the Server cannot serve
+    g.stop()
+    g.db("UPDATE harklight_feed_checkpoints SET rev=999999999 WHERE handle=?", (h,), write=True)
+    text = f"after-expiry-{uuid.uuid4().hex[:6]}"
+    g.person("person-reply", "--item-id", item, "--text", text)
+    g.start()
+    got = g.wait_event(h, is_chat(text), 90)
+    R.check("listen.expired_cursor", len(got) == 1, f"saved position unservable: chat delivered turns={len(got)}")
+    ids = [e["event_id"] for e in g.events()]
+    R.check("listen.restart_catchup", len(ids) == len(set(ids)), f"no redelivery: events={len(ids)} distinct={len(set(ids))}")
+
+
+def settle_never_started(g):
+    ok, d, raw = g.send("--type", "request", "--title", "server down anchor", "--choices-json", CHOICES)
+    h, item = d.get("handle"), d.get("messageId")
+    g.w.server_stop()
+    ok, d, raw = g.send("--type", "fyi", "--title", "send while down")
+    op, first = d.get("opId"), d.get("outcome")
+    rc, d2, raw2 = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "revise while down")
+    g.w.server_start(g.w.srv_dir)
+    rc, d3, raw = g.tb("harklight-settle", "--op-id", op)
+    g.R.check("settle", rc == 0 and d3.get("outcome") == "committed", f"send with Server down: first={first}, settle rc={rc} outcome={d3.get('outcome')}" + ("" if rc == 0 else " " + raw))
+    rc, d4, raw = g.tb("harklight-settle", "--message", item)
+    t = (g.item(item)[0].get("message") or {}).get("title")
+    code = d4.get("code")
+    g.R.check("settle", code == "harklight_operation_absent" and t == "server down anchor", f"revise with Server down never started: settle says {code or d4.get('outcome')}, title={t!r}")
+    chat_roundtrip(g, h, item)
+
+
+def rerouted_and_session_end(g):
+    R = g.R
+    key2, dir2 = g.spawn("compat follower", "compat-follower")
+    ok, d, raw = g.send("--type", "request", "--title", "followed", "--choices-json", CHOICES)
+    h, item = d.get("handle"), d.get("messageId")
+    rc, d2, raw = g.tb("harklight-follow", "--handle", h, session_dir=dir2)
+    text = "to-follower"
+    g.person("person-reply", "--item-id", item, "--text", text)
+    got = g.wait_event(h, is_chat(text), key=key2)
+    calls = g.wait(lambda: g.calls(r"^receipt .*--agent compat follower --rerouted"), 40)
+    R.check("receipt.rerouted", rc == 0 and len(got) == 1 and any(c == "0" for c, _ in calls or []),
+            f"follower rc={rc} turns={len(got)} rerouted receipt exits={[c for c, _ in calls or []]}")
+    # a conversation whose only session retires is marked gone
+    key3, dir3 = g.spawn("compat retiree", "compat-retiree")
+    ok, d, raw = g.send("--type", "request", "--title", "owner retires", "--choices-json", CHOICES, session_dir=dir3)
+    h, item = d.get("handle"), d.get("messageId")
+    g.db("SELECT 1")
+    rc, out, err = g.admin("retire", "--session", key3)
+    calls = g.wait(lambda: g.calls(rf"^session end --session {h}"), 45)
+    avail = (g.item(item)[0].get("availability") or {}).get("state")
+    R.check("session.end", rc == 0 and any(c == "0" for c, _ in calls or []),
+            f"retire rc={rc} session end exits={[c for c, _ in calls or []]} server availability={avail}" + ("" if calls else " " + err[-250:]))
+
+
+def bounce(g):
+    """Short bounce deadlines for the throwaway person, so the Server raises an advisory the gateway must acknowledge."""
+    R, w = g.R, g.w
+    curl = ["curl", "-sS", "-i", "--cacert", w.ca, "--cert", f"{w.person_identity}/identity.pem", "--key", f"{w.person_identity}/identity.key"]
+    url = f"https://localhost:{w.ports['device']}/v2/settings"
+
+    def settings():
+        rc, out, err = w.run(curl + [url], env=w.base_env())
+        etag = re.search(r"(?im)^etag: *(.+?)\r?$", out).group(1)
+        return etag, parse(out[out.index("\n{") + 1:] if "\n{" in out else out.split("\r\n\r\n", 1)[1])
+
+    def put(levels):
+        etag, _ = settings()
+        rc, out, err = w.run(curl + ["-X", "PUT", url + "/priority-levels", "-H", f"If-Match: {etag}", "-H", "Content-Type: application/json", "--data", json.dumps({"levels": levels})], env=w.base_env())
+        assert re.search(r"HTTP/\S+ 200", out), "could not set priority levels: " + out[-300:]
+
+    _, current = settings()
+    original = (current.get("settings") or current).get("priority_levels") or [
+        {"name": "Low", "lower_bound": 0, "bounce_after_days": 7}, {"name": "Normal", "lower_bound": 0.3, "bounce_after_days": 3},
+        {"name": "High", "lower_bound": 0.6, "bounce_after_days": 1}, {"name": "Urgent", "lower_bound": 0.8, "bounce_after_days": 0.5}]
+    original = [{k: v for k, v in x.items() if k in ("name", "lower_bound", "bounce_after_days")} for x in original]
+    put([{"name": "Soon", "lower_bound": 0, "bounce_after_days": 0.0001}])
+    try:
+        ok, d, raw = g.send("--type", "request", "--title", "nobody opens this", "--choices-json", CHOICES)
+        item = d.get("messageId")
+        calls = g.wait(lambda: g.calls(rf"^advisory-ack --item-id {item} "), 90)
+        if not calls:  # the gateway also reads sent messages at start
+            g.stop()
+            g.start()
+            calls = g.wait(lambda: g.calls(rf"^advisory-ack --item-id {item} "), 60)
+        R.check("advisory_ack", any(c == "0" for c, _ in calls or []), f"bounced item {item}: advisory-ack exits={[c for c, _ in calls or []]}")
+    finally:
+        put(original)
+
+
+def paging(g):
+    for i in range(55):
+        g.cli("send", "--session", "new", "--sender-id", SENDER, "--type", "fyi", "--title", f"page filler {i}")
+    g.stop()
+    g.start()
+    calls = g.wait(lambda: g.calls(r"^messages --page "), 90)
+    first = g.calls(r"^messages$")
+    g.R.check("messages.list", bool(calls) and all(c == "0" for c, _ in calls + first) and bool(first),
+              f"messages exits={sorted({c for c, _ in first})} messages --page exits={sorted({c for c, _ in calls or []})}")
+
+
+# ---------------------------------------------------------------- scenarios
+def scenario_default(w):
+    g = Gateway(w, "default")
+    R = g.R
+    g.start()
+    try:
+        g.setup_org()
+        c = {}
+        step(R, "send.fyi", lambda: c.update(sends(g)))
+        h, item = c["choices"]
+        step(R, "listen.chat_wake", lambda: chat_roundtrip(g, h, item))
+        ls = g.listeners()
+        R.check("listen.chat_wake", bool(ls) and set(ls) == {os.path.realpath(w.agent)}, f"listen processes={len(ls)}, all the Agent under test={set(ls) == {os.path.realpath(w.agent)}}")
+        step(R, "listen.answer_wake", lambda: terminal_roundtrip(g, h, item, "applied", ["--choice", "choice-1"], "listen.answer_wake"))
+        step(R, "listen.chat_wake", lambda: chat_roundtrip(g, h, item))  # chat after the answer
+        step(R, "listen.reply_wake", lambda: terminal_roundtrip(g, *c["open"], "received", ["--comment", "written"], "listen.reply_wake"))
+        R.check("receipt", bool(g.calls(r"^receipt --item-id \S+ --agent ")), "receipt for an answer (no entry id) observed")
+        step(R, "listen.seen_wake", lambda: terminal_roundtrip(g, *c["fyi"], "received", ["--choice", "seen"], "listen.seen_wake"))
+        saved = {}
+        step(R, "files", lambda: saved.update(x=send_extras(g)))
+        step(R, "revise", lambda: revise_retract(g))
+        step(R, "message_get.item", lambda: unrecorded(g))
+        step(R, "settle", lambda: Lost(g).settle())
+        step(R, "settle", lambda: settle_never_started(g))
+        step(R, "listen.restart_catchup", lambda: restart_and_cursors(g, *saved["x"]))
+        step(R, "receipt.rerouted", lambda: rerouted_and_session_end(g))
+        step(R, "advisory_ack", lambda: bounce(g))
+        step(R, "messages.list", lambda: paging(g))
+    finally:
+        g.stop()
+
+
+OPTIN = ["TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE=true", "TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING=true", "TIGHTBEAM_HARKLIGHT_FOCUS_OPTIN=true",
+         "TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED=true", "TIGHTBEAM_HARKLIGHT_POSTCLOSE_CHAT_CLAUSE=true"]
+
+
+def scenario_optin(w):
+    g = Gateway(w, "optin", OPTIN, accounts=True)
+    R = g.R
+    g.start()
+    try:
+        g.setup_org()
+        c = {}
+        step(R, "send.fyi", lambda: c.update(sends(g)))
+        h, item = c["choices"]
+        step(R, "listen.chat_wake", lambda: chat_roundtrip(g, h, item))
+        step(R, "listen.answer_wake", lambda: terminal_roundtrip(g, h, item, "applied", ["--choice", "choice-1"], "listen.answer_wake"))
+        step(R, "listen.chat_wake", lambda: chat_roundtrip(g, h, item))
+        step(R, "revise", lambda: revise_retract(g))
+
+        def named():
+            ok, d, raw = g.send("--type", "request", "--title", "second account", "--choices-json", CHOICES, "--account", "second")
+            R.check("account.named", ok, f"send --account: outcome={d.get('outcome')}" + ("" if ok else " " + raw))
+            h, item = d.get("handle"), d.get("messageId")
+            a = chat_roundtrip(g, h, item, "account.named")
+            b = terminal_roundtrip(g, h, item, "applied", ["--choice", "choice-2"], "account.named")
+        step(R, "account.named", named)
+
+        def focus():
+            rc, d, raw = g.tb("harklight-focus")
+            R.check("focus", rc == 0 and "focus" in d, f"harklight-focus rc={rc} {raw[:120]}")
+            R.check("focus", bool(g.calls(r"^focus$|^focus --follow")), "agent focus call observed")
+            rc, d, raw = g.tb("harklight-focus-subscribe")
+            ls = g.calls(r"^focus --follow")
+            R.check("focus.follow", rc == 0 and d.get("subscribed") is True and bool(ls), f"subscribe rc={rc}; focus --follow running={bool(ls)}")
+            report_focus(g, c["choices"][1])
+        step(R, "focus", focus)
+    finally:
+        g.stop()
+
+
+def report_focus(g, item):
+    """The person's client reports what it is looking at; the follower must deliver that change to the subscriber."""
+    w = g.w
+    def report(body):
+        curl = ["curl", "-sS", "-i", "--cacert", w.ca, "--cert", f"{w.person_identity}/identity.pem", "--key", f"{w.person_identity}/identity.key",
+                "-X", "PUT", f"https://localhost:{w.ports['device']}/v2/devices/me/focus", "-H", "Content-Type: application/json", "--data", json.dumps(body)]
+        rc, out, err = w.run(curl, env=w.base_env())
+        return (re.search(r"HTTP/\S+ (\d+)", out) or [None, "?"])[1]
+
+    # The gateway treats the first value its follower sees as a baseline; the second report is the change.
+    report({"screen": "fyi", "ttl_s": 600})
+    time.sleep(8)
+    status = report({"screen": "message", "item_id": item, "ttl_s": 600})
+
+    def woke():
+        env = w.base_env(TIGHTBEAM_BASE_DIR=g.base)
+        p = subprocess.run([w.TB, "transcript", "--session", g.key, "--limit", "60", "--format", "text", "--as-user", "compat"],
+                           env=env, cwd=w.work, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        return [l for l in p.stdout.splitlines() if "focus" in l.lower() and item in l]
+
+    got = g.wait(woke, 40) if status.startswith("2") else []
+    g.R.check("focus.follow", bool(got), f"client focus report HTTP {status}; focus wake naming the item reached the session={bool(got)}")
+
+
+def scenario_pending(w):
+    g = Gateway(w, "pending", ["TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED=true"])
+    R = g.R
+    g.start()
+    try:
+        g.setup_org()
+        ok, d, raw = g.send("--type", "request", "--title", "pending open", "--choices-json", CHOICES)
+        h, item = d.get("handle"), d.get("messageId")
+        step(R, "listen.chat_wake", lambda: chat_roundtrip(g, h, item))
+        step(R, "listen.answer_wake", lambda: terminal_roundtrip(g, h, item, "applied", ["--choice", "choice-1"], "listen.answer_wake"))
+        ok, d, raw = g.send("--type", "request", "--title", "pending expiry", "--choices-json", CHOICES)
+        h, item = d.get("handle"), d.get("messageId")
+        step(R, "listen.restart_catchup", lambda: restart_and_cursors_pending(g, h, item))
+        v = [c for c, _ in g.calls(r"^--version")]
+        R.check("pending.version_probe", "0" in v, f"--version exits={v}")
+        modern = tuple(int(x) for x in R.versions["agent"].split(".")) >= (0, 2, 4)
+        pr = [c for c, _ in g.calls(r"^read --session \S+ --pending --prepare")]
+        rs = [c for c, _ in g.calls(r"^read --session \S+ --pending --resume ")]
+        R.check("pending.read_prepare_resume", "0" in pr and "0" in rs, f"read --pending --prepare exits={sorted(set(pr))}, --resume exits={sorted(set(rs))}" + ("" if modern else " (this Agent predates the pending read)"))
+        ox = g.calls(r"^listen --follow --session \S+ --after \d+ --on-expired exit")
+        R.check("pending.listen_on_expired_exit", bool(ox) == modern, f"--on-expired exit used={bool(ox)} (Tightbeam passes it only to Agent 0.2.4+)")
+    finally:
+        g.stop()
+
+
+def restart_and_cursors_pending(g, h, item):
+    R = g.R
+    first = f"before-{uuid.uuid4().hex[:6]}"
+    g.person("person-reply", "--item-id", item, "--text", first)
+    g.wait_event(h, is_chat(first))
+    g.stop()
+    g.db("UPDATE harklight_feed_checkpoints SET rev=999999999 WHERE handle=?", (h,), write=True)
+    text = f"after-expiry-{uuid.uuid4().hex[:6]}"
+    g.person("person-reply", "--item-id", item, "--text", text)
+    g.start()
+    got = g.wait_event(h, is_chat(text), 150)
+    R.check("listen.expired_cursor", len(got) == 1, f"saved position unservable: chat delivered turns={len(got)}")
+
+
+def scenario_legacy(w, name, flags, op):
+    if not w.legacy:
+        return
+    g = Gateway(w, name, flags, identity=w.legacy["identity"])
+    R = g.R
+    msgs = w.legacy["messages"][:2] if op == "message_get.sender_message" else w.legacy["messages"][2:]
+    g.start()
+    try:
+        g.setup_org()
+        records = []
+        for m in msgs:
+            ok, d, raw = g.send("--type", "fyi", "--title", "record to become legacy")
+            records.append((m, d.get("messageId"), d.get("handle")))
+        g.stop()
+        c = sqlite3.connect(f"{g.base}/state.db")
+        tables = [t for (t,) in c.execute("select name from sqlite_master where type='table' and name like 'harklight%'")]
+        for m, item, handle in records:
+            opid, payload = c.execute("select opId,payload from harklight_send_operations where messageId=?", (item,)).fetchone()
+            p = json.loads(payload)
+            p["request"].pop("protocol", None)
+            p["request"]["message"].update(message_id=m["message_id"], sender_id=LEGACY_SENDER)
+            c.execute("update harklight_send_operations set payload=?,messageId=?,senderId=? where opId=?", (json.dumps(p, separators=(",", ":")), m["message_id"], LEGACY_SENDER, opid))
+            for t in tables:
+                cols = [r[1] for r in c.execute(f"pragma table_info({t})")]
+                if "messageId" in cols and t != "harklight_send_operations":
+                    c.execute(f"update or replace {t} set messageId=? where messageId=?", (m["message_id"], item))
+                    if "senderId" in cols:
+                        c.execute(f"update or replace {t} set senderId=? where messageId=?", (LEGACY_SENDER, m["message_id"]))
+                if "handle" in cols:
+                    c.execute(f"update or replace {t} set handle=? where handle=?", (m["session"], handle))
+        c.commit()
+        c.close()
+        g.start()
+        time.sleep(10)
+        for (m, _, _), verb in zip(records, ("revise", "retract")):
+            mid = m["message_id"]
+            if verb == "revise":
+                rc, d, raw = g.tb("harklight-revise", "--message", mid, "--base-revision", "1", "--title", "legacy revised")
+            else:
+                rc, d, raw = g.tb("harklight-retract", "--message", mid)
+            looked = g.calls(rf"^message-get .*{mid}")
+            if op == "message_get.sender_message":
+                form = f"message-get --sender-id {LEGACY_SENDER} --message-id" if any("--sender-id" in a for _, a in looked) else "other lookup"
+            else:
+                form = f"message-get by item id; calls={[a[:40] for _, a in g.calls(r'^message-get --item-id')][-1:]}"
+            R.check(op, rc == 0 and d.get("outcome") == "committed", f"{verb} of a protocol-0.1 message: rc={rc} outcome={d.get('outcome')} code={d.get('code')} via {form}")
+    finally:
+        g.stop()
+
+
+def scenario_upgrade(w):
+    """Same identity, Agent state and Tightbeam base throughout: baseline -> hot swap -> restart -> back to baseline."""
+    g = Gateway(w, "upgrade")
+    R = g.R
+    base_v = R.versions["baseline_agent"]
+    g.use(w.baseline)
+    g.start()
+    try:
+        g.setup_org()
+        c = {}
+        ok, d, raw = g.send("--type", "request", "--title", "open under baseline", "--reply")
+        c["open"] = (d.get("handle"), d.get("messageId"))
+        ok, d, raw = g.send("--type", "request", "--title", "chat under baseline", "--choices-json", CHOICES)
+        ha, ia = d.get("handle"), d.get("messageId")
+        ok, d, raw = g.send("--type", "progress", "--title", "progress under baseline", "--progress", "10", "--progress-stage", "Build")
+        prog = d.get("messageId")
+        g.person("person-reply", "--item-id", ia, "--text", "delivered under baseline")
+        ev = g.wait_event(ha, is_chat("delivered under baseline"))[0]["event_id"]
+        lost = Lost(g)
+        old = os.path.realpath(w.baseline)
+        new = os.path.realpath(w.agent)
+        # hot swap: the installed binary is replaced, nothing is restarted
+        g.use(w.agent)
+        R.check("upgrade.hot_swap", set(g.listeners()) == {old}, f"running listeners stay on {base_v}")
+        lost.settle("upgrade.journaled_ops", "upgrade.journaled_ops")
+        rc, d, raw = g.tb("harklight-ack", "--handle", ha, "--event", ev)
+        R.check("upgrade.hot_swap", rc == 0, f"new binary acks a chat the old listener delivered: rc={rc}")
+        rc, d, raw = g.tb("harklight-reply", "--handle", ha, "--request", ia, "--in-reply-to", ev, "--body", "from new binary")
+        R.check("upgrade.hot_swap", rc == 0 and d.get("outcome") == "committed", f"new binary replies: rc={rc}" + ("" if rc == 0 else " " + raw))
+        chat_roundtrip(g, ha, ia, "upgrade.hot_swap")
+        ok, d, raw = g.send("--type", "request", "--title", "opened after swap", "--choices-json", CHOICES)
+        hn, it = d.get("handle"), d.get("messageId")
+        chat_roundtrip(g, hn, it, "upgrade.hot_swap")
+        R.check("upgrade.hot_swap", set(g.listeners()) == {old, new}, "old and new listeners run side by side")
+        g.stop()
+        g.person("person-reply", "--item-id", c["open"][1], "--text", "sent during restart")
+        g.start()
+        got = g.wait_event(c["open"][0], is_chat("sent during restart"), 90)
+        R.check("upgrade.restart", len(got) == 1, f"chat sent during the restart reached a baseline-era conversation: turns={len(got)}")
+        time.sleep(15)
+        R.check("upgrade.restart", set(g.listeners()) == {new}, "every listener now runs the new binary")
+        terminal_roundtrip(g, *c["open"], "applied", ["--comment", "answered after upgrade"], "upgrade.restart")
+        chat_roundtrip(g, ha, ia, "upgrade.restart")
+        progress_update(g, prog, 90)
+        ok, d, raw = g.send("--type", "fyi", "--title", "follow-on", session=ha)
+        R.check("upgrade.restart", ok, f"send into a baseline-era conversation: outcome={d.get('outcome')}")
+        rc, d, raw = g.tb("harklight-revise", "--message", ia, "--base-revision", "1", "--title", "x")
+        R.check("upgrade.restart", d.get("outcome") in ("committed", "refused"), f"revise of an answered baseline-era message gets a definite outcome: {d.get('outcome')} {d.get('code')}")
+        revise_retract(g)
+        later = Lost(g)  # operations left unresolved by the new binary, settled after going back
+        g.stop()
+        g.use(w.baseline)
+        g.start()
+        time.sleep(15)
+        R.check("upgrade.rollback", set(g.listeners()) == {old}, f"listeners back on {base_v}")
+        chat_roundtrip(g, hn, it, "upgrade.rollback")
+        chat_roundtrip(g, ha, ia, "upgrade.rollback")
+        later.settle("upgrade.rollback", "upgrade.rollback")
+        ids = [e["event_id"] for e in g.events()]
+        R.check("upgrade.rollback", len(ids) == len(set(ids)), f"no redelivery across both switches: events={len(ids)} distinct={len(set(ids))}")
+        files = sorted({n for d_ in os.listdir(g.state) for n in os.listdir(f"{g.state}/{d_}") if n.endswith(".sqlite3")})
+        R.check("upgrade.rollback", True, f"journal files in the carried-over state directory: {files}")
+    finally:
+        g.stop()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tightbeam-package", required=True, help="tightbeam-*-linux-x86_64-*.tgz")
+    ap.add_argument("--agent-binary", required=True, help="harklight-agent under test")
+    ap.add_argument("--server-tarball", required=True, help="harklight-server-*-linux-x86_64.tar.gz")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--legacy-dir", help="old releases (fetch.sh --legacy) used to create protocol-0.1 messages")
+    ap.add_argument("--baseline-agent-binary", help="also run the in-place upgrade from this Agent, and back")
+    ap.add_argument("--person-binary", help="Agent used to act as the person (default: the one under test; needs the person commands)")
+    ap.add_argument("--pi-prefix", help="existing npm prefix that already has the pi CLI")
+    ap.add_argument("--only", help="comma-separated scenarios (debugging; the run then cannot pass)")
+    a = ap.parse_args()
+    if os.path.exists(a.out) and os.listdir(a.out):
+        sys.exit("--out must be a new or empty directory")
+    os.makedirs(a.out, exist_ok=True)
+    w = World(a)
+    w.R.w_log = w.log
+    scenarios = [("default", lambda: scenario_default(w)), ("optin", lambda: scenario_optin(w)), ("pending", lambda: scenario_pending(w)),
+                 ("legacy-default", lambda: scenario_legacy(w, "legacy-default", [], "message_get.sender_message")),
+                 ("legacy-matching", lambda: scenario_legacy(w, "legacy-matching", OPTIN[:2], "message_get.sender_message_item_id_matching"))]
+    if w.baseline:
+        scenarios.append(("upgrade", lambda: scenario_upgrade(w)))
+    if a.only:
+        scenarios = [s for s in scenarios if s[0] in a.only.split(",")]
+    signal.signal(signal.SIGTERM, lambda *x: sys.exit(143))
+    try:
+        try:
+            w.prepare()
+            w.R.check("setup", True, "Server, accounts, fake model and pi CLI ready")
+        except Exception as e:
+            w.log(traceback.format_exc())
+            w.R.check("setup", False, f"{type(e).__name__}: {e}")
+        else:
+            for name, fn in scenarios:
+                print(f"COMPAT SCENARIO {name}", flush=True)
+                try:
+                    fn()
+                except Exception as e:
+                    w.log(traceback.format_exc())
+                    w.R.scope = name
+                    w.R.check("setup", False, f"scenario aborted: {type(e).__name__}: {e}")
+    finally:
+        w.cleanup()
+        w.R.write()
+    rows = w.R.operations()
+    bad = [r for r in rows if r["status"] != "pass"]
+    print(f"COMPAT SUMMARY operations={len(rows)} passed={len(rows) - len(bad)} failed={sum(r['status'] == 'fail' for r in rows)} not_run={sum(r['status'] == 'not_run' for r in rows)}")
+    for r in bad:
+        print(f"COMPAT RESULT {r['name']} {r['status'].upper()} {r['detail'][:400]}")
+    sys.exit(0 if w.R.passed() else 1)
+
+
+if __name__ == "__main__":
+    main()

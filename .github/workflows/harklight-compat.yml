@@ -81,7 +81,7 @@ jobs:
   cell:
     name: Tightbeam × Harklight Agent × Harklight Server
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     continue-on-error: ${{ inputs.report_only == true }}
     concurrency:
       # A called cell (it always has a label) is unique per calling run; a newer dispatch or pull request
