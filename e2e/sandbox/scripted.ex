@@ -159,17 +159,6 @@ defmodule Tightbeam.E2E.Scripted do
   def requests(%{requests: path}), do: read_jsonl(path)
 
   @doc """
-  Always `:ok`: outside attempts are reported, never a failure. The sealed
-  namespace already makes a provider leak impossible, and the fake server's
-  request log shows the model traffic was local. The attempts are kept for
-  the run's report (`egress/1`).
-  """
-  def assert_no_egress(handle) do
-    keep_attempts(handle)
-    :ok
-  end
-
-  @doc """
   Every outside connection attempt the run's scripted sandboxes made, all
   blocked: `%{"never_fails" => true, "hosts" => %{host => count},
   "tests" => %{test => [%{"host", "via", "process", "count"}]}}`, or nil when
