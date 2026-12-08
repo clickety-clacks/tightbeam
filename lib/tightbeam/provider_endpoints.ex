@@ -11,8 +11,8 @@ defmodule Tightbeam.ProviderEndpoints do
       anthropic=http://127.0.0.1:18080,openai=http://127.0.0.1:18080
 
   * `anthropic` replaces `https://api.anthropic.com` in Tightbeam's own Claude
-    calls (model list, API-key liveness, OAuth profile) and is given to Claude
-    harness processes as `ANTHROPIC_BASE_URL`.
+    calls (model list, API-key liveness, OAuth profile) and is given to every
+    harness process as `ANTHROPIC_BASE_URL`.
   * `openai` replaces `https://api.openai.com` and `https://chatgpt.com` in
     Tightbeam's own Codex calls (model lists and liveness). Codex's own model
     traffic follows its `config.toml`, which the test sandbox writes.
@@ -90,7 +90,7 @@ defmodule Tightbeam.ProviderEndpoints do
   @spec gemini?() :: boolean()
   def gemini?, do: Map.has_key?(configured(), "gemini")
 
-  @doc "`ANTHROPIC_BASE_URL` for harness processes when an `anthropic` base is configured."
+  @doc "`ANTHROPIC_BASE_URL` for every harness process when an `anthropic` base is configured."
   @spec harness_env() :: [{String.t(), String.t()}]
   def harness_env do
     case configured() do
