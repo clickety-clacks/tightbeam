@@ -129,7 +129,8 @@ def default_directories(archive, root):
                                    "--sender-id", "app:default-e2e", "--type", "request",
                                    "--reply", "--title", "Before upgrade", "--body", "synthetic"],
                                   dict(env, **before), session))
-            item = sent.get("result", sent)["messageId"]
+            assert "messageId" in json.dumps(sent), sent
+            item = (sent if "messageId" in sent else sent["result"])["messageId"]
         originals = (snapshot(identity), snapshot(state))
 
         with boot({}, log):
