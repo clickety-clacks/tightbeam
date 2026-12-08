@@ -411,27 +411,44 @@ fn classify_api_failure(detail: &str) -> GithubState {
 
 /// The reset time (Unix seconds) of the hostname's core API rate limit when
 /// it is exhausted. GitHub's rate_limit endpoint does not count against the
-/// limit and answers while it is exhausted; a bad token gets 401 there, so
-/// any failure or unparsable answer means "not rate limited".
+/// limit and answers while it is exhausted; a bad token gets 401 there.
+/// Anything other than an exhausted limit means "not rate limited", and an
+/// unexpected failure prints its cause.
 fn exhausted_rate_limit_reset(hostname: &str, gh: &impl Gh) -> Option<i64> {
-    let output = gh
-        .output(&[
-            "api",
-            "--hostname",
-            hostname,
-            "rate_limit",
-            "--jq",
-            r#".resources.core | "\(.remaining) \(.reset)""#,
-        ])
-        .ok()?;
+    let output = match gh.output(&[
+        "api",
+        "--hostname",
+        hostname,
+        "rate_limit",
+        "--jq",
+        r#".resources.core | "\(.remaining) \(.reset)""#,
+    ]) {
+        Ok(output) => output,
+        Err(cause) => {
+            eprintln!("GitHub rate-limit probe failed: {}", cause.safe_summary());
+            return None;
+        }
+    };
+    // A nonzero exit is the expected answer for a bad token (401).
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut fields = text.split_whitespace();
-    let remaining = fields.next()?.parse::<i64>().ok()?;
-    let reset = fields.next()?.parse::<i64>().ok()?;
-    (remaining == 0).then_some(reset)
+    let fields = text.split_whitespace().collect::<Vec<_>>();
+    let [remaining, reset] = fields[..] else {
+        eprintln!("GitHub rate-limit probe returned an unexpected answer");
+        return None;
+    };
+    if remaining != "0" {
+        return None;
+    }
+    match reset.parse::<i64>() {
+        Ok(reset) => Some(reset),
+        Err(cause) => {
+            eprintln!("GitHub rate-limit probe returned an unreadable reset time: {cause}");
+            None
+        }
+    }
 }
 
 fn rate_limited_detail(hostname: &str, reset: i64) -> String {
