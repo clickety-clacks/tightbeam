@@ -79,7 +79,7 @@ class PlatformProofTest(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(['git', *args], cwd=self.repo, text=True).strip()
 
-    def package(self, platform):
+    def package(self, platform, agent=None):
         package = self.evidence / f'packages/{platform}/tightbeam-1.0.0-{platform}.tgz'
         package.parent.mkdir(parents=True, exist_ok=True)
         record = {'format': 'tightbeam-release-provenance/v1', 'repository': 'clickety-clacks/tightbeam',
@@ -94,6 +94,11 @@ class PlatformProofTest(unittest.TestCase):
             member.size = len(binary)
             member.mode = 0o755
             archive.addfile(member, io.BytesIO(binary))
+            if agent:
+                value = canonical({'version': agent})
+                member = tarfile.TarInfo('tightbeam/libexec/harklight-agent.json')
+                member.size = len(value)
+                archive.addfile(member, io.BytesIO(value))
         toolchain = self.evidence / f'toolchains/{platform}.txt'
         toolchain.parent.mkdir(exist_ok=True)
         toolchain.write_text('Erlang/OTP 28\nElixir 1.19.5\nrustc 1.90\npackage smoke: OK\n')
@@ -205,6 +210,17 @@ class PlatformProofTest(unittest.TestCase):
         self.staging(platform='all')
         self.staging('verify', platform='all')
         self.assertEqual(len(list(self.stage.glob('*.tgz'))), 2)
+
+    def test_stage_provenance_names_each_platforms_bundled_harklight_agent(self):
+        self.package(LINUX, agent='0.2.17')
+        self.package(DARWIN, agent='0.2.18')
+        self.create('all')
+        self.staging(platform='all')
+        self.staging('verify', platform='all')
+        provenance = json.loads((self.stage / 'release-provenance.json').read_bytes())
+        self.assertEqual(provenance['harklight_agent'], {DARWIN: '0.2.18', LINUX: '0.2.17'})
+        output, _ = self.render_install('release-install')
+        self.launcher_proof_check(output, verify_hash=True)
 
     def render_install(self, purpose='candidate-soak', success=True):
         package = next(self.stage.glob('*linux-x86_64*.tgz'))
