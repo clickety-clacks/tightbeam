@@ -117,7 +117,6 @@ cli/src/session_connect.rs run_decision_watch .map_err(|_| in )).map_err(|_| "".
 cli/src/session_connect.rs run_decision_watch .map_err(|_| in let (mut socket, _) = connect(websocket_url(&endpoint.base, 2).as_str()).map_err(|_| "".to_owned())?; #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/session_connect.rs run_decision_watch .map_err(|_| in let endpoint = dispatch::discover().map_err(|_| "".to_owned())?; #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 cli/src/transcript.rs render_text_with_cursor .map_err(|_| in .try_into().map_err(|_| "")?; #1	An out-of-range integer conversion produces the existing transcript timestamp refusal.
-lib/mix/tasks/tightbeam.doctor.ex github_remote_url/0 rescue [ErlangError] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/acp/conn.ex handle_cast/2 rescue [ArgumentError] #1	The connection owns the port it opened. The port can close before its status arrives, which already satisfies explicit close.
 lib/tightbeam/acp/conn.ex handle_info/2 rescue [ArgumentError] #1	The connection owns the port it opened. The cancellation deadline still records the unacknowledged interruption if the port already closed.
 lib/tightbeam/adapter_coordinator.ex adapter_for_compaction/3 catch [:exit, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
@@ -156,11 +155,11 @@ lib/tightbeam/gateway.ex retired_workspace_entry/3 rescue [_] #1	Fix pending: Fi
 lib/tightbeam/gateway.ex settle_turn_result/2 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/gateway.ex turn_credential_refusal/1 catch [:exit, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/gateway.ex turn_runner/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harklight_bounces.ex ack_owed/2 error tuple {:error, _} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
+lib/tightbeam/harklight_bounces.ex ack_owed/2 error tuple {:error, _} #1	pending_acknowledgments/1 already logs the database failure via HarklightFailures.log_db_failure/2; ack_owed/2 keeps the conservative pending-ack fallback.
 lib/tightbeam/harklight_child.ex request_stop/1 rescue [ArgumentError] #1	The listener passes an existing port and constant valid iodata. If the child exits before the stop command, cleanup is already underway and the drain still reports its outcome.
 lib/tightbeam/harklight_feed_custody.ex decode/1 rescue [ArgumentError] #1	The decoder logs the fixed ArgumentError class before returning invalid_feed_custody. Journal bytes stay private.
 lib/tightbeam/harklight_focus.ex release/1 rescue [ArgumentError] #1	A closed port is the only cause, and the caller logs that its wrapper did not accept release.
-lib/tightbeam/harklight_receipts.ex drain/3 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
+lib/tightbeam/harklight_receipts.ex drain/3 error tuple {:error, _reason} #1	discover/3 and discover_turns/3 already log database failures via HarklightFailures.log_db_failure/2; drain/3 preserves the deferred retry outcome.
 lib/tightbeam/harklight_wakes.ex close_listener_port/1 rescue [ArgumentError] #1	The listener worker and manager use the same real port handle. The checked port can close before Port.close; completed cleanup needs no retry.
 lib/tightbeam/harklight_wakes.ex handle_info/2 error tuple {:error, _} #1	The held-custody result comes from FeedCustody.pending, which reports read and decode failures before the manager resumes its existing fenced path.
 lib/tightbeam/harklight_wakes.ex prepare_eligible_listener/6 error tuple {:error, _reason} #1	Store_vendor_identity reports unexpected write failures at the producer. An expected listener fence stays quiet and the caller defers.
@@ -214,12 +213,10 @@ lib/tightbeam/local_openai/providers.ex hollow_reason/1 error tuple {:error, _} 
 lib/tightbeam/model_catalog.ex persist_terminal_incident/2 catch [_kind, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/model_catalog.ex persist_terminal_incident/2 rescue [_error] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/model_catalog.ex safe_call/2 catch [:exit, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/productions/bubble_sweeper.ex attempt/2 error tuple {:error, _} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/productions/catalog_rederive.ex parse_scope/1 rescue [ArgumentError] #1	Unknown provider text raises during existing-atom conversion and is already recorded as unrecognized scope.
 lib/tightbeam/rail_script.ex refusal_diagnostic/2 ignored wrapper stderr #1	The nil fallback keeps mixed child stderr out of script-error and timeout results. #1151 logs recognized wrapper causes separately before cleanup.
 lib/tightbeam/recognition/failure.ex exception_name?/1 rescue [ArgumentError] #1	An unknown atom name is an expected negative classification of a stored label. The enclosing readback returns unknown class or omits the unrecognized code.
 lib/tightbeam/recognition/failure.ex safe_message/1 rescue [_] #1	Failure to render an exception message withholds the optional code while the original exception class is retained.
-lib/tightbeam/reminders.ex published/2 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/rule_runtime.ex predicate_row_domains/1 error tuple {:error, _} #1	A predicate with no supported row-domain contract deliberately contributes no domains.
 lib/tightbeam/session_lane.ex error_text/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/stale_turn_settlement.ex adapter_conn/1 catch [:exit, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.

@@ -1,6 +1,8 @@
 defmodule Mix.Tasks.Tightbeam.Doctor do
   use Mix.Task
 
+  require Logger
+
   alias Mix.Tasks.Tightbeam.Catalog.Diff
   alias Tightbeam.Model
   alias Tightbeam.ModelCatalog
@@ -529,8 +531,19 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
         nil
     end
   rescue
-    ErlangError -> nil
+    error in ErlangError ->
+      unless error.original == :enoent do
+        Logger.warning(
+          "Doctor git remote lookup failed to launch git (#{error_class(error.original)})"
+        )
+      end
+
+      nil
   end
+
+  defp error_class(reason) when is_atom(reason), do: reason
+  defp error_class({tag, _detail}) when is_atom(tag), do: tag
+  defp error_class(_reason), do: :unclassified
 
   @doc false
   def local_credential_state(_base_dir, :antigravity), do: :native_unverified
@@ -635,7 +648,13 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
         end)
         |> Map.put(Placement.local_host_name(), %{ssh: nil, base_dir: base_dir, cli_bin: nil})
       after
-        Exqlite.Sqlite3.close(conn)
+        case Exqlite.Sqlite3.close(conn) do
+          :ok ->
+            :ok
+
+          {:error, reason} ->
+            Logger.warning("Doctor org database close failed (#{error_class(reason)})")
+        end
       end
     else
       :absent
