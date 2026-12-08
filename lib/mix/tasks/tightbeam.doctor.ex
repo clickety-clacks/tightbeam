@@ -504,10 +504,17 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
               git_protocol: nil,
               host: host,
               hostname: hostname,
-              repair: repair,
+              repair: if(state == "rate_limited", do: nil, else: repair),
               state: state,
               storage: storage
             }
+
+            remedy =
+              if state == "rate_limited",
+                do:
+                  "Wait for the GitHub API rate limit to reset, then retry. " <>
+                    "Signing in again will not help.",
+                else: "Run on this host: #{repair}. Do not paste a PAT into an agent."
 
             {check(
                "github_auth:#{hostname}",
@@ -515,7 +522,7 @@ defmodule Mix.Tasks.Tightbeam.Doctor do
                "#{state}: #{detail}; host #{host}; hostname #{hostname}; " <>
                  "gh #{gh_path || "missing"}; state #{state}; account unknown; " <>
                  "protocol unknown; storage #{storage || "unknown"}",
-               "Run on this host: #{repair}. Do not paste a PAT into an agent."
+               remedy
              ), readiness}
         end
     end

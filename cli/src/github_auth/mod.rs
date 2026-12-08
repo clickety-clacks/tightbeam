@@ -15,6 +15,7 @@ pub enum GithubState {
     MissingCli,
     NeedsOnboarding,
     InsufficientScope,
+    RateLimited,
     GitUnready,
     Unknown,
 }
@@ -26,6 +27,7 @@ impl GithubState {
             GithubState::MissingCli => "missing_cli",
             GithubState::NeedsOnboarding => "needs_onboarding",
             GithubState::InsufficientScope => "insufficient_scope",
+            GithubState::RateLimited => "rate_limited",
             GithubState::GitUnready => "git_unready",
             GithubState::Unknown => "unknown",
         }
