@@ -55,6 +55,25 @@ REQUIRED = [
 UPGRADE_REQUIRED = ["upgrade.hot_swap", "upgrade.restart", "upgrade.journaled_ops", "upgrade.rollback"]
 
 
+def reseal_manifest(root, relative):
+    """The gateway refuses to start unless every package file matches release/lib/tightbeam-*/build-manifest.json.
+    After replacing one file in this scratch copy, record its new hash the way the package build does."""
+    import glob
+    import hashlib
+    manifests = glob.glob(f"{root}/release/lib/tightbeam-*/build-manifest.json")
+    if not manifests:
+        return
+    manifest = json.load(open(manifests[0]))
+    sha = lambda b: hashlib.sha256(b).hexdigest()
+    for entry in manifest["files"]:
+        if entry["path"] == relative:
+            entry["sha256"] = sha(open(f"{root}/{relative}", "rb").read())
+    encoded = "".join(f"{len(e['path'].encode())}:{e['path']}:{e['sha256']}\n" for e in manifest["files"])
+    manifest["buildIdentity"] = sha(f"{manifest['format']}\n{encoded}".encode())
+    with open(manifests[0], "w") as f:
+        json.dump(manifest, f, separators=(",", ":"))
+
+
 # ---------------------------------------------------------------- results
 class Results:
     def __init__(self, out, required):
@@ -283,6 +302,7 @@ echo "compat: no recording shim for harklight-agent on PATH" >&2
 exit 127
 """)
             os.chmod(bundled, 0o755)
+            reseal_manifest(self.tb_dir, "libexec/harklight-agent")
         prov = parse(open(f"{self.tb_dir}/release-provenance.json").read()) if os.path.exists(f"{self.tb_dir}/release-provenance.json") else None
         if not prov:
             prov = parse(open(f"{self.tb_dir}/setup-build.json").read())
