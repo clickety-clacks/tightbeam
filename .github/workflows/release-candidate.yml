@@ -838,11 +838,16 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         # Hook for the bundled Agent (wi_9c5862d4): once the package ships harklight-agent, add a
         # cell here that takes the Agent from the candidate package instead of a release.
-        run: echo "agents=$(node compat/harklight/window.mjs harklight-agent)" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          agents=$(node compat/harklight/window.mjs harklight-agent)
+          echo "agents=$agents" >> "$GITHUB_OUTPUT"
 
   harklight-compat:
     needs: [metadata, harklight-compat-window]
-    if: ${{ !cancelled() && needs.harklight-compat-window.result == 'success' }}
+    # A failed window (for example a GitHub API error) leaves agents empty: the cells are skipped rather
+    # than failing on an empty matrix, so the candidate run's conclusion does not depend on the window.
+    if: ${{ !cancelled() && needs.harklight-compat-window.result == 'success' && needs.harklight-compat-window.outputs.agents != '' }}
     strategy:
       fail-fast: false
       matrix:
