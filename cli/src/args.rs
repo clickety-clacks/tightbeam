@@ -1252,9 +1252,11 @@ COMMANDS:
       as a JSON array of groups:
       [{"id":"day","question":"Which day?","choices":["Tuesday","Thursday"]}, ...]; choices may
       also be {"id","label"} objects. Harklight adds Other to every group. The person must answer
-      every group before submitting, and the answer has one entry per group (outcome kind groups).
-      If the send is refused because the person's devices or the Server cannot show grouped
-      questions, send each question as its own request message.
+      every group before submitting, and the answer has one entry per group (outcome kind groups);
+      the person may instead write one reply to the whole message. Grouped questions stand alone:
+      don't combine them with --choices-json, --reply or --answer-ui. If the send is refused with
+      reason grouped_choices_unsupported (the person's devices or the Server cannot show grouped
+      questions), send each question as its own request message.
       Use blocker when the recipient must act before work can continue, or success when work finished,
       shipped, or otherwise succeeded.
       A decision request id durably associates the send with its originating briefing.
@@ -8219,6 +8221,7 @@ mod tests {
             "every group before submitting",
             "one entry per group (outcome kind groups)",
             "send each question as its own request message",
+            "grouped_choices_unsupported",
         ] {
             assert!(
                 entry.contains(required),
