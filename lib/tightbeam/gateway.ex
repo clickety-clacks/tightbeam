@@ -389,8 +389,11 @@ defmodule Tightbeam.Gateway do
              )
          ),
          # After the listener: the relay reads through the gateway's own endpoint.
-         {Tightbeam.DecisionRelay,
-          db: db, base_dir: config.base_dir, cli: Path.join(cli_bin, "tightbeam")}
+         HarklightWakes.decision_relay(
+           db: db,
+           base_dir: config.base_dir,
+           cli: Path.join(cli_bin, "tightbeam")
+         )
        ])
     |> Enum.reject(&is_nil/1)
     |> then(&{&1, bind_owner})

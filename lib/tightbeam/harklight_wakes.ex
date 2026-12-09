@@ -306,6 +306,9 @@ defmodule Tightbeam.HarklightWakes do
   defdelegate focus_subscribe(db, call), to: Tightbeam.HarklightFocus, as: :subscribe
   defdelegate focus_watcher(opts), to: Tightbeam.HarklightFocus, as: :child_spec_if_enabled
 
+  # The decision-request relay (Tightbeam.DecisionRelay), off without a Harklight connection.
+  defdelegate decision_relay(opts), to: Tightbeam.DecisionRelay, as: :child_spec
+
   def start_link(opts) do
     opts = Keyword.merge(Application.get_env(:tightbeam, :harklight_recovery_options, []), opts)
     GenServer.start_link(__MODULE__, opts, name: __MODULE__)
