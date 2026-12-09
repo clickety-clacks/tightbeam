@@ -1261,6 +1261,10 @@ defmodule Tightbeam.HarnessProcess do
 
   defp identity_not_yet_written?(_reason), do: false
 
+  defp termination_unproved?(:termination_unproved), do: true
+  defp termination_unproved?({:termination_unproved, _reason}), do: true
+  defp termination_unproved?(_reason), do: false
+
   defp boot_uncertain(db, row, reason) do
     :ok =
       EventLog.lifecycle(
@@ -1395,7 +1399,11 @@ defmodule Tightbeam.HarnessProcess do
         :already_resolved
 
       {:error, settle_reason} ->
-        log_cause("reconcile settlement", :error, settle_reason)
+        # An unproved termination is the expected refusal for a live process,
+        # which the kill below then handles.
+        unless termination_unproved?(settle_reason) do
+          log_cause("reconcile settlement", :error, settle_reason)
+        end
 
         with {:ok, recovered} <- recover_identity_until(db, row, deadline(identity_wait_ms())) do
           kill(db, recovered, terminal_state, cleanup_scope)
@@ -2118,6 +2126,13 @@ defmodule Tightbeam.HarnessProcess do
 
   defp cause_summary(kind, reason) when is_atom(reason) and not is_nil(reason),
     do: "#{kind} #{reason}"
+
+  # The posix code or remote exit status, never the remote output.
+  defp cause_summary(kind, {:identity_unavailable, posix}) when is_atom(posix),
+    do: "#{kind} identity_unavailable #{posix}"
+
+  defp cause_summary(kind, {:identity_unavailable, status, _output}) when is_integer(status),
+    do: "#{kind} identity_unavailable status #{status}"
 
   defp cause_summary(kind, {tag, _detail}) when is_atom(tag) and not is_nil(tag),
     do: "#{kind} #{tag}"
