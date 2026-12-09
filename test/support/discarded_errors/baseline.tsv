@@ -103,15 +103,6 @@ lib/tightbeam/adapter_coordinator.ex adapter_for_compaction/3 catch [:exit, _rea
 lib/tightbeam/assignments.ex attest_result/2 rescue [TransitionRace] #1	The caller receives the existing closed-assignment refusal after the concurrent transition rolls back.
 lib/tightbeam/assignments.ex reopen_result/2 rescue [TransitionRace] #1	The caller receives the classified concurrent transition refusal with a retry instruction.
 lib/tightbeam/assignments.ex revoke_result/2 rescue [TransitionRace] #1	The caller receives the existing closed-assignment refusal after the concurrent transition rolls back.
-lib/tightbeam/credentials.ex capture_sessions/2 catch [_, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/credentials.ex capture_sessions/2 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/credentials.ex decode_metadata/2 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/credentials.ex expire_status_lease/3 catch [_kind, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/credentials.ex expire_status_lease/3 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/credentials.ex publish_sessions/3 catch [_, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/credentials.ex publish_sessions/3 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/credentials.ex status_read/3 catch [_kind, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/credentials.ex status_read/3 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/cron_wake.ex valid?/1 rescue [ArgumentError] #1	An invalid schedule deliberately fails this boolean predicate. The input validation caller reports the refusal.
 lib/tightbeam/db.ex background_pass/2 rescue [_error in Overloaded] #1	Known database overload is already logged and the background pass follows its normal deferral.
 lib/tightbeam/db_owner_watchdog.ex report/1 rescue [ArgumentError] #1	The table ends with the database owner, so ArgumentError has no other cause here.
