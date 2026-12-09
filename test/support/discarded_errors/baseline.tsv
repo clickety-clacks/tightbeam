@@ -130,17 +130,6 @@ lib/tightbeam/harness/recovery_probe.ex close_port/1 rescue [_] #1	The owned pro
 lib/tightbeam/harness_health.ex ensure_current_schema/1 error tuple {:error, _missing_stamp_table} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harness_health.ex prod_shape_gate/3 error tuple {:error, _} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harness_health/fence_probe.ex start_due/3 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_switch_context.ex build_handoff/6 rescue [_error] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_switch_context.ex compact/7 catch [:exit, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_switch_context.ex compact/7 rescue [_error] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_switch_context.ex compactor_credential/2 catch [:exit, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_switch_context.ex compactor_fences/4 catch [:exit, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_switch_context.ex compactor_fences/4 rescue [_error] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_switch_context.ex decode_bound_prompt/1 rescue [_error] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_switch_context.ex destination_budget/5 rescue [_error] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_switch_context.ex record_compactor_failure/5 catch [:exit, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_switch_context.ex record_compactor_failure/5 rescue [_error] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_switch_context.ex resolve_compactor/4 error tuple {:error, _} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harness_switch_context.ex valid_price_url?/1 rescue [_error] #1	The predicate rejects malformed price URLs without exposing evidence or address text.
 lib/tightbeam/holder_prod/turn_finish_metrics.ex record/3 rescue [ArgumentError] #1	The advisory ETS table can disappear after the lookup during scheduler shutdown.
 lib/tightbeam/holder_prod/turn_finish_metrics.ex samples/4 rescue [ArgumentError] #1	The advisory ETS table can disappear while reading samples during scheduler shutdown.
