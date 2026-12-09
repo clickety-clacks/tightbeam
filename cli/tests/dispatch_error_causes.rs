@@ -128,3 +128,35 @@ fn a_non_unicode_gateway_setting_is_named_when_it_is_ignored() {
         "{stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_identity_and_base_dir_settings_are_named_when_ignored() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = Root::new();
+    let output = root
+        .cli()
+        .args(["list", "--as-user", "fixture"])
+        .env("HOME", &root.0)
+        .env("TIGHTBEAM_URL", "http://127.0.0.1:1")
+        .env("TIGHTBEAM_TOKEN", "synthetic-loopback-token")
+        .env(
+            "TIGHTBEAM_AS_PROCESS",
+            std::ffi::OsStr::from_bytes(b"sentinel-\xff"),
+        )
+        .env(
+            "TIGHTBEAM_BASE_DIR",
+            std::ffi::OsStr::from_bytes(b"/nonexistent-\xff"),
+        )
+        .output()
+        .unwrap();
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("tightbeam: TIGHTBEAM_AS_PROCESS is not valid Unicode; ignoring it"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("tightbeam: TIGHTBEAM_BASE_DIR is not valid Unicode; ignoring it"),
+        "{stderr}"
+    );
+}

@@ -2614,7 +2614,7 @@ pub fn discover() -> Result<Endpoint, String> {
 
 /// An unset setting is quiet. A set but non-Unicode one is ignored as before,
 /// with a warning naming the variable (never its value).
-fn env_setting(name: &str) -> Option<String> {
+pub(crate) fn env_setting(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
@@ -2858,13 +2858,14 @@ pub(crate) fn send_to_for_session(
 }
 
 fn parse_session_response(status: u16, encoded: &str) -> Result<Option<Value>, SessionSendError> {
-    let json: Value = serde_json::from_str(encoded).map_err(|error| SessionSendError::Response {
-        code: "server_error".to_owned(),
-        message: format!(
-            "gateway returned an invalid response ({})",
-            json_error_position(&error)
-        ),
-    })?;
+    let json: Value =
+        serde_json::from_str(encoded).map_err(|error| SessionSendError::Response {
+            code: "server_error".to_owned(),
+            message: format!(
+                "gateway returned an invalid response ({})",
+                json_error_position(&error)
+            ),
+        })?;
 
     if !(200..300).contains(&status) {
         return Err(session_gateway_error(json.get("error").unwrap_or(&json)));
