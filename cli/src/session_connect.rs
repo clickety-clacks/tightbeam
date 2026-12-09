@@ -226,7 +226,8 @@ pub(crate) fn is_org_credential(endpoint: &Endpoint) -> bool {
 /// Stream only scoped decision lifecycle notices. The caller can start one bounded
 /// catch-up after subscription_ready and reconnect on a reported disconnect.
 pub fn run_decision_watch(owner: String) -> Result<(), String> {
-    let endpoint = dispatch::discover().map_err(|_| "gateway discovery failed".to_owned())?;
+    let endpoint =
+        dispatch::discover().map_err(|reason| format!("gateway discovery failed: {reason}"))?;
     if !is_org_credential(&endpoint) {
         return Err(
             "decision-watch --as-user requires the existing organization credential".to_owned(),
@@ -235,7 +236,7 @@ pub fn run_decision_watch(owner: String) -> Result<(), String> {
 
     let stopped = AtomicBool::new(false);
     let (mut socket, _) = connect(websocket_url(&endpoint.base, 2).as_str())
-        .map_err(|_| "decision Firehose connection failed".to_owned())?;
+        .map_err(|error| decision_watch_failure("connection", &error))?;
     let _ = set_read_timeout(socket.get_mut(), Some(Duration::from_millis(50)));
 
     let selection = ReadSelection {
@@ -245,7 +246,7 @@ pub fn run_decision_watch(owner: String) -> Result<(), String> {
         .send(Message::Text(
             selection.auth_frame(&endpoint.token).to_string(),
         ))
-        .map_err(|_| "decision Firehose authentication request failed".to_owned())?;
+        .map_err(|error| decision_watch_failure("authentication request", &error))?;
     let auth = read_handshake_frame(&mut socket, &stopped).map_err(|failure| failure.message)?;
     if auth.get("type").and_then(Value::as_str) != Some("auth_result")
         || auth.get("success").and_then(Value::as_bool) != Some(true)
@@ -265,7 +266,7 @@ pub fn run_decision_watch(owner: String) -> Result<(), String> {
             })
             .to_string(),
         ))
-        .map_err(|_| "decision Firehose subscription request failed".to_owned())?;
+        .map_err(|error| decision_watch_failure("subscription request", &error))?;
 
     let ready = read_handshake_frame(&mut socket, &stopped).map_err(|failure| failure.message)?;
     if ready.get("type").and_then(Value::as_str) != Some("subscription_ready")
@@ -1091,6 +1092,13 @@ fn log_websocket_error(operation: &str, error: &WebSocketError) {
         diagnostic(format_args!(
             "Session websocket {operation} failed {detail}"
         ));
+    }
+}
+
+fn decision_watch_failure(operation: &str, error: &WebSocketError) -> String {
+    match websocket_error_detail(error) {
+        Some(detail) => format!("decision Firehose {operation} failed {detail}"),
+        None => format!("decision Firehose {operation} failed"),
     }
 }
 
