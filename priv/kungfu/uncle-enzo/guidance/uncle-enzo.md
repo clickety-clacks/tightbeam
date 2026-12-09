@@ -30,7 +30,7 @@ When a code change affects how agents or users work, update the docs that descri
 - `--memento uncle-enzo/docs-updated="<the docs you changed>"`
 - `--memento uncle-enzo/no-docs-needed="<reason>"`
 
-A code completion without either line is refused.
+Where the docs rule is set for your part of the organization, a code completion without either line is refused, and the refusal names both forms.
 
 ## Do what was asked, and nothing more
 

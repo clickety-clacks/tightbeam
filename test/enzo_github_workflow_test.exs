@@ -1,7 +1,7 @@
 defmodule Tightbeam.EnzoGitHubWorkflowTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, Gateway, Identity, Model, Org, Rules, Schema}
+  alias Tightbeam.{DB, Gateway, Identity, Model, Org, Roles, Rules, Schema}
 
   @prefix "uncle-enzo/github-watch/"
   @pull "https://github.com/example/widget/pull/"
@@ -14,6 +14,7 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
   @fixture Path.expand("enzo_github_watch_test.py", __DIR__)
   @cli Path.expand("../cli/target/release/tightbeam", __DIR__)
   @bundles Path.expand("../priv/kungfu", __DIR__)
+  @docs_rule Path.expand("../docs/saved-rules/docs-on-code-completion.toml", __DIR__)
 
   setup do
     root = Path.join(System.tmp_dir!(), "enzo-workflow-#{System.unique_integer([:positive])}")
@@ -302,19 +303,35 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     Rules.load!(ctx.base, Map.keys(handlers))
   end
 
-  test "a code completion names its docs or why it needs none", ctx do
+  test "the docs rule refuses a code completion in its subtree until it names its docs", ctx do
+    previous = Application.get_env(:tightbeam, :subtree_rules)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :subtree_rules),
+        else: Application.put_env(:tightbeam, :subtree_rules, previous)
+    end)
+
+    Application.put_env(:tightbeam, :subtree_rules, true)
+    Roles.create!(ctx.db, "exec:fixture", "owner", "fixture-deliverator")
+    File.cp!(@docs_rule, Path.join(ctx.session_dir, "docs.toml"))
+
+    assert %{"rules" => [%{"name" => "docs-on-code-completion"}]} =
+             cli!(ctx, ["rule", "set", "--role", "exec:fixture", "--file", "docs.toml"])
+
     item = work!(ctx, "Docs line on code completion")
     remedy = "--memento uncle-enzo/docs-updated=<docs you changed>"
     other = "--memento uncle-enzo/no-docs-needed=<reason>"
+    state = fn id -> DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id]) end
 
-    complete = fn effect_kind, extra ->
+    complete = fn ctx, effect_kind, extra ->
       id =
         cli!(ctx, [
           "assign",
           "--subject",
           "Change " <> effect_kind,
           "--session",
-          "fixture-deliverator",
+          ctx.holder,
           "--work-item",
           item,
           "--effect-kind",
@@ -325,32 +342,41 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
       {id, ["attest", id, "--kind", "completion", "--note", "Done"] ++ extra}
     end
 
-    {bare, args} = complete.("code", [])
+    inside = Map.put(ctx, :holder, "fixture-deliverator")
+
+    {bare, args} = complete.(inside, "code", [])
     {refusal, status} = run_cli(ctx, args)
     assert status != 0
     assert refusal =~ remedy
     assert refusal =~ other
-    assert {:ok, [["open"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [bare])
+    assert {:ok, [["open"]]} = state.(bare)
 
-    # A progress attest on the same code assignment is not gated.
     assert %{"attest" => _} = cli!(ctx, ["attest", bare, "--kind", "progress", "--note", "Half"])
 
     docs = "operating manual; tightbeam-dispatching skill"
     filed = cli!(ctx, args ++ ["--memento", "uncle-enzo/docs-updated=" <> docs])
-    assert {:ok, [["closed"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [bare])
+    assert {:ok, [["closed"]]} = state.(bare)
 
     assert metadata_for(ctx, "attest:" <> filed["attest"]["id"])["uncle-enzo/docs-updated"] ==
              [docs]
 
-    {none, args} = complete.("code", ["--memento", "uncle-enzo/no-docs-needed=internal refactor"])
+    {none, args} =
+      complete.(inside, "code", ["--memento", "uncle-enzo/no-docs-needed=internal refactor"])
+
     assert %{"attest" => _} = cli!(ctx, args)
-    assert {:ok, [["closed"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [none])
+    assert {:ok, [["closed"]]} = state.(none)
 
     for effect_kind <- ~w(policy release live_mutation evidence coordination) do
-      {id, args} = complete.(effect_kind, [])
+      {id, args} = complete.(inside, effect_kind, [])
       assert %{"attest" => _} = cli!(ctx, args)
-      assert {:ok, [["closed"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+      assert {:ok, [["closed"]]} = state.(id)
     end
+
+    # A code assignment opened outside the role's subtree is not covered.
+    outside = reviewer_context(ctx) |> Map.put(:holder, "fixture-reviewer")
+    {id, args} = complete.(outside, "code", [])
+    assert %{"attest" => _} = cli!(outside, args)
+    assert {:ok, [["closed"]]} = state.(id)
   end
 
   defp git!(directory, args) do
@@ -378,11 +404,6 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
 
     id = Map.fetch!(assignment, "id")
     args = ["attest", id, "--kind", "completion", "--note", "Verified the observed integration"]
-
-    args =
-      if effect_kind == "code",
-        do: args ++ ["--memento", "uncle-enzo/no-docs-needed=fixture change"],
-        else: args
 
     if effect_kind != "release" do
       refused_completion!(ctx, id, args, "Attach the repository evidence")
