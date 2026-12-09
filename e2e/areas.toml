@@ -131,6 +131,29 @@ paths = [
   "e2e/support/harklight.ex",
 ]
 
+[area.guidance]
+# The guidance check (e2e/guidance_test.exs). Agent-facing behavior and the
+# guidance agents read about it change together. `paths` is the agent-facing
+# code: commands, options, CLI help, the wire contract and seeded rules. A
+# change there selects this area, and the check then fails unless the same
+# change range also touches a `guidance` path. Bumping the date in
+# guidance-last-updated.txt counts as touching the guidance.
+paths = [
+  "cli/src/**",
+  "priv/wire_commands.json",
+  "lib/tightbeam/wire/**",
+  "priv/seed/archetypes/**",
+  "priv/seed/rails/**",
+  "priv/seed/rules/**",
+]
+guidance = [
+  "guidance-last-updated.txt",
+  "priv/skills/**",
+  "priv/guidance/**",
+  "priv/seed/guidance/**",
+  "priv/kungfu/**",
+]
+
 [area."manual:pi"]
 manual = true
 # The banner fires only when a change touches Pi's own adapter code, pins,

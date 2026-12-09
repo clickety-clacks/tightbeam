@@ -25,7 +25,8 @@ end
 # run. Add a scenario here when compat/harklight gains one.
 for {scenario, module} <- [
       {"quiet-conversations", Tightbeam.E2E.HarklightQuietConversationsTest},
-      {"shared-feed", Tightbeam.E2E.HarklightSharedFeedTest}
+      {"shared-feed", Tightbeam.E2E.HarklightSharedFeedTest},
+      {"agent-stderr", Tightbeam.E2E.HarklightAgentStderrTest}
     ] do
   defmodule module do
     use Tightbeam.E2E.Case, area: "harklight", legs: :none

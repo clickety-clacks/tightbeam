@@ -95,8 +95,8 @@ the map.
   the package under test, the published Harklight Server release marked
   latest (tarball checked against its `SHA256SUMS`) and the `harklight-agent`
   bundled in the package as the Agent under test. It runs the compatibility
-  set and the long scenarios `quiet-conversations` and `shared-feed` at the
-  same time, and records one result row per operation, named
+  set and the scenarios `quiet-conversations`, `shared-feed` and
+  `agent-stderr` at the same time, and records one result row per operation, named
   `<run>: <operation>`. Its session's model is a local fake on Tightbeam's
   local-model provider, so it needs no harness leg or credential and runs
   even when no leg can. The run's `harklight` block records the Server tag
@@ -114,6 +114,13 @@ the map.
   - The Harklight releases are Linux x86_64. On another platform each
     harklight run is recorded as `not_applicable`, which never affects the
     status.
+- **guidance**: needs no harness leg. It fails when the run's
+  change touches agent-facing code (`paths` in `[area.guidance]`) but no
+  guidance (`guidance` in the same table). The failure tells the author to
+  update the guidance if needed and at minimum bump the date in
+  `guidance-last-updated.txt`. The change compared is `--change`, or for
+  `full` the changes since the previous release; with neither, this checkout
+  against its merge-base on `origin/main`.
 
 A selected area without tests is listed as such, never as passed.
 

@@ -36,6 +36,7 @@ features can add runtime children.
     - `Tightbeam.HarklightBounces`
     - `Tightbeam.HarklightWakes`
     - `Tightbeam.HarklightSendRecovery`
+    - `Tightbeam.HarklightFocus`
     - `Tightbeam.CoordinatorHoldDecisions`
     - `Tightbeam.Spinup.Flight`
     - `Tightbeam.AdapterSupervisor`
