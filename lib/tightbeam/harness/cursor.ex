@@ -310,7 +310,12 @@ defmodule Tightbeam.Harness.Cursor do
         :error
     end
   rescue
-    ErlangError -> :error
+    error in ErlangError ->
+      Logger.warning(
+        "cursor workspace group lookup could not run (#{Tightbeam.ErrorDiagnostic.log_summary(:error, error)})"
+      )
+
+      :error
   end
 
   defp primary_gid do

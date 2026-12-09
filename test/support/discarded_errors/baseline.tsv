@@ -90,7 +90,6 @@ cli/src/session_connect.rs parse_input .map_err(|_| in let value: Value = serde_
 cli/src/transcript.rs render_text_with_cursor .map_err(|_| in .try_into().map_err(|_| "")?; #1	An out-of-range integer conversion produces the existing transcript timestamp refusal.
 lib/tightbeam/acp/conn.ex handle_cast/2 rescue [ArgumentError] #1	The connection owns the port it opened. The port can close before its status arrives, which already satisfies explicit close.
 lib/tightbeam/acp/conn.ex handle_info/2 rescue [ArgumentError] #1	The connection owns the port it opened. The cancellation deadline still records the unacknowledged interruption if the port already closed.
-lib/tightbeam/adapter_coordinator.ex adapter_for_compaction/3 catch [:exit, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/assignments.ex attest_result/2 rescue [TransitionRace] #1	The caller receives the existing closed-assignment refusal after the concurrent transition rolls back.
 lib/tightbeam/assignments.ex reopen_result/2 rescue [TransitionRace] #1	The caller receives the classified concurrent transition refusal with a retry instruction.
 lib/tightbeam/assignments.ex revoke_result/2 rescue [TransitionRace] #1	The caller receives the existing closed-assignment refusal after the concurrent transition rolls back.
@@ -98,7 +97,6 @@ lib/tightbeam/cron_wake.ex valid?/1 rescue [ArgumentError] #1	An invalid schedul
 lib/tightbeam/db.ex background_pass/2 rescue [_error in Overloaded] #1	Known database overload is already logged and the background pass follows its normal deferral.
 lib/tightbeam/db_owner_watchdog.ex report/1 rescue [ArgumentError] #1	The table ends with the database owner, so ArgumentError has no other cause here.
 lib/tightbeam/delivery_responsibilities.ex ephemeral_archetype?/1 rescue [ArgumentError] #1	The fixed archetype registry lookup can be absent during startup. The existing non-ephemeral fallback is the availability decision; a missing name is handled by Map.get.
-lib/tightbeam/dispatch.ex best_effort_denial/6 catch [_kind, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/event_log.ex existing_denial_payload_atom/1 rescue [ArgumentError] #1	Unknown denial keys are retained as strings without creating atoms.
 lib/tightbeam/filing_remedy.ex run/4 rescue [_] #1	Parked version-1 filing remedies store this closure checksum. Keep until the follow-up-as-data flag is lifted and no closure rows remain. FilingRemedy.Data carries the diagnostic.
 lib/tightbeam/gateway.ex default_seed_provider/3 error tuple {:error, _denial} #1	The projected provider is advisory. The seed resolves the actual route itself and returns that refusal with its cause.
@@ -121,10 +119,7 @@ lib/tightbeam/harklight_wakes.ex recovery_decision/5 error tuple {:error, _} #1	
 lib/tightbeam/harklight_wakes.ex refusal_detail_lines/1 error tuple {:error, _} #1	Non-JSON lines follow the existing plain-text diagnostic path. A JSON error is expected for this input.
 lib/tightbeam/harklight_wakes.ex restore_listener_eligibility/3 error tuple {:error, _} #1	Listener_eligibility reports its receiver lookup failure before restoration returns its fixed refusal.
 lib/tightbeam/harness/claude/reset_deadline.ex reset_at/2 error tuple {:error, _} #1	Invalid advisory provider time yields no invented deadline. The original typed rate limit is preserved separately.
-lib/tightbeam/harness/cursor.ex lookup_workspace_gid/0 rescue [ErlangError] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness/pi.ex named_route_configured?/2 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harness/recovery_probe.ex close_port/1 rescue [_] #1	The owned probe port may already have closed before timeout cleanup. The caller still receives the timeout and collected output.
-lib/tightbeam/harness_health/fence_probe.ex start_due/3 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harness_switch_context.ex valid_price_url?/1 rescue [_error] #1	The predicate rejects malformed price URLs without exposing evidence or address text.
 lib/tightbeam/holder_prod/turn_finish_metrics.ex record/3 rescue [ArgumentError] #1	The advisory ETS table can disappear after the lookup during scheduler shutdown.
 lib/tightbeam/holder_prod/turn_finish_metrics.ex samples/4 rescue [ArgumentError] #1	The advisory ETS table can disappear while reading samples during scheduler shutdown.
@@ -134,7 +129,7 @@ lib/tightbeam/homes.ex recover_displaced_local_link/6 error tuple {:error, _reas
 lib/tightbeam/homes.ex recover_displaced_local_link/6 error tuple {:error, _reason} #2	Keep: every operational error on this path is logged where it is produced (observe_migration_file, log_migration_failure); the remaining cases are controlled refusals returned to the caller.
 lib/tightbeam/identity.ex organization_handoff?/1 rescue [ArgumentError] #1	An invalid handoff declaration fails eligibility and follows normal declaration validation.
 lib/tightbeam/identity.ex product_snapshot_metadata_if_present/2 rescue [_] #1	Malformed provenance becomes the existing invalid provenance error without exposing binary data.
-lib/tightbeam/lane_manager.ex handle_call/3 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
+lib/tightbeam/lane_manager.ex handle_call/3 error tuple {:error, _reason} #1	start_lane/3 already logs every start failure except the expected already-started reservation; the caller keeps reservation_lost.
 lib/tightbeam/live_base_payload.ex log_cleanup_failure/3 catch [_, _] #1	The warning is best effort so a secondary stderr failure cannot mask the original manifest cleanup exception or its stacktrace.
 lib/tightbeam/local_openai/providers.ex hollow_reason/1 error tuple {:error, _} #1	The decoder returns a controlled textual reason on every error. The fallback covers an otherwise unreachable value type.
 lib/tightbeam/productions/catalog_rederive.ex parse_scope/1 rescue [ArgumentError] #1	Unknown provider text raises during existing-atom conversion and is already recorded as unrecognized scope.
@@ -142,7 +137,6 @@ lib/tightbeam/rail_script.ex refusal_diagnostic/2 ignored wrapper stderr #1	The 
 lib/tightbeam/recognition/failure.ex exception_name?/1 rescue [ArgumentError] #1	An unknown atom name is an expected negative classification of a stored label. The enclosing readback returns unknown class or omits the unrecognized code.
 lib/tightbeam/recognition/failure.ex safe_message/1 rescue [_] #1	Failure to render an exception message withholds the optional code while the original exception class is retained.
 lib/tightbeam/rule_runtime.ex predicate_row_domains/1 error tuple {:error, _} #1	A predicate with no supported row-domain contract deliberately contributes no domains.
-lib/tightbeam/session_lane.ex error_text/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/toplines.ex existing_atom/1 rescue [ArgumentError] #1	Unknown keys are valid and retain their original string rather than creating atoms.
 lib/tightbeam/wakes.ex prior_terminal_event_for_wake_in_txn/3 error tuple {:error, _} #1	A revocation lookup miss advances to the prior-attest lookup. Database failures still raise.
 lib/tightbeam/wakes.ex reconcile_source_rows_in_txn/2 error tuple {:error, _reason} #1	The savepoint helper logs a safe summary for every error it returns to the reducer. The aggregate returns only failed wake IDs.
