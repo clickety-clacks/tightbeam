@@ -32,7 +32,7 @@ on:
         required: true
         type: string
       candidate_sha:
-        description: "Exact 40-hex source commit on main"
+        description: "Exact 40-hex source commit at the head of the candidate run's main or release-candidate/* branch"
         required: true
         type: string
       release_tag:
@@ -130,18 +130,6 @@ jobs:
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Verify main commit and unused release tag
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
-          sh "$RUNNER_TEMP/release-tooling/scripts/validate_release_tag.sh" "$RELEASE_TAG" "$CANDIDATE_SHA" --selected-candidate
-          existing_tag=$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG")
-          [ -z "$existing_tag" ] || {
-            echo "release: tag already exists; refusing to replace a release" >&2
-            exit 1
-          }
-
       - name: Verify successful candidate workflow run
         env:
           GH_TOKEN: ${{ github.token }}
@@ -152,7 +140,16 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN_ID" > "$run_json"
           test "$(jq -r '.id | tostring' "$run_json")" = "$CANDIDATE_RUN_ID"
           test "$(jq -r '.event' "$run_json")" = workflow_dispatch
-          test "$(jq -r '.head_branch' "$run_json")" = main
+          # A candidate comes from main or from a release-candidate/* branch.
+          # Every later check binds to this exact ref.
+          candidate_branch=$(jq -er '.head_branch' "$run_json")
+          if [ "$candidate_branch" != main ]; then
+            printf '%s\n' "$candidate_branch" | grep -Eq '^release-candidate/[A-Za-z0-9._/-]+$' || {
+              echo "release: candidate run must come from main or a release-candidate/* branch" >&2
+              exit 1
+            }
+          fi
+          printf 'CANDIDATE_REF=refs/heads/%s\n' "$candidate_branch" >> "$GITHUB_ENV"
           candidate_workflow_sha=$(jq -er '.head_sha' "$run_json")
           printf 'CANDIDATE_WORKFLOW_SHA=%s\n' "$candidate_workflow_sha" >> "$GITHUB_ENV"
           test "$(jq -r '.status' "$run_json")" = completed
@@ -160,6 +157,22 @@ jobs:
           workflow_id=$(jq -er '.workflow_id | tostring' "$run_json")
           workflow_path=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id" --jq '.path')
           test "$workflow_path" = .github/workflows/release-candidate.yml
+
+      - name: Verify candidate commit and unused release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          if [ "$CANDIDATE_REF" = refs/heads/main ]; then
+            sh "$RUNNER_TEMP/release-tooling/scripts/validate_release_tag.sh" "$RELEASE_TAG" "$CANDIDATE_SHA" --selected-candidate
+          else
+            sh "$RUNNER_TEMP/release-tooling/scripts/validate_release_tag.sh" "$RELEASE_TAG" "$CANDIDATE_SHA" --selected-candidate-branch "$CANDIDATE_REF"
+          fi
+          existing_tag=$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG")
+          [ -z "$existing_tag" ] || {
+            echo "release: tag already exists; refusing to replace a release" >&2
+            exit 1
+          }
 
       - uses: actions/download-artifact@v4
         with:
@@ -185,10 +198,10 @@ jobs:
             cd candidate-evidence
             sha256sum --check SHA256SUMS
           )
-          jq -e --arg repository "$GITHUB_REPOSITORY" --arg run "$CANDIDATE_RUN_ID" --arg sha "$CANDIDATE_SHA" --arg workflow "$CANDIDATE_WORKFLOW_SHA" '
+          jq -e --arg repository "$GITHUB_REPOSITORY" --arg run "$CANDIDATE_RUN_ID" --arg ref "$CANDIDATE_REF" --arg sha "$CANDIDATE_SHA" --arg workflow "$CANDIDATE_WORKFLOW_SHA" '
             .repository == $repository
             and .run_id == $run
-            and .candidate_ref == "refs/heads/main"
+            and .candidate_ref == $ref
             and .source_sha == $sha
             and .workflow_sha == $workflow
           ' candidate-evidence/release-candidate-manifest.json > /dev/null
@@ -201,7 +214,7 @@ jobs:
             test "$CANDIDATE_WORKFLOW_SHA" = "$CANDIDATE_SHA"
           fi
           printf 'CANDIDATE_CI_RUN_ID=%s\n' "$ci_run_id" >> "$GITHUB_ENV"
-          python3 "$RUNNER_TEMP/release-tooling/scripts/verify_release_candidate_manifest.py" verify --manifest candidate-evidence/release-candidate-manifest.json --evidence-root candidate-evidence --repository-root . --expected-repository "$GITHUB_REPOSITORY" --expected-ref refs/heads/main --expected-source-sha "$CANDIDATE_SHA" --expected-workflow-sha "$CANDIDATE_WORKFLOW_SHA"
+          python3 "$RUNNER_TEMP/release-tooling/scripts/verify_release_candidate_manifest.py" verify --manifest candidate-evidence/release-candidate-manifest.json --evidence-root candidate-evidence --repository-root . --expected-repository "$GITHUB_REPOSITORY" --expected-ref "$CANDIDATE_REF" --expected-source-sha "$CANDIDATE_SHA" --expected-workflow-sha "$CANDIDATE_WORKFLOW_SHA"
 
       # Antigravity has no version feed, so each release names the version
       # the candidate was tested with, from its harness freshness evidence.
@@ -241,6 +254,7 @@ jobs:
             --run-id "$CANDIDATE_RUN_ID" \
             --source-sha "$CANDIDATE_SHA" \
             --workflow-sha "$CANDIDATE_WORKFLOW_SHA" \
+            --expected-ref "$CANDIDATE_REF" \
             --release-tag "$RELEASE_TAG" \
             --version "$version" \
             --require-embedded-provenance
@@ -311,6 +325,34 @@ jobs:
               } + (if $harklight_agent == null then {} else {harklight_agent: $harklight_agent} end)
             ' > release-provenance.json
           )
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      # The Harklight compatibility statement lists only the cells that passed in the candidate run.
+      # It becomes the compatibility.json asset and a line in the release notes; with no passing cell
+      # (or a candidate that predates the check) it reads "None verified".
+      - name: Compute Harklight compatibility from the candidate run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tooling="$RUNNER_TEMP/compat-tooling"
+          results="$RUNNER_TEMP/compat-results"
+          mkdir -p "$tooling" "$results"
+          git archive "$GITHUB_WORKFLOW_SHA" compat/harklight | tar -x -C "$tooling"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.expired | not) | .name | select(startswith("harklight-compat-candidate-"))' |
+            while IFS= read -r name; do
+              gh run download "$CANDIDATE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$results/$name"
+            done
+          identity=${RELEASE_TAG#v}
+          line=$(node "$tooling/compat/harklight/declare.mjs" tightbeam "${identity%%+*}" "$results" "$RUNNER_TEMP/release/compatibility.json")
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-node@v6
         if: steps.channels.outputs.enabled == 'true'
@@ -442,10 +484,17 @@ jobs:
         run: |
           identity=${RELEASE_TAG#v}
           notes="release-tooling/docs/releases/${identity%%+*}.md"
+          line=
           if [[ -f "$notes" ]]; then
             line=$(sed -n '/^Direct upgrades\{0,1\}: /{p;q;}' "$notes")
-            echo "line=$line" >> "$GITHUB_OUTPUT"
           fi
+          compatibility=$(jq -er .statement release/compatibility.json)
+          {
+            echo "line<<RELEASE_NOTES_END"
+            if [[ -n "$line" ]]; then printf '%s\n\n' "$line"; fi
+            printf '%s\n' "$compatibility"
+            echo "RELEASE_NOTES_END"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Create the GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -464,6 +513,7 @@ jobs:
             release/release-candidate-manifest.json
             release/SHA256SUMS
             release/release-provenance.json
+            release/compatibility.json
 
       - name: Add the tested Antigravity version to the release notes
         env:
@@ -523,10 +573,17 @@ jobs:
           [[ "$tarball" == "tightbeam-$version.tgz" ]]
           identity=${tag#v}
           notes="docs/releases/${identity%%+*}.md"
+          UPGRADE_NOTES=
           if [[ -f "$notes" ]]; then
             UPGRADE_NOTES=$(sed -n '/^Direct upgrades\{0,1\}: /{p;q;}' "$notes")
-            export UPGRADE_NOTES
           fi
+          compatibility=$(jq -er .statement payload/release/compatibility.json)
+          if [[ -n "$UPGRADE_NOTES" ]]; then
+            UPGRADE_NOTES=$(printf '%s\n\n%s' "$UPGRADE_NOTES" "$compatibility")
+          else
+            UPGRADE_NOTES=$compatibility
+          fi
+          export UPGRADE_NOTES
           mkdir receipts
           env -u NODE_AUTH_TOKEN bash packaging/publish-release-assets.sh stage payload > receipts/github.json
           bash packaging/publish-npm-install-channel.sh stage "payload/$tarball" "$version" "$previous" > receipts/npm.json

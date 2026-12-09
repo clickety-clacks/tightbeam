@@ -385,6 +385,61 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     :ok = GenServer.stop(db)
   end
 
+  test "a release-candidate branch package upgrades an earlier marked build like a main candidate",
+       %{root: root, app: app, base: base} do
+    write_branch_provenance!(root)
+    {:ok, manifest} = LiveBaseGuard.generate_manifest(LiveBaseAdmission.payload_files!(app))
+    File.write!(Path.join(app, "build-manifest.json"), JSON.encode!(manifest))
+    seed_real_predecessor!(base, app)
+
+    {:ok, previous_db} =
+      DB.start_link(
+        path: Path.join(base, "state.db"),
+        name: nil,
+        guard_inputs: [],
+        payload_root: app
+      )
+
+    :ok = Schema.ensure_all(previous_db)
+    :ok = GenServer.stop(previous_db)
+
+    previous_marker = owner_marker(String.duplicate("b", 64))
+    marker_path = Path.join(base, "build-owner.json")
+    File.write!(marker_path, JSON.encode!(previous_marker))
+
+    assert LiveBaseRelease.automatic_transition_candidate?(app)
+    admission = LiveBaseAdmission.prepare!(base, payload_root: app)
+    assert admission.decision.target == manifest["buildIdentity"]
+
+    {:ok, db} =
+      DB.start_link(
+        path: Path.join(base, "state.db"),
+        name: nil,
+        guard_inputs: [],
+        payload_root: app
+      )
+
+    :ok = Schema.ensure_all(db)
+    assert JSON.decode!(File.read!(marker_path)) == owner_marker(manifest["buildIdentity"])
+    :ok = GenServer.stop(db)
+  end
+
+  test "branch candidate fields must name a release-candidate branch and a full base SHA", %{
+    root: root,
+    app: app
+  } do
+    for {ref, base_sha} <- [
+          {"refs/heads/main", String.duplicate("c", 40)},
+          {"refs/heads/release-candidate/0.1.9-aaaaaaaa", "short"}
+        ] do
+      write_branch_provenance!(root, ref, base_sha)
+
+      assert_raise LiveBaseRelease.Refusal, ~r/release provenance refused/, fn ->
+        LiveBaseRelease.automatic_transition_candidate?(app)
+      end
+    end
+  end
+
   test "a released package refuses a marked build with an unknown schema without rewriting it", %{
     root: root,
     app: app,
@@ -803,6 +858,26 @@ defmodule Tightbeam.LiveBaseReleaseTest do
       JSON.encode!(%{
         "commit" => String.duplicate("a", 40),
         "format" => "tightbeam-release-provenance/v1",
+        "repository" => "clickety-clacks/tightbeam",
+        "tag" => "v0.1.9+1337"
+      })
+    )
+  end
+
+  # The exact shape packaging/write-release-provenance.sh writes for a
+  # release-candidate/* branch candidate.
+  defp write_branch_provenance!(
+         root,
+         ref \\ "refs/heads/release-candidate/0.1.9-aaaaaaaa",
+         base_sha \\ String.duplicate("c", 40)
+       ) do
+    File.write!(
+      Path.join(root, "release-provenance.json"),
+      JSON.encode!(%{
+        "candidate_ref" => ref,
+        "commit" => String.duplicate("a", 40),
+        "format" => "tightbeam-release-provenance/v1",
+        "protected_base_sha" => base_sha,
         "repository" => "clickety-clacks/tightbeam",
         "tag" => "v0.1.9+1337"
       })

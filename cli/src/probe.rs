@@ -148,23 +148,43 @@ impl ProbeIo for SystemIo {
                     thread::sleep(Duration::from_millis(5));
                 }
                 Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
+                    report_cleanup_result(child.kill(), "kill subprocess");
+                    report_cleanup_result(child.wait(), "reap subprocess");
+                    report_reader_cleanup(stdout_reader.join(), "join stdout reader");
+                    report_reader_cleanup(stderr_reader.join(), "join stderr reader");
                     return Err(CommandFailure::Timeout);
                 }
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
+                    report_cleanup_result(child.kill(), "kill subprocess");
+                    report_cleanup_result(child.wait(), "reap subprocess");
+                    report_reader_cleanup(stdout_reader.join(), "join stdout reader");
+                    report_reader_cleanup(stderr_reader.join(), "join stderr reader");
                     return Err(CommandFailure::Failed(format!("waiting: {error}")));
                 }
             }
         }
     }
 }
+
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug)]
+enum KinfoProcFailure {
+    NoSizingRecord,
+    TruncatedRead,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl std::fmt::Display for KinfoProcFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoSizingRecord => "KERN_PROC_PID sizing query returned no kinfo_proc",
+            Self::TruncatedRead => "KERN_PROC_PID read returned truncated kinfo_proc",
+        })
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl std::error::Error for KinfoProcFailure {}
 
 #[cfg(target_os = "macos")]
 fn darwin_process_start_time(pid: u32) -> io::Result<ProcessStartTime> {
@@ -190,7 +210,7 @@ fn darwin_process_start_time(pid: u32) -> io::Result<ProcessStartTime> {
     if size < std::mem::size_of::<libc::timeval>() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "KERN_PROC_PID returned no kinfo_proc",
+            KinfoProcFailure::NoSizingRecord,
         ));
     }
 
@@ -214,7 +234,7 @@ fn darwin_process_start_time(pid: u32) -> io::Result<ProcessStartTime> {
     if written < std::mem::size_of::<libc::timeval>() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "KERN_PROC_PID returned truncated kinfo_proc",
+            KinfoProcFailure::TruncatedRead,
         ));
     }
 
@@ -475,28 +495,90 @@ fn is_not_found(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
 }
 
+fn report_cleanup_result<T>(result: io::Result<T>, operation: &str) {
+    if let Err(error) = result {
+        probe_warning(format_args!(
+            "Probe cleanup could not {operation} ({})",
+            describe_io_error(&error)
+        ));
+    }
+}
+
+fn report_reader_cleanup<T>(result: thread::Result<io::Result<T>>, operation: &str) {
+    match result {
+        Ok(result) => report_cleanup_result(result, operation),
+        Err(_panic_payload) => probe_warning(format_args!(
+            "Probe cleanup could not {operation} (panic): reader panicked"
+        )),
+    }
+}
+
+fn describe_io_error(error: &io::Error) -> String {
+    let kind = error.kind();
+    #[cfg(any(test, target_os = "macos"))]
+    if let Some(cause) = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<KinfoProcFailure>())
+    {
+        return format!("{kind:?}: {cause}");
+    }
+    let message = match error.raw_os_error() {
+        Some(errno) => io::Error::from_raw_os_error(errno),
+        None => io::Error::from(kind),
+    };
+    format!("{kind:?}: {message}")
+}
+
+fn probe_warning(message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    drop(writeln!(io::stderr().lock(), "{message}"));
+}
+
+fn observe_proc_read<T>(
+    result: io::Result<T>,
+    operation: &'static str,
+    failures: &mut BTreeMap<(&'static str, String), usize>,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) if is_not_found(&error) => None,
+        Err(error) => {
+            *failures
+                .entry((operation, describe_io_error(&error)))
+                .or_default() += 1;
+            None
+        }
+    }
+}
+
 fn collect_linux(
     io: &impl ProbeIo,
     own_pid: u32,
     catalog: Option<&crate::harnesses::HarnessCatalog>,
 ) -> Result<RawFacts, String> {
-    let pids = io
-        .proc_pids()
-        .map_err(|_| "probe: process enumeration failed".to_owned())?;
+    let pids = io.proc_pids().map_err(|error| {
+        probe_warning(format_args!(
+            "Process enumeration failed ({})",
+            describe_io_error(&error)
+        ));
+        "probe: process enumeration failed".to_owned()
+    })?;
     let pids_scanned = pids.len();
     let mut pids_env_unreadable = 0usize;
+    let mut stat_unparseable = 0usize;
+    let mut failures = BTreeMap::new();
     let mut processes = Vec::new();
     for pid in pids {
         if pid == own_pid {
             continue;
         }
-        let first = match io
-            .proc_read(pid, "stat")
-            .ok()
-            .and_then(|bytes| parse_stat(&bytes))
-        {
-            Some(value) => value,
-            None => continue,
+        let Some(bytes) = observe_proc_read(io.proc_read(pid, "stat"), "stat", &mut failures)
+        else {
+            continue;
+        };
+        let Some(first) = parse_stat(&bytes) else {
+            stat_unparseable += 1;
+            continue;
         };
         let (token, evidence) = match io.proc_read(pid, "environ") {
             Ok(bytes) => {
@@ -509,7 +591,10 @@ fn collect_linux(
                 (token, evidence)
             }
             Err(error) if is_not_found(&error) => continue,
-            Err(_) => {
+            Err(error) => {
+                *failures
+                    .entry(("environ", describe_io_error(&error)))
+                    .or_default() += 1;
                 pids_env_unreadable += 1;
                 (None, "env_unreadable")
             }
@@ -517,7 +602,12 @@ fn collect_linux(
         let cmdline = match io.proc_read(pid, "cmdline") {
             Ok(bytes) => Some(bytes),
             Err(error) if is_not_found(&error) => continue,
-            Err(_) => None,
+            Err(error) => {
+                *failures
+                    .entry(("cmdline", describe_io_error(&error)))
+                    .or_default() += 1;
+                None
+            }
         };
         let harnesses = cmdline
             .as_deref()
@@ -526,13 +616,19 @@ fn collect_linux(
         if token.is_none() && harnesses.is_empty() {
             continue;
         }
-        let executable = io.proc_read_link(pid, "exe").ok();
-        let cwd = io.proc_read_link(pid, "cwd").ok();
-        let stable = io
-            .proc_read(pid, "stat")
-            .ok()
-            .and_then(|bytes| parse_stat(&bytes))
-            .is_some_and(|(_, _, start)| start == first.2);
+        let executable = observe_proc_read(io.proc_read_link(pid, "exe"), "exe", &mut failures);
+        let cwd = observe_proc_read(io.proc_read_link(pid, "cwd"), "cwd", &mut failures);
+        let stable =
+            match observe_proc_read(io.proc_read(pid, "stat"), "stat recheck", &mut failures) {
+                Some(bytes) => match parse_stat(&bytes) {
+                    Some((_, _, start)) => start == first.2,
+                    None => {
+                        stat_unparseable += 1;
+                        false
+                    }
+                },
+                None => false,
+            };
         if !stable {
             continue;
         }
@@ -554,9 +650,23 @@ fn collect_linux(
         pids_scanned,
         pids_env_unreadable: Some(pids_env_unreadable),
         processes,
-        notes: Vec::new(),
+        notes: linux_notes(failures, stat_unparseable),
         collection_failure: None,
     })
+}
+
+fn linux_notes(
+    failures: BTreeMap<(&'static str, String), usize>,
+    stat_unparseable: usize,
+) -> Vec<String> {
+    let mut notes = failures
+        .into_iter()
+        .map(|((operation, reason), count)| {
+            format!("proc {operation} read failed ({reason}), count={count}")
+        })
+        .collect();
+    note_unparseable_rows(&mut notes, "proc stat", stat_unparseable);
+    notes
 }
 
 fn bounded_tokens(line: &[u8]) -> Vec<Vec<u8>> {
@@ -665,8 +775,9 @@ fn pid_list(processes: &[RawProcess]) -> OsString {
         .into()
 }
 
-fn parse_pass2(bytes: &[u8]) -> BTreeMap<u32, (u32, u32, Vec<u8>)> {
+fn parse_pass2(bytes: &[u8]) -> (BTreeMap<u32, (u32, u32, Vec<u8>)>, usize) {
     let mut result = BTreeMap::new();
+    let mut malformed = 0;
     for line in bytes.split(|byte| *byte == b'\n') {
         let mut cursor = 0usize;
         let mut fields = Vec::new();
@@ -690,30 +801,39 @@ fn parse_pass2(bytes: &[u8]) -> BTreeMap<u32, (u32, u32, Vec<u8>)> {
             cursor += 1;
         }
         let [pid, ppid, pgid] = fields.as_slice() else {
+            if !fields.is_empty() {
+                malformed += 1;
+            }
             continue;
         };
         let comm = &line[cursor..];
         let parse = |value: &[u8]| std::str::from_utf8(value).ok()?.parse::<u32>().ok();
         if let (Some(pid), Some(ppid), Some(pgid)) = (parse(pid), parse(ppid), parse(pgid)) {
             result.insert(pid, (ppid, pgid, comm.to_vec()));
+        } else {
+            malformed += 1;
         }
     }
-    result
+    (result, malformed)
 }
 
-fn parse_lsof(bytes: &[u8]) -> BTreeMap<u32, Vec<u8>> {
+fn parse_lsof(bytes: &[u8]) -> (BTreeMap<u32, Vec<u8>>, usize) {
     let mut result = BTreeMap::new();
+    let mut malformed = 0;
     let mut pid = None;
     for line in bytes.split(|byte| *byte == b'\n') {
         if let Some(value) = line.strip_prefix(b"p") {
             pid = std::str::from_utf8(value)
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok());
+            if pid.is_none() {
+                malformed += 1;
+            }
         } else if let (Some(pid), Some(path)) = (pid, line.strip_prefix(b"n")) {
             result.insert(pid, path.to_vec());
         }
     }
-    result
+    (result, malformed)
 }
 
 fn parse_etime(value: &[u8]) -> Option<u64> {
@@ -746,8 +866,9 @@ fn parse_etime(value: &[u8]) -> Option<u64> {
         .checked_add(seconds)
 }
 
-fn parse_etime_output(bytes: &[u8]) -> BTreeMap<u32, u64> {
+fn parse_etime_output(bytes: &[u8]) -> (BTreeMap<u32, u64>, usize) {
     let mut result = BTreeMap::new();
+    let mut malformed = 0;
     for line in bytes.split(|byte| *byte == b'\n') {
         let mut fields = line
             .split(|byte| byte.is_ascii_whitespace())
@@ -761,9 +882,11 @@ fn parse_etime_output(bytes: &[u8]) -> BTreeMap<u32, u64> {
             )
         {
             result.insert(pid, elapsed);
+        } else if !line.iter().all(u8::is_ascii_whitespace) {
+            malformed += 1;
         }
     }
-    result
+    (result, malformed)
 }
 
 fn note_failure(notes: &mut Vec<String>, command: &str, failure: CommandFailure) {
@@ -784,8 +907,11 @@ fn note_unparseable_rows(notes: &mut Vec<String>, command: &str, count: usize) {
     }
 }
 
-fn note_identity_failure(notes: &mut Vec<String>, pid: u32) {
-    notes.push(format!("sysctl identity failed for pid {pid}"));
+fn note_identity_failure(notes: &mut Vec<String>, pid: u32, error: &io::Error) {
+    notes.push(format!(
+        "sysctl identity failed for pid {pid} ({})",
+        describe_io_error(error)
+    ));
 }
 
 fn darwin_enumeration_error(failure: &CommandFailure) -> String {
@@ -826,7 +952,7 @@ fn collect_darwin(
     for process in &mut processes {
         match io.process_start_time(process.pid) {
             Ok(start_time) => process.start_time = Some(start_time),
-            Err(_) => note_identity_failure(&mut notes, process.pid),
+            Err(error) => note_identity_failure(&mut notes, process.pid, &error),
         }
     }
     if !processes.is_empty() {
@@ -842,7 +968,8 @@ fn collect_darwin(
             Duration::from_millis(1000),
         ) {
             Ok(bytes) => {
-                let details = parse_pass2(&bytes);
+                let (details, malformed) = parse_pass2(&bytes);
+                note_unparseable_rows(&mut notes, "ps process details", malformed);
                 processes.retain_mut(|process| {
                     if let Some((ppid, pgid, executable)) = details.get(&process.pid) {
                         process.ppid = Some(*ppid);
@@ -870,7 +997,8 @@ fn collect_darwin(
             Duration::from_millis(1000),
         ) {
             Ok(bytes) => {
-                let cwd = parse_lsof(&bytes);
+                let (cwd, malformed) = parse_lsof(&bytes);
+                note_unparseable_rows(&mut notes, "lsof cwd", malformed);
                 for process in &mut processes {
                     process.cwd = cwd.get(&process.pid).cloned();
                 }
@@ -907,7 +1035,8 @@ fn add_elapsed(io: &impl ProbeIo, raw: &mut RawFacts) {
         Duration::from_millis(1000),
     ) {
         Ok(bytes) => {
-            let elapsed = parse_etime_output(&bytes);
+            let (elapsed, malformed) = parse_etime_output(&bytes);
+            note_unparseable_rows(&mut raw.notes, "ps etime", malformed);
             for process in &mut raw.processes {
                 process.elapsed_s = elapsed.get(&process.pid).copied();
             }
@@ -920,8 +1049,8 @@ fn add_elapsed(io: &impl ProbeIo, raw: &mut RawFacts) {
                 Ok(start_time) => process
                     .start_time
                     .is_none_or(|initial| initial == start_time),
-                Err(_) => {
-                    note_identity_failure(&mut raw.notes, process.pid);
+                Err(error) => {
+                    note_identity_failure(&mut raw.notes, process.pid, &error);
                     true
                 }
             });
@@ -938,11 +1067,22 @@ fn hostname(io: &impl ProbeIo, notes: &mut Vec<String>) -> String {
     }
 }
 
-fn status_for(io: &impl ProbeIo, path: &Path) -> &'static str {
+fn status_for(
+    io: &impl ProbeIo,
+    path: &Path,
+    label: &str,
+    notes: &mut Vec<String>,
+) -> &'static str {
     match io.path_metadata(path) {
         Ok(_) => "present",
         Err(error) if error.kind() == io::ErrorKind::NotFound => "absent",
-        Err(_) => "unreadable",
+        Err(error) => {
+            notes.push(format!(
+                "{label} metadata failed ({})",
+                describe_io_error(&error)
+            ));
+            "unreadable"
+        }
     }
 }
 
@@ -963,7 +1103,7 @@ fn entries_with(status: &'static str) -> Entries {
 
 fn inspect_base_dir(io: &impl ProbeIo, path: &Path, notes: &mut Vec<String>) -> BaseDir {
     let path_string = path.as_os_str().to_string_lossy().into_owned();
-    let metadata_status = status_for(io, path);
+    let metadata_status = status_for(io, path, "base directory", notes);
     if metadata_status != "present" {
         return BaseDir {
             path: path_string,
@@ -974,8 +1114,11 @@ fn inspect_base_dir(io: &impl ProbeIo, path: &Path, notes: &mut Vec<String>) -> 
     }
     let names = match io.directory_names(path) {
         Ok(names) => names,
-        Err(_) => {
-            notes.push("base directory read_dir failed".to_owned());
+        Err(error) => {
+            notes.push(format!(
+                "base directory read_dir failed ({})",
+                describe_io_error(&error)
+            ));
             return BaseDir {
                 path: path_string,
                 status: "unreadable",
@@ -984,7 +1127,7 @@ fn inspect_base_dir(io: &impl ProbeIo, path: &Path, notes: &mut Vec<String>) -> 
             };
         }
     };
-    let value = |name: &str| status_for(io, &path.join(name));
+    let mut value = |name: &str| status_for(io, &path.join(name), name, notes);
     let entries = Entries {
         adapters: value(CANONICAL_ENTRIES[0]),
         assets: value(CANONICAL_ENTRIES[1]),
@@ -1049,12 +1192,32 @@ fn inspect_anthropic_login(base_dir: &Path, machine: Option<&str>) -> Credential
     let metadata = match bytes {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(metadata)) => metadata,
-            _ => return credential_health("unverifiable"),
+            Ok(_) => {
+                probe_warning(format_args!(
+                    "credential metadata invalid (shape): expected a JSON object"
+                ));
+                return credential_health("unverifiable");
+            }
+            Err(error) => {
+                probe_warning(format_args!(
+                    "credential metadata decode failed ({:?}): invalid JSON at line {}, column {}",
+                    error.classify(),
+                    error.line(),
+                    error.column()
+                ));
+                return credential_health("unverifiable");
+            }
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return credential_health("not_banked");
         }
-        Err(_) => return credential_health("unverifiable"),
+        Err(error) => {
+            probe_warning(format_args!(
+                "credential metadata read failed ({})",
+                describe_io_error(&error)
+            ));
+            return credential_health("unverifiable");
+        }
     };
 
     if metadata.get("onboarded") != Some(&Value::Bool(true)) {
@@ -1505,7 +1668,12 @@ pub fn run(
     let explicit_base_dir = base_dir.is_some();
     let wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+        .unwrap_or_else(|error| {
+            probe_warning(format_args!(
+                "Probe clock read failed (SystemTimeError): {error}"
+            ));
+            Duration::ZERO
+        });
     let probed_at_ms = u64::try_from(wall.as_millis()).unwrap_or(u64::MAX);
     let monotonic = Instant::now();
     let io = SystemIo;
@@ -1536,10 +1704,16 @@ pub fn run(
     add_elapsed(&io, &mut raw);
     let hostname = hostname(&io, &mut raw.notes);
     let base_dir = inspect_base_dir(&io, &resolved_base_dir, &mut raw.notes);
-    let machine = std::env::var("TIGHTBEAM_MACHINE")
-        .ok()
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| hostname.clone());
+    let machine = match std::env::var("TIGHTBEAM_MACHINE") {
+        Ok(name) if !name.is_empty() => name,
+        Ok(_) | Err(std::env::VarError::NotPresent) => hostname.clone(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            probe_warning(format_args!(
+                "doctor: TIGHTBEAM_MACHINE is not valid Unicode; using the hostname"
+            ));
+            hostname.clone()
+        }
+    };
     let mut report = assemble(raw, probed_at_ms, 0, hostname, base_dir);
     report.credential_health = inspect_credential_health(&resolved_base_dir, Some(&machine));
     report.collection_ms = u64::try_from(monotonic.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2293,8 +2467,7 @@ mod tests {
         read_sequences:
             std::cell::RefCell<BTreeMap<(u32, String), Vec<Result<Vec<u8>, io::ErrorKind>>>>,
         links: BTreeMap<(u32, String), Result<Vec<u8>, io::ErrorKind>>,
-        start_time_sequences:
-            std::cell::RefCell<BTreeMap<u32, Vec<Result<ProcessStartTime, io::ErrorKind>>>>,
+        start_time_sequences: std::cell::RefCell<BTreeMap<u32, Vec<io::Result<ProcessStartTime>>>>,
         commands: std::cell::RefCell<Vec<Result<Vec<u8>, CommandFailure>>>,
         programs: std::cell::RefCell<Vec<String>>,
         metadata_error: Option<io::ErrorKind>,
@@ -2340,7 +2513,6 @@ mod tests {
                 .get_mut(&pid)
                 .and_then(|sequence| (!sequence.is_empty()).then(|| sequence.remove(0)))
                 .unwrap_or(Ok(process_start_time(1)))
-                .map_err(io::Error::from)
         }
         fn command(
             &self,
@@ -2447,10 +2619,11 @@ mod tests {
 
     #[test]
     fn parsers_handle_spaces_lsof_and_etime() {
-        let pass2 = parse_pass2(b" 7 1 7 /path with spaces\n");
+        let (pass2, malformed) = parse_pass2(b" 7 1 7 /path with spaces\nbad 1 7 opaque\n");
+        assert_eq!(malformed, 1);
         assert_eq!(pass2.get(&7).unwrap().2, b"/path with spaces");
         assert_eq!(
-            parse_lsof(b"p7\nn/tmp/a b\n").get(&7),
+            parse_lsof(b"p7\nn/tmp/a b\n").0.get(&7),
             Some(&b"/tmp/a b".to_vec())
         );
         for (input, expected) in [
@@ -2527,6 +2700,10 @@ mod tests {
         assert_eq!(raw.processes.len(), 1);
         assert_eq!(raw.processes[0].pid, 22);
         assert_eq!(raw.processes[0].evidence, "environ_exact");
+        assert_eq!(raw.notes.len(), 1);
+        assert!(raw.notes[0].starts_with("proc cmdline read failed (PermissionDenied:"));
+        assert!(raw.notes[0].ends_with("count=1"));
+        assert!(!raw.notes[0].contains("tb1-YUBi"));
     }
 
     #[test]
@@ -2675,7 +2852,7 @@ mod tests {
                 7,
                 vec![
                     Ok(process_start_time(1)),
-                    Err(io::ErrorKind::PermissionDenied),
+                    Err(io::ErrorKind::PermissionDenied.into()),
                 ],
             )])),
             ..FakeIo::default()
@@ -2685,7 +2862,8 @@ mod tests {
         add_elapsed(&io, &mut raw);
         assert_eq!(raw.processes.len(), 1);
         assert_eq!(raw.processes[0].pid, 7);
-        assert_eq!(raw.notes, vec!["sysctl identity failed for pid 7"]);
+        assert_eq!(raw.notes.len(), 1);
+        assert!(raw.notes[0].starts_with("sysctl identity failed for pid 7 (PermissionDenied:"));
         let report = assemble(
             raw,
             1,
@@ -2703,25 +2881,49 @@ mod tests {
 
     #[test]
     fn darwin_retains_candidate_and_notes_initial_sysctl_failure() {
-        let io = FakeIo {
-            commands: std::cell::RefCell::new(vec![
-                Ok(b"7 node codex-acp\n".to_vec()),
-                Ok(b"7 1 7 /usr/local/bin/node\n".to_vec()),
-                Ok(b"p7\nfcwd\nn/tmp/work\n".to_vec()),
-                Ok(b"7 00:03\n".to_vec()),
-            ]),
-            start_time_sequences: std::cell::RefCell::new(BTreeMap::from([(
-                7,
-                vec![Err(io::ErrorKind::PermissionDenied)],
-            )])),
-            ..FakeIo::default()
-        };
-        let mut raw =
-            collect_darwin(&io, 999, Some(&crate::harnesses::catalog().unwrap())).unwrap();
-        add_elapsed(&io, &mut raw);
-        assert_eq!(raw.processes.len(), 1);
-        assert_eq!(raw.processes[0].pid, 7);
-        assert_eq!(raw.notes, vec!["sysctl identity failed for pid 7"]);
+        for (failure, message) in [
+            (
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    KinfoProcFailure::NoSizingRecord,
+                ),
+                "sizing query returned no kinfo_proc",
+            ),
+            (
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    KinfoProcFailure::TruncatedRead,
+                ),
+                "read returned truncated kinfo_proc",
+            ),
+            (
+                io::Error::new(io::ErrorKind::UnexpectedEof, "private-identity-marker"),
+                "unexpected end of file",
+            ),
+        ] {
+            let io = FakeIo {
+                commands: std::cell::RefCell::new(vec![
+                    Ok(b"7 node codex-acp\n".to_vec()),
+                    Ok(b"7 1 7 /usr/local/bin/node\n".to_vec()),
+                    Ok(b"p7\nfcwd\nn/tmp/work\n".to_vec()),
+                    Ok(b"7 00:03\n".to_vec()),
+                ]),
+                start_time_sequences: std::cell::RefCell::new(BTreeMap::from([(
+                    7,
+                    vec![Err(failure)],
+                )])),
+                ..FakeIo::default()
+            };
+            let mut raw =
+                collect_darwin(&io, 999, Some(&crate::harnesses::catalog().unwrap())).unwrap();
+            add_elapsed(&io, &mut raw);
+            assert_eq!(raw.processes.len(), 1);
+            assert_eq!(raw.processes[0].pid, 7);
+            assert_eq!(raw.notes.len(), 1);
+            assert!(raw.notes[0].starts_with("sysctl identity failed for pid 7 (UnexpectedEof:"));
+            assert!(raw.notes[0].contains(message), "{:?}", raw.notes);
+            assert!(!raw.notes[0].contains("private-identity-marker"));
+        }
     }
 
     #[test]
@@ -2876,7 +3078,8 @@ mod tests {
         assert_eq!(base.status, "unreadable");
         assert_eq!(base.adapter_stderr_log_count, None);
         assert_eq!(base.entries.adapters, "unreadable");
-        assert_eq!(notes, vec!["base directory read_dir failed"]);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("base directory read_dir failed (PermissionDenied:"));
     }
 
     #[test]

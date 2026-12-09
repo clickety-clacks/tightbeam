@@ -335,15 +335,17 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert File.read!(Path.join(stage_root, package_name)) == File.read!(fixture.package)
   end
 
-  test "publication still refuses exact branch proofs", evidence do
+  test "publication binds an exact branch proof to the candidate run's own ref", evidence do
     fixture = proof_fixture!(evidence)
     fixture = Map.put(fixture, :workflow_sha, fixture.f2)
     assert {"", 0} = create_manifest(fixture)
     assert {"", 0} = verify_manifest(fixture)
 
     publish = File.read!(@publish_workflow)
-    assert publish =~ ~s(.candidate_ref == "refs/heads/main")
-    assert publish =~ "--expected-ref refs/heads/main"
+    refute publish =~ ~s(.candidate_ref == "refs/heads/main")
+    refute publish =~ "--expected-ref refs/heads/main"
+    assert publish =~ ".candidate_ref == $ref"
+    assert publish =~ ~s(--expected-ref "$CANDIDATE_REF")
 
     {output, status} = verify_manifest(%{fixture | expected_ref: "refs/heads/main"})
     assert status != 0
