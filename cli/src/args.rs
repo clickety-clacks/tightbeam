@@ -1163,8 +1163,9 @@ COMMANDS:
   harklight-agent <args>...
       Run the Harklight Agent bundled with this Tightbeam, for example to connect
       an account. A source build runs the harklight-agent on PATH.
-      Without HARKLIGHT_IDENTITY_DIR it uses the identity and state directories
-      under <base-dir>/harklight, as the gateway does.
+      Without HARKLIGHT_IDENTITY_DIR or --identity-dir it uses the identity and state
+      directories under <base-dir>/harklight, as the gateway does; HARKLIGHT_AGENT_STATE_DIR
+      still sets the state directory. Run `tightbeam harklight-agent --help` for its commands.
   harklight-revise --message <id> --base-revision <n> --title <text>
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
       For a message with no Tightbeam send record, --session <handle> names
@@ -3572,7 +3573,7 @@ fn parse_flags(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
             }
             let progress = flags
                 .get("progress")
