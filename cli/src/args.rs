@@ -12220,3 +12220,5 @@ mod tests {
         }
     }
 }
+
+// docs-rail test
