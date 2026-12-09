@@ -119,6 +119,7 @@ policy Tightbeam.Capacity.ReadPolicy
 policy Tightbeam.Capacity.Summary
 policy Tightbeam.Containment
 policy Tightbeam.CriticalLeases
+policy Tightbeam.DecisionRelayAllowlist
 policy Tightbeam.DeployReadiness
 policy Tightbeam.DiagnosticExpiry
 policy Tightbeam.Diagnostics
