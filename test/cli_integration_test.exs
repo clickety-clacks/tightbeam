@@ -3878,7 +3878,7 @@ defmodule Tightbeam.CliIntegrationTest do
                    "carla",
                    key,
                    "Retain the hold?",
-                   ["Keep", "Release"],
+                   ["Wait", "Capacity is restored, retry now"],
                    100
                  )
                end)
@@ -3927,16 +3927,16 @@ defmodule Tightbeam.CliIntegrationTest do
     id = hold.("relay")
 
     # Empty by default: the bundled program is refused until the relay is enabled.
-    refused!.(relay_rule.(id, "decision-request-relay", "Release"), "not_owner")
+    refused!.(relay_rule.(id, "decision-request-relay", "Wait"), "not_owner")
     assert %{"status" => "open"} = read.(id)
 
     Application.put_env(:tightbeam, :decision_request_relay_enabled, true)
 
     # Enabling the bundled relay allows only the bundled program.
-    refused!.(relay_rule.(id, "other-relay", "Release"), "not_owner")
+    refused!.(relay_rule.(id, "other-relay", "Wait"), "not_owner")
 
     # Only an exact choice label is recorded; typed text is not interpreted.
-    for choice <- ["release", " Release", "Release please"] do
+    for choice <- ["wait", " Wait", "Wait please"] do
       refused!.(relay_rule.(id, "decision-request-relay", choice), "invalid_decision")
     end
 
@@ -3945,7 +3945,7 @@ defmodule Tightbeam.CliIntegrationTest do
         "operator-rule",
         id,
         "--response",
-        "Release",
+        "Wait",
         "--as-process",
         "decision-request-relay",
         "--harklight-message",
@@ -3976,16 +3976,16 @@ defmodule Tightbeam.CliIntegrationTest do
     refused!.(relay_rule.(ordinary.id, "decision-request-relay", "ship"), "invalid")
     assert %{"status" => "open"} = read.(ordinary.id)
 
-    assert {_output, 0} = relay_rule.(id, "decision-request-relay", "Release")
+    assert {_output, 0} = relay_rule.(id, "decision-request-relay", "Wait")
 
     expected_rationale =
       "Passed on by the program decision-request-relay, with no agent, from a Harklight answer. " <>
-        "Harklight recorded the exact choice \"Release\" from the owner, on message item_relay_1 " <>
+        "Harklight recorded the exact choice \"Wait\" from the owner, on message item_relay_1 " <>
         "revision 3, at 2026-12-09T04:00:00Z. The relay did not interpret typed text."
 
     assert %{
              "status" => "ruled",
-             "decision" => "Release",
+             "decision" => "Wait",
              "rationale" => ^expected_rationale,
              "rulingAttribution" => %{
                "onBehalfOf" => "user:carla",
@@ -3998,13 +3998,13 @@ defmodule Tightbeam.CliIntegrationTest do
 
     # Any other program needs explicit allowlisting.
     other = hold.("explicit")
-    refused!.(relay_rule.(other, "other-relay", "Keep"), "not_owner")
+    refused!.(relay_rule.(other, "other-relay", "Wait"), "not_owner")
     Application.put_env(:tightbeam, :decision_relay_processes, "other-relay")
-    assert {_output, 0} = relay_rule.(other, "other-relay", "Keep")
+    assert {_output, 0} = relay_rule.(other, "other-relay", "Wait")
 
     assert %{
              "status" => "ruled",
-             "decision" => "Keep",
+             "decision" => "Wait",
              "rulingAttribution" => %{
                "performer" => %{"principal" => %{"value" => "process:other-relay"}}
              }
