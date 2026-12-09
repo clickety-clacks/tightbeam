@@ -62,6 +62,14 @@ defmodule Tightbeam.CronWake do
   end
 
   @doc false
+  def store_job_in_txn(%Txn{} = txn, wake_id, schedule, due_at) do
+    # Keep registration coupled to the optional legacy cron installation while
+    # recurring listing still joins cron_wake_schedules when active roots exist.
+    Txn.q(txn, "SELECT 1 FROM cron_wake_schedules LIMIT 0")
+    NoticeTransition.apply_in_txn(txn, :create_cron_job, [wake_id, schedule, due_at])
+  end
+
+  @doc false
   def with_schedule_in_txn(%{consumer: "cron"} = wake, %Txn{} = txn) do
     case schedule_in_txn(txn, wake.wake_id) do
       {schedule, _advance} -> Map.put(wake, :cron, schedule)

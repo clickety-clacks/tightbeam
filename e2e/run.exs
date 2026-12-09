@@ -165,6 +165,15 @@ defmodule Tightbeam.E2E.Runner do
               reason: reason,
               no_credential: false
             }
+
+          {:error, reason} ->
+            %{
+              harness: h.name,
+              source: source,
+              status: :error,
+              reason: reason,
+              no_credential: false
+            }
         end
       end
 
@@ -235,6 +244,9 @@ defmodule Tightbeam.E2E.Runner do
   defp leg_ready("scripted", _h, {:ok, _}, _run_root), do: :ok
   defp leg_ready("scripted", _h, {:not_run, reason}, _run_root), do: {:not_run, reason}
 
+  defp leg_ready("scripted", _h, {:error, reason}, _run_root),
+    do: {:error, "the scripted model source failed to prepare: #{reason_text(reason)}"}
+
   # A real leg without a working test credential is the one kind of leg that
   # may be skipped without stopping a full run from passing.
   defp leg_ready("real", h, _scripted, run_root) do
@@ -243,6 +255,9 @@ defmodule Tightbeam.E2E.Runner do
       {:not_run, reason} -> {:not_run, reason, :no_credential}
     end
   end
+
+  defp reason_text(reason) when is_binary(reason), do: reason
+  defp reason_text(reason), do: inspect(reason)
 
   defp scripted_descriptor({:ok, run}), do: run
   defp scripted_descriptor(_), do: nil

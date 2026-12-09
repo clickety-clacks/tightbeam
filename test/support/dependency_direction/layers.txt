@@ -227,6 +227,7 @@ edges Tightbeam.HarklightFeedCustody
 edges Tightbeam.HarklightFocus
 edges Tightbeam.HarklightFollows
 edges Tightbeam.HarklightHoldReason
+edges Tightbeam.HarklightHub
 edges Tightbeam.HarklightItemIds
 edges Tightbeam.HarklightLifecycle
 edges Tightbeam.HarklightListenerOutage

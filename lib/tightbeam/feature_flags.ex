@@ -49,6 +49,8 @@ defmodule Tightbeam.FeatureFlags do
      :schema, :boolean},
     {"harklight_postclose_chat_clause", :harklight_postclose_chat_clause,
      "TIGHTBEAM_HARKLIGHT_POSTCLOSE_CHAT_CLAUSE", false, :none, :boolean},
+    {"harklight_shared_feed", :harklight_shared_feed, "TIGHTBEAM_HARKLIGHT_SHARED_FEED", false,
+     :schema, :boolean},
     {"provider_accounts_enabled", :provider_accounts_enabled,
      "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", false, :schema, :numeric_boolean},
     {"TIGHTBEAM_TEST_PROVIDER_BASE_URLS", :test_provider_base_urls,

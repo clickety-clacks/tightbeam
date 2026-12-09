@@ -791,6 +791,56 @@ defmodule Tightbeam.HarklightSend do
     |> put_message_type(if(command == "progress", do: "progress"))
   end
 
+  # Asks the person's Harklight app to open an item, or its chat, on the
+  # connection the item was sent on. An ID with no send record goes to the
+  # default connection as given. Nothing is saved; Harklight decides the rest.
+  def show(db, call, opts \\ []) do
+    message = call.params[:message_id]
+    op_id = Id.uuid4()
+
+    with :ok <- origin!(db, call),
+         record = HarklightLifecycle.lookup(db, message),
+         {:ok, runner} <- runner(HarklightAccounts.put(opts, record && record.account)),
+         {:ok, item_id} <- show_item_id(db, runner, record, message),
+         args = HarklightAgent.show_args(item_id, call.params[:chat] == true),
+         {:ok, frame} <-
+           invoke(runner, HarklightAgent.operation_args(args, op_id), "committed", op_id,
+             change: true
+           ) do
+      %{
+        command: "show",
+        outcome: "committed",
+        message_id: message,
+        op_id: op_id,
+        result: frame["response"]
+      }
+    else
+      {:internal_error, operation, request_id} ->
+        failure(
+          "show",
+          "internal_error",
+          HarklightFailures.log_error(operation, request_id),
+          "outcome_unknown",
+          %{message_id: message}
+        )
+
+      {:error, code, reason, outcome} ->
+        failure("show", code, reason, outcome, %{message_id: message, op_id: op_id})
+
+      {:error, {:refused, code}} ->
+        failure("show", code, early_reason(code), "refused", %{message_id: message})
+
+      {:error, {:unmapped_item_id, id}} ->
+        unmapped_item("show", id)
+
+      {:error, code} ->
+        failure("show", code, early_reason(code), "failed", %{message_id: message})
+    end
+  end
+
+  defp show_item_id(_db, _runner, nil, message), do: {:ok, message}
+  defp show_item_id(db, runner, record, _message), do: change_item_id(db, runner, record)
+
   defp change_request_locked(db, call, command, opts) do
     message = call.params[:message_id]
 

@@ -15,11 +15,14 @@ defmodule Tightbeam.E2E.ModelSource do
   The scripted component lives in `e2e/sandbox/` and `e2e/fake_model/` and
   provides `Tightbeam.E2E.Scripted` with:
 
-  - `prepare(opts) :: {:ok, run} | {:not_run, reason}` — once per run;
+  - `prepare(opts) :: {:ok, run} | {:not_run, reason} | {:error, reason}` —
+    once per run. `{:not_run, reason}` means this platform cannot host
+    scripted legs; `{:error, reason}` is a failure to prepare, and fails the
+    run;
   - `start(run, opts) :: {:ok, handle, %{env: [{k, v}], wrap: [argv], logs: [path]}} | {:error, reason}`
     — per scripted sandbox, before the gateway boots;
-  - `stop(handle)` and `assert_no_egress(handle) :: :ok | {:error, hosts}`;
-  - optionally `real_leg_env(run, opts) :: {:ok, [{k, v}]}` and
+  - `stop(handle)`;
+  - optionally `real_leg_env(run, %{dir, harness, test}) :: {:ok, [{k, v}]}` and
     `drift(run) :: map` for real legs.
 
   Until that module is part of the checkout, scripted legs are `not_run`.
@@ -30,7 +33,11 @@ defmodule Tightbeam.E2E.ModelSource do
   @doc "Prepares the scripted source for the run, or explains why it cannot run."
   def prepare(opts) do
     if Code.ensure_loaded?(@component) do
-      @component.prepare(opts)
+      try do
+        @component.prepare(opts)
+      rescue
+        error -> {:error, Exception.message(error)}
+      end
     else
       {:not_run,
        "the scripted model server (e2e/sandbox, e2e/fake_model) is not part of this checkout yet"}
@@ -43,10 +50,6 @@ defmodule Tightbeam.E2E.ModelSource do
   @doc "Stops one sandbox's scripted source."
   def stop(nil), do: :ok
   def stop(handle), do: @component.stop(handle)
-
-  @doc "`:ok` when the sandbox attempted no outside connection."
-  def assert_no_egress(nil), do: :ok
-  def assert_no_egress(handle), do: @component.assert_no_egress(handle)
 
   @doc "Extra environment for a real leg (the recording proxy), when provided."
   def real_leg_env(nil, _opts), do: []

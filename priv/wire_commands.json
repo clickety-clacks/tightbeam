@@ -53,6 +53,17 @@
       "strict": true,
       "params": {}
     },
+    "harklight-show": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "messageId": {"type": "string", "flag": "message", "required": true},
+        "chat": {"type": "boolean", "flag": "chat"}
+      }
+    },
     "harklight-retry": {
       "surface": "cli",
       "callers": ["session", "organization"],

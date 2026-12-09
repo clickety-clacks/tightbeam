@@ -137,6 +137,17 @@ wakes for that item. A new send with `--supersedes "$HARKLIGHT_ITEM"` replaces
 it only as confirmed by the returned effect for each target. An entry captured
 before the change can still be delivered.
 
+To put a message you sent in front of the person, open it on their Harklight
+app, or add `--chat` to open its chat:
+
+```sh
+tightbeam harklight-show --message "$HARKLIGHT_ITEM" --chat
+```
+
+The result names the device. `sent` means it went to the app's open
+connection and `held` means it is waiting for the app; neither confirms that
+the person saw it.
+
 Use a Progress message to report ongoing work. Add `--reply` when you want
 Chat and Harklight supports the session's reply route. Omit it when you
 only need to report Progress.

@@ -133,6 +133,9 @@ defmodule Tightbeam.HarklightAgent do
     if rerouted?, do: args ++ ["--rerouted"], else: args
   end
 
+  def show_args(item, chat?),
+    do: ["show", "--item-id", item] ++ if(chat?, do: ["--chat"], else: [])
+
   def reply_args(item, entry, body),
     do: ["reply", "--item-id", item, "--in-reply-to", entry, "--body", body]
 
