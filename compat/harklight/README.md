@@ -59,3 +59,7 @@ The compatibility cells never run these.
   The scenario starts the Server with a three-minute Chat window
   (`ATTENTION_SERVER_CHAT_WINDOW_MS`). A Server older than 0.2.47 has neither the setting nor the
   close time: it keeps its ten-minute window and the two close checks fail.
+- `agent-stderr` (a few minutes): the Agent under test runs behind a wrapper that writes, on stderr
+  before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
+  A request sent through Tightbeam and a revision of it must still commit and reach the Server:
+  Tightbeam decodes an Agent command's stdout alone.
