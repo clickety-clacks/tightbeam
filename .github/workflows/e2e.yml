@@ -73,6 +73,16 @@ jobs:
           if [ -f "$RUNNER_TEMP/e2e-out/summary.md" ]; then
             cat "$RUNNER_TEMP/e2e-out/summary.md" >> "$GITHUB_STEP_SUMMARY"
           fi
+      # Kept logs carry harness names with colons, which upload-artifact
+      # refuses; the evidence travels as one archive instead.
+      - name: Pack the evidence
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/e2e-out"
+          if [ -d "$out/evidence" ]; then
+            tar -czf "$out/evidence.tar.gz" -C "$out" evidence
+            rm -rf "$out/evidence"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
