@@ -120,12 +120,6 @@ lib/tightbeam/harklight_wakes.ex refusal_detail_lines/1 error tuple {:error, _} 
 lib/tightbeam/harklight_wakes.ex restore_listener_eligibility/3 error tuple {:error, _} #1	Listener_eligibility reports its receiver lookup failure before restoration returns its fixed refusal.
 lib/tightbeam/harness/claude/reset_deadline.ex reset_at/2 error tuple {:error, _} #1	Invalid advisory provider time yields no invented deadline. The original typed rate limit is preserved separately.
 lib/tightbeam/harness/recovery_probe.ex close_port/1 rescue [_] #1	The owned probe port may already have closed before timeout cleanup. The caller still receives the timeout and collected output.
-lib/tightbeam/harness_process.ex command_descendants/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_process.ex kill_command_pid/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_process.ex reconcile_row/5 error tuple {:error, _} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_process.ex reconcile_row/5 error tuple {:error, _} #2	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_process.ex recover_boot_identity_and_reconcile/3 error tuple {:error, _identity_reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_process.ex terminate_command_port/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harness_switch_context.ex valid_price_url?/1 rescue [_error] #1	The predicate rejects malformed price URLs without exposing evidence or address text.
 lib/tightbeam/holder_prod/turn_finish_metrics.ex record/3 rescue [ArgumentError] #1	The advisory ETS table can disappear after the lookup during scheduler shutdown.
 lib/tightbeam/holder_prod/turn_finish_metrics.ex samples/4 rescue [ArgumentError] #1	The advisory ETS table can disappear while reading samples during scheduler shutdown.

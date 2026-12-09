@@ -1239,13 +1239,31 @@ defmodule Tightbeam.HarnessProcess do
           reason
         )
 
-      {:error, _identity_reason} ->
+      {:error, identity_reason} ->
+        # An identity file not yet written is the ordinary boot shape.
+        unless identity_not_yet_written?(identity_reason) do
+          log_cause("boot identity first read", :error, identity_reason)
+        end
+
         case recover_identity_until(db, row, deadline(identity_wait_ms())) do
           {:ok, recovered} -> reconcile_boot_row(db, recovered, reason)
           {:error, reason} -> unidentified(db, row, reason)
         end
     end
   end
+
+  # The same absence test HarnessProcess.Recovery uses: locally enoent, and
+  # over ssh a status-1 read whose message names the missing file.
+  defp identity_not_yet_written?({:identity_unavailable, :enoent}), do: true
+
+  defp identity_not_yet_written?({:identity_unavailable, 1, message}) when is_binary(message),
+    do: String.contains?(message, "No such file")
+
+  defp identity_not_yet_written?(_reason), do: false
+
+  defp termination_unproved?(:termination_unproved), do: true
+  defp termination_unproved?({:termination_unproved, _reason}), do: true
+  defp termination_unproved?(_reason), do: false
 
   defp boot_uncertain(db, row, reason) do
     :ok =
@@ -1359,9 +1377,15 @@ defmodule Tightbeam.HarnessProcess do
     else
       {:error, identity_failure} ->
         case settle_for_reconcile(db, row, reason) do
-          {:ok, settled} -> reconcile_settlement(settled)
-          :already_resolved -> :already_resolved
-          {:error, _} -> unidentified(db, row, identity_failure)
+          {:ok, settled} ->
+            reconcile_settlement(settled)
+
+          :already_resolved ->
+            :already_resolved
+
+          {:error, settle_reason} ->
+            log_cause("reconcile settlement after identity failure", :error, settle_reason)
+            unidentified(db, row, identity_failure)
         end
     end
   end
@@ -1374,7 +1398,13 @@ defmodule Tightbeam.HarnessProcess do
       :already_resolved ->
         :already_resolved
 
-      {:error, _} ->
+      {:error, settle_reason} ->
+        # An unproved termination is the expected refusal for a live process,
+        # which the kill below then handles.
+        unless termination_unproved?(settle_reason) do
+          log_cause("reconcile settlement", :error, settle_reason)
+        end
+
         with {:ok, recovered} <- recover_identity_until(db, row, deadline(identity_wait_ms())) do
           kill(db, recovered, terminal_state, cleanup_scope)
         else
@@ -2029,7 +2059,9 @@ defmodule Tightbeam.HarnessProcess do
     _ = Port.close(port)
     :ok
   rescue
-    _ -> :ok
+    error ->
+      log_cause("command port cleanup", :error, error)
+      :ok
   end
 
   # command descendants are reaped before a cancelled command port closes.
@@ -2056,7 +2088,9 @@ defmodule Tightbeam.HarnessProcess do
       _ -> []
     end
   rescue
-    _ -> []
+    error ->
+      log_cause("command descendant census", :error, error)
+      []
   end
 
   defp descendants_from(pid, children_by_parent, seen) do
@@ -2079,8 +2113,31 @@ defmodule Tightbeam.HarnessProcess do
         _ = System.cmd(kill, ["-KILL", Integer.to_string(pid)], stderr_to_stdout: true)
     end
   rescue
-    _ -> :ok
+    error ->
+      log_cause("command process kill", :error, error)
+      :ok
   end
+
+  # A class summary only: no process IDs, paths, identity records or output.
+  # Code-defined reason atoms are named directly.
+  defp log_cause(operation, kind, reason) do
+    Logger.warning("harness process #{operation} failed (#{cause_summary(kind, reason)})")
+  end
+
+  defp cause_summary(kind, reason) when is_atom(reason) and not is_nil(reason),
+    do: "#{kind} #{reason}"
+
+  # The posix code or remote exit status, never the remote output.
+  defp cause_summary(kind, {:identity_unavailable, posix}) when is_atom(posix),
+    do: "#{kind} identity_unavailable #{posix}"
+
+  defp cause_summary(kind, {:identity_unavailable, status, _output}) when is_integer(status),
+    do: "#{kind} identity_unavailable status #{status}"
+
+  defp cause_summary(kind, {tag, _detail}) when is_atom(tag) and not is_nil(tag),
+    do: "#{kind} #{tag}"
+
+  defp cause_summary(kind, reason), do: ErrorDiagnostic.log_summary(kind, reason)
 
   defp latest_unresolved(db, key) do
     {:ok, rows} =
