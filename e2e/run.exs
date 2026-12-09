@@ -228,7 +228,11 @@ defmodule Tightbeam.E2E.Runner do
       ExUnit.run()
     end
 
-    config = Map.put(config, :drift, ModelSource.drift(config.scripted))
+    config =
+      config
+      |> Map.put(:drift, ModelSource.drift(config.scripted))
+      |> Map.put(:egress, ModelSource.egress(config.scripted))
+
     result = Results.write!(config, Recorder.results(), started_at)
     IO.puts("\n" <> File.read!(Path.join(out_dir, "summary.md")))
     IO.puts("e2e: result #{result.status}; written to #{out_dir}")

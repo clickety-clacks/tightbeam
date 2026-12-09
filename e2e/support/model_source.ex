@@ -65,6 +65,16 @@ defmodule Tightbeam.E2E.ModelSource do
     end
   end
 
+  @doc """
+  Every outside connection attempt the run's scripted sandboxes made (all
+  blocked; reported, never a failure), when provided.
+  """
+  def egress(nil), do: nil
+
+  def egress(run) do
+    if function_exported?(@component, :egress, 1), do: @component.egress(run), else: nil
+  end
+
   @doc "Drift between real and scripted replies, when provided."
   def drift(nil), do: nil
 

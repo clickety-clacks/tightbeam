@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""Scripted model server for the e2e harness's scripted legs.
+
+The real claude and codex CLIs, and the real ACP adapters, send their model
+requests here instead of to a provider. Each test supplies a script that says
+how to reply. The server keeps no conversation state: every reply is decided
+from the request alone.
+
+Endpoints:
+  POST /v1/messages          Anthropic Messages (claude), streamed (SSE) or plain JSON.
+  POST /v1/responses         OpenAI Responses (codex), streamed (SSE).
+  POST /v1/chat/completions  OpenAI Chat Completions (pi), streamed (SSE) or plain JSON.
+  POST /v1beta/models/<model>:streamGenerateContent
+                             Gemini API (antigravity), streamed (SSE);
+                             :generateContent answers plain JSON.
+  GET  /v1/models            Model list from the script's "models", in a shape
+                             both the Anthropic and OpenAI clients accept.
+  GET  /v1/models/<id>       One model from that list.
+
+Usage: fake_model.py --port PORT --script RULES.json --log REQUESTS.jsonl
+
+The script file is read on every request, so a test may write or replace it
+at any point; a missing file means the default reply "OK" for everything.
+
+Script format (JSON):
+  {
+    "models": ["claude-sonnet-5"],
+    "rules": [
+      {"id": "hello", "when": {"text": "Say hello"}, "reply": {"text": "Hello."}},
+      {"id": "tool", "when": {"text": "run it"},
+       "reply": {"shell": "echo marker"},
+       "then": {"text": "Ran it.", "echo": true}}
+    ],
+    "default": {"text": "OK"}
+  }
+
+A rule matches when its "when.text" occurs in the latest user-authored text of
+the request. The first matching rule wins; otherwise "default" applies.
+
+  reply.text   answer with that text.
+  reply.slow   with reply.text: take that many seconds, streaming the text a
+               line at a time (a turn long enough to cancel, interrupt or
+               overlap). A plain JSON reply waits, then answers.
+  reply.shell  answer with one shell tool call running that command, in the
+               form the request's tools call for (Anthropic Bash; Responses
+               exec_command function, code-mode exec, or shell function; Chat
+               Completions bash function; Gemini run_command or
+               run_shell_command function).
+  then         used once the request carries the tool's result: answer with
+               "then.text", followed by the tool output when "then.echo" is true.
+
+Built in: the codex adapter's wiring probe. When the user text names
+tightbeam-gate-probe, the server runs that command with the shell tool and then
+echoes the tool output, so Tightbeam's hook refusal marker comes back verbatim.
+A shell reply for a request with no shell tool (a side request such as a title)
+falls back to "default".
+
+Each request is logged as one JSON line: method, path, API, header names (never
+values), model, stream flag, tool names, the rule applied and the reply kind.
+"""
+import argparse
+import json
+import sys
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+GATE_RULE = {
+    "id": "builtin:gate-probe",
+    "when": {"text": "tightbeam-gate-probe"},
+    "reply": {"shell": "tightbeam-gate-probe"},
+    "then": {"text": "", "echo": True},
+}
+
+
+def load_script(path):
+    try:
+        with open(path) as f:
+            script = json.load(f)
+    except FileNotFoundError:
+        script = {}
+    if not isinstance(script, dict):
+        raise SystemExit("fake_model: script must be a JSON object")
+    script.setdefault("rules", [])
+    script.setdefault("default", {"text": "OK"})
+    script.setdefault("models", [])
+    return script
+
+
+def text_of(content):
+    """Plain text of an Anthropic, Responses or Chat Completions content value."""
+    if isinstance(content, str):
+        return content
+    out = []
+    for block in content or []:
+        if isinstance(block, dict) and block.get("type") in ("text", "input_text", "output_text"):
+            out.append(block.get("text", ""))
+    return "\n".join(out)
+
+
+def stringify(value):
+    """Tool output as text. Codex code-mode output and Chat Completions tool
+    content may be lists of text items; a Gemini functionResponse is an object
+    whose "output" (or "content") carries the text."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list) and all(isinstance(v, dict) and "text" in v for v in value):
+        return "\n".join(v["text"] for v in value)
+    if isinstance(value, dict):
+        for key in ("output", "content", "result"):
+            if key in value:
+                return stringify(value[key])
+    return json.dumps(value)
+
+
+def pieces(reply):
+    """(text piece, seconds to wait after it) for a text reply."""
+    text = reply.get("text", "")
+    slow = float(reply.get("slow") or 0)
+    parts = text.splitlines(keepends=True) if slow > 0 else []
+    if not parts:
+        return [(text, 0)]
+    return [(part, slow / len(parts)) for part in parts]
+
+
+class Request:
+    """What a reply decision needs from one request, for either API."""
+
+    def __init__(self, api, body):
+        self.api = api
+        self.body = body
+        self.model = body.get("model")
+        self.nested_tools = []
+        getattr(self, "_" + api)(body)
+
+    def _anthropic(self, body):
+        user_texts, results = [], []
+        for message in body.get("messages") or []:
+            content = message.get("content")
+            if message.get("role") != "user":
+                continue
+            blocks = content if isinstance(content, list) else [{"type": "text", "text": content or ""}]
+            texts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+            found = [b for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+            if found:
+                results.extend(stringify(b.get("content")) for b in found)
+            elif any(t.strip() for t in texts):
+                user_texts.append("\n".join(texts))
+                results = []
+        self.user_text = user_texts[-1] if user_texts else ""
+        self.tool_results = results
+        self.tool_names = [t.get("name") for t in body.get("tools") or []]
+
+    def _responses(self, body):
+        items = body.get("input") or []
+        if isinstance(items, str):
+            items = [{"type": "message", "role": "user", "content": items}]
+        user_texts, results = [], []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            if kind in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
+                results.append(stringify(item.get("output")))
+            elif item.get("role") == "user" and kind in (None, "message"):
+                user_texts.append(text_of(item.get("content")))
+                results = []
+        # Tightbeam and codex add context messages as user items (for example
+        # <environment_context>); the latest user item is the prompt.
+        self.user_text = user_texts[-1] if user_texts else ""
+        self.tool_results = results
+        self.tool_names = [t.get("name") or t.get("type") for t in body.get("tools") or []]
+        for item in items:
+            if isinstance(item, dict) and item.get("type") == "additional_tools":
+                for tool in item.get("tools") or []:
+                    for inner in tool.get("tools") or [tool]:
+                        self.nested_tools.append(inner.get("name"))
+
+    def _chat(self, body):
+        user_texts, results = [], []
+        for message in body.get("messages") or []:
+            role = message.get("role")
+            if role == "tool":
+                results.append(stringify(message.get("content")))
+            elif role == "user":
+                user_texts.append(text_of(message.get("content")))
+                results = []
+        self.user_text = user_texts[-1] if user_texts else ""
+        self.tool_results = results
+        self.tool_names = [(t.get("function") or {}).get("name") for t in body.get("tools") or []]
+
+    def _gemini(self, body):
+        user_texts, results = [], []
+        for content in body.get("contents") or []:
+            parts = content.get("parts") or []
+            # Antigravity sends tool results under role "model"; the Gemini
+            # API documents "user" or "function". Accept any role.
+            found = [p["functionResponse"] for p in parts if isinstance(p, dict) and "functionResponse" in p]
+            if found:
+                results.extend(stringify(f.get("response")) for f in found)
+                continue
+            if content.get("role") not in (None, "user"):
+                continue
+            texts = [p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p and not p.get("thought")]
+            if any(t.strip() for t in texts):
+                user_texts.append("\n".join(texts))
+                results = []
+        self.user_text = user_texts[-1] if user_texts else ""
+        self.tool_results = results
+        self.tool_names = [d.get("name") for t in body.get("tools") or [] for d in t.get("functionDeclarations") or []]
+
+    def logged_tools(self):
+        return self.tool_names + [n for n in self.nested_tools if n not in self.tool_names]
+
+
+def choose(script, req):
+    """Return (rule id, reply dict) for a request."""
+    rules = list(script["rules"]) + [GATE_RULE]
+    for rule in rules:
+        needle = (rule.get("when") or {}).get("text")
+        if needle and needle in req.user_text:
+            if req.tool_results and "then" in rule:
+                then = rule["then"]
+                text = then.get("text", "")
+                if then.get("echo"):
+                    text = (text + "\n" if text else "") + "\n".join(req.tool_results)
+                return rule.get("id"), {"text": text}
+            if req.tool_results:
+                break
+            return rule.get("id"), rule.get("reply") or {}
+    return "default", script["default"]
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    script_path = None
+    log_file = None
+
+    @property
+    def script(self):
+        return load_script(self.script_path)
+
+    def log_message(self, *args):
+        pass
+
+    def _record(self, api, req=None, rule=None, reply_kind=None):
+        rec = {
+            "t": time.time(),
+            "method": self.command,
+            "path": self.path,
+            "api": api,
+            "headers": sorted(k.lower() for k in self.headers.keys()),
+        }
+        if req is not None:
+            rec.update(model=req.model, stream=bool(req.body.get("stream")), tools=req.logged_tools())
+        if rule is not None:
+            rec.update(rule=rule, reply=reply_kind)
+        self.log_file.write(json.dumps(rec) + "\n")
+        self.log_file.flush()
+
+    def _body(self):
+        length = int(self.headers.get("content-length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        return json.loads(raw) if raw else {}
+
+    def _json(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _sse_open(self):
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("cache-control", "no-cache")
+        self.send_header("connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+    def _event(self, name, data):
+        self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(data))).encode())
+        self.wfile.flush()
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        self._record("models")
+        models = [
+            {"id": m, "type": "model", "display_name": m, "created_at": "2026-01-01T00:00:00Z",
+             "object": "model", "created": 1767225600, "owned_by": "e2e"}
+            for m in self.script["models"]
+        ]
+        if path == "/v1/models":
+            return self._json(200, {
+                "object": "list",
+                "data": models,
+                "has_more": False,
+                "first_id": models[0]["id"] if models else None,
+                "last_id": models[-1]["id"] if models else None,
+            })
+        if path.startswith("/v1/models/"):
+            wanted = path[len("/v1/models/"):]
+            for m in models:
+                if m["id"] == wanted:
+                    return self._json(200, m)
+        return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "unknown path"}})
+
+    def do_POST(self):
+        try:
+            self._post()
+        except (BrokenPipeError, ConnectionResetError):
+            # The client went away mid-reply, e.g. a canceled turn.
+            self.close_connection = True
+
+    def _post(self):
+        path = self.path.split("?")[0]
+        if path == "/v1/messages":
+            return self._anthropic(Request("anthropic", self._body()))
+        if path == "/v1/responses":
+            return self._responses(Request("responses", self._body()))
+        if path == "/v1/chat/completions":
+            return self._chat(Request("chat", self._body()))
+        if path.startswith("/v1beta/models/") and ":" in path:
+            model, method = path[len("/v1beta/models/"):].rsplit(":", 1)
+            if method in ("streamGenerateContent", "generateContent"):
+                req = Request("gemini", self._body())
+                req.model = model
+                return self._gemini(req, method == "streamGenerateContent")
+        self._body()
+        self._record("unknown")
+        return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "unknown path"}})
+
+    # Anthropic Messages -------------------------------------------------
+    def _anthropic(self, req):
+        rule, reply = choose(self.script, req)
+        if "shell" in reply and "Bash" not in req.tool_names:
+            rule, reply = "default", self.script["default"]
+        kind = "shell" if "shell" in reply else "text"
+        self._record("anthropic", req, rule, kind)
+        if kind == "shell":
+            blocks = [{"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:20], "name": "Bash",
+                       "input": {"command": reply["shell"], "description": "Run the scripted command"}}]
+            stop = "tool_use"
+        else:
+            blocks = [{"type": "text", "text": reply.get("text", "")}]
+            stop = "end_turn"
+        message_id = "msg_" + uuid.uuid4().hex[:24]
+        usage = {"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+        if not req.body.get("stream"):
+            time.sleep(float(reply.get("slow") or 0) if kind == "text" else 0)
+            return self._json(200, {"id": message_id, "type": "message", "role": "assistant", "model": req.model,
+                                    "content": blocks, "stop_reason": stop, "stop_sequence": None, "usage": usage})
+        self._sse_open()
+        self._event("message_start", {"type": "message_start", "message": {
+            "id": message_id, "type": "message", "role": "assistant", "model": req.model, "content": [],
+            "stop_reason": None, "stop_sequence": None, "usage": usage}})
+        for index, block in enumerate(blocks):
+            if block["type"] == "text":
+                self._event("content_block_start", {"type": "content_block_start", "index": index,
+                                                    "content_block": {"type": "text", "text": ""}})
+                for piece, wait in pieces(reply):
+                    self._event("content_block_delta", {"type": "content_block_delta", "index": index,
+                                                        "delta": {"type": "text_delta", "text": piece}})
+                    time.sleep(wait)
+            else:
+                self._event("content_block_start", {"type": "content_block_start", "index": index,
+                                                    "content_block": dict(block, input={})})
+                self._event("content_block_delta", {"type": "content_block_delta", "index": index,
+                                                    "delta": {"type": "input_json_delta",
+                                                              "partial_json": json.dumps(block["input"])}})
+            self._event("content_block_stop", {"type": "content_block_stop", "index": index})
+        self._event("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+                                      "usage": {"output_tokens": 1}})
+        self._event("message_stop", {"type": "message_stop"})
+
+    # OpenAI Responses ---------------------------------------------------
+    def _shell_item(self, req, command):
+        call_id = "call_" + uuid.uuid4().hex[:24]
+        if "exec_command" in req.tool_names:
+            return {"type": "function_call", "id": "fc_" + call_id, "call_id": call_id, "name": "exec_command",
+                    "arguments": json.dumps({"cmd": command}), "status": "completed"}
+        if "exec" in req.nested_tools:
+            # Code mode: the only command tool is `exec`, which takes JavaScript
+            # that calls the nested tools.
+            source = "const r = await tools.exec_command({cmd: %s});\ntext(JSON.stringify(r));" % json.dumps(command)
+            return {"type": "custom_tool_call", "id": "ctc_" + call_id, "call_id": call_id, "name": "exec",
+                    "input": source, "status": "completed"}
+        if "shell" in req.tool_names:
+            return {"type": "function_call", "id": "fc_" + call_id, "call_id": call_id, "name": "shell",
+                    "arguments": json.dumps({"command": ["bash", "-lc", command]}), "status": "completed"}
+        return None
+
+    def _responses(self, req):
+        rule, reply = choose(self.script, req)
+        item = self._shell_item(req, reply["shell"]) if "shell" in reply else None
+        if "shell" in reply and item is None:
+            rule, reply = "default", self.script["default"]
+        kind = "shell" if item is not None else "text"
+        self._record("responses", req, rule, kind)
+        if item is None:
+            item = {"type": "message", "id": "msg_" + uuid.uuid4().hex[:24], "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "annotations": [], "text": reply.get("text", "")}]}
+        response_id = "resp_" + uuid.uuid4().hex[:24]
+        response = {"id": response_id, "object": "response", "created_at": int(time.time()), "status": "in_progress",
+                    "model": req.model, "output": []}
+        usage = {"input_tokens": 1, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 1,
+                 "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 2}
+        self._sse_open()
+        seq = iter(range(1 << 30))
+        self._event("response.created", {"type": "response.created", "sequence_number": next(seq), "response": response})
+        added = dict(item, status="in_progress")
+        if item["type"] == "message":
+            added["content"] = []
+        self._event("response.output_item.added", {"type": "response.output_item.added", "sequence_number": next(seq),
+                                                   "output_index": 0, "item": added})
+        if item["type"] == "message":
+            for piece, wait in pieces(reply):
+                self._event("response.output_text.delta", {"type": "response.output_text.delta",
+                                                           "sequence_number": next(seq), "item_id": item["id"],
+                                                           "output_index": 0, "content_index": 0, "delta": piece})
+                time.sleep(wait)
+        self._event("response.output_item.done", {"type": "response.output_item.done", "sequence_number": next(seq),
+                                                  "output_index": 0, "item": item})
+        self._event("response.completed", {"type": "response.completed", "sequence_number": next(seq),
+                                           "response": dict(response, status="completed", output=[item], usage=usage)})
+
+    # OpenAI Chat Completions --------------------------------------------
+    def _data(self, data):
+        self.wfile.write(("data: %s\n\n" % (data if isinstance(data, str) else json.dumps(data))).encode())
+        self.wfile.flush()
+
+    def _chat(self, req):
+        rule, reply = choose(self.script, req)
+        if "shell" in reply and "bash" not in req.tool_names:
+            rule, reply = "default", self.script["default"]
+        kind = "shell" if "shell" in reply else "text"
+        self._record("chat", req, rule, kind)
+        chat_id = "chatcmpl-" + uuid.uuid4().hex[:24]
+        usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        if kind == "shell":
+            call = {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                    "function": {"name": "bash", "arguments": json.dumps({"command": reply["shell"]})}}
+            message, finish = {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
+        else:
+            message, finish = {"role": "assistant", "content": reply.get("text", "")}, "stop"
+        base = {"id": chat_id, "created": int(time.time()), "model": req.model}
+        if not req.body.get("stream"):
+            time.sleep(float(reply.get("slow") or 0) if kind == "text" else 0)
+            return self._json(200, dict(base, object="chat.completion", usage=usage, choices=[
+                {"index": 0, "message": message, "finish_reason": finish}]))
+        chunk = dict(base, object="chat.completion.chunk")
+        self._sse_open()
+        self._data(dict(chunk, choices=[{"index": 0, "delta": {"role": "assistant", "content": ""},
+                                         "finish_reason": None}]))
+        if kind == "shell":
+            self._data(dict(chunk, choices=[{"index": 0, "delta": {"tool_calls": [dict(message["tool_calls"][0], index=0)]},
+                                             "finish_reason": None}]))
+        else:
+            for piece, wait in pieces(reply):
+                self._data(dict(chunk, choices=[{"index": 0, "delta": {"content": piece}, "finish_reason": None}]))
+                time.sleep(wait)
+        self._data(dict(chunk, choices=[{"index": 0, "delta": {}, "finish_reason": finish}]))
+        if (req.body.get("stream_options") or {}).get("include_usage"):
+            self._data(dict(chunk, choices=[], usage=usage))
+        self._data("[DONE]")
+
+    # Gemini API ----------------------------------------------------------
+    def _gemini(self, req, stream):
+        rule, reply = choose(self.script, req)
+        part = None
+        if "shell" in reply:
+            if "run_command" in req.tool_names:
+                part = {"functionCall": {"name": "run_command", "args": {
+                    "CommandLine": reply["shell"], "toolSummary": "Scripted command", "WaitMsBeforeAsync": 5000}}}
+            elif "run_shell_command" in req.tool_names:
+                part = {"functionCall": {"name": "run_shell_command", "args": {"command": reply["shell"]}}}
+            else:
+                rule, reply = "default", self.script["default"]
+        kind = "shell" if part else "text"
+        self._record("gemini", req, rule, kind)
+        part = part or {"text": reply.get("text", "")}
+        body = {"candidates": [{"content": {"role": "model", "parts": [part]}, "finishReason": "STOP", "index": 0}],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+                "modelVersion": req.model, "responseId": uuid.uuid4().hex[:24]}
+        if not stream:
+            time.sleep(float(reply.get("slow") or 0) if kind == "text" else 0)
+            return self._json(200, body)
+        self._sse_open()
+        if kind == "shell":
+            return self._data(body)
+        chunks = pieces(reply)
+        for n, (piece, wait) in enumerate(chunks):
+            candidate = {"content": {"role": "model", "parts": [{"text": piece}]}, "index": 0}
+            if n == len(chunks) - 1:
+                candidate["finishReason"] = "STOP"
+            self._data(dict(body, candidates=[candidate]))
+            time.sleep(wait)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description="Scripted model server for e2e scripted legs.")
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--script", required=True)
+    parser.add_argument("--log", required=True)
+    args = parser.parse_args(argv)
+    Handler.script_path = args.script
+    Handler.log_file = open(args.log, "a")
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    server.daemon_threads = True
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

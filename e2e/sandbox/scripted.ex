@@ -1,0 +1,319 @@
+defmodule Tightbeam.E2E.Scripted do
+  @moduledoc """
+  The scripted model source (see `Tightbeam.E2E.ModelSource`).
+
+  A scripted leg runs the real harness CLIs and the real ACP adapters, but
+  their model requests go to `e2e/fake_model/fake_model.py` instead of a
+  provider. Each sandbox's gateway runs under `e2e/sandbox/loopback-ns.sh`: a
+  loopback-only network namespace from first boot, so nothing inside can reach
+  an outside host and every attempt is recorded.
+
+  Why a network sandbox and not just a base URL: the gateway's own catalog,
+  onboarding and credential checks call fixed provider URLs. With a placeholder
+  key those calls would be rejected and Tightbeam would record a permanent
+  credential incident that refuses every turn. In the sandbox they fail as
+  network errors instead, which the gateway treats as advisory.
+
+  Linux only. Elsewhere `prepare/1` returns `{:not_run, ...}`.
+
+  ## Scripting replies
+
+  Every sandbox starts with `e2e/fake_model/journeys.json`: the replies the
+  client_e2e journeys need (a `uname -s` tool call, slow turns to cancel,
+  interrupt or overlap, the exact words they ask for), and "OK" otherwise.
+  A test may replace it with `script!/2` (format in
+  `e2e/fake_model/fake_model.py`). The server reads the file on every
+  request, so the script can change during a test. The codex adapter's
+  wiring probe is always answered.
+  """
+
+  # Each sandbox has its own network namespace, so the same port is free in
+  # every one of them.
+  @fake_port 18_080
+  @key_env "FAKE_MODEL_API_KEY"
+
+  @doc """
+  Builds the run's template base once. `{:ok, run}`; `{:not_run, reason}`
+  only when this platform cannot host scripted legs (not Linux); otherwise
+  `{:error, reason}` (a missing tool, namespaces unavailable, or the template
+  failing to build), which fails the run.
+  """
+  def prepare(opts) do
+    with :ok <- linux(),
+         :ok <- tools(),
+         :ok <- namespaces() do
+      root = Path.join(opts.run_root, "scripted")
+      File.mkdir_p!(root)
+      # Codex rejects reasoning-effort settings for a model id missing from its
+      # built-in list, so the scripted codex model is the leg's real model.
+      codex_model =
+        Enum.find_value(Tightbeam.E2E.Harnesses.resolve(), &(&1.name == "codex" && &1.model))
+
+      {out, code} =
+        System.cmd(
+          "bash",
+          [
+            script("sandbox/template-base.sh"),
+            "--package",
+            opts.package_dir,
+            "--host",
+            opts.machine,
+            "--out",
+            root,
+            "--port",
+            Integer.to_string(free_port())
+          ],
+          env: [
+            {"npm_config_cache", opts.npm_cache},
+            {"FAKE_MODEL_PORT", Integer.to_string(@fake_port)},
+            {"FAKE_CODEX_MODEL", codex_model}
+          ],
+          stderr_to_stdout: true
+        )
+
+      File.write!(Path.join(root, "template-base.log"), out)
+
+      if code == 0 do
+        {:ok, %{template: Path.join(root, "base"), root: root}}
+      else
+        {:error,
+         "the scripted template base could not be prepared (exit #{code}): " <>
+           String.slice(out, -800, 800)}
+      end
+    end
+  end
+
+  @doc """
+  Prepares one sandbox: copies the template into `opts.base` and returns the
+  gateway environment, the `loopback-ns.sh` argv prefix the gateway boots
+  under, and the log paths kept as evidence.
+  """
+  def start(run, opts) do
+    dir = Path.join(opts.dir, "scripted")
+    File.mkdir_p!(dir)
+    copy_template!(run.template, opts.base)
+
+    handle = %{
+      dir: dir,
+      kept: Path.join([run.root, "egress", opts.test <> ".jsonl"]),
+      script: Path.join(dir, "model-script.json"),
+      requests: Path.join(dir, "requests.jsonl"),
+      egress: Path.join(dir, "egress.jsonl")
+    }
+
+    File.cp!(script("fake_model/journeys.json"), handle.script)
+
+    env = [
+      {"ANTHROPIC_BASE_URL", "http://127.0.0.1:#{@fake_port}"},
+      {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"},
+      {@key_env, "placeholder"},
+      # The template already holds the adapters; nothing may install inside.
+      {"npm_config_offline", "true"}
+    ]
+
+    wrap = [
+      "bash",
+      script("sandbox/loopback-ns.sh"),
+      "--dir",
+      dir,
+      "--expose",
+      Integer.to_string(opts.port),
+      "--fake-port",
+      Integer.to_string(@fake_port),
+      "--fake-script",
+      handle.script,
+      "--fake-log",
+      handle.requests,
+      "--"
+    ]
+
+    logs = [
+      handle.requests,
+      handle.egress,
+      Path.join(dir, "fake_model.out"),
+      Path.join(dir, "egress.out"),
+      Path.join(dir, "relay-outside.out"),
+      Path.join(dir, "relay-inside.out")
+    ]
+
+    {:ok, handle, %{env: env, wrap: wrap, logs: logs}}
+  end
+
+  @doc """
+  Keeps the sandbox's recorded outside attempts for `egress/1` (the test's
+  directory may be removed afterwards). The sandbox's helpers exit with its
+  gateway.
+  """
+  def stop(handle) do
+    keep_attempts(handle)
+    :ok
+  end
+
+  @doc "Writes the reply script for a sandbox (a map, encoded as JSON)."
+  def script!(%{script: path}, script) when is_map(script) do
+    File.write!(path <> ".tmp", JSON.encode!(script))
+    File.rename!(path <> ".tmp", path)
+  end
+
+  @doc "The requests the fake model server received, oldest first."
+  def requests(%{requests: path}), do: read_jsonl(path)
+
+  @doc """
+  Every outside connection attempt the run's scripted sandboxes made, all
+  blocked: `%{"never_fails" => true, "hosts" => %{host => count},
+  "tests" => %{test => [%{"host", "via", "process", "count"}]}}`, or nil when
+  there were none. `process` is the program that owned the socket, or nil
+  when it could not be found.
+  """
+  def egress(nil), do: nil
+
+  def egress(run) do
+    tests =
+      for path <- Path.wildcard(Path.join([run.root, "egress", "*.jsonl"])),
+          attempts = read_jsonl(path),
+          attempts != [],
+          into: %{} do
+        rows =
+          attempts
+          |> Enum.frequencies_by(&{host(&1), &1["via"], &1["process"]})
+          |> Enum.map(fn {{host, via, process}, n} ->
+            %{"host" => host, "via" => via, "process" => process, "count" => n}
+          end)
+          |> Enum.sort_by(&{&1["host"], &1["via"]})
+
+        {Path.basename(path, ".jsonl"), rows}
+      end
+
+    if tests == %{} do
+      nil
+    else
+      hosts =
+        tests
+        |> Map.values()
+        |> List.flatten()
+        |> Enum.reduce(%{}, fn row, acc ->
+          Map.update(acc, row["host"], row["count"], &(&1 + row["count"]))
+        end)
+
+      %{"never_fails" => true, "hosts" => hosts, "tests" => tests}
+    end
+  end
+
+  defp keep_attempts(%{egress: egress, kept: kept}) do
+    File.mkdir_p!(Path.dirname(kept))
+
+    case File.read(egress) do
+      {:ok, text} -> File.write!(kept, text)
+      {:error, :enoent} -> :ok
+    end
+  end
+
+  @doc """
+  True when the gateway's latest boot summary in `log_path` is NOT READY and
+  names exactly one gap for `leg` ("claude on host"): model discovery failed
+  because the sandbox blocked the network. The gateway itself says a named
+  request can still reach the harness then. Any other gap is a real failure.
+  """
+  def only_catalog_blocked?(log_path, leg) do
+    lines =
+      log_path
+      |> File.read!()
+      |> String.split("\n")
+      |> Enum.map(&String.replace(&1, ~r/^\d\d:\d\d:\d\d\.\d+ \[\w+\] ?/, ""))
+      |> Enum.reject(&(String.trim(&1) == ""))
+
+    summary =
+      lines
+      |> Enum.reverse()
+      |> Enum.take_while(&(not String.starts_with?(&1, "NOT READY: ")))
+      |> Enum.reverse()
+
+    rows =
+      summary
+      |> Enum.drop_while(&(String.trim_trailing(&1) != "  " <> leg <> ":"))
+      |> Enum.drop(1)
+      |> Enum.take_while(&String.starts_with?(&1, "    "))
+
+    prefix = "    Model discovery for #{leg} did not confirm readiness ("
+
+    rows != [] and
+      Enum.all?(rows, fn row ->
+        String.starts_with?(row, prefix) and
+          (String.contains?(row, "({:network, {:failed_connect,") or
+             String.contains?(row, "({:probe_failed, 7,") or
+             String.contains?(row, "({:probe_failed, 6,"))
+      end)
+  end
+
+  @doc "Every recorded outside attempt: `%{\"via\" => \"dns\" | \"proxy\", \"host\" => ...}`."
+  def attempts(%{egress: path}), do: read_jsonl(path)
+
+  defp host(%{"host" => host}), do: host |> String.split(":") |> hd() |> String.trim_trailing(".")
+
+  defp read_jsonl(path) do
+    case File.read(path) do
+      {:ok, text} ->
+        text |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+
+      {:error, :enoent} ->
+        []
+    end
+  end
+
+  defp linux do
+    case :os.type() do
+      {:unix, :linux} -> :ok
+      _ -> {:not_run, "needs network sandbox (Linux only)"}
+    end
+  end
+
+  defp tools do
+    case Enum.reject(~w(bash unshare ip python3), &System.find_executable/1) do
+      [] ->
+        :ok
+
+      missing ->
+        {:error, "the network sandbox needs #{Enum.join(missing, ", ")} on PATH"}
+    end
+  end
+
+  defp namespaces do
+    case System.cmd("unshare", ["--user", "--map-root-user", "--net", "--mount", "true"],
+           stderr_to_stdout: true
+         ) do
+      {_, 0} ->
+        :ok
+
+      {out, _} ->
+        {:error, "the network sandbox needs unprivileged namespaces: #{String.trim(out)}"}
+    end
+  end
+
+  # The installed adapters are most of the template (hundreds of MB) and are
+  # only read, so each sandbox hard-links them; the small credential and
+  # config homes, which the gateway writes, are copied.
+  defp copy_template!(template, base) do
+    File.mkdir_p!(base)
+
+    for entry <- File.ls!(template) do
+      args = if entry == "adapters", do: ["-al"], else: ["-a"]
+
+      case System.cmd("cp", args ++ [Path.join(template, entry), base], stderr_to_stdout: true) do
+        {_, 0} ->
+          :ok
+
+        {out, code} ->
+          raise "copying the scripted template's #{entry} failed (exit #{code}): #{out}"
+      end
+    end
+  end
+
+  defp script(rel), do: Path.expand(Path.join("..", rel), __DIR__)
+
+  defp free_port do
+    {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+    {:ok, port} = :inet.port(socket)
+    :gen_tcp.close(socket)
+    port
+  end
+end
