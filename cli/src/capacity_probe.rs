@@ -80,7 +80,7 @@ fn codex_usage(credential: &Value, agent: &ureq::Agent) -> ProbeResult {
 
     let payload = request(
         agent
-            .get(CODEX_USAGE)
+            .get(&endpoint(CODEX_USAGE)?)
             .set("Authorization", &format!("Bearer {access}"))
             .set("chatgpt-account-id", account),
     )?;
@@ -97,7 +97,12 @@ fn codex_expiry(access: &Value) -> Option<i64> {
 }
 
 fn claude_usage(credential: &Value, agent: &ureq::Agent) -> ProbeResult {
-    claude_usage_at(credential, agent, CLAUDE_USAGE, CLAUDE_PROFILE)
+    claude_usage_at(
+        credential,
+        agent,
+        &endpoint(CLAUDE_USAGE)?,
+        &endpoint(CLAUDE_PROFILE)?,
+    )
 }
 
 fn claude_usage_at(
@@ -257,6 +262,11 @@ fn retry_after(header: Option<&str>, now: i64, warnings: &mut impl Write) -> i64
 
 fn warn_parse(warnings: &mut impl Write, field: &str, category: impl std::fmt::Debug) {
     let _ = writeln!(warnings, "capacity probe: invalid {field} ({category:?})");
+}
+
+fn endpoint(vendor_url: &str) -> Result<String, Value> {
+    crate::provider_endpoints::url(vendor_url)
+        .map_err(|detail| json!({ "code": "TEST_PROVIDER_BASE_URLS_INVALID", "detail": detail }))
 }
 
 fn error(code: &str) -> Value {

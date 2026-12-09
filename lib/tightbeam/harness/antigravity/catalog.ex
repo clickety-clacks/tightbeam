@@ -61,6 +61,8 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
   def probe(conn, cwd) do
     with {:initialize, {:ok, initialized}} <-
            {:initialize, Conn.initialize(conn, timeout: @timeout)},
+         {:test_provider_sign_in, :ok} <-
+           {:test_provider_sign_in, Antigravity.test_provider_sign_in(conn, timeout: @timeout)},
          {:close_capability, {:ok, %{close: true}}} <-
            {:close_capability, Antigravity.capabilities(initialized)},
          {:session_new, {:ok, %{"sessionId" => sid} = result}} when is_binary(sid) <-
@@ -89,6 +91,7 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
   end
 
   defp step_failure(:initialize), do: :initialize_failed
+  defp step_failure(:test_provider_sign_in), do: :test_provider_sign_in_failed
   defp step_failure(:close_capability), do: :session_close_unsupported
   defp step_failure(:session_new), do: :session_new_failed
   defp step_failure(:session_close), do: :session_close_failed

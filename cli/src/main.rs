@@ -29,6 +29,7 @@ mod onboard_emit;
 mod preflight;
 mod probe;
 mod process_tree;
+mod provider_endpoints;
 mod rail_action;
 mod session_connect;
 mod session_rail_scope;

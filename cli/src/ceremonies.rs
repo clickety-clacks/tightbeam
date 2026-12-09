@@ -1319,12 +1319,16 @@ fn validate_api_key_with_timeout(
     let agent = validation_agent(timeout);
     let response = match onboarding(provider) {
         Some(Onboarding::AnthropicOAuth) => agent
-            .get("https://api.anthropic.com/v1/models?limit=1")
+            .get(&crate::provider_endpoints::url(
+                "https://api.anthropic.com/v1/models?limit=1",
+            )?)
             .set("x-api-key", key)
             .set("anthropic-version", "2023-06-01")
             .call(),
         Some(Onboarding::OpenAiLogin) => agent
-            .get("https://api.openai.com/v1/models")
+            .get(&crate::provider_endpoints::url(
+                "https://api.openai.com/v1/models",
+            )?)
             .set("authorization", &format!("Bearer {key}"))
             .call(),
         // Cursor documents /v0/me with HTTP Basic authentication: the API key

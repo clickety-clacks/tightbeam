@@ -337,7 +337,11 @@ defmodule Tightbeam.Wire.Router do
       "version" => Tightbeam.CliCompatibility.required_version(),
       "build" => Tightbeam.BuildStamp.build(),
       "sha" => Tightbeam.BuildStamp.sha(),
-      "features" => ["stale-turn-settlement-v1", "transcript-filters-v1"],
+      "features" => [
+        "stale-turn-settlement-v1",
+        "transcript-filters-v1",
+        "test-provider-base-urls-v1"
+      ],
       "adapters" => snapshot.adapters,
       "adaptersAsOf" => snapshot.as_of,
       "diagnostics" => diagnostic_health(),
