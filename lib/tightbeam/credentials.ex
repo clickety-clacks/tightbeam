@@ -467,10 +467,9 @@ defmodule Tightbeam.Credentials do
 
     # Quick setup asks for sign-in right after the gateway answers, while the
     # boot readiness task may still be installing the adapter this probe runs.
-    # Wait out that install, then ensure the adapter is present.
+    # Wait out that install before probing.
     with {:ok, target} <- Placement.account_target(config, host),
-         :ok <- Tightbeam.Spinup.Flight.await(host),
-         {:ok, _detail} <- Claude.ensure_adapter(target) do
+         :ok <- Tightbeam.Spinup.Flight.await(host) do
       root = Path.join(target.host_config.base_dir, "adapters")
       adapter = Map.get(target, :adapter_binary) || Claude.installed_adapter(root)
 

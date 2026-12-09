@@ -682,7 +682,7 @@ async function setup() {
     add(needsPair, `Pair this computer and create the first Tightbeam administrator for ${account.username}.`);
     for (const { provider } of pending) add(true, `Set up your ${provider} credential for agent turns.`);
     for (const { provider, key, native } of withoutKeys) {
-      notes.push(native ? `Run tightbeam onboard ${provider} --as-user ${state.admin ?? account.username} in a terminal to sign in.` :
+      notes.push(native ? `Run tightbeam onboard ${provider} --as-user ${receipt?.admin ?? account.username} in a terminal to sign in.` :
         `Skip ${provider} credential setup until you provide ${key}.`);
     }
     add(needsMain, 'Create your main Tightbeam conversation.');
