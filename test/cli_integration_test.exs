@@ -3855,6 +3855,162 @@ defmodule Tightbeam.CliIntegrationTest do
     assert %{"decisionRequests" => [%{"id" => ^last}], "nextCursor" => nil} = JSON.decode!(bytes)
   end
 
+  test "an allowlisted relay program passes on an exact coordinator-hold choice through the real CLI",
+       ctx do
+    for key <- [:decision_request_relay_enabled, :decision_relay_processes] do
+      previous = Application.fetch_env(:tightbeam, key)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, key, value)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+
+      Application.delete_env(:tightbeam, key)
+    end
+
+    hold = fn key ->
+      assert {:ok, request} =
+               DB.transaction(ctx.db, fn txn ->
+                 Escalation.file_coordinator_hold_in_txn(
+                   txn,
+                   "carla",
+                   key,
+                   "Retain the hold?",
+                   ["Keep", "Release"],
+                   100
+                 )
+               end)
+
+      request.id
+    end
+
+    cli = fn args ->
+      System.cmd(ctx.binary, args,
+        cd: ctx.outside,
+        stderr_to_stdout: true,
+        env: [
+          {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
+          {"TIGHTBEAM_TOKEN", "tbc_cli_integration"}
+        ]
+      )
+    end
+
+    relay_rule = fn id, process, choice ->
+      cli.([
+        "operator-rule",
+        id,
+        "--decision",
+        choice,
+        "--as-process",
+        process,
+        "--harklight-message",
+        "item_relay_1",
+        "--harklight-revision",
+        "3",
+        "--harklight-answered-at",
+        "2026-12-09T04:00:00Z"
+      ])
+    end
+
+    read = fn id ->
+      {bytes, 0} = cli.(["decision-request", "--request", id, "--as-user", "carla"])
+      JSON.decode!(bytes)["decisionRequest"]
+    end
+
+    refused! = fn {output, status}, code ->
+      assert status != 0
+      assert %{"ok" => false, "error" => %{"code" => ^code}} = machine_line!(output)
+    end
+
+    id = hold.("relay")
+
+    # Empty by default: the bundled program is refused until the relay is enabled.
+    refused!.(relay_rule.(id, "decision-request-relay", "Release"), "not_owner")
+    assert %{"status" => "open"} = read.(id)
+
+    Application.put_env(:tightbeam, :decision_request_relay_enabled, true)
+
+    # Enabling the bundled relay allows only the bundled program.
+    refused!.(relay_rule.(id, "other-relay", "Release"), "not_owner")
+
+    # Only an exact choice label is recorded; typed text is not interpreted.
+    for choice <- ["release", " Release", "Release please"] do
+      refused!.(relay_rule.(id, "decision-request-relay", choice), "invalid_decision")
+    end
+
+    refused!.(
+      cli.([
+        "operator-rule",
+        id,
+        "--response",
+        "Release",
+        "--as-process",
+        "decision-request-relay",
+        "--harklight-message",
+        "item_relay_1",
+        "--harklight-revision",
+        "3",
+        "--harklight-answered-at",
+        "2026-12-09T04:00:00Z"
+      ]),
+      "invalid_decision"
+    )
+
+    assert %{"status" => "open"} = open_hold = read.(id)
+    assert open_hold["decision"] == nil
+
+    # Only the coordinator-hold kind: an ordinary operator request is refused.
+    ordinary =
+      Escalation.operator_ask(ctx.db, %{
+        origin: "agent:cli-holder",
+        principal: {:session, ctx.session.session_key},
+        params:
+          Tightbeam.TestSupport.OperatorAskFixture.link(ctx.db, ctx.session.session_key, %{
+            question: "ship it?",
+            options: [%{label: "ship"}, %{label: "hold"}]
+          })
+      })
+
+    refused!.(relay_rule.(ordinary.id, "decision-request-relay", "ship"), "invalid")
+    assert %{"status" => "open"} = read.(ordinary.id)
+
+    assert {_output, 0} = relay_rule.(id, "decision-request-relay", "Release")
+
+    expected_rationale =
+      "Passed on by the program decision-request-relay, with no agent, from a Harklight answer. " <>
+        "Harklight recorded the exact choice \"Release\" from the owner, on message item_relay_1 " <>
+        "revision 3, at 2026-12-09T04:00:00Z. The relay did not interpret typed text."
+
+    assert %{
+             "status" => "ruled",
+             "decision" => "Release",
+             "rationale" => ^expected_rationale,
+             "rulingAttribution" => %{
+               "onBehalfOf" => "user:carla",
+               "performer" => %{
+                 "principal" => %{"state" => "known", "value" => "process:decision-request-relay"},
+                 "session" => %{"state" => "none"}
+               }
+             }
+           } = read.(id)
+
+    # Any other program needs explicit allowlisting.
+    other = hold.("explicit")
+    refused!.(relay_rule.(other, "other-relay", "Keep"), "not_owner")
+    Application.put_env(:tightbeam, :decision_relay_processes, "other-relay")
+    assert {_output, 0} = relay_rule.(other, "other-relay", "Keep")
+
+    assert %{
+             "status" => "ruled",
+             "decision" => "Keep",
+             "rulingAttribution" => %{
+               "performer" => %{"principal" => %{"value" => "process:other-relay"}}
+             }
+           } = read.(other)
+  end
+
   test "real gateway dispatch preserves ruled list and exact response equality",
        ctx do
     request =
