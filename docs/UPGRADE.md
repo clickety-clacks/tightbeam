@@ -181,6 +181,18 @@ new yes before acting; read-only inventory can proceed while waiting.
       `tightbeam kungfu setup <bundle>`. Complete every pending item it reports,
       or tell the user what remains and why. The command reports setup
       requirements; it does not perform setup for you.
+   8. **Refresh external agents' Harklight skill.** The steps above update
+      Tightbeam's own guidance, including its Harklight skills. They do not
+      update the `harklight` skill that `harklight-agent setup` installed for
+      Claude Code or Codex outside Tightbeam
+      (`~/.claude/skills/harklight/SKILL.md`,
+      `~/.agents/skills/harklight/SKILL.md`). Harklight Agent releases after
+      0.2.18, including one bundled in a Tightbeam package, refresh that skill
+      automatically the first time a new Agent version runs any command, under
+      the HOME it runs with. They leave skills that setup did not install
+      unchanged. With Harklight Agent 0.2.18 or older, or to refresh by hand,
+      run `harklight-agent setup` with no arguments on each computer whose
+      agents use the skill.
 
 ## 0.1.8 to 0.1.9 database rehearsal
 

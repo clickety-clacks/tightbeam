@@ -1608,7 +1608,43 @@ def scenario_shared(w):
         g.stop()
 
 
-LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": (SHARED_REQUIRED, scenario_shared)}
+# An upgraded Agent that cannot refresh its Harklight skill says so on stderr and carries on.
+STDERR_NOTE = ("Could not refresh the Harklight skill at /compat/.claude/skills/harklight/SKILL.md after upgrading "
+               "to harklight-agent 0.0.0: Permission denied (os error 13). Run `harklight-agent setup` to try again.")
+STDERR_REQUIRED = ["stderr.send", "stderr.revise"]
+
+
+def scenario_agent_stderr(w):
+    """Tightbeam reads an Agent command's result from stdout alone: a note the Agent writes on stderr
+    before its result does not change what Tightbeam decodes. The Agent under test runs behind a
+    wrapper that writes the note an upgraded Agent writes when it cannot refresh its skill."""
+    g = Gateway(w, "agent-stderr")
+    R = g.R
+    noisy = f"{g.d}/noisy-harklight-agent"
+    with open(noisy, "w") as f:
+        f.write(f"#!/bin/bash\necho '{STDERR_NOTE}' >&2\nexec '{w.agent}' \"$@\"\n")
+    os.chmod(noisy, 0o755)
+    g.use(noisy)
+    g.start()
+    try:
+        g.setup_org()
+        ok, d, raw = g.send("--type", "request", "--title", "stderr", "--body", "pick", "--choices-json", CHOICES, "--reply")
+        item = d.get("messageId")
+        message = (g.item(item)[0].get("message") or {}) if ok else {}
+        R.check("stderr.send", ok and d.get("outcome") == "committed" and message.get("title") == "stderr",
+                f"outcome={d.get('outcome')} server title={message.get('title')}" + ("" if ok else " " + raw))
+        if not needs(R, ["stderr.revise"], "the message from stderr.send", item):
+            return
+        rc, d, raw = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "stderr revised")
+        title = (g.item(item)[0].get("message") or {}).get("title")
+        R.check("stderr.revise", rc == 0 and title == "stderr revised",
+                f"rc={rc} outcome={d.get('outcome')} server title={title}" + ("" if rc == 0 else " " + raw))
+    finally:
+        g.stop()
+
+
+LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": (SHARED_REQUIRED, scenario_shared),
+        "agent-stderr": (STDERR_REQUIRED, scenario_agent_stderr)}
 
 
 def main():
