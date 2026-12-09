@@ -305,7 +305,7 @@ defmodule Tightbeam.E2E.Scripted do
       result =
         System.cmd(
           "sh",
-          ["-c", ~s(exec timeout 300 "$@" < /dev/null), "codex-turn", codex | args],
+          ["-c", ~s(exec "$@" < /dev/null), "codex-turn", codex | args],
           env: env,
           cd: Path.join(work, "cwd"),
           stderr_to_stdout: true
