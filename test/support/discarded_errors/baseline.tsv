@@ -106,20 +106,9 @@ lib/tightbeam/delivery_responsibilities.ex ephemeral_archetype?/1 rescue [Argume
 lib/tightbeam/dispatch.ex best_effort_denial/6 catch [_kind, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/event_log.ex existing_denial_payload_atom/1 rescue [ArgumentError] #1	Unknown denial keys are retained as strings without creating atoms.
 lib/tightbeam/filing_remedy.ex run/4 rescue [_] #1	Parked version-1 filing remedies store this closure checksum. Keep until the follow-up-as-data flag is lifted and no closure rows remain. FilingRemedy.Data carries the diagnostic.
-lib/tightbeam/gateway.ex accounts_result/3 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex assignment_harness_cancel/3 catch [_, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex assignment_harness_cancel/3 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex assignment_stop_target/3 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex default_seed_provider/3 error tuple {:error, _denial} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex harness_session/7 error tuple {:error, _reason} when changed_account? or slot != "shared" #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
+lib/tightbeam/gateway.ex default_seed_provider/3 error tuple {:error, _denial} #1	The projected provider is advisory. The seed resolves the actual route itself and returns that refusal with its cause.
+lib/tightbeam/gateway.ex harness_session/7 error tuple {:error, _reason} when changed_account? or slot != "shared" #1	The branch returns the loaded result, which carries the original error to the caller.
 lib/tightbeam/gateway.ex harness_session/7 error tuple {:error, _reason} when harness == :antigravity #1	The original loaded error is returned unchanged, avoiding a false fallback on an adapter fault.
-lib/tightbeam/gateway.ex local_credential_status/2 catch [:exit, _reason] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex ps_field/2 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex recorded_turn_failure_sentence/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex retired_workspace_entry/3 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex settle_turn_result/2 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex turn_credential_refusal/1 catch [:exit, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/gateway.ex turn_runner/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harklight_bounces.ex ack_owed/2 error tuple {:error, _} #1	pending_acknowledgments/1 already logs the database failure via HarklightFailures.log_db_failure/2; ack_owed/2 keeps the conservative pending-ack fallback.
 lib/tightbeam/harklight_child.ex request_stop/1 rescue [ArgumentError] #1	The listener passes an existing port and constant valid iodata. If the child exits before the stop command, cleanup is already underway and the drain still reports its outcome.
 lib/tightbeam/harklight_feed_custody.ex decode/1 rescue [ArgumentError] #1	The decoder logs the fixed ArgumentError class before returning invalid_feed_custody. Journal bytes stay private.
