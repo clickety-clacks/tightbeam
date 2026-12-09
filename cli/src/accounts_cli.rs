@@ -22,10 +22,16 @@ fn read_json(
     let request = dispatch::gateway_request("GET", endpoint, &path, Some(Duration::from_secs(15)));
     let response = match request.call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-        Err(ureq::Error::Transport(_)) => return Err(ReadError::Transport),
+        Err(ureq::Error::Transport(error)) => {
+            eprintln!("Account request transport failed ({:?})", error.kind());
+            return Err(ReadError::Transport);
+        }
     };
     let status = response.status();
-    let body = response.into_string().map_err(|_| ReadError::Transport)?;
+    let body = response.into_string().map_err(|error| {
+        eprintln!("Account response read failed ({:?})", error.kind());
+        ReadError::Transport
+    })?;
     let parsed = serde_json::from_str::<Value>(&body);
     if !(200..300).contains(&status) {
         return Err(ReadError::Http {
@@ -33,7 +39,10 @@ fn read_json(
             body: parsed.unwrap_or(Value::Null),
         });
     }
-    parsed.map_err(|_| ReadError::InvalidJson)
+    parsed.map_err(|error| {
+        eprintln!("Account response decode failed ({:?})", error.classify());
+        ReadError::InvalidJson
+    })
 }
 
 impl std::fmt::Display for ReadError {
