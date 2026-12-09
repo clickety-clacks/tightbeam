@@ -9,14 +9,23 @@ defmodule Tightbeam.HarklightHub do
   # listener uses, so nothing downstream of capture changes. A row of a
   # conversation this gateway does not follow is passed over.
   #
-  # The position belongs to the account: the Server numbers one sequence per
-  # identity, and a conversation's feed is a filter of it. The first start
-  # continues from the lowest position any of the account's conversations had
-  # saved; capture skips what a conversation already applied. A position the
-  # Server no longer serves is recovered with the Agent's all-sessions pending
-  # read (Agent 0.2.19), whose token and position are stored before any row is
-  # asked for. An account with a conversation that never saved a position starts
-  # from the beginning instead.
+  # The stream declares which conversations are this gateway's: `--owner ID` for
+  # every sender ID a conversation of the account was started under, on the
+  # listen and on every pending read (Agent 0.2.19, Server 0.2.49). The Server
+  # then marks delivered only what those senders started; any other system's
+  # conversation on the account is heard and passed over, and stays waiting for
+  # its own reader.
+  #
+  # The position belongs to the account and to the declaration: a declared
+  # reader is given the account's positions, which are not the positions a
+  # conversation's own listener saves, so the two are never compared and a
+  # conversation's own position is not moved by the stream. The first start
+  # reads what is waiting with the Agent's all-sessions pending read, whose
+  # token and position are stored before any row is asked for, and follows from
+  # there. So does a position the Server no longer serves. When a conversation
+  # is started under a sender ID not yet declared, the stream starts again with
+  # it and reads what is waiting once, which marks what the Server served
+  # before the ID was declared; it then continues from its position.
   #
   # Rows are applied at least once and captured once. A row of a conversation
   # whose send has not settled is kept and applied when the conversation
@@ -56,6 +65,7 @@ defmodule Tightbeam.HarklightHub do
     rev INTEGER,
     recoveryRev INTEGER,
     recoveryToken TEXT,
+    owners TEXT NOT NULL,
     CHECK ((recoveryRev IS NULL) = (recoveryToken IS NULL))
   );
   CREATE TABLE IF NOT EXISTS harklight_account_feed_kept (
@@ -63,8 +73,9 @@ defmodule Tightbeam.HarklightHub do
     handle TEXT NOT NULL,
     rev INTEGER NOT NULL,
     kind TEXT NOT NULL,
+    id TEXT NOT NULL,
     row TEXT NOT NULL,
-    PRIMARY KEY (account, handle, rev, kind)
+    PRIMARY KEY (account, handle, rev, kind, id)
   );
   """
 
@@ -115,7 +126,11 @@ defmodule Tightbeam.HarklightHub do
   def retry_delay(:last), do: List.last(@retry_delays)
   def retry_delay(attempt), do: Enum.at(@retry_delays, attempt, List.last(@retry_delays))
 
-  @doc "A conversation registered a message or its session came back: rows kept for it are applied."
+  @doc """
+  A conversation registered a message or its session came back: rows kept for it
+  are applied, and a sender ID it is the first to start a conversation under is
+  declared.
+  """
   def registered(hub, handle), do: GenServer.cast(hub, {:registered, handle})
 
   @impl true
@@ -128,6 +143,10 @@ defmodule Tightbeam.HarklightHub do
       child_opts: Keyword.get(opts, :child_opts, []),
       owner: Keyword.get(opts, :owner),
       caught_up: false,
+      # The sender IDs the open stream declared.
+      owners: [],
+      # No conversation of the account has a sender to declare yet.
+      idle: false,
       steady_delay: Keyword.get(opts, :steady_delay, 60_000),
       wall_now: Keyword.get(opts, :wall_now, fn -> System.system_time(:millisecond) end),
       # Why the stream is stopped, while its conversations are marked out.
@@ -166,12 +185,25 @@ defmodule Tightbeam.HarklightHub do
   def handle_cast({:registered, handle}, %{port: nil, down: down} = state) when down != nil,
     do: {:noreply, went_down(state, down, handle)}
 
+  def handle_cast({:registered, _handle}, %{port: nil, idle: true} = state) do
+    send(self(), :open)
+    {:noreply, %{state | idle: false}}
+  end
+
   def handle_cast({:registered, _handle}, %{port: nil} = state), do: {:noreply, state}
 
   def handle_cast({:registered, handle}, state) do
-    case apply_kept(state, handle) do
-      :ok -> {:noreply, state}
-      {:error, reason} -> {:noreply, state |> close() |> later(reason)}
+    with {:ok, true} <- declared?(state, handle),
+         :ok <- apply_kept(state, handle) do
+      {:noreply, state}
+    else
+      # Its sender is new to the account: the stream starts again with it.
+      {:ok, false} ->
+        send(self(), :open)
+        {:noreply, close(state)}
+
+      {:error, reason} ->
+        {:noreply, state |> close() |> later(reason)}
     end
   end
 
@@ -186,10 +218,11 @@ defmodule Tightbeam.HarklightHub do
          :ok <- release_crash_limit_holds(state),
          :ok <- finish_conversation_opens(state),
          :ok <- apply_kept(state, :all),
-         {:ok, rev} <- position(state) do
-      follow(state, rev)
+         {:ok, rev, owners} <- position(state) do
+      follow(state, rev, owners)
     else
       nil -> {:noreply, later(state, "cli_missing")}
+      :idle -> {:noreply, %{state | idle: true}}
       {:error, reason} -> {:noreply, later(state, reason)}
     end
   end
@@ -293,44 +326,80 @@ defmodule Tightbeam.HarklightHub do
 
   # ---- position
 
-  defp position(state) do
-    key = key(state.account)
+  # The sender IDs the account's conversations were started under: the sender
+  # of each conversation's first send.
+  @owners_sql """
+  SELECT DISTINCT senderId FROM (
+    SELECT o.senderId AS senderId,
+      COALESCE(json_extract(o.payload,'$.account'),'') AS account,min(o.createdAt)
+    FROM harklight_send_operations o WHERE o.state='bound' GROUP BY o.handle)
+  WHERE account=?1 ORDER BY senderId
+  """
 
+  defp declaration(state) do
+    case DB.query(state.db, @owners_sql, [key(state.account)]) do
+      {:ok, rows} -> {:ok, Enum.map(rows, &hd/1)}
+      {:error, reason} -> db_error("shared feed owner read", reason)
+    end
+  end
+
+  defp owner_args(owners), do: Enum.flat_map(owners, &["--owner", &1])
+
+  # Whether the sender the conversation was started under is one the open
+  # stream declared.
+  defp declared?(state, handle) do
     case DB.query(
            state.db,
-           "SELECT rev,recoveryRev,recoveryToken FROM harklight_account_feeds WHERE account=?1",
-           [key]
+           """
+           SELECT senderId FROM harklight_send_operations
+           WHERE handle=?1 AND state='bound' ORDER BY createdAt LIMIT 1
+           """,
+           [handle]
          ) do
-      {:ok, [[_, rev, token]]} when is_binary(token) ->
-        recover(state, rev, token)
+      {:ok, [[owner]]} -> {:ok, owner in state.owners}
+      {:ok, []} -> {:ok, true}
+      {:error, reason} -> db_error("shared feed owner read", reason)
+    end
+  end
 
-      {:ok, [[rev, nil, nil]]} when is_integer(rev) ->
-        {:ok, rev}
+  defp position(state) do
+    case declaration(state) do
+      {:ok, []} -> :idle
+      {:ok, owners} -> position(state, owners)
+      error -> error
+    end
+  end
+
+  defp position(state, owners) do
+    case DB.query(
+           state.db,
+           """
+           SELECT rev,recoveryRev,recoveryToken,owners FROM harklight_account_feeds
+           WHERE account=?1
+           """,
+           [key(state.account)]
+         ) do
+      # A recovery under way is finished under the declaration it was prepared
+      # with; the token is bound to it.
+      {:ok, [[_, rev, token, declared]]} when is_binary(token) ->
+        with {:ok, _} <- recover(state, rev, token, JSON.decode!(declared)),
+             do: position(state, owners)
+
+      {:ok, [[rev, nil, nil, declared]]} when is_integer(rev) ->
+        # The stream continues. With a sender added, what the Server served of
+        # its conversations before it was declared is read once first, and the
+        # position stays.
+        if JSON.decode!(declared) == owners,
+          do: {:ok, rev, owners},
+          else: with({:ok, rev} <- recover(state, owners), do: {:ok, rev, owners})
 
       # Its saved position expired.
-      {:ok, [[nil, nil, nil]]} ->
-        recover(state)
+      {:ok, [[nil, nil, nil, _]]} ->
+        with {:ok, rev} <- recover(state, owners), do: {:ok, rev, owners}
 
-      # The first start. A conversation with no saved position was never read,
-      # so nothing of the account is skipped: the stream starts at the beginning,
-      # and each conversation applies only what is past its own position.
+      # The first start.
       {:ok, []} ->
-        case DB.query(
-               state.db,
-               """
-               SELECT min(c.rev),count(*)-count(c.rev) FROM harklight_wake_handles h
-               LEFT JOIN harklight_feed_checkpoints c ON c.handle=h.handle
-               WHERE h.state IN ('active','unavailable') AND #{@account_sql}=?1
-               """,
-               [key]
-             ) do
-          {:ok, [[rev, unread]]} ->
-            rev = if unread == 0 and is_integer(rev), do: rev, else: 0
-            with :ok <- save(state, rev), do: {:ok, rev}
-
-          {:error, reason} ->
-            db_error("shared feed position read", reason)
-        end
+        with {:ok, rev} <- recover(state, owners), do: {:ok, rev, owners}
 
       {:error, reason} ->
         db_error("shared feed position read", reason)
@@ -341,8 +410,7 @@ defmodule Tightbeam.HarklightHub do
     case DB.query(
            state.db,
            """
-           INSERT INTO harklight_account_feeds(account,rev) VALUES(?1,?2)
-           ON CONFLICT(account) DO UPDATE SET rev=excluded.rev,recoveryRev=NULL,recoveryToken=NULL
+           UPDATE harklight_account_feeds SET rev=?2 WHERE account=?1
            """,
            [key(state.account), rev]
          ) do
@@ -374,11 +442,13 @@ defmodule Tightbeam.HarklightHub do
 
   # ---- recovery
 
-  # Everything waiting for the identity, at one fixed position. The token and
-  # position are stored first, so an interrupted recovery asks for the same
-  # rows again.
-  defp recover(state) do
-    case run(state, ["read", "--all-sessions", "--pending", "--prepare"]) do
+  # Everything waiting that the declaration hears, at one fixed position. The
+  # token, its position and its declaration are stored first, so an interrupted
+  # recovery asks for the same rows again.
+  defp recover(state, owners) do
+    args = ["read", "--all-sessions", "--pending", "--prepare"] ++ owner_args(owners)
+
+    case run(state, args) do
       {output, 0} ->
         case records(output) do
           [%{"kind" => "baseline_prepared", "rev" => rev, "token" => token, "answers" => "all"}]
@@ -386,14 +456,15 @@ defmodule Tightbeam.HarklightHub do
             case DB.query(
                    state.db,
                    """
-                   INSERT INTO harklight_account_feeds(account,recoveryRev,recoveryToken)
-                   VALUES(?1,?2,?3)
+                   INSERT INTO harklight_account_feeds(account,recoveryRev,recoveryToken,owners)
+                   VALUES(?1,?2,?3,?4)
                    ON CONFLICT(account) DO UPDATE
-                     SET recoveryRev=excluded.recoveryRev,recoveryToken=excluded.recoveryToken
+                     SET recoveryRev=excluded.recoveryRev,recoveryToken=excluded.recoveryToken,
+                       owners=excluded.owners
                    """,
-                   [key(state.account), rev, token]
+                   [key(state.account), rev, token, JSON.encode!(owners)]
                  ) do
-              {:ok, _} -> recover(state, rev, token)
+              {:ok, _} -> recover(state, rev, token, owners)
               {:error, reason} -> db_error("shared feed recovery write", reason)
             end
 
@@ -406,13 +477,27 @@ defmodule Tightbeam.HarklightHub do
     end
   end
 
-  defp recover(state, rev, token) do
-    case run(state, ["read", "--all-sessions", "--pending", "--resume", token]) do
+  defp recover(state, rev, token, owners) do
+    args = ["read", "--all-sessions", "--pending", "--resume", token] ++ owner_args(owners)
+
+    case run(state, args) do
       {output, 0} ->
         with {:ok, rows} <- baseline_rows(records(output), rev),
-             :ok <- apply_rows(state, Enum.sort_by(rows, & &1["rev"]), :recovered),
-             :ok <- save(state, rev) do
-          {:ok, rev}
+             :ok <- apply_rows(state, rows) do
+          # A position the stream still has is kept: the read was for a sender
+          # that was added, and nothing after the position may be skipped.
+          case DB.query(
+                 state.db,
+                 """
+                 UPDATE harklight_account_feeds
+                 SET rev=COALESCE(rev,?2),recoveryRev=NULL,recoveryToken=NULL
+                 WHERE account=?1 RETURNING rev
+                 """,
+                 [key(state.account), rev]
+               ) do
+            {:ok, [[rev]]} -> {:ok, rev}
+            {:error, reason} -> db_error("shared feed position write", reason)
+          end
         end
 
       {output, status} ->
@@ -423,7 +508,7 @@ defmodule Tightbeam.HarklightHub do
                  "UPDATE harklight_account_feeds SET recoveryRev=NULL,recoveryToken=NULL WHERE account=?1",
                  [key(state.account)]
                ) do
-            {:ok, _} -> recover(state)
+            {:ok, _} -> recover(state, owners)
             {:error, reason} -> db_error("shared feed recovery write", reason)
           end
         else
@@ -539,10 +624,10 @@ defmodule Tightbeam.HarklightHub do
 
   # ---- the stream
 
-  defp follow(state, rev) do
+  defp follow(state, rev, owners) do
     args =
       ["listen", "--follow", "--all-sessions", "--after", to_string(rev)] ++
-        ["--on-expired", "exit"]
+        ["--on-expired", "exit"] ++ owner_args(owners)
 
     opts = Keyword.put(state.child_opts, :env, state.env)
 
@@ -557,6 +642,7 @@ defmodule Tightbeam.HarklightHub do
             expired: false,
             diagnostics: [],
             caught_up: false,
+            owners: owners,
             reconnect: nil
         }
 
@@ -607,7 +693,7 @@ defmodule Tightbeam.HarklightHub do
       {:ok, %{"kind" => kind, "rev" => rev, "data" => data} = row}
       when kind in ["message", "entry", "advisory"] and is_integer(rev) and rev > 0 and
              is_map(data) ->
-        with :ok <- apply_rows(state, [row], :live),
+        with :ok <- apply_rows(state, [row]),
              :ok <- save(state, rev),
              do: {:ok, state}
 
@@ -631,11 +717,11 @@ defmodule Tightbeam.HarklightHub do
 
   # ---- routing
 
-  defp apply_rows(_state, [], _mode), do: :ok
+  defp apply_rows(_state, []), do: :ok
 
-  defp apply_rows(state, [row | rest], mode) do
-    with :ok <- own_row(nil, row, fn -> apply_row(state, row, mode) end),
-         do: apply_rows(state, rest, mode)
+  defp apply_rows(state, [row | rest]) do
+    with :ok <- own_row(nil, row, fn -> apply_row(state, row) end),
+         do: apply_rows(state, rest)
   end
 
   # A row that raises is that row's as well: it is logged and passed over.
@@ -645,7 +731,7 @@ defmodule Tightbeam.HarklightHub do
     error -> passed_over(handle, row, inspect(error.__struct__))
   end
 
-  defp apply_row(state, %{"rev" => rev} = row, mode) do
+  defp apply_row(state, %{"rev" => rev} = row) do
     case carries?(row) && route(state, row) do
       false ->
         :ok
@@ -654,7 +740,7 @@ defmodule Tightbeam.HarklightHub do
         # What was kept for the conversation is older than this row.
         with :ok <- apply_kept(state, handle) do
           applied =
-            case HarklightWakes.capture_shared(state.db, handle, rev, [row], mode) do
+            case HarklightWakes.capture_shared(state.db, handle, rev, [row], :account) do
               :ok ->
                 :ok
 
@@ -684,22 +770,26 @@ defmodule Tightbeam.HarklightHub do
     end
   end
 
-  defp apply_row(_state, _row, _mode), do: {:error, "unexpected_feed_record"}
+  defp apply_row(_state, _row), do: {:error, "unexpected_feed_record"}
 
   # ---- rows kept for a conversation whose send has not settled
 
   # The Server marks a row delivered when it serves it, so the conversation's
-  # own read would not be given it again: the row itself is kept.
+  # own read would not be given it again: the row itself is kept. The rows of
+  # one pending read share its position, so a row is known by what it is of.
   defp keep_rows(state, handle, rows) do
     Enum.reduce_while(rows, :ok, fn
-      %{"rev" => rev, "kind" => kind} = row, :ok when is_integer(rev) and is_binary(kind) ->
+      %{"rev" => rev, "kind" => kind, "data" => data} = row, :ok
+      when is_integer(rev) and is_binary(kind) and is_map(data) ->
+        id = data["entry_id"] || data["advisory_id"] || data["item_id"] || ""
+
         case DB.query(
                state.db,
                """
-               INSERT OR REPLACE INTO harklight_account_feed_kept(account,handle,rev,kind,row)
-               VALUES(?1,?2,?3,?4,?5)
+               INSERT OR REPLACE INTO harklight_account_feed_kept(account,handle,rev,kind,id,row)
+               VALUES(?1,?2,?3,?4,?5,?6)
                """,
-               [key(state.account), handle, rev, kind, JSON.encode!(row)]
+               [key(state.account), handle, rev, kind, id, JSON.encode!(row)]
              ) do
           {:ok, _} -> {:cont, :ok}
           {:error, reason} -> {:halt, db_error("shared feed kept-row write", reason)}
@@ -710,24 +800,24 @@ defmodule Tightbeam.HarklightHub do
     end)
   end
 
-  # Applies, in order, what was kept for one conversation or for all of them. A
-  # row whose send is still not settled, or whose session is still away, stays;
-  # a row of a send that failed or of a finished conversation is nobody's and
-  # is dropped.
+  # Applies, in the order it was given, what was kept for one conversation or
+  # for all of them. A row whose send is still not settled, or whose session is
+  # still away, stays; a row of a send that failed or of a finished conversation
+  # is nobody's and is dropped.
   defp apply_kept(state, which) do
     {filter, args} = if which == :all, do: {"", []}, else: {" AND handle=?2", [which]}
 
     case DB.query(
            state.db,
            """
-           SELECT handle,rev,kind,row FROM harklight_account_feed_kept
-           WHERE account=?1#{filter} ORDER BY rev
+           SELECT handle,rev,kind,id,row FROM harklight_account_feed_kept
+           WHERE account=?1#{filter} ORDER BY rowid
            """,
            [key(state.account) | args]
          ) do
       {:ok, kept} ->
-        Enum.reduce_while(kept, :ok, fn [handle, rev, kind, row], :ok ->
-          case apply_kept_row(state, handle, rev, kind, JSON.decode!(row)) do
+        Enum.reduce_while(kept, :ok, fn [handle, rev, kind, id, row], :ok ->
+          case apply_kept_row(state, handle, {rev, kind, id}, JSON.decode!(row)) do
             :ok -> {:cont, :ok}
             error -> {:halt, error}
           end
@@ -738,12 +828,12 @@ defmodule Tightbeam.HarklightHub do
     end
   end
 
-  defp apply_kept_row(state, handle, rev, kind, row) do
+  defp apply_kept_row(state, handle, {rev, kind, id}, row) do
     applied =
       own_row(handle, row, fn ->
         case followed(state, handle, row) do
           {:ok, handle, row} ->
-            case HarklightWakes.capture_shared(state.db, handle, rev, [row], :recovered) do
+            case HarklightWakes.capture_shared(state.db, handle, rev, [row], :account) do
               :ok -> :ok
               {:error, reason} when reason in [@unsettled, @away] -> :kept
               {:error, reason} when reason in @later -> {:error, reason}
@@ -767,9 +857,9 @@ defmodule Tightbeam.HarklightHub do
                state.db,
                """
                DELETE FROM harklight_account_feed_kept
-               WHERE account=?1 AND handle=?2 AND rev=?3 AND kind=?4
+               WHERE account=?1 AND handle=?2 AND rev=?3 AND kind=?4 AND id=?5
                """,
-               [key(state.account), handle, rev, kind]
+               [key(state.account), handle, rev, kind, id]
              ) do
           {:ok, _} ->
             # A conversation is not finished while a row is kept for it.
@@ -906,6 +996,10 @@ defmodule Tightbeam.HarklightHub do
       {output, 0} ->
         case JSON.decode(output) do
           {:ok, %{"message" => %{"item_id" => ^item} = message}} -> {:ok, message}
+          # The stream hears every connection of the account. An item this
+          # connection did not send is read in the account's view, and its
+          # conversation is another connection's.
+          {:ok, %{"view" => "account"}} -> {:ok, %{}}
           _ -> {:error, "harklight_message_lookup_failed"}
         end
 

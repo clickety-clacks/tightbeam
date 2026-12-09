@@ -6244,7 +6244,7 @@ defmodule Tightbeam.HarklightWakes do
 
   defp capture_feed_transaction(db, handle, rev, frames, mode, manual?, check)
        when is_integer(rev) and rev >= 0 and
-              (mode in [:baseline, :live, :recovered] or
+              (mode in [:baseline, :live, :account] or
                  (is_tuple(mode) and elem(mode, 0) == :pending)) do
     DB.transaction(db, fn txn ->
       :ok = check.(txn)
@@ -6305,16 +6305,18 @@ defmodule Tightbeam.HarklightWakes do
           end
         end)
 
-        # A row an account's recovery found may be older than this
-        # conversation's position.
-        Txn.q(
-          txn,
-          """
-          INSERT INTO harklight_feed_checkpoints(handle,rev) VALUES(?1,?2)
-          ON CONFLICT(handle) DO UPDATE SET rev=excluded.rev
-          """,
-          [handle, if(mode == :recovered, do: max(rev, previous), else: rev)]
-        )
+        # A row of the account's stream is at the account's position, which is
+        # not this conversation's: its own is neither compared nor moved.
+        if mode != :account do
+          Txn.q(
+            txn,
+            """
+            INSERT INTO harklight_feed_checkpoints(handle,rev) VALUES(?1,?2)
+            ON CONFLICT(handle) DO UPDATE SET rev=excluded.rev
+            """,
+            [handle, rev]
+          )
+        end
 
         with {:pending, token} <- mode,
              [] <-
