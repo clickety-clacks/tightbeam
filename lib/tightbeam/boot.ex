@@ -68,3 +68,5 @@ defmodule Tightbeam.Boot do
     File.rename!(temporary, path)
   end
 end
+
+# docs-rail test
