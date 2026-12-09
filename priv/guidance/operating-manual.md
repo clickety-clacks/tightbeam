@@ -36,11 +36,13 @@ One observer can serve many watchers:
 ```sh
 tightbeam fact-producer-claim --producer observer --kind build.ready --live-for 1h
 tightbeam wake --session "$WATCHER" --when-fact build.ready --when-scope "$SCOPE" --fallback-after 3h --wait-reason "Waiting for the build result" --prompt "Read the build result"
-tightbeam condition --kind build.ready --scope "$SCOPE"
+tightbeam condition --kind build.ready --scope "$SCOPE"   # records the fact
+tightbeam fact-get --kind build.ready --scope "$SCOPE"    # reads; records nothing
 ```
 
 A claim advertises coverage; it does not start an observer. Each watcher can
 register the wake; the observer files the fact when it observes the result.
+`condition` records: never run it to check for a fact. Use `fact-get` to check.
 A fallback asks for readback, not an assumed success.
 
 For parallel work, dispatch independent parts:

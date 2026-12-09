@@ -76,7 +76,8 @@ if [[ $PURPOSE == candidate-soak || -f "$DIR/release-candidate-manifest.json" ]]
     (.schema == "tightbeam-release-candidate-proof/v1"
      or ($purpose == "candidate-soak" and .schema == "tightbeam-release-candidate-proof/v2" and .platforms == ["linux-x86_64"]))
     and .repository == "clickety-clacks/tightbeam"
-    and .candidate_ref == "refs/heads/main"
+    and (.candidate_ref == "refs/heads/main"
+         or ((.candidate_ref | startswith("refs/heads/release-candidate/")) and $ci_run == ""))
     and .run_id == $run
     and .source_sha == $source
     and .workflow_sha == $workflow_sha

@@ -966,6 +966,7 @@ defmodule Tightbeam.Wire.Router do
           call = %{
             verb: "retire",
             origin: "user:#{device.user_id}",
+            principal: {:user, device.user_id},
             session_key: session_key,
             params: params
           }

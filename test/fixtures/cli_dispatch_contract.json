@@ -31,7 +31,7 @@
   "fact-demand": ["fact-demand", "--kind-prefix", "fixture"],
   "fact-producer-claim": ["fact-producer-claim", "--producer", "fixture", "--kind", "fixture.event", "--live-for", "1m"],
   "fact-producers": ["fact-producers"],
-  "facts-read": null,
+  "facts-read": ["fact-get", "--kind", "fixture.event"],
   "harklight-ack": ["harklight-ack", "--handle", "fixture", "--event", "fixture"],
   "harklight-briefings-catchup": ["harklight-briefings-catchup"],
   "harklight-focus": ["harklight-focus"],

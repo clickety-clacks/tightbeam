@@ -66,6 +66,7 @@ impl CommandContext {
             Doctor { .. } => ("cli.doctor", CatalogAndDispatch),
             Wake { .. } => ("cli.wake", DispatchPath),
             Condition { .. } => ("cli.condition", DispatchPath),
+            FactGet { .. } => ("cli.fact_get", DispatchPath),
             FactDemand { .. } => ("cli.fact_demand", DispatchPath),
             FactProducerClaim { .. } => ("cli.fact_producer_claim", DispatchPath),
             FactProducers { .. } => ("cli.fact_producers", DispatchPath),
@@ -385,6 +386,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | ArtifactContentCapacity { .. }
         | Artifacts { .. }
         | SavedRuleShow { .. }
+        | FactGet { .. }
         | FactDemand { .. }
         | FactProducers { .. }
         | List { .. }

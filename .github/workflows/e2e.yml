@@ -1,0 +1,88 @@
+name: e2e
+
+# The end-to-end harness (docs/E2E.md). Started by hand or by an agent with
+# `gh workflow run e2e.yml`; never by a pull request, so fork code cannot reach
+# these runners. It is not part of ci.yml and is never a required check.
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "candidate:RUN_ID | tag:vX.Y.Z+N | build:GIT_SHA"
+        required: true
+        type: string
+      select:
+        description: "full | major | flag:NAME | targeted"
+        required: true
+        default: full
+        type: string
+      change:
+        description: "BASE..HEAD for major or targeted (optional)"
+        required: false
+        default: ""
+        type: string
+      area:
+        description: "Extra areas, comma-separated (optional)"
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "linux, macos, or linux,macos"
+        required: false
+        default: "linux,macos"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  linux:
+    if: contains(inputs.platforms, 'linux')
+    runs-on: [self-hosted, tb-e2e, Linux]
+    timeout-minutes: 300
+    steps: &e2e-steps
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run the e2e harness
+        env:
+          GH_TOKEN: ${{ github.token }}
+          E2E_PACKAGE: ${{ inputs.package }}
+          E2E_SELECT: ${{ inputs.select }}
+          E2E_CHANGE: ${{ inputs.change }}
+          E2E_AREA: ${{ inputs.area }}
+        run: |
+          set -- --package "$E2E_PACKAGE" --select "$E2E_SELECT" --out "$RUNNER_TEMP/e2e-out"
+          if [ -n "$E2E_CHANGE" ]; then set -- "$@" --change "$E2E_CHANGE"; fi
+          if [ -n "$E2E_AREA" ]; then set -- "$@" --area "$E2E_AREA"; fi
+          status=0
+          sh scripts/e2e.sh "$@" || status=$?
+          # Exit 3 is "not a pass, nothing failed". Outside `full` that is
+          # usually a platform where no leg can run yet (scripted legs on
+          # macOS), so it is a warning, not a red job. A `full` run that is
+          # not a pass stays red. e2e-result.json's status is the verdict.
+          if [ "$status" = 3 ] && [ "$E2E_SELECT" != full ]; then
+            echo "::warning::e2e did not pass on $RUNNER_OS (nothing ran or not every leg ran); see the summary"
+            status=0
+          fi
+          exit "$status"
+      - name: Publish the summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/e2e-out/summary.md" ]; then
+            cat "$RUNNER_TEMP/e2e-out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e2e-out/
+          retention-days: 90
+          if-no-files-found: warn
+
+  macos:
+    if: contains(inputs.platforms, 'macos')
+    runs-on: [self-hosted, tb-e2e, macOS]
+    timeout-minutes: 300
+    steps: *e2e-steps
