@@ -3244,8 +3244,25 @@ defmodule Tightbeam.Acp.AdapterTest do
              %{"method" => "session/load", "mcpServers" => []}
            ] = session_requests(capture_path)
 
-    assert [%{"method" => "initialize", "clientCapabilities" => %{"subagents" => %{}}}] =
+    assert [%{"method" => "initialize", "clientCapabilities" => capabilities}] =
              Enum.filter(captured_requests(capture_path), &(&1["method"] == "initialize"))
+
+    refute Map.has_key?(capabilities, "subagents")
+  end
+
+  # claude-agent-acp ends a subagents-declaring client's turn before its
+  # background subagents report back, so Claude alone omits the capability.
+  test "initialize declares subagents for every harness except Claude" do
+    for {harness, model, expected} <- [{:claude, "haiku", false}, {:codex, "gpt-old", true}] do
+      {adapter, capture_path} = start_adapter(harness: harness)
+      assert {:ok, "sess-1"} = Adapter.new_session(adapter, Model.new(model), "/tmp", [], "g")
+
+      assert [%{"method" => "initialize", "clientCapabilities" => capabilities}] =
+               Enum.filter(captured_requests(capture_path), &(&1["method"] == "initialize"))
+
+      assert Map.has_key?(capabilities, "subagents") == expected, "#{harness}"
+      assert capabilities["fs"] == %{"readTextFile" => false, "writeTextFile" => false}
+    end
   end
 
   test "bounded continuity guidance uses the supported harness channel on new and load" do
