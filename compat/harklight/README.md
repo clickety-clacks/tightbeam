@@ -21,6 +21,13 @@ Optional: `--baseline-agent-binary` adds the in-place upgrade from that Agent an
 person commands, 0.2.16 and older); `--pi-prefix` reuses an installed pi CLI; `--sender-prefix P` makes the run send as `Pcompat` and
 `Plegacy` instead of `compat` and `app:compat` (for example `app:tightbeam-e2e/<run-id>/`).
 
+`--stack-fixture PATH` brings the Server up with Harklight's shared e2e stack fixture
+(`fixtures/e2e-stack/stack` in a Harklight Server release) instead of this harness's own bring-up:
+`stack up`, `enroll`, `start`/`stop`, and `upgrade --via` for the protocol-0.1 messages. With a
+sender prefix, the legacy Agent identity is granted `Plegacy`. `result.json` versions then add
+`server_bring_up` and `server_package_sha256`, and `logs/` gets the fixture's `server.log` and
+`fixture.log`. Without it nothing changes.
+
 Needs: Linux x86_64 with glibc 2.39, bash, python3 3.12+, node 22+, npm, openssl, curl, ps, pgrep.
 Network: the npm registry (the pi CLI, and the harness adapters the gateway installs on boot).
 
