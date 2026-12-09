@@ -2908,9 +2908,11 @@ fn update_client_cli(
                 }
                 match ship_current_cli(io, false, &host.ssh, cli_bin) {
                     Ok(()) => {
-                        let build = local_release_build(io)
-                            .map(|(tag, _, _)| format!(" as {tag}"))
-                            .unwrap_or_default();
+                        let build = match local_release_build(io) {
+                            Ok(Some((tag, _, _))) => format!(" as {tag}"),
+                            Ok(None) => String::new(),
+                            Err(error) => format!(" (release build unreadable: {error})"),
+                        };
                         io.log(&format!(
                             "[update-clients] {}: updated ({version} -> {current_version}){build}",
                             host.name
@@ -2948,9 +2950,19 @@ fn same_version_is_current(
             host.name
         )
     };
-    let Some((tag, build, sha256)) = local_release_build(io) else {
-        io.log(&current());
-        return true;
+    let (tag, build, sha256) = match local_release_build(io) {
+        Ok(Some(release)) => release,
+        Ok(None) => {
+            io.log(&current());
+            return true;
+        }
+        Err(reason) => {
+            io.log(&format!(
+                "[update-clients] {}: build check failed — {reason}; leaving the CLI as is",
+                host.name
+            ));
+            return true;
+        }
     };
     let destination = format!("{cli_bin}/tightbeam");
     match remote_cli_snapshot(io, &host.ssh, &destination)
@@ -3077,11 +3089,13 @@ path.join(dir,'node_modules',name,'package.json'),'utf8')).version}catch{return 
             .join(" ")
     );
     let answer = ssh(io, false, &host.ssh, &script).map_err(|error| command_failure(&error))?;
-    let versions: Vec<Option<String>> = answer
+    let last = answer
         .lines()
-        .rev()
-        .find_map(|line| serde_json::from_str(line.trim()).ok())
-        .ok_or_else(|| "no readable adapter version answer".to_owned())?;
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .ok_or_else(|| "no adapter version answer".to_owned())?;
+    let versions: Vec<Option<String>> = serde_json::from_str(last)
+        .map_err(|error| format!("unreadable adapter version answer {last:?}: {error}"))?;
     if versions.len() == pins.len() {
         Ok(versions)
     } else {
@@ -3472,7 +3486,7 @@ fn ship_current_cli(
         None,
         None,
     )?;
-    if let Some((tag, _build, sha256)) = local_release_build(io) {
+    if let Some((tag, _build, sha256)) = local_release_build(io).map_err(exec_failure)? {
         write_build_marker(io, dry_run, ssh_dest, cli_bin, &tag, &sha256)?;
     }
     Ok(())
@@ -3681,17 +3695,26 @@ fn build_marker_path(cli_bin: &str) -> String {
 }
 
 /// The release build number in a tag such as `v0.1.17+7393`.
-fn tag_build(tag: &str) -> Option<u64> {
-    tag.split_once('+')?.1.parse().ok()
+fn tag_build(tag: &str) -> Result<Option<u64>, String> {
+    match tag.split_once('+') {
+        None => Ok(None),
+        Some((_, build)) => build
+            .parse()
+            .map(Some)
+            .map_err(|error| format!("release tag {tag} has an unreadable build number: {error}")),
+    }
 }
 
 /// The build marker's build number, when the marker names the binary with `sha256`.
-fn marker_build(line: Option<&str>, sha256: &str) -> Option<u64> {
-    let mut fields = line?.split_whitespace();
-    let tag = fields.next()?;
-    (fields.next()? == sha256 && fields.next().is_none())
-        .then(|| tag_build(tag))
-        .flatten()
+fn marker_build(line: Option<&str>, sha256: &str) -> Result<Option<u64>, String> {
+    let Some(line) = line else {
+        return Ok(None);
+    };
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    match fields.as_slice() {
+        [tag, marked] if *marked == sha256 => tag_build(tag),
+        _ => Ok(None),
+    }
 }
 
 fn write_build_marker(
@@ -3721,11 +3744,22 @@ fn write_build_marker(
 
 /// This CLI's release tag, build number and binary SHA-256, when it runs from a
 /// packaged release. A source build has none and compares by version alone.
-fn local_release_build(io: &dyn CeremonyIo) -> Option<(String, u64, String)> {
-    let identity = current_release_identity(io).ok()?;
-    let build = tag_build(&identity.tag)?;
-    let bytes = fs::read(io.current_exe().ok()?).ok()?;
-    Some((identity.tag, build, sha256_hex(&bytes)))
+fn local_release_build(io: &dyn CeremonyIo) -> Result<Option<(String, u64, String)>, String> {
+    let executable = io.current_exe()?;
+    let packaged = executable
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|root| root.join("release-provenance.json").exists());
+    if !packaged {
+        return Ok(None);
+    }
+    let identity = current_release_identity(io)?;
+    let Some(build) = tag_build(&identity.tag)? else {
+        return Ok(None);
+    };
+    let bytes = fs::read(&executable)
+        .map_err(|error| format!("cannot read this CLI to hash it: {error}"))?;
+    Ok(Some((identity.tag, build, sha256_hex(&bytes))))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3773,7 +3807,7 @@ fn refresh_darwin_cli(
         &snapshot,
         &artifact.version,
         &artifact.sha256,
-        tag_build(&artifact.tag),
+        tag_build(&artifact.tag).map_err(exec_failure)?,
     )
     .map_err(exec_failure)?;
     // The bundled Agent travels with the CLI build; a kept newer build keeps its own.
@@ -3871,7 +3905,7 @@ fn remote_cli_snapshot(
                 .and_then(sha256_from_shasum)
                 .ok_or_else(|| exec_failure("cannot read existing satellite CLI SHA-256"))?
                 .to_owned();
-            let build = marker_build(lines.next(), &sha256);
+            let build = marker_build(lines.next(), &sha256).map_err(exec_failure)?;
             Ok(RemoteCliSnapshot::Present {
                 version,
                 sha256,
@@ -6595,13 +6629,13 @@ mod tests {
         let sha = "c".repeat(64);
         assert_eq!(
             marker_build(Some(&format!("v0.1.17+7322 {sha}")), &sha),
-            Some(7322)
+            Ok(Some(7322))
         );
         assert_eq!(
             marker_build(Some(&format!("v0.1.17+7322 {}", "d".repeat(64))), &sha),
-            None
+            Ok(None)
         );
-        assert_eq!(marker_build(None, &sha), None);
+        assert_eq!(marker_build(None, &sha), Ok(None));
     }
 
     #[cfg(target_os = "macos")]
