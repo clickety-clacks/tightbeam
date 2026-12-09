@@ -506,6 +506,8 @@ defmodule Tightbeam.HarnessProcessTest do
     tmp_dir: tmp
   } do
     Tightbeam.HarnessProcessFixture.run!(tmp, 14)
+    # The not-yet-written identity is the ordinary boot shape, not a failure.
+    refute File.read!(Path.join(tmp, "runtime.log")) =~ "boot identity first read failed"
   end
 
   test "boot reconciliation clears a fence with no unresolved launch", %{tmp_dir: tmp} do
