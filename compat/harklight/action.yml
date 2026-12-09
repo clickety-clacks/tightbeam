@@ -18,7 +18,9 @@ inputs:
     description: Directory holding tightbeam-*-linux-x86_64*.tgz (the candidate package or a release asset) and its SHA256SUMS.
     default: ""
   agent-release:
-    description: Harklight Agent release tag or "latest". Ignored when agent-dir is set.
+    description: >-
+      Harklight Agent release tag, "latest", or "bundled" for the Agent the Tightbeam package ships in
+      libexec/harklight-agent. Ignored when agent-dir is set.
     default: latest
   agent-dir:
     description: Directory holding harklight-agent-*-x86_64-unknown-linux-gnu.tar.gz and its SHA256SUMS.
@@ -66,12 +68,29 @@ runs:
           fi | sed "s/^/${prefix}_/"
         }
         {
-          fetch tightbeam "$TIGHTBEAM_DIR" "$TIGHTBEAM_RELEASE" tightbeam
-          fetch harklight-agent "$AGENT_DIR" "$AGENT_RELEASE" agent
+          tightbeam=$(fetch tightbeam "$TIGHTBEAM_DIR" "$TIGHTBEAM_RELEASE" tightbeam)
+          echo "$tightbeam"
+          if [[ -z "$AGENT_DIR" && "$AGENT_RELEASE" == bundled ]]; then
+            # The package's own Agent, taken from the verified package.
+            package=$(sed -n 's/^tightbeam_file=//p' <<<"$tightbeam")
+            mkdir -p "$WORK/inputs/bundled"
+            tar -xzf "$package" -C "$WORK/inputs/bundled"
+            binary=$(find "$WORK/inputs/bundled" -path '*/libexec/harklight-agent' -type f | head -n 1)
+            if [[ -z "$binary" ]]; then
+              echo "The Tightbeam package ships no libexec/harklight-agent" >&2
+              exit 1
+            fi
+            echo "agent_file=$binary"
+            echo "agent_binary=$binary"
+            echo "agent_version=$("$binary" --version | awk '{print $2}')"
+            echo "agent_bundled=true"
+          else
+            fetch harklight-agent "$AGENT_DIR" "$AGENT_RELEASE" agent
+          fi
           fetch harklight-server "$SERVER_DIR" "$SERVER_RELEASE" server
           # An Agent release older than the current one may lack the commands that act as the person, so
           # the current release plays the person for it.
-          if [[ -z "$AGENT_DIR" && "${AGENT_RELEASE:-latest}" != latest ]]; then
+          if [[ -z "$AGENT_DIR" && "${AGENT_RELEASE:-latest}" != latest && "$AGENT_RELEASE" != bundled ]]; then
             fetch harklight-agent "" latest person
           fi
         } | tee -a "$GITHUB_OUTPUT"
@@ -113,6 +132,7 @@ runs:
         TIGHTBEAM_VERSION: ${{ steps.inputs.outputs.tightbeam_version }}
         TIGHTBEAM_TAG: ${{ steps.inputs.outputs.tightbeam_tag }}
         AGENT_VERSION: ${{ steps.inputs.outputs.agent_version }}
+        AGENT_BUNDLED: ${{ steps.inputs.outputs.agent_bundled == 'true' }}
         SERVER_VERSION: ${{ steps.inputs.outputs.server_version }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
       run: |
@@ -129,9 +149,10 @@ runs:
         fi
         jq -n --arg label "$LABEL" --arg tb "$TIGHTBEAM_VERSION" --arg tb_tag "$TIGHTBEAM_TAG" \
           --arg agent "$AGENT_VERSION" --arg server "$SERVER_VERSION" --arg run "$RUN_URL" \
-          --arg exit "${HARNESS_EXIT:-}" --slurpfile result "$cell/result.json" '
+          --arg exit "${HARNESS_EXIT:-}" --argjson bundled "$AGENT_BUNDLED" --slurpfile result "$cell/result.json" '
             {label: $label,
              versions: {tightbeam: $tb, harklightAgent: $agent, harklightServer: $server},
+             bundledAgent: $bundled,
              tightbeamTag: $tb_tag, run: $run,
              passed: ($exit == "0" and $result[0].passed == true),
              operations: $result[0].operations}

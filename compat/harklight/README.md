@@ -18,7 +18,8 @@ the scratch session runs on Tightbeam's local-model provider, answered by a fake
 
 Optional: `--baseline-agent-binary` adds the in-place upgrade from that Agent and back;
 `--person-binary` names the Agent that acts as the person (needed when the one under test lacks the
-person commands, 0.2.16 and older); `--pi-prefix` reuses an installed pi CLI.
+person commands, 0.2.16 and older); `--pi-prefix` reuses an installed pi CLI; `--sender-prefix P` makes the run send as `Pcompat` and
+`Plegacy` instead of `compat` and `app:compat` (for example `app:tightbeam-e2e/<run-id>/`).
 
 Needs: Linux x86_64 with glibc 2.39, bash, python3 3.12+, node 22+, npm, openssl, curl, ps, pgrep.
 Network: the npm registry (the pi CLI, and the harness adapters the gateway installs on boot).
