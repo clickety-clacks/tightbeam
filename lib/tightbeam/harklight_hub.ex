@@ -23,6 +23,14 @@ defmodule Tightbeam.HarklightHub do
   # registers, so one conversation's row never holds up the others; the stream
   # stops, and continues from the saved position, only when nothing can be
   # applied.
+  #
+  # While the stream is stopped none of the account's conversations is read.
+  # Each is given the outage a listener of its own would have, so its session
+  # is told the same way when the stream stays down and when it is back. The
+  # owner's Main gets the reports a listener sends it: an installed Agent this
+  # release was not verified with, and a stop or a refused reconnect that shows
+  # an incompatibility. A report names a conversation, so the account's
+  # earliest one stands for the stream.
 
   use GenServer
   require Logger
@@ -33,8 +41,10 @@ defmodule Tightbeam.HarklightHub do
     HarklightAccounts,
     HarklightAgent,
     HarklightChild,
+    HarklightCompatibility,
     HarklightFailures,
     HarklightHoldReason,
+    HarklightListenerOutage,
     HarklightWakes
   }
 
@@ -118,6 +128,14 @@ defmodule Tightbeam.HarklightHub do
       child_opts: Keyword.get(opts, :child_opts, []),
       owner: Keyword.get(opts, :owner),
       caught_up: false,
+      steady_delay: Keyword.get(opts, :steady_delay, 60_000),
+      wall_now: Keyword.get(opts, :wall_now, fn -> System.system_time(:millisecond) end),
+      # Why the stream is stopped, while its conversations are marked out.
+      down: nil,
+      # The conversations given an outage since the stream was last steady.
+      out: MapSet.new(),
+      # The refused reconnect Main was told of, until the Agent is through.
+      reconnect: nil,
       retry_delays: Keyword.get(opts, :retry_delays, @retry_delays),
       attempt: 0,
       timer: nil,
@@ -142,8 +160,12 @@ defmodule Tightbeam.HarklightHub do
 
   def handle_call(:retry, _from, state), do: {:reply, {:listening, %{}}, state}
 
-  # A closed stream applies what it kept when it opens.
+  # A closed stream applies what it kept when it opens. A conversation that
+  # registers while the stream is stopped is out like the others.
   @impl true
+  def handle_cast({:registered, handle}, %{port: nil, down: down} = state) when down != nil,
+    do: {:noreply, went_down(state, down, handle)}
+
   def handle_cast({:registered, _handle}, %{port: nil} = state), do: {:noreply, state}
 
   def handle_cast({:registered, handle}, state) do
@@ -160,6 +182,7 @@ defmodule Tightbeam.HarklightHub do
     with {:ok, env} <- HarklightAccounts.agent_env(state.account),
          executable when is_binary(executable) <- HarklightAgent.find_executable(),
          state = %{state | env: env, executable: executable},
+         :ok <- note_agent_version(state),
          :ok <- release_crash_limit_holds(state),
          :ok <- finish_conversation_opens(state),
          :ok <- apply_kept(state, :all),
@@ -194,7 +217,22 @@ defmodule Tightbeam.HarklightHub do
         reason =
           HarklightFailures.classify_agent_output({:listen_exit, status, state.diagnostics})
 
-        {:noreply, later(state, reason)}
+        {:noreply, later(state, reason, listen_details(reason, state.diagnostics))}
+    end
+  end
+
+  # The stream stayed up after catching up: its conversations have recovered.
+  def handle_info({:steady, port}, %{port: port} = state) when is_port(port) do
+    case finish_outages(state) do
+      {:ok, handles} ->
+        back = Enum.uniq(handles ++ MapSet.to_list(state.out))
+        if back != [], do: tell(state, {:shared_recovered, back})
+        {:noreply, %{state | out: MapSet.new()}}
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("shared feed outage completion", reason)
+        Process.send_after(self(), {:steady, port}, state.steady_delay)
+        {:noreply, state}
     end
   end
 
@@ -518,7 +556,8 @@ defmodule Tightbeam.HarklightHub do
             buffer: "",
             expired: false,
             diagnostics: [],
-            caught_up: false
+            caught_up: false,
+            reconnect: nil
         }
 
         handle_info({port, {:data, initial}}, state)
@@ -547,11 +586,16 @@ defmodule Tightbeam.HarklightHub do
   defp apply_line(state, line) do
     case JSON.decode(line) do
       {:ok, %{"kind" => "caught_up", "rev" => rev}} when is_integer(rev) and rev >= 0 ->
-        with :ok <- save(state, rev) do
+        with :ok <- save(state, rev),
+             :ok <- if(state.caught_up, do: :ok, else: reading_again(state)) do
           # Once for each time the stream opens; later rows say which
           # conversation they changed.
-          if not state.caught_up, do: tell(state, :shared_caught_up)
-          {:ok, %{state | attempt: 0, caught_up: true}}
+          if not state.caught_up do
+            tell(state, :shared_caught_up)
+            Process.send_after(self(), {:steady, state.port}, state.steady_delay)
+          end
+
+          {:ok, %{state | attempt: 0, caught_up: true, down: nil}}
         end
 
       {:ok, %{"kind" => "cursor_expired"}} ->
@@ -579,7 +623,8 @@ defmodule Tightbeam.HarklightHub do
 
           {:error, "invalid_listener_line"}
         else
-          {:ok, %{state | diagnostics: Enum.take([line | state.diagnostics], 3)}}
+          state = %{state | diagnostics: Enum.take([line | state.diagnostics], 3)}
+          {:ok, observe_reconnect(state, line)}
         end
     end
   end
@@ -893,6 +938,184 @@ defmodule Tightbeam.HarklightHub do
       {:error, "harklight_message_lookup_failed"}
   end
 
+  # ---- outages
+
+  @doc """
+  Starts the outage of every conversation of the account, or of one, and
+  returns the outages for the listener manager, which times their notices.
+  """
+  def start_outages(db, account, details, now, which \\ :all) do
+    {filter, args} = if which == :all, do: {"", []}, else: {" AND h.handle=?2", [which]}
+
+    DB.transaction(db, fn txn ->
+      handles =
+        Txn.q(
+          txn,
+          """
+          SELECT h.handle FROM harklight_wake_handles h
+          WHERE h.state IN ('active','unavailable') AND #{@account_sql}=?1#{filter}
+          ORDER BY h.createdAt,h.handle
+          """,
+          [account | args]
+        )
+
+      for [handle] <- handles,
+          row = HarklightListenerOutage.start_in_txn(txn, handle, details, now),
+          do: row
+    end)
+  end
+
+  defp went_down(state, details, which) do
+    case start_outages(state.db, key(state.account), details, state.wall_now.(), which) do
+      {:ok, rows} ->
+        if rows != [], do: tell(state, {:shared_outages, rows})
+
+        # One report for the stream's stop, where a listener sends one for its
+        # conversation's.
+        with :all <- which, [[handle, episode | _] | _] <- rows do
+          HarklightCompatibility.incompatibility_seen(state.db, handle, episode)
+        end
+
+        %{state | down: details, out: Enum.into(rows, state.out, &hd/1)}
+
+      # The next stop of the stream starts them.
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("shared feed outage start", reason)
+        state
+    end
+  end
+
+  # The stream has read to the end again, so its conversations are being read;
+  # an outage is finished once the stream has stayed up.
+  defp reading_again(state) do
+    case DB.query(
+           state.db,
+           """
+           UPDATE harklight_wake_handles AS h SET state='active',lastError=NULL,updatedAt=?2
+           WHERE h.state='unavailable' AND #{@account_sql}=?1
+             AND EXISTS(SELECT 1 FROM harklight_listener_outages o WHERE o.handle=h.handle)
+             AND NOT EXISTS(SELECT 1 FROM harklight_feed_stops s WHERE s.handle=h.handle)
+             AND NOT EXISTS(SELECT 1 FROM harklight_feed_pauses p WHERE p.handle=h.handle)
+           """,
+           [key(state.account), System.system_time(:millisecond)]
+         ) do
+      {:ok, _} -> :ok
+      {:error, reason} -> db_error("shared feed outage read", reason)
+    end
+  end
+
+  # A session that was told its conversation stopped is told it is back.
+  defp finish_outages(state) do
+    now = state.wall_now.()
+
+    DB.transaction(state.db, fn txn ->
+      handles =
+        Txn.q(
+          txn,
+          """
+          SELECT h.handle FROM harklight_listener_outages o
+          JOIN harklight_wake_handles h ON h.handle=o.handle
+          WHERE #{@account_sql}=?1 ORDER BY h.handle
+          """,
+          [key(state.account)]
+        )
+
+      for [handle] <- handles do
+        :ok = HarklightListenerOutage.finish_in_txn(txn, handle, true, now)
+        handle
+      end
+    end)
+  end
+
+  # What the Agent said before its listen ended goes with the outage, as a
+  # listener's does: the notice and the incompatibility report read it.
+  defp listen_details(reason, diagnostics) do
+    said =
+      diagnostics
+      |> Enum.reverse()
+      |> Enum.join("\n")
+      |> HarklightWakes.sanitize_refusal_output()
+
+    case reason do
+      {error, code} ->
+        {error, "listen", Enum.join(["reason_code=" <> code | List.wrap(said)], " | ")}
+
+      error ->
+        {error, "listen", said}
+    end
+  end
+
+  defp outage_details(reason) when is_tuple(reason), do: {"#{elem(reason, 0)}", nil, nil}
+  defp outage_details(reason), do: {"#{reason}", nil, nil}
+
+  # ---- reports to the owner's Main
+
+  defp first_conversation(state) do
+    case DB.query(
+           state.db,
+           """
+           SELECT h.handle FROM harklight_wake_handles h
+           WHERE h.state IN ('active','unavailable') AND #{@account_sql}=?1
+           ORDER BY h.createdAt,h.handle LIMIT 1
+           """,
+           [key(state.account)]
+         ) do
+      {:ok, [[handle]]} ->
+        handle
+
+      {:ok, []} ->
+        nil
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("shared feed conversation read", reason)
+        nil
+    end
+  end
+
+  # Asked once per installed Agent; only an answer is remembered.
+  defp note_agent_version(state) do
+    with {_, nil} <- HarklightCompatibility.agent_version(),
+         handle when is_binary(handle) <- first_conversation(state),
+         {output, 0} <- run(state, HarklightAgent.version_args()),
+         [_, version] <- Regex.run(~r/(\d+\.\d+\.\d+)/, output) do
+      identity =
+        with {:ok, stat} <- File.stat(state.executable), do: {stat.inode, stat.mtime, stat.size}
+
+      HarklightCompatibility.remember_agent_version(state.executable, identity, version)
+      HarklightCompatibility.agent_version_seen(state.db, handle, state.executable, version)
+    end
+
+    :ok
+  end
+
+  # A following Agent retries a refused certificate or identity itself, so the
+  # stream never stops. Main hears of it once until the Agent says live updates
+  # resumed.
+  defp observe_reconnect(state, line) do
+    case HarklightFailures.reconnect_incompatibility(line) do
+      :resumed ->
+        %{state | reconnect: nil}
+
+      kind when is_binary(kind) and is_nil(state.reconnect) ->
+        episode = Tightbeam.Id.uuid4()
+
+        if handle = first_conversation(state) do
+          HarklightCompatibility.reconnect_incompatibility_seen(
+            state.db,
+            handle,
+            episode,
+            kind,
+            HarklightWakes.sanitize_refusal_output(line)
+          )
+        end
+
+        %{state | reconnect: episode}
+
+      _ ->
+        state
+    end
+  end
+
   # ---- lifetime
 
   defp close(%{port: nil} = state), do: state
@@ -912,13 +1135,16 @@ defmodule Tightbeam.HarklightHub do
     end
   end
 
-  defp later(state, reason) do
+  defp later(state, reason), do: later(state, reason, outage_details(reason))
+
+  defp later(state, reason, details) do
     delay = Enum.at(state.retry_delays, state.attempt, List.last(state.retry_delays))
     class = if is_tuple(reason), do: elem(reason, tuple_size(reason) - 1), else: reason
 
     Logger.warning("Harklight shared feed stopped (#{class}); trying again in #{delay} ms.")
 
     timer = Process.send_after(self(), :open, delay)
-    %{state | timer: timer, attempt: state.attempt + 1}
+    state = %{state | timer: timer, attempt: state.attempt + 1}
+    if state.down, do: state, else: went_down(state, details, :all)
   end
 end
