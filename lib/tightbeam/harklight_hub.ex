@@ -116,6 +116,7 @@ defmodule Tightbeam.HarklightHub do
       db: Keyword.fetch!(opts, :db),
       account: Keyword.get(opts, :account),
       child_opts: Keyword.get(opts, :child_opts, []),
+      owner: Keyword.get(opts, :owner),
       retry_delays: Keyword.get(opts, :retry_delays, @retry_delays),
       attempt: 0,
       timer: nil,
@@ -536,7 +537,10 @@ defmodule Tightbeam.HarklightHub do
   defp apply_line(state, line) do
     case JSON.decode(line) do
       {:ok, %{"kind" => "caught_up", "rev" => rev}} when is_integer(rev) and rev >= 0 ->
-        with :ok <- save(state, rev), do: {:ok, %{state | attempt: 0}}
+        with :ok <- save(state, rev) do
+          tell(state, :shared_caught_up)
+          {:ok, %{state | attempt: 0}}
+        end
 
       {:ok, %{"kind" => "cursor_expired"}} ->
         {:ok, %{state | expired: true}}
@@ -592,12 +596,24 @@ defmodule Tightbeam.HarklightHub do
       {:ok, handle, row} ->
         # What was kept for the conversation is older than this row.
         with :ok <- apply_kept(state, handle) do
-          case HarklightWakes.capture_shared(state.db, handle, rev, [row], mode) do
-            :ok -> :ok
-            {:error, reason} when reason in [@unsettled, @away] -> keep_rows(state, handle, [row])
-            {:error, reason} when reason in @later -> {:error, reason}
-            {:error, reason} -> passed_over(handle, row, reason)
-          end
+          applied =
+            case HarklightWakes.capture_shared(state.db, handle, rev, [row], mode) do
+              :ok ->
+                :ok
+
+              {:error, reason} when reason in [@unsettled, @away] ->
+                keep_rows(state, handle, [row])
+
+              {:error, reason} when reason in @later ->
+                {:error, reason}
+
+              {:error, reason} ->
+                passed_over(handle, row, reason)
+            end
+
+          # The row may be the one that says when the conversation's Chat closes.
+          if applied == :ok, do: tell(state, {:shared_conversation, handle})
+          applied
         end
 
       {:keep, handle, row} ->
@@ -698,8 +714,13 @@ defmodule Tightbeam.HarklightHub do
                """,
                [key(state.account), handle, rev, kind]
              ) do
-          {:ok, _} -> :ok
-          {:error, reason} -> db_error("shared feed kept-row write", reason)
+          {:ok, _} ->
+            # A conversation is not finished while a row is kept for it.
+            tell(state, {:shared_conversation, handle})
+            :ok
+
+          {:error, reason} ->
+            db_error("shared feed kept-row write", reason)
         end
 
       :kept ->
@@ -792,11 +813,36 @@ defmodule Tightbeam.HarklightHub do
            [handle]
          ) do
       {:ok, [[known, _]]} when known in ["active", "unavailable"] -> {:ok, handle, row}
+      {:ok, [["complete", _]]} -> reopened(state, handle, row)
       {:ok, [[nil, 1]]} -> {:keep, handle, row}
       {:ok, _} -> :pass
       {:error, reason} -> db_error("shared feed route", reason)
     end
   end
+
+  # A conversation is finished by this gateway's clock at the time the Server
+  # gave. Chat the Server accepted is inside the Server's window whatever this
+  # clock says, so its conversation is followed again for the row, and finishes
+  # again after it.
+  defp reopened(state, handle, %{"kind" => "entry"} = row) do
+    case DB.query(
+           state.db,
+           """
+           UPDATE harklight_wake_handles SET state='active',lastError=NULL,updatedAt=?2
+           WHERE handle=?1 AND state='complete'
+           """,
+           [handle, System.system_time(:millisecond)]
+         ) do
+      {:ok, _} -> {:ok, handle, row}
+      {:error, reason} -> db_error("shared feed conversation reopen", reason)
+    end
+  end
+
+  defp reopened(_state, _handle, _row), do: :pass
+
+  # The gateway's listener manager keeps the time each conversation finishes.
+  defp tell(%{owner: owner}, message) when is_pid(owner), do: send(owner, message)
+  defp tell(_state, _message), do: :ok
 
   defp message(state, item) do
     case HarklightAgent.run(state.executable, HarklightAgent.message_get_args(item), state.env) do

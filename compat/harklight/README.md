@@ -41,12 +41,14 @@ The compatibility cells never run these.
   listens again and its answer is delivered; and Chat sent inside the Server's window while the
   gateway is down for the whole fifteen minutes arrives after the start, before that conversation
   is finished. Listener processes are counted with `ps`.
-- `shared-feed` (about six minutes, needs Agent 0.2.19 or newer): the gateway runs with
+- `shared-feed` (about six minutes, needs Agent 0.2.19 and Server 0.2.47 or newer): the gateway runs with
   `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`. Three sessions open eighteen conversations; there is one
   listener process for them throughout and the gateway's open file handles do not grow with them.
   A conversation on a second account gets a second stream, one per account. Answers and Chat reach
   the session that sent the request, Chat sent while the gateway was down arrives once, what waits
   in two sessions after an unservable position is recovered in one all-sessions read per account,
-  and after the Server's Chat window it refuses further Chat. The scenario starts the Server with a
-  three-minute Chat window (`ATTENTION_SERVER_CHAT_WINDOW_MS`); a Server older than 0.2.47 does not
-  have the setting, keeps its ten-minute window, and the scenario takes about fifteen minutes.
+  and after the Server's Chat window it refuses further Chat. Each answer reaches the gateway with
+  the Server's Chat close time, and the gateway finishes the conversations past it and no other.
+  The scenario starts the Server with a three-minute Chat window
+  (`ATTENTION_SERVER_CHAT_WINDOW_MS`). A Server older than 0.2.47 has neither the setting nor the
+  close time: it keeps its ten-minute window and the two close checks fail.

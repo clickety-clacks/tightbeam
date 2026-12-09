@@ -1384,7 +1384,8 @@ def scenario_quiet(w):
 CHAT_WINDOW_S = 10 * 60
 SHORT_CHAT_WINDOW_S = 3 * 60
 SHARED_REQUIRED = ["one_stream.open", "one_stream.grows", "one_stream.answers", "one_stream.calls", "chat.in_window",
-                   "one_stream.accounts", "start.catch_up", "recovery.two_sessions", "server.chat_closed", "one_stream.end"]
+                   "one_stream.accounts", "start.catch_up", "recovery.two_sessions", "server.chat_closed", "close.given",
+                   "close.finished", "one_stream.end"]
 
 
 def gateway_fds(g):
@@ -1512,6 +1513,19 @@ def scenario_shared(w):
         time.sleep(max(answered + w.chat_window_s + 45 - time.time(), 0))
         rc, text, raw = chat(convs[0], "after-close")
         R.check("server.chat_closed", rc != 0, f"the Server refuses Chat after its window: rc={rc} {raw[:200]}")
+
+        # The Server's close time reaches the gateway on each answer, and the gateway finishes a conversation by it:
+        # the three answered first are past their window, the others have a request open or a window still running.
+        given = g.db("SELECT count(*),count(json_extract(rawLine,'$.data.chat.closes_at_ms')) FROM harklight_wake_entries WHERE entryKind='terminal'")
+        R.check("close.given", given[0][0] == 4 and given[0][1] == 4, f"answers captured={given[0][0]}, carrying the Server's Chat close time={given[0][1]}")
+        closed = {c[1] for c in (convs[0], convs[2], convs[4])}
+        finished = lambda: {r[0] for r in g.db("SELECT handle FROM harklight_wake_handles WHERE state='complete'")}
+        g.wait(lambda: closed <= finished(), 60)
+        # The answer given during the recovery step is later: its window may or may not have closed by now.
+        done = finished()
+        R.check("close.finished", closed <= done <= closed | {convs[13][1]},
+                f"conversations past the Server's Chat window={len(closed)}, finished={len(done)}, "
+                f"all of those={closed <= done}, none with a request open={done <= closed | {convs[13][1]}}")
         ids = [e["event_id"] for key, directory in sessions for e in g.events(key=key)]
         R.check("one_stream.end", len(g.listeners()) == 2 and not scoped() and len(ids) == len(set(ids)),
                 f"{shape()}; events delivered={len(ids)}, distinct={len(set(ids))}")
