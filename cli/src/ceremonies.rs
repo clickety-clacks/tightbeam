@@ -2869,11 +2869,10 @@ fn update_client_cli(
                 ));
                 failure(true)
             }
-            Some(version) if version == current_version => {
-                io.log(&format!(
-                    "[update-clients] {}: already current ({current_version})",
-                    host.name
-                ));
+            Some(version)
+                if version == current_version
+                    && same_version_is_current(io, host, cli_bin, current_version) =>
+            {
                 ClientCliOutcome {
                     failed: false,
                     reachable: true,
@@ -2909,8 +2908,11 @@ fn update_client_cli(
                 }
                 match ship_current_cli(io, false, &host.ssh, cli_bin) {
                     Ok(()) => {
+                        let build = local_release_build(io)
+                            .map(|(tag, _, _)| format!(" as {tag}"))
+                            .unwrap_or_default();
                         io.log(&format!(
-                            "[update-clients] {}: updated ({version} -> {current_version})",
+                            "[update-clients] {}: updated ({version} -> {current_version}){build}",
                             host.name
                         ));
                         ClientCliOutcome {
@@ -2929,6 +2931,51 @@ fn update_client_cli(
                 }
             }
         },
+    }
+}
+
+/// For a satellite on this CLI's version: whether its build needs no refresh. Logs
+/// the outcome when it does not. A source build compares by version alone.
+fn same_version_is_current(
+    io: &mut dyn CeremonyIo,
+    host: &ClientUpdateHost,
+    cli_bin: &str,
+    current_version: &str,
+) -> bool {
+    let current = || {
+        format!(
+            "[update-clients] {}: already current ({current_version})",
+            host.name
+        )
+    };
+    let Some((tag, build, sha256)) = local_release_build(io) else {
+        io.log(&current());
+        return true;
+    };
+    let destination = format!("{cli_bin}/tightbeam");
+    match remote_cli_snapshot(io, &host.ssh, &destination)
+        .map_err(|error| command_failure(&error))
+        .and_then(|snapshot| refresh_decision(&snapshot, current_version, &sha256, Some(build)))
+    {
+        Ok(RefreshDecision::AlreadyCurrent) => {
+            io.log(&format!("{} {tag}", current()));
+            true
+        }
+        Ok(RefreshDecision::Keep(kept)) => {
+            io.log(&format!(
+                "[update-clients] {}: kept ({current_version}+{kept}, not older than {tag})",
+                host.name
+            ));
+            true
+        }
+        Ok(RefreshDecision::Update) => false,
+        Err(reason) => {
+            io.log(&format!(
+                "[update-clients] {}: build check failed — {reason}; leaving the CLI as is",
+                host.name
+            ));
+            true
+        }
     }
 }
 
@@ -3424,7 +3471,11 @@ fn ship_current_cli(
         env!("CARGO_PKG_VERSION"),
         None,
         None,
-    )
+    )?;
+    if let Some((tag, _build, sha256)) = local_release_build(io) {
+        write_build_marker(io, dry_run, ssh_dest, cli_bin, &tag, &sha256)?;
+    }
+    Ok(())
 }
 
 /// The satellite CLI runs `tightbeam harklight-agent` from `../libexec`.
@@ -3611,13 +3662,78 @@ fn ship_cli_binary(
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RemoteCliSnapshot {
     Missing,
-    Present { version: String, sha256: String },
+    /// `build` is the release build number from the satellite's build marker, and is
+    /// known only when the marker names the binary actually installed.
+    Present {
+        version: String,
+        sha256: String,
+        build: Option<u64>,
+    },
+}
+
+/// Beside each shipped CLI: `<tag> <sha256>` of the release build it came from.
+/// A satellite CLI answers only its version, so this is how the next refresh tells
+/// two builds of one version apart.
+const BUILD_MARKER: &str = ".tightbeam-build";
+
+fn build_marker_path(cli_bin: &str) -> String {
+    format!("{}/{BUILD_MARKER}", cli_bin.trim_end_matches('/'))
+}
+
+/// The release build number in a tag such as `v0.1.17+7393`.
+fn tag_build(tag: &str) -> Option<u64> {
+    tag.split_once('+')?.1.parse().ok()
+}
+
+/// The build marker's build number, when the marker names the binary with `sha256`.
+fn marker_build(line: Option<&str>, sha256: &str) -> Option<u64> {
+    let mut fields = line?.split_whitespace();
+    let tag = fields.next()?;
+    (fields.next()? == sha256 && fields.next().is_none())
+        .then(|| tag_build(tag))
+        .flatten()
+}
+
+fn write_build_marker(
+    io: &mut dyn CeremonyIo,
+    dry_run: bool,
+    ssh_dest: &str,
+    cli_bin: &str,
+    tag: &str,
+    sha256: &str,
+) -> Result<(), ExecFailure> {
+    let marker = build_marker_path(cli_bin);
+    let staged = format!("{marker}.update-{}", std::process::id());
+    ssh(
+        io,
+        dry_run,
+        ssh_dest,
+        &format!(
+            "printf '%s %s\\n' {} {} > {staged} && mv -f {staged} {}",
+            shell_quote(tag),
+            shell_quote(sha256),
+            remote_path(&marker),
+            staged = remote_path(&staged)
+        ),
+    )
+    .map(|_| ())
+}
+
+/// This CLI's release tag, build number and binary SHA-256, when it runs from a
+/// packaged release. A source build has none and compares by version alone.
+fn local_release_build(io: &dyn CeremonyIo) -> Option<(String, u64, String)> {
+    let identity = current_release_identity(io).ok()?;
+    let build = tag_build(&identity.tag)?;
+    let bytes = fs::read(io.current_exe().ok()?).ok()?;
+    Some((identity.tag, build, sha256_hex(&bytes)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RefreshDecision {
     Update,
     AlreadyCurrent,
+    /// The satellite holds this newer or equal build of the same version.
+    Keep(u64),
 }
 
 fn refresh_darwin_cli(
@@ -3634,11 +3750,10 @@ fn refresh_darwin_cli(
         artifact.package_name, DARWIN_AARCH64_TARGET, artifact.tag, artifact.commit
     ));
 
-    if let Some(agent) = &artifact.harklight_agent {
-        ship_harklight_agent(io, dry_run, ssh_dest, cli_bin, &agent.path)?;
-    }
-
     if dry_run {
+        if let Some(agent) = &artifact.harklight_agent {
+            ship_harklight_agent(io, true, ssh_dest, cli_bin, &agent.path)?;
+        }
         return ship_cli_binary(
             io,
             true,
@@ -3654,10 +3769,30 @@ fn refresh_darwin_cli(
 
     let destination = format!("{cli_bin}/tightbeam");
     let snapshot = remote_cli_snapshot(io, ssh_dest, &destination)?;
-    match refresh_decision(&snapshot, &artifact.version, &artifact.sha256).map_err(exec_failure)? {
+    let decision = refresh_decision(
+        &snapshot,
+        &artifact.version,
+        &artifact.sha256,
+        tag_build(&artifact.tag),
+    )
+    .map_err(exec_failure)?;
+    // The bundled Agent travels with the CLI build; a kept newer build keeps its own.
+    if !matches!(decision, RefreshDecision::Keep(_)) {
+        if let Some(agent) = &artifact.harklight_agent {
+            ship_harklight_agent(io, false, ssh_dest, cli_bin, &agent.path)?;
+        }
+    }
+    match decision {
         RefreshDecision::AlreadyCurrent => {
             io.log(&format!(
                 "[assimilate] CLI already current ({}, {})",
+                artifact.version, artifact.tag
+            ));
+            return Ok(());
+        }
+        RefreshDecision::Keep(build) => {
+            io.log(&format!(
+                "[assimilate] CLI kept: the satellite holds {}+{build}, not older than {}",
                 artifact.version, artifact.tag
             ));
             return Ok(());
@@ -3667,6 +3802,11 @@ fn refresh_darwin_cli(
 
     let prior_version = match &snapshot {
         RemoteCliSnapshot::Missing => "missing".to_owned(),
+        RemoteCliSnapshot::Present {
+            version,
+            build: Some(build),
+            ..
+        } => format!("{version}+{build}"),
         RemoteCliSnapshot::Present { version, .. } => version.clone(),
     };
     ship_cli_binary(
@@ -3679,6 +3819,14 @@ fn refresh_darwin_cli(
         &artifact.version,
         Some(&artifact.sha256),
         Some(&snapshot),
+    )?;
+    write_build_marker(
+        io,
+        false,
+        ssh_dest,
+        cli_bin,
+        &artifact.tag,
+        &artifact.sha256,
     )?;
     io.log(&format!(
         "[assimilate] CLI updated ({prior_version} -> {} from {})",
@@ -3693,8 +3841,14 @@ fn remote_cli_snapshot(
     destination: &str,
 ) -> Result<RemoteCliSnapshot, ExecFailure> {
     let path = remote_path(destination);
+    let marker = remote_path(&format!(
+        "{}/{BUILD_MARKER}",
+        destination
+            .rsplit_once('/')
+            .map_or(".", |(directory, _)| directory)
+    ));
     let script = format!(
-        "if [ -L {path} ]; then printf 'symlink\\n'; elif [ ! -e {path} ]; then printf 'missing\\n'; elif [ ! -f {path} ] || [ ! -x {path} ]; then printf 'invalid\\n'; else printf 'present\\n'; {path} version; shasum -a 256 {path}; fi"
+        "if [ -L {path} ]; then printf 'symlink\\n'; elif [ ! -e {path} ]; then printf 'missing\\n'; elif [ ! -f {path} ] || [ ! -x {path} ]; then printf 'invalid\\n'; else printf 'present\\n'; {path} version; {{ shasum -a 256 {path} 2>/dev/null || sha256sum {path}; }}; if [ -f {marker} ]; then head -n 1 {marker}; fi; fi"
     );
     let output = ssh(io, false, ssh_dest, &script)?;
     let mut lines = output.lines();
@@ -3717,7 +3871,12 @@ fn remote_cli_snapshot(
                 .and_then(sha256_from_shasum)
                 .ok_or_else(|| exec_failure("cannot read existing satellite CLI SHA-256"))?
                 .to_owned();
-            Ok(RemoteCliSnapshot::Present { version, sha256 })
+            let build = marker_build(lines.next(), &sha256);
+            Ok(RemoteCliSnapshot::Present {
+                version,
+                sha256,
+                build,
+            })
         }
         other => Err(exec_failure(format!(
             "cannot classify existing satellite CLI state: {other:?}"
@@ -3752,8 +3911,14 @@ fn refresh_decision(
     snapshot: &RemoteCliSnapshot,
     target_version: &str,
     target_sha256: &str,
+    target_build: Option<u64>,
 ) -> Result<RefreshDecision, String> {
-    let RemoteCliSnapshot::Present { version, sha256 } = snapshot else {
+    let RemoteCliSnapshot::Present {
+        version,
+        sha256,
+        build,
+    } = snapshot
+    else {
         return Ok(RefreshDecision::Update);
     };
     let current = stable_version_components(version).ok_or_else(|| {
@@ -3767,9 +3932,18 @@ fn refresh_decision(
         )),
         std::cmp::Ordering::Less => Ok(RefreshDecision::Update),
         std::cmp::Ordering::Equal if sha256 == target_sha256 => Ok(RefreshDecision::AlreadyCurrent),
-        std::cmp::Ordering::Equal => Err(format!(
-            "existing satellite CLI has version {version} but a different build digest; refusing to replace it by inference"
-        )),
+        // Same version, another binary: the release build decides. A satellite CLI
+        // without a marker predates build markers, so it is older than any build
+        // that carries one.
+        std::cmp::Ordering::Equal => match (build, target_build) {
+            (Some(current), Some(target)) if *current >= target => {
+                Ok(RefreshDecision::Keep(*current))
+            }
+            (_, Some(_)) => Ok(RefreshDecision::Update),
+            (_, None) => Err(format!(
+                "existing satellite CLI has version {version} but a different build digest; refusing to replace it by inference"
+            )),
+        },
     }
 }
 
@@ -6332,7 +6506,7 @@ mod tests {
     fn refresh_decision_preserves_newer_or_different_same_version_cli() {
         let target_sha = "a".repeat(64);
         assert_eq!(
-            refresh_decision(&RemoteCliSnapshot::Missing, "0.1.9", &target_sha).unwrap(),
+            refresh_decision(&RemoteCliSnapshot::Missing, "0.1.9", &target_sha, None).unwrap(),
             RefreshDecision::Update
         );
         assert_eq!(
@@ -6340,9 +6514,11 @@ mod tests {
                 &RemoteCliSnapshot::Present {
                     version: "0.1.8".to_owned(),
                     sha256: "b".repeat(64),
+                    build: None,
                 },
                 "0.1.9",
                 &target_sha,
+                None,
             )
             .unwrap(),
             RefreshDecision::Update
@@ -6352,9 +6528,11 @@ mod tests {
                 &RemoteCliSnapshot::Present {
                     version: "0.1.9".to_owned(),
                     sha256: target_sha.clone(),
+                    build: None,
                 },
                 "0.1.9",
                 &target_sha,
+                None,
             )
             .unwrap(),
             RefreshDecision::AlreadyCurrent
@@ -6364,9 +6542,11 @@ mod tests {
                 &RemoteCliSnapshot::Present {
                     version: "0.1.10".to_owned(),
                     sha256: "b".repeat(64),
+                    build: None,
                 },
                 "0.1.9",
                 &target_sha,
+                None,
             )
             .unwrap_err()
             .contains("newer")
@@ -6376,13 +6556,52 @@ mod tests {
                 &RemoteCliSnapshot::Present {
                     version: "0.1.9".to_owned(),
                     sha256: "b".repeat(64),
+                    build: None,
                 },
                 "0.1.9",
                 &target_sha,
+                None,
             )
             .unwrap_err()
             .contains("different build digest")
         );
+
+        // Same version, another binary: a release build decides by build number.
+        let same_version = |build| RemoteCliSnapshot::Present {
+            version: "0.1.9".to_owned(),
+            sha256: "b".repeat(64),
+            build,
+        };
+        assert_eq!(
+            refresh_decision(&same_version(None), "0.1.9", &target_sha, Some(7393)).unwrap(),
+            RefreshDecision::Update
+        );
+        assert_eq!(
+            refresh_decision(&same_version(Some(7322)), "0.1.9", &target_sha, Some(7393)).unwrap(),
+            RefreshDecision::Update
+        );
+        assert_eq!(
+            refresh_decision(&same_version(Some(7393)), "0.1.9", &target_sha, Some(7393)).unwrap(),
+            RefreshDecision::Keep(7393)
+        );
+        assert_eq!(
+            refresh_decision(&same_version(Some(7400)), "0.1.9", &target_sha, Some(7393)).unwrap(),
+            RefreshDecision::Keep(7400)
+        );
+    }
+
+    #[test]
+    fn build_marker_counts_only_for_the_binary_it_names() {
+        let sha = "c".repeat(64);
+        assert_eq!(
+            marker_build(Some(&format!("v0.1.17+7322 {sha}")), &sha),
+            Some(7322)
+        );
+        assert_eq!(
+            marker_build(Some(&format!("v0.1.17+7322 {}", "d".repeat(64))), &sha),
+            None
+        );
+        assert_eq!(marker_build(None, &sha), None);
     }
 
     #[cfg(target_os = "macos")]
@@ -6415,6 +6634,7 @@ mod tests {
         RemoteCliSnapshot::Present {
             version: version.to_owned(),
             sha256: promotion_test_sha256(path),
+            build: None,
         }
     }
 
@@ -6675,6 +6895,7 @@ mod tests {
         let changed_snapshot = RemoteCliSnapshot::Present {
             version: "0.1.8".to_owned(),
             sha256: promotion_test_sha256(&failed_stage),
+            build: None,
         };
         let failed = ProcessCommand::new("/bin/sh")
             .arg("-c")
@@ -7027,6 +7248,7 @@ mod tests {
             RemoteCliSnapshot::Present {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 sha256: fixture.binary_sha256.clone(),
+                build: None,
             }
         );
         eprintln!(

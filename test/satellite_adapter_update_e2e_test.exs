@@ -43,7 +43,22 @@ defmodule Tightbeam.SatelliteAdapterUpdateE2ETest do
       )
 
     if status != 0, do: raise("CLI build failed:\n#{output}")
-    {:ok, binary: Path.join(target_dir, "release/tightbeam")}
+
+    # A release package's CLI: bundled Agent build, beside its provenance.
+    bundled_dir = Path.join(cli_dir, "target/satellite-adapter-e2e-bundled")
+
+    {output, status} =
+      System.cmd("cargo", ["build", "--release"],
+        cd: cli_dir,
+        env: [{"CARGO_TARGET_DIR", bundled_dir}, {"TIGHTBEAM_BUNDLED_HARKLIGHT_AGENT", "1"}],
+        stderr_to_stdout: true
+      )
+
+    if status != 0, do: raise("bundled CLI build failed:\n#{output}")
+
+    {:ok,
+     binary: Path.join(target_dir, "release/tightbeam"),
+     bundled_binary: Path.join(bundled_dir, "release/tightbeam")}
   end
 
   setup %{binary: binary} do
@@ -121,7 +136,7 @@ defmodule Tightbeam.SatelliteAdapterUpdateE2ETest do
 
     {:ok, {_address, port}} = ThousandIsland.listener_info(bandit)
 
-    cli = fn args, env ->
+    run = fn binary, args, env ->
       System.cmd(binary, args ++ ["--as-user", "carla"],
         cd: base_dir,
         env:
@@ -133,7 +148,7 @@ defmodule Tightbeam.SatelliteAdapterUpdateE2ETest do
       )
     end
 
-    %{db: db, cli: cli}
+    %{db: db, cli: &run.(binary, &1, &2), run: run}
   end
 
   test "stale satellite adapters are explained at onboarding and pinned by update-clients",
@@ -192,6 +207,114 @@ defmodule Tightbeam.SatelliteAdapterUpdateE2ETest do
       assert line =~ "#{codex} #{Codex.adapter_version()}"
     end
   end
+
+  @release_build 7393
+
+  test "a newer release build of the same version replaces a satellite CLI; a newer one is kept",
+       ctx do
+    linux =
+      Enum.find(@satellites, fn {dest, _base} ->
+        remote!(dest, "uname -s") |> String.trim() == "Linux"
+      end)
+
+    {dest, base} = linux || flunk("build refresh needs a Linux scratch satellite")
+    assert :os.type() == {:unix, :linux}, "a Linux gateway ships its own CLI to a Linux satellite"
+    {version, 0} = System.cmd(ctx.binary, ["version"])
+    version = String.trim(version)
+    tag = "v#{version}+#{@release_build}"
+    package = packaged_cli!(ctx.bundled_binary, tag)
+    packaged_sha = sha256!(Path.join(package, "bin/tightbeam"))
+    plain = File.read!(ctx.binary)
+    plain_sha = :crypto.hash(:sha256, plain) |> Base.encode16(case: :lower)
+    refute plain_sha == packaged_sha
+
+    older = base <> "-older-build"
+    newer = base <> "-newer-build"
+    q = &Support.shell_quote/1
+
+    for {sat, marker} <- [{older, nil}, {newer, "v#{version}+9999 #{plain_sha}"}] do
+      remote!(dest, "rm -rf #{q.(sat)} && mkdir -p #{q.(sat <> "/bin")} #{q.(sat <> "/libexec")}")
+      on_exit(fn -> remote!(dest, "rm -rf #{q.(sat)}") end)
+
+      {_, 0} =
+        System.cmd("scp", [
+          "-q",
+          "-o",
+          "BatchMode=yes",
+          ctx.binary,
+          "#{dest}:#{sat}/bin/tightbeam"
+        ])
+
+      remote!(
+        dest,
+        "chmod +x #{q.(sat <> "/bin/tightbeam")}; printf 'old agent\\n' > #{q.(sat <> "/libexec/harklight-agent")}"
+      )
+
+      if marker,
+        do: remote!(dest, "printf '%s\\n' #{q.(marker)} > #{q.(sat <> "/bin/.tightbeam-build")}")
+    end
+
+    register_hosts(ctx.db, %{
+      "older-build" => %{ssh: dest, base_dir: older, cli_bin: older <> "/bin"},
+      "newer-build" => %{ssh: dest, base_dir: newer, cli_bin: newer <> "/bin"}
+    })
+
+    packaged = Path.join(package, "bin/tightbeam")
+    {output, status} = ctx.run.(packaged, ["update-clients"], [])
+    IO.puts("\n--- packaged #{tag} update-clients (exit #{status}) ---\n#{output}")
+
+    assert output =~ "[update-clients] older-build: updated (#{version} -> #{version}) as #{tag}"
+
+    assert output =~
+             "[update-clients] newer-build: kept (#{version}+9999, not older than #{tag})"
+
+    assert remote_sha!(dest, older <> "/bin/tightbeam") == packaged_sha
+
+    assert remote!(dest, "cat #{q.(older <> "/bin/.tightbeam-build")}") ==
+             "#{tag} #{packaged_sha}\n"
+
+    assert remote!(dest, "cat #{q.(older <> "/libexec/harklight-agent")}") == "packaged agent\n"
+    assert remote_sha!(dest, newer <> "/bin/tightbeam") == plain_sha
+    assert remote!(dest, "cat #{q.(newer <> "/libexec/harklight-agent")}") == "old agent\n"
+
+    {output, status} = ctx.run.(packaged, ["update-clients"], [])
+    IO.puts("\n--- packaged #{tag} update-clients again (exit #{status}) ---\n#{output}")
+    assert output =~ "[update-clients] older-build: already current (#{version}) #{tag}"
+    assert output =~ "[update-clients] newer-build: kept (#{version}+9999"
+  end
+
+  # A packaged release root: bin/tightbeam, libexec/harklight-agent, provenance.
+  defp packaged_cli!(binary, tag) do
+    root = Path.join(System.tmp_dir!(), "tb-packaged-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(Path.join(root, "bin"))
+    File.mkdir_p!(Path.join(root, "libexec"))
+    File.cp!(binary, Path.join(root, "bin/tightbeam"))
+    File.chmod!(Path.join(root, "bin/tightbeam"), 0o755)
+    File.write!(Path.join(root, "libexec/harklight-agent"), "packaged agent\n")
+    File.chmod!(Path.join(root, "libexec/harklight-agent"), 0o755)
+
+    File.write!(
+      Path.join(root, "release-provenance.json"),
+      JSON.encode!(%{
+        format: "tightbeam-release-provenance/v1",
+        repository: "clickety-clacks/tightbeam",
+        tag: tag,
+        commit: String.duplicate("a", 40)
+      })
+    )
+
+    on_exit(fn -> File.rm_rf!(root) end)
+    root
+  end
+
+  defp sha256!(path),
+    do: :crypto.hash(:sha256, File.read!(path)) |> Base.encode16(case: :lower)
+
+  defp remote_sha!(dest, path),
+    do:
+      remote!(dest, "sha256sum #{Support.shell_quote(path)}")
+      |> String.split()
+      |> hd()
 
   # A satellite as an October install left it: an older CLI and stale adapters.
   defp stale_satellite!(dest, base) do
