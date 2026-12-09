@@ -1,0 +1,88 @@
+name: Docs rail
+
+# A pull request that changes agent-facing behavior must also change the docs,
+# or carry the line "no docs needed: <reason>" in its description.
+# The two path lists are in the "Check docs" step below; edit them there.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  docs-rail:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check docs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          # ---- Path lists: edit these. `*` matches across directories. ----
+          # Agent-facing behavior: commands, options, help text sources,
+          # tool definitions and APIs that agents call.
+          AGENT_FACING=(
+            'cli/src/*'  # CLI commands, options and help text
+            'priv/wire_commands.json'  # wire command contract
+            'lib/tightbeam/wire/*'  # gateway command API
+            'priv/seed/*'  # seeded archetypes, rails and rules
+            'priv/kungfu/*'  # kungfu bundles
+          )
+          # Docs: skills, manuals, guidance, README and docs.
+          DOCS=(
+            'priv/skills/*'  # shipped skills
+            'priv/guidance/*'  # operating manual
+            'priv/seed/guidance/*'  # seeded guidance
+            'priv/kungfu/*/guidance/*'  # kungfu guidance
+            'priv/kungfu/*/skills/*'  # kungfu skills
+            'docs/*'  # docs
+            'README.md'
+          )
+          # -----------------------------------------------------------------
+
+          matches() {
+            local file=$1; shift
+            local pattern
+            for pattern in "$@"; do
+              [[ $file == $pattern ]] && return 0
+            done
+            return 1
+          }
+
+          mapfile -t files < <(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" \
+            --jq '.[] | .filename, (.previous_filename // empty)')
+
+          agent_facing=()
+          docs_changed=no
+          for file in "${files[@]}"; do
+            matches "$file" "${DOCS[@]}" && docs_changed=yes
+            matches "$file" "${AGENT_FACING[@]}" && agent_facing+=("$file")
+          done
+
+          if [ ${#agent_facing[@]} -eq 0 ]; then
+            echo "No agent-facing files changed."
+            exit 0
+          fi
+          if [ "$docs_changed" = yes ]; then
+            echo "Agent-facing files changed and docs changed."
+            exit 0
+          fi
+          if printf '%s\n' "$PR_BODY" | tr -d '\r' | grep -Eiq '^[[:space:]]*no docs needed:[[:space:]]*[^[:space:]]'; then
+            echo "Agent-facing files changed; the description declares no docs needed."
+            exit 0
+          fi
+
+          echo "This pull request changes agent-facing behavior:"
+          printf '  %s\n' "${agent_facing[@]}"
+          echo
+          echo "Docs paths checked:"
+          printf '  %s\n' "${DOCS[@]}"
+          echo
+          echo "::error title=Docs rail::This pull request changes agent-facing behavior but no docs. Change the docs (a file under one of the docs paths listed above), or add the line \"no docs needed: <reason>\" to the pull request description."
+          exit 1

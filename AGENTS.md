@@ -71,6 +71,16 @@ client-visible change to responses, fields, delivery, or stored data that Chat,
 Tuner, ATC, or the Harklight Tightbeam adapter may depend on, or state
 "None".
 
+## Docs change with behavior
+
+A pull request to `main` that changes agent-facing behavior (commands, options,
+help text sources, tool definitions or APIs that agents call) must also update
+the docs agents read (the shipped skills, the operating manual, guidance or `docs/`) in the same pull request. The
+`docs-rail` check enforces this. Its path lists are in
+`.github/workflows/docs-rail.yml`. If the change needs no docs update, add the
+line `no docs needed: <reason>` to the pull request description; editing the
+description re-runs the check.
+
 ## Keep the substrate neutral
 
 The substrate (`priv/seed`, `priv/guidance`, `priv/skills`, and Main's default
