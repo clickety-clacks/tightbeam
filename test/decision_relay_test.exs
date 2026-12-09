@@ -127,7 +127,11 @@ defmodule Tightbeam.DecisionRelayTest do
     id = file(ctx, @owner, "unreachable")
     filed = row(ctx, id)
     await(fn -> File.exists?(relay_dir(ctx)) end)
+    attempts = agent_calls(ctx)
     Process.sleep(5_000)
+
+    # The gateway keeps starting the failed relay again (stand-in records each call).
+    if ctx.harklight.stand_in, do: assert(agent_calls(ctx) > attempts + 2)
 
     assert row(ctx, id) == filed
     assert status(ctx, id) == "open"
@@ -138,6 +142,47 @@ defmodule Tightbeam.DecisionRelayTest do
     start_relay(ctx)
     await(fn -> sent(ctx, id) end)
     assert row(ctx, id) == filed
+  end
+
+  test "a pending send is retried with the same operation while the watch stays idle", ctx do
+    if ctx.harklight.stand_in do
+      server = ctx.harklight.server
+      File.mkdir_p!(server)
+      File.write!(Path.join(server, "fail-execute-once"), "")
+      start_relay(ctx)
+      id = file(ctx, @owner, "transient")
+
+      [message] = await(fn -> sent(ctx, id) end)
+      refute File.exists?(Path.join(server, "fail-execute-once"))
+
+      calls = calls(ctx)
+
+      op =
+        Enum.find_value(calls, fn [cmd | args] ->
+          cmd == "send" and "--prepare" in args and op_id(args)
+        end)
+
+      assert Enum.any?(calls, fn [cmd | args] -> cmd == "retry" and op_id(args) == op end)
+      # One relay process the whole time: the retry ran on the idle watch, not a restart.
+      assert Enum.count(calls, &(hd(&1) == "journal-id")) == 1
+      assert message["sender"] == "app:tightbeam/decision-request-relay"
+    end
+  end
+
+  defp calls(ctx) do
+    case File.read(Path.join(ctx.harklight.server, "calls.log")) do
+      {:ok, text} -> text |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+      _ -> []
+    end
+  end
+
+  defp agent_calls(ctx), do: if(ctx.harklight.stand_in, do: length(calls(ctx)), else: 0)
+
+  defp op_id(args) do
+    case Enum.drop_while(args, &(&1 != "--op-id")) do
+      ["--op-id", op | _] -> op
+      _ -> nil
+    end
   end
 
   defp listen(ctx, id) do
@@ -185,7 +230,9 @@ defmodule Tightbeam.DecisionRelayTest do
           agent: Path.join(@stand_in, "harklight-agent"),
           path: @stand_in,
           env: [{"HARKLIGHT_STAND_IN_SERVER", server}],
-          restart: nil
+          restart: nil,
+          stand_in: true,
+          server: server
         }
 
       file ->
@@ -207,7 +254,7 @@ defmodule Tightbeam.DecisionRelayTest do
           end)
         end
 
-        %{agent: real["agent"], path: bin, env: [], restart: real["restart"]}
+        %{agent: real["agent"], path: bin, env: [], restart: real["restart"], stand_in: false}
     end
   end
 

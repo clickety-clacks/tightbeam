@@ -8,7 +8,8 @@ without a second message; retry of an operation the journal does not hold is
 operation_absent (exit 1); a second retract is 409 already_retracted; messages
 and message-get read without changing anything. The Server is the directory
 named by HARKLIGHT_STAND_IN_SERVER; each --state-dir is one Agent journal.
-HARKLIGHT_DEVICE_PORT=1 means the Server cannot be reached.
+HARKLIGHT_DEVICE_PORT=1 means the Server cannot be reached. A file named
+fail-execute-once in the Server directory fails the next submit once.
 """
 import fcntl
 import json
@@ -99,6 +100,11 @@ elif command == "send" and "--prepare" in args:
     out({"kind": "prepared", "op_id": op})
 elif command == "send" and "--execute" in args:
     op = option("--op-id")
+    # One transient submit failure, as when the Server drops the request.
+    if os.path.exists(os.path.join(server, "fail-execute-once")):
+        os.remove(os.path.join(server, "fail-execute-once"))
+        print("connection reset", file=sys.stderr)
+        sys.exit(1)
     if op not in journal["ops"]:
         out({"kind": "operation_absent", "op_id": op}, 1)
     commit(op)
