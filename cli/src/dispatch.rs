@@ -2858,13 +2858,14 @@ pub(crate) fn send_to_for_session(
 }
 
 fn parse_session_response(status: u16, encoded: &str) -> Result<Option<Value>, SessionSendError> {
-    let json: Value = serde_json::from_str(encoded).map_err(|error| SessionSendError::Response {
-        code: "server_error".to_owned(),
-        message: format!(
-            "gateway returned an invalid response ({})",
-            json_error_position(&error)
-        ),
-    })?;
+    let json: Value =
+        serde_json::from_str(encoded).map_err(|error| SessionSendError::Response {
+            code: "server_error".to_owned(),
+            message: format!(
+                "gateway returned an invalid response ({})",
+                json_error_position(&error)
+            ),
+        })?;
 
     if !(200..300).contains(&status) {
         return Err(session_gateway_error(json.get("error").unwrap_or(&json)));
