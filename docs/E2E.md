@@ -95,8 +95,8 @@ the map.
   the package under test, the published Harklight Server release marked
   latest (tarball checked against its `SHA256SUMS`) and the `harklight-agent`
   bundled in the package as the Agent under test. It runs the compatibility
-  set and the long scenarios `quiet-conversations` and `shared-feed` at the
-  same time, and records one result row per operation, named
+  set and the scenarios `quiet-conversations`, `shared-feed` and
+  `agent-stderr` at the same time, and records one result row per operation, named
   `<run>: <operation>`. Its session's model is a local fake on Tightbeam's
   local-model provider, so it needs no harness leg or credential and runs
   even when no leg can. The run's `harklight` block records the Server tag
