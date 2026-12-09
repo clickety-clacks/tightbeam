@@ -2077,8 +2077,6 @@ defmodule Tightbeam.HarnessProcess do
       _ ->
         []
     end
-  rescue
-    _ -> []
   end
 
   defp stop_command_port(port, pids) do
