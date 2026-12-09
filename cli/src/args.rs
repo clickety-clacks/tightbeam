@@ -1243,13 +1243,13 @@ COMMANDS:
       Use --type progress with --progress, or supply --progress to infer the type.
       Add --reply to request Chat on the session route where Harklight supports it.
       Harklight decides which types, kinds, choices, and answer UI it accepts with progress.
-      FYI is acknowledged with Seen; request needs a choice, --reply, --choice-groups-json, or
-      --answer-ui. Importance is your view; Harklight's ranking decides the priority the
-      recipient sees.
+      FYI is acknowledged with Seen; request needs a choice, --reply, or --answer-ui. Importance is
+      your view; Harklight's ranking decides the priority the recipient sees.
       Correct and resend only after a definite refusal;
       settle an uncertain send with the same operation.
       --answer-ui passes the UI/1 document path unchanged; keep its image files in --files-json.
-      --choice-groups-json asks several questions in one request, as a JSON array of groups:
+      --choice-groups-json asks several questions in one request (it also counts as a choice),
+      as a JSON array of groups:
       [{"id":"day","question":"Which day?","choices":["Tuesday","Thursday"]}, ...]; choices may
       also be {"id","label"} objects. Harklight adds Other to every group. The person must answer
       every group before submitting, and the answer has one entry per group (outcome kind groups).
@@ -8214,6 +8214,11 @@ mod tests {
             "shipped, or otherwise succeeded",
             "--answer-ui passes the UI/1 document path unchanged",
             "keep its image files in --files-json",
+            "--choice-groups-json asks several questions in one request",
+            "Harklight adds Other to every group",
+            "every group before submitting",
+            "one entry per group (outcome kind groups)",
+            "send each question as its own request message",
         ] {
             assert!(
                 entry.contains(required),
