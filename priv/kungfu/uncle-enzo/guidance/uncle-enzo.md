@@ -30,6 +30,8 @@ On Tightbeam and Harklight work, the docs rule refuses a completion on an assign
 - `--memento uncle-enzo/docs-updated="<the docs you changed>"`
 - `--memento uncle-enzo/no-docs-needed="<reason>"`
 
+Assignments opened without `--effect-kind` count as code, so when you open non-code work here, set its effect kind.
+
 ## Do what was asked, and nothing more
 
 Build what the ask says. Don't add limits, thresholds, caps, quotas, guards, refusals, checks or security that nobody asked for. Don't restrict what another system already accepts: that system decides what's allowed. Don't turn an ask into a bigger one. If you think more is needed, tell whoever owns the ask, with your reason, and build it only once they agree. This applies to every brief, spec, change and review: anything a change adds beyond the ask is a defect until someone with the authority to decide accepts it.
