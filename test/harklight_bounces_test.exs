@@ -1412,6 +1412,55 @@ defmodule Tightbeam.HarklightBouncesTest do
     assert [[1]] = wake_rows(db, "SELECT count(*) FROM wakes")
   end
 
+  test "an acknowledgment that succeeds is recorded acknowledged even when the feed reports the advisory delivered first",
+       ctx do
+    %{db: db, main: main} = ctx
+    worker = agent(db, "worker", main)
+    conversation(db, @handle, worker)
+    sent(db, @handle, "item-1")
+
+    {:ok, _} =
+      DB.query(db, "INSERT INTO harklight_feed_checkpoints(handle,rev) VALUES(?1,3)", [@handle])
+
+    frame = JSON.encode!(advisory_frame(5, "item-1", "adv-1"))
+    delivered = JSON.encode!(advisory_frame(6, "item-1", "adv-1", delivered: true))
+    flag = Path.join(System.tmp_dir!(), "ack-started-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm(flag) end)
+
+    # The acknowledgment is in flight while Harklight's feed already reports
+    # the advisory delivered; only then does the acknowledgment return.
+    fake_agent!("""
+    case "$1" in
+      listen)
+        printf '%s\\n' '#{frame}' '{"kind":"caught_up","rev":5}'
+        while [ ! -e '#{flag}' ]; do sleep 0.05; done
+        printf '%s\\n' '#{delivered}'
+        exec sleep 30
+        ;;
+      journal-id)
+        printf '%s\\n' '{"kind":"journal","journal_id":"j1"}'
+        ;;
+      retry)
+        printf '{"kind":"operation_absent","op_id":"%s","journal_id":"j1"}\\n' "$3"
+        exit 1
+        ;;
+      advisory-ack)
+        : > '#{flag}'
+        sleep 2
+        printf '{"kind":"committed","operation":"advisory-ack","op_id":"%s","response":{"advisory_id":"%s","delivered":true,"already_delivered":false}}\\n' "$7" "$5"
+        ;;
+      *) exit 1 ;;
+    esac
+    """)
+
+    start_supervised!({HarklightBounces, db: db, read_interval_ms: 3_600_000})
+    start_supervised!({HarklightWakes, db: db, retry_delays: [20, 40]})
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT ackOutcome FROM harklight_bounces") == {:ok, [["acknowledged"]]}
+           end)
+  end
+
   ## Support
 
   defp agent(db, name, parent, opts \\ []) do

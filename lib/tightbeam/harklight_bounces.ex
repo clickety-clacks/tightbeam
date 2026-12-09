@@ -635,7 +635,7 @@ defmodule Tightbeam.HarklightBounces do
 
       case settle(result, advisory, op) do
         :acknowledged ->
-          complete(db, advisory, "acknowledged")
+          acknowledged(db, advisory)
 
         :gone ->
           complete(db, advisory, "gone")
@@ -763,6 +763,23 @@ defmodule Tightbeam.HarklightBounces do
     do: :refused
 
   defp settle(_other, _advisory, _op), do: :pending
+
+  # The feed can report the advisory delivered, and label the row, before this
+  # acknowledgment is recorded. A succeeded acknowledgment is recorded as such.
+  defp acknowledged(db, advisory) do
+    case DB.query(
+           db,
+           "UPDATE harklight_bounces SET ackCompletedAt=?2,ackOutcome='acknowledged' WHERE advisoryId=?1 AND (ackCompletedAt IS NULL OR ackOutcome='delivered')",
+           [advisory, System.system_time(:millisecond)]
+         ) do
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("bounce acknowledgment completion", reason)
+        :pending
+    end
+  end
 
   defp complete(db, advisory, outcome) do
     case DB.query(
