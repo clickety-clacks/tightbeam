@@ -1241,7 +1241,7 @@ defmodule Tightbeam.HarnessProcess do
 
       {:error, identity_reason} ->
         # An identity file not yet written is the ordinary boot shape.
-        unless identity_reason == :enoent do
+        unless identity_not_yet_written?(identity_reason) do
           log_cause("boot identity first read", :error, identity_reason)
         end
 
@@ -1251,6 +1251,15 @@ defmodule Tightbeam.HarnessProcess do
         end
     end
   end
+
+  # The same absence test HarnessProcess.Recovery uses: locally enoent, and
+  # over ssh a status-1 read whose message names the missing file.
+  defp identity_not_yet_written?({:identity_unavailable, :enoent}), do: true
+
+  defp identity_not_yet_written?({:identity_unavailable, 1, message}) when is_binary(message),
+    do: String.contains?(message, "No such file")
+
+  defp identity_not_yet_written?(_reason), do: false
 
   defp boot_uncertain(db, row, reason) do
     :ok =
