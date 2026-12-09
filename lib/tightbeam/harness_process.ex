@@ -541,17 +541,21 @@ defmodule Tightbeam.HarnessProcess do
          {:ok, reset} <- admission_release(txn, adapter_key, reason, known_owner) do
       delete_fence_in_txn(txn, adapter_key)
 
-      if reset do
-        Tightbeam.RateLimitReset.released_in_txn(txn, reset)
-        sessions = queued_shared_lanes_in_txn(txn, adapter_key)
+      cond do
+        reset ->
+          Tightbeam.RateLimitReset.released_in_txn(txn, reset)
+          sessions = queued_shared_lanes_in_txn(txn, adapter_key)
+          if reason != :sweep, do: resume_lanes_in_txn(txn, sessions)
+          {:timed, sessions}
 
-        if reason != :sweep do
-          Enum.each(sessions, &DB.Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, &1}))
-        end
+        reason == :recovery ->
+          # The quota incident resolved: its held sessions resume at the
+          # paced rate instead of waiting for the lane manager's next tick.
+          resume_lanes_in_txn(txn, queued_shared_lanes_in_txn(txn, adapter_key))
+          :released
 
-        {:timed, sessions}
-      else
-        :released
+        true ->
+          :released
       end
     else
       _ -> :standing
@@ -604,15 +608,26 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
+  defp resume_lanes_in_txn(txn, sessions) do
+    Enum.each(sessions, fn session_key ->
+      DB.Txn.handoff(
+        txn,
+        Tightbeam.LaneManager,
+        Tightbeam.LaneManager.resume_message(session_key)
+      )
+    end)
+  end
+
   defp queued_shared_lanes_in_txn(txn, adapter_key) do
     [harness, host] = String.split(adapter_key, ":shared@", parts: 2)
 
     DB.Txn.q(
       txn,
       """
-      SELECT DISTINCT s.sessionKey FROM sessions s
+      SELECT s.sessionKey FROM sessions s
       JOIN turns t ON t.sessionKey=s.sessionKey
       WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued'
+      GROUP BY s.sessionKey ORDER BY MIN(t.seq)
       """,
       [harness, host]
     )
@@ -781,16 +796,7 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   def resume_queued_in_txn(txn, harness, host) do
-    DB.Txn.q(
-      txn,
-      """
-      SELECT DISTINCT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey
-      WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued'
-      """,
-      [harness, host]
-    )
-    |> Enum.each(fn [key] -> DB.Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, key}) end)
-
+    resume_lanes_in_txn(txn, queued_shared_lanes_in_txn(txn, "#{harness}:shared@#{host}"))
     :ok
   end
 

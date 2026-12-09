@@ -38,6 +38,9 @@ defmodule Tightbeam.HarnessHealthTest do
     def start_link(args), do: GenServer.start_link(__MODULE__, args, name: Tightbeam.LaneManager)
     def init(args), do: {:ok, args}
 
+    # A lane released with its route arrives as a paced resume.
+    def handle_cast({:resume_lane, key}, state), do: handle_cast({:ensure_lane, key}, state)
+
     def handle_cast({:ensure_lane, key}, {db, parent} = state) do
       {:ok, rows} =
         DB.query(db, "SELECT seq FROM turns WHERE sessionKey=?1 AND status='queued'", [key])

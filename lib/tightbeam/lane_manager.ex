@@ -2,6 +2,13 @@ defmodule Tightbeam.LaneManager do
   @moduledoc """
   Maintains lanes from admission, lane state reports and process monitors.
   A slow consistency check repairs work whose signal was lost.
+
+  Sessions released together from a harness park (a quota or outage on their
+  model account ending) are resumed gradually rather than all at once: each
+  `{:resume_lane, session}` joins one FIFO, and every `resume_step_ms` the
+  manager starts the next `adapter_load_soft_cap` of them, the same per-step
+  bound the adapter coordinator already applies to session starts. Every queued
+  session is started in order; none is dropped.
   """
 
   use GenServer
@@ -20,6 +27,10 @@ defmodule Tightbeam.LaneManager do
     :before_turn,
     wake_scheduler: Tightbeam.WakeScheduler,
     park_recovery: nil,
+    resume_step_ms: 1_000,
+    resume_batch: 3,
+    resume_queue: :queue.new(),
+    resume_timer: nil,
     lanes: %{},
     reaping: %{},
     repair_retries: %{},
@@ -54,6 +65,13 @@ defmodule Tightbeam.LaneManager do
   # Migration and other ownerless transactions have no post-commit outbox; the
   # startup pass publishes what they leave.
   def publish_terminals_in_txn(%DB.Txn{}, _seqs, _server), do: :ok
+
+  @doc """
+  Message for `DB.Txn.handoff/3` (or a cast) that resumes a session released
+  from a park. The lane starts at the paced resume rate, never in a burst.
+  """
+  @spec resume_message(String.t()) :: {:resume_lane, String.t()}
+  def resume_message(session_key) when is_binary(session_key), do: {:resume_lane, session_key}
 
   @doc "Force a reconcile pass now (also used by tests)."
   @spec reconcile(GenServer.server()) :: :ok
@@ -121,7 +139,9 @@ defmodule Tightbeam.LaneManager do
       before_turn: Keyword.get(opts, :before_turn, fn _ -> :ok end),
       wake_scheduler: Keyword.get(opts, :wake_scheduler, Tightbeam.WakeScheduler),
       provider_accounts_enabled: Keyword.get(opts, :provider_accounts_enabled, false),
-      interval: Keyword.get(opts, :interval, 180_000)
+      interval: Keyword.get(opts, :interval, 180_000),
+      resume_step_ms: Keyword.get(opts, :resume_step_ms, 1_000),
+      resume_batch: Application.get_env(:tightbeam, :adapter_load_soft_cap, 3)
     }
 
     # Boot owns whole-gateway recovery. The runtime supervisor can replace
@@ -215,7 +235,27 @@ defmodule Tightbeam.LaneManager do
     {:noreply, state}
   end
 
+  def handle_cast({:resume_lane, session_key}, state) do
+    {:noreply, enqueue_resumes(state, [session_key])}
+  end
+
   @impl true
+  def handle_info(:resume_step, state) do
+    {batch, rest} = take_resumes(state.resume_queue, state.resume_batch, [])
+
+    for session_key <- batch do
+      ensure(state, session_key)
+      SessionLane.nudge(session_key)
+    end
+
+    timer =
+      if :queue.is_empty(rest),
+        do: nil,
+        else: Process.send_after(self(), :resume_step, state.resume_step_ms)
+
+    {:noreply, %{state | resume_queue: rest, resume_timer: timer}}
+  end
+
   def handle_info(:tick, state) do
     schedule(state.interval)
     {:noreply, do_reconcile(state, :scheduled)}
@@ -237,11 +277,7 @@ defmodule Tightbeam.LaneManager do
     ordinary =
       if Enum.any?(released, &is_binary/1), do: Ledger.pending_sessions(state.db), else: []
 
-    for session_key <- Enum.uniq(timed ++ ordinary) do
-      ensure(state, session_key)
-      SessionLane.nudge(session_key)
-    end
-
+    state = enqueue_resumes(state, timed ++ ordinary)
     {:noreply, %{state | park_recovery: nil}}
   end
 
@@ -321,10 +357,13 @@ defmodule Tightbeam.LaneManager do
     # only startup and an explicit reconcile sweep for unpublished terminals.
     unless detect, do: republish_terminals(state)
 
+    # A session waiting its turn in the resume queue is started by the queue;
+    # repairing it here would start the paced backlog in one burst.
     Enum.reduce(
       Enum.uniq(
         Ledger.pending_sessions(state.db) ++ Tightbeam.RuntimeChanges.pending_sessions(state.db)
-      ),
+      )
+      |> Enum.reject(&:queue.member(&1, state.resume_queue)),
       state,
       fn session_key, acc ->
         active? =
@@ -505,6 +544,32 @@ defmodule Tightbeam.LaneManager do
     case Map.get(Map.get(state, :repair_retries, %{}), key) do
       %{mode: :startup} when mode != :startup -> state
       _ -> clear_repair_retry(state, key)
+    end
+  end
+
+  defp enqueue_resumes(state, session_keys) do
+    queue =
+      Enum.reduce(session_keys, state.resume_queue, fn session_key, queue ->
+        if :queue.member(session_key, queue), do: queue, else: :queue.in(session_key, queue)
+      end)
+
+    timer =
+      if is_nil(state.resume_timer) and not :queue.is_empty(queue) do
+        send(self(), :resume_step)
+        :scheduled
+      else
+        state.resume_timer
+      end
+
+    %{state | resume_queue: queue, resume_timer: timer}
+  end
+
+  defp take_resumes(queue, 0, batch), do: {Enum.reverse(batch), queue}
+
+  defp take_resumes(queue, n, batch) do
+    case :queue.out(queue) do
+      {{:value, session_key}, rest} -> take_resumes(rest, n - 1, [session_key | batch])
+      {:empty, queue} -> {Enum.reverse(batch), queue}
     end
   end
 
