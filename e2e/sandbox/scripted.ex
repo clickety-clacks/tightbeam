@@ -308,10 +308,10 @@ defmodule Tightbeam.E2E.Scripted do
   end
 
   defp codex_turn(run, h, work) do
-    {upstream, path} =
+    {kind, upstream, path} =
       case File.read(Path.join(h.keys_dir, "kind")) do
-        {:ok, "api_key" <> _} -> {"https://api.openai.com", "/v1"}
-        _ -> {"https://chatgpt.com", "/backend-api/codex"}
+        {:ok, "api_key" <> _} -> {"api_key", "https://api.openai.com", "/v1"}
+        _ -> {"subscription", "https://chatgpt.com", "/backend-api/codex"}
       end
 
     codex_home = Path.join(work, "codex-home")
@@ -370,6 +370,11 @@ defmodule Tightbeam.E2E.Scripted do
         )
 
       Port.close(recorder)
+      # A ChatGPT sign-in's refresh token is single-use; keep the refreshed one.
+      Tightbeam.E2E.Harnesses.write_back_credential(
+        %{h | kind: kind},
+        Path.join(codex_home, "auth.json")
+      )
 
       case result do
         {_, 0} -> :ok
