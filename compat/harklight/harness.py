@@ -260,6 +260,9 @@ class World:
         self.baseline = a.baseline_agent_binary and os.path.abspath(a.baseline_agent_binary)
         self.server_proc = None
         self.legacy = None
+        # Harklight's shared e2e stack fixture (fixtures/e2e-stack/stack in a Server release), when given.
+        self.fixture = a.stack_fixture and os.path.abspath(a.stack_fixture)
+        self.stack_root = f"{self.work}/stack"
         self.n = 0
 
     def log(self, *x):
@@ -341,14 +344,52 @@ exit 127
             except Exception as e:
                 self.log(traceback.format_exc())
                 self.R.check("message_get.sender_message", False, f"could not create a protocol-0.1 message: {e}")
+                if self.fixture:
+                    self.stack("down")
                 shutil.rmtree(self.state, ignore_errors=True)
-        if not os.path.exists(self.state):
-            self.bootstrap(self.srv_dir)
-        self.server_start(self.srv_dir)
+        if self.fixture:
+            if not os.path.exists(self.stack_root):
+                self.stack_up(os.path.abspath(self.a.server_tarball))
+            srv = self.stack_server()
+            fixture_versions = {"server_bring_up": "stack fixture", "server_package_sha256": srv.get("package_sha256")}
+            for k, val in fixture_versions.items():
+                print(f"COMPAT VERSION {k} {val}", flush=True)
+            self.R.versions.update(fixture_versions)
+        else:
+            if not os.path.exists(self.state):
+                self.bootstrap(self.srv_dir)
+            self.server_start(self.srv_dir)
         self.proxy = LossyProxy(self.ports["proxy"], self.ports["device"])
         self.person_identity = f"{w}/person/identity"
         self.enroll(self.person_identity, "compat person")
         self.penv = self.hl_env(self.person_identity, f"{w}/person/state", self.ports["device"])
+
+    # ---- Server bring-up through the stack fixture (--stack-fixture)
+    def stack(self, verb, *args):
+        rc, out, err = self.run(["python3", "-I", self.fixture, verb, "--root", self.stack_root, *args], env=self.base_env(PATH=os.environ.get("PATH", "/usr/bin:/bin")), timeout=600)
+        assert rc == 0, f"stack {verb} failed: " + (out + err)[-600:]
+        return out
+
+    def stack_server(self):
+        return json.load(open(f"{self.stack_root}/stack.json"))["servers"]["main"]
+
+    def stack_up(self, package):
+        self.stack("up", "--server-package", package)
+        srv = self.stack_server()
+        for key in ("device", "enroll", "owner", "origin"):
+            self.ports[key] = srv["ports"][key]
+        self.ca, self.state = srv["ca_file"], srv["state_dir"]
+
+    def stack_enroll(self, directory, label, senders=None, agent=None):
+        """Enrolls through the fixture and links `directory` to the identity it made."""
+        name = re.sub(r"[^a-z0-9]+", "-", os.path.relpath(directory, self.work).lower()).strip("-")
+        args = ["agent", name, "--sender-grant", senders] if senders else ["device", name]
+        self.stack("enroll", *args, "--agent", agent or self.agent, "--label", label)
+        made = self.stack_server()["people"]
+        ident = next(p["identities"][name] for p in made.values() if name in p["identities"])
+        os.makedirs(os.path.dirname(directory), exist_ok=True)
+        os.symlink(ident["env"]["HARKLIGHT_IDENTITY_DIR"], directory)
+        return ident
 
     def bootstrap(self, srv):
         rc, out, err = self.run([f"{srv}/bin/harklight-bootstrap", self.state, "localhost"], env=self.base_env())
@@ -359,6 +400,9 @@ exit 127
         open(f"{self.state}/server.env", "w").write(env + "export RELEASE_DISTRIBUTION=none\n")
 
     def server_start(self, srv, extra=""):
+        if self.fixture:
+            self.stack("start")
+            return
         log = open(f"{self.logs}/server.log", "a")
         window = "" if self.chat_window_s == CHAT_WINDOW_S else f"ATTENTION_SERVER_CHAT_WINDOW_MS={self.chat_window_s * 1000};"
         self.server_proc = subprocess.Popen(
@@ -374,6 +418,10 @@ exit 127
         raise RuntimeError("Harklight Server did not start; see logs/server.log")
 
     def server_stop(self):
+        if self.fixture:
+            if os.path.exists(f"{self.stack_root}/stack.json") and self.stack_server().get("running"):
+                self.stack("stop")
+            return
         p = self.server_proc
         if p and p.poll() is None:
             os.killpg(p.pid, signal.SIGTERM)
@@ -387,6 +435,9 @@ exit 127
             time.sleep(1)
 
     def enroll(self, directory, label, srv=None, senders=None):
+        if self.fixture:
+            self.stack_enroll(directory, label, senders)
+            return
         srv = srv or self.srv_dir
         tool, env = f"{srv}/bin/harklight", self.base_env()
         os.makedirs(os.path.dirname(directory), exist_ok=True)
@@ -415,6 +466,8 @@ exit 127
         old = untar(pick(r"harklight-server-0\.1\..*\.tar\.gz"), f"{w}/s-old")
         oa = untar(pick(r"harklight-agent-0\.1\..*\.tar\.gz"), f"{w}/a-old") + "/harklight-agent"
         bridge = untar(pick(r"harklight-server-0\.2\.16-.*\.tar\.gz"), f"{w}/s-bridge")
+        if self.fixture:
+            return self.make_legacy_stack(pick, oa)
         self.bootstrap(old)
         origin = f"export ATTENTION_SERVER_ORIGIN_PORT={self.ports['origin']} ATTENTION_SERVER_ORIGIN_BIND=127.0.0.1;"
         self.server_start(old, origin)
@@ -434,7 +487,29 @@ exit 127
         assert rc == 0, "store conversion failed: " + (out + err)[-400:]
         self.legacy = {"identity": identity, "messages": msgs}
 
+    def make_legacy_stack(self, pick, oa):
+        """The same protocol-0.1 messages, with the fixture: old Server, old Agent, then its documented upgrade."""
+        w = f"{self.work}/legacy"
+        self.stack_up(pick(r"harklight-server-0\.1\..*\.tar\.gz"))
+        identity = f"{w}/identity"
+        ident = self.stack_enroll(identity, "compat legacy", senders=LEGACY_SENDER, agent=oa)
+        env = self.base_env(**ident["env"])
+        env["HARKLIGHT_AGENT_STATE_DIR"] = f"{w}/old-state"
+        msgs = []
+        for i in range(4):
+            rc, out, err = self.run([oa, "send", "--session", "new", "--route", "other", "--sender-id", LEGACY_SENDER, "--title", f"legacy {i}", "--body", "protocol 0.1", "--type", "fyi"], env=env)
+            j = json_lines(out)[-1]
+            msgs.append({"message_id": j["request"], "session": j["session"]})
+        self.stack("upgrade", "--server-package", os.path.abspath(self.a.server_tarball), "--via", pick(r"harklight-server-0\.2\.16-.*\.tar\.gz"))
+        srv = self.stack_server()
+        self.ports["device"], self.ca = srv["ports"]["device"], srv["ca_file"]
+        self.legacy = {"identity": identity, "messages": msgs}
+
     def cleanup(self):
+        if self.fixture and os.path.exists(f"{self.stack_root}/stack.json"):
+            for src in (f"{self.stack_root}/main/logs/server.log", f"{self.stack_root}/fixture.log"):
+                if os.path.exists(src):
+                    shutil.copy(src, f"{self.logs}/{os.path.basename(src)}")
         try:
             self.server_stop()
         finally:
@@ -1533,6 +1608,7 @@ def main():
     ap.add_argument("--person-binary", help="Agent used to act as the person (default: the one under test; needs the person commands)")
     ap.add_argument("--pi-prefix", help="existing npm prefix that already has the pi CLI")
     ap.add_argument("--sender-prefix", default="", help="prefix for the sender ids the run uses, e.g. app:tightbeam-e2e/<run-id>/ (senders become <prefix>compat and <prefix>legacy)")
+    ap.add_argument("--stack-fixture", help="Harklight's e2e stack fixture (fixtures/e2e-stack/stack from a Server release) to bring the Server up with, instead of this harness's own bring-up")
     ap.add_argument("--only", help="comma-separated scenarios (debugging; the run then cannot pass)")
     ap.add_argument("--scenario", choices=sorted(LONG), help="run this long scenario instead of the compatibility set")
     a = ap.parse_args()
