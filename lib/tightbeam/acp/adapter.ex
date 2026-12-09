@@ -1416,7 +1416,8 @@ defmodule Tightbeam.Acp.Adapter do
                 # they were), and nothing when the answer names no model.
                 case model_ref_from_config(result, state.preset.effort_config) do
                   {:ok, reported} ->
-                    {:reply, {:ok, :unknown}, remember_model(state, sid, reported)}
+                    {:reply, {:ok, :unknown},
+                     remember_model(state, sid, public_model(state, sid, result, reported))}
 
                   :error ->
                     {:reply, {:ok, :unknown}, state}
@@ -2456,9 +2457,9 @@ defmodule Tightbeam.Acp.Adapter do
   defp establish_new_session_model(state, sid, %Model{} = model, _result, request_timeout),
     do: apply_model_to_session(state, sid, model, request_timeout)
 
-  defp establish_new_session_model(state, _sid, _unknown, result, _request_timeout) do
+  defp establish_new_session_model(state, sid, _unknown, result, _request_timeout) do
     case model_ref_from_config(result, state.preset.effort_config) do
-      {:ok, reported_model} -> {:ok, reported_model, result}
+      {:ok, reported_model} -> {:ok, public_model(state, sid, result, reported_model), result}
       :error -> {:ok, :unknown, result}
     end
   end
@@ -2699,6 +2700,8 @@ defmodule Tightbeam.Acp.Adapter do
                   reported =
                     case model_ref_from_config(base_result, effort_config) do
                       {:ok, actual} ->
+                        actual = public_model(state, sid, base_result, actual)
+
                         %{
                           family: actual.family,
                           context: actual.context,
@@ -2730,7 +2733,7 @@ defmodule Tightbeam.Acp.Adapter do
 
       case model_ref_from_config(reported_result, effort_config) do
         {:ok, applied_model} ->
-          {:ok, cursor_public_model(state, sid, reported_result, applied_model), reported_result}
+          {:ok, public_model(state, sid, reported_result, applied_model), reported_result}
 
         :error ->
           {:ok, :unknown, reported_result}
@@ -2794,21 +2797,20 @@ defmodule Tightbeam.Acp.Adapter do
     Enum.uniq([canonical | aliases ++ named])
   end
 
-  defp cursor_public_model(state, sid, result, %Model{} = reported) do
-    if state.preset[:model_wire_by_name] do
-      config =
-        model_config_option(result) ||
-          model_config_option(%{"configOptions" => Map.get(state.config_options, sid, [])})
+  # A harness may report its current model as a wire value (Claude's `haiku`,
+  # Cursor's decorated enum). Name it by the same public identity the catalog
+  # gives that option, so the running model matches its catalog row.
+  defp public_model(state, sid, result, %Model{} = reported) do
+    config =
+      model_config_option(result) ||
+        model_config_option(%{"configOptions" => Map.get(state.config_options, sid, [])})
 
-      with %{} <- config,
-           %{} = option <- selected_model_option(config, Model.to_ref(reported)),
-           %Model{} = public <- public_option_model(state.preset, option) do
-        %{public | effort: reported.effort}
-      else
-        _ -> reported
-      end
+    with %{} <- config,
+         %{} = option <- selected_model_option(config, Model.to_ref(reported)),
+         %Model{} = public <- public_option_model(state.preset, option) do
+      %{public | effort: reported.effort}
     else
-      reported
+      _ -> reported
     end
   end
 
@@ -3149,8 +3151,10 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp remember_reported_config_model(state, sid, options) do
     if Enum.any?(options, &(option_id(&1) == "model")) do
-      case model_ref_from_config(%{"configOptions" => options}, state.preset.effort_config) do
-        {:ok, model} -> remember_notification_model(state, sid, model)
+      result = %{"configOptions" => options}
+
+      case model_ref_from_config(result, state.preset.effort_config) do
+        {:ok, model} -> remember_notification_model(state, sid, public_model(state, sid, result, model))
         :error -> remember_model(state, sid, :unknown)
       end
     else
