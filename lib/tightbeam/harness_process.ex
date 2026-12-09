@@ -539,23 +539,14 @@ defmodule Tightbeam.HarnessProcess do
     with false <- route_park_marker_in_txn?(txn, adapter_key),
          [[known_owner]] <- releasable_fence(txn, adapter_key, reason),
          {:ok, reset} <- admission_release(txn, adapter_key, reason, known_owner) do
-      delete_fence_in_txn(txn, adapter_key)
+      # The failed-park sweep owns its own post-commit resumes (LaneManager).
+      delete_fence_in_txn(txn, adapter_key, reason != :sweep)
 
-      cond do
-        reset ->
-          Tightbeam.RateLimitReset.released_in_txn(txn, reset)
-          sessions = queued_shared_lanes_in_txn(txn, adapter_key)
-          if reason != :sweep, do: resume_lanes_in_txn(txn, sessions)
-          {:timed, sessions}
-
-        reason == :recovery ->
-          # The quota incident resolved: its held sessions resume at the
-          # paced rate instead of waiting for the lane manager's next tick.
-          resume_lanes_in_txn(txn, queued_shared_lanes_in_txn(txn, adapter_key))
-          :released
-
-        true ->
-          :released
+      if reset do
+        Tightbeam.RateLimitReset.released_in_txn(txn, reset)
+        {:timed, queued_shared_lanes_in_txn(txn, adapter_key)}
+      else
+        :released
       end
     else
       _ -> :standing
@@ -608,7 +599,10 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
-  defp resume_lanes_in_txn(txn, sessions) do
+  # Migration and other ownerless transactions have no post-commit outbox; the
+  # lane manager's startup and sweep passes resume what they release.
+  defp resume_lanes_in_txn(%DB.Txn{outbox: token, outbox_owner: owner} = txn, sessions)
+       when is_reference(token) and owner == self() do
     Enum.each(sessions, fn session_key ->
       DB.Txn.handoff(
         txn,
@@ -617,6 +611,8 @@ defmodule Tightbeam.HarnessProcess do
       )
     end)
   end
+
+  defp resume_lanes_in_txn(%DB.Txn{}, _sessions), do: :ok
 
   defp queued_shared_lanes_in_txn(txn, adapter_key) do
     [harness, host] = String.split(adapter_key, ":shared@", parts: 2)
@@ -769,11 +765,17 @@ defmodule Tightbeam.HarnessProcess do
     :ok
   end
 
-  defp delete_fence_in_txn(txn, adapter_key) do
+  defp delete_fence_in_txn(txn, adapter_key, resume? \\ true) do
     DB.Txn.q(txn, "DELETE FROM harness_park_fences WHERE adapterKey = ?1", [adapter_key])
 
     if DB.Txn.changes(txn) == 1 do
       Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+
+      # Every lift of a shared route's park, whatever released it, resumes the
+      # sessions it held at the paced rate; none waits for the lane manager's
+      # next consistency pass, which would start them all at once.
+      if resume? and String.contains?(adapter_key, ":shared@"),
+        do: resume_lanes_in_txn(txn, queued_shared_lanes_in_txn(txn, adapter_key))
     end
 
     :ok

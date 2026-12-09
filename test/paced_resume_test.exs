@@ -4,6 +4,11 @@ defmodule Tightbeam.PacedResumeTest do
   gradually: the lane manager starts at most `adapter_load_soft_cap` of them per
   resume step, in the order their work queued, and every one of them resumes.
 
+  Each release trigger that lifts the park is exercised: the provider's stated
+  reset firing, and an operator's assignment repair lifting the park (which
+  starts only the repaired session itself; the others wait for the lane
+  manager, whose consistency pass must not start them in one burst).
+
   The scale is the December park (about 150 sessions on one account). The
   yardstick is the gateway's own overload signal: its database owner reports
   "database overloaded" when its queue reaches the overload limit, and a burst
@@ -44,19 +49,44 @@ defmodule Tightbeam.PacedResumeTest do
     %{db: db, keys: keys}
   end
 
-  @tag timeout: 120_000
-  test "sessions parked on a limited account resume gradually, and all of them resume",
-       %{db: db, keys: keys} do
-    {started, log} = ExUnit.CaptureLog.with_log(fn -> park_and_lift(db, keys) end)
+  for trigger <- [:stated_reset, :operator_repair] do
+    @tag timeout: 120_000
+    test "sessions parked on a limited account resume gradually after #{trigger}, and all resume",
+         %{db: db, keys: keys} do
+      {started, log} =
+        ExUnit.CaptureLog.with_log(fn -> park_and_lift(db, keys, unquote(trigger)) end)
 
-    # The resume never looks like overload to the gateway itself.
-    refute log =~ "database overloaded"
-    refute log =~ "database has not answered"
+      # The resume never looks like overload to the gateway itself.
+      refute log =~ "database overloaded"
+      refute log =~ "database has not answered"
 
-    Enum.each(started, fn {_, _, runner} -> send(runner, :finish) end)
+      Enum.each(started, fn {_, _, runner} -> send(runner, :finish) end)
+    end
   end
 
-  defp park_and_lift(db, keys) do
+  # The provider's stated reset has passed: the wake scheduler fires it.
+  defp lift(db, _manager, :stated_reset) do
+    start_supervised!(
+      {Tightbeam.Wakes,
+       db: db,
+       name: Tightbeam.WakeScheduler,
+       deliver: fn _ -> :retry end,
+       internal_consumers: %{"rate_limit_reset" => &RateLimitReset.release(db, &1)}}
+    )
+
+    :ok
+  end
+
+  # An operator restarts or resumes an assignment held by the rate limit: the
+  # repair lifts the park for the whole route (gateway assignment repair).
+  defp lift(db, manager, :operator_repair) do
+    :ok = HarnessProcess.complete_park(db, @key)
+    # The lane manager's consistency pass runs before any resume step could
+    # have drained the backlog; it must leave the queued sessions to the queue.
+    :ok = LaneManager.reconcile(manager)
+  end
+
+  defp park_and_lift(db, keys, trigger) do
     batch = Application.get_env(:tightbeam, :adapter_load_soft_cap, 3)
     assert @sessions > 2 * batch
 
@@ -77,14 +107,8 @@ defmodule Tightbeam.PacedResumeTest do
       end
 
     refute_received {:started, _, _, _}
-    # The limit lifts: the wake scheduler fires the overdue stated reset.
-    start_supervised!(
-      {Tightbeam.Wakes,
-       db: db,
-       name: Tightbeam.WakeScheduler,
-       deliver: fn _ -> :retry end,
-       internal_consumers: %{"rate_limit_reset" => &RateLimitReset.release(db, &1)}}
-    )
+    # The limit lifts.
+    :ok = lift(db, manager, trigger)
 
     assert_receive {:started, seq, at, runner}, 5_000
     refute HarnessProcess.parked?(db, @key)
