@@ -1376,6 +1376,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             decision,
             response,
             rationale,
+            harklight_message,
+            harklight_revision,
+            harklight_answered_at,
         } => {
             let mut params = vec![string_field("request", request_id)];
             if let Some(value) = decision {
@@ -1386,6 +1389,15 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = rationale {
                 params.push(string_field("rationale", value));
+            }
+            if let Some(value) = harklight_message {
+                params.push(string_field("harklightMessage", value));
+            }
+            if let Some(value) = harklight_revision {
+                params.push(string_field("harklightRevision", value));
+            }
+            if let Some(value) = harklight_answered_at {
+                params.push(string_field("harklightAnsweredAt", value));
             }
             Ok(request(identity, "operator-rule", vec![], params))
         }

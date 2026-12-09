@@ -39,6 +39,16 @@ defmodule Tightbeam.DecisionRelayTest do
       %{db: db, base: base, tmp: tmp, handlers: handlers, credential: "tbc_synthetic_relay"}
       |> listen(:listener)
 
+    previous_enabled = Application.fetch_env(:tightbeam, :decision_request_relay_enabled)
+    Application.delete_env(:tightbeam, :decision_request_relay_enabled)
+
+    on_exit(fn ->
+      case previous_enabled do
+        {:ok, value} -> Application.put_env(:tightbeam, :decision_request_relay_enabled, value)
+        :error -> Application.delete_env(:tightbeam, :decision_request_relay_enabled)
+      end
+    end)
+
     {:ok, Map.put(ctx, :harklight, harklight(tmp, base))}
   end
 
@@ -50,6 +60,7 @@ defmodule Tightbeam.DecisionRelayTest do
 
     refute DecisionRelay.configured?(ctx.base)
     assert DecisionRelay.start_link(relay_opts(ctx)) == :ignore
+    refute Tightbeam.DecisionRelayAllowlist.allowed?("decision-request-relay")
 
     id = file(ctx, @owner, "unconfigured")
     Process.sleep(2_000)
@@ -62,6 +73,8 @@ defmodule Tightbeam.DecisionRelayTest do
        ctx do
     assert DecisionRelay.configured?(ctx.base)
     start_relay(ctx)
+    assert Tightbeam.DecisionRelayAllowlist.allowed?("decision-request-relay")
+    refute Tightbeam.DecisionRelayAllowlist.allowed?("other-relay")
 
     first = file(ctx, @owner, "first")
     foreign = file(ctx, @other, "foreign")

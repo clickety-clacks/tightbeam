@@ -9,7 +9,17 @@ defmodule Tightbeam.Escalation do
   batch must fail closed if any CAS loses; earlier winners stay consumed.
   """
 
-  alias Tightbeam.{ConditionFacts, DB, EventLog, Org, RecordFyis, Wakes, WakeStore}
+  alias Tightbeam.{
+    ConditionFacts,
+    DB,
+    DecisionRelayAllowlist,
+    EventLog,
+    Org,
+    RecordFyis,
+    Wakes,
+    WakeStore
+  }
+
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.{Hub, Publisher}
 
@@ -3245,10 +3255,21 @@ defmodule Tightbeam.Escalation do
   end
 
   defp operator_rule_in_txn(txn, call, request_id, answer, opts) do
+    relay = relay_process(call)
+
     {result, fact_id} =
       case request_in_txn_optional(txn, request_id) do
         nil ->
           {error("not_found", "decision request not found"), nil}
+
+        request when is_binary(relay) ->
+          case relay_answer(request, call, relay) do
+            {:ok, relay_answer} ->
+              operator_rule_by_status_in_txn(txn, call, request, relay_answer, opts)
+
+            {:error, reason} ->
+              {reason, nil}
+          end
 
         %{kind: "statute"} ->
           {error("invalid", "statute requests use rule"), nil}
@@ -3264,35 +3285,7 @@ defmodule Tightbeam.Escalation do
           {error("not_owner", "only the addressed owner can rule this request"), nil}
 
         request ->
-          case request.status do
-            "ruled" ->
-              replay_operator_ruling_in_txn(txn, call, request, answer)
-
-            "consumed" ->
-              case validate_terminal_request_in_txn(txn, request) do
-                %{failures: []} ->
-                  {error("not_open", "decision request is not open"), nil}
-
-                validation ->
-                  {record_integrity_refusal_in_txn(
-                     txn,
-                     request.id,
-                     validation,
-                     :detail,
-                     observer_principal(call)
-                   ), nil}
-              end
-
-            "open" ->
-              with {:ok, decision} <- operator_decision(request, answer) do
-                rule_operator_request_in_txn(txn, call, request, decision, answer, opts)
-              else
-                {:error, reason} -> {reason, nil}
-              end
-
-            _terminal_or_closed ->
-              {error("not_open", "decision request is not open"), nil}
-          end
+          operator_rule_by_status_in_txn(txn, call, request, answer, opts)
       end
 
     if not match?(%{code: _}, result) do
@@ -3304,10 +3297,105 @@ defmodule Tightbeam.Escalation do
     {result, fact_id}
   end
 
+  defp operator_rule_by_status_in_txn(txn, call, request, answer, opts) do
+    case request.status do
+      "ruled" ->
+        replay_operator_ruling_in_txn(txn, call, request, answer)
+
+      "consumed" ->
+        case validate_terminal_request_in_txn(txn, request) do
+          %{failures: []} ->
+            {error("not_open", "decision request is not open"), nil}
+
+          validation ->
+            {record_integrity_refusal_in_txn(
+               txn,
+               request.id,
+               validation,
+               :detail,
+               observer_principal(call)
+             ), nil}
+        end
+
+      "open" ->
+        with {:ok, decision} <- operator_decision(request, answer) do
+          rule_operator_request_in_txn(txn, call, request, decision, answer, opts)
+        else
+          {:error, reason} -> {reason, nil}
+        end
+
+      _terminal_or_closed ->
+        {error("not_open", "decision request is not open"), nil}
+    end
+  end
+
+  # An allowlisted relay program passes on the owner's exact choice for a
+  # coordinator hold. Tightbeam writes the rationale that names the program.
+  defp relay_process(%{principal: {:process, name}}) do
+    if DecisionRelayAllowlist.allowed?(name), do: name
+  end
+
+  defp relay_process(_call), do: nil
+
+  defp relay_answer(request, call, relay) do
+    labels = Enum.map(request.options || [], &Map.fetch!(&1, "label"))
+    label = param(call, :decision)
+
+    evidence =
+      Enum.map(
+        [:harklight_message, :harklight_revision, :harklight_answered_at],
+        &param(call, &1)
+      )
+
+    cond do
+      not coordinator_request?(request) ->
+        {:error,
+         error("invalid", "a relay program may rule only coordinator-hold decision requests")}
+
+      not is_nil(param(call, :response)) or label not in labels ->
+        {:error,
+         error(
+           "invalid_decision",
+           "a relay program records only an exact choice label: #{Enum.join(labels, ", ")}"
+         )}
+
+      not is_nil(param(call, :rationale)) ->
+        {:error, error("invalid", "Tightbeam writes a relay program's rationale")}
+
+      not Enum.all?(evidence, &non_blank?/1) ->
+        {:error,
+         error(
+           "invalid",
+           "a relay ruling requires harklightMessage, harklightRevision and harklightAnsweredAt"
+         )}
+
+      true ->
+        [message, revision, answered_at] = evidence
+
+        {:ok,
+         %{
+           mode: "label",
+           value: label,
+           rationale:
+             "Passed on by the program #{relay}, with no agent, from a Harklight answer. " <>
+               "Harklight recorded the exact choice \"#{label}\" from the owner, on message " <>
+               "#{message} revision #{revision}, at #{answered_at}. " <>
+               "The relay did not interpret typed text."
+         }}
+    end
+  end
+
+  # The owner made the choice; a relay program only performed the recording.
+  defp ruled_by_for(call, request) do
+    if relay_process(call),
+      do: "user:" <> request.owner_user_id,
+      else: principal_id(call.principal)
+  end
+
   defp replay_operator_ruling_in_txn(txn, call, request, answer) do
     case validate_terminal_request_in_txn(txn, request) do
       %{failures: []} ->
-        ruled_by = principal_id(call.principal)
+        ruled_by = ruled_by_for(call, request)
 
         with {:ok, decision} <- operator_decision(request, answer) do
           if request.decision == decision and request.rationale == answer.rationale and
@@ -3332,7 +3420,7 @@ defmodule Tightbeam.Escalation do
   end
 
   defp rule_operator_request_in_txn(txn, call, request, decision, answer, opts) do
-    ruled_by = principal_id(call.principal)
+    ruled_by = ruled_by_for(call, request)
     via = Map.get(call, :transport_session_key)
     via_principal = principal_id(Map.fetch!(call, :principal))
     via_state = if is_binary(via), do: "known", else: "none"

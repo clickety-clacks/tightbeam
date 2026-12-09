@@ -65,6 +65,7 @@ flag owner fills it in; a dash means no area is registered yet.
 | Automatic account switching on/off | Planned operator control for account selection after exhaustion. The account delivery work owns the setting name. |
 | `TIGHTBEAM_COORDINATOR_HOLD_DECISIONS` | Controls the coordinator hold decision worker. Defaults to on and accepts explicit `false`. |
 | `TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION` | Authorizes one authenticated session to relay people-message operations. Unset until configured. |
+| `TIGHTBEAM_DECISION_RELAY_PROCESSES` | Comma-separated process names allowed to pass on an owner's exact choice for a coordinator-hold decision request with `operator-rule --as-process`. Empty by default. Enabling the bundled decision-request relay allows `decision-request-relay` only. |
 
 The item-wait table is additive upgrade schema and is created even while its flag
 is off. Disabled commands refuse without writing rows; reads omit the wait field
