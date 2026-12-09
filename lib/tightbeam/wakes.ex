@@ -1739,15 +1739,26 @@ defmodule Tightbeam.Wakes do
         do: :create_source_with_assignment_item,
         else: :create_source
 
+    cron = Map.get(input, :cron)
+    compact? = Tightbeam.FeatureFlags.compact_wake_writes?()
+    compact_cron? = is_binary(cron) and wake.consumer == "cron" and compact?
+
     rows =
-      if input[:compact_trigger] == true and wake.consumer == "prompt" and not wake.digest and
-           is_nil(dated_assignment_id) and Tightbeam.FeatureFlags.compact_wake_writes?() do
-        {inline, trigger} = WakeTriggers.split_for_write(wake, no_deadline())
-        rows = insert_source_in_txn(txn, action, inline)
-        NoticeTransition.apply_in_txn(txn, :create_trigger, trigger)
-        rows
-      else
-        insert_source_in_txn(txn, action, wake)
+      cond do
+        input[:compact_trigger] == true and wake.consumer == "prompt" and not wake.digest and
+          is_nil(dated_assignment_id) and compact? ->
+          {inline, trigger} = WakeTriggers.split_for_write(wake, no_deadline())
+          rows = insert_source_in_txn(txn, action, inline)
+          NoticeTransition.apply_in_txn(txn, :create_trigger, trigger)
+          rows
+
+        compact_cron? ->
+          rows = insert_source_in_txn(txn, action, %{wake | due_at: no_deadline()})
+          Tightbeam.CronWake.store_job_in_txn(txn, wake.wake_id, cron, wake.due_at)
+          rows
+
+        true ->
+          insert_source_in_txn(txn, action, wake)
       end
 
     if dated_continuation? do
@@ -1761,7 +1772,9 @@ defmodule Tightbeam.Wakes do
       ])
     end
 
-    Tightbeam.CronWake.store_schedule_in_txn(txn, wake.wake_id, Map.get(input, :cron))
+    unless compact_cron? do
+      Tightbeam.CronWake.store_schedule_in_txn(txn, wake.wake_id, cron)
+    end
 
     if is_binary(Map.get(input, :replacement_assignment_id)) do
       Tightbeam.QueuedMessageSuppression.record_replacement_request_in_txn(
