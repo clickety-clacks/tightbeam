@@ -170,15 +170,25 @@ defmodule Tightbeam.E2E.Sandbox do
   def stop(key) do
     case lookup(key) do
       %{gateway: nil} = sandbox ->
-        ModelSource.stop(sandbox.scripted)
-        return_credential(sandbox)
+        try do
+          ModelSource.stop(sandbox.scripted)
+        after
+          return_credential(sandbox)
+        end
+
         :ok
 
       %{gateway: _} = sandbox ->
-        result = packaged_stop(sandbox)
-        ModelSource.stop(sandbox.scripted)
-        return_credential(sandbox)
-        File.write!(Path.join(sandbox.dir, "teardown.txt"), "packaged stop: #{inspect(result)}\n")
+        # The credential is written back and its lock released even when
+        # stopping raises.
+        try do
+          result = packaged_stop(sandbox)
+          ModelSource.stop(sandbox.scripted)
+          File.write!(Path.join(sandbox.dir, "teardown.txt"), "packaged stop: #{inspect(result)}\n")
+        after
+          return_credential(sandbox)
+        end
+
         :ok
 
       nil ->

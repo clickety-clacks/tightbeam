@@ -20,6 +20,8 @@ defmodule Tightbeam.E2E.Harnesses do
   `e2e/areas.toml` (`manual:pi`, `manual:cursor`).
   """
 
+  alias Tightbeam.ClientE2E.LegGateway
+
   @tested ~w(claude codex)
 
   # Cheapest model each harness can run a turn with. Override per host with
@@ -141,20 +143,34 @@ defmodule Tightbeam.E2E.Harnesses do
     File.mkdir_p!(work)
     {cmd, args, env} = probe_command(harness, work)
 
-    task =
-      Task.async(fn ->
-        System.cmd(cmd, args, cd: work, env: env, stderr_to_stdout: true)
-      end)
+    # stdin is closed: `codex exec` otherwise waits on it for more prompt.
+    port =
+      Port.open({:spawn_executable, System.find_executable("sh")}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        args: ["-c", ~s(exec "$@" < /dev/null), "probe", cmd | args],
+        env: Enum.map(env, fn {k, v} -> {to_charlist(k), if(v, do: to_charlist(v), else: false)} end),
+        cd: work
+      ])
 
-    case Task.yield(task, @probe_timeout_ms) || Task.shutdown(task, :brutal_kill) do
-      {:ok, {_out, 0}} ->
+    {:os_pid, os_pid} = Port.info(port, :os_pid)
+
+    case collect(port, "", System.monotonic_time(:millisecond) + @probe_timeout_ms) do
+      {:exit, _out, 0} ->
         :ok
 
-      {:ok, {out, code}} ->
+      {:exit, out, code} ->
         {:not_run,
          "credential check through `#{harness.name}` failed (exit #{code}): #{tail(out)}"}
 
-      nil ->
+      :timeout ->
+        # Stop the CLI before its credential is written back, so a refresh it
+        # makes later cannot be lost.
+        tree = [{os_pid, LegGateway.process_command(os_pid)} | LegGateway.capture_tree(os_pid)]
+        LegGateway.reap_descendants(tree, 10_000)
+        if Port.info(port), do: Port.close(port)
+
         {:not_run,
          "credential check through `#{harness.name}` did not answer within #{div(@probe_timeout_ms, 1000)}s"}
     end
@@ -162,6 +178,15 @@ defmodule Tightbeam.E2E.Harnesses do
     work = Path.join(scratch, "probe-#{harness.name}")
     write_back_credential(harness, Path.join([work, "config", credential_file(harness.name)]))
     File.rm_rf(work)
+  end
+
+  defp collect(port, out, deadline) do
+    receive do
+      {^port, {:data, data}} -> collect(port, out <> data, deadline)
+      {^port, {:exit_status, code}} -> {:exit, out, code}
+    after
+      max(deadline - System.monotonic_time(:millisecond), 0) -> :timeout
+    end
   end
 
   # The probe runs with a scratch HOME and TMPDIR, and the CLI's config
