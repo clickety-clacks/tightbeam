@@ -8,6 +8,12 @@ defmodule Tightbeam.E2E.Case do
   runs the module once per harness leg (ExUnit `parameterize`) whose model
   source is `scripted` (the default) or, with `source: "real"`, once per real
   signed-in leg (`full` only). It tags every test with its area, and gives each test `journey_ctx/1` and `assert_rows/2`.
+
+      use Tightbeam.E2E.Case, area: "harklight", legs: :none
+
+  runs the module once, without a harness leg, for an area whose tests
+  bring their own model and need no harness CLI. Such an area runs even when
+  no harness leg can.
   A journey row that is not `:pass` (or `:manual`, which is verdict-neutral)
   fails the test; an `:incomplete` row fails it too, because a step that was
   not driven to a verdict was not shown to work.
@@ -21,13 +27,22 @@ defmodule Tightbeam.E2E.Case do
     area = Keyword.fetch!(opts, :area)
     source = Keyword.get(opts, :source, "scripted")
 
-    quote do
-      use ExUnit.Case,
-        async: true,
-        parameterize: Tightbeam.E2E.leg_parameters(unquote(source))
+    case Keyword.get(opts, :legs) do
+      :none ->
+        quote do
+          use ExUnit.Case, async: true
+          @moduletag area: unquote(area)
+        end
 
-      import Tightbeam.E2E.Case
-      @moduletag area: unquote(area)
+      nil ->
+        quote do
+          use ExUnit.Case,
+            async: true,
+            parameterize: Tightbeam.E2E.leg_parameters(unquote(source))
+
+          import Tightbeam.E2E.Case
+          @moduletag area: unquote(area)
+        end
     end
   end
 

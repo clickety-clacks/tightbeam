@@ -8,15 +8,19 @@ defmodule Tightbeam.E2E.Results do
   - `failed` — any test failed;
   - `incomplete` — a `full` run in which a leg did not run for a reason
     other than a missing real credential (for example, the scripted model
-    server could not start on this host). Nothing failed, but the suite did
-    not run, so this is not a pass;
+    server could not start on this host), or in which a test or check of an
+    area recorded `not_run` (for example, the harklight area could not run
+    on Linux). Nothing failed, but the suite did not run, so this is not a
+    pass;
   - `nothing_run` — no test ran. This is not a pass.
 
   A leg that cannot run is `not_run` with its reason. A real leg without a
   working test credential never stops a run from passing; in `full`, any other
   leg that did not run makes the run `incomplete`. Outside `full`, a leg that
-  did not run is reported but does not change the status. The Pi/Cursor
-  banner never affects the status.
+  did not run is reported but does not change the status. A row an area
+  records as `not_applicable` (the harklight area on a platform where the
+  Harklight releases do not run) is shown, and never affects the status. The
+  Pi/Cursor banner never affects the status.
   """
 
   @format "tightbeam-e2e-result/v1"
@@ -29,10 +33,20 @@ defmodule Tightbeam.E2E.Results do
 
     status =
       cond do
-        Enum.any?(all_tests, &(&1.status == "fail")) -> "failed"
-        ran == [] -> "nothing_run"
-        blocking_legs(config) != [] -> "incomplete"
-        true -> "passed"
+        Enum.any?(all_tests, &(&1.status == "fail")) ->
+          "failed"
+
+        ran == [] ->
+          "nothing_run"
+
+        blocking_legs(config) != [] ->
+          "incomplete"
+
+        config.selection.kind == "full" and Enum.any?(tests, &(&1.status == "not_run")) ->
+          "incomplete"
+
+        true ->
+          "passed"
       end
 
     package = config.package
@@ -87,7 +101,7 @@ defmodule Tightbeam.E2E.Results do
       host: %{os: config.host.os, arch: config.host.arch, os_version: config.host.os_version},
       harness_cli: harness_rows,
       legs: Enum.map(config.legs, &leg_json/1),
-      harklight: nil,
+      harklight: Map.get(config, :harklight),
       checkout_commit: config.checkout_commit,
       github_run: config.github_run,
       manual_checks: manual,
@@ -97,7 +111,8 @@ defmodule Tightbeam.E2E.Results do
       counts: %{
         pass: Enum.count(all_tests, &(&1.status == "pass")),
         fail: Enum.count(all_tests, &(&1.status == "fail")),
-        not_run: Enum.count(all_tests, &(&1.status == "not_run"))
+        not_run: Enum.count(all_tests, &(&1.status == "not_run")),
+        not_applicable: Enum.count(all_tests, &(&1.status == "not_applicable"))
       },
       tests: all_tests
     }
@@ -118,9 +133,12 @@ defmodule Tightbeam.E2E.Results do
   # A leg that did not run records a not_run row per area it would have
   # covered, so the summary shows exactly what was not tested.
   defp not_run_tests(config) do
+    leg_free = Map.get(config, :leg_free_areas, [])
+
     for leg <- config.legs,
         leg.status in [:not_run, :error],
-        area <- leg_areas(leg, config.selection.areas) do
+        area <- leg_areas(leg, config.selection.areas),
+        area not in leg_free do
       %{
         id: "#{area}-#{leg.harness}-#{leg.source}",
         name: if(leg.source == "real", do: "real signed-in turn", else: area),
@@ -178,7 +196,7 @@ defmodule Tightbeam.E2E.Results do
     incomplete =
       if r.status == "incomplete",
         do: [
-          "> [!CAUTION]\n> **Full run incomplete: not a pass.** Nothing failed, but the legs marked below did not run, so the full suite was not run on this package.\n"
+          "> [!CAUTION]\n> **Full run incomplete: not a pass.** Nothing failed, but the legs marked below, or tests marked NOT_RUN in the table, did not run, so the full suite was not run on this package.\n"
         ],
         else: []
 
@@ -243,8 +261,8 @@ defmodule Tightbeam.E2E.Results do
       end}
       - Host: #{r.host.os} #{r.host.arch}
       - Harness CLIs: #{Enum.map_join(r.harness_cli, "; ", &"#{&1.name} #{&1.cli_version || "absent"} (#{&1.model})")}
-      - Legs: #{Enum.map_join(r.legs, "; ", &"#{&1.harness} #{&1.model_source}: #{&1.status}")}
-      - Counts: #{r.counts.pass} pass, #{r.counts.fail} fail, #{r.counts.not_run} not run
+      #{harklight_line(r.harklight)}- Legs: #{Enum.map_join(r.legs, "; ", &"#{&1.harness} #{&1.model_source}: #{&1.status}")}
+      - Counts: #{r.counts.pass} pass, #{r.counts.fail} fail, #{r.counts.not_run} not run#{if r.counts.not_applicable > 0, do: ", #{r.counts.not_applicable} not applicable on this platform", else: ""}
 
       | Area | Test | Harness | Model source | Result | Time | Detail |
       | --- | --- | --- | --- | --- | --- | --- |
@@ -271,6 +289,21 @@ defmodule Tightbeam.E2E.Results do
     | --- | --- | --- | --- | --- |
     #{Enum.join(rows, "\n")}
     """
+  end
+
+  defp harklight_line(nil), do: ""
+
+  defp harklight_line(%{status: status, reason: reason}),
+    do: "- Harklight: #{String.replace(status, "_", " ")} — #{reason}\n"
+
+  defp harklight_line(h) do
+    server = h[:server] || %{}
+    agent = h[:agent] || %{}
+    window = h[:chat_window] || %{}
+
+    "- Harklight: Server #{server[:tag] || "?"} (sha256 `#{server[:sha256] || "?"}`, bring-up: #{server[:bring_up] || "?"}); " <>
+      "Agent under test: bundled #{agent[:version] || "?"} (sha256 `#{agent[:sha256] || "?"}`); " <>
+      "Chat window: #{window[:mode] || "?"}#{if window[:note], do: " — " <> window[:note], else: ""}\n"
   end
 
   defp escape(text), do: String.replace(text, "|", "\\|")
