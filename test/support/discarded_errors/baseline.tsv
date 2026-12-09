@@ -121,14 +121,9 @@ lib/tightbeam/harklight_wakes.ex recovery_decision/5 error tuple {:error, _} #1	
 lib/tightbeam/harklight_wakes.ex refusal_detail_lines/1 error tuple {:error, _} #1	Non-JSON lines follow the existing plain-text diagnostic path. A JSON error is expected for this input.
 lib/tightbeam/harklight_wakes.ex restore_listener_eligibility/3 error tuple {:error, _} #1	Listener_eligibility reports its receiver lookup failure before restoration returns its fixed refusal.
 lib/tightbeam/harness/claude/reset_deadline.ex reset_at/2 error tuple {:error, _} #1	Invalid advisory provider time yields no invented deadline. The original typed rate limit is preserved separately.
-lib/tightbeam/harness/codex.ex cleanup_remote_guardian_stage/3 catch [_, _] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness/codex.ex cleanup_remote_guardian_stage/3 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness/codex.ex guardian_default_bytes!/2 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harness/cursor.ex lookup_workspace_gid/0 rescue [ErlangError] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harness/pi.ex named_route_configured?/2 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harness/recovery_probe.ex close_port/1 rescue [_] #1	The owned probe port may already have closed before timeout cleanup. The caller still receives the timeout and collected output.
-lib/tightbeam/harness_health.ex ensure_current_schema/1 error tuple {:error, _missing_stamp_table} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
-lib/tightbeam/harness_health.ex prod_shape_gate/3 error tuple {:error, _} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harness_health/fence_probe.ex start_due/3 error tuple {:error, _reason} #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harness_process.ex command_descendants/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.
 lib/tightbeam/harness_process.ex kill_command_pid/1 rescue [_] #1	Fix pending: Fix verdict in the error-sweep inventory; remove this entry when the fix lands.

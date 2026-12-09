@@ -334,8 +334,15 @@ defmodule Tightbeam.Harness.Codex do
   defp guardian_default_bytes!(bytes, path) do
     replacement =
       case Toml.decode(bytes) do
-        {:ok, config} -> guardian_default_for_valid_config(bytes, config)
-        {:error, _reason} -> bytes
+        {:ok, config} ->
+          guardian_default_for_valid_config(bytes, config)
+
+        {:error, reason} ->
+          Logger.warning(
+            "codex config is not valid TOML (#{toml_error_class(reason)}); guardian default left unset"
+          )
+
+          bytes
       end
 
     if replacement == bytes do
@@ -347,6 +354,11 @@ defmodule Tightbeam.Harness.Codex do
       end
     end
   end
+
+  # The decoder's error tag only; its message can quote configuration text.
+  defp toml_error_class({tag, _detail}) when is_atom(tag), do: Atom.to_string(tag)
+  defp toml_error_class(tag) when is_atom(tag), do: Atom.to_string(tag)
+  defp toml_error_class(_reason), do: "unrecognized decoder error"
 
   defp guardian_default_for_valid_config(bytes, config) do
     case Map.fetch(config, "features") do
@@ -588,12 +600,26 @@ defmodule Tightbeam.Harness.Codex do
       ["ssh" | Support.ssh_opts()] ++
         [target.host_config.ssh, "sh", "-c", Support.shell_quote(script)]
 
-    target.sh.(command)
+    case target.sh.(command) do
+      {_output, 0} -> :ok
+      {_output, exit} -> Logger.warning("codex guardian stage cleanup exited #{exit}")
+      _ -> :ok
+    end
+
     :ok
   rescue
-    _ -> :ok
+    exception -> guardian_cleanup_failed(:error, exception)
   catch
-    _, _ -> :ok
+    kind, reason -> guardian_cleanup_failed(kind, reason)
+  end
+
+  # A class only: never the command, host, paths or output.
+  defp guardian_cleanup_failed(kind, reason) do
+    Logger.warning(
+      "codex guardian stage cleanup failed (#{ErrorDiagnostic.log_summary(kind, reason)})"
+    )
+
+    :ok
   end
 
   defp guardian_publication_id do
