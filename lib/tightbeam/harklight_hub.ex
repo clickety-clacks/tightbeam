@@ -117,6 +117,7 @@ defmodule Tightbeam.HarklightHub do
       account: Keyword.get(opts, :account),
       child_opts: Keyword.get(opts, :child_opts, []),
       owner: Keyword.get(opts, :owner),
+      caught_up: false,
       retry_delays: Keyword.get(opts, :retry_delays, @retry_delays),
       attempt: 0,
       timer: nil,
@@ -510,7 +511,16 @@ defmodule Tightbeam.HarklightHub do
     case HarklightChild.open({:account, key(state.account)}, state.executable, args, opts) do
       {:ok, port, initial} ->
         true = Port.command(port, "continue\n")
-        state = %{state | port: port, buffer: "", expired: false, diagnostics: []}
+
+        state = %{
+          state
+          | port: port,
+            buffer: "",
+            expired: false,
+            diagnostics: [],
+            caught_up: false
+        }
+
         handle_info({port, {:data, initial}}, state)
 
       {:error, reason} ->
@@ -538,8 +548,10 @@ defmodule Tightbeam.HarklightHub do
     case JSON.decode(line) do
       {:ok, %{"kind" => "caught_up", "rev" => rev}} when is_integer(rev) and rev >= 0 ->
         with :ok <- save(state, rev) do
-          tell(state, :shared_caught_up)
-          {:ok, %{state | attempt: 0}}
+          # Once for each time the stream opens; later rows say which
+          # conversation they changed.
+          if not state.caught_up, do: tell(state, :shared_caught_up)
+          {:ok, %{state | attempt: 0, caught_up: true}}
         end
 
       {:ok, %{"kind" => "cursor_expired"}} ->

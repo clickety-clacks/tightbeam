@@ -86,14 +86,16 @@ defmodule Tightbeam.HarklightWakes do
      FROM harklight_wake_requests r WHERE r.handle=h.handle) END)
   """
 
-  # On the shared stream: when the Server closes Chat on the last message of
-  # conversation `h`. The Server gives the time on each message's terminal row,
-  # which this gateway has captured or the stream keeps. NULL while a send to
-  # the conversation has not settled, it has no request, or a request has no
-  # such row: it is open, or the Server is older than the one that gives the
-  # time. NULL too while the stream keeps a row for a conversation that still
-  # has someone to give it to, or may get someone: only a conversation whose
-  # session is retired, with no follower left, is finished with rows kept.
+  # On the shared stream: when nothing more can arrive in conversation `h`. For
+  # each message that is the time the Server closes Chat on it, which the
+  # Server gives on the message's terminal row; this gateway has captured that
+  # row, or the stream keeps it. A message that ended with no such time, from a
+  # Server older than the one that gives it or by a retraction, takes the
+  # stopgap delay ?Q after its end instead. NULL while a message is open, a send
+  # to the conversation has not settled, or it has no request. NULL too while
+  # the stream keeps a row for a conversation that still has someone to give it
+  # to, or may get someone: only a conversation whose session is retired, with
+  # no follower left, is finished with rows kept.
   @conversation_closes_sql """
   (CASE WHEN h.handle IN (
      SELECT json_extract(s.payload,'$.request.session_handle')
@@ -112,19 +114,26 @@ defmodule Tightbeam.HarklightWakes do
          WHERE f.handle=h.handle AND f.state='open' AND s.state='active'))
    THEN NULL
    ELSE (SELECT CASE WHEN count(*)=count(c.at) THEN max(c.at) END FROM (
-     SELECT NULLIF(max(
-       COALESCE((SELECT max(json_extract(e.rawLine,'$.data.chat.closes_at_ms'))
-         FROM harklight_wake_entries e
-         WHERE e.handle=r.handle AND e.senderId=r.senderId AND e.messageId=r.messageId
-           AND e.entryKind='terminal'),0),
-       COALESCE((SELECT max(json_extract(e.rawLine,'$.data.chat.closes_at_ms'))
-         FROM harklight_wake_suppressed_entries e
-         WHERE e.handle=r.handle AND e.senderId=r.senderId AND e.messageId=r.messageId
-           AND e.entryKind='terminal'),0),
-       COALESCE((SELECT max(json_extract(k.row,'$.data.chat.closes_at_ms'))
-         FROM harklight_account_feed_kept k
-         WHERE k.handle=r.handle AND k.kind='message'
-           AND json_extract(k.row,'$.data.item_id')=r.messageId),0)),0) AS at
+     SELECT COALESCE(
+       NULLIF(max(
+         COALESCE((SELECT max(json_extract(e.rawLine,'$.data.chat.closes_at_ms'))
+           FROM harklight_wake_entries e
+           WHERE e.handle=r.handle AND e.senderId=r.senderId AND e.messageId=r.messageId
+             AND e.entryKind='terminal'),0),
+         COALESCE((SELECT max(json_extract(e.rawLine,'$.data.chat.closes_at_ms'))
+           FROM harklight_wake_suppressed_entries e
+           WHERE e.handle=r.handle AND e.senderId=r.senderId AND e.messageId=r.messageId
+             AND e.entryKind='terminal'),0),
+         COALESCE((SELECT max(json_extract(k.row,'$.data.chat.closes_at_ms'))
+           FROM harklight_account_feed_kept k
+           WHERE k.handle=r.handle AND k.kind='message'
+             AND json_extract(k.row,'$.data.item_id')=r.messageId),0)),0),
+       NULLIF(max(
+         #{@request_ended_sql},
+         COALESCE((SELECT max(json_extract(k.row,'$.data.terminal.at_ms'))
+           FROM harklight_account_feed_kept k
+           WHERE k.handle=r.handle AND k.kind='message'
+             AND json_extract(k.row,'$.data.item_id')=r.messageId),0)),0)+?Q) AS at
      FROM harklight_wake_requests r WHERE r.handle=h.handle) c) END)
   """
 
@@ -1976,8 +1985,8 @@ defmodule Tightbeam.HarklightWakes do
   def handle_info({:shared_conversation, handle}, state),
     do: {:noreply, arm_quiet(state, handle)}
 
-  # The shared stream has read everything the Server had: each conversation's
-  # close time is read now, and not at a gateway start with rows still unread.
+  # The shared stream has read everything the Server had since it opened: each
+  # conversation's close time is read now, and not with rows still unread.
   def handle_info(:shared_caught_up, state) do
     case DB.query(
            state.db,
@@ -2005,7 +2014,7 @@ defmodule Tightbeam.HarklightWakes do
 
         completed =
           if Tightbeam.HarklightHub.enabled?(),
-            do: complete_closed(state.db, handle, now),
+            do: complete_closed(state.db, handle, state.quiet_after, now),
             else: complete_quiet(state.db, handle, now - state.quiet_after, now)
 
         case completed do
@@ -2140,9 +2149,10 @@ defmodule Tightbeam.HarklightWakes do
   # start re-reads it.
   #
   # On the shared stream no conversation has a listener of its own, and the
-  # delay is not Tightbeam's: the timer is due when the Server closes Chat on
-  # the conversation's last message. The stream says when a conversation's rows
-  # changed and when it has caught up, and the timer is read again then.
+  # timer is due when the Server closes Chat on the conversation's last
+  # message; the delay is used only for a message the Server gave no time for.
+  # The stream says when a conversation's rows changed and when it has first
+  # caught up, and the timer is read again then.
   defp arm_quiet(state, handle) do
     state = cancel_quiet(state, handle)
 
@@ -2151,8 +2161,8 @@ defmodule Tightbeam.HarklightWakes do
         Tightbeam.HarklightHub.enabled?() ->
           DB.query(
             state.db,
-            "SELECT #{@conversation_closes_sql} FROM harklight_wake_handles h WHERE h.handle=?1 AND #{@closable_sql}",
-            [handle]
+            "SELECT #{conversation_closes_sql("?2")} FROM harklight_wake_handles h WHERE h.handle=?1 AND #{@closable_sql}",
+            [handle, state.quiet_after]
           )
 
         MapSet.member?(state.caught_up, handle) ->
@@ -2218,10 +2228,13 @@ defmodule Tightbeam.HarklightWakes do
     end)
   end
 
-  # The shared stream's rule: completes the conversation if the Server has closed
-  # Chat on its last message, and returns it. Rows kept for it have no one left
-  # to go to and are dropped with it.
-  defp complete_closed(db, handle, now) do
+  defp conversation_closes_sql(delay), do: String.replace(@conversation_closes_sql, "?Q", delay)
+
+  # The shared stream's rule: completes the conversation if nothing more can
+  # arrive in it, and returns it. Rows kept for it have no one left to go to and
+  # are dropped with it. Its followers stay: a row that still arrives follows
+  # the conversation again, and is theirs as much as the session's.
+  defp complete_closed(db, handle, delay, now) do
     with {:ok, closed} <-
            DB.transaction(db, fn txn ->
              rows =
@@ -2229,9 +2242,9 @@ defmodule Tightbeam.HarklightWakes do
                  txn,
                  """
                  SELECT h.handle FROM harklight_wake_handles h
-                 WHERE h.handle=?2 AND #{@closable_sql} AND #{@conversation_closes_sql}<=?1
+                 WHERE h.handle=?2 AND #{@closable_sql} AND #{conversation_closes_sql("?3")}<=?1
                  """,
-                 [now, handle]
+                 [now, handle, delay]
                )
 
              for [finished] <- rows do
@@ -2242,7 +2255,7 @@ defmodule Tightbeam.HarklightWakes do
                    [finished]
                  )
 
-               :ok = mark_finished_in_txn(txn, finished, :complete, now)
+               :ok = mark_finished_in_txn(txn, finished, :complete, now, :keep)
                {finished, Enum.map(kept, &hd/1)}
              end
            end) do
@@ -4019,7 +4032,7 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp mark_finished_in_txn(txn, handle, status, now) do
+  defp mark_finished_in_txn(txn, handle, status, now, follows \\ :end) do
     case Txn.q(txn, "SELECT sessionKey,state FROM harklight_wake_handles WHERE handle=?1", [
            handle
          ]) do
@@ -4045,7 +4058,7 @@ defmodule Tightbeam.HarklightWakes do
           )
         end
 
-        if completed, do: HarklightLifecycle.complete_in_txn(txn, handle)
+        if completed, do: HarklightLifecycle.complete_in_txn(txn, handle, follows)
 
         Outage.finish_in_txn(txn, handle, false, now)
 
