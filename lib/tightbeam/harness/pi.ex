@@ -25,7 +25,7 @@ defmodule Tightbeam.Harness.Pi do
     )
   end
 
-  @adapter_version "0.0.35"
+  @adapter_version "0.0.36"
   @adapter_package "pi-acp"
   @adapter_bundle "index.js"
 
