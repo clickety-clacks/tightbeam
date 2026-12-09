@@ -2016,17 +2016,26 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   # The port belongs to the calling process, which at boot is the adapter
-  # coordinator. Output the command produced while it was being stopped (a
-  # remote `cat` reporting a missing identity file, say) is already in that
-  # process's mailbox, and closing the port does not remove it; left there it
-  # reaches the coordinator's handle_info/2 as an unknown message. Take it
-  # here. A command that finished before it was stopped keeps its own result.
+  # coordinator. Output the command produced around its deadline (a remote
+  # `cat` reporting a missing identity file, say) is already in that process's
+  # mailbox, and closing the port does not remove it; left there it reaches the
+  # coordinator's handle_info/2 as an unknown message. Take it here.
+  #
+  # Whether the command finished is decided before the kill is sent. A command
+  # that finished by then keeps its own result. An exit that arrives after the
+  # kill is the kill's own doing (status 137), not an answer, so everything
+  # after it is taken and discarded and the command timed out.
   defp command_deadline_passed(port, output) do
-    terminate_command_port(port)
+    pids = command_port_pids(port)
 
     case drain_command_port(port, output) do
-      {:exited, output, status} -> {output, status}
-      :stopped -> {:error, :timeout}
+      {:exited, output, status} ->
+        {output, status}
+
+      :stopped ->
+        stop_command_port(port, pids)
+        _ = drain_command_port(port, [])
+        {:error, :timeout}
     end
   end
 
@@ -2056,20 +2065,24 @@ defmodule Tightbeam.HarnessProcess do
   # wrapper on every supported host, so capture and kill the port child before
   # closing it. The pid is owned by this command and is never a harness identity
   # pid; the durable harness group remains governed by park/3's identity checks.
-  defp terminate_command_port(port) do
-    os_pid =
-      case Port.info(port, :os_pid) do
-        {:os_pid, pid} when is_integer(pid) and pid > 1 -> pid
-        _ -> nil
-      end
+  defp terminate_command_port(port), do: stop_command_port(port, command_port_pids(port))
 
-    if is_integer(os_pid) do
-      [os_pid | command_descendants(os_pid)]
-      |> Enum.uniq()
-      |> Enum.reverse()
-      |> Enum.each(&kill_command_pid/1)
+  defp command_port_pids(port) do
+    case Port.info(port, :os_pid) do
+      {:os_pid, pid} when is_integer(pid) and pid > 1 ->
+        [pid | command_descendants(pid)]
+        |> Enum.uniq()
+        |> Enum.reverse()
+
+      _ ->
+        []
     end
+  rescue
+    _ -> []
+  end
 
+  defp stop_command_port(port, pids) do
+    Enum.each(pids, &kill_command_pid/1)
     _ = Port.close(port)
     :ok
   rescue

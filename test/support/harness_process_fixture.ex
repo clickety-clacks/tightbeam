@@ -2063,6 +2063,52 @@ defmodule Tightbeam.HarnessProcessFixture do
     assert HarnessProcess.fenced?(ctx.db, key)
   end
 
+  # A satellite that never answers: ssh hangs past the read's deadline and is
+  # killed. The kill's own exit (status 137) can reach the caller before the
+  # port closes. That exit is not the satellite's answer, so every such read
+  # is a timeout, and none of the port's messages stay behind. The exit lands
+  # early only some of the time, hence the repetition.
+  defp scenario(46, ctx) do
+    key = {:claude, "shared", "hung-satellite"}
+    satellite_dir = Path.join(ctx.test_dir, "satellite-base")
+    fake_bin = Path.join(ctx.test_dir, "hung-satellite-bin")
+    File.mkdir_p!(satellite_dir)
+    File.mkdir_p!(fake_bin)
+
+    File.write!(Path.join(fake_bin, "ssh"), """
+    #!/bin/sh
+    exec sleep 30
+    """)
+
+    File.chmod!(Path.join(fake_bin, "ssh"), 0o755)
+    prior_path = System.get_env("PATH")
+    System.put_env("PATH", fake_bin <> ":" <> (prior_path || ""))
+
+    on_exit(fn ->
+      if prior_path, do: System.put_env("PATH", prior_path), else: System.delete_env("PATH")
+    end)
+
+    _opts =
+      HarnessProcess.prepare_launch(
+        [
+          cmd: ["ssh", "hung-satellite", "claude", "acp"],
+          process_ssh: "hung-satellite",
+          process_helper: Path.join(satellite_dir, "bin/tightbeam"),
+          process_identity_dir: satellite_dir
+        ],
+        ctx.db,
+        key
+      )
+
+    [row] = HarnessProcess.list(ctx.db)
+    reads = for _ <- 1..100, do: HarnessProcess.read_identity_file(row, 100)
+
+    assert Enum.frequencies(reads) == %{{:pending, :identity_read_timeout} => 100}
+
+    {:messages, messages} = Process.info(self(), :messages)
+    refute Enum.any?(messages, &match?({port, _} when is_port(port), &1))
+  end
+
   defp boot_coordinator_once(ctx) do
     {:ok, coordinator} =
       AdapterCoordinator.start_link(
