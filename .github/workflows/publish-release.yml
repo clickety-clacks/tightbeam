@@ -350,7 +350,9 @@ jobs:
               gh run download "$CANDIDATE_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$results/$name"
             done
           identity=${RELEASE_TAG#v}
-          line=$(node "$tooling/compat/harklight/declare.mjs" tightbeam "${identity%%+*}" "$results" "$RUNNER_TEMP/release/compatibility.json")
+          # The candidate (checked out here) names the Harklight API version it speaks; older candidates name none.
+          api_version=$(cat priv/harklight-api-version 2>/dev/null || true)
+          line=$(node "$tooling/compat/harklight/declare.mjs" tightbeam "${identity%%+*}" "$results" "$RUNNER_TEMP/release/compatibility.json" "$api_version")
           echo "$line"
           echo "$line" >> "$GITHUB_STEP_SUMMARY"
 
