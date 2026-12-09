@@ -98,6 +98,39 @@ env -u HARKLIGHT_CA_FILE -u HARKLIGHT_DEVICE_PORT tightbeam harklight-agent \
 Set `HARKLIGHT_CA_FILE` there too, and `"HARKLIGHT_DEVICE_PORT": null` so the
 connection uses the port saved at setup and not the default connection's.
 
+### One stream per connection
+
+With `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true` in the gateway's environment (the
+`harklight_shared_feed` [feature flag](feature-flags.md), off by default, needs
+Harklight Agent 0.2.19 or newer), the gateway follows each connection on one
+stream and hands every row to its conversation itself. It no longer starts a
+Harklight Agent process per conversation.
+
+That stream reads every conversation of the enrolled device, so a connection
+it runs on must be Tightbeam's alone:
+
+- A connection that was copied from the Agent's default directories is the
+  same device as your own `harklight-agent` and does not qualify. The stream
+  would be served your own agents' conversations as well, and Harklight would
+  show them as delivered.
+- Start conversations on it with `tightbeam harklight-send`, never by running
+  the Agent yourself. A session that runs `tightbeam harklight-agent` itself on
+  the gateway's connection gets its messages marked delivered with nobody
+  receiving them, and can lose rows that were waiting for it to the stream's
+  recovery. The gateway does not follow such a conversation and sends no wakes
+  for it.
+
+To give Tightbeam a connection of its own before turning the setting on:
+finish open conversations, stop the gateway, move
+`<base directory>/harklight/identity` aside (setup refuses an invitation where
+an enrollment exists), run `tightbeam harklight-agent setup '<invitation
+link>'` with a new invitation as above, then start the gateway. Do the setup
+before starting it, or a gateway that has Harklight records copies the Agent's
+default connection again. Conversations started on the earlier connection stay
+with that device and are not followed afterwards, which is why they are
+finished first. A named connection needs the same: its own enrollment, in its
+own directories.
+
 ## Antigravity terminal commands
 
 The Antigravity launch uses native review prompts with the vendor terminal sandbox disabled. For a permission request from the active session and workspace, Tightbeam runs the applicable Rails gates before using its shared ACP approval handler. This does not provide operating-system filesystem or network isolation.

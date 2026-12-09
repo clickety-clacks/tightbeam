@@ -291,7 +291,8 @@ defmodule Tightbeam.HarklightWakes do
          :ok <- HarklightLifecycle.ensure_schema(db),
          :ok <- Tightbeam.HarklightReceipts.ensure_schema(db),
          :ok <- Tightbeam.HarklightBriefings.ensure_schema(db),
-         :ok <- Tightbeam.HarklightBounces.ensure_schema(db) do
+         :ok <- Tightbeam.HarklightBounces.ensure_schema(db),
+         :ok <- Tightbeam.HarklightHub.ensure_schema(db) do
       backfill_pending_supersedes(db)
     end
   end
@@ -1605,6 +1606,9 @@ defmodule Tightbeam.HarklightWakes do
        quiet_after: Keyword.get(opts, :quiet_after_ms, @quiet_after),
        quiet_timers: %{},
        caught_up: MapSet.new(),
+       hubs: %{},
+       hub_refs: %{},
+       hub_restarts: %{},
        transport_failures: %{},
        cooldown_until: nil,
        cooldown_level: 0,
@@ -1798,6 +1802,40 @@ defmodule Tightbeam.HarklightWakes do
     {:noreply, finish_listener_command(state, request, from, {:error, :reader_exited})}
   end
 
+  def handle_info({:follow_shared, handle, mode}, state),
+    do: {:noreply, follow_shared(state, handle, mode)}
+
+  def handle_info({:start_hub, account}, state) do
+    if Map.has_key?(state.hubs, Tightbeam.HarklightHub.key(account)),
+      do: {:noreply, state},
+      else: {:noreply, start_hub(state, account)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state)
+      when is_map_key(state.hub_refs, ref) do
+    {{account, started}, hub_refs} = Map.pop(state.hub_refs, ref)
+    key = Tightbeam.HarklightHub.key(account)
+    log_listener_exit("shared feed", reason)
+
+    # A stream that keeps exiting is started on its own retry schedule; one that
+    # ran past that schedule starts it afresh.
+    attempt =
+      if System.monotonic_time(:millisecond) - started >
+           Tightbeam.HarklightHub.retry_delay(:last),
+         do: 0,
+         else: Map.get(state.hub_restarts, key, 0)
+
+    Process.send_after(self(), {:start_hub, account}, Tightbeam.HarklightHub.retry_delay(attempt))
+
+    {:noreply,
+     %{
+       state
+       | hub_refs: hub_refs,
+         hubs: Map.delete(state.hubs, key),
+         hub_restarts: Map.put(state.hub_restarts, key, attempt + 1)
+     }}
+  end
+
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     case Map.pop(state.gone_tasks, ref) do
       {handle, tasks} when is_binary(handle) ->
@@ -1945,7 +1983,8 @@ defmodule Tightbeam.HarklightWakes do
     case Enum.find(state.workers, fn {_handle, worker} -> worker == pid end) do
       {handle, ^pid} when is_map_key(state.launch_owners, handle) ->
         if state.launch_owners[handle] == token,
-          do: {:noreply, state |> not_reading(handle) |> apply_feed_result(handle, token, result)},
+          do:
+            {:noreply, state |> not_reading(handle) |> apply_feed_result(handle, token, result)},
           else: {:noreply, state}
 
       _ ->
@@ -2024,6 +2063,9 @@ defmodule Tightbeam.HarklightWakes do
   # a listener that stops takes the timer with it, and the next one sets it
   # when it has caught up. A capture, a committed end, a recovery or a fresh
   # start re-reads it.
+  #
+  # On the shared stream no conversation has a listener of its own, so none of
+  # these timers is ever set.
   defp arm_quiet(state, handle) do
     state = cancel_quiet(state, handle)
 
@@ -4059,12 +4101,60 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp start_worker(state, handle, mode \\ :existing) do
-    if Map.has_key?(state.owner_holds, handle) or exit_custody_unresolved?(state, handle) or
-         (mode != :retry and owner_restart_exhausted?(state, handle)) do
-      state
-    else
-      start_allowed_worker(state, handle, mode)
+    cond do
+      # The conversation is followed on its account's one stream.
+      Tightbeam.HarklightHub.enabled?() ->
+        follow_shared(state, handle, mode)
+
+      Map.has_key?(state.owner_holds, handle) or exit_custody_unresolved?(state, handle) or
+          (mode != :retry and owner_restart_exhausted?(state, handle)) ->
+        state
+
+      true ->
+        start_allowed_worker(state, handle, mode)
     end
+  end
+
+  defp follow_shared(state, handle, mode) do
+    case Tightbeam.HarklightAccounts.for_handle(state.db, handle) do
+      {:ok, account} ->
+        key = Tightbeam.HarklightHub.key(account)
+
+        case state.hubs[key] do
+          hub when is_pid(hub) ->
+            # A message that registered may have rows the stream kept for it.
+            if mode == :new_request, do: Tightbeam.HarklightHub.registered(hub, handle)
+            state
+
+          nil ->
+            start_hub(state, account)
+        end
+
+      # The lookup logged why; the conversation is followed once it answers.
+      {:error, "harklight_account_unavailable"} ->
+        Process.send_after(self(), {:follow_shared, handle, mode}, pending_retry_delay(state))
+        state
+    end
+  end
+
+  defp start_hub(state, account) do
+    {:ok, hub} =
+      Tightbeam.HarklightHub.start_link(
+        db: state.db,
+        account: account,
+        child_opts: state.child_opts
+      )
+
+    %{
+      state
+      | hubs: Map.put(state.hubs, Tightbeam.HarklightHub.key(account), hub),
+        hub_refs:
+          Map.put(
+            state.hub_refs,
+            Process.monitor(hub),
+            {account, System.monotonic_time(:millisecond)}
+          )
+    }
   end
 
   defp exit_custody_unresolved?(state, handle),
@@ -4367,6 +4457,22 @@ defmodule Tightbeam.HarklightWakes do
     cond do
       result == {:ok, [["active"]]} and join_listener_start?(state, handle, kind) ->
         join_listener_start(state, handle, from)
+
+      # The conversation is on its account's stream; the retry is that stream's.
+      Tightbeam.HarklightHub.enabled?() and
+          result in [{:ok, [["unavailable"]]}, {:ok, [["active"]]}] ->
+        state = follow_shared(state, handle, :retry)
+
+        reply =
+          with {:ok, account} <- Tightbeam.HarklightAccounts.for_handle(state.db, handle),
+               hub when is_pid(hub) <- state.hubs[Tightbeam.HarklightHub.key(account)] do
+            Tightbeam.HarklightHub.retry(hub)
+          else
+            _ -> :in_progress
+          end
+
+        GenServer.reply(from, reply)
+        state
 
       retry_in_progress?(state, handle) ->
         GenServer.reply(from, :in_progress)
@@ -5851,6 +5957,76 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  @doc false
+  # Rows the account's shared stream routed to this conversation.
+  #
+  # The stream carries every conversation of its account, so only the database
+  # being unavailable is reported as such: a row that fails any other way is
+  # that row's, and the caller goes on past it.
+  def capture_shared(db, handle, rev, frames, mode) do
+    case capture_feed_transaction(db, handle, rev, frames, mode, false, fn _txn -> :ok end) do
+      {:ok, _} ->
+        Tightbeam.HarklightBounces.captured(frames)
+        :ok
+
+      {:error, %RuntimeError{message: reason}} ->
+        {:error, reason}
+
+      {:error, reason} ->
+        items =
+          for %{"data" => %{"item_id" => item}} <- frames, is_binary(item), uniq: true, do: item
+
+        HarklightFailures.log_db_failure(
+          "shared feed capture handle=#{handle} rev=#{rev} item=#{Enum.join(items, ",")}",
+          reason
+        )
+
+        if database_unavailable?(reason),
+          do: {:error, "capture_unavailable"},
+          else: {:error, "capture_failed"}
+    end
+  end
+
+  # A failure of the database itself (full, unreadable, read-only, locked,
+  # overloaded, out of time) is never a row's: skipping the row would lose an
+  # answer or Chat. Only a constraint the row itself breaks is.
+  # The database reports some failures (a commit, a statement it cannot
+  # prepare) as its own message inside a failed match.
+  defp database_unavailable?(%kind{term: {:error, error}} = wrapped)
+       when kind in [MatchError, CaseClauseError] do
+    cond do
+      DB.transient_error?(wrapped) -> true
+      is_binary(error) -> not constraint_failure?(error)
+      true -> is_exception(error) and database_unavailable?(error)
+    end
+  end
+
+  defp database_unavailable?(%DB.Error{message: message}), do: not constraint_failure?(message)
+
+  defp database_unavailable?(%DB.Overloaded{}), do: true
+  defp database_unavailable?(%DB.Timeout{}), do: true
+  defp database_unavailable?(%DB.DeadlineExceeded{}), do: true
+  defp database_unavailable?(error), do: not is_exception(error) or DB.transient_error?(error)
+
+  defp constraint_failure?(message),
+    do: is_binary(message) and message =~ "constraint failed"
+
+  @doc false
+  # The Server no longer knows this conversation's pending read.
+  def drop_pending_open(db, handle, token) do
+    case DB.query(db, "DELETE FROM harklight_pending_opens WHERE handle=?1 AND token=?2", [
+           handle,
+           token
+         ]) do
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("shared feed pending-open write", reason)
+        {:error, "capture_unavailable"}
+    end
+  end
+
   defp capture_feed_result(
          db,
          handle,
@@ -5859,104 +6035,8 @@ defmodule Tightbeam.HarklightWakes do
          mode,
          manual? \\ false,
          check \\ fn _txn -> :ok end
-       )
-       when is_integer(rev) and rev >= 0 and
-              (mode in [:baseline, :live] or (is_tuple(mode) and elem(mode, 0) == :pending)) do
-    case DB.transaction(db, fn txn ->
-           :ok = check.(txn)
-
-           [[session, host, handle_state, event_position]] =
-             Txn.q(
-               txn,
-               "SELECT sessionKey,host,state,lastCursor FROM harklight_wake_handles WHERE handle=?1",
-               [handle]
-             )
-
-           unless handle_state in ["active", "unavailable"] and
-                    listener_eligible_in_txn?(txn, handle, session, host) do
-             raise "harklight_origin_unavailable"
-           end
-
-           crash_limit_held? =
-             handle_state == "unavailable" and crash_limit_held_in_txn?(txn, handle)
-
-           if crash_limit_held? and not manual?, do: raise("listener_fenced")
-
-           if handle_state == "unavailable" and not crash_limit_held? do
-             Txn.q(
-               txn,
-               "UPDATE harklight_wake_handles SET state='active',lastError=NULL WHERE handle=?1",
-               [handle]
-             )
-           end
-
-           previous =
-             case Txn.q(txn, "SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1", [
-                    handle
-                  ]) do
-               [[position]] -> position
-               [] -> -1
-             end
-
-           # A feed that answers ends an open that was only wanted: its position
-           # is good, or the Agent recovered it.
-           if pending_open_enabled?() and mode in [:baseline, :live],
-             do:
-               Txn.q(
-                 txn,
-                 "DELETE FROM harklight_pending_opens WHERE handle=?1 AND token IS NULL",
-                 [handle]
-               )
-
-           if mode != :live or rev > previous do
-             # A pending open keeps the Server's order: chat before its answer.
-             ordered = if mode == :baseline, do: Enum.sort_by(frames, & &1["rev"]), else: frames
-
-             :ok = Tightbeam.HarklightBounces.capture_frames_in_txn(txn, handle, ordered)
-
-             Enum.each(ordered, fn frame ->
-               case capture_change_in_txn(txn, handle, frame, crash_limit_held?) do
-                 :ok -> :ok
-                 {:error, reason} -> raise reason
-               end
-             end)
-
-             Txn.q(
-               txn,
-               """
-               INSERT INTO harklight_feed_checkpoints(handle,rev) VALUES(?1,?2)
-               ON CONFLICT(handle) DO UPDATE SET rev=excluded.rev
-               """,
-               [handle, rev]
-             )
-
-             with {:pending, token} <- mode,
-                  [] <-
-                    Txn.q(
-                      txn,
-                      "DELETE FROM harklight_pending_opens WHERE handle=?1 AND token=?2 RETURNING handle",
-                      [handle, token]
-                    ) do
-               raise "pending_open_changed"
-             end
-
-             if mode == :live and frames != [] and not crash_limit_held? do
-               case Txn.q(txn, "SELECT lastCursor FROM harklight_wake_handles WHERE handle=?1", [
-                      handle
-                    ]) do
-                 [[position]] when position > event_position ->
-                   Outage.captured_in_txn(txn, handle, rev, System.system_time(:millisecond))
-
-                 _ ->
-                   false
-               end
-             else
-               false
-             end
-           else
-             false
-           end
-         end) do
+       ) do
+    case capture_feed_transaction(db, handle, rev, frames, mode, manual?, check) do
       {:ok, recovered} ->
         {:ok, recovered}
 
@@ -5967,6 +6047,109 @@ defmodule Tightbeam.HarklightWakes do
         HarklightFailures.log_db_failure("listener feed capture", reason)
         {:error, "capture_unavailable"}
     end
+  end
+
+  defp capture_feed_transaction(db, handle, rev, frames, mode, manual?, check)
+       when is_integer(rev) and rev >= 0 and
+              (mode in [:baseline, :live, :recovered] or
+                 (is_tuple(mode) and elem(mode, 0) == :pending)) do
+    DB.transaction(db, fn txn ->
+      :ok = check.(txn)
+
+      [[session, host, handle_state, event_position]] =
+        Txn.q(
+          txn,
+          "SELECT sessionKey,host,state,lastCursor FROM harklight_wake_handles WHERE handle=?1",
+          [handle]
+        )
+
+      unless handle_state in ["active", "unavailable"] and
+               listener_eligible_in_txn?(txn, handle, session, host) do
+        raise "harklight_origin_unavailable"
+      end
+
+      crash_limit_held? =
+        handle_state == "unavailable" and crash_limit_held_in_txn?(txn, handle)
+
+      if crash_limit_held? and not manual?, do: raise("listener_fenced")
+
+      if handle_state == "unavailable" and not crash_limit_held? do
+        Txn.q(
+          txn,
+          "UPDATE harklight_wake_handles SET state='active',lastError=NULL WHERE handle=?1",
+          [handle]
+        )
+      end
+
+      previous =
+        case Txn.q(txn, "SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1", [
+               handle
+             ]) do
+          [[position]] -> position
+          [] -> -1
+        end
+
+      # A feed that answers ends an open that was only wanted: its position
+      # is good, or the Agent recovered it.
+      if pending_open_enabled?() and mode in [:baseline, :live],
+        do:
+          Txn.q(
+            txn,
+            "DELETE FROM harklight_pending_opens WHERE handle=?1 AND token IS NULL",
+            [handle]
+          )
+
+      if mode != :live or rev > previous do
+        # A pending open keeps the Server's order: chat before its answer.
+        ordered = if mode == :baseline, do: Enum.sort_by(frames, & &1["rev"]), else: frames
+
+        :ok = Tightbeam.HarklightBounces.capture_frames_in_txn(txn, handle, ordered)
+
+        Enum.each(ordered, fn frame ->
+          case capture_change_in_txn(txn, handle, frame, crash_limit_held?) do
+            :ok -> :ok
+            {:error, reason} -> raise reason
+          end
+        end)
+
+        # A row an account's recovery found may be older than this
+        # conversation's position.
+        Txn.q(
+          txn,
+          """
+          INSERT INTO harklight_feed_checkpoints(handle,rev) VALUES(?1,?2)
+          ON CONFLICT(handle) DO UPDATE SET rev=excluded.rev
+          """,
+          [handle, if(mode == :recovered, do: max(rev, previous), else: rev)]
+        )
+
+        with {:pending, token} <- mode,
+             [] <-
+               Txn.q(
+                 txn,
+                 "DELETE FROM harklight_pending_opens WHERE handle=?1 AND token=?2 RETURNING handle",
+                 [handle, token]
+               ) do
+          raise "pending_open_changed"
+        end
+
+        if mode == :live and frames != [] and not crash_limit_held? do
+          case Txn.q(txn, "SELECT lastCursor FROM harklight_wake_handles WHERE handle=?1", [
+                 handle
+               ]) do
+            [[position]] when position > event_position ->
+              Outage.captured_in_txn(txn, handle, rev, System.system_time(:millisecond))
+
+            _ ->
+              false
+          end
+        else
+          false
+        end
+      else
+        false
+      end
+    end)
   end
 
   defp capture_change_in_txn(
