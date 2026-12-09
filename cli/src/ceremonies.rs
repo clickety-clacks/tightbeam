@@ -2768,6 +2768,14 @@ struct ClientUpdateHost {
     name: String,
     ssh: String,
     cli_bin: Option<String>,
+    base_dir: Option<String>,
+}
+
+/// One ACP adapter package and the exact version the gateway launches with.
+#[derive(Debug, PartialEq, Eq)]
+struct AdapterPin {
+    package: String,
+    version: String,
 }
 
 pub fn update_clients(identity: &Identity) -> Result<(), String> {
@@ -2778,102 +2786,24 @@ pub fn update_clients(identity: &Identity) -> Result<(), String> {
 fn update_clients_with(io: &mut dyn CeremonyIo, identity: &Identity) -> Result<(), String> {
     let request = dispatch::build_update_clients_request(identity);
     let response = io.dispatch(&request)?;
+    let pins = adapter_pins(response.as_ref())?;
     let hosts = client_update_hosts(response)?;
     let current_version = env!("CARGO_PKG_VERSION");
     let mut failed = 0;
 
     for host in hosts {
-        let Some(cli_bin) = host.cli_bin else {
+        let cli = update_client_cli(io, &host, current_version);
+        if cli.failed {
             failed += 1;
-            io.log(&format!(
-                "[update-clients] {}: refused — no CLI path registered",
-                host.name
-            ));
-            continue;
-        };
-        let remote_cli = format!("{cli_bin}/tightbeam");
-        let asked = ssh(
-            io,
-            false,
-            &host.ssh,
-            &format!("{} version", remote_path(&remote_cli)),
-        );
-
-        match asked {
-            Err(error) => {
-                failed += 1;
-                let outcome = if error.timed_out {
-                    "timed out"
-                } else if error.status == Some(255) {
-                    "unreachable"
-                } else {
-                    "question failed"
-                };
-                io.log(&format!(
-                    "[update-clients] {}: {outcome} — {}",
-                    host.name,
-                    command_failure(&error)
-                ));
-            }
-            Ok(answer) => match version_answer(&answer) {
-                None => {
+        }
+        // Adapters are npm packages, so they update on every platform even when
+        // this binary cannot be shipped to the satellite.
+        if cli.reachable && !pins.is_empty() {
+            if let Some(base_dir) = &host.base_dir {
+                if !update_client_adapters(io, &host, base_dir, &pins) && !cli.failed {
                     failed += 1;
-                    io.log(&format!(
-                        "[update-clients] {}: question failed — no unambiguous version answer",
-                        host.name
-                    ));
                 }
-                Some(version) if version == current_version => io.log(&format!(
-                    "[update-clients] {}: already current ({current_version})",
-                    host.name
-                )),
-                Some(version) => {
-                    let asked_target = ssh(io, false, &host.ssh, "uname -sm");
-                    let remote_target = match asked_target {
-                        Ok(answer) => target_answer(&answer),
-                        Err(error) => {
-                            failed += 1;
-                            io.log(&format!(
-                                "[update-clients] {}: target check failed — {}",
-                                host.name,
-                                command_failure(&error)
-                            ));
-                            continue;
-                        }
-                    };
-                    let Some(remote_target) = remote_target else {
-                        failed += 1;
-                        io.log(&format!(
-                            "[update-clients] {}: target check failed — no unambiguous target answer",
-                            host.name
-                        ));
-                        continue;
-                    };
-                    if remote_target != local_target_triple() {
-                        failed += 1;
-                        io.log(&format!(
-                            "[update-clients] {}: incompatible — local target {} differs from satellite target {remote_target}",
-                            host.name,
-                            local_target_triple()
-                        ));
-                        continue;
-                    }
-                    match ship_current_cli(io, false, &host.ssh, &cli_bin) {
-                        Ok(()) => io.log(&format!(
-                            "[update-clients] {}: updated ({version} -> {current_version})",
-                            host.name
-                        )),
-                        Err(error) => {
-                            failed += 1;
-                            io.log(&format!(
-                                "[update-clients] {}: refused — {}",
-                                host.name,
-                                command_failure(&error)
-                            ));
-                        }
-                    }
-                }
-            },
+            }
         }
     }
 
@@ -2884,6 +2814,279 @@ fn update_clients_with(io: &mut dyn CeremonyIo, identity: &Identity) -> Result<(
             "update-clients failed for {failed} host(s); see per-host outcomes above"
         ))
     }
+}
+
+struct ClientCliOutcome {
+    failed: bool,
+    reachable: bool,
+}
+
+fn update_client_cli(
+    io: &mut dyn CeremonyIo,
+    host: &ClientUpdateHost,
+    current_version: &str,
+) -> ClientCliOutcome {
+    let failure = |reachable| ClientCliOutcome {
+        failed: true,
+        reachable,
+    };
+    let Some(cli_bin) = host.cli_bin.as_deref() else {
+        io.log(&format!(
+            "[update-clients] {}: refused — no CLI path registered",
+            host.name
+        ));
+        return failure(true);
+    };
+    let remote_cli = format!("{cli_bin}/tightbeam");
+    let asked = ssh(
+        io,
+        false,
+        &host.ssh,
+        &format!("{} version", remote_path(&remote_cli)),
+    );
+
+    match asked {
+        Err(error) => {
+            let outcome = if error.timed_out {
+                "timed out"
+            } else if error.status == Some(255) {
+                "unreachable"
+            } else {
+                "question failed"
+            };
+            io.log(&format!(
+                "[update-clients] {}: {outcome} — {}",
+                host.name,
+                command_failure(&error)
+            ));
+            failure(!error.timed_out && error.status != Some(255))
+        }
+        Ok(answer) => match version_answer(&answer) {
+            None => {
+                io.log(&format!(
+                    "[update-clients] {}: question failed — no unambiguous version answer",
+                    host.name
+                ));
+                failure(true)
+            }
+            Some(version) if version == current_version => {
+                io.log(&format!(
+                    "[update-clients] {}: already current ({current_version})",
+                    host.name
+                ));
+                ClientCliOutcome {
+                    failed: false,
+                    reachable: true,
+                }
+            }
+            Some(version) => {
+                let asked_target = ssh(io, false, &host.ssh, "uname -sm");
+                let remote_target = match asked_target {
+                    Ok(answer) => target_answer(&answer),
+                    Err(error) => {
+                        io.log(&format!(
+                            "[update-clients] {}: target check failed — {}",
+                            host.name,
+                            command_failure(&error)
+                        ));
+                        return failure(true);
+                    }
+                };
+                let Some(remote_target) = remote_target else {
+                    io.log(&format!(
+                        "[update-clients] {}: target check failed — no unambiguous target answer",
+                        host.name
+                    ));
+                    return failure(true);
+                };
+                if remote_target != local_target_triple() {
+                    io.log(&format!(
+                        "[update-clients] {}: incompatible — local target {} differs from satellite target {remote_target}",
+                        host.name,
+                        local_target_triple()
+                    ));
+                    return failure(true);
+                }
+                match ship_current_cli(io, false, &host.ssh, cli_bin) {
+                    Ok(()) => {
+                        io.log(&format!(
+                            "[update-clients] {}: updated ({version} -> {current_version})",
+                            host.name
+                        ));
+                        ClientCliOutcome {
+                            failed: false,
+                            reachable: true,
+                        }
+                    }
+                    Err(error) => {
+                        io.log(&format!(
+                            "[update-clients] {}: refused — {}",
+                            host.name,
+                            command_failure(&error)
+                        ));
+                        failure(true)
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Bring a satellite's ACP adapters to the gateway's pins, whatever it holds now,
+/// and report the versions it holds afterwards. Returns whether every pin holds.
+fn update_client_adapters(
+    io: &mut dyn CeremonyIo,
+    host: &ClientUpdateHost,
+    base_dir: &str,
+    pins: &[AdapterPin],
+) -> bool {
+    let adapters_dir = format!("{}/adapters", base_dir.trim_end_matches('/'));
+    let before = match installed_adapter_versions(io, host, &adapters_dir, pins) {
+        Ok(versions) => versions,
+        Err(reason) => {
+            io.log(&format!(
+                "[update-clients] {}: adapters check failed — {reason}",
+                host.name
+            ));
+            return false;
+        }
+    };
+    if pins_hold(pins, &before) {
+        io.log(&format!(
+            "[update-clients] {}: adapters current ({})",
+            host.name,
+            describe_adapters(pins, &before, None)
+        ));
+        return true;
+    }
+
+    // `--save-exact` records the pin itself in the adapters manifest, so a later
+    // plain `npm install` in that directory cannot float the packages again.
+    let install = format!(
+        "npm install --prefix {} --save-exact {}",
+        remote_path(&adapters_dir),
+        pins.iter()
+            .map(|pin| shell_quote(&format!("{}@{}", pin.package, pin.version)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let installed = ssh(io, false, &host.ssh, &install);
+    let after = installed_adapter_versions(io, host, &adapters_dir, pins);
+    match (installed, after) {
+        (Ok(_), Ok(after)) if pins_hold(pins, &after) => {
+            io.log(&format!(
+                "[update-clients] {}: adapters updated ({})",
+                host.name,
+                describe_adapters(pins, &after, Some(&before))
+            ));
+            true
+        }
+        (Ok(_), Ok(after)) => {
+            io.log(&format!(
+                "[update-clients] {}: adapters still differ from this gateway's pins after npm install ({})",
+                host.name,
+                describe_adapters(pins, &after, Some(&before))
+            ));
+            false
+        }
+        (Err(error), after) => {
+            let now = after.unwrap_or(before);
+            io.log(&format!(
+                "[update-clients] {}: adapters update failed — {}; installed now: {}",
+                host.name,
+                command_failure(&error),
+                describe_adapters(pins, &now, None)
+            ));
+            false
+        }
+        (Ok(_), Err(reason)) => {
+            io.log(&format!(
+                "[update-clients] {}: adapters installed but could not be read back — {reason}",
+                host.name
+            ));
+            false
+        }
+    }
+}
+
+/// Read each pinned package's installed version on the satellite (None when absent).
+fn installed_adapter_versions(
+    io: &mut dyn CeremonyIo,
+    host: &ClientUpdateHost,
+    adapters_dir: &str,
+    pins: &[AdapterPin],
+) -> Result<Vec<Option<String>>, String> {
+    const READ: &str = "const fs=require('fs'),path=require('path');\
+const [dir,...names]=process.argv.slice(1);\
+console.log(JSON.stringify(names.map(name=>{try{return JSON.parse(fs.readFileSync(\
+path.join(dir,'node_modules',name,'package.json'),'utf8')).version}catch{return null}})))";
+    let script = format!(
+        "node -e {} {} {}",
+        shell_quote(READ),
+        remote_path(adapters_dir),
+        pins.iter()
+            .map(|pin| shell_quote(&pin.package))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let answer = ssh(io, false, &host.ssh, &script).map_err(|error| command_failure(&error))?;
+    let versions: Vec<Option<String>> = answer
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str(line.trim()).ok())
+        .ok_or_else(|| "no readable adapter version answer".to_owned())?;
+    if versions.len() == pins.len() {
+        Ok(versions)
+    } else {
+        Err("adapter version answer did not cover every package".to_owned())
+    }
+}
+
+fn pins_hold(pins: &[AdapterPin], versions: &[Option<String>]) -> bool {
+    pins.iter()
+        .zip(versions)
+        .all(|(pin, version)| version.as_deref() == Some(pin.version.as_str()))
+}
+
+fn describe_adapters(
+    pins: &[AdapterPin],
+    versions: &[Option<String>],
+    before: Option<&[Option<String>]>,
+) -> String {
+    pins.iter()
+        .enumerate()
+        .map(|(index, pin)| {
+            let now = versions[index].as_deref().unwrap_or("missing");
+            match before.map(|before| before[index].as_deref().unwrap_or("missing")) {
+                Some(was) if was != now => format!("{} {was} -> {now}", pin.package),
+                _ => format!("{} {now}", pin.package),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn adapter_pins(response: Option<&serde_json::Value>) -> Result<Vec<AdapterPin>, String> {
+    let Some(adapters) = response.and_then(|result| result.get("adapters")) else {
+        return Ok(Vec::new());
+    };
+    adapters
+        .as_array()
+        .ok_or_else(|| "update-clients returned malformed adapter pins".to_owned())?
+        .iter()
+        .map(|pin| {
+            let field = |name: &str| {
+                pin.get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("update-clients returned an adapter pin without {name}"))
+            };
+            Ok(AdapterPin {
+                package: field("package")?,
+                version: field("version")?,
+            })
+        })
+        .collect()
 }
 
 fn version_answer(output: &str) -> Option<&str> {
@@ -2970,6 +3173,10 @@ fn client_update_hosts(
                     .to_owned(),
                 cli_bin: host
                     .get("cliBin")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                base_dir: host
+                    .get("baseDir")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
             })
