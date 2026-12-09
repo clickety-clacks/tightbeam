@@ -3691,7 +3691,11 @@ fn parse_flags(
                     None => None,
                     Some(value) => match serde_json::from_str::<serde_json::Value>(value) {
                         Ok(groups @ serde_json::Value::Array(_)) => Some(groups),
-                        _ => return Err("--choice-groups-json must be a JSON array of groups".to_owned()),
+                        _ => {
+                            return Err(
+                                "--choice-groups-json must be a JSON array of groups".to_owned()
+                            );
+                        }
                     },
                 },
                 files: list("files-json")?,
