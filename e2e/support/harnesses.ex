@@ -20,6 +20,8 @@ defmodule Tightbeam.E2E.Harnesses do
   `e2e/areas.toml` (`manual:pi`, `manual:cursor`).
   """
 
+  alias Tightbeam.ClientE2E.LegGateway
+
   @tested ~w(claude codex)
 
   # Cheapest model each harness can run a turn with. Override per host with
@@ -38,6 +40,32 @@ defmodule Tightbeam.E2E.Harnesses do
 
   @doc "Credential file name inside a harness home."
   def credential_file(name), do: Map.fetch!(@credential_file, name)
+
+  @doc """
+  Copies a used Codex ChatGPT sign-in back to `$TB_E2E_KEYS/codex/auth.json`
+  when it changed. Codex refresh tokens are single-use: once a copy refreshes,
+  the stored file's refresh token is spent and the next run cannot sign in.
+  The replace is atomic and the file stays mode 0600. Any other harness or
+  credential kind is left alone.
+  """
+  def write_back_credential(%{name: "codex", kind: "subscription", keys_dir: dir}, used)
+      when is_binary(dir) do
+    stored = Path.join(dir, credential_file("codex"))
+
+    with {:ok, new} <- File.read(used),
+         {:ok, old} <- File.read(stored),
+         false <- new == old do
+      tmp = "#{stored}.#{System.unique_integer([:positive])}.tmp"
+      File.write!(tmp, "")
+      File.chmod!(tmp, 0o600)
+      File.write!(tmp, new)
+      File.rename!(tmp, stored)
+    end
+
+    :ok
+  end
+
+  def write_back_credential(_harness, _used), do: :ok
 
   @doc """
   Every tested harness with `:name`, `:cli_version`, `:model`, `:effort` and
@@ -115,30 +143,56 @@ defmodule Tightbeam.E2E.Harnesses do
     File.mkdir_p!(work)
     {cmd, args, env} = probe_command(harness, work)
 
-    task =
-      Task.async(fn ->
-        System.cmd(cmd, args, cd: work, env: env, stderr_to_stdout: true)
-      end)
+    # stdin is closed: `codex exec` otherwise waits on it for more prompt.
+    port =
+      Port.open({:spawn_executable, System.find_executable("sh")}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        args: ["-c", ~s(exec "$@" < /dev/null), "probe", cmd | args],
+        env: Enum.map(env, fn {k, v} -> {to_charlist(k), if(v, do: to_charlist(v), else: false)} end),
+        cd: work
+      ])
 
-    case Task.yield(task, @probe_timeout_ms) || Task.shutdown(task, :brutal_kill) do
-      {:ok, {_out, 0}} ->
+    {:os_pid, os_pid} = Port.info(port, :os_pid)
+
+    case collect(port, "", System.monotonic_time(:millisecond) + @probe_timeout_ms) do
+      {:exit, _out, 0} ->
         :ok
 
-      {:ok, {out, code}} ->
+      {:exit, out, code} ->
         {:not_run,
          "credential check through `#{harness.name}` failed (exit #{code}): #{tail(out)}"}
 
-      nil ->
+      :timeout ->
+        # Stop the CLI before its credential is written back, so a refresh it
+        # makes later cannot be lost.
+        tree = [{os_pid, LegGateway.process_command(os_pid)} | LegGateway.capture_tree(os_pid)]
+        LegGateway.reap_descendants(tree, 10_000)
+        if Port.info(port), do: Port.close(port)
+
         {:not_run,
          "credential check through `#{harness.name}` did not answer within #{div(@probe_timeout_ms, 1000)}s"}
     end
   after
-    File.rm_rf(Path.join(scratch, "probe-#{harness.name}"))
+    work = Path.join(scratch, "probe-#{harness.name}")
+    write_back_credential(harness, Path.join([work, "config", credential_file(harness.name)]))
+    File.rm_rf(work)
+  end
+
+  defp collect(port, out, deadline) do
+    receive do
+      {^port, {:data, data}} -> collect(port, out <> data, deadline)
+      {^port, {:exit_status, code}} -> {:exit, out, code}
+    after
+      max(deadline - System.monotonic_time(:millisecond), 0) -> :timeout
+    end
   end
 
   # The probe runs with a scratch HOME and TMPDIR, and the CLI's config
   # directory is a scratch copy holding only the credential, so the CLI's
-  # working state never lands in $TB_E2E_KEYS, which is only read.
+  # working state never lands in $TB_E2E_KEYS. Only a refreshed Codex sign-in
+  # is copied back (`write_back_credential/2`).
   defp probe_command(h, work) do
     home = Path.join(work, "home")
     tmp = Path.join(work, "tmp")
