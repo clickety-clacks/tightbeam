@@ -2,6 +2,9 @@ defmodule Tightbeam.Harness.Pi do
   @moduledoc false
   @behaviour Tightbeam.Harness
 
+  require Logger
+
+  alias Tightbeam.ErrorDiagnostic
   alias Tightbeam.Harness.Support
   alias Tightbeam.Model
   alias Tightbeam.LocalOpenAi.Providers
@@ -350,8 +353,15 @@ defmodule Tightbeam.Harness.Pi do
 
   defp named_route_configured?(target, name) do
     case target.() do
-      {:ok, target} -> Providers.configured?(target, name)
-      {:error, _reason} -> false
+      {:ok, target} ->
+        Providers.configured?(target, name)
+
+      {:error, reason} ->
+        Logger.warning(
+          "pi named route target lookup failed (#{ErrorDiagnostic.log_summary(:error, reason)})"
+        )
+
+        false
     end
   end
 

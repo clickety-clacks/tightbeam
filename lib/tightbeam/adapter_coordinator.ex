@@ -137,8 +137,15 @@ defmodule Tightbeam.AdapterCoordinator do
   def adapter_for_compaction(server, key, timeout) do
     GenServer.call(server, {:adapter_for, key}, timeout)
   catch
-    :exit, {:timeout, _} -> {:error, :timeout}
-    :exit, _reason -> {:error, :route_unavailable}
+    :exit, {:timeout, _} ->
+      {:error, :timeout}
+
+    :exit, reason ->
+      Logger.warning(
+        "compaction adapter checkout failed (#{ErrorDiagnostic.log_summary(:exit, reason)})"
+      )
+
+      {:error, :route_unavailable}
   end
 
   @doc """
