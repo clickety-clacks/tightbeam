@@ -5767,6 +5767,9 @@ defmodule Tightbeam.HarklightWakesTest do
       send(test_pid, :listener_failed)
     end
 
+    # The suite gathers recoveries with no delay. Here a refused announcement
+    # would then retry at once and fill the window with refusals that are not
+    # listener failure writes.
     log =
       capture_log(fn ->
         start_supervised!(
@@ -5775,7 +5778,8 @@ defmodule Tightbeam.HarklightWakesTest do
            listener: listener,
            retry_jitter: false,
            retry_delays: [60_000],
-           overload_backoff_max_ms: 1_000}
+           overload_backoff_max_ms: 1_000,
+           recovery_gather_ms: 60_000}
         )
 
         assert_receive :listener_failed, 1_000
