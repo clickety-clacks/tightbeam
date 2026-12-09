@@ -232,17 +232,6 @@ defmodule Tightbeam.HarklightWakesTest do
       end
     end)
 
-    flag = :harklight_grouped_outage_notices_enabled
-    previous = Application.fetch_env(:tightbeam, flag)
-    Application.put_env(:tightbeam, flag, tags[:grouped_outage_notices] == true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
-        :error -> Application.delete_env(:tightbeam, flag)
-      end
-    end)
-
     if tags[:shared_feed] do
       flag = :harklight_shared_feed
       previous = Application.fetch_env(:tightbeam, flag)
@@ -7195,57 +7184,6 @@ defmodule Tightbeam.HarklightWakesTest do
     assert count.("w_harklight_notice_recovery_%") == 2
   end
 
-  test "outages with grouping off are told individually and their recoveries are immediate", %{
-    db: db,
-    session: session
-  } do
-    alias Tightbeam.HarklightListenerOutage, as: Outage
-
-    other = "00000000-0000-4000-8000-000000000001"
-    seed_completion_handle(db, session.session_key, other, "other")
-
-    for handle <- [@handle, other] do
-      assert {:ok, [^handle, _, _, _]} =
-               DB.transaction(db, fn txn ->
-                 Outage.start_in_txn(txn, handle, {"down", nil, nil}, 1_000)
-               end)
-    end
-
-    for handle <- [@handle, other] do
-      assert {:ok, [[episode, nil]]} =
-               DB.query(
-                 db,
-                 "SELECT episode,noticeWakeId FROM harklight_listener_outages WHERE handle=?1",
-                 [
-                   handle
-                 ]
-               )
-
-      assert {:ok, :notified} = Outage.notify(db, handle, episode, 2_000, 1_000)
-      assert {:ok, :ok} = Outage.finish(db, handle, true, 3_000)
-
-      prompt = "Tightbeam is receiving Harklight updates again for conversation #{handle}."
-
-      assert {:ok, [[^prompt]]} =
-               DB.query(db, "SELECT prompt FROM wakes WHERE wakeId=?1", [
-                 "w_harklight_listening_" <> episode
-               ])
-    end
-
-    assert {:ok, [[2]]} =
-             DB.query(
-               db,
-               "SELECT count(*) FROM wakes WHERE wakeId LIKE 'w_harklight_notice_recovery_%'"
-             )
-
-    assert {:ok, []} =
-             DB.query(
-               db,
-               "SELECT name FROM sqlite_master WHERE name='harklight_outage_recoveries'"
-             )
-  end
-
-  @tag :grouped_outage_notices
   test "outages that fall due together are told together, and later ones on their own", %{
     db: db,
     session: session
@@ -7317,7 +7255,6 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_outage_recoveries")
   end
 
-  @tag :grouped_outage_notices
   test "a gathered recovery is told after a restart", %{db: db} do
     :ok =
       DB.execute(
@@ -7335,6 +7272,112 @@ defmodule Tightbeam.HarklightWakesTest do
              )
            end)
 
+    assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_outage_recoveries")
+  end
+
+  test "grouped outage and recovery notices are enabled by default end to end", %{
+    db: db,
+    session: session
+  } do
+    parent = self()
+    other = "00000000-0000-4000-8000-000000000002"
+    seed_completion_handle(db, session.session_key, other, "other-e2e")
+    failure = {:harklight_failure, {"listener_stopped", "transport_error"}, "listen", nil}
+
+    item = %{@handle => "request", other => "other-e2e"}
+
+    for handle <- [@handle, other] do
+      :ok =
+        HarklightWakes.capture_feed(db, handle, 8, [feed_chat(8, item[handle], "seed")], :live)
+    end
+
+    listener = fn manager, handle, _vendor ->
+      :ok = GenServer.call(manager, {:feed_ready, handle})
+      send(parent, {:grouped_worker, handle, self()})
+
+      receive do
+        :fail ->
+          :ok = GenServer.call(manager, {:finished, handle, failure})
+
+        :recover ->
+          fresh = feed_chat(9, item[handle], "fresh-" <> handle)
+          :ok = GenServer.call(manager, {:feed_capture, handle, 9, [fresh], :live})
+          send(parent, {:grouped_recovered, handle})
+          receive do: (:hold -> :ok)
+      end
+    end
+
+    start_supervised!(
+      {HarklightWakes,
+       db: db,
+       listener: listener,
+       retry_delays: [1],
+       feed_start_spacing_ms: 1,
+       outage_notice_delay_ms: 500,
+       recovery_gather_ms: 300}
+    )
+
+    assert_receive {:grouped_worker, @handle, w1}, 2_000
+    assert_receive {:grouped_worker, ^other, w2}, 2_000
+
+    send(w1, :fail)
+    send(w2, :fail)
+
+    assert_receive {:grouped_worker, @handle, r1}, 2_000
+    assert_receive {:grouped_worker, ^other, r2}, 2_000
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[_]]},
+               DB.query(
+                 db,
+                 "SELECT prompt FROM wakes WHERE wakeId LIKE 'w_harklight_notice_recovery_%'"
+               )
+             ) and
+               match?(
+                 {:ok, [[2]]},
+                 DB.query(
+                   db,
+                   "SELECT count(*) FROM harklight_listener_outages WHERE noticeWakeId IS NOT NULL"
+                 )
+               )
+           end)
+
+    assert {:ok, [[outage_prompt]]} =
+             DB.query(
+               db,
+               "SELECT prompt FROM wakes WHERE wakeId LIKE 'w_harklight_notice_recovery_%'"
+             )
+
+    assert outage_prompt =~ "stopped for 2 of your conversations"
+    assert outage_prompt =~ @handle
+    assert outage_prompt =~ other
+
+    send(r1, :recover)
+    send(r2, :recover)
+    assert_receive {:grouped_recovered, @handle}, 2_000
+    assert_receive {:grouped_recovered, ^other}, 2_000
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[_]]},
+               DB.query(
+                 db,
+                 "SELECT prompt FROM wakes WHERE wakeId LIKE 'w_harklight_listening_%'"
+               )
+             )
+           end)
+
+    assert {:ok, [[recovery_prompt]]} =
+             DB.query(
+               db,
+               "SELECT prompt FROM wakes WHERE wakeId LIKE 'w_harklight_listening_%'"
+             )
+
+    assert recovery_prompt =~ "again for 2 of your conversations"
+    assert recovery_prompt =~ @handle
+    assert recovery_prompt =~ other
+    assert {:ok, []} = Tightbeam.HarklightListenerOutage.pending(db)
     assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_outage_recoveries")
   end
 
