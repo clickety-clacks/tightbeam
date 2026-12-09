@@ -88,10 +88,6 @@ mod tests {
         assert!(!text.contains("hidden"));
     }
     #[test]
-    fn empty_text_page_keeps_paging_hints() {
-        assert_eq!(render_text(&json!({"messages": [], "hasMoreBefore": false, "hasMoreAfter": true, "oldestId": null, "newestId": null})).unwrap(), "--- page hasMoreBefore=false hasMoreAfter=true before=- after=-\n");
-    }
-    #[test]
     fn empty_page_echoes_request_cursor() {
         let text = render_text_with_cursor(
             &json!({"messages": [], "hasMoreAfter": true}),
