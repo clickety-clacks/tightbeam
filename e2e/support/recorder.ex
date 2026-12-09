@@ -16,6 +16,16 @@ defmodule Tightbeam.E2E.Recorder do
 
   def init_table, do: :ets.new(@table, [:named_table, :public, :ordered_set])
 
+  @doc """
+  Records one extra result row, for a test that proves several checks in one
+  process (the Harklight area records one row per compatibility operation).
+  `row` carries the same keys as a recorded test.
+  """
+  def record(row) when is_map(row) do
+    :ets.insert(@table, {{:extra, System.unique_integer([:monotonic])}, row})
+    :ok
+  end
+
   @doc "Every recorded test, in finish order."
   def results, do: @table |> :ets.tab2list() |> Enum.map(&elem(&1, 1))
 
@@ -29,13 +39,36 @@ defmodule Tightbeam.E2E.Recorder do
     key = Sandbox.key(test.module, test.name, harness, source)
     sandbox = Sandbox.lookup(key)
 
+    # A test that records its own per-check rows (`@moduletag per_check:
+    # "<run>"`, rows carrying `run: "<run>"`) is not recorded again as a whole,
+    # unless it failed without a failing row of its own: it timed out, or died
+    # before the rows were written. Then one failed row stands for the run.
+    per_check = test.tags[:per_check]
+
     {status, reason} =
       case test.state do
-        nil -> {"pass", nil}
-        {:failed, failures} -> {"fail", failure_text(test, failures)}
-        {:invalid, module} -> {"fail", "setup_all failed in #{inspect(module.name)}"}
-        {:skipped, why} -> {"not_run", "skipped: #{why}"}
-        {:excluded, _} -> {nil, nil}
+        {:invalid, module} ->
+          {"fail", "setup_all failed in #{inspect(module.name)}"}
+
+        {:failed, failures} when is_binary(per_check) ->
+          if run_failure_recorded?(per_check),
+            do: {nil, nil},
+            else: {"fail", failure_text(test, failures)}
+
+        nil when is_binary(per_check) ->
+          {nil, nil}
+
+        nil ->
+          {"pass", nil}
+
+        {:failed, failures} ->
+          {"fail", failure_text(test, failures)}
+
+        {:skipped, why} ->
+          {"not_run", "skipped: #{why}"}
+
+        {:excluded, _} ->
+          {nil, nil}
       end
 
     evidence =
@@ -68,6 +101,12 @@ defmodule Tightbeam.E2E.Recorder do
   end
 
   def handle_cast(_event, state), do: {:noreply, state}
+
+  defp run_failure_recorded?(run) do
+    @table
+    |> :ets.tab2list()
+    |> Enum.any?(fn {_, row} -> row[:run] == run and row.status in ["fail", "not_run"] end)
+  end
 
   # The failure's own message, without ExUnit's test header and stack.
   defp short_reason({:failed, [{_kind, %ExUnit.AssertionError{message: message}, _} | _]}),
