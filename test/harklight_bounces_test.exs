@@ -1498,7 +1498,10 @@ defmodule Tightbeam.HarklightBouncesTest do
     assert [[^worker, prompt]] = wake_rows(db, "SELECT sessionKey,prompt FROM wakes")
     assert prompt =~ "Harklight Progress reminder"
     assert prompt =~ "\"Saved item-1\" (message item-1, conversation #{@handle}"
-    assert prompt =~ "at 40%, update was due at 2026-12-10T09:33:20.000Z; this is reminder 1 of 2."
+
+    assert prompt =~
+             "at 40%, update was due at 2026-12-10T09:33:20.000Z; this is reminder 1 of 2."
+
     assert prompt =~ "tightbeam harklight-progress --message"
   end
 
@@ -1530,7 +1533,11 @@ defmodule Tightbeam.HarklightBouncesTest do
     %{calls: calls, runner: runner} = ack_runner()
     assert {:ok, false} = HarklightBounces.ack_owed(db, runner: runner)
 
-    assert [_journal, _retry, ["advisory-ack", "--item-id", "item-1", "--advisory-id", "rem-2" | _]] =
+    assert [
+             _journal,
+             _retry,
+             ["advisory-ack", "--item-id", "item-1", "--advisory-id", "rem-2" | _]
+           ] =
              Agent.get(calls, & &1)
 
     assert [["acknowledged"]] = wake_rows(db, "SELECT ackOutcome FROM harklight_bounces")
@@ -1545,7 +1552,12 @@ defmodule Tightbeam.HarklightBouncesTest do
     moot = reminder("rem-1", extra: %{"moot" => true})
     item = progress_item("item-1", [moot])
 
-    frame = %{"kind" => "advisory", "rev" => 5, "data" => %{"item_id" => "item-1", "advisory" => moot}}
+    frame = %{
+      "kind" => "advisory",
+      "rev" => 5,
+      "data" => %{"item_id" => "item-1", "advisory" => moot}
+    }
+
     assert :ok = capture(db, 5, [frame], item)
     assert {:ok, %{woken: []}} = read(db, [item])
 

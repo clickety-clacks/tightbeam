@@ -6495,9 +6495,19 @@ mod tests {
             ));
         }
         assert!(matches!(
-            parse(strings(&["harklight-progress", "--message", "m", "--percent", "40",
-                "--stage", "Index"])),
-            Ok(Command::HarklightProgress { next_update_due: None, .. })
+            parse(strings(&[
+                "harklight-progress",
+                "--message",
+                "m",
+                "--percent",
+                "40",
+                "--stage",
+                "Index"
+            ])),
+            Ok(Command::HarklightProgress {
+                next_update_due: None,
+                ..
+            })
         ));
     }
 

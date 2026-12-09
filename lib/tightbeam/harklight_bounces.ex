@@ -502,8 +502,11 @@ defmodule Tightbeam.HarklightBounces do
 
     head =
       case title(item) || title(reg.title) do
-        nil -> "- Progress message #{reg.message_id} (conversation #{reg.handle}, started by #{reg.origin})"
-        title -> "- #{quoted(title)} (#{ids})"
+        nil ->
+          "- Progress message #{reg.message_id} (conversation #{reg.handle}, started by #{reg.origin})"
+
+        title ->
+          "- #{quoted(title)} (#{ids})"
       end
 
     percent =
