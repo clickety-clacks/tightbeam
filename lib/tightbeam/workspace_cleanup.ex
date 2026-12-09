@@ -37,18 +37,28 @@ defmodule Tightbeam.WorkspaceCleanup do
   # finished or archived-while-held row whose harness history has not moved
   # yet gets a history pass.
   @due_cleanup """
-  SELECT sessionKey, nextAt,
-         CASE WHEN completed=1 OR (reason LIKE 'stuck:%'
-                                   AND instr(COALESCE(report,''),'"held_archive":true')>0)
-              THEN 'history' ELSE 'cleanup' END
-  FROM retired_workspace_cleanup
-  WHERE (completed=0 AND (COALESCE(reason,'') NOT LIKE 'stuck:%'
-          OR (reason LIKE '%uncaptured_work%'
-              AND instr(COALESCE(report,''),'"held_archive":true')=0)))
-     OR ((completed=1 OR (reason LIKE 'stuck:%'
-                          AND instr(COALESCE(report,''),'"held_archive":true')>0))
-         AND instr(COALESCE(report,''),'"harness_history_moved":true')=0)
-  ORDER BY nextAt, sessionKey LIMIT 1
+  SELECT sessionKey,nextAt,kind FROM (
+    SELECT * FROM (
+      SELECT sessionKey,nextAt,
+             CASE WHEN reason LIKE 'stuck:%'
+                       AND instr(COALESCE(report,''),'"held_archive":true')>0
+                  THEN 'history' ELSE 'cleanup' END AS kind
+      FROM retired_workspace_cleanup
+      WHERE completed=0
+        AND (COALESCE(reason,'') NOT LIKE 'stuck:%'
+             OR (reason LIKE '%uncaptured_work%'
+                 AND instr(COALESCE(report,''),'"held_archive":true')=0)
+             OR (reason LIKE 'stuck:%'
+                 AND instr(COALESCE(report,''),'"held_archive":true')>0
+                 AND instr(COALESCE(report,''),'"harness_history_moved":true')=0))
+      ORDER BY nextAt,sessionKey LIMIT 1)
+    UNION ALL
+    SELECT * FROM (
+      SELECT sessionKey,nextAt,'history' AS kind
+      FROM retired_workspace_cleanup
+      WHERE completed=1 AND instr(COALESCE(report,''),'"harness_history_moved":true')=0
+      ORDER BY nextAt,sessionKey LIMIT 1))
+  ORDER BY nextAt,sessionKey LIMIT 1
   """
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -347,11 +357,16 @@ defmodule Tightbeam.WorkspaceCleanup do
         [key, machine]
       )
 
+    # Each harness keeps its home at <base>/homes/<machine>/<harness>.
     %{
-      codex_home: Tightbeam.Homes.home_path(host.base_dir, machine, :codex),
-      claude_home: Tightbeam.Homes.home_path(host.base_dir, machine, :claude),
+      homes: Path.join([host.base_dir, "homes", machine]),
       entries:
-        for([harness, id] <- rows, Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, id), do: {harness, id})
+        for(
+          [harness, id] <- rows,
+          Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, harness),
+          Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, id),
+          do: {harness, id}
+        )
     }
   end
 
@@ -1968,8 +1983,7 @@ defmodule Tightbeam.WorkspaceCleanup do
       |> Enum.map_join("\n", fn {harness, id} -> harness <> " " <> id end)
 
     """
-    codex_home=#{shell_quote(Map.get(history, :codex_home, ""))}
-    claude_home=#{shell_quote(Map.get(history, :claude_home, ""))}
+    history_homes=#{shell_quote(Map.get(history, :homes, ""))}
     history_list=#{shell_quote(entries)}
     history_dir=.tightbeam-harness-history
     history_moved=0
@@ -1995,18 +2009,14 @@ defmodule Tightbeam.WorkspaceCleanup do
       for history_entry in $history_list; do
         history_harness=${history_entry%% *}
         history_id=${history_entry#* }
-        case "$history_harness" in
-          codex)
-            history_home=$codex_home
-            found=$(find "$history_home/sessions" -type f -name "rollout-*-$history_id.jsonl" 2>/dev/null)
-            ;;
-          claude)
-            history_home=$claude_home
-            found=$(find "$history_home/projects" -mindepth 2 -maxdepth 2 \\( -name "$history_id.jsonl" -o -name "$history_id" \\) 2>/dev/null)
-            ;;
-          *) continue ;;
-        esac
-        [ -n "$history_home" ] || continue
+        [ -n "$history_homes" ] || continue
+        history_home=$history_homes/$history_harness
+        # A thread's rollout files under sessions/, and its transcript and
+        # transcript directory under projects/<working directory>/.
+        found=$( {
+          find "$history_home/sessions" -type f -name "rollout-*-$history_id.jsonl"
+          find "$history_home/projects" -mindepth 2 -maxdepth 2 \\( -name "$history_id.jsonl" -o -name "$history_id" \\)
+        } 2>/dev/null)
         for history_path in $found; do
           history_rel=$history_harness/${history_path#"$history_home"/}
           history_target=$archive/$history_dir/$history_rel
