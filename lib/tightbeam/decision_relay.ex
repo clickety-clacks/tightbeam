@@ -43,6 +43,9 @@ defmodule Tightbeam.DecisionRelay do
     base = Keyword.fetch!(opts, :base_dir)
 
     if configured?(base) do
+      # The running bundled relay may pass on coordinator-hold choices; see
+      # Tightbeam.DecisionRelayAllowlist.
+      Application.put_env(:tightbeam, :decision_request_relay_enabled, true)
       Process.flag(:trap_exit, true)
 
       state = %{
