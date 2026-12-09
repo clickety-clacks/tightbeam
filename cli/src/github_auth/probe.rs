@@ -151,15 +151,32 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
     let status = gh.output(&status_args);
     if let Ok(output) = status {
         if !output.status.success() {
+            let detail = stderr_or_stdout(&output);
+            // gh reports a rate-limited 403 exactly like a bad token ("The
+            // token ... is invalid"), so ask the rate-limit endpoint, which
+            // still answers while the limit is exhausted, before calling the
+            // token invalid.
+            let reset = if detail.to_ascii_lowercase().contains("invalid") {
+                exhausted_rate_limit_reset(hostname, gh)
+            } else {
+                None
+            };
+            let (state, detail) = match reset {
+                Some(reset) => (
+                    GithubState::RateLimited,
+                    rate_limited_detail(hostname, reset),
+                ),
+                None => (GithubState::NeedsOnboarding, detail),
+            };
             return GithubStatus {
                 hostname: hostname.to_owned(),
-                state: GithubState::NeedsOnboarding,
+                state,
                 failed_phase: "gh auth status",
                 account: None,
                 git_protocol: None,
                 git_remote: None,
                 git_ready: None,
-                detail: Scrubbed::new(stderr_or_stdout(&output)),
+                detail: Scrubbed::new(detail),
             };
         }
     } else if let Err(error) = status {
@@ -192,10 +209,16 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
             }
         }
         Ok(output) => {
-            let detail = stderr_or_stdout(&output);
+            let mut detail = stderr_or_stdout(&output);
+            let state = classify_api_failure(&detail);
+            if state == GithubState::RateLimited {
+                if let Some(reset) = exhausted_rate_limit_reset(hostname, gh) {
+                    detail = format!("{detail}; {}", rate_limited_detail(hostname, reset));
+                }
+            }
             GithubStatus {
                 hostname: hostname.to_owned(),
-                state: classify_api_failure(&detail),
+                state,
                 failed_phase: "gh api",
                 account: None,
                 git_protocol: git_protocol(gh),
@@ -298,11 +321,18 @@ fn github_refusal_for(
     status: &GithubStatus,
     text_template: Option<&str>,
 ) -> String {
-    let mut repair = format!("tightbeam onboard github --hostname {hostname}");
-    if let Some(remote) = remote {
-        repair.push_str(" --remote ");
-        repair.push_str(Scrubbed::new(remote).as_str());
-    }
+    let repair = if status.state == GithubState::RateLimited {
+        "nothing; wait for the GitHub API rate limit to reset, then retry. \
+         Signing in again will not help"
+            .to_owned()
+    } else {
+        let mut repair = format!("tightbeam onboard github --hostname {hostname}");
+        if let Some(remote) = remote {
+            repair.push_str(" --remote ");
+            repair.push_str(Scrubbed::new(remote).as_str());
+        }
+        repair
+    };
 
     let values = [
         ("host", host),
@@ -368,12 +398,66 @@ fn projected_host_label() -> String {
 // authentication, and unauthorized.
 fn classify_api_failure(detail: &str) -> GithubState {
     let down = detail.to_ascii_lowercase();
-    if down.contains("scope") || down.contains("forbidden") || down.contains("403") {
+    if down.contains("rate limit") {
+        GithubState::RateLimited
+    } else if down.contains("scope") || down.contains("forbidden") || down.contains("403") {
         GithubState::InsufficientScope
     } else if down.contains("auth") || down.contains("not logged") || down.contains("401") {
         GithubState::NeedsOnboarding
     } else {
         GithubState::Unknown
+    }
+}
+
+/// The reset time (Unix seconds) of the hostname's core API rate limit when
+/// it is exhausted. GitHub's rate_limit endpoint does not count against the
+/// limit and answers while it is exhausted; a bad token gets 401 there.
+/// Anything other than an exhausted limit means "not rate limited", and an
+/// unexpected failure prints its cause.
+fn exhausted_rate_limit_reset(hostname: &str, gh: &impl Gh) -> Option<i64> {
+    let output = match gh.output(&[
+        "api",
+        "--hostname",
+        hostname,
+        "rate_limit",
+        "--jq",
+        r#".resources.core | "\(.remaining) \(.reset)""#,
+    ]) {
+        Ok(output) => output,
+        Err(cause) => {
+            eprintln!("GitHub rate-limit probe failed: {}", cause.safe_summary());
+            return None;
+        }
+    };
+    // A nonzero exit is the expected answer for a bad token (401).
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let fields = text.split_whitespace().collect::<Vec<_>>();
+    let [remaining, reset] = fields[..] else {
+        eprintln!("GitHub rate-limit probe returned an unexpected answer");
+        return None;
+    };
+    if remaining != "0" {
+        return None;
+    }
+    match reset.parse::<i64>() {
+        Ok(reset) => Some(reset),
+        Err(cause) => {
+            eprintln!("GitHub rate-limit probe returned an unreadable reset time: {cause}");
+            None
+        }
+    }
+}
+
+fn rate_limited_detail(hostname: &str, reset: i64) -> String {
+    match chrono::DateTime::from_timestamp(reset, 0) {
+        Some(at) => format!(
+            "GitHub API rate limit exceeded for {hostname}; resets at {}",
+            at.format("%Y-%m-%dT%H:%M:%SZ")
+        ),
+        None => format!("GitHub API rate limit exceeded for {hostname}"),
     }
 }
 

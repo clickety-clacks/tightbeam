@@ -328,6 +328,9 @@ defmodule Tightbeam.HarklightLifecycle do
           acknowledgment
         ]
       )
+
+      # The conversation may now have nothing open.
+      Txn.handoff(txn, HarklightWakes, {:conversation_ended, record.handle})
     end
 
     end_follows_in_txn(

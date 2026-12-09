@@ -336,6 +336,7 @@ defmodule Tightbeam.Gateway do
           identity_staleness_check: fn -> emit_identity_staleness_alarm(db) end,
           identity_staleness_interval_ms: @identity_staleness_interval_ms,
           name: Tightbeam.WakeScheduler},
+         {Tightbeam.FileHandleWatch, db: db},
          {Tightbeam.HarklightReceipts, db: db},
          {Tightbeam.HarklightBounces, db: db, runner: Map.get(config, :harklight_bounce_runner)},
          {Tightbeam.HarklightWakes,
@@ -1131,8 +1132,9 @@ defmodule Tightbeam.Gateway do
                 {fact, filed?} ->
                   fact =
                     if is_map(fact) and is_integer(fact[:fact_id]) do
-                      Map.put(
-                        fact,
+                      fact
+                      |> Map.put(:message, ConditionFacts.recorded_message(fact))
+                      |> Map.put(
                         :condition_wake_hint,
                         ConditionFacts.wake_hint(fact.kind, fact.scope)
                       )
@@ -1279,6 +1281,9 @@ defmodule Tightbeam.Gateway do
         HarklightSend.change_request(db, call, "retract",
           runner: Map.get(config, :harklight_send_runner)
         )
+      end,
+      {"harklight-show", []} => fn call ->
+        HarklightSend.show(db, call, runner: Map.get(config, :harklight_send_runner))
       end,
       {"harklight-settle", []} => fn call ->
         HarklightSend.settle(db, call, runner: Map.get(config, :harklight_send_runner))

@@ -665,7 +665,15 @@ defmodule Tightbeam.Acp.Adapter do
     # A binary that cannot execute still opens the port (the spawn is `sh -c`),
     # so the failure surfaces HERE as {:error, :closed} — no exception to
     # translate. Naming it explicitly is what carries the spawn error out.
-    case Conn.initialize(conn, timeout: :infinity) do
+    with {:ok, %{"protocolVersion" => 1} = initialize} <-
+           Conn.initialize(conn,
+             timeout: :infinity,
+             subagents: Map.get(preset, :declare_subagents, true)
+           ),
+         :ok <- test_provider_sign_in(adapter_harness(harness), conn) do
+      {:ok, initialize}
+    end
+    |> case do
       {:ok, %{"protocolVersion" => 1} = initialize} ->
         state =
           if preserve_native_policy do
@@ -691,6 +699,14 @@ defmodule Tightbeam.Acp.Adapter do
            Keyword.get(opts, :harness_process_satellite_host)
          ), state}
     end
+  end
+
+  # TIGHTBEAM_TEST_PROVIDER_BASE_URLS: a harness that signs in differently under
+  # the test setting exports test_provider_sign_in/2.
+  defp test_provider_sign_in(module, conn) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :test_provider_sign_in, 2),
+      do: module.test_provider_sign_in(conn, timeout: :infinity),
+      else: :ok
   end
 
   defp advertised_reopen_method(capabilities) do
@@ -1403,7 +1419,8 @@ defmodule Tightbeam.Acp.Adapter do
                 # they were), and nothing when the answer names no model.
                 case model_ref_from_config(result, state.preset.effort_config) do
                   {:ok, reported} ->
-                    {:reply, {:ok, :unknown}, remember_model(state, sid, reported)}
+                    {:reply, {:ok, :unknown},
+                     remember_model(state, sid, public_model(state, sid, result, reported))}
 
                   :error ->
                     {:reply, {:ok, :unknown}, state}
@@ -2142,22 +2159,64 @@ defmodule Tightbeam.Acp.Adapter do
 
   # A label that only repeats the raw model id says nothing a reader lacks.
   defp readable_label(state, sid, %Model{family: family} = model) do
-    case model_label(state, sid) do
-      label when label in [family, nil] -> nil
-      label -> if label == Model.to_ref(model), do: nil, else: label
+    case model_option(state, sid) do
+      %{"name" => label, "value" => value} when label in [family, value] -> nil
+      %{"name" => label} -> if label == Model.to_ref(model), do: nil, else: label
+      nil -> nil
     end
   end
 
   defp model_label(state, sid) do
+    case model_option(state, sid) do
+      %{"name" => name} -> name
+      nil -> nil
+    end
+  end
+
+  # The offered option for the session's model. A model a harness reported by
+  # a wire value is held by its public identity, so match either one.
+  defp model_option(state, sid) do
     with %Model{} = model <- Map.get(state.models, sid),
          options when is_list(options) <- Map.get(state.config_options, sid),
          %{} = config <- model_config_option(%{"configOptions" => options}),
-         %{"name" => name} <- selected_model_option(config, Model.to_ref(model)),
-         true <- is_binary(name) do
-      name
+         %{"name" => name} = option when is_binary(name) <-
+           selected_model_option(config, Model.to_ref(model)) ||
+             public_model_option(state.preset, config, model) do
+      option
     else
       _ -> nil
     end
+  end
+
+  defp public_model_option(preset, config, %Model{} = model) do
+    current = config["currentValue"]
+
+    config
+    |> Map.get("options", [])
+    |> Enum.flat_map(fn
+      %{"options" => nested} when is_list(nested) -> nested
+      option -> [option]
+    end)
+    |> Enum.filter(fn
+      %{"value" => value} = option when is_binary(value) ->
+        case public_option_model(preset, option) do
+          %Model{family: family, context: context} ->
+            family == model.family and context == model.context
+
+          nil ->
+            false
+        end
+
+      _ ->
+        false
+    end)
+    # Several options can name one model (`default` and `sonnet`). Prefer the
+    # one whose wire value names it, then the harness's current value.
+    |> Enum.sort_by(
+      &{not String.contains?(model.family, Model.parse_ref(&1["value"]).family),
+       &1["value"] != current}
+    )
+    |> List.first()
   end
 
   # ACP's public `messageId` is the boundary authority when present. If it is
@@ -2443,9 +2502,9 @@ defmodule Tightbeam.Acp.Adapter do
   defp establish_new_session_model(state, sid, %Model{} = model, _result, request_timeout),
     do: apply_model_to_session(state, sid, model, request_timeout)
 
-  defp establish_new_session_model(state, _sid, _unknown, result, _request_timeout) do
+  defp establish_new_session_model(state, sid, _unknown, result, _request_timeout) do
     case model_ref_from_config(result, state.preset.effort_config) do
-      {:ok, reported_model} -> {:ok, reported_model, result}
+      {:ok, reported_model} -> {:ok, public_model(state, sid, result, reported_model), result}
       :error -> {:ok, :unknown, result}
     end
   end
@@ -2686,6 +2745,8 @@ defmodule Tightbeam.Acp.Adapter do
                   reported =
                     case model_ref_from_config(base_result, effort_config) do
                       {:ok, actual} ->
+                        actual = public_model(state, sid, base_result, actual)
+
                         %{
                           family: actual.family,
                           context: actual.context,
@@ -2717,7 +2778,7 @@ defmodule Tightbeam.Acp.Adapter do
 
       case model_ref_from_config(reported_result, effort_config) do
         {:ok, applied_model} ->
-          {:ok, cursor_public_model(state, sid, reported_result, applied_model), reported_result}
+          {:ok, public_model(state, sid, reported_result, applied_model), reported_result}
 
         :error ->
           {:ok, :unknown, reported_result}
@@ -2781,21 +2842,20 @@ defmodule Tightbeam.Acp.Adapter do
     Enum.uniq([canonical | aliases ++ named])
   end
 
-  defp cursor_public_model(state, sid, result, %Model{} = reported) do
-    if state.preset[:model_wire_by_name] do
-      config =
-        model_config_option(result) ||
-          model_config_option(%{"configOptions" => Map.get(state.config_options, sid, [])})
+  # A harness may report its current model as a wire value (Claude's `haiku`,
+  # Cursor's decorated enum). Name it by the same public identity the catalog
+  # gives that option, so the running model matches its catalog row.
+  defp public_model(state, sid, result, %Model{} = reported) do
+    config =
+      model_config_option(result) ||
+        model_config_option(%{"configOptions" => Map.get(state.config_options, sid, [])})
 
-      with %{} <- config,
-           %{} = option <- selected_model_option(config, Model.to_ref(reported)),
-           %Model{} = public <- public_option_model(state.preset, option) do
-        %{public | effort: reported.effort}
-      else
-        _ -> reported
-      end
+    with %{} <- config,
+         %{} = option <- selected_model_option(config, Model.to_ref(reported)),
+         %Model{} = public <- public_option_model(state.preset, option) do
+      %{public | effort: reported.effort}
     else
-      reported
+      _ -> reported
     end
   end
 
@@ -3136,9 +3196,14 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp remember_reported_config_model(state, sid, options) do
     if Enum.any?(options, &(option_id(&1) == "model")) do
-      case model_ref_from_config(%{"configOptions" => options}, state.preset.effort_config) do
-        {:ok, model} -> remember_notification_model(state, sid, model)
-        :error -> remember_model(state, sid, :unknown)
+      result = %{"configOptions" => options}
+
+      case model_ref_from_config(result, state.preset.effort_config) do
+        {:ok, model} ->
+          remember_notification_model(state, sid, public_model(state, sid, result, model))
+
+        :error ->
+          remember_model(state, sid, :unknown)
       end
     else
       state

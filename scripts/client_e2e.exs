@@ -24,6 +24,10 @@
 #   5. SIGTERM, await exit, remove the directory — and if the process outlives
 #      the window, KEEP the directory and say so out loud.
 #
+# TIGHTBEAM_CLIENT_E2E_PACKAGE=<extracted package dir> tests that package
+# instead of building one from this checkout (scripts/e2e.sh uses the same
+# journeys against downloaded, hash-verified packages).
+#
 # PROVENANCE: dirty source and unverified package identity warn and continue.
 # The scorecard and run log retain the warning and mark the evidence unverified.
 #
@@ -50,8 +54,16 @@ defmodule ClientE2ERunner do
 
     stamp = Provenance.stamp(repo_root)
     provenance = Provenance.to_header(stamp)
-    IO.puts("building client-e2e package from candidate #{provenance}")
-    package = RunPackage.build!(repo_root, stamp)
+    package =
+      case System.get_env("TIGHTBEAM_CLIENT_E2E_PACKAGE") do
+        nil ->
+          IO.puts("building client-e2e package from candidate #{provenance}")
+          RunPackage.build!(repo_root, stamp)
+
+        dir ->
+          IO.puts("using external client-e2e package #{dir}")
+          RunPackage.external!(dir, repo_root)
+      end
 
     legs =
       legs()
@@ -63,7 +75,7 @@ defmodule ClientE2ERunner do
     scorecard = %Scorecard{
       legs: legs,
       date: Date.utc_today() |> Date.to_iso8601(),
-      gateway_sha: provenance,
+      gateway_sha: Map.get(package, :provenance, provenance),
       client_build: "sim-client (driver); packaged CLI SHA-256 #{package.cli_sha256}",
       warnings: package.warnings
     }

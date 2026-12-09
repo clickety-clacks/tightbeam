@@ -1,0 +1,206 @@
+# End-to-end harness
+
+`scripts/e2e.sh` installs one Tightbeam package build into throwaway
+sandboxes on a test host and drives it the way users and agents do: the
+packaged gateway and CLI, the WebSocket and HTTP wire a client uses, and the
+real `claude` and `codex` CLIs with the real ACP adapters the gateway installs.
+No test fakes the thing it checks. A test may stand in for an outside party
+only for a property wholly on Tightbeam's side, and is then tagged
+`stands_in: <what>`.
+
+## When it runs
+
+- **Before a release:** the full suite runs on the release candidate's exact
+  bytes, before the candidate goes to the user for install approval (see
+  [RELEASE_TRAIN.md](RELEASE_TRAIN.md)). A candidate that fails does not go
+  forward.
+- **Major change:** its delivery owner labels the pull request `e2e:major`,
+  dispatches `e2e.yml` with `select=major`, `package=build:<head sha>` and
+  `change=<base>..<head>`, and reads the result before merging. This is a
+  convention for people and agents, not an enforced check; the label triggers
+  nothing.
+- **Before turning on a major item's flag:** `select=flag:<name>`. The flag
+  owner does not turn the flag on after a failed run.
+- **Anything else:** optionally, `select=targeted` for the areas a change
+  touches.
+
+It never blocks pull request merges, commits or test deploys.
+
+## Model sources
+
+Each harness leg gets its model replies from one of two sources:
+
+- **scripted** (the default for every area): the real harness CLIs and ACP
+  adapters run, but each sandbox gateway runs in a loopback-only network
+  sandbox with a local scripted model server, from a template base with the
+  adapters installed and placeholder credentials and catalog seeded. No test
+  credential is needed. Outside connection attempts are blocked and
+  reported in the result; they never fail a test. The scripted component lives in `e2e/sandbox/` and
+  `e2e/fake_model/`; until it is present, and on macOS for now, scripted
+  legs are reported **not run**.
+- **real**: the harness uses its test credential against the provider. Only
+  `full` runs real legs: one real signed-in turn per harness, with the
+  provider's real catalog and credential check. The turn's traffic passes
+  through a recorder, and the result reports drift between the real and
+  scripted replies under `drift`; drift never fails the run.
+
+## Running it
+
+From GitHub (normal use), on the self-hosted `tb-e2e` runners:
+
+```sh
+gh workflow run e2e.yml -f package=candidate:<run-id> -f select=full
+gh workflow run e2e.yml -f package=build:<sha> -f select=major -f change=<base>..<sha> -f platforms=linux
+```
+
+Outside `full`, a platform job whose run did not pass without anything
+failing (exit 3, for example scripted legs on macOS before they can run there)
+ends with a warning instead of a red job. A `full` run that did not pass is
+always a red job. The status in `e2e-result.json` is the verdict either way.
+
+Directly on a test host, for debugging (never on a production host):
+
+```sh
+sh scripts/e2e.sh --package candidate:<run-id> --select full --out /tmp/e2e-out
+```
+
+Options:
+
+- `--package` — `candidate:<release-candidate.yml run id>` (the stage
+  artifact, checked against its `SHA256SUMS`), `tag:<vX.Y.Z+N>` (the release
+  assets, checked against the release's `SHA256SUMS`), `file:<path.tgz>` (a
+  local tarball, checked against a `SHA256SUMS` beside it when there is one),
+  or `build:<git sha>` (assembled from that commit in a scratch clone). Only
+  `candidate:` and `tag:` packages are release evidence; the result says so
+  for the others.
+- `--select` — `full`, `major`, `flag:<name>` or `targeted`.
+- `--change BASE..HEAD` — the change whose paths select areas.
+- `--area a,b` — areas to add.
+- `--jobs N` — tests run at once (default: a quarter of the host's cores).
+- `--out DIR` — where results go.
+
+## Areas and selection
+
+Each test belongs to an area. `e2e/areas.toml` maps repository paths to areas;
+a change selects the areas its paths match, using the base commit's copy of
+the map.
+
+- **core**: boot and pair, one turn, a packaged stop and start, one wake; in `full`, also one real signed-in turn per harness.
+  Part of `major` and `full`.
+- **converse, streams, cancel, queueing, concurrency, slash-commands,
+  restart-recovery, wakes**: the client journeys J1–J8 of
+  [SMOKE.md](SMOKE.md).
+- **harklight**: reserved for the Harklight compatibility suite; no tests
+  yet. A selected area without tests is listed as such, never as passed.
+
+`full` runs every area on every harness, plus the real legs. `major`
+runs the changed areas plus core. `flag:<name>` runs the areas listed in the
+**E2e areas** column of [feature-flags.md](feature-flags.md), with that flag on
+in every sandbox gateway (`true`, or `1` for a flag whose parser takes `1`); a
+listed area that has no tests yet is reported, and the rest run. A setting
+that is not an on/off switch (a mode, a cap, a raw value) has no single "on"
+value, so `flag:` refuses it. `targeted` runs
+only the changed and named areas.
+
+### Pi and Cursor
+
+Pi and Cursor are not tested by this harness; their currently shipped
+versions are already cleared. Their adapter code, version pins, patches and
+launchers map to `manual:pi` and `manual:cursor` (the shared harness registry
+counts only when the Pi or Cursor entry itself changes). When the change range
+modifies one of those (for `full`, the changes since the previous published
+release, skipping pre-release tags such as a failed candidate's), the summary opens with **Needs a real signed-in Pi/Cursor test**,
+naming the harness, files and package sha256, and `e2e-result.json` carries
+the same under `manual_checks`. Nothing else raises it: not a full run on its
+own, and not an unchanged version. It never affects pass or fail. Whoever
+records the result passes it to the release owner, so someone with a
+signed-in Pi or Cursor can test that package.
+
+## Sandboxes
+
+Every test gets its own directory with a scratch `HOME`, `TMPDIR` and
+`TIGHTBEAM_BASE_DIR`, and a reserved loopback port. Inherited `TIGHTBEAM_*`
+and `RELEASE_*` variables are removed before anything starts. The gateway is
+started from the extracted package with `bin/tightbeam-gateway` and stopped
+with the packaged `tightbeam-gateway stop` against the sandbox base. The
+gateway installs its ACP adapters with npm at boot, as it does for a user.
+A failed test's logs and a copy of its `state.db` are kept under
+`OUT/evidence/`; credential homes are never copied out. Whenever the harness
+ends, including when it is interrupted (a cancelled workflow, a timeout) or
+dies on its own, `scripts/e2e.sh` stops any sandbox gateway still running with
+its packaged stop, ends anything still running from the run's scratch
+directory, and removes it.
+
+## Test hosts
+
+A `tb-e2e` host needs, on the runner user's PATH: the Erlang and Elixir
+versions in `.tool-versions`, Rust per `rust-toolchain.toml`, node and npm,
+python3, git, `gh`, `sqlite3`, `shasum` (used when assembling a `build:`
+package), and current `claude` and `codex` CLIs.
+`$HOME/.config/tightbeam-test/env.sh` is sourced when present.
+
+Test credentials live in an owner-only directory named by `TB_E2E_KEYS`:
+
+```text
+$TB_E2E_KEYS/claude/.credentials.json   Claude Code credential
+$TB_E2E_KEYS/claude/kind                subscription or api_key
+$TB_E2E_KEYS/codex/auth.json            Codex credential
+$TB_E2E_KEYS/codex/kind                 subscription or api_key
+```
+
+These are used only by real legs, and only read. Use test accounts only.
+Before a run with real legs, each harness makes one minimal request through
+its own CLI, from a scratch home with a scratch copy of the credential. A real
+leg whose credential is missing, rejected or out of quota is reported **not
+run** with the CLI's own message, prominently, and does not stop the run from
+passing.
+
+Environment settings:
+
+- `TB_E2E_MODEL_<HARNESS>` and `TB_E2E_EFFORT_<HARNESS>` (for example
+  `TB_E2E_MODEL_CLAUDE`) choose each harness's model and effort. The defaults
+  are the cheapest models that can run a turn.
+- `TB_E2E_HARNESSES=claude` limits a run to the listed harnesses. In `full`,
+  an excluded harness's legs are not run, so the run is `incomplete`.
+- `TB_E2E_SCRATCH` is where sandboxes go; otherwise the runner's temp
+  directory.
+
+## Moving unit tests to e2e tests
+
+The operator's direction is to move most unit tests to functional e2e tests,
+area by area. Each step adds e2e tests for an area, shows each one fails when
+the behavior it covers is broken, and deletes only the unit tests those e2e
+tests demonstrably cover, with a map from each deleted test to the e2e test
+that covers it. Unit tests remain for properties wholly on Tightbeam's side
+that are hard to stage end to end (races, ordering, crash and durability),
+for pure functions with large input spaces, and for release-fixture
+migrations.
+
+## Results
+
+`OUT/e2e-result.json` records the package sha256 and source, the selection,
+the host OS and architecture, harness CLI versions and models, each test's
+area, harness, model source, result (`pass`, `fail` or `not_run`), duration and evidence
+path, and the Pi/Cursor banner. `OUT/summary.md` is the same for people; the
+workflow also shows it on the run page and uploads `OUT` as an artifact.
+
+The run's status is one of:
+
+- `passed`: something ran and nothing failed; in `full`, every leg ran except
+  real legs without a working test credential;
+- `failed`: a test failed, or the scripted model source failed to prepare
+  (in any selection);
+- `incomplete`: a `full` run in which nothing failed, but a leg did not run
+  for another reason (for example, scripted legs that cannot run on this
+  host). Not a pass;
+- `nothing_run`: no test ran. Not a pass.
+
+Each leg that did not run is listed at the top of the summary with its reason.
+`scripts/e2e.sh` exits 0 for `passed`, 1 for `failed`, 3 for `incomplete` or
+`nothing_run`, and 2 when it refuses its arguments or the package.
+
+For a release candidate, the dispatcher records the Tightbeam fact
+`tightbeam-e2e-full-passed` or `tightbeam-e2e-full-failed`, scoped to the
+candidate's Linux tgz sha256 (`package.candidate_linux_sha256`), with the run
+ID, commit and summary link. The harness itself records nothing outside
+`OUT`.

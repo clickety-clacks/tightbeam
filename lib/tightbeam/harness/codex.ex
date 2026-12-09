@@ -666,7 +666,7 @@ defmodule Tightbeam.Harness.Codex do
     const fs = require("node:fs");
     const auth = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
     #{subscription_expiry_check(check_expiry?)}
-    fetch("https://chatgpt.com/backend-api/wham/accounts/check", {
+    fetch(#{JSON.encode!(Tightbeam.ProviderEndpoints.url("https://chatgpt.com/backend-api/wham/accounts/check"))}, {
       headers: {
         "Authorization": `Bearer ${auth.tokens.access_token}`,
         "ChatGPT-Account-ID": auth.tokens.account_id,
@@ -680,7 +680,7 @@ defmodule Tightbeam.Harness.Codex do
     """
     const fs = require("node:fs");
     const auth = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-    fetch("#{@api_models_url}", {
+    fetch(#{JSON.encode!(Tightbeam.ProviderEndpoints.url(@api_models_url))}, {
       headers: {
         "Authorization": `Bearer ${auth.OPENAI_API_KEY}`,
         "User-Agent": "codex_cli_rs/0.145.0"
@@ -1075,7 +1075,7 @@ defmodule Tightbeam.Harness.Codex do
 
     curl =
       Support.catalog_curl(
-        "#{@models_url}?client_version=${raw##* }",
+        "#{Tightbeam.ProviderEndpoints.url(@models_url)}?client_version=${raw##* }",
         [~s|authorization: Bearer $token|],
         " ${raw##* }"
       )
@@ -1126,7 +1126,10 @@ defmodule Tightbeam.Harness.Codex do
         ~s|const k=d?d.OPENAI_API_KEY:undefined;| <>
         ~s|if(!(typeof k==="string"&&k.length)){process.exit(67)}process.stdout.write(k)|
 
-    curl = Support.catalog_curl(@api_models_url, [~s|authorization: Bearer $token|])
+    curl =
+      Support.catalog_curl(Tightbeam.ProviderEndpoints.url(@api_models_url), [
+        ~s|authorization: Bearer $token|
+      ])
 
     """
     exec 2>&1

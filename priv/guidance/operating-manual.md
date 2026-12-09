@@ -36,11 +36,13 @@ One observer can serve many watchers:
 ```sh
 tightbeam fact-producer-claim --producer observer --kind build.ready --live-for 1h
 tightbeam wake --session "$WATCHER" --when-fact build.ready --when-scope "$SCOPE" --fallback-after 3h --wait-reason "Waiting for the build result" --prompt "Read the build result"
-tightbeam condition --kind build.ready --scope "$SCOPE"
+tightbeam condition --kind build.ready --scope "$SCOPE"   # records the fact
+tightbeam fact-get --kind build.ready --scope "$SCOPE"    # reads; records nothing
 ```
 
 A claim advertises coverage; it does not start an observer. Each watcher can
 register the wake; the observer files the fact when it observes the result.
+`condition` records: never run it to check for a fact. Use `fact-get` to check.
 A fallback asks for readback, not an assumed success.
 
 For parallel work, dispatch independent parts:
@@ -134,6 +136,17 @@ Revise keeps the item and its subscription. A committed retract ends future
 wakes for that item. A new send with `--supersedes "$HARKLIGHT_ITEM"` replaces
 it only as confirmed by the returned effect for each target. An entry captured
 before the change can still be delivered.
+
+To put a message you sent in front of the person, open it on their Harklight
+app, or add `--chat` to open its chat:
+
+```sh
+tightbeam harklight-show --message "$HARKLIGHT_ITEM" --chat
+```
+
+The result names the device. `sent` means it went to the app's open
+connection and `held` means it is waiting for the app; neither confirms that
+the person saw it.
 
 Use a Progress message to report ongoing work. Add `--reply` when you want
 Chat and Harklight supports the session's reply route. Omit it when you

@@ -838,3 +838,63 @@ jobs:
         run: |
           source packaging/smoke/verify-setup-entrypoints.sh
           verify_staged_setup_entrypoints "$PWD/candidate-stage" linux-x86_64
+
+  # Harklight compatibility: the candidate's own Linux package against Harklight Agent
+  # {current, previous} and Harklight Server current. Flag only, by the release owner's ruling: a
+  # failing cell shows red, but nothing else in this workflow needs these jobs and report_only keeps
+  # the run's conclusion, so the candidate is still built, uploaded and soaked. Publishing reads
+  # the passing cells from this run for the release's compatibility line.
+  harklight-compat-window:
+    needs: [metadata, proof-linux]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    outputs:
+      agents: ${{ steps.window.outputs.agents }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: compat/harklight
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - id: window
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          agents=$(node compat/harklight/window.mjs harklight-agent)
+          echo "agents=$agents" >> "$GITHUB_OUTPUT"
+
+  harklight-compat:
+    needs: [metadata, harklight-compat-window]
+    # A failed window (for example a GitHub API error) leaves agents empty: the cells are skipped rather
+    # than failing on an empty matrix, so the candidate run's conclusion does not depend on the window.
+    if: ${{ !cancelled() && needs.harklight-compat-window.result == 'success' && needs.harklight-compat-window.outputs.agents != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        agent: ${{ fromJSON(needs.harklight-compat-window.outputs.agents) }}
+    uses: ./.github/workflows/harklight-compat.yml
+    with:
+      harness_ref: ${{ github.workflow_sha }}
+      label: candidate-agent-${{ matrix.agent.version }}-server-current
+      tightbeam_artifact: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
+      agent_release: ${{ matrix.agent.tag }}
+      server_release: latest
+      report_only: true
+
+  # The Agent the candidate ships in libexec/harklight-agent, against the current Server. Flag only too.
+  harklight-compat-bundled:
+    needs: [metadata, proof-linux]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' }}
+    uses: ./.github/workflows/harklight-compat.yml
+    with:
+      harness_ref: ${{ github.workflow_sha }}
+      label: candidate-agent-bundled-server-current
+      tightbeam_artifact: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
+      agent_release: bundled
+      server_release: latest
+      report_only: true
