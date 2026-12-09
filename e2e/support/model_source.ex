@@ -22,6 +22,9 @@ defmodule Tightbeam.E2E.ModelSource do
   - `start(run, opts) :: {:ok, handle, %{env: [{k, v}], wrap: [argv], logs: [path]}} | {:error, reason}`
     — per scripted sandbox, before the gateway boots;
   - `stop(handle)`;
+  - `script!(handle, script)` — replaces the sandbox's reply script (a map in
+    the format of `e2e/fake_model/fake_model.py`); the journeys set their own
+    replies with it;
   - optionally `real_leg_env(run, %{dir, harness, test}) :: {:ok, [{k, v}]}` and
     `drift(run) :: map` for real legs.
 
@@ -50,6 +53,10 @@ defmodule Tightbeam.E2E.ModelSource do
   @doc "Stops one sandbox's scripted source."
   def stop(nil), do: :ok
   def stop(handle), do: @component.stop(handle)
+
+  @doc "Replaces a scripted sandbox's reply script. A real leg has no script."
+  def script!(nil, _script), do: :ok
+  def script!(handle, script), do: @component.script!(handle, script)
 
   @doc "Extra environment for a real leg (the recording proxy), when provided."
   def real_leg_env(nil, _opts), do: []

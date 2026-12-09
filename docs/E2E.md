@@ -149,7 +149,9 @@ started from the extracted package with `bin/tightbeam-gateway` and stopped
 with the packaged `tightbeam-gateway stop` against the sandbox base. The
 gateway installs its ACP adapters with npm at boot, as it does for a user.
 A failed test's logs and a copy of its `state.db` are kept under
-`OUT/evidence/`; credential homes are never copied out. Whenever the harness
+`OUT/evidence/`; credential homes are never copied out. The `e2e.yml`
+artifact carries that directory as `evidence.tar.gz`, because some kept file
+names contain characters an artifact upload refuses. Whenever the harness
 ends, including when it is interrupted (a cancelled workflow, a timeout) or
 dies on its own, `scripts/e2e.sh` stops any sandbox gateway still running with
 its packaged stop, ends anything still running from the run's scratch
