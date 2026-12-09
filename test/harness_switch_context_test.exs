@@ -605,7 +605,14 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     call = fn _, _, _ -> flunk("resolving a compactor must not invoke it") end
     plan = runtime_plan(db, empty, settings, fn _, :anthropic -> :onboarded end, call)
     assert {:ok, %{context_tokens: 1_000_000}} = plan.resolve.(claude)
-    assert {:error, :catalog_route_unavailable} = plan.resolve.(%{claude | effort: "invalid"})
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, :catalog_route_unavailable} =
+                 plan.resolve.(%{claude | effort: "invalid"})
+      end)
+
+    assert log =~ ~r/compactor route resolution failed \(error unroutable [a-z_]+\)/
 
     assert {:error, :catalog_route_unavailable} =
              plan.resolve.(%{claude | model: "arbitrary-unlisted-model"})

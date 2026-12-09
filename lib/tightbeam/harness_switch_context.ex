@@ -1788,6 +1788,10 @@ defmodule Tightbeam.HarnessSwitchContext do
   defp failure_summary(kind, {tag, _detail}) when is_atom(tag) and not is_nil(tag),
     do: "#{kind} #{tag}"
 
+  # A route refusal names its cause atom only, never its selection or offers.
+  defp failure_summary(kind, %Tightbeam.Unroutable{cause: cause}) when is_atom(cause),
+    do: "#{kind} unroutable #{cause}"
+
   defp failure_summary(kind, reason), do: ErrorDiagnostic.log_summary(kind, reason)
 
   defp attach_gateway_call(compactor, config) do
