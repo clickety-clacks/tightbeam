@@ -41,25 +41,25 @@ shell scrollback.
 
 ### The pinned Cursor bundle is an obtainable operand
 
-Cursor support is pinned to one `cursor-agent` version, `2026.08.11-e8db854`,
+Cursor support is pinned to one `cursor-agent` version, `2026.12.04-3564be9`,
 verified by SHA-256 at every launch (`Tightbeam.Harness.Cursor`). The
 `cursor-agent` launcher script is byte-identical on all four published
-platform archives (`eed61c52…`); `index.js` is platform-specific, so its pin
+platform archives (`db784642…`); `index.js` is platform-specific, so its pin
 is a per-platform table (all four verified against the real archives,
-2026-08-30):
+2026-12-08):
 
 | platform | `index.js` SHA-256 |
 | --- | --- |
-| darwin/arm64 | `6aceb24b7c7ecddb1993946ebb18a7dd4d025842e6efda955eb0c13255b1e5f0` |
-| darwin/x64 | `2def6db128c49b95f33b8b6f9624a15e65616f074ae505c06ffccf35fe0feb7b` |
-| linux/x64 | `f6fd4e6bf3d6ecbf66cc2dcabcf708b8a7c37b400d10c82a58658b5e331c36d0` |
-| linux/arm64 | `468106299df5dcebf227e0d478172a7241a202d25c4b2b7060b6723ee19cabac` |
+| darwin/arm64 | `3a45124a2ba61825089f0c1470dd04a908c2bb2221949f7834451a799aacbc4f` |
+| darwin/x64 | `e1b07f66f1c3eb06d14511cede2a5dc9e5cc19701d18d2d174e9a9235928715f` |
+| linux/x64 | `df944b3078198d36480813907e6e5b1fb83ec10e83f1cff6f11891b6844ccccc` |
+| linux/arm64 | `d3e62748242ce02fcb8a05fad915407c61e6bf505ba0f30381fd337061ba73b5` |
 
 Nothing is vendored or patched: each bundle is Cursor's own published archive,
 at the URL shape its installer script downloads from, and every version stays
 published:
 
-    https://downloads.cursor.com/lab/2026.08.11-e8db854/<darwin|linux>/<x64|arm64>/agent-cli-package.tar.gz
+    https://downloads.cursor.com/lab/2026.12.04-3564be9/<darwin|linux>/<x64|arm64>/agent-cli-package.tar.gz
 
 Each archive's `dist-package/` is byte-identical to its platform's pinned
 bundle, and the printed admin block resolves the host's platform so the URL

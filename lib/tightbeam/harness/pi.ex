@@ -22,11 +22,11 @@ defmodule Tightbeam.Harness.Pi do
     )
   end
 
-  @adapter_version "0.0.34"
+  @adapter_version "0.0.35"
   @adapter_package "pi-acp"
   @adapter_bundle "index.js"
 
-  # pi-acp 0.0.34 ends exhausted retries as end_turn: it prints "Retry finished,
+  # pi-acp 0.0.35 ends exhausted retries as end_turn: it prints "Retry finished,
   # resuming." for a failed or exhausted auto-retry, ignores the final
   # assistant error, and maps a rejected RPC prompt to end_turn. These
   # replacements reject the ACP prompt with a typed JSON-RPC error instead.
@@ -807,7 +807,7 @@ defmodule Tightbeam.Harness.Pi do
 
   @impl true
   def conformance_vectors do
-    adapter_source = "stock pi-acp 0.0.34 fixture bytes\n"
+    adapter_source = "stock pi-acp 0.0.35 fixture bytes\n"
 
     valid_model = %{
       "id" => "pi-vector",

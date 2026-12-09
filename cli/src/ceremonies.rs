@@ -1319,12 +1319,16 @@ fn validate_api_key_with_timeout(
     let agent = validation_agent(timeout);
     let response = match onboarding(provider) {
         Some(Onboarding::AnthropicOAuth) => agent
-            .get("https://api.anthropic.com/v1/models?limit=1")
+            .get(&crate::provider_endpoints::url(
+                "https://api.anthropic.com/v1/models?limit=1",
+            )?)
             .set("x-api-key", key)
             .set("anthropic-version", "2023-06-01")
             .call(),
         Some(Onboarding::OpenAiLogin) => agent
-            .get("https://api.openai.com/v1/models")
+            .get(&crate::provider_endpoints::url(
+                "https://api.openai.com/v1/models",
+            )?)
             .set("authorization", &format!("Bearer {key}"))
             .call(),
         // Cursor documents /v0/me with HTTP Basic authentication: the API key
@@ -2369,6 +2373,7 @@ impl Drop for TemporaryFile {
 #[derive(Debug)]
 struct VerifiedDarwinCli {
     executable: TemporaryFile,
+    harklight_agent: Option<TemporaryFile>,
     version: String,
     tag: String,
     commit: String,
@@ -2430,8 +2435,15 @@ fn fetch_verified_darwin_cli(
     }
     let sha256 = sha256_hex(&executable_bytes);
     let executable = TemporaryFile::create("tightbeam-darwin-cli", "", &executable_bytes)?;
+    let harklight_agent = if crate::harklight_agent::BUNDLED {
+        let bytes = archive_member(&archive.path, "tightbeam/libexec/harklight-agent")?;
+        Some(TemporaryFile::create("tightbeam-darwin-agent", "", &bytes)?)
+    } else {
+        None
+    };
     Ok(VerifiedDarwinCli {
         executable,
+        harklight_agent,
         version: identity.version.clone(),
         tag: identity.tag.clone(),
         commit: identity.commit.clone(),
@@ -3190,6 +3202,11 @@ fn ship_current_cli(
         status: None,
         timed_out: false,
     })?;
+    if crate::harklight_agent::BUNDLED {
+        let agent =
+            crate::harklight_agent::local_bundled_agent(&executable).map_err(exec_failure)?;
+        ship_harklight_agent(io, dry_run, ssh_dest, cli_bin, &agent)?;
+    }
     ship_cli_binary(
         io,
         dry_run,
@@ -3201,6 +3218,48 @@ fn ship_current_cli(
         None,
         None,
     )
+}
+
+/// The satellite CLI runs `tightbeam harklight-agent` from `../libexec`.
+fn ship_harklight_agent(
+    io: &mut dyn CeremonyIo,
+    dry_run: bool,
+    ssh_dest: &str,
+    cli_bin: &str,
+    agent: &Path,
+) -> Result<(), ExecFailure> {
+    let libexec = format!("{}/libexec", cli_bin.trim_end_matches("/bin"));
+    let staged = format!("{libexec}/.harklight-agent.update-{}", std::process::id());
+    ssh(
+        io,
+        dry_run,
+        ssh_dest,
+        &format!("mkdir -p {}", remote_path(&libexec)),
+    )?;
+    run_command(
+        io,
+        dry_run,
+        "scp",
+        &[
+            "-o".to_owned(),
+            "BatchMode=yes".to_owned(),
+            "--".to_owned(),
+            agent.display().to_string(),
+            // Literal, not shell-quoted: see the SFTP note in `ship_cli_binary`.
+            format!("{ssh_dest}:{staged}"),
+        ],
+    )?;
+    ssh(
+        io,
+        dry_run,
+        ssh_dest,
+        &format!(
+            "chmod +x {staged} && mv -f {staged} {}",
+            remote_path(&format!("{libexec}/harklight-agent")),
+            staged = remote_path(&staged)
+        ),
+    )?;
+    Ok(())
 }
 
 fn ship_cli_binary(
@@ -3367,6 +3426,10 @@ fn refresh_darwin_cli(
         "[assimilate] CLI selected {} for {} ({}, {})",
         artifact.package_name, DARWIN_AARCH64_TARGET, artifact.tag, artifact.commit
     ));
+
+    if let Some(agent) = &artifact.harklight_agent {
+        ship_harklight_agent(io, dry_run, ssh_dest, cli_bin, &agent.path)?;
+    }
 
     if dry_run {
         return ship_cli_binary(

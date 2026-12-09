@@ -12,17 +12,17 @@ defmodule Tightbeam.Harness.Cursor do
   alias Tightbeam.Harness.{CursorRails, Support}
   alias Tightbeam.Model
 
-  @adapter_version "2026.08.11-e8db854"
+  @adapter_version "2026.12.04-3564be9"
   # The `cursor-agent` launcher script is byte-identical across all four
   # published platform archives; only `index.js` differs per platform. Both
-  # verified against the real archives (ops, 2026-08-30); the CLI's admin
+  # verified against the real archives (ops, 2026-12-08); the CLI's admin
   # block pins the same values (parity test in cursor_registration_test.exs).
-  @launcher_sha256 "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+  @launcher_sha256 "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
   @bundle_sha256_by_platform %{
-    {:darwin, :arm64} => "6aceb24b7c7ecddb1993946ebb18a7dd4d025842e6efda955eb0c13255b1e5f0",
-    {:darwin, :x64} => "2def6db128c49b95f33b8b6f9624a15e65616f074ae505c06ffccf35fe0feb7b",
-    {:linux, :x64} => "f6fd4e6bf3d6ecbf66cc2dcabcf708b8a7c37b400d10c82a58658b5e331c36d0",
-    {:linux, :arm64} => "468106299df5dcebf227e0d478172a7241a202d25c4b2b7060b6723ee19cabac"
+    {:darwin, :arm64} => "3a45124a2ba61825089f0c1470dd04a908c2bb2221949f7834451a799aacbc4f",
+    {:darwin, :x64} => "e1b07f66f1c3eb06d14511cede2a5dc9e5cc19701d18d2d174e9a9235928715f",
+    {:linux, :x64} => "df944b3078198d36480813907e6e5b1fb83ec10e83f1cff6f11891b6844ccccc",
+    {:linux, :arm64} => "d3e62748242ce02fcb8a05fad915407c61e6bf505ba0f30381fd337061ba73b5"
   }
   @credential_file "cli-config.json"
   @api_key_file "api-key"
@@ -328,7 +328,7 @@ defmodule Tightbeam.Harness.Cursor do
 
   @doc false
   def prepare_projection_runtime!(home) do
-    # Cursor 2026.08.11 writes ACP session state beneath CURSOR_CONFIG_DIR.
+    # Cursor 2026.12.04 writes ACP session state beneath CURSOR_CONFIG_DIR.
     # The dedicated execution account reaches this operator-owned projection
     # through tightbeam-workspace. Identity provisioning creates acp-sessions;
     # normal delivery must never touch that execution-writable child because it

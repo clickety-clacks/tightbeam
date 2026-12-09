@@ -791,6 +791,56 @@ defmodule Tightbeam.HarklightSend do
     |> put_message_type(if(command == "progress", do: "progress"))
   end
 
+  # Asks the person's Harklight app to open an item, or its chat, on the
+  # connection the item was sent on. An ID with no send record goes to the
+  # default connection as given. Nothing is saved; Harklight decides the rest.
+  def show(db, call, opts \\ []) do
+    message = call.params[:message_id]
+    op_id = Id.uuid4()
+
+    with :ok <- origin!(db, call),
+         record = HarklightLifecycle.lookup(db, message),
+         {:ok, runner} <- runner(HarklightAccounts.put(opts, record && record.account)),
+         {:ok, item_id} <- show_item_id(db, runner, record, message),
+         args = HarklightAgent.show_args(item_id, call.params[:chat] == true),
+         {:ok, frame} <-
+           invoke(runner, HarklightAgent.operation_args(args, op_id), "committed", op_id,
+             change: true
+           ) do
+      %{
+        command: "show",
+        outcome: "committed",
+        message_id: message,
+        op_id: op_id,
+        result: frame["response"]
+      }
+    else
+      {:internal_error, operation, request_id} ->
+        failure(
+          "show",
+          "internal_error",
+          HarklightFailures.log_error(operation, request_id),
+          "outcome_unknown",
+          %{message_id: message}
+        )
+
+      {:error, code, reason, outcome} ->
+        failure("show", code, reason, outcome, %{message_id: message, op_id: op_id})
+
+      {:error, {:refused, code}} ->
+        failure("show", code, early_reason(code), "refused", %{message_id: message})
+
+      {:error, {:unmapped_item_id, id}} ->
+        unmapped_item("show", id)
+
+      {:error, code} ->
+        failure("show", code, early_reason(code), "failed", %{message_id: message})
+    end
+  end
+
+  defp show_item_id(_db, _runner, nil, message), do: {:ok, message}
+  defp show_item_id(db, runner, record, _message), do: change_item_id(db, runner, record)
+
   defp change_request_locked(db, call, command, opts) do
     message = call.params[:message_id]
 
@@ -1075,15 +1125,27 @@ defmodule Tightbeam.HarklightSend do
          runner,
          %{request: %{"message" => %{"message_id" => legacy_id}}} = record
        ) do
-    with {:ok, message} <-
-           read_change_item(runner, HarklightAgent.message_get_args(record.sender_id, legacy_id)) do
+    with {:ok, found} <-
+           read_change_item(
+             runner,
+             HarklightAgent.message_get_args(record.sender_id, legacy_id),
+             true
+           ),
+         {:ok, message} <- read_sent_item(runner, found) do
       if message["session"] == record.handle and message["sender"] == record.sender_id,
         do: {:ok, message["item_id"]},
         else: {:error, "harklight_result_mismatch"}
     end
   end
 
-  defp read_change_item(runner, args) do
+  # Agent 0.2.7 and later answer a sender-qualified lookup with the account view,
+  # which names the item. Read that item for the sent message and its session.
+  defp read_sent_item(runner, %{"view" => "account", "item_id" => item_id}),
+    do: read_change_item(runner, HarklightAgent.message_get_args(item_id))
+
+  defp read_sent_item(_runner, message), do: {:ok, message}
+
+  defp read_change_item(runner, args, account_view? \\ HarklightItemIds.enabled?()) do
     case runner.(args) do
       {output, 0} ->
         case JSON.decode(output) do
@@ -1093,8 +1155,8 @@ defmodule Tightbeam.HarklightSend do
 
           {:ok, %{"view" => "account", "item" => %{"item_id" => item} = message}}
           when is_binary(item) and item != "" ->
-            if HarklightItemIds.enabled?(),
-              do: {:ok, message},
+            if account_view?,
+              do: {:ok, Map.put(message, "view", "account")},
               else: {:error, "harklight_result_mismatch"}
 
           _ ->
@@ -1260,7 +1322,7 @@ defmodule Tightbeam.HarklightSend do
       failure(
         command,
         "harklight_message_unknown",
-        "Tightbeam has no send record and does not know this message's Harklight session. Use raw harklight-agent.",
+        "Tightbeam has no send record and does not know this message's Harklight session. Use `tightbeam harklight-agent`.",
         "refused",
         %{message_id: message}
       )
@@ -1280,7 +1342,8 @@ defmodule Tightbeam.HarklightSend do
       "The send is unresolved and no subscription is open yet. Run tightbeam harklight-settle --op-id #{id} to recover the original send."
 
   defp early_reason("harklight_cli_missing"),
-    do: "Harklight Agent could not be run, so nothing was sent."
+    do:
+      "Harklight Agent could not be run, so nothing was sent. #{HarklightAgent.missing_message()}"
 
   defp early_reason("harklight_type_required"),
     do:

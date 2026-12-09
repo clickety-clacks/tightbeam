@@ -9,7 +9,7 @@ defmodule Tightbeam.Productions.BubbleSweeper do
 
   use GenServer
 
-  alias Tightbeam.DB
+  alias Tightbeam.{DB, ErrorDiagnostic}
   alias Tightbeam.Productions.Bubble
 
   require Logger
@@ -101,11 +101,13 @@ defmodule Tightbeam.Productions.BubbleSweeper do
       {:error, %DB.Overloaded{}} ->
         retry_later(state, seq)
 
-      {:error, _} ->
+      {:error, reason} ->
         failures = Map.get(state.failures, seq, 0) + 1
 
         if failures >= 5 do
-          Logger.error("bubble recognition skipping turn #{seq} after #{failures} failures")
+          Logger.error(
+            "bubble recognition skipping turn #{seq} after #{failures} failures (#{ErrorDiagnostic.log_summary(:error, reason)})"
+          )
 
           state
           |> clear_retry(seq)
@@ -243,11 +245,14 @@ defmodule Tightbeam.Productions.BubbleSweeper do
           {:error, %DB.Overloaded{}} ->
             {count, delay_row(state, seq, 0)}
 
-          _ ->
+          {:error, reason} ->
             failures = Map.get(state.failures, seq, 0) + 1
 
             if failures >= 5 do
-              Logger.error("bubble recognition skipping turn #{seq} after #{failures} failures")
+              Logger.error(
+                "bubble recognition skipping turn #{seq} after #{failures} failures (#{ErrorDiagnostic.log_summary(:error, reason)})"
+              )
+
               {count, settle_row(state, seq)}
             else
               state = %{state | failures: Map.put(state.failures, seq, failures)}

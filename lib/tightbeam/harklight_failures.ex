@@ -13,6 +13,11 @@ defmodule Tightbeam.HarklightFailures do
   @invalid_listen_records ["invalid agent change or cursor", "invalid agent snapshot"]
   @unexpected_response "server sent an unexpected response"
   @read_failure ~r/\A([a-z-]+): server returned HTTP 500: Some\("internal_error"\) \(request ID #{@request_id}\)\z/
+  # A refusal of a certificate or of this Agent's identity, not a connection
+  # that merely dropped during TLS setup.
+  @certificate_refusal ~r/invalid peer certificate|certificate expired|certificate not valid yet|fatal alert: (?:BadCertificate|UnsupportedCertificate|CertificateRevoked|CertificateExpired|CertificateUnknown|CertificateRequired|UnknownCA|AccessDenied)|enrolled CA/
+  @identity_refusal "this identity is not accepted"
+  @unknown_agent_argument ~r/unexpected argument|unrecognized subcommand|unknown command/i
 
   def ensure_schema(db) do
     DB.execute(db, """
@@ -263,6 +268,44 @@ defmodule Tightbeam.HarklightFailures do
     diagnostics
     |> List.wrap()
     |> Enum.any?(&(&1 =~ ~r/server returned HTTP (401: .*unauthorized|403: .*forbidden)/))
+  end
+
+  # A stopped listener whose diagnostic shows Tightbeam, the Agent and the
+  # Server disagree, rather than a transient outage. Returns what disagrees.
+  def incompatibility(diagnostic) when is_binary(diagnostic) do
+    cond do
+      diagnostic =~ "reason_code=unsupported_version" ->
+        "the Server does not support this Agent version (unsupported_version)"
+
+      diagnostic =~ "reason_code=no_pending_route" ->
+        "the Agent or the Server lacks the pending read this Tightbeam uses (no_pending_route)"
+
+      diagnostic =~ "invalid_request" ->
+        "the Server refused a request as invalid_request"
+
+      Regex.match?(@certificate_refusal, diagnostic) ->
+        "the connection was refused over a TLS certificate"
+
+      diagnostic =~ @identity_refusal ->
+        "the Server did not accept this Agent's identity certificate"
+
+      Regex.match?(@unknown_agent_argument, diagnostic) ->
+        "the Agent did not recognize a command or flag"
+
+      true ->
+        nil
+    end
+  end
+
+  def incompatibility(_diagnostic), do: nil
+
+  # A following Agent retries a refused connection itself and only says so:
+  # `listen: <detail>; reconnecting` until `listen: live updates resumed`.
+  def reconnect_incompatibility(line) do
+    case Regex.run(~r/\Alisten: (.+); reconnecting\z/, String.trim(line)) do
+      [_, detail] -> incompatibility(detail)
+      nil -> if String.trim(line) == "listen: live updates resumed", do: :resumed
+    end
   end
 
   def classify_agent_output({:pending_options_refused, status, output}) do

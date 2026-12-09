@@ -1389,9 +1389,21 @@ defmodule Tightbeam.Escalation do
 
     :error
   rescue
-    _ -> :error
+    exception ->
+      log_summons_record_failure(:error, exception)
+      :error
   catch
-    _, _ -> :error
+    kind, reason ->
+      log_summons_record_failure(kind, reason)
+      :error
+  end
+
+  # Recording the summons failure must not recurse into another lifecycle write,
+  # so the secondary cause goes to the log by class only.
+  defp log_summons_record_failure(kind, reason) do
+    Logger.warning(
+      "decision request summons failure was not recorded (#{Tightbeam.ErrorDiagnostic.log_summary(kind, reason)})"
+    )
   end
 
   ## The agent create-path (fabric §7 `input-needed` carrier; GitHub #11)

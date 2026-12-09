@@ -199,7 +199,7 @@ pub(crate) fn run() -> Result<(), String> {
         "installer.first-run-project-ready.{:x}",
         Sha256::digest(session.as_bytes())
     );
-    let fact_read = dispatch::facts_read_request(&identity, &fact_kind);
+    let fact_read = dispatch::facts_read_request(&identity, &fact_kind, None);
     let signal = SessionSignalGuard::install()?;
     let tour_link = chat_link(&chat, &gateway, session);
     let opened = base.join("first-run-onboarding.opened");

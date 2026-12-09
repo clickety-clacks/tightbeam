@@ -630,7 +630,9 @@ try do
 
   assert Process.alive?(root)
   assert children.() == before
-  assert Enum.all?(before, fn {_id, pid} -> is_pid(pid) and Process.alive?(pid) end)
+  # A child whose init returned :ignore (FileHandleWatch where /proc is absent)
+  # has no process to survive; every child that is running must still be alive.
+  assert Enum.all?(before, fn {_id, pid} -> pid == :undefined or Process.alive?(pid) end)
   assert Task.yield(nudge, 0) == nil
   :ok = :sys.resume(owner)
   Task.await(nudge, 10_000)

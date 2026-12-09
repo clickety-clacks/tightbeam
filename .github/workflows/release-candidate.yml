@@ -644,6 +644,31 @@ jobs:
           path: evidence
           merge-multiple: true
 
+      # Every release should carry the newest harnesses. This reports each
+      # gated harness pin against upstream newest into the proof evidence.
+      # Set ENFORCE_HARNESS_FRESHNESS to "true" to fail the candidate when a
+      # gated pin is behind or the check cannot run.
+      - name: Report harness freshness against upstream newest
+        env:
+          ENFORCE_HARNESS_FRESHNESS: "false"
+        shell: bash
+        run: |
+          set +e
+          python3 "$RUNNER_TEMP/release-tooling/scripts/check_harness_freshness.py" check \
+            --root . --output evidence/harness-freshness.json | tee "$RUNNER_TEMP/harness-freshness.txt"
+          status=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "### Harness freshness (exit $status; enforced: $ENFORCE_HARNESS_FRESHNESS)"
+            echo '```'
+            cat "$RUNNER_TEMP/harness-freshness.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -ne 0 ]; then
+            echo "::warning::harness freshness check exited $status; see the step summary"
+            if [ "$ENFORCE_HARNESS_FRESHNESS" = true ]; then exit "$status"; fi
+          fi
+
       - name: Create and verify the complete proof manifest
         env:
           CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
@@ -677,6 +702,7 @@ jobs:
             sha256sum release-candidate-manifest.json
             if [ -f ci-run.json ]; then sha256sum ci-run.json; fi
             if [ -f targeted-tests.json ]; then sha256sum targeted-tests.json; fi
+            if [ -f harness-freshness.json ]; then sha256sum harness-freshness.json; fi
           ) > evidence/SHA256SUMS
 
       - name: Create the selector-ready staging payload
@@ -742,6 +768,7 @@ jobs:
             evidence/release-candidate-manifest.json
             evidence/ci-run.json
             evidence/targeted-tests.json
+            evidence/harness-freshness.json
             evidence/SHA256SUMS
             evidence/packages/
             evidence/toolchains/
@@ -811,3 +838,63 @@ jobs:
         run: |
           source packaging/smoke/verify-setup-entrypoints.sh
           verify_staged_setup_entrypoints "$PWD/candidate-stage" linux-x86_64
+
+  # Harklight compatibility: the candidate's own Linux package against Harklight Agent
+  # {current, previous} and Harklight Server current. Flag only, by the release owner's ruling: a
+  # failing cell shows red, but nothing else in this workflow needs these jobs and report_only keeps
+  # the run's conclusion, so the candidate is still built, uploaded and soaked. Publishing reads
+  # the passing cells from this run for the release's compatibility line.
+  harklight-compat-window:
+    needs: [metadata, proof-linux]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    outputs:
+      agents: ${{ steps.window.outputs.agents }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: compat/harklight
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - id: window
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          agents=$(node compat/harklight/window.mjs harklight-agent)
+          echo "agents=$agents" >> "$GITHUB_OUTPUT"
+
+  harklight-compat:
+    needs: [metadata, harklight-compat-window]
+    # A failed window (for example a GitHub API error) leaves agents empty: the cells are skipped rather
+    # than failing on an empty matrix, so the candidate run's conclusion does not depend on the window.
+    if: ${{ !cancelled() && needs.harklight-compat-window.result == 'success' && needs.harklight-compat-window.outputs.agents != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        agent: ${{ fromJSON(needs.harklight-compat-window.outputs.agents) }}
+    uses: ./.github/workflows/harklight-compat.yml
+    with:
+      harness_ref: ${{ github.workflow_sha }}
+      label: candidate-agent-${{ matrix.agent.version }}-server-current
+      tightbeam_artifact: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
+      agent_release: ${{ matrix.agent.tag }}
+      server_release: latest
+      report_only: true
+
+  # The Agent the candidate ships in libexec/harklight-agent, against the current Server. Flag only too.
+  harklight-compat-bundled:
+    needs: [metadata, proof-linux]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.proof-linux.result == 'success' }}
+    uses: ./.github/workflows/harklight-compat.yml
+    with:
+      harness_ref: ${{ github.workflow_sha }}
+      label: candidate-agent-bundled-server-current
+      tightbeam_artifact: release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}-linux-x86_64
+      agent_release: bundled
+      server_release: latest
+      report_only: true

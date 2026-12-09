@@ -1,0 +1,866 @@
+defmodule Tightbeam.HarklightHub do
+  @moduledoc false
+
+  # One Harklight stream per account, for the whole gateway.
+  #
+  # The account's Agent follows every conversation of its identity on one
+  # connection (`listen --follow --all-sessions`). Each row is applied to the
+  # conversation it belongs to through the capture path a conversation's own
+  # listener uses, so nothing downstream of capture changes. A row of a
+  # conversation this gateway does not follow is passed over.
+  #
+  # The position belongs to the account: the Server numbers one sequence per
+  # identity, and a conversation's feed is a filter of it. The first start
+  # continues from the lowest position any of the account's conversations had
+  # saved; capture skips what a conversation already applied. A position the
+  # Server no longer serves is recovered with the Agent's all-sessions pending
+  # read (Agent 0.2.19), whose token and position are stored before any row is
+  # asked for. An account with a conversation that never saved a position starts
+  # from the beginning instead.
+  #
+  # Rows are applied at least once and captured once. A row of a conversation
+  # whose send has not settled is kept and applied when the conversation
+  # registers, so one conversation's row never holds up the others; the stream
+  # stops, and continues from the saved position, only when nothing can be
+  # applied.
+
+  use GenServer
+  require Logger
+
+  alias Tightbeam.{
+    DB,
+    FeatureFlags,
+    HarklightAccounts,
+    HarklightAgent,
+    HarklightChild,
+    HarklightFailures,
+    HarklightHoldReason,
+    HarklightWakes
+  }
+
+  alias Tightbeam.DB.Txn
+
+  @ddl """
+  CREATE TABLE IF NOT EXISTS harklight_account_feeds (
+    account TEXT PRIMARY KEY,
+    rev INTEGER,
+    recoveryRev INTEGER,
+    recoveryToken TEXT,
+    CHECK ((recoveryRev IS NULL) = (recoveryToken IS NULL))
+  );
+  CREATE TABLE IF NOT EXISTS harklight_account_feed_kept (
+    account TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    row TEXT NOT NULL,
+    PRIMARY KEY (account, handle, rev, kind)
+  );
+  """
+
+  @retry_delays [250, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 300_000]
+
+  # Nothing can be applied while these last, so the stream stops and tries
+  # again. A row whose send has not settled, or whose conversation's session is
+  # away, is kept instead; any other refusal or failure is the row's, and never
+  # holds up the account.
+  @later ~w(capture_unavailable harklight_message_lookup_failed)
+  @unsettled "harklight_send_pending"
+  # The conversation's session cannot be given the row now; it may come back.
+  @away "harklight_origin_unavailable"
+
+  # The account a conversation's sends went out on; '' is the default.
+  @account_sql """
+  COALESCE((SELECT json_extract(o.payload,'$.account') FROM harklight_send_operations o
+    WHERE o.handle=h.handle AND o.state='bound' ORDER BY o.createdAt LIMIT 1),'')
+  """
+
+  def enabled?, do: FeatureFlags.read(:harklight_shared_feed) == true
+
+  def ensure_schema(db), do: if(enabled?(), do: DB.execute(db, @ddl), else: :ok)
+
+  @doc "The key an account's stream is kept under; the default account is ''."
+  def key(account), do: account || ""
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+  @doc """
+  Answers a manual retry: the stream is up, or it is tried again now instead of
+  at its next retry.
+  """
+  def retry(hub) do
+    GenServer.call(hub, :retry, 2_000)
+  catch
+    # The stream is in a read or already gone; it is tried again by itself.
+    :exit, reason ->
+      HarklightFailures.log_local_failure(
+        "shared feed retry",
+        HarklightFailures.local_class(reason)
+      )
+
+      :in_progress
+  end
+
+  @doc "How long a stream that stopped waits before its next start; `:last` is the longest wait."
+  def retry_delay(:last), do: List.last(@retry_delays)
+  def retry_delay(attempt), do: Enum.at(@retry_delays, attempt, List.last(@retry_delays))
+
+  @doc "A conversation registered a message or its session came back: rows kept for it are applied."
+  def registered(hub, handle), do: GenServer.cast(hub, {:registered, handle})
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+
+    state = %{
+      db: Keyword.fetch!(opts, :db),
+      account: Keyword.get(opts, :account),
+      child_opts: Keyword.get(opts, :child_opts, []),
+      retry_delays: Keyword.get(opts, :retry_delays, @retry_delays),
+      attempt: 0,
+      timer: nil,
+      port: nil,
+      buffer: "",
+      expired: false,
+      diagnostics: [],
+      executable: nil,
+      env: []
+    }
+
+    send(self(), :open)
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_call(:retry, _from, %{port: nil} = state) do
+    if state.timer, do: Process.cancel_timer(state.timer)
+    send(self(), :open)
+    {:reply, :in_progress, %{state | timer: nil, attempt: 0}}
+  end
+
+  def handle_call(:retry, _from, state), do: {:reply, {:listening, %{}}, state}
+
+  # A closed stream applies what it kept when it opens.
+  @impl true
+  def handle_cast({:registered, _handle}, %{port: nil} = state), do: {:noreply, state}
+
+  def handle_cast({:registered, handle}, state) do
+    case apply_kept(state, handle) do
+      :ok -> {:noreply, state}
+      {:error, reason} -> {:noreply, state |> close() |> later(reason)}
+    end
+  end
+
+  @impl true
+  def handle_info(:open, %{port: nil} = state) do
+    state = %{state | timer: nil}
+
+    with {:ok, env} <- HarklightAccounts.agent_env(state.account),
+         executable when is_binary(executable) <- HarklightAgent.find_executable(),
+         state = %{state | env: env, executable: executable},
+         :ok <- release_crash_limit_holds(state),
+         :ok <- finish_conversation_opens(state),
+         :ok <- apply_kept(state, :all),
+         {:ok, rev} <- position(state) do
+      follow(state, rev)
+    else
+      nil -> {:noreply, later(state, "cli_missing")}
+      {:error, reason} -> {:noreply, later(state, reason)}
+    end
+  end
+
+  def handle_info(:open, state), do: {:noreply, state}
+
+  def handle_info({port, {:data, bytes}}, %{port: port} = state) do
+    {lines, rest} = complete_lines(state.buffer <> bytes)
+
+    case apply_lines(%{state | buffer: rest}, lines) do
+      {:ok, state} -> {:noreply, state}
+      {:error, reason, state} -> {:noreply, state |> close() |> later(reason)}
+    end
+  end
+
+  def handle_info({port, {:exit_status, status}}, %{port: port} = state) do
+    state = %{state | port: nil, buffer: ""}
+
+    cond do
+      state.expired ->
+        send(self(), :open)
+        {:noreply, forget_position(%{state | expired: false})}
+
+      true ->
+        reason =
+          HarklightFailures.classify_agent_output({:listen_exit, status, state.diagnostics})
+
+        {:noreply, later(state, reason)}
+    end
+  end
+
+  def handle_info({:EXIT, _from, _reason}, state), do: {:noreply, state}
+  def handle_info(_message, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    close(state)
+    :ok
+  end
+
+  # ---- holds from a conversation's own listener
+
+  # A crash-limit hold stops a conversation's own listener from starting again.
+  # The stream has no such listener, so the hold ends when the account is
+  # followed on it; the stream then reads the conversation from the position
+  # the hold left it at.
+  defp release_crash_limit_holds(state) do
+    case DB.query(
+           state.db,
+           """
+           SELECT h.handle,h.lastError FROM harklight_wake_handles h
+           JOIN harklight_feed_stops s ON s.handle=h.handle
+           WHERE h.state='unavailable' AND #{@account_sql}=?1
+           """,
+           [key(state.account)]
+         ) do
+      {:ok, stops} ->
+        held =
+          for [handle, error] <- stops,
+              HarklightHoldReason.from_record(nil, 1, error) == :owner_crash_limit,
+              do: handle
+
+        case held == [] ||
+               DB.transaction(state.db, fn txn ->
+                 Enum.each(held, fn handle ->
+                   Txn.q(txn, "DELETE FROM harklight_feed_stops WHERE handle=?1", [handle])
+
+                   Txn.q(
+                     txn,
+                     """
+                     UPDATE harklight_wake_handles SET state='active',lastError=NULL,updatedAt=?2
+                     WHERE handle=?1 AND state='unavailable'
+                     """,
+                     [handle, System.system_time(:millisecond)]
+                   )
+                 end)
+               end) do
+          {:error, reason} -> db_error("shared feed hold release", reason)
+          _ -> :ok
+        end
+
+      {:error, reason} ->
+        db_error("shared feed hold release", reason)
+    end
+  end
+
+  # ---- position
+
+  defp position(state) do
+    key = key(state.account)
+
+    case DB.query(
+           state.db,
+           "SELECT rev,recoveryRev,recoveryToken FROM harklight_account_feeds WHERE account=?1",
+           [key]
+         ) do
+      {:ok, [[_, rev, token]]} when is_binary(token) ->
+        recover(state, rev, token)
+
+      {:ok, [[rev, nil, nil]]} when is_integer(rev) ->
+        {:ok, rev}
+
+      # Its saved position expired.
+      {:ok, [[nil, nil, nil]]} ->
+        recover(state)
+
+      # The first start. A conversation with no saved position was never read,
+      # so nothing of the account is skipped: the stream starts at the beginning,
+      # and each conversation applies only what is past its own position.
+      {:ok, []} ->
+        case DB.query(
+               state.db,
+               """
+               SELECT min(c.rev),count(*)-count(c.rev) FROM harklight_wake_handles h
+               LEFT JOIN harklight_feed_checkpoints c ON c.handle=h.handle
+               WHERE h.state IN ('active','unavailable') AND #{@account_sql}=?1
+               """,
+               [key]
+             ) do
+          {:ok, [[rev, unread]]} ->
+            rev = if unread == 0 and is_integer(rev), do: rev, else: 0
+            with :ok <- save(state, rev), do: {:ok, rev}
+
+          {:error, reason} ->
+            db_error("shared feed position read", reason)
+        end
+
+      {:error, reason} ->
+        db_error("shared feed position read", reason)
+    end
+  end
+
+  defp save(state, rev) do
+    case DB.query(
+           state.db,
+           """
+           INSERT INTO harklight_account_feeds(account,rev) VALUES(?1,?2)
+           ON CONFLICT(account) DO UPDATE SET rev=excluded.rev,recoveryRev=NULL,recoveryToken=NULL
+           """,
+           [key(state.account), rev]
+         ) do
+      {:ok, _} -> :ok
+      {:error, reason} -> db_error("shared feed position write", reason)
+    end
+  end
+
+  # The Server no longer serves the saved position, so the next open recovers.
+  defp forget_position(state) do
+    case DB.query(
+           state.db,
+           "UPDATE harklight_account_feeds SET rev=NULL WHERE account=?1 AND recoveryToken IS NULL",
+           [key(state.account)]
+         ) do
+      {:ok, _} ->
+        state
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("shared feed position write", reason)
+        state
+    end
+  end
+
+  defp db_error(step, reason) do
+    HarklightFailures.log_db_failure(step, reason)
+    {:error, "capture_unavailable"}
+  end
+
+  # ---- recovery
+
+  # Everything waiting for the identity, at one fixed position. The token and
+  # position are stored first, so an interrupted recovery asks for the same
+  # rows again.
+  defp recover(state) do
+    case run(state, ["read", "--all-sessions", "--pending", "--prepare"]) do
+      {output, 0} ->
+        case records(output) do
+          [%{"kind" => "baseline_prepared", "rev" => rev, "token" => token, "answers" => "all"}]
+          when is_integer(rev) and rev >= 0 and is_binary(token) and token != "" ->
+            case DB.query(
+                   state.db,
+                   """
+                   INSERT INTO harklight_account_feeds(account,recoveryRev,recoveryToken)
+                   VALUES(?1,?2,?3)
+                   ON CONFLICT(account) DO UPDATE
+                     SET recoveryRev=excluded.recoveryRev,recoveryToken=excluded.recoveryToken
+                   """,
+                   [key(state.account), rev, token]
+                 ) do
+              {:ok, _} -> recover(state, rev, token)
+              {:error, reason} -> db_error("shared feed recovery write", reason)
+            end
+
+          _ ->
+            {:error, "shared_feed_recovery_unavailable"}
+        end
+
+      {output, status} ->
+        {:error, recovery_failure(output, status)}
+    end
+  end
+
+  defp recover(state, rev, token) do
+    case run(state, ["read", "--all-sessions", "--pending", "--resume", token]) do
+      {output, 0} ->
+        with {:ok, rows} <- baseline_rows(records(output), rev),
+             :ok <- apply_rows(state, Enum.sort_by(rows, & &1["rev"]), :recovered),
+             :ok <- save(state, rev) do
+          {:ok, rev}
+        end
+
+      {output, status} ->
+        if Enum.any?(records(output), &match?(%{"kind" => "token_invalid"}, &1)) do
+          # The attempt is gone; a new one serves what is still waiting.
+          case DB.query(
+                 state.db,
+                 "UPDATE harklight_account_feeds SET recoveryRev=NULL,recoveryToken=NULL WHERE account=?1",
+                 [key(state.account)]
+               ) do
+            {:ok, _} -> recover(state)
+            {:error, reason} -> db_error("shared feed recovery write", reason)
+          end
+        else
+          {:error, recovery_failure(output, status)}
+        end
+    end
+  end
+
+  # A conversation's own pending read that was under way when its account moved
+  # to the shared stream is finished first: the Server does not offer rows it
+  # served to one attempt to another.
+  defp finish_conversation_opens(state) do
+    if FeatureFlags.read(:harklight_pending_open_enabled) do
+      case DB.query(
+             state.db,
+             """
+             SELECT o.handle,o.rev,o.token FROM harklight_pending_opens o
+             JOIN harklight_wake_handles h ON h.handle=o.handle
+             WHERE o.token IS NOT NULL AND o.stopped=0 AND #{@account_sql}=?1
+             ORDER BY o.handle
+             """,
+             [key(state.account)]
+           ) do
+        {:ok, opens} ->
+          Enum.reduce_while(opens, :ok, fn [handle, rev, token], :ok ->
+            case finish_conversation_open(state, handle, rev, token) do
+              :ok -> {:cont, :ok}
+              error -> {:halt, error}
+            end
+          end)
+
+        {:error, reason} ->
+          db_error("shared feed pending-open read", reason)
+      end
+    else
+      :ok
+    end
+  end
+
+  defp finish_conversation_open(state, handle, rev, token) do
+    case run(state, HarklightAgent.read_args(handle, {:resume, token})) do
+      {output, 0} ->
+        with {:ok, rows} <- baseline_rows(records(output), rev) do
+          rows = Enum.sort_by(rows, & &1["rev"])
+
+          case HarklightWakes.capture_shared(state.db, handle, rev, rows, {:pending, token}) do
+            :ok ->
+              :ok
+
+            # The rows were served to this read only, so they are kept row by row.
+            {:error, reason} when reason in [@unsettled, @away] ->
+              with :ok <- keep_rows(state, handle, rows),
+                   do: HarklightWakes.drop_pending_open(state.db, handle, token)
+
+            {:error, reason} when reason in @later ->
+              {:error, reason}
+
+            {:error, reason} ->
+              passed_over(handle, %{"rev" => rev}, reason)
+          end
+        end
+
+      {output, status} ->
+        if Enum.any?(records(output), &match?(%{"kind" => "token_invalid"}, &1)),
+          do: HarklightWakes.drop_pending_open(state.db, handle, token),
+          else: {:error, recovery_failure(output, status)}
+    end
+  end
+
+  defp baseline_rows([%{"kind" => "baseline", "rev" => rev} | rest], rev) do
+    case List.pop_at(rest, -1) do
+      {%{"kind" => "baseline_complete", "rev" => ^rev}, rows} ->
+        if :damaged in rows, do: {:error, "invalid_listener_line"}, else: {:ok, rows}
+
+      _ ->
+        {:error, "invalid_listener_line"}
+    end
+  end
+
+  defp baseline_rows(_records, _rev), do: {:error, "invalid_listener_line"}
+
+  defp records(output) do
+    for line <- String.split(output, "\n"), line =~ ~r/[{}]/ do
+      case JSON.decode(line) do
+        {:ok, %{"kind" => _} = record} -> record
+        _ -> :damaged
+      end
+    end
+  end
+
+  # An Agent before 0.2.19 refuses the all-sessions pending read on its command
+  # line (0.2.17 asks for `--session <UUID>`); a Server without the route
+  # answers unsupported.
+  defp recovery_failure(output, status) do
+    if status == 5 or (status == 2 and output =~ "--session <UUID>") or
+         HarklightFailures.classify_agent_output({:pending_options_refused, status, output}),
+       do: "shared_feed_recovery_unavailable",
+       else: "listener_stopped"
+  end
+
+  defp run(state, args) do
+    opts = Keyword.put(state.child_opts, :env, state.env)
+
+    case HarklightChild.open({:account, key(state.account), :read}, state.executable, args, opts) do
+      {:ok, port, initial} ->
+        HarklightChild.collect(port, initial)
+
+      {:error, reason} ->
+        Logger.warning("Harklight shared feed read did not start (#{inspect(reason)}).")
+        {"", 1}
+    end
+  end
+
+  # ---- the stream
+
+  defp follow(state, rev) do
+    args =
+      ["listen", "--follow", "--all-sessions", "--after", to_string(rev)] ++
+        ["--on-expired", "exit"]
+
+    opts = Keyword.put(state.child_opts, :env, state.env)
+
+    case HarklightChild.open({:account, key(state.account)}, state.executable, args, opts) do
+      {:ok, port, initial} ->
+        true = Port.command(port, "continue\n")
+        state = %{state | port: port, buffer: "", expired: false, diagnostics: []}
+        handle_info({port, {:data, initial}}, state)
+
+      {:error, reason} ->
+        {:noreply, later(state, {"listener_failed", inspect(reason)})}
+    end
+  end
+
+  defp complete_lines(bytes) do
+    case String.split(bytes, "\n") do
+      [rest] -> {[], rest}
+      parts -> {Enum.drop(parts, -1), List.last(parts)}
+    end
+  end
+
+  defp apply_lines(state, []), do: {:ok, state}
+
+  defp apply_lines(state, [line | rest]) do
+    case apply_line(state, line) do
+      {:ok, state} -> apply_lines(state, rest)
+      {:error, reason} -> {:error, reason, state}
+    end
+  end
+
+  defp apply_line(state, line) do
+    case JSON.decode(line) do
+      {:ok, %{"kind" => "caught_up", "rev" => rev}} when is_integer(rev) and rev >= 0 ->
+        with :ok <- save(state, rev), do: {:ok, %{state | attempt: 0}}
+
+      {:ok, %{"kind" => "cursor_expired"}} ->
+        {:ok, %{state | expired: true}}
+
+      {:ok, %{"kind" => "focus"}} ->
+        {:ok, state}
+
+      {:ok, %{"kind" => kind, "rev" => rev, "data" => data} = row}
+      when kind in ["message", "entry", "advisory"] and is_integer(rev) and rev > 0 and
+             is_map(data) ->
+        with :ok <- apply_rows(state, [row], :live),
+             :ok <- save(state, rev),
+             do: {:ok, state}
+
+      {:ok, _} ->
+        {:error, "unexpected_feed_record"}
+
+      {:error, reason} ->
+        if line =~ ~r/[{}]/ do
+          HarklightFailures.log_local_failure(
+            "shared feed line decode",
+            HarklightFailures.local_class(reason)
+          )
+
+          {:error, "invalid_listener_line"}
+        else
+          {:ok, %{state | diagnostics: Enum.take([line | state.diagnostics], 3)}}
+        end
+    end
+  end
+
+  # ---- routing
+
+  defp apply_rows(_state, [], _mode), do: :ok
+
+  defp apply_rows(state, [row | rest], mode) do
+    with :ok <- own_row(nil, row, fn -> apply_row(state, row, mode) end),
+         do: apply_rows(state, rest, mode)
+  end
+
+  # A row that raises is that row's as well: it is logged and passed over.
+  defp own_row(handle, row, apply) do
+    apply.()
+  rescue
+    error -> passed_over(handle, row, inspect(error.__struct__))
+  end
+
+  defp apply_row(state, %{"rev" => rev} = row, mode) do
+    case carries?(row) && route(state, row) do
+      false ->
+        :ok
+
+      {:ok, handle, row} ->
+        # What was kept for the conversation is older than this row.
+        with :ok <- apply_kept(state, handle) do
+          case HarklightWakes.capture_shared(state.db, handle, rev, [row], mode) do
+            :ok -> :ok
+            {:error, reason} when reason in [@unsettled, @away] -> keep_rows(state, handle, [row])
+            {:error, reason} when reason in @later -> {:error, reason}
+            {:error, reason} -> passed_over(handle, row, reason)
+          end
+        end
+
+      {:keep, handle, row} ->
+        keep_rows(state, handle, [row])
+
+      :pass ->
+        :ok
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp apply_row(_state, _row, _mode), do: {:error, "unexpected_feed_record"}
+
+  # ---- rows kept for a conversation whose send has not settled
+
+  # The Server marks a row delivered when it serves it, so the conversation's
+  # own read would not be given it again: the row itself is kept.
+  defp keep_rows(state, handle, rows) do
+    Enum.reduce_while(rows, :ok, fn
+      %{"rev" => rev, "kind" => kind} = row, :ok when is_integer(rev) and is_binary(kind) ->
+        case DB.query(
+               state.db,
+               """
+               INSERT OR REPLACE INTO harklight_account_feed_kept(account,handle,rev,kind,row)
+               VALUES(?1,?2,?3,?4,?5)
+               """,
+               [key(state.account), handle, rev, kind, JSON.encode!(row)]
+             ) do
+          {:ok, _} -> {:cont, :ok}
+          {:error, reason} -> {:halt, db_error("shared feed kept-row write", reason)}
+        end
+
+      _row, :ok ->
+        {:halt, {:error, "unexpected_feed_record"}}
+    end)
+  end
+
+  # Applies, in order, what was kept for one conversation or for all of them. A
+  # row whose send is still not settled, or whose session is still away, stays;
+  # a row of a send that failed or of a finished conversation is nobody's and
+  # is dropped.
+  defp apply_kept(state, which) do
+    {filter, args} = if which == :all, do: {"", []}, else: {" AND handle=?2", [which]}
+
+    case DB.query(
+           state.db,
+           """
+           SELECT handle,rev,kind,row FROM harklight_account_feed_kept
+           WHERE account=?1#{filter} ORDER BY rev
+           """,
+           [key(state.account) | args]
+         ) do
+      {:ok, kept} ->
+        Enum.reduce_while(kept, :ok, fn [handle, rev, kind, row], :ok ->
+          case apply_kept_row(state, handle, rev, kind, JSON.decode!(row)) do
+            :ok -> {:cont, :ok}
+            error -> {:halt, error}
+          end
+        end)
+
+      {:error, reason} ->
+        db_error("shared feed kept-row read", reason)
+    end
+  end
+
+  defp apply_kept_row(state, handle, rev, kind, row) do
+    applied =
+      own_row(handle, row, fn ->
+        case followed(state, handle, row) do
+          {:ok, handle, row} ->
+            case HarklightWakes.capture_shared(state.db, handle, rev, [row], :recovered) do
+              :ok -> :ok
+              {:error, reason} when reason in [@unsettled, @away] -> :kept
+              {:error, reason} when reason in @later -> {:error, reason}
+              {:error, reason} -> passed_over(handle, row, reason)
+            end
+
+          {:keep, _handle, _row} ->
+            :kept
+
+          :pass ->
+            :ok
+
+          {:error, _} = error ->
+            error
+        end
+      end)
+
+    case applied do
+      :ok ->
+        case DB.query(
+               state.db,
+               """
+               DELETE FROM harklight_account_feed_kept
+               WHERE account=?1 AND handle=?2 AND rev=?3 AND kind=?4
+               """,
+               [key(state.account), handle, rev, kind]
+             ) do
+          {:ok, _} -> :ok
+          {:error, reason} -> db_error("shared feed kept-row write", reason)
+        end
+
+      :kept ->
+        :ok
+
+      error ->
+        error
+    end
+  end
+
+  # What capture applies: a message that ended, a person's reply, an advisory.
+  # Anything else, such as the row a send of ours produces, changes nothing
+  # here and is not looked up.
+  defp carries?(%{"kind" => "message", "data" => %{"terminal" => %{"state" => state}}}),
+    do: state in ["answered", "cleared", "expired", "superseded"]
+
+  defp carries?(%{"kind" => "entry", "data" => %{"kind" => "reply", "author" => "person"}}),
+    do: true
+
+  defp carries?(%{"kind" => "advisory"}), do: true
+  defp carries?(_row), do: false
+
+  # A row a conversation refuses is that row's: the stream goes on for the
+  # others. The row is an answer or Chat that was not delivered, so the line
+  # says which one.
+  defp passed_over(handle, row, reason) do
+    data = is_map(row) && row["data"]
+    item = is_map(data) && data["item_id"]
+    handle = handle || (is_map(data) && data["session"])
+
+    Logger.warning(
+      "Harklight shared feed row passed over (#{reason}) " <>
+        "handle=#{if is_binary(handle), do: handle, else: "unknown"} " <>
+        "rev=#{if is_map(row) and is_integer(row["rev"]), do: row["rev"], else: "unknown"} " <>
+        "item=#{if is_binary(item), do: item, else: "unknown"}."
+    )
+
+    :ok
+  end
+
+  defp route(state, %{"kind" => "message", "data" => %{"session" => session}} = row)
+       when is_binary(session),
+       do: followed(state, session, row)
+
+  defp route(state, %{"data" => %{"item_id" => item}} = row) when is_binary(item) do
+    case DB.query(
+           state.db,
+           "SELECT DISTINCT handle FROM harklight_wake_requests WHERE messageId=?1",
+           [item]
+         ) do
+      {:ok, [[handle]]} ->
+        followed(state, handle, row)
+
+      {:ok, _} ->
+        with {:ok, %{"session" => session} = message} when is_binary(session) <-
+               message(state, item) do
+          row = if row["kind"] == "entry", do: Map.put(row, "item", message), else: row
+          followed(state, session, row)
+        else
+          {:ok, _} ->
+            :pass
+
+          :not_found ->
+            passed_over(nil, row, "item_not_found")
+            :pass
+
+          error ->
+            error
+        end
+
+      {:error, reason} ->
+        db_error("shared feed route", reason)
+    end
+  end
+
+  defp route(_state, _row), do: :pass
+
+  # A conversation whose send has not settled is not known yet; its row is kept.
+  defp followed(state, handle, row) do
+    case DB.query(
+           state.db,
+           """
+           SELECT (SELECT state FROM harklight_wake_handles WHERE handle=?1),
+             EXISTS(SELECT 1 FROM harklight_send_operations s
+               LEFT JOIN harklight_command_results c ON c.opId=s.opId
+               WHERE s.state='pending' AND s.attemptedAt IS NOT NULL AND c.opId IS NULL
+                 AND json_extract(s.payload,'$.request.session_handle')=?1
+                 AND json_extract(s.payload,'$.request.protocol')=2)
+           """,
+           [handle]
+         ) do
+      {:ok, [[known, _]]} when known in ["active", "unavailable"] -> {:ok, handle, row}
+      {:ok, [[nil, 1]]} -> {:keep, handle, row}
+      {:ok, _} -> :pass
+      {:error, reason} -> db_error("shared feed route", reason)
+    end
+  end
+
+  defp message(state, item) do
+    case HarklightAgent.run(state.executable, HarklightAgent.message_get_args(item), state.env) do
+      {output, 0} ->
+        case JSON.decode(output) do
+          {:ok, %{"message" => %{"item_id" => ^item} = message}} -> {:ok, message}
+          _ -> {:error, "harklight_message_lookup_failed"}
+        end
+
+      {output, 2} ->
+        # The Server's answer that the item is not there is final: the row is
+        # nobody's here. Any other failure is tried again.
+        if Enum.any?(
+             records(output),
+             &match?(
+               %{"kind" => "refused", "operation" => "message-get", "status" => status}
+               when status in [404, 410],
+               &1
+             )
+           ) do
+          :not_found
+        else
+          {:error, "harklight_message_lookup_failed"}
+        end
+
+      {_, _} ->
+        {:error, "harklight_message_lookup_failed"}
+    end
+  rescue
+    error ->
+      HarklightFailures.log_local_failure(
+        "shared feed message lookup",
+        HarklightFailures.local_class(error)
+      )
+
+      {:error, "harklight_message_lookup_failed"}
+  end
+
+  # ---- lifetime
+
+  defp close(%{port: nil} = state), do: state
+
+  defp close(%{port: port} = state) do
+    HarklightChild.request_stop(port)
+    if Port.info(port), do: Port.close(port)
+    flush(port)
+    %{state | port: nil, buffer: ""}
+  end
+
+  defp flush(port) do
+    receive do
+      {^port, _} -> flush(port)
+    after
+      0 -> :ok
+    end
+  end
+
+  defp later(state, reason) do
+    delay = Enum.at(state.retry_delays, state.attempt, List.last(state.retry_delays))
+    class = if is_tuple(reason), do: elem(reason, tuple_size(reason) - 1), else: reason
+
+    Logger.warning("Harklight shared feed stopped (#{class}); trying again in #{delay} ms.")
+
+    timer = Process.send_after(self(), :open, delay)
+    %{state | timer: timer, attempt: state.attempt + 1}
+  end
+end

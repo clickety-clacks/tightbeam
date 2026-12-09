@@ -27,6 +27,7 @@ core Tightbeam.CommandExecutions
 core Tightbeam.ConditionFacts
 core Tightbeam.Ephemeral
 core Tightbeam.ExecutionMap
+core Tightbeam.FileHandleWatch
 core Tightbeam.FirstRunTour
 core Tightbeam.Gateway
 core Tightbeam.HarnessSwitchContext
@@ -220,11 +221,13 @@ edges Tightbeam.HarklightAgentActions
 edges Tightbeam.HarklightBounces
 edges Tightbeam.HarklightBriefings
 edges Tightbeam.HarklightChild
+edges Tightbeam.HarklightCompatibility
 edges Tightbeam.HarklightFailures
 edges Tightbeam.HarklightFeedCustody
 edges Tightbeam.HarklightFocus
 edges Tightbeam.HarklightFollows
 edges Tightbeam.HarklightHoldReason
+edges Tightbeam.HarklightHub
 edges Tightbeam.HarklightItemIds
 edges Tightbeam.HarklightLifecycle
 edges Tightbeam.HarklightListenerOutage

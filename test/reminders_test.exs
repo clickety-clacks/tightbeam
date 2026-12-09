@@ -184,6 +184,34 @@ defmodule Tightbeam.RemindersTest do
     assert Reminders.activity(nil, 1) == "none recorded"
   end
 
+  test "invalid UTF-8 published override logs a warning and falls back to the default", ctx do
+    path = Path.join(ctx.base, "identity/reminders/work-item-slate.md")
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, <<0xFF, 0xFE, "secret-template-bytes">>)
+    commit(Path.join(ctx.base, "identity"))
+    publish(ctx.base)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        rendered = Reminders.render(ctx.base, "work-item-slate", %{work_item_id: "wi_123"})
+        assert rendered =~ "wi_123"
+      end)
+
+    assert log =~ "Published reminder template work-item-slate is not valid UTF-8; using default"
+    refute log =~ "secret-template-bytes"
+
+    absent_base =
+      Path.join(System.tmp_dir!(), "reminders-absent-#{System.unique_integer([:positive])}")
+
+    quiet_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        rendered = Reminders.render(absent_base, "work-item-slate", %{work_item_id: "wi_456"})
+        assert rendered =~ "wi_456"
+      end)
+
+    refute quiet_log =~ "Published reminder template"
+  end
+
   defp publish(base) do
     revision = git(Path.join(base, "identity"), ["rev-parse", "HEAD"])
 

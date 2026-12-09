@@ -8,7 +8,7 @@ use std::process::Command;
 
 pub const ACCOUNT: &str = "tightbeam-cursor";
 pub const LAUNCHER: &str = "/usr/local/libexec/tightbeam-cursor-launcher";
-const CURSOR_VERSION: &str = "2026.08.11-e8db854";
+const CURSOR_VERSION: &str = "2026.12.04-3564be9";
 
 /// The pinned Cursor operand is obtainable: Cursor publishes every agent-cli
 /// version at this URL shape (the same one its installer script downloads
@@ -18,31 +18,31 @@ const CURSOR_VERSION: &str = "2026.08.11-e8db854";
 /// platform-specific, so its pin is a per-platform table. All five digests
 /// mirror the adapter's (`@launcher_sha256` / `@bundle_sha256_by_platform`);
 /// `test/cursor_registration_test.exs` pins the parity, and every digest was
-/// verified against the real downloaded archives (ops, 2026-08-30).
+/// verified against the real downloaded archives (ops, 2026-12-08).
 const CURSOR_DOWNLOAD_URL: &str =
     "https://downloads.cursor.com/lab/{CURSOR_VERSION}/{OS}/{ARCH}/agent-cli-package.tar.gz";
 const CURSOR_LAUNCHER_SHA256: &str =
-    "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831";
+    "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735";
 const CURSOR_BUNDLE_SHA256_BY_PLATFORM: [(&str, &str, &str); 4] = [
     (
         "darwin",
         "arm64",
-        "6aceb24b7c7ecddb1993946ebb18a7dd4d025842e6efda955eb0c13255b1e5f0",
+        "3a45124a2ba61825089f0c1470dd04a908c2bb2221949f7834451a799aacbc4f",
     ),
     (
         "darwin",
         "x64",
-        "2def6db128c49b95f33b8b6f9624a15e65616f074ae505c06ffccf35fe0feb7b",
+        "e1b07f66f1c3eb06d14511cede2a5dc9e5cc19701d18d2d174e9a9235928715f",
     ),
     (
         "linux",
         "x64",
-        "f6fd4e6bf3d6ecbf66cc2dcabcf708b8a7c37b400d10c82a58658b5e331c36d0",
+        "df944b3078198d36480813907e6e5b1fb83ec10e83f1cff6f11891b6844ccccc",
     ),
     (
         "linux",
         "arm64",
-        "468106299df5dcebf227e0d478172a7241a202d25c4b2b7060b6723ee19cabac",
+        "d3e62748242ce02fcb8a05fad915407c61e6bf505ba0f30381fd337061ba73b5",
     ),
 ];
 

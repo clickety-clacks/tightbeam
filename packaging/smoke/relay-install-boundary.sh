@@ -73,10 +73,18 @@ assert_absent() {
   fi
 }
 
+# The command each setup mode installs must run the Agent that came with it.
+assert_bundled_agent() {
+  test "$("$HOME/.local/bin/tightbeam" harklight-agent --version)" = \
+    "harklight-agent $(jq -er .version "$payload/libexec/harklight-agent.json")"
+  echo "The $1 install's tightbeam harklight-agent runs the bundled Agent."
+}
+
 assert_absent
 "$payload/bin/tightbeam" setup --mode quick --yes | tee "$root/quick.log"
 grep -q '^READY:' "$root/quick.log"
 assert_absent
+assert_bundled_agent quick
 echo "Fresh quick install and gateway startup left relay state, code and service absent."
 
 # Install the optional files explicitly. Keep the process synthetic so this
@@ -84,6 +92,13 @@ echo "Fresh quick install and gateway startup left relay state, code and service
 install -d -m 0755 "$runtime"
 install -d -m 0700 "$(dirname "$config")" "$state" "$root/agent"
 cp -R "$relay/source/." "$runtime/"
+# The Agent launcher from the relay README. The unit starts only if it works.
+install -d -m 0755 "$runtime/libexec"
+printf '%s\n' '#!/bin/sh' \
+  '# Leave this directory out of PATH so the launcher cannot find itself.' \
+  'PATH=$(printf %s "$PATH" | tr : "\n" | grep -Fxv -- "$(dirname -- "$0")" | paste -sd : -)' \
+  'exec tightbeam harklight-agent "$@"' >"$runtime/libexec/harklight-agent"
+chmod 0755 "$runtime/libexec/harklight-agent"
 install -m 0600 "$relay/source/config.example.json" "$config"
 printf 'synthetic database\n' > "$state/relay.db"
 printf 'synthetic journal\n' > "$state/journal"
@@ -118,6 +133,7 @@ snapshot() {
 snapshot > "$root/before"
 "$payload/bin/tightbeam" setup --mode full --yes | tee "$root/full.log"
 grep -q '^READY:' "$root/full.log"
+assert_bundled_agent full
 snapshot > "$root/after"
 cmp "$root/before" "$root/after"
 echo "Full setup upgrade and gateway startup preserved opted-in relay state and supervisor."

@@ -5,6 +5,11 @@ defmodule Tightbeam.LiveBaseRelease do
   @format "tightbeam-release-provenance/v1"
   @repository "clickety-clacks/tightbeam"
   @tag_pattern ~r/^v(?<version>[0-9]+\.[0-9]+\.[0-9]+)(?:\+[0-9]+)?$/
+  # Main candidates and tagged releases carry the four identity fields. A
+  # release-candidate/* branch candidate also names its ref and protected base
+  # (packaging/write-release-provenance.sh); its bytes boot and publish as-is.
+  @main_fields ["commit", "format", "repository", "tag"]
+  @branch_fields Enum.sort(["candidate_ref", "protected_base_sha" | @main_fields])
 
   defmodule Refusal do
     defexception [:message]
@@ -92,7 +97,7 @@ defmodule Tightbeam.LiveBaseRelease do
   defp decode_provenance(path, expected_version) do
     with {:ok, bytes} <- File.read(path),
          {:ok, value} <- JSON.decode(bytes) do
-      if is_map(value) and Enum.sort(Map.keys(value)) == ["commit", "format", "repository", "tag"] do
+      if is_map(value) and Enum.sort(Map.keys(value)) in [@main_fields, @branch_fields] do
         validate_provenance(value, expected_version)
       else
         {:error, "release provenance refused: expected exact format/repository/tag/commit fields"}
@@ -116,11 +121,13 @@ defmodule Tightbeam.LiveBaseRelease do
   defp json_error_code(_reason), do: :invalid_json
 
   defp validate_provenance(
-         %{"format" => @format, "repository" => @repository, "tag" => tag, "commit" => commit},
+         %{"format" => @format, "repository" => @repository, "tag" => tag, "commit" => commit} =
+           provenance,
          expected_version
        ) do
     with {:ok, version} <- release_version(tag),
          :ok <- validate_commit(commit),
+         :ok <- validate_candidate_branch(provenance),
          :ok <- validate_app_version(version, expected_version) do
       {:ok,
        %{format: @format, repository: @repository, tag: tag, commit: commit, version: version}}
@@ -148,6 +155,21 @@ defmodule Tightbeam.LiveBaseRelease do
   end
 
   defp validate_commit(_), do: {:error, "commit must be a string"}
+
+  defp validate_candidate_branch(%{"candidate_ref" => ref, "protected_base_sha" => base}) do
+    cond do
+      not (is_binary(ref) and String.starts_with?(ref, "refs/heads/release-candidate/")) ->
+        {:error, "candidate_ref must name a release-candidate/* branch"}
+
+      validate_commit(base) != :ok ->
+        {:error, "protected_base_sha must be a full lower-case Git SHA"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp validate_candidate_branch(_), do: :ok
 
   defp validate_app_version(version, expected_version) do
     if version == expected_version,

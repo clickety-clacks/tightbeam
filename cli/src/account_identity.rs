@@ -30,7 +30,12 @@ pub(crate) fn promote(args: &[String]) -> Result<(), String> {
         return Err("staged credential changed after verification".into());
     }
     staged_identity(provider, &raw, api_key)?;
-    let record = std::str::from_utf8(&raw).map_err(|_| "staged credential is not UTF-8")?;
+    let record = std::str::from_utf8(&raw).map_err(|error| {
+        format!(
+            "staged credential is not UTF-8 (invalid byte at offset {})",
+            error.valid_up_to()
+        )
+    })?;
     write_credential(destination, record)
 }
 
@@ -47,9 +52,11 @@ fn staged_identity(provider: &str, raw: &[u8], api_key: bool) -> Result<Value, S
     }
 
     let valid = match provider {
-        "openai" => serde_json::from_slice::<Value>(raw)
-            .ok()
-            .is_some_and(|record| nonblank(&record["OPENAI_API_KEY"]).is_some()),
+        "openai" => {
+            let record: Value = serde_json::from_slice(raw)
+                .map_err(|error| json_record_error("staged API key", &error))?;
+            nonblank(&record["OPENAI_API_KEY"]).is_some()
+        }
         "anthropic" => std::str::from_utf8(raw)
             .is_ok_and(|key| !key.trim().is_empty() && !key.trim().starts_with('{')),
         _ => false,
@@ -71,9 +78,19 @@ fn read_staged(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|error| format!("staged credential could not be read: {error}"))
 }
 
+/// Names the decoder class and position only: the record holds credential bytes.
+fn json_record_error(what: &str, error: &serde_json::Error) -> String {
+    format!(
+        "{what} is not a valid JSON record ({:?} at line {}, column {})",
+        error.classify(),
+        error.line(),
+        error.column()
+    )
+}
+
 fn identity(provider: &str, raw: &[u8]) -> Result<Value, String> {
     let record: Value = serde_json::from_slice(raw)
-        .map_err(|_| "staged credential is not a valid JSON record".to_owned())?;
+        .map_err(|error| json_record_error("staged credential", &error))?;
     let account = match provider {
         "openai" => {
             let tokens = &record["tokens"];
