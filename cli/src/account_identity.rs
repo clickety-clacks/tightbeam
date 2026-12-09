@@ -57,8 +57,15 @@ fn staged_identity(provider: &str, raw: &[u8], api_key: bool) -> Result<Value, S
                 .map_err(|error| json_record_error("staged API key", &error))?;
             nonblank(&record["OPENAI_API_KEY"]).is_some()
         }
-        "anthropic" => std::str::from_utf8(raw)
-            .is_ok_and(|key| !key.trim().is_empty() && !key.trim().starts_with('{')),
+        "anthropic" => {
+            let key = std::str::from_utf8(raw).map_err(|error| {
+                format!(
+                    "staged API key is not UTF-8 (invalid byte at offset {})",
+                    error.valid_up_to()
+                )
+            })?;
+            !key.trim().is_empty() && !key.trim().starts_with('{')
+        }
         _ => false,
     };
 
@@ -216,6 +223,10 @@ mod tests {
             staged_identity("openai", br#"{"tokens":{"access_token":"fixture"}}"#, true).is_err()
         );
         assert!(staged_identity("anthropic", br#"{"claudeAiOauth":{}}"#, true).is_err());
+        assert_eq!(
+            staged_identity("anthropic", b"fixture\xffkey", true).unwrap_err(),
+            "staged API key is not UTF-8 (invalid byte at offset 7)"
+        );
     }
 
     #[test]

@@ -25,10 +25,12 @@ subscription. Each session reports its own as `display.credentialKind`
     tightbeam onboard openai    --as-user <userId>
 
     # API key (non-interactive; the key is read from stdin and never leaves the host)
-    printenv ANTHROPIC_API_KEY | tightbeam onboard anthropic --api-key
-    printenv OPENAI_API_KEY    | tightbeam onboard openai    --api-key
-    printenv CURSOR_API_KEY    | tightbeam onboard cursor    --api-key
-    printenv OPENCODE_API_KEY  | tightbeam onboard opencode-go --api-key
+    printenv ANTHROPIC_API_KEY | tightbeam onboard anthropic --api-key --as-user <userId>
+    printenv OPENAI_API_KEY    | tightbeam onboard openai    --api-key --as-user <userId>
+    printenv CURSOR_API_KEY    | tightbeam onboard cursor    --api-key --as-user <userId>
+    printenv OPENCODE_API_KEY  | tightbeam onboard opencode-go --api-key --as-user <userId>
+
+After `tightbeam setup`, your `<userId>` is your login name on this computer.
 
 Cursor is API-key-only in Tightbeam. There is no subscription login; the CLI
 requires `--api-key` and reads the key from stdin. At launch the harness injects

@@ -465,7 +465,11 @@ defmodule Tightbeam.Credentials do
     alias Tightbeam.Harness.{Claude, ClaudeCli, Support}
     alias Tightbeam.Placement
 
-    with {:ok, target} <- Placement.account_target(config, host) do
+    # Quick setup asks for sign-in right after the gateway answers, while the
+    # boot readiness task may still be installing the adapter this probe runs.
+    # Wait out that install before probing.
+    with {:ok, target} <- Placement.account_target(config, host),
+         :ok <- Tightbeam.Spinup.Flight.await(host) do
       root = Path.join(target.host_config.base_dir, "adapters")
       adapter = Map.get(target, :adapter_binary) || Claude.installed_adapter(root)
 
@@ -2579,10 +2583,29 @@ defmodule Tightbeam.Credentials do
           {argv, event}
         )
       else
-        {:error, _reason} = error -> error
-        _ -> {:error, :staged_credential_identity_unavailable}
+        {:error, _reason} = error ->
+          error
+
+        {output, status} when is_binary(output) and is_integer(status) ->
+          log_identity_helper_failure(status, output)
+          {:error, :staged_credential_identity_unavailable}
+
+        _ ->
+          {:error, :staged_credential_identity_unavailable}
       end
     end
+  end
+
+  # The helper's refusal names only the decode class, position or I/O cause,
+  # never credential bytes. Keep its first line, bounded.
+  defp log_identity_helper_failure(status, output) do
+    line =
+      output
+      |> String.split("\n", trim: true)
+      |> List.first("")
+      |> String.slice(0, 240)
+
+    Logger.warning("staged credential identity check exited #{status}: #{line}")
   end
 
   defp staged_login_identity(db, account, staged, :subscription),

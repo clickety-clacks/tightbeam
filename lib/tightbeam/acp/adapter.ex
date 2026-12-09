@@ -666,7 +666,10 @@ defmodule Tightbeam.Acp.Adapter do
     # so the failure surfaces HERE as {:error, :closed} — no exception to
     # translate. Naming it explicitly is what carries the spawn error out.
     with {:ok, %{"protocolVersion" => 1} = initialize} <-
-           Conn.initialize(conn, timeout: :infinity),
+           Conn.initialize(conn,
+             timeout: :infinity,
+             subagents: Map.get(preset, :declare_subagents, true)
+           ),
          :ok <- test_provider_sign_in(adapter_harness(harness), conn) do
       {:ok, initialize}
     end

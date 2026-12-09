@@ -13,7 +13,7 @@ Endpoints:
   POST /v1beta/models/<model>:streamGenerateContent
                              Gemini API (antigravity), streamed (SSE);
                              :generateContent answers plain JSON.
-  GET  /v1/models            Model list from the script's "models", in a shape
+  GET  /v1/models            Model list (see "models" below), in a shape
                              both the Anthropic and OpenAI clients accept.
   GET  /v1/models/<id>       One model from that list.
 
@@ -33,6 +33,10 @@ Script format (JSON):
     ],
     "default": {"text": "OK"}
   }
+
+"models" is a list, or {"anthropic": [...], "openai": [...]} to list
+different models to Anthropic clients (requests carrying anthropic-version)
+and OpenAI clients. Without it, FAKE_MODEL_MODELS (the same JSON) applies.
 
 A rule matches when its "when.text" occurs in the latest user-authored text of
 the request. The first matching rule wins; otherwise "default" applies.
@@ -60,6 +64,7 @@ values), model, stream flag, tool names, the rule applied and the reply kind.
 """
 import argparse
 import json
+import os
 import sys
 import time
 import uuid
@@ -83,7 +88,8 @@ def load_script(path):
         raise SystemExit("fake_model: script must be a JSON object")
     script.setdefault("rules", [])
     script.setdefault("default", {"text": "OK"})
-    script.setdefault("models", [])
+    if "models" not in script:
+        script["models"] = json.loads(os.environ.get("FAKE_MODEL_MODELS") or "[]")
     return script
 
 
@@ -283,18 +289,31 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(data))).encode())
         self.wfile.flush()
 
+    def models_for_client(self):
+        models = self.script["models"]
+        if isinstance(models, dict):
+            api = "anthropic" if self.headers.get("anthropic-version") else "openai"
+            return models.get(api) or []
+        return models
+
     def do_GET(self):
         path = self.path.split("?")[0]
         self._record("models")
+        # One entry shape that both Anthropic and OpenAI clients accept. Tightbeam
+        # keeps an Anthropic entry only with max_input_tokens and
+        # capabilities.effort.
+        effort = {"supported": True, **{level: {"supported": True} for level in ("low", "medium", "high")}}
         models = [
             {"id": m, "type": "model", "display_name": m, "created_at": "2026-01-01T00:00:00Z",
-             "object": "model", "created": 1767225600, "owned_by": "e2e"}
-            for m in self.script["models"]
+             "object": "model", "created": 1767225600, "owned_by": "e2e",
+             "max_input_tokens": 200000, "max_tokens": 32000, "capabilities": {"effort": effort}}
+            for m in self.models_for_client()
         ]
         if path == "/v1/models":
             return self._json(200, {
                 "object": "list",
                 "data": models,
+                "models": [],
                 "has_more": False,
                 "first_id": models[0]["id"] if models else None,
                 "last_id": models[-1]["id"] if models else None,

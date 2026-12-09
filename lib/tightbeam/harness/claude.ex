@@ -8,11 +8,11 @@ defmodule Tightbeam.Harness.Claude do
   alias Tightbeam.Harness.{ClaudeCli, Support}
   alias Tightbeam.Model
 
-  # ACP 0.102.0 pins Claude Agent SDK 0.3.321, which bundles Claude Code
-  # 2.1.321 with Fable 5.2 support.
-  @adapter_version "0.102.0"
+  # ACP 0.115.1 pins Claude Agent SDK 0.3.337, which bundles Claude Code
+  # 2.1.337. Its ACP v1 core, which Tightbeam negotiates, is dist/v1/acp-agent.js.
+  @adapter_version "0.115.1"
   @adapter_package "claude-agent-acp"
-  @adapter_bundle "acp-agent.js"
+  @adapter_bundle "v1/acp-agent.js"
   @credential_env_vars %{
     subscription: "CLAUDE_CODE_OAUTH_TOKEN",
     api_key: "ANTHROPIC_API_KEY"
@@ -165,6 +165,12 @@ defmodule Tightbeam.Harness.Claude do
       meta: session_meta(session, guidance),
       permission_mode: "bypassPermissions",
       effort_config: "effort",
+      # From 0.108.1, claude-agent-acp ends a turn at its result for a client
+      # that declares subagents, while background subagents the turn started
+      # still run; their follow-up reply then arrives with no turn open. Tight
+      # Beam reads none of the child-session events that capability buys, so
+      # it is not declared, and the adapter holds the turn until the follow-up.
+      declare_subagents: false,
       resident_model_switch: :fork,
       canonical_model_prefixes: ["claude-"]
     }
