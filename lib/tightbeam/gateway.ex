@@ -387,6 +387,12 @@ defmodule Tightbeam.Gateway do
                do: [ip: {127, 0, 0, 1}],
                else: []
              )
+         ),
+         # After the listener: the relay reads through the gateway's own endpoint.
+         HarklightWakes.decision_relay(
+           db: db,
+           base_dir: config.base_dir,
+           cli: Path.join(cli_bin, "tightbeam")
          )
        ])
     |> Enum.reject(&is_nil/1)
