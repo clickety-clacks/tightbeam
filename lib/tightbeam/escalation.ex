@@ -19,6 +19,7 @@ defmodule Tightbeam.Escalation do
     Wakes,
     WakeStore
   }
+
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.{Hub, Publisher}
 
@@ -3297,35 +3298,35 @@ defmodule Tightbeam.Escalation do
   end
 
   defp operator_rule_by_status_in_txn(txn, call, request, answer, opts) do
-          case request.status do
-            "ruled" ->
-              replay_operator_ruling_in_txn(txn, call, request, answer)
+    case request.status do
+      "ruled" ->
+        replay_operator_ruling_in_txn(txn, call, request, answer)
 
-            "consumed" ->
-              case validate_terminal_request_in_txn(txn, request) do
-                %{failures: []} ->
-                  {error("not_open", "decision request is not open"), nil}
+      "consumed" ->
+        case validate_terminal_request_in_txn(txn, request) do
+          %{failures: []} ->
+            {error("not_open", "decision request is not open"), nil}
 
-                validation ->
-                  {record_integrity_refusal_in_txn(
-                     txn,
-                     request.id,
-                     validation,
-                     :detail,
-                     observer_principal(call)
-                   ), nil}
-              end
+          validation ->
+            {record_integrity_refusal_in_txn(
+               txn,
+               request.id,
+               validation,
+               :detail,
+               observer_principal(call)
+             ), nil}
+        end
 
-            "open" ->
-              with {:ok, decision} <- operator_decision(request, answer) do
-                rule_operator_request_in_txn(txn, call, request, decision, answer, opts)
-              else
-                {:error, reason} -> {reason, nil}
-              end
+      "open" ->
+        with {:ok, decision} <- operator_decision(request, answer) do
+          rule_operator_request_in_txn(txn, call, request, decision, answer, opts)
+        else
+          {:error, reason} -> {reason, nil}
+        end
 
-            _terminal_or_closed ->
-              {error("not_open", "decision request is not open"), nil}
-          end
+      _terminal_or_closed ->
+        {error("not_open", "decision request is not open"), nil}
+    end
   end
 
   # An allowlisted relay program passes on the owner's exact choice for a
@@ -3339,7 +3340,12 @@ defmodule Tightbeam.Escalation do
   defp relay_answer(request, call, relay) do
     labels = Enum.map(request.options || [], &Map.fetch!(&1, "label"))
     label = param(call, :decision)
-    evidence = Enum.map([:harklight_message, :harklight_revision, :harklight_answered_at], &param(call, &1))
+
+    evidence =
+      Enum.map(
+        [:harklight_message, :harklight_revision, :harklight_answered_at],
+        &param(call, &1)
+      )
 
     cond do
       not coordinator_request?(request) ->
