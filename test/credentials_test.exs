@@ -353,6 +353,7 @@ defmodule Tightbeam.CredentialsTest do
     key = "codex:#{id}@#{host}"
     parent = self()
     identity_key = start_supervised!({Agent, fn -> "fixture-key" end})
+    identity_refusal = start_supervised!({Agent, fn -> nil end}, id: :identity_refusal)
 
     assert :ok =
              DB.execute(db, """
@@ -370,11 +371,17 @@ defmodule Tightbeam.CredentialsTest do
       ["sh", "-c", script] ->
         assert script =~ "account-identity"
 
-        {JSON.encode!(%{
-           "stagedSha256" => "fixture-digest",
-           "identityKey" => Agent.get(identity_key, & &1),
-           "identityReason" => nil
-         }), 0}
+        case Agent.get(identity_refusal, & &1) do
+          nil ->
+            {JSON.encode!(%{
+               "stagedSha256" => "fixture-digest",
+               "identityKey" => Agent.get(identity_key, & &1),
+               "identityReason" => nil
+             }), 0}
+
+          refusal ->
+            {refusal, 1}
+        end
 
       [
         _helper,
@@ -500,6 +507,26 @@ defmodule Tightbeam.CredentialsTest do
 
     assert %{"identityKey" => "fixture-key", "loginState" => "signed_in"} =
              ProviderAccounts.get(db, id)
+
+    Agent.update(identity_refusal, fn _ ->
+      "staged credential is not a valid JSON record (Syntax at line 1, column 1)\n"
+    end)
+
+    # The refused sign-in above keeps its onboarding lease; reuse it.
+    File.write!(Path.join(staging, "auth.json"), "not json")
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, :staged_credential_identity_unavailable} =
+                 Credentials.finish_account_onboard(:openai, id, lease, config, server)
+      end)
+
+    assert log =~
+             "staged credential identity check exited 1: staged credential is not a valid JSON record (Syntax at line 1, column 1)"
+
+    refute_receive {:promoted, _}
+    assert File.read!(destination) == "re-signed synthetic credential"
+    Agent.update(identity_refusal, fn _ -> nil end)
 
     shared = Credentials.credential_path(base, host, :openai)
     File.write!(shared, "synthetic shared")

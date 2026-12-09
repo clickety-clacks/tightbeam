@@ -2579,10 +2579,29 @@ defmodule Tightbeam.Credentials do
           {argv, event}
         )
       else
-        {:error, _reason} = error -> error
-        _ -> {:error, :staged_credential_identity_unavailable}
+        {:error, _reason} = error ->
+          error
+
+        {output, status} when is_binary(output) and is_integer(status) ->
+          log_identity_helper_failure(status, output)
+          {:error, :staged_credential_identity_unavailable}
+
+        _ ->
+          {:error, :staged_credential_identity_unavailable}
       end
     end
+  end
+
+  # The helper's refusal names only the decode class, position or I/O cause,
+  # never credential bytes. Keep its first line, bounded.
+  defp log_identity_helper_failure(status, output) do
+    line =
+      output
+      |> String.split("\n", trim: true)
+      |> List.first("")
+      |> String.slice(0, 240)
+
+    Logger.warning("staged credential identity check exited #{status}: #{line}")
   end
 
   defp staged_login_identity(db, account, staged, :subscription),
