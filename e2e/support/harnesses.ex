@@ -40,6 +40,32 @@ defmodule Tightbeam.E2E.Harnesses do
   def credential_file(name), do: Map.fetch!(@credential_file, name)
 
   @doc """
+  Copies a used Codex ChatGPT sign-in back to `$TB_E2E_KEYS/codex/auth.json`
+  when it changed. Codex refresh tokens are single-use: once a copy refreshes,
+  the stored file's refresh token is spent and the next run cannot sign in.
+  The replace is atomic and the file stays mode 0600. Any other harness or
+  credential kind is left alone.
+  """
+  def write_back_credential(%{name: "codex", kind: "subscription", keys_dir: dir}, used)
+      when is_binary(dir) do
+    stored = Path.join(dir, credential_file("codex"))
+
+    with {:ok, new} <- File.read(used),
+         {:ok, old} <- File.read(stored),
+         false <- new == old do
+      tmp = "#{stored}.#{System.unique_integer([:positive])}.tmp"
+      File.write!(tmp, "")
+      File.chmod!(tmp, 0o600)
+      File.write!(tmp, new)
+      File.rename!(tmp, stored)
+    end
+
+    :ok
+  end
+
+  def write_back_credential(_harness, _used), do: :ok
+
+  @doc """
   Every tested harness with `:name`, `:cli_version`, `:model`, `:effort` and
   `:keys_dir`, plus `:available` (`:ok` or `{:not_run, reason}`): whether
   this host can run it at all (CLI on PATH, not excluded).
@@ -133,12 +159,15 @@ defmodule Tightbeam.E2E.Harnesses do
          "credential check through `#{harness.name}` did not answer within #{div(@probe_timeout_ms, 1000)}s"}
     end
   after
-    File.rm_rf(Path.join(scratch, "probe-#{harness.name}"))
+    work = Path.join(scratch, "probe-#{harness.name}")
+    write_back_credential(harness, Path.join([work, "config", credential_file(harness.name)]))
+    File.rm_rf(work)
   end
 
   # The probe runs with a scratch HOME and TMPDIR, and the CLI's config
   # directory is a scratch copy holding only the credential, so the CLI's
-  # working state never lands in $TB_E2E_KEYS, which is only read.
+  # working state never lands in $TB_E2E_KEYS. Only a refreshed Codex sign-in
+  # is copied back (`write_back_credential/2`).
   defp probe_command(h, work) do
     home = Path.join(work, "home")
     tmp = Path.join(work, "tmp")
