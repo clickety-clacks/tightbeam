@@ -8115,9 +8115,11 @@ defmodule Tightbeam.HarklightWakesTest do
         retry_now.(1, fn -> :ok end)
         assert eventually(fn -> length(pending_calls(agent)) == 2 end)
         assert Enum.uniq(pending_calls(agent)) == [pending_call(:prepare)]
-        assert eventually(fn -> match?({:ok, [_]}, DB.query(db, "SELECT prompt FROM wakes")) end)
+        # The receiver's notice. Main also gets its own incompatibility report.
+        notice = "SELECT prompt FROM wakes WHERE wakeId LIKE 'w_harklight_notice_recovery_%'"
+        assert eventually(fn -> match?({:ok, [_]}, DB.query(db, notice)) end)
 
-        assert {:ok, [[prompt]]} = DB.query(db, "SELECT prompt FROM wakes")
+        assert {:ok, [[prompt]]} = DB.query(db, notice)
         assert prompt =~ "serves every answer"
         assert {:ok, [[nil, nil, 0, 0]]} = pending_row(db)
         retry_now.(2, fn -> File.rm!(agent <> ".#{unquote(missing)}") end)
