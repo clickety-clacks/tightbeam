@@ -73,6 +73,15 @@ defmodule Tightbeam.LaneManager do
   @spec resume_message(String.t()) :: {:resume_lane, String.t()}
   def resume_message(session_key) when is_binary(session_key), do: {:resume_lane, session_key}
 
+  @doc """
+  Message for `DB.Txn.handoff/3` that resumes, at the paced rate, every session
+  with queued work on a shared route whose park was lifted (`adapterKey`
+  `<harness>:shared@<host>`). The manager reads those sessions after commit.
+  """
+  @spec resume_route_message(String.t()) :: {:resume_route, String.t()}
+  def resume_route_message(adapter_key) when is_binary(adapter_key),
+    do: {:resume_route, adapter_key}
+
   @doc "Force a reconcile pass now (also used by tests)."
   @spec reconcile(GenServer.server()) :: :ok
   def reconcile(server \\ __MODULE__), do: GenServer.call(server, :reconcile)
@@ -237,6 +246,11 @@ defmodule Tightbeam.LaneManager do
 
   def handle_cast({:resume_lane, session_key}, state) do
     {:noreply, enqueue_resumes(state, [session_key])}
+  end
+
+  def handle_cast({:resume_route, adapter_key}, state) do
+    {:noreply,
+     enqueue_resumes(state, HarnessProcess.queued_route_sessions(state.db, adapter_key))}
   end
 
   @impl true

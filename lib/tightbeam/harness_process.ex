@@ -600,33 +600,32 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   # Migration and other ownerless transactions have no post-commit outbox; the
-  # lane manager's startup and sweep passes resume what they release.
-  defp resume_lanes_in_txn(%DB.Txn{outbox: token, outbox_owner: owner} = txn, sessions)
+  # lane manager's startup and sweep passes resume what they release. Without a
+  # running lane manager the cast goes nowhere and its reconcile resumes them.
+  defp resume_route_in_txn(%DB.Txn{outbox: token, outbox_owner: owner} = txn, adapter_key)
        when is_reference(token) and owner == self() do
-    Enum.each(sessions, fn session_key ->
-      DB.Txn.handoff(
-        txn,
-        Tightbeam.LaneManager,
-        Tightbeam.LaneManager.resume_message(session_key)
-      )
-    end)
+    DB.Txn.handoff(
+      txn,
+      Tightbeam.LaneManager,
+      Tightbeam.LaneManager.resume_route_message(adapter_key)
+    )
   end
 
-  defp resume_lanes_in_txn(%DB.Txn{}, _sessions), do: :ok
+  defp resume_route_in_txn(%DB.Txn{}, _adapter_key), do: :ok
+
+  defp queued_route_sql do
+    """
+    SELECT s.sessionKey FROM sessions s
+    JOIN turns t ON t.sessionKey=s.sessionKey
+    WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued'
+    GROUP BY s.sessionKey ORDER BY MIN(t.seq)
+    """
+  end
 
   defp queued_shared_lanes_in_txn(txn, adapter_key) do
     [harness, host] = String.split(adapter_key, ":shared@", parts: 2)
 
-    DB.Txn.q(
-      txn,
-      """
-      SELECT s.sessionKey FROM sessions s
-      JOIN turns t ON t.sessionKey=s.sessionKey
-      WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued'
-      GROUP BY s.sessionKey ORDER BY MIN(t.seq)
-      """,
-      [harness, host]
-    )
+    DB.Txn.q(txn, queued_route_sql(), [harness, host])
     |> Enum.map(&hd/1)
   end
 
@@ -773,9 +772,10 @@ defmodule Tightbeam.HarnessProcess do
 
       # Every lift of a shared route's park, whatever released it, resumes the
       # sessions it held at the paced rate; none waits for the lane manager's
-      # next consistency pass, which would start them all at once.
+      # next consistency pass, which would start them all at once. The lane
+      # manager reads the route's queued sessions after commit.
       if resume? and String.contains?(adapter_key, ":shared@"),
-        do: resume_lanes_in_txn(txn, queued_shared_lanes_in_txn(txn, adapter_key))
+        do: resume_route_in_txn(txn, adapter_key)
     end
 
     :ok
@@ -798,8 +798,24 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   def resume_queued_in_txn(txn, harness, host) do
-    resume_lanes_in_txn(txn, queued_shared_lanes_in_txn(txn, "#{harness}:shared@#{host}"))
+    resume_route_in_txn(txn, "#{harness}:shared@#{host}")
     :ok
+  end
+
+  @doc false
+  # Active sessions on a shared route with queued work, oldest waiting first.
+  def queued_route_sessions(db, adapter_key) do
+    [harness, host] = String.split(adapter_key, ":shared@", parts: 2)
+
+    case DB.query(db, queued_route_sql(), [harness, host]) do
+      {:ok, rows} ->
+        Enum.map(rows, &hd/1)
+
+      {:error, _reason} ->
+        # The lane manager's next consistency pass resumes them instead.
+        Logger.error("could not read the queued sessions of #{adapter_key}")
+        []
+    end
   end
 
   def refresh_after_route_settlement_in_txn(txn, row) do

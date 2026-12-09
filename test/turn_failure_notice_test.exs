@@ -15,6 +15,7 @@ defmodule Tightbeam.TurnFailureNoticeTest do
     def handle_call({:ensure_lane, _key}, _from, state), do: {:reply, :ok, state}
     def handle_cast({:ensure_lane, _key}, state), do: {:noreply, state}
     def handle_cast({:resume_lane, _key}, state), do: {:noreply, state}
+    def handle_cast({:resume_route, _adapter_key}, state), do: {:noreply, state}
   end
 
   setup do

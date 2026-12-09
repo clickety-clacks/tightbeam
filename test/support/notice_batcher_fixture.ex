@@ -9,6 +9,7 @@ defmodule Tightbeam.NoticeBatcherFixture.LaneStub do
   def handle_cast({:ensure_lane, _session}, state), do: {:noreply, state}
   def handle_cast({:publish_terminals, _seqs}, state), do: {:noreply, state}
   def handle_cast({:resume_lane, _session}, state), do: {:noreply, state}
+  def handle_cast({:resume_route, _adapter_key}, state), do: {:noreply, state}
 end
 
 defmodule Tightbeam.NoticeBatcherFixture do

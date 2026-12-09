@@ -276,6 +276,10 @@ defmodule Tightbeam.GatewayTest do
 
     # Terminals handed to the lane manager at commit; this stub publishes none.
     def handle_cast({:publish_terminals, _seqs}, parent), do: {:noreply, parent}
+
+    # A lifted park's paced resumes; tests that need lanes started run a real manager.
+    def handle_cast({:resume_route, _adapter_key}, parent), do: {:noreply, parent}
+    def handle_cast({:resume_lane, _key}, parent), do: {:noreply, parent}
   end
 
   defmodule LaneWarning do
