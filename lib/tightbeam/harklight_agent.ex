@@ -202,6 +202,7 @@ defmodule Tightbeam.HarklightAgent do
       if input[:choice_groups_path],
         do: args ++ ["--choice-groups-json", input.choice_groups_path],
         else: args
+
     args = if input.message_kind, do: args ++ ["--kind", input.message_kind], else: args
     args = if input.importance, do: args ++ ["--importance", input.importance], else: args
     args = if input.stake, do: args ++ ["--stake", input.stake], else: args

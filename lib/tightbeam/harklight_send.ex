@@ -1479,7 +1479,8 @@ defmodule Tightbeam.HarklightSend do
     # combinations reach prepare with the caller's message fields.
     progress_passthrough =
       progress? and
-        (choices != [] or not is_nil(choice_groups) or not is_nil(answer_ui) or supplied_type not in [nil, "fyi", "progress"] or
+        (choices != [] or not is_nil(choice_groups) or not is_nil(answer_ui) or
+           supplied_type not in [nil, "fyi", "progress"] or
            message_kind not in [nil, "blocker", "success"])
 
     message_type =
@@ -1580,7 +1581,7 @@ defmodule Tightbeam.HarklightSend do
         {:error, "harklight_fyi_has_answer_controls"}
 
       not progress? and message_type == "request" and is_nil(answer_ui) and choices == [] and
-          is_nil(choice_groups) and reply != true ->
+        is_nil(choice_groups) and reply != true ->
         {:error, "harklight_request_needs_answer_controls"}
 
       true ->
