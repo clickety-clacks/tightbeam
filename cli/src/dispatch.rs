@@ -665,6 +665,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             reply,
             body,
             choices,
+            choice_groups,
             files,
             answer_ui,
             vendor_session_id,
@@ -700,6 +701,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = answer_ui {
                 params.push(string_field("answerUi", value));
+            }
+            if let Some(value) = choice_groups {
+                params.push(format!("\"choiceGroups\":{value}"));
             }
             if let Some(value) = vendor_session_id {
                 params.push(string_field("vendorSessionId", value));

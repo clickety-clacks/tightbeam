@@ -3201,6 +3201,83 @@ defmodule Tightbeam.HarklightWakesTest do
     assert %{outcome: "refused", reason: ^refusal_reason, wake_effect: "none"} = result
   end
 
+  test "grouped questions reach the Agent as a file and the split refusal reaches the agent",
+       %{db: db, call: call} do
+    groups = [
+      %{"id" => "day", "question" => "Which day?", "choices" => ["Tuesday", "Thursday"]},
+      %{
+        "id" => "place",
+        "question" => "Where?",
+        "choices" => [%{"id" => "office", "label" => "Office"}]
+      }
+    ]
+
+    split =
+      "A device or browser this person has used recently cannot show grouped questions. " <>
+        "Send each question as its own request message instead."
+
+    prepared = %{
+      sender: "sender",
+      session: @handle,
+      message: %{title: "Plan the offsite", message_type: "request"},
+      files: [],
+      supersedes_local: []
+    }
+
+    test_pid = self()
+
+    runner = fn
+      ["journal-id"] ->
+        frame(%{kind: "journal", journal_id: "send-journal"})
+
+      ["send", "--prepare", "--op-id", op | args] ->
+        assert [["--choice-groups-json", path]] =
+                 Enum.filter(
+                   Enum.chunk_every(args, 2, 1, :discard),
+                   &match?(["--choice-groups-json", _], &1)
+                 )
+
+        assert JSON.decode!(File.read!(path)) == groups
+        send(test_pid, {:groups_file, path})
+        refute "--choice" in args
+        send_prepared_frame(op, @handle, prepared)
+
+      ["send", "--execute", "--op-id", op] ->
+        {JSON.encode!(%{
+           kind: "refused",
+           operation: "send",
+           op_id: op,
+           status: 400,
+           error: "unsupported",
+           field: "answer_ui",
+           reason: "grouped_choices_unsupported",
+           message: split
+         }), 2}
+    end
+
+    result =
+      HarklightSend.send_request(
+        db,
+        %{
+          call
+          | params: %{
+              harklight_session: @handle,
+              message_type: "request",
+              choice_groups: groups,
+              sender_id: "sender",
+              title: "Plan the offsite"
+            }
+        },
+        runner: runner
+      )
+
+    assert %{outcome: "refused", reason: reason} = result
+    assert reason =~ "Send each question as its own request message instead"
+    assert reason =~ "grouped_choices_unsupported"
+    assert_received {:groups_file, path}
+    refute File.exists?(path)
+  end
+
   test "answer UI prepared content is retained when the send commits", %{db: db, call: call} do
     document = %{"schema" => "attention-client.ui/1", "opaque" => 18_446_744_073_709_551_617}
 
@@ -3645,6 +3722,58 @@ defmodule Tightbeam.HarklightWakesTest do
 
     assert answer_prompt =~ "--status applied|refused|received"
     assert answer_prompt =~ "the operation ID returned in the response"
+  end
+
+  test "a grouped answer reaches the sending session with one outcome per group",
+       %{db: db, call: call} do
+    outcome = %{
+      "kind" => "groups",
+      "groups" => [
+        %{
+          "id" => "day",
+          "answer" => %{
+            "kind" => "choice",
+            "id" => "tue",
+            "label" => "Tuesday",
+            "note" => "Morning if possible"
+          }
+        },
+        %{"id" => "place", "answer" => %{"kind" => "reply", "text" => "The library meeting room"}}
+      ]
+    }
+
+    final = %{
+      "kind" => "message",
+      "rev" => 43,
+      "data" => %{
+        "item_id" => "request",
+        "session" => @handle,
+        "revision" => 1,
+        "sender" => "sender",
+        "terminal" => %{
+          "state" => "answered",
+          "at_ms" => 100,
+          "answer" => %{"day" => "tue", "place" => "The library meeting room"},
+          "outcome" => outcome
+        }
+      }
+    }
+
+    assert :ok = HarklightWakes.capture_feed(db, @handle, 43, [final], :live)
+
+    assert {:ok, [[prompt]]} =
+             DB.query(
+               db,
+               """
+               SELECT w.prompt FROM harklight_wake_entries e JOIN wakes w ON w.wakeId=e.wakeId
+               WHERE w.sessionKey=?1 AND e.messageId='request'
+               """,
+               [call.session_key]
+             )
+
+    [line | _] = String.split(prompt, "\n\n", parts: 2)
+    assert JSON.decode!(line)["data"]["terminal"]["outcome"] == outcome
+    assert prompt =~ "harklight-result --handle #{@handle} --request request --in-reply-to v2_"
   end
 
   test "other requests on the same handle reach the same origin in feed order", %{

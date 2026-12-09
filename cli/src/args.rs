@@ -266,6 +266,7 @@ pub enum Command {
         reply: bool,
         body: Option<String>,
         choices: Vec<String>,
+        choice_groups: Option<serde_json::Value>,
         files: Vec<String>,
         answer_ui: Option<String>,
         vendor_session_id: Option<String>,
@@ -1234,18 +1235,26 @@ COMMANDS:
       [--type fyi|request|progress] [--kind blocker|success]
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
       [--reply] [--supersedes <id>]...
-      [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>]
+      [--body <text>] [--choices-json <array>] [--choice-groups-json <array>]
+      [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
       Add --reply to request Chat on the session route where Harklight supports it.
       Harklight decides which types, kinds, choices, and answer UI it accepts with progress.
-      FYI is acknowledged with Seen; request needs a choice, --reply, or --answer-ui. Importance is
-      your view; Harklight's ranking decides the priority the recipient sees.
+      FYI is acknowledged with Seen; request needs a choice, --reply, --choice-groups-json, or
+      --answer-ui. Importance is your view; Harklight's ranking decides the priority the
+      recipient sees.
       Correct and resend only after a definite refusal;
       settle an uncertain send with the same operation.
       --answer-ui passes the UI/1 document path unchanged; keep its image files in --files-json.
+      --choice-groups-json asks several questions in one request, as a JSON array of groups:
+      [{"id":"day","question":"Which day?","choices":["Tuesday","Thursday"]}, ...]; choices may
+      also be {"id","label"} objects. Harklight adds Other to every group. The person must answer
+      every group before submitting, and the answer has one entry per group (outcome kind groups).
+      If the send is refused because the person's devices or the Server cannot show grouped
+      questions, send each question as its own request message.
       Use blocker when the recipient must act before work can continue, or success when work finished,
       shipped, or otherwise succeeded.
       A decision request id durably associates the send with its originating briefing.
@@ -3561,6 +3570,7 @@ fn parse_flags(
                             | "decision-request-id"
                             | "filing-wake-id"
                             | "choices-json"
+                            | "choice-groups-json"
                             | "files-json"
                             | "answer-ui"
                             | "vendor-session-id"
@@ -3572,7 +3582,7 @@ fn parse_flags(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3677,6 +3687,13 @@ fn parse_flags(
                 reply: flags.contains_key("reply"),
                 body: flags.get("body").cloned(),
                 choices: list("choices-json")?,
+                choice_groups: match flags.get("choice-groups-json") {
+                    None => None,
+                    Some(value) => match serde_json::from_str::<serde_json::Value>(value) {
+                        Ok(groups @ serde_json::Value::Array(_)) => Some(groups),
+                        _ => return Err("--choice-groups-json must be a JSON array of groups".to_owned()),
+                    },
+                },
                 files: list("files-json")?,
                 answer_ui,
                 vendor_session_id: nonempty(flags, "vendor-session-id"),

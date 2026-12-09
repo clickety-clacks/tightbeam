@@ -197,6 +197,11 @@ defmodule Tightbeam.HarklightAgent do
 
     args = if is_nil(agent_type), do: args, else: args ++ ["--type", agent_type]
     args = if input.answer_ui, do: args ++ ["--answer-ui", input.answer_ui], else: args
+
+    args =
+      if input[:choice_groups_path],
+        do: args ++ ["--choice-groups-json", input.choice_groups_path],
+        else: args
     args = if input.message_kind, do: args ++ ["--kind", input.message_kind], else: args
     args = if input.importance, do: args ++ ["--importance", input.importance], else: args
     args = if input.stake, do: args ++ ["--stake", input.stake], else: args
