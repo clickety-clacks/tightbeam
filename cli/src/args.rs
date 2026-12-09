@@ -2254,7 +2254,7 @@ fn named(flags: &FlagValues, name: &str) -> Option<Option<String>> {
 }
 
 fn identity(flags: &FlagValues) -> Result<Identity, String> {
-    identity_from(flags, std::env::var("TIGHTBEAM_AS_PROCESS").ok())
+    identity_from(flags, crate::dispatch::env_setting("TIGHTBEAM_AS_PROCESS"))
 }
 
 /// A call with no identity flag is attributed to the process named by

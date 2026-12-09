@@ -37,10 +37,12 @@
 
 use std::path::{Path, PathBuf};
 
-/// Resolve `base_dir` from the process environment.
+/// Resolve `base_dir` from the process environment. A set but non-Unicode
+/// variable is still skipped, with a warning naming it (never its value).
 pub fn resolve() -> PathBuf {
-    let home = home_dir();
-    resolve_with(&|name| std::env::var(name).ok(), &home)
+    resolve_reporting_invalid_env(|name| {
+        eprintln!("tightbeam: {name} is not valid Unicode; ignoring it");
+    })
 }
 
 /// Resolve the same directory and report any configured value that cannot be decoded.

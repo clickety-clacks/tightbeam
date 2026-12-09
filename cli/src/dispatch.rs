@@ -2614,7 +2614,7 @@ pub fn discover() -> Result<Endpoint, String> {
 
 /// An unset setting is quiet. A set but non-Unicode one is ignored as before,
 /// with a warning naming the variable (never its value).
-fn env_setting(name: &str) -> Option<String> {
+pub(crate) fn env_setting(name: &str) -> Option<String> {
     match std::env::var(name) {
         Ok(value) => Some(value),
         Err(std::env::VarError::NotPresent) => None,
