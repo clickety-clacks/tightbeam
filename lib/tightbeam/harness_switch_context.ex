@@ -23,7 +23,10 @@ defmodule Tightbeam.HarnessSwitchContext do
   }
 
   alias Tightbeam.DB.Txn
+  alias Tightbeam.ErrorDiagnostic
   alias Tightbeam.KnownModels.Lookup
+
+  require Logger
 
   @table "harness_switch_contexts"
   @candidate_message_limit 256
@@ -422,7 +425,8 @@ defmodule Tightbeam.HarnessSwitchContext do
       compaction: compaction_evidence
     }
   rescue
-    _error ->
+    error ->
+      log_failure("context construction", :error, error)
       minimal = minimal_notice(snapshot, "context construction failed")
 
       %{
@@ -553,7 +557,9 @@ defmodule Tightbeam.HarnessSwitchContext do
       _ -> {:error, :invalid_bound_context}
     end
   rescue
-    _error -> {:error, :invalid_bound_context}
+    error ->
+      log_failure("bound context decode", :error, error)
+      {:error, :invalid_bound_context}
   end
 
   defp decode_bound_prompt_blocks(blocks) do
@@ -1038,9 +1044,13 @@ defmodule Tightbeam.HarnessSwitchContext do
       _ -> {:error, :incomplete_or_unusable_response}
     end
   rescue
-    _error -> {:error, :request_failed}
+    error ->
+      log_failure("compactor request", :error, error)
+      {:error, :request_failed}
   catch
-    :exit, _reason -> {:error, :request_failed}
+    :exit, reason ->
+      log_failure("compactor request", :exit, reason)
+      {:error, :request_failed}
   end
 
   defp valid_compactor_output(value) when is_binary(value) do
@@ -1457,7 +1467,8 @@ defmodule Tightbeam.HarnessSwitchContext do
         }
     end
   rescue
-    _error ->
+    error ->
+      log_failure("destination budget lookup", :error, error)
       %{status: "unverified", reason: "destination session payload or catalog lookup failed"}
   end
 
@@ -1609,12 +1620,24 @@ defmodule Tightbeam.HarnessSwitchContext do
        |> Map.merge(account || %{})
        |> attach_gateway_call(config)}
     else
-      {:error, :placement_unavailable} = error -> error
-      {:error, :credential_unavailable} = error -> error
-      {:error, :account_model_limited} = error -> error
-      {:error, _} -> {:error, :catalog_route_unavailable}
-      nil -> {:error, :capacity_unknown}
-      _ -> {:error, :credential_unavailable}
+      {:error, :placement_unavailable} = error ->
+        error
+
+      {:error, :credential_unavailable} = error ->
+        error
+
+      {:error, :account_model_limited} = error ->
+        error
+
+      {:error, reason} ->
+        log_failure("compactor route resolution", :error, reason)
+        {:error, :catalog_route_unavailable}
+
+      nil ->
+        {:error, :capacity_unknown}
+
+      _ ->
+        {:error, :credential_unavailable}
     end
   end
 
@@ -1690,7 +1713,13 @@ defmodule Tightbeam.HarnessSwitchContext do
 
     if GenServer.whereis(server), do: Credentials.status(provider, server), else: :unavailable
   catch
-    :exit, _reason -> :unavailable
+    # A credential server that is not running is an expected boot shape.
+    :exit, {:noproc, _} ->
+      :unavailable
+
+    :exit, reason ->
+      log_failure("compactor credential status", :exit, reason)
+      :unavailable
   end
 
   defp compactor_fences(db, _snapshot, session, route) do
@@ -1718,9 +1747,13 @@ defmodule Tightbeam.HarnessSwitchContext do
 
     standing ++ List.wrap(recent)
   rescue
-    _error -> []
+    error ->
+      log_failure("compactor fence inspection", :error, error)
+      []
   catch
-    :exit, _reason -> []
+    :exit, reason ->
+      log_failure("compactor fence inspection", :exit, reason)
+      []
   end
 
   defp record_compactor_failure(db, snapshot, session, route, reason) do
@@ -1734,10 +1767,28 @@ defmodule Tightbeam.HarnessSwitchContext do
       observed_at: System.system_time(:millisecond)
     })
   rescue
-    _error -> %{status: "record_failed"}
+    error ->
+      log_failure("compactor failure record", :error, error)
+      %{status: "record_failed"}
   catch
-    :exit, _reason -> %{status: "record_failed"}
+    :exit, reason ->
+      log_failure("compactor failure record", :exit, reason)
+      %{status: "record_failed"}
   end
+
+  # A class summary only: never history, prompts, generated text or credentials.
+  # Code-defined refusal atoms are named directly.
+  defp log_failure(phase, kind, reason) do
+    Logger.warning("harness switch #{phase} failed (#{failure_summary(kind, reason)})")
+  end
+
+  defp failure_summary(kind, reason) when is_atom(reason) and not is_nil(reason),
+    do: "#{kind} #{reason}"
+
+  defp failure_summary(kind, {tag, _detail}) when is_atom(tag) and not is_nil(tag),
+    do: "#{kind} #{tag}"
+
+  defp failure_summary(kind, reason), do: ErrorDiagnostic.log_summary(kind, reason)
 
   defp attach_gateway_call(compactor, config) do
     case get(config, :harness_switch_compactor_call) do

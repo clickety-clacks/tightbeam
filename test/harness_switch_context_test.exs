@@ -220,6 +220,31 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     assert count(failed.prompt, "WID19B_CURRENT_INPUT=next-request") == 1
   end
 
+  test "a raising compactor request falls back and logs only the exception class" do
+    raising_route =
+      compactor(fn _input, _instructions -> raise "SECRET_COMPACTOR_DETAIL" end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        handoff =
+          HarnessSwitchContext.build_handoff(
+            snapshot(),
+            fixture_entries(String.duplicate("processed source detail ", 180)),
+            "current input marker",
+            [],
+            budget(760),
+            raising_route
+          )
+
+        assert handoff.outcome == "fallback"
+      end)
+
+    assert log =~
+             "harness switch compactor request failed (error RuntimeError: exception raised)"
+
+    refute log =~ "SECRET_COMPACTOR_DETAIL"
+  end
+
   test "bounded fallback keeps the newest intact message and identifies omitted coverage" do
     snapshot =
       snapshot(%{
