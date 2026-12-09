@@ -67,8 +67,13 @@ defmodule Tightbeam.Harness.ClaudeCli do
 
   async function inspectLaunch() {
     if (cwd) process.chdir(cwd);
-    const entry = fs.realpathSync(adapter);
-    fs.accessSync(entry, fs.constants.X_OK);
+    let entry;
+    try {
+      entry = fs.realpathSync(adapter);
+      fs.accessSync(entry, fs.constants.X_OK);
+    } catch {
+      return { problem: 'adapter', adapter };
+    }
     let dir = path.dirname(entry);
     while (!fs.existsSync(path.join(dir, 'package.json'))) {
       const parent = path.dirname(dir);
@@ -76,7 +81,8 @@ defmodule Tightbeam.Harness.ClaudeCli do
       dir = parent;
     }
     const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-    if (pkg.name !== packageName) return { problem: 'package' };
+    if (pkg.name !== packageName) return { problem: 'package', packageName: pkg.name };
+    packageVersion = pkg.version;
 
     const override = process.env.CLAUDE_CODE_EXECUTABLE;
     const pinned = pkg.version === expected;
@@ -106,9 +112,12 @@ defmodule Tightbeam.Harness.ClaudeCli do
     return { ...await checkBundle(dir, pinned ? 'dist/claude-cli.js' : 'dist/acp-agent.js', minimum), pinned };
   }
 
+  // The installed adapter version rides every answer so a refusal can name it.
+  let packageVersion;
   inspectLaunch()
-    .catch(() => ({ problem: 'probe' }))
-    .then(result => process.stdout.write(JSON.stringify(result)));
+    .catch(error => ({ problem: 'probe', detail: String((error && error.message) || error) }))
+    .then(result => process.stdout.write(JSON.stringify(
+      packageVersion === undefined ? result : { ...result, packageVersion })));
   """
 
   @doc "Check and pin the executable on the launch host before the adapter is started."
@@ -216,17 +225,51 @@ defmodule Tightbeam.Harness.ClaudeCli do
     reason =
       "#{label(source)} reports #{version}. Claude Code #{result["floor"] || @floor} or newer is required"
 
-    refusal(host, if(result["pinned"], do: reason, else: reason <> ". " <> package_remedy()))
+    refusal(
+      host,
+      if(result["pinned"], do: reason, else: reason <> ". " <> package_remedy(result, host))
+    )
   end
 
   defp check_result({:ok, %{"supported" => true, "pinned" => true} = selection}, _host),
     do: {:ok, selection}
 
-  defp check_result({:ok, %{"pinned" => false}}, host), do: refusal(host, package_remedy())
-  defp check_result({:ok, %{"problem" => "package"}}, host), do: refusal(host, package_remedy())
+  defp check_result({:ok, %{"pinned" => false} = result}, host),
+    do: refusal(host, package_remedy(result, host))
+
+  defp check_result({:ok, %{"problem" => "package"} = result}, host),
+    do: refusal(host, package_remedy(result, host))
+
+  defp check_result({:ok, %{"problem" => "adapter"} = result}, host) do
+    refusal(
+      host,
+      "the Claude adapter is not installed on #{host}" <>
+        if(is_binary(result["adapter"]),
+          do: " (nothing runnable at #{result["adapter"]})",
+          else: ""
+        ) <>
+        "; this gateway needs #{Claude.install_package()} #{Claude.adapter_version()}"
+    )
+  end
+
+  defp check_result({:ok, %{"problem" => "bundle", "pinned" => true}}, host) do
+    refusal(
+      host,
+      "no supported Claude Code CLI was found on #{host}: `claude` on PATH is missing or " <>
+        "older than #{@pin_floor}, and the adapter's bundled Claude Code could not be run"
+    )
+  end
 
   defp check_result({:ok, %{"problem" => source}}, host) when source in ["override", "bundle"],
     do: refusal(host, "could not run #{label(source)} with --version")
+
+  defp check_result({:ok, %{"problem" => "probe", "detail" => detail}}, host)
+       when is_binary(detail),
+       do:
+         refusal(
+           host,
+           "could not resolve the Claude ACP executable or its SDK on the launch host: #{detail}"
+         )
 
   defp check_result(_, host),
     do: refusal(host, "could not resolve the Claude ACP executable or its SDK on the launch host")
@@ -234,8 +277,23 @@ defmodule Tightbeam.Harness.ClaudeCli do
   defp label("override"), do: "the CLAUDE_CODE_EXECUTABLE override"
   defp label("bundle"), do: "the bundled Claude Code executable"
 
-  defp package_remedy,
-    do: "the Claude ACP package must be reconciled to #{Claude.adapter_version()}"
+  defp package_remedy(result, host) do
+    expected = Claude.adapter_version()
+
+    found =
+      case result do
+        %{"packageName" => name} when is_binary(name) ->
+          "the Claude adapter on #{host} is the package #{name}, not #{Claude.install_package()}; "
+
+        %{"packageVersion" => version} when is_binary(version) ->
+          "the Claude adapter on #{host} is #{version}; this gateway needs #{expected}, so "
+
+        _ ->
+          ""
+      end
+
+    found <> "the Claude ACP package must be reconciled to #{expected}"
+  end
 
   defp refusal(host, reason),
     do:

@@ -492,17 +492,41 @@ defmodule Tightbeam.Credentials do
           Enum.map_join(ClaudeCli.selection_args(adapter, ""), " ", &Support.shell_quote/1)
 
       command = Support.catalog_probe_argv(target.host_config.ssh, script)
-      runner = Map.get(config, :sh_out) || target.sh
+      # The answer is the probe's stdout. Satellite shells can chatter on stderr
+      # (startup warnings, ssh notices), which must not land inside the JSON.
+      runner = Map.get(config, :sh_out) || Map.get(config, :sh) || (&Support.system_cmd_out/1)
 
       with {:ok, {output, 0}} <- Support.bounded_run(runner, command, 10_000),
            {:ok, %{"command" => [executable]}} <- ClaudeCli.selection_result(output, host),
            true <- Path.type(executable) == :absolute do
         {:ok, executable}
       else
-        _ -> {:error, :native_claude_executable_unavailable}
+        failure ->
+          {:error,
+           {:native_claude_executable_unavailable, native_claude_explanation(failure, host)}}
       end
     end
   end
+
+  # Say what the selection probe found, so onboarding names the actual problem.
+  defp native_claude_explanation({:error, %{message: message}}, _host), do: message
+
+  defp native_claude_explanation({:ok, %{"command" => [_node, script]}}, host),
+    do:
+      "the Claude Code CLI on #{host} is the script #{script}; sign-in needs a native executable"
+
+  defp native_claude_explanation({:ok, {output, status}}, host) when is_integer(status) do
+    detail = output |> to_string() |> String.trim()
+
+    "could not check the Claude adapter on #{host} (exit #{status})" <>
+      if(detail == "", do: "", else: ": " <> detail)
+  end
+
+  defp native_claude_explanation({:error, {:timeout, ms}}, host),
+    do: "the Claude adapter check on #{host} did not answer within #{div(ms, 1000)} seconds"
+
+  defp native_claude_explanation(_failure, host),
+    do: "could not find a native Claude Code executable on #{host}"
 
   @doc false
   def finish_native_claude_onboard(config, lease_id, server),

@@ -2768,6 +2768,14 @@ struct ClientUpdateHost {
     name: String,
     ssh: String,
     cli_bin: Option<String>,
+    base_dir: Option<String>,
+}
+
+/// One ACP adapter package and the exact version the gateway launches with.
+#[derive(Debug, PartialEq, Eq)]
+struct AdapterPin {
+    package: String,
+    version: String,
 }
 
 pub fn update_clients(identity: &Identity) -> Result<(), String> {
@@ -2778,102 +2786,24 @@ pub fn update_clients(identity: &Identity) -> Result<(), String> {
 fn update_clients_with(io: &mut dyn CeremonyIo, identity: &Identity) -> Result<(), String> {
     let request = dispatch::build_update_clients_request(identity);
     let response = io.dispatch(&request)?;
+    let pins = adapter_pins(response.as_ref())?;
     let hosts = client_update_hosts(response)?;
     let current_version = env!("CARGO_PKG_VERSION");
     let mut failed = 0;
 
     for host in hosts {
-        let Some(cli_bin) = host.cli_bin else {
+        let cli = update_client_cli(io, &host, current_version);
+        if cli.failed {
             failed += 1;
-            io.log(&format!(
-                "[update-clients] {}: refused — no CLI path registered",
-                host.name
-            ));
-            continue;
-        };
-        let remote_cli = format!("{cli_bin}/tightbeam");
-        let asked = ssh(
-            io,
-            false,
-            &host.ssh,
-            &format!("{} version", remote_path(&remote_cli)),
-        );
-
-        match asked {
-            Err(error) => {
-                failed += 1;
-                let outcome = if error.timed_out {
-                    "timed out"
-                } else if error.status == Some(255) {
-                    "unreachable"
-                } else {
-                    "question failed"
-                };
-                io.log(&format!(
-                    "[update-clients] {}: {outcome} — {}",
-                    host.name,
-                    command_failure(&error)
-                ));
-            }
-            Ok(answer) => match version_answer(&answer) {
-                None => {
+        }
+        // Adapters are npm packages, so they update on every platform even when
+        // this binary cannot be shipped to the satellite.
+        if cli.reachable && !pins.is_empty() {
+            if let Some(base_dir) = &host.base_dir {
+                if !update_client_adapters(io, &host, base_dir, &pins) && !cli.failed {
                     failed += 1;
-                    io.log(&format!(
-                        "[update-clients] {}: question failed — no unambiguous version answer",
-                        host.name
-                    ));
                 }
-                Some(version) if version == current_version => io.log(&format!(
-                    "[update-clients] {}: already current ({current_version})",
-                    host.name
-                )),
-                Some(version) => {
-                    let asked_target = ssh(io, false, &host.ssh, "uname -sm");
-                    let remote_target = match asked_target {
-                        Ok(answer) => target_answer(&answer),
-                        Err(error) => {
-                            failed += 1;
-                            io.log(&format!(
-                                "[update-clients] {}: target check failed — {}",
-                                host.name,
-                                command_failure(&error)
-                            ));
-                            continue;
-                        }
-                    };
-                    let Some(remote_target) = remote_target else {
-                        failed += 1;
-                        io.log(&format!(
-                            "[update-clients] {}: target check failed — no unambiguous target answer",
-                            host.name
-                        ));
-                        continue;
-                    };
-                    if remote_target != local_target_triple() {
-                        failed += 1;
-                        io.log(&format!(
-                            "[update-clients] {}: incompatible — local target {} differs from satellite target {remote_target}",
-                            host.name,
-                            local_target_triple()
-                        ));
-                        continue;
-                    }
-                    match ship_current_cli(io, false, &host.ssh, &cli_bin) {
-                        Ok(()) => io.log(&format!(
-                            "[update-clients] {}: updated ({version} -> {current_version})",
-                            host.name
-                        )),
-                        Err(error) => {
-                            failed += 1;
-                            io.log(&format!(
-                                "[update-clients] {}: refused — {}",
-                                host.name,
-                                command_failure(&error)
-                            ));
-                        }
-                    }
-                }
-            },
+            }
         }
     }
 
@@ -2884,6 +2814,340 @@ fn update_clients_with(io: &mut dyn CeremonyIo, identity: &Identity) -> Result<(
             "update-clients failed for {failed} host(s); see per-host outcomes above"
         ))
     }
+}
+
+struct ClientCliOutcome {
+    failed: bool,
+    reachable: bool,
+}
+
+fn update_client_cli(
+    io: &mut dyn CeremonyIo,
+    host: &ClientUpdateHost,
+    current_version: &str,
+) -> ClientCliOutcome {
+    let failure = |reachable| ClientCliOutcome {
+        failed: true,
+        reachable,
+    };
+    let Some(cli_bin) = host.cli_bin.as_deref() else {
+        io.log(&format!(
+            "[update-clients] {}: refused — no CLI path registered",
+            host.name
+        ));
+        return failure(true);
+    };
+    let remote_cli = format!("{cli_bin}/tightbeam");
+    let asked = ssh(
+        io,
+        false,
+        &host.ssh,
+        &format!("{} version", remote_path(&remote_cli)),
+    );
+
+    match asked {
+        Err(error) => {
+            let outcome = if error.timed_out {
+                "timed out"
+            } else if error.status == Some(255) {
+                "unreachable"
+            } else {
+                "question failed"
+            };
+            io.log(&format!(
+                "[update-clients] {}: {outcome} — {}",
+                host.name,
+                command_failure(&error)
+            ));
+            failure(!error.timed_out && error.status != Some(255))
+        }
+        Ok(answer) => match version_answer(&answer) {
+            None => {
+                io.log(&format!(
+                    "[update-clients] {}: question failed — no unambiguous version answer",
+                    host.name
+                ));
+                failure(true)
+            }
+            Some(version)
+                if version == current_version
+                    && same_version_is_current(io, host, cli_bin, current_version) =>
+            {
+                ClientCliOutcome {
+                    failed: false,
+                    reachable: true,
+                }
+            }
+            Some(version) => {
+                let asked_target = ssh(io, false, &host.ssh, "uname -sm");
+                let remote_target = match asked_target {
+                    Ok(answer) => target_answer(&answer),
+                    Err(error) => {
+                        io.log(&format!(
+                            "[update-clients] {}: target check failed — {}",
+                            host.name,
+                            command_failure(&error)
+                        ));
+                        return failure(true);
+                    }
+                };
+                let Some(remote_target) = remote_target else {
+                    io.log(&format!(
+                        "[update-clients] {}: target check failed — no unambiguous target answer",
+                        host.name
+                    ));
+                    return failure(true);
+                };
+                if remote_target != local_target_triple() {
+                    io.log(&format!(
+                        "[update-clients] {}: incompatible — local target {} differs from satellite target {remote_target}",
+                        host.name,
+                        local_target_triple()
+                    ));
+                    return failure(true);
+                }
+                match ship_current_cli(io, false, &host.ssh, cli_bin) {
+                    Ok(()) => {
+                        let build = match local_release_build(io) {
+                            Ok(Some((tag, _, _))) => format!(" as {tag}"),
+                            Ok(None) => String::new(),
+                            Err(error) => format!(" (release build unreadable: {error})"),
+                        };
+                        io.log(&format!(
+                            "[update-clients] {}: updated ({version} -> {current_version}){build}",
+                            host.name
+                        ));
+                        ClientCliOutcome {
+                            failed: false,
+                            reachable: true,
+                        }
+                    }
+                    Err(error) => {
+                        io.log(&format!(
+                            "[update-clients] {}: refused — {}",
+                            host.name,
+                            command_failure(&error)
+                        ));
+                        failure(true)
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// For a satellite on this CLI's version: whether its build needs no refresh. Logs
+/// the outcome when it does not. A source build compares by version alone.
+fn same_version_is_current(
+    io: &mut dyn CeremonyIo,
+    host: &ClientUpdateHost,
+    cli_bin: &str,
+    current_version: &str,
+) -> bool {
+    let current = || {
+        format!(
+            "[update-clients] {}: already current ({current_version})",
+            host.name
+        )
+    };
+    let (tag, build, sha256) = match local_release_build(io) {
+        Ok(Some(release)) => release,
+        Ok(None) => {
+            io.log(&current());
+            return true;
+        }
+        Err(reason) => {
+            io.log(&format!(
+                "[update-clients] {}: build check failed — {reason}; leaving the CLI as is",
+                host.name
+            ));
+            return true;
+        }
+    };
+    let destination = format!("{cli_bin}/tightbeam");
+    match remote_cli_snapshot(io, &host.ssh, &destination)
+        .map_err(|error| command_failure(&error))
+        .and_then(|snapshot| refresh_decision(&snapshot, current_version, &sha256, Some(build)))
+    {
+        Ok(RefreshDecision::AlreadyCurrent) => {
+            io.log(&format!("{} {tag}", current()));
+            true
+        }
+        Ok(RefreshDecision::Keep(kept)) => {
+            io.log(&format!(
+                "[update-clients] {}: kept ({current_version}+{kept}, not older than {tag})",
+                host.name
+            ));
+            true
+        }
+        Ok(RefreshDecision::Update) => false,
+        Err(reason) => {
+            io.log(&format!(
+                "[update-clients] {}: build check failed — {reason}; leaving the CLI as is",
+                host.name
+            ));
+            true
+        }
+    }
+}
+
+/// Bring a satellite's ACP adapters to the gateway's pins, whatever it holds now,
+/// and report the versions it holds afterwards. Returns whether every pin holds.
+fn update_client_adapters(
+    io: &mut dyn CeremonyIo,
+    host: &ClientUpdateHost,
+    base_dir: &str,
+    pins: &[AdapterPin],
+) -> bool {
+    let adapters_dir = format!("{}/adapters", base_dir.trim_end_matches('/'));
+    let before = match installed_adapter_versions(io, host, &adapters_dir, pins) {
+        Ok(versions) => versions,
+        Err(reason) => {
+            io.log(&format!(
+                "[update-clients] {}: adapters check failed — {reason}",
+                host.name
+            ));
+            return false;
+        }
+    };
+    if pins_hold(pins, &before) {
+        io.log(&format!(
+            "[update-clients] {}: adapters current ({})",
+            host.name,
+            describe_adapters(pins, &before, None)
+        ));
+        return true;
+    }
+
+    // `--save-exact` records the pin itself in the adapters manifest, so a later
+    // plain `npm install` in that directory cannot float the packages again.
+    let install = format!(
+        "npm install --prefix {} --save-exact {}",
+        remote_path(&adapters_dir),
+        pins.iter()
+            .map(|pin| shell_quote(&format!("{}@{}", pin.package, pin.version)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let installed = ssh(io, false, &host.ssh, &install);
+    let after = installed_adapter_versions(io, host, &adapters_dir, pins);
+    match (installed, after) {
+        (Ok(_), Ok(after)) if pins_hold(pins, &after) => {
+            io.log(&format!(
+                "[update-clients] {}: adapters updated ({})",
+                host.name,
+                describe_adapters(pins, &after, Some(&before))
+            ));
+            true
+        }
+        (Ok(_), Ok(after)) => {
+            io.log(&format!(
+                "[update-clients] {}: adapters still differ from this gateway's pins after npm install ({})",
+                host.name,
+                describe_adapters(pins, &after, Some(&before))
+            ));
+            false
+        }
+        (Err(error), after) => {
+            let now = after.unwrap_or(before);
+            io.log(&format!(
+                "[update-clients] {}: adapters update failed — {}; installed now: {}",
+                host.name,
+                command_failure(&error),
+                describe_adapters(pins, &now, None)
+            ));
+            false
+        }
+        (Ok(_), Err(reason)) => {
+            io.log(&format!(
+                "[update-clients] {}: adapters installed but could not be read back — {reason}",
+                host.name
+            ));
+            false
+        }
+    }
+}
+
+/// Read each pinned package's installed version on the satellite (None when absent).
+fn installed_adapter_versions(
+    io: &mut dyn CeremonyIo,
+    host: &ClientUpdateHost,
+    adapters_dir: &str,
+    pins: &[AdapterPin],
+) -> Result<Vec<Option<String>>, String> {
+    const READ: &str = "const fs=require('fs'),path=require('path');\
+const [dir,...names]=process.argv.slice(1);\
+console.log(JSON.stringify(names.map(name=>{try{return JSON.parse(fs.readFileSync(\
+path.join(dir,'node_modules',name,'package.json'),'utf8')).version}catch{return null}})))";
+    let script = format!(
+        "node -e {} {} {}",
+        shell_quote(READ),
+        remote_path(adapters_dir),
+        pins.iter()
+            .map(|pin| shell_quote(&pin.package))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let answer = ssh(io, false, &host.ssh, &script).map_err(|error| command_failure(&error))?;
+    let last = answer
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .ok_or_else(|| "no adapter version answer".to_owned())?;
+    let versions: Vec<Option<String>> = serde_json::from_str(last)
+        .map_err(|error| format!("unreadable adapter version answer {last:?}: {error}"))?;
+    if versions.len() == pins.len() {
+        Ok(versions)
+    } else {
+        Err("adapter version answer did not cover every package".to_owned())
+    }
+}
+
+fn pins_hold(pins: &[AdapterPin], versions: &[Option<String>]) -> bool {
+    pins.iter()
+        .zip(versions)
+        .all(|(pin, version)| version.as_deref() == Some(pin.version.as_str()))
+}
+
+fn describe_adapters(
+    pins: &[AdapterPin],
+    versions: &[Option<String>],
+    before: Option<&[Option<String>]>,
+) -> String {
+    pins.iter()
+        .enumerate()
+        .map(|(index, pin)| {
+            let now = versions[index].as_deref().unwrap_or("missing");
+            match before.map(|before| before[index].as_deref().unwrap_or("missing")) {
+                Some(was) if was != now => format!("{} {was} -> {now}", pin.package),
+                _ => format!("{} {now}", pin.package),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn adapter_pins(response: Option<&serde_json::Value>) -> Result<Vec<AdapterPin>, String> {
+    let Some(adapters) = response.and_then(|result| result.get("adapters")) else {
+        return Ok(Vec::new());
+    };
+    adapters
+        .as_array()
+        .ok_or_else(|| "update-clients returned malformed adapter pins".to_owned())?
+        .iter()
+        .map(|pin| {
+            let field = |name: &str| {
+                pin.get(name)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("update-clients returned an adapter pin without {name}"))
+            };
+            Ok(AdapterPin {
+                package: field("package")?,
+                version: field("version")?,
+            })
+        })
+        .collect()
 }
 
 fn version_answer(output: &str) -> Option<&str> {
@@ -2970,6 +3234,10 @@ fn client_update_hosts(
                     .to_owned(),
                 cli_bin: host
                     .get("cliBin")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                base_dir: host
+                    .get("baseDir")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
             })
@@ -3217,7 +3485,11 @@ fn ship_current_cli(
         env!("CARGO_PKG_VERSION"),
         None,
         None,
-    )
+    )?;
+    if let Some((tag, _build, sha256)) = local_release_build(io).map_err(exec_failure)? {
+        write_build_marker(io, dry_run, ssh_dest, cli_bin, &tag, &sha256)?;
+    }
+    Ok(())
 }
 
 /// The satellite CLI runs `tightbeam harklight-agent` from `../libexec`.
@@ -3404,13 +3676,98 @@ fn ship_cli_binary(
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RemoteCliSnapshot {
     Missing,
-    Present { version: String, sha256: String },
+    /// `build` is the release build number from the satellite's build marker, and is
+    /// known only when the marker names the binary actually installed.
+    Present {
+        version: String,
+        sha256: String,
+        build: Option<u64>,
+    },
+}
+
+/// Beside each shipped CLI: `<tag> <sha256>` of the release build it came from.
+/// A satellite CLI answers only its version, so this is how the next refresh tells
+/// two builds of one version apart.
+const BUILD_MARKER: &str = ".tightbeam-build";
+
+fn build_marker_path(cli_bin: &str) -> String {
+    format!("{}/{BUILD_MARKER}", cli_bin.trim_end_matches('/'))
+}
+
+/// The release build number in a tag such as `v0.1.17+7393`.
+fn tag_build(tag: &str) -> Result<Option<u64>, String> {
+    match tag.split_once('+') {
+        None => Ok(None),
+        Some((_, build)) => build
+            .parse()
+            .map(Some)
+            .map_err(|error| format!("release tag {tag} has an unreadable build number: {error}")),
+    }
+}
+
+/// The build marker's build number, when the marker names the binary with `sha256`.
+fn marker_build(line: Option<&str>, sha256: &str) -> Result<Option<u64>, String> {
+    let Some(line) = line else {
+        return Ok(None);
+    };
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    match fields.as_slice() {
+        [tag, marked] if *marked == sha256 => tag_build(tag),
+        _ => Ok(None),
+    }
+}
+
+fn write_build_marker(
+    io: &mut dyn CeremonyIo,
+    dry_run: bool,
+    ssh_dest: &str,
+    cli_bin: &str,
+    tag: &str,
+    sha256: &str,
+) -> Result<(), ExecFailure> {
+    let marker = build_marker_path(cli_bin);
+    let staged = format!("{marker}.update-{}", std::process::id());
+    ssh(
+        io,
+        dry_run,
+        ssh_dest,
+        &format!(
+            "printf '%s %s\\n' {} {} > {staged} && mv -f {staged} {}",
+            shell_quote(tag),
+            shell_quote(sha256),
+            remote_path(&marker),
+            staged = remote_path(&staged)
+        ),
+    )
+    .map(|_| ())
+}
+
+/// This CLI's release tag, build number and binary SHA-256, when it runs from a
+/// packaged release. A source build has none and compares by version alone.
+fn local_release_build(io: &dyn CeremonyIo) -> Result<Option<(String, u64, String)>, String> {
+    let executable = io.current_exe()?;
+    let packaged = executable
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|root| root.join("release-provenance.json").exists());
+    if !packaged {
+        return Ok(None);
+    }
+    let identity = current_release_identity(io)?;
+    let Some(build) = tag_build(&identity.tag)? else {
+        return Ok(None);
+    };
+    let bytes = fs::read(&executable)
+        .map_err(|error| format!("cannot read this CLI to hash it: {error}"))?;
+    Ok(Some((identity.tag, build, sha256_hex(&bytes))))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RefreshDecision {
     Update,
     AlreadyCurrent,
+    /// The satellite holds this newer or equal build of the same version.
+    Keep(u64),
 }
 
 fn refresh_darwin_cli(
@@ -3427,11 +3784,10 @@ fn refresh_darwin_cli(
         artifact.package_name, DARWIN_AARCH64_TARGET, artifact.tag, artifact.commit
     ));
 
-    if let Some(agent) = &artifact.harklight_agent {
-        ship_harklight_agent(io, dry_run, ssh_dest, cli_bin, &agent.path)?;
-    }
-
     if dry_run {
+        if let Some(agent) = &artifact.harklight_agent {
+            ship_harklight_agent(io, true, ssh_dest, cli_bin, &agent.path)?;
+        }
         return ship_cli_binary(
             io,
             true,
@@ -3447,10 +3803,30 @@ fn refresh_darwin_cli(
 
     let destination = format!("{cli_bin}/tightbeam");
     let snapshot = remote_cli_snapshot(io, ssh_dest, &destination)?;
-    match refresh_decision(&snapshot, &artifact.version, &artifact.sha256).map_err(exec_failure)? {
+    let decision = refresh_decision(
+        &snapshot,
+        &artifact.version,
+        &artifact.sha256,
+        tag_build(&artifact.tag).map_err(exec_failure)?,
+    )
+    .map_err(exec_failure)?;
+    // The bundled Agent travels with the CLI build; a kept newer build keeps its own.
+    if !matches!(decision, RefreshDecision::Keep(_)) {
+        if let Some(agent) = &artifact.harklight_agent {
+            ship_harklight_agent(io, false, ssh_dest, cli_bin, &agent.path)?;
+        }
+    }
+    match decision {
         RefreshDecision::AlreadyCurrent => {
             io.log(&format!(
                 "[assimilate] CLI already current ({}, {})",
+                artifact.version, artifact.tag
+            ));
+            return Ok(());
+        }
+        RefreshDecision::Keep(build) => {
+            io.log(&format!(
+                "[assimilate] CLI kept: the satellite holds {}+{build}, not older than {}",
                 artifact.version, artifact.tag
             ));
             return Ok(());
@@ -3460,6 +3836,11 @@ fn refresh_darwin_cli(
 
     let prior_version = match &snapshot {
         RemoteCliSnapshot::Missing => "missing".to_owned(),
+        RemoteCliSnapshot::Present {
+            version,
+            build: Some(build),
+            ..
+        } => format!("{version}+{build}"),
         RemoteCliSnapshot::Present { version, .. } => version.clone(),
     };
     ship_cli_binary(
@@ -3472,6 +3853,14 @@ fn refresh_darwin_cli(
         &artifact.version,
         Some(&artifact.sha256),
         Some(&snapshot),
+    )?;
+    write_build_marker(
+        io,
+        false,
+        ssh_dest,
+        cli_bin,
+        &artifact.tag,
+        &artifact.sha256,
     )?;
     io.log(&format!(
         "[assimilate] CLI updated ({prior_version} -> {} from {})",
@@ -3486,8 +3875,14 @@ fn remote_cli_snapshot(
     destination: &str,
 ) -> Result<RemoteCliSnapshot, ExecFailure> {
     let path = remote_path(destination);
+    let marker = remote_path(&format!(
+        "{}/{BUILD_MARKER}",
+        destination
+            .rsplit_once('/')
+            .map_or(".", |(directory, _)| directory)
+    ));
     let script = format!(
-        "if [ -L {path} ]; then printf 'symlink\\n'; elif [ ! -e {path} ]; then printf 'missing\\n'; elif [ ! -f {path} ] || [ ! -x {path} ]; then printf 'invalid\\n'; else printf 'present\\n'; {path} version; shasum -a 256 {path}; fi"
+        "if [ -L {path} ]; then printf 'symlink\\n'; elif [ ! -e {path} ]; then printf 'missing\\n'; elif [ ! -f {path} ] || [ ! -x {path} ]; then printf 'invalid\\n'; else printf 'present\\n'; {path} version; {{ shasum -a 256 {path} 2>/dev/null || sha256sum {path}; }}; if [ -f {marker} ]; then head -n 1 {marker}; fi; fi"
     );
     let output = ssh(io, false, ssh_dest, &script)?;
     let mut lines = output.lines();
@@ -3510,7 +3905,12 @@ fn remote_cli_snapshot(
                 .and_then(sha256_from_shasum)
                 .ok_or_else(|| exec_failure("cannot read existing satellite CLI SHA-256"))?
                 .to_owned();
-            Ok(RemoteCliSnapshot::Present { version, sha256 })
+            let build = marker_build(lines.next(), &sha256).map_err(exec_failure)?;
+            Ok(RemoteCliSnapshot::Present {
+                version,
+                sha256,
+                build,
+            })
         }
         other => Err(exec_failure(format!(
             "cannot classify existing satellite CLI state: {other:?}"
@@ -3545,8 +3945,14 @@ fn refresh_decision(
     snapshot: &RemoteCliSnapshot,
     target_version: &str,
     target_sha256: &str,
+    target_build: Option<u64>,
 ) -> Result<RefreshDecision, String> {
-    let RemoteCliSnapshot::Present { version, sha256 } = snapshot else {
+    let RemoteCliSnapshot::Present {
+        version,
+        sha256,
+        build,
+    } = snapshot
+    else {
         return Ok(RefreshDecision::Update);
     };
     let current = stable_version_components(version).ok_or_else(|| {
@@ -3560,9 +3966,18 @@ fn refresh_decision(
         )),
         std::cmp::Ordering::Less => Ok(RefreshDecision::Update),
         std::cmp::Ordering::Equal if sha256 == target_sha256 => Ok(RefreshDecision::AlreadyCurrent),
-        std::cmp::Ordering::Equal => Err(format!(
-            "existing satellite CLI has version {version} but a different build digest; refusing to replace it by inference"
-        )),
+        // Same version, another binary: the release build decides. A satellite CLI
+        // without a marker predates build markers, so it is older than any build
+        // that carries one.
+        std::cmp::Ordering::Equal => match (build, target_build) {
+            (Some(current), Some(target)) if *current >= target => {
+                Ok(RefreshDecision::Keep(*current))
+            }
+            (_, Some(_)) => Ok(RefreshDecision::Update),
+            (_, None) => Err(format!(
+                "existing satellite CLI has version {version} but a different build digest; refusing to replace it by inference"
+            )),
+        },
     }
 }
 
@@ -6125,7 +6540,7 @@ mod tests {
     fn refresh_decision_preserves_newer_or_different_same_version_cli() {
         let target_sha = "a".repeat(64);
         assert_eq!(
-            refresh_decision(&RemoteCliSnapshot::Missing, "0.1.9", &target_sha).unwrap(),
+            refresh_decision(&RemoteCliSnapshot::Missing, "0.1.9", &target_sha, None).unwrap(),
             RefreshDecision::Update
         );
         assert_eq!(
@@ -6133,9 +6548,11 @@ mod tests {
                 &RemoteCliSnapshot::Present {
                     version: "0.1.8".to_owned(),
                     sha256: "b".repeat(64),
+                    build: None,
                 },
                 "0.1.9",
                 &target_sha,
+                None,
             )
             .unwrap(),
             RefreshDecision::Update
@@ -6145,9 +6562,11 @@ mod tests {
                 &RemoteCliSnapshot::Present {
                     version: "0.1.9".to_owned(),
                     sha256: target_sha.clone(),
+                    build: None,
                 },
                 "0.1.9",
                 &target_sha,
+                None,
             )
             .unwrap(),
             RefreshDecision::AlreadyCurrent
@@ -6157,9 +6576,11 @@ mod tests {
                 &RemoteCliSnapshot::Present {
                     version: "0.1.10".to_owned(),
                     sha256: "b".repeat(64),
+                    build: None,
                 },
                 "0.1.9",
                 &target_sha,
+                None,
             )
             .unwrap_err()
             .contains("newer")
@@ -6169,13 +6590,52 @@ mod tests {
                 &RemoteCliSnapshot::Present {
                     version: "0.1.9".to_owned(),
                     sha256: "b".repeat(64),
+                    build: None,
                 },
                 "0.1.9",
                 &target_sha,
+                None,
             )
             .unwrap_err()
             .contains("different build digest")
         );
+
+        // Same version, another binary: a release build decides by build number.
+        let same_version = |build| RemoteCliSnapshot::Present {
+            version: "0.1.9".to_owned(),
+            sha256: "b".repeat(64),
+            build,
+        };
+        assert_eq!(
+            refresh_decision(&same_version(None), "0.1.9", &target_sha, Some(7393)).unwrap(),
+            RefreshDecision::Update
+        );
+        assert_eq!(
+            refresh_decision(&same_version(Some(7322)), "0.1.9", &target_sha, Some(7393)).unwrap(),
+            RefreshDecision::Update
+        );
+        assert_eq!(
+            refresh_decision(&same_version(Some(7393)), "0.1.9", &target_sha, Some(7393)).unwrap(),
+            RefreshDecision::Keep(7393)
+        );
+        assert_eq!(
+            refresh_decision(&same_version(Some(7400)), "0.1.9", &target_sha, Some(7393)).unwrap(),
+            RefreshDecision::Keep(7400)
+        );
+    }
+
+    #[test]
+    fn build_marker_counts_only_for_the_binary_it_names() {
+        let sha = "c".repeat(64);
+        assert_eq!(
+            marker_build(Some(&format!("v0.1.17+7322 {sha}")), &sha),
+            Ok(Some(7322))
+        );
+        assert_eq!(
+            marker_build(Some(&format!("v0.1.17+7322 {}", "d".repeat(64))), &sha),
+            Ok(None)
+        );
+        assert_eq!(marker_build(None, &sha), Ok(None));
     }
 
     #[cfg(target_os = "macos")]
@@ -6208,6 +6668,7 @@ mod tests {
         RemoteCliSnapshot::Present {
             version: version.to_owned(),
             sha256: promotion_test_sha256(path),
+            build: None,
         }
     }
 
@@ -6468,6 +6929,7 @@ mod tests {
         let changed_snapshot = RemoteCliSnapshot::Present {
             version: "0.1.8".to_owned(),
             sha256: promotion_test_sha256(&failed_stage),
+            build: None,
         };
         let failed = ProcessCommand::new("/bin/sh")
             .arg("-c")
@@ -6820,6 +7282,7 @@ mod tests {
             RemoteCliSnapshot::Present {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 sha256: fixture.binary_sha256.clone(),
+                build: None,
             }
         );
         eprintln!(

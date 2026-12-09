@@ -1722,14 +1722,21 @@ defmodule Tightbeam.Gateway do
             |> Placement.hosts(db)
             |> Enum.flat_map(fn
               {name, %{ssh: ssh} = host} when not is_nil(ssh) ->
-                [%{name: name, ssh: ssh, cli_bin: host[:cli_bin]}]
+                [%{name: name, ssh: ssh, cli_bin: host[:cli_bin], base_dir: host[:base_dir]}]
 
               {_name, %{ssh: nil}} ->
                 []
             end)
             |> Enum.sort_by(& &1.name)
 
-          %{hosts: hosts}
+          # The ACP adapter pins this gateway launches with. The CLI brings every
+          # satellite's adapters to exactly these, whatever they hold now.
+          adapters =
+            for module <- Harness.all(), Harness.npm_adapter?(module) do
+              %{package: module.install_package(), version: module.adapter_version()}
+            end
+
+          %{hosts: hosts, adapters: adapters}
         end),
       {"identity-edit", ["identity.updated"]} =>
         identity_mutation_handler(config, db, fn call ->
@@ -7850,6 +7857,24 @@ defmodule Tightbeam.Gateway do
           credential_validity: "unverified"
         ] ++ facts
       )
+    )
+  end
+
+  defp onboard_failed(
+         _message,
+         {:native_claude_executable_unavailable, explanation},
+         provider,
+         machine,
+         phase,
+         facts
+       ) do
+    onboard_failed(
+      "native_claude_executable_unavailable: " <> explanation,
+      :native_claude_executable_unavailable,
+      provider,
+      machine,
+      phase,
+      facts
     )
   end
 
