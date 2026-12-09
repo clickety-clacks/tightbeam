@@ -357,13 +357,15 @@ defmodule Tightbeam.Harness.Pi do
         Providers.configured?(target, name)
 
       {:error, reason} ->
-        Logger.warning(
-          "pi named route target lookup failed (#{ErrorDiagnostic.log_summary(:error, reason)})"
-        )
+        Logger.warning("pi named route target lookup failed (#{target_failure(reason)})")
 
         false
     end
   end
+
+  # Placement refuses with a bare atom such as :unknown_host.
+  defp target_failure(reason) when is_atom(reason), do: "error #{reason}"
+  defp target_failure(reason), do: ErrorDiagnostic.log_summary(:error, reason)
 
   @impl true
   def credential_env_vars, do: []
