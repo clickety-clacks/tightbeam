@@ -5382,6 +5382,231 @@ defmodule Tightbeam.HarklightWakesTest do
     assert length(told.("w_harklight_listening_%")) == 2
   end
 
+  @tag shared_feed: true
+  test "with the shared feed, a stream that keeps dying before it can say it stopped still " <>
+         "tells its conversation, and the next one that stays up tells it it is back",
+       %{db: db, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit')
+          printf '%s\n' '{"kind":"caught_up","rev":8}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    manager =
+      start_supervised!(
+        {HarklightWakes, db: db, outage_notice_delay_ms: 400, feed_steady_delay_ms: 150}
+      )
+
+    stream = fn -> :sys.get_state(manager).hubs[""] end
+
+    told = fn pattern ->
+      {:ok, rows} =
+        DB.query(db, "SELECT sessionKey,prompt FROM wakes WHERE wakeId LIKE ?1", [pattern])
+
+      rows
+    end
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT rev FROM harklight_account_feeds") == {:ok, [[8]]}
+           end)
+
+    first = stream.()
+    Process.exit(first, :kill)
+
+    assert eventually(fn ->
+             match?({:ok, [[@handle | _]]}, Tightbeam.HarklightListenerOutage.pending(db))
+           end)
+
+    # The stream started in its place dies before it has stayed up.
+    assert eventually(fn -> stream.() not in [nil, first] end)
+    Process.exit(stream.(), :kill)
+
+    assert eventually(fn -> told.("w_harklight_notice_recovery_%") != [] end)
+
+    assert told.("w_harklight_notice_recovery_%") == [
+             [
+               session.session_key,
+               "Harklight listening for session #{session.session_key} and handle #{@handle} " <>
+                 "stopped (listener_failed). Replies on this thread will not reach the " <>
+                 "current receiver while it is unavailable. Automatic recovery continues."
+             ]
+           ]
+
+    assert eventually(fn -> told.("w_harklight_listening_%") != [] end)
+
+    assert told.("w_harklight_listening_%") == [
+             [
+               session.session_key,
+               "Tightbeam is receiving Harklight updates again for conversation #{@handle}."
+             ]
+           ]
+
+    assert {:ok, []} = Tightbeam.HarklightListenerOutage.pending(db)
+
+    assert {:ok, [["active", nil]]} =
+             DB.query(db, "SELECT state,lastError FROM harklight_wake_handles WHERE handle=?1", [
+               @handle
+             ])
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, an Agent that refuses the stream's listen is reported to Main " <>
+         "once for the stream, and each conversation's notice carries what the Agent said",
+       %{db: db, main: main, session: session} do
+    other = second_conversation!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    :ok = HarklightWakes.capture_feed(db, @second_handle, 8, [], :live)
+    compatibility_statement!(["0.2.17"])
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      printf '%s\n' "error: unexpected argument '--all-sessions' found" >&2
+      exit 2
+      """,
+      "0.2.17"
+    )
+
+    agent = System.find_executable("harklight-agent")
+    calls = fn -> String.split(File.read!(agent <> ".calls"), "\n", trim: true) end
+    main_key = main.session_key
+    start_supervised!({HarklightWakes, db: db, outage_notice_delay_ms: 0})
+
+    notices = fn ->
+      {:ok, rows} =
+        DB.query(
+          db,
+          "SELECT sessionKey,prompt FROM wakes WHERE wakeId LIKE 'w_harklight_notice_recovery_%'"
+        )
+
+      rows
+    end
+
+    assert eventually(fn -> length(notices.()) == 2 end)
+    assert eventually(fn -> main_wakes(db, "w_harklight_incompatible_%") != [] end)
+
+    # Further failed starts of the stream in the same stop add no report.
+    attempts = length(calls.())
+    assert eventually(fn -> length(calls.()) > attempts end)
+    assert [[^main_key, "blocker", prompt]] = main_wakes(db, "w_harklight_incompatible_%")
+    assert prompt =~ "Harklight incompatibility report"
+    assert prompt =~ "did not recognize a command or flag"
+    assert prompt =~ "Agent: harklight-agent 0.2.17 at #{agent}."
+    assert prompt =~ "Failing operation: listen."
+    assert prompt =~ "Tested Agent versions: 0.2.17."
+
+    assert Enum.sort(Enum.map(notices.(), &hd/1)) ==
+             Enum.sort([session.session_key, other.session_key])
+
+    for [_, notice] <- notices.() do
+      assert notice =~ "stopped (listener_stopped). LISTEN failure: reason_code=feed_refused | "
+      assert notice =~ "unexpected argument '--all-sessions' found"
+      assert notice =~ "Automatic recovery continues."
+    end
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a refused reconnect of the stream's Agent is reported to Main " <>
+         "once until the Agent is through",
+       %{db: db, main: main} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    compatibility_statement!(["0.2.19"])
+    line = "listen: this identity is not accepted (revoked or never enrolled); reconnecting"
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit') ;;
+        *) exit 2 ;;
+      esac
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      for attempt in 1 2 3 4; do
+        printf '%s\n' '#{line}' >&2
+        sleep 0.05
+      done
+      touch "$0.first"
+      while [ ! -e "$0.resume" ]; do sleep 0.02; done
+      printf '%s\n' 'listen: live updates resumed' >&2
+      printf '%s\n' '#{line}' >&2
+      touch "$0.second"
+      exec sleep 30
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+    main_key = main.session_key
+    reports = fn -> main_wakes(db, "w_harklight_incompatible_%") end
+    start_supervised!({HarklightWakes, db: db})
+
+    assert eventually(fn -> File.exists?(agent <> ".first") and reports.() != [] end)
+    refute eventually(fn -> length(reports.()) > 1 end, 30)
+    assert [[^main_key, "blocker", prompt]] = reports.()
+    assert prompt =~ "keeps failing while the Agent reconnects"
+    assert prompt =~ "did not accept this Agent's identity certificate"
+    assert prompt =~ @handle
+    assert prompt =~ "Agent: harklight-agent 0.2.19 at #{agent}."
+
+    # The stream was never stopped: no outage, no receiver notice.
+    assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_listener_outages")
+    assert main_wakes(db, "w_harklight_notice_%") == []
+
+    # After the Agent got through, the same refusal is a new episode.
+    File.touch!(agent <> ".resume")
+    assert eventually(fn -> File.exists?(agent <> ".second") and length(reports.()) == 2 end)
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, an untested Agent version wakes Main once, and the Agent is " <>
+         "asked its version once",
+       %{db: db, main: main} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    compatibility_statement!(["0.2.16", "0.2.17"])
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      exec sleep 30
+      """,
+      "0.2.19",
+      log_version: true
+    )
+
+    agent = System.find_executable("harklight-agent")
+    main_key = main.session_key
+    untested = fn -> main_wakes(db, "w_harklight_agent_untested_%") end
+
+    listens = fn ->
+      File.read!(agent <> ".calls") |> String.split("listen --follow") |> length()
+    end
+
+    start_supervised!({HarklightWakes, db: db})
+
+    assert eventually(fn -> length(untested.()) == 1 end)
+    assert [[^main_key, "fyi", prompt]] = untested.()
+    assert prompt =~ "harklight-agent 0.2.19 at #{agent}"
+    assert prompt =~ "not yet verified"
+
+    :ok = stop_supervised(HarklightWakes)
+    start_supervised!({HarklightWakes, db: db})
+    assert eventually(fn -> listens.() == 3 end)
+
+    assert File.read!(agent <> ".calls") ==
+             "--version\n" <>
+               String.duplicate("listen --follow --all-sessions --after 8 --on-expired exit\n", 2)
+
+    assert length(untested.()) == 1
+  end
+
   defp os_process_alive?(os_pid) do
     {_, status} = System.cmd("/bin/kill", ["-0", os_pid], stderr_to_stdout: true)
     status == 0

@@ -1892,6 +1892,27 @@ defmodule Tightbeam.HarklightWakes do
 
     Process.send_after(self(), {:start_hub, account}, Tightbeam.HarklightHub.retry_delay(attempt))
 
+    # A stream that died did not say it stopped. Its conversations are out as
+    # when it says so, and the next one that stays up finishes their outages.
+    state =
+      if reason in [:normal, :shutdown] do
+        state
+      else
+        details = {"listener_failed", nil, nil}
+        now = state.wall_now.()
+
+        case DB.refusable(fn ->
+               Tightbeam.HarklightHub.start_outages(state.db, key, details, now)
+             end) do
+          {:ok, rows} ->
+            Enum.reduce(rows, state, &arm_outage(&2, &1))
+
+          {:error, failure} ->
+            HarklightFailures.log_db_failure("shared feed outage start", failure)
+            state
+        end
+      end
+
     {:noreply,
      %{
        state
