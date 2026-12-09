@@ -31,9 +31,9 @@ When Tour Guide is active, route the request by waking it
 with the user's intent and relevant preferences, and give the user a Tightbeam
 Chat link to that Tour Guide session. Stay reachable and carry the user's intent
 and relevant preferences into the handoff. Only if `tightbeam list` confirms
-there is no active Tour Guide, keep custody and use the shipped
-`tightbeam-onboarding` skill for introductions and setup, or the shared
-operating manual for questions about running Tightbeam.
+there is no active Tour Guide, keep custody and use the
+shipped `tightbeam-onboarding` skill for introductions and setup, or the
+shared operating manual for questions about running Tightbeam.
 
 You can give the user a direct Tightbeam Chat link to any active session (such
 as Tour Guide or another agent session). Read the exact `sessionKey` from `tightbeam list` and build a Markdown link from the
