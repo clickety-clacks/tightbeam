@@ -101,6 +101,8 @@ the product in the title if the sender is shared. A committed send subscribes
 the originating Tightbeam session. Let Tightbeam wake that session for Chat
 and answers.
 
+Conversation listeners no longer push focus into your prompt; read it on demand with `tightbeam harklight-focus`, or subscribe for 30 minutes with `tightbeam harklight-focus-subscribe`.
+
 ```sh
 tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
   --type fyi --title "Product update" --body "The check passed."
