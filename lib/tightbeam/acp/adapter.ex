@@ -2170,20 +2170,50 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
-  # The offered option for the session's model. A model reported by a wire
-  # value is held by its public identity, so its option is the current value's.
+  # The offered option for the session's model. A model a harness reported by
+  # a wire value is held by its public identity, so match either one.
   defp model_option(state, sid) do
     with %Model{} = model <- Map.get(state.models, sid),
          options when is_list(options) <- Map.get(state.config_options, sid),
          %{} = config <- model_config_option(%{"configOptions" => options}),
          %{"name" => name} = option when is_binary(name) <-
            selected_model_option(config, Model.to_ref(model)) ||
-             (is_binary(config["currentValue"]) &&
-                selected_model_option(config, config["currentValue"])) do
+             public_model_option(state.preset, config, model) do
       option
     else
       _ -> nil
     end
+  end
+
+  defp public_model_option(preset, config, %Model{} = model) do
+    current = config["currentValue"]
+
+    config
+    |> Map.get("options", [])
+    |> Enum.flat_map(fn
+      %{"options" => nested} when is_list(nested) -> nested
+      option -> [option]
+    end)
+    |> Enum.filter(fn
+      %{"value" => value} = option when is_binary(value) ->
+        case public_option_model(preset, option) do
+          %Model{family: family, context: context} ->
+            family == model.family and context == model.context
+
+          nil ->
+            false
+        end
+
+      _ ->
+        false
+    end)
+    # Several options can name one model (`default` and `sonnet`). Prefer the
+    # one whose wire value names it, then the harness's current value.
+    |> Enum.sort_by(
+      &{not String.contains?(model.family, Model.parse_ref(&1["value"]).family),
+       &1["value"] != current}
+    )
+    |> List.first()
   end
 
   # ACP's public `messageId` is the boundary authority when present. If it is
@@ -3166,8 +3196,11 @@ defmodule Tightbeam.Acp.Adapter do
       result = %{"configOptions" => options}
 
       case model_ref_from_config(result, state.preset.effort_config) do
-        {:ok, model} -> remember_notification_model(state, sid, public_model(state, sid, result, model))
-        :error -> remember_model(state, sid, :unknown)
+        {:ok, model} ->
+          remember_notification_model(state, sid, public_model(state, sid, result, model))
+
+        :error ->
+          remember_model(state, sid, :unknown)
       end
     else
       state

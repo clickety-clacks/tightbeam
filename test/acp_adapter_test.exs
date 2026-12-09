@@ -1031,19 +1031,24 @@ defmodule Tightbeam.Acp.AdapterTest do
     sid = "fixture-history"
     initial = Model.new("haiku", effort: "low")
     selected = Model.new("sonnet", effort: "high")
+    # The harness reads each alias back; it is held by its catalog identity.
+    held_initial = %{initial | family: "claude-haiku-4-5"}
+    held_selected = %{selected | family: "claude-sonnet-5"}
 
-    assert {:ok, ^initial} = Adapter.load_session(adapter, sid, initial, "/tmp", [], "identity")
+    assert {:ok, ^held_initial} =
+             Adapter.load_session(adapter, sid, initial, "/tmp", [], "identity")
+
     assert {:ok, offered} = Adapter.switchable_models(adapter, sid)
     assert Model.new("claude-sonnet-5") in offered
 
-    assert {:ok, ^selected} = Adapter.apply_model_strict(adapter, sid, selected, initial)
-    assert {:ok, ^selected} = Adapter.current_model(adapter, sid)
+    assert {:ok, ^held_selected} = Adapter.apply_model_strict(adapter, sid, selected, initial)
+    assert {:ok, ^held_selected} = Adapter.current_model(adapter, sid)
 
     assert {:error, _reason} =
              Adapter.apply_model_strict(adapter, sid, Model.new("unavailable"), selected)
 
     assert {:ok, :unknown} = Adapter.load_session(adapter, sid, nil, "/tmp", [], "identity")
-    assert {:ok, ^selected} = Adapter.current_model(adapter, sid)
+    assert {:ok, ^held_selected} = Adapter.current_model(adapter, sid)
 
     assert {:error, _reason} =
              Adapter.apply_model_strict(
@@ -1054,7 +1059,7 @@ defmodule Tightbeam.Acp.AdapterTest do
              )
 
     assert {:ok, :unknown} = Adapter.load_session(adapter, sid, nil, "/tmp", [], "identity")
-    assert {:ok, ^selected} = Adapter.current_model(adapter, sid)
+    assert {:ok, ^held_selected} = Adapter.current_model(adapter, sid)
   end
 
   test "synthetic identity projection failure prevents the cold reopen request" do
@@ -1443,7 +1448,7 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
 
-    assert {:ok, %Model{family: "haiku", effort: "default"}} =
+    assert {:ok, %Model{family: "claude-haiku-4-5", effort: "default"}} =
              Adapter.current_model(adapter, "sess-1")
 
     refute Enum.any?(
@@ -1490,7 +1495,7 @@ defmodule Tightbeam.Acp.AdapterTest do
       %{"name" => "build", "command" => "builder", "args" => ["--fast"], "env" => []}
     ]
 
-    assert {:ok, %Model{family: "haiku", effort: "default"}} =
+    assert {:ok, %Model{family: "claude-haiku-4-5", effort: "default"}} =
              Adapter.load_session(
                a,
                "sess-1",
@@ -1512,8 +1517,9 @@ defmodule Tightbeam.Acp.AdapterTest do
           {:codex, "agent-full-access"}
         ] do
       {adapter, capture_path} = start_adapter(harness: harness)
+      held = if harness == :claude, do: "claude-haiku-4-5", else: "haiku"
 
-      assert {:ok, %Model{family: "haiku"}} =
+      assert {:ok, %Model{family: ^held}} =
                Adapter.load_session(adapter, "sess-1", Model.new("haiku"), "/tmp", [], "guidance")
 
       requests = captured_requests(capture_path)
@@ -1575,7 +1581,7 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     assert {:ok, "sess-fork-1"} = switch_result
 
-    assert {:ok, %Model{family: "haiku", effort: "high"}} =
+    assert {:ok, %Model{family: "claude-haiku-4-5", effort: "high"}} =
              Adapter.current_model(adapter, "sess-fork-1")
 
     requests = captured_requests(capture_path)
@@ -1625,7 +1631,8 @@ defmodule Tightbeam.Acp.AdapterTest do
                "guidance"
              )
 
-    assert {:ok, %Model{family: "sonnet"}} = Adapter.current_model(adapter, "sess-fork-1")
+    assert {:ok, %Model{family: "claude-sonnet-5"}} =
+             Adapter.current_model(adapter, "sess-fork-1")
 
     assert {:ok, %{stop_reason: "end_turn"}} =
              Adapter.prompt(adapter, "sess-fork-1", "continue the resident Claude conversation")
@@ -1692,7 +1699,7 @@ defmodule Tightbeam.Acp.AdapterTest do
                "guidance"
              )
 
-    assert {:ok, %Model{family: "opus", context: "1m"}} =
+    assert {:ok, %Model{family: "claude-opus-5", context: "1m"}} =
              Adapter.current_model(adapter, "sess-fork-1")
 
     assert {:ok, switchable} = Adapter.switchable_models(adapter, "sess-fork-1")
@@ -1722,7 +1729,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert {:ok, "sess-fork-1"} =
              Adapter.switch_model_session(adapter, "sess-1", requested, "/tmp", [], "guidance")
 
-    assert {:ok, %Model{family: "opus", context: "1m"}} =
+    assert {:ok, %Model{family: "claude-opus-5-5", context: "1m"}} =
              Adapter.current_model(adapter, "sess-fork-1")
 
     assert {:ok, switchable} = Adapter.switchable_models(adapter, "sess-fork-1")
@@ -1762,7 +1769,7 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     assert {:ok, "sess-fork-1"} = result
 
-    assert {:ok, %Model{family: "opus", context: "1m"}} =
+    assert {:ok, %Model{family: "claude-opus-5", context: "1m"}} =
              Adapter.current_model(adapter, "sess-fork-1")
 
     assert {:ok, ^prior_model} = Adapter.current_model(adapter, "sess-1")
@@ -1807,7 +1814,7 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     assert {:ok, "sess-fork-1"} = switch_result
 
-    assert {:ok, %Model{family: "haiku"}} =
+    assert {:ok, %Model{family: "claude-haiku-4-5"}} =
              Adapter.current_model(adapter, "sess-fork-1")
 
     model_writes =
@@ -1845,7 +1852,7 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     assert {:ok, "sess-fork-1"} = switch_result
 
-    assert {:ok, %Model{family: "haiku", effort: "high"}} =
+    assert {:ok, %Model{family: "claude-haiku-4-5", effort: "high"}} =
              Adapter.current_model(adapter, "sess-fork-1")
 
     model_writes =
@@ -1884,7 +1891,7 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     assert {:ok, "sess-fork-1"} = switch_result
 
-    assert {:ok, %Model{family: "haiku", effort: "high"}} =
+    assert {:ok, %Model{family: "claude-haiku-4-5", effort: "high"}} =
              Adapter.current_model(adapter, "sess-fork-1")
 
     refute Enum.any?(captured_requests(capture_path), fn request ->
@@ -3175,7 +3182,7 @@ defmodule Tightbeam.Acp.AdapterTest do
       assert :ok = Adapter.close_session(adapter, "sess-1")
       refute Adapter.knows_session?(adapter, "sess-1")
 
-      assert {:ok, %Model{family: "haiku", effort: "default"}} =
+      assert {:ok, %Model{family: "claude-haiku-4-5", effort: "default"}} =
                Adapter.load_session(adapter, "sess-1", model, cwd, mcp, guidance)
 
       assert Adapter.knows_session?(adapter, "sess-1")
@@ -3236,7 +3243,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     {a, capture_path} = start_adapter()
     assert {:ok, "sess-1"} = Adapter.new_session(a, Model.new("haiku"), "/tmp", [], "guidance")
 
-    assert {:ok, %Model{family: "haiku", effort: "default"}} =
+    assert {:ok, %Model{family: "claude-haiku-4-5", effort: "default"}} =
              Adapter.load_session(a, "sess-1", Model.new("haiku"), "/tmp", [], "guidance")
 
     assert [
@@ -3567,7 +3574,7 @@ defmodule Tightbeam.Acp.AdapterTest do
                "guidance"
              )
 
-    assert {:ok, %Model{family: "sonnet"}} = Adapter.current_model(adapter, "sess-1")
+    assert {:ok, %Model{family: "claude-sonnet-5"}} = Adapter.current_model(adapter, "sess-1")
 
     refute Enum.any?(captured_requests(capture_path), fn request ->
              request["method"] == "session/close" and request["sessionId"] == "sess-1"
@@ -3585,7 +3592,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert {:ok, "sess-1"} =
              Adapter.new_candidate_session(adapter, requested, "/tmp", [], "guidance")
 
-    assert {:ok, %Model{family: "opus", context: "1m", effort: "high"}} =
+    assert {:ok, %Model{family: "claude-opus-5-5", context: "1m", effort: "high"}} =
              Adapter.current_model(adapter, "sess-1")
 
     assert "Opus (1M context)" = Adapter.current_model_label(adapter, "sess-1")
@@ -3671,10 +3678,10 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     assert {:ok, "sess-fork-1"} = result
 
-    assert {:ok, %Model{family: "opus", context: "1m"}} =
+    assert {:ok, %Model{family: "claude-opus-4-8", context: "1m"}} =
              Adapter.current_model(adapter, "sess-fork-1")
 
-    assert {:ok, %Model{family: "nova", context: "1m", effort: "high"}} =
+    assert {:ok, %Model{family: "claude-nova-7-3", context: "1m", effort: "high"}} =
              Adapter.current_model(adapter, "sess-1")
 
     refute Enum.any?(captured_requests(capture_path), fn request ->
@@ -3695,7 +3702,7 @@ defmodule Tightbeam.Acp.AdapterTest do
                "guidance"
              )
 
-    assert {:ok, %Model{family: "opus", context: "1m"}} =
+    assert {:ok, %Model{family: "claude-opus-5-5", context: "1m"}} =
              Adapter.current_model(adapter, "sess-1")
 
     assert Enum.any?(captured_requests(capture_path), fn request ->
@@ -3713,7 +3720,7 @@ defmodule Tightbeam.Acp.AdapterTest do
       start_adapter(harness: :claude, fail_mode: "canonical-opus55-alias")
 
     requested = Model.new("claude-opus-5-5")
-    selected = Model.new("opus", context: "1m", effort: "default")
+    selected = Model.new("claude-opus-5-5", context: "1m", effort: "default")
 
     assert {:ok, "sess-1"} = Adapter.new_session(adapter, requested, "/tmp", [], "guidance")
     assert {:ok, ^selected} = Adapter.current_model(adapter, "sess-1")
@@ -3758,7 +3765,7 @@ defmodule Tightbeam.Acp.AdapterTest do
       start_adapter(harness: :claude, fail_mode: "selected-context-absent")
 
     requested = Model.new("claude-opus-5-5", context: "1m")
-    selected = Model.new("opus", effort: "default")
+    selected = Model.new("claude-opus-5-5", effort: "default")
 
     assert {:ok, "sess-1"} = Adapter.new_session(adapter, requested, "/tmp", [], "guidance")
     assert {:ok, ^selected} = Adapter.current_model(adapter, "sess-1")
@@ -3814,7 +3821,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert {:ok, "sess-1"} =
              Adapter.new_candidate_session(adapter, requested, "/tmp", [], "guidance")
 
-    assert {:ok, %Model{family: "nova", context: "1m", effort: "high"}} =
+    assert {:ok, %Model{family: "claude-nova-7-3", context: "1m", effort: "high"}} =
              Adapter.current_model(adapter, "sess-1")
 
     assert {:ok, offered} = Adapter.switchable_models(adapter, "sess-1")
@@ -3824,7 +3831,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert {:ok, "sess-fork-1"} =
              Adapter.switch_model_session(adapter, "sess-1", requested, "/tmp", [], "guidance")
 
-    assert {:ok, %Model{family: "nova", context: "1m", effort: "high"}} =
+    assert {:ok, %Model{family: "claude-nova-7-3", context: "1m", effort: "high"}} =
              Adapter.current_model(adapter, "sess-fork-1")
 
     assert Enum.count(captured_requests(capture_path), fn request ->
@@ -3857,7 +3864,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert {:ok, "sess-1"} =
              Adapter.new_candidate_session(adapter, requested, "/tmp", [], "guidance")
 
-    assert {:ok, %Model{family: "nova", context: "1m"}} =
+    assert {:ok, %Model{family: "claude-nova-7-3", context: "1m"}} =
              Adapter.current_model(adapter, "sess-1")
   end
 
@@ -3873,7 +3880,7 @@ defmodule Tightbeam.Acp.AdapterTest do
                "guidance"
              )
 
-    assert {:ok, %Model{family: "nova", context: "1m"}} =
+    assert {:ok, %Model{family: "claude-nova-7-2", context: "1m"}} =
              Adapter.current_model(adapter, "sess-1")
 
     refute Enum.any?(captured_requests(capture_path), fn request ->
@@ -5593,7 +5600,7 @@ defmodule Tightbeam.Acp.AdapterTest do
 
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
 
-      assert_receive {:running_model, "sess-1", %{id: "haiku", label: label}}
+      assert_receive {:running_model, "sess-1", %{id: "claude-haiku-4-5", label: label}}
       assert label == Adapter.current_model_label(adapter, "sess-1")
       refute_receive {:running_model, _sid, _report}, 50
     end
@@ -5629,7 +5636,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     test "a create with no selection reports what the harness answered, and nothing when it names none" do
       {adapter, _capture} = start_reporting_adapter()
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "g")
-      assert_receive {:running_model, "sess-1", %{id: "haiku"}}
+      assert_receive {:running_model, "sess-1", %{id: "claude-haiku-4-5"}}
 
       {unreadable, _capture} = start_reporting_adapter(fail_mode: "no-model-option")
       assert {:ok, "sess-1"} = Adapter.new_session(unreadable, nil, "/tmp", [], "g")
@@ -5639,10 +5646,10 @@ defmodule Tightbeam.Acp.AdapterTest do
     test "a tuned model reports once, and applying the same model reports nothing" do
       {adapter, _capture} = start_reporting_adapter()
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
-      assert_receive {:running_model, "sess-1", %{id: "haiku"}}
+      assert_receive {:running_model, "sess-1", %{id: "claude-haiku-4-5"}}
 
       assert :ok = Adapter.apply_model(adapter, "sess-1", Model.new("sonnet"))
-      assert_receive {:running_model, "sess-1", %{id: "sonnet"}}
+      assert_receive {:running_model, "sess-1", %{id: "claude-sonnet-5"}}
 
       assert :ok = Adapter.apply_model(adapter, "sess-1", Model.new("sonnet"))
       assert {:ok, _turn} = Adapter.prompt(adapter, "sess-1", "a turn changes no model")
@@ -5652,7 +5659,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     test "a switch the harness makes by itself reports, and an unreadable one reports unknown" do
       {adapter, _capture} = start_reporting_adapter()
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
-      assert_receive {:running_model, "sess-1", %{id: "haiku"}}
+      assert_receive {:running_model, "sess-1", %{id: "claude-haiku-4-5"}}
 
       update = fn options ->
         send(
@@ -5675,7 +5682,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     test "a refused model reports unknown" do
       {adapter, _capture} = start_reporting_adapter(fail_mode: "model-refusal")
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
-      assert_receive {:running_model, "sess-1", %{id: "haiku"}}
+      assert_receive {:running_model, "sess-1", %{id: "claude-haiku-4-5"}}
 
       assert {:error, _refusal} = Adapter.apply_model(adapter, "sess-1", Model.new("sonnet"))
       assert_receive {:running_model, "sess-1", nil}
@@ -5684,7 +5691,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     test "a session the adapter lets go of reports unknown" do
       {adapter, _capture} = start_reporting_adapter()
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
-      assert_receive {:running_model, "sess-1", %{id: "haiku"}}
+      assert_receive {:running_model, "sess-1", %{id: "claude-haiku-4-5"}}
 
       assert :ok = Adapter.close_session(adapter, "sess-1")
       assert_receive {:running_model, "sess-1", nil}
@@ -5693,7 +5700,7 @@ defmodule Tightbeam.Acp.AdapterTest do
     test "a label that only repeats the model id is reported as null" do
       {adapter, _capture} = start_reporting_adapter()
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
-      assert_receive {:running_model, "sess-1", %{id: "haiku", label: "Haiku"}}
+      assert_receive {:running_model, "sess-1", %{id: "claude-haiku-4-5", label: "Haiku"}}
 
       # An option the harness names by its raw id has no readable name.
       :sys.replace_state(adapter, fn state ->
@@ -5708,13 +5715,13 @@ defmodule Tightbeam.Acp.AdapterTest do
       end)
 
       Adapter.resend_running_models(adapter)
-      assert_receive {:running_model, "sess-1", %{id: "haiku", label: nil}}
+      assert_receive {:running_model, "sess-1", %{id: "claude-haiku-4-5", label: nil}}
     end
 
     test "a stream of usage updates costs no report, and stop paths still work" do
       {adapter, _capture} = start_reporting_adapter()
       assert {:ok, "sess-1"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
-      assert_receive {:running_model, "sess-1", %{id: "haiku"}}
+      assert_receive {:running_model, "sess-1", %{id: "claude-haiku-4-5"}}
 
       for used <- 1..20 do
         send(
