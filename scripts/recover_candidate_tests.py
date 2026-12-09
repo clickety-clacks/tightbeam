@@ -156,8 +156,10 @@ def validate(run, jobs, logs, requested, repository, branch, sha, workflow=None)
     require(isinstance(requested, dict) and requested and set(requested) <= set(PLATFORMS),
             'recovery_tests must map failed platforms to test selector lists')
     requested = {platform: selectors(tests) for platform, tests in requested.items()}
-    by_name = {job['name']: job for job in jobs}
-    require(len(by_name) == len(jobs), 'ambiguous jobs in prior attempt')
+    # A skipped matrix job keeps its unexpanded name, so skipped jobs may share one.
+    ran = [job for job in jobs if job['conclusion'] != 'skipped']
+    by_name = {job['name']: job for job in ran}
+    require(len(by_name) == len(ran), 'ambiguous jobs in prior attempt')
     require(by_name.get('metadata', {}).get('conclusion') == 'success', 'prior metadata must have passed')
     for job in jobs:
         require(job['status'] == 'completed', 'every prior job must be completed')
