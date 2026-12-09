@@ -583,7 +583,10 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     assert %{status: "incomplete"} =
              WorkspaceCleanup.process_session(config, ctx.db, ctx.session.session_key)
 
-    assert File.read!(Path.join(ctx.workspace, "scratch")) == "keep me"
+    # The held workspace left the base directory whole; the retries ran in
+    # its archive and deleted nothing.
+    refute File.exists?(ctx.workspace)
+    assert File.read!(Path.join(archive_of(ctx), "scratch")) == "keep me"
 
     assert %{cleanup: "held", blocker_state: "stuck"} =
              WorkspaceCleanup.status(ctx.db, ctx.session.session_key)
@@ -868,7 +871,7 @@ defmodule Tightbeam.WorkspaceCleanupTest do
     assert Artifacts.get(ctx.db, artifact.artifact_id).home == moved.home
   end
 
-  test "relocation recovery repoints present files and keeps a missing descendant's old home",
+  test "relocation recovery repoints present files and settles a missing descendant once",
        ctx do
     present = Path.join(ctx.workspace, "present")
     missing = Path.join(ctx.workspace, "missing")
@@ -901,9 +904,20 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       end)
 
     assert Artifacts.get(ctx.db, present_id).home == Path.join(target_entry, "present")
-    assert Artifacts.get(ctx.db, missing_id).home == missing_home
-    assert log =~ "archive relocation kept the old home for #{missing_id}"
-    assert log =~ Path.join(target_entry, "missing")
+    # The whole entry moved, so the file is missing at both homes: its record
+    # follows the archive and the entry is not tried again.
+    assert missing_home == Path.join(old_entry, "missing")
+    assert Artifacts.get(ctx.db, missing_id).home == Path.join(target_entry, "missing")
+    assert log =~ "archive relocation repointed #{missing_id} to a missing file (enoent)"
+    assert :sys.get_state(worker).relocation_failures == %{}
+
+    again =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(worker, :drain)
+        :sys.get_state(worker)
+      end)
+
+    refute again =~ "archive relocation"
   end
 
   test "one failed workspace does not prevent the next cleanup and retries when due", ctx do
@@ -1267,7 +1281,7 @@ defmodule Tightbeam.WorkspaceCleanupTest do
              "/remote/base/archive"
   end
 
-  test "absent archives are skipped for this process without changing records", ctx do
+  test "an archive absent from both places is settled once and not retried", ctx do
     kept = Path.join(ctx.workspace, "kept")
     File.write!(kept, "archive")
     artifact = artifact(ctx, kept)
@@ -1291,10 +1305,10 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
     moved = Artifacts.get(ctx.db, artifact.artifact_id)
     assert moved.state == "archived"
+    target = Path.join(destination, Path.basename(Path.dirname(old.home)))
+    assert moved.home == Path.join(target, "kept")
 
-    assert moved.home == old.home
-
-    assert log =~ "source and target are missing (exit 3)"
+    assert log =~ "settled an entry whose source and target are missing (exit 3)"
     refute log =~ Path.dirname(old.home)
     refute log =~ destination
     refute File.exists?(moved.home)
@@ -1306,12 +1320,19 @@ defmodule Tightbeam.WorkspaceCleanupTest do
                [ctx.session.session_key]
              )
 
-    assert archive_path == Path.dirname(moved.home)
-    :sys.replace_state(worker, &%{&1 | relocation_next_at: nil})
-    send(worker, :drain)
+    assert archive_path == target
+
+    again =
+      ExUnit.CaptureLog.capture_log(fn ->
+        :sys.replace_state(worker, &%{&1 | relocation_next_at: nil})
+        send(worker, :drain)
+        :sys.get_state(worker)
+      end)
+
     state = :sys.get_state(worker)
-    assert Map.values(state.relocation_failures) == [:missing]
+    assert state.relocation_failures == %{}
     assert state.timer == nil
+    refute again =~ "archive relocation"
     assert Artifacts.get(ctx.db, artifact.artifact_id).updated_at == moved.updated_at
   end
 
@@ -1538,6 +1559,7 @@ defmodule Tightbeam.WorkspaceCleanupTest do
              "removed_count" => 0,
              "blockers" => [],
              "archive_created" => true,
+             "harness_history_moved" => true,
              "unrecorded" => [
                %{
                  "path" => "reports",
@@ -1629,19 +1651,39 @@ defmodule Tightbeam.WorkspaceCleanupTest do
              } = call.(%{})
 
       assert detail =~ unquote(reason)
-      assert File.exists?(Path.join(ctx.workspace, ".DS_Store"))
+      # The held workspace moved whole into the archive, nothing deleted.
+      refute File.exists?(ctx.workspace)
+      assert File.read!(Path.join(expected, ".DS_Store")) == "cache"
+      path = Path.join(expected, "notes/a")
+      assert File.read!(path) == "work"
 
       assert %{acknowledged_losses: [_]} = call.(%{acknowledge_loss: true})
       File.write!(path, "more")
 
-      assert %{status: "incomplete", removed_count: 0} =
-               WorkspaceCleanup.process_session(config, ctx.db, key)
+      if unquote(reason) == "archive_reserve" do
+        # The archive reserve guards copying into the archive. The held files
+        # are already there, so the next pass keeps them without a new hold.
+        assert %{status: "completed"} = WorkspaceCleanup.process_session(config, ctx.db, key)
 
-      assert File.read!(path) == "more"
+        assert %{retired_sessions: [%{archive_path: ^expected, cleanup: "completed"}]} =
+                 call.(%{})
 
-      assert %{acknowledged_losses: [_]} = call.(%{acknowledge_loss: true})
-      assert %{status: "completed"} = WorkspaceCleanup.process_session(config, ctx.db, key)
-      assert %{retired_sessions: [%{archive_path: nil, cleanup: "completed"}]} = call.(%{})
+        assert File.read!(path) == "more"
+        refute File.exists?(Path.join(expected, ".DS_Store"))
+      else
+        # Within the archive the budget still holds the scope; changed
+        # contents need a fresh acknowledgement.
+        assert %{status: "incomplete", removed_count: 0} =
+                 WorkspaceCleanup.process_session(config, ctx.db, key)
+
+        assert File.read!(path) == "more"
+
+        assert %{acknowledged_losses: [_]} = call.(%{acknowledge_loss: true})
+        assert %{status: "completed"} = WorkspaceCleanup.process_session(config, ctx.db, key)
+        assert %{retired_sessions: [%{archive_path: nil, cleanup: "completed"}]} = call.(%{})
+        refute File.exists?(expected)
+      end
+
       refute File.exists?(ctx.workspace)
     end
   end
@@ -1691,8 +1733,14 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       assert report.status == "incomplete"
       assert Enum.any?(report.blockers, &(&1.reason == "uncaptured_work"))
       assert report.removed_count == 0
-      assert File.read!(Path.join(repo, "work.txt")) == "unpushed"
-      assert File.exists?(Path.join(ctx.workspace, "scratch"))
+      # Held work leaves the base directory whole and nothing is deleted.
+      refute File.exists?(repo)
+      archive = archive_of(ctx)
+      assert File.read!(Path.join(archive, "tb/repo/work.txt")) == "unpushed"
+      assert File.read!(Path.join(archive, "scratch")) == "discard"
+
+      assert {_, 0} =
+               System.cmd("git", ["-C", Path.join(archive, "tb/repo"), "log", "--format=%s"])
 
       assert [%{"kind" => "git", "path" => "tb/repo", "detail" => detail}] =
                WorkspaceCleanup.held_losses(ctx.db, ctx.session.session_key)
@@ -1720,7 +1768,13 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       assert Enum.at(held, 0)["detail"] =~ "modified=1"
       assert Enum.at(held, 1)["detail"] =~ "stashes=1"
       assert Enum.at(held, 2)["detail"] =~ "untracked=1"
-      assert File.dir?(ctx.workspace)
+      refute File.exists?(ctx.workspace)
+
+      for name <- ["dirty", "stash", "untracked"],
+          do: assert(File.dir?(Path.join([archive_of(ctx), name, ".git"])))
+
+      assert File.read!(Path.join([archive_of(ctx), "dirty", "tracked.txt"])) == "changed"
+      assert File.read!(Path.join([archive_of(ctx), "untracked", "new.txt"])) == "new"
     end
 
     test "a local branch with no upstream carrying an unpushed commit holds removal and is named",
@@ -1812,7 +1866,8 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       assert File.read!(archived.home) == "evidence"
     end
 
-    test "held work leaves recorded artifacts in place until the loss is acknowledged", ctx do
+    test "held work moves whole into the archive and its recorded artifacts' custody moves with it",
+         ctx do
       kept = Path.join(ctx.workspace, "reports/evidence.md")
       File.mkdir_p!(Path.dirname(kept))
       File.write!(kept, "evidence")
@@ -1824,8 +1879,17 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       assert %{status: "incomplete"} =
                WorkspaceCleanup.process_session(ctx.config, ctx.db, ctx.session.session_key)
 
-      assert Artifacts.get(ctx.db, artifact.artifact_id).state == "in-workspace"
-      assert File.read!(kept) == "evidence"
+      home = Path.join(archive_of(ctx), "reports/evidence.md")
+      assert %{state: "archived", home: ^home} = Artifacts.get(ctx.db, artifact.artifact_id)
+      assert File.read!(home) == "evidence"
+      assert File.read!(Path.join(archive_of(ctx), "repo/work.txt")) == "unpushed"
+      refute File.exists?(ctx.workspace)
+
+      assert %{cleanup: "held", archive_path: archive} =
+               WorkspaceCleanup.status(ctx.db, ctx.session.session_key)
+
+      assert archive == archive_of(ctx)
+      assert [%{"path" => "repo"}] = WorkspaceCleanup.held_losses(ctx.db, ctx.session.session_key)
     end
 
     test "acknowledgement records what was accepted and permits only that removal", ctx do
@@ -1859,7 +1923,8 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       key = ctx.session.session_key
       assert %{status: "incomplete"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
       assert {:ok, _} = WorkspaceCleanup.acknowledge(ctx.db, key, "user:owner")
-      second = init_repo(ctx.workspace, "second")
+      # The held workspace is now in its archive; new work appears there.
+      second = init_repo(archive_of(ctx), "second")
       commit(second, "b.txt", "b")
 
       assert %{status: "incomplete"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
@@ -1867,7 +1932,7 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       assert [%{"path" => "second"}] = WorkspaceCleanup.held_losses(ctx.db, key)
     end
 
-    test "a fresh loss after acknowledgement delays artifact custody until acknowledged",
+    test "a fresh loss after acknowledgement in the archive is held again, and the artifact keeps its archive home",
          ctx do
       report = Path.join(ctx.workspace, "report.txt")
       File.write!(report, "recorded report")
@@ -1882,25 +1947,30 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       assert {:ok, [%{"path" => "first"}]} =
                WorkspaceCleanup.acknowledge(ctx.db, key, "user:owner")
 
-      second = init_repo(ctx.workspace, "second")
+      destination = archive_of(ctx)
+      home = Path.join(destination, "report.txt")
+      second = init_repo(destination, "second")
       commit(second, "b.txt", "new commit")
 
       assert %{status: "incomplete"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
       assert [%{"path" => "second"}] = WorkspaceCleanup.held_losses(ctx.db, key)
-      assert %{cleanup: "held", archive_path: destination} = WorkspaceCleanup.status(ctx.db, key)
-      assert %{state: "in-workspace", home: nil} = Artifacts.get(ctx.db, row.artifact_id)
-      assert File.read!(report) == "recorded report"
+      assert %{cleanup: "held", archive_path: ^destination} = WorkspaceCleanup.status(ctx.db, key)
+      assert %{state: "archived", home: ^home} = Artifacts.get(ctx.db, row.artifact_id)
+      assert File.read!(home) == "recorded report"
       assert File.read!(Path.join(second, "b.txt")) == "new commit"
-      refute File.exists?(destination)
+      assert File.read!(Path.join(destination, "first/a.txt")) == "first commit"
+      refute File.exists?(report)
 
       assert {:ok, [%{"path" => "second"}]} =
                WorkspaceCleanup.acknowledge(ctx.db, key, "user:owner")
 
       assert %{status: "completed"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
       assert %{cleanup: "completed"} = WorkspaceCleanup.status(ctx.db, key)
-      home = Path.join(destination, "report.txt")
       assert %{state: "archived", home: ^home} = Artifacts.get(ctx.db, row.artifact_id)
       assert File.read!(home) == "recorded report"
+      # The acknowledged repositories are gone from the archive; the record stays.
+      refute File.exists?(Path.join(destination, "first"))
+      refute File.exists?(Path.join(destination, "second"))
       refute File.exists?(ctx.workspace)
     end
 
@@ -1911,6 +1981,8 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       key = ctx.session.session_key
       assert %{status: "incomplete"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
       assert {:ok, _} = WorkspaceCleanup.acknowledge(ctx.db, key, "user:owner")
+      refute File.exists?(repo)
+      repo = Path.join(archive_of(ctx), "repo")
       commit(repo, "b.txt", "b")
 
       assert %{status: "incomplete"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
@@ -1939,6 +2011,10 @@ defmodule Tightbeam.WorkspaceCleanupTest do
         assert {:ok, [%{"detail" => original}]} =
                  WorkspaceCleanup.acknowledge(ctx.db, key, "user:owner")
 
+        # The held repository now lives in the archive; edit it there.
+        refute File.exists?(path)
+        repo = Path.join(archive_of(ctx), "repo")
+        path = Path.join(repo, filename)
         File.write!(path, <<0, "a changed edit">>)
         if unquote(change) == :staged, do: git!(repo, ["add", "--", filename])
 
@@ -1977,7 +2053,11 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       assert Map.keys(held) |> Enum.sort() == ["app", "origin.git"]
       assert held["app"]["detail"] =~ "workdir_remotes=origin"
       assert held["origin.git"]["detail"] =~ "bare=1"
-      assert File.dir?(origin)
+      refute File.exists?(origin)
+      assert File.dir?(Path.join([archive_of(ctx), "origin.git", "objects"]))
+
+      assert File.read!(Path.join([archive_of(ctx), "app", "work.txt"])) ==
+               "pushed only to a local bare remote"
     end
 
     test "a bare clone reports detached commits and stashes made in an external linked worktree",
@@ -2003,7 +2083,15 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
       assert detail =~ "unpushed_refs=detached:"
       assert detail =~ "stash_entries=stash@{0}"
-      assert File.dir?(bare)
+      refute File.exists?(bare)
+      archived = Path.join(archive_of(ctx), "bare.git")
+
+      assert {_, 0} =
+               System.cmd("git", ["-C", archived, "rev-parse", "--verify", "-q", "refs/stash"],
+                 stderr_to_stdout: true
+               )
+
+      assert File.read!(Path.join(outside, "detached.txt")) == "only on a detached HEAD"
     end
 
     test "an absolute local remote resolves symlinks and dot segments before reachability", ctx do
@@ -2088,7 +2176,8 @@ defmodule Tightbeam.WorkspaceCleanupTest do
                WorkspaceCleanup.status(ctx.db, key)
 
       assert %{held_losses: [%{"path" => "repo", "session_key" => ^key}]} = retire_call.(%{})
-      assert File.exists?(Path.join(repo, "work.txt"))
+      refute File.exists?(repo)
+      assert File.read!(Path.join(archive_of(ctx), "repo/work.txt")) == "unpushed"
 
       worker = start_supervised!({WorkspaceCleanup, config: ctx.config})
 
@@ -2101,6 +2190,106 @@ defmodule Tightbeam.WorkspaceCleanupTest do
                WorkspaceCleanup.statuses(ctx.db, "owner", ctx.config)
 
       refute File.exists?(ctx.workspace)
+      refute File.exists?(archive_of(ctx))
+    end
+
+    test "a held workspace archived whole finishes in its archive after acknowledgement and keeps its records",
+         ctx do
+      report = Path.join(ctx.workspace, "report.md")
+      File.write!(report, "evidence")
+      row = artifact(ctx, report)
+      File.write!(Path.join(ctx.workspace, "notes.txt"), "unrecorded notes")
+      repo = init_repo(ctx.workspace, "repo")
+      commit(repo, "work.txt", "unpushed")
+      retire(ctx)
+      key = ctx.session.session_key
+      archive = archive_of(ctx)
+
+      assert %{status: "incomplete"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+      refute File.exists?(ctx.workspace)
+      assert File.read!(Path.join(archive, "repo/work.txt")) == "unpushed"
+
+      {:ok, [[stored]]} =
+        DB.query(ctx.db, "SELECT report FROM retired_workspace_cleanup WHERE sessionKey=?1", [key])
+
+      assert %{"held_archive" => true, "harness_history_moved" => true} = JSON.decode!(stored)
+
+      # Harness history already moved into the archive is never cleaned out.
+      history = Path.join(archive, ".tightbeam-harness-history/codex/rollout-x-thread.jsonl")
+      File.mkdir_p!(Path.dirname(history))
+      File.write!(history, "thread")
+
+      # Still held in the archive until acknowledged.
+      assert %{ok: true} = WorkspaceCleanup.retry(ctx.db, key)
+      assert %{status: "incomplete"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+      assert File.read!(Path.join(archive, "repo/work.txt")) == "unpushed"
+      assert [%{"path" => "repo"}] = WorkspaceCleanup.held_losses(ctx.db, key)
+
+      assert {:ok, [%{"path" => "repo"}]} =
+               WorkspaceCleanup.acknowledge(ctx.db, key, "user:owner")
+
+      assert %{status: "completed"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+
+      home = Path.join(archive, "report.md")
+      assert %{state: "archived", home: ^home} = Artifacts.get(ctx.db, row.artifact_id)
+      assert File.read!(home) == "evidence"
+      assert File.read!(Path.join(archive, "notes.txt")) == "unrecorded notes"
+      assert File.read!(history) == "thread"
+      refute File.exists?(Path.join(archive, "repo"))
+
+      assert %{cleanup: "completed", archive_path: ^archive} =
+               WorkspaceCleanup.status(ctx.db, key)
+    end
+
+    test "a stuck hold written by an earlier release is archived whole by the worker", ctx do
+      repo = init_repo(ctx.workspace, "repo")
+      commit(repo, "work.txt", "unpushed")
+      retire(ctx)
+      key = ctx.session.session_key
+
+      # The row as an earlier release left it: stuck, never retried, its
+      # workspace still in the base directory.
+      old_report =
+        JSON.encode!(%{
+          "removed_count" => 0,
+          "blockers" => ["uncaptured_work", "cleanup_command_failed"],
+          "blocker_details" => [
+            %{"reason" => "uncaptured_work", "path" => "git:repo"},
+            %{"reason" => "cleanup_command_failed", "exit" => 2}
+          ],
+          "losses" => [
+            %{"kind" => "git", "path" => "repo", "detail" => "unpushed_commits=1 state=old"}
+          ],
+          "archive_created" => false,
+          "unrecorded" => [],
+          "blocker_signature" => [
+            ["cleanup_command_failed", nil],
+            ["uncaptured_work", "git:repo"]
+          ],
+          "blocker_streak" => 3,
+          "stuck" => true
+        })
+
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "UPDATE retired_workspace_cleanup SET completed=0, attempts=3, nextAt=0, reason='stuck: cleanup_command_failed, uncaptured_work', report=?2 WHERE sessionKey=?1",
+          [key, old_report]
+        )
+
+      worker = start_supervised!({WorkspaceCleanup, config: ctx.config})
+      send(worker, :drain)
+      :sys.get_state(worker)
+
+      refute File.exists?(ctx.workspace)
+      assert File.read!(Path.join(archive_of(ctx), "repo/work.txt")) == "unpushed"
+      assert %{cleanup: "held", attempts: 4} = WorkspaceCleanup.status(ctx.db, key)
+      assert [%{"path" => "repo"}] = WorkspaceCleanup.held_losses(ctx.db, key)
+
+      # Archived and stuck, it is not taken again.
+      send(worker, :drain)
+      :sys.get_state(worker)
+      assert %{attempts: 4} = WorkspaceCleanup.status(ctx.db, key)
     end
 
     test "cleanup write-back preserves consent and retry recorded during a scan", ctx do
@@ -2109,6 +2298,7 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       key = ctx.session.session_key
       retire(ctx)
       assert %{status: "incomplete"} = WorkspaceCleanup.process_session(ctx.config, ctx.db, key)
+      repo = Path.join(archive_of(ctx), "repo")
 
       parent = self()
 
@@ -2177,7 +2367,12 @@ defmodule Tightbeam.WorkspaceCleanupTest do
       assert %{status: "incomplete"} =
                WorkspaceCleanup.process_session(ctx.config, ctx.db, child.session_key)
 
-      assert File.read!(Path.join(child_repo, "work.txt")) == "child work"
+      refute File.exists?(child_repo)
+
+      child_archive =
+        WorkspaceCleanup.archive_destination(%{ssh: nil, base_dir: ctx.base}, child.session_key)
+
+      assert File.read!(Path.join(child_archive, "repo/work.txt")) == "child work"
 
       assert %{held_losses: [held]} = retire_call(ctx, root_key, %{})
       assert %{"session_key" => key, "display_name" => "Closed child", "path" => "repo"} = held
@@ -2322,6 +2517,14 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
   defp dirty_change(repo), do: File.write!(Path.join(repo, "tracked.txt"), "changed")
   defp untracked_file(repo), do: File.write!(Path.join(repo, "new.txt"), "new")
+
+  # Where the cleanup archives this session's workspace (whole, when it holds work).
+  defp archive_of(ctx),
+    do:
+      WorkspaceCleanup.archive_destination(
+        %{ssh: nil, base_dir: ctx.base},
+        ctx.session.session_key
+      )
 
   defp retire(ctx) do
     {:ok, _} =

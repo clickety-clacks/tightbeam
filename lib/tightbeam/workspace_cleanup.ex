@@ -32,6 +32,25 @@ defmodule Tightbeam.WorkspaceCleanup do
     AND (home=?1 OR substr(home,1,length(?1)+1)=?1 || '/')
   """
 
+  # The next cleanup due. A stuck row holding work is taken again until its
+  # workspace has been archived whole (rows held before archiving existed); a
+  # finished or archived-while-held row whose harness history has not moved
+  # yet gets a history pass.
+  @due_cleanup """
+  SELECT sessionKey, nextAt,
+         CASE WHEN completed=1 OR (reason LIKE 'stuck:%'
+                                   AND instr(COALESCE(report,''),'"held_archive":true')>0)
+              THEN 'history' ELSE 'cleanup' END
+  FROM retired_workspace_cleanup
+  WHERE (completed=0 AND (COALESCE(reason,'') NOT LIKE 'stuck:%'
+          OR (reason LIKE '%uncaptured_work%'
+              AND instr(COALESCE(report,''),'"held_archive":true')=0)))
+     OR ((completed=1 OR (reason LIKE 'stuck:%'
+                          AND instr(COALESCE(report,''),'"held_archive":true')>0))
+         AND instr(COALESCE(report,''),'"harness_history_moved":true')=0)
+  ORDER BY nextAt, sessionKey LIMIT 1
+  """
+
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
   def kick do
@@ -61,14 +80,14 @@ defmodule Tightbeam.WorkspaceCleanup do
       try do
         now = System.system_time(:millisecond)
 
-        {:ok, rows} =
-          DB.query(
-            state.db,
-            "SELECT sessionKey,nextAt FROM retired_workspace_cleanup WHERE completed=0 AND COALESCE(reason,'') NOT LIKE 'stuck:%' ORDER BY nextAt,sessionKey LIMIT 1"
-          )
+        {:ok, rows} = DB.query(state.db, @due_cleanup)
 
         case rows do
-          [[key, at]] when at <= now ->
+          [[key, at, "history"]] when at <= now ->
+            process_history(state.config, state.db, key)
+            1_000
+
+          [[key, at, _]] when at <= now ->
             process_session(state.config, state.db, key)
             1_000
 
@@ -183,14 +202,9 @@ defmodule Tightbeam.WorkspaceCleanup do
           :ok ->
             {1_000, Map.delete(failures, entry), 1_000}
 
-          result when result in [:retry, :missing] ->
+          :retry ->
             delay = min(backoff * 2, 300_000)
-
-            retry_at =
-              if result == :missing,
-                do: :missing,
-                else: System.monotonic_time(:millisecond) + 300_000
-
+            retry_at = System.monotonic_time(:millisecond) + 300_000
             {delay, Map.put(failures, entry, retry_at), delay}
         end
       else
@@ -232,9 +246,13 @@ defmodule Tightbeam.WorkspaceCleanup do
         repoint_relocated_entry(db, old, target)
 
       {_, 3} ->
-        Logger.warning("archive relocation skipped: source and target are missing (exit 3)")
+        # Nothing exists to move. Point the records at the configured archive
+        # once, so the entry is settled rather than retried and logged again.
+        Logger.warning(
+          "archive relocation settled an entry whose source and target are missing (exit 3)"
+        )
 
-        :missing
+        repoint_relocated_entry(db, old, target)
 
       {:runner_timeout, timeout_ms} ->
         Logger.warning("archive move timed out after #{timeout_ms}ms")
@@ -274,6 +292,12 @@ defmodule Tightbeam.WorkspaceCleanup do
                 Tightbeam.Artifacts.repoint_archive_in_txn(txn, id, mapped)
                 missing
 
+              # The whole entry moved, so a file absent from the target was
+              # absent from the source too: the record follows the archive.
+              {:error, reason} when reason in [:enoent, :enotdir] ->
+                Tightbeam.Artifacts.repoint_archive_in_txn(txn, id, mapped)
+                [{id, mapped, reason} | missing]
+
               {:error, reason} ->
                 [{id, mapped, reason} | missing]
             end
@@ -288,24 +312,48 @@ defmodule Tightbeam.WorkspaceCleanup do
         missing
       end)
 
-    Enum.each(missing, fn {id, mapped, reason} ->
-      Logger.warning(
-        "archive relocation kept the old home for #{id}: #{mapped} unavailable (#{reason})"
-      )
+    Enum.each(missing, fn
+      {id, _mapped, reason} when reason in [:enoent, :enotdir] ->
+        Logger.warning("archive relocation repointed #{id} to a missing file (#{reason})")
+
+      {id, mapped, reason} ->
+        Logger.warning(
+          "archive relocation kept the old home for #{id}: #{mapped} unavailable (#{reason})"
+        )
     end)
 
-    case missing do
-      [] ->
-        :ok
-
-      missing ->
-        if Enum.all?(missing, fn {_, _, reason} -> reason in [:enoent, :enotdir] end),
-          do: :missing,
-          else: :retry
-    end
+    if Enum.all?(missing, fn {_, _, reason} -> reason in [:enoent, :enotdir] end),
+      do: :ok,
+      else: :retry
   end
 
   defp archive_name(key), do: Base.url_encode64(key, padding: false)
+
+  # The Codex and Claude threads this retired session ran on its workspace's
+  # host, less any thread a session that is not retired also points at: a
+  # live session may still resume those.
+  defp harness_history(db, key, machine, host) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT DISTINCT p.harness, p.harnessSessionId FROM harness_pointers p
+        WHERE p.sessionKey=?1 AND p.machine=?2 AND p.harness IN ('codex','claude')
+          AND NOT EXISTS (
+            SELECT 1 FROM harness_pointers o JOIN sessions s ON s.sessionKey=o.sessionKey
+            WHERE o.harnessSessionId=p.harnessSessionId AND s.state<>'retired')
+        ORDER BY p.harness, p.harnessSessionId
+        """,
+        [key, machine]
+      )
+
+    %{
+      codex_home: Tightbeam.Homes.home_path(host.base_dir, machine, :codex),
+      claude_home: Tightbeam.Homes.home_path(host.base_dir, machine, :claude),
+      entries:
+        for([harness, id] <- rows, Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, id), do: {harness, id})
+    }
+  end
 
   def archive_destination(host, key),
     do: Path.join(Path.expand(archive_root(host)), archive_name(key))
@@ -413,6 +461,8 @@ defmodule Tightbeam.WorkspaceCleanup do
           archive_path: destination,
           acknowledged_losses: acknowledged,
           archive_limits: archive_limits(config),
+          harness_history: harness_history(db, key, session.host, host),
+          held_archive: previous["held_archive"] == true,
           runner: Map.get(config, :workspace_cleanup_runner),
           runner_timeout_ms:
             Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms)
@@ -512,6 +562,87 @@ defmodule Tightbeam.WorkspaceCleanup do
     )
 
     retry_outcome
+  end
+
+  @doc """
+  Moves the harness history of a retired session whose cleanup finished, or
+  whose held workspace was archived, before its history moved with it.
+  Records the move in the cleanup report; a failed move is tried again an
+  hour later.
+  """
+  def process_history(config, db, key) do
+    {:ok, [[path]]} =
+      DB.query(db, "SELECT archivePath FROM retired_workspace_cleanup WHERE sessionKey=?1", [key])
+
+    session = Tightbeam.Org.get(db, key)
+    host = Map.fetch!(Tightbeam.Placement.hosts(config.base_dir, db), session.host)
+    archive = path || archive_destination(host, key)
+    history = harness_history(db, key, session.host, host)
+
+    result =
+      if history.entries == [] do
+        {:ok, false}
+      else
+        script = history_script(archive, history)
+
+        invocation =
+          case host.ssh do
+            nil -> ["sh", "-c", script]
+            ssh -> ["ssh" | @ssh_opts] ++ [ssh, "sh", "-lc", shell_quote(script)]
+          end
+
+        runner = Map.get(config, :workspace_cleanup_runner) || (&system_runner/3)
+        timeout = Map.get(config, :workspace_cleanup_timeout_ms, @default_runner_timeout_ms)
+
+        case run_bounded(runner, invocation, script, "", timeout) do
+          {output, 0} when is_binary(output) ->
+            lines = String.split(output, "\n")
+            if "M" in lines, do: {:ok, "A" in lines}, else: :retry
+
+          _ ->
+            :retry
+        end
+      end
+
+    case result do
+      {:ok, archived?} ->
+        {:ok, _} =
+          DB.transaction(db, fn txn ->
+            [[raw]] =
+              Txn.q(txn, "SELECT report FROM retired_workspace_cleanup WHERE sessionKey=?1", [key])
+
+            report = Map.put(decoded_report(raw), "harness_history_moved", true)
+            report = if archived?, do: Map.put(report, "archive_created", true), else: report
+
+            Txn.q(
+              txn,
+              "UPDATE retired_workspace_cleanup SET report=?2, archivePath=COALESCE(archivePath,?3) WHERE sessionKey=?1",
+              [key, JSON.encode!(report), archive]
+            )
+          end)
+
+        :ok
+
+      :retry ->
+        Logger.warning("retired session harness history move incomplete; retrying in an hour")
+        defer_history(db, key)
+    end
+  rescue
+    error ->
+      Logger.warning(
+        "retired session harness history move failed (#{cleanup_error_class(error)})"
+      )
+
+      defer_history(db, key)
+  end
+
+  defp defer_history(db, key) do
+    DB.query(db, "UPDATE retired_workspace_cleanup SET nextAt=?2 WHERE sessionKey=?1", [
+      key,
+      System.system_time(:millisecond) + 3_600_000
+    ])
+
+    :retry
   end
 
   def health(db \\ DB, owner \\ nil, config \\ nil) do
@@ -623,6 +754,8 @@ defmodule Tightbeam.WorkspaceCleanup do
     with {:ok, host, hosts, workspace} <-
            current_route(txn, session_key, host_name, requested_workspace, opts),
          {:ok, keep} <- protection_plan(txn, host_name, host, hosts, workspace) do
+      keep = with_archived_artifacts(txn, keep, opts)
+
       {:ok,
        %{
          session_key: session_key,
@@ -645,10 +778,17 @@ defmodule Tightbeam.WorkspaceCleanup do
            Keyword.get(opts, :runner_timeout_ms, @default_runner_timeout_ms),
            Keyword.get(opts, :acknowledged_losses, []),
            Keyword.get(opts, :archive_limits, archive_limits(%{})),
-           false
+           %{
+             scan_only: false,
+             history: Keyword.get(opts, :harness_history),
+             held_archive: Keyword.get(opts, :held_archive, false)
+           }
          ) do
       {:ok, execution} ->
-        if execution.status == "completed" and Keyword.get(opts, :archive_path) do
+        # Custody moves with the files: on completion, or when a held
+        # workspace was archived whole.
+        if (execution.status == "completed" or Map.get(execution, :held_archived, false)) and
+             Keyword.get(opts, :archive_path) do
           destination = Keyword.fetch!(opts, :archive_path)
 
           {:ok, :ok} =
@@ -732,6 +872,22 @@ defmodule Tightbeam.WorkspaceCleanup do
       |> Map.put(:unrecorded, Map.get(report, :unrecorded, []))
 
     summary =
+      case Map.get(report, :orphaned_worktrees, []) do
+        [] -> summary
+        paths -> Map.put(summary, :orphaned_worktrees, paths)
+      end
+
+    summary =
+      if Map.get(report, :held_archived) || stored["held_archive"] == true,
+        do: Map.put(summary, :held_archive, true),
+        else: summary
+
+    summary =
+      if Map.get(report, :history_moved) || stored["harness_history_moved"] == true,
+        do: Map.put(summary, :harness_history_moved, true),
+        else: summary
+
+    summary =
       case Map.get(stored, "acknowledged", []) do
         [] -> summary
         acknowledged -> Map.put(summary, :acknowledged, acknowledged)
@@ -811,7 +967,7 @@ defmodule Tightbeam.WorkspaceCleanup do
                  timeout,
                  [],
                  archive_limits(config),
-                 true
+                 %{scan_only: true}
                ) do
           if execution.result_confirmed and
                Enum.all?(execution.blockers, &(&1.reason == "artifact_missing")) do
@@ -889,62 +1045,8 @@ defmodule Tightbeam.WorkspaceCleanup do
            "SELECT completed, attempts, nextAt, reason, archivePath, report FROM retired_workspace_cleanup WHERE sessionKey=?1",
            [key]
          ) do
-      {:ok, [[1, attempts, _next, _reason, path, report]]} ->
-        report = decoded_report(report)
-        archived = Map.get_lazy(report, "archive_created", fn -> recorded_archive?(db, path) end)
-
-        %{
-          cleanup: "completed",
-          reasons: Map.get(report, "blockers", []),
-          blockers: Map.get(report, "blocker_details", []),
-          operator_action: nil,
-          archive_path: if(archived, do: path),
-          unrecorded: Map.get(report, "unrecorded", []),
-          losses: Map.get(report, "losses", []),
-          attempts: attempts,
-          next_attempt_at: nil
-        }
-
-      {:ok, [[0, attempts, next_at, nil, path, raw_report]]} ->
-        report = decoded_report(raw_report)
-
-        %{
-          cleanup: "queued",
-          reasons: [],
-          blockers: [],
-          archive_path: path,
-          unrecorded: Map.get(report, "unrecorded", []),
-          losses: Map.get(report, "losses", []),
-          attempts: attempts,
-          next_attempt_at: next_at
-        }
-
-      {:ok, [[0, attempts, next_at, reason, path, report]]} ->
-        report = decoded_report(report)
-
-        reasons =
-          Map.get(
-            report,
-            "blockers",
-            if(is_binary(reason), do: String.split(reason, ", "), else: [])
-          )
-
-        held? = "uncaptured_work" in reasons
-        stuck? = Map.get(report, "stuck", false) or String.starts_with?(reason || "", "stuck:")
-
-        %{
-          cleanup: if(held?, do: "held", else: "blocked"),
-          blocker_state: if(stuck?, do: "stuck"),
-          reasons: reasons,
-          blockers: Map.get(report, "blocker_details", []),
-          operator_action: Map.get(report, "operator_action"),
-          operator_actions: Map.get(report, "operator_actions", []),
-          archive_path: path,
-          unrecorded: Map.get(report, "unrecorded", []),
-          losses: Map.get(report, "losses", []),
-          attempts: attempts,
-          next_attempt_at: if(stuck?, do: nil, else: next_at)
-        }
+      {:ok, [row]} ->
+        status_from_row(row, &recorded_archive?(db, &1))
 
       {:error, reason} ->
         Logger.warning("workspace cleanup status lookup failed (#{cleanup_error_class(reason)})")
@@ -955,35 +1057,172 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
-  @doc "Lists cleanup status rows visible to an owner, or all rows for an admin."
-  def statuses(db, owner \\ nil, config \\ nil) do
+  defp status_from_row([1, attempts, _next, _reason, path, report], archived?) do
+    report = decoded_report(report)
+    archived = Map.get_lazy(report, "archive_created", fn -> archived?.(path) end)
+
+    %{
+      cleanup: "completed",
+      reasons: Map.get(report, "blockers", []),
+      blockers: Map.get(report, "blocker_details", []),
+      operator_action: nil,
+      archive_path: if(archived, do: path),
+      unrecorded: Map.get(report, "unrecorded", []),
+      orphaned_worktrees: Map.get(report, "orphaned_worktrees", []),
+      losses: Map.get(report, "losses", []),
+      attempts: attempts,
+      next_attempt_at: nil
+    }
+  end
+
+  defp status_from_row([0, attempts, next_at, nil, path, raw_report], _archived?) do
+    report = decoded_report(raw_report)
+
+    %{
+      cleanup: "queued",
+      reasons: [],
+      blockers: [],
+      archive_path: path,
+      unrecorded: Map.get(report, "unrecorded", []),
+      losses: Map.get(report, "losses", []),
+      attempts: attempts,
+      next_attempt_at: next_at
+    }
+  end
+
+  defp status_from_row([0, attempts, next_at, reason, path, report], _archived?) do
+    report = decoded_report(report)
+
+    reasons =
+      Map.get(
+        report,
+        "blockers",
+        if(is_binary(reason), do: String.split(reason, ", "), else: [])
+      )
+
+    held? = "uncaptured_work" in reasons
+    stuck? = Map.get(report, "stuck", false) or String.starts_with?(reason || "", "stuck:")
+
+    %{
+      cleanup: if(held?, do: "held", else: "blocked"),
+      blocker_state: if(stuck?, do: "stuck"),
+      reasons: reasons,
+      blockers: Map.get(report, "blocker_details", []),
+      operator_action: Map.get(report, "operator_action"),
+      operator_actions: Map.get(report, "operator_actions", []),
+      archive_path: path,
+      unrecorded: Map.get(report, "unrecorded", []),
+      orphaned_worktrees: Map.get(report, "orphaned_worktrees", []),
+      losses: Map.get(report, "losses", []),
+      attempts: attempts,
+      next_attempt_at: if(stuck?, do: nil, else: next_at)
+    }
+  end
+
+  @doc """
+  Lists cleanup status rows visible to an owner, or all rows for an admin;
+  only `session_key`'s row when one is given. Reads every row in one query and
+  answers each older completed row's "was an archive kept" from one pass over
+  the archived artifacts, so the list stays prompt at thousands of rows.
+  """
+  def statuses(db, owner \\ nil, config \\ nil, session_key \\ nil) do
     {:ok, rows} =
       DB.query(
         db,
-        "SELECT c.sessionKey,s.displayName,s.host FROM retired_workspace_cleanup c JOIN sessions s ON s.sessionKey=c.sessionKey WHERE (?1 IS NULL OR s.ownerUserId=?1) ORDER BY c.nextAt,c.sessionKey",
-        [owner]
+        """
+        SELECT c.sessionKey,s.displayName,s.host,c.completed,c.attempts,c.nextAt,c.reason,c.archivePath,c.report
+        FROM retired_workspace_cleanup c JOIN sessions s ON s.sessionKey=c.sessionKey
+        WHERE (?1 IS NULL OR s.ownerUserId=?1) AND (?2 IS NULL OR c.sessionKey=?2)
+        ORDER BY c.nextAt,c.sessionKey
+        """,
+        [owner, session_key]
       )
 
-    Enum.map(rows, fn [key, name, host] ->
-      row = status(db, key) || %{}
+    archived? = archived_lookup(db, rows)
 
-      archive_path =
-        if row[:cleanup] == "completed" do
-          row[:archive_path]
-        else
-          row[:archive_path] ||
-            if config, do: projected_archive(config, db, %{host: host, session_key: key})
-        end
+    hosts = fn ->
+      try do
+        Tightbeam.Placement.hosts(config.base_dir, db)
+      rescue
+        error ->
+          Logger.warning("Workspace archive projection failed (#{inspect(error.__struct__)})")
+          nil
+      end
+    end
 
-      row
-      |> Map.put(:archive_path, archive_path)
-      |> Map.merge(%{session_key: key, display_name: name, workdir_host: host})
-    end)
+    {statuses, _hosts} =
+      Enum.map_reduce(rows, :unread, fn [key, name, host | status_row], hosts_read ->
+        row = status_from_row(status_row, archived?)
+
+        {archive_path, hosts_read} =
+          cond do
+            row.cleanup == "completed" or row.archive_path != nil ->
+              {row.archive_path, hosts_read}
+
+            config == nil ->
+              {nil, hosts_read}
+
+            true ->
+              hosts_read = if hosts_read == :unread, do: hosts.(), else: hosts_read
+              {projected_archive_from(hosts_read, host, key), hosts_read}
+          end
+
+        {row
+         |> Map.put(:archive_path, archive_path)
+         |> Map.merge(%{session_key: key, display_name: name, workdir_host: host}), hosts_read}
+      end)
+
+    statuses
   rescue
     error ->
       Logger.warning("workspace cleanup status list failed (#{cleanup_error_class(error)})")
       {:error, Exception.message(error)}
   end
+
+  # Completed rows written before reports carried `archive_created` answer it
+  # from the archived artifacts. One query reads their homes; each home's
+  # ancestors are matched against the rows' archive paths.
+  defp archived_lookup(db, rows) do
+    wanted =
+      for [_key, _name, _host, 1, _attempts, _next, _reason, path, report] <- rows,
+          is_binary(path),
+          not String.contains?(report || "", "\"archive_created\""),
+          into: MapSet.new(),
+          do: path
+
+    if MapSet.size(wanted) == 0 do
+      fn _path -> false end
+    else
+      {:ok, homes} = DB.query(db, "SELECT home FROM artifacts WHERE state='archived'")
+
+      kept =
+        Enum.reduce(homes, MapSet.new(), fn
+          [home], kept when is_binary(home) ->
+            # Each "/" ends one of the home's ancestors.
+            home
+            |> :binary.matches("/")
+            |> Enum.reduce(kept, fn {at, _}, kept ->
+              ancestor = binary_part(home, 0, at)
+              if MapSet.member?(wanted, ancestor), do: MapSet.put(kept, ancestor), else: kept
+            end)
+
+          _, kept ->
+            kept
+        end)
+
+      &MapSet.member?(kept, &1)
+    end
+  end
+
+  defp projected_archive_from(hosts, host, key) when is_map(hosts) do
+    archive_destination(Map.fetch!(hosts, host), key)
+  rescue
+    error ->
+      Logger.warning("Workspace archive projection failed (#{inspect(error.__struct__)})")
+      nil
+  end
+
+  defp projected_archive_from(_hosts, _host, _key), do: nil
 
   @doc "Requeues an unfinished cleanup. All cleanup safeguards run again."
   def retry(db, key, by \\ "unknown") do
@@ -1388,6 +1627,36 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
+  # A workspace archived whole while held already moved its artifacts' custody
+  # into the archive; a later pass in the archive keeps them there.
+  defp with_archived_artifacts(txn, keep, opts) do
+    archive = Keyword.get(opts, :archive_path)
+
+    if Keyword.get(opts, :held_archive) && is_binary(archive) do
+      archived =
+        Txn.q(
+          txn,
+          "SELECT artifactId, home FROM artifacts WHERE state='archived' AND substr(home,1,length(?1)+1)=?1||'/' ORDER BY artifactId",
+          [archive]
+        )
+        |> Enum.flat_map(fn [id, home] ->
+          case relative_inside(home, archive) do
+            nil -> []
+            relative -> [%{artifact_id: id, origin_path: home, relative_path: relative}]
+          end
+        end)
+        |> Enum.reject(&contains_line_break?(&1.relative_path))
+
+      %{
+        artifacts: keep.artifacts ++ archived,
+        paths:
+          (keep.paths ++ Enum.map(archived, & &1.relative_path)) |> Enum.uniq() |> Enum.sort()
+      }
+    else
+      keep
+    end
+  end
+
   defp protect_or_skip(row, origin_host, origin_path, host_name, host, hosts, root, acc) do
     case relative_inside(origin_path, root) do
       nil ->
@@ -1455,7 +1724,7 @@ defmodule Tightbeam.WorkspaceCleanup do
          timeout_ms,
          acknowledged,
          limits,
-         scan_only
+         run
        ) do
     cond do
       contains_line_break?(workspace) ->
@@ -1472,7 +1741,7 @@ defmodule Tightbeam.WorkspaceCleanup do
             timeout_ms,
             acknowledged,
             limits,
-            scan_only
+            run
           )
 
         manifest = if keep.paths == [], do: "", else: Enum.join(keep.paths, "\n") <> "\n"
@@ -1571,6 +1840,9 @@ defmodule Tightbeam.WorkspaceCleanup do
       losses: losses,
       unrecorded: inventory_report(output),
       archive_created: "A" in String.split(output, "\n"),
+      held_archived: "H" in String.split(output, "\n"),
+      history_moved: "M" in String.split(output, "\n"),
+      orphaned_worktrees: orphaned_worktrees(output),
       diagnostics: diagnostics,
       command_exit: status,
       result_confirmed: done in [0, 1]
@@ -1614,7 +1886,10 @@ defmodule Tightbeam.WorkspaceCleanup do
                 {removed, errors, done, [line | diagnostics], losses}
             end
 
-          ["A"] ->
+          [marker] when marker in ["A", "H", "M"] ->
+            acc
+
+          ["W", _] ->
             acc
 
           ["U", _, _, _, _] ->
@@ -1632,6 +1907,13 @@ defmodule Tightbeam.WorkspaceCleanup do
       end)
 
     {removed, errors, done, diagnostics, Enum.sort_by(losses, &loss_key/1)}
+  end
+
+  defp orphaned_worktrees(output) do
+    for line <- String.split(output, "\n"),
+        ["W", hex] <- [String.split(line, "\t")],
+        {:ok, path} <- [decode_path(hex)],
+        do: path
   end
 
   defp inventory_report(output) do
@@ -1674,7 +1956,103 @@ defmodule Tightbeam.WorkspaceCleanup do
     end
   end
 
-  defp cleanup_script(root, archive_path, timeout_ms, acknowledged, limits, scan_only) do
+  defp history_variables(history) do
+    entries =
+      history
+      |> Map.get(:entries, [])
+      |> Enum.map_join("\n", fn {harness, id} -> harness <> " " <> id end)
+
+    """
+    codex_home=#{shell_quote(Map.get(history, :codex_home, ""))}
+    claude_home=#{shell_quote(Map.get(history, :claude_home, ""))}
+    history_list=#{shell_quote(entries)}
+    history_dir=.tightbeam-harness-history
+    history_moved=0
+    history_failed=0
+    """
+  end
+
+  defp history_functions do
+    """
+    # Moves a retired session's harness history (Codex rollouts and Claude
+    # transcripts of the threads only retired sessions point at) into its
+    # archive. Each file moves on its own; a failed one is reported and the
+    # rest still move, and the next pass retries it.
+    move_history() {
+      if [ -z "$history_list" ] || [ -z "$archive" ]; then
+        printf 'M\n'
+        return 0
+      fi
+      saved_ifs=$IFS
+      IFS='
+    '
+      set -f
+      for history_entry in $history_list; do
+        history_harness=${history_entry%% *}
+        history_id=${history_entry#* }
+        case "$history_harness" in
+          codex)
+            history_home=$codex_home
+            found=$(find "$history_home/sessions" -type f -name "rollout-*-$history_id.jsonl" 2>/dev/null)
+            ;;
+          claude)
+            history_home=$claude_home
+            found=$(find "$history_home/projects" -mindepth 2 -maxdepth 2 \\( -name "$history_id.jsonl" -o -name "$history_id" \\) 2>/dev/null)
+            ;;
+          *) continue ;;
+        esac
+        [ -n "$history_home" ] || continue
+        for history_path in $found; do
+          history_rel=$history_harness/${history_path#"$history_home"/}
+          history_target=$archive/$history_dir/$history_rel
+          if [ -d "$history_path" ] && [ -d "$history_target" ]; then
+            cp -a "$history_path/." "$history_target/" && rm -rf "$history_path"
+          else
+            mkdir -p "${history_target%/*}" && mv "$history_path" "$history_target"
+          fi
+          if [ "$?" -eq 0 ]; then
+            history_moved=1
+          else
+            emit_error harness_history_move_failed "$history_rel"
+            history_failed=1
+            had_error=1
+          fi
+        done
+      done
+      set +f
+      IFS=$saved_ifs
+      [ "$history_moved" -eq 0 ] || printf 'A\n'
+      [ "$history_failed" -eq 1 ] || printf 'M\n'
+    }
+    """
+  end
+
+  # The history pass for a cleanup that finished (or archived its held
+  # workspace) before harness history moved with it.
+  defp history_script(archive, history) do
+    """
+    umask 077
+    archive=#{shell_quote(archive)}
+    had_error=0
+    #{history_variables(history)}
+    emit_path() {
+      printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'
+    }
+
+    emit_error() {
+      encoded=$(emit_path "$2")
+      printf 'E\t%s\t%s\n' "$1" "$encoded"
+    }
+
+    #{history_functions()}
+    move_history
+    exit "$had_error"
+    """
+  end
+
+  defp cleanup_script(root, archive_path, timeout_ms, acknowledged, limits, run) do
+    history = Map.get(run, :history) || %{}
+
     """
     #{move_script(timeout_ms)}
     umask 077
@@ -1685,7 +2063,14 @@ defmodule Tightbeam.WorkspaceCleanup do
     keep_list=$(cat)
     loss_hold=0
     archive_recovery=0
-    scan_only=#{if scan_only, do: 1, else: 0}
+    scan_only=#{if run.scan_only, do: 1, else: 0}
+    held_archive=#{if Map.get(run, :held_archive), do: 1, else: 0}
+    archive_held=0
+    workspace_archived=0
+    inventory_failed=0
+    inventory_limits=#{shell_quote(Enum.join(limits, " "))}
+    archived_limits=#{shell_quote(limits |> Enum.take(2) |> Kernel.++([0, 0]) |> Enum.join(" "))}
+    #{history_variables(history)}
     had_error=0
     unsafe_route=0
     present_keep_list=
@@ -1831,10 +2216,37 @@ defmodule Tightbeam.WorkspaceCleanup do
       return 1
     }
 
+    # A linked worktree's .git file names its repository by absolute path. When
+    # the workdir was moved (to another host's base directory, or into its
+    # archive) that path names the old location. Find the same repository at
+    # the longest suffix of that path that exists under the scanned root.
+    # The test git itself applies before it treats a directory as a repository.
+    is_git_directory() {
+      [ -f "$1/HEAD" ] || [ -L "$1/HEAD" ] || return 1
+      [ -d "$1/objects" ] || [ -f "$1/commondir" ] || return 1
+      [ -d "$1/refs" ] || [ -f "$1/commondir" ]
+    }
+
+    moved_git_dir() (
+      rest=${1#/}
+      while :; do
+        case "$rest" in
+          */*) rest=${rest#*/} ;;
+          *) exit 1 ;;
+        esac
+        candidate=$scan_root/$rest
+        if [ -f "$candidate/HEAD" ] && { [ -f "$candidate/commondir" ] || [ -d "$candidate/objects" ]; }; then
+          printf '%s\\n' "$candidate"
+          exit 0
+        fi
+      done
+    )
+
     # Prints one L line when the repository holds work that no durable remote has.
     # The line carries a digest of the repository state; an acknowledgement is
     # bound to that digest, so changed work needs a fresh acknowledgement.
-    scan_one_repo() {
+    # Runs in a subshell so a repository's git environment stays with it.
+    scan_one_repo() (
       repo=$1
       rel=$2
       bare=$3
@@ -1843,6 +2255,23 @@ defmodule Tightbeam.WorkspaceCleanup do
       if ! command -v git >/dev/null 2>&1; then
         is_acknowledged git "$rel@" || emit_loss git "$rel" "git unavailable; repository state unknown"
         return 0
+      fi
+      if [ "$bare" -eq 0 ] && [ -f "$repo/.git" ] && [ ! -L "$repo/.git" ]; then
+        gitdir=$(sed -n '1s/^gitdir: //p' "$repo/.git")
+        case "$gitdir" in
+          ""|/*) ;;
+          *) gitdir=$repo/$gitdir ;;
+        esac
+        if [ -n "$gitdir" ] && [ ! -d "$gitdir" ]; then
+          if gitdir=$(moved_git_dir "$gitdir"); then
+            export GIT_DIR="$gitdir" GIT_WORK_TREE="$repo"
+          else
+            # Its repository, and the commits in it, no longer exist. The
+            # unrecorded-file inventory covers its files; the report names it.
+            printf 'W\t%s\n' "$(emit_path "$rel")"
+            return 0
+          fi
+        fi
       fi
       durable=
       local_remotes=
@@ -1916,16 +2345,22 @@ defmodule Tightbeam.WorkspaceCleanup do
       [ "$bare" -eq 0 ] || detail="$detail bare=1"
       [ -z "$local_remotes" ] || detail="$detail workdir_remotes=$local_remotes"
       emit_loss git "$rel" "$detail state=$repo_state"
-    }
+    )
 
     # Read-only. Prints one L line per unacknowledged loss: git work trees and
     # bare repositories carrying commits on no durable remote ref, stashes,
     # uncommitted changes or untracked files.
     scan_losses() {
       export GIT_OPTIONAL_LOCKS=0
+      scan_root=$root
       scan_root_real=$(CDPATH= cd -P "$root" 2>/dev/null && pwd -P) || scan_root_real=$root
       while IFS= read -r gitpath; do
         [ -n "$gitpath" ] || continue
+        # A .git directory git cannot open (empty, or without HEAD) is not a
+        # repository; the unrecorded-file inventory covers its files.
+        if [ -d "$gitpath" ] && [ ! -L "$gitpath" ] && ! is_git_directory "$gitpath"; then
+          continue
+        fi
         repo=${gitpath%/.git}
         if [ "$repo" = "$root" ]; then rel=.; else rel=${repo#"$root"/}; fi
         scan_one_repo "$repo" "$rel" 0
@@ -1946,7 +2381,16 @@ defmodule Tightbeam.WorkspaceCleanup do
 
     scan_unrecorded() {
       printf '%s\\000%s' "$keep_list" "$ack_list" |
-        python3 -c #{shell_quote(@inventory_script)} "$root" "$archive" #{Enum.join(limits, " ")}
+        python3 -c #{shell_quote(@inventory_script)} "$root" "$archive" $inventory_limits
+    }
+
+    #{history_functions()}
+    # Whether every directory in the tree is on one filesystem, so a copy and
+    # removal of the tree can never reach into a nested mount.
+    tree_on_one_device() {
+      tree_device=$(device_id "$1") || return 1
+      ! find "$1" -xdev -type d -exec sh -c 'stat -c %d "$@" 2>/dev/null || stat -f %d "$@"' sh {} + |
+        grep -qvx "$tree_device"
     }
 
     exact_keep_path() (
@@ -2068,9 +2512,17 @@ defmodule Tightbeam.WorkspaceCleanup do
       [ "$local_failed" -eq 0 ]
     )
 
+    # A workspace gone with its archive present is either a move that finished
+    # before its record, or a held workspace that was archived whole: that
+    # one is scanned and cleaned in the archive exactly as in the workspace.
     if [ ! -e "$root" ] && [ ! -L "$root" ] && [ -n "$archive" ] && [ -d "$archive" ]; then
       root=$archive
-      archive_recovery=1
+      if [ "$held_archive" -eq 1 ]; then
+        archive_held=1
+        inventory_limits=$archived_limits
+      else
+        archive_recovery=1
+      fi
     fi
 
     if [ ! -e "$root" ] && [ ! -L "$root" ]; then
@@ -2081,8 +2533,13 @@ defmodule Tightbeam.WorkspaceCleanup do
       for keep in $keep_list; do emit_error artifact_missing "$keep"; done
       set +f
       IFS=$saved_ifs
-      printf 'DONE\\t0\\n'
-      exit 0
+      [ "$scan_only" -eq 1 ] || move_history
+      if [ "$had_error" -eq 0 ]; then
+        printf 'DONE\\t0\\n'
+        exit 0
+      fi
+      printf 'DONE\\t1\\n'
+      exit 2
     fi
 
     if [ ! -d "$root" ] || [ -L "$root" ]; then
@@ -2118,6 +2575,9 @@ defmodule Tightbeam.WorkspaceCleanup do
         set +f
         IFS=$saved_ifs
         keep_list=$present_keep_list
+        if [ "$archive_held" -eq 1 ] && { [ -e "$root/$history_dir" ] || [ -L "$root/$history_dir" ]; }; then
+          keep_list="${keep_list:+$keep_list$newline}$history_dir"
+        fi
 
         if [ "$unsafe_route" -eq 0 ] && [ "$archive_recovery" -eq 0 ]; then
           scan_output=$(scan_losses)
@@ -2128,6 +2588,7 @@ defmodule Tightbeam.WorkspaceCleanup do
             emit_error unrecorded_inventory_unavailable .
             had_error=1
             loss_hold=1
+            inventory_failed=1
           fi
           inventory_report=$(printf '%s\\n' "$inventory_output" | grep -v '^[KD]' || :)
           if [ -n "$inventory_report" ]; then
@@ -2160,6 +2621,18 @@ defmodule Tightbeam.WorkspaceCleanup do
             IFS=$saved_ifs
             loss_hold=1
             had_error=1
+            # Held work leaves the base directory whole: everything moves into
+            # the archive, where it stays held until captured or acknowledged.
+            if [ "$inventory_failed" -eq 0 ] && [ "$archive_held" -eq 0 ] && [ -n "$archive" ]; then
+              if ! tree_on_one_device "$root"; then
+                emit_error mount_boundary .
+              elif move_workspace "$workspace_root" "$archive"; then
+                printf 'H\n'
+                workspace_archived=1
+              else
+                emit_error archive_move_failed "$archive"
+              fi
+            fi
           fi
         fi
 
@@ -2187,6 +2660,11 @@ defmodule Tightbeam.WorkspaceCleanup do
         emit_error archive_move_failed "$archive"
         had_error=1
       fi
+    fi
+
+    if [ "$scan_only" -eq 0 ] &&
+       { [ "$had_error" -eq 0 ] || [ "$workspace_archived" -eq 1 ] || [ "$archive_held" -eq 1 ]; }; then
+      move_history
     fi
 
     if [ "$had_error" -eq 0 ]; then

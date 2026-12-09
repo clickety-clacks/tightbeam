@@ -131,6 +131,15 @@ paths = [
   "e2e/support/harklight.ex",
 ]
 
+[area.workspace-cleanup]
+# Retired-session storage: workspace cleanup, archives, harness history
+# retention and the cleanup status listing.
+paths = [
+  "lib/tightbeam/workspace_cleanup.ex",
+  "lib/tightbeam/workspace_inventory.py",
+  "cli/src/probe.rs",
+]
+
 [area.guidance]
 # The guidance check (e2e/guidance_test.exs). Agent-facing behavior and the
 # guidance agents read about it change together. `paths` is the agent-facing

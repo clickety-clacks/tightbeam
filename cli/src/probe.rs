@@ -1649,8 +1649,8 @@ fn pretty_json(value: &Value) -> String {
 fn report_json(report: &Report, sentinels: Option<Value>, event_paths: Option<Value>) -> String {
     let mut value = report_value(report);
     if let (Some(sentinels), Some(fields)) = (sentinels, value.as_object_mut()) {
-        if let Some(cleanup) = sentinels.get("workspace_cleanup") {
-            fields.insert("workspace_cleanup".to_owned(), cleanup.clone());
+        if let Some(cleanup) = workspace_cleanup_section(&sentinels) {
+            fields.insert("workspace_cleanup".to_owned(), cleanup);
         }
         fields.insert("sentinels".to_owned(), sentinels);
     }
@@ -1733,7 +1733,10 @@ pub fn run(
         println!("{}", sentinel_lines(&sentinels).join("\n"));
         println!(
             "{}",
-            workspace_cleanup_lines(&sentinel_value(&sentinels)["workspace_cleanup"]).join("\n")
+            workspace_cleanup_lines(
+                &workspace_cleanup_section(&sentinel_value(&sentinels)).unwrap_or(Value::Null)
+            )
+            .join("\n")
         );
         println!("{}", event_paths_lines(&event_paths).join("\n"));
     }
@@ -1822,6 +1825,39 @@ fn event_paths_lines(status: &Result<Value, String>) -> Vec<String> {
         }
     }
     lines
+}
+
+/// The gateway's cleanup health, which reaches the CLI with camelCase keys,
+/// in the snake_case shape doctor reports and reads.
+fn workspace_cleanup_section(sentinels: &Value) -> Option<Value> {
+    sentinels
+        .get("workspaceCleanup")
+        .or_else(|| sentinels.get("workspace_cleanup"))
+        .map(snake_keys)
+}
+
+fn snake_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| {
+                    let mut snake = String::with_capacity(key.len() + 4);
+                    for character in key.chars() {
+                        if character.is_ascii_uppercase() {
+                            snake.push('_');
+                            snake.push(character.to_ascii_lowercase());
+                        } else {
+                            snake.push(character);
+                        }
+                    }
+                    (snake, snake_keys(value))
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(snake_keys).collect()),
+        other => other.clone(),
+    }
 }
 
 fn workspace_cleanup_lines(health: &Value) -> Vec<String> {
