@@ -232,18 +232,16 @@ defmodule Tightbeam.HarklightWakesTest do
       end
     end)
 
-    if tags[:grouped_outage_notices] do
-      flag = :harklight_grouped_outage_notices_enabled
-      previous = Application.fetch_env(:tightbeam, flag)
-      Application.put_env(:tightbeam, flag, true)
+    flag = :harklight_grouped_outage_notices_enabled
+    previous = Application.fetch_env(:tightbeam, flag)
+    Application.put_env(:tightbeam, flag, tags[:grouped_outage_notices] == true)
 
-      on_exit(fn ->
-        case previous do
-          {:ok, value} -> Application.put_env(:tightbeam, flag, value)
-          :error -> Application.delete_env(:tightbeam, flag)
-        end
-      end)
-    end
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
+        :error -> Application.delete_env(:tightbeam, flag)
+      end
+    end)
 
     if tags[:shared_feed] do
       flag = :harklight_shared_feed
@@ -258,18 +256,16 @@ defmodule Tightbeam.HarklightWakesTest do
       end)
     end
 
-    if tags[:focus_optin] do
-      flag = :harklight_focus_optin
-      previous = Application.fetch_env(:tightbeam, flag)
-      Application.put_env(:tightbeam, flag, true)
+    flag = :harklight_focus_optin
+    previous = Application.fetch_env(:tightbeam, flag)
+    Application.put_env(:tightbeam, flag, tags[:focus_optin] == true)
 
-      on_exit(fn ->
-        case previous do
-          {:ok, value} -> Application.put_env(:tightbeam, flag, value)
-          :error -> Application.delete_env(:tightbeam, flag)
-        end
-      end)
-    end
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
+        :error -> Application.delete_env(:tightbeam, flag)
+      end
+    end)
 
     db = :"harklight_wakes_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
@@ -7042,7 +7038,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert count.("w_harklight_notice_recovery_%") == 2
   end
 
-  test "default outages are told individually and their recoveries are immediate", %{
+  test "outages with grouping off are told individually and their recoveries are immediate", %{
     db: db,
     session: session
   } do

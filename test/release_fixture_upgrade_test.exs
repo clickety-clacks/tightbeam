@@ -22,6 +22,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert intact?(db)
     assert_rows_after_upgrade(db, original)
     assert_default_schema(db)
+    assert_harklight_default_schema(db)
   end
 
   @tag timeout: 120_000
@@ -34,6 +35,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert {status, ready?} == {0, true}, "fresh boot did not complete:\n#{output}"
     assert intact?(db)
     assert_default_schema(db)
+    assert_harklight_default_schema(db)
     assert sqlite(db, "SELECT value FROM org_settings WHERE key='first-run-tour'") == "pending\n"
     assert File.regular?(Path.join(runtime.base, "identity/archetypes/tour-guide.toml"))
   end
@@ -249,6 +251,14 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert intact?(db)
   end
 
+  defp assert_harklight_default_schema(db) do
+    assert sqlite(db, """
+           SELECT name FROM sqlite_schema
+           WHERE name IN ('harklight_outage_recoveries', 'harklight_focus_subscriptions')
+           ORDER BY name;
+           """) == "harklight_focus_subscriptions\nharklight_outage_recoveries\n"
+  end
+
   defp assert_default_schema(db) do
     assert sqlite(db, """
            SELECT name FROM sqlite_schema
@@ -258,7 +268,6 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
              'account_serving', 'account_limits', 'capacity_windows', 'account_home_epochs',
              'execution_map_turn_versions', 'execution_map_turn_version_activation',
              'execution_map_revisions', 'harklight_pending_opens', 'harklight_item_ids',
-             'harklight_outage_recoveries', 'harklight_focus_subscriptions',
              'people_conversations'
            )
               OR name GLOB 'execution_map_revision_*'
