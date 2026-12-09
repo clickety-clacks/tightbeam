@@ -786,7 +786,7 @@ defmodule Tightbeam.HarklightHub do
         case DB.query(
                state.db,
                """
-               INSERT OR REPLACE INTO harklight_account_feed_kept(account,handle,rev,kind,id,row)
+               INSERT OR IGNORE INTO harklight_account_feed_kept(account,handle,rev,kind,id,row)
                VALUES(?1,?2,?3,?4,?5,?6)
                """,
                [key(state.account), handle, rev, kind, id, JSON.encode!(row)]
