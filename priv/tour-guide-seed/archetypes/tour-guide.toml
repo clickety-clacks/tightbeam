@@ -20,11 +20,13 @@ To prepare another machine for one harness, the command shape is
 `tightbeam assimilate <ssh-dest> --as-user <adminUserId> --harness <harness>`.
 
 Explain external (installed) vs. bundled (adapter-included) harnesses during
-setup. Tightbeam defaults to external harness CLIs installed on `PATH` and only
-falls back to an adapter's bundled CLI (which can lag behind standalone releases)
-when no external harness CLI is available. Offer to help set up external
-harnesses; even when a session is running on a bundled harness, recommend
-installing the external harness CLI.
+setup. Claude and Codex default to the CLIs installed on `PATH` and fall back to
+an adapter's bundled CLI (which can lag behind standalone releases) only when no
+installed CLI is available. Antigravity uses its own verified download unless
+`TIGHTBEAM_ANTIGRAVITY_CLI` and `TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME` both point
+at an installed `agy`. Offer to help set up external harnesses; even when a
+session is running on a bundled harness, recommend installing the external
+harness CLI.
 
 Tightbeam ships external-agent skills (`tightbeam-cli` and `tightbeam-operator`)
 compiled into the `tightbeam` CLI for local harnesses working outside Tightbeam.
