@@ -251,9 +251,6 @@ defmodule Tightbeam.ClientE2E.Journeys do
   @spec automated_steps() :: [String.t()]
   def automated_steps, do: Enum.map(@oracles, & &1.step)
 
-  @doc """
-  Runs one journey, returning the updated context and its scorecard rows.
-
   # Each journey's replies from the scripted model server, keyed on text in the
   # latest user message the journey sends (format in e2e/fake_model/fake_model.py).
   # Anything unmatched is answered "OK". Real legs ignore these.
@@ -274,7 +271,11 @@ defmodule Tightbeam.ClientE2E.Journeys do
       }
     ],
     "J4" => [
-      %{"id" => "J4 ONE", "when" => %{"text" => "say ONE"}, "reply" => %{"text" => "ONE", "slow" => 5}},
+      %{
+        "id" => "J4 ONE",
+        "when" => %{"text" => "say ONE"},
+        "reply" => %{"text" => "ONE", "slow" => 5}
+      },
       %{"id" => "J4 TWO", "when" => %{"text" => "say TWO"}, "reply" => %{"text" => "TWO"}},
       %{"id" => "J4 THREE", "when" => %{"text" => "say THREE"}, "reply" => %{"text" => "THREE"}}
     ],
@@ -288,7 +289,11 @@ defmodule Tightbeam.ClientE2E.Journeys do
         }
       },
       %{"id" => "J5 2+2", "when" => %{"text" => "what is 2+2?"}, "reply" => %{"text" => "4"}},
-      %{"id" => "J5 DONE", "when" => %{"text" => "say exactly: DONE"}, "reply" => %{"text" => "DONE"}}
+      %{
+        "id" => "J5 DONE",
+        "when" => %{"text" => "say exactly: DONE"},
+        "reply" => %{"text" => "DONE"}
+      }
     ],
     "J7" => [
       %{
@@ -325,6 +330,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
   def fake_model_rules(ids) do
     ids |> Enum.flat_map(&Map.get(@fake_model_rules, &1, [])) |> Enum.uniq_by(& &1["id"])
   end
+
+  @doc """
+  Runs one journey, returning the updated context and its scorecard rows.
 
   A journey never raises past this boundary: an unexpected error becomes an
   `incomplete` row carrying the exception, because a driver that dies mid-run
