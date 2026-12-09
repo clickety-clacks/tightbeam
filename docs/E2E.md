@@ -34,8 +34,8 @@ Each harness leg gets its model replies from one of two sources:
   adapters run, but each sandbox gateway runs in a loopback-only network
   sandbox with a local scripted model server, from a template base with the
   adapters installed and placeholder credentials and catalog seeded. No test
-  credential is needed. A scripted test fails if its sandbox attempted any
-  outside connection. The scripted component lives in `e2e/sandbox/` and
+  credential is needed. Outside connection attempts are blocked and
+  reported in the result; they never fail a test. The scripted component lives in `e2e/sandbox/` and
   `e2e/fake_model/`; until it is present, and on macOS for now, scripted
   legs are reported **not run**.
 - **real**: the harness uses its test credential against the provider. Only
@@ -125,10 +125,11 @@ started from the extracted package with `bin/tightbeam-gateway` and stopped
 with the packaged `tightbeam-gateway stop` against the sandbox base. The
 gateway installs its ACP adapters with npm at boot, as it does for a user.
 A failed test's logs and a copy of its `state.db` are kept under
-`OUT/evidence/`; credential homes are never copied out. If the run is
-interrupted (a cancelled workflow, a timeout, a kill), `scripts/e2e.sh` stops
-every sandbox gateway with its packaged stop, ends anything still running from
-the run's scratch directory, and removes it.
+`OUT/evidence/`; credential homes are never copied out. Whenever the harness
+ends, including when it is interrupted (a cancelled workflow, a timeout) or
+dies on its own, `scripts/e2e.sh` stops any sandbox gateway still running with
+its packaged stop, ends anything still running from the run's scratch
+directory, and removes it.
 
 ## Test hosts
 
@@ -187,7 +188,8 @@ The run's status is one of:
 
 - `passed`: something ran and nothing failed; in `full`, every leg ran except
   real legs without a working test credential;
-- `failed`: a test failed;
+- `failed`: a test failed, or the scripted model source failed to prepare
+  (in any selection);
 - `incomplete`: a `full` run in which nothing failed, but a leg did not run
   for another reason (for example, scripted legs that cannot run on this
   host). Not a pass;

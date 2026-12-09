@@ -29,7 +29,7 @@ defmodule Tightbeam.E2E.Results do
 
     status =
       cond do
-        Enum.any?(ran, &(&1.status == "fail")) -> "failed"
+        Enum.any?(all_tests, &(&1.status == "fail")) -> "failed"
         ran == [] -> "nothing_run"
         blocking_legs(config) != [] -> "incomplete"
         true -> "passed"
@@ -118,7 +118,7 @@ defmodule Tightbeam.E2E.Results do
   # covered, so the summary shows exactly what was not tested.
   defp not_run_tests(config) do
     for leg <- config.legs,
-        leg.status == :not_run,
+        leg.status in [:not_run, :error],
         area <- leg_areas(leg, config.selection.areas) do
       %{
         id: "#{area}-#{leg.harness}-#{leg.source}",
@@ -126,7 +126,9 @@ defmodule Tightbeam.E2E.Results do
         area: area,
         harness: leg.harness,
         model_source: leg.source,
-        status: "not_run",
+        # A leg whose model source failed to prepare is a failure, in every
+        # selection; any other leg that could not run is not_run.
+        status: if(leg.status == :error, do: "fail", else: "not_run"),
         duration_ms: 0,
         reason: leg.reason,
         evidence: nil
@@ -180,7 +182,7 @@ defmodule Tightbeam.E2E.Results do
         else: []
 
     not_run =
-      for leg <- r.legs, leg.status == "not_run" do
+      for leg <- r.legs, leg.status in ["not_run", "error"] do
         effect =
           cond do
             leg.missing_real_credential -> " (no working real credential; does not stop a pass)"
@@ -188,7 +190,11 @@ defmodule Tightbeam.E2E.Results do
             true -> ""
           end
 
-        "> [!CAUTION]\n> **#{leg.harness} (#{leg.model_source}): NOT RUN**#{effect} — #{leg.reason}\n"
+        label = if leg.status == "error", do: "FAILED (could not start)", else: "NOT RUN"
+
+        effect = if leg.status == "error", do: "", else: effect
+
+        "> [!CAUTION]\n> **#{leg.harness} (#{leg.model_source}): #{label}**#{effect} — #{leg.reason}\n"
       end
 
     build_note =
