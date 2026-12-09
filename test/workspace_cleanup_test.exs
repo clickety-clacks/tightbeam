@@ -2060,7 +2060,7 @@ defmodule Tightbeam.WorkspaceCleanupTest do
                "pushed only to a local bare remote"
     end
 
-    test "a bare clone reports detached commits and stashes made in an external linked worktree",
+    test "a bare clone with an external linked worktree reports its work and stays in place",
          ctx do
       source = init_pushed_repo(ctx, "source")
       bare = Path.join(ctx.workspace, "bare.git")
@@ -2083,11 +2083,18 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
       assert detail =~ "unpushed_refs=detached:"
       assert detail =~ "stash_entries=stash@{0}"
-      refute File.exists?(bare)
-      archived = Path.join(archive_of(ctx), "bare.git")
+
+      # The worktree outside depends on the repository, so the held workspace
+      # stays where it is and the report says why.
+      assert File.exists?(bare)
+      refute File.exists?(archive_of(ctx))
+      status = WorkspaceCleanup.status(ctx.db, key)
+      assert status.cleanup == "held"
+      assert %{"reason" => "linked_worktree_outside", "path" => "bare.git"} in status.blockers
+      assert Enum.any?(status.operator_actions, &(&1 =~ "linked worktree"))
 
       assert {_, 0} =
-               System.cmd("git", ["-C", archived, "rev-parse", "--verify", "-q", "refs/stash"],
+               System.cmd("git", ["-C", outside, "rev-parse", "--verify", "-q", "refs/stash"],
                  stderr_to_stdout: true
                )
 

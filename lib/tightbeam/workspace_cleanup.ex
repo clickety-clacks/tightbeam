@@ -91,7 +91,7 @@ defmodule Tightbeam.WorkspaceCleanup do
             process_session(state.config, state.db, key)
             1_000
 
-          [[_, at]] ->
+          [[_, at, _]] ->
             max(at - now, 1_000)
 
           [] ->
@@ -1316,6 +1316,10 @@ defmodule Tightbeam.WorkspaceCleanup do
       "mount_boundary" ->
         "Move or remove the nested mount, then retry the cleanup."
 
+      "linked_worktree_outside" ->
+        "The workspace stays where it is: a listed repository has a linked worktree " <>
+          "outside it, which moving the repository would break."
+
       reason when reason in ["entry_remove_failed", "directory_remove_failed"] ->
         "Resolve filesystem permissions or open-file errors at the reported paths, then retry."
 
@@ -1492,7 +1496,8 @@ defmodule Tightbeam.WorkspaceCleanup do
          artifact_path_spelling_mismatch artifact_path_unrepresentable cleanup_incomplete
          cleanup_result_unconfirmed cleanup_runner_failed cleanup_runner_result_invalid
          cleanup_runner_timeout_invalid directory_remove_failed directory_unavailable
-         entry_changed entry_remove_failed mount_boundary retirement_host_unavailable
+         entry_changed entry_remove_failed linked_worktree_outside mount_boundary
+         retirement_host_unavailable
          retirement_route_changed route_changed symlink_route uncaptured_work
          unrecorded_inventory_unavailable unsupported_newline_path workspace_path_invalid
          workspace_path_unrepresentable workspace_remove_failed workspace_unavailable
@@ -2062,9 +2067,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     ack_list=#{shell_quote(Enum.join(acknowledged, "\n"))}
     keep_list=$(cat)
     loss_hold=0
-    archive_recovery=0
     scan_only=#{if run.scan_only, do: 1, else: 0}
-    held_archive=#{if Map.get(run, :held_archive), do: 1, else: 0}
     archive_held=0
     workspace_archived=0
     inventory_failed=0
@@ -2288,6 +2291,27 @@ defmodule Tightbeam.WorkspaceCleanup do
         emit_loss git "$rel" "Git worktree list unavailable; repository state unknown"
         return 0
       }
+      # A linked worktree outside the workspace, of a repository inside it,
+      # stops working if the repository moves; the report names the repository.
+      common=$(git_in_repo rev-parse --git-common-dir 2>/dev/null) || common=
+      case "$common" in
+        ""|/*) ;;
+        *) common=$repo/$common ;;
+      esac
+      common_real=$(CDPATH= cd -P "$common" 2>/dev/null && pwd -P) || common_real=
+      case "$common_real" in
+        "$scan_root_real"/*)
+          printf '%s\n' "$worktrees" | sed -n 's/^worktree //p' | while IFS= read -r tree; do
+            case "$tree" in
+              "$scan_root"|"$scan_root"/*|"$scan_root_real"|"$scan_root_real"/*) continue ;;
+            esac
+            if [ -e "$tree" ]; then
+              printf 'X\t%s\n' "$(emit_path "$rel")"
+              break
+            fi
+          done
+          ;;
+      esac
       # Include detached HEADs of all linked worktrees, including those outside
       # the workdir. Git's bare worktree record omits HEAD itself.
       detached=$(printf '%s\\n' "$worktrees" | awk '/^HEAD / { head = $2 } /^detached/ { print head }')
@@ -2512,17 +2536,29 @@ defmodule Tightbeam.WorkspaceCleanup do
       [ "$local_failed" -eq 0 ]
     )
 
-    # A workspace gone with its archive present is either a move that finished
-    # before its record, or a held workspace that was archived whole: that
-    # one is scanned and cleaned in the archive exactly as in the workspace.
+    # A workspace present beside its archive is a move cut short, whether a
+    # copy whose source removal failed or was interrupted: it is finished
+    # first, so the workspace is never judged apart from what already moved.
+    if [ "$scan_only" -eq 0 ] && [ -n "$archive" ] && [ -d "$archive" ] && [ ! -L "$archive" ] &&
+       [ -d "$root" ] && [ ! -L "$root" ]; then
+      if ! tree_on_one_device "$root"; then
+        emit_error mount_boundary .
+        printf 'DONE\t1\n'
+        exit 2
+      elif ! move_workspace "$workspace_root" "$archive"; then
+        emit_error archive_move_failed "$archive"
+        printf 'DONE\t1\n'
+        exit 2
+      fi
+    fi
+
+    # A workspace gone with its archive present moved there, whether or not
+    # that move was recorded: it is scanned and cleaned in the archive exactly
+    # as in the workspace, so held work stays held until acknowledged.
     if [ ! -e "$root" ] && [ ! -L "$root" ] && [ -n "$archive" ] && [ -d "$archive" ]; then
       root=$archive
-      if [ "$held_archive" -eq 1 ]; then
-        archive_held=1
-        inventory_limits=$archived_limits
-      else
-        archive_recovery=1
-      fi
+      archive_held=1
+      inventory_limits=$archived_limits
     fi
 
     if [ ! -e "$root" ] && [ ! -L "$root" ]; then
@@ -2579,8 +2615,10 @@ defmodule Tightbeam.WorkspaceCleanup do
           keep_list="${keep_list:+$keep_list$newline}$history_dir"
         fi
 
-        if [ "$unsafe_route" -eq 0 ] && [ "$archive_recovery" -eq 0 ]; then
+        if [ "$unsafe_route" -eq 0 ]; then
           scan_output=$(scan_losses)
+          outside_worktrees=$(printf '%s\n' "$scan_output" | sed -n 's/^X[[:space:]]//p')
+          scan_output=$(printf '%s\n' "$scan_output" | grep -v '^X' || :)
           if inventory_output=$(scan_unrecorded); then
             inventory_keep=$(printf '%s\\n' "$inventory_output" | sed -n 's/^K[[:space:]]//p')
             retained_dirs=$(printf '%s\\n' "$inventory_output" | sed -n 's/^D[[:space:]]//p')
@@ -2623,8 +2661,15 @@ defmodule Tightbeam.WorkspaceCleanup do
             had_error=1
             # Held work leaves the base directory whole: everything moves into
             # the archive, where it stays held until captured or acknowledged.
-            if [ "$inventory_failed" -eq 0 ] && [ "$archive_held" -eq 0 ] && [ -n "$archive" ]; then
-              if ! tree_on_one_device "$root"; then
+            # A repository another checkout outside depends on stays in place.
+            if [ "$archive_held" -eq 1 ]; then
+              printf 'H\n'
+            elif [ "$inventory_failed" -eq 0 ] && [ -n "$archive" ]; then
+              if [ -n "$outside_worktrees" ]; then
+                for outside_hex in $outside_worktrees; do
+                  printf 'E\tlinked_worktree_outside\t%s\n' "$outside_hex"
+                done
+              elif ! tree_on_one_device "$root"; then
                 emit_error mount_boundary .
               elif move_workspace "$workspace_root" "$archive"; then
                 printf 'H\n'
@@ -2636,11 +2681,11 @@ defmodule Tightbeam.WorkspaceCleanup do
           fi
         fi
 
-        if [ "$archive_recovery" -eq 0 ] && [ "$unsafe_route" -eq 0 ] && [ "$loss_hold" -eq 0 ] && ! is_protected .; then
+        if [ "$unsafe_route" -eq 0 ] && [ "$loss_hold" -eq 0 ] && ! is_protected .; then
           if cleanup_dir ""; then :; else had_error=1; fi
         fi
 
-        if [ "$archive_recovery" -eq 0 ] && [ -z "$keep_list" ] && [ -z "$retained_dirs" ] && [ "$had_error" -eq 0 ]; then
+        if [ -z "$keep_list" ] && [ -z "$retained_dirs" ] && [ "$had_error" -eq 0 ]; then
           if [ ! -L "$root" ] && [ "$(stat_identity "$root")" = "$root_id" ] &&
              rmdir "$root" 2>/dev/null; then
             emit_removed .
@@ -2653,7 +2698,7 @@ defmodule Tightbeam.WorkspaceCleanup do
     fi
 
     if [ "$had_error" -eq 0 ] && [ -n "$archive" ] &&
-       { [ -n "$keep_list" ] || [ -n "$retained_dirs" ] || [ "$archive_recovery" -eq 1 ]; }; then
+       { [ -n "$keep_list" ] || [ -n "$retained_dirs" ]; }; then
       if move_workspace "$workspace_root" "$archive"; then
         printf 'A\\n'
       else

@@ -119,7 +119,8 @@ the map.
   workspace moved and one whose repository is gone moves whole into its
   archive and stays held, reporting each repository's real state; its
   recorded artifact moves with it and stays readable; acknowledging the work
-  lets cleanup finish in the archive. The session's real harness history
+  lets cleanup finish in the archive. Held moves cut short, one unrecorded
+  and one stopped while removing its source, stay held. The session's real harness history
   moves into its archive, while a thread a live session points at stays in
   place. Rows an older release left stuck or finished before history moved
   are brought forward on upgrade. An archive record from before the archive

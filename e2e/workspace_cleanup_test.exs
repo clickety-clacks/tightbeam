@@ -46,6 +46,8 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     legacy_done = create_session(ctx, "Finished by an older release")
     legacy_bug = create_session(ctx, "Stuck on a moved worktree")
     legacy_held = create_session(ctx, "Stuck holding work")
+    interrupted = create_session(ctx, "Held move finished but never recorded")
+    partial = create_session(ctx, "Held move copied but not fully removed")
     ctx = Enum.reduce([held, shared, legacy_done], ctx, &run_turn(&2, &1))
     held_history = history_files(ctx, held)
     shared_history = history_files(ctx, shared)
@@ -81,6 +83,19 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     File.mkdir_p!(Path.join([legacy_held_workspace, "notes", ".git"]))
     File.write!(Path.join([legacy_held_workspace, "notes", "draft.md"]), "draft\n")
 
+    # Two held moves cut short: one finished before its result was recorded;
+    # one copied everything but stopped while removing the source.
+    interrupted_workspace = workdir(ctx, interrupted)
+    File.mkdir_p!(interrupted_workspace)
+    unpushed_repo!(interrupted_workspace, "main")
+    interrupted_archive = archive_path(archive_root, interrupted)
+
+    partial_workspace = workdir(ctx, partial)
+    File.mkdir_p!(partial_workspace)
+    unpushed_repo!(partial_workspace, "main")
+    File.write!(Path.join(partial_workspace, "leftover.txt"), "left behind\n")
+    partial_archive = archive_path(archive_root, partial)
+
     [%{"harnessSessionId" => shared_thread}] =
       Substrate.query(
         ctx.base_dir,
@@ -94,6 +109,11 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
       restart(
         ctx,
         fn ->
+          File.mkdir_p!(archive_root)
+          File.rename!(interrupted_workspace, interrupted_archive)
+          {_, 0} = System.cmd("cp", ["-a", partial_workspace <> "/.", partial_archive])
+          File.rm_rf!(Path.join(partial_workspace, "main"))
+
           sql(ctx, """
           BEGIN;
           INSERT INTO harness_pointers(sessionKey,harnessSessionId,sourceSessionRef,harness,machine,reason,createdAt)
@@ -102,7 +122,15 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
           INSERT INTO artifacts(artifactId,kind,title,createdBySession,workItemId,originPath,state,createdAt,updatedAt,originWorkspace)
           VALUES(#{q(artifact_id)},'report','Evidence',#{q(held)},'wi_e2e_cleanup',#{q(report)},'in-workspace',1,1,#{q(held_workspace)});
           INSERT INTO artifact_version_floors(artifactId,rowVersion) VALUES(#{q(artifact_id)},2);
-          UPDATE sessions SET state='retired' WHERE sessionKey IN (#{q(legacy_done)},#{q(legacy_bug)},#{q(legacy_held)});
+          UPDATE sessions SET state='retired' WHERE sessionKey IN (#{q(legacy_done)},#{q(legacy_bug)},#{q(legacy_held)},#{q(interrupted)},#{q(partial)});
+          UPDATE retired_workspace_cleanup SET completed=0, attempts=1, nextAt=1,
+            archivePath=#{q(interrupted_archive)}, reason='cleanup_runner_failed',
+            report='{"removed_count":0,"blockers":["cleanup_runner_failed"]}'
+          WHERE sessionKey=#{q(interrupted)};
+          UPDATE retired_workspace_cleanup SET completed=0, attempts=1, nextAt=1,
+            archivePath=#{q(partial_archive)}, reason='archive_move_failed, uncaptured_work',
+            report='{"removed_count":0,"blockers":["archive_move_failed","uncaptured_work"]}'
+          WHERE sessionKey=#{q(partial)};
           UPDATE retired_workspace_cleanup SET completed=1, attempts=1, nextAt=1,
             archivePath=#{q(archive_path(archive_root, legacy_done))},
             report='{"removed_count":4,"blockers":[],"archive_created":false,"unrecorded":[]}'
@@ -145,6 +173,23 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     assert legacy_status["cleanup"] == "held", inspect(legacy_status)
     assert Enum.map(legacy_status["losses"], & &1["path"]) == ["main"]
 
+    # 4: a held move cut short stays held. The one that finished unrecorded
+    # is judged in its archive; the one stopped while removing its source is
+    # finished first, then judged with everything it holds.
+    for {key, workspace, archive} <- [
+          {interrupted, interrupted_workspace, interrupted_archive},
+          {partial, partial_workspace, partial_archive}
+        ] do
+      await_cleanup(ctx, key, &(&1["report"] =~ ~s("held_archive":true)))
+      refute File.exists?(workspace)
+      assert File.read!(Path.join([archive, "main", "work.txt"])) == "unpushed\n"
+      cut_short = status!(ctx, key)
+      assert cut_short["cleanup"] == "held", inspect(cut_short)
+      assert Enum.map(cut_short["losses"], & &1["path"]) == ["main"]
+    end
+
+    assert File.read!(Path.join(partial_archive, "leftover.txt")) == "left behind\n"
+
     # 5, upgrade: history of a session finished before history moved follows
     # it into its archive.
     await_cleanup(ctx, legacy_done, &(&1["report"] =~ ~s("harness_history_moved":true)))
@@ -157,6 +202,8 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     log = File.read!(ctx.sandbox.gateway.log_path)
     assert count(log, "settled an entry whose source and target are missing") == settled
     assert count(log, "archive relocation skipped") == 0
+    # Held rows are not due again yet; the drain waits for them quietly.
+    assert count(log, "workspace cleanup drain deferred") == 0
 
     {:ok, _} = cli(ctx, ["retire", "--session", held, "--as-user", user])
     {:ok, _} = cli(ctx, ["retire", "--session", shared, "--as-user", user])
