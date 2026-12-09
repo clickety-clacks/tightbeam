@@ -18,11 +18,10 @@ defmodule Tightbeam.E2E.Scripted do
 
   ## Scripting replies
 
-  Every sandbox starts with `e2e/fake_model/journeys.json`: the replies the
-  client_e2e journeys need (a `uname -s` tool call, slow turns to cancel,
-  interrupt or overlap, the exact words they ask for), and "OK" otherwise.
-  A test may replace it with `script!/2` (format in
-  `e2e/fake_model/fake_model.py`). The server reads the file on every
+  Every sandbox starts with a script that answers "OK" to everything. A test
+  sets the replies it needs with `script!/2` (format in
+  `e2e/fake_model/fake_model.py`); the client_e2e journeys bring their own
+  (`Tightbeam.ClientE2E.Journeys.fake_model_rules/1`). The server reads the file on every
   request, so the script can change during a test. The codex adapter's
   wiring probe is always answered.
   """
@@ -101,7 +100,7 @@ defmodule Tightbeam.E2E.Scripted do
       egress: Path.join(dir, "egress.jsonl")
     }
 
-    File.cp!(script("fake_model/journeys.json"), handle.script)
+    script!(handle, %{"rules" => [], "default" => %{"text" => "OK"}})
 
     env = [
       {"ANTHROPIC_BASE_URL", "http://127.0.0.1:#{@fake_port}"},

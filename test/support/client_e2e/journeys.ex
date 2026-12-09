@@ -254,6 +254,78 @@ defmodule Tightbeam.ClientE2E.Journeys do
   @doc """
   Runs one journey, returning the updated context and its scorecard rows.
 
+  # Each journey's replies from the scripted model server, keyed on text in the
+  # latest user message the journey sends (format in e2e/fake_model/fake_model.py).
+  # Anything unmatched is answered "OK". Real legs ignore these.
+  @fake_model_rules %{
+    "J1" => [
+      %{
+        "id" => "J1 uname",
+        "when" => %{"text" => "uname -s"},
+        "reply" => %{"shell" => "uname -s"},
+        "then" => %{"text" => "", "echo" => true}
+      }
+    ],
+    "J3" => [
+      %{
+        "id" => "J3 slow count",
+        "when" => %{"text" => "slowly, one line per number"},
+        "reply" => %{"text" => Enum.map_join(1..30, "\n", &to_string/1), "slow" => 30}
+      }
+    ],
+    "J4" => [
+      %{"id" => "J4 ONE", "when" => %{"text" => "say ONE"}, "reply" => %{"text" => "ONE", "slow" => 5}},
+      %{"id" => "J4 TWO", "when" => %{"text" => "say TWO"}, "reply" => %{"text" => "TWO"}},
+      %{"id" => "J4 THREE", "when" => %{"text" => "say THREE"}, "reply" => %{"text" => "THREE"}}
+    ],
+    "J5" => [
+      %{
+        "id" => "J5 slow",
+        "when" => %{"text" => "Write a detailed haiku"},
+        "reply" => %{
+          "text" => Enum.map_join(1..10, "\n", &"Planet #{&1}: a haiku and a comment."),
+          "slow" => 15
+        }
+      },
+      %{"id" => "J5 2+2", "when" => %{"text" => "what is 2+2?"}, "reply" => %{"text" => "4"}},
+      %{"id" => "J5 DONE", "when" => %{"text" => "say exactly: DONE"}, "reply" => %{"text" => "DONE"}}
+    ],
+    "J7" => [
+      %{
+        "id" => "J7 slow count",
+        "when" => %{"text" => "slowly, one line per number"},
+        "reply" => %{"text" => Enum.map_join(1..30, "\n", &to_string/1), "slow" => 30}
+      },
+      %{
+        "id" => "J7 SURVIVED",
+        "when" => %{"text" => "say exactly: SURVIVED"},
+        "reply" => %{"text" => "SURVIVED"}
+      }
+    ],
+    "J8" => [
+      %{
+        "id" => "J8 WAKE OK",
+        "when" => %{"text" => "reply with exactly: WAKE OK"},
+        "reply" => %{"text" => "WAKE OK"}
+      },
+      %{
+        "id" => "J8 LATER OK",
+        "when" => %{"text" => "reply with exactly: LATER OK"},
+        "reply" => %{"text" => "LATER OK"}
+      }
+    ]
+  }
+
+  @doc """
+  The scripted model server's rules the given journeys need: a `uname -s` tool
+  call, slow turns to cancel, interrupt or overlap, and the exact words the
+  journeys ask for. The first matching rule wins.
+  """
+  @spec fake_model_rules([String.t()]) :: [map()]
+  def fake_model_rules(ids) do
+    ids |> Enum.flat_map(&Map.get(@fake_model_rules, &1, [])) |> Enum.uniq_by(& &1["id"])
+  end
+
   A journey never raises past this boundary: an unexpected error becomes an
   `incomplete` row carrying the exception, because a driver that dies mid-run
   reports nothing at all about the steps it did walk.

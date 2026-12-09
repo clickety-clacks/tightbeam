@@ -73,6 +73,11 @@ defmodule Tightbeam.E2E.Case do
   current, because J7 replaces the gateway.
   """
   def walk(ctx, ids) do
+    Tightbeam.E2E.ModelSource.script!(ctx.sandbox.scripted, %{
+      "rules" => Tightbeam.ClientE2E.Journeys.fake_model_rules(ids),
+      "default" => %{"text" => "OK"}
+    })
+
     Enum.reduce(ids, {ctx, []}, fn id, {ctx, rows} ->
       {ctx, new_rows} = Tightbeam.ClientE2E.Journeys.run(ctx, id)
       ctx = track_gateway(ctx)
