@@ -98,6 +98,31 @@ env -u HARKLIGHT_CA_FILE -u HARKLIGHT_DEVICE_PORT tightbeam harklight-agent \
 Set `HARKLIGHT_CA_FILE` there too, and `"HARKLIGHT_DEVICE_PORT": null` so the
 connection uses the port saved at setup and not the default connection's.
 
+### Decision requests while every agent is stopped
+
+When usage limits or harness holds stop every active coordinator, Tightbeam
+files its own decision request for each admin user. With Harklight connected
+as above, the gateway also starts a relay for each admin user that sends that
+request to Harklight on the default connection, with no agent or model. The
+message says what it is and gives the exact command to answer with, for
+example:
+
+```sh
+tightbeam operator-rule <request id> --decision 'Capacity is restored, retry now' --as-user <user>
+```
+
+Waiting needs no answer. Replies in Harklight record nothing. Each request is
+sent once, and its message is taken down when the request is answered or
+withdrawn. The relay runs as its own process, `tightbeam decision-relay`,
+reads Tightbeam as the admin user through the gateway's local discovery, and
+keeps its state and its own Harklight Agent journal in
+`<base directory>/decision-relay/`. It only reads Tightbeam, so its failure
+never changes a decision request; the gateway logs it and starts it again
+after ten seconds. The gateway decides at start: it runs the relay when the
+default connection's identity directory (`HARKLIGHT_IDENTITY_DIR`, or
+`<base directory>/harklight/identity`) holds an enrollment, and not
+otherwise.
+
 ### One stream per connection
 
 With `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true` in the gateway's environment (the

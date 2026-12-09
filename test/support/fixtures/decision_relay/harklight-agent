@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Stand-in for the Harklight Agent and Server, for the decision-request relay test.
+
+It stands in for the Harklight side only. The behaviors it reproduces were
+recorded against a released Harklight Server and Agent: a repeated operation id
+from a fresh state directory is refused 409 idempotency_conflict (exit 2)
+without a second message; retry of an operation the journal does not hold is
+operation_absent (exit 1); a second retract is 409 already_retracted; messages
+and message-get read without changing anything. The Server is the directory
+named by HARKLIGHT_STAND_IN_SERVER; each --state-dir is one Agent journal.
+HARKLIGHT_DEVICE_PORT=1 means the Server cannot be reached.
+"""
+import fcntl
+import json
+import os
+import sys
+import uuid
+
+server = os.environ["HARKLIGHT_STAND_IN_SERVER"]
+args = sys.argv[1:]
+state = None
+while args and args[0].startswith("--"):
+    flag, value, args = args[0], args[1], args[2:]
+    if flag == "--state-dir":
+        state = value
+command, args = args[0], args[1:]
+
+
+def option(name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def out(value, code=0):
+    print(json.dumps(value))
+    sys.exit(code)
+
+
+def load(path, empty):
+    try:
+        with open(path) as stream:
+            return json.load(stream)
+    except FileNotFoundError:
+        return empty
+
+
+def store(path, value):
+    with open(path + ".tmp", "w") as stream:
+        json.dump(value, stream)
+    os.replace(path + ".tmp", path)
+
+
+os.makedirs(server, exist_ok=True)
+lock = open(os.path.join(server, "lock"), "a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+with open(os.path.join(server, "calls.log"), "a") as log:
+    log.write(json.dumps([command] + args) + "\n")
+if os.environ.get("HARKLIGHT_DEVICE_PORT") == "1":
+    print("connection refused", file=sys.stderr)
+    sys.exit(1)
+
+db_path = os.path.join(server, "server.json")
+db = load(db_path, {"messages": [], "ops": {}})
+os.makedirs(state, exist_ok=True)
+journal_path = os.path.join(state, "journal.json")
+journal = load(journal_path, {"journal_id": str(uuid.uuid4()), "ops": {}})
+store(journal_path, journal)
+
+
+def commit(op):
+    entry = journal["ops"][op]
+    if op not in db["ops"]:
+        a = entry["args"]
+        item = "item-" + str(uuid.uuid4())
+        db["messages"].append({
+            "item_id": item,
+            "session": a[a.index("--session") + 1],
+            "sender": a[a.index("--sender-id") + 1],
+            "message": {"title": a[a.index("--title") + 1], "body": a[a.index("--body") + 1]},
+            "terminal": None,
+        })
+        db["ops"][op] = item
+        store(db_path, db)
+    entry["state"] = "committed"
+    store(journal_path, journal)
+    session = next(m["session"] for m in db["messages"] if m["item_id"] == db["ops"][op])
+    out({"kind": "committed", "op_id": op, "item_id": db["ops"][op], "session_handle": session})
+
+
+if command == "journal-id":
+    out({"journal_id": journal["journal_id"]})
+elif command == "send" and "--prepare" in args:
+    op = option("--op-id")
+    if op in db["ops"] and op not in journal["ops"]:
+        out({"kind": "refused", "status": 409, "error": "idempotency_conflict", "op_id": op}, 2)
+    journal["ops"].setdefault(op, {"state": "prepared", "args": args})
+    store(journal_path, journal)
+    if journal["ops"][op]["state"] == "committed":
+        commit(op)
+    out({"kind": "prepared", "op_id": op})
+elif command == "send" and "--execute" in args:
+    op = option("--op-id")
+    if op not in journal["ops"]:
+        out({"kind": "operation_absent", "op_id": op}, 1)
+    commit(op)
+elif command == "retry":
+    op = option("--op-id")
+    if option("--journal-id") != journal["journal_id"] or op not in journal["ops"]:
+        out({"kind": "operation_absent", "op_id": op}, 1)
+    commit(op)
+elif command == "messages":
+    session = option("--session")
+    out({"messages": [m for m in db["messages"] if session in (None, m["session"])], "next_page": None})
+elif command == "message-get":
+    found = [m for m in db["messages"] if m["item_id"] == option("--item-id")]
+    if not found:
+        out({"kind": "refused", "status": 404, "error": "not_found"}, 2)
+    out({"message": found[0]})
+elif command == "retract":
+    found = [m for m in db["messages"] if m["item_id"] == option("--item-id")]
+    if not found:
+        out({"kind": "refused", "status": 404, "error": "not_found"}, 2)
+    if found[0]["terminal"]:
+        out({"kind": "refused", "status": 409, "error": "already_retracted", "op_id": option("--op-id")}, 2)
+    found[0]["terminal"] = {"state": "retracted"}
+    store(db_path, db)
+    out({"kind": "committed", "op_id": option("--op-id")})
+else:
+    print("stand-in: unsupported command " + command, file=sys.stderr)
+    sys.exit(64)

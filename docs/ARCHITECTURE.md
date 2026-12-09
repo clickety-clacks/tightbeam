@@ -48,6 +48,7 @@ features can add runtime children.
     - `Tightbeam.HarnessHealth.RecoveryScheduler`
     - `Tightbeam.SentinelSupervisor`
     - `Bandit (HTTP and WebSocket listener)`
+    - `Tightbeam.DecisionRelay`
 <!-- supervision:end -->
 
 ## Modules
