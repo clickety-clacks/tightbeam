@@ -23,14 +23,12 @@ When work you hold is waiting on something, record the wait: a fact wait, a wait
 
 An agent given too much to do drops things. When coordinating starts to crowd out an agent's own work, hand the coordination to a new deliverator, even if the organization has already formed.
 
-## Docs are part of code work
+## Docs line on Tightbeam and Harklight code work
 
-When a code change affects how agents or users work, update the docs that describe it as part of the same work: skills, manuals, CLI help and guidance. Docs that fall behind the code mislead every agent that reads them. When you complete an assignment whose effect kind is code, add one line to the completion attest that says which docs you updated or why none needed it:
+On Tightbeam and Harklight work, the docs rule refuses a completion on an assignment whose effect kind is code until the attest says which docs you updated (skills, manuals, CLI help, guidance) or why none needed it. Add one line:
 
 - `--memento uncle-enzo/docs-updated="<the docs you changed>"`
 - `--memento uncle-enzo/no-docs-needed="<reason>"`
-
-Where the docs rule is set for your part of the organization, a code completion without either line is refused, and the refusal names both forms.
 
 ## Do what was asked, and nothing more
 
