@@ -37,6 +37,8 @@ defmodule Tightbeam.E2E.Scripted do
   wiring probe is always answered.
   """
 
+  alias Tightbeam.E2E
+
   # Each sandbox has its own network namespace, so the same port is free in
   # every one of them.
   @fake_port 18_080
@@ -205,6 +207,202 @@ defmodule Tightbeam.E2E.Scripted do
   def stop(handle) do
     keep_attempts(handle)
     :ok
+  end
+
+  @doc """
+  Environment for a real leg. Claude: points the CLI at a pass-through
+  recorder (`e2e/fake_model/recorder.py`) in front of the real provider, so
+  the turn stays real and its exchanges are kept for `drift/1`. The gateway's
+  own catalog and credential checks still go straight to the provider. The
+  recorder is linked to the calling test process and exits with it.
+
+  Codex: nothing. The real codex leg runs exactly as production does; its
+  shapes are recorded by one extra codex turn in `drift/1` instead.
+  """
+  def real_leg_env(run, %{dir: dir, harness: "claude"} = opts) do
+    out = Path.join([run.root, "recordings", Map.get(opts, :test, Path.basename(dir))])
+
+    case recorder("https://api.anthropic.com", out) do
+      {:ok, _recorder, port} -> {:ok, [{"ANTHROPIC_BASE_URL", "http://127.0.0.1:#{port}"}]}
+      error -> error
+    end
+  end
+
+  def real_leg_env(_run, _opts), do: {:ok, []}
+
+  @doc """
+  Shape drift between the real legs' recorded exchanges and the scripted
+  server's replies to the same requests (`e2e/fake_model/shape.py`), or nil
+  when no real leg was recorded. When a real codex leg ran, one extra codex
+  turn is recorded first (see `record_codex_turn/1`). The exchanges and the
+  full comparison are copied to `OUT/recorded-exchanges/` so the scripts can
+  be refreshed from them. Drift never fails the run.
+  """
+  def drift(run) do
+    codex = if codex_real_leg_ran?(), do: record_codex_turn(run), else: %{}
+    recordings = Path.join(run.root, "recordings")
+    dirs = Path.wildcard(Path.join(recordings, "*"))
+
+    cond do
+      dirs != [] -> Map.merge(compare(recordings, dirs), codex)
+      codex != %{} -> codex
+      true -> nil
+    end
+  end
+
+  defp compare(recordings, dirs) do
+    evidence = Path.join(E2E.config().out_dir, "recorded-exchanges")
+    File.mkdir_p!(evidence)
+    {_, 0} = System.cmd("cp", ["-a", recordings <> "/.", evidence])
+    details = Path.join(evidence, "drift.json")
+
+    args =
+      ["-I", script("fake_model/shape.py"), "--out", details] ++
+        Enum.flat_map(dirs, &["--recordings", &1])
+
+    case System.cmd("python3", args, stderr_to_stdout: true) do
+      {out, 0} ->
+        out
+        |> String.split("\n", trim: true)
+        |> List.last()
+        |> JSON.decode!()
+        |> Map.put("details", "recorded-exchanges/drift.json")
+
+      {out, code} ->
+        %{"error" => "shape comparison failed (exit #{code}): #{String.slice(out, -500, 500)}"}
+    end
+  end
+
+  defp codex_real_leg_ran? do
+    Enum.any?(
+      E2E.config().legs,
+      &(&1.harness == "codex" and &1.source == "real" and &1.status == :run)
+    )
+  end
+
+  # One extra real codex turn, recorded. Codex's default transport is a
+  # websocket that ignores base-URL variables, so this turn runs the
+  # adapters' codex through a custom provider pointed at the recorder, with
+  # the test credential (`requires_openai_auth`) and websockets off. Its
+  # shapes therefore come from codex's HTTP-streaming transport. The scratch
+  # CODEX_HOME holding the credential copy is removed afterwards; recordings
+  # keep header names only.
+  defp record_codex_turn(run) do
+    note = %{
+      "codex_transport" =>
+        "codex shapes come from one extra codex turn over its HTTP-streaming transport " <>
+          "(custom provider); the real codex leg itself is not recorded"
+    }
+
+    h = Enum.find(Tightbeam.E2E.Harnesses.resolve(), &(&1.name == "codex"))
+    work = Path.join(run.root, "codex-recorded-turn")
+
+    try do
+      case codex_turn(run, h, work) do
+        :ok -> note
+        {:error, why} -> Map.put(note, "codex_recording_error", why)
+      end
+    after
+      File.rm_rf(work)
+    end
+  end
+
+  defp codex_turn(run, h, work) do
+    {upstream, path} =
+      case File.read(Path.join(h.keys_dir, "kind")) do
+        {:ok, "api_key" <> _} -> {"https://api.openai.com", "/v1"}
+        _ -> {"https://chatgpt.com", "/backend-api/codex"}
+      end
+
+    codex_home = Path.join(work, "codex-home")
+    for dir <- ~w(codex-home home tmp cwd), do: File.mkdir_p!(Path.join(work, dir))
+    File.cp!(Path.join(h.keys_dir, "auth.json"), Path.join(codex_home, "auth.json"))
+    File.chmod!(Path.join(codex_home, "auth.json"), 0o600)
+    out = Path.join([run.root, "recordings", "codex-recorded-turn"])
+
+    with {:ok, recorder, port} <- recorder(upstream, out) do
+      File.write!(Path.join(codex_home, "config.toml"), """
+      model = "#{h.model}"
+      model_provider = "e2e-recorder"
+      check_for_update_on_startup = false
+
+      [analytics]
+      enabled = false
+
+      [feedback]
+      enabled = false
+
+      [features]
+      plugins = false
+      apps = false
+
+      [model_providers.e2e-recorder]
+      name = "e2e-recorder"
+      base_url = "http://127.0.0.1:#{port}#{path}"
+      wire_api = "responses"
+      requires_openai_auth = true
+      supports_websockets = false
+      """)
+
+      codex = Path.join(run.template, "adapters/node_modules/.bin/codex")
+
+      args = [
+        "exec",
+        "--skip-git-repo-check",
+        "Run the shell command `echo recorded-codex-turn` and reply with its output."
+      ]
+
+      env = [
+        {"CODEX_HOME", codex_home},
+        {"HOME", Path.join(work, "home")},
+        {"TMPDIR", Path.join(work, "tmp")},
+        {"OPENAI_API_KEY", nil}
+      ]
+
+      # codex exec reads more prompt from stdin unless it is closed.
+      result =
+        System.cmd(
+          "sh",
+          ["-c", ~s(exec "$@" < /dev/null), "codex-turn", codex | args],
+          env: env,
+          cd: Path.join(work, "cwd"),
+          stderr_to_stdout: true
+        )
+
+      Port.close(recorder)
+
+      case result do
+        {_, 0} -> :ok
+        {out, code} -> {:error, "codex exited #{code}: #{String.slice(out, -300, 300)}"}
+      end
+    end
+  end
+
+  # Starts the pass-through recorder; it exits when its port closes.
+  defp recorder(upstream, out) do
+    port = free_port()
+
+    recorder =
+      Port.open({:spawn_executable, System.find_executable("python3")}, [
+        :binary,
+        {:line, 4096},
+        args: [
+          "-I",
+          script("fake_model/recorder.py"),
+          "--port",
+          Integer.to_string(port),
+          "--upstream",
+          upstream,
+          "--out",
+          out
+        ]
+      ])
+
+    receive do
+      {^recorder, {:data, {:eol, "recorder: ready"}}} -> {:ok, recorder, port}
+    after
+      10_000 -> {:error, :recorder_not_ready}
+    end
   end
 
   @doc "Writes the reply script for a sandbox (a map, encoded as JSON)."
