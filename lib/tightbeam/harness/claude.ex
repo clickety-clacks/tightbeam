@@ -10,7 +10,7 @@ defmodule Tightbeam.Harness.Claude do
 
   # ACP 0.102.0 pins Claude Agent SDK 0.3.321, which bundles Claude Code
   # 2.1.321 with Fable 5.2 support.
-  @adapter_version "0.102.0"
+  @adapter_version "0.115.1"
   @adapter_package "claude-agent-acp"
   @adapter_bundle "acp-agent.js"
   @credential_env_vars %{

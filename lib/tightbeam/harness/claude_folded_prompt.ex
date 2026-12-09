@@ -3,7 +3,7 @@ defmodule Tightbeam.Harness.ClaudeFoldedPrompt do
 
   alias Tightbeam.Harness.{AdapterPatch, Support}
 
-  @version "0.102.0"
+  @version "0.115.1"
   @package "claude-agent-acp"
   @bundle "acp-agent.js"
   @result_anchor "const isAutonomousResult = startedByClaudeCode && !answersPendingPrompt(message);"
