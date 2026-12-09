@@ -5267,6 +5267,121 @@ defmodule Tightbeam.HarklightWakesTest do
              ])
   end
 
+  @tag shared_feed: true
+  test "with the shared feed, the conversations of a stream that stays stopped are told as a " <>
+         "listener of their own would tell them, and told again when it is back; a stream " <>
+         "that is back sooner tells nobody",
+       %{db: db, main: main, session: session} do
+    alias Tightbeam.HarklightListenerOutage, as: Outage
+
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit')
+          if [ -e "$0.down" ]; then exit 1; fi
+          printf '%s\n' '{"kind":"caught_up","rev":8}'
+          while [ ! -e "$0.down" ]; do sleep 0.02; done
+          exit 1 ;;
+        *) exit 2 ;;
+      esac
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+
+    manager =
+      start_supervised!(
+        {HarklightWakes, db: db, outage_notice_delay_ms: 1_000, feed_steady_delay_ms: 150}
+      )
+
+    out = fn ->
+      {:ok, rows} = Outage.pending(db)
+      rows |> Enum.map(&hd/1) |> Enum.sort()
+    end
+
+    states = fn ->
+      {:ok, rows} =
+        DB.query(db, "SELECT handle,state FROM harklight_wake_handles ORDER BY handle")
+
+      rows
+    end
+
+    told = fn pattern ->
+      {:ok, rows} =
+        DB.query(
+          db,
+          "SELECT sessionKey,prompt FROM wakes WHERE wakeId LIKE ?1 ORDER BY sessionKey",
+          [pattern]
+        )
+
+      rows
+    end
+
+    retry = fn -> Tightbeam.HarklightHub.retry(:sys.get_state(manager).hubs[""]) end
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT rev FROM harklight_account_feeds") == {:ok, [[8]]}
+           end)
+
+    # The stream stops and stays stopped. The conversation it followed is out,
+    # and so is one that starts while it is stopped.
+    File.touch!(agent <> ".down")
+    assert eventually(fn -> out.() == [@handle] end)
+    other = second_conversation!(db, main)
+    assert eventually(fn -> out.() == Enum.sort([@handle, @second_handle]) end)
+
+    assert [@handle, "unavailable"] in states.()
+    assert eventually(fn -> length(told.("w_harklight_notice_recovery_%")) == 2 end)
+
+    for {receiver, handle} <- [{session, @handle}, {other, @second_handle}] do
+      assert [[told_session, prompt]] = told.("w_harklight_notice_recovery_" <> handle)
+      assert told_session == receiver.session_key
+
+      assert prompt ==
+               "Harklight listening for session #{receiver.session_key} and handle #{handle} " <>
+                 "stopped (listener_stopped). Replies on this thread will not reach the " <>
+                 "current receiver while it is unavailable. Automatic recovery continues."
+    end
+
+    assert told.("w_harklight_listening_%") == []
+
+    # It is back, and has stayed up: both are told, and neither is out.
+    File.rm!(agent <> ".down")
+    retry.()
+    assert eventually(fn -> length(told.("w_harklight_listening_%")) == 2 end)
+
+    assert Enum.sort(told.("w_harklight_listening_%")) ==
+             Enum.sort(
+               for {receiver, handle} <- [{session, @handle}, {other, @second_handle}] do
+                 [
+                   receiver.session_key,
+                   "Tightbeam is receiving Harklight updates again for conversation #{handle}."
+                 ]
+               end
+             )
+
+    assert out.() == []
+    assert states.() == Enum.sort([[@handle, "active"], [@second_handle, "active"]])
+
+    await_manager_state(
+      manager,
+      &(&1.outage_arms == %{} and &1.recovery_owners == %{})
+    )
+
+    # A stream that is back before the notice is due tells nobody.
+    File.touch!(agent <> ".down")
+    assert eventually(fn -> out.() == Enum.sort([@handle, @second_handle]) end)
+    File.rm!(agent <> ".down")
+    retry.()
+    assert eventually(fn -> out.() == [] end)
+    assert states.() == Enum.sort([[@handle, "active"], [@second_handle, "active"]])
+    assert length(told.("w_harklight_notice_recovery_%")) == 2
+    assert length(told.("w_harklight_listening_%")) == 2
+  end
+
   defp os_process_alive?(os_pid) do
     {_, status} = System.cmd("/bin/kill", ["-0", os_pid], stderr_to_stdout: true)
     status == 0

@@ -138,11 +138,14 @@ defmodule Tightbeam.HarklightWakes do
   """
 
   # A conversation the stream may finish: one it follows, or would follow if
-  # its session were there, and that nothing stopped or paused by choice.
+  # its session were there, and that nothing stopped or paused by choice. One
+  # in an outage has not been read since the stream stopped, and is finished
+  # after the stream is back.
   @closable_sql """
   h.state IN ('active','unavailable')
   AND NOT EXISTS(SELECT 1 FROM harklight_feed_stops s WHERE s.handle=h.handle)
   AND NOT EXISTS(SELECT 1 FROM harklight_feed_pauses p WHERE p.handle=h.handle)
+  AND NOT EXISTS(SELECT 1 FROM harklight_listener_outages o WHERE o.handle=h.handle)
   """
 
   @max_diagnostic_lines 3
@@ -1987,6 +1990,19 @@ defmodule Tightbeam.HarklightWakes do
   # The shared stream applied or kept a row of the conversation.
   def handle_info({:shared_conversation, handle}, state),
     do: {:noreply, arm_quiet(state, handle)}
+
+  # The shared stream stopped. Its conversations' outages are timed and told
+  # as a listener's own are.
+  def handle_info({:shared_outages, rows}, state),
+    do: {:noreply, Enum.reduce(rows, state, &arm_outage(&2, &1))}
+
+  # The shared stream is back and has stayed up.
+  def handle_info({:shared_recovered, handles}, state) do
+    {:noreply,
+     Enum.reduce(handles, state, fn handle, acc ->
+       acc |> confirm_feed_recovery(handle) |> arm_quiet(handle)
+     end)}
+  end
 
   # The shared stream has read everything the Server had since it opened: each
   # conversation's close time is read now, and not with rows still unread.
@@ -4296,7 +4312,9 @@ defmodule Tightbeam.HarklightWakes do
         db: state.db,
         account: account,
         child_opts: state.child_opts,
-        owner: self()
+        owner: self(),
+        steady_delay: state.feed_steady_delay,
+        wall_now: state.wall_now
       )
 
     %{
