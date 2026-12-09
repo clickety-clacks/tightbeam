@@ -302,6 +302,57 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
     Rules.load!(ctx.base, Map.keys(handlers))
   end
 
+  test "a code completion names its docs or why it needs none", ctx do
+    item = work!(ctx, "Docs line on code completion")
+    remedy = "--memento uncle-enzo/docs-updated=<docs you changed>"
+    other = "--memento uncle-enzo/no-docs-needed=<reason>"
+
+    complete = fn effect_kind, extra ->
+      id =
+        cli!(ctx, [
+          "assign",
+          "--subject",
+          "Change " <> effect_kind,
+          "--session",
+          "fixture-deliverator",
+          "--work-item",
+          item,
+          "--effect-kind",
+          effect_kind
+        ])
+        |> Map.fetch!("id")
+
+      {id, ["attest", id, "--kind", "completion", "--note", "Done"] ++ extra}
+    end
+
+    {bare, args} = complete.("code", [])
+    {refusal, status} = run_cli(ctx, args)
+    assert status != 0
+    assert refusal =~ remedy
+    assert refusal =~ other
+    assert {:ok, [["open"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [bare])
+
+    # A progress attest on the same code assignment is not gated.
+    assert %{"attest" => _} = cli!(ctx, ["attest", bare, "--kind", "progress", "--note", "Half"])
+
+    docs = "operating manual; tightbeam-dispatching skill"
+    filed = cli!(ctx, args ++ ["--memento", "uncle-enzo/docs-updated=" <> docs])
+    assert {:ok, [["closed"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [bare])
+
+    assert metadata_for(ctx, "attest:" <> filed["attest"]["id"])["uncle-enzo/docs-updated"] ==
+             [docs]
+
+    {none, args} = complete.("code", ["--memento", "uncle-enzo/no-docs-needed=internal refactor"])
+    assert %{"attest" => _} = cli!(ctx, args)
+    assert {:ok, [["closed"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [none])
+
+    for effect_kind <- ~w(policy release live_mutation evidence coordination) do
+      {id, args} = complete.(effect_kind, [])
+      assert %{"attest" => _} = cli!(ctx, args)
+      assert {:ok, [["closed"]]} = DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [id])
+    end
+  end
+
   defp git!(directory, args) do
     {output, 0} = System.cmd("git", args, cd: directory, stderr_to_stdout: true)
     String.trim(output)
@@ -327,6 +378,11 @@ defmodule Tightbeam.EnzoGitHubWorkflowTest do
 
     id = Map.fetch!(assignment, "id")
     args = ["attest", id, "--kind", "completion", "--note", "Verified the observed integration"]
+
+    args =
+      if effect_kind == "code",
+        do: args ++ ["--memento", "uncle-enzo/no-docs-needed=fixture change"],
+        else: args
 
     if effect_kind != "release" do
       refused_completion!(ctx, id, args, "Attach the repository evidence")

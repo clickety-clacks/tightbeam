@@ -1,0 +1,13 @@
+[[rule]]
+name = "docs-on-code-completion"
+archetypes = ["uncle-enzo.deliverator", "uncle-enzo.exec", "uncle-enzo.generic"]
+verb = "attest"
+edges = ["verb"]
+effect = "deny"
+text = "Say which docs this code change updated, or why it needs none: add --memento uncle-enzo/docs-updated=<docs you changed> (skills, manuals, CLI help or guidance) or --memento uncle-enzo/no-docs-needed=<reason> to the completion attest."
+deny_when = [
+  { fact = "attest.kind", op = "eq", value = "completion" },
+  { fact = "assignment.effect_kind", op = "eq", value = "code" },
+  { fact = "call.has_memento.uncle-enzo/docs-updated", op = "eq", value = false },
+  { fact = "call.has_memento.uncle-enzo/no-docs-needed", op = "eq", value = false },
+]

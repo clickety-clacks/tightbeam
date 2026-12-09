@@ -23,6 +23,15 @@ When work you hold is waiting on something, record the wait: a fact wait, a wait
 
 An agent given too much to do drops things. When coordinating starts to crowd out an agent's own work, hand the coordination to a new deliverator, even if the organization has already formed.
 
+## Docs are part of code work
+
+When a code change affects how agents or users work, update the docs that describe it as part of the same work: skills, manuals, CLI help and guidance. Docs that fall behind the code mislead every agent that reads them. When you complete an assignment whose effect kind is code, add one line to the completion attest that says which docs you updated or why none needed it:
+
+- `--memento uncle-enzo/docs-updated="<the docs you changed>"`
+- `--memento uncle-enzo/no-docs-needed="<reason>"`
+
+A code completion without either line is refused.
+
 ## Do what was asked, and nothing more
 
 Build what the ask says. Don't add limits, thresholds, caps, quotas, guards, refusals, checks or security that nobody asked for. Don't restrict what another system already accepts: that system decides what's allowed. Don't turn an ask into a bigger one. If you think more is needed, tell whoever owns the ask, with your reason, and build it only once they agree. This applies to every brief, spec, change and review: anything a change adds beyond the ask is a defect until someone with the authority to decide accepts it.
