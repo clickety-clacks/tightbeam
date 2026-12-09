@@ -4863,6 +4863,77 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   @tag shared_feed: true
+  test "with the shared feed, rows that arrive while a conversation's session is away are kept " <>
+         "and delivered when the session comes back; another conversation's Chat is not held up",
+       %{db: db, main: main, session: session} do
+    other = second_conversation!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    :ok = HarklightWakes.capture_feed(db, @second_handle, 8, [], :live)
+
+    assert {:ok, _} =
+             DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               session.session_key
+             ])
+
+    rows =
+      Enum.map_join(
+        [
+          native_answer(9),
+          feed_chat(10, "request", "while-away"),
+          feed_chat(11, "request-two", "other-chat")
+        ],
+        " ",
+        &"'#{JSON.encode!(&1)}'"
+      )
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit')
+          printf '%s\n' #{rows} '{"kind":"caught_up","rev":11}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+
+    kept = fn ->
+      DB.query(db, "SELECT handle,rev FROM harklight_account_feed_kept ORDER BY rev")
+    end
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+
+        assert eventually(fn ->
+                 delivered_kinds(db, other) == [[@second_handle, "discussion"]]
+               end)
+
+        assert eventually(fn -> kept.() == {:ok, [[@handle, 9], [@handle, 10]]} end)
+        assert delivered_kinds(db, session) == []
+
+        set_origin_state!(db, session.session_key, "active")
+
+        assert eventually(fn ->
+                 delivered_kinds(db, session) == [[@handle, "terminal"], [@handle, "discussion"]]
+               end)
+
+        assert eventually(fn -> kept.() == {:ok, []} end)
+      end)
+
+    refute log =~ "passed over"
+    refute log =~ "Harklight shared feed stopped"
+
+    # Nothing was read again: the kept rows were applied.
+    assert File.read!(agent <> ".calls") ==
+             "listen --follow --all-sessions --after 8 --on-expired exit\n"
+  end
+
+  @tag shared_feed: true
   test "with the shared feed, a first start with a conversation that never saved a position " <>
          "starts from the beginning, and a conversation with a position applies only what is past it",
        %{db: db, main: main, session: session} do
