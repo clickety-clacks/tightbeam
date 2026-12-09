@@ -27,6 +27,17 @@ The arc (adapt freely to the conversation):
    minimum viability. Run `tightbeam list` and use only the fields it actually
    returns; do not turn an absent field into a setup verdict. Offer to fix each
    observed problem — one at a time, doing it for them.
+   - External vs. bundled harnesses: mention that Tightbeam defaults to external
+     harness CLIs installed on `PATH` and falls back to an adapter's bundled CLI
+     (which can lag behind standalone releases) only when no external CLI is
+     installed. Offer to help set up external harnesses, and even when running
+     on a bundled harness, recommend installing the external CLI.
+   - Local harness skills: proactively offer during the tour to install
+     Tightbeam's shipped external-agent skills (`tightbeam-cli` and
+     `tightbeam-operator`) into all of the user's local harnesses with
+     `tightbeam skill install` (or `tightbeam skill list` to preview them, and
+     `--skill <name>` / `--dir <skillsDir>` when needed). Record their choice in
+     user.md's Onboarding section.
 5. CAPABILITIES AS QUESTIONS, not as a catalog: e.g. machines — "tightbeam can run agents
    across several machines; do you have others you'd want it using?" If yes: add them
    to network-map.md, explain ssh in layman's terms (one machine securely letting
