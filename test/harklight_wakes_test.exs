@@ -4875,10 +4875,14 @@ defmodule Tightbeam.HarklightWakesTest do
                session.session_key
              ])
 
+    # The answer is given now: one long past would leave nothing more to arrive.
+    answer =
+      put_in(native_answer(9), ["data", "terminal", "at_ms"], System.system_time(:millisecond))
+
     rows =
       Enum.map_join(
         [
-          native_answer(9),
+          answer,
           feed_chat(10, "request", "while-away"),
           feed_chat(11, "request-two", "other-chat")
         ],
@@ -4931,6 +4935,231 @@ defmodule Tightbeam.HarklightWakesTest do
     # Nothing was read again: the kept rows were applied.
     assert File.read!(agent <> ".calls") ==
              "listen --follow --all-sessions --after 8 --on-expired exit\n"
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a conversation is finished when the Server's Chat close time for " <>
+         "its last message has passed, and Chat the Server accepted after that is still delivered",
+       %{db: db, main: main, session: session} do
+    other = second_conversation!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    :ok = HarklightWakes.capture_feed(db, @second_handle, 8, [], :live)
+
+    closes = System.system_time(:millisecond) + 3_000
+
+    answer =
+      put_in(native_answer(9), ["data", "chat"], %{"closes_at_ms" => closes, "closed" => false})
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit')
+          printf '%s\n' '#{JSON.encode!(answer)}' '{"kind":"caught_up","rev":9}'
+          sleep 8
+          printf '%s\n' '#{JSON.encode!(feed_chat(10, "request", "after-close"))}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    state = fn handle ->
+      DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [handle])
+    end
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+
+        assert eventually(fn -> delivered_kinds(db, session) == [[@handle, "terminal"]] end)
+
+        # Not before the time the Server gave.
+        if System.system_time(:millisecond) < closes - 1_000,
+          do: assert(state.(@handle) == {:ok, [["active"]]})
+
+        assert eventually(fn -> state.(@handle) == {:ok, [["complete"]]} end)
+        assert System.system_time(:millisecond) >= closes
+
+        # The Server accepted this Chat, so it was inside the Server's window.
+        assert eventually(fn ->
+                 delivered_kinds(db, session) == [[@handle, "terminal"], [@handle, "discussion"]]
+               end)
+
+        assert eventually(fn -> state.(@handle) == {:ok, [["complete"]]} end)
+      end)
+
+    # A conversation with a request still open is not finished.
+    assert state.(@second_handle) == {:ok, [["active"]]}
+    assert delivered_kinds(db, other) == []
+    refute log =~ "passed over"
+    refute log =~ "Harklight shared feed stopped"
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, Chat the Server accepted after a conversation finished reaches " <>
+         "its follower and the successor of its retired session",
+       %{db: db, main: main, session: session, call: call} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    follower = follower_session(db, main, "agent:late:follower")
+    successor = follower_session(db, main, "agent:late:successor")
+
+    assert %{outcome: "committed"} =
+             HarklightFollows.follow(
+               db,
+               follow_call(call, follower, %{handle: @handle}),
+               runner: lifecycle_runner(db),
+               activate: false
+             )
+
+    assert %{"eventId" => _} =
+             Tightbeam.Gateway.handlers(%{db: db})["session-custody-transfer"].(%{
+               principal: {:user, "owner"},
+               params: %{
+                 from_session_key: session.session_key,
+                 to_session_key: successor.session_key,
+                 idempotency_key: "late-successor"
+               }
+             })
+
+    Org.retire(db, session.session_key, "user:owner", 60_000)
+
+    closes = System.system_time(:millisecond) + 3_000
+
+    answer =
+      put_in(native_answer(9), ["data", "chat"], %{"closes_at_ms" => closes, "closed" => false})
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit')
+          printf '%s\n' '#{JSON.encode!(answer)}' '{"kind":"caught_up","rev":9}'
+          sleep 8
+          printf '%s\n' '#{JSON.encode!(feed_chat(10, "request", "after-close"))}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    state = fn ->
+      DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [@handle])
+    end
+
+    both = [[@handle, "terminal"], [@handle, "discussion"]]
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+
+        assert eventually(fn -> delivered_kinds(db, follower) == [[@handle, "terminal"]] end)
+        assert eventually(fn -> delivered_kinds(db, successor) == [[@handle, "terminal"]] end)
+        assert eventually(fn -> state.() == {:ok, [["complete"]]} end)
+        assert System.system_time(:millisecond) >= closes
+
+        # The conversation finished first; the Server accepted this Chat.
+        assert eventually(fn -> delivered_kinds(db, follower) == both end)
+        assert eventually(fn -> delivered_kinds(db, successor) == both end)
+        assert eventually(fn -> state.() == {:ok, [["complete"]]} end)
+      end)
+
+    assert delivered_kinds(db, session) == []
+    assert DB.query(db, "SELECT handle,rev FROM harklight_account_feed_kept") == {:ok, []}
+    refute log =~ "passed over"
+    refute log =~ "kept rows dropped"
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a conversation whose answer carries no Chat close time is " <>
+         "finished the stopgap delay after the answer, and not before",
+       %{db: db, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit')
+          printf '%s\n' '#{JSON.encode!(native_answer(9))}' '{"kind":"caught_up","rev":9}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    state = fn ->
+      DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [@handle])
+    end
+
+    start_supervised!({HarklightWakes, db: db, quiet_after_ms: 3_000})
+
+    assert eventually(fn -> delivered_kinds(db, session) == [[@handle, "terminal"]] end)
+
+    {:ok, [[answered]]} =
+      DB.query(db, "SELECT capturedAt FROM harklight_wake_entries WHERE handle=?1", [@handle])
+
+    if System.system_time(:millisecond) < answered + 2_000,
+      do: assert(state.() == {:ok, [["active"]]})
+
+    assert eventually(fn -> state.() == {:ok, [["complete"]]} end)
+    assert System.system_time(:millisecond) >= answered + 3_000
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, rows kept for a conversation whose session is retired with no " <>
+         "follower are dropped when its Chat window closes, and the conversation is finished",
+       %{db: db, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    assert {:ok, _} =
+             DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               session.session_key
+             ])
+
+    closes = System.system_time(:millisecond) + 3_000
+
+    answer =
+      put_in(native_answer(9), ["data", "chat"], %{"closes_at_ms" => closes, "closed" => false})
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit')
+          printf '%s\n' '#{JSON.encode!(answer)}' '{"kind":"caught_up","rev":9}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    kept = fn -> DB.query(db, "SELECT handle,rev FROM harklight_account_feed_kept") end
+
+    state = fn ->
+      DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [@handle])
+    end
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+
+        # Until the window closes a follower could still be given the answer.
+        assert eventually(fn -> kept.() == {:ok, [[@handle, 9]]} end)
+
+        if System.system_time(:millisecond) < closes - 1_000,
+          do: assert(state.() != {:ok, [["complete"]]})
+
+        assert eventually(fn -> kept.() == {:ok, []} end)
+        assert eventually(fn -> state.() == {:ok, [["complete"]]} end)
+        assert System.system_time(:millisecond) >= closes
+      end)
+
+    assert delivered_kinds(db, session) == []
+
+    assert log =~
+             "Harklight shared feed kept rows dropped (conversation finished with no session " <>
+               "to give them to) handle=#{@handle} rev=9."
   end
 
   @tag shared_feed: true
