@@ -1282,6 +1282,9 @@ defmodule Tightbeam.Gateway do
           runner: Map.get(config, :harklight_send_runner)
         )
       end,
+      {"harklight-show", []} => fn call ->
+        HarklightSend.show(db, call, runner: Map.get(config, :harklight_send_runner))
+      end,
       {"harklight-settle", []} => fn call ->
         HarklightSend.settle(db, call, runner: Map.get(config, :harklight_send_runner))
       end,
