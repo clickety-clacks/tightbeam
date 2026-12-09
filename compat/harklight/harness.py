@@ -348,7 +348,10 @@ exit 127
             if not os.path.exists(self.stack_root):
                 self.stack_up(os.path.abspath(self.a.server_tarball))
             srv = self.stack_server()
-            self.R.versions.update(server_bring_up="stack fixture", server_package_sha256=srv.get("package_sha256"))
+            fixture_versions = {"server_bring_up": "stack fixture", "server_package_sha256": srv.get("package_sha256")}
+            for k, val in fixture_versions.items():
+                print(f"COMPAT VERSION {k} {val}", flush=True)
+            self.R.versions.update(fixture_versions)
         else:
             if not os.path.exists(self.state):
                 self.bootstrap(self.srv_dir)
