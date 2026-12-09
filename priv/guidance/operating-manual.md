@@ -113,6 +113,14 @@ When you connect a gateway to Harklight, give Tightbeam its own identity and
 state directories, never `harklight-agent`'s defaults, which belong to the
 `harklight-agent` that the person or their own agents run.
 
+`tightbeam harklight-agent <args>` runs the Harklight Agent bundled with this
+Tightbeam, for example to connect an account with `setup`. Without
+`HARKLIGHT_IDENTITY_DIR` or `--identity-dir` it uses the gateway's own
+directories under `<base-dir>/harklight`. After an upgrade, a Harklight Agent
+newer than 0.2.18 refreshes the `harklight` skill its `setup` installed the
+first time it runs a command; `harklight-agent setup` with no arguments
+refreshes it by hand.
+
 When the gateway has more than one Harklight connection, add
 `--account <name>` to send on a named one; without it, a new conversation
 uses the default connection. Later commands for that message or
