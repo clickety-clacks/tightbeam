@@ -1710,14 +1710,19 @@ defmodule Tightbeam.ClientE2E.Journeys do
 
   defp j6_model_change(ctx) do
     {_status, before} = SimClient.get(ctx.client, "/api/session-status", sessionKey: ctx.main_key)
+    # `display.model` is the id the HARNESS reports for its running model, which
+    # can be its own alias ("haiku") rather than the catalog ref the session
+    # stores ("claude-haiku-5-5"). The session row is the model's identity; the
+    # display is only compared with itself, before and after.
     current = get_in(before, ["display", "model"])
+    current_ref = stored_ref(Substrate.session(ctx.base_dir, ctx.main_key))
 
     candidates =
       before
       |> get_in(["modelCatalog", "models"])
       |> List.wrap()
       |> Enum.map(&(&1["ref"] || &1["id"]))
-      |> Enum.reject(&(is_nil(&1) or &1 == current))
+      |> Enum.reject(&(is_nil(&1) or &1 == current or &1 == current_ref))
       |> Enum.uniq()
 
     if candidates == [] do
@@ -1775,7 +1780,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
          )}
 
       applied? ->
-        finish_model_change(ctx, candidate, reported, after_change)
+        finish_model_change(ctx, candidate, current, reported, after_change)
 
       reported != current ->
         {ctx,
@@ -1804,7 +1809,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
      )}
   end
 
-  defp finish_model_change(ctx, candidate, reported, after_change) do
+  defp finish_model_change(ctx, candidate, before_display, reported, after_change) do
     missing = decode_contract_gaps(after_change)
     row = Substrate.session(ctx.base_dir, ctx.main_key)
 
@@ -1820,12 +1825,12 @@ defmodule Tightbeam.ClientE2E.Journeys do
 
     result =
       cond do
-        reported != candidate ->
+        reported == before_display ->
           Scorecard.fail(
             "13b",
             "model change",
-            "set_model #{candidate} reported ok=true but session-status shows " <>
-              "#{inspect(reported)}, expected #{inspect(candidate)}",
+            "set_model #{candidate} reported ok=true but session-status still shows " <>
+              "#{inspect(reported)}, the model it showed before the change",
             journey: "J6"
           )
 
@@ -1856,7 +1861,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
         true ->
           Scorecard.pass("13b", "model change",
             journey: "J6",
-            note: "applied #{candidate}"
+            note: "applied #{candidate} (harness reports #{inspect(reported)})"
           )
       end
 
