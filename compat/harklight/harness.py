@@ -318,6 +318,9 @@ exit 127
         for k, val in list(self.R.versions.items()) + list(extra.items()):
             print(f"COMPAT VERSION {k} {val}", flush=True)
         self.R.versions.update(extra)
+        # A Server that has the Chat window test setting runs the shared-feed scenario with a short window.
+        settable = tuple(int(x) for x in re.findall(r"\d+", info["version"])[:3]) >= (0, 2, 47)
+        self.chat_window_s = SHORT_CHAT_WINDOW_S if self.a.scenario == "shared-feed" and settable else CHAT_WINDOW_S
 
         pi = self.a.pi_prefix and os.path.abspath(self.a.pi_prefix)
         if not pi:
@@ -357,8 +360,9 @@ exit 127
 
     def server_start(self, srv, extra=""):
         log = open(f"{self.logs}/server.log", "a")
+        window = "" if self.chat_window_s == CHAT_WINDOW_S else f"ATTENTION_SERVER_CHAT_WINDOW_MS={self.chat_window_s * 1000};"
         self.server_proc = subprocess.Popen(
-            ["bash", "-c", f'set -a; . "{self.state}/server.env"; {extra} exec "{srv}/bin/attention_server" start'],
+            ["bash", "-c", f'set -a; . "{self.state}/server.env"; {window} {extra} exec "{srv}/bin/attention_server" start'],
             env=self.base_env(), stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
         for _ in range(90):
             if listening(self.ports["device"]):
@@ -1376,6 +1380,9 @@ def scenario_quiet(w):
         g.stop()
 
 
+# The Server's Chat window, and the one the shared-feed scenario sets where the Server has the setting.
+CHAT_WINDOW_S = 10 * 60
+SHORT_CHAT_WINDOW_S = 3 * 60
 SHARED_REQUIRED = ["one_stream.open", "one_stream.grows", "one_stream.answers", "one_stream.calls", "chat.in_window",
                    "one_stream.accounts", "start.catch_up", "recovery.two_sessions", "server.chat_closed", "one_stream.end"]
 
@@ -1412,7 +1419,8 @@ def listener_args(g):
 
 def scenario_shared(w):
     """One Harklight stream per account: conversations of several sessions share one listener process, and its
-    count and the gateway's open file handles stay flat as conversations are added. Takes about fifteen minutes."""
+    count and the gateway's open file handles stay flat as conversations are added. Takes about fifteen minutes,
+    or about six with a Server whose Chat window the scenario can shorten."""
     g = Gateway(w, "shared", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"], accounts=True)
     R = g.R
     g.start()
@@ -1501,7 +1509,7 @@ def scenario_shared(w):
                 f"after an unservable position: chat delivered={len(one)}, another session's answer delivered={len(two)}, position afterwards={position}")
 
         # Once the Server closes Chat on an answered message nothing more can arrive for it.
-        time.sleep(max(answered + 10 * 60 + 45 - time.time(), 0))
+        time.sleep(max(answered + w.chat_window_s + 45 - time.time(), 0))
         rc, text, raw = chat(convs[0], "after-close")
         R.check("server.chat_closed", rc != 0, f"the Server refuses Chat after its window: rc={rc} {raw[:200]}")
         ids = [e["event_id"] for key, directory in sessions for e in g.events(key=key)]
