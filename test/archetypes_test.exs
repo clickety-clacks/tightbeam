@@ -79,6 +79,11 @@ defmodule Tightbeam.ArchetypesTest do
     assert flat_guidance =~ "user.md's Onboarding section is the offer record"
 
     assert flat_guidance =~
+             "`?gateway=<gateway_origin>&session=<exact_session_key>`"
+
+    assert flat_guidance =~ "`tightbeam skill install --dir \"$HOME/.claude/skills\"`"
+
+    assert flat_guidance =~
              "Never re-raise after a recorded decline; a deferral waits for a new, stronger signal."
 
     assert snapshot.guidance =~ "default-archetype"
