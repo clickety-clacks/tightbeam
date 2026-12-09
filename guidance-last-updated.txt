@@ -1,0 +1,5 @@
+# The date the agent guidance (shipped skills, the operating manual, seeded and
+# kungfu guidance) was last updated for a change in agent-facing behavior.
+# The e2e guidance check (e2e/guidance_test.exs) counts a change to this date
+# as a guidance change. Bump it when you have checked the guidance.
+2026-12-09

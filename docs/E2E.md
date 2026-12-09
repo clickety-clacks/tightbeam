@@ -114,6 +114,13 @@ the map.
   - The Harklight releases are Linux x86_64. On another platform each
     harklight run is recorded as `not_applicable`, which never affects the
     status.
+- **guidance**: needs no harness leg. It fails when the run's
+  change touches agent-facing code (`paths` in `[area.guidance]`) but no
+  guidance (`guidance` in the same table). The failure tells the author to
+  update the guidance if needed and at minimum bump the date in
+  `guidance-last-updated.txt`. The change compared is `--change`, or for
+  `full` the changes since the previous release; with neither, this checkout
+  against its merge-base on `origin/main`.
 
 A selected area without tests is listed as such, never as passed.
 
