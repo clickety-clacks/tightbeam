@@ -46,13 +46,13 @@ For releases without `tightbeam setup`, follow the [install instructions for you
 
 ### Use the harnesses already installed
 
-If you are an agent installing Tightbeam: by default, configure Tightbeam to use the harness CLIs that are already installed on this machine. Fall back to an adapter's bundled CLI only when no installed CLI exists, and even then recommend installing the standalone CLI. Bundled copies can lag behind standalone releases.
+If you are an agent installing Tightbeam: by default, configure Tightbeam to use the harness CLIs that are already installed on this machine. Fall back to an adapter's bundled CLI only when no installed CLI exists. Bundled copies can lag behind standalone releases.
 
 Run setup from a shell whose `PATH` contains the installed harness CLIs. Setup records that `PATH` and the variables below in the service configuration:
 
 | Harness | How Tightbeam picks the CLI | Variable to set |
 | --- | --- | --- |
-| Claude | `CLAUDE_CODE_EXECUTABLE` if set; otherwise `claude` on `PATH` when it is Claude Code 2.1.280 or newer; otherwise the adapter's bundled CLI. | None needed when `claude` is on `PATH`. To pin another executable on a host, run `tightbeam host-env-set --host <host> --harness claude 'CLAUDE_CODE_EXECUTABLE=<absolute path>' --as-user <adminUserId>`. |
+| Claude | `CLAUDE_CODE_EXECUTABLE` if set; otherwise `claude` on `PATH` when it is Claude Code 2.1.328 or newer; otherwise the adapter's bundled CLI. | None needed when `claude` is on `PATH`. To pin another executable on a host, run `tightbeam host-env-set --host <host> --harness claude 'CLAUDE_CODE_EXECUTABLE=<absolute path>' --as-user <adminUserId>`. |
 | Codex | `CODEX_PATH` if set; otherwise the copy bundled with the Codex adapter. Setup sets `CODEX_PATH` to the `codex` found on `PATH` when you have not set it. | `CODEX_PATH=<absolute path to codex>` when running setup, or on a host with `tightbeam host-env-set --host <host> --harness codex 'CODEX_PATH=<absolute path>' --as-user <adminUserId>`. |
 | Antigravity | Off unless `TIGHTBEAM_ANTIGRAVITY_INTERACTIVE=true`. Tightbeam then downloads and verifies its own pinned `agy`, unless both explicit paths are set. | `TIGHTBEAM_ANTIGRAVITY_INTERACTIVE=true`, plus both `TIGHTBEAM_ANTIGRAVITY_CLI=<absolute path to agy>` and `TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME=<absolute path to its profile directory>` to use an installed `agy`. Setting only one of the two paths is refused. |
 

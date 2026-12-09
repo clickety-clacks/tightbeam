@@ -81,7 +81,7 @@ defmodule Tightbeam.ArchetypesTest do
     assert flat_guidance =~
              "`?gateway=<gateway_origin>&session=<exact_session_key>`"
 
-    assert flat_guidance =~ "`tightbeam skill install`"
+    assert flat_guidance =~ "`tightbeam skill install --dir \"$HOME/.claude/skills\"`"
 
     assert flat_guidance =~
              "Never re-raise after a recorded decline; a deferral waits for a new, stronger signal."
