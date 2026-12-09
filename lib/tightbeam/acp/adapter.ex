@@ -2156,19 +2156,31 @@ defmodule Tightbeam.Acp.Adapter do
 
   # A label that only repeats the raw model id says nothing a reader lacks.
   defp readable_label(state, sid, %Model{family: family} = model) do
-    case model_label(state, sid) do
-      label when label in [family, nil] -> nil
-      label -> if label == Model.to_ref(model), do: nil, else: label
+    case model_option(state, sid) do
+      %{"name" => label, "value" => value} when label in [family, value] -> nil
+      %{"name" => label} -> if label == Model.to_ref(model), do: nil, else: label
+      nil -> nil
     end
   end
 
   defp model_label(state, sid) do
+    case model_option(state, sid) do
+      %{"name" => name} -> name
+      nil -> nil
+    end
+  end
+
+  # The offered option for the session's model. A model reported by a wire
+  # value is held by its public identity, so its option is the current value's.
+  defp model_option(state, sid) do
     with %Model{} = model <- Map.get(state.models, sid),
          options when is_list(options) <- Map.get(state.config_options, sid),
          %{} = config <- model_config_option(%{"configOptions" => options}),
-         %{"name" => name} <- selected_model_option(config, Model.to_ref(model)),
-         true <- is_binary(name) do
-      name
+         %{"name" => name} = option when is_binary(name) <-
+           selected_model_option(config, Model.to_ref(model)) ||
+             (is_binary(config["currentValue"]) &&
+                selected_model_option(config, config["currentValue"])) do
+      option
     else
       _ -> nil
     end
