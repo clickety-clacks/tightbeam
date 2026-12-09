@@ -3177,19 +3177,10 @@ defmodule Tightbeam.Credentials do
         unreadable_store(path, :invalid_json, :valid_json_object)
 
       {:error, reason} ->
-        Logger.warning("credential metadata is not valid JSON (#{json_error_position(reason)})")
+        Logger.warning("credential metadata is not valid JSON (#{json_error_text(reason)})")
         unreadable_store(path, :invalid_json, :valid_json_object)
     end
   end
-
-  # The decoder's class and byte offset; the offending bytes are not logged.
-  defp json_error_position({tag, offset}) when is_atom(tag) and is_integer(offset),
-    do: "#{tag} at offset #{offset}"
-
-  defp json_error_position({tag, offset, _bytes}) when is_atom(tag) and is_integer(offset),
-    do: "#{tag} at offset #{offset}"
-
-  defp json_error_position(_reason), do: "unrecognized decoder error"
 
   defp unreadable_store(path, found, expected) do
     {:error, {:credential_store_unreadable, %{path: path, found: found, expected: expected}}}
