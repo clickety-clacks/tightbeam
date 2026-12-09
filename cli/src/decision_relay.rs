@@ -916,7 +916,19 @@ impl Stream {
         let pid = child.id();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
-                let frame = line.ok().and_then(|line| serde_json::from_str(&line).ok());
+                // An unreadable or malformed line ends the stream; its cause
+                // goes to the gateway log.
+                let frame = match line.map(|line| serde_json::from_str::<Value>(&line)) {
+                    Ok(Ok(frame)) => Some(frame),
+                    Ok(Err(error)) => {
+                        eprintln!("decision-watch line is not JSON: {error}");
+                        None
+                    }
+                    Err(error) => {
+                        eprintln!("decision-watch output could not be read: {error}");
+                        None
+                    }
+                };
                 let ended = frame.is_none();
                 match sender.try_send(frame) {
                     Ok(()) if !ended => continue,
@@ -941,7 +953,11 @@ impl Stream {
                 Err(RecvTimeoutError::Timeout) => return Next::RetryDue,
                 Err(RecvTimeoutError::Disconnected) => None,
             },
-            None => self.frames.recv().ok().flatten(),
+            None => match self.frames.recv() {
+                Ok(frame) => frame,
+                // The reader thread is gone: the stream has ended.
+                Err(mpsc::RecvError) => None,
+            },
         };
         frame.map_or(Next::Ended, Next::Frame)
     }
@@ -1032,17 +1048,21 @@ fn parse(args: &[String]) -> Result<(String, PathBuf), String> {
     }
 }
 
-fn close_inherited_on_exec() {
-    let Ok(entries) = std::fs::read_dir("/dev/fd") else {
-        return;
-    };
-    let fds: Vec<i32> = entries
-        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|fd| *fd > 2)
-        .collect();
-    for fd in fds {
+fn close_inherited_on_exec() -> Result<(), String> {
+    let unlisted = |error: std::io::Error| format!("cannot list open descriptors: {error}");
+    let mut fds = Vec::new();
+    for entry in std::fs::read_dir("/dev/fd").map_err(unlisted)? {
+        let name = entry.map_err(unlisted)?.file_name();
+        let name = name.to_string_lossy();
+        match name.parse::<i32>() {
+            Ok(fd) => fds.push(fd),
+            Err(error) => return Err(format!("unexpected descriptor name {name}: {error}")),
+        }
+    }
+    for fd in fds.into_iter().filter(|fd| *fd > 2) {
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
+    Ok(())
 }
 
 /// Runs until the stream ends or fails; the caller starts it again, which
@@ -1053,7 +1073,7 @@ pub fn run_relay(args: &[String]) -> Result<i32, String> {
     // The gateway's lifetime lock is inherited as an open descriptor. Keep it
     // in this process only, so a command the relay started cannot hold it
     // after the relay is gone.
-    close_inherited_on_exec();
+    close_inherited_on_exec()?;
     let cli = std::env::current_exe().map_err(|error| error.to_string())?;
     let root = std::path::absolute(&state).map_err(|error| error.to_string())?;
     let mut relay = Relay::new(owner, cli, root)?;
