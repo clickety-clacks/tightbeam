@@ -1447,7 +1447,157 @@ defmodule Tightbeam.HarklightBouncesTest do
            end)
   end
 
+  ## Progress reminders
+
+  test "a Progress reminder on the live feed wakes the sender and is acknowledged; other types are not",
+       ctx do
+    %{db: db, main: main} = ctx
+    worker = agent(db, "worker", main)
+    conversation(db, @handle, worker)
+    sent(db, @handle, "item-1")
+
+    {:ok, _} =
+      DB.query(db, "INSERT INTO harklight_feed_checkpoints(handle,rev) VALUES(?1,3)", [@handle])
+
+    reminder = JSON.encode!(reminder_frame(4, "item-1", "rem-1"))
+
+    unknown =
+      JSON.encode!(advisory_frame(5, "item-1", "adv-x", type: "opened_interval_elapsed"))
+
+    # The list read always fails here: only the feed capture can tell the worker.
+    fake_agent!("""
+    case "$1" in
+      listen)
+        printf '%s\\n' '#{reminder}' '#{unknown}' '{"kind":"caught_up","rev":5}'
+        exec sleep 30
+        ;;
+      journal-id)
+        printf '%s\\n' '{"kind":"journal","journal_id":"j1"}'
+        ;;
+      retry)
+        printf '{"kind":"operation_absent","op_id":"%s","journal_id":"j1"}\\n' "$3"
+        exit 1
+        ;;
+      advisory-ack)
+        printf '{"kind":"committed","operation":"advisory-ack","op_id":"%s","response":{"advisory_id":"%s","delivered":true,"already_delivered":false}}\\n' "$7" "$5"
+        ;;
+      *) exit 1 ;;
+    esac
+    """)
+
+    start_supervised!({HarklightBounces, db: db, read_interval_ms: 3_600_000})
+    start_supervised!({HarklightWakes, db: db, retry_delays: [20, 40]})
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT ackOutcome FROM harklight_bounces") == {:ok, [["acknowledged"]]}
+           end)
+
+    assert [["rem-1", "progress_update_due", "woken"]] =
+             wake_rows(db, "SELECT advisoryId,advisoryType,outcome FROM harklight_bounces")
+
+    assert [[^worker, prompt]] = wake_rows(db, "SELECT sessionKey,prompt FROM wakes")
+    assert prompt =~ "Harklight Progress reminder"
+    assert prompt =~ "\"Saved item-1\" (message item-1, conversation #{@handle}"
+    assert prompt =~ "at 40%, update was due at 2026-12-10T09:33:20.000Z; this is reminder 1 of 2."
+    assert prompt =~ "tightbeam harklight-progress --message"
+  end
+
+  test "a Progress reminder wake names the bar, its percent, due time and reminder, and what to do",
+       ctx do
+    %{db: db, main: main} = ctx
+    worker = agent(db, "worker", main)
+    conversation(db, @handle, worker)
+    sent(db, @handle, "item-1")
+
+    assert {:ok, %{woken: ["rem-2"]}} =
+             read(db, [
+               progress_item("item-1", [reminder("rem-2", extra: %{"reminder" => 2})])
+             ])
+
+    assert [[^worker, prompt]] = wake_rows(db, "SELECT sessionKey,prompt FROM wakes")
+
+    assert prompt ==
+             "Harklight Progress reminder: the Progress message below was not updated by its due time.\n" <>
+               "- \"Index rebuild\" (message item-1, conversation #{@handle}, started by #{worker}): " <>
+               "at 40%, update was due at 2026-12-10T09:33:20.000Z; this is reminder 2 of 2, the last until the next update.\n" <>
+               "Send an update with `tightbeam harklight-progress --message <message id> --percent <0..100> --stage <label>`; " <>
+               "add `--next-update-due <when>` (an RFC 3339 time or a duration such as 45m, 6h or 2d) to say when the next update is due, otherwise it is due one day later. " <>
+               "If the work is done, send the update at 100%; if the bar no longer applies, retract it with `tightbeam harklight-retract --message <message id>`. " <>
+               "Harklight reminds at most twice per update."
+
+    refute prompt =~ "bounce"
+
+    %{calls: calls, runner: runner} = ack_runner()
+    assert {:ok, false} = HarklightBounces.ack_owed(db, runner: runner)
+
+    assert [_journal, _retry, ["advisory-ack", "--item-id", "item-1", "--advisory-id", "rem-2" | _]] =
+             Agent.get(calls, & &1)
+
+    assert [["acknowledged"]] = wake_rows(db, "SELECT ackOutcome FROM harklight_bounces")
+  end
+
+  test "a moot Progress reminder wakes no one and is never acknowledged", ctx do
+    %{db: db, main: main} = ctx
+    worker = agent(db, "worker", main)
+    conversation(db, @handle, worker)
+    sent(db, @handle, "item-1")
+
+    moot = reminder("rem-1", extra: %{"moot" => true})
+    item = progress_item("item-1", [moot])
+
+    frame = %{"kind" => "advisory", "rev" => 5, "data" => %{"item_id" => "item-1", "advisory" => moot}}
+    assert :ok = capture(db, 5, [frame], item)
+    assert {:ok, %{woken: []}} = read(db, [item])
+
+    assert [[0]] = wake_rows(db, "SELECT count(*) FROM wakes")
+
+    assert [["closed", "not_owed"]] =
+             wake_rows(db, "SELECT outcome,ackOutcome FROM harklight_bounces")
+
+    %{calls: calls, runner: runner} = ack_runner()
+    assert {:ok, false} = HarklightBounces.ack_owed(db, runner: runner)
+    assert [] = Agent.get(calls, & &1)
+  end
+
   ## Support
+
+  defp reminder(id, opts \\ []) do
+    %{
+      "advisory_id" => id,
+      "author" => "server",
+      "advisory_type" => "progress_update_due",
+      "request_revision" => 6,
+      "reminder" => 1,
+      "due_at_ms" => 1_796_900_000_000,
+      "updated_at_ms" => 1_796_813_600_000,
+      "evaluated_at_ms" => 1_796_900_001_234,
+      "percent" => 40,
+      "text" => "Your Progress message is at 40% and was due for an update.",
+      "delivered" => false,
+      "moot" => false
+    }
+    |> Map.merge(Keyword.get(opts, :extra, %{}))
+  end
+
+  defp reminder_frame(rev, item_id, advisory_id),
+    do: %{
+      "kind" => "advisory",
+      "rev" => rev,
+      "data" => %{"item_id" => item_id, "advisory" => reminder(advisory_id)}
+    }
+
+  defp progress_item(id, advisories) do
+    item(id, @handle,
+      advisories: advisories,
+      extra: %{
+        "message" => %{
+          "title" => "Index rebuild",
+          "message_type" => "progress",
+          "progress" => %{"percent" => 40, "stage" => "Index"}
+        }
+      }
+    )
+  end
 
   defp agent(db, name, parent, opts \\ []) do
     key = "agent:test:#{name}"

@@ -675,6 +675,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             progress,
             progress_stage,
             progress_note,
+            next_update_due,
             account,
         } => {
             let mut params = vec![
@@ -735,6 +736,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(value) = progress_note {
                 params.push(string_field("progressNote", value));
             }
+            if let Some(value) = next_update_due {
+                params.push(string_field("nextUpdateDue", value));
+            }
             if let Some(value) = account {
                 params.push(string_field("account", value));
             }
@@ -746,6 +750,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             percent,
             stage,
             note,
+            next_update_due,
         } => {
             let mut params = vec![
                 string_field("messageId", message),
@@ -754,6 +759,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             ];
             if let Some(value) = note {
                 params.push(string_field("note", value));
+            }
+            if let Some(value) = next_update_due {
+                params.push(string_field("nextUpdateDue", value));
             }
             Ok(request(identity, "harklight-progress", vec![], params))
         }

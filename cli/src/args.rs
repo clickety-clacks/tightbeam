@@ -276,6 +276,7 @@ pub enum Command {
         progress: Option<u32>,
         progress_stage: Option<String>,
         progress_note: Option<String>,
+        next_update_due: Option<String>,
         account: Option<String>,
     },
     HarklightProgress {
@@ -284,6 +285,7 @@ pub enum Command {
         percent: u32,
         stage: String,
         note: Option<String>,
+        next_update_due: Option<String>,
     },
     HarklightBriefingsCatchup {
         identity: Identity,
@@ -1176,7 +1178,11 @@ COMMANDS:
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
   harklight-progress --message <id> --percent <0..100> --stage <label> [--note <text>]
+      [--next-update-due <when>]
       Update a Progress message in place, preserving its reply thread.
+      --next-update-due says when you will update it next: an RFC 3339 time or a
+      duration from now such as 45m, 6h or 2d. Harklight's default is one day.
+      If it is below 100% and not updated by then, a reminder arrives as a wake.
   harklight-settle (--message <id> [--op-id <key>] | --op-id <key>)
       Settle one unresolved Harklight operation using its saved request and original operation ID.
       For an unresolved send without a server item ID, use its returned opId.
@@ -1240,8 +1246,12 @@ COMMANDS:
       [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
+      [--next-update-due <when>]
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
+      For Progress, --next-update-due says when you will update it next: an RFC 3339
+      time or a duration from now such as 45m, 6h or 2d. Harklight's default is one
+      day. If it is below 100% and not updated by then, a reminder arrives as a wake.
       Add --reply to request Chat on the session route where Harklight supports it.
       Harklight decides which types, kinds, choices, and answer UI it accepts with progress.
       FYI is acknowledged with Seen; request needs a choice, --reply, or --answer-ui. Importance is
@@ -3581,11 +3591,12 @@ fn parse_flags(
                             | "progress"
                             | "progress-stage"
                             | "progress-note"
+                            | "next-update-due"
                             | "account"
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--next-update-due <when>]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3714,6 +3725,7 @@ fn parse_flags(
                 progress,
                 progress_stage,
                 progress_note,
+                next_update_due: flags.get("next-update-due").cloned(),
                 account: nonempty(flags, "account"),
             })
         }
@@ -3722,7 +3734,13 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "message" | "percent" | "stage" | "note"
+                        "as" | "as-user"
+                            | "as-process"
+                            | "message"
+                            | "percent"
+                            | "stage"
+                            | "note"
+                            | "next-update-due"
                     )
                 })
             {
@@ -3744,6 +3762,7 @@ fn parse_flags(
                 percent,
                 stage,
                 note: flags.get("note").cloned(),
+                next_update_due: flags.get("next-update-due").cloned(),
             })
         }
         "harklight-revise" | "harklight-retract" | "harklight-settle" => {
@@ -6461,6 +6480,28 @@ mod tests {
     }
 
     #[test]
+    fn next_update_due_is_passed_as_given_on_progress_send_and_update() {
+        for when in ["2026-12-10T09:33:20Z", "45m", "6h", "2d"] {
+            assert!(matches!(
+                parse(strings(&["harklight-progress", "--message", "m", "--percent", "40",
+                    "--stage", "Index", "--next-update-due", when])),
+                Ok(Command::HarklightProgress { next_update_due: Some(due), .. }) if due == when
+            ));
+            assert!(matches!(
+                parse(strings(&["harklight-send", "--session", "new", "--sender-id", "s",
+                    "--title", "t", "--type", "progress", "--progress", "10",
+                    "--progress-stage", "Build", "--next-update-due", when])),
+                Ok(Command::HarklightSend { next_update_due: Some(due), .. }) if due == when
+            ));
+        }
+        assert!(matches!(
+            parse(strings(&["harklight-progress", "--message", "m", "--percent", "40",
+                "--stage", "Index"])),
+            Ok(Command::HarklightProgress { next_update_due: None, .. })
+        ));
+    }
+
+    #[test]
     fn progress_send_keeps_independent_input_errors() {
         let base = [
             "harklight-send",
@@ -6720,6 +6761,7 @@ mod tests {
                 progress: None,
                 progress_stage: None,
                 progress_note: None,
+                next_update_due: None,
                 account: None,
             })
         );

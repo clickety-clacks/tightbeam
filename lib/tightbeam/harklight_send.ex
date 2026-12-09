@@ -1072,11 +1072,21 @@ defmodule Tightbeam.HarklightSend do
       is_binary(stage) and String.trim(stage) != "" and (is_nil(note) or is_binary(note))
   end
 
+  # The due time is passed to the Agent as given; the Agent parses it.
+  defp text_or_nil?(value), do: is_nil(value) or is_binary(value)
+
   defp change_args("progress", p, record) do
-    if Enum.all?(Map.keys(p), &(&1 in ~w(message_id percent stage note)a)) and
-         valid_progress?(p[:percent], p[:stage], p[:note]) do
+    if Enum.all?(Map.keys(p), &(&1 in ~w(message_id percent stage note next_update_due)a)) and
+         valid_progress?(p[:percent], p[:stage], p[:note]) and text_or_nil?(p[:next_update_due]) do
       {:ok,
-       HarklightAgent.progress_args(record.handle, record.item_id, p.percent, p.stage, p[:note])}
+       HarklightAgent.progress_args(
+         record.handle,
+         record.item_id,
+         p.percent,
+         p.stage,
+         p[:note],
+         p[:next_update_due]
+       )}
     else
       {:error, "invalid_harklight_progress"}
     end
@@ -1448,7 +1458,7 @@ defmodule Tightbeam.HarklightSend do
       ~w(
         harklight_session sender_id title message_type message_kind importance stake by_when reply
         body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
-        account
+        next_update_due account
       )a
 
     session = params[:harklight_session]
@@ -1513,6 +1523,9 @@ defmodule Tightbeam.HarklightSend do
          "--answer-ui requires a non-empty path; provide a path or remove --answer-ui"}
 
       not (is_list(supersedes) and Enum.all?(supersedes, &is_binary/1)) ->
+        {:error, "invalid_harklight_send"}
+
+      not text_or_nil?(params[:next_update_due]) ->
         {:error, "invalid_harklight_send"}
 
       not is_nil(params[:filing_wake_id]) and
@@ -1609,6 +1622,7 @@ defmodule Tightbeam.HarklightSend do
            progress: progress,
            progress_stage: stage,
            progress_note: note,
+           next_update_due: params[:next_update_due],
            decision_request_id: decision_request_id
          }}
     end
@@ -1777,6 +1791,10 @@ defmodule Tightbeam.HarklightSend do
           "progress_chat_requested",
           if(input.progress_chat_requested, do: true)
         )
+
+      # A retry executes the Agent's prepared send, which carries the due time;
+      # the value as given is kept with the saved request.
+      request = put_unless_nil(request, "next_update_due", input.next_update_due)
 
       {:ok, request, files}
     else

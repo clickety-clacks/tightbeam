@@ -165,15 +165,22 @@ only need to report Progress.
 
 ```sh
 tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
-  --type progress --title "Product build" --progress 10 --progress-stage "Build"
+  --type progress --title "Product build" --progress 10 --progress-stage "Build" \
+  --next-update-due 6h
 ```
 
 Use the returned item ID to update the same Progress message:
 
 ```sh
 tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
-  --percent 50 --stage "Verification"
+  --percent 50 --stage "Verification" --next-update-due 2h
 ```
+
+`--next-update-due` tells the person when to expect your next update. It takes
+an RFC 3339 time or a duration from now such as `45m`, `6h` or `2d`. Without
+it, the next update is due one day after this one. If the bar is below 100%
+and you have not updated it by then, a reminder arrives as a wake. Update the
+bar, finish it at 100%, or retract it with `tightbeam harklight-retract`.
 
 The Progress update retains ordinary uploaded attachments on the matched
 revision. Use the current revision's manifest when you need a file.
