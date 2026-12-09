@@ -21,10 +21,9 @@ defmodule Tightbeam.E2E.GuidanceTest do
 
     if agent_facing != [] and matching(changed, area["guidance"]) == [] do
       flunk(
-        "Agent-facing code changed but the guidance did not. Update the guidance " <>
-          "(the guidance paths in [area.guidance] in e2e/areas.toml) if this change needs it, " <>
-          "and at minimum bump the date on the last line of #{@date_file}. " <>
-          "Agent-facing files changed: #{Enum.join(agent_facing, ", ")}"
+        "Agent-facing code changed without guidance: update the guidance " <>
+          "([area.guidance] in e2e/areas.toml) if needed, and at minimum bump the date " <>
+          "in #{@date_file} (last line). Agent-facing files: #{Enum.join(agent_facing, ", ")}"
       )
     end
   end
