@@ -6,6 +6,7 @@
 # 1. Boots the package's gateway once, WITH network and WITHOUT credentials, in
 #    a scratch base, so it installs its pinned ACP adapters with npm; then
 #    stops it. No credential exists in that boot, so it makes no provider call.
+#    Its GET /version answer is kept as TEMPLATE_DIR/version.json.
 # 2. Writes TEMPLATE_DIR/base containing only:
 #      adapters/                     copied from that boot
 #      homes/HOST/claude/            dummy API key + onboarded metadata
@@ -68,6 +69,9 @@ for _ in $(seq 1 600); do
   sleep 1
 done
 adapters_done || { echo "template-base: adapter install did not finish in 600s" >&2; kill -TERM "$gw"; exit 70; }
+# What the package supports (GET /version "features"), for the scripted source
+# to choose its route.
+curl -fsS "http://127.0.0.1:$port/version" > "$out/version.json" || echo '{}' > "$out/version.json"
 "${gateway_env[@]}" "$pkg/bin/tightbeam-gateway" stop > /dev/null 2>&1 || kill -TERM "$gw"
 wait "$gw" || true
 
