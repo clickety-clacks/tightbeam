@@ -6727,6 +6727,7 @@ mod tests {
                 reply: true,
                 body: None,
                 choices: vec!["Yes".to_owned(), "No".to_owned()],
+                choice_groups: None,
                 files: vec!["/tmp/request.txt".to_owned()],
                 answer_ui: None,
                 vendor_session_id: None,
