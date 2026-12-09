@@ -102,3 +102,5 @@ Release tags are immutable and must not be reused or moved.
 Retain a broken published release. Put a do-not-install warning at the top of
 its notes naming the failure and safe replacement, and mark it prerelease so
 it cannot be latest. Delete it only for a leaked secret or legal problem.
+
+<!-- docs-rail test -->
