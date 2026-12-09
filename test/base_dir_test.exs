@@ -1,7 +1,6 @@
 defmodule Tightbeam.BaseDirTest do
   # Mutates process env, so it must not run beside tests that read it. Uses the
-  # project's global-state template rather than `async: false` directly — the
-  # convention is enforced by TestCaseTest, which caught this file.
+  # project's global-state template rather than `async: false` directly.
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.BaseDir

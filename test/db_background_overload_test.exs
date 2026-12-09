@@ -39,4 +39,33 @@ defmodule Tightbeam.DBBackgroundOverloadTest do
   test "notice drain skips its pass under overload", %{db: db} do
     assert Tightbeam.NoticeBatcher.recover(db) == []
   end
+
+  test "bubble boot sweep keeps its cursor and retries later under overload", %{db: db} do
+    state = %{db: db, boot_attempt: 0}
+
+    assert {:noreply, %{db: ^db, boot_attempt: 1}} =
+             Tightbeam.Productions.BubbleSweeper.handle_info(:boot_sweep, state)
+  end
+
+  test "sentinel stop notification skips overload", %{db: db} do
+    # An absent declaration takes the stop path during reconciliation.
+    state = %{db: db, host: "test-host", children: %{}, failures: %{}}
+
+    assert {:noreply, ^state} =
+             Tightbeam.SentinelSupervisor.handle_info({:restart, "missing"}, state)
+  end
+
+  test "retention skips overload and preserves its cursor", %{db: db} do
+    state = %{
+      db: db,
+      cursor: 42,
+      complete: false,
+      batch: 200,
+      pace_factor: 4,
+      min_yield_ms: 100,
+      last_pause_ms: nil
+    }
+
+    assert {:noreply, ^state} = Tightbeam.Retention.handle_info(:trim, state)
+  end
 end

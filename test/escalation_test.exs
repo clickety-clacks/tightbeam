@@ -3941,6 +3941,20 @@ defmodule Tightbeam.EscalationTest do
   end
 
   describe "operator requests name their project" do
+    test "the wire passes operator-ask links under the names rule facts read" do
+      assert Tightbeam.Wire.Router.atomize_params_for_test("operator-ask", %{
+               "question" => "q?",
+               "project" => "Tightbeam",
+               "assignment" => "asg_1",
+               "work_item" => "wi_1"
+             }) == %{
+               question: "q?",
+               project: "Tightbeam",
+               assignment_id: "asg_1",
+               work_item_id: "wi_1"
+             }
+    end
+
     test "an ask naming no assignment or work item is refused with no effects", ctx do
       before = operator_request_count(ctx.db)
 

@@ -490,6 +490,37 @@ defmodule Tightbeam.CursorRegistrationTest do
              )
   end
 
+  test "the CLI's admin instructions obtain the same pinned bundle this adapter verifies" do
+    # The admin block `tightbeam onboard cursor` prints downloads Cursor's
+    # published archive for one exact version and platform and checks two
+    # digests. Those values must be the ones this module verifies at every
+    # launch, or a host provisioned by the book would be refused.
+    elixir = File.read!("lib/tightbeam/harness/cursor.ex")
+    rust = File.read!("cli/src/cursor_execution_identity.rs")
+
+    [_, launcher_digest] = Regex.run(~r/@launcher_sha256 "([0-9a-f]{64})"/, elixir)
+    assert rust =~ ~s("#{launcher_digest}"), "@launcher_sha256 is not pinned in the CLI"
+
+    # index.js differs per platform; every platform pin this adapter can
+    # enforce must be the digest the CLI's admin block prints for it.
+    platforms = Cursor.bundle_sha256_by_platform()
+    assert map_size(platforms) == 4
+    assert Enum.uniq(Map.values(platforms)) |> length() == 4
+
+    for {{os, arch}, digest} <- platforms do
+      assert rust =~ ~s("#{digest}"),
+             "index.js digest for #{os}/#{arch} (#{digest}) is not pinned in the CLI"
+
+      assert rust =~ ~s("#{os}")
+      assert rust =~ ~s("#{arch}")
+    end
+
+    assert rust =~ ~s(const CURSOR_VERSION: &str = "#{Cursor.adapter_version()}")
+
+    assert rust =~
+             "https://downloads.cursor.com/lab/{CURSOR_VERSION}/{OS}/{ARCH}/agent-cli-package.tar.gz"
+  end
+
   defp restore_enablement(nil), do: Application.delete_env(:tightbeam, :enabled_dormant_harnesses)
 
   defp restore_enablement(value),
