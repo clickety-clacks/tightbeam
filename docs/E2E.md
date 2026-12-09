@@ -90,8 +90,32 @@ the map.
 - **converse, streams, cancel, queueing, concurrency, slash-commands,
   restart-recovery, wakes**: the client journeys J1–J8 of
   [SMOKE.md](SMOKE.md).
-- **harklight**: reserved for the Harklight compatibility suite; no tests
-  yet. A selected area without tests is listed as such, never as passed.
+- **harklight**: the Harklight compatibility harness in
+  [compat/harklight](../compat/harklight/README.md), run unchanged against
+  the package under test, the published Harklight Server release marked
+  latest (tarball checked against its `SHA256SUMS`) and the `harklight-agent`
+  bundled in the package as the Agent under test. It runs the compatibility
+  set and the scenarios `quiet-conversations`, `shared-feed` and
+  `agent-stderr` at the same time, and records one result row per operation, named
+  `<run>: <operation>`. Its session's model is a local fake on Tightbeam's
+  local-model provider, so it needs no harness leg or credential and runs
+  even when no leg can. The run's `harklight` block records the Server tag
+  and sha256, how the Server was brought up (Harklight's shared e2e stack
+  fixture from that release when it ships one), the bundled Agent's version
+  and sha256, and the Chat window: the Server's real window, so the long
+  scenarios take about half an hour.
+  - A run that writes no operations, or a test that times out or dies before
+    writing them, still leaves a row (`not_run` or `fail`) for that run.
+  - On Linux, a `harklight` row that is `not_run` (for example, a package
+    with no bundled Agent) makes a `full` run `incomplete`.
+  - `shared-feed` tests an Agent feature that needs a bundled Agent 0.2.19
+    or newer. For a package that bundles an older Agent, its run is recorded
+    as `not_applicable` with that reason; from 0.2.19 on it runs and counts.
+  - The Harklight releases are Linux x86_64. On another platform each
+    harklight run is recorded as `not_applicable`, which never affects the
+    status.
+
+A selected area without tests is listed as such, never as passed.
 
 `full` runs every area on every harness, plus the real legs. `major`
 runs the changed areas plus core. `flag:<name>` runs the areas listed in the
@@ -125,7 +149,9 @@ started from the extracted package with `bin/tightbeam-gateway` and stopped
 with the packaged `tightbeam-gateway stop` against the sandbox base. The
 gateway installs its ACP adapters with npm at boot, as it does for a user.
 A failed test's logs and a copy of its `state.db` are kept under
-`OUT/evidence/`; credential homes are never copied out. Whenever the harness
+`OUT/evidence/`; credential homes are never copied out. The `e2e.yml`
+artifact carries that directory as `evidence.tar.gz`, because some kept file
+names contain characters an artifact upload refuses. Whenever the harness
 ends, including when it is interrupted (a cancelled workflow, a timeout) or
 dies on its own, `scripts/e2e.sh` stops any sandbox gateway still running with
 its packaged stop, ends anything still running from the run's scratch
@@ -192,7 +218,8 @@ The run's status is one of:
   (in any selection);
 - `incomplete`: a `full` run in which nothing failed, but a leg did not run
   for another reason (for example, scripted legs that cannot run on this
-  host). Not a pass;
+  host), or a test or check recorded `not_run` (for example, the harklight
+  area on Linux). A `not_applicable` row does not count. Not a pass;
 - `nothing_run`: no test ran. Not a pass.
 
 Each leg that did not run is listed at the top of the summary with its reason.

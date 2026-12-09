@@ -39,6 +39,8 @@ defmodule Tightbeam.FeatureFlags do
      :schema, :boolean},
     {"TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", :people_message_relay_session,
      "TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", nil, :data, :raw},
+    {"TIGHTBEAM_DECISION_RELAY_PROCESSES", :decision_relay_processes,
+     "TIGHTBEAM_DECISION_RELAY_PROCESSES", nil, :data, :raw},
     {"harklight_multi_binding", :harklight_multi_binding, "TIGHTBEAM_HARKLIGHT_MULTI_BINDING",
      false, :data, :boolean},
     {"harklight_pending_open_enabled", :harklight_pending_open_enabled,

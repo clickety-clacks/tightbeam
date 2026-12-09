@@ -492,17 +492,41 @@ defmodule Tightbeam.Credentials do
           Enum.map_join(ClaudeCli.selection_args(adapter, ""), " ", &Support.shell_quote/1)
 
       command = Support.catalog_probe_argv(target.host_config.ssh, script)
-      runner = Map.get(config, :sh_out) || target.sh
+      # The answer is the probe's stdout. Satellite shells can chatter on stderr
+      # (startup warnings, ssh notices), which must not land inside the JSON.
+      runner = Map.get(config, :sh_out) || Map.get(config, :sh) || (&Support.system_cmd_out/1)
 
       with {:ok, {output, 0}} <- Support.bounded_run(runner, command, 10_000),
            {:ok, %{"command" => [executable]}} <- ClaudeCli.selection_result(output, host),
            true <- Path.type(executable) == :absolute do
         {:ok, executable}
       else
-        _ -> {:error, :native_claude_executable_unavailable}
+        failure ->
+          {:error,
+           {:native_claude_executable_unavailable, native_claude_explanation(failure, host)}}
       end
     end
   end
+
+  # Say what the selection probe found, so onboarding names the actual problem.
+  defp native_claude_explanation({:error, %{message: message}}, _host), do: message
+
+  defp native_claude_explanation({:ok, %{"command" => [_node, script]}}, host),
+    do:
+      "the Claude Code CLI on #{host} is the script #{script}; sign-in needs a native executable"
+
+  defp native_claude_explanation({:ok, {output, status}}, host) when is_integer(status) do
+    detail = output |> to_string() |> String.trim()
+
+    "could not check the Claude adapter on #{host} (exit #{status})" <>
+      if(detail == "", do: "", else: ": " <> detail)
+  end
+
+  defp native_claude_explanation({:error, {:timeout, ms}}, host),
+    do: "the Claude adapter check on #{host} did not answer within #{div(ms, 1000)} seconds"
+
+  defp native_claude_explanation(_failure, host),
+    do: "could not find a native Claude Code executable on #{host}"
 
   @doc false
   def finish_native_claude_onboard(config, lease_id, server),
@@ -1658,7 +1682,9 @@ defmodule Tightbeam.Credentials do
       try do
         credential_status(Map.put(state, :status_direct_remote_run, true), provider)
       rescue
-        _ -> unavailable(state.machine, provider, :probe_failed)
+        error ->
+          log_status_failure("credential status probe", :error, error)
+          unavailable(state.machine, provider, :probe_failed)
       catch
         {:status_transport, code} ->
           unavailable(state.machine, provider, {:transport, code})
@@ -1669,7 +1695,8 @@ defmodule Tightbeam.Credentials do
         :status_executable_unavailable ->
           unavailable(state.machine, provider, :command_unavailable)
 
-        _kind, _reason ->
+        kind, reason ->
+          log_status_failure("credential status probe", kind, reason)
           unavailable(state.machine, provider, :probe_failed)
       end
     end
@@ -1779,9 +1806,13 @@ defmodule Tightbeam.Credentials do
     try do
       state.capture_sessions.(provider)
     rescue
-      _ -> []
+      error ->
+        log_status_failure("credential session capture", :error, error)
+        []
     catch
-      _, _ -> []
+      kind, reason ->
+        log_status_failure("credential session capture", kind, reason)
+        []
     end
   end
 
@@ -1847,10 +1878,20 @@ defmodule Tightbeam.Credentials do
     try do
       state.publish_sessions.(captured, transition)
     rescue
-      _ -> :ok
+      error ->
+        log_status_failure("credential session publication", :error, error)
+        :ok
     catch
-      _, _ -> :ok
+      kind, reason ->
+        log_status_failure("credential session publication", kind, reason)
+        :ok
     end
+  end
+
+  # Fixed operation name and a safe class only; never provider output, paths or
+  # credential bytes.
+  defp log_status_failure(operation, kind, reason) do
+    Logger.warning("#{operation} failed (#{ErrorDiagnostic.log_summary(kind, reason)})")
   end
 
   # Leases expire at the READ seams only — no timer, no sweep, matching this
@@ -1920,12 +1961,22 @@ defmodule Tightbeam.Credentials do
         try do
           %{expire_lease(bounded, provider) | sh: sh}
         rescue
-          _ -> {:unavailable, :lease_cleanup_failed}
+          error ->
+            log_status_failure("credential status lease cleanup", :error, error)
+            {:unavailable, :lease_cleanup_failed}
         catch
-          {:status_transport, code} -> {:unavailable, {:transport, code}}
-          :status_timeout -> {:unavailable, :timeout}
-          :status_executable_unavailable -> {:unavailable, :command_unavailable}
-          _kind, _reason -> {:unavailable, :lease_cleanup_failed}
+          {:status_transport, code} ->
+            {:unavailable, {:transport, code}}
+
+          :status_timeout ->
+            {:unavailable, :timeout}
+
+          :status_executable_unavailable ->
+            {:unavailable, :command_unavailable}
+
+          kind, reason ->
+            log_status_failure("credential status lease cleanup", kind, reason)
+            {:unavailable, :lease_cleanup_failed}
         end
       end
     else
@@ -3147,9 +3198,15 @@ defmodule Tightbeam.Credentials do
 
   defp decode_metadata(bytes, path) do
     case JSON.decode(bytes) do
-      {:ok, metadata} when is_map(metadata) -> {:ok, metadata}
-      {:ok, _other} -> unreadable_store(path, :invalid_json, :valid_json_object)
-      {:error, _reason} -> unreadable_store(path, :invalid_json, :valid_json_object)
+      {:ok, metadata} when is_map(metadata) ->
+        {:ok, metadata}
+
+      {:ok, _other} ->
+        unreadable_store(path, :invalid_json, :valid_json_object)
+
+      {:error, reason} ->
+        Logger.warning("credential metadata is not valid JSON (#{json_error_text(reason)})")
+        unreadable_store(path, :invalid_json, :valid_json_object)
     end
   end
 

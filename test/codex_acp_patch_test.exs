@@ -403,7 +403,7 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
       Path.join([base, "adapters", "node_modules", "@agentclientprotocol", "claude-agent-acp"])
 
     binary = Path.join([base, "adapters", "node_modules", ".bin", "claude-agent-acp"])
-    bundle = Path.join([package, "dist", "acp-agent.js"])
+    bundle = Path.join([package, "dist", "v1", "acp-agent.js"])
     source = ClaudeFoldedPrompt.fixture()
     File.mkdir_p!(Path.dirname(binary))
     File.mkdir_p!(Path.dirname(bundle))

@@ -1435,7 +1435,12 @@ defmodule Tightbeam.SessionLane do
   def error_text(%{"message" => message} = reason) when is_binary(message) do
     JSON.encode!(reason)
   rescue
-    _ -> inspect(reason)
+    error ->
+      Logger.warning(
+        "turn failure reason could not be encoded (#{Tightbeam.ErrorDiagnostic.log_summary(:error, error)})"
+      )
+
+      inspect(reason)
   end
 
   def error_text(reason), do: inspect(reason)

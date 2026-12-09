@@ -1108,7 +1108,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     File.write!(path, """
     #!/bin/sh
     case "$1" in
-      --version) printf '2.1.322 (Claude Code)\\n' ;;
+      --version) printf '2.1.337 (Claude Code)\\n' ;;
       --help) printf '%s\\n' '-p --tools --model --safe-mode --strict-mcp-config --no-session-persistence --output-format' ;;
       -p)
         test "$4" = "--model" || exit 2

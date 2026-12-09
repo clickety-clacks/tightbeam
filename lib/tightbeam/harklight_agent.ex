@@ -37,9 +37,42 @@ defmodule Tightbeam.HarklightAgent do
   end
 
   # Direct calls keep System.cmd's inherited environment and working directory;
-  # a named account's settings are applied over that environment.
-  def run(executable, args, env \\ []),
-    do: System.cmd(executable, args, stderr_to_stdout: true, env: env)
+  # a named account's settings are applied over that environment. Callers decode
+  # the Agent's stdout. Its stderr, such as a note that an upgrade could not
+  # refresh the Harklight skill, is kept apart and follows stdout only when the
+  # command failed or stdout does not decode, so diagnostics still carry it.
+  def run(executable, args, env \\ []) do
+    stderr =
+      Path.join(
+        System.tmp_dir!(),
+        "tightbeam-harklight-#{Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)}.stderr"
+      )
+
+    try do
+      {stdout, status} =
+        System.cmd("/bin/sh", ["-c", ~s(exec "$@" 2>"$0"), stderr, executable | args], env: env)
+
+      case File.read(stderr) do
+        {:ok, errors} when errors != "" ->
+          if status == 0 and decodes?(stdout),
+            do: {stdout, status},
+            else: {stdout <> errors, status}
+
+        _ ->
+          {stdout, status}
+      end
+    after
+      File.rm(stderr)
+    end
+  end
+
+  defp decodes?(output) do
+    match?({:ok, _}, JSON.decode(output)) or
+      case String.split(output, "\n", trim: true) |> Enum.reject(&(String.trim(&1) == "")) do
+        [] -> false
+        lines -> Enum.all?(lines, &match?({:ok, _}, JSON.decode(&1)))
+      end
+  end
 
   # Listener calls go through the manager's custody and lifetime-lock path.
   @feed_admission_timeout 30_000

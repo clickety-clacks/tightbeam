@@ -521,6 +521,9 @@ pub enum Command {
         decision: Option<String>,
         response: Option<String>,
         rationale: Option<String>,
+        harklight_message: Option<String>,
+        harklight_revision: Option<String>,
+        harklight_answered_at: Option<String>,
     },
     OperatorWithdraw {
         identity: Identity,
@@ -1505,6 +1508,11 @@ COMMANDS:
       Record the operator's resolution. A session that presented the request runs it
       only on the operator's explicit delegation, quoted in --rationale.
       A non-owner caller receives a warning naming the request owner; the ruling proceeds.
+  operator-rule <dr_id> --decision <exact label> --as-process <allowlisted relay>
+                --harklight-message <id> --harklight-revision <rev>
+                --harklight-answered-at <UTC time>
+      Record a coordinator-hold choice an allowlisted relay program passed on from
+      a Harklight answer. Tightbeam writes the rationale naming the program.
   operator-withdraw <dr_id> --reason <text>
       Withdraw an operator decision request as its owner or original asker.
   decision-requests-catchup --as-user <id> [--limit <1..100>] [--cursor '<nextCursor JSON>']
@@ -2246,7 +2254,7 @@ fn named(flags: &FlagValues, name: &str) -> Option<Option<String>> {
 }
 
 fn identity(flags: &FlagValues) -> Result<Identity, String> {
-    identity_from(flags, std::env::var("TIGHTBEAM_AS_PROCESS").ok())
+    identity_from(flags, crate::dispatch::env_setting("TIGHTBEAM_AS_PROCESS"))
 }
 
 /// A call with no identity flag is attributed to the process named by
@@ -4377,6 +4385,9 @@ fn parse_flags(
                 decision,
                 response,
                 rationale: nonempty(flags, "rationale"),
+                harklight_message: nonempty(flags, "harklight-message"),
+                harklight_revision: nonempty(flags, "harklight-revision"),
+                harklight_answered_at: nonempty(flags, "harklight-answered-at"),
             })
         }
         "operator-withdraw" => {
@@ -10932,6 +10943,9 @@ mod tests {
                 decision: None,
                 response: Some("ship after 013".to_owned()),
                 rationale: Some("dependency first".to_owned()),
+                harklight_message: None,
+                harklight_revision: None,
+                harklight_answered_at: None,
             })
         );
 

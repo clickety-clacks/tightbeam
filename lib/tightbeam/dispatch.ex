@@ -847,7 +847,10 @@ defmodule Tightbeam.Dispatch do
           end
         )
     catch
-      _kind, _reason -> :ok
+      kind, reason ->
+        Logger.warning("denial record failed (#{ErrorDiagnostic.log_summary(kind, reason)})")
+
+        :ok
     end
   end
 

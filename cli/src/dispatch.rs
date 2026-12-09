@@ -1376,6 +1376,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             decision,
             response,
             rationale,
+            harklight_message,
+            harklight_revision,
+            harklight_answered_at,
         } => {
             let mut params = vec![string_field("request", request_id)];
             if let Some(value) = decision {
@@ -1386,6 +1389,15 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = rationale {
                 params.push(string_field("rationale", value));
+            }
+            if let Some(value) = harklight_message {
+                params.push(string_field("harklightMessage", value));
+            }
+            if let Some(value) = harklight_revision {
+                params.push(string_field("harklightRevision", value));
+            }
+            if let Some(value) = harklight_answered_at {
+                params.push(string_field("harklightAnsweredAt", value));
             }
             Ok(request(identity, "operator-rule", vec![], params))
         }
@@ -2597,7 +2609,20 @@ pub fn discover() -> Result<Endpoint, String> {
     #[allow(deprecated)]
     let home = std::env::home_dir().unwrap_or_default();
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    discover_with(|name| std::env::var(name).ok(), &cwd, &home)
+    discover_with(env_setting, &cwd, &home)
+}
+
+/// An unset setting is quiet. A set but non-Unicode one is ignored as before,
+/// with a warning naming the variable (never its value).
+pub(crate) fn env_setting(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("tightbeam: {name} is not valid Unicode; ignoring it");
+            None
+        }
+    }
 }
 
 pub fn discover_from(base_dir: &Path) -> Result<Endpoint, String> {
@@ -2833,10 +2858,14 @@ pub(crate) fn send_to_for_session(
 }
 
 fn parse_session_response(status: u16, encoded: &str) -> Result<Option<Value>, SessionSendError> {
-    let json: Value = serde_json::from_str(encoded).map_err(|_| SessionSendError::Response {
-        code: "server_error".to_owned(),
-        message: "gateway returned an invalid response".to_owned(),
-    })?;
+    let json: Value =
+        serde_json::from_str(encoded).map_err(|error| SessionSendError::Response {
+            code: "server_error".to_owned(),
+            message: format!(
+                "gateway returned an invalid response ({})",
+                json_error_position(&error)
+            ),
+        })?;
 
     if !(200..300).contains(&status) {
         return Err(session_gateway_error(json.get("error").unwrap_or(&json)));
@@ -2862,6 +2891,16 @@ fn parse_session_response(status: u16, encoded: &str) -> Result<Option<Value>, S
     }
 
     Ok(json.get("result").cloned())
+}
+
+/// The decoder class and position only; never the response bytes.
+fn json_error_position(error: &serde_json::Error) -> String {
+    format!(
+        "{:?} at line {}, column {}",
+        error.classify(),
+        error.line(),
+        error.column()
+    )
 }
 
 fn session_gateway_error(error: &Value) -> SessionSendError {
@@ -3003,19 +3042,36 @@ fn send_diagnostic_with_timeout(
     let (status, response) = match call {
         Ok(response) => (response.status(), response),
         Err(ureq::Error::Status(status, response)) => (status, response),
-        Err(ureq::Error::Transport(_)) => return Err("diagnostic_transport_unavailable".to_owned()),
+        Err(ureq::Error::Transport(error)) => {
+            eprintln!(
+                "tightbeam: diagnostic request transport failed ({:?})",
+                error.kind()
+            );
+            return Err("diagnostic_transport_unavailable".to_owned());
+        }
     };
     let mut encoded = String::new();
     response
         .into_reader()
         .take(4097)
         .read_to_string(&mut encoded)
-        .map_err(|_| "diagnostic_response_unavailable".to_owned())?;
+        .map_err(|error| {
+            eprintln!(
+                "tightbeam: diagnostic response read failed ({:?})",
+                error.kind()
+            );
+            "diagnostic_response_unavailable".to_owned()
+        })?;
     if encoded.len() > 4096 {
         return Err("diagnostic_response_limit".to_owned());
     }
-    let json: Value =
-        serde_json::from_str(&encoded).map_err(|_| "diagnostic_response_invalid".to_owned())?;
+    let json: Value = serde_json::from_str(&encoded).map_err(|error| {
+        eprintln!(
+            "tightbeam: diagnostic response is not valid JSON ({})",
+            json_error_position(&error)
+        );
+        "diagnostic_response_invalid".to_owned()
+    })?;
     if !(200..300).contains(&status) {
         return Err(match json["error"]["code"].as_str().unwrap_or("") {
             "unauthorized"
@@ -4449,7 +4505,7 @@ pub fn run(command: Command) -> Result<(), String> {
         move || {
             if session_identity {
                 let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-                if let Some(endpoint) = explicit_endpoint_with(|name| std::env::var(name).ok())? {
+                if let Some(endpoint) = explicit_endpoint_with(env_setting)? {
                     Ok(endpoint)
                 } else {
                     discover_session_from(&cwd)?.ok_or_else(|| identity_required(&cwd))

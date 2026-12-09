@@ -86,6 +86,7 @@ defmodule Tightbeam.E2E.Runner do
 
     test_files = Path.wildcard(Path.join(e2e_root, "*_test.exs"))
     tested_areas = tested_areas(test_files)
+    leg_free_areas = leg_free_areas(test_files)
 
     package =
       try do
@@ -205,6 +206,7 @@ defmodule Tightbeam.E2E.Runner do
       host: host(),
       checkout_commit: git(repo_root, ["rev-parse", "HEAD"]),
       github_run: github_run(),
+      leg_free_areas: leg_free_areas,
       warnings: []
     }
 
@@ -212,7 +214,13 @@ defmodule Tightbeam.E2E.Runner do
     Sandbox.init_registry()
     Recorder.init_table()
 
-    if Enum.any?(legs, &(&1.status == :run)) and selection.areas != [] do
+    # Leg-free areas (`legs: :none`) bring their own model and run whether or
+    # not any harness leg can.
+    runnable? =
+      Enum.any?(legs, &(&1.status == :run)) or
+        Enum.any?(selection.areas, &(&1 in leg_free_areas))
+
+    if runnable? and selection.areas != [] do
       jobs = opts[:jobs] || max(1, div(System.schedulers_online(), 4))
 
       ExUnit.start(
@@ -232,6 +240,7 @@ defmodule Tightbeam.E2E.Runner do
       config
       |> Map.put(:drift, ModelSource.drift(config.scripted))
       |> Map.put(:egress, ModelSource.egress(config.scripted))
+      |> Map.put(:harklight, Tightbeam.E2E.Harklight.describe())
 
     result = Results.write!(config, Recorder.results(), started_at)
     IO.puts("\n" <> File.read!(Path.join(out_dir, "summary.md")))
@@ -278,6 +287,19 @@ defmodule Tightbeam.E2E.Runner do
     files
     |> Enum.flat_map(fn file ->
       Regex.scan(~r/use Tightbeam\.E2E\.Case, area: "([^"]+)"/, File.read!(file),
+        capture: :all_but_first
+      )
+    end)
+    |> List.flatten()
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  # Areas whose tests take no harness leg: `use Tightbeam.E2E.Case, area: "x", legs: :none`.
+  defp leg_free_areas(files) do
+    files
+    |> Enum.flat_map(fn file ->
+      Regex.scan(~r/use Tightbeam\.E2E\.Case, area: "([^"]+)", legs: :none/, File.read!(file),
         capture: :all_but_first
       )
     end)
