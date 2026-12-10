@@ -145,15 +145,17 @@ defmodule Tightbeam.E2E.Sandbox do
   Restarts the sandbox gateway with the packaged lifecycle: `stop`, wait for
   the process to exit, then start the same package on the same base and port.
   `while_stopped` runs after the stop and before the start, for a test that
-  changes the stopped store. Returns `{:ok, sandbox}` with the new gateway, or
-  `{:error, reason}`.
+  changes the stopped store. `env` adds gateway environment variables from
+  this start on, for a test that changes the installation's configuration.
+  Returns `{:ok, sandbox}` with the new gateway, or `{:error, reason}`.
   """
-  def restart(sandbox, while_stopped \\ fn -> :ok end) do
+  def restart(sandbox, while_stopped \\ fn -> :ok end, env \\ []) do
     old = sandbox.gateway
+    boot_opts = Keyword.update!(old.boot_opts, :env, &(&1 ++ env))
 
     with :ok <- packaged_stop(sandbox),
          :ok <- while_stopped.() do
-      case LegGateway.boot(sandbox.base, sandbox.port, old.boot_opts) do
+      case LegGateway.boot(sandbox.base, sandbox.port, boot_opts) do
         {:ok, gateway} ->
           sandbox = put_gateway(sandbox, gateway)
 

@@ -114,6 +114,18 @@ the map.
   - The Harklight releases are Linux x86_64. On another platform each
     harklight run is recorded as `not_applicable`, which never affects the
     status.
+- **workspace-cleanup**: retired-session storage through the packaged CLI.
+  A retired workspace holding unpushed work, a linked worktree made before the
+  workspace moved and one whose repository is gone moves whole into its
+  archive and stays held, reporting each repository's real state; its
+  recorded artifact moves with it and stays readable; acknowledging the work
+  lets cleanup finish in the archive. Held moves cut short, one unrecorded
+  and one stopped while removing its source, stay held. The session's real harness history
+  moves into its archive, while a thread a live session points at stays in
+  place. Rows an older release left stuck or finished before history moved
+  are brought forward on upgrade. An archive record from before the archive
+  directory was configured is settled once, and `workspace-cleanup status`
+  and `doctor` answer promptly over thousands of cleanup rows.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to
