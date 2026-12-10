@@ -847,6 +847,15 @@ mod tests {
                     .collect();
             }
 
+            // This command has two handler-specific forms which version 1's
+            // flat required/exactlyOne fields cannot express.
+            if verb == "harness-health-transitions" {
+                choices = vec![
+                    vec![&command.params["snapshot"]],
+                    vec![&command.params["after"], &command.params["limit"]],
+                ];
+            }
+
             for chosen in &choices {
                 let argv = described_argv(command, chosen);
                 let body =
@@ -890,6 +899,22 @@ mod tests {
                     emitted(mistyped).is_err(),
                     "{argv:?} accepted an unknown flag"
                 );
+            }
+
+            if verb == "harness-health-transitions" {
+                for wires in [
+                    vec![],
+                    vec!["after"],
+                    vec!["limit"],
+                    vec!["after", "snapshot"],
+                    vec!["limit", "snapshot"],
+                    vec!["after", "limit", "snapshot"],
+                ] {
+                    let chosen: Vec<&ParamSpec> =
+                        wires.iter().map(|wire| &command.params[*wire]).collect();
+                    let argv = described_argv(command, &chosen);
+                    assert!(emitted(argv.clone()).is_err(), "{argv:?} accepted");
+                }
             }
 
             // Every subset of a group other than a single member is refused, with
