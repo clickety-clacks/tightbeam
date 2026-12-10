@@ -48,10 +48,8 @@ The compatibility cells never run these.
   listens again and its answer is delivered; and Chat sent inside the Server's window while the
   gateway is down for the whole fifteen minutes arrives after the start, before that conversation
   is finished. Listener processes are counted with `ps`.
-- `shared-feed` (about seven minutes, needs Agent 0.2.19 and Server 0.2.49 or newer): the gateway runs with
-  `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true` and `TIGHTBEAM_HARKLIGHT_FOCUS_OPTIN=false` (the focus follower
-  reads the connection without a declaration; with it on, the check of another system's Chat fails and an
-  answer that waited while the gateway was down can be missing from the stream's pending read). Three sessions open eighteen conversations; there is one
+- `shared-feed` (about seven minutes, needs Agent 0.2.22 and Server 0.2.49 or newer): the gateway runs with
+  `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`, its focus follower on as by default. Three sessions open eighteen conversations; there is one
   listener process for them throughout and the gateway's open file handles do not grow with them.
   The stream declares the sender its conversations were started under: Chat on one of them is marked
   delivered, Chat on a conversation another system started on the same connection is not, until that
