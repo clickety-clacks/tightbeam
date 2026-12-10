@@ -4332,6 +4332,109 @@ defmodule Tightbeam.CliIntegrationTest do
     end
   end
 
+  @tag :health_transition_cli
+  test "real CLI replays normalized health facts and preserves the exact observation", ctx do
+    args = ["harness-health-transitions"]
+
+    env = [
+      {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
+      {"TIGHTBEAM_TOKEN", "tbc_cli_integration"},
+      {"TIGHTBEAM_BASE_DIR", ctx.base_dir}
+    ]
+
+    input = %{
+      harness: "claude",
+      host: "testhost",
+      failure_class: "adapter_unavailable",
+      evidence_kind: "terminal-failure",
+      observed_at: 1_000,
+      correlation_id: "fixture-first",
+      session_key: ctx.session.session_key,
+      cause: "fixture failure",
+      principal: "process:tightbeam"
+    }
+
+    assert {:pending, _} = Tightbeam.HarnessHealth.observe(ctx.db, input)
+
+    {output, 0} =
+      System.cmd(ctx.binary, args ++ ["--as-user", ctx.session.owner_user_id, "--snapshot"],
+        cd: ctx.outside,
+        env: env
+      )
+
+    assert %{"nextCursor" => 0, "openIncidents" => []} = JSON.decode!(output)
+
+    assert {:opened, opened} =
+             Tightbeam.HarnessHealth.observe(ctx.db, %{
+               input
+               | session_key: ctx.worker.session_key,
+                 observed_at: 1_010,
+                 correlation_id: "fixture-second"
+             })
+
+    {output, 0} =
+      System.cmd(ctx.binary, args ++ ["--as-user", ctx.session.owner_user_id, "--snapshot"],
+        cd: ctx.outside,
+        env: env
+      )
+
+    assert %{
+             "nextCursor" => cursor,
+             "openIncidents" => [
+               %{"id" => incident_id, "observationId" => observation_id, "observedAt" => 1_010}
+             ]
+           } = JSON.decode!(output)
+
+    assert incident_id == opened.id and observation_id == opened.observationId
+
+    assert {:resolved, _} =
+             Tightbeam.HarnessHealth.resolve(ctx.db, %{
+               input
+               | observed_at: 1_020,
+                 correlation_id: "fixture-recovery"
+             })
+
+    {output, 0} =
+      System.cmd(
+        ctx.binary,
+        args ++
+          ["--as-user", ctx.session.owner_user_id, "--after", to_string(cursor), "--limit", "2"],
+        cd: ctx.outside,
+        env: env
+      )
+
+    assert %{
+             "hasMore" => false,
+             "transitions" => [%{"transition" => "recovery", "observedAt" => 1_020}]
+           } =
+             JSON.decode!(output)
+
+    assert {:ok, []} =
+             DB.query(ctx.db, "INSERT INTO users (userId,isAdmin,createdAt) VALUES('reader',0,1)")
+
+    {output, status} =
+      System.cmd(ctx.binary, args ++ ["--as-user", "reader", "--snapshot"],
+        cd: ctx.outside,
+        env: env,
+        stderr_to_stdout: true
+      )
+
+    assert status != 0 and output =~ "forbidden"
+
+    # The isolated, separately sealed publisher fixture can read this same live test endpoint.
+    if rig = System.get_env("WATCHDOG_SYNTHETIC_RIG") do
+      {output, status} =
+        System.cmd("python3", [rig, ctx.binary],
+          cd: ctx.outside,
+          env: env,
+          stderr_to_stdout: true
+        )
+
+      assert status == 0, output
+      IO.puts(output)
+    end
+  end
+
   test "real CLI dispatches Harklight retry for authenticated identities", ctx do
     assert {:ok, _} =
              DB.query(

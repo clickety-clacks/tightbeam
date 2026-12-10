@@ -79,6 +79,7 @@ impl CommandContext {
             HarnessHealthEvidenceOther { .. } => {
                 ("cli.harness_health_evidence_other", DispatchPath)
             }
+            HarnessHealthTransitions { .. } => ("cli.harness_health_transitions", DispatchPath),
             HarnessHealthRetry { .. } => ("cli.harness_health_retry", DispatchPath),
             ArtifactRecord { .. } => ("cli.artifact_record", DispatchPath),
             PeopleMessage { .. } => ("cli.people_message", DispatchPath),
@@ -382,6 +383,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | Doctor { .. }
         | SessionDiagnose { .. }
         | HarnessHealthEvidenceOther { .. }
+        | HarnessHealthTransitions { .. }
         | ArtifactContentFetch { .. }
         | ArtifactContentCapacity { .. }
         | Artifacts { .. }

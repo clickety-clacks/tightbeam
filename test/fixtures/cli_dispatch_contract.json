@@ -54,6 +54,7 @@
   "harness-health-resolve-other": ["harness-health-resolve-other", "--harness", "codex", "--host", "fixture", "--incident", "fixture", "--observed-state", "fixture", "--exact-probe", "fixture", "--output-digest", "abc", "--recovery-condition-digest", "def", "--cause", "fixture", "--key", "fixture"],
   "harness-health-retry": ["harness-health-retry", "fixture"],
   "harness-health-review-other": ["harness-health-review-other", "fixture", "--outcome", "confirmed_other", "--cause", "fixture", "--key", "fixture"],
+  "harness-health-transitions": ["harness-health-transitions", "--snapshot"],
   "harness-process-settle": ["harness-process", "settle", "fixture", "--adapter-key", "fixture"],
   "harness-processes": ["harness-process", "list"],
   "holder-prod-report": ["holder-prod-report"],

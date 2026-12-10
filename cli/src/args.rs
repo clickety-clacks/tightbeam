@@ -207,6 +207,10 @@ pub enum Command {
         identity: Identity,
         incident_id: String,
     },
+    HarnessHealthTransitions {
+        identity: Identity,
+        page: Option<(u64, u64)>,
+    },
     HarnessHealthRetry {
         identity: Identity,
         incident_id: String,
@@ -1150,6 +1154,8 @@ COMMANDS:
       Close a recurrence promotion after the Gateway verifies canonical provenance.
   harness-health-evidence-other <incidentId>
       Read exact retained evidence as the authorized source, custodian, owner, or admin.
+  harness-health-transitions (--snapshot | --after <cursor> --limit <count>)
+      Read normalized adapter transitions, or the open incidents and their replay watermark. Admin only.
   harness-health-retry <incidentId>
       Run the existing recovery probe now for an open usage-limit incident.
 
@@ -1954,6 +1960,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "keep-open-descendants",
     "manifest",
     "redaction-confirmed",
+    "snapshot",
     "reply",
     "resolve",
     "rm",
@@ -3404,6 +3411,38 @@ fn parse_flags(
             Ok(Command::HarnessHealthEvidenceOther {
                 identity: identity(flags)?,
                 incident_id: parsed.positional[1].clone(),
+            })
+        }
+        "harness-health-transitions" => {
+            let allowed = ["as", "as-user", "as-process", "after", "limit", "snapshot"];
+            if parsed.positional.len() != 1
+                || flags.keys().any(|flag| !allowed.contains(&flag.as_str()))
+            {
+                return Err(
+                    "usage: tightbeam harness-health-transitions (--snapshot | --after <cursor> --limit <count>)"
+                        .to_owned(),
+                );
+            }
+            if flags.contains_key("snapshot") {
+                if flags.contains_key("after") || flags.contains_key("limit") {
+                    return Err("--snapshot conflicts with --after and --limit".to_owned());
+                }
+                return Ok(Command::HarnessHealthTransitions {
+                    identity: identity(flags)?,
+                    page: None,
+                });
+            }
+            let after = nonempty(flags, "after")
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|after| *after <= i64::MAX as u64)
+                .ok_or_else(|| "--after must be a nonnegative cursor".to_owned())?;
+            let limit = nonempty(flags, "limit")
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| (1..=100).contains(value))
+                .ok_or_else(|| "--limit must be between 1 and 100".to_owned())?;
+            Ok(Command::HarnessHealthTransitions {
+                identity: identity(flags)?,
+                page: Some((after, limit)),
             })
         }
         "harness-health-retry" => {
@@ -7203,6 +7242,34 @@ mod tests {
             assert!(help.contains("--cause <text> --key <idempotencyKey>"));
             assert!(help.contains("nonblank reason"));
         }
+    }
+
+    #[test]
+    fn health_transition_replay_request_preserves_the_cursor_and_snapshot_flag() {
+        for (options, expected) in [
+            (
+                vec!["--after", "42", "--limit", "3"],
+                serde_json::json!({"after": 42, "limit": 3}),
+            ),
+            (vec!["--snapshot"], serde_json::json!({"snapshot": true})),
+        ] {
+            let mut argv = vec!["harness-health-transitions", "--as-user", "operator"];
+            argv.extend(options);
+            let command = parse(strings(&argv)).unwrap();
+            let request = crate::dispatch::build_request(&command).unwrap();
+            let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
+            assert_eq!(body["verb"], "harness-health-transitions");
+            assert_eq!(body["params"], expected);
+        }
+        assert!(
+            parse(strings(&[
+                "harness-health-transitions",
+                "--snapshot",
+                "--after",
+                "42",
+            ]))
+            .is_err()
+        );
     }
 
     #[test]
