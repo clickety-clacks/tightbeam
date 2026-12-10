@@ -15,7 +15,7 @@ defmodule Tightbeam.HarnessPiTest do
 
     assert {:ok, "adapters present"} = Pi.ensure_adapter(target)
     assert {:ok, "adapters present"} = Pi.ensure_adapter(target)
-    assert JSON.decode!(File.read!(package_json))["version"] == "0.0.35"
+    assert JSON.decode!(File.read!(package_json))["version"] == "0.0.36"
     assert File.read!(bundle) == stock_bytes
     assert :crypto.hash(:sha256, File.read!(bundle)) == stock_hash
   end
@@ -28,14 +28,14 @@ defmodule Tightbeam.HarnessPiTest do
     target =
       Map.put(target, :sh, fn command ->
         send(owner, {:pi_install_command, command})
-        File.write!(package_json, JSON.encode!(%{"version" => "0.0.35"}))
+        File.write!(package_json, JSON.encode!(%{"version" => "0.0.36"}))
         {"", 0}
       end)
 
     assert {:ok, "deployed adapters"} = Pi.ensure_adapter(target)
     assert_receive {:pi_install_command, ["/bin/sh", "-c", script]}
-    assert script =~ "pi-acp@0.0.35"
-    assert JSON.decode!(File.read!(package_json))["version"] == "0.0.35"
+    assert script =~ "pi-acp@0.0.36"
+    assert JSON.decode!(File.read!(package_json))["version"] == "0.0.36"
   end
 
   test "remote stock adapter readiness checks the package pin without rewriting its bundle" do
@@ -53,7 +53,7 @@ defmodule Tightbeam.HarnessPiTest do
         joined = Enum.join(command, " ")
 
         if String.contains?(joined, "cat "),
-          do: {~s({"version":"0.0.35"}), 0},
+          do: {~s({"version":"0.0.36"}), 0},
           else: {"", 0}
       end
     }
@@ -384,7 +384,7 @@ defmodule Tightbeam.HarnessPiTest do
     refute source =~ "event?.cwd"
   end
 
-  describe "typed Pi turn failures in the pi-acp 0.0.35 patch" do
+  describe "typed Pi turn failures in the pi-acp 0.0.36 patch" do
     test "the release bundle takes the full patch set once and stays valid JavaScript" do
       source = release_bundle()
       patched = Pi.patch_adapter_source(source)
@@ -394,11 +394,10 @@ defmodule Tightbeam.HarnessPiTest do
       for marker <- [
             "function tightbeamPiSafeError(raw) {",
             "function tightbeamPiTurnError(errorKind, piAttempts, raw) {",
-            "    this.piRunError = null;\n    this.piRetryFailure = null;",
             ~s|tightbeamPiTurnError("pi_turn_failed", 0, err?.message ?? err)|,
-            ~s|: `Retry exhausted${attempts}: ${tightbeamPiSafeError(ev.finalError)}`;|,
-            ~s|messages.findLast((message) => message?.role === "assistant")|,
-            ~s|tightbeamPiTurnError("pi_retry_exhausted", retryFailure.piAttempts|
+            ~s|tightbeamPiTurnError("pi_turn_failed", 1, stringProp(message, "errorMessage"))|,
+            ~s|tightbeamPiTurnError("pi_retry_exhausted", piAttempts, ev.finalError)|,
+            ~s|: `Retry exhausted${attempts}: ${tightbeamPiSafeError(ev.finalError)}`|
           ] do
         assert patched =~ marker
       end
@@ -412,7 +411,7 @@ defmodule Tightbeam.HarnessPiTest do
     test "enabled readiness patches only the expected npm version" do
       Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
       root = tmp_dir!("pi-acp-pin")
-      {target, bundle, package_json} = adapter_fixture(root, "0.0.36")
+      {target, bundle, package_json} = adapter_fixture(root, "0.0.35")
       source = release_bundle()
       File.write!(bundle, source)
 
@@ -426,7 +425,7 @@ defmodule Tightbeam.HarnessPiTest do
 
       assert File.read!(bundle) == source
 
-      File.write!(package_json, JSON.encode!(%{"version" => "0.0.35"}))
+      File.write!(package_json, JSON.encode!(%{"version" => "0.0.36"}))
       opts = [credential_kind: :api_key]
       assert {:ok, ^opts} = Pi.preflight_launch(target, root, opts)
       assert File.read!(bundle) == Pi.patch_adapter_source(source)
@@ -528,7 +527,7 @@ defmodule Tightbeam.HarnessPiTest do
 
         # A3: cancellation during a retry wait stays cancelled, with no error.
         assert results["cancelled"]["stopReason"] == "cancelled"
-        assert results["cancelled"]["requests"] == ["prompt", "abort"]
+        assert results["cancelled"]["requests"] == ["prompt", "clear_queue", "abort"]
         assert List.last(results["cancelled"]["text"]) == "Retry cancelled."
         assert results["cancelledRejection"] == %{"stopReason" => "cancelled"}
       end
@@ -614,7 +613,7 @@ defmodule Tightbeam.HarnessPiTest do
       root = tmp_dir!("pi-acp-redaction")
       runner = Path.join(root, "runner.mjs")
       bundle = Path.join(root, "bundle.js")
-      fixture = Path.expand("fixtures/pi_acp/0.0.35-turn-failure-contract.mjs", __DIR__)
+      fixture = Path.expand("fixtures/pi_acp/0.0.36-turn-failure-contract.mjs", __DIR__)
       File.write!(bundle, Pi.patch_adapter_source(release_bundle()))
 
       File.write!(
@@ -640,33 +639,39 @@ defmodule Tightbeam.HarnessPiTest do
       assert JSON.decode!(output) == Enum.map(texts, &ErrorDiagnostic.redact_text/1)
     end
 
-    test "the unpatched release misreports retry exhaustion and the disabled patch matches stock" do
-      # Negative control: the same scripts against pristine 0.0.35 reproduce the
-      # defect. PiAcpAgent.prompt maps a session result of "error" to end_turn.
+    test "the unpatched release rejects failed turns untyped and unredacted, and the disabled patch matches stock" do
+      # Negative control: pristine 0.0.36 rejects a failed turn, but as a plain
+      # internal error with no data, carrying the raw provider text.
       source = release_bundle()
       results = turn_contract(source, "1.4.0", "0")
       assert turn_contract(Pi.patch_adapter_source(source), "1.4.0", "0") == results
 
-      assert results["exhausted"]["stopReason"] == "end_turn"
-      assert List.last(results["exhausted"]["text"]) == "Retry finished, resuming."
-      assert results["assistantError"]["stopReason"] == "end_turn"
-      assert results["rpcRejected"]["stopReason"] == "error"
-      assert results["isolated"]["failed"]["stopReason"] == "end_turn"
+      assert results["exhausted"]["error"] == %{
+               "code" => -32_603,
+               "message" => "Internal error: Request timed out. (after 3 retries)",
+               "data" => nil
+             }
+
+      refute Enum.any?(results["exhausted"]["text"], &String.starts_with?(&1, "Retry exhausted"))
+      assert results["assistantError"]["error"]["data"] == nil
+      assert results["rpcRejected"]["error"]["data"] == nil
+      assert results["isolated"]["failed"]["error"]["data"] == nil
+      assert results["unsafeError"]["error"]["message"] =~ "sk-live-abcdefghijklmnop"
     end
   end
 
-  # pi-acp@0.0.35 dist/index.js exactly as published (npm integrity sha512-JZAhYG9PRJ5H...,
+  # pi-acp@0.0.36 dist/index.js exactly as published (npm integrity sha512-/v+bzVxkHApm...,
   # MIT, github.com/svkozak/pi-acp), gzip -9n and base64 encoded.
   defp release_bundle do
     bundle =
-      Path.expand("fixtures/pi_acp/pi-acp-0.0.35-dist-index.js.gz.b64", __DIR__)
+      Path.expand("fixtures/pi_acp/pi-acp-0.0.36-dist-index.js.gz.b64", __DIR__)
       |> File.read!()
       |> String.replace(~r/\s+/u, "")
       |> Base.decode64!()
       |> :zlib.gunzip()
 
     assert Base.encode16(:crypto.hash(:sha256, bundle), case: :lower) ==
-             "4d5d0c8e992c3e7b86eede71acc004fe5838153598f44c946153a7db9d94ba2e"
+             "676fae42140b6e5a420e76a359f46156a9d9431c993570dbdbd7efbddbd2927c"
 
     bundle
   end
@@ -675,7 +680,7 @@ defmodule Tightbeam.HarnessPiTest do
     root = tmp_dir!("pi-turn-contract")
     runner = Path.join(root, "runner.mjs")
     bundle = Path.join(root, "bundle.js")
-    fixture = Path.expand("fixtures/pi_acp/0.0.35-turn-failure-contract.mjs", __DIR__)
+    fixture = Path.expand("fixtures/pi_acp/0.0.36-turn-failure-contract.mjs", __DIR__)
     File.write!(bundle, source)
 
     File.write!(
@@ -698,7 +703,7 @@ defmodule Tightbeam.HarnessPiTest do
     JSON.decode!(output)
   end
 
-  defp adapter_fixture(base, version \\ "0.0.35") do
+  defp adapter_fixture(base, version \\ "0.0.36") do
     adapter = Path.join([base, "adapters", "node_modules", ".bin", "pi-acp"])
     package_dir = Path.join([base, "adapters", "node_modules", "pi-acp"])
     package_json = Path.join(package_dir, "package.json")

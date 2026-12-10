@@ -25,14 +25,15 @@ defmodule Tightbeam.Harness.Pi do
     )
   end
 
-  @adapter_version "0.0.35"
+  @adapter_version "0.0.36"
   @adapter_package "pi-acp"
   @adapter_bundle "index.js"
 
-  # pi-acp 0.0.35 ends exhausted retries as end_turn: it prints "Retry finished,
-  # resuming." for a failed or exhausted auto-retry, ignores the final
-  # assistant error, and maps a rejected RPC prompt to end_turn. These
-  # replacements reject the ACP prompt with a typed JSON-RPC error instead.
+  # pi-acp 0.0.36 rejects a failed turn with an untyped internal error: the
+  # final assistant error, an exhausted auto-retry and a rejected RPC prompt
+  # all reach the client as a plain message, with the raw provider text. These
+  # replacements make that rejection a typed JSON-RPC error with Pi's attempt
+  # count and a redacted, bounded final error.
   @pi_turn_failure_helpers ~S"""
   // Tightbeam: Pi retries a failed provider request itself and reports the
   // outcome as events. A failed turn reaches the ACP client as a typed JSON-RPC
@@ -94,126 +95,66 @@ defmodule Tightbeam.Harness.Pi do
   function formatAutoRetryMessage(ev) {
   """
 
-  @pi_start_turn ~S"""
-    startTurn(t) {
-      this.cancelRequested = false;
-      this.inAgentLoop = false;
-  """
-
-  @pi_start_turn_patched ~S"""
-    startTurn(t) {
-      this.cancelRequested = false;
-      this.inAgentLoop = false;
-      this.piRunError = null;
-      this.piRetryFailure = null;
-  """
-
   @pi_prompt_rejected ~S"""
-          if (authErr) {
-            this.pendingTurn?.reject(authErr);
-          } else {
-            const reason = this.cancelRequested ? "cancelled" : "error";
-            this.pendingTurn?.resolve(reason);
-          }
+          const error = toPromptError(err);
+          this.settleTurns(this.cancelRequested ? void 0 : error);
   """
 
   @pi_prompt_rejected_patched ~S"""
-          if (authErr) {
-            this.pendingTurn?.reject(authErr);
-          } else if (tightbeamPiFailuresEnabled() && !this.cancelRequested) {
-            // Pi refused the prompt before its run started: no provider request.
-            this.pendingTurn?.reject(tightbeamPiTurnError("pi_turn_failed", 0, err?.message ?? err));
-          } else {
-            const reason = this.cancelRequested ? "cancelled" : "error";
-            this.pendingTurn?.resolve(reason);
+          let error = toPromptError(err);
+          // Pi refused the prompt before its run started: no provider request.
+          // An authentication refusal keeps pi-acp's own authRequired error.
+          if (tightbeamPiFailuresEnabled() && error.code !== RequestError.authRequired().code) {
+            error = tightbeamPiTurnError("pi_turn_failed", 0, err?.message ?? err);
           }
+          this.settleTurns(this.cancelRequested ? void 0 : error);
+  """
+
+  @pi_assistant_error ~S"""
+          if (reason === "error") this.pendingTurn.error = toPromptError(stringProp(message, "errorMessage"));
+  """
+
+  @pi_assistant_error_patched ~S"""
+          if (reason === "error")
+            this.pendingTurn.error = tightbeamPiFailuresEnabled()
+              ? tightbeamPiTurnError("pi_turn_failed", 1, stringProp(message, "errorMessage"))
+              : toPromptError(stringProp(message, "errorMessage"));
   """
 
   @pi_auto_retry_end ~S"""
         case "auto_retry_end": {
-          this.emit({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "Retry finished, resuming." }
-          });
-          break;
-        }
+          if (ev.success === false) {
   """
 
   @pi_auto_retry_end_patched ~S"""
         case "auto_retry_end": {
-          let text = "Retry finished, resuming.";
-          if (tightbeamPiFailuresEnabled() && ev.success === false) {
+          if (ev.success === false && tightbeamPiFailuresEnabled()) {
+            // A later successful run (retry or compaction) clears the turn error.
             const retries = Number(ev.attempt);
             const piAttempts = Number.isInteger(retries) && retries >= 0 ? retries + 1 : null;
-            this.piRetryFailure = { piAttempts, finalError: ev.finalError };
+            if (this.pendingTurn) {
+              this.pendingTurn.error = tightbeamPiTurnError("pi_retry_exhausted", piAttempts, ev.finalError);
+            }
             const attempts = piAttempts === null ? "" : ` after ${piAttempts} attempts`;
-            text = this.cancelRequested
-              ? "Retry cancelled."
-              : `Retry exhausted${attempts}: ${tightbeamPiSafeError(ev.finalError)}`;
+            this.emit({
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: this.cancelRequested
+                  ? "Retry cancelled."
+                  : `Retry exhausted${attempts}: ${tightbeamPiSafeError(ev.finalError)}`
+              }
+            });
+            break;
           }
-          this.emit({
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text }
-          });
-          break;
-        }
-  """
-
-  @pi_agent_end ~S"""
-        case "agent_end": {
-          this.inAgentLoop = false;
-          break;
-        }
-  """
-
-  @pi_agent_end_patched ~S"""
-        case "agent_end": {
-          this.inAgentLoop = false;
-          // Pi reports a failed retry chain after the agent_end of its last run,
-          // and a later run (retry or compaction) supersedes an earlier failure.
-          if (tightbeamPiFailuresEnabled()) {
-            const messages = Array.isArray(ev.messages) ? ev.messages : [];
-            const last = messages.findLast((message) => message?.role === "assistant");
-            this.piRunError = last?.stopReason === "error" ? { finalError: last.errorMessage } : null;
-            this.piRetryFailure = null;
-          }
-          break;
-        }
-  """
-
-  @pi_agent_settled ~S"""
-    async settleTurn() {
-      await this.publishContextUsage();
-      const reason = this.cancelRequested ? "cancelled" : "end_turn";
-      this.pendingTurn?.resolve(reason);
-  """
-
-  @pi_agent_settled_patched ~S"""
-    async settleTurn() {
-      await this.publishContextUsage();
-      const reason = this.cancelRequested ? "cancelled" : "end_turn";
-      const retryFailure = this.piRetryFailure;
-      const runError = this.piRunError;
-      this.piRetryFailure = null;
-      this.piRunError = null;
-      if (tightbeamPiFailuresEnabled() && !this.cancelRequested && retryFailure) {
-        this.pendingTurn?.reject(
-          tightbeamPiTurnError("pi_retry_exhausted", retryFailure.piAttempts, retryFailure.finalError)
-        );
-      } else if (tightbeamPiFailuresEnabled() && !this.cancelRequested && runError) {
-        this.pendingTurn?.reject(tightbeamPiTurnError("pi_turn_failed", 1, runError.finalError));
-      } else {
-        this.pendingTurn?.resolve(reason);
-      }
+          if (ev.success === false) {
   """
 
   @adapter_replacements [
     {"function formatAutoRetryMessage(ev) {\n", @pi_turn_failure_helpers},
-    {@pi_start_turn, @pi_start_turn_patched},
     {@pi_prompt_rejected, @pi_prompt_rejected_patched},
-    {@pi_auto_retry_end, @pi_auto_retry_end_patched},
-    {@pi_agent_end, @pi_agent_end_patched},
-    {@pi_agent_settled, @pi_agent_settled_patched}
+    {@pi_assistant_error, @pi_assistant_error_patched},
+    {@pi_auto_retry_end, @pi_auto_retry_end_patched}
   ]
 
   @credential_file "auth.json"
@@ -819,7 +760,7 @@ defmodule Tightbeam.Harness.Pi do
 
   @impl true
   def conformance_vectors do
-    adapter_source = "stock pi-acp 0.0.35 fixture bytes\n"
+    adapter_source = "stock pi-acp 0.0.36 fixture bytes\n"
 
     valid_model = %{
       "id" => "pi-vector",
