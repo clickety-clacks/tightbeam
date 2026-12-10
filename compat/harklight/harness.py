@@ -374,8 +374,12 @@ exit 127
         return json.load(open(f"{self.stack_root}/stack.json"))["servers"]["main"]
 
     def stack_up(self, package):
-        self.stack("up", "--server-package", package)
+        window = [] if self.chat_window_s == CHAT_WINDOW_S else ["--chat-window-ms", str(self.chat_window_s * 1000)]
+        self.stack("up", "--server-package", package, *window)
         srv = self.stack_server()
+        if window and not srv.get("settings_read", {}).get("ATTENTION_SERVER_CHAT_WINDOW_MS"):
+            self.log("the fixture-started Server does not read ATTENTION_SERVER_CHAT_WINDOW_MS; using the real Chat window")
+            self.chat_window_s = CHAT_WINDOW_S
         for key in ("device", "enroll", "owner", "origin"):
             self.ports[key] = srv["ports"][key]
         self.ca, self.state = srv["ca_file"], srv["state_dir"]
