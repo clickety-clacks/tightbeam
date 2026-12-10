@@ -52,6 +52,9 @@ defmodule Tightbeam.Harness do
 
   @type target :: map()
   @type launch_plan :: keyword()
+  @type launch_probe_command ::
+          [String.t()]
+          | {:harness_launch_probe, [String.t()], [{String.t(), String.t() | nil}]}
   @type launch_refusal :: %{
           required(:code) => String.t(),
           required(:message) => String.t(),
@@ -110,8 +113,11 @@ defmodule Tightbeam.Harness do
   @callback wire_projection() :: binary()
   @callback preflight_launch(target(), String.t(), keyword()) :: preflight_result()
   @callback prepare_launch(target(), String.t(), keyword()) :: launch_plan() | launch_result()
-  @callback check_launch(launch_plan(), String.t(), ([String.t()] -> {String.t(), integer()})) ::
-              launch_result()
+  @callback check_launch(
+              launch_plan(),
+              String.t(),
+              (launch_probe_command() -> {String.t(), integer()})
+            ) :: launch_result()
   @callback ensure_adapter(target()) :: ensure_result()
   @callback session_config(map(), binary()) :: map()
   @doc "Optional harness-owned metadata for loading an existing ACP session."

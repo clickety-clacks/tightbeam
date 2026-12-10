@@ -11,6 +11,8 @@ defmodule Tightbeam.FeatureFlags do
   # {documented name, application key, environment key, default, storage effect, parser}
   # Keep startup order so invalid input is refused in the same order as before.
   @early_startup [
+    {"TIGHTBEAM_HARNESS_VERSION_SEEN", :harness_version_seen, "TIGHTBEAM_HARNESS_VERSION_SEEN",
+     false, :data, :boolean},
     {"TIGHTBEAM_KNOWN_MODELS", :known_models, "TIGHTBEAM_KNOWN_MODELS", false, :none, :boolean},
     {"TIGHTBEAM_KNOWN_MODELS_REFRESH", :known_models_refresh, "TIGHTBEAM_KNOWN_MODELS_REFRESH",
      false, :data, :boolean},
@@ -106,6 +108,10 @@ defmodule Tightbeam.FeatureFlags do
         [entry]
     end)
   end
+
+  @doc "Whether successful engine launches publish first-seen version facts."
+  @spec harness_version_seen?() :: boolean()
+  def harness_version_seen?, do: read(:harness_version_seen) == true
 
   @doc "Reads a setting from application config with its shipped default."
   def read(key), do: Application.get_env(:tightbeam, key, default(key))

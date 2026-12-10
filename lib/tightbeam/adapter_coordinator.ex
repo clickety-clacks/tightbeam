@@ -47,6 +47,7 @@ defmodule Tightbeam.AdapterCoordinator do
   require Logger
   alias Tightbeam.AdapterHealthSnapshot
   alias Tightbeam.ErrorDiagnostic
+  alias Tightbeam.{FeatureFlags, HarnessVersionSeen}
   alias Tightbeam.Harness
 
   @adapter_readiness_timeout :infinity
@@ -342,7 +343,10 @@ defmodule Tightbeam.AdapterCoordinator do
       # Owner for cleanup that outlives terminate/2; see dispatch_late_cleanup/2.
       # Overridable so a standalone coordinator can be given its own owner.
       shutdown_cleanup_supervisor:
-        Keyword.get(opts, :shutdown_cleanup_supervisor, Tightbeam.TurnTaskSupervisor)
+        Keyword.get(opts, :shutdown_cleanup_supervisor, Tightbeam.TurnTaskSupervisor),
+      version_seen_task_supervisor:
+        Keyword.get(opts, :version_seen_task_supervisor, Tightbeam.TurnTaskSupervisor),
+      wake_scheduler: Keyword.get(opts, :wake_scheduler, Tightbeam.WakeScheduler)
     }
 
     :ok = publish_health(state, true)
@@ -1632,6 +1636,7 @@ defmodule Tightbeam.AdapterCoordinator do
         entry = %{entry | failures: 0, circuit: :closed, ready: true, last_failure: nil}
         state = %{state | ready_refs: put_ready_ref(state.ready_refs, entry.monitor)}
         state = put_adapter(state, key, entry)
+        record_harness_version_seen_after_ready(state, entry)
         {:noreply, finish_readiness(state, key, {:ok, pid, generation})}
 
       # A ready message from an instance this entry no longer points at. It
@@ -1931,6 +1936,8 @@ defmodule Tightbeam.AdapterCoordinator do
     coordinator = self()
     generation = entry.generation
     token = entry.readiness_token
+    {observation, opts} = Keyword.pop(opts, :harness_version_observation)
+    observation = valid_version_observation(key, observation)
 
     opts =
       opts
@@ -1959,6 +1966,7 @@ defmodule Tightbeam.AdapterCoordinator do
           | pid: pid,
             monitor: ref,
             ready: false,
+            harness_version_observation: observation,
             rendezvous: Keyword.get(opts, :readiness_rendezvous, false),
             readiness_task: nil,
             readiness_monitor: nil
@@ -2113,6 +2121,7 @@ defmodule Tightbeam.AdapterCoordinator do
       readiness_timer: nil,
       readiness_token: nil,
       rendezvous: false,
+      harness_version_observation: nil,
       waiters: []
     }
   end
@@ -2121,6 +2130,89 @@ defmodule Tightbeam.AdapterCoordinator do
     do: MapSet.put(ready_refs, monitor)
 
   defp put_ready_ref(ready_refs, _monitor), do: ready_refs
+
+  defp valid_version_observation({harness, _identity, host}, %{
+         harness: observed_harness,
+         version: version,
+         host: observed_host
+       })
+       when harness in [:claude, :codex] and is_binary(host) and observed_host == host and
+              is_binary(version) do
+    if observed_harness == Atom.to_string(harness) and String.valid?(version) and version != "" and
+         version == String.trim(version),
+       do: %{harness: observed_harness, version: version, host: host},
+       else: nil
+  end
+
+  defp valid_version_observation(_key, _observation), do: nil
+
+  defp record_harness_version_seen_after_ready(
+         %{db: db, wake_scheduler: scheduler, version_seen_task_supervisor: task_supervisor},
+         %{harness_version_observation: %{harness: harness, version: version, host: host}}
+       ) do
+    if FeatureFlags.harness_version_seen?() do
+      observation = %{harness: harness, version: version, host: host}
+
+      start_version_seen_task(task_supervisor, fn ->
+        try do
+          case HarnessVersionSeen.record(db, scheduler, observation) do
+            {%{fact_id: _fact_id}, _filed?} ->
+              :ok
+
+            {{:error, error}, _filed?} ->
+              Logger.warning(
+                "could not record successful harness version observation: " <>
+                  inspect(ErrorDiagnostic.classified(error))
+              )
+
+            _ ->
+              :ok
+          end
+        rescue
+          error ->
+            Logger.warning(
+              "could not record successful harness version observation: " <>
+                inspect(ErrorDiagnostic.classified(error))
+            )
+        catch
+          kind, reason ->
+            Logger.warning(
+              "could not record successful harness version observation: " <>
+                inspect(ErrorDiagnostic.classified({kind, reason}))
+            )
+        end
+      end)
+    end
+
+    :ok
+  end
+
+  defp record_harness_version_seen_after_ready(_state, _entry), do: :ok
+
+  defp start_version_seen_task(supervisor, task) do
+    case Task.Supervisor.start_child(supervisor, task) do
+      {:ok, _pid} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "could not schedule successful harness version observation: " <>
+            inspect(ErrorDiagnostic.classified(reason))
+        )
+    end
+  rescue
+    error ->
+      Logger.warning(
+        "could not schedule successful harness version observation: " <>
+          inspect(ErrorDiagnostic.classified(error))
+      )
+  catch
+    kind, reason ->
+      Logger.warning(
+        "could not schedule successful harness version observation: " <>
+          inspect(ErrorDiagnostic.classified({kind, reason}))
+      )
+  end
 
   defp schedule_restart(state, key, generation, failures) do
     Process.send_after(
