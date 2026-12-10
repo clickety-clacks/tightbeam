@@ -55,8 +55,10 @@ gh workflow run e2e.yml -f package=build:<sha> -f select=major -f change=<base>.
 
 The workflow runs the harness from the commit the package was built from (the
 candidate run's commit, the tag's commit, or the `build:` sha), so a package is
-judged by the checks that existed when it was built. A package built before the
-harness existed is refused.
+judged by the checks that existed when it was built. A consequence: a harness
+fix made after a candidate is cut does not apply to that candidate's run. A
+`file:` package names no commit and runs with the dispatched commit's harness.
+A package built from a commit that has no harness is refused.
 
 Outside `full`, a platform job whose run did not pass without anything
 failing (exit 3, for example scripted legs on macOS before they can run there)

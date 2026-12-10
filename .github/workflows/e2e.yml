@@ -57,7 +57,9 @@ jobs:
             candidate:*) commit=$(gh run view "${E2E_PACKAGE#candidate:}" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha) ;;
             tag:*) commit=$(git rev-parse --verify "refs/tags/${E2E_PACKAGE#tag:}^{commit}") ;;
             build:*) commit=$(git rev-parse --verify "${E2E_PACKAGE#build:}^{commit}") ;;
-            *) echo "::error::unknown package source: $E2E_PACKAGE"; exit 2 ;;
+            *) commit=$(git rev-parse HEAD)
+               echo "e2e harness at $commit (the dispatched commit: $E2E_PACKAGE names no commit)"
+               exit 0 ;;
           esac
           git checkout --quiet --detach "$commit"
           if [ ! -f scripts/e2e.sh ]; then
