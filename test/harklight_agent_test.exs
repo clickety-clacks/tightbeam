@@ -128,7 +128,7 @@ defmodule Tightbeam.HarklightAgentTest do
 
     assert {:ok, default} = HarklightAgent.runner([], :pending)
     version = Tightbeam.HarklightAccounts.api_version()
-    assert version == "2026-12-09"
+    assert version == "2026-12-12"
 
     assert default.(["journal-id"]) ==
              {"/local-identity|/local-ca.pem|#{version}|journal-id\n", 0}

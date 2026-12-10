@@ -1375,14 +1375,14 @@ defmodule Tightbeam.HarklightSend do
 
   defp early_reason("harklight_type_required"),
     do:
-      "--type is required: use --type fyi for a Seen-only message or --type request for choices or a reply"
+      "--type is required: use --type fyi for a message the person can acknowledge or --type request for choices or a reply"
 
   defp early_reason("harklight_type_invalid"),
     do: "--type must be fyi, request, or progress"
 
   defp early_reason("harklight_fyi_has_answer_controls"),
     do:
-      "--type fyi carries only the Seen acknowledgment; remove --choices-json and --reply, or send as --type request"
+      "--type fyi offers only the Acknowledged checkmark; remove --choices-json and --reply, or send as --type request"
 
   defp early_reason("harklight_request_needs_answer_controls"),
     do:
