@@ -24,9 +24,12 @@ defmodule Tightbeam.HolderProdTest do
     Model,
     NoticeBatcher,
     Org,
+    SessionLane,
     StateResources,
     Wakes
   }
+
+  alias Tightbeam.HolderProd.TurnFinishMetrics
 
   alias Tightbeam.DB.Txn
 
@@ -940,6 +943,78 @@ defmodule Tightbeam.HolderProdTest do
              report.(%{origin: "user:fixture-owner", params: %{since: ctx.opened, until: since}})
   end
 
+  test "turn finish metrics record turns finished through SessionLane once per winning transition",
+       ctx do
+    :ok = Org.put_setting(ctx.db, "holder-prod-mode", "off")
+    start_supervised!({HolderProd.Scheduler, db: ctx.db})
+    start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
+
+    task_sup =
+      start_supervised!(
+        {Task.Supervisor, name: :"holder_prod_tsup_#{System.unique_integer([:positive])}"}
+      )
+
+    parent = self()
+
+    start_supervised!(
+      {SessionLane,
+       session_key: "holder",
+       db: ctx.db,
+       task_sup: task_sup,
+       on_terminal: fn "holder", seq -> send(parent, {:lane_terminal, seq}) end,
+       runner: fn turn ->
+         send(parent, {:lane_running, turn.seq})
+
+         if turn.message_id == "lane-cancel" do
+           receive do: (:never -> :ok)
+         else
+           {:ok, %{text: "done"}}
+         end
+       end}
+    )
+
+    since = System.system_time(:millisecond)
+
+    assert {:ok, delivered_seq} =
+             Ledger.enqueue(ctx.db, %{
+               session_key: "holder",
+               message_id: "lane-delivered",
+               origin: "user:fixture-owner",
+               prompt: "Finish through SessionLane"
+             })
+
+    SessionLane.nudge("holder")
+    assert_receive {:lane_terminal, ^delivered_seq}, 2_000
+
+    until_delivered = System.system_time(:millisecond) + 1
+
+    assert %{count: 1, p50Us: us, p95Us: us, maxUs: us} =
+             TurnFinishMetrics.report(ctx.db, since, until_delivered)
+
+    assert is_integer(us) and us >= 0
+
+    assert {:ok, canceled_seq} =
+             Ledger.enqueue(ctx.db, %{
+               session_key: "holder",
+               message_id: "lane-cancel",
+               origin: "user:fixture-owner",
+               prompt: "Cancel through SessionLane"
+             })
+
+    SessionLane.nudge("holder")
+    assert_receive {:lane_running, ^canceled_seq}, 2_000
+    assert {:ok, %{seq: ^canceled_seq}} = SessionLane.cancel_current("holder")
+    assert_receive {:lane_terminal, ^canceled_seq}, 2_000
+
+    # Wait for the lane to settle the killed task's :DOWN handler (which loses
+    # the terminal CAS and must not record a duplicate finish metric).
+    assert {:ok, :ok} = SessionLane.at_turn_boundary("holder", fn -> :ok end)
+
+    until_canceled = System.system_time(:millisecond) + 1
+
+    assert %{count: 2} = TurnFinishMetrics.report(ctx.db, since, until_canceled)
+  end
+
   test "report-only durably meters would-send events without leaving a wake", ctx do
     :ok = Org.put_setting(ctx.db, "holder-prod-mode", "report-only")
     :ok = Org.put_setting(ctx.db, "holder-prod-hourly-cap", "1")
@@ -1003,6 +1078,143 @@ defmodule Tightbeam.HolderProdTest do
     assert notices(ctx.db) == []
     sweep(ctx.db, at + @quiet + 1)
     assert [[_, "holder", "pending"]] = notices(ctx.db)
+  end
+
+  test "a queued turn alone suppresses holder prod", ctx do
+    at = ctx.opened + @quiet
+
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO turns(sessionKey,messageId,origin,prompt,status,createdAt,startedAt)
+      VALUES ('holder','queued-only','user:fixture-owner','queued work','queued',?1,NULL)
+      """,
+      [at]
+    )
+
+    sweep(ctx.db, at)
+    assert notices(ctx.db) == []
+    refute HolderProd.evidence(ctx.db, @assignment, "holder")
+
+    sql!(
+      ctx.db,
+      "UPDATE turns SET status='delivered',endedAt=?1 WHERE messageId='queued-only'",
+      [at + 1]
+    )
+
+    sweep(ctx.db, at + @quiet)
+    assert notices(ctx.db) == []
+    sweep(ctx.db, at + @quiet + 1)
+    assert [[_, "holder", "pending"]] = notices(ctx.db)
+  end
+
+  test "a harness park fence or unresolved park/kill process suppresses holder prod", ctx do
+    at = ctx.opened + @quiet
+
+    sql!(
+      ctx.db,
+      "INSERT INTO harness_park_fences(adapterKey,requestedAt) VALUES ('codex:shared@test-host',?1)",
+      [at]
+    )
+
+    sweep(ctx.db, at)
+    assert notices(ctx.db) == []
+    refute HolderProd.evidence(ctx.db, @assignment, "holder")
+
+    sql!(ctx.db, "DELETE FROM harness_park_fences WHERE adapterKey='codex:shared@test-host'")
+
+    for {state, index} <- Enum.with_index(["park_requested", "kill_failed"], 1) do
+      launch_id = "launch-#{state}-#{index}"
+
+      sql!(
+        ctx.db,
+        """
+        INSERT INTO harness_processes
+          (launchId,adapterKey,harness,preset,host,helperPath,identityPath,launchSequence,state,createdAt)
+        VALUES (?1,'codex:shared@test-host','codex','shared','test-host','/bin/helper','/tmp/id',?2,?3,?4)
+        """,
+        [launch_id, index, state, at]
+      )
+
+      sweep(ctx.db, at)
+      assert notices(ctx.db) == []
+      refute HolderProd.evidence(ctx.db, @assignment, "holder")
+
+      sql!(ctx.db, "UPDATE harness_processes SET resolvedAt=?1 WHERE launchId=?2", [at, launch_id])
+    end
+
+    assert %{state: "scheduled"} = HolderProd.evidence(ctx.db, @assignment, "holder")
+    sweep(ctx.db, at)
+    assert [[_, "holder", "pending"]] = notices(ctx.db)
+  end
+
+  test "sweep cancels stale pending prods when a holder becomes fenced or queued and frees cap slots",
+       ctx do
+    :ok = Org.put_setting(ctx.db, "holder-prod-hourly-cap", "1")
+
+    for {key, host, assignment_id} <- [
+          {"healthy", "other-host", "asg_healthy"},
+          {"third", "third-host", "asg_third"}
+        ] do
+      Org.create(ctx.db, %{
+        session_key: key,
+        display_name: key,
+        owner_user_id: "fixture-owner",
+        origin: "user:fixture-owner",
+        archetype: "default",
+        harness: "codex",
+        provider: "openai",
+        model: Model.new("fixture"),
+        host: host
+      })
+
+      sql!(
+        ctx.db,
+        """
+        INSERT INTO assignments(id,subject,holderKey,openedBySession,openedAt,state)
+        VALUES (?1,'fixture work',?2,'other',?3,'open')
+        """,
+        [assignment_id, key, ctx.opened]
+      )
+    end
+
+    at = ctx.opened + @quiet
+    assert {:ok, {"sending", 1}} = HolderProd.sweep(ctx.db, at)
+    assert [[holder_wake, "holder", "pending"]] = notices(ctx.db)
+
+    # A still-valid pending prod keeps its slot and is not canceled.
+    assert {:ok, {"sending", 0}} = HolderProd.sweep(ctx.db, at + 1)
+    assert [[^holder_wake, "holder", "pending"]] = notices(ctx.db)
+
+    # Fencing the pending prod's holder cancels it on sweep and frees the slot.
+    sql!(
+      ctx.db,
+      "INSERT INTO harness_park_fences(adapterKey,requestedAt) VALUES ('codex:shared@test-host',?1)",
+      [at + 2]
+    )
+
+    assert {:ok, {"sending", 1}} = HolderProd.sweep(ctx.db, at + 2)
+
+    assert [[^holder_wake, "holder", "canceled"], [healthy_wake, "healthy", "pending"]] =
+             notices(ctx.db)
+
+    # A queued turn on the new pending holder cancels its prod and frees the slot too.
+    sql!(
+      ctx.db,
+      """
+      INSERT INTO turns(sessionKey,messageId,origin,prompt,status,createdAt,startedAt)
+      VALUES ('healthy','healthy-queued','user:fixture-owner','queued work','queued',?1,NULL)
+      """,
+      [at + 3]
+    )
+
+    assert {:ok, {"sending", 1}} = HolderProd.sweep(ctx.db, at + 3)
+
+    assert [
+             [^holder_wake, "holder", "canceled"],
+             [^healthy_wake, "healthy", "canceled"],
+             [_third_wake, "third", "pending"]
+           ] = notices(ctx.db)
   end
 
   test "custody transfer disarms the old pending source and starts a fresh interval", ctx do

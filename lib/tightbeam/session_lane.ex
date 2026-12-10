@@ -384,72 +384,77 @@ defmodule Tightbeam.SessionLane do
         else: nil
 
     {:ok, {result, route_publication}} =
-      DB.transaction_then(
-        state.db,
-        fn txn ->
-          target =
-            if is_nil(audit) do
-              {:ok, state.current_message_id}
-            else
-              assignment_turn_stop_target_in_txn(
-                txn,
-                state,
-                audit.assignment_id,
-                audit.principal,
-                audit.principal_ref
-              )
-            end
-
-          case target do
-            {:ok, message_id} ->
-              ledger_opts =
-                [
-                  owner_lease: state.current_owner_lease,
-                  provider_accounts_enabled: state.provider_accounts_enabled
-                ] ++
-                  if(audit,
-                    do: [
-                      cause: "assignment-opener-stop",
-                      principal: audit.principal_ref
-                    ],
-                    else: []
-                  )
-
-              if Ledger.finish_in_txn(txn, state.current_seq, "canceled", nil, ledger_opts) do
-                if audit do
-                  EventLog.lifecycle_in_txn(
+      Ledger.measure_finish(state.db, fn ->
+        tx =
+          DB.transaction_then(
+            state.db,
+            fn txn ->
+              target =
+                if is_nil(audit) do
+                  {:ok, state.current_message_id}
+                else
+                  assignment_turn_stop_target_in_txn(
                     txn,
-                    "assignment_turn_stopped",
-                    Integer.to_string(state.current_seq),
-                    JSON.encode!(%{
-                      "assignmentId" => audit.assignment_id,
-                      "actor" => audit.principal_ref,
-                      "reason" => audit.reason
-                    })
+                    state,
+                    audit.assignment_id,
+                    audit.principal,
+                    audit.principal_ref
                   )
                 end
 
-                {{:ok, message_id},
-                 HarnessHealth.settle_other_route_in_txn(
-                   txn,
-                   state.current_seq,
-                   "canceled",
-                   System.system_time(:millisecond)
-                 )}
-              else
-                {{:error, :not_running}, nil}
-              end
+              case target do
+                {:ok, message_id} ->
+                  ledger_opts =
+                    [
+                      owner_lease: state.current_owner_lease,
+                      provider_accounts_enabled: state.provider_accounts_enabled
+                    ] ++
+                      if(audit,
+                        do: [
+                          cause: "assignment-opener-stop",
+                          principal: audit.principal_ref
+                        ],
+                        else: []
+                      )
 
-            {:error, refusal} ->
-              {{:error, refusal}, nil}
-          end
-        end,
-        fn txn, result ->
-          Tightbeam.Wakes.row_commit_in_txn(txn, [])
-          result
-        end,
-        data_kind: "row-commit-effects"
-      )
+                  if Ledger.finish_in_txn(txn, state.current_seq, "canceled", nil, ledger_opts) do
+                    if audit do
+                      EventLog.lifecycle_in_txn(
+                        txn,
+                        "assignment_turn_stopped",
+                        Integer.to_string(state.current_seq),
+                        JSON.encode!(%{
+                          "assignmentId" => audit.assignment_id,
+                          "actor" => audit.principal_ref,
+                          "reason" => audit.reason
+                        })
+                      )
+                    end
+
+                    {{:ok, message_id},
+                     HarnessHealth.settle_other_route_in_txn(
+                       txn,
+                       state.current_seq,
+                       "canceled",
+                       System.system_time(:millisecond)
+                     )}
+                  else
+                    {{:error, :not_running}, nil}
+                  end
+
+                {:error, refusal} ->
+                  {{:error, refusal}, nil}
+              end
+            end,
+            fn txn, result ->
+              Tightbeam.Wakes.row_commit_in_txn(txn, [])
+              result
+            end,
+            data_kind: "row-commit-effects"
+          )
+
+        {match?({:ok, {{:ok, _}, _}}, tx), tx}
+      end)
 
     case result do
       {:ok, message_id} ->
@@ -1090,64 +1095,19 @@ defmodule Tightbeam.SessionLane do
     receipt_status = if refused?, do: "delivered", else: terminal
 
     transaction =
-      DB.transaction_then(
-        state.db,
-        fn txn ->
-          if Ledger.finish_in_txn(txn, seq, terminal, error, terminal_opts) do
-            # Reminder consumption belongs to the winning terminal transition,
-            # not the runner's optional response-record callback. The fallback
-            # terminal path applies the same fenced transition below.
-            if terminal == "delivered",
-              do: Tightbeam.ReminderDelivery.delivered_in_txn(txn, seq)
-
-            recorded = if is_function(in_txn, 1), do: in_txn.(txn), else: nil
-
-            route_publication =
-              HarnessHealth.settle_other_route_in_txn(
-                txn,
-                seq,
-                receipt_status,
-                System.system_time(:millisecond)
-              )
-
-            {true, {:terminal_recorded, recorded, route_publication}}
-          else
-            {false, nil}
-          end
-        end,
-        fn txn, result ->
-          Tightbeam.Wakes.row_commit_in_txn(txn, [])
-          result
-        end,
-        data_kind: "row-commit-effects"
-      )
-
-    required_record? = refused? or not is_nil(prewrite_evidence)
-
-    case transaction do
-      {:ok, {won, recorded}} ->
-        finish_result(state, seq, terminal, error, publish, after_commit, won, recorded)
-
-      {:error, reason} ->
-        EventLog.lifecycle(
-          state.db,
-          "turn_finalize_transaction_failed",
-          "#{state.session_key}:#{seq}",
-          inspect(reason, limit: 20)
-        )
-
-        fallback =
+      Ledger.measure_finish(state.db, fn ->
+        tx =
           DB.transaction_then(
             state.db,
             fn txn ->
               if Ledger.finish_in_txn(txn, seq, terminal, error, terminal_opts) do
+                # Reminder consumption belongs to the winning terminal transition,
+                # not the runner's optional response-record callback. The fallback
+                # terminal path applies the same fenced transition below.
                 if terminal == "delivered",
                   do: Tightbeam.ReminderDelivery.delivered_in_txn(txn, seq)
 
-                recorded =
-                  if required_record? and is_function(in_txn, 1),
-                    do: in_txn.(txn),
-                    else: nil
+                recorded = if is_function(in_txn, 1), do: in_txn.(txn), else: nil
 
                 route_publication =
                   HarnessHealth.settle_other_route_in_txn(
@@ -1168,6 +1128,61 @@ defmodule Tightbeam.SessionLane do
             end,
             data_kind: "row-commit-effects"
           )
+
+        {match?({:ok, {true, _}}, tx), tx}
+      end)
+
+    required_record? = refused? or not is_nil(prewrite_evidence)
+
+    case transaction do
+      {:ok, {won, recorded}} ->
+        finish_result(state, seq, terminal, error, publish, after_commit, won, recorded)
+
+      {:error, reason} ->
+        EventLog.lifecycle(
+          state.db,
+          "turn_finalize_transaction_failed",
+          "#{state.session_key}:#{seq}",
+          inspect(reason, limit: 20)
+        )
+
+        fallback =
+          Ledger.measure_finish(state.db, fn ->
+            tx =
+              DB.transaction_then(
+                state.db,
+                fn txn ->
+                  if Ledger.finish_in_txn(txn, seq, terminal, error, terminal_opts) do
+                    if terminal == "delivered",
+                      do: Tightbeam.ReminderDelivery.delivered_in_txn(txn, seq)
+
+                    recorded =
+                      if required_record? and is_function(in_txn, 1),
+                        do: in_txn.(txn),
+                        else: nil
+
+                    route_publication =
+                      HarnessHealth.settle_other_route_in_txn(
+                        txn,
+                        seq,
+                        receipt_status,
+                        System.system_time(:millisecond)
+                      )
+
+                    {true, {:terminal_recorded, recorded, route_publication}}
+                  else
+                    {false, nil}
+                  end
+                end,
+                fn txn, result ->
+                  Tightbeam.Wakes.row_commit_in_txn(txn, [])
+                  result
+                end,
+                data_kind: "row-commit-effects"
+              )
+
+            {match?({:ok, {true, _}}, tx), tx}
+          end)
 
         case fallback do
           {:ok, {won, recorded}} ->
