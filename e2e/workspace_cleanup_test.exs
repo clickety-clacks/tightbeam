@@ -48,6 +48,9 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     legacy_held = create_session(ctx, "Stuck holding work")
     interrupted = create_session(ctx, "Held move finished but never recorded")
     partial = create_session(ctx, "Held move copied but not fully removed")
+    busy = create_session(ctx, "Held work a running service uses")
+    linked_clean = create_session(ctx, "Clean repository with an outside worktree")
+    linked_held = create_session(ctx, "Unpushed repository with an outside worktree")
     ctx = Enum.reduce([held, shared, legacy_done], ctx, &run_turn(&2, &1))
     held_history = history_files(ctx, held)
     shared_history = history_files(ctx, shared)
@@ -205,13 +208,96 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     # Held rows are not due again yet; the drain waits for them quietly.
     assert count(log, "workspace cleanup drain deferred") == 0
 
+    # A service still running out of a held workspace: its working directory
+    # is inside it.
+    busy_workspace = workdir(ctx, busy)
+    File.mkdir_p!(busy_workspace)
+    unpushed_repo!(busy_workspace, "main")
+
+    service_pid = start_service!(ctx, busy_workspace)
+
     {:ok, _} = cli(ctx, ["retire", "--session", held, "--as-user", user])
     {:ok, _} = cli(ctx, ["retire", "--session", shared, "--as-user", user])
+    {:ok, _} = cli(ctx, ["retire", "--session", busy, "--as-user", user])
+
+    # Repositories a linked worktree outside their workspace still uses: one
+    # clean, one with unpushed work.
+    linked_clean_workspace = workdir(ctx, linked_clean)
+    File.mkdir_p!(linked_clean_workspace)
+    clean_repo = unpushed_repo!(linked_clean_workspace, "main")
+    git!(ctx.sandbox.tmp, ["init", "-q", "--bare", "remote-clean.git"])
+    git!(clean_repo, ["remote", "add", "origin", Path.join(ctx.sandbox.tmp, "remote-clean.git")])
+    git!(clean_repo, ["push", "-q", "origin", "main"])
+    clean_outside = Path.join(ctx.sandbox.tmp, "outside-clean")
+    git!(clean_repo, ["worktree", "add", "-q", "--detach", clean_outside])
+
+    linked_held_workspace = workdir(ctx, linked_held)
+    File.mkdir_p!(linked_held_workspace)
+    held_repo = unpushed_repo!(linked_held_workspace, "main")
+    held_outside = Path.join(ctx.sandbox.tmp, "outside-held")
+    git!(held_repo, ["worktree", "add", "-q", "-b", "outside", held_outside])
+
+    {:ok, _} = cli(ctx, ["retire", "--session", linked_clean, "--as-user", user])
+    {:ok, _} = cli(ctx, ["retire", "--session", linked_held, "--as-user", user])
+
+    # 4: a held workspace a running process uses stays where it is, still
+    # held, and says why; once nothing uses it, the retry moves it whole.
+    await_cleanup(ctx, busy, &(&1["report"] =~ "workspace_in_use"))
+    assert File.exists?(Path.join([busy_workspace, "main", "work.txt"]))
+    refute File.exists?(archive_path(archive_root, busy))
+    busy_status = status!(ctx, busy)
+    assert busy_status["cleanup"] == "held", inspect(busy_status)
+    assert %{"reason" => "workspace_in_use", "path" => "."} in busy_status["blockers"]
+    assert Enum.any?(busy_status["operatorActions"], &(&1 =~ "running process"))
+    {_, 0} = System.cmd("kill", [to_string(service_pid)])
+    Process.sleep(500)
+    {:ok, _} = cli(ctx, ["workspace-cleanup", "retry", "--session", busy, "--as-user", user])
+    await_cleanup(ctx, busy, &(&1["report"] =~ ~s("held_archive":true)))
+    refute File.exists?(busy_workspace)
+    assert File.exists?(Path.join([archive_path(archive_root, busy), "main", "work.txt"]))
+
+    # A clean repository an outside worktree uses is kept, and so is one whose
+    # losses are acknowledged; each goes once the outside worktree is removed.
+    await_cleanup(ctx, linked_clean, &(&1["report"] =~ "linked_worktree_outside"))
+    assert hd(cleanup_row(ctx, linked_clean))["completed"] == 0
+    assert File.exists?(Path.join(clean_repo, "work.txt"))
+    git!(clean_outside, ["status", "--short"])
+
+    await_cleanup(ctx, linked_held, &(&1["report"] =~ "linked_worktree_outside"))
+    linked_status = status!(ctx, linked_held)
+    assert linked_status["cleanup"] == "held", inspect(linked_status)
+    refute File.exists?(archive_path(archive_root, linked_held))
+
+    {:ok, _} =
+      cli(ctx, ["retire", "--session", linked_held, "--acknowledge-loss", "--as-user", user])
+
+    await_cleanup(ctx, linked_held, fn row ->
+      row["reason"] != nil and row["report"] =~ "linked_worktree_outside" and
+        row["report"] =~ "acknowledged"
+    end)
+
+    assert hd(cleanup_row(ctx, linked_held))["completed"] == 0
+    assert File.exists?(Path.join(held_repo, "work.txt"))
+    git!(held_outside, ["status", "--short"])
+
+    for {key, repo, outside} <- [
+          {linked_clean, clean_repo, clean_outside},
+          {linked_held, held_repo, held_outside}
+        ] do
+      git!(repo, ["worktree", "remove", "--force", outside])
+      {:ok, _} = cli(ctx, ["workspace-cleanup", "retry", "--session", key, "--as-user", user])
+      await_cleanup(ctx, key, &(&1["completed"] == 1))
+    end
+
+    refute File.exists?(linked_clean_workspace)
+    refute File.exists?(linked_held_workspace)
 
     # 1 and 4: held work is scanned where it is, reported with its real
     # state, and the workspace moves whole into its archive; the recorded
     # artifact's custody moves with it and stays readable.
     await_cleanup(ctx, held, &(&1["report"] =~ ~s("held_archive":true)))
+    # An older build skips rows marked stuck, so it leaves this one alone.
+    assert String.starts_with?(hd(cleanup_row(ctx, held))["reason"], "stuck:")
     status = status!(ctx, held)
     assert status["cleanup"] == "held", inspect(status)
     archive = status["archivePath"]
@@ -438,6 +524,43 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
                Path.wildcard(Path.join([home, "projects", "*", "#{id}.jsonl"]))
            end),
         do: path
+  end
+
+  # A long-running process working in `dir`. The sandbox runs the gateway in
+  # its own user namespace, where a process outside it cannot be inspected;
+  # the service joins that namespace, as a service the gateway's host runs
+  # would be visible to it.
+  defp start_service!(ctx, dir) do
+    own = File.read_link!("/proc/self/ns/user")
+
+    gateway =
+      ctx.sandbox.gateway.os_pid
+      |> Tightbeam.ClientE2E.LegGateway.descendant_pids()
+      |> Enum.find(fn pid ->
+        (Tightbeam.ClientE2E.LegGateway.process_command(pid) || "") =~ "beam.smp" and
+          File.read_link("/proc/#{pid}/ns/user") not in [{:ok, own}, {:error, :enoent}]
+      end)
+
+    {executable, args} =
+      if gateway,
+        do:
+          {System.find_executable("nsenter"),
+           [
+             "--target",
+             gateway,
+             "--user",
+             "--preserve-credentials",
+             "--wd=" <> dir,
+             "sleep",
+             "900"
+           ]},
+        else: {System.find_executable("sleep"), ["900"]}
+
+    port = Port.open({:spawn_executable, executable}, [:binary, args: args, cd: dir])
+    {:os_pid, pid} = Port.info(port, :os_pid)
+    Process.sleep(500)
+    assert File.exists?("/proc/#{pid}"), "the service did not start"
+    pid
   end
 
   defp workdir(ctx, key) do
