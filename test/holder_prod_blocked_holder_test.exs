@@ -61,8 +61,9 @@ defmodule Tightbeam.HolderProdBlockedHolderTest do
 
     for holder <- blocked, do: queue_turn(db, holder, start - @hour)
 
-    # The holder filed its own wait.
-    assert %{wake_id: _} =
+    # The holder filed its own wait before it went quiet, so only that
+    # pending wait keeps it from being prodded.
+    assert %{wake_id: own_wait} =
              Wakes.schedule(db, %{
                session_key: "waiting",
                creator_session_key: "waiting",
@@ -70,6 +71,8 @@ defmodule Tightbeam.HolderProdBlockedHolderTest do
                prompt: "Waiting for an external event",
                due_at: start + 30 * @hour
              })
+
+    query!(db, "UPDATE wakes SET createdAt=?2 WHERE wakeId=?1", [own_wait, start - @hour])
 
     # A pending wake the system created for the holder is not a wait it filed.
     assert %{wake_id: _} =
@@ -121,6 +124,8 @@ defmodule Tightbeam.HolderProdBlockedHolderTest do
     end
 
     refute Map.has_key?(by_holder, "waiting")
+    refute HolderProd.evidence(db, "fixture-work-waiting", "waiting")
+    assert %{quietSince: _} = HolderProd.evidence(db, "fixture-work-idle-1", "idle-1")
     for holder <- blocked, do: refute(Map.has_key?(by_holder, holder))
     for holder <- raced, do: assert([[_, "pending", nil, nil]] = by_holder[holder])
 
