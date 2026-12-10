@@ -37,8 +37,6 @@ pub(crate) enum Onboarding {
     OpenCodeGoKey,
     NamedOpenAiEndpoint,
     AntigravityNativeLogin,
-    #[cfg(test)]
-    Fixture,
 }
 
 impl Onboarding {

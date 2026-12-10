@@ -1203,10 +1203,6 @@ fn signal_process_instance(
 }
 
 fn read_process_group(pid: libc::pid_t) -> io::Result<libc::pid_t> {
-    #[cfg(test)]
-    if let Some(errno) = PROCESS_GROUP_ERRNO.with(|value| value.take()) {
-        return Err(io::Error::from_raw_os_error(errno));
-    }
     let pgid = unsafe { libc::getpgid(pid) };
     if pgid == -1 {
         Err(io::Error::last_os_error())
@@ -1218,7 +1214,6 @@ fn read_process_group(pid: libc::pid_t) -> io::Result<libc::pid_t> {
 #[cfg(test)]
 thread_local! {
     static PROCESS_SIGNAL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static PROCESS_GROUP_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 // Every captured member uses the stricter process errno classification on both
