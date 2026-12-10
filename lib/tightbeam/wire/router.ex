@@ -446,6 +446,12 @@ defmodule Tightbeam.Wire.Router do
                     call
                 end
 
+              call =
+                case {auth, verb, principal} do
+                  {:org, "tune", {:user, _}} -> Map.put(call, :user_model_switch, true)
+                  _ -> call
+                end
+
               dispatch_with_artifact_upload(conn, call)
             else
               {:error, status, code, message} ->
@@ -998,8 +1004,7 @@ defmodule Tightbeam.Wire.Router do
     conn = Plug.Conn.fetch_query_params(conn)
     key = conn.query_params["sessionKey"] || ""
 
-    with {:ok, principal} <- session_status_principal(conn),
-         {:ok, _session} <- visible_session(key, principal, conn),
+    with {:ok, _session} <- session_status_session(key, conn),
          status when not is_nil(status) <- session_status(conn).(key) do
       json(conn, 200, status)
     else
@@ -4029,12 +4034,21 @@ defmodule Tightbeam.Wire.Router do
   defp session_status(conn),
     do: deps(conn)[:session_status] || (&Tightbeam.Gateway.session_status/1)
 
-  defp session_status_principal(conn) do
+  defp session_status_session(key, conn) do
     if Tightbeam.Wire.OperatorSession.operator_token?(bearer_token(conn), deps(conn)) do
       case Tightbeam.Wire.OperatorSession.resolve_user(db(conn), conn.query_params["asUser"]) do
         {:ok, user} ->
           Tightbeam.RequestContext.resolve_principal("user", user.user_id)
-          {:ok, user}
+
+          case visible_session(key, user, conn) do
+            {:error, 404, "not_found", nil} = error ->
+              if Tightbeam.Gateway.model_choice_participant?(db(conn), key, user.user_id),
+                do: {:ok, :participant},
+                else: error
+
+            visible ->
+              visible
+          end
 
         {:error, "not_found"} ->
           {:error, 404, "not_found", nil}
@@ -4043,7 +4057,7 @@ defmodule Tightbeam.Wire.Router do
           {:error, 400, "invalid_message", "asUser is required"}
       end
     else
-      device_auth(conn)
+      with {:ok, device} <- device_auth(conn), do: visible_session(key, device, conn)
     end
   end
 
