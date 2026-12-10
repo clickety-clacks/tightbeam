@@ -608,18 +608,20 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
 
   defp codex_adapter_fixture_source do
     "  async resumeSession(request) {\n" <>
-      "    await this.codexClient.threadResume({\n" <>
+      "    await this.resumeThreadWithInstructions({\n" <>
       "      excludeTurns: true,\n" <>
       "      modelProvider: await this.getResumeModelProvider(),\n" <>
-      "      threadId: request.sessionId\n" <>
-      "    });\n" <>
+      "      threadId: request.sessionId,\n" <>
+      "      ...instructions?.text !== void 0 ? { developerInstructions: instructions.developerInstructions } : {}\n" <>
+      "    }, request, previousInstructions);\n" <>
       "  }\n" <>
       "  async loadSession(request) {\n" <>
-      "    await this.codexClient.threadResume({\n" <>
+      "    await this.resumeThreadWithInstructions({\n" <>
       "      excludeTurns: true,\n" <>
       "      modelProvider: await this.getResumeModelProvider(),\n" <>
-      "      threadId: request.sessionId\n" <>
-      "    });\n" <>
+      "      threadId: request.sessionId,\n" <>
+      "      ...instructions?.text !== void 0 ? { developerInstructions: instructions.developerInstructions } : {}\n" <>
+      "    }, request, previousInstructions);\n" <>
       "  }\n"
   end
 
