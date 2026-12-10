@@ -7294,6 +7294,28 @@ defmodule Tightbeam.Gateway do
 
   defp selection_config_node(_), do: nil
 
+  defp exact_model_selection_refusal?(reason, %Model{} = model) do
+    ref = Model.to_ref(model)
+    node = reason |> ErrorDiagnostic.of() |> selection_config_node()
+
+    case node do
+      %{"origin" => "acp_adapter", "configId" => "model", "value" => ^ref,
+        "reason" => raw} when is_map(raw) ->
+        details = if is_map(raw["data"]), do: raw["data"]["details"]
+
+        rejected =
+          for "Invalid value for config option model: " <> model_id <- [raw["message"], details],
+              do: model_id
+
+        Enum.uniq(rejected) == [ref]
+
+      _ ->
+        false
+    end
+  end
+
+  defp exact_model_selection_refusal?(_reason, _model), do: false
+
   defp apply_failure_text(:model_unavailable),
     do: "the installed local client rejected the requested model as unsupported"
 
@@ -11291,7 +11313,10 @@ defmodule Tightbeam.Gateway do
           end
 
         tune_error(
-          "model_apply_failed",
+          if(exact_model_selection_refusal?(reason, model),
+            do: "model_unavailable",
+            else: "model_apply_failed"
+          ),
           apply_failure(reason),
           ErrorDiagnostic.with_facts(reason,
             operation: "tune",
@@ -11717,7 +11742,7 @@ defmodule Tightbeam.Gateway do
           %{
             ok: false,
             code:
-              if(model_unsupported_reason?(reason),
+              if(model_unsupported_reason?(reason) or exact_model_selection_refusal?(boundary, new_ref),
                 do: "model_unavailable",
                 else: "model_apply_failed"
               ),
