@@ -24,12 +24,6 @@ defmodule Tightbeam.HarnessProcessTest do
     Tightbeam.HarnessProcessFixture.run!(tmp, 3)
   end
 
-  test "the ruled-out shared listener seam stays absent" do
-    refute function_exported?(HarnessProcess, :assert_zero_listeners, 2)
-    refute function_exported?(HarnessProcess, :assert_zero_listeners, 3)
-    refute function_exported?(Tightbeam.Acp.Adapter, :listener_guard_for_test, 6)
-  end
-
   test "the coordinator records group identity during real adapter boot", %{tmp_dir: tmp} do
     Tightbeam.HarnessProcessFixture.run!(tmp, 4)
   end

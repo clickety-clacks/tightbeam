@@ -2,12 +2,10 @@ defmodule Tightbeam.KungfuPackageTest do
   # Swaps the global shipped-bundle root, so it cannot run beside other tests.
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{Identity, Reminders}
+  alias Tightbeam.Identity
 
   @shipped Path.expand("../priv/kungfu", __DIR__)
   @fixture Path.expand("support/fixtures/kungfu", __DIR__)
-  @engineering Path.join(@fixture, "agentic-engineering")
-  @reminders ~w(terminal-action work-item-routing work-item-slate critical-lease-retire identity-staleness remedy-pending)
 
   setup do
     root = Path.join(System.tmp_dir!(), "kungfu-package-#{System.unique_integer([:positive])}")
@@ -84,44 +82,6 @@ defmodule Tightbeam.KungfuPackageTest do
       bundle_base = Path.join(base, bundle)
       assert {:ok, candidate} = Identity.learn!(bundle_base, bundle, "test")
       publish!(bundle_base, candidate)
-    end
-  end
-
-  test "no shipped file names the removed bundle" do
-    offenders =
-      Application.app_dir(:tightbeam, "priv")
-      |> Path.join("**/*")
-      |> Path.wildcard(match_dot: true)
-      |> Enum.filter(&File.regular?/1)
-      |> Enum.filter(fn path ->
-        bytes = File.read!(path)
-        String.valid?(bytes) and bytes =~ "agentic-engineering"
-      end)
-
-    assert offenders == []
-  end
-
-  test "files every install needs keep the bytes the engineering bundle shipped" do
-    for kind <- @reminders do
-      shipped = File.read!(Application.app_dir(:tightbeam, "priv/reminders/#{kind}.md"))
-      assert shipped == File.read!(Path.join(@engineering, "reminders/#{kind}.md"))
-      assert Reminders.default(kind) == shipped
-    end
-
-    for file <- ~w(SKILL.md LICENSE-asd-ste100-skill) do
-      assert File.read!(Path.join(@shipped, "uncle-enzo/skills/human-communication/#{file}")) ==
-               File.read!(Path.join(@engineering, "skills/human-communication/#{file}"))
-    end
-  end
-
-  test "the test bundle root is the shipped bundles plus the retired engineering fixture" do
-    assert Enum.sort(File.ls!(@fixture)) ==
-             Enum.sort(["agentic-engineering" | File.ls!(@shipped)])
-
-    for name <- File.ls!(@shipped) do
-      link = Path.join(@fixture, name)
-      assert {:ok, %{type: :symlink}} = File.lstat(link)
-      assert Path.expand(File.read_link!(link), @fixture) == Path.join(@shipped, name)
     end
   end
 

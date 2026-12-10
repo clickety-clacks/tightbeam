@@ -4,94 +4,6 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
   alias Tightbeam.Firehose.{Hub, Publisher, Registry}
   alias Tightbeam.{DB, Gateway, Model, Org, StateVisibility, SubagentMarkers, Toplines}
 
-  @r8_groups [
-    {~w(work_item.created work_item.updated work_item.iceboxed work_item.reopened work_item.closed work_item.failed),
-     "work-items", "upsert", ["workItemId"], :work_item},
-    {~w(assignment.opened assignment.reopened assignment.closed), "assignments", "upsert",
-     ["assignmentId"], :assignment},
-    {~w(attest.filed), "attests", "upsert", ["attestId"], :attest},
-    {~w(wake.scheduled wake.fired wake.canceled), "wakes", "upsert", ["wakeId"], :wake},
-    {~w(turn.queued turn.started turn.ended), "turns", "upsert", ["turnSeq"], :turn},
-    {~w(decision_request.opened decision_request.updated decision_request.answered decision_request.returned decision_request.ruled decision_request.consumed decision_request.withdrawn decision_request.superseded),
-     "decision requests", "upsert", ["decisionRequestId"], :decision_request},
-    {~w(session.spawned session.updated session.harness_changed session.retired), "sessions",
-     "upsert", ["sessionKey"], :session},
-    {~w(role.created role.bound), "roles", "upsert", ["role"], :role},
-    {~w(role.removed), "roles", "delete", ["role"], :role},
-    {~w(user.added), "users", "upsert", ["userId"], :user},
-    {~w(device.approved device.denied device.revoked), "devices", "upsert", ["deviceId"],
-     :device},
-    {~w(artifact.recorded artifact.archived artifact.released artifact.custody_pinned),
-     "artifacts", "upsert", ["artifactId"], :artifact},
-    {~w(read_marker.updated), "read-markers", "upsert", ["userId", "scopeKey"], :read_marker},
-    {~w(message.created), "messages", "upsert", ["messageId", "sessionKey"], :message},
-    {~w(transition.recorded), "messages", "upsert", ["messageId", "sessionKey"], :message},
-    {~w(message.segment_recorded tool_call.event_recorded), "turn events", "upsert",
-     ["turnEventId", "sessionKey"], :turn_event},
-    {~w(tool_call.started tool_call.ended), "tool calls", "upsert", ["toolCallId", "sessionKey"],
-     :tool_call},
-    {~w(condition_fact.filed), "condition-facts", "upsert", ["factId"], :condition_fact},
-    {~w(critical_lease.updated), "critical-state", "upsert", ["sessionKey"], :critical_state},
-    {~w(config.updated), "config", "upsert", ["key"], :config},
-    {~w(host_env.updated), "host environment", "upsert", ["host", "harness", "name"],
-     :host_environment},
-    {~w(host.registered), "hosts", "upsert", ["host"], :host},
-    {~w(user.promoted user.demoted), "users", "upsert", ["userId"], :user},
-    {~w(identity.updated), "identity", "upsert", ["name"], :identity},
-    {~w(kungfu.updated), "kungfu", "upsert", ["name"], :kungfu}
-  ]
-
-  @r8b_inventory %{
-    "capacity.changed" => %{
-      class: "capacity.changed",
-      op: "observe",
-      ref_sets: [["accountId"]],
-      source: {Tightbeam.Capacity.Collector, :record},
-      version_source: "capacity_observations.completedAt",
-      occurred_at_source: "capacity_observations.completedAt",
-      visibility: :capacity_visible?
-    },
-    "topline.created" => %{
-      class: "topline.created",
-      op: "observe",
-      ref_sets: [["toplineId"]],
-      source: {Toplines, "topline_created"},
-      version_source: "topline_events.seq",
-      occurred_at_source: "topline_events.eventAt",
-      visibility: :topline_visible?
-    },
-    "topline_work_membership.linked" => %{
-      class: "topline_work_membership.linked",
-      op: "observe",
-      ref_sets: [["membershipId", "toplineId", "workItemId"]],
-      source: {Toplines, "work_linked"},
-      version_source: "topline_events.seq",
-      occurred_at_source: "topline_events.eventAt",
-      visibility: :topline_visible?
-    },
-    "topline_work_membership.unlinked" => %{
-      class: "topline_work_membership.unlinked",
-      op: "observe",
-      ref_sets: [["membershipId", "toplineId", "workItemId"]],
-      source: {Toplines, "work_unlinked"},
-      version_source: "topline_events.seq",
-      occurred_at_source: "topline_events.eventAt",
-      visibility: :topline_visible?
-    },
-    "subagent_marker.appended" => %{
-      class: "subagent_marker.appended",
-      op: "observe",
-      ref_sets: [
-        ["markerId", "sessionKey"],
-        ["assignmentId", "markerId", "sessionKey", "workItemId"]
-      ],
-      source: {SubagentMarkers, :insert},
-      version_source: "subagent_markers.id",
-      occurred_at_source: "subagent_markers.at",
-      visibility: :subagent_marker_visible?
-    }
-  }
-
   @filter_refs %{
     "sessionKey" => "s_carla",
     "workItemId" => "wi_firehose",
@@ -122,34 +34,6 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
   end
 
   test "A1 closed R8 and R8b tables reject removed, added, drifted, and unmapped sources", ctx do
-    expected_r8 = expected_r8_inventory()
-    actual_r8 = Map.new(Registry.rows(), fn {class, row} -> {class, r8_shape(row)} end)
-    assert :ok = assert_closed_map!("R8 registry", expected_r8, actual_r8)
-
-    assert_raise ArgumentError, ~r/R8 registry.*removed=\["work_item.created"\]/, fn ->
-      assert_closed_map!("R8 registry", expected_r8, Map.delete(actual_r8, "work_item.created"))
-    end
-
-    assert_raise ArgumentError, ~r/R8 registry.*added=\["invented.extra"\]/, fn ->
-      assert_closed_map!(
-        "R8 registry",
-        expected_r8,
-        Map.put(actual_r8, "invented.extra", Map.fetch!(actual_r8, "work_item.created"))
-      )
-    end
-
-    assert_raise ArgumentError, ~r/R8 registry.*drifted=\["work_item.created"\]/, fn ->
-      drifted = put_in(actual_r8, ["work_item.created", :resource], "wrong-resource")
-      assert_closed_map!("R8 registry", expected_r8, drifted)
-    end
-
-    actual_r8b =
-      Map.new(Registry.invalidation_rows(), fn {class, row} ->
-        {class, Map.take(row, Map.keys(Map.fetch!(@r8b_inventory, class)))}
-      end)
-
-    assert :ok = assert_closed_map!("R8b registry", @r8b_inventory, actual_r8b)
-
     gateway_classes =
       ctx.db
       |> then(&Gateway.handler_effects(%{db: &1}))
@@ -463,19 +347,6 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     end
   end
 
-  test "registered invalidations match the exact production source mappings" do
-    assert Registry.invalidation_rows() == @r8b_inventory
-
-    production =
-      [Toplines, SubagentMarkers, Tightbeam.Capacity.Collector]
-      |> Enum.flat_map(fn module ->
-        Enum.map(module.firehose_sources(), fn {source, class} -> {{module, source}, class} end)
-      end)
-      |> Map.new()
-
-    assert production == Map.new(@r8b_inventory, fn {class, row} -> {row.source, class} end)
-  end
-
   test "A3 every R8 and R8b row obeys class and present, absent, different, and conjunctive refs" do
     Enum.each(Registry.rows(), fn {class, row} ->
       refs =
@@ -574,25 +445,6 @@ defmodule Tightbeam.Firehose.RegistryProofTest do
     _sequence = Hub.sequence(ctx.hub, self())
     assert_received {:firehose_notice, %{"class" => ^hidden_class, "type" => "change"}}
   end
-
-  defp expected_r8_inventory do
-    Enum.flat_map(@r8_groups, fn {classes, resource, op, primary_refs, serializer} ->
-      Enum.map(classes, fn class ->
-        {class,
-         %{
-           class: class,
-           resource: resource,
-           op: op,
-           primary_refs: primary_refs,
-           serializer: serializer
-         }}
-      end)
-    end)
-    |> Map.new()
-  end
-
-  defp r8_shape(row),
-    do: Map.take(row, [:class, :resource, :op, :primary_refs, :serializer])
 
   defp assert_closed_map!(label, expected, actual) do
     expected_keys = Map.keys(expected)

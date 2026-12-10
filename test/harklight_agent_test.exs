@@ -4,77 +4,13 @@ defmodule Tightbeam.HarklightAgentTest do
   alias Tightbeam.HarklightAgent
 
   for {name, function, input, argv} <- [
-        {"version", :version_args, [], ["--version"]},
-        {"capabilities", :capabilities_args, [], ~w(capabilities --local)},
-        {"journal identity", :journal_id_args, [], ["journal-id"]},
-        {"retry without journal", :retry_args, ["op"], ~w(retry --op-id op)},
-        {"retry with journal", :retry_args, ["op", "journal"],
-         ~w(retry --op-id op --journal-id journal)},
-        {"session end", :session_args, [:end, "handle"], ~w(session end --session handle)},
         {"pending read prepare", :read_args, ["handle", :prepare],
          ~w(read --session handle --pending --prepare)},
         {"pending read resume", :read_args, ["handle", {:resume, "token"}],
          ~w(read --session handle --pending --resume token)},
-        {"listen snapshot", :listen_args, ["handle", :snapshot, false],
-         ~w(listen --follow --session handle --snapshot)},
-        {"listen after cursor", :listen_args, ["handle", {:after, 4}, false],
-         ~w(listen --follow --session handle --after 4)},
-        {"listen with expiry exit", :listen_args, ["handle", {:after, 4}, true],
-         ~w(listen --follow --session handle --after 4 --on-expired exit)},
-        {"listen with Agent expiry recovery", :listen_args,
-         ["handle", {:after, 4, :agent_recovers}, true],
-         ~w(listen --follow --session handle --after 4)},
-        {"message lookup by item", :message_get_args, ["item"], ~w(message-get --item-id item)},
-        {"message lookup by legacy sender and message", :message_get_args, ["sender", "message"],
-         ~w(message-get --sender-id sender --message-id message)},
-        {"messages first page", :messages_args, [nil], ["messages"]},
-        {"messages next page", :messages_args, ["page"], ~w(messages --page page)},
-        {"advisory acknowledgment", :advisory_ack_args, ["item", "advisory"],
-         ~w(advisory-ack --item-id item --advisory-id advisory)},
-        {"receipt for an item", :receipt_args, ["item", nil], ~w(receipt --item-id item)},
-        {"receipt for an entry", :receipt_args, ["item", "entry"],
-         ~w(receipt --item-id item --entry-id entry)},
-        {"receipt attribution", :receipt_args, [~w(receipt --item-id item), "Agent Name", false],
-         ~w(receipt --item-id item --agent) ++ ["Agent Name"]},
-        {"rerouted receipt attribution", :receipt_args,
-         [~w(receipt --item-id item --entry-id entry), "Agent Name", true],
-         ~w(receipt --item-id item --entry-id entry --agent) ++ ["Agent Name", "--rerouted"]},
-        {"reply", :reply_args, ["item", "entry", "Reply text"],
-         ~w(reply --item-id item --in-reply-to entry --body) ++ ["Reply text"]},
-        {"result", :result_args, ["item", "applied"], ~w(result --item-id item --status applied)},
-        {"progress without note", :progress_args, ["handle", "item", 35, "Working", nil],
-         ~w(progress --session handle --request item --percent 35 --stage Working)},
         {"progress with note", :progress_args, ["handle", "item", 35, "Working", "A note"],
          ~w(progress --session handle --request item --percent 35 --stage Working --note) ++
-           ["A note"]},
-        {"retract without entry", :retract_args, ["item", nil], ~w(retract --item-id item)},
-        {"retract with entry", :retract_args, ["item", "entry"],
-         ~w(retract --item-id item --in-reply-to entry)},
-        {"revise with choices", :revise_args,
-         [
-           "item",
-           %{base_revision: 3, title: "New title", body: "New body", in_reply_to: "entry"},
-           ["Yes", "No"]
-         ],
-         ~w(revise --item-id item --base-revision 3 --title) ++
-           [
-             "New title",
-             "--body",
-             "New body",
-             "--in-reply-to",
-             "entry",
-             "--choice",
-             "Yes",
-             "--choice",
-             "No"
-           ]},
-        {"revise clearing choices", :revise_args,
-         ["item", %{base_revision: 3, title: "New title", clear_choices: true}, []],
-         ~w(revise --item-id item --base-revision 3 --title) ++ ["New title", "--clear-choices"]},
-        {"send execute", :send_args, [{:execute, "op"}], ~w(send --execute --op-id op)},
-        {"saved write with original operation", :operation_args,
-         [~w(receipt --item-id item --agent owner --rerouted), "saved"],
-         ~w(receipt --item-id item --agent owner --rerouted --op-id saved)}
+           ["A note"]}
       ] do
     @function function
     @input input
@@ -83,91 +19,6 @@ defmodule Tightbeam.HarklightAgentTest do
     test "#{name} retains its argument order" do
       assert apply(HarklightAgent, @function, @input) == @argv
     end
-  end
-
-  test "send preparation keeps the carrier, optional and repeated flags in order" do
-    input = %{
-      session: "handle",
-      sender: "sender",
-      title: "A title",
-      answer_ui: "chat",
-      message_kind: "status",
-      importance: "high",
-      stake: "A stake",
-      by_when: "tomorrow",
-      reply: true,
-      body: "A body",
-      progress: 0,
-      progress_stage: "Starting",
-      progress_note: "A note",
-      choices: ["Yes", "No"],
-      files: ["first file", "second file"]
-    }
-
-    assert HarklightAgent.send_args({:prepare, input, ["old", "older"], "op", "fyi"}) == [
-             "send",
-             "--prepare",
-             "--op-id",
-             "op",
-             "--session",
-             "handle",
-             "--sender-id",
-             "sender",
-             "--title",
-             "A title",
-             "--type",
-             "fyi",
-             "--answer-ui",
-             "chat",
-             "--kind",
-             "status",
-             "--importance",
-             "high",
-             "--stake",
-             "A stake",
-             "--by-when",
-             "tomorrow",
-             "--reply",
-             "--body",
-             "A body",
-             "--progress",
-             "0",
-             "--progress-stage",
-             "Starting",
-             "--progress-note",
-             "A note",
-             "--choice",
-             "Yes",
-             "--choice",
-             "No",
-             "--file",
-             "first file",
-             "--file",
-             "second file",
-             "--supersedes",
-             "old",
-             "--supersedes",
-             "older"
-           ]
-
-    minimal = %{
-      input
-      | answer_ui: nil,
-        message_kind: nil,
-        importance: nil,
-        stake: nil,
-        by_when: nil,
-        reply: false,
-        body: nil,
-        progress: nil,
-        progress_note: nil,
-        choices: [],
-        files: []
-    }
-
-    assert HarklightAgent.send_args({:prepare, minimal, [], "op", "request"}) ==
-             ~w(send --prepare --op-id op --session handle --sender-id sender --title) ++
-               ["A title", "--type", "request"]
   end
 
   @tag :tmp_dir

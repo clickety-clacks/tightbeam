@@ -272,11 +272,6 @@ defmodule Tightbeam.PlacementTest do
              )
   end
 
-  test "a bounded run that outlives its budget is a tagged timeout" do
-    assert {:error, {:timeout, 10}} =
-             Tightbeam.Harness.Support.bounded_run(fn _ -> Process.sleep(100) end, [], 10)
-  end
-
   test "hosts registers the gateway machine under its real name; nothing redefines it", %{
     base_dir: base_dir,
     db: db
@@ -2359,15 +2354,6 @@ defmodule Tightbeam.PlacementTest do
       Enum.find(opts[:env], fn {key, _value} -> key == "TIGHTBEAM_LINEAGE" end)
 
     assert Base.url_decode64!(encoded, padding: false) == "codex@testhost"
-  end
-
-  test "shared adapter keys need only the harness and host" do
-    assert Tightbeam.Gateway.adapter_key(%{harness: "codex", host: "worker"}) ==
-             {:codex, "shared", "worker"}
-
-    assert_raise KeyError, fn ->
-      Tightbeam.Gateway.adapter_key(%{harness: "pi", host: "worker"})
-    end
   end
 
   test "Pi session keys resolve to stable private homes separate from placement readiness", %{

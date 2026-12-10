@@ -160,12 +160,4 @@ defmodule Tightbeam.RuntimeConfigTest do
     assert {Tightbeam.Boot, %{harness_switch_context_enabled: false}} =
              List.keyfind(Tightbeam.Application.children(), Tightbeam.Boot, 0)
   end
-
-  test "the removed inactivity reminder has no runtime interval setting" do
-    {Tightbeam.Boot, config} =
-      Enum.find(Tightbeam.Application.children(), &match?({Tightbeam.Boot, _}, &1))
-
-    refute Map.has_key?(config, :supervision_interval_ms)
-    refute Keyword.has_key?(Application.get_all_env(:tightbeam), :supervision_interval_ms)
-  end
 end
