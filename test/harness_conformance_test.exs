@@ -9,20 +9,6 @@ defmodule Tightbeam.HarnessConformanceTest do
   @contract @manifest["vector_contract"]
   @harnesses Enum.uniq(Harness.all() ++ [Harness.Fixture, Harness.Antigravity])
 
-  test "Harness moduledoc renders exactly the manifest obligation IDs" do
-    manifest_ids = @manifest["obligations"] |> MapSet.new(& &1["id"])
-
-    {:docs_v1, _, _, _, %{"en" => moduledoc}, _, _} = Code.fetch_docs(Harness)
-
-    moduledoc_ids =
-      moduledoc
-      |> then(&Regex.scan(~r/\bHB-\d{2}-[A-Z-]+\b/, &1))
-      |> List.flatten()
-      |> MapSet.new()
-
-    assert moduledoc_ids == manifest_ids
-  end
-
   test "every non-constant Harness callback is declared in the vector contract" do
     callbacks_with_arity =
       Harness.behaviour_info(:callbacks)

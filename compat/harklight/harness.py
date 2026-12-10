@@ -1132,7 +1132,7 @@ def scenario_default(w):
 
 
 OPTIN = ["TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE=true", "TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING=true", "TIGHTBEAM_HARKLIGHT_FOCUS_OPTIN=true",
-         "TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED=true", "TIGHTBEAM_HARKLIGHT_POSTCLOSE_CHAT_CLAUSE=true"]
+         "TIGHTBEAM_HARKLIGHT_POSTCLOSE_CHAT_CLAUSE=true"]
 
 
 def scenario_optin(w):
@@ -1498,10 +1498,7 @@ def scenario_shared(w):
     """One Harklight stream per account: conversations of several sessions share one listener process, and its
     count and the gateway's open file handles stay flat as conversations are added. Takes about fifteen minutes,
     or about six with a Server whose Chat window the scenario can shorten."""
-    # The gateway's focus follower reads its connection without a declaration: the Server marks delivered
-    # everything it is served, other systems' conversations too, and what it read in a batch is missing
-    # from the stream's pending reads. It is off here until the Agent's focus follower stops doing that.
-    g = Gateway(w, "shared", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true", "TIGHTBEAM_HARKLIGHT_FOCUS_OPTIN=false"], accounts=True)
+    g = Gateway(w, "shared", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"], accounts=True)
     R = g.R
     g.start()
     try:

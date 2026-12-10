@@ -3418,6 +3418,15 @@ defmodule Tightbeam.WorkItemBracketsTest do
                    DB.query(ctx.db, "UPDATE wakes SET dueAt=0 WHERE wakeId=?1", [wait.wakeId])
 
           assert :ok = Wakes.fire_due(item_wait_scheduler(ctx))
+
+          # The fallback delivers a turn. A holder with a turn waiting is not
+          # prodded, so that turn runs before the holder is judged again.
+          assert {:ok, turn} = Ledger.claim_next(ctx.db, "new-owner", "item-wait-fallback-test")
+
+          assert :ok =
+                   Ledger.finish(ctx.db, turn.seq, "delivered", nil,
+                     owner_lease: turn.owner_lease
+                   )
       end
 
       refute get(ctx, item.id).wait.active

@@ -45,8 +45,6 @@ defmodule Tightbeam.FeatureFlags do
      false, :data, :boolean},
     {"harklight_pending_open_enabled", :harklight_pending_open_enabled,
      "TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED", false, :schema, :boolean},
-    {"harklight_grouped_outage_notices_enabled", :harklight_grouped_outage_notices_enabled,
-     "TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED", true, :schema, :boolean},
     {"harklight_focus_optin", :harklight_focus_optin, "TIGHTBEAM_HARKLIGHT_FOCUS_OPTIN", true,
      :schema, :boolean},
     {"harklight_postclose_chat_clause", :harklight_postclose_chat_clause,

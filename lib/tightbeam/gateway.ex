@@ -1241,12 +1241,13 @@ defmodule Tightbeam.Gateway do
 
         case p[:action] do
           "status" ->
-            rows = WorkspaceCleanup.statuses(db, if(admin?, do: nil, else: owner || ""), config)
-
             rows =
-              if is_binary(p[:session_key]),
-                do: Enum.filter(rows, &(&1.session_key == p.session_key)),
-                else: rows
+              WorkspaceCleanup.statuses(
+                db,
+                if(admin?, do: nil, else: owner || ""),
+                config,
+                if(is_binary(p[:session_key]), do: p.session_key)
+              )
 
             %{cleanups: rows}
 

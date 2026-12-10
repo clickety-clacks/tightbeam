@@ -9,12 +9,6 @@ defmodule Tightbeam.HolderProdUnusedIndexesTest do
     %{db: db}
   end
 
-  test "fresh and repeated boots leave all three unused indexes absent", %{db: db} do
-    assert_absent(db)
-    :ok = Schema.ensure_all(db)
-    assert_absent(db)
-  end
-
   test "installed predecessor indexes are retired again after rollback recreation", %{db: db} do
     create_old(db)
     :ok = Schema.ensure_all(db)

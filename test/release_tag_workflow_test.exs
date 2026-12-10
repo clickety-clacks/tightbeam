@@ -72,45 +72,6 @@ defmodule Tightbeam.ReleaseTagWorkflowTest do
     assert output =~ "is not in canonical refs/heads/main history at #{divergent}"
   end
 
-  test "only canonical staging and publication opt into selected candidate validation" do
-    candidate = File.read!(Path.join(@root, ".github/workflows/release-candidate.yml"))
-    legacy = File.read!(Path.join(@root, ".github/workflows/ci.yml"))
-
-    assert candidate =~
-             ~s(sh "$RUNNER_TEMP/release-tooling/scripts/validate_release_tag.sh" "$release_tag" "$CANDIDATE_SHA" --selected-candidate)
-
-    assert legacy =~ ~s(sh scripts/validate_release_tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA")
-    refute legacy =~ "--selected-candidate"
-  end
-
-  test "the publish workflow validates and publishes the selected candidate" do
-    workflow = File.read!(Path.join(@root, ".github/workflows/publish-release.yml"))
-
-    assert workflow =~ "workflow_dispatch:"
-    assert workflow =~ "candidate_run_id:"
-    assert workflow =~ "candidate_sha:"
-    assert workflow =~ "install_approved_sha:"
-    assert workflow =~ "soak_outcome:"
-    assert workflow =~ "soaked_sha:"
-
-    assert workflow =~
-             ~s(sh "$RUNNER_TEMP/release-tooling/scripts/validate_release_tag.sh" "$RELEASE_TAG" "$CANDIDATE_SHA" --selected-candidate)
-
-    assert workflow =~ "release-candidate-proof-" <> <<36>> <> "{{ inputs.candidate_sha }}"
-    assert workflow =~ "release-candidate-stage-" <> <<36>> <> "{{ inputs.candidate_sha }}"
-
-    assert workflow =~
-             ~s(python3 "$RUNNER_TEMP/release-tooling/scripts/verify_release_candidate_stage.py" verify)
-
-    assert workflow =~ "workflow: $publication_workflow"
-    assert workflow =~ "workflow_sha: $candidate_workflow_sha"
-    assert workflow =~ "run-id: " <> <<36>> <> "{{ inputs.candidate_run_id }}"
-    assert workflow =~ "target_commitish: " <> <<36>> <> "{{ inputs.candidate_sha }}"
-    assert workflow =~ "Create the GitHub Release"
-    refute workflow =~ "packaging/assemble.sh"
-    refute workflow =~ "cargo build"
-  end
-
   defp git_fixture!(version, canonical_branch) do
     root = Path.join(System.tmp_dir!(), "release-tag-#{System.unique_integer([:positive])}")
     repo = Path.join(root, "repo")

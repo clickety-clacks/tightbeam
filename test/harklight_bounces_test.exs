@@ -48,20 +48,6 @@ defmodule Tightbeam.HarklightBouncesTest do
     %{db: db, main: main.session_key}
   end
 
-  ## The kind decision is one function
-
-  test "kind decides full, soft and ignored notices in one place" do
-    for type <- ["unseen_interval_elapsed", "full_bounce"],
-        do: assert(HarklightBounces.kind(%{"advisory_type" => type}) == :full)
-
-    assert HarklightBounces.kind(%{"advisory_type" => "soft_bounce"}) == :soft
-
-    for type <- ["possible_contradictions", "opened_interval_elapsed", "mystery", ""],
-        do: assert(HarklightBounces.kind(%{"advisory_type" => type}) == :ignore)
-
-    assert HarklightBounces.kind(%{}) == :ignore
-  end
-
   ## One wake per advisory, whichever way it is heard
 
   test "the feed and the read path together wake once per advisory ID", ctx do

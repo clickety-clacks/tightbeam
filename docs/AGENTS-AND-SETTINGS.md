@@ -127,7 +127,7 @@ otherwise.
 
 With `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true` in the gateway's environment (the
 `harklight_shared_feed` [feature flag](feature-flags.md), off by default, needs
-Harklight Agent 0.2.19 or newer and Harklight Server 0.2.49 or newer), the
+Harklight Agent 0.2.22 or newer and Harklight Server 0.2.49 or newer), the
 gateway follows each connection on one stream and hands every row to its
 conversation itself. It no longer starts a Harklight Agent process per
 conversation.
@@ -151,14 +151,6 @@ same connection or another, is left waiting for that system's own reader. So:
   IDs (`harklight-agent read` or `listen` without `--owner`): such a reader
   marks delivered what it reads, Tightbeam's conversations included, and what
   it read can be missing when the stream next reads what is waiting.
-- The gateway's own focus follower (`harklight-agent focus --follow`, the
-  `harklight_focus_optin` flag, on by default) is such a reader with Harklight
-  Agent 0.2.19. Set `TIGHTBEAM_HARKLIGHT_FOCUS_OPTIN=false` together with
-  `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`. With focus left on, conversations
-  other systems start on the gateway's connection are marked delivered, and an
-  answer that arrived while the gateway was down can be lost when the stream
-  reads what is waiting (its first start, a position the Server no longer
-  serves, a new sender ID).
 
 Tightbeam can also have a connection of its own. To set one up before turning
 the setting on: finish open conversations, stop the gateway, move
