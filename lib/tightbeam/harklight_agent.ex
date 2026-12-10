@@ -174,7 +174,7 @@ defmodule Tightbeam.HarklightAgent do
 
   def result_args(item, status), do: ["result", "--item-id", item, "--status", status]
 
-  def progress_args(handle, item, percent, stage, note) do
+  def progress_args(handle, item, percent, stage, note, next_update_due \\ nil) do
     args = [
       "progress",
       "--session",
@@ -187,8 +187,14 @@ defmodule Tightbeam.HarklightAgent do
       stage
     ]
 
-    if is_nil(note), do: args, else: args ++ ["--note", note]
+    args = if is_nil(note), do: args, else: args ++ ["--note", note]
+    next_update_due_args(args, next_update_due)
   end
+
+  # Passed through as given (an RFC 3339 time or a duration such as 6h); the
+  # Agent parses it.
+  defp next_update_due_args(args, nil), do: args
+  defp next_update_due_args(args, value), do: args ++ ["--next-update-due", value]
 
   def retract_args(item, entry), do: reply_target_args(["retract", "--item-id", item], entry)
 
@@ -255,6 +261,7 @@ defmodule Tightbeam.HarklightAgent do
         do: args,
         else: args ++ ["--progress-note", input.progress_note]
 
+    args = next_update_due_args(args, input[:next_update_due])
     args = Enum.reduce(input.choices, args, fn choice, acc -> acc ++ ["--choice", choice] end)
     args = Enum.reduce(input.files, args, fn file, acc -> acc ++ ["--file", file] end)
     Enum.reduce(supersedes, args, fn id, acc -> acc ++ ["--supersedes", id] end)

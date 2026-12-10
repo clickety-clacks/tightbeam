@@ -45,6 +45,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # A package is tested by the harness at the commit it was built from, so
+      # a candidate is never judged by checks for features it does not have.
+      # This workflow file stays the one dispatched.
+      - name: Use the package's own harness
+        env:
+          GH_TOKEN: ${{ github.token }}
+          E2E_PACKAGE: ${{ inputs.package }}
+        run: |
+          case "$E2E_PACKAGE" in
+            candidate:*) commit=$(gh run view "${E2E_PACKAGE#candidate:}" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha) ;;
+            tag:*) commit=$(git rev-parse --verify "refs/tags/${E2E_PACKAGE#tag:}^{commit}") ;;
+            build:*) commit=$(git rev-parse --verify "${E2E_PACKAGE#build:}^{commit}") ;;
+            *) commit=$(git rev-parse HEAD)
+               echo "e2e harness at $commit (the dispatched commit: $E2E_PACKAGE names no commit)"
+               exit 0 ;;
+          esac
+          git checkout --quiet --detach "$commit"
+          if [ ! -f scripts/e2e.sh ]; then
+            echo "::error::$E2E_PACKAGE was built from $commit, which has no e2e harness"
+            exit 2
+          fi
+          echo "e2e harness at $commit"
       - name: Run the e2e harness
         env:
           GH_TOKEN: ${{ github.token }}
