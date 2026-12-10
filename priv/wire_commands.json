@@ -75,6 +75,18 @@
         "handle": {"type": "string", "flag": "session"}
       },
       "exactlyOne": [["all", "messageId", "handle"]]
+    },
+    "harness-health-transitions": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "after": {"type": "integer"},
+        "limit": {"type": "integer"},
+        "snapshot": {"type": "boolean"}
+      }
     }
   }
 }
