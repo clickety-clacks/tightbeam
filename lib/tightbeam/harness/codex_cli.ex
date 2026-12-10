@@ -124,7 +124,8 @@ defmodule Tightbeam.Harness.CodexCli do
       [adapter] when is_binary(adapter) ->
         {:ok, ["/bin/sh", "-c", @launcher_scrub, "sh", "node", "-e", @probe_script, adapter]}
 
-      _ -> :unavailable
+      _ ->
+        :unavailable
     end
   end
 

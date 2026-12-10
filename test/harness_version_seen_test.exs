@@ -470,8 +470,12 @@ defmodule Tightbeam.HarnessVersionSeenTest do
 
     {executable, expected, version} =
       case selection do
-        :override -> {fixture.override, fixture.override, "0.177.3"}
-        :relative_override -> {fixture.relative, fixture.relative, "0.181.1"}
+        :override ->
+          {fixture.override, fixture.override, "0.177.3"}
+
+        :relative_override ->
+          {fixture.relative, fixture.relative, "0.181.1"}
+
         selection
         when selection in [
                :environment_override,
@@ -479,7 +483,9 @@ defmodule Tightbeam.HarnessVersionSeenTest do
                :writer_context_override
              ] ->
           {fixture.dispatcher, fixture.selected_engine, "0.188.4"}
-        _ -> {fixture.bundle, fixture.bundle, "0.154.7"}
+
+        _ ->
+          {fixture.bundle, fixture.bundle, "0.154.7"}
       end
 
     assert checked[:harness_version_observation] == %{
@@ -503,11 +509,13 @@ defmodule Tightbeam.HarnessVersionSeenTest do
       |> Enum.map(&JSON.decode!/1)
 
     assert probe["args"] == ["--version"]
+
     if selection == :provider_header_override do
       assert ["app-server", "-c", _provider, "-c", _definition] = launch["args"]
     else
       assert launch["args"] == ["app-server"]
     end
+
     assert probe["executable"] == launch["executable"]
     assert probe["node"] == launch["node"]
     assert probe["cwd"] == launch["cwd"]
