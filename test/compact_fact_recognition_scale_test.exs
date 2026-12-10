@@ -41,7 +41,8 @@ defmodule Tightbeam.CompactFactRecognitionScaleTest do
         'anthropic','fable','testhost','active',1,1);
       """)
 
-    # Gibson-sized pending set: half compact, half inline, all on one kind.
+    # Gibson-sized pending set: half compact, half inline, all on one kind
+    # and scope.
     for i <- 1..@pending do
       Application.put_env(:tightbeam, :compact_wake_writes, rem(i, 2) == 0)
 
@@ -52,7 +53,7 @@ defmodule Tightbeam.CompactFactRecognitionScaleTest do
         prompt: "Pending #{i}",
         due_at: Wakes.no_deadline(),
         condition_kind: @kind,
-        condition_scope: "scope-#{i}",
+        condition_scope: "probe",
         compact_trigger: true
       })
     end
@@ -119,7 +120,10 @@ defmodule Tightbeam.CompactFactRecognitionScaleTest do
              )
 
     assert {:ok, [[@history]]} =
-             DB.query(db, "SELECT COUNT(*) FROM wakes WHERE wakeId LIKE 'history-%' AND firedAt=2")
+             DB.query(
+               db,
+               "SELECT COUNT(*) FROM wakes WHERE wakeId LIKE 'history-%' AND firedAt=2"
+             )
 
     assert {:ok, []} =
              DB.transaction(db, &Wakes.recognize_condition_fact_in_txn(&1, fact_id))
