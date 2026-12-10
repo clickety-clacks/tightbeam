@@ -1313,8 +1313,11 @@ COMMANDS:
       archetypes/hosts); omitted, the archetype's default placement applies.
       A model is named by FIELDS, never one packed string: --model is the
       model itself, --effort its reasoning level, --context the vendor's
-      context-window variant when it offers more than one. All must come from
-      list's model catalog — never invent one.
+      context-window variant when it offers more than one.
+      Use `tightbeam list` to discover models and options for the chosen host
+      and harness. The catalog can be incomplete. Use a value supplied by the
+      harness or by the person requesting the session, and let the harness
+      confirm it.
 
   list
       Show the sessions you can address (with handles + provenance), the
