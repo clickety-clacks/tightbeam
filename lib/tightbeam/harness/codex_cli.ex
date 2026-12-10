@@ -4,6 +4,10 @@ defmodule Tightbeam.Harness.CodexCli do
   alias Tightbeam.Harness.Support
 
   @timeout_ms 10_000
+  # Ordinary harness-exec removes inherited writer context on the destination,
+  # before executing the local adapter or the remote env assignments. Do not
+  # read or forward that inherited descriptor during best-effort attribution.
+  @launcher_scrub ~S(unset TIGHTBEAM_ACCOUNT_WRITER_FD; exec "$@")
   # codex-acp 2.13.0 starts its adapter-relative bundle with process.execPath
   # when CODEX_PATH is absent or empty. A PATH codex is a different selection.
   # The ordinary installed entry uses /usr/bin/env node, so use that same Node
@@ -117,7 +121,9 @@ defmodule Tightbeam.Harness.CodexCli do
     # The environment-aware runner mirrors Conn's shell and process cwd.
     # opts[:cwd] is ACP session state, not a process cd.
     case Keyword.get(opts, :cmd) do
-      [adapter] when is_binary(adapter) -> {:ok, ["node", "-e", @probe_script, adapter]}
+      [adapter] when is_binary(adapter) ->
+        {:ok, ["/bin/sh", "-c", @launcher_scrub, "sh", "node", "-e", @probe_script, adapter]}
+
       _ -> :unavailable
     end
   end
@@ -135,7 +141,10 @@ defmodule Tightbeam.Harness.CodexCli do
         # The adapter's /usr/bin/env node entry chooses Node from this same env.
         env = Enum.drop(env_and_adapter, -1)
         probe = ["node", "-e", Support.shell_quote(@probe_script), Support.shell_quote(adapter)]
-        {:ok, ssh ++ ["exec", "env" | env ++ probe]}
+        # harness-exec precedes `env` on the destination. Scrub there, keeping
+        # explicit remote assignments in their original post-launcher order.
+        scrub = ["/bin/sh", "-c", Support.shell_quote(@launcher_scrub), "sh", "env"]
+        {:ok, ssh ++ ["exec" | scrub ++ env ++ probe]}
 
       _ ->
         :unavailable

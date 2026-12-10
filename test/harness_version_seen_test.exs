@@ -283,6 +283,14 @@ defmodule Tightbeam.HarnessVersionSeenTest do
     assert_codex_selection(ctx, :local, :provider_header_override, :native)
   end
 
+  for route <- [:local, :ssh] do
+    @codex_route route
+
+    test "#{route} Codex probe matches the launcher's inherited writer-context scrub", ctx do
+      assert_codex_selection(ctx, @codex_route, :writer_context_override)
+    end
+  end
+
   test "native launch probe keeps stdout but does not emit diagnostics to gateway stderr" do
     # Capture the subprocess's real OS stderr, not just an Elixir IO device.
     # This invokes the compiled production runner, not a replacement callback.
@@ -464,7 +472,12 @@ defmodule Tightbeam.HarnessVersionSeenTest do
       case selection do
         :override -> {fixture.override, fixture.override, "0.177.3"}
         :relative_override -> {fixture.relative, fixture.relative, "0.181.1"}
-        selection when selection in [:environment_override, :provider_header_override] ->
+        selection
+        when selection in [
+               :environment_override,
+               :provider_header_override,
+               :writer_context_override
+             ] ->
           {fixture.dispatcher, fixture.selected_engine, "0.188.4"}
         _ -> {fixture.bundle, fixture.bundle, "0.154.7"}
       end
@@ -501,6 +514,15 @@ defmodule Tightbeam.HarnessVersionSeenTest do
     assert probe["cwd"] == if(route == :local, do: fixture.process_cwd, else: fixture.remote_cwd)
     refute probe["version"] == "0.999.1"
     refute probe["version"] == "0.222.0"
+
+    if selection == :writer_context_override do
+      refute probe["version"] == "0.199.2"
+      refute String.contains?(output <> File.read!(fixture.log), fixture.writer_marker)
+      # An unproven selection still leaves all ordinary launch options intact.
+      File.write!(fixture.package_json, ~s({"name":"unproven-adapter","version":"2.13.0"}))
+      assert {:ok, ^opts} = CodexCli.prepare_launch(opts, host, run)
+      assert length(String.split(File.read!(fixture.log), "\n", trim: true)) == 2
+    end
 
     if selection == :bundle_only do
       refute File.exists?(Path.join(fixture.bin, "codex"))
@@ -599,6 +621,9 @@ defmodule Tightbeam.HarnessVersionSeenTest do
         :environment_override ->
           env ++ [{"CODEX_PATH", dispatcher}, {"FIXTURE_ENGINE_CHANNEL", "chosen"}]
 
+        :writer_context_override ->
+          env ++ [{"CODEX_PATH", dispatcher}, {"FIXTURE_ENGINE_CHANNEL", "chosen"}]
+
         :provider_header_override ->
           config = %{
             "model_provider" => "fallback",
@@ -633,6 +658,12 @@ defmodule Tightbeam.HarnessVersionSeenTest do
       package_json: package_json,
       package: package,
       env: env,
+      writer_marker: "tb-benign-inherited-writer-marker",
+      inherited_env:
+        if(selection == :writer_context_override,
+          do: [{"TIGHTBEAM_ACCOUNT_WRITER_FD", "tb-benign-inherited-writer-marker"}],
+          else: []
+        ),
       process_cwd: process_cwd,
       local_cwd: local_cwd,
       remote_cwd: remote_cwd
@@ -649,7 +680,9 @@ defmodule Tightbeam.HarnessVersionSeenTest do
     const home = process.env.CODEX_HOME || #{JSON.encode!(fallback_home)};
     const channel = process.env.CODEX_ACP_PROVIDER_HEADER_0 ||
       process.env.FIXTURE_ENGINE_CHANNEL || "fallback";
-    const engine = path.join(home, "engines", channel, "codex");
+    const selected = Object.hasOwn(process.env, "TIGHTBEAM_ACCOUNT_WRITER_FD") ?
+      "fallback" : channel;
+    const engine = path.join(home, "engines", selected, "codex");
     const child = spawnSync(engine, process.argv.slice(2), {stdio: "inherit"});
     process.exitCode = child.status ?? 1;
     """)
@@ -687,10 +720,14 @@ defmodule Tightbeam.HarnessVersionSeenTest do
     run = fn {:harness_launch_probe, command, env} ->
       shell_cmd = Enum.map_join(command, " ", &Support.shell_quote/1)
 
-      System.cmd(System.find_executable("sh"), ["-c", "exec " <> shell_cmd],
-        cd: fixture.process_cwd,
-        env: codex_clean_env() ++ env
-      )
+      result =
+        System.cmd(System.find_executable("sh"), ["-c", "exec " <> shell_cmd],
+          cd: fixture.process_cwd,
+          env: codex_clean_env() ++ fixture.inherited_env ++ env
+        )
+
+      refute String.contains?(elem(result, 0), fixture.writer_marker)
+      result
     end
 
     {opts, run}
@@ -711,10 +748,14 @@ defmodule Tightbeam.HarnessVersionSeenTest do
     # shell cwd with real quoting/env/Node/adapter/engine selection semantics.
     run = fn {:harness_launch_probe, ["ssh", "-o", "BatchMode=yes", "fixture-host" | command],
               env} ->
-      System.cmd("/bin/sh", ["-c", Enum.join(command, " ")],
-        cd: fixture.remote_cwd,
-        env: codex_clean_env() ++ env
-      )
+      result =
+        System.cmd("/bin/sh", ["-c", Enum.join(command, " ")],
+          cd: fixture.remote_cwd,
+          env: codex_clean_env() ++ env ++ fixture.inherited_env
+        )
+
+      refute String.contains?(elem(result, 0), fixture.writer_marker)
+      result
     end
 
     {opts, run}
@@ -724,21 +765,31 @@ defmodule Tightbeam.HarnessVersionSeenTest do
     # Conn opens its shell without :cd and applies these env overlays to the
     # inherited process environment. Simulate that process directory explicitly;
     # the different opts[:cwd] remains only the configured ACP session directory.
-    command = Enum.map_join(opts[:cmd], " ", &Support.shell_quote/1)
+    # Exercise the real, privately built Rust launcher, including its writer
+    # scrub. Its identity receipts stay inside this fixture's scratch root.
+    [cli | args] = codex_fixture_launcher(fixture, :local)
 
-    System.cmd(System.find_executable("sh"), ["-c", "exec " <> command],
+    System.cmd(cli, args ++ opts[:cmd],
       cd: fixture.process_cwd,
-      env: codex_clean_env() ++ codex_ordinary_env(opts)
+      env: codex_clean_env() ++ fixture.inherited_env ++ codex_ordinary_env(opts)
     )
   end
 
   defp codex_ordinary_launch(fixture, opts, :ssh) do
-    ["ssh", "-o", "BatchMode=yes", "fixture-host" | command] = opts[:cmd]
+    ["ssh", "-o", "BatchMode=yes", "fixture-host", "exec" | command] = opts[:cmd]
+    launcher = Enum.map_join(codex_fixture_launcher(fixture, :ssh), " ", &Support.shell_quote/1)
 
-    System.cmd("/bin/sh", ["-c", Enum.join(command, " ")],
+    System.cmd("/bin/sh", ["-c", "exec " <> launcher <> " " <> Enum.join(command, " ")],
       cd: fixture.remote_cwd,
-      env: codex_clean_env() ++ codex_ordinary_env(opts)
+      env: codex_clean_env() ++ codex_ordinary_env(opts) ++ fixture.inherited_env
     )
+  end
+
+  defp codex_fixture_launcher(fixture, route) do
+    cli = Path.expand("../cli/target/release/tightbeam", __DIR__)
+    assert File.regular?(cli)
+    identity = Path.join(fixture.process_cwd, "#{route}-launch.identity")
+    [cli, "harness-exec", identity, "version-seen-fixture", "--"]
   end
 
   defp codex_ordinary_env(opts) do
@@ -758,7 +809,8 @@ defmodule Tightbeam.HarnessVersionSeenTest do
       {"CODEX_CONFIG", nil},
       {"MODEL_PROVIDER", nil},
       {"CODEX_ACP_PROVIDER_HEADER_0", nil},
-      {"FIXTURE_ENGINE_CHANNEL", nil}
+      {"FIXTURE_ENGINE_CHANNEL", nil},
+      {"TIGHTBEAM_ACCOUNT_WRITER_FD", nil}
     ]
 
   defp start_coordinator(ctx, adapter, observation, adapter_opts \\ []) do
