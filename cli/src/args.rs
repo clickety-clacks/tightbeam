@@ -3639,7 +3639,7 @@ fn parse_flags(
                     return Err("--answer-ui requires --type request; add --type request or remove --answer-ui".to_owned());
                 }
                 None => {
-                    return Err("--type is required: use --type fyi for a Seen-only message or --type request for choices or a reply".to_owned());
+                    return Err("--type is required: use --type fyi for a message the person can acknowledge or --type request for choices or a reply".to_owned());
                 }
             };
             if progress.is_none() && answer_ui.is_some() && message_type != "request" {
@@ -6889,7 +6889,7 @@ mod tests {
                 "--title",
                 "Question",
             ])),
-            Err("--type is required: use --type fyi for a Seen-only message or --type request for choices or a reply".to_owned())
+            Err("--type is required: use --type fyi for a message the person can acknowledge or --type request for choices or a reply".to_owned())
         );
     }
 

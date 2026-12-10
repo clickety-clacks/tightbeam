@@ -3063,7 +3063,7 @@ defmodule Tightbeam.HarklightWakesTest do
              DB.query(db, "SELECT count(*) FROM harklight_send_operations")
   end
 
-  test "FYI send forwards Seen-only type through the authenticated origin route", %{
+  test "FYI send forwards the FYI type through the authenticated origin route", %{
     db: db,
     call: call
   } do
@@ -3674,7 +3674,13 @@ defmodule Tightbeam.HarklightWakesTest do
         "session" => @handle,
         "revision" => 1,
         "sender" => "sender",
-        "terminal" => %{"state" => "answered", "at_ms" => 100, "answer" => "Seen"}
+        "acknowledged" => true,
+        "terminal" => %{
+          "state" => "answered",
+          "at_ms" => 100,
+          "answer" => %{"acknowledgment" => "seen"},
+          "outcome" => %{"kind" => "acknowledged"}
+        }
       }
     }
 
@@ -3700,7 +3706,7 @@ defmodule Tightbeam.HarklightWakesTest do
     assert first_prompt =~ "file-use --item-id request --entry-id chat-1"
     assert first_prompt =~ "the operation ID returned in the response"
     assert second_prompt =~ "Second words"
-    assert answer_prompt =~ "Seen"
+    assert answer_prompt =~ "acknowledged"
 
     assert answer_prompt =~
              "harklight-result --handle #{@handle} --request request --in-reply-to v2_"
