@@ -23,15 +23,8 @@ use crate::harnesses::{self, HarnessCatalog, Onboarding};
 use crate::onboard_emit::{self, Deliverable, Notified};
 use crate::preflight;
 
-/// Onboarding ceremony for a provider command. The test-only fixture provider
-/// is resolved here, inside the provider-literal inventory, so it never needs a
-/// provider-specific branch in the descriptor-driven registry module.
+/// Onboarding ceremony for a provider command.
 pub(crate) fn onboarding(command: &str) -> Option<Onboarding> {
-    #[cfg(test)]
-    if command == "fixture-provider" {
-        return Some(Onboarding::Fixture);
-    }
-
     harnesses::onboarding(command)
 }
 
@@ -1125,12 +1118,6 @@ fn run_provider_onboarding(
 ) -> Result<(), StageFailure> {
     match onboarding(provider) {
         Some(Onboarding::OpenAiLogin) => run_openai_onboarding(staging, ceremony),
-        #[cfg(test)]
-        Some(Onboarding::Fixture) => std::fs::write(
-            std::path::Path::new(staging).join("fixture.json"),
-            "fixture-provider-credential",
-        )
-        .map_err(|error| StageFailure::from(error.to_string())),
         _ => Err(format!("unsupported provider: {provider}").into()),
     }
 }
@@ -1167,11 +1154,6 @@ fn run_api_key_onboarding(
         Some(Onboarding::AnthropicOAuth) => bank_anthropic_api_key(staging, &key),
         Some(Onboarding::CursorApiKey) => bank_cursor_api_key(staging, &key),
         Some(Onboarding::OpenCodeGoKey) => bank_opencode_go_api_key(staging, &key),
-        #[cfg(test)]
-        Some(Onboarding::Fixture) => {
-            fs::write(std::path::Path::new(staging).join("fixture.json"), &key)
-                .map_err(|error| error.to_string())
-        }
         _ => Err(format!("unsupported provider: {provider}")),
     }
 }
@@ -1351,8 +1333,6 @@ fn validate_api_key_with_timeout(
                 .set("content-type", "application/json")
                 .send_string(&opencode_go_validation_body(model).to_string())
         }
-        #[cfg(test)]
-        Some(Onboarding::Fixture) => return Ok(()),
         _ => return Err(format!("unsupported provider: {provider}")),
     };
 

@@ -2633,11 +2633,7 @@ mod tests {
         }
     }
 
-    fn respond_to_snapshot_request(
-        stream: &mut TcpStream,
-        request_number: usize,
-        wake_items: Vec<Value>,
-    ) {
+    fn respond_to_snapshot_request(stream: &mut TcpStream, request_number: usize) {
         let session = json!({
             "item": {
                 "sessionKey": "agent:main/example",
@@ -2651,13 +2647,8 @@ mod tests {
                 }
             }
         });
-        let items = if request_number == 2 {
-            wake_items
-        } else {
-            Vec::new()
-        };
         let collection = json!({
-            "items": items,
+            "items": [],
             "page": {"hasMoreAfter": false}
         });
         let body = if request_number == 0 || request_number == 4 {
@@ -2692,7 +2683,7 @@ mod tests {
             for index in 0..expected.len() {
                 let (mut stream, _) = listener.accept().unwrap();
                 let request = read_http_request(&mut stream);
-                respond_to_snapshot_request(&mut stream, index, Vec::new());
+                respond_to_snapshot_request(&mut stream, index);
                 requests.push(request);
             }
             (expected, requests)
@@ -3629,7 +3620,7 @@ mod tests {
                 let request = read_http_request(&mut stream);
                 assert_gateway_headers(&request);
                 assert!(request.lines().next().unwrap().contains("asUser=alice"));
-                respond_to_snapshot_request(&mut stream, request_number, Vec::new());
+                respond_to_snapshot_request(&mut stream, request_number);
                 requests.push(request);
             }
             let close = third.read().unwrap();
