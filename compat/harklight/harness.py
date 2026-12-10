@@ -1459,7 +1459,8 @@ def scenario_quiet(w):
 CHAT_WINDOW_S = 10 * 60
 SHORT_CHAT_WINDOW_S = 3 * 60
 SHARED_REQUIRED = ["one_stream.open", "one_stream.grows", "one_stream.answers", "one_stream.calls", "chat.in_window",
-                   "one_stream.accounts", "start.catch_up", "recovery.two_sessions", "server.chat_closed", "close.given",
+                   "owners.declared", "owners.own_delivered", "owners.other_pending", "owners.other_reads",
+                   "owners.new_sender", "one_stream.accounts", "start.catch_up", "recovery.two_sessions", "server.chat_closed", "close.given",
                    "close.finished", "one_stream.end"]
 
 
@@ -1497,7 +1498,10 @@ def scenario_shared(w):
     """One Harklight stream per account: conversations of several sessions share one listener process, and its
     count and the gateway's open file handles stay flat as conversations are added. Takes about fifteen minutes,
     or about six with a Server whose Chat window the scenario can shorten."""
-    g = Gateway(w, "shared", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"], accounts=True)
+    # The gateway's focus follower reads its connection without a declaration: the Server marks delivered
+    # everything it is served, other systems' conversations too, and what it read in a batch is missing
+    # from the stream's pending reads. It is off here until the Agent's focus follower stops doing that.
+    g = Gateway(w, "shared", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true", "TIGHTBEAM_HARKLIGHT_FOCUS_OPTIN=false"], accounts=True)
     R = g.R
     g.start()
     try:
@@ -1547,6 +1551,49 @@ def scenario_shared(w):
         got = heard(convs[0], is_chat(text))
         R.check("chat.in_window", rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
                 f"Chat after an answer, inside the Server's window: rc={rc}, turns of the sending session carrying it={len(got)}")
+
+        # The stream declares the senders its conversations were started under, and the Server marks delivered
+        # only what they started. Another system sends on the same connection under its own sender, directly
+        # through the Agent: the stream hears its Chat and leaves it waiting for that system's own reader.
+        def delivered(item, text):
+            entry = next((e for e in g.item(item)[1] if e.get("text") == text), {})
+            return (entry.get("delivery") or {}).get("delivered") is True
+
+        declares = lambda sender: bool(streams()) and all(sender in a.split(" --owner ")[1:] for a in streams())
+        R.check("owners.declared", declares(SENDER), f"the stream's listen declares the sender of its conversations ({SENDER}): {declares(SENDER)}")
+        other = f"{SENDER}-another-system"
+        rc, out, err = g.cli("send", "--session", "new", "--sender-id", other, "--type", "request", "--title", "another system",
+                             "--body", "pick", "--choice", "Yes", "--choice", "No", "--reply")
+        theirs = next((j["item_id"] for j in json_lines(out) if j.get("item_id")), None)
+        assert rc == 0 and theirs, f"direct send failed: {(out + err)[-300:]}"
+        rc_o, text_o, raw = chat((None, None, theirs), "another-system")
+        rc_m, text_m, raw = chat(convs[2], "owned")
+        got = heard(convs[2], is_chat(text_m))
+        g.wait(lambda: delivered(convs[2][2], text_m), 30)
+        R.check("owners.own_delivered", rc_m == 0 and len(got) == 1 and delivered(convs[2][2], text_m),
+                f"Chat on a conversation the gateway started: turns carrying it={len(got)}, marked delivered={delivered(convs[2][2], text_m)}")
+        # Ours was sent after theirs, so the stream has read past theirs.
+        R.check("owners.other_pending", rc_o == 0 and not delivered(theirs, text_o),
+                f"Chat on another system's conversation on the same connection, read past by the stream: marked delivered={delivered(theirs, text_o)}")
+        rc, out, err = g.cli("read", "--all-sessions", "--owner", other)
+        mine = [r for r in json_lines(out) if r.get("owned") is True and (r.get("data") or {}).get("item_id") == theirs
+                and (r.get("data") or {}).get("text") == text_o]
+        R.check("owners.other_reads", rc == 0 and len(mine) == 1 and delivered(theirs, text_o),
+                f"that system's own read: rc={rc}, its Chat served to it={len(mine)}, marked delivered={delivered(theirs, text_o)}")
+
+        # A conversation started under a sender the stream has not declared: the stream starts again declaring it.
+        added = f"{SENDER}-second-function"
+        rc, d, raw = g.tb("harklight-send", "--session", "new", "--sender-id", added, "--type", "request", "--title", "shared new sender",
+                          "--body", "pick", "--choices-json", CHOICES, "--reply")
+        assert rc == 0 and d.get("outcome") == "committed", f"send under a new sender failed: {raw}"
+        fresh = (g.key, d["handle"], d["messageId"])
+        g.wait(lambda: declares(added), 90)
+        rc, text, raw = chat(fresh, "new-sender")
+        got = heard(fresh, is_chat(text))
+        g.wait(lambda: delivered(fresh[2], text), 30)
+        R.check("owners.new_sender", declares(added) and declares(SENDER) and len(streams()) == 1 and rc == 0 and len(got) == 1 and delivered(fresh[2], text),
+                f"a conversation under a new sender ({added}): stream declares it={declares(added)}, stream processes={len(streams())}, "
+                f"its Chat delivered={len(got)}, marked delivered={delivered(fresh[2], text)}")
 
         # A second account is a second connection, with a stream of its own.
         ok, d, raw = g.send("--type", "request", "--title", "shared second account", "--body", "pick", "--choices-json", CHOICES, "--reply",
