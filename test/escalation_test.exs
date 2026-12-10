@@ -3603,12 +3603,12 @@ defmodule Tightbeam.EscalationTest do
       INSERT INTO wakes
         (wakeId,sessionKey,targetRole,origin,prompt,consumer,dueAt,state,createdAt,
          firedAt,reresolve,reresolveSeed,reresolveRung,conditionKind,conditionScope,
-         conditionAfterId,firedBy,creatorSessionKey,rumination,work_item_id,
+         conditionAfterId,firedBy,creatorSessionKey,work_item_id,
          assignmentId,canceledAt,targetGate)
       SELECT
         ?2,sessionKey,targetRole,origin,prompt,consumer,dueAt,state,createdAt,
         firedAt,reresolve,reresolveSeed,reresolveRung,conditionKind,conditionScope,
-        conditionAfterId,firedBy,creatorSessionKey,rumination,work_item_id,
+        conditionAfterId,firedBy,creatorSessionKey,work_item_id,
         assignmentId,canceledAt,targetGate
       FROM wakes
       WHERE conditionKind='escalation-ruled' AND conditionScope=?1

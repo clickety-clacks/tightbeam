@@ -6,7 +6,7 @@ defmodule Tightbeam.WakeStore do
 
   @columns ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt
     reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy
-    creatorSessionKey rumination work_item_id assignmentId canceledAt targetGate class
+    creatorSessionKey work_item_id assignmentId canceledAt targetGate class
     classElection deliveryRule digest summon ownerUserId obligationRef waitMode predicate
     resolverKind resolverId resolverHolder resolverAddressee necessity verificationAssignmentId
     verificationHolderKey selectedPolicyName verificationState verificationAttestId
@@ -198,7 +198,6 @@ defmodule Tightbeam.WakeStore do
         condition_after_id,
         fired_by,
         creator_session_key,
-        rumination,
         work_item_id,
         assignment_id,
         canceled_at,
@@ -252,7 +251,6 @@ defmodule Tightbeam.WakeStore do
       condition_after_id: condition_after_id,
       fired_by: fired_by,
       creator_session_key: creator_session_key,
-      rumination: rumination == 1,
       work_item_id: work_item_id,
       assignment_id: assignment_id,
       canceled_at: canceled_at,
