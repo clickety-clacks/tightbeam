@@ -657,6 +657,7 @@ defmodule Tightbeam.HarnessVersionSeenTest do
       log: log,
       package_json: package_json,
       package: package,
+      receipt_root: root,
       env: env,
       writer_marker: "tb-benign-inherited-writer-marker",
       inherited_env:
@@ -788,7 +789,7 @@ defmodule Tightbeam.HarnessVersionSeenTest do
   defp codex_fixture_launcher(fixture, route) do
     cli = Path.expand("../cli/target/release/tightbeam", __DIR__)
     assert File.regular?(cli)
-    identity = Path.join(fixture.process_cwd, "#{route}-launch.identity")
+    identity = Path.join(fixture.receipt_root, "#{route}-launch.identity")
     [cli, "harness-exec", identity, "version-seen-fixture", "--"]
   end
 
