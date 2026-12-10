@@ -108,9 +108,9 @@ the map.
     writing them, still leaves a row (`not_run` or `fail`) for that run.
   - On Linux, a `harklight` row that is `not_run` (for example, a package
     with no bundled Agent) makes a `full` run `incomplete`.
-  - `shared-feed` tests an Agent feature that needs a bundled Agent 0.2.19
+  - `shared-feed` tests an Agent feature that needs a bundled Agent 0.2.22
     or newer. For a package that bundles an older Agent, its run is recorded
-    as `not_applicable` with that reason; from 0.2.19 on it runs and counts.
+    as `not_applicable` with that reason; from 0.2.22 on it runs and counts.
   - The Harklight releases are Linux x86_64. On another platform each
     harklight run is recorded as `not_applicable`, which never affects the
     status.
