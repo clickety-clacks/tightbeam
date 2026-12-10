@@ -131,7 +131,13 @@ defmodule Tightbeam.SentinelMatrixMentionsTest do
       Gateway.handlers(%{db: db, base_dir: base, wake_scheduler: :no_matrix_test_scheduler})
 
     listed = handlers["sentinel-events"].(%{origin: "process:fixture", params: %{}}).events
-    assert Enum.sort(Enum.map(listed, & &1.qualified)) == [@mention, @message]
+    assert Enum.sort(Enum.map(listed, & &1.qualified)) == [
+             "sentinels/discord/mention",
+             "sentinels/discord/message",
+             "sentinels/discord/reply",
+             @mention,
+             @message
+           ]
     mention = Enum.find(listed, &(&1.qualified == @mention))
     assert Enum.map(mention.details, & &1.name) == ["room", "sender", "mentioned", "text"]
     assert Enum.all?(mention.details, &(String.length(&1.description) > 0))
