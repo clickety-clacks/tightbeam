@@ -31,7 +31,6 @@ Tightbeam.Assignments -> Tightbeam.StateVisibility
 Tightbeam.Assignments -> Tightbeam.Supervision
 Tightbeam.AttachmentDelivery -> Tightbeam.Assets
 Tightbeam.AttachmentDelivery -> Tightbeam.Firehose.Publisher
-Tightbeam.AttachmentDelivery -> Tightbeam.Harness
 Tightbeam.AttestEvidence -> Tightbeam.FileEffectEvidence
 Tightbeam.AttestEvidence -> Tightbeam.OperationalEvidence
 Tightbeam.AttestEvidence -> Tightbeam.Rules
@@ -213,7 +212,6 @@ Tightbeam.JobTrace -> Tightbeam.Mementos
 Tightbeam.LaneManager -> Tightbeam.HarnessHealth
 Tightbeam.LaneManager -> Tightbeam.HarnessProcess
 Tightbeam.LaneManager -> Tightbeam.HarnessRecoveryNotice
-Tightbeam.LaneManager -> Tightbeam.SchedulerMisses
 Tightbeam.Ledger -> Tightbeam.FeatureFlags
 Tightbeam.Ledger -> Tightbeam.Firehose.Publisher
 Tightbeam.Ledger -> Tightbeam.HarnessHealth

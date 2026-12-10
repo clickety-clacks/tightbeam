@@ -77,6 +77,11 @@ defmodule Tightbeam.NoticeTransition do
   @reschedulable "wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL"
   @unfired "wakeId=?1 AND state='pending' AND firedAt IS NULL"
 
+  def apply_in_txn(%Txn{} = txn, :advance_compact_cron, [wake_id, next, at]) do
+    Txn.q(txn, "UPDATE cron_wake_jobs SET nextDueAt=?2 WHERE wakeId=?1", [wake_id, next])
+    Txn.q(txn, "UPDATE wakes SET firedAt=?2 WHERE wakeId=?1", [wake_id, at])
+  end
+
   def apply_in_txn(%Txn{} = txn, :reschedule_source, [wake_id, _, _, due_at] = params) do
     # A revised source writes its new prompt inline. Keep the linked payload
     # intact when the existing compare-and-set would refuse the revision.
@@ -101,7 +106,11 @@ defmodule Tightbeam.NoticeTransition do
     Txn.q(txn, statement(:reschedule_source), params)
   end
 
-  def apply_in_txn(%Txn{} = txn, {:recognize_condition, _} = action, [wake_id, _, _, evidence] = params) do
+  def apply_in_txn(
+        %Txn{} = txn,
+        {:recognize_condition, _} = action,
+        [wake_id, _, _, evidence] = params
+      ) do
     Txn.q(
       txn,
       """
@@ -210,6 +219,9 @@ defmodule Tightbeam.NoticeTransition do
 
     "INSERT INTO wake_triggers(#{columns}) VALUES (#{parameters})"
   end
+
+  defp statement(:create_cron_job),
+    do: "INSERT INTO cron_wake_jobs(wakeId,schedule,nextDueAt) VALUES(?1,?2,?3)"
 
   defp statement(:create_retry) do
     """
@@ -367,11 +379,14 @@ defmodule Tightbeam.NoticeTransition do
 
     source_values =
       Enum.map_join(@source_columns, ",", fn
-        "prompt" -> WakeMessages.prompt_sql()
+        "prompt" ->
+          WakeMessages.prompt_sql()
+
         column when column in @trigger_columns ->
           WakeTriggers.field_sql("wakes", "trigger_row", column)
 
-        column -> column
+        column ->
+          column
       end)
 
     """

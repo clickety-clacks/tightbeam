@@ -137,8 +137,15 @@ defmodule Tightbeam.AdapterCoordinator do
   def adapter_for_compaction(server, key, timeout) do
     GenServer.call(server, {:adapter_for, key}, timeout)
   catch
-    :exit, {:timeout, _} -> {:error, :timeout}
-    :exit, _reason -> {:error, :route_unavailable}
+    :exit, {:timeout, _} ->
+      {:error, :timeout}
+
+    :exit, reason ->
+      Logger.warning(
+        "compaction adapter checkout failed (#{ErrorDiagnostic.log_summary(:exit, reason)})"
+      )
+
+      {:error, :route_unavailable}
   end
 
   @doc """
@@ -1785,6 +1792,12 @@ defmodule Tightbeam.AdapterCoordinator do
 
     {task, monitor} =
       spawn_monitor(fn ->
+        # The preflight is work the gateway owes, like the coordinator that
+        # spawns it. A turn waiting on this checkout has no caller to retry it,
+        # so an overloaded owner's refusal here would fail the turn and drop
+        # the wake it carries. Wait out the overload instead.
+        Tightbeam.DB.owed_work()
+
         result =
           try do
             resolved_context = if context == :capture, do: adapter_context.(key), else: context

@@ -3,8 +3,10 @@ alias Tightbeam.{Boot, DB, Harness}
 [payload, base | options] = System.argv()
 recovery_probe? = options == ["record-recovery"]
 owner_restart? = options == ["database-owner-restart"]
+lost_signal? = options == ["recognition-lost-signal"]
 database_refusal? = options == ["database-admission-refusal"]
 catalog_refusal? = options == ["catalog-publication-refusal"]
+readiness_overload? = options == ["adapter-readiness-overload"]
 
 epoch_refusal =
   case options do
@@ -20,8 +22,8 @@ epoch_refusal =
   end
 
 true =
-  options == [] or recovery_probe? or owner_restart? or database_refusal? or catalog_refusal? or
-    epoch_refusal != nil
+  options == [] or recovery_probe? or owner_restart? or lost_signal? or database_refusal? or
+    catalog_refusal? or readiness_overload? or epoch_refusal != nil
 
 true = Path.expand(payload) == Path.expand(Application.app_dir(:tightbeam))
 arena = Path.expand(base)
@@ -301,6 +303,88 @@ end
 http_ok = fn -> http_ok_at.(port) end
 http_ok.()
 
+if lost_signal? do
+  alias Tightbeam.{Recognition, RecognitionRestartProbe}
+
+  probe_rows = fn ->
+    {:ok, rows} = DB.query(DB, "SELECT id FROM recognition_restart_probe ORDER BY id")
+    rows
+  end
+
+  pending = fn ->
+    {:ok, rows} = DB.query(DB, "SELECT id FROM pending_recognition")
+    rows
+  end
+
+  RecognitionRestartProbe.ensure_table!(DB)
+  owner = Process.whereis(DB)
+  worker = :sys.get_state(owner).retry
+  # The serving owner's worker is active. It receives nothing from this
+  # commit: it is suspended until the owner is killed, as if the writer
+  # exited before sending the commit's handoff.
+  assert %{ready: true} = :sys.get_state(worker)
+  :ok = :sys.suspend(worker)
+  due_at = System.system_time(:millisecond) + 300
+  before = MapSet.new(pending.())
+
+  {:ok, _} =
+    DB.transaction(DB, fn txn ->
+      Recognition.record(txn, &RecognitionRestartProbe.recognize/2, 1, [], next_at: due_at)
+    end)
+
+  assert [[row_id]] = pending.() |> MapSet.new() |> MapSet.difference(before) |> MapSet.to_list()
+
+  assert {:ok, [[^due_at]]} =
+           DB.query(DB, "SELECT nextAt FROM pending_recognition WHERE id=?1", [row_id])
+
+  ours = fn -> Enum.filter(pending.(), &(&1 == [row_id])) end
+  assert probe_rows.() == []
+  runtime_monitor = Process.monitor(runtime)
+  worker_monitor = Process.monitor(worker)
+  Process.exit(owner, :kill)
+  assert_receive {:DOWN, ^worker_monitor, :process, ^worker, _reason}, 30_000
+  assert_receive {:DOWN, ^runtime_monitor, :process, ^runtime, _reason}, 30_000
+
+  restarted =
+    Enum.into(Supervisor.which_children(root), %{}, fn {id, pid, _, _} -> {id, pid} end)
+
+  assert is_pid(restarted[DB]) and restarted[DB] != owner
+  replacement = restarted[Tightbeam.RuntimeSupervisor]
+  assert is_pid(replacement) and replacement != runtime
+
+  # No activation or nudge from here: the root restart and the gateway's
+  # owner binding are the only things that can wake the replacement worker.
+  deadline = System.monotonic_time(:millisecond) + 15_000
+
+  wait_for_replay = fn wait ->
+    case {probe_rows.(), ours.()} do
+      {[[1]], []} ->
+        :ok
+
+      _ ->
+        assert System.monotonic_time(:millisecond) < deadline,
+               "lost-signal row was not replayed by the replacement owner"
+
+        Process.sleep(20)
+        wait.(wait)
+    end
+  end
+
+  wait_for_replay.(wait_for_replay)
+  replacement_worker = :sys.get_state(restarted[DB]).retry
+  assert replacement_worker != worker
+  assert %{ready: true} = :sys.get_state(replacement_worker)
+  # Settled once: one effect row, no pending row, and nothing more after a
+  # further due interval.
+  Process.sleep(500)
+  assert probe_rows.() == [[1]]
+  assert ours.() == []
+  refute File.exists?(tripwire)
+  :ok = Application.stop(:tightbeam)
+  IO.puts("gateway recovery: replacement owner replayed the lost-signal row once")
+  System.halt(0)
+end
+
 if owner_restart? do
   alias Tightbeam.{LaneManager, Ledger}
 
@@ -509,6 +593,120 @@ if recovery_probe? do
   System.halt(0)
 end
 
+if readiness_overload? do
+  # A wake's turn checks out an adapter whose launch preflight meets an
+  # overloaded database owner. The launch helper's boot-identity call runs
+  # just before the preflight's launch-admission write, so the helper pauses
+  # there while the owner is overloaded, then lets the write go.
+  helper = Path.join([arena, "bin", "tightbeam"])
+  real_helper = helper <> ".real"
+  signal = Path.join(arena, "readiness-preflight-reached")
+  release = Path.join(arena, "readiness-preflight-release")
+  File.rename!(helper, real_helper)
+
+  File.write!(helper, """
+  #!/bin/sh
+  if [ "$1" = boot-identity ]; then
+    : > '#{signal}'
+    while [ ! -e '#{release}' ]; do sleep 0.02; done
+  fi
+  exec '#{real_helper}' "$@"
+  """)
+
+  File.chmod!(helper, 0o755)
+
+  # Close any adapter already running, so the recipient's turn starts a fresh
+  # launch preflight, as the first turn after a gateway start does.
+  coordinator = Process.whereis(Tightbeam.AdapterCoordinator)
+
+  for {adapter_key, %{pid: pid}} <- :sys.get_state(coordinator).adapters, is_pid(pid) do
+    assert :ok == Tightbeam.AdapterCoordinator.close_adapter(adapter_key)
+  end
+
+  %{wake_id: _} =
+    Wakes.schedule(DB, %{
+      session_key: key,
+      origin: "process:tightbeam",
+      prompt: "readiness overload wake",
+      due_at: System.system_time(:millisecond),
+      consumer: "prompt",
+      target_gate: 1
+    })
+
+  :ok = Wakes.fire_due(Tightbeam.WakeScheduler)
+
+  await = fn await, check, label, deadline ->
+    case check.() do
+      false ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          turns =
+            DB.query(
+              DB,
+              "SELECT seq, status, wakeId, error FROM turns WHERE sessionKey=?1",
+              [key]
+            )
+
+          flunk("#{label}: #{inspect(turns)}")
+        end
+
+        Process.sleep(20)
+        await.(await, check, label, deadline)
+
+      result ->
+        result
+    end
+  end
+
+  await.(
+    await,
+    fn -> File.exists?(signal) end,
+    "launch preflight never reached the helper",
+    System.monotonic_time(:millisecond) + 30_000
+  )
+
+  owner = Process.whereis(DB)
+  :ok = :sys.suspend(owner)
+
+  for _ <- 1..128,
+      do: send(owner, {:"$gen_call", {self(), make_ref()}, {:query, "SELECT 1", []}})
+
+  assert DB.overloaded?(DB)
+
+  try do
+    File.write!(release, "")
+    # The preflight's admission write now meets the overload.
+    Process.sleep(500)
+    assert DB.overloaded?(DB)
+  after
+    :ok = :sys.resume(owner)
+  end
+
+  # The wake reaches the recipient's only turn, possibly inside a notice batch.
+  turn_status = fn ->
+    {:ok, rows} = DB.query(DB, "SELECT status, error FROM turns WHERE sessionKey=?1", [key])
+
+    case rows do
+      [["delivered", _]] -> :delivered
+      [[status, error]] when status in ["failed", "failed_unknown", "canceled"] -> {status, error}
+      _ -> false
+    end
+  end
+
+  assert :delivered ==
+           await.(
+             await,
+             turn_status,
+             "readiness overload wake was not delivered",
+             System.monotonic_time(:millisecond) + 30_000
+           )
+
+  {:ok, [[1]]} = DB.query(DB, "SELECT COUNT(*) FROM turns WHERE sessionKey=?1", [key])
+  refute File.exists?(tripwire)
+  :ok = Application.stop(:tightbeam)
+  IO.puts("full-runtime-overload: wake delivered after its adapter preflight met the overload")
+  System.halt(0)
+end
+
 # Keep the scheduler at its boundary while recording one durable delivery.
 :ok = :sys.suspend(Tightbeam.WakeScheduler)
 
@@ -547,7 +745,9 @@ try do
 
   assert Process.alive?(root)
   assert children.() == before
-  assert Enum.all?(before, fn {_id, pid} -> is_pid(pid) and Process.alive?(pid) end)
+  # A child whose init returned :ignore (FileHandleWatch where /proc is absent)
+  # has no process to survive; every child that is running must still be alive.
+  assert Enum.all?(before, fn {_id, pid} -> pid == :undefined or Process.alive?(pid) end)
   assert Task.yield(nudge, 0) == nil
   :ok = :sys.resume(owner)
   Task.await(nudge, 10_000)

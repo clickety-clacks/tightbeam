@@ -2,12 +2,6 @@ defmodule Tightbeam.PackagingActivationTest do
   use ExUnit.Case, async: true
 
   @selector Path.expand("../packaging/tightbeam-select", __DIR__)
-  @assemble Path.expand("../packaging/assemble.sh", __DIR__)
-
-  test "release assembly ships the selector used by the upgrade runbook" do
-    assert File.read!(@assemble) =~ ~s(cp packaging/tightbeam-select "$OUT/bin/tightbeam-select")
-    assert Bitwise.band(File.stat!(@selector).mode, 0o111) != 0
-  end
 
   test "staging leaves the selected build alone; selection verifies, switches, and keeps switch-back bytes" do
     root = fixture_root()

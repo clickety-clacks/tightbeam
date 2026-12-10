@@ -2218,6 +2218,60 @@ defmodule Tightbeam.WorkItemsTest do
         reason: "work item disposition"
       })
 
+  test "best-effort callbacks log stage and failure class without item or callback data", ctx do
+    item = create(ctx, {:user, "carla"}, %{title: "Callback diagnostics"})
+
+    raise_call =
+      update_call({:user, "carla"}, item.id, %{title: "Callback raise"})
+      |> Map.put(:on_work_item_change, fn _, _ ->
+        raise RuntimeError, "secret-callback-payload"
+      end)
+
+    raise_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{title: "Callback raise"} =
+                 WorkItems.__handle__(ctx.db, "work-item-update", raise_call)
+      end)
+
+    assert raise_log =~
+             "Work item on_work_item_change callback failed with exception (RuntimeError)"
+
+    refute raise_log =~ "secret-callback-payload"
+    refute raise_log =~ item.id
+
+    exit_call =
+      update_call({:user, "carla"}, item.id, %{title: "Callback exit"})
+      |> Map.put(:on_work_item_change, fn _, _ ->
+        exit({:timeout, {GenServer, :call, [:secret_server]}})
+      end)
+
+    exit_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{title: "Callback exit"} =
+                 WorkItems.__handle__(ctx.db, "work-item-update", exit_call)
+      end)
+
+    assert exit_log =~ "Work item on_work_item_change callback failed (exit: timeout)"
+    refute exit_log =~ "secret_server"
+    refute exit_log =~ item.id
+
+    throw_call =
+      update_call({:user, "carla"}, item.id, %{title: "Callback throw"})
+      |> Map.put(:on_work_item_change, fn _, _ ->
+        throw({:bad_state, "secret-throw-data"})
+      end)
+
+    throw_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{title: "Callback throw"} =
+                 WorkItems.__handle__(ctx.db, "work-item-update", throw_call)
+      end)
+
+    assert throw_log =~ "Work item on_work_item_change callback failed (throw: bad_state)"
+    refute throw_log =~ "secret-throw-data"
+    refute throw_log =~ item.id
+  end
+
   defp file_attest(ctx, principal, assignment_id, attrs) do
     params = Map.merge(%{assignment_id: assignment_id}, attrs)
     Assignments.__handle__(ctx.db, "attest", call("attest", principal, params))

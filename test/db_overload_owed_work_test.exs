@@ -913,6 +913,24 @@ defmodule Tightbeam.DBOverloadOwedWorkTest do
       assert output =~ "full-runtime-overload: listener survived; durable wake delivered once"
       assert output =~ "full-runtime-overload: startup recovery waits without restart cascade"
     end
+
+    @tag :tmp_dir
+    @tag timeout: 120_000
+    test "delivers a wake whose adapter launch preflight meets the overload", %{tmp_dir: tmp} do
+      fixture = Tightbeam.GuardRuntimeFixture.prepare!(tmp, "full_runtime_overload.exs")
+
+      {output, status} =
+        System.cmd(fixture.executable, fixture.args ++ ["adapter-readiness-overload"],
+          env: [{"MIX_ENV", "test"} | fixture.env],
+          stderr_to_stdout: true
+        )
+
+      File.write!(Path.join(tmp, "runtime.log"), output)
+      assert status == 0, output
+
+      assert output =~
+               "full-runtime-overload: wake delivered after its adapter preflight met the overload"
+    end
   end
 
   describe "the process tree" do

@@ -337,7 +337,11 @@ defmodule Tightbeam.Wire.Router do
       "version" => Tightbeam.CliCompatibility.required_version(),
       "build" => Tightbeam.BuildStamp.build(),
       "sha" => Tightbeam.BuildStamp.sha(),
-      "features" => ["stale-turn-settlement-v1", "transcript-filters-v1"],
+      "features" => [
+        "stale-turn-settlement-v1",
+        "transcript-filters-v1",
+        "test-provider-base-urls-v1"
+      ],
       "adapters" => snapshot.adapters,
       "adaptersAsOf" => snapshot.as_of,
       "diagnostics" => diagnostic_health(),
@@ -966,6 +970,7 @@ defmodule Tightbeam.Wire.Router do
           call = %{
             verb: "retire",
             origin: "user:#{device.user_id}",
+            principal: {:user, device.user_id},
             session_key: session_key,
             params: params
           }
@@ -4720,7 +4725,7 @@ defmodule Tightbeam.Wire.Router do
     do: session_key
 
   defp artifact_caller_session(verb, nil, {:session, session_key})
-       when verb in ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-follow harklight-briefings-catchup),
+       when verb in ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-follow harklight-briefings-catchup harklight-focus harklight-focus-subscribe harklight-show),
        do: session_key
 
   defp artifact_caller_session(_verb, session_key, _principal), do: session_key
@@ -5210,9 +5215,10 @@ defmodule Tightbeam.Wire.Router do
   @param_keys %{
     "harklight-send" => ~w(
         harklight_session sender_id title message_type message_kind importance stake by_when reply
-        body choices files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
+        body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
+        next_update_due account
       )a,
-    "harklight-progress" => ~w(message_id percent stage note)a,
+    "harklight-progress" => ~w(message_id percent stage note next_update_due)a,
     "harklight-revise" =>
       ~w(message_id base_revision title body choices clear_choices handle in_reply_to)a,
     "harklight-retract" => ~w(message_id handle in_reply_to)a,
@@ -5319,7 +5325,8 @@ defmodule Tightbeam.Wire.Router do
       ~w(provider phase kind machine lease_id reason source code callback_url owner_user_id account label)a,
     "operator-ask" =>
       ~w(assignment assignment_id choices context deadline idempotency_key note options owner_user_id project question supersedes work_item work_item_id)a,
-    "operator-rule" => ~w(decision idempotency_key rationale reason request request_id response)a,
+    "operator-rule" =>
+      ~w(decision harklight_answered_at harklight_message harklight_revision idempotency_key rationale reason request request_id response)a,
     "operator-withdraw" => ~w(idempotency_key reason request request_id)a,
     "register-host" => ~w(adapter_bin_dir base_dir cli_bin name ssh)a,
     "reopen-assignment" => ~w(assignment_id reason)a,
@@ -5503,7 +5510,7 @@ defmodule Tightbeam.Wire.Router do
   end
 
   defp dispatch_error(conn, %{verb: verb}, status, result)
-       when verb in ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-follow) do
+       when verb in ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-follow harklight-show) do
     json(conn, status, %{"error" => wire_value(result)})
   end
 

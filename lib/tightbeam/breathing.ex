@@ -7,7 +7,7 @@ defmodule Tightbeam.Breathing do
   read-only summary of the holder's queued turns.
   """
 
-  alias Tightbeam.{AssignmentQueue, DB, WakeTriggers}
+  alias Tightbeam.{AssignmentQueue, DB, WakeStore}
   alias Tightbeam.DB.Txn
 
   @schema "breathing-v1"
@@ -242,7 +242,7 @@ defmodule Tightbeam.Breathing do
 
   defp pending_wake(txn, target_kind, id) do
     {where, params} = wake_target(target_kind, id)
-    due_at = WakeTriggers.field_sql("w", "t", "dueAt")
+    due_at = WakeStore.due_at_sql("w", "t")
 
     txn
     |> Txn.q(

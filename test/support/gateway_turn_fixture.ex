@@ -51,6 +51,12 @@ defmodule Tightbeam.GatewayTurnFixture do
     def handle_call({:close_adapter, key, _cleanup_scope}, from, state),
       do: handle_call({:close_adapter, key}, from, state)
 
+    def handle_call({:close_adapter, key}, _from, {adapter, parent} = state)
+        when is_function(adapter, 1) do
+      if is_pid(parent), do: send(parent, {:close_adapter, key})
+      {:reply, :ok, state}
+    end
+
     def handle_call({:close_adapter, key}, _from, {adapter, parent} = state) do
       if is_pid(parent), do: send(parent, {:close_adapter, key})
       GenServer.stop(adapter)
@@ -63,6 +69,18 @@ defmodule Tightbeam.GatewayTurnFixture do
     end
 
     def handle_cast({:release_load_slot, _machine, _slot}, state), do: {:noreply, state}
+
+    def handle_cast({:park_account_route, harness, host}, {adapter, parent} = state)
+        when is_function(adapter, 1) do
+      if is_pid(parent), do: send(parent, {:fixture_route_park, harness, host})
+      {:noreply, state}
+    end
+
+    def handle_cast({:park_dead_account, key, account, _signed_in_at}, {adapter, parent} = state)
+        when is_function(adapter, 1) do
+      if is_pid(parent), do: send(parent, {:fixture_dead_account_park, key, account})
+      {:noreply, state}
+    end
 
     def handle_cast({:close_adapter, key}, {adapter, parent} = state) do
       if is_pid(parent), do: send(parent, {:close_adapter, key})

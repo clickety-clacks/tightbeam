@@ -1274,7 +1274,8 @@ defmodule Tightbeam.ConditionFactsTest do
                ts: first.ts,
                kind: "tour-given",
                scope: "agent:first:app",
-               origin: "user:carla"
+               origin: "user:carla",
+               payload: nil
              }
            }
 

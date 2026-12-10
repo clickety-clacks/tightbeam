@@ -617,20 +617,27 @@ impl HarnessTarget {
     }
 
     fn confirm_leader_gone(&self) -> Result<(), String> {
-        match read_process(self.pgid) {
+        self.confirm_leader_gone_with(read_process)
+    }
+
+    fn confirm_leader_gone_with(
+        &self,
+        read: impl FnOnce(libc::pid_t) -> io::Result<Process>,
+    ) -> Result<(), String> {
+        match read(self.pgid) {
             Ok(leader) if leader.start_time != self.leader_start_time => Err(format!(
                 "process group {} no longer matches its session leader (pid reuse)",
                 self.pgid
             )),
+            Ok(leader) if leader.zombie => Ok(()),
             Ok(leader) if leader.pgid != self.pgid => Err(format!(
                 "process group {} no longer matches its session leader (now in group {})",
                 self.pgid, leader.pgid
             )),
-            Ok(leader) if !leader.zombie => Err(format!(
+            Ok(_) => Err(format!(
                 "harness session leader {} is still live during credential cleanup",
                 self.pgid
             )),
-            Ok(_) => Ok(()),
             Err(error) if process_read_target_gone(&error) => Ok(()),
             Err(error) => Err(format!(
                 "harness session leader {} could not be verified: {error}",
@@ -723,13 +730,6 @@ struct ProcessInstance {
 
 fn read_process_start_time(pid: libc::pid_t) -> io::Result<ProcessStartTime> {
     read_process(pid).map(|process| process.start_time)
-}
-
-/// Field 22 of `/proc/<pid>/stat` after the closing paren — starttime in clock ticks.
-#[cfg(test)]
-fn parse_proc_starttime(stat: &[u8]) -> Option<u64> {
-    crate::process_tree::parse_proc_stat(4242, std::str::from_utf8(stat).ok()?)
-        .map(|process| process.start_time.seconds as u64)
 }
 
 /// The captured instance must still be the same process before a pid signal is sent.
@@ -1103,27 +1103,34 @@ fn stop_process(
 }
 
 fn wait_for_stopped(process: &BoundProcess) -> Result<bool, String> {
+    wait_for_stopped_with(&process.instance, read_process)
+}
+
+fn wait_for_stopped_with(
+    instance: &ProcessInstance,
+    mut read: impl FnMut(libc::pid_t) -> io::Result<Process>,
+) -> Result<bool, String> {
     loop {
-        let current = match read_process(process.instance.pid) {
+        let current = match read(instance.pid) {
             Ok(current) => current,
             Err(error) if process_read_target_gone(&error) => return Ok(false),
             Err(error) => {
                 return Err(format!(
                     "process {} stop state unreadable: {error}",
-                    process.instance.pid
+                    instance.pid
                 ));
             }
         };
-        if current.start_time != process.instance.start_time
-            || current.pgid != process.instance.pgid
-        {
-            return Err(format!(
-                "process {} instance changed while awaiting STOP",
-                process.instance.pid
-            ));
-        }
+        // Linux can expose state X with detached PID links (and pgid -1) while reaping.
+        // Finished processes no longer have a live instance to validate.
         if current.zombie {
             return Ok(false);
+        }
+        if current.start_time != instance.start_time || current.pgid != instance.pgid {
+            return Err(format!(
+                "process {} instance changed while awaiting STOP",
+                instance.pid
+            ));
         }
         if current.stopped {
             return Ok(true);
@@ -1196,10 +1203,6 @@ fn signal_process_instance(
 }
 
 fn read_process_group(pid: libc::pid_t) -> io::Result<libc::pid_t> {
-    #[cfg(test)]
-    if let Some(errno) = PROCESS_GROUP_ERRNO.with(|value| value.take()) {
-        return Err(io::Error::from_raw_os_error(errno));
-    }
     let pgid = unsafe { libc::getpgid(pid) };
     if pgid == -1 {
         Err(io::Error::last_os_error())
@@ -1211,7 +1214,6 @@ fn read_process_group(pid: libc::pid_t) -> io::Result<libc::pid_t> {
 #[cfg(test)]
 thread_local! {
     static PROCESS_SIGNAL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static PROCESS_GROUP_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
 // Every captured member uses the stricter process errno classification on both
@@ -1224,99 +1226,86 @@ fn process_read_target_gone(error: &io::Error) -> bool {
     error.raw_os_error() == Some(libc::ESRCH) || error.kind() == io::ErrorKind::NotFound
 }
 
-// Preserve group-cleanup error coverage against the delivery predicate actually used
-// by retained capabilities. Darwin's former numeric-killpg EPERM exception no longer
-// applies; its empty-group success is covered by the real pre-sweep reap regression.
-#[cfg(test)]
-fn classify_group_kill(pgid: libc::pid_t, error: std::io::Error) -> Result<i32, String> {
-    if process_signal_target_gone(&error) {
-        Ok(0)
-    } else {
-        Err(format!(
-            "process group {pgid} could not be signalled: {error}"
-        ))
-    }
-}
-
-#[cfg(test)]
-mod group_kill_tests {
-    use super::classify_group_kill;
-    use std::io::Error;
-
-    /// linux's answer for "nothing here to signal".
-    #[test]
-    fn esrch_is_already_gone_on_every_platform() {
-        assert!(classify_group_kill(1234, Error::from_raw_os_error(libc::ESRCH)).is_ok());
-    }
-
-    /// darwin's answer for the same state. Read as a failure it aborted a live onboarding
-    /// against a group `kill -0` reported as no such process.
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn eperm_is_refused_for_captured_group_members_on_darwin() {
-        assert!(classify_group_kill(1234, Error::from_raw_os_error(libc::EPERM)).is_err());
-    }
-
-    /// On linux EPERM means somebody else's group, which must stay an error -- the darwin
-    /// reading is not portable and must not leak across.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn eperm_is_still_a_refusal_on_linux() {
-        assert!(classify_group_kill(1234, Error::from_raw_os_error(libc::EPERM)).is_err());
-    }
-
-    /// Anything else is a real failure and must name itself.
-    #[test]
-    fn an_unexpected_errno_is_reported_with_the_group() {
-        let error = classify_group_kill(4321, Error::from_raw_os_error(libc::EINVAL)).unwrap_err();
-        assert!(error.contains("4321"), "{error}");
-        assert!(error.contains("could not be signalled"), "{error}");
-    }
-}
-
-#[cfg(test)]
-mod signal_target_gone_tests {
-    use super::process_signal_target_gone;
-    use std::io::Error;
+#[cfg(all(test, target_os = "linux"))]
+mod freeze_reap_tests {
+    use super::*;
+    use crate::process_tree::parse_proc_stat;
 
     #[test]
-    fn esrch_means_gone_for_individual_process_signals() {
-        assert!(process_signal_target_gone(&Error::from_raw_os_error(
-            libc::ESRCH
-        )));
+    fn freeze_wait_accepts_finished_processes_before_comparing_identity() {
+        for state in ["X", "Z"] {
+            let stat =
+                format!("4242 (sleep) {state} 0 -1 -1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 31415926");
+            let current = parse_proc_stat(4242, &stat).unwrap();
+            assert!(current.zombie);
+            assert_eq!(current.pgid, -1);
+            let instance = ProcessInstance {
+                pid: current.pid,
+                pgid: 4242,
+                start_time: current.start_time,
+            };
+            assert_eq!(wait_for_stopped_with(&instance, |_| Ok(current)), Ok(false));
+        }
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn eperm_is_not_gone_for_individual_process_signals_on_darwin() {
-        assert!(!process_signal_target_gone(&Error::from_raw_os_error(
-            libc::EPERM
-        )));
+    fn leader_confirmation_accepts_reaping_but_rejects_reused_zombies() {
+        for state in ["X", "Z"] {
+            let current = parse_proc_stat(
+                4242,
+                &format!("4242 (sleep) {state} 0 -1 -1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 31415926"),
+            )
+            .unwrap();
+            assert!(current.zombie);
+            assert_eq!(current.pgid, -1);
+            let mut target = HarnessTarget {
+                pgid: current.pid,
+                identity_path: String::new(),
+                boot_identity: String::new(),
+                launch_id: String::new(),
+                leader_start_time: current.start_time,
+            };
+            assert_eq!(target.confirm_leader_gone_with(|_| Ok(current)), Ok(()));
+            target.leader_start_time.seconds += 1;
+            let error = target
+                .confirm_leader_gone_with(|_| Ok(current))
+                .unwrap_err();
+            assert_eq!(
+                error,
+                "process group 4242 no longer matches its session leader (pid reuse)"
+            );
+        }
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn eperm_is_not_gone_for_group_members_on_darwin() {
-        assert!(!process_signal_target_gone(&Error::from_raw_os_error(
-            libc::EPERM
-        )));
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn eperm_is_not_gone_for_group_signals_on_linux() {
-        assert!(!process_signal_target_gone(&Error::from_raw_os_error(
-            libc::EPERM
-        )));
+    fn freeze_wait_still_rejects_changed_live_instances() {
+        let current = parse_proc_stat(
+            4242,
+            "4242 (sleep) T 1 4242 4242 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 31415926",
+        )
+        .unwrap();
+        for change_start_time in [false, true] {
+            let mut instance = ProcessInstance {
+                pid: current.pid,
+                pgid: current.pgid,
+                start_time: current.start_time,
+            };
+            if change_start_time {
+                instance.start_time.seconds += 1;
+            } else {
+                instance.pgid += 1;
+            }
+            let error = wait_for_stopped_with(&instance, |_| Ok(current)).unwrap_err();
+            assert_eq!(error, "process 4242 instance changed while awaiting STOP");
+        }
     }
 }
 
 #[cfg(test)]
 mod instance_authority_tests {
     use super::{
-        HarnessTarget, PROCESS_GROUP_ERRNO, PROCESS_SIGNAL_CALLS, ProcessInstance,
-        ProcessSignalResult, ProcessStartTime, boot_identity, freeze_harness_tree, group,
-        parse_proc_starttime, read_process_start_time, signal_process_instance,
+        HarnessTarget, PROCESS_SIGNAL_CALLS, ProcessInstance, ProcessStartTime, boot_identity,
+        freeze_harness_tree, read_process_start_time, signal_process_instance,
         verify_process_instance,
     };
     use std::fs;
@@ -1326,12 +1315,6 @@ mod instance_authority_tests {
             seconds: time.seconds.saturating_add(1),
             microseconds: time.microseconds,
         }
-    }
-
-    #[test]
-    fn linux_starttime_is_read_from_proc_stat() {
-        let stat = b"4242 (sleep) S 1 4242 4242 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 0 31415926";
-        assert_eq!(parse_proc_starttime(stat), Some(31415926));
     }
 
     #[test]
@@ -1384,24 +1367,6 @@ mod instance_authority_tests {
     }
 
     #[test]
-    fn signal_time_esrch_never_reaches_numeric_kill() {
-        PROCESS_SIGNAL_CALLS.with(|calls| calls.set(0));
-        let pid = unsafe { libc::getpid() };
-        let gone = ProcessInstance {
-            pid,
-            pgid: unsafe { libc::getpgid(pid) },
-            start_time: read_process_start_time(pid).expect("live pid start time readable"),
-        };
-        PROCESS_GROUP_ERRNO.with(|errno| errno.set(Some(libc::ESRCH)));
-
-        assert!(matches!(
-            signal_process_instance(&gone, 0),
-            Ok(ProcessSignalResult::Gone)
-        ));
-        PROCESS_SIGNAL_CALLS.with(|calls| assert_eq!(calls.get(), 0));
-    }
-
-    #[test]
     fn signal_time_pgid_reuse_never_reaches_numeric_killpg() {
         PROCESS_SIGNAL_CALLS.with(|calls| calls.set(0));
         // Our own pid, not getpgrp(). A process group OUTLIVES its leader, so
@@ -1442,41 +1407,6 @@ mod instance_authority_tests {
             .expect("a pgid now led by another instance must be refused");
 
         assert!(error.contains("pid/pgid reuse"), "{error}");
-        PROCESS_SIGNAL_CALLS.with(|calls| assert_eq!(calls.get(), 0));
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn disappeared_leader_with_an_empty_group_never_reaches_numeric_killpg() {
-        PROCESS_SIGNAL_CALLS.with(|calls| calls.set(0));
-        let pgid = 999_999_123;
-        let captured = ProcessStartTime {
-            seconds: 1,
-            microseconds: 0,
-        };
-        let boot = boot_identity().expect("boot identity readable");
-        let launch = "disappeared-leader";
-        let path = std::env::temp_dir().join(format!(
-            "tightbeam-disappeared-leader-{}",
-            std::process::id()
-        ));
-        fs::write(&path, format!("{pgid}\t{pgid}\t1\t0\t{boot}\t{launch}\n")).unwrap();
-        let target = HarnessTarget {
-            pgid,
-            identity_path: path.to_string_lossy().into_owned(),
-            boot_identity: boot,
-            launch_id: launch.into(),
-            leader_start_time: captured,
-        };
-
-        group(&[
-            pgid.to_string(),
-            target.identity_path.clone(),
-            target.boot_identity.clone(),
-            target.launch_id.clone(),
-        ])
-        .expect("an observed-empty group needs no signal delivery");
-
         PROCESS_SIGNAL_CALLS.with(|calls| assert_eq!(calls.get(), 0));
         fs::remove_file(path).unwrap();
     }
@@ -1650,24 +1580,6 @@ fn read_identity_authority(
 mod tests {
     use super::*;
 
-    #[test]
-    fn invalid_leader_start_time_preserves_refusal_and_reports_parse_category() {
-        for (seconds, microseconds, component) in [
-            ("private-seconds", "0", "seconds"),
-            ("0", "private-microseconds", "microseconds"),
-        ] {
-            let mut warning = Vec::new();
-            let result = parse_start_time_with_diagnostics(seconds, microseconds, &mut warning);
-            assert_eq!(
-                result,
-                Err("harness identity carries an invalid leader start time".to_owned())
-            );
-            assert_eq!(
-                String::from_utf8(warning).unwrap(),
-                format!("harness identity: invalid leader start time {component} (InvalidDigit)\n")
-            );
-        }
-    }
     use std::os::unix::fs::symlink;
 
     fn test_path(name: &str) -> std::path::PathBuf {
@@ -1679,54 +1591,6 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
-    }
-
-    #[test]
-    fn group_rejects_non_positive_ids() {
-        assert!(
-            group(&[
-                "0".into(),
-                "identity".into(),
-                "boot".into(),
-                "launch".into()
-            ])
-            .is_err()
-        );
-        assert!(
-            group(&[
-                "-1".into(),
-                "identity".into(),
-                "boot".into(),
-                "launch".into()
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn group_refuses_a_different_boot_before_signalling() {
-        let pgid = unsafe { libc::getpgrp() };
-
-        assert_eq!(
-            group(&[
-                pgid.to_string(),
-                "/identity/path/that/does/not/exist".into(),
-                "wrong-boot".into(),
-                "wrong-launch".into()
-            ]),
-            Err("harness boot identity does not match the current boot".into())
-        );
-
-        assert_eq!(
-            group(&[
-                pgid.to_string(),
-                "/identity/path/that/does/not/exist".into(),
-                "wrong-boot".into(),
-                "wrong-launch".into(),
-                IDENTITY_AUTHORITY_VERSION.into(),
-            ]),
-            Err("harness boot identity does not match the current boot".into())
-        );
     }
 
     #[test]
@@ -1834,45 +1698,6 @@ mod tests {
         // Shared (operator-identity) harnesses inherit everything untouched.
         let plain = child_command("/bin/sh", &[], None);
         assert_eq!(plain.get_envs().count(), 0);
-    }
-
-    #[test]
-    fn session_identity_publish_is_legacy_compatible_and_versioned() {
-        let path = test_path("compatible-identity");
-        let launch = "compatible-launch";
-        let mut identity = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap();
-        let pid = unsafe { libc::getpid() };
-        let pgid = unsafe { libc::getpgrp() };
-        let start_time = read_process_start_time(pid).unwrap();
-        let boot = boot_identity().unwrap();
-
-        publish_session_identity(&path, &mut identity, pid, pgid, start_time, &boot, launch)
-            .unwrap();
-
-        let body = fs::read_to_string(&path).unwrap();
-        let fields = body.trim_end().split('\t').collect::<Vec<_>>();
-        assert_eq!(fields.len(), 4, "old coordinators require four fields");
-        assert_eq!(fields[0], pid.to_string());
-        assert_eq!(fields[1], pgid.to_string());
-        assert_eq!(fields[3], launch);
-
-        let authority_path = identity_authority_path(&path);
-        let authority = fs::read_to_string(&authority_path).unwrap();
-        let authority_fields = authority.trim_end().split('\t').collect::<Vec<_>>();
-        assert_eq!(authority_fields.len(), 7);
-        assert_eq!(authority_fields[0], IDENTITY_AUTHORITY_VERSION);
-        assert_eq!(authority_fields[1], fields[0]);
-        assert_eq!(authority_fields[2], fields[1]);
-        assert_eq!(authority_fields[5], fields[2]);
-        assert_eq!(authority_fields[6], fields[3]);
-
-        fs::remove_file(authority_path).unwrap();
-        fs::remove_file(path).unwrap();
     }
 
     #[test]

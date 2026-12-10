@@ -76,6 +76,14 @@ if config_env() != :test do
     config :tightbeam, :advertised_url, value
   end
 
+  # Named Harklight connections, as a JSON object of account name to the
+  # Harklight Agent environment for that account, for example
+  # {"hosted":{"HARKLIGHT_IDENTITY_DIR":"/path","HARKLIGHT_CA_FILE":null}}.
+  # The gateway's own environment stays the default connection.
+  if value = System.get_env("TIGHTBEAM_HARKLIGHT_ACCOUNTS") do
+    config :tightbeam, :harklight_accounts, JSON.decode!(value)
+  end
+
   # Hosts are registered in the database by `tightbeam assimilate`.
 
   if value = System.get_env("TIGHTBEAM_DRAIN_TIMEOUT_MS") do

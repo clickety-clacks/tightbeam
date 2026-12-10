@@ -1048,6 +1048,7 @@ defmodule Tightbeam.DB do
       audits = start_audits(path)
       readers = open_readers(path)
       :persistent_term.put({__MODULE__, self()}, readers)
+      :ok = Tightbeam.DBOwnerWatchdog.start(self())
 
       {:ok,
        %{
@@ -1113,6 +1114,7 @@ defmodule Tightbeam.DB do
 
     Enum.each(owner_adapter!(:owner_registrations), &:persistent_term.erase({&1, self()}))
     :persistent_term.erase({__MODULE__, self()})
+    Tightbeam.DBOwnerWatchdog.stop(self())
     Enum.each(readers, &GenServer.stop/1)
     :ok = clear_statement_cache(conn)
     # close_v2 may defer destruction until remaining statements finalize.
@@ -1139,6 +1141,10 @@ defmodule Tightbeam.DB do
   defp observed_transaction(callback, state, run) do
     case DBObservation.transaction_metadata(callback) do
       {:ok, envelope, original_callback} ->
+        # The callback names the code that holds the owner for a slow-statement
+        # report. Only its module and function name are kept, never the closure.
+        envelope = Map.put(envelope, :callback, DBObservation.callback_name(original_callback))
+
         DBObservation.server(envelope, 5_000, fn ->
           with_deadline(envelope.deadline, fn -> run.(original_callback) end, state)
         end)

@@ -17,12 +17,25 @@ When you care about something happening, such as another agent's work finishing,
 
 ## Say what you're waiting for
 
-When work you hold is waiting on something, record the wait: a fact wait, a wait on another record's state, or a timed wake when nothing will announce it. A recorded wait tells Tightbeam and the stall watcher that your quiet is expected.
+When work you hold is waiting on something, record the wait: a fact wait, a wait on another record's state, or a timed wake when nothing will announce it. A recorded wait tells Tightbeam that your quiet is expected.
 
 ## Keep each agent's load small
 
 An agent given too much to do drops things. When coordinating starts to crowd out an agent's own work, hand the coordination to a new deliverator, even if the organization has already formed.
 
+## Docs line on Tightbeam and Harklight code work
+
+On Tightbeam and Harklight work, the docs rule refuses a completion on an assignment whose effect kind is code until the attest says which docs you updated (skills, manuals, CLI help, guidance) or why none needed it. Add one line:
+
+- `--memento uncle-enzo/docs-updated="<the docs you changed>"`
+- `--memento uncle-enzo/no-docs-needed="<reason>"`
+
+Assignments opened without `--effect-kind` count as code, so when you open non-code work here, set its effect kind.
+
 ## Do what was asked, and nothing more
 
 Build what the ask says. Don't add limits, thresholds, caps, quotas, guards, refusals, checks or security that nobody asked for. Don't restrict what another system already accepts: that system decides what's allowed. Don't turn an ask into a bigger one. If you think more is needed, tell whoever owns the ask, with your reason, and build it only once they agree. This applies to every brief, spec, change and review: anything a change adds beyond the ask is a defect until someone with the authority to decide accepts it.
+
+## Prefer end-to-end tests over unit tests
+
+We prefer not to write unit tests. Test functionality using end-to-end tests instead.

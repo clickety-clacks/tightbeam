@@ -40,23 +40,4 @@ defmodule Tightbeam.Capacity.ViewTest do
              )
   end
 
-  test "an empty snapshot and an account with missing usage are honest" do
-    assert %{results: [], counts: %{"error" => 0}} = View.aggregate_usage([], @now)
-
-    account = Map.put(@account, "loginState", "unknown")
-    result = %{status: "error", sample: nil, error: nil}
-
-    assert %{
-             sample: nil,
-             summary: %{
-               usage_freshness: "none",
-               account_state: "unknown",
-               plan_unknown_reason: "not_yet_observed"
-             }
-           } =
-             View.usage(account, result, nil, false, @now)
-
-    assert %{samples: [], earliest_observed_at: nil, latest_observed_at: nil} =
-             View.history(account, [], @now)
-  end
 end

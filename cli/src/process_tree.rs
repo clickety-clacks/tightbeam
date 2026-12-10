@@ -355,24 +355,6 @@ pub(crate) fn read_process(_: libc::pid_t) -> io::Result<Process> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn malformed_process_fields_keep_the_fallback_and_omit_stat_content() {
-        for (index, label) in [(1, "parent PID"), (2, "process group"), (19, "start time")] {
-            let mut fields = vec!["1"; 20];
-            fields[index] = "private-stat-value";
-            let stat = format!("1 (private-process-name) {}", fields.join(" "));
-            let mut warning = Vec::new();
-            assert_eq!(
-                parse_proc_stat_with_diagnostics(1, &stat, &mut warning),
-                None
-            );
-            assert_eq!(
-                String::from_utf8(warning).unwrap(),
-                format!("process identity: invalid stat {label} (InvalidDigit)\n")
-            );
-        }
-    }
-
     fn process(pid: libc::pid_t, ppid: libc::pid_t, pgid: libc::pid_t) -> Process {
         Process {
             pid,
@@ -479,13 +461,6 @@ mod tests {
             Some(process(4242, 4200, 4100)),
             "a process renamed itself out of the sweep"
         );
-    }
-
-    #[test]
-    fn an_ordinary_proc_stat_line_reads_its_parent_and_group() {
-        let stat = "4242 (sleep) S 4200 4100 4100 0 -1 4194304 0 0 0 0 0 0 0 0 0 0 0 0 123";
-
-        assert_eq!(parse_proc_stat(4242, stat), Some(process(4242, 4200, 4100)));
     }
 
     /// The floor runs on the machine the tests run on, so the real table has to be

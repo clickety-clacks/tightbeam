@@ -20,7 +20,7 @@ defmodule Tightbeam.ClaudeAdapterPinTest do
 
   test "local mismatched packages reinstall the current pin before patching, including prereleases",
        ctx do
-    for version <- ["0.66.0", "0.81.0", "0.99.0", "0.102.0-beta.1"] do
+    for version <- ["0.66.0", "0.81.0", "0.99.0", "0.102.0", "0.115.1-beta.1"] do
       write_version(ctx.manifest, version)
       parent = self()
 
@@ -75,7 +75,7 @@ defmodule Tightbeam.ClaudeAdapterPinTest do
   end
 
   test "remote prerelease mismatch is rechecked at the pin before patching", ctx do
-    {:ok, version} = Agent.start_link(fn -> "0.102.0-beta.1" end)
+    {:ok, version} = Agent.start_link(fn -> "0.115.1-beta.1" end)
     on_exit(fn -> if Process.alive?(version), do: Agent.stop(version) end)
     parent = self()
 

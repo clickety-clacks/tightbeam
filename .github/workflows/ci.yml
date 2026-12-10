@@ -8,7 +8,7 @@ name: ci
 
 on:
   push:
-    branches: ["0.1.*"]
+    branches: [main, "0.1.*"]
     tags: ["v*.*.*"]
   pull_request:
   # The merge queue tests each group head, the tip about to exist, under the
@@ -39,11 +39,11 @@ permissions:
   contents: read
 
 # A new push to a pull request cancels that pull request's older run, so the
-# runners only spend time on the head under review. Every other event gets a
-# group of its own and is never cancelled.
+# runners only spend time on the head under review. Main pushes likewise keep
+# only the newest commit running. Other events have independent groups.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'ci-main' || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 env:
   # On pull_request, github.sha pins the synthetic merge for this run.
@@ -162,7 +162,7 @@ jobs:
           export PATH="$PWD/priv/harness_cli:$PWD/cli/target/release:$PATH"
           MIX_ENV=test mix deps.get
           scripts/verify_mix.sh test/application_test.exs test/containment_test.exs test/known_models_package_test.exs
-          cargo test --locked --manifest-path cli/Cargo.toml --test doctor_exit --test harness_group_authority
+          cargo test --locked --manifest-path cli/Cargo.toml
 
   test:
     if: github.event_name != 'workflow_dispatch' || inputs.docs_validation != 'on'
@@ -171,9 +171,9 @@ jobs:
       matrix:
         name: ${{ github.event_name == 'pull_request' && fromJSON('["linux"]') || fromJSON('["linux", "macos"]') }}
     name: ${{ matrix.name }}
-    # PRs keep full Linux. Group heads, legacy pushes/tags and manual gates
-    # retain both full suites. No PR job can select a persistent runner.
-    runs-on: ${{ matrix.name == 'linux' && 'ubuntu-24.04' || (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && fromJSON('["self-hosted", "tb-macos"]') || 'macos-latest' }}
+    # Main push suites and PRs use hosted runners. Legacy push and manual
+    # runner placement stays unchanged.
+    runs-on: ${{ matrix.name == 'linux' && 'ubuntu-24.04' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'macos-latest' || (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && fromJSON('["self-hosted", "tb-macos"]') || 'macos-latest' }}
     steps:
       - name: Validate exact source SHA
         shell: bash

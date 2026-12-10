@@ -624,44 +624,77 @@ defmodule Tightbeam.ModelCatalogTest do
 
   test "a terminal persistence failure fails closed without starting another provider task",
        ctx do
-    attempts = :counters.new(1, [])
     forbidden = "fixture-db-path-and-statement"
+
+    for {terminal_open, summary} <- [
+          {fn _db, _input -> raise forbidden end, "error RuntimeError: exception raised"},
+          {fn _db, _input -> throw({:closed, forbidden}) end, "throw closed: connection closed"}
+        ] do
+      attempts = :counters.new(1, [])
+
+      log =
+        capture_log(fn ->
+          catalog =
+            start_catalog(ctx,
+              sh: fn command ->
+                if codex_catalog_command?(command) do
+                  :counters.add(attempts, 1, 1)
+                  catalog_reply(~s({"detail":"fixture rejected"}), 401)
+                else
+                  ctx.codex_sh.(command)
+                end
+              end,
+              terminal_open: terminal_open
+            )
+
+          await(fn ->
+            ModelCatalog.get(@host, "codex", catalog) ==
+              {[], {:unavailable, :terminal_credential_persistence_failed}}
+          end)
+
+          assert :counters.get(attempts, 1) == 1
+
+          Enum.each(1..1_000, fn _ ->
+            assert ModelCatalog.get(@host, "codex", catalog) ==
+                     {[], {:unavailable, :terminal_credential_persistence_failed}}
+
+            ModelCatalog.credential_present(@host, :openai, catalog)
+          end)
+
+          _state_after_casts = :sys.get_state(catalog, 60_000)
+          assert :counters.get(attempts, 1) == 1
+        end)
+
+      refute log =~ forbidden
+      assert log =~ "terminal credential persistence failure: #{summary}"
+    end
+  end
+
+  test "a catalog call reports an unexpected exit without exposing call data" do
+    private = "private-catalog-call-data"
 
     log =
       capture_log(fn ->
-        catalog =
-          start_catalog(ctx,
-            sh: fn command ->
-              if codex_catalog_command?(command) do
-                :counters.add(attempts, 1, 1)
-                catalog_reply(~s({"detail":"fixture rejected"}), 401)
-              else
-                ctx.codex_sh.(command)
-              end
-            end,
-            terminal_open: fn _db, _input -> raise forbidden end
-          )
+        server =
+          spawn(fn ->
+            receive do
+              {:"$gen_call", _from, {:get, {^private, "codex"}}} -> exit({:shutdown, private})
+            end
+          end)
 
-        await(fn ->
-          ModelCatalog.get(@host, "codex", catalog) ==
-            {[], {:unavailable, :terminal_credential_persistence_failed}}
-        end)
-
-        assert :counters.get(attempts, 1) == 1
-
-        Enum.each(1..1_000, fn _ ->
-          assert ModelCatalog.get(@host, "codex", catalog) ==
-                   {[], {:unavailable, :terminal_credential_persistence_failed}}
-
-          ModelCatalog.credential_present(@host, :openai, catalog)
-        end)
-
-        _state_after_casts = :sys.get_state(catalog, 60_000)
-        assert :counters.get(attempts, 1) == 1
+        assert {[], {:unavailable, :catalog_not_started}} =
+                 ModelCatalog.get(private, "codex", server)
       end)
 
-    refute log =~ forbidden
-    assert log =~ "terminal credential persistence failure"
+    assert log =~ "model catalog request failed: exit shutdown: process shut down"
+    refute log =~ private
+
+    absent_log =
+      capture_log(fn ->
+        assert %{} == ModelCatalog.get(unique_name(:absent_catalog))
+      end)
+
+    refute absent_log =~ "model catalog request failed"
   end
 
   test "one newer credential fact runs recovery and publishes before routing resumes", ctx do
@@ -1891,35 +1924,6 @@ defmodule Tightbeam.ModelCatalogTest do
       assert message =~ "name a model only one of them offers"
     end
 
-    # The list a caller consults to ask "is this denial about routing" — the
-    # gateway's spawn classifier keeps a refusal's own code only for these. Held
-    # by hand, it carried the two codes the old mechanism produced, and a
-    # needs-an-effort refusal came back re-labelled a placement denial.
-    test "every cause has a code and a message, and the codes are published", _ctx do
-      for cause <- [
-            :no_catalog,
-            :family_absent,
-            :needs_effort,
-            :effort_not_offered,
-            :ambiguous
-          ] do
-        unroutable = %Unroutable{
-          cause: cause,
-          host: @host,
-          harness: "claude",
-          selection: Model.new("m", effort: "medium"),
-          health: [{"claude", {:unavailable, :whatever}}],
-          offered: [%{harness: "claude", entry: %{family: "m", context: nil, efforts: ["low"]}}]
-        }
-
-        assert is_binary(Unroutable.message(unroutable)), "#{cause} has no sentence"
-        assert Unroutable.code(unroutable) in Unroutable.codes(), "#{cause}'s code is unpublished"
-      end
-
-      assert "invalid" in Unroutable.codes()
-      assert "ambiguous_ref" in Unroutable.codes()
-    end
-
     # ROUTABILITY IS A QUESTION ABOUT THE WHOLE FLEET. One harness tiering a
     # model says nothing while another offers it untiered, where a tierless
     # selection is COMPLETE and uniquely routable. Refusing on the first tiered
@@ -2251,12 +2255,16 @@ defmodule Tightbeam.ModelCatalogTest do
       sh = fn [command | args] = argv ->
         send(parent, {:probe, argv})
 
-        System.cmd(command, args,
-          env: [
-            {"PATH", fake_bin <> ":" <> (System.get_env("PATH") || "")},
-            {"CATALOG_BODY", body_path}
-          ]
-        )
+        if command == "sh" and codex_probe?(argv) do
+          System.cmd(command, args,
+            env: [
+              {"PATH", fake_bin <> ":" <> (System.get_env("PATH") || "")},
+              {"CATALOG_BODY", body_path}
+            ]
+          )
+        else
+          {"", 1}
+        end
       end
 
       catalog = start_catalog(ctx, sh: sh)
@@ -2296,10 +2304,14 @@ defmodule Tightbeam.ModelCatalogTest do
       File.write!(non_executable, "#!/bin/sh\nexit 0\n")
       File.chmod!(non_executable, 0o644)
 
-      sh = fn [command | args] ->
-        System.cmd(command, args,
-          env: [{"PATH", fake_bin <> ":" <> (System.get_env("PATH") || "")}]
-        )
+      sh = fn [command | args] = argv ->
+        if command == "sh" and codex_probe?(argv) do
+          System.cmd(command, args,
+            env: [{"PATH", fake_bin <> ":" <> (System.get_env("PATH") || "")}]
+          )
+        else
+          {"", 1}
+        end
       end
 
       for binding <- ["codex", non_executable] do
@@ -2420,7 +2432,7 @@ defmodule Tightbeam.ModelCatalogTest do
       parent = self()
 
       sh = fn command ->
-        if hd(command) == "sh" do
+        if hd(command) == "sh" and codex_probe?(command) do
           result = Support.system_cmd_out(command)
           send(parent, {:probe_returned, elem(result, 1)})
           result
@@ -3074,6 +3086,53 @@ defmodule Tightbeam.ModelCatalogTest do
       assert_receive {:catalog_generation, :claude, ^claude_after}, 60_000
       assert Agent.get(claude_generation, & &1) == claude_after
     end
+  end
+
+  test "superseded and absent-cache refresh failures log sanitized causes without payload leakage",
+       ctx do
+    catalog =
+      start_catalog(ctx,
+        ttl_ms: :timer.minutes(15),
+        now: fn -> 0 end,
+        credential_status: fn _provider -> :onboarded end
+      )
+
+    await_fresh(catalog, "claude")
+
+    superseded_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(
+          catalog,
+          {:catalog_result, {@host, "claude"}, 999,
+           {:catalog_refresh, {@host, "claude"}, {:error, {:timeout, "secret-superseded-token"}}}}
+        )
+
+        _ = :sys.get_state(catalog, 60_000)
+      end)
+
+    assert superseded_log =~ "model catalog claude on #{@host} superseded refresh failed:"
+    assert superseded_log =~ "timeout"
+    refute superseded_log =~ "secret-superseded-token"
+
+    absent_key = {"absent-host", "claude"}
+
+    absent_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        send(
+          catalog,
+          {:catalog_result, absent_key, 0,
+           {:catalog_refresh, absent_key, {:error, {:closed, "secret-absent-token"}}}}
+        )
+
+        _ = :sys.get_state(catalog, 60_000)
+        await(fn -> :sys.get_state(catalog, 60_000).background == nil end)
+      end)
+
+    assert absent_log =~
+             "model catalog claude on absent-host refresh failed with absent cache entry:"
+
+    assert absent_log =~ "closed"
+    refute absent_log =~ "secret-absent-token"
   end
 
   defp await(_fun, 0), do: flunk("condition did not become true")

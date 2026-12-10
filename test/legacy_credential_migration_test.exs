@@ -573,7 +573,7 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
           "claude-agent-acp"
         ])
 
-      bundle = Path.join([package, "dist", "acp-agent.js"])
+      bundle = Path.join([package, "dist", "v1", "acp-agent.js"])
       File.mkdir_p!(Path.dirname(bundle))
 
       File.write!(
@@ -608,18 +608,20 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
 
   defp codex_adapter_fixture_source do
     "  async resumeSession(request) {\n" <>
-      "    await this.codexClient.threadResume({\n" <>
+      "    await this.resumeThreadWithInstructions({\n" <>
       "      excludeTurns: true,\n" <>
       "      modelProvider: await this.getResumeModelProvider(),\n" <>
-      "      threadId: request.sessionId\n" <>
-      "    });\n" <>
+      "      threadId: request.sessionId,\n" <>
+      "      ...instructions?.text !== void 0 ? { developerInstructions: instructions.developerInstructions } : {}\n" <>
+      "    }, request, previousInstructions);\n" <>
       "  }\n" <>
       "  async loadSession(request) {\n" <>
-      "    await this.codexClient.threadResume({\n" <>
+      "    await this.resumeThreadWithInstructions({\n" <>
       "      excludeTurns: true,\n" <>
       "      modelProvider: await this.getResumeModelProvider(),\n" <>
-      "      threadId: request.sessionId\n" <>
-      "    });\n" <>
+      "      threadId: request.sessionId,\n" <>
+      "      ...instructions?.text !== void 0 ? { developerInstructions: instructions.developerInstructions } : {}\n" <>
+      "    }, request, previousInstructions);\n" <>
       "  }\n"
   end
 
@@ -632,6 +634,7 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
         "@agentclientprotocol",
         "claude-agent-acp",
         "dist",
+        "v1",
         "acp-agent.js"
       ])
 

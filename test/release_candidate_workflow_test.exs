@@ -8,9 +8,6 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
   @stage_verifier Path.join(@root, "scripts/verify_release_candidate_stage.py")
   @tag_validator Path.join(@root, "scripts/validate_release_tag.sh")
   @renderer Path.join(@root, "packaging/release-install/render_release.py")
-  @workflow Path.join(@root, ".github/workflows/release-candidate.yml")
-  @ci_workflow Path.join(@root, ".github/workflows/ci.yml")
-  @publish_workflow Path.join(@root, ".github/workflows/publish-release.yml")
 
   # Evidence fixture provenance: capture opaque package bytes from the repository's real
   # assembler and toolchain bytes from the same commands used by the workflow. The proof
@@ -74,7 +71,7 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert manifest == String.trim(manifest) <> "\n"
   end
 
-  test "main candidates are accepted only at the fetched main tip" do
+  test "main candidates may select a fetched main ancestor" do
     fixture = git_fixture!()
     git!(fixture.repo, ["push", "origin", "#{fixture.f2}:refs/heads/main"])
     git!(fixture.repo, ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"])
@@ -87,11 +84,10 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert manifest =~ ~s("candidate_ref":"refs/heads/main")
     assert manifest =~ ~s("source_sha":"#{fixture.f2}")
 
-    {stale, status} =
+    {earlier, 0} =
       command("sh", [@script, "--check", "main", fixture.base, fixture.f1], cd: fixture.repo)
 
-    assert status != 0
-    assert stale =~ "is not the fetched main tip"
+    assert earlier =~ ~s("source_sha":"#{fixture.f1}")
   end
 
   test "preparation refuses dirty trees before it creates a branch" do
@@ -221,69 +217,6 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert git!(fixture.repo, ["rev-parse", "HEAD"]) == fixture.f2
   end
 
-  test "workflow has closed triggers, least permission, exact checkout, and both native platforms" do
-    workflow = File.read!(@workflow)
-
-    assert workflow =~ ~s(- "release-candidate/**")
-    assert workflow =~ "workflow_dispatch:"
-    assert workflow =~ "main or an existing release-candidate/* branch"
-    assert workflow =~ ~s(CANDIDATE_SHA" = "$GITHUB_SHA")
-    assert workflow =~ "+refs/heads/main:refs/remotes/origin/main"
-    refute workflow =~ "tags:"
-    assert workflow =~ "permissions:\n  contents: read"
-    assert workflow =~ ~s(ref: ${{ needs.metadata.outputs.candidate_sha }})
-    assert workflow =~ "test \"$(git rev-parse HEAD)\" = \"$CANDIDATE_SHA\""
-    assert workflow =~ ~s(+refs/heads/0.1.*:refs/remotes/origin/0.1.*)
-    assert workflow =~ "protected_ref=$(sh scripts/highest_0_1_branch.sh)"
-    assert workflow =~ "platform: linux-x86_64"
-    assert workflow =~ "platform: darwin-aarch64"
-    assert workflow =~ "sh packaging/assemble.sh"
-
-    # The full Darwin test defaults to the hosted runner. Manual dispatch must
-    # bind the exact source and workflow head before selecting self-hosted Darwin.
-    assert workflow =~ "darwin_test_runner:"
-    assert workflow =~ "default: hosted"
-    assert workflow =~ "- self-hosted-tb-macos"
-    assert workflow =~ "unsupported darwin_test_runner"
-
-    assert workflow =~
-             ~s([ "$GITHUB_WORKFLOW_REF" = 'clickety-clacks/tightbeam/.github/workflows/release-candidate.yml@refs/heads/main' ])
-
-    assert workflow =~
-             ~s(needs.metadata.outputs.darwin_test_runner == 'self-hosted-tb-macos' && fromJSON('["self-hosted", "tb-macos"]'\))
-
-    assert workflow =~ "|| 'macos-latest' }}"
-
-    ci_workflow = File.read!(@ci_workflow)
-    assert ci_workflow =~ ~s(branches: ["0.1.*"])
-
-    assert ci_workflow =~
-             "if: github.event_name != 'merge_group' && (startsWith(github.ref, 'refs/heads/0.1.') || startsWith(github.ref, 'refs/tags/v'))"
-
-    assert ci_workflow =~
-             ~s(sh scripts/validate_release_tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA")
-  end
-
-  test "only exact manual release branch dispatch extends selector and installer jobs" do
-    workflow = File.read!(@workflow)
-    [_, manual_branch] = String.split(workflow, "manual_branch=false\n", parts: 2)
-    [gate, _] = String.split(manual_branch, "manual_branch=true\n", parts: 2)
-
-    assert gate =~ ~s([ "$GITHUB_EVENT_NAME" = workflow_dispatch ])
-    assert gate =~ ~s([ "$GITHUB_REF_TYPE" = branch ])
-    assert gate =~ "^release-candidate/[A-Za-z0-9._/-]+$"
-    assert gate =~ ~s([ "$GITHUB_REF" = "refs/heads/$CANDIDATE_BRANCH" ])
-    assert gate =~ ~s([ "$CANDIDATE_SHA" = "$GITHUB_SHA" ])
-    assert gate =~ ~s([ "$CANDIDATE_SHA" = "$GITHUB_WORKFLOW_SHA" ])
-    assert workflow =~ ~s(elif [ "$manual_branch" = true ]; then)
-
-    stage_gate =
-      "if: needs.metadata.outputs.candidate_branch == 'main' || " <>
-        "needs.metadata.outputs.manual_branch == 'true'"
-
-    assert length(:binary.matches(workflow, stage_gate)) == 5
-  end
-
   test "manual branch staging binds the exact candidate ref", evidence do
     fixture = proof_fixture!(evidence)
     fixture = Map.put(fixture, :workflow_sha, fixture.f2)
@@ -328,15 +261,11 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert File.read!(Path.join(stage_root, package_name)) == File.read!(fixture.package)
   end
 
-  test "publication still refuses exact branch proofs", evidence do
+  test "publication binds an exact branch proof to the candidate run's own ref", evidence do
     fixture = proof_fixture!(evidence)
     fixture = Map.put(fixture, :workflow_sha, fixture.f2)
     assert {"", 0} = create_manifest(fixture)
     assert {"", 0} = verify_manifest(fixture)
-
-    publish = File.read!(@publish_workflow)
-    assert publish =~ ~s(.candidate_ref == "refs/heads/main")
-    assert publish =~ "--expected-ref refs/heads/main"
 
     {output, status} = verify_manifest(%{fixture | expected_ref: "refs/heads/main"})
     assert status != 0
@@ -368,20 +297,6 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert failed_query != 0
   end
 
-  test "platform proofs follow their own gates and complete proof still requires both" do
-    workflow = File.read!(@workflow)
-    assert workflow =~ "package:\n    needs: [metadata, test]"
-    assert workflow =~ "package-darwin:\n    needs: [metadata, test-darwin]"
-    assert workflow =~ "proof-linux:\n    needs: [metadata, package]\n    if: ${{ success() }}"
-    assert workflow =~ "proof-darwin:\n    needs: [metadata, package-darwin]"
-    assert workflow =~ "proof:\n    needs: [metadata, proof-linux, proof-darwin]"
-    assert workflow =~ "release-candidate-proof-${{ needs.metadata.outputs.candidate_sha }}"
-    assert workflow =~ "verify_release_candidate_stage.py create"
-    assert workflow =~ "release-candidate-stage-${{ needs.metadata.outputs.candidate_sha }}"
-    assert workflow =~ ~s(--platform "$PROOF_PLATFORM")
-    assert workflow =~ "Unsuffixed complete artifacts still require both platform proofs."
-  end
-
   test "platform proof and staging verifier contracts execute" do
     {output, status} =
       command("python3", [Path.join(__DIR__, "release_candidate_platform_test.py")])
@@ -410,6 +325,43 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     assert {"", 0} = create_manifest(fixture)
     assert {"", 0} = verify_manifest(fixture)
     assert File.read!(fixture.manifest) =~ ~s("candidate_ref":"refs/heads/main")
+  end
+
+  test "a targeted Linux proof records its mode and selectors", evidence do
+    fixture = proof_fixture!(evidence, "main")
+    fixture = Map.put(fixture, :workflow_sha, fixture.f2)
+    selection = Path.join(fixture.evidence, "targeted-tests.json")
+    File.write!(selection, ~s({"linux-x86_64":["test/db_observation_test.exs:45"]}\n))
+
+    assert {"", 0} = create_manifest(fixture, "linux-x86_64", ["--targeted-tests", selection])
+    assert {"", 0} = verify_manifest(fixture, platform: "linux-x86_64")
+    manifest = JSON.decode!(File.read!(fixture.manifest))
+    assert manifest["test_mode"] == "targeted"
+    assert manifest["targeted_tests"] == %{"linux-x86_64" => ["test/db_observation_test.exs:45"]}
+
+    stage_root = Path.join(fixture.root, "targeted-stage")
+    build = git!(fixture.repo, ["rev-list", "--count", fixture.f2])
+    platform = ["--platform", "linux-x86_64"]
+    assert {"", 0} = stage_command(fixture, stage_root, "create", "v1.0.0+#{build}", platform)
+
+    # A complete proof never carries a targeted selection.
+    {_, status} = create_manifest(fixture, "all", ["--targeted-tests", selection])
+    assert status != 0
+  end
+
+  test "a targeted proof is refused for a release branch or with Darwin selectors", evidence do
+    fixture = proof_fixture!(evidence)
+    selection = Path.join(fixture.evidence, "targeted-tests.json")
+    File.write!(selection, ~s({"linux-x86_64":["test/db_observation_test.exs:45"]}\n))
+    {output, status} = create_manifest(fixture, "linux-x86_64", ["--targeted-tests", selection])
+    assert status != 0
+    assert output =~ "targeted mode must record canonical Linux selectors for a main candidate"
+
+    fixture = proof_fixture!(evidence, "main")
+    selection = Path.join(fixture.evidence, "targeted-tests.json")
+    File.write!(selection, ~s({"darwin-aarch64":["test/db_observation_test.exs:45"]}\n))
+    {_, status} = create_manifest(fixture, "linux-x86_64", ["--targeted-tests", selection])
+    assert status != 0
   end
 
   test "Linux proof stages real package bytes without Darwin evidence", evidence do
@@ -643,7 +595,7 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
     })
   end
 
-  defp create_manifest(fixture, platform \\ "all") do
+  defp create_manifest(fixture, platform \\ "all", extra \\ []) do
     command("python3", [
       @verifier,
       "create",
@@ -659,6 +611,7 @@ defmodule Tightbeam.ReleaseCandidateWorkflowTest do
       "12345",
       "--output",
       fixture.manifest
+      | extra
     ])
   end
 

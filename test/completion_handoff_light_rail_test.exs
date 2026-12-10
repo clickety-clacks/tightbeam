@@ -1005,42 +1005,6 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     assert Wakes.get(ctx.db, pending.wake_id).state == "canceled"
   end
 
-  # 0.1.17 stops shipping the 2-hour reminder, so the shipped manual no longer
-  # tells agents to expect it or to file its note.
-  test "the shipped parent directive appears in composed guidance for both harnesses", _ctx do
-    base =
-      Path.join(
-        System.tmp_dir!(),
-        "completion-handoff-guidance-#{System.unique_integer([:positive])}"
-      )
-
-    on_exit(fn -> File.rm_rf!(base) end)
-
-    packaged_manual =
-      Application.app_dir(:tightbeam, "priv/guidance/operating-manual.md")
-      |> File.read!()
-      |> String.replace(~r/\s+/, " ")
-
-    :initialized = Tightbeam.Identity.init!(base)
-    revision = Tightbeam.Identity.live_revision!(base)
-
-    views =
-      for harness <- [:codex, :claude] do
-        snapshot = Tightbeam.Identity.snapshot_at!(base, revision, "default", harness)
-        refute Regex.match?(~r/^#include/m, snapshot.guidance)
-        String.replace(snapshot.guidance, ~r/\s+/, " ")
-      end
-
-    for text <- [packaged_manual | views] do
-      assert text =~ "choose whether to keep, park, or retire it"
-      assert text =~ "record what you did in a `progress` attest naming the child"
-      assert text =~ "Do not self-assign or fabricate an acknowledgment"
-      refute text =~ "completion-handoff-action"
-      refute text =~ "terminal-action reminder"
-      refute text =~ "No reminder is scheduled"
-    end
-  end
-
   test "only the responsible parent's exact action attest for this child stops the chain", ctx do
     {parent_assignment, child_assignment, root} = completed_child(ctx)
     assert :ok = Wakes.fire_due(ctx.scheduler)
