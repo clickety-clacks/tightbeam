@@ -431,7 +431,7 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
     ]
 
     with_gateway(
-      fn %{db: db, config: config, lane: lane} ->
+      fn %{db: db, config: config} ->
         assert %{is_admin: false} = Devices.add_user(db, "chat-participant", false)
         assert %{is_admin: false} = Devices.add_user(db, "chat-outsider", false)
         first = Model.new("synthetic-first", effort: "low")
