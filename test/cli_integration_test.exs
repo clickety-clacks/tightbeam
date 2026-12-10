@@ -692,6 +692,90 @@ defmodule Tightbeam.CliIntegrationTest do
     assert Org.get(ctx.db, "cli-worker").display_name == "  New Worker  "
   end
 
+  test "real CLI fact-get reads without recording and condition says that it records", ctx do
+    test_pid = self()
+
+    start_supervised!(
+      {Wakes,
+       db: ctx.db,
+       name: Tightbeam.WakeScheduler,
+       tick_ms: 60_000,
+       deliver: fn delivery -> send(test_pid, {:fact_wake_delivery, delivery}) end}
+    )
+
+    # Stdout only: the CLI may add wait advice on stderr.
+    run = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir) end
+
+    facts = fn ->
+      {:ok, [[count]]} =
+        DB.query(ctx.db, "SELECT count(*) FROM condition_facts WHERE kind='build.ready'")
+
+      count
+    end
+
+    read = fn args ->
+      assert {output, 0} = run.(["fact-get", "--kind", "build.ready"] ++ args)
+      JSON.decode!(output)
+    end
+
+    assert {waiting, 0} =
+             run.([
+               "wake",
+               "--session",
+               "cli-holder",
+               "--when-fact",
+               "build.ready",
+               "--when-scope",
+               "app",
+               "--fallback-after",
+               "2h",
+               "--wait-reason",
+               "Waiting for the build",
+               "--prompt",
+               "read the build"
+             ])
+
+    wake_id = JSON.decode!(waiting)["wakeId"]
+
+    assert read.(["--scope", "app"]) == %{"exists" => false, "fact" => nil}
+    assert read.([]) == %{"exists" => false, "fact" => nil}
+    assert facts.() == 0
+    assert Wakes.get(ctx.db, wake_id).state == "pending"
+
+    assert {filed, 0} = run.(["condition", "--kind", "build.ready", "--scope", "app"])
+    assert %{"factId" => fact_id, "ts" => ts, "message" => message} = JSON.decode!(filed)
+
+    assert message ==
+             "recorded fact #{fact_id} (kind build.ready, scope app); " <>
+               "waiters on this kind/scope will wake"
+
+    assert Wakes.get(ctx.db, wake_id).state == "fired"
+
+    recorded = %{
+      "exists" => true,
+      "fact" => %{
+        "id" => fact_id,
+        "ts" => ts,
+        "kind" => "build.ready",
+        "scope" => "app",
+        "origin" => "agent:cli-holder",
+        "payload" => nil
+      }
+    }
+
+    assert read.(["--scope", "app"]) == recorded
+    assert read.([]) == recorded
+    assert read.(["--scope", "other"]) == %{"exists" => false, "fact" => nil}
+    assert facts.() == 1
+
+    assert {help, 0} = run.(["help", "condition"])
+    assert help =~ "RECORDS a fact"
+    assert help =~ "use fact-get"
+    assert {read_help, 0} = run.(["fact-get", "--help"])
+    assert read_help =~ "Read-only: it records nothing."
+    assert facts.() == 1
+  end
+
   test "typed consequence crosses the real CLI wire with authenticated assignment custody", ctx do
     start_supervised!(
       {Wakes,
@@ -806,6 +890,18 @@ defmodule Tightbeam.CliIntegrationTest do
              DB.query(ctx.db, "SELECT reminderState FROM assignments WHERE id=?1", [assignment])
 
     assert JSON.decode!(state)["currentConsequence"] == payload
+
+    assert {read, 0} =
+             run.([
+               "fact-get",
+               "--kind",
+               "obligation-consequence-changed",
+               "--scope",
+               assignment
+             ])
+
+    assert %{"exists" => true, "fact" => %{"id" => ^fact_id, "payload" => ^payload}} =
+             JSON.decode!(read)
   end
 
   test "real CLI scheduled wakes retain their assignment link", ctx do
@@ -3757,6 +3853,162 @@ defmodule Tightbeam.CliIntegrationTest do
 
     assert {bytes, 0} = run.(["--cursor", JSON.encode!(cursor)])
     assert %{"decisionRequests" => [%{"id" => ^last}], "nextCursor" => nil} = JSON.decode!(bytes)
+  end
+
+  test "an allowlisted relay program passes on an exact coordinator-hold choice through the real CLI",
+       ctx do
+    for key <- [:decision_request_relay_enabled, :decision_relay_processes] do
+      previous = Application.fetch_env(:tightbeam, key)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, key, value)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+
+      Application.delete_env(:tightbeam, key)
+    end
+
+    hold = fn key ->
+      assert {:ok, request} =
+               DB.transaction(ctx.db, fn txn ->
+                 Escalation.file_coordinator_hold_in_txn(
+                   txn,
+                   "carla",
+                   key,
+                   "Retain the hold?",
+                   ["Wait", "Capacity is restored, retry now"],
+                   100
+                 )
+               end)
+
+      request.id
+    end
+
+    cli = fn args ->
+      System.cmd(ctx.binary, args,
+        cd: ctx.outside,
+        stderr_to_stdout: true,
+        env: [
+          {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
+          {"TIGHTBEAM_TOKEN", "tbc_cli_integration"}
+        ]
+      )
+    end
+
+    relay_rule = fn id, process, choice ->
+      cli.([
+        "operator-rule",
+        id,
+        "--decision",
+        choice,
+        "--as-process",
+        process,
+        "--harklight-message",
+        "item_relay_1",
+        "--harklight-revision",
+        "3",
+        "--harklight-answered-at",
+        "2026-12-09T04:00:00Z"
+      ])
+    end
+
+    read = fn id ->
+      {bytes, 0} = cli.(["decision-request", "--request", id, "--as-user", "carla"])
+      JSON.decode!(bytes)["decisionRequest"]
+    end
+
+    refused! = fn {output, status}, code ->
+      assert status != 0
+      assert %{"ok" => false, "error" => %{"code" => ^code}} = machine_line!(output)
+    end
+
+    id = hold.("relay")
+
+    # Empty by default: the bundled program is refused until the relay is enabled.
+    refused!.(relay_rule.(id, "decision-request-relay", "Wait"), "not_owner")
+    assert %{"status" => "open"} = read.(id)
+
+    Application.put_env(:tightbeam, :decision_request_relay_enabled, true)
+
+    # Enabling the bundled relay allows only the bundled program.
+    refused!.(relay_rule.(id, "other-relay", "Wait"), "not_owner")
+
+    # Only an exact choice label is recorded; typed text is not interpreted.
+    for choice <- ["wait", " Wait", "Wait please"] do
+      refused!.(relay_rule.(id, "decision-request-relay", choice), "invalid_decision")
+    end
+
+    refused!.(
+      cli.([
+        "operator-rule",
+        id,
+        "--response",
+        "Wait",
+        "--as-process",
+        "decision-request-relay",
+        "--harklight-message",
+        "item_relay_1",
+        "--harklight-revision",
+        "3",
+        "--harklight-answered-at",
+        "2026-12-09T04:00:00Z"
+      ]),
+      "invalid_decision"
+    )
+
+    assert %{"status" => "open"} = open_hold = read.(id)
+    assert open_hold["decision"] == nil
+
+    # Only the coordinator-hold kind: an ordinary operator request is refused.
+    ordinary =
+      Escalation.operator_ask(ctx.db, %{
+        origin: "agent:cli-holder",
+        principal: {:session, ctx.session.session_key},
+        params:
+          Tightbeam.TestSupport.OperatorAskFixture.link(ctx.db, ctx.session.session_key, %{
+            question: "ship it?",
+            options: [%{label: "ship"}, %{label: "hold"}]
+          })
+      })
+
+    refused!.(relay_rule.(ordinary.id, "decision-request-relay", "ship"), "invalid")
+    assert %{"status" => "open"} = read.(ordinary.id)
+
+    assert {_output, 0} = relay_rule.(id, "decision-request-relay", "Wait")
+
+    expected_rationale =
+      "Passed on by the program decision-request-relay, with no agent, from a Harklight answer. " <>
+        "Harklight recorded the exact choice \"Wait\" from the owner, on message item_relay_1 " <>
+        "revision 3, at 2026-12-09T04:00:00Z. The relay did not interpret typed text."
+
+    assert %{
+             "status" => "ruled",
+             "decision" => "Wait",
+             "rationale" => ^expected_rationale,
+             "rulingAttribution" => %{
+               "onBehalfOf" => "user:carla",
+               "performer" => %{
+                 "principal" => %{"state" => "known", "value" => "process:decision-request-relay"},
+                 "session" => %{"state" => "none"}
+               }
+             }
+           } = read.(id)
+
+    # Any other program needs explicit allowlisting.
+    other = hold.("explicit")
+    refused!.(relay_rule.(other, "other-relay", "Wait"), "not_owner")
+    Application.put_env(:tightbeam, :decision_relay_processes, "other-relay")
+    assert {_output, 0} = relay_rule.(other, "other-relay", "Wait")
+
+    assert %{
+             "status" => "ruled",
+             "decision" => "Wait",
+             "rulingAttribution" => %{
+               "performer" => %{"principal" => %{"value" => "process:other-relay"}}
+             }
+           } = read.(other)
   end
 
   test "real gateway dispatch preserves ruled list and exact response equality",

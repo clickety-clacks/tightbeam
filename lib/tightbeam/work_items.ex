@@ -12,6 +12,8 @@ defmodule Tightbeam.WorkItems do
   owner-or-admin verbs that write `state`/`failReason` independently of rails.
   """
 
+  require Logger
+
   alias Tightbeam.{
     AggregateList,
     CausalEvents,
@@ -219,10 +221,13 @@ defmodule Tightbeam.WorkItems do
         {:created, item, routing_wake, effects} ->
           Dispatch.close_rule_effects(db, effects)
 
-          best_effort(fn -> on_change(call).(item.id, "metadata") end)
+          best_effort(:on_work_item_change, fn -> on_change(call).(item.id, "metadata") end)
 
           if routing_wake,
-            do: best_effort(fn -> on_routing_wake_scheduled(call).(routing_wake) end)
+            do:
+              best_effort(:on_routing_wake_scheduled, fn ->
+                on_routing_wake_scheduled(call).(routing_wake)
+              end)
 
           handler_summary_work_item(db, item) |> then(&Mementos.attach(db, "work_item", &1))
 
@@ -287,7 +292,8 @@ defmodule Tightbeam.WorkItems do
 
       case result do
         {:updated, item, changed?} ->
-          if changed?, do: best_effort(fn -> on_change(call).(item.id, "metadata") end)
+          if changed?,
+            do: best_effort(:on_work_item_change, fn -> on_change(call).(item.id, "metadata") end)
 
           result =
             handler_summary_work_item(db, item) |> then(&Mementos.attach(db, "work_item", &1))
@@ -380,11 +386,14 @@ defmodule Tightbeam.WorkItems do
 
         {:handed_off, item, created?, changed?, routing_wake} ->
           if created? or changed?,
-            do: best_effort(fn -> on_change(call).(item.id, "metadata") end)
+            do: best_effort(:on_work_item_change, fn -> on_change(call).(item.id, "metadata") end)
 
           if is_map(routing_wake) do
             if routing_wake,
-              do: best_effort(fn -> on_routing_wake_scheduled(call).(routing_wake) end)
+              do:
+                best_effort(:on_routing_wake_scheduled, fn ->
+                  on_routing_wake_scheduled(call).(routing_wake)
+                end)
           end
 
           %{
@@ -926,7 +935,8 @@ defmodule Tightbeam.WorkItems do
 
       case result do
         {:disposed, item, changed?, _old_state} ->
-          if changed?, do: best_effort(fn -> on_change(call).(item.id, "metadata") end)
+          if changed?,
+            do: best_effort(:on_work_item_change, fn -> on_change(call).(item.id, "metadata") end)
 
           %{
             ok: true,
@@ -1875,15 +1885,32 @@ defmodule Tightbeam.WorkItems do
   defp on_routing_wake_scheduled(call),
     do: Map.get(call, :on_routing_wake_scheduled, fn _ -> :ok end)
 
-  defp best_effort(fun) do
+  defp best_effort(stage, fun) do
     try do
       fun.()
     rescue
-      _ -> :ok
+      error ->
+        Logger.warning(
+          "Work item #{stage} callback failed with exception (#{inspect(error.__struct__)})"
+        )
+
+        :ok
     catch
-      _, _ -> :ok
+      kind, reason ->
+        Logger.warning(
+          "Work item #{stage} callback failed (#{kind}: #{callback_reason_class(kind, reason)})"
+        )
+
+        :ok
     end
   end
+
+  defp callback_reason_class(:exit, {reason, {GenServer, :call, _}}),
+    do: callback_reason_class(:exit, reason)
+
+  defp callback_reason_class(_kind, reason) when is_atom(reason), do: reason
+  defp callback_reason_class(_kind, {tag, _detail}) when is_atom(tag), do: tag
+  defp callback_reason_class(_kind, _reason), do: :unclassified
 
   defp work_item_transition(item, call, verb, fields) do
     %{

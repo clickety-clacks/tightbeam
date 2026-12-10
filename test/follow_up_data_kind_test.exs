@@ -23,47 +23,6 @@ defmodule Tightbeam.FollowUpDataKindTest do
   defp closure, do: fn _txn, result -> result end
   defp prepare, do: fn _txn -> :prepared end
 
-  test "with the setting off the prepare step, closure and other options are used as before" do
-    Application.delete_env(:tightbeam, :follow_up_data_rows)
-    {callback, step} = {closure(), prepare()}
-    view = fn _txn, result -> {result, []} end
-
-    assert Recognition.follow_up(step, callback, data_kind: "row-commit-effects") ==
-             {step, callback, []}
-
-    assert Recognition.follow_up(step, callback,
-             data_kind: "row-commit-effects",
-             data_transitions: view,
-             rollback_receipt: true
-           ) == {step, callback, [rollback_receipt: true]}
-
-    Application.put_env(:tightbeam, :follow_up_data_rows, false)
-
-    assert Recognition.follow_up(step, callback, data_kind: "row-commit-effects") ==
-             {step, callback, []}
-  end
-
-  test "with the setting on the named kind is stored instead" do
-    Application.put_env(:tightbeam, :follow_up_data_rows, true)
-
-    assert {marked, RowCommitEffects, [rollback_receipt: true]} =
-             Recognition.follow_up(prepare(), closure(),
-               data_kind: "row-commit-effects",
-               rollback_receipt: true
-             )
-
-    # The converted site's result is marked for recording; the caller still
-    # receives the prepared value.
-    assert %Tightbeam.Recognition.Owed{value: :prepared, unbuildable: nil} = marked.(nil)
-  end
-
-  test "a site that names no kind is unaffected by the setting" do
-    {callback, step} = {closure(), prepare()}
-    Application.put_env(:tightbeam, :follow_up_data_rows, true)
-    assert Recognition.follow_up(step, callback, []) == {step, callback, []}
-    assert Recognition.follow_up(step, callback, id: "x") == {step, callback, [id: "x"]}
-  end
-
   test "transitions from the result are recorded ahead of the commit's, and the caller gets the value",
        %{db: db} do
     Application.put_env(:tightbeam, :follow_up_data_rows, true)

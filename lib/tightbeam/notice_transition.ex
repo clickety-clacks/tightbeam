@@ -220,6 +220,9 @@ defmodule Tightbeam.NoticeTransition do
     "INSERT INTO wake_triggers(#{columns}) VALUES (#{parameters})"
   end
 
+  defp statement(:create_cron_job),
+    do: "INSERT INTO cron_wake_jobs(wakeId,schedule,nextDueAt) VALUES(?1,?2,?3)"
+
   defp statement(:create_retry) do
     """
     INSERT INTO wakes

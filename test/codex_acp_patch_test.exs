@@ -371,27 +371,30 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
       "async newSession(request) {\n" <>
         "    await this.codexClient.threadStart({\n" <>
         "      modelProvider: this.getModelProvider(),\n" <>
-        "      cwd: request.cwd\n" <>
+        "      cwd: request.cwd,\n" <>
+        "      ...developerInstructions !== void 0 && { developerInstructions }\n" <>
         "    });\n" <>
         "  }\n" <>
         "  async resumeSession(request) {\n" <>
-        "    await this.codexClient.threadResume({\n" <>
+        "    await this.resumeThreadWithInstructions({\n" <>
         "      excludeTurns: true,\n" <>
         "      modelProvider: await this.getResumeModelProvider(),\n" <>
-        "      threadId: request.sessionId\n" <>
-        "    });\n" <>
+        "      threadId: request.sessionId,\n" <>
+        "      ...instructions?.text !== void 0 ? { developerInstructions: instructions.developerInstructions } : {}\n" <>
+        "    }, request, previousInstructions);\n" <>
         "  }\n" <>
         "  async loadSession(request) {\n" <>
-        "    await this.codexClient.threadResume({\n" <>
+        "    await this.resumeThreadWithInstructions({\n" <>
         "      excludeTurns: true,\n" <>
         "      modelProvider: await this.getResumeModelProvider(),\n" <>
-        "      threadId: request.sessionId\n" <>
-        "    });\n" <>
+        "      threadId: request.sessionId,\n" <>
+        "      ...instructions?.text !== void 0 ? { developerInstructions: instructions.developerInstructions } : {}\n" <>
+        "    }, request, previousInstructions);\n" <>
         "  }\n"
 
     File.mkdir_p!(Path.dirname(binary))
     File.mkdir_p!(Path.dirname(bundle))
-    File.write!(Path.join(package, "package.json"), JSON.encode!(%{"version" => "1.12.0"}))
+    File.write!(Path.join(package, "package.json"), JSON.encode!(%{"version" => Codex.adapter_version()}))
     File.write!(bundle, source)
     File.chmod!(bundle, 0o751)
     File.ln_s!(bundle, binary)
@@ -403,7 +406,7 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
       Path.join([base, "adapters", "node_modules", "@agentclientprotocol", "claude-agent-acp"])
 
     binary = Path.join([base, "adapters", "node_modules", ".bin", "claude-agent-acp"])
-    bundle = Path.join([package, "dist", "acp-agent.js"])
+    bundle = Path.join([package, "dist", "v1", "acp-agent.js"])
     source = ClaudeFoldedPrompt.fixture()
     File.mkdir_p!(Path.dirname(binary))
     File.mkdir_p!(Path.dirname(bundle))

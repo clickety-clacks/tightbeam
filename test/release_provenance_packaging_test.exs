@@ -132,13 +132,82 @@ defmodule Tightbeam.ReleaseProvenancePackagingTest do
             "CANDIDATE_REF" => "refs/heads/release-candidate/example"
           },
           %{
-            "GITHUB_WORKFLOW_REF" => "clickety-clacks/tightbeam/.github/workflows/ci.yml@refs/heads/main"
+            "GITHUB_WORKFLOW_REF" =>
+              "clickety-clacks/tightbeam/.github/workflows/ci.yml@refs/heads/main"
           },
           %{"GITHUB_REF_TYPE" => "tag", "GITHUB_REF" => "refs/tags/v1.2.3+1"}
         ] do
       assert {"", 0} = run_script(destination, Map.merge(env, update), checkout)
       refute File.exists?(destination)
     end
+  end
+
+  # The live-base reader runs at boot on exactly the bytes this script embeds,
+  # so every lane that writes provenance must produce a shape it admits.
+  test "every provenance lane's embedded file is admitted by the live-base reader at boot" do
+    {root, destination} = fixture()
+    on_exit(fn -> File.rm_rf!(root) end)
+    {checkout, main_commit, main_env} = canonical_candidate!(root)
+
+    branch = "release-candidate/1.2.3-example"
+    git!(checkout, ["checkout", "-b", branch])
+    File.write!(Path.join(checkout, "candidate.txt"), "branch candidate\n")
+    git!(checkout, ["add", "."])
+    git!(checkout, ["commit", "-m", "Candidate"])
+    git!(checkout, ["push", "origin", branch])
+    branch_commit = git!(checkout, ["rev-parse", "HEAD"])
+
+    branch_env = %{
+      "MANUAL_BRANCH_CANDIDATE" => "true",
+      "GITHUB_EVENT_NAME" => "workflow_dispatch",
+      "GITHUB_REF_TYPE" => "branch",
+      "GITHUB_REF" => "refs/heads/#{branch}",
+      "GITHUB_REF_NAME" => branch,
+      "GITHUB_REPOSITORY" => "clickety-clacks/tightbeam",
+      "GITHUB_WORKFLOW_REF" =>
+        "clickety-clacks/tightbeam/.github/workflows/release-candidate.yml@refs/heads/#{branch}",
+      "GITHUB_SHA" => branch_commit,
+      "GITHUB_WORKFLOW_SHA" => branch_commit,
+      "CANDIDATE_BRANCH" => branch,
+      "CANDIDATE_REF" => "refs/heads/#{branch}",
+      "CANDIDATE_SHA" => branch_commit,
+      "CANDIDATE_PROTECTED_BASE_SHA" => main_commit
+    }
+
+    tag_env = %{
+      "TIGHTBEAM_RELEASE_TAG_VALIDATED" => "1",
+      "GITHUB_EVENT_NAME" => "push",
+      "GITHUB_REF_TYPE" => "tag",
+      "GITHUB_REF" => "refs/tags/v1.2.3+1",
+      "GITHUB_REF_NAME" => "v1.2.3+1",
+      "CI_SOURCE_SHA" => main_commit,
+      "GITHUB_SHA" => main_commit,
+      "GITHUB_REPOSITORY" => "clickety-clacks/tightbeam"
+    }
+
+    for {lane, env, directory} <- [
+          {"main candidate", main_env, checkout},
+          {"branch candidate", branch_env, checkout},
+          {"tagged release", tag_env, File.cwd!()}
+        ] do
+      git!(checkout, ["checkout", "-q", if(lane == "branch candidate", do: branch, else: "main")])
+      File.rm_rf!(destination)
+      {output, status} = run_script(destination, env, directory)
+      assert status == 0, "#{lane}: #{output}"
+
+      package = Path.join(root, "package-#{String.replace(lane, " ", "-")}")
+      app = Path.join(package, "release/lib/tightbeam-1.2.3")
+      File.mkdir_p!(app)
+      File.cp!(destination, Path.join(package, "release-provenance.json"))
+
+      assert Tightbeam.LiveBaseRelease.automatic_transition_candidate?(app),
+             "#{lane} provenance was not admitted: #{File.read!(destination)}"
+    end
+
+    assert %{"candidate_ref" => "refs/heads/" <> ^branch, "protected_base_sha" => ^main_commit} =
+             JSON.decode!(
+               File.read!(Path.join(root, "package-branch-candidate/release-provenance.json"))
+             )
   end
 
   defp canonical_candidate!(root) do
@@ -212,7 +281,9 @@ defmodule Tightbeam.ReleaseProvenancePackagingTest do
       "GITHUB_WORKFLOW_SHA",
       "CANDIDATE_BRANCH",
       "CANDIDATE_REF",
-      "CANDIDATE_SHA"
+      "CANDIDATE_SHA",
+      "MANUAL_BRANCH_CANDIDATE",
+      "CANDIDATE_PROTECTED_BASE_SHA"
     ]
 
     env = Enum.map(keys, fn key -> {key, Map.get(overrides, key)} end)

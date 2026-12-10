@@ -65,7 +65,6 @@ defmodule Tightbeam.Acp.Adapter do
     :on_subagent_event,
     :on_running_model,
     :launch_identity_status,
-    :identity_hooks,
     :managed_antigravity_identity,
     :antigravity_destination,
     identity_sessions: %{},
@@ -89,7 +88,8 @@ defmodule Tightbeam.Acp.Adapter do
     operation_queue: [],
     context_usage: %{},
     tool_turns: %{},
-    pending_tool_calls: %{}
+    pending_tool_calls: %{},
+    compaction_tool_calls: MapSet.new()
   ]
 
   ## Client
@@ -505,20 +505,18 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp preserve_native_policy!(:antigravity, opts) do
     with policy when policy in [:error, {:ok, :native}] <- Keyword.fetch(opts, :session_policy),
-         true <- managed_antigravity_identity?(opts) or valid_identity_hooks?(opts[:identity_hooks]),
          false <- Keyword.has_key?(opts, :probe_cwd) do
       true
     else
       _ ->
         raise ArgumentError,
-              "Antigravity launch requires native policy and workspace identity wiring"
+              "Antigravity launch requires native policy"
     end
   end
 
   defp preserve_native_policy!(_harness, opts), do: opts[:session_policy] == :native
 
   defp managed_antigravity_identity?(opts), do: Keyword.has_key?(opts, :antigravity_cli)
-  defp valid_identity_hooks?(hooks), do: is_map(hooks) and map_size(hooks) > 0
 
   defp callback_policy(:antigravity, true, opts) do
     if managed_antigravity_identity?(opts), do: :antigravity_managed, else: :antigravity
@@ -538,12 +536,22 @@ defmodule Tightbeam.Acp.Adapter do
           {:error, reason} -> raise ArgumentError, "Antigravity CLI launch refused: #{reason}"
         end
 
-      {:ok, %{binary: binary, home: home, cli_bin: cli_bin}} ->
-        with {:ok, launch} <- Antigravity.interactive_cli_launch(binary, home, cli_bin),
+      {:ok, %{binary: binary, home: home, cli_bin: cli_bin} = config} ->
+        env_opts = [
+          path: Map.get(config, :path),
+          base_dir: Map.get(config, :base_dir),
+          gh_config_dir: Map.get(config, :gh_config_dir)
+        ]
+
+        with {:ok, launch} <- Antigravity.interactive_cli_launch(binary, home, cli_bin, env_opts),
              {:ok, command} <- checked_managed_command(opts, launch[:cmd]) do
           {command, []}
         else
-          {:error, reason} -> raise ArgumentError, "Antigravity CLI launch refused: #{reason}"
+          {:error, {code, detail}} ->
+            raise ArgumentError, "Antigravity CLI launch refused: #{code}: #{detail}"
+
+          {:error, reason} ->
+            raise ArgumentError, "Antigravity CLI launch refused: #{reason}"
         end
 
       {:ok, _invalid} ->
@@ -641,7 +649,6 @@ defmodule Tightbeam.Acp.Adapter do
       conn: conn,
       preset: preset,
       preserve_native_policy: preserve_native_policy,
-      identity_hooks: opts[:identity_hooks],
       managed_antigravity_identity: get_in(opts, [:antigravity_cli, :home]),
       antigravity_destination: get_in(opts, [:antigravity_cli, :destination]),
       harness: harness,
@@ -659,7 +666,15 @@ defmodule Tightbeam.Acp.Adapter do
     # A binary that cannot execute still opens the port (the spawn is `sh -c`),
     # so the failure surfaces HERE as {:error, :closed} — no exception to
     # translate. Naming it explicitly is what carries the spawn error out.
-    case Conn.initialize(conn, timeout: :infinity) do
+    with {:ok, %{"protocolVersion" => 1} = initialize} <-
+           Conn.initialize(conn,
+             timeout: :infinity,
+             subagents: Map.get(preset, :declare_subagents, true)
+           ),
+         :ok <- test_provider_sign_in(adapter_harness(harness), conn) do
+      {:ok, initialize}
+    end
+    |> case do
       {:ok, %{"protocolVersion" => 1} = initialize} ->
         state =
           if preserve_native_policy do
@@ -685,6 +700,14 @@ defmodule Tightbeam.Acp.Adapter do
            Keyword.get(opts, :harness_process_satellite_host)
          ), state}
     end
+  end
+
+  # TIGHTBEAM_TEST_PROVIDER_BASE_URLS: a harness that signs in differently under
+  # the test setting exports test_provider_sign_in/2.
+  defp test_provider_sign_in(module, conn) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :test_provider_sign_in, 2),
+      do: module.test_provider_sign_in(conn, timeout: :infinity),
+      else: :ok
   end
 
   defp advertised_reopen_method(capabilities) do
@@ -1016,6 +1039,7 @@ defmodule Tightbeam.Acp.Adapter do
             context_usage: Map.delete(state.context_usage, sid),
             tool_turns: Map.delete(state.tool_turns, sid),
             pending_tool_calls: drop_pending_tool_calls(state.pending_tool_calls, sid),
+            compaction_tool_calls: drop_compaction_tool_calls(state.compaction_tool_calls, sid),
             unprompted: MapSet.delete(state.unprompted, sid),
             switchable_models: Map.delete(state.switchable_models, sid),
             config_options: Map.delete(state.config_options, sid),
@@ -1209,88 +1233,40 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
-  defp session_identity(
-         %{harness: :antigravity, managed_antigravity_identity: home, antigravity_destination: dest},
-         cwd,
-         guidance
-       )
-       when is_binary(home) and is_binary(dest) and is_binary(guidance) do
-    digest = Antigravity.identity_digest(guidance)
+  # Identity reaches Antigravity as the ACP system prompt on session/new and
+  # session/load. A workspace may still carry the PreInvocation identity hook
+  # an earlier version wrote; it is removed so a stale copy is not injected.
+  defp session_identity(%{harness: :antigravity, managed_antigravity_identity: home} = state, cwd)
+       when is_binary(home) do
+    case Antigravity.discard_identity_hook(state.antigravity_destination, cwd) do
+      :ok ->
+        :ok
 
-    with :ok <- Antigravity.Target.identity(dest, home, "project", cwd, digest, guidance),
-         do: {:ok, cwd}
+      {:error, reason} ->
+        Logger.warning("Antigravity identity hook cleanup failed for #{cwd}: #{inspect(reason)}")
+    end
+
+    cwd
   end
 
-  defp session_identity(%{harness: :antigravity, managed_antigravity_identity: home}, cwd, guidance)
-       when is_binary(home) and is_binary(guidance) do
-    with :ok <- Antigravity.project_identity(home, cwd, guidance), do: {:ok, cwd}
-  end
+  defp session_identity(%{harness: :antigravity}, cwd), do: cwd
 
-  defp session_identity(%{harness: :antigravity} = state, cwd, guidance)
-       when is_binary(guidance) do
-    digest = Antigravity.identity_digest(guidance)
-
-    with :ok <- Antigravity.check_identity_wiring(cwd, state.identity_hooks[cwd], digest),
-         do: {:ok, cwd}
-  end
-
-  defp session_identity(%{harness: :antigravity}, _cwd, _guidance),
-    do: {:error, :antigravity_identity_hook_unverified}
-
-  defp session_identity(_state, _cwd, _guidance), do: {:ok, nil}
+  defp session_identity(_state, _cwd), do: nil
 
   defp remember_identity(state, _sid, nil), do: state
   defp remember_identity(state, sid, binding), do: put_in(state.identity_sessions[sid], binding)
 
-  defp verify_prompt_identity(%{harness: :antigravity} = state, sid, opts) do
-    with cwd when is_binary(cwd) <- state.identity_sessions[sid],
-         current when is_function(current, 0) <- opts[:served_identity_digest],
-         digest when is_binary(digest) <- read_identity_digest(current) do
-      case state.antigravity_destination do
-        dest when is_binary(dest) ->
-          Antigravity.Target.identity(dest, state.managed_antigravity_identity, "check", cwd, digest)
-
-        nil ->
-          Antigravity.check_identity_wiring(cwd, antigravity_identity_wiring(state, cwd), digest)
-      end
-    else
-      _ -> {:error, :antigravity_identity_hook_unverified}
-    end
-  rescue
-    _ -> {:error, :antigravity_identity_hook_unverified}
-  end
-
-  defp verify_prompt_identity(_state, _sid, _opts), do: :ok
-
-  defp antigravity_identity_wiring(%{managed_antigravity_identity: home}, cwd)
-       when is_binary(home),
-       do: Antigravity.identity_wiring(home, cwd)
-
-  defp antigravity_identity_wiring(state, cwd), do: state.identity_hooks[cwd]
-
-  defp read_identity_digest(current) do
-    current.()
-  catch
-    :exit, _reason -> nil
-  end
-
   defp new_session_reply(state, model, cwd, mcp_servers, guidance, timeout, report_cleanup?) do
-    case session_identity(state, cwd, guidance) do
-      {:ok, identity} ->
-        new_verified_session_reply(
-          state,
-          model,
-          cwd,
-          mcp_servers,
-          guidance,
-          timeout,
-          report_cleanup?,
-          identity
-        )
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-    end
+    new_verified_session_reply(
+      state,
+      model,
+      cwd,
+      mcp_servers,
+      guidance,
+      timeout,
+      report_cleanup?,
+      session_identity(state, cwd)
+    )
   end
 
   defp new_verified_session_reply(
@@ -1396,7 +1372,7 @@ defmodule Tightbeam.Acp.Adapter do
 
     with {:ok, method} <- state.reopen_method,
          :ok <- project_guidance(state, sid, guidance),
-         {:ok, identity} <- session_identity(state, cwd, guidance) do
+         identity = session_identity(state, cwd) do
       case Conn.request(
              state.conn,
              method,
@@ -1445,7 +1421,8 @@ defmodule Tightbeam.Acp.Adapter do
                 # they were), and nothing when the answer names no model.
                 case model_ref_from_config(result, state.preset.effort_config) do
                   {:ok, reported} ->
-                    {:reply, {:ok, :unknown}, remember_model(state, sid, reported)}
+                    {:reply, {:ok, :unknown},
+                     remember_model(state, sid, public_model(state, sid, result, reported))}
 
                   :error ->
                     {:reply, {:ok, :unknown}, state}
@@ -1463,8 +1440,6 @@ defmodule Tightbeam.Acp.Adapter do
       {:error, error} -> {:reply, {:error, error}, state}
     end
   end
-
-  defp session_load_meta(%{harness: :antigravity}, _cwd, _guidance), do: %{}
 
   defp session_load_meta(state, cwd, guidance) do
     Harness.session_load_meta(state.harness, %{cwd: cwd}, guidance)
@@ -1600,14 +1575,7 @@ defmodule Tightbeam.Acp.Adapter do
         next_prompt(state, sid)
 
       true ->
-        case verify_prompt_identity(state, sid, opts) do
-          :ok ->
-            dispatch_prompt(state, sid, text, opts, from)
-
-          {:error, reason} ->
-            GenServer.reply(from, {:error, {:acp_request_not_dispatched, reason}})
-            next_prompt(state, sid)
-        end
+        dispatch_prompt(state, sid, text, opts, from)
     end
   end
 
@@ -1831,6 +1799,7 @@ defmodule Tightbeam.Acp.Adapter do
     state = remember_context_usage(state, sid, update)
     state = record_tool_call(state, sid, update)
     state = remember_non_refusal_output(state, sid, update)
+    state = track_compaction_tool_call(state, sid, update)
 
     if update["sessionUpdate"] == "agent_message_chunk" do
       text = get_in(update, ["content", "text"])
@@ -1959,11 +1928,18 @@ defmodule Tightbeam.Acp.Adapter do
         {:ok, response} ->
           stop_reason = response["stopReason"] || "unknown"
           reply = %{stop_reason: stop_reason, text: text, messages: messages}
+          prompt_meta = Map.put(reply, :non_text_work?, state.prompts[sid][:non_text_work] == true)
 
-          if stop_reason == "refusal" and is_nil(state.prompts[sid][:non_refusal_output]) do
-            {:ok, Map.put(reply, :work_outcome, :did_not_perform)}
-          else
-            {:ok, reply}
+          case prompt_result_error(state.harness, prompt_meta) do
+            {:error, reason} ->
+              {:error, reason}
+
+            nil ->
+              if stop_reason == "refusal" and is_nil(state.prompts[sid][:non_refusal_output]) do
+                {:ok, Map.put(reply, :work_outcome, :did_not_perform)}
+              else
+                {:ok, reply}
+              end
           end
 
         {:error, reason} ->
@@ -1980,6 +1956,15 @@ defmodule Tightbeam.Acp.Adapter do
     }
 
     next_prompt(state, sid)
+  end
+
+  defp prompt_result_error(harness, reply) do
+    module = adapter_harness(harness)
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :prompt_result_error, 1) do
+      module.prompt_result_error(reply)
+    end
   end
 
   defp next_prompt(state, sid) do
@@ -2177,22 +2162,64 @@ defmodule Tightbeam.Acp.Adapter do
 
   # A label that only repeats the raw model id says nothing a reader lacks.
   defp readable_label(state, sid, %Model{family: family} = model) do
-    case model_label(state, sid) do
-      label when label in [family, nil] -> nil
-      label -> if label == Model.to_ref(model), do: nil, else: label
+    case model_option(state, sid) do
+      %{"name" => label, "value" => value} when label in [family, value] -> nil
+      %{"name" => label} -> if label == Model.to_ref(model), do: nil, else: label
+      nil -> nil
     end
   end
 
   defp model_label(state, sid) do
+    case model_option(state, sid) do
+      %{"name" => name} -> name
+      nil -> nil
+    end
+  end
+
+  # The offered option for the session's model. A model a harness reported by
+  # a wire value is held by its public identity, so match either one.
+  defp model_option(state, sid) do
     with %Model{} = model <- Map.get(state.models, sid),
          options when is_list(options) <- Map.get(state.config_options, sid),
          %{} = config <- model_config_option(%{"configOptions" => options}),
-         %{"name" => name} <- selected_model_option(config, Model.to_ref(model)),
-         true <- is_binary(name) do
-      name
+         %{"name" => name} = option when is_binary(name) <-
+           selected_model_option(config, Model.to_ref(model)) ||
+             public_model_option(state.preset, config, model) do
+      option
     else
       _ -> nil
     end
+  end
+
+  defp public_model_option(preset, config, %Model{} = model) do
+    current = config["currentValue"]
+
+    config
+    |> Map.get("options", [])
+    |> Enum.flat_map(fn
+      %{"options" => nested} when is_list(nested) -> nested
+      option -> [option]
+    end)
+    |> Enum.filter(fn
+      %{"value" => value} = option when is_binary(value) ->
+        case public_option_model(preset, option) do
+          %Model{family: family, context: context} ->
+            family == model.family and context == model.context
+
+          nil ->
+            false
+        end
+
+      _ ->
+        false
+    end)
+    # Several options can name one model (`default` and `sonnet`). Prefer the
+    # one whose wire value names it, then the harness's current value.
+    |> Enum.sort_by(
+      &{not String.contains?(model.family, Model.parse_ref(&1["value"]).family),
+       &1["value"] != current}
+    )
+    |> List.first()
   end
 
   # ACP's public `messageId` is the boundary authority when present. If it is
@@ -2411,8 +2438,20 @@ defmodule Tightbeam.Acp.Adapter do
 
     case adapter_harness(state.harness).classify_subagent_event(update) do
       {:subagent_start, %{subagent_ref: child_sid}} when is_binary(child_sid) ->
-        state = mark_non_refusal_output(state, root_sid)
+        state =
+          state
+          |> mark_non_refusal_output(root_sid)
+          |> mark_non_text_work(root_sid)
+
         {root_sid, put_in(state.subagent_roots[child_sid], root_sid)}
+
+      {:subagent_start, _} ->
+        state =
+          state
+          |> mark_non_refusal_output(root_sid)
+          |> mark_non_text_work(root_sid)
+
+        {root_sid, state}
 
       _other ->
         {root_sid, state}
@@ -2466,9 +2505,9 @@ defmodule Tightbeam.Acp.Adapter do
   defp establish_new_session_model(state, sid, %Model{} = model, _result, request_timeout),
     do: apply_model_to_session(state, sid, model, request_timeout)
 
-  defp establish_new_session_model(state, _sid, _unknown, result, _request_timeout) do
+  defp establish_new_session_model(state, sid, _unknown, result, _request_timeout) do
     case model_ref_from_config(result, state.preset.effort_config) do
-      {:ok, reported_model} -> {:ok, reported_model, result}
+      {:ok, reported_model} -> {:ok, public_model(state, sid, result, reported_model), result}
       :error -> {:ok, :unknown, result}
     end
   end
@@ -2530,20 +2569,31 @@ defmodule Tightbeam.Acp.Adapter do
          } = update
        )
        when is_map(content) do
-    if get_in(update, ["_meta", "tightbeam.dev/providerRefusal"]) == true or
-         match?(%{"type" => "text", "text" => ""}, content) do
-      state
-    else
-      mark_non_refusal_output(state, sid)
+    cond do
+      get_in(update, ["_meta", "tightbeam.dev/providerRefusal"]) == true or
+          match?(%{"type" => "text", "text" => ""}, content) ->
+        state
+
+      match?(%{"type" => "text", "text" => text} when is_binary(text), content) ->
+        mark_non_refusal_output(state, sid)
+
+      true ->
+        state
+        |> mark_non_refusal_output(sid)
+        |> mark_non_text_work(sid)
     end
   end
 
   defp remember_non_refusal_output(state, sid, %{"sessionUpdate" => kind} = update)
        when kind in ["tool_call", "tool_call_update"] do
-    if Tightbeam.ToolCalls.context_compaction?(update) do
+    if compaction_tool_call?(state, sid, update) do
       state
     else
-      mark_non_refusal_output(state, Map.get(state.subagent_roots, sid, sid))
+      root_sid = Map.get(state.subagent_roots, sid, sid)
+
+      state
+      |> mark_non_refusal_output(root_sid)
+      |> mark_non_text_work(root_sid)
     end
   end
 
@@ -2554,6 +2604,14 @@ defmodule Tightbeam.Acp.Adapter do
       nil -> state
       %{non_refusal_output: true} -> state
       _prompt -> put_in(state.prompts[sid][:non_refusal_output], true)
+    end
+  end
+
+  defp mark_non_text_work(state, sid) do
+    case state.prompts[sid] do
+      nil -> state
+      %{non_text_work: true} -> state
+      _prompt -> put_in(state.prompts[sid][:non_text_work], true)
     end
   end
 
@@ -2573,13 +2631,21 @@ defmodule Tightbeam.Acp.Adapter do
         Map.get(pending, :context_usage_before) ||
           context_usage_label(state.context_usage[sid])
 
-      context_compaction? = Tightbeam.ToolCalls.context_compaction?(update)
+      context_compaction? = compaction_tool_call?(state, sid, update)
 
       compaction_from =
         Map.get(pending, :compaction_from) ||
           if(context_compaction?, do: context_usage_before, else: nil)
 
-      fields = Tightbeam.ToolCalls.normalize_notification(update)
+      output = Map.get(pending, :output, "") <> Tightbeam.ToolCalls.command_output_chunk(update)
+      terminal? = Tightbeam.ToolCalls.terminal_status?(update["status"])
+
+      fields =
+        if terminal?,
+          do: update |> Tightbeam.ToolCalls.with_command_output(output),
+          else: update
+
+      fields = Tightbeam.ToolCalls.normalize_notification(fields)
       pending_fields = Map.get(pending, :fields, %{})
 
       known? = Map.has_key?(state.pending_tool_calls, key)
@@ -2592,6 +2658,7 @@ defmodule Tightbeam.Acp.Adapter do
           fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
           context_usage_before: context_usage_before
         }
+        |> put_pending_output(output)
 
         pending =
           if compaction_from,
@@ -2610,7 +2677,8 @@ defmodule Tightbeam.Acp.Adapter do
                compaction_from
              ) do
           {:ok, :started} ->
-            pending = %{fields: %{}, context_usage_before: context_usage_before}
+            pending =
+              put_pending_output(%{fields: %{}, context_usage_before: context_usage_before}, output)
 
             pending =
               if compaction_from,
@@ -2624,6 +2692,7 @@ defmodule Tightbeam.Acp.Adapter do
               fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
               context_usage_before: context_usage_before
             }
+            |> put_pending_output(output)
 
             pending =
               if compaction_from,
@@ -2659,6 +2728,41 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp context_usage_label(_observation), do: "unknown"
 
+  defp compaction_tool_call?(state, sid, update) do
+    Tightbeam.ToolCalls.context_compaction?(update) or
+      MapSet.member?(state.compaction_tool_calls, compaction_key(state, sid, update))
+  end
+
+  defp put_pending_output(pending, ""), do: pending
+  defp put_pending_output(pending, output), do: Map.put(pending, :output, output)
+
+  # The Codex adapter (2.x) identifies a compaction only on its starting tool call, so the
+  # tool call ID is remembered until that tool call reaches a terminal status.
+  defp track_compaction_tool_call(state, sid, %{"sessionUpdate" => kind} = update)
+       when kind in ["tool_call", "tool_call_update"] do
+    key = compaction_key(state, sid, update)
+
+    cond do
+      Tightbeam.ToolCalls.terminal_status?(update["status"]) ->
+        update_in(state.compaction_tool_calls, &MapSet.delete(&1, key))
+
+      Tightbeam.ToolCalls.context_compaction?(update) ->
+        update_in(state.compaction_tool_calls, &MapSet.put(&1, key))
+
+      true ->
+        state
+    end
+  end
+
+  defp track_compaction_tool_call(state, _sid, _update), do: state
+
+  defp compaction_key(state, sid, update),
+    do: {Map.get(state.subagent_roots, sid, sid), update["toolCallId"]}
+
+  defp drop_compaction_tool_calls(compaction_tool_calls, sid) do
+    MapSet.reject(compaction_tool_calls, fn {root_sid, _tool_call_id} -> root_sid == sid end)
+  end
+
   defp drop_pending_tool_calls(pending_tool_calls, sid) do
     Map.reject(pending_tool_calls, fn {{root_sid, _tool_call_id}, _pending} -> root_sid == sid end)
   end
@@ -2690,6 +2794,8 @@ defmodule Tightbeam.Acp.Adapter do
                   reported =
                     case model_ref_from_config(base_result, effort_config) do
                       {:ok, actual} ->
+                        actual = public_model(state, sid, base_result, actual)
+
                         %{
                           family: actual.family,
                           context: actual.context,
@@ -2721,7 +2827,7 @@ defmodule Tightbeam.Acp.Adapter do
 
       case model_ref_from_config(reported_result, effort_config) do
         {:ok, applied_model} ->
-          {:ok, cursor_public_model(state, sid, reported_result, applied_model), reported_result}
+          {:ok, public_model(state, sid, reported_result, applied_model), reported_result}
 
         :error ->
           {:ok, :unknown, reported_result}
@@ -2785,21 +2891,20 @@ defmodule Tightbeam.Acp.Adapter do
     Enum.uniq([canonical | aliases ++ named])
   end
 
-  defp cursor_public_model(state, sid, result, %Model{} = reported) do
-    if state.preset[:model_wire_by_name] do
-      config =
-        model_config_option(result) ||
-          model_config_option(%{"configOptions" => Map.get(state.config_options, sid, [])})
+  # A harness may report its current model as a wire value (Claude's `haiku`,
+  # Cursor's decorated enum). Name it by the same public identity the catalog
+  # gives that option, so the running model matches its catalog row.
+  defp public_model(state, sid, result, %Model{} = reported) do
+    config =
+      model_config_option(result) ||
+        model_config_option(%{"configOptions" => Map.get(state.config_options, sid, [])})
 
-      with %{} <- config,
-           %{} = option <- selected_model_option(config, Model.to_ref(reported)),
-           %Model{} = public <- public_option_model(state.preset, option) do
-        %{public | effort: reported.effort}
-      else
-        _ -> reported
-      end
+    with %{} <- config,
+         %{} = option <- selected_model_option(config, Model.to_ref(reported)),
+         %Model{} = public <- public_option_model(state.preset, option) do
+      %{public | effort: reported.effort}
     else
-      reported
+      _ -> reported
     end
   end
 
@@ -2982,13 +3087,29 @@ defmodule Tightbeam.Acp.Adapter do
           []
       end
 
+    # The thinking-level option describes only the selected model. The session's
+    # model list names each model's offered levels as `<model>-<level>`.
+    variants =
+      case result["models"] do
+        %{"availableModels" => models} when is_list(models) ->
+          for %{"modelId" => id} <- models, is_binary(id), into: MapSet.new(), do: id
+
+        _ ->
+          MapSet.new()
+      end
+
     for %{"value" => value} = option <- model_option_entries(result),
         %Model{} = model <- [public_option_model(preset, option)] do
+      offered =
+        if value == selected,
+          do: efforts,
+          else: Enum.filter(efforts, &MapSet.member?(variants, "#{value}-#{&1}"))
+
       %{
         family: model.family,
         context: model.context,
         display_name: option["name"] || model.family,
-        efforts: if(value == selected, do: Enum.uniq(efforts), else: []),
+        efforts: Enum.uniq(offered),
         max_input_tokens: nil,
         capabilities: %{},
         provider: :antigravity
@@ -3124,9 +3245,14 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp remember_reported_config_model(state, sid, options) do
     if Enum.any?(options, &(option_id(&1) == "model")) do
-      case model_ref_from_config(%{"configOptions" => options}, state.preset.effort_config) do
-        {:ok, model} -> remember_notification_model(state, sid, model)
-        :error -> remember_model(state, sid, :unknown)
+      result = %{"configOptions" => options}
+
+      case model_ref_from_config(result, state.preset.effort_config) do
+        {:ok, model} ->
+          remember_notification_model(state, sid, public_model(state, sid, result, model))
+
+        :error ->
+          remember_model(state, sid, :unknown)
       end
     else
       state
@@ -3485,8 +3611,12 @@ defmodule Tightbeam.Acp.Adapter do
                satellite_host,
                "harness-exec"
              ) do
-          nil -> {:adapter_fault, %{reason: reason, stderr: line}}
-          mismatch -> mismatch
+          nil ->
+            {:adapter_fault, %{reason: reason, stderr: line}}
+
+          {:satellite_command_version_mismatch, host, _command} = mismatch ->
+            Tightbeam.SatelliteWriterLock.mark_unsupported(host)
+            mismatch
         end
 
       {:error, errno} ->

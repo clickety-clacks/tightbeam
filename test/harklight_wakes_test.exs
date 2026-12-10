@@ -25,6 +25,19 @@ defmodule Tightbeam.HarklightWakesTest do
     Wakes
   }
 
+  # Serves one release's compatibility.json as the release download does.
+  defmodule CompatibilityStatementPlug do
+    def init(opts), do: opts
+
+    def call(conn, {path, body, parent}) do
+      send(parent, :statement_fetched)
+
+      if body && URI.decode(conn.request_path) == path,
+        do: Plug.Conn.send_resp(conn, 200, body),
+        else: Plug.Conn.send_resp(conn, 404, "Not Found")
+    end
+  end
+
   # Refuses the listener's active-state write as an overloaded database would,
   # a given number of times, and forwards everything else to the real owner.
   defmodule FeedStateOverloadDB do
@@ -43,6 +56,28 @@ defmodule Tightbeam.HarklightWakesTest do
         when refusals > 0 do
       send(state.parent, :feed_state_refused)
       {:reply, {:error, %DB.Overloaded{}}, %{state | refusals: refusals - 1}}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
+  # Refuses every write transaction as an overloaded owner would while
+  # `refusing` is set, recording when each refusal happened.
+  defmodule OverloadedWritesDB do
+    use GenServer
+
+    def start_link({db, test}),
+      do: GenServer.start_link(__MODULE__, %{db: db, test: test, refusing: false})
+
+    def init(state), do: {:ok, state}
+
+    def handle_call({:refusing, refusing?}, _from, state),
+      do: {:reply, :ok, %{state | refusing: refusing?}}
+
+    def handle_call({:transaction, _fun}, _from, %{refusing: true} = state) do
+      send(state.test, {:write_refused, System.monotonic_time(:millisecond)})
+      {:reply, {:error, %DB.Overloaded{}}, state}
     end
 
     def handle_call(request, _from, state),
@@ -71,6 +106,43 @@ defmodule Tightbeam.HarklightWakesTest do
     end
 
     def handle_call(request, _from, {db, _, _} = state),
+      do: {:reply, GenServer.call(db, request, :infinity), state}
+  end
+
+  # Forwards everything to the real owner and reports each transaction a
+  # watched process asks for.
+  defmodule WatchedTransactionsDB do
+    use GenServer
+
+    def start_link({db, test}),
+      do: GenServer.start_link(__MODULE__, %{db: db, test: test, watched: nil})
+
+    def init(state), do: {:ok, state}
+
+    def handle_call({:watch, pid}, _from, state), do: {:reply, :ok, %{state | watched: pid}}
+
+    def handle_call({:transaction, _fun} = request, {pid, _}, %{watched: pid} = state) do
+      send(state.test, {:watched_transaction, pid})
+      {:reply, GenServer.call(state.db, request, :infinity), state}
+    end
+
+    def handle_call(request, _from, state),
+      do: {:reply, GenServer.call(state.db, request, :infinity), state}
+  end
+
+  # Reports each write transaction to the test and forwards every call.
+  defmodule TransactionCountingDB do
+    use GenServer
+
+    def start_link({db, test}), do: GenServer.start_link(__MODULE__, {db, test})
+    def init(state), do: {:ok, state}
+
+    def handle_call({:transaction, _fun} = request, _from, {db, test} = state) do
+      send(test, :write_transaction)
+      {:reply, GenServer.call(db, request, :infinity), state}
+    end
+
+    def handle_call(request, _from, {db, _test} = state),
       do: {:reply, GenServer.call(db, request, :infinity), state}
   end
 
@@ -160,8 +232,8 @@ defmodule Tightbeam.HarklightWakesTest do
       end
     end)
 
-    if tags[:grouped_outage_notices] do
-      flag = :harklight_grouped_outage_notices_enabled
+    if tags[:shared_feed] do
+      flag = :harklight_shared_feed
       previous = Application.fetch_env(:tightbeam, flag)
       Application.put_env(:tightbeam, flag, true)
 
@@ -172,6 +244,17 @@ defmodule Tightbeam.HarklightWakesTest do
         end
       end)
     end
+
+    flag = :harklight_focus_optin
+    previous = Application.fetch_env(:tightbeam, flag)
+    Application.put_env(:tightbeam, flag, tags[:focus_optin] == true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
+        :error -> Application.delete_env(:tightbeam, flag)
+      end
+    end)
 
     db = :"harklight_wakes_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
@@ -696,8 +779,127 @@ defmodule Tightbeam.HarklightWakesTest do
     end
   end
 
-  test "original and replacement dispatch proofs create one health redelivery receipt",
+  test "startup discovery drains a backlog in short transactions with the same receipts",
        %{db: db, session: session} do
+    turns =
+      Enum.map(1..6, fn rev ->
+        assert :ok =
+                 HarklightWakes.capture_feed(
+                   db,
+                   @handle,
+                   rev,
+                   [feed_chat(rev, "request", "chat-#{rev}")],
+                   :live
+                 )
+
+        assert {:ok, [[wake]]} =
+                 DB.query(
+                   db,
+                   """
+                   SELECT d.wakeId FROM harklight_wake_deliveries d
+                   JOIN wakes w ON w.wakeId=d.wakeId WHERE w.deliveredTurnSeq IS NULL
+                   """
+                 )
+
+        turn = deliver_discussion_turn!(db, wake, session.session_key)
+        assert :ok = Ledger.stamp_adapter(db, turn.seq, 1)
+        record_prompt_dispatched!(db, turn)
+        assert :ok = Ledger.finish(db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
+        turn.seq
+      end)
+
+    assert {:ok, [[first, last]]} = DB.query(db, "SELECT MIN(seq),MAX(seq) FROM turns")
+    assert last - first + 1 >= length(turns)
+    proxy = start_supervised!({TransactionCountingDB, {db, self()}})
+    runner = fn _argv -> {"", 1} end
+    receipts = "SELECT wakeId,turnSeq,argv FROM harklight_handoff_receipts ORDER BY wakeId"
+
+    assert {:ok, true} =
+             HarklightReceipts.drain(proxy, :all, runner: runner, discovery_batch_turns: 2)
+
+    # One transaction per two turns, never one pass over the whole history.
+    expected_batches = div(last - first + 2, 2)
+    assert expected_batches >= 3
+    for _ <- 1..expected_batches, do: assert_received(:write_transaction)
+    refute_received :write_transaction
+
+    assert {:ok, batched} = DB.query(db, receipts)
+    assert batched |> Enum.map(&Enum.at(&1, 1)) |> Enum.sort() == turns
+
+    # The same history discovered in one pass owes exactly the same receipts.
+    assert {:ok, _} = DB.query(db, "DELETE FROM harklight_handoff_receipts")
+
+    assert {:ok, true} =
+             HarklightReceipts.drain(db, :all, runner: runner, discovery_batch_turns: 1_000_000)
+
+    assert {:ok, ^batched} = DB.query(db, receipts)
+  end
+
+  test "a startup discovery range never scans every dispatch event", %{db: db} do
+    sql = HarklightReceipts.discovery_sql("BETWEEN ?1 AND ?2")
+    assert {:ok, plan} = DB.query(db, "EXPLAIN QUERY PLAN " <> sql, [1, 500])
+    details = Enum.map(plan, &List.last/1)
+
+    refute Enum.any?(details, &(&1 =~ ~r/^SCAN (event|turn_lifecycle_events)\b/)),
+           inspect(details)
+
+    assert Enum.any?(details, &(&1 =~ ~r/^SEARCH event USING .*INDEX/)), inspect(details)
+  end
+
+  test "startup discovery batches keep the retry-root mapping and the lowest proving turn",
+       %{db: db, session: session} do
+    assert :ok =
+             HarklightWakes.capture_feed(db, @handle, 1, [feed_chat(1, "request", "chat")], :live)
+
+    assert {:ok, [[root]]} = DB.query(db, "SELECT wakeId FROM harklight_wake_deliveries")
+    failed = deliver_discussion_turn!(db, root, session.session_key)
+    assert :ok = Ledger.stamp_adapter(db, failed.seq, 1)
+    record_prompt_dispatched!(db, failed)
+
+    assert :ok =
+             Ledger.finish(db, failed.seq, "failed_unknown", nil, owner_lease: failed.owner_lease)
+
+    assert {:ok, [[retry]]} =
+             DB.query(
+               db,
+               "SELECT w.wakeId FROM wakes w JOIN wake_retry_attempts r ON r.wakeId=w.wakeId WHERE r.rootWakeId=?1 AND w.state='pending'",
+               [root]
+             )
+
+    retried = deliver_discussion_turn!(db, retry, session.session_key)
+    assert :ok = Ledger.stamp_adapter(db, retried.seq, 1)
+    record_prompt_dispatched!(db, retried)
+    assert retried.seq > failed.seq
+
+    runner = fn _argv -> {"", 1} end
+    receipts = "SELECT wakeId,turnSeq,argv FROM harklight_handoff_receipts ORDER BY wakeId"
+
+    assert {:ok, true} =
+             HarklightReceipts.drain(db, :all, runner: runner, discovery_batch_turns: 1)
+
+    assert {:ok, [[^root, seq, _argv]] = batched} = DB.query(db, receipts)
+    assert seq == failed.seq
+    assert {:ok, _} = DB.query(db, "DELETE FROM harklight_handoff_receipts")
+
+    assert {:ok, true} =
+             HarklightReceipts.drain(db, :all, runner: runner, discovery_batch_turns: 1_000_000)
+
+    assert {:ok, ^batched} = DB.query(db, receipts)
+  end
+
+  for batch <- [:default, 1] do
+    @receipt_batch batch
+
+    test "one health redelivery receipt from both dispatch proofs, batch #{@receipt_batch}",
+         %{db: db, session: session} do
+      batch_opts =
+        if @receipt_batch == :default, do: [], else: [discovery_batch_turns: @receipt_batch]
+
+      test_original_and_replacement_receipt(db, session, batch_opts)
+    end
+  end
+
+  defp test_original_and_replacement_receipt(db, session, batch_opts) do
     {wake, original, replacement} = health_receipt_redelivery!(db, session, :restoration, true)
 
     assert {:ok, %{seq: ^replacement, wake_id: nil} = turn} =
@@ -712,7 +914,7 @@ defmodule Tightbeam.HarklightWakesTest do
         receipt_success()
       end)
 
-    assert {:ok, false} = HarklightReceipts.drain(db, :all, runner: runner)
+    assert {:ok, false} = HarklightReceipts.drain(db, :all, [runner: runner] ++ batch_opts)
 
     assert_received {:unique_receipt,
                      [
@@ -1947,6 +2149,174 @@ defmodule Tightbeam.HarklightWakesTest do
     }
   end
 
+  defp with_postclose_chat_clause(value) do
+    flag = :harklight_postclose_chat_clause
+    previous = Application.fetch_env(:tightbeam, flag)
+    Application.put_env(:tightbeam, flag, value)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
+        :error -> Application.delete_env(:tightbeam, flag)
+      end
+    end)
+  end
+
+  defp claimed_prompt(db, wake_id, prompt) do
+    {:ok, decorated} =
+      DB.transaction(db, &HarklightLifecycle.decorate_turn_in_txn(&1, wake_id, prompt))
+
+    decorated
+  end
+
+  defp entry_wake(db, entry_kind) do
+    {:ok, [[wake_id]]} =
+      DB.query(db, "SELECT wakeId FROM harklight_wake_entries WHERE entryKind=?1", [entry_kind])
+
+    wake_id
+  end
+
+  defp capture_late_chat(db, closes_at) do
+    chat =
+      feed_chat(1, "request", "late")
+      |> put_in(["data", "chat_window"], %{"closes_at_ms" => closes_at, "minutes_left" => 99})
+
+    assert :ok = HarklightWakes.capture_feed(db, @handle, 1, [chat], :live)
+  end
+
+  @postclose_clause "This chat was sent after the message closed. Chat closes in "
+
+  test "a chat after the message closes carries the minutes left when the agent receives it", %{
+    db: db
+  } do
+    with_postclose_chat_clause(true)
+    capture_late_chat(db, System.system_time(:millisecond) + 6 * 60_000 + 30_000)
+    prompt = claimed_prompt(db, entry_wake(db, "discussion"), "base")
+
+    assert prompt =~
+             "base\n\n" <>
+               @postclose_clause <>
+               "7 minutes; to continue after that, send a new Harklight."
+
+    # A reclaimed turn keeps its first clause rather than stacking another.
+    assert claimed_prompt(db, entry_wake(db, "discussion"), prompt) == prompt
+  end
+
+  test "a chat received after its window reports no minutes left", %{db: db} do
+    with_postclose_chat_clause(true)
+    capture_late_chat(db, System.system_time(:millisecond) - 5 * 60_000)
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") =~
+             @postclose_clause <> "0 minutes;"
+  end
+
+  test "one minute left reads in the singular", %{db: db} do
+    with_postclose_chat_clause(true)
+    capture_late_chat(db, System.system_time(:millisecond) + 30_000)
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") =~
+             @postclose_clause <> "1 minute; to continue after that, send a new Harklight."
+  end
+
+  test "a claimed batch and its retry each carry one fresh post-close clause", %{
+    db: db,
+    session: session
+  } do
+    alias Tightbeam.NoticeBatcher
+    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
+    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
+    with_postclose_chat_clause(true)
+    capture_late_chat(db, System.system_time(:millisecond) + 6 * 60_000 + 30_000)
+    root = entry_wake(db, "discussion")
+
+    assert [carrier] = NoticeBatcher.recover(db, System.system_time(:millisecond) + 1)
+    assert {:ok, turn} = Ledger.claim_next(db, session.session_key, "postclose-test")
+    assert turn.wake_id == carrier
+    assert turn.prompt =~ @postclose_clause <> "7 minutes;"
+    assert :ok = Ledger.finish(db, turn.seq, "failed", nil, owner_lease: turn.owner_lease)
+
+    assert {:ok, [["wr_" <> _, retry_due]]} =
+             DB.query(
+               db,
+               "SELECT r.wakeId,w.dueAt FROM wake_retry_attempts r JOIN wakes w ON w.wakeId=r.wakeId WHERE r.rootWakeId=?1 AND w.state='pending'",
+               [root]
+             )
+
+    # The window moved on before the retry; its clause shows the new time left.
+    {:ok, _} =
+      DB.query(
+        db,
+        "UPDATE harklight_wake_entries SET rawLine=json_set(rawLine,'$.entry.chat_window.closes_at_ms',?1) WHERE wakeId=?2",
+        [System.system_time(:millisecond) + 2 * 60_000 + 30_000, root]
+      )
+
+    assert [_retry_carrier] =
+             NoticeBatcher.recover(db, max(retry_due, System.system_time(:millisecond)) + 1)
+
+    assert {:ok, retry} = Ledger.claim_next(db, session.session_key, "postclose-test")
+    assert retry.prompt =~ @postclose_clause <> "3 minutes;"
+
+    assert length(String.split(retry.prompt, "This chat was sent after the message closed.")) ==
+             2
+  end
+
+  test "a reused prompt's earlier clause is replaced with a fresh one", %{db: db} do
+    with_postclose_chat_clause(true)
+    capture_late_chat(db, System.system_time(:millisecond) + 60_000)
+
+    stale =
+      "base\n\n" <>
+        @postclose_clause <> "9 minutes; to continue after that, send a new Harklight."
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), stale) ==
+             "base\n\n" <>
+               @postclose_clause <> "1 minute; to continue after that, send a new Harklight."
+  end
+
+  test "a second recipient's delivery carries the clause; the agent's own reply does not", %{
+    db: db,
+    main: main
+  } do
+    with_postclose_chat_clause(true)
+    follower = follower_session(db, main, "agent:postclose-follower")
+
+    {:ok, _} =
+      DB.query(
+        db,
+        "INSERT INTO harklight_wake_follows(followId,handle,sessionKey,kind,senderId,messageId,state,createdAt) VALUES('f-postclose',?1,?2,'conversation',NULL,'','open',1)",
+        [@handle, follower.session_key]
+      )
+
+    capture_late_chat(db, System.system_time(:millisecond) + 60_000)
+
+    assert {:ok, [[follower_wake]]} =
+             DB.query(db, "SELECT wakeId FROM harklight_wake_deliveries WHERE sessionKey=?1", [
+               follower.session_key
+             ])
+
+    refute follower_wake == entry_wake(db, "discussion")
+    assert claimed_prompt(db, follower_wake, "base") =~ @postclose_clause <> "1 minute;"
+
+    {:ok, _} = DB.query(db, "UPDATE harklight_wake_entries SET entryAuthor='agent'")
+    assert claimed_prompt(db, follower_wake, "base") == "base"
+  end
+
+  test "a chat without a chat window carries no post-close clause", %{db: db} do
+    with_postclose_chat_clause(true)
+
+    assert :ok =
+             HarklightWakes.capture_feed(db, @handle, 1, [feed_chat(1, "request", "open")], :live)
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") == "base"
+  end
+
+  test "the post-close clause stays off while its flag is off", %{db: db} do
+    with_postclose_chat_clause(false)
+    capture_late_chat(db, System.system_time(:millisecond) + 60_000)
+
+    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") == "base"
+  end
+
   test "retirement transfers pending and later chats through a conversation follow", %{
     db: db,
     session: session,
@@ -2816,6 +3186,83 @@ defmodule Tightbeam.HarklightWakesTest do
     assert %{outcome: "refused", reason: ^refusal_reason, wake_effect: "none"} = result
   end
 
+  test "grouped questions reach the Agent as a file and the split refusal reaches the agent",
+       %{db: db, call: call} do
+    groups = [
+      %{"id" => "day", "question" => "Which day?", "choices" => ["Tuesday", "Thursday"]},
+      %{
+        "id" => "place",
+        "question" => "Where?",
+        "choices" => [%{"id" => "office", "label" => "Office"}]
+      }
+    ]
+
+    split =
+      "A device or browser this person has used recently cannot show grouped questions. " <>
+        "Send each question as its own request message instead."
+
+    prepared = %{
+      sender: "sender",
+      session: @handle,
+      message: %{title: "Plan the offsite", message_type: "request"},
+      files: [],
+      supersedes_local: []
+    }
+
+    test_pid = self()
+
+    runner = fn
+      ["journal-id"] ->
+        frame(%{kind: "journal", journal_id: "send-journal"})
+
+      ["send", "--prepare", "--op-id", op | args] ->
+        assert [["--choice-groups-json", path]] =
+                 Enum.filter(
+                   Enum.chunk_every(args, 2, 1, :discard),
+                   &match?(["--choice-groups-json", _], &1)
+                 )
+
+        assert JSON.decode!(File.read!(path)) == groups
+        send(test_pid, {:groups_file, path})
+        refute "--choice" in args
+        send_prepared_frame(op, @handle, prepared)
+
+      ["send", "--execute", "--op-id", op] ->
+        {JSON.encode!(%{
+           kind: "refused",
+           operation: "send",
+           op_id: op,
+           status: 400,
+           error: "unsupported",
+           field: "answer_ui",
+           reason: "grouped_choices_unsupported",
+           message: split
+         }), 2}
+    end
+
+    result =
+      HarklightSend.send_request(
+        db,
+        %{
+          call
+          | params: %{
+              harklight_session: @handle,
+              message_type: "request",
+              choice_groups: groups,
+              sender_id: "sender",
+              title: "Plan the offsite"
+            }
+        },
+        runner: runner
+      )
+
+    assert %{outcome: "refused", reason: reason} = result
+    assert reason =~ "Send each question as its own request message instead"
+    assert reason =~ "grouped_choices_unsupported"
+    assert_received {:groups_file, path}
+    refute File.exists?(path)
+  end
+
   test "answer UI prepared content is retained when the send commits", %{db: db, call: call} do
     document = %{"schema" => "attention-client.ui/1", "opaque" => 18_446_744_073_709_551_617}
 
@@ -3260,6 +3707,58 @@ defmodule Tightbeam.HarklightWakesTest do
 
     assert answer_prompt =~ "--status applied|refused|received"
     assert answer_prompt =~ "the operation ID returned in the response"
+  end
+
+  test "a grouped answer reaches the sending session with one outcome per group",
+       %{db: db, call: call} do
+    outcome = %{
+      "kind" => "groups",
+      "groups" => [
+        %{
+          "id" => "day",
+          "answer" => %{
+            "kind" => "choice",
+            "id" => "tue",
+            "label" => "Tuesday",
+            "note" => "Morning if possible"
+          }
+        },
+        %{"id" => "place", "answer" => %{"kind" => "reply", "text" => "The library meeting room"}}
+      ]
+    }
+
+    final = %{
+      "kind" => "message",
+      "rev" => 43,
+      "data" => %{
+        "item_id" => "request",
+        "session" => @handle,
+        "revision" => 1,
+        "sender" => "sender",
+        "terminal" => %{
+          "state" => "answered",
+          "at_ms" => 100,
+          "answer" => %{"day" => "tue", "place" => "The library meeting room"},
+          "outcome" => outcome
+        }
+      }
+    }
+
+    assert :ok = HarklightWakes.capture_feed(db, @handle, 43, [final], :live)
+
+    assert {:ok, [[prompt]]} =
+             DB.query(
+               db,
+               """
+               SELECT w.prompt FROM harklight_wake_entries e JOIN wakes w ON w.wakeId=e.wakeId
+               WHERE w.sessionKey=?1 AND e.messageId='request'
+               """,
+               [call.session_key]
+             )
+
+    [line | _] = String.split(prompt, "\n\n", parts: 2)
+    assert JSON.decode!(line)["data"]["terminal"]["outcome"] == outcome
+    assert prompt =~ "harklight-result --handle #{@handle} --request request --in-reply-to v2_"
   end
 
   test "other requests on the same handle reach the same origin in feed order", %{
@@ -3734,6 +4233,1723 @@ defmodule Tightbeam.HarklightWakesTest do
 
     assert {:ok, [["complete"]]} =
              DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [@handle])
+  end
+
+  # STOPGAP toward one Harklight stream per account: a per-conversation listener
+  # stops once nothing more can arrive in its conversation.
+  test "a conversation whose requests have all ended stops listening after the quiet delay; " <>
+         "Chat before then arrives and a new request listens again from the kept position",
+       %{db: db, call: call, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    answer = JSON.encode!(native_answer(9))
+    chat = JSON.encode!(feed_chat(10, "request", "after-answer"))
+
+    fake_harklight_agent!("""
+    printf '%s\n' "$*" >> "$0.calls"
+    printf '%s\n' "$$" > "$0.pid"
+    case "$*" in *'--after 8')
+      printf '%s\n' '#{answer}' '{"kind":"caught_up","rev":9}'
+      sleep 0.2
+      printf '%s\n' '#{chat}' '{"kind":"caught_up","rev":10}' ;;
+    esac
+    exec sleep 300
+    """)
+
+    agent = System.find_executable("harklight-agent")
+    first_call = "listen --follow --session #{@handle} --after 8\n"
+    start_supervised!({HarklightWakes, db: db, quiet_after_ms: 1_500})
+
+    assert eventually(fn ->
+             DB.query(db, """
+             SELECT d.sessionKey FROM harklight_wake_deliveries d
+             JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId
+             WHERE e.entryKind='discussion'
+             """) == {:ok, [[session.session_key]]}
+           end)
+
+    listener = String.trim(File.read!(agent <> ".pid"))
+    handle_state = fn -> DB.query(db, "SELECT state FROM harklight_wake_handles") end
+
+    assert eventually(fn ->
+             handle_state.() == {:ok, [["complete"]]} and not os_process_alive?(listener)
+           end)
+
+    assert File.read!(agent <> ".calls") == first_call
+    assert {:ok, [[10]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
+
+    # A gateway start does not listen to it again.
+    :ok = stop_supervised(HarklightWakes)
+    start_supervised!({HarklightWakes, db: db, quiet_after_ms: 1_500})
+    refute eventually(fn -> File.read!(agent <> ".calls") != first_call end, 20)
+
+    assert %{state: "registered"} = bind_extra(db, call, "next-request")
+
+    assert eventually(fn ->
+             File.read!(agent <> ".calls") ==
+               first_call <> "listen --follow --session #{@handle} --after 10\n"
+           end)
+
+    assert handle_state.() == {:ok, [["active"]]}
+
+    # The new request is open, so the conversation keeps its listener.
+    refute eventually(fn -> handle_state.() != {:ok, [["active"]]} end, 200)
+  end
+
+  test "a gateway start listens to a conversation inside the quiet delay; one past it is read " <>
+         "to its end first, so Chat sent while the gateway was down arrives, and then finishes",
+       %{db: db, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 9, [native_answer(9)], :live)
+    chat = JSON.encode!(feed_chat(10, "request", "while-down"))
+
+    fake_harklight_agent!("""
+    printf '%s\n' "$*" >> "$0.calls"
+    printf '%s\n' "$$" > "$0.pid"
+    if [ -e "$0.chat" ]; then
+      printf '%s\n' '#{chat}' '{"kind":"caught_up","rev":10}'
+    else
+      printf '%s\n' '{"kind":"caught_up","rev":9}'
+    fi
+    exec sleep 300
+    """)
+
+    agent = System.find_executable("harklight-agent")
+    call = "listen --follow --session #{@handle} --after 9\n"
+    handle_state = fn -> DB.query(db, "SELECT state FROM harklight_wake_handles") end
+
+    # Just answered: Chat can still arrive.
+    start_supervised!({HarklightWakes, db: db})
+    assert eventually(fn -> File.read(agent <> ".calls") == {:ok, call} end)
+    :ok = stop_supervised(HarklightWakes)
+    assert {:ok, [["active"]]} = handle_state.()
+
+    # Chat is sent inside the Server's window while the gateway is down, and the
+    # gateway comes back an hour later.
+    File.touch!(agent <> ".chat")
+    later = fn -> System.system_time(:millisecond) + 3_600_000 end
+    start_supervised!({HarklightWakes, db: db, wall_now: later})
+
+    assert eventually(fn ->
+             handle_state.() == {:ok, [["complete"]]} and
+               not os_process_alive?(String.trim(File.read!(agent <> ".pid")))
+           end)
+
+    assert {:ok, [[session.session_key]]} ==
+             DB.query(db, """
+             SELECT d.sessionKey FROM harklight_wake_deliveries d
+             JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId
+             WHERE e.entryKind='discussion'
+             """)
+
+    assert File.read!(agent <> ".calls") == call <> call
+    assert {:ok, [[10]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
+  end
+
+  test "a conversation whose listener is in an outage past the quiet delay is not finished; " <>
+         "Chat sent during the outage arrives after recovery, and then it finishes",
+       %{db: db, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 9, [native_answer(9)], :live)
+    chat = JSON.encode!(feed_chat(10, "request", "during-outage"))
+
+    fake_harklight_agent!("""
+    printf '%s\n' "$*" >> "$0.calls"
+    if [ -e "$0.up" ]; then
+      printf '%s\n' "$$" > "$0.pid"
+      printf '%s\n' '#{chat}' '{"kind":"caught_up","rev":10}'
+      exec sleep 300
+    fi
+    if [ ! -e "$0.failed" ]; then
+      : > "$0.failed"
+      printf '%s\n' '{"kind":"caught_up","rev":9}'
+      sleep 0.2
+    fi
+    printf '%s\n' 'server returned HTTP 503: Some("retry_later") (request ID Some("transient-feed"))' >&2
+    exit 1
+    """)
+
+    agent = System.find_executable("harklight-agent")
+    calls = fn -> File.read!(agent <> ".calls") |> String.split("\n", trim: true) |> length() end
+    handle_state = fn -> DB.query(db, "SELECT state FROM harklight_wake_handles") end
+
+    start_supervised!(
+      {HarklightWakes,
+       db: db,
+       quiet_after_ms: 600,
+       retry_delays: [50],
+       retry_jitter: false,
+       feed_cooldown_base_ms: 50,
+       feed_cooldown_max_ms: 100,
+       feed_steady_delay_ms: 50}
+    )
+
+    # The listener caught up, then failed, and its retries fail too.
+    assert eventually(fn -> File.exists?(agent <> ".calls") and calls.() >= 3 end)
+
+    # Past the quiet delay, with the listener still down, the conversation is open.
+    Process.sleep(1_000)
+    assert {:ok, [[state]]} = handle_state.()
+    assert state != "complete"
+    assert {:ok, [[9]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
+
+    File.touch!(agent <> ".up")
+
+    assert eventually(fn ->
+             DB.query(db, """
+             SELECT d.sessionKey FROM harklight_wake_deliveries d
+             JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId
+             WHERE e.entryKind='discussion'
+             """) == {:ok, [[session.session_key]]}
+           end)
+
+    assert eventually(fn ->
+             handle_state.() == {:ok, [["complete"]]} and
+               not os_process_alive?(String.trim(File.read!(agent <> ".pid")))
+           end)
+
+    assert {:ok, [[10]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
+  end
+
+  test "a conversation listens while its request is open and stops after the request is retracted",
+       %{db: db, call: call} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    fake_harklight_agent!("""
+    printf '%s\n' "$$" > "$0.pid"
+    printf '%s\n' '{"kind":"caught_up","rev":8}'
+    exec sleep 300
+    """)
+
+    agent = System.find_executable("harklight-agent")
+    start_supervised!({HarklightWakes, db: db, quiet_after_ms: 200})
+    assert eventually(fn -> File.exists?(agent <> ".pid") end)
+    handle_state = fn -> DB.query(db, "SELECT state FROM harklight_wake_handles") end
+    refute eventually(fn -> handle_state.() != {:ok, [["active"]]} end, 50)
+
+    assert %{outcome: "committed", wake_effect: "ended"} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: "request"}},
+               "retract",
+               runner: committed_runner(self(), "retract")
+             )
+
+    listener = String.trim(File.read!(agent <> ".pid"))
+
+    assert eventually(fn ->
+             handle_state.() == {:ok, [["complete"]]} and not os_process_alive?(listener)
+           end)
+  end
+
+  # One Harklight stream per account: every conversation is followed on it.
+  @second_handle "2f6d1c9a-5b7e-4d3a-9c41-8e0b6a7d5f12"
+
+  defp second_conversation!(db, main) do
+    {other, settle} = second_send!(db, main)
+    settle.()
+    other
+  end
+
+  # The account's stream had read to this position, declaring the sender the
+  # conversations here are started under.
+  defp stream_position!(db, rev) do
+    :ok = Tightbeam.HarklightHub.ensure_schema(db)
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               ~s|INSERT INTO harklight_account_feeds(account,rev,owners) VALUES('',?1,'["sender"]')|,
+               [rev]
+             )
+  end
+
+  # The second conversation's first message, sent and not yet settled: the
+  # Server may have it, and this gateway does not know the conversation yet.
+  defp second_send!(db, main, sender \\ "sender") do
+    other = follower_session(db, main, "agent:origin:two")
+    op = "0bdb87a0-3a09-4f61-bff4-9a4a704324d1"
+
+    payload =
+      @payload
+      |> String.replace(@handle, @second_handle)
+      |> String.replace(~s("message_id":"request"), ~s("message_id":"request-two"))
+      |> String.replace(~s("sender_id":"sender"), ~s("sender_id":"#{sender}"))
+
+    result =
+      @result
+      |> String.replace(@handle, @second_handle)
+      |> String.replace("request", "request-two")
+      |> String.replace(~s("sender_id":"sender"), ~s("sender_id":"#{sender}"))
+
+    call = %{
+      session_key: other.session_key,
+      principal: {:session, other.session_key},
+      transport_session_key: other.session_key,
+      params: %{
+        harklight_handle: @second_handle,
+        harklight_sender_id: sender,
+        harklight_message_id: "request-two"
+      }
+    }
+
+    assert %{state: "pending"} = HarklightWakes.prepare_send(db, call, op, payload)
+    assert :ok = HarklightWakes.mark_send_attempt(db, call, op, payload)
+
+    {other,
+     fn ->
+       assert %{state: "registered"} =
+                HarklightWakes.bind_send(
+                  db,
+                  call,
+                  op,
+                  payload,
+                  result,
+                  @second_handle,
+                  sender,
+                  "request-two"
+                )
+     end}
+  end
+
+  defp second_answer(rev) do
+    native_answer(rev)
+    |> put_in(["data", "session"], @second_handle)
+    |> put_in(["data", "item_id"], "request-two")
+  end
+
+  defp delivered_kinds(db, session) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT e.handle,e.entryKind FROM harklight_wake_deliveries d
+        JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId
+        WHERE d.sessionKey=?1 ORDER BY e.feedCursor
+        """,
+        [session.session_key]
+      )
+
+    rows
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, conversations of different sessions are followed on one stream " <>
+         "and a gateway start continues from the account's position",
+       %{db: db, main: main, session: session} do
+    other = second_conversation!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+    :ok = HarklightWakes.capture_feed(db, @second_handle, 12, [], :live)
+
+    # A conversation on this identity that this gateway did not open: a session
+    # that runs the Agent itself. Its rows arrive on the stream too.
+    stranger = "9a3b6c1d-2e4f-4a5b-8c7d-0e1f2a3b4c5d"
+
+    stranger_answer =
+      native_answer(14)
+      |> put_in(["data", "session"], stranger)
+      |> put_in(["data", "item_id"], "stranger-item")
+
+    stranger_item =
+      JSON.encode!(%{"message" => %{"item_id" => "stranger-item", "session" => stranger}})
+
+    rows =
+      Enum.map_join(
+        [
+          native_answer(9),
+          feed_chat(10, "request", "after-answer"),
+          second_answer(13),
+          stranger_answer,
+          feed_chat(15, "stranger-item", "stranger-chat")
+        ],
+        " ",
+        &"'#{JSON.encode!(&1)}'"
+      )
+
+    later = JSON.encode!(feed_chat(16, "request-two", "after-start"))
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' #{rows} '{"kind":"caught_up","rev":15}' ;;
+        'listen --follow --all-sessions --after 15 --on-expired exit --owner sender')
+          printf '%s\n' '#{later}' '{"kind":"caught_up","rev":16}' ;;
+        'message-get --item-id stranger-item')
+          printf '%s\n' '#{stranger_item}'; exit 0 ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+    start_supervised!({HarklightWakes, db: db})
+    position = fn -> DB.query(db, "SELECT account,rev FROM harklight_account_feeds") end
+    assert eventually(fn -> position.() == {:ok, [["", 15]]} end)
+
+    assert delivered_kinds(db, session) == [[@handle, "terminal"], [@handle, "discussion"]]
+    assert delivered_kinds(db, other) == [[@second_handle, "terminal"]]
+
+    # The stream's positions are the account's. The position a conversation's
+    # own listener would continue from is not one of them, and is not moved.
+    assert {:ok, [[@second_handle, 12], [@handle, 8]]} =
+             DB.query(db, "SELECT handle,rev FROM harklight_feed_checkpoints ORDER BY handle")
+
+    # The conversation this gateway does not follow is passed over: looked up to
+    # find whose it is, then not captured, not acknowledged and not taken over.
+    assert {:ok, [[@second_handle], [@handle]]} =
+             DB.query(db, "SELECT handle FROM harklight_wake_handles ORDER BY handle")
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               db,
+               "SELECT count(*) FROM harklight_wake_entries WHERE handle NOT IN (?1,?2)",
+               [@handle, @second_handle]
+             )
+
+    first_call =
+      "listen --follow --all-sessions --after 8 --on-expired exit --owner sender\n" <>
+        "message-get --item-id stranger-item\n"
+
+    assert File.read!(agent <> ".calls") == first_call
+
+    :ok = stop_supervised(HarklightWakes)
+    start_supervised!({HarklightWakes, db: db})
+    assert eventually(fn -> position.() == {:ok, [["", 16]]} end)
+
+    assert delivered_kinds(db, other) == [
+             [@second_handle, "terminal"],
+             [@second_handle, "discussion"]
+           ]
+
+    assert File.read!(agent <> ".calls") ==
+             first_call <>
+               "listen --follow --all-sessions --after 15 --on-expired exit --owner sender\n"
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, an expired position is recovered across all sessions", %{
+    db: db,
+    main: main,
+    session: session
+  } do
+    other = second_conversation!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+    :ok = HarklightWakes.capture_feed(db, @second_handle, 12, [], :live)
+
+    # The recovery is served every waiting row of the identity, including one of
+    # a conversation this gateway does not follow; that one is passed over.
+    stranger =
+      native_answer(20) |> put_in(["data", "session"], "9a3b6c1d-2e4f-4a5b-8c7d-0e1f2a3b4c5d")
+
+    waiting =
+      Enum.map_join(
+        [feed_chat(21, "request", "while-expired"), stranger, second_answer(19)],
+        " ",
+        &"'#{JSON.encode!(&1)}'"
+      )
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' '{"kind":"cursor_expired","rev":8}'; exit 2 ;;
+        'read --all-sessions --pending --prepare --owner sender')
+          printf '%s\n' '{"kind":"baseline_prepared","session":null,"rev":30,"token":"page","answers":"all"}'
+          exit 0 ;;
+        'read --all-sessions --pending --resume page --owner sender')
+          printf '%s\n' '{"kind":"baseline","rev":30}' #{waiting} '{"kind":"baseline_complete","rev":30}'
+          exit 0 ;;
+        'listen --follow --all-sessions --after 30 --on-expired exit --owner sender')
+          printf '%s\n' '{"kind":"caught_up","rev":30}'
+          exec sleep 300 ;;
+        *) exit 2 ;;
+      esac
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+    start_supervised!({HarklightWakes, db: db})
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT rev,recoveryToken FROM harklight_account_feeds") ==
+               {:ok, [[30, nil]]} and
+               File.read!(agent <> ".calls") =~ "--after 30"
+           end)
+
+    assert delivered_kinds(db, session) == [[@handle, "discussion"]]
+    assert delivered_kinds(db, other) == [[@second_handle, "terminal"]]
+
+    assert {:ok, [[@second_handle], [@handle]]} =
+             DB.query(db, "SELECT handle FROM harklight_wake_handles ORDER BY handle")
+
+    assert File.read!(agent <> ".calls") == """
+           listen --follow --all-sessions --after 8 --on-expired exit --owner sender
+           read --all-sessions --pending --prepare --owner sender
+           read --all-sessions --pending --resume page --owner sender
+           listen --follow --all-sessions --after 30 --on-expired exit --owner sender
+           """
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, rows of a conversation whose send has not settled are kept: " <>
+         "another conversation's Chat still arrives, and the kept rows are delivered when the send settles",
+       %{db: db, main: main, session: session} do
+    {other, settle} = second_send!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+
+    # The Server accepted the second conversation's message, so the person can
+    # answer it and Chat on it before this gateway knows the conversation. A
+    # row of an item the Server no longer has is passed over as well, and so
+    # is a row of an item another connection of the account sent.
+    rows =
+      Enum.map_join(
+        [
+          second_answer(9),
+          feed_chat(10, "request-two", "early-chat"),
+          feed_chat(11, "gone-item", "gone-chat"),
+          feed_chat(12, "elsewhere-item", "elsewhere-chat"),
+          feed_chat(13, "request", "prompt-chat")
+        ],
+        " ",
+        &"'#{JSON.encode!(&1)}'"
+      )
+
+    second_item =
+      JSON.encode!(%{"message" => %{"item_id" => "request-two", "session" => @second_handle}})
+
+    elsewhere = ~s({"item":{"item_id":"elsewhere-item"},"view":"account"})
+
+    not_found =
+      ~s({"kind":"refused","operation":"message-get","status":404,"error":"not_found"})
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' #{rows} '{"kind":"caught_up","rev":13}' ;;
+        'message-get --item-id request-two')
+          printf '%s\n' '#{second_item}'; exit 0 ;;
+        'message-get --item-id gone-item')
+          printf '%s\n' '#{not_found}'; exit 2 ;;
+        'message-get --item-id elsewhere-item')
+          printf '%s\n' '#{elsewhere}'; exit 0 ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+
+    kept = fn ->
+      DB.query(db, "SELECT handle,rev FROM harklight_account_feed_kept ORDER BY rev")
+    end
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+
+        # The first conversation's Chat came after the rows that cannot be
+        # applied yet, and it is delivered without waiting for them.
+        assert eventually(fn ->
+                 delivered_kinds(db, session) == [[@handle, "discussion"]]
+               end)
+      end)
+
+    refute log =~ "Harklight shared feed stopped"
+    assert DB.query(db, "SELECT rev FROM harklight_account_feeds") == {:ok, [[13]]}
+    assert kept.() == {:ok, [[@second_handle, 9], [@second_handle, 10]]}
+    assert delivered_kinds(db, other) == []
+
+    settle.()
+
+    assert eventually(fn ->
+             delivered_kinds(db, other) == [
+               [@second_handle, "terminal"],
+               [@second_handle, "discussion"]
+             ]
+           end)
+
+    assert eventually(fn -> kept.() == {:ok, []} end)
+    assert delivered_kinds(db, session) == [[@handle, "discussion"]]
+
+    # Nothing was read again for it: the rows the stream kept were applied.
+    assert File.read!(agent <> ".calls") == """
+           listen --follow --all-sessions --after 8 --on-expired exit --owner sender
+           message-get --item-id request-two
+           message-get --item-id gone-item
+           message-get --item-id elsewhere-item
+           """
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a conversation's own pending read left with a row whose send has " <>
+         "not settled does not stop the stream: its rows are kept and applied as they can be",
+       %{db: db, call: call, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+
+    # The conversation's own listener had prepared a pending read when the
+    # account moved to the stream, and a second message in the conversation
+    # was sent and has not settled.
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO harklight_pending_opens(handle,rev,token) VALUES(?1,20,'own-read')",
+               [@handle]
+             )
+
+    op = "5c1e7a52-6d0b-4b7e-9d53-1f4a8c2e9b60"
+    payload = String.replace(@payload, ~s("message_id":"request"), ~s("message_id":"other"))
+    result = String.replace(@result, ~s("request":"request"), ~s("request":"other"))
+    assert %{state: "pending"} = HarklightWakes.prepare_send(db, call, op, payload)
+    assert :ok = HarklightWakes.mark_send_attempt(db, call, op, payload)
+
+    served =
+      Enum.map_join(
+        [
+          feed_chat(18, "request", "served-chat"),
+          native_answer(19) |> put_in(["data", "item_id"], "other")
+        ],
+        " ",
+        &"'#{JSON.encode!(&1)}'"
+      )
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'read --session #{@handle} --pending --resume own-read')
+          printf '%s\n' '{"kind":"baseline","rev":20}' #{served} '{"kind":"baseline_complete","rev":20}'
+          exit 0 ;;
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' '{"kind":"caught_up","rev":20}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    kept = fn -> DB.query(db, "SELECT handle,rev FROM harklight_account_feed_kept") end
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+
+        assert eventually(fn ->
+                 DB.query(db, "SELECT rev FROM harklight_account_feeds") == {:ok, [[20]]}
+               end)
+      end)
+
+    refute log =~ "Harklight shared feed stopped"
+    assert delivered_kinds(db, session) == [[@handle, "discussion"]]
+    assert kept.() == {:ok, [[@handle, 19]]}
+    assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_pending_opens")
+
+    assert %{state: "registered"} =
+             HarklightWakes.bind_send(db, call, op, payload, result, @handle, "sender", "other")
+
+    assert eventually(fn ->
+             delivered_kinds(db, session) == [[@handle, "discussion"], [@handle, "terminal"]]
+           end)
+
+    assert eventually(fn -> kept.() == {:ok, []} end)
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a row whose capture fails is passed over: another conversation's " <>
+         "Chat still arrives, and the stream does not stop or read the row again",
+       %{db: db, main: main, session: session} do
+    other = second_conversation!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+    :ok = HarklightWakes.capture_feed(db, @second_handle, 8, [], :live)
+
+    # The second conversation's answer breaks a constraint every time it is
+    # stored.
+    assert :ok =
+             DB.execute(db, """
+             CREATE TABLE poison(x INTEGER NOT NULL);
+             CREATE TRIGGER poison_row BEFORE INSERT ON harklight_wake_entries
+             WHEN NEW.messageId='request-two'
+             BEGIN INSERT INTO poison(x) VALUES(NULL); END;
+             """)
+
+    rows =
+      Enum.map_join(
+        [second_answer(9), feed_chat(10, "request", "after-poison")],
+        " ",
+        &"'#{JSON.encode!(&1)}'"
+      )
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' #{rows} '{"kind":"caught_up","rev":10}' ;;
+        'listen --follow --all-sessions --after 10 --on-expired exit --owner sender')
+          printf '%s\n' '{"kind":"caught_up","rev":10}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+
+        assert eventually(fn ->
+                 delivered_kinds(db, session) == [[@handle, "discussion"]]
+               end)
+
+        assert eventually(fn ->
+                 DB.query(db, "SELECT rev FROM harklight_account_feeds") == {:ok, [[10]]}
+               end)
+
+        # A gateway start continues past the row.
+        :ok = stop_supervised(HarklightWakes)
+        start_supervised!({HarklightWakes, db: db})
+
+        assert eventually(fn ->
+                 File.read!(agent <> ".calls") == """
+                 listen --follow --all-sessions --after 8 --on-expired exit --owner sender
+                 listen --follow --all-sessions --after 10 --on-expired exit --owner sender
+                 """
+               end)
+      end)
+
+    refute log =~ "Harklight shared feed stopped"
+
+    # The row that was not delivered can be found from the log.
+    assert log =~
+             "Harklight shared feed row passed over (capture_failed) " <>
+               "handle=#{@second_handle} rev=9 item=request-two."
+
+    assert log =~
+             ~r/Harklight shared feed capture handle=#{@second_handle} rev=9 item=request-two failed \(\S+\)/
+
+    assert delivered_kinds(db, other) == []
+    assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_account_feed_kept")
+  end
+
+  # The database refuses the write for a reason of its own, as a full or
+  # unreadable disk does: once as a statement that fails, once as a statement
+  # the database cannot prepare, which it reports as its own message.
+  for {failure, statement} <- [
+        {"a statement that fails", "SELECT RAISE(ABORT,'disk I/O error')"},
+        {"a statement that cannot be prepared", "INSERT INTO missing_table VALUES(1)"}
+      ] do
+    @tag shared_feed: true
+    test "with the shared feed, a database failure that is not the row's (#{failure}) stops the " <>
+           "stream and the row is delivered once the database answers again",
+         %{db: db, session: session} do
+      database_failure_stops_the_stream(db, session, unquote(statement))
+    end
+  end
+
+  defp database_failure_stops_the_stream(db, session, statement) do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+
+    assert :ok =
+             DB.execute(db, """
+             CREATE TRIGGER database_failure BEFORE INSERT ON harklight_wake_entries
+             BEGIN #{statement}; END;
+             """)
+
+    chat = JSON.encode!(feed_chat(9, "request", "kept-for-later"))
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' '#{chat}' '{"kind":"caught_up","rev":9}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+        Process.sleep(1_500)
+
+        # Nothing was skipped: the position has not moved past the row.
+        assert DB.query(db, "SELECT rev FROM harklight_account_feeds") == {:ok, [[8]]}
+        assert delivered_kinds(db, session) == []
+
+        assert :ok = DB.execute(db, "DROP TRIGGER database_failure")
+
+        assert eventually(fn ->
+                 delivered_kinds(db, session) == [[@handle, "discussion"]]
+               end)
+      end)
+
+    assert log =~ "Harklight shared feed stopped (capture_unavailable)"
+    refute log =~ "passed over"
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, rows that arrive while a conversation's session is away are kept " <>
+         "and delivered when the session comes back; another conversation's Chat is not held up",
+       %{db: db, main: main, session: session} do
+    other = second_conversation!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+    :ok = HarklightWakes.capture_feed(db, @second_handle, 8, [], :live)
+
+    assert {:ok, _} =
+             DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               session.session_key
+             ])
+
+    # The answer is given now: one long past would leave nothing more to arrive.
+    answer =
+      put_in(native_answer(9), ["data", "terminal", "at_ms"], System.system_time(:millisecond))
+
+    rows =
+      Enum.map_join(
+        [
+          answer,
+          feed_chat(10, "request", "while-away"),
+          feed_chat(11, "request-two", "other-chat")
+        ],
+        " ",
+        &"'#{JSON.encode!(&1)}'"
+      )
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' #{rows} '{"kind":"caught_up","rev":11}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+
+    kept = fn ->
+      DB.query(db, "SELECT handle,rev FROM harklight_account_feed_kept ORDER BY rev")
+    end
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+
+        assert eventually(fn ->
+                 delivered_kinds(db, other) == [[@second_handle, "discussion"]]
+               end)
+
+        assert eventually(fn -> kept.() == {:ok, [[@handle, 9], [@handle, 10]]} end)
+        assert delivered_kinds(db, session) == []
+
+        set_origin_state!(db, session.session_key, "active")
+
+        assert eventually(fn ->
+                 delivered_kinds(db, session) == [[@handle, "terminal"], [@handle, "discussion"]]
+               end)
+
+        assert eventually(fn -> kept.() == {:ok, []} end)
+      end)
+
+    refute log =~ "passed over"
+    refute log =~ "Harklight shared feed stopped"
+
+    # Nothing was read again: the kept rows were applied.
+    assert File.read!(agent <> ".calls") ==
+             "listen --follow --all-sessions --after 8 --on-expired exit --owner sender\n"
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a conversation is finished when the Server's Chat close time for " <>
+         "its last message has passed, and Chat the Server accepted after that is still delivered",
+       %{db: db, main: main, session: session} do
+    other = second_conversation!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+    :ok = HarklightWakes.capture_feed(db, @second_handle, 8, [], :live)
+
+    closes = System.system_time(:millisecond) + 3_000
+
+    answer =
+      put_in(native_answer(9), ["data", "chat"], %{"closes_at_ms" => closes, "closed" => false})
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' '#{JSON.encode!(answer)}' '{"kind":"caught_up","rev":9}'
+          sleep 8
+          printf '%s\n' '#{JSON.encode!(feed_chat(10, "request", "after-close"))}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    state = fn handle ->
+      DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [handle])
+    end
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+
+        assert eventually(fn -> delivered_kinds(db, session) == [[@handle, "terminal"]] end)
+
+        # Not before the time the Server gave.
+        if System.system_time(:millisecond) < closes - 1_000,
+          do: assert(state.(@handle) == {:ok, [["active"]]})
+
+        assert eventually(fn -> state.(@handle) == {:ok, [["complete"]]} end)
+        assert System.system_time(:millisecond) >= closes
+
+        # The Server accepted this Chat, so it was inside the Server's window.
+        assert eventually(fn ->
+                 delivered_kinds(db, session) == [[@handle, "terminal"], [@handle, "discussion"]]
+               end)
+
+        assert eventually(fn -> state.(@handle) == {:ok, [["complete"]]} end)
+      end)
+
+    # A conversation with a request still open is not finished.
+    assert state.(@second_handle) == {:ok, [["active"]]}
+    assert delivered_kinds(db, other) == []
+    refute log =~ "passed over"
+    refute log =~ "Harklight shared feed stopped"
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, Chat the Server accepted after a conversation finished reaches " <>
+         "its follower and the successor of its retired session",
+       %{db: db, main: main, session: session, call: call} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+    follower = follower_session(db, main, "agent:late:follower")
+    successor = follower_session(db, main, "agent:late:successor")
+
+    assert %{outcome: "committed"} =
+             HarklightFollows.follow(
+               db,
+               follow_call(call, follower, %{handle: @handle}),
+               runner: lifecycle_runner(db),
+               activate: false
+             )
+
+    assert %{"eventId" => _} =
+             Tightbeam.Gateway.handlers(%{db: db})["session-custody-transfer"].(%{
+               principal: {:user, "owner"},
+               params: %{
+                 from_session_key: session.session_key,
+                 to_session_key: successor.session_key,
+                 idempotency_key: "late-successor"
+               }
+             })
+
+    Org.retire(db, session.session_key, "user:owner", 60_000)
+
+    closes = System.system_time(:millisecond) + 3_000
+
+    answer =
+      put_in(native_answer(9), ["data", "chat"], %{"closes_at_ms" => closes, "closed" => false})
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' '#{JSON.encode!(answer)}' '{"kind":"caught_up","rev":9}'
+          sleep 8
+          printf '%s\n' '#{JSON.encode!(feed_chat(10, "request", "after-close"))}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    state = fn ->
+      DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [@handle])
+    end
+
+    both = [[@handle, "terminal"], [@handle, "discussion"]]
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+
+        assert eventually(fn -> delivered_kinds(db, follower) == [[@handle, "terminal"]] end)
+        assert eventually(fn -> delivered_kinds(db, successor) == [[@handle, "terminal"]] end)
+        assert eventually(fn -> state.() == {:ok, [["complete"]]} end)
+        assert System.system_time(:millisecond) >= closes
+
+        # The conversation finished first; the Server accepted this Chat.
+        assert eventually(fn -> delivered_kinds(db, follower) == both end)
+        assert eventually(fn -> delivered_kinds(db, successor) == both end)
+        assert eventually(fn -> state.() == {:ok, [["complete"]]} end)
+      end)
+
+    assert delivered_kinds(db, session) == []
+    assert DB.query(db, "SELECT handle,rev FROM harklight_account_feed_kept") == {:ok, []}
+    refute log =~ "passed over"
+    refute log =~ "kept rows dropped"
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a conversation whose answer carries no Chat close time is " <>
+         "finished the stopgap delay after the answer, and not before",
+       %{db: db, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' '#{JSON.encode!(native_answer(9))}' '{"kind":"caught_up","rev":9}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    state = fn ->
+      DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [@handle])
+    end
+
+    start_supervised!({HarklightWakes, db: db, quiet_after_ms: 3_000})
+
+    assert eventually(fn -> delivered_kinds(db, session) == [[@handle, "terminal"]] end)
+
+    {:ok, [[answered]]} =
+      DB.query(db, "SELECT capturedAt FROM harklight_wake_entries WHERE handle=?1", [@handle])
+
+    if System.system_time(:millisecond) < answered + 2_000,
+      do: assert(state.() == {:ok, [["active"]]})
+
+    assert eventually(fn -> state.() == {:ok, [["complete"]]} end)
+    assert System.system_time(:millisecond) >= answered + 3_000
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, rows kept for a conversation whose session is retired with no " <>
+         "follower are dropped when its Chat window closes, and the conversation is finished",
+       %{db: db, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+
+    assert {:ok, _} =
+             DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+               session.session_key
+             ])
+
+    closes = System.system_time(:millisecond) + 3_000
+
+    answer =
+      put_in(native_answer(9), ["data", "chat"], %{"closes_at_ms" => closes, "closed" => false})
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' '#{JSON.encode!(answer)}' '{"kind":"caught_up","rev":9}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    kept = fn -> DB.query(db, "SELECT handle,rev FROM harklight_account_feed_kept") end
+
+    state = fn ->
+      DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [@handle])
+    end
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+
+        # Until the window closes a follower could still be given the answer.
+        assert eventually(fn -> kept.() == {:ok, [[@handle, 9]]} end)
+
+        if System.system_time(:millisecond) < closes - 1_000,
+          do: assert(state.() != {:ok, [["complete"]]})
+
+        assert eventually(fn -> kept.() == {:ok, []} end)
+        assert eventually(fn -> state.() == {:ok, [["complete"]]} end)
+        assert System.system_time(:millisecond) >= closes
+      end)
+
+    assert delivered_kinds(db, session) == []
+
+    assert log =~
+             "Harklight shared feed kept rows dropped (conversation finished with no session " <>
+               "to give them to) handle=#{@handle} rev=9."
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a first start reads what waits for the senders it declares and " <>
+         "follows from there; waiting rows that share the read's position are all kept",
+       %{db: db, main: main, session: session} do
+    {other, settle} = second_send!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    # A declared read serves every waiting row at its one position. Two Chat
+    # rows of the conversation whose send has not settled are among them.
+    waiting =
+      Enum.map_join(
+        [
+          feed_chat(40, "request-two", "early-one"),
+          feed_chat(40, "request", "waiting-chat"),
+          feed_chat(40, "request-two", "early-two")
+        ],
+        " ",
+        &"'#{JSON.encode!(&1)}'"
+      )
+
+    second_item =
+      JSON.encode!(%{"message" => %{"item_id" => "request-two", "session" => @second_handle}})
+
+    live = JSON.encode!(feed_chat(41, "request", "new-chat"))
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'read --all-sessions --pending --prepare --owner sender')
+          printf '%s\n' '{"kind":"baseline_prepared","session":null,"rev":40,"token":"page","answers":"all"}'
+          exit 0 ;;
+        'read --all-sessions --pending --resume page --owner sender')
+          printf '%s\n' '{"kind":"baseline","rev":40}' #{waiting} '{"kind":"baseline_complete","rev":40}'
+          exit 0 ;;
+        'listen --follow --all-sessions --after 40 --on-expired exit --owner sender')
+          printf '%s\n' '#{live}' '{"kind":"caught_up","rev":41}' ;;
+        'message-get --item-id request-two')
+          printf '%s\n' '#{second_item}'; exit 0 ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+    start_supervised!({HarklightWakes, db: db})
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT rev,recoveryToken,owners FROM harklight_account_feeds") ==
+               {:ok, [[41, nil, ~s(["sender"])]]}
+           end)
+
+    chats = fn handle ->
+      {:ok, rows} =
+        DB.query(
+          db,
+          """
+          SELECT json_extract(rawLine,'$.data.entry_id') FROM harklight_wake_entries
+          WHERE handle=?1 ORDER BY feedCursor
+          """,
+          [handle]
+        )
+
+      Enum.map(rows, &hd/1)
+    end
+
+    assert chats.(@handle) == ["waiting-chat", "new-chat"]
+    assert length(delivered_kinds(db, session)) == 2
+
+    assert DB.query(
+             db,
+             "SELECT handle,rev,id FROM harklight_account_feed_kept ORDER BY rowid"
+           ) == {:ok, [[@second_handle, 40, "early-one"], [@second_handle, 40, "early-two"]]}
+
+    # The position the first conversation's own listener would continue from is
+    # the Server's for that conversation, not the account's: it stays.
+    assert {:ok, [[@handle, 8]]} =
+             DB.query(db, "SELECT handle,rev FROM harklight_feed_checkpoints")
+
+    settle.()
+    assert eventually(fn -> chats.(@second_handle) == ["early-one", "early-two"] end)
+    assert eventually(fn -> length(delivered_kinds(db, other)) == 2 end)
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT handle FROM harklight_account_feed_kept") == {:ok, []}
+           end)
+
+    assert File.read!(agent <> ".calls") == """
+           read --all-sessions --pending --prepare --owner sender
+           read --all-sessions --pending --resume page --owner sender
+           message-get --item-id request-two
+           message-get --item-id request-two
+           listen --follow --all-sessions --after 40 --on-expired exit --owner sender
+           """
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a conversation started under a sender not yet declared starts " <>
+         "the stream again with it: what waits is read once and the position is kept",
+       %{db: db, main: main, session: session} do
+    {other, settle} = second_send!(db, main, "another-sender")
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+
+    # Its answer is served to the stream before its sender is declared, and
+    # again by the read that declares it.
+    early = JSON.encode!(second_answer(9))
+    again = JSON.encode!(second_answer(30))
+    later = JSON.encode!(feed_chat(10, "request", "after-declaring"))
+    both = "--owner another-sender --owner sender"
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' '#{early}' '{"kind":"caught_up","rev":9}' ;;
+        'read --all-sessions --pending --prepare #{both}')
+          printf '%s\n' '{"kind":"baseline_prepared","session":null,"rev":30,"token":"page","answers":"all"}'
+          exit 0 ;;
+        'read --all-sessions --pending --resume page #{both}')
+          printf '%s\n' '{"kind":"baseline","rev":30}' '#{again}' '{"kind":"baseline_complete","rev":30}'
+          exit 0 ;;
+        'listen --follow --all-sessions --after 9 --on-expired exit #{both}')
+          printf '%s\n' '#{later}' '{"kind":"caught_up","rev":10}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+    position = fn -> DB.query(db, "SELECT rev,owners FROM harklight_account_feeds") end
+
+    log =
+      capture_log(fn ->
+        start_supervised!({HarklightWakes, db: db})
+        assert eventually(fn -> position.() == {:ok, [[9, ~s(["sender"])]]} end)
+        assert delivered_kinds(db, other) == []
+
+        settle.()
+
+        assert eventually(fn ->
+                 position.() == {:ok, [[10, ~s(["another-sender","sender"])]]}
+               end)
+      end)
+
+    # Starting again to declare a sender is not a stop: nobody is told.
+    refute log =~ "Harklight shared feed stopped"
+    assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_listener_outages")
+
+    # The answer reached its session once, and nothing after the stream's
+    # position was skipped.
+    assert delivered_kinds(db, other) == [[@second_handle, "terminal"]]
+    assert delivered_kinds(db, session) == [[@handle, "discussion"]]
+
+    assert File.read!(agent <> ".calls") == """
+           listen --follow --all-sessions --after 8 --on-expired exit --owner sender
+           read --all-sessions --pending --prepare #{both}
+           read --all-sessions --pending --resume page #{both}
+           listen --follow --all-sessions --after 9 --on-expired exit #{both}
+           """
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a conversation held at its own listener's crash limit is followed " <>
+         "again, and what arrived during the hold is delivered",
+       %{db: db, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+
+    # Its own listener stopped at the crash limit before the account moved to
+    # the stream. Nothing starts that listener again here.
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "UPDATE harklight_wake_handles SET state='unavailable',lastError=?2 WHERE handle=?1",
+               [@handle, Tightbeam.HarklightHoldReason.crash_limit_diagnostic()]
+             )
+
+    assert {:ok, _} =
+             DB.query(db, "INSERT INTO harklight_feed_stops(handle) VALUES(?1)", [@handle])
+
+    assert {:error, "listener_fenced"} =
+             HarklightWakes.capture_feed(db, @handle, 9, [], :live)
+
+    held = JSON.encode!(feed_chat(9, "request", "during-hold"))
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' '#{held}' '{"kind":"caught_up","rev":9}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    start_supervised!({HarklightWakes, db: db})
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT rev FROM harklight_account_feeds") == {:ok, [[9]]}
+           end)
+
+    assert delivered_kinds(db, session) == [[@handle, "discussion"]]
+    assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_feed_stops")
+
+    assert {:ok, [["active", nil]]} =
+             DB.query(db, "SELECT state,lastError FROM harklight_wake_handles WHERE handle=?1", [
+               @handle
+             ])
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, the conversations of a stream that stays stopped are told as a " <>
+         "listener of their own would tell them, and told again when it is back; a stream " <>
+         "that is back sooner tells nobody",
+       %{db: db, main: main, session: session} do
+    alias Tightbeam.HarklightListenerOutage, as: Outage
+
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          if [ -e "$0.down" ]; then exit 1; fi
+          printf '%s\n' '{"kind":"caught_up","rev":8}'
+          while [ ! -e "$0.down" ]; do sleep 0.02; done
+          exit 1 ;;
+        *) exit 2 ;;
+      esac
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+
+    manager =
+      start_supervised!(
+        {HarklightWakes, db: db, outage_notice_delay_ms: 1_000, feed_steady_delay_ms: 150}
+      )
+
+    out = fn ->
+      {:ok, rows} = Outage.pending(db)
+      rows |> Enum.map(&hd/1) |> Enum.sort()
+    end
+
+    states = fn ->
+      {:ok, rows} =
+        DB.query(db, "SELECT handle,state FROM harklight_wake_handles ORDER BY handle")
+
+      rows
+    end
+
+    told = fn pattern ->
+      {:ok, rows} =
+        DB.query(
+          db,
+          "SELECT sessionKey,prompt FROM wakes WHERE wakeId LIKE ?1 ORDER BY sessionKey",
+          [pattern]
+        )
+
+      rows
+    end
+
+    retry = fn -> Tightbeam.HarklightHub.retry(:sys.get_state(manager).hubs[""]) end
+
+    # The stream is up and has caught up.
+    assert eventually(fn ->
+             hub = :sys.get_state(manager).hubs[""]
+             is_pid(hub) and :sys.get_state(hub).caught_up
+           end)
+
+    # The stream stops and stays stopped. The conversation it followed is out,
+    # and so is one that starts while it is stopped.
+    File.touch!(agent <> ".down")
+    assert eventually(fn -> out.() == [@handle] end)
+    other = second_conversation!(db, main)
+    assert eventually(fn -> out.() == Enum.sort([@handle, @second_handle]) end)
+
+    assert [@handle, "unavailable"] in states.()
+    assert eventually(fn -> length(told.("w_harklight_notice_recovery_%")) == 2 end)
+
+    for {receiver, handle} <- [{session, @handle}, {other, @second_handle}] do
+      assert [[told_session, prompt]] = told.("w_harklight_notice_recovery_" <> handle)
+      assert told_session == receiver.session_key
+
+      assert prompt ==
+               "Harklight listening for session #{receiver.session_key} and handle #{handle} " <>
+                 "stopped (listener_stopped). Replies on this thread will not reach the " <>
+                 "current receiver while it is unavailable. Automatic recovery continues."
+    end
+
+    assert told.("w_harklight_listening_%") == []
+
+    # It is back, and has stayed up: both are told, and neither is out.
+    File.rm!(agent <> ".down")
+    retry.()
+    assert eventually(fn -> length(told.("w_harklight_listening_%")) == 2 end)
+
+    assert Enum.sort(told.("w_harklight_listening_%")) ==
+             Enum.sort(
+               for {receiver, handle} <- [{session, @handle}, {other, @second_handle}] do
+                 [
+                   receiver.session_key,
+                   "Tightbeam is receiving Harklight updates again for conversation #{handle}."
+                 ]
+               end
+             )
+
+    assert out.() == []
+    assert states.() == Enum.sort([[@handle, "active"], [@second_handle, "active"]])
+
+    await_manager_state(
+      manager,
+      &(&1.outage_arms == %{} and &1.recovery_owners == %{})
+    )
+
+    # A stream that is back before the notice is due tells nobody.
+    File.touch!(agent <> ".down")
+    assert eventually(fn -> out.() == Enum.sort([@handle, @second_handle]) end)
+    File.rm!(agent <> ".down")
+    retry.()
+    assert eventually(fn -> out.() == [] end)
+    assert states.() == Enum.sort([[@handle, "active"], [@second_handle, "active"]])
+    assert length(told.("w_harklight_notice_recovery_%")) == 2
+    assert length(told.("w_harklight_listening_%")) == 2
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a stream that keeps dying before it can say it stopped still " <>
+         "tells its conversation, and the next one that stays up tells it it is back",
+       %{db: db, session: session} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' '{"kind":"caught_up","rev":8}' ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    manager =
+      start_supervised!(
+        {HarklightWakes, db: db, outage_notice_delay_ms: 400, feed_steady_delay_ms: 150}
+      )
+
+    stream = fn -> :sys.get_state(manager).hubs[""] end
+
+    told = fn pattern ->
+      {:ok, rows} =
+        DB.query(db, "SELECT sessionKey,prompt FROM wakes WHERE wakeId LIKE ?1", [pattern])
+
+      rows
+    end
+
+    # The stream is up and has caught up.
+    assert eventually(fn -> is_pid(stream.()) and :sys.get_state(stream.()).caught_up end)
+
+    first = stream.()
+    Process.exit(first, :kill)
+
+    assert eventually(fn ->
+             match?({:ok, [[@handle | _]]}, Tightbeam.HarklightListenerOutage.pending(db))
+           end)
+
+    # The stream started in its place dies before it has stayed up.
+    assert eventually(fn -> stream.() not in [nil, first] end)
+    Process.exit(stream.(), :kill)
+
+    assert eventually(fn -> told.("w_harklight_notice_recovery_%") != [] end)
+
+    assert told.("w_harklight_notice_recovery_%") == [
+             [
+               session.session_key,
+               "Harklight listening for session #{session.session_key} and handle #{@handle} " <>
+                 "stopped (listener_failed). Replies on this thread will not reach the " <>
+                 "current receiver while it is unavailable. Automatic recovery continues."
+             ]
+           ]
+
+    assert eventually(fn -> told.("w_harklight_listening_%") != [] end)
+
+    assert told.("w_harklight_listening_%") == [
+             [
+               session.session_key,
+               "Tightbeam is receiving Harklight updates again for conversation #{@handle}."
+             ]
+           ]
+
+    assert {:ok, []} = Tightbeam.HarklightListenerOutage.pending(db)
+
+    assert {:ok, [["active", nil]]} =
+             DB.query(db, "SELECT state,lastError FROM harklight_wake_handles WHERE handle=?1", [
+               @handle
+             ])
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, an Agent that refuses the stream's listen is reported to Main " <>
+         "once for the stream, and each conversation's notice carries what the Agent said",
+       %{db: db, main: main, session: session} do
+    other = second_conversation!(db, main)
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+    :ok = HarklightWakes.capture_feed(db, @second_handle, 8, [], :live)
+    compatibility_statement!(["0.2.17"])
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      printf '%s\n' "error: unexpected argument '--all-sessions' found" >&2
+      exit 2
+      """,
+      "0.2.17"
+    )
+
+    agent = System.find_executable("harklight-agent")
+    calls = fn -> String.split(File.read!(agent <> ".calls"), "\n", trim: true) end
+    main_key = main.session_key
+    start_supervised!({HarklightWakes, db: db, outage_notice_delay_ms: 0})
+
+    notices = fn ->
+      {:ok, rows} =
+        DB.query(
+          db,
+          "SELECT sessionKey,prompt FROM wakes WHERE wakeId LIKE 'w_harklight_notice_recovery_%'"
+        )
+
+      rows
+    end
+
+    assert eventually(fn -> length(notices.()) == 2 end)
+    assert eventually(fn -> main_wakes(db, "w_harklight_incompatible_%") != [] end)
+
+    # Further failed starts of the stream in the same stop add no report.
+    attempts = length(calls.())
+    assert eventually(fn -> length(calls.()) > attempts end)
+    assert [[^main_key, "blocker", prompt]] = main_wakes(db, "w_harklight_incompatible_%")
+    assert prompt =~ "Harklight incompatibility report"
+    assert prompt =~ "did not recognize a command or flag"
+    assert prompt =~ "Agent: harklight-agent 0.2.17 at #{agent}."
+    assert prompt =~ "Failing operation: listen."
+    assert prompt =~ "Tested Agent versions: 0.2.17."
+
+    assert Enum.sort(Enum.map(notices.(), &hd/1)) ==
+             Enum.sort([session.session_key, other.session_key])
+
+    for [_, notice] <- notices.() do
+      assert notice =~ "stopped (listener_stopped). LISTEN failure: reason_code=feed_refused | "
+      assert notice =~ "unexpected argument '--all-sessions' found"
+      assert notice =~ "Automatic recovery continues."
+    end
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, a refused reconnect of the stream's Agent is reported to Main " <>
+         "once until the Agent is through",
+       %{db: db, main: main} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+    compatibility_statement!(["0.2.19"])
+    line = "listen: this identity is not accepted (revoked or never enrolled); reconnecting"
+
+    fake_harklight_agent!(
+      """
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender') ;;
+        *) exit 2 ;;
+      esac
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      for attempt in 1 2 3 4; do
+        printf '%s\n' '#{line}' >&2
+        sleep 0.05
+      done
+      touch "$0.first"
+      while [ ! -e "$0.resume" ]; do sleep 0.02; done
+      printf '%s\n' 'listen: live updates resumed' >&2
+      printf '%s\n' '#{line}' >&2
+      touch "$0.second"
+      exec sleep 30
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+    main_key = main.session_key
+    reports = fn -> main_wakes(db, "w_harklight_incompatible_%") end
+    start_supervised!({HarklightWakes, db: db})
+
+    assert eventually(fn -> File.exists?(agent <> ".first") and reports.() != [] end)
+    refute eventually(fn -> length(reports.()) > 1 end, 30)
+    assert [[^main_key, "blocker", prompt]] = reports.()
+    assert prompt =~ "keeps failing while the Agent reconnects"
+    assert prompt =~ "did not accept this Agent's identity certificate"
+    assert prompt =~ @handle
+    assert prompt =~ "Agent: harklight-agent 0.2.19 at #{agent}."
+
+    # The stream was never stopped: no outage, no receiver notice.
+    assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_listener_outages")
+    assert main_wakes(db, "w_harklight_notice_%") == []
+
+    # After the Agent got through, the same refusal is a new episode.
+    File.touch!(agent <> ".resume")
+    assert eventually(fn -> File.exists?(agent <> ".second") and length(reports.()) == 2 end)
+  end
+
+  @tag shared_feed: true
+  test "with the shared feed, an untested Agent version wakes Main once, and the Agent is " <>
+         "asked its version once",
+       %{db: db, main: main} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    stream_position!(db, 8)
+    compatibility_statement!(["0.2.16", "0.2.17"])
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      exec sleep 30
+      """,
+      "0.2.19",
+      log_version: true
+    )
+
+    agent = System.find_executable("harklight-agent")
+    main_key = main.session_key
+    untested = fn -> main_wakes(db, "w_harklight_agent_untested_%") end
+
+    listens = fn ->
+      File.read!(agent <> ".calls") |> String.split("listen --follow") |> length()
+    end
+
+    start_supervised!({HarklightWakes, db: db})
+
+    assert eventually(fn -> length(untested.()) == 1 end)
+    assert [[^main_key, "fyi", prompt]] = untested.()
+    assert prompt =~ "harklight-agent 0.2.19 at #{agent}"
+    assert prompt =~ "not yet verified"
+
+    :ok = stop_supervised(HarklightWakes)
+    start_supervised!({HarklightWakes, db: db})
+    assert eventually(fn -> listens.() == 3 end)
+
+    assert File.read!(agent <> ".calls") ==
+             "--version\n" <>
+               String.duplicate(
+                 "listen --follow --all-sessions --after 8 --on-expired exit --owner sender\n",
+                 2
+               )
+
+    assert length(untested.()) == 1
+  end
+
+  defp os_process_alive?(os_pid) do
+    {_, status} = System.cmd("/bin/kill", ["-0", os_pid], stderr_to_stdout: true)
+    status == 0
+  end
+
+  test "an overloaded owner backs off listener failure writes instead of retrying every 250 ms",
+       %{db: db, call: call} do
+    assert %{state: "registered"} = HarklightWakes.register(db, call)
+    proxy = start_supervised!({OverloadedWritesDB, {db, self()}})
+    test_pid = self()
+
+    listener = fn manager, handle, _vendor_id ->
+      :ok = GenServer.call(manager, {:feed_ready, handle})
+      :ok = GenServer.call(proxy, {:refusing, true})
+      :ok = GenServer.call(manager, {:finished, handle, "listener_stopped"})
+      send(test_pid, :listener_failed)
+    end
+
+    # The suite gathers recoveries with no delay. Here a refused announcement
+    # would then retry at once and fill the window with refusals that are not
+    # listener failure writes.
+    log =
+      capture_log(fn ->
+        start_supervised!(
+          {HarklightWakes,
+           db: proxy,
+           listener: listener,
+           retry_jitter: false,
+           retry_delays: [60_000],
+           overload_backoff_max_ms: 1_000,
+           recovery_gather_ms: 60_000}
+        )
+
+        assert_receive :listener_failed, 1_000
+        Process.sleep(2_000)
+        :ok = GenServer.call(proxy, {:refusing, false})
+
+        # The pending failure is still written once the owner answers again.
+        assert eventually(fn ->
+                 DB.query(
+                   db,
+                   "SELECT state,lastError FROM harklight_wake_handles WHERE handle=?1",
+                   [
+                     @handle
+                   ]
+                 ) == {:ok, [["unavailable", "listener_stopped"]]}
+               end)
+      end)
+
+    refusals = collect_write_refusals([])
+
+    # 500 ms, then 1 s, then the 1 s ceiling: four refusals in two seconds, not
+    # one every 250 ms.
+    assert length(refusals) in 3..5
+    gaps = refusals |> Enum.chunk_every(2, 1, :discard) |> Enum.map(fn [a, b] -> b - a end)
+    assert Enum.all?(gaps, &(&1 >= 400))
+
+    # Each backoff step is reported once; the refusals inside it are not.
+    refute log =~ "listener failure projection failed"
+
+    deferrals =
+      length(Regex.scan(~r/listener failure projection deferred: database overloaded/, log))
+
+    assert deferrals == length(refusals)
+  end
+
+  defp collect_write_refusals(acc) do
+    receive do
+      {:write_refused, at} -> collect_write_refusals([at | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
   end
 
   test "a stopped listener leaves the handle durable and notifies its owner", %{
@@ -5101,57 +7317,6 @@ defmodule Tightbeam.HarklightWakesTest do
     assert count.("w_harklight_notice_recovery_%") == 2
   end
 
-  test "default outages are told individually and their recoveries are immediate", %{
-    db: db,
-    session: session
-  } do
-    alias Tightbeam.HarklightListenerOutage, as: Outage
-
-    other = "00000000-0000-4000-8000-000000000001"
-    seed_completion_handle(db, session.session_key, other, "other")
-
-    for handle <- [@handle, other] do
-      assert {:ok, [^handle, _, _, _]} =
-               DB.transaction(db, fn txn ->
-                 Outage.start_in_txn(txn, handle, {"down", nil, nil}, 1_000)
-               end)
-    end
-
-    for handle <- [@handle, other] do
-      assert {:ok, [[episode, nil]]} =
-               DB.query(
-                 db,
-                 "SELECT episode,noticeWakeId FROM harklight_listener_outages WHERE handle=?1",
-                 [
-                   handle
-                 ]
-               )
-
-      assert {:ok, :notified} = Outage.notify(db, handle, episode, 2_000, 1_000)
-      assert {:ok, :ok} = Outage.finish(db, handle, true, 3_000)
-
-      prompt = "Tightbeam is receiving Harklight updates again for conversation #{handle}."
-
-      assert {:ok, [[^prompt]]} =
-               DB.query(db, "SELECT prompt FROM wakes WHERE wakeId=?1", [
-                 "w_harklight_listening_" <> episode
-               ])
-    end
-
-    assert {:ok, [[2]]} =
-             DB.query(
-               db,
-               "SELECT count(*) FROM wakes WHERE wakeId LIKE 'w_harklight_notice_recovery_%'"
-             )
-
-    assert {:ok, []} =
-             DB.query(
-               db,
-               "SELECT name FROM sqlite_master WHERE name='harklight_outage_recoveries'"
-             )
-  end
-
-  @tag :grouped_outage_notices
   test "outages that fall due together are told together, and later ones on their own", %{
     db: db,
     session: session
@@ -5223,7 +7388,6 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_outage_recoveries")
   end
 
-  @tag :grouped_outage_notices
   test "a gathered recovery is told after a restart", %{db: db} do
     :ok =
       DB.execute(
@@ -5241,6 +7405,112 @@ defmodule Tightbeam.HarklightWakesTest do
              )
            end)
 
+    assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_outage_recoveries")
+  end
+
+  test "grouped outage and recovery notices are enabled by default end to end", %{
+    db: db,
+    session: session
+  } do
+    parent = self()
+    other = "00000000-0000-4000-8000-000000000002"
+    seed_completion_handle(db, session.session_key, other, "other-e2e")
+    failure = {:harklight_failure, {"listener_stopped", "transport_error"}, "listen", nil}
+
+    item = %{@handle => "request", other => "other-e2e"}
+
+    for handle <- [@handle, other] do
+      :ok =
+        HarklightWakes.capture_feed(db, handle, 8, [feed_chat(8, item[handle], "seed")], :live)
+    end
+
+    listener = fn manager, handle, _vendor ->
+      :ok = GenServer.call(manager, {:feed_ready, handle})
+      send(parent, {:grouped_worker, handle, self()})
+
+      receive do
+        :fail ->
+          :ok = GenServer.call(manager, {:finished, handle, failure})
+
+        :recover ->
+          fresh = feed_chat(9, item[handle], "fresh-" <> handle)
+          :ok = GenServer.call(manager, {:feed_capture, handle, 9, [fresh], :live})
+          send(parent, {:grouped_recovered, handle})
+          receive do: (:hold -> :ok)
+      end
+    end
+
+    start_supervised!(
+      {HarklightWakes,
+       db: db,
+       listener: listener,
+       retry_delays: [1],
+       feed_start_spacing_ms: 1,
+       outage_notice_delay_ms: 500,
+       recovery_gather_ms: 300}
+    )
+
+    assert_receive {:grouped_worker, @handle, w1}, 2_000
+    assert_receive {:grouped_worker, ^other, w2}, 2_000
+
+    send(w1, :fail)
+    send(w2, :fail)
+
+    assert_receive {:grouped_worker, @handle, r1}, 2_000
+    assert_receive {:grouped_worker, ^other, r2}, 2_000
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[_]]},
+               DB.query(
+                 db,
+                 "SELECT prompt FROM wakes WHERE wakeId LIKE 'w_harklight_notice_recovery_%'"
+               )
+             ) and
+               match?(
+                 {:ok, [[2]]},
+                 DB.query(
+                   db,
+                   "SELECT count(*) FROM harklight_listener_outages WHERE noticeWakeId IS NOT NULL"
+                 )
+               )
+           end)
+
+    assert {:ok, [[outage_prompt]]} =
+             DB.query(
+               db,
+               "SELECT prompt FROM wakes WHERE wakeId LIKE 'w_harklight_notice_recovery_%'"
+             )
+
+    assert outage_prompt =~ "stopped for 2 of your conversations"
+    assert outage_prompt =~ @handle
+    assert outage_prompt =~ other
+
+    send(r1, :recover)
+    send(r2, :recover)
+    assert_receive {:grouped_recovered, @handle}, 2_000
+    assert_receive {:grouped_recovered, ^other}, 2_000
+
+    assert eventually(fn ->
+             match?(
+               {:ok, [[_]]},
+               DB.query(
+                 db,
+                 "SELECT prompt FROM wakes WHERE wakeId LIKE 'w_harklight_listening_%'"
+               )
+             )
+           end)
+
+    assert {:ok, [[recovery_prompt]]} =
+             DB.query(
+               db,
+               "SELECT prompt FROM wakes WHERE wakeId LIKE 'w_harklight_listening_%'"
+             )
+
+    assert recovery_prompt =~ "again for 2 of your conversations"
+    assert recovery_prompt =~ @handle
+    assert recovery_prompt =~ other
+    assert {:ok, []} = Tightbeam.HarklightListenerOutage.pending(db)
     assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_outage_recoveries")
   end
 
@@ -5302,6 +7572,298 @@ defmodule Tightbeam.HarklightWakesTest do
     System.cmd("pkill", ["-KILL", "-f", "^#{sleep} #{seconds}$"])
     assert {:ok, next, _} = Tightbeam.HarklightChild.open(key, sleep, [seconds], opts)
     Tightbeam.HarklightChild.request_stop(next)
+  end
+
+  # Publishes a release's compatibility.json on a local server standing in for
+  # the release download, and makes the gateway that release. With nil
+  # versions the release has no statement.
+  defp compatibility_statement!(versions) do
+    tag = "v0.1.99+#{System.unique_integer([:positive])}"
+    body = versions && JSON.encode!(%{"harklightAgent" => %{"supportedVersions" => versions}})
+    plug = {CompatibilityStatementPlug, {"/#{tag}/compatibility.json", body, self()}}
+
+    server =
+      start_supervised!({Bandit, plug: plug, port: 0, ip: {127, 0, 0, 1}, startup_log: false})
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+
+    for {key, value} <- [
+          harklight_release_tag: tag,
+          harklight_compatibility_releases: "http://127.0.0.1:#{port}"
+        ] do
+      previous = Application.fetch_env(:tightbeam, key)
+      Application.put_env(:tightbeam, key, value)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, key, value)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+    end
+
+    tag
+  end
+
+  defp main_wakes(db, pattern) do
+    {:ok, rows} =
+      DB.query(db, "SELECT sessionKey,class,prompt FROM wakes WHERE wakeId LIKE ?1", [pattern])
+
+    rows
+  end
+
+  test "an untested Agent version wakes Main once per version", %{db: db, main: main} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    compatibility_statement!(["0.2.16", "0.2.17"])
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      exec sleep 30
+      """,
+      "0.2.9",
+      log_version: true
+    )
+
+    agent = System.find_executable("harklight-agent")
+    main_key = main.session_key
+    untested = fn -> main_wakes(db, "w_harklight_agent_untested_%") end
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+
+    assert eventually(fn -> length(untested.()) == 1 end)
+    assert [[^main_key, "fyi", prompt]] = untested.()
+    assert prompt =~ "harklight-agent 0.2.9 at #{agent}"
+    assert prompt =~ "not yet verified"
+    assert prompt =~ "Tested Agent versions: 0.2.16, 0.2.17."
+    assert prompt =~ "not a known failure"
+
+    # Listening was not held back by it.
+    assert eventually(fn ->
+             DB.query(db, "SELECT state FROM harklight_wake_handles") == {:ok, [["active"]]}
+           end)
+
+    # A gateway restart asks the same Agent again and tells nobody twice.
+    :ok = stop_supervised(HarklightWakes)
+    :persistent_term.erase({HarklightWakes, :pending_agent, agent})
+
+    probes = fn ->
+      Enum.count(String.split(File.read!(agent <> ".calls"), "\n"), &(&1 == "--version"))
+    end
+
+    asked = probes.()
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+    assert eventually(fn -> probes.() > asked end)
+    refute eventually(fn -> length(untested.()) != 1 end, 30)
+
+    # The statement was fetched once and then read from the base dir.
+    assert_received :statement_fetched
+    refute_received :statement_fetched
+
+    # Replacing the Agent with another untested version tells Main again.
+    :ok = stop_supervised(HarklightWakes)
+    replaced = String.replace(File.read!(agent), "agent 0.2.9'", "agent 0.2.10'")
+    File.write!(agent, replaced)
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+    assert eventually(fn -> length(untested.()) == 2 end)
+    assert Enum.any?(untested.(), fn [_, _, prompt] -> prompt =~ "harklight-agent 0.2.10 at" end)
+  end
+
+  test "a tested Agent version wakes nobody", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+    compatibility_statement!(["0.2.9"])
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      exec sleep 30
+      """,
+      "0.2.9",
+      log_version: true
+    )
+
+    agent = System.find_executable("harklight-agent")
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+
+    assert eventually(fn ->
+             File.exists?(agent <> ".calls") and File.read!(agent <> ".calls") =~ "--version"
+           end)
+
+    refute eventually(fn -> main_wakes(db, "w_harklight_agent_untested_%") != [] end, 30)
+  end
+
+  test "without a published compatibility statement every Agent version is untested", %{
+    db: db,
+    main: main
+  } do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      exec sleep 30
+      """,
+      "0.2.17"
+    )
+
+    tag = compatibility_statement!(nil)
+    main_key = main.session_key
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+    assert eventually(fn -> main_wakes(db, "w_harklight_agent_untested_%") != [] end)
+
+    assert [[^main_key, "fyi", prompt]] = main_wakes(db, "w_harklight_agent_untested_%")
+    assert prompt =~ "harklight-agent 0.2.17 at"
+    assert prompt =~ "not yet verified"
+    assert prompt =~ "(no compatibility statement found for Tightbeam #{tag})."
+    assert prompt =~ "Tested Agent versions: none."
+  end
+
+  for {name, status, output, kind} <- [
+        {:unsupported_version, 5,
+         ~s|server returned HTTP 400: Some("unsupported") (request ID None)|,
+         "unsupported_version"},
+        {:invalid_request, 2,
+         ~s|server returned HTTP 400: Some("invalid_request") (request ID None)|,
+         "invalid_request"},
+        {:unknown_flag, 2, "error: unexpected argument '--after' found",
+         "did not recognize a command or flag"}
+      ] do
+    @incompatible_status status
+    @incompatible_output output
+    @incompatible_kind kind
+
+    test "incompatibility #{name} wakes Main once per episode", %{
+      db: db,
+      main: main,
+      session: session
+    } do
+      :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+      compatibility_statement!(["0.2.17"])
+
+      fake_harklight_agent!("""
+      printf '%s\n' "$*" >> "$0.calls"
+      printf '%s\n' '#{@incompatible_output}'
+      exit #{@incompatible_status}
+      """)
+
+      agent = System.find_executable("harklight-agent")
+      calls = fn -> String.split(File.read!(agent <> ".calls"), "\n", trim: true) end
+      main_key = main.session_key
+      origin = session.session_key
+
+      opts = [db: db, retry_delays: [20], feed_start_spacing_ms: 1, outage_notice_delay_ms: 0]
+      start_supervised!({HarklightWakes, opts})
+
+      await_notice!(db)
+      assert eventually(fn -> main_wakes(db, "w_harklight_incompatible_%") != [] end)
+
+      # Several more failed attempts in the same episode add no report.
+      attempts = length(calls.())
+      assert eventually(fn -> length(calls.()) >= attempts + 3 end)
+      assert [[^main_key, "blocker", prompt]] = main_wakes(db, "w_harklight_incompatible_%")
+      assert prompt =~ "Harklight incompatibility report"
+      assert prompt =~ @handle
+      assert prompt =~ @incompatible_kind
+      assert prompt =~ "Agent: harklight-agent 0.2.3 at #{agent}."
+      assert prompt =~ "Failing operation: listen."
+      assert prompt =~ "Tested Agent versions: 0.2.17."
+
+      # The conversation's receiver keeps its own notice, unchanged.
+      assert {:ok, [[^origin, receiver_prompt]]} =
+               DB.query(
+                 db,
+                 "SELECT sessionKey,prompt FROM wakes WHERE wakeId LIKE 'w_harklight_notice_%'"
+               )
+
+      assert receiver_prompt =~ "Automatic recovery continues."
+    end
+  end
+
+  # A following Agent never exits on these: it prints what failed with
+  # "; reconnecting", repeats an identity refusal on every attempt, and prints
+  # "live updates resumed" once it is through. This is that output.
+  for {name, line, kind} <- [
+        {:identity_refusal,
+         "listen: this identity is not accepted (revoked or never enrolled); reconnecting",
+         "did not accept this Agent's identity certificate"},
+        {:certificate_refusal,
+         "listen: server request via configured address localhost failed: " <>
+           "error sending request: client error (Connect): " <>
+           "invalid peer certificate: UnknownIssuer; reconnecting", "TLS certificate"}
+      ] do
+    @reconnect_line line
+    @reconnect_kind kind
+
+    test "a reconnecting #{name} wakes Main once per episode", %{db: db, main: main} do
+      :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+      compatibility_statement!(["0.2.17"])
+
+      fake_harklight_agent!("""
+      printf '%s\n' '{"kind":"caught_up","rev":8}'
+      for attempt in 1 2 3 4; do
+        printf '%s\n' '#{@reconnect_line}' >&2
+        sleep 0.05
+      done
+      touch "$0.first"
+      while [ ! -e "$0.resume" ]; do sleep 0.02; done
+      printf '%s\n' 'listen: live updates resumed' >&2
+      printf '%s\n' '#{@reconnect_line}' >&2
+      touch "$0.second"
+      exec sleep 30
+      """)
+
+      agent = System.find_executable("harklight-agent")
+      main_key = main.session_key
+      reports = fn -> main_wakes(db, "w_harklight_incompatible_%") end
+      start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+
+      assert eventually(fn -> File.exists?(agent <> ".first") and reports.() != [] end)
+      refute eventually(fn -> length(reports.()) > 1 end, 30)
+      assert [[^main_key, "blocker", prompt]] = reports.()
+      assert prompt =~ "keeps failing while the Agent reconnects"
+      assert prompt =~ @reconnect_kind
+      assert prompt =~ "Agent: harklight-agent 0.2.3 at #{agent}."
+      assert prompt =~ "Failing operation: listen."
+      assert prompt =~ "Tested Agent versions: 0.2.17."
+
+      # The listener was never stopped: no outage, no receiver notice.
+      assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_listener_outages")
+      assert main_wakes(db, "w_harklight_notice_%") == []
+
+      # After the Agent got through, the same refusal is a new episode.
+      File.touch!(agent <> ".resume")
+      assert eventually(fn -> File.exists?(agent <> ".second") and length(reports.()) == 2 end)
+    end
+  end
+
+  test "a connection that drops during TLS setup does not wake Main", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    fake_harklight_agent!("""
+    printf '%s\n' '{"kind":"caught_up","rev":8}'
+    printf '%s\n' 'listen: server request via configured address localhost failed: error sending request: client error (Connect): received fatal alert: HandshakeFailure: tls handshake eof; reconnecting' >&2
+    touch "$0.printed"
+    exec sleep 30
+    """)
+
+    agent = System.find_executable("harklight-agent")
+    start_supervised!({HarklightWakes, db: db, feed_start_spacing_ms: 1})
+    assert eventually(fn -> File.exists?(agent <> ".printed") end)
+    refute eventually(fn -> main_wakes(db, "w_harklight_incompatible_%") != [] end, 30)
+  end
+
+  test "an ordinary outage does not wake Main", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 8, [], :live)
+
+    fake_harklight_agent!("""
+    printf '%s\n' 'server request via configured address localhost failed: connection lost'
+    exit 1
+    """)
+
+    opts = [db: db, retry_delays: [20], feed_start_spacing_ms: 1, outage_notice_delay_ms: 0]
+    start_supervised!({HarklightWakes, opts})
+
+    await_notice!(db)
+    refute eventually(fn -> main_wakes(db, "w_harklight_incompatible_%") != [] end, 30)
   end
 
   test "a feed that keeps catching up and ending is still reported", %{db: db} do
@@ -5882,9 +8444,11 @@ defmodule Tightbeam.HarklightWakesTest do
         retry_now.(1, fn -> :ok end)
         assert eventually(fn -> length(pending_calls(agent)) == 2 end)
         assert Enum.uniq(pending_calls(agent)) == [pending_call(:prepare)]
-        assert eventually(fn -> match?({:ok, [_]}, DB.query(db, "SELECT prompt FROM wakes")) end)
+        # The receiver's notice. Main also gets its own incompatibility report.
+        notice = "SELECT prompt FROM wakes WHERE wakeId LIKE 'w_harklight_notice_recovery_%'"
+        assert eventually(fn -> match?({:ok, [_]}, DB.query(db, notice)) end)
 
-        assert {:ok, [[prompt]]} = DB.query(db, "SELECT prompt FROM wakes")
+        assert {:ok, [[prompt]]} = DB.query(db, notice)
         assert prompt =~ "serves every answer"
         assert {:ok, [[nil, nil, 0, 0]]} = pending_row(db)
         retry_now.(2, fn -> File.rm!(agent <> ".#{unquote(missing)}") end)
@@ -8117,6 +10681,159 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, [[5]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
   end
 
+  @tag :focus_optin
+  test "with opt-in focus a live focus frame is ignored without a database write", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
+    now = System.system_time(:millisecond)
+
+    assert {:ok, [@handle, episode, ^now, nil]} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.HarklightListenerOutage.start_in_txn(
+                 txn,
+                 @handle,
+                 {"listener_terminated", nil, nil},
+                 now
+               )
+             end)
+
+    assert {:ok, :notified} =
+             Tightbeam.HarklightListenerOutage.notify(db, @handle, episode, now, 0)
+
+    gate = Path.join(System.tmp_dir!(), "ignored-focus-#{System.unique_integer([:positive])}")
+    sent = gate <> ".sent"
+    on_exit(fn -> File.rm(gate) && File.rm(sent) end)
+
+    fake_harklight_agent!("""
+    printf '%s\n' '{"kind":"caught_up","rev":5}'
+    while [ ! -f '#{gate}' ]; do sleep 0.05; done
+    printf '%s\n' '{"kind":"focus","data":{"focus":{}}}' '{"kind":"focus","data":{"focus":{}}}'
+    : > '#{sent}'
+    while :; do sleep 1; done
+    """)
+
+    proxy = start_supervised!({WatchedTransactionsDB, {db, self()}})
+    manager = start_supervised!({HarklightWakes, db: proxy})
+
+    assert eventually(fn ->
+             state = :sys.get_state(manager)
+             map_size(state.workers) == 1 and MapSet.size(state.starts_in_flight) == 0
+           end)
+
+    # The worker's last write after catching up records the feed active.
+    assert eventually(fn ->
+             DB.query(db, "SELECT state FROM harklight_wake_handles WHERE handle=?1", [@handle]) ==
+               {:ok, [["active"]]}
+           end)
+
+    [worker] = Map.values(:sys.get_state(manager).workers)
+    :ok = GenServer.call(proxy, {:watch, worker})
+    File.write!(gate, "")
+    assert eventually(fn -> File.exists?(sent) end)
+
+    # A focus frame on the old path finishes the outage within its spread
+    # window; here it neither writes nor finishes it.
+    refute_receive {:watched_transaction, ^worker}, 3_000
+    assert Process.alive?(worker)
+    assert :sys.get_state(manager).workers |> Map.values() == [worker]
+    assert {:ok, [[@handle, ^episode, ^now, _]]} = Tightbeam.HarklightListenerOutage.pending(db)
+
+    assert {:ok, [[0]]} =
+             DB.query(db, "SELECT count(*) FROM wakes WHERE wakeId=?1", [
+               "w_harklight_listening_" <> episode
+             ])
+  end
+
+  @tag :focus_optin
+  test "with opt-in focus the steady timer still finishes a recovered outage", %{db: db} do
+    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
+    now = System.system_time(:millisecond)
+
+    assert {:ok, [@handle, episode, ^now, nil]} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.HarklightListenerOutage.start_in_txn(
+                 txn,
+                 @handle,
+                 {"listener_terminated", nil, nil},
+                 now
+               )
+             end)
+
+    assert {:ok, :notified} =
+             Tightbeam.HarklightListenerOutage.notify(db, @handle, episode, now, 0)
+
+    fake_harklight_agent!("""
+    printf '%s\n' '{"kind":"caught_up","rev":5}' '{"kind":"focus","data":{"focus":{}}}'
+    while :; do sleep 1; done
+    """)
+
+    start_supervised!({HarklightWakes, db: db, feed_steady_delay_ms: 200})
+
+    assert eventually(fn -> Tightbeam.HarklightListenerOutage.pending(db) == {:ok, []} end)
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT count(*) FROM wakes WHERE wakeId=?1", [
+               "w_harklight_listening_" <> episode
+             ]) == {:ok, [[1]]}
+           end)
+  end
+
+  test "an overloaded focus outage completion keeps the live feed and completes later", %{
+    db: db
+  } do
+    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
+    now = System.system_time(:millisecond)
+
+    assert {:ok, [@handle, _episode, ^now, nil]} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.HarklightListenerOutage.start_in_txn(
+                 txn,
+                 @handle,
+                 {"listener_terminated", nil, nil},
+                 now
+               )
+             end)
+
+    gate = Path.join(System.tmp_dir!(), "focus-overload-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm(gate) end)
+
+    fake_harklight_agent!("""
+    printf '%s\n' '{"kind":"caught_up","rev":5}'
+    while [ ! -f '#{gate}' ]; do sleep 0.05; done
+    printf '%s\n' '{"kind":"focus","data":{"focus":{}}}'
+    while :; do sleep 1; done
+    """)
+
+    proxy = start_supervised!({OverloadedWritesDB, {db, self()}})
+    manager = start_supervised!({HarklightWakes, db: proxy})
+
+    assert eventually(fn ->
+             state = :sys.get_state(manager)
+             map_size(state.workers) == 1 and MapSet.size(state.starts_in_flight) == 0
+           end)
+
+    [worker] = Map.values(:sys.get_state(manager).workers)
+
+    log =
+      capture_log(fn ->
+        :ok = GenServer.call(proxy, {:refusing, true})
+        File.write!(gate, "")
+        assert_receive {:write_refused, _}, 5_000
+        assert_receive {:write_refused, _}, 5_000
+
+        # The refusals neither end the feed nor stop its retries.
+        assert Process.alive?(worker)
+        assert {:ok, [[@handle, _, ^now, _]]} = Tightbeam.HarklightListenerOutage.pending(db)
+
+        :ok = GenServer.call(proxy, {:refusing, false})
+        assert eventually(fn -> Tightbeam.HarklightListenerOutage.pending(db) == {:ok, []} end)
+      end)
+
+    assert Process.alive?(worker)
+    assert :sys.get_state(manager).workers |> Map.values() == [worker]
+    refute log =~ "capture_unavailable"
+    refute log =~ "feed outage completion failed"
+  end
+
   test "empty catch-up keeps counting consecutive failures", %{db: db} do
     test_pid = self()
 
@@ -9636,6 +12353,213 @@ defmodule Tightbeam.HarklightWakesTest do
              HarklightSend.settle(db, %{call | params: %{op_id: op}})
 
     assert reason =~ "already settled as refused"
+  end
+
+  test "a forbidden send names the refused sender ID and the sender IDs this connection used", %{
+    db: db,
+    call: call
+  } do
+    params = fn sender ->
+      %{
+        call
+        | params: %{
+            harklight_session: @handle,
+            message_type: "request",
+            reply: true,
+            sender_id: sender,
+            title: "Briefing"
+          }
+      }
+    end
+
+    assert %{outcome: "committed"} =
+             HarklightSend.send_request(db, params.("app:tightbeam/accepted"),
+               runner: lifecycle_runner(db)
+             )
+
+    accepted = lifecycle_runner(db)
+
+    forbidden = fn
+      ["send", "--execute", "--op-id", op] ->
+        {JSON.encode!(%{
+           kind: "refused",
+           operation: "send",
+           op_id: op,
+           status: 403,
+           error: "forbidden",
+           request_id: "forbidden-request"
+         }), 2}
+
+      args ->
+        accepted.(args)
+    end
+
+    assert %{outcome: "refused", code: "forbidden", sender_id: "app:agent/codex", reason: reason} =
+             HarklightSend.send_request(db, params.("app:agent/codex"), runner: forbidden)
+
+    assert reason =~ "Harklight refused this send as forbidden for sender ID app:agent/codex."
+
+    assert reason =~
+             ~r/Sender IDs this connection has sent as successfully: [^.]*app:tightbeam\/accepted/
+
+    assert reason =~ "Harklight refused the operation (HTTP 403, error forbidden)."
+    assert reason =~ "Harklight request ID: forbidden-request."
+  end
+
+  test "a sender refusal names Harklight's message, reason, sender and granted senders", %{
+    db: db,
+    call: call
+  } do
+    assert %{outcome: "committed"} =
+             HarklightSend.send_request(
+               db,
+               %{
+                 call
+                 | params: %{
+                     harklight_session: @handle,
+                     message_type: "request",
+                     reply: true,
+                     sender_id: "app:tightbeam/accepted",
+                     title: "Briefing"
+                   }
+               },
+               runner: lifecycle_runner(db)
+             )
+
+    accepted = lifecycle_runner(db)
+
+    refused = fn
+      ["send", "--execute", "--op-id", op] ->
+        {JSON.encode!(%{
+           kind: "refused",
+           operation: "send",
+           op_id: op,
+           status: 403,
+           error: "forbidden",
+           field: "sender_id",
+           reason: "sender_not_granted",
+           message: "This connection is not granted sender ID \"app:agent/codex\".",
+           sender_id: "app:agent/codex",
+           granted_senders: ["app:tightbeam/"],
+           request_id: "grant-request"
+         }), 2}
+
+      args ->
+        accepted.(args)
+    end
+
+    assert %{outcome: "refused", code: "forbidden", reason: reason} =
+             HarklightSend.send_request(
+               db,
+               %{
+                 call
+                 | params: %{
+                     harklight_session: @handle,
+                     message_type: "request",
+                     reply: true,
+                     sender_id: "app:agent/codex",
+                     title: "Briefing"
+                   }
+               },
+               runner: refused
+             )
+
+    assert reason =~
+             "This connection is not granted sender ID \"app:agent/codex\" " <>
+               "(HTTP 403, error forbidden, reason sender_not_granted, field sender_id)."
+
+    assert reason =~ "Sender ID used: app:agent/codex."
+    assert reason =~ "Granted sender IDs for this connection: app:tightbeam/."
+    assert reason =~ "Harklight request ID: grant-request."
+    refute reason =~ "has sent as successfully"
+  end
+
+  test "an older Agent's granted sender line is named in a forbidden refusal", %{
+    db: db,
+    call: call
+  } do
+    accepted = lifecycle_runner(db)
+
+    refused = fn
+      ["send", "--execute", "--op-id", op] ->
+        frame =
+          JSON.encode!(%{
+            kind: "refused",
+            operation: "send",
+            op_id: op,
+            status: 403,
+            error: "forbidden"
+          })
+
+        {"Sender ID \"app:agent/codex\" was refused. Granted sender IDs: app:tightbeam/, app:lab/\n" <>
+           frame, 2}
+
+      args ->
+        accepted.(args)
+    end
+
+    assert %{outcome: "refused", code: "forbidden", reason: reason} =
+             HarklightSend.send_request(
+               db,
+               %{
+                 call
+                 | params: %{
+                     harklight_session: @handle,
+                     message_type: "request",
+                     reply: true,
+                     sender_id: "app:agent/codex",
+                     title: "Briefing"
+                   }
+               },
+               runner: refused
+             )
+
+    assert reason =~ "Harklight refused the operation (HTTP 403, error forbidden)."
+    assert reason =~ "Harklight refused this send as forbidden for sender ID app:agent/codex."
+    assert reason =~ "Granted sender IDs for this connection: app:tightbeam/, app:lab/."
+    refute reason =~ "has sent as successfully"
+    refute reason =~ "cannot list"
+  end
+
+  test "a forbidden send with no accepted sender says none can be listed", %{db: db, call: call} do
+    # Accepted sends from another host are not this connection's.
+    {:ok, _} =
+      DB.query(db, "UPDATE harklight_send_operations SET host='another-host' WHERE state='bound'")
+
+    accepted = lifecycle_runner(db)
+
+    forbidden = fn
+      ["send", "--execute", "--op-id", op] ->
+        {JSON.encode!(%{
+           kind: "refused",
+           operation: "send",
+           op_id: op,
+           status: 403,
+           error: "forbidden"
+         }), 2}
+
+      args ->
+        accepted.(args)
+    end
+
+    assert %{outcome: "refused", code: "forbidden", reason: reason} =
+             HarklightSend.send_request(
+               db,
+               %{
+                 call
+                 | params: %{
+                     harklight_session: @handle,
+                     message_type: "request",
+                     reply: true,
+                     sender_id: "app:agent/codex",
+                     title: "Briefing"
+                   }
+               },
+               runner: forbidden
+             )
+
+    assert reason =~ "for sender ID app:agent/codex."
+    assert reason =~ "No send from this connection has been accepted yet"
   end
 
   test "cross-session retract settles the original uncertain operation", %{
@@ -12396,6 +15320,368 @@ defmodule Tightbeam.HarklightWakesTest do
   defp native_answer(rev) do
     feed_superseded(rev, "request")
     |> put_in(["data", "terminal"], %{"state" => "answered", "at_ms" => 100, "answer" => "Yes"})
+  end
+
+  @hosted_handle "5b0f3c3e-8a62-4d2b-9f0e-2a7c1d9e4b11"
+  @default_handle "c3d5e7f9-1a2b-4c3d-8e4f-5a6b7c8d9e0f"
+
+  test "a named account carries its send, settlement, change and later send; the default stays unnamed",
+       %{db: db, call: call} do
+    with_hosted_account!()
+    runner = account_runner(self())
+
+    params = %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Update",
+      message_type: "fyi"
+    }
+
+    assert %{outcome: "failed", code: "harklight_account_unknown"} =
+             HarklightSend.send_request(
+               db,
+               %{call | params: Map.put(params, :account, "missing")},
+               runner: runner
+             )
+
+    assert agent_accounts() == []
+
+    hosted_op = send_on_account!(db, call, runner, Map.put(params, :account, "hosted"))
+
+    assert %{outcome: "committed", wake_effect: "kept"} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: "hosted-item", base_revision: 1, title: "Revised"}},
+               "revise",
+               runner: runner
+             )
+
+    # A send into the hosted conversation stays on its account without naming it.
+    assert %{outcome: "outcome_unknown"} =
+             HarklightSend.send_request(
+               db,
+               %{call | params: %{params | harklight_session: @hosted_handle}},
+               runner: runner
+             )
+
+    # A change to a message with no send record, in the hosted conversation.
+    assert %{outcome: "committed"} =
+             HarklightSend.change_request(
+               db,
+               %{
+                 call
+                 | params: %{
+                     message_id: "unrecorded-item",
+                     handle: @hosted_handle,
+                     base_revision: 1,
+                     title: "Revised"
+                   }
+               },
+               "revise",
+               runner: runner
+             )
+
+    hosted_calls = agent_accounts()
+
+    assert Enum.map(hosted_calls, &elem(&1, 0)) |> Enum.uniq() |> Enum.sort() ==
+             ~w(journal-id message-get retry revise send)
+
+    assert Enum.all?(hosted_calls, &(elem(&1, 1) == "hosted"))
+
+    default_op = send_on_account!(db, call, runner, params)
+    assert [_ | _] = default_calls = agent_accounts()
+    assert Enum.all?(default_calls, &(elem(&1, 1) == nil))
+
+    assert {:ok, [[hosted_payload]]} =
+             DB.query(db, "SELECT payload FROM harklight_send_operations WHERE opId=?1", [
+               hosted_op
+             ])
+
+    assert %{"account" => "hosted"} = JSON.decode!(hosted_payload)
+
+    assert {:ok, [[default_payload]]} =
+             DB.query(db, "SELECT payload FROM harklight_send_operations WHERE opId=?1", [
+               default_op
+             ])
+
+    refute Map.has_key?(JSON.decode!(default_payload), "account")
+
+    assert %{account: "hosted", command: "revise"} =
+             HarklightLifecycle.lookup_change(db, "hosted-item")
+
+    assert {:ok, "hosted"} = Tightbeam.HarklightAccounts.for_handle(db, @hosted_handle)
+    assert {:ok, nil} = Tightbeam.HarklightAccounts.for_handle(db, @default_handle)
+    assert {:ok, nil} = Tightbeam.HarklightAccounts.for_handle(db, @handle)
+  end
+
+  test "handoff receipts and native replies run on the conversation's account", %{
+    db: db,
+    call: call
+  } do
+    with_hosted_account!()
+    test = self()
+
+    send_on_account!(db, call, account_runner(test), %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Update",
+      message_type: "fyi",
+      account: "hosted"
+    })
+
+    agent_accounts()
+
+    assert :ok =
+             HarklightWakes.capture_feed(
+               db,
+               @hosted_handle,
+               1,
+               [feed_chat(1, "hosted-item", "chat")],
+               :live
+             )
+
+    assert {:ok, [[event]]} =
+             DB.query(db, "SELECT eventId FROM harklight_wake_entries WHERE handle=?1", [
+               @hosted_handle
+             ])
+
+    # The attachment instruction the agent runs itself carries the account.
+    assert {:ok, [[prompt]]} =
+             DB.query(
+               db,
+               "SELECT w.prompt FROM wakes w JOIN harklight_wake_deliveries d ON d.wakeId=w.wakeId WHERE d.eventId=?1",
+               [event]
+             )
+
+    assert prompt =~
+             "with env HARKLIGHT_IDENTITY_DIR='/hosted-identity' tightbeam harklight-agent file-use --item-id hosted-item"
+
+    turn = native_dispatch(db, call.session_key, event, true, false)
+
+    recording = fn write ->
+      fn args, account ->
+        send(test, {:agent_account, hd(args), account})
+        native_runner(write).(args)
+      end
+    end
+
+    assert {:ok, false} =
+             HarklightReceipts.drain(db, MapSet.new([turn.seq]),
+               runner:
+                 recording.(fn ["receipt" | _] = args -> receipt_result(List.last(args)) end)
+             )
+
+    params = %{
+      handle: @hosted_handle,
+      request_id: "hosted-item",
+      in_reply_to: event,
+      body: "Details"
+    }
+
+    assert %{outcome: "committed"} =
+             HarklightAgentActions.reply(db, %{call | params: params},
+               runner:
+                 recording.(fn
+                   [
+                     "reply",
+                     "--item-id",
+                     "hosted-item",
+                     "--in-reply-to",
+                     "chat",
+                     "--body",
+                     "Details",
+                     "--op-id",
+                     op
+                   ] ->
+                     native_commit("reply", op, "hosted-item", "chat", "Details")
+                 end)
+             )
+
+    calls = agent_accounts()
+    assert "receipt" in Enum.map(calls, &elem(&1, 0))
+    assert "reply" in Enum.map(calls, &elem(&1, 0))
+    assert Enum.all?(calls, &(elem(&1, 1) == "hosted"))
+  end
+
+  test "each conversation's listener runs the Agent with its own account's settings", %{
+    db: db,
+    call: call
+  } do
+    with_hosted_account!()
+
+    send_on_account!(db, call, account_runner(self()), %{
+      harklight_session: "new",
+      sender_id: "sender",
+      title: "Update",
+      message_type: "fyi",
+      account: "hosted"
+    })
+
+    previous = System.get_env("HARKLIGHT_IDENTITY_DIR")
+    System.put_env("HARKLIGHT_IDENTITY_DIR", "/default-identity")
+
+    on_exit(fn ->
+      if previous,
+        do: System.put_env("HARKLIGHT_IDENTITY_DIR", previous),
+        else: System.delete_env("HARKLIGHT_IDENTITY_DIR")
+    end)
+
+    fake_harklight_agent!("""
+    printf '%s %s\\n' "$HARKLIGHT_IDENTITY_DIR" "$*" >> "$0.calls"
+    exec sleep 30
+    """)
+
+    calls = System.find_executable("harklight-agent") <> ".calls"
+    start_supervised!({HarklightWakes, db: db})
+
+    assert eventually(fn ->
+             lines = if File.exists?(calls), do: File.read!(calls), else: ""
+
+             lines =~ "/hosted-identity listen --follow --session #{@hosted_handle}" and
+               lines =~ "/default-identity listen --follow --session #{@handle}"
+           end)
+
+    refute File.read!(calls) =~ "/default-identity listen --follow --session #{@hosted_handle}"
+  end
+
+  test "a hosted conversation is marked gone on its own account", %{
+    db: db,
+    session: session
+  } do
+    with_hosted_account!()
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "UPDATE harklight_send_operations SET payload=json_set(payload,'$.account','hosted') WHERE opId=?1",
+               [@send_op]
+             )
+
+    fake_harklight_agent!("""
+    printf '%s %s\n' "$HARKLIGHT_IDENTITY_DIR" "$*" >> "$0.calls"
+    """)
+
+    calls = System.find_executable("harklight-agent") <> ".calls"
+    test_pid = self()
+
+    listener = fn manager, handle, _vendor_id ->
+      :ok = GenServer.call(manager, {:feed_ready, handle})
+      send(test_pid, :listener_running)
+      receive do: (:never -> :ok)
+    end
+
+    start_supervised!({HarklightWakes, db: db, listener: listener})
+    assert_receive :listener_running
+
+    {:ok, _} =
+      DB.query(db, "UPDATE sessions SET state='retired' WHERE sessionKey=?1", [
+        Org.personal_session_key("owner")
+      ])
+
+    assert %{state: "retired"} = Org.retire(db, session.session_key, "user:owner", 60_000)
+    :sys.get_state(HarklightWakes)
+
+    assert eventually(fn ->
+             File.read(calls) == {:ok, "/hosted-identity session end --session #{@handle}\n"}
+           end)
+  end
+
+  defp with_hosted_account! do
+    previous = Application.fetch_env(:tightbeam, :harklight_accounts)
+
+    Application.put_env(:tightbeam, :harklight_accounts, %{
+      "hosted" => %{"HARKLIGHT_IDENTITY_DIR" => "/hosted-identity"}
+    })
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :harklight_accounts, value)
+        :error -> Application.delete_env(:tightbeam, :harklight_accounts)
+      end
+    end)
+  end
+
+  # Sends with an uncertain outcome, then settles the same operation.
+  defp send_on_account!(db, call, runner, params) do
+    assert %{outcome: "outcome_unknown", op_id: op} =
+             HarklightSend.send_request(db, %{call | params: params}, runner: runner)
+
+    item = if params[:account] == "hosted", do: "hosted-item", else: "default-item"
+
+    assert %{outcome: "committed", message_id: ^item} =
+             HarklightSend.settle(db, %{call | params: %{op_id: op}}, runner: runner)
+
+    op
+  end
+
+  defp agent_accounts(acc \\ []) do
+    receive do
+      {:agent_account, command, account} -> agent_accounts([{command, account} | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
+  # Answers as the Server of the account the call was made on, and reports it.
+  defp account_runner(test) do
+    fn args, account ->
+      send(test, {:agent_account, hd(args), account})
+
+      {handle, item} =
+        if account == "hosted",
+          do: {@hosted_handle, "hosted-item"},
+          else: {@default_handle, "default-item"}
+
+      metadata = %{
+        "sender" => "sender",
+        "session" => handle,
+        "message" => %{"message_type" => "fyi", "title" => "Update"},
+        "files" => []
+      }
+
+      case args do
+        ["journal-id"] ->
+          frame(%{kind: "journal", journal_id: "journal-1"})
+
+        ["send", "--prepare", "--op-id", key | _] ->
+          frame(%{
+            kind: "prepared",
+            operation: "send",
+            op_id: key,
+            request_id: key,
+            session_handle: handle,
+            prepared: metadata
+          })
+
+        ["send", "--execute", "--op-id", key] ->
+          frame(%{kind: "outcome_unknown", op_id: key}, 7)
+
+        ["retry", "--op-id", key, "--journal-id", "journal-1"] ->
+          frame(%{
+            kind: "committed",
+            operation: "send",
+            op_id: key,
+            request_id: key,
+            item_id: item,
+            prepared: metadata,
+            response: %{
+              rev: 2,
+              message: %{item_id: item, revision: 1, session: handle, sender: "sender"}
+            }
+          })
+
+        ["message-get", "--item-id", lookup] ->
+          frame(%{message: %{item_id: lookup, session: handle, sender: "sender"}})
+
+        ["revise", "--item-id", revised | rest] ->
+          frame(%{
+            kind: "committed",
+            operation: "revise",
+            op_id: List.last(rest),
+            response: %{message: %{item_id: revised, revision: 2}}
+          })
+      end
+    end
   end
 
   defp native_write_params(event, fields),

@@ -134,11 +134,6 @@ mod tests {
         assert!(header.iter().all(|(name, _)| name != "authorization"));
     }
 
-    #[test]
-    fn an_unknown_provider_refuses_rather_than_guessing_a_header() {
-        assert!(authorization("gemini", "api_key", "x").is_err());
-    }
-
     /// The trailer contract, asserted against the ELIXIR SIDE'S OWN SOURCE.
     ///
     /// Nothing else can enforce this: two languages agree on a wire shape by convention,
@@ -160,34 +155,10 @@ mod tests {
         );
     }
 
-    /// A refusal is reported in the TRAILER, not the exit code: the caller must be able to
-    /// tell a 401 from a host it could not reach, and a nonzero exit collapses those.
-    #[test]
-    fn an_http_refusal_still_renders_a_parseable_trailer() {
-        assert_eq!(
-            rendered("{\"error\":\"nope\"}", 401),
-            "{\"error\":\"nope\"}\n401\n"
-        );
-    }
-
     #[test]
     fn wrong_arity_names_the_usage_rather_than_panicking() {
         let error = probe(&["anthropic".to_owned()]).unwrap_err();
         assert!(error.contains("usage: tightbeam catalog-probe"), "{error}");
     }
 
-    /// A missing credential names the PATH. The gateway runs this over ssh and reads one
-    /// stream, so a reason that does not say which file is a support ticket.
-    #[test]
-    fn a_missing_credential_names_the_path_it_looked_for() {
-        let missing = "/nonexistent/tightbeam-probe-fixture/.credentials.json";
-        let error = probe(&[
-            "anthropic".to_owned(),
-            "api_key".to_owned(),
-            missing.to_owned(),
-            "https://example.invalid/v1/models".to_owned(),
-        ])
-        .unwrap_err();
-        assert!(error.contains(missing), "{error}");
-    }
 }

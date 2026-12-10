@@ -453,7 +453,7 @@ defmodule Tightbeam.Harness.Support do
         adapter_binary: adapter,
         sh: launch_probe_shell(profile),
         find_executable: fn
-          "cursor-agent" -> Path.join([base, "2026.08.11-e8db854", "cursor-agent"])
+          "cursor-agent" -> Path.join([base, "2026.12.04-3564be9", "cursor-agent"])
           executable -> System.find_executable(executable)
         end,
         realpath: fn path -> {:ok, path} end,
@@ -649,7 +649,7 @@ defmodule Tightbeam.Harness.Support do
   defp cursor_vector_sha256(path) do
     if Path.basename(path) == "index.js",
       do: Tightbeam.Harness.Cursor.bundle_sha256_for_host!(),
-      else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+      else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
   end
 
   defp observe_adapter_npm(module, profile, locality, presence) do

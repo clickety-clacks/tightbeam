@@ -3,6 +3,7 @@ defmodule Tightbeam.HarklightAgentActions do
 
   alias Tightbeam.{
     DB,
+    HarklightAccounts,
     HarklightAgent,
     HarklightFailures,
     HarklightLifecycle,
@@ -77,6 +78,7 @@ defmodule Tightbeam.HarklightAgentActions do
          {:ok, op_id} <- operation_id(call.params[:op_id]),
          {:ok, _wake, _turn, ^request, line} <- delivered_event(db, call, handle, event),
          {:ok, target, argv} <- action(command, JSON.decode!(line), value),
+         {:ok, opts} <- HarklightAccounts.handle_opts(db, opts, handle),
          {:ok, runner} <- HarklightSend.runner(opts) do
       run_operation(db, call, runner, command, target, argv, handle, event, op_id)
     else

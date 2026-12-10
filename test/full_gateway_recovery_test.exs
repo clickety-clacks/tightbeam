@@ -208,7 +208,6 @@ defmodule Tightbeam.FullGatewayRecoveryTest do
       "test/support/recovery_acp_fixture.js",
       "test/support/full_gateway_recovery.exs",
       "test/assignment_source_replacement_migration_test.exs",
-      "test/recovery_fixture_contract_test.exs",
       "test/full_gateway_recovery_test.exs"
     ])
 

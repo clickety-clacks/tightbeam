@@ -2,6 +2,9 @@ defmodule Tightbeam.Harness.Pi do
   @moduledoc false
   @behaviour Tightbeam.Harness
 
+  require Logger
+
+  alias Tightbeam.ErrorDiagnostic
   alias Tightbeam.Harness.Support
   alias Tightbeam.Model
   alias Tightbeam.LocalOpenAi.Providers
@@ -22,11 +25,11 @@ defmodule Tightbeam.Harness.Pi do
     )
   end
 
-  @adapter_version "0.0.34"
+  @adapter_version "0.0.35"
   @adapter_package "pi-acp"
   @adapter_bundle "index.js"
 
-  # pi-acp 0.0.34 ends exhausted retries as end_turn: it prints "Retry finished,
+  # pi-acp 0.0.35 ends exhausted retries as end_turn: it prints "Retry finished,
   # resuming." for a failed or exhausted auto-retry, ignores the final
   # assistant error, and maps a rejected RPC prompt to end_turn. These
   # replacements reject the ACP prompt with a typed JSON-RPC error instead.
@@ -350,10 +353,19 @@ defmodule Tightbeam.Harness.Pi do
 
   defp named_route_configured?(target, name) do
     case target.() do
-      {:ok, target} -> Providers.configured?(target, name)
-      {:error, _reason} -> false
+      {:ok, target} ->
+        Providers.configured?(target, name)
+
+      {:error, reason} ->
+        Logger.warning("pi named route target lookup failed (#{target_failure(reason)})")
+
+        false
     end
   end
+
+  # Placement refuses with a bare atom such as :unknown_host.
+  defp target_failure(reason) when is_atom(reason), do: "error #{reason}"
+  defp target_failure(reason), do: ErrorDiagnostic.log_summary(:error, reason)
 
   @impl true
   def credential_env_vars, do: []
@@ -807,7 +819,7 @@ defmodule Tightbeam.Harness.Pi do
 
   @impl true
   def conformance_vectors do
-    adapter_source = "stock pi-acp 0.0.34 fixture bytes\n"
+    adapter_source = "stock pi-acp 0.0.35 fixture bytes\n"
 
     valid_model = %{
       "id" => "pi-vector",

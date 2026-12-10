@@ -195,11 +195,10 @@ defmodule Tightbeam.Wire.SocketTest do
                end
              end)
 
-    alias Tightbeam.Harness.Antigravity
     alias Tightbeam.Ledger
 
     assert {:ok, direct} = Ledger.claim_next(ctx.db, session, "fixture")
-    assert :interactive = Antigravity.profile(direct)
+    assert direct.direct_device_post
 
     assert :ok =
              Ledger.finish(ctx.db, direct.seq, "delivered", nil, owner_lease: direct.owner_lease)
@@ -226,7 +225,7 @@ defmodule Tightbeam.Wire.SocketTest do
     assert JSON.decode!(ack) == %{"type" => "ack", "id" => "c_operator"}
 
     assert {:ok, operator_turn} = Ledger.claim_next(ctx.db, session, "fixture")
-    assert :background = Antigravity.profile(operator_turn)
+    refute operator_turn.direct_device_post
 
     assert :ok =
              Ledger.finish(ctx.db, operator_turn.seq, "delivered", nil,
@@ -243,7 +242,7 @@ defmodule Tightbeam.Wire.SocketTest do
              )
 
     assert {:ok, delegated} = Ledger.claim_next(ctx.db, session, "fixture")
-    assert :background = Antigravity.profile(delegated)
+    refute delegated.direct_device_post
 
     assert :ok =
              Ledger.finish(ctx.db, delegated.seq, "delivered", nil,
@@ -257,7 +256,7 @@ defmodule Tightbeam.Wire.SocketTest do
 
     assert JSON.decode!(ack) == %{"type" => "ack", "id" => "c_direct_again"}
     assert {:ok, resumed_direct} = Ledger.claim_next(ctx.db, session, "fixture")
-    assert :interactive = Antigravity.profile(resumed_direct)
+    assert resumed_direct.direct_device_post
   end
 
   test "registry restart closes an authenticated socket", ctx do

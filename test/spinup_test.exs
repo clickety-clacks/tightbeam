@@ -487,7 +487,7 @@ defmodule Tightbeam.SpinupTest do
     File.write!(path, "#!/bin/sh\nexit 0\n")
     File.chmod!(path, 0o755)
     File.mkdir_p!(Path.dirname(package_json))
-    File.write!(package_json, JSON.encode!(%{"version" => "0.0.34"}))
+    File.write!(package_json, JSON.encode!(%{"version" => "0.0.35"}))
     path
   end
 

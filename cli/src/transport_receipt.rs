@@ -1,12 +1,26 @@
 //! R6: one DB-independent, non-waiting append/rotate seam for CLI failures.
 //! Callers provide only the closed diagnostic record; errors here never replace
-//! the request result or expose an OS error, path, or rejected record.
+//! the request result or expose an OS message, path, or rejected record. A
+//! failure keeps only a fixed step name and the OS error kind.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+
+use crate::attempt_diagnostic::ReceiptFailure;
+
+fn failed(step: &'static str) -> impl FnOnce(std::io::Error) -> ReceiptFailure {
+    move |error| ReceiptFailure {
+        step,
+        kind: Some(error.kind()),
+    }
+}
+
+fn refused(step: &'static str) -> ReceiptFailure {
+    ReceiptFailure { step, kind: None }
+}
 
 pub(crate) const SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const SEGMENT_RECORDS: usize = 1024;
@@ -15,11 +29,7 @@ const RECORD_BYTES: usize = 4096;
 /// A record is built from typed transport evidence at the request seam. The
 /// writer repeats the field whitelist so future response fields cannot leak
 /// into a receipt by passing a whole gateway envelope to the sink.
-pub(crate) fn append(base: &Path, record: &serde_json::Value) -> bool {
-    append_inner(base, record).is_ok()
-}
-
-fn append_inner(base: &Path, record: &serde_json::Value) -> Result<(), ()> {
+pub(crate) fn append(base: &Path, record: &serde_json::Value) -> Result<(), ReceiptFailure> {
     let mut fields = serde_json::Map::new();
     for name in [
         "observed_at_ms",
@@ -46,25 +56,25 @@ fn append_inner(base: &Path, record: &serde_json::Value) -> Result<(), ()> {
     fields.insert("actor".into(), "process:tightbeam".into());
     fields.insert("principal_kind".into(), "unknown".into());
     fields.insert("principal_ref".into(), serde_json::Value::Null);
-    let mut line = serde_json::to_vec(&fields).map_err(|_| ())?;
+    let mut line = serde_json::to_vec(&fields).map_err(|error| failed("encode")(error.into()))?;
     line.push(b'\n');
     if line.len() > RECORD_BYTES {
-        return Err(());
+        return Err(refused("record_too_large"));
     }
 
     let dir = base.join("diagnostics");
-    fs::create_dir_all(&dir).map_err(|_| ())?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|_| ())?;
+    fs::create_dir_all(&dir).map_err(failed("create_dir"))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(failed("dir_mode"))?;
 
     let lock = ReceiptLock::acquire(&dir.join("cli-transport-v1.lock"))?;
     let path = dir.join("cli-transport-v1.log");
     let mut active = private_file(&path, true)?;
-    let size = active.metadata().map_err(|_| ())?.len();
+    let size = active.metadata().map_err(failed("stat"))?.len();
     let mut count = 0;
     let mut complete = true;
     let mut buffer = [0_u8; 65536];
     loop {
-        let n = active.read(&mut buffer).map_err(|_| ())?;
+        let n = active.read(&mut buffer).map_err(failed("read"))?;
         if n == 0 {
             break;
         }
@@ -73,11 +83,11 @@ fn append_inner(base: &Path, record: &serde_json::Value) -> Result<(), ()> {
     }
     if !complete || count >= SEGMENT_RECORDS || size + line.len() as u64 > SEGMENT_BYTES {
         drop(active);
-        fs::rename(&path, dir.join("cli-transport-v1.log.1")).map_err(|_| ())?;
+        fs::rename(&path, dir.join("cli-transport-v1.log.1")).map_err(failed("rotate"))?;
         active = private_file(&path, true)?;
     }
-    active.seek(SeekFrom::End(0)).map_err(|_| ())?;
-    active.write_all(&line).map_err(|_| ())?;
+    active.seek(SeekFrom::End(0)).map_err(failed("seek"))?;
+    active.write_all(&line).map_err(failed("append"))?;
     drop(active);
     drop(lock);
     Ok(())
@@ -86,12 +96,19 @@ fn append_inner(base: &Path, record: &serde_json::Value) -> Result<(), ()> {
 struct ReceiptLock(File);
 
 impl ReceiptLock {
-    fn acquire(path: &Path) -> Result<Self, ()> {
+    fn acquire(path: &Path) -> Result<Self, ReceiptFailure> {
         // Each attempt opens an independent file description, so contention
         // refuses immediately even between threads in one process.
         let file = private_file(path, false)?;
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(());
+            let error = std::io::Error::last_os_error();
+            // Contention is expected; it keeps its own step name.
+            let step = if error.kind() == std::io::ErrorKind::WouldBlock {
+                "lock_busy"
+            } else {
+                "lock"
+            };
+            return Err(failed(step)(error));
         }
         Ok(Self(file))
     }
@@ -107,7 +124,7 @@ impl Drop for ReceiptLock {
     }
 }
 
-fn private_file(path: &Path, read: bool) -> Result<File, ()> {
+fn private_file(path: &Path, read: bool) -> Result<File, ReceiptFailure> {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -115,9 +132,9 @@ fn private_file(path: &Path, read: bool) -> Result<File, ()> {
         .truncate(false)
         .mode(0o600)
         .open(path)
-        .map_err(|_| ())?;
+        .map_err(failed("open"))?;
     file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|_| ())?;
+        .map_err(failed("file_mode"))?;
     Ok(file)
 }
 
@@ -165,7 +182,7 @@ mod tests {
         value["token"] = "sentinel_token".into();
         value["principal_ref"] = "sentinel_credential_identity".into();
         value["schema_version"] = "not_the_writer".into();
-        assert!(append(&temp.0, &value));
+        assert!(append(&temp.0, &value).is_ok());
         let encoded = fs::read_to_string(temp.file("")).unwrap();
         assert!(!encoded.contains("sentinel"));
         let written: serde_json::Value = serde_json::from_str(&encoded).unwrap();
@@ -190,7 +207,7 @@ mod tests {
     fn count_rotation_retains_only_two_bounded_parseable_segments() {
         let temp = Temp::new();
         for _ in 0..(SEGMENT_RECORDS * 2 + 3) {
-            assert!(append(&temp.0, &record()));
+            assert!(append(&temp.0, &record()).is_ok());
         }
         let active = fs::read_to_string(temp.file("")).unwrap();
         let prior = fs::read_to_string(temp.file(".1")).unwrap();
@@ -206,21 +223,21 @@ mod tests {
     #[test]
     fn byte_limit_rotates_before_append_and_torn_tail_does_not_swallow_next_record() {
         let temp = Temp::new();
-        assert!(append(&temp.0, &record()));
+        assert!(append(&temp.0, &record()).is_ok());
         let safe = fs::read_to_string(temp.file("")).unwrap();
         let padding = format!(
             "\"{}\"\n",
             "a".repeat(SEGMENT_BYTES as usize - safe.len() - 3)
         );
         fs::write(temp.file(""), format!("{safe}{padding}")).unwrap();
-        assert!(append(&temp.0, &record()));
+        assert!(append(&temp.0, &record()).is_ok());
         assert_eq!(fs::metadata(temp.file(".1")).unwrap().len(), SEGMENT_BYTES);
         assert_eq!(
             fs::read_to_string(temp.file("")).unwrap().lines().count(),
             1
         );
         fs::write(temp.file(""), format!("{safe}{{\"torn\":")).unwrap();
-        assert!(append(&temp.0, &record()));
+        assert!(append(&temp.0, &record()).is_ok());
         assert_eq!(
             fs::read_to_string(temp.file(".1")).unwrap(),
             format!("{safe}{{\"torn\":")
@@ -232,7 +249,7 @@ mod tests {
     #[test]
     fn contention_and_write_failure_report_unavailable_without_wait_or_raw_error() {
         let temp = Temp::new();
-        assert!(append(&temp.0, &record()));
+        assert!(append(&temp.0, &record()).is_ok());
         let lock = private_file(&temp.0.join("diagnostics/cli-transport-v1.lock"), false).unwrap();
         assert_eq!(
             unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
@@ -241,18 +258,29 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let base = temp.0.clone();
         let thread = std::thread::spawn(move || tx.send(append(&base, &record())).unwrap());
-        assert!(
-            !rx.recv_timeout(std::time::Duration::from_secs(2))
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2))
                 .expect("must not wait for lock")
+                .unwrap_err()
+                .step,
+            "lock_busy"
         );
         thread.join().unwrap();
         drop(lock);
         let invalid = temp.0.join("not_directory");
         fs::write(&invalid, "sentinel_path").unwrap();
-        assert!(!append(&invalid, &record()));
+        let failure = append(&invalid, &record()).unwrap_err();
+        assert_eq!(failure.step, "create_dir");
+        assert!(failure.kind.is_some());
         let mut oversized = record();
         oversized["operation"] = "a".repeat(4096).into();
-        assert!(!append(&temp.0, &oversized));
+        assert_eq!(
+            append(&temp.0, &oversized).unwrap_err(),
+            ReceiptFailure {
+                step: "record_too_large",
+                kind: None
+            }
+        );
         assert_eq!(
             fs::read_to_string(temp.file("")).unwrap().lines().count(),
             1
@@ -273,9 +301,11 @@ mod tests {
             let base = std::path::PathBuf::from(base);
             let mode = std::env::var(CHILD_MODE).unwrap();
             if mode == "contended" {
-                assert!(!append(&base, &record()));
+                assert!(append(&base, &record()).is_err());
             } else {
-                let accepted = (0..128).filter(|_| append(&base, &record())).count();
+                let accepted = (0..128)
+                    .filter(|_| append(&base, &record()).is_ok())
+                    .count();
                 fs::write(base.join(format!("accepted-{mode}")), accepted.to_string()).unwrap();
             }
             return;
@@ -310,7 +340,7 @@ mod tests {
 
         let temp = Temp::new();
         for _ in 0..SEGMENT_RECORDS {
-            assert!(append(&temp.0, &record()));
+            assert!(append(&temp.0, &record()).is_ok());
         }
         let lock = private_file(&temp.0.join("diagnostics/cli-transport-v1.lock"), false).unwrap();
         assert_eq!(
@@ -354,14 +384,14 @@ mod tests {
     #[test]
     fn inherited_descriptor_does_not_extend_completed_writer_lock() {
         let temp = Temp::new();
-        assert!(append(&temp.0, &record()));
+        assert!(append(&temp.0, &record()).is_ok());
         let lock = ReceiptLock::acquire(&temp.0.join("diagnostics/cli-transport-v1.lock")).unwrap();
         // dup shares the same open file description just as fork inheritance
         // does; retain that reference across the writer ownership boundary.
         let inherited = lock.0.try_clone().unwrap();
-        assert!(!append(&temp.0, &record()));
+        assert!(append(&temp.0, &record()).is_err());
         drop(lock);
-        assert!(append(&temp.0, &record()));
+        assert!(append(&temp.0, &record()).is_ok());
         drop(inherited);
         assert_eq!(
             fs::read_to_string(temp.file("")).unwrap().lines().count(),

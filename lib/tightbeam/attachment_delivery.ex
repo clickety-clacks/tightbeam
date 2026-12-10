@@ -2,7 +2,7 @@ defmodule Tightbeam.AttachmentDelivery do
   @moduledoc false
   require Logger
 
-  alias Tightbeam.{Assets, DB, ErrorDiagnostic, Harness}
+  alias Tightbeam.{Assets, DB, ErrorDiagnostic}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.Publisher
 
@@ -70,7 +70,7 @@ defmodule Tightbeam.AttachmentDelivery do
       attachments =
         Enum.zip(asset_ids, assets)
         |> Enum.map(fn {asset_id, asset} ->
-          assess_asset(base_dir, session, asset_id, asset)
+          assess_asset(base_dir, asset_id, asset)
         end)
 
       {:ok,
@@ -223,7 +223,7 @@ defmodule Tightbeam.AttachmentDelivery do
     end
   end
 
-  defp assess_asset(base_dir, session, asset_id, asset) do
+  defp assess_asset(base_dir, asset_id, asset) do
     result = fn assessment, reason ->
       %{assetId: asset_id, assessment: assessment, reason: reason}
     end
@@ -231,18 +231,6 @@ defmodule Tightbeam.AttachmentDelivery do
     cond do
       asset_size(base_dir, asset) > @max_deliverable_bytes ->
         result.("will-not-deliver", reason("over-limit", "This file exceeds the delivery limit."))
-
-      image_inline?(asset.mime_type) and not Harness.inline_attachments?(session.harness) ->
-        result.(
-          "will-not-deliver",
-          reason("unsupported-delivery", "This file will not reach the agent.")
-        )
-
-      not Harness.original_file_attachments?(session.harness) ->
-        result.(
-          "will-not-deliver",
-          reason("unsupported-delivery", "This file will not reach the agent.")
-        )
 
       true ->
         case verified_source(base_dir, asset) do
@@ -261,7 +249,6 @@ defmodule Tightbeam.AttachmentDelivery do
     end
   end
 
-  defp image_inline?(mime_type), do: mime_type in ["image/jpeg", "image/png"]
 
   defp attempt_result(%{outcome: "not-delivered", reason: reason}, _result),
     do: {"not-delivered", reason}

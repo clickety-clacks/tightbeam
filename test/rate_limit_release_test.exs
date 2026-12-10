@@ -408,6 +408,67 @@ defmodule Tightbeam.RateLimitReleaseTest do
     assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM harness_rate_limit_reset_owners")
   end
 
+  test "startup legacy-release recovery reaches wakes and history only by key", %{db: db} do
+    sql = "EXPLAIN QUERY PLAN " <> RateLimitReset.legacy_release_recovery_sql()
+    assert {:ok, plan} = DB.query(db, sql, ["rate_limit_reset", "claude"])
+    details = Enum.map(plan, &List.last/1)
+    scan = ~r/^SCAN (e|o|w|i|newer|pending|lifecycle_events|wakes)\b/
+    refute Enum.any?(details, &(&1 =~ scan)), inspect(details)
+
+    # A state-only range over wakes walks every fired wake ever recorded.
+    keyed = [
+      ~r/^SEARCH i USING INDEX harness_health_one_open_class /,
+      ~r/^SEARCH e USING .*\(subject=\? AND kind=\?\)/,
+      ~r/^SEARCH o USING .*\(id=\?\)/,
+      ~r/^SEARCH w USING .*\(wakeId=/,
+      ~r/^SEARCH newer USING .*\(incidentId=/,
+      ~r/^SEARCH pending USING .*\(wakeId=/
+    ]
+
+    for access <- keyed do
+      assert Enum.any?(details, &(&1 =~ access)), inspect({access, details})
+    end
+  end
+
+  test "legacy-release recovery records the same owner amid unrelated wakes and history",
+       %{db: db} do
+    {incident, wake, released_at} = release_before_upgrade!(db)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
+               INSERT INTO wakes (wakeId,sessionKey,origin,prompt,consumer,dueAt,state,createdAt,firedAt)
+               SELECT 'rate-limit-reset:noise-' || i, 'k1', 'process:tightbeam', 'noise-' || i,
+                      'rate_limit_reset', ?1 + i, CASE WHEN i % 2 THEN 'fired' ELSE 'pending' END,
+                      ?1 + i, CASE WHEN i % 2 THEN ?1 + i END
+               FROM n
+               """,
+               [@past]
+             )
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               """
+               WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
+               INSERT INTO lifecycle_events (ts,kind,subject,detail)
+               SELECT ?1 + i, 'rate_limit_hold_released', 'noise-incident-' || i,
+                      json_object('observationId','noise-' || i,'resetAt',?1 + i,'releasedAt',?1 + i)
+               FROM n
+               """,
+               [@past]
+             )
+
+    upgrade_without_owners!(db)
+    wake_id = wake.wake_id
+
+    owners = "SELECT incidentId,wakeId,releasedAt FROM harness_rate_limit_reset_owners"
+    assert {:ok, [[incident_id, ^wake_id, ^released_at]]} = DB.query(db, owners)
+    assert incident_id == incident.id
+  end
+
   @tag :tmp_dir
   @tag :recursive_sweep_regression
   test "an ordinary failed-stop sweep reports release after recovering readable identity", %{

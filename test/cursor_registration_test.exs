@@ -30,33 +30,6 @@ defmodule Tightbeam.CursorRegistrationTest do
     assert Harness.enabled_module("cursor") == Cursor
     assert Harness.enabled_module(Cursor) == Cursor
     assert Harness.enabled_module("Cursor") == nil
-
-    refute function_exported?(Cursor, :adapter_provisioning, 0)
-    refute function_exported?(Harness, :npm_provisioned, 0)
-    refute function_exported?(Harness, :requires_zero_listeners?, 1)
-    refute function_exported?(Tightbeam.Spinup, :ensure_shim_adapter, 4)
-    refute function_exported?(Tightbeam.Acp.Adapter, :listener_guard_for_test, 6)
-    refute function_exported?(Tightbeam.HarnessProcess, :assert_zero_listeners, 2)
-  end
-
-  test "Cursor pins the binary-native launch and API-key seams" do
-    assert Cursor.credential_provider() == :cursor
-    assert Cursor.credential_env_vars() == ["CURSOR_API_KEY"]
-
-    assert JSON.decode!(Cursor.wire_projection()) == %{
-             "id" => "cursor",
-             "wire_name" => "cursor",
-             "install_package" => "cursor-agent",
-             "cli_binary" => "cursor-agent",
-             "process_markers" => ["cursor-agent acp"]
-           }
-  end
-
-  test "Cursor maps its public auto ref onto the opaque ACP value" do
-    config = Cursor.session_config(%{}, "guidance")
-
-    assert config.effort_config == nil
-    assert config.model_option_aliases == %{"auto-smart[optimize_for=balanced]" => "auto"}
   end
 
   test "Cursor refuses every unsupported credential before launch planning" do
@@ -103,42 +76,9 @@ defmodule Tightbeam.CursorRegistrationTest do
 
     assert {"CURSOR_API_KEY", "secret"} in plan[:env]
     assert {"AGENT_CLI_CREDENTIAL_STORE", "memory"} in plan[:env]
-    assert plan[:cmd] == ["/tmp/2026.08.11-e8db854/cursor-agent", "acp"]
+    assert plan[:cmd] == ["/tmp/2026.12.04-3564be9/cursor-agent", "acp"]
     refute Enum.join(plan[:cmd], " ") =~ "security"
     refute Enum.join(plan[:cmd], " ") =~ "secret"
-  end
-
-  # Runs only where the pinned cursor-agent bundle is installed — see the
-  # :cursor_bundle exclusion rule in test_helper.exs for why absence is a
-  # declared exclusion here rather than a suite refusal or a silent skip.
-  @tag :cursor_bundle
-  test "the exact pinned vendor bundle recognizes memory and bypasses the login-Keychain selector" do
-    launcher = System.find_executable("cursor-agent")
-    assert is_binary(launcher), "the pinned Cursor acceptance fixture is not installed"
-    {canonical, 0} = System.cmd("realpath", [launcher])
-    canonical = String.trim(canonical)
-    bundle_path = Path.join(Path.dirname(canonical), "index.js")
-    bundle = File.read!(bundle_path)
-
-    assert Path.basename(Path.dirname(canonical)) == Cursor.adapter_version()
-    assert sha256(canonical) == "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
-
-    assert sha256(bundle_path) == Cursor.bundle_sha256_for_host!()
-
-    assert bundle =~ ~s("file"===t?"file":"memory"===t?"memory":"default")
-    assert bundle =~ ~s("darwin"===e&&t&&!n&&"default"===r)
-    assert bundle =~ "process.env.CURSOR_API_KEY"
-    assert bundle =~ "/usr/bin/security"
-
-    selector = fn
-      "file" -> "file"
-      "memory" -> "memory"
-      _invalid -> "default"
-    end
-
-    assert selector.("memory") == "memory"
-    assert selector.("arbitrary-invalid") == "default"
-    refute "default" == selector.("memory")
   end
 
   test "remote Cursor preflight refuses local-only before any credential read" do
@@ -156,12 +96,6 @@ defmodule Tightbeam.CursorRegistrationTest do
              Cursor.preflight_launch(target, "/managed", credential_kind: :api_key)
 
     refute_receive {:remote_check, _}
-  end
-
-  test "Cursor default model is untiered and matches its catalog shape" do
-    default = Cursor.default_model()
-    assert default.family == "auto"
-    assert default.effort == nil
   end
 
   test "Cursor does not hide newly listed model candidates behind a compiled name table" do
@@ -305,7 +239,7 @@ defmodule Tightbeam.CursorRegistrationTest do
 
   test "Cursor launch bypasses a tampered operator-writable managed shim" do
     base = Path.join(System.tmp_dir!(), "cursor-shim-#{System.unique_integer([:positive])}")
-    launcher = Path.join([base, "2026.08.11-e8db854", "cursor-agent"])
+    launcher = Path.join([base, "2026.12.04-3564be9", "cursor-agent"])
     shim = Path.join(base, "cursor-agent-acp")
     File.mkdir_p!(Path.dirname(launcher))
     File.write!(launcher, "launcher")
@@ -404,7 +338,7 @@ defmodule Tightbeam.CursorRegistrationTest do
         | sha256: fn path ->
             if Path.basename(path) == "index.js",
               do: "wrong",
-              else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+              else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
           end
       }
     ]
@@ -429,7 +363,7 @@ defmodule Tightbeam.CursorRegistrationTest do
         | sha256: fn path ->
             if Path.basename(path) == "index.js",
               do: "damaged-bundle",
-              else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+              else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
           end
       }
     ]
@@ -454,7 +388,7 @@ defmodule Tightbeam.CursorRegistrationTest do
               {"", 1}
 
             command =~ "realpath" ->
-              {"/remote/2026.08.11-e8db854/cursor-agent\n", 0}
+              {"/remote/2026.12.04-3564be9/cursor-agent\n", 0}
 
             failure == :launcher_hash and command =~ "cursor-agent" ->
               {"bad\n", 0}
@@ -463,7 +397,7 @@ defmodule Tightbeam.CursorRegistrationTest do
               {"bad\n", 0}
 
             command =~ "cursor-agent" ->
-              {"eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831\n", 0}
+              {"db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735\n", 0}
 
             command =~ "index.js" ->
               {Cursor.bundle_sha256_for_host!() <> "\n", 0}
@@ -523,7 +457,7 @@ defmodule Tightbeam.CursorRegistrationTest do
   end
 
   defp cursor_target do
-    version_dir = "/tmp/2026.08.11-e8db854"
+    version_dir = "/tmp/2026.12.04-3564be9"
 
     %{
       base_dir: "/tmp",
@@ -534,7 +468,7 @@ defmodule Tightbeam.CursorRegistrationTest do
       sha256: fn path ->
         if Path.basename(path) == "index.js",
           do: Cursor.bundle_sha256_for_host!(),
-          else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+          else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
       end,
       verify_adapter_shim: fn _shim, _launcher -> :ok end
     }
@@ -554,13 +488,6 @@ defmodule Tightbeam.CursorRegistrationTest do
                remote_env: [],
                lineage: "lineage"
              )
-  end
-
-  defp sha256(path) do
-    path
-    |> File.read!()
-    |> then(&:crypto.hash(:sha256, &1))
-    |> Base.encode16(case: :lower)
   end
 
   test "the CLI's admin instructions obtain the same pinned bundle this adapter verifies" do

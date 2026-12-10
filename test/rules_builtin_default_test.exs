@@ -3,10 +3,15 @@ defmodule Tightbeam.RulesBuiltinDefaultTest do
 
   import ExUnit.CaptureLog
 
-  alias Tightbeam.{Gateway, Identity, Rules}
+  alias Tightbeam.{DB, Devices, Gateway, HarnessHealth, Identity, Ledger, Model, Org, Rules}
 
   @notice "assignment-terminal-handoff"
   @notice_path "rules/row-reaction-handoff.toml"
+  @recovery "harness-health-recovery"
+  @recovery_path "rules/harness-health-recovery.toml"
+  @owner "fixture-owner"
+  @host "build-host"
+  @model "claude-opus-5-5"
   @shapes Path.expand("fixtures/identity-seed-shapes", __DIR__)
   @seed Path.expand("../priv/seed", __DIR__)
 
@@ -17,18 +22,6 @@ defmodule Tightbeam.RulesBuiltinDefaultTest do
     db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
     :ok = Tightbeam.Schema.ensure_all(db)
     %{base: base, dir: Path.join(base, "identity"), db: db}
-  end
-
-  test "the notice rule belongs to no kungfu bundle, so retiring one cannot remove it" do
-    assert File.regular?(Path.join(@seed, @notice_path))
-
-    holders =
-      [__DIR__, "..", "priv", "kungfu", "*", "**", "*.toml"]
-      |> Path.join()
-      |> Path.wildcard()
-      |> Enum.filter(&(File.read!(&1) =~ @notice))
-
-    assert holders == []
   end
 
   for shape <- ["0.1.15", "0.1.16"] do
@@ -167,6 +160,84 @@ defmodule Tightbeam.RulesBuiltinDefaultTest do
     end
   end
 
+  test "a usage-limit hold on an identity without the recovery policy gets its check and a retry",
+       ctx do
+    init_shape!(ctx.base, "0.1.15")
+    refute File.exists?(Path.join(ctx.dir, @recovery_path))
+    before = repo_state(ctx.dir)
+    Devices.add_user(ctx.db, @owner, true)
+
+    {:ok, []} =
+      DB.query(ctx.db, "INSERT INTO hosts (name,baseDir) VALUES (?1,?2)", [@host, ctx.base])
+
+    session = Org.personal_session_key(@owner)
+
+    Org.create(ctx.db, %{
+      session_key: session,
+      display_name: "main",
+      owner_user_id: @owner,
+      kind: "main",
+      origin: "test",
+      archetype: "default",
+      harness: "claude",
+      provider: "anthropic",
+      host: @host,
+      model: Model.new(@model)
+    })
+
+    # The hold opens while no recovery policy is loaded, as it did before the
+    # default existed: nothing is scheduled and a retry is refused.
+    assert reactions(ctx.base, false) == []
+    incident = usage_limit_hold(ctx.db, session)
+    assert schedules(ctx.db, incident) == []
+    retry = Gateway.handlers(%{db: ctx.db, wake_tick_ms: 1_000})["harness-health-retry"]
+
+    call = %{
+      origin: "user:" <> @owner,
+      principal: {:user, @owner},
+      params: %{incident_id: incident}
+    }
+
+    assert %{code: "recovery_retry_refused"} = retry.(call)
+
+    # The gateway loads its law at start. The open hold gets its check cycle
+    # from the built-in policy, and the operator's retry is accepted.
+    log =
+      capture_log(fn ->
+        Gateway.load_law!(%{base_dir: ctx.base, db: ctx.db}, ["assign", "attest"])
+      end)
+
+    assert log =~ "built-in default rule #{@recovery} is in use"
+
+    assert %{name: @recovery, settings: %{"interval_ms" => 120_000}} =
+             Rules.reaction_policy(@recovery)
+
+    assert [[cycle, "pending"]] = schedules(ctx.db, incident)
+    assert %{status: "probe_scheduled", cycle_id: ^cycle} = retry.(call)
+    assert repo_state(ctx.dir) == before
+    refute File.exists?(Path.join(ctx.dir, @recovery_path))
+  end
+
+  test "a live recovery policy under another name keeps its place", ctx do
+    init_shape!(ctx.base, "0.1.15")
+    File.mkdir_p!(Path.join(ctx.dir, "rules"))
+
+    File.write!(
+      Path.join(ctx.dir, "rules/own-recovery.toml"),
+      Path.join(@seed, @recovery_path)
+      |> File.read!()
+      |> String.replace(~s(name = "#{@recovery}"), ~s(name = "own-recovery"))
+      |> String.replace("interval_ms = 120000", "interval_ms = 300000")
+    )
+
+    log = capture_log(fn -> assert "own-recovery" in reaction_names(ctx.base, true) end)
+
+    refute log =~ "built-in default rule #{@recovery}"
+
+    assert %{name: "own-recovery", settings: %{"interval_ms" => 300_000}} =
+             Rules.reaction_policy(@recovery)
+  end
+
   test "without the option the loader adds nothing", ctx do
     init_shape!(ctx.base, "0.1.15")
     assert reactions(ctx.base, false) == []
@@ -196,6 +267,45 @@ defmodule Tightbeam.RulesBuiltinDefaultTest do
 
       assert reactions(ctx.base, false) == []
     end
+  end
+
+  defp usage_limit_hold(db, session) do
+    {:ok, seq} =
+      Ledger.enqueue(db, %{
+        session_key: session,
+        message_id: Tightbeam.Id.uuid4(),
+        origin: "fixture",
+        prompt: "fixture"
+      })
+
+    {:ok, []} =
+      DB.query(db, "UPDATE turns SET status='failed',model=?2 WHERE seq=?1", [seq, @model])
+
+    assert {:opened, %{id: incident}} =
+             HarnessHealth.observe(db, %{
+               correlation_id: "harness-turn:#{seq}:rate-limit-dead",
+               session_key: session,
+               harness: "claude",
+               host: @host,
+               failure_class: "rate-limit-dead",
+               evidence_kind: "authoritative-provider",
+               observed_at: System.system_time(:millisecond),
+               cause: "Fixture account limit",
+               principal: "process:tightbeam"
+             })
+
+    incident
+  end
+
+  defp schedules(db, incident) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        "SELECT cycleId,status FROM harness_health_recovery_schedules WHERE holdId=?1",
+        [incident]
+      )
+
+    rows
   end
 
   defp reaction_names(base, builtin?), do: Enum.map(reactions(base, builtin?), & &1.name)

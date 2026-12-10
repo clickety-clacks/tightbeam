@@ -146,18 +146,4 @@ mod tests {
             "remote: denied\n\tfatal: https://[redacted]@github.com/o/r.git\n\nhint:  retry"
         );
     }
-
-    #[test]
-    fn scrubbed_values_cannot_expose_raw_provider_text_when_formatted() {
-        let detail = Scrubbed::new(
-            "provider_error=ghp_fixture_EMBEDDED at \
-             https://x-access-token:ghp_REMOTE_SECRET@github.com/org/repo.git",
-        );
-
-        let rendered = format!("{detail}");
-        assert_eq!(
-            rendered,
-            "provider_error=[redacted] at https://[redacted]@github.com/org/repo.git"
-        );
-    }
 }

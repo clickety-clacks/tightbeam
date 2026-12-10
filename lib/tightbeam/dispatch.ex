@@ -70,7 +70,7 @@ defmodule Tightbeam.Dispatch do
     decision-request holder-prod-report host-env-list sentinel-list sentinel-events sentinel-subscriptions identity-status kungfu-list harness-processes
     role-list breathing work-item-get work-item-trace transcript execution-map execution-map-select
     toplines topline topline-placement-list work-item-list attests check-attest assignment-get assignments inspect
-    harness-health-evidence-other people-wait)
+    harness-health-evidence-other people-wait harklight-focus)
 
   @db_transaction_diagnostic_fields ~w(
     kind operation origin phase cause reasonCause exception cleanup
@@ -847,7 +847,10 @@ defmodule Tightbeam.Dispatch do
           end
         )
     catch
-      _kind, _reason -> :ok
+      kind, reason ->
+        Logger.warning("denial record failed (#{ErrorDiagnostic.log_summary(kind, reason)})")
+
+        :ok
     end
   end
 

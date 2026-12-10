@@ -124,6 +124,42 @@ async function ask(iterator, prompt) {
   return (await iterator.next()).value?.trim().toLowerCase();
 }
 
+// BEGIN launchd-reload
+// launchctl bootout can return before the old job has left the domain, for
+// example while a browser still holds a Chat connection open. Bootstrapping the
+// same label too early fails with status 5 (Input/output error). Wait a bounded
+// time for the label to disappear, then bootstrap; after a reload, retry a
+// status-5 bootstrap once. loaded() throws when launchctl's state is unreadable.
+// Kickstart after bootstrap because macOS 15 can leave RunAtLoad jobs pending
+// in a speculative state instead of spawning them.
+function bootstrapLaunchd({ target, reload, bootout, loaded, bootstrap, kickstart, sleep, now, waitMs = 30000, pollMs = 250 }) {
+  if (reload) {
+    bootout();
+    const deadline = now() + waitMs;
+    while (loaded()) {
+      if (now() >= deadline) {
+        throw new Error(`launchctl still had ${target} loaded ${Math.round(waitMs / 1000)} s after bootout; stop it and run setup again.`);
+      }
+      sleep(pollMs);
+    }
+  }
+  let result = bootstrap();
+  if (reload && result.status === 5) {
+    sleep(pollMs);
+    result = bootstrap();
+  }
+  if (result.status !== 0) {
+    const detail = result.stderr?.trim() ? `: ${result.stderr.trim()}` : '';
+    throw new Error(`launchctl bootstrap of ${target} failed with status ${result.status}${detail}`);
+  }
+  kickstart();
+}
+// END launchd-reload
+
+function sleepSync(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
 function service(kind, mode) {
   const system = mode === 'full' && kind === 'gateway';
   const linuxName = kind === 'gateway' ? 'tightbeam' : 'tightbeam-chat';
@@ -145,7 +181,16 @@ function service(kind, mode) {
       ? fs.existsSync(file)
       : command('systemctl', [...systemctl, 'is-enabled', '--quiet', linuxName]).status === 0,
     install(contents, scratch, reload) {
-      if (mac && reload) execute('launchctl', ['bootout', `${domain}/${label}`]);
+      const target = `${domain}/${label}`;
+      // launchctl print exits 113 ("Could not find service") once the label is
+      // gone; any other failure means its state is unknown, so stop rather than guess.
+      const loaded = () => {
+        const state = command('launchctl', ['print', target]);
+        if (state.status === 0) return true;
+        if (state.status === 113 || /Could not find service/i.test(`${state.stdout ?? ''}${state.stderr ?? ''}`)) return false;
+        throw new Error(`Could not read launchctl state for ${target} (status ${state.status ?? state.error?.code ?? 'unknown'}).`);
+      };
+      if (mac && reload) execute('launchctl', ['bootout', target]);
       if (system) {
         const source = path.join(scratch, path.basename(file));
         fs.writeFileSync(source, contents);
@@ -154,8 +199,21 @@ function service(kind, mode) {
         fs.mkdirSync(path.dirname(file), { recursive: true });
         fs.writeFileSync(file, contents);
       }
-      if (mac) execute('launchctl', ['bootstrap', domain, file]);
-      else {
+      if (mac) {
+        bootstrapLaunchd({
+          target,
+          // The bootout above already ran for a reload; only wait for it here.
+          reload,
+          bootout: () => {},
+          loaded,
+          bootstrap: () => system
+            ? command('sudo', ['launchctl', 'bootstrap', domain, file], { stdio: ['inherit', 'inherit', 'pipe'] })
+            : command('launchctl', ['bootstrap', domain, file], { stdio: ['inherit', 'inherit', 'pipe'] }),
+          kickstart: () => execute('launchctl', ['kickstart', target]),
+          sleep: sleepSync,
+          now: Date.now,
+        });
+      } else {
         execute('systemctl', [...systemctl, 'daemon-reload']);
         execute('systemctl', [...systemctl, 'enable', '--now', linuxName]);
         if (reload) execute('systemctl', [...systemctl, 'restart', linuxName]);
@@ -511,6 +569,12 @@ async function setup() {
       'TIGHTBEAM_DEFAULT_CONTEXT', 'TIGHTBEAM_CREDENTIALS_DIRECTORY', 'CODEX_PATH']) {
       if (env[key]) variables[key] = env[key];
     }
+    // Prefer a Codex CLI already installed on this machine. Without CODEX_PATH,
+    // codex-acp runs the copy bundled with the adapter.
+    if (!variables.CODEX_PATH) {
+      const installedCodex = available('codex');
+      if (installedCodex) variables.CODEX_PATH = installedCodex;
+    }
     const antigravity = Object.fromEntries([
       'TIGHTBEAM_ANTIGRAVITY_INTERACTIVE', 'TIGHTBEAM_ANTIGRAVITY_CLI', 'TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME',
     ].flatMap((key) => {
@@ -628,7 +692,7 @@ async function setup() {
     add(needsPair, `Pair this computer and create the first Tightbeam administrator for ${account.username}.`);
     for (const { provider } of pending) add(true, `Set up your ${provider} credential for agent turns.`);
     for (const { provider, key, native } of withoutKeys) {
-      notes.push(native ? `Run tightbeam onboard ${provider} in a terminal to sign in.` :
+      notes.push(native ? `Run tightbeam onboard ${provider} --as-user ${receipt?.admin ?? account.username} in a terminal to sign in.` :
         `Skip ${provider} credential setup until you provide ${key}.`);
     }
     add(needsMain, 'Create your main Tightbeam conversation.');

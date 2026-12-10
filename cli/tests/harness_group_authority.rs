@@ -1,7 +1,7 @@
 //! Regression coverage for harness-group instance authority and errno classification.
 //!
 //! Named process-group scenarios: same-group pre-stop, signal-time revalidation failure,
-//! and (in unit tests) PID/PGID reuse plus macOS individual-PID EPERM handling.
+//! and (in unit tests) PID/PGID reuse.
 
 use std::fs;
 use std::io::Write;
