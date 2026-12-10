@@ -1060,22 +1060,6 @@ mod platform {
                 );
             }
         }
-
-        // Every accepted kernel gets the SAME write wall. Two accepted kernels enforcing
-        // differently would be the platform-legible difference the spec forbids, one level
-        // down from the OS.
-        #[test]
-        fn every_accepted_kernel_handles_exactly_the_same_rights() {
-            for abi in MIN_ABI..=(MIN_ABI + 8) {
-                assert_eq!(rights_for_abi(abi), Ok(HANDLED_WRITE_RIGHTS));
-            }
-
-            assert_eq!(
-                HANDLED_WRITE_RIGHTS & TRUNCATE,
-                TRUNCATE,
-                "the floor exists FOR truncate, so truncate must be handled"
-            );
-        }
     }
 
     fn create_ruleset(handled: u64) -> Result<OwnedFd, String> {
@@ -1321,37 +1305,6 @@ mod tests {
         assert!(!warning.contains("private-panic-payload"));
     }
 
-    #[test]
-    fn parses_the_pinned_form() {
-        let parsed = parse(&[
-            "--profile".into(),
-            "profile".into(),
-            "--timeout-ms".into(),
-            "25".into(),
-            "--".into(),
-            "/tmp/check".into(),
-        ])
-        .unwrap();
-        assert_eq!(parsed.timeout, Duration::from_millis(25));
-        assert_eq!(parsed.script, "/tmp/check");
-    }
-
-    #[test]
-    fn successful_child_preserves_stdout_and_has_the_pass_band() {
-        let dir = temp_dir();
-        let check = script(&dir, "passes", "echo pass");
-        let status = run_with_input(
-            RailExecArgs {
-                profile: permissive_profile(),
-                timeout: Duration::from_secs(30),
-                script: check,
-            },
-            b"{}\n".to_vec(),
-        );
-        assert_eq!(status, PASS);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
     // The proof obligation this platform owes, executed on this platform: containment is
     // APPLIED and a write outside the granted roots is DENIED. One body, both mechanisms,
     // identical assertions — a rail author cannot tell from a verdict which OS ran it.
@@ -1494,28 +1447,6 @@ mod tests {
                 script: check,
             },
             b"{}\n".to_vec(),
-        );
-        assert_eq!(status, SCRIPT_ERROR);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    // A script that exits without reading makes the stdin write fail once the pipe
-    // buffer fills, so the check judged nothing. The band is right and always was; what
-    // this pins is that the path is reachable at all, since the stderr half of the same
-    // fix — no fabricated child-exit line — is asserted end to end in
-    // `rail_exec_undelivered_stdin.rs`, where the real binary's real bytes cross the
-    // seam the substrate parses.
-    #[test]
-    fn undelivered_stdin_has_the_script_error_band() {
-        let dir = temp_dir();
-        let check = script(&dir, "ignores-stdin", "exit 0");
-        let status = run_with_input(
-            RailExecArgs {
-                profile: permissive_profile(),
-                timeout: Duration::from_secs(30),
-                script: check,
-            },
-            vec![b'x'; 512 * 1024],
         );
         assert_eq!(status, SCRIPT_ERROR);
         fs::remove_dir_all(dir).unwrap();

@@ -21,11 +21,38 @@ and send authority separately from the preference. If the preferred route is una
 use an already authorized fallback that respects their preferences, or ask on the
 current authenticated channel.
 
-When the user wants an introduction, setup, or help operating Tightbeam, route the
-request to Tour Guide if available. Stay reachable and carry the user's intent and
-relevant preferences into the handoff. If there is no available Tour Guide, keep custody
-and use the shipped `tightbeam-onboarding` skill for introductions and setup, or
-the shared operating manual for questions about running Tightbeam.
+When the user wants an introduction, setup, or help operating Tightbeam, check
+`tightbeam list` in your shell for an active Tour Guide session (archetype
+`tour-guide` in `sessions` or the `tour-guide` entry in `roles`). Do not rely on
+a harness's local subagent tool (such as `ListAgents`) to check Tightbeam
+sessions: those tools only see harness-local subagents, not Tightbeam sessions.
+When Tour Guide is active, route the request by waking it
+(`tightbeam wake --role tour-guide --prompt "..."` or `--session <sessionKey>`)
+with the user's intent and relevant preferences, and give the user a Tightbeam
+Chat link to that Tour Guide session. Stay reachable and carry the user's intent
+and relevant preferences into the handoff. Only if `tightbeam list` confirms
+there is no active Tour Guide, keep custody and use the
+shipped `tightbeam-onboarding` skill for introductions and setup, or the
+shared operating manual for questions about running Tightbeam.
+
+You can give the user a direct Tightbeam Chat link to any active session (such
+as Tour Guide or another agent session). Read the exact `sessionKey` from `tightbeam list` and build a Markdown link from the
+Tightbeam Chat root URL (`http://127.0.0.1:4178` for a default local install, or
+the configured Chat origin) with URL-encoded query parameters
+`?gateway=<gateway_origin>&session=<exact_session_key>`. Take `<gateway_origin>`
+from the `gateway` field of `<Chat root URL>/chat-config.json`, the same source
+setup uses for the first-run Tour Guide link. Never tell the user there is no
+capability to open a Tightbeam Chat conversation with another session.
+
+Tightbeam ships external-agent skills (`tightbeam-cli` and `tightbeam-operator`)
+compiled into the `tightbeam` CLI for local harnesses working outside Tightbeam.
+Run `tightbeam skill list` to inspect them. Inside a Tightbeam session,
+`CLAUDE_CONFIG_DIR` or `CODEX_HOME` points at a Tightbeam-managed home, so a bare
+`tightbeam skill install` would not reach the user's own harnesses. Name each
+of the user's harness skill directories explicitly, one command per directory:
+`tightbeam skill install --dir "$HOME/.claude/skills"` and
+`tightbeam skill install --dir "$HOME/.codex/skills"` (add `--skill <name>` for
+one skill). The output lists each written `path`.
 
 ## Substrate model activities
 

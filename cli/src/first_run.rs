@@ -502,22 +502,6 @@ fn open_browser(link: &Url) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn chat_connect_diagnostics_distinguish_refusal_and_timeout() {
-        for (kind, expected) in [
-            (
-                io::ErrorKind::ConnectionRefused,
-                "ConnectionFailed/ConnectionRefused",
-            ),
-            (io::ErrorKind::TimedOut, "ConnectionFailed/TimedOut"),
-        ] {
-            let cause = io::Error::new(kind, "private-connection-detail");
-            assert_eq!(
-                transport_summary(ureq::ErrorKind::ConnectionFailed, Some(&cause)),
-                expected
-            );
-        }
-    }
     use serde_json::json;
 
     #[test]

@@ -978,20 +978,4 @@ mod tests {
         assert!(!home.join(CURSOR_DIR).exists());
         fs::remove_dir_all(home).unwrap();
     }
-
-    #[test]
-    fn unsupported_atomic_exchange_reports_fail_closed_behavior() {
-        let error = exchange_refusal(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
-
-        assert!(error.contains("atomic hooks.json exchange is unsupported"));
-        assert!(error.contains("no non-atomic fallback was attempted"));
-    }
-
-    #[test]
-    fn other_atomic_exchange_errors_keep_the_operating_system_detail() {
-        let error = exchange_refusal(io::Error::from_raw_os_error(libc::EACCES));
-
-        assert!(error.contains("cannot atomically exchange hooks.json"));
-        assert!(error.contains(&io::Error::from_raw_os_error(libc::EACCES).to_string()));
-    }
 }

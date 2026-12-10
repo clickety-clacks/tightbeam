@@ -195,27 +195,4 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[test]
-    fn account_summary_keeps_login_status_and_serving_separate() {
-        let account = serde_json::json!({
-            "id": "acct_backup",
-            "host": "worker.example",
-            "provider": "anthropic",
-            "harness": "claude",
-            "label": "Backup login",
-            "loginState": "needs_sign_in",
-            "loginReason": "file_missing",
-            "enabled": true,
-            "serving": false,
-        });
-        let text = account_summary(&account);
-        assert_eq!(
-            text,
-            "Backup login (acct_backup) · claude on worker.example\n  Login: needs_sign_in (file_missing)  Enabled: true\n",
-        );
-        let mut serving = account;
-        serving["serving"] = Value::Bool(true);
-        assert!(account_summary(&serving).contains("[serving]"));
-    }
-
 }

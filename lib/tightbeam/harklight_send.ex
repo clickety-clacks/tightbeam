@@ -217,14 +217,16 @@ defmodule Tightbeam.HarklightSend do
          {:ok, journal_id} <- journal_id(runner),
          agent_type = agent_message_type(input, runner),
          {:ok, prepared} <-
-           invoke(
-             runner,
-             HarklightAgent.send_args(
-               {:prepare, input, server_supersedes(targets), op_id, agent_type}
-             ),
-             "prepared",
-             op_id
-           ) do
+           with_choice_groups_file(input, op_id, fn input ->
+             invoke(
+               runner,
+               HarklightAgent.send_args(
+                 {:prepare, input, server_supersedes(targets), op_id, agent_type}
+               ),
+               "prepared",
+               op_id
+             )
+           end) do
       prepare_and_execute(db, call, input, targets, prepared, op_id, journal_id, runner, opts)
     else
       {:internal_error, operation, request_id} ->
@@ -249,6 +251,22 @@ defmodule Tightbeam.HarklightSend do
 
       {:error, code} ->
         failure("send", code, early_reason(code), "failed", %{op_id: op_id})
+    end
+  end
+
+  # The Agent reads grouped questions from a file. Prepare copies them into its
+  # journal, so the file is needed only while prepare runs.
+  defp with_choice_groups_file(%{choice_groups: nil} = input, _op_id, fun),
+    do: fun.(Map.put(input, :choice_groups_path, nil))
+
+  defp with_choice_groups_file(input, op_id, fun) do
+    path = Path.join(System.tmp_dir!(), "tightbeam-choice-groups-#{op_id}.json")
+    File.write!(path, JSON.encode!(input.choice_groups))
+
+    try do
+      fun.(Map.put(input, :choice_groups_path, path))
+    after
+      File.rm(path)
     end
   end
 
@@ -1358,7 +1376,7 @@ defmodule Tightbeam.HarklightSend do
 
   defp early_reason("harklight_request_needs_answer_controls"),
     do:
-      "--type request needs at least one choice or a reply: add --choices-json or --reply, or send as --type fyi"
+      "--type request needs at least one choice or a reply: add --choices-json, --choice-groups-json or --reply, or send as --type fyi"
 
   defp early_reason("harklight_kind_invalid"),
     do: "--kind must be blocker or success, or left out"
@@ -1429,7 +1447,7 @@ defmodule Tightbeam.HarklightSend do
     allowed =
       ~w(
         harklight_session sender_id title message_type message_kind importance stake by_when reply
-        body choices files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
+        body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
         account
       )a
 
@@ -1447,6 +1465,7 @@ defmodule Tightbeam.HarklightSend do
     reply = params[:reply]
     body = params[:body]
     choices = params[:choices] || []
+    choice_groups = params[:choice_groups]
     files = params[:files] || []
     answer_ui = params[:answer_ui]
     vendor = params[:vendor_session_id]
@@ -1460,7 +1479,8 @@ defmodule Tightbeam.HarklightSend do
     # combinations reach prepare with the caller's message fields.
     progress_passthrough =
       progress? and
-        (choices != [] or not is_nil(answer_ui) or supplied_type not in [nil, "fyi", "progress"] or
+        (choices != [] or not is_nil(choice_groups) or not is_nil(answer_ui) or
+           supplied_type not in [nil, "fyi", "progress"] or
            message_kind not in [nil, "blocker", "success"])
 
     message_type =
@@ -1483,6 +1503,9 @@ defmodule Tightbeam.HarklightSend do
         {:error, "invalid_harklight_send"}
 
       not (is_list(files) and Enum.all?(files, &(is_binary(&1) and &1 != ""))) ->
+        {:error, "invalid_harklight_send"}
+
+      not (is_nil(choice_groups) or is_list(choice_groups)) ->
         {:error, "invalid_harklight_send"}
 
       not (is_nil(answer_ui) or (is_binary(answer_ui) and answer_ui != "")) ->
@@ -1558,7 +1581,7 @@ defmodule Tightbeam.HarklightSend do
         {:error, "harklight_fyi_has_answer_controls"}
 
       not progress? and message_type == "request" and is_nil(answer_ui) and choices == [] and
-          reply != true ->
+        is_nil(choice_groups) and reply != true ->
         {:error, "harklight_request_needs_answer_controls"}
 
       true ->
@@ -1578,6 +1601,7 @@ defmodule Tightbeam.HarklightSend do
            progress_chat_requested: progress? and not progress_passthrough and reply == true,
            body: body,
            choices: choices,
+           choice_groups: choice_groups,
            files: files,
            answer_ui: answer_ui,
            vendor: vendor,

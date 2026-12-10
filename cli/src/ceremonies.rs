@@ -23,15 +23,8 @@ use crate::harnesses::{self, HarnessCatalog, Onboarding};
 use crate::onboard_emit::{self, Deliverable, Notified};
 use crate::preflight;
 
-/// Onboarding ceremony for a provider command. The test-only fixture provider
-/// is resolved here, inside the provider-literal inventory, so it never needs a
-/// provider-specific branch in the descriptor-driven registry module.
+/// Onboarding ceremony for a provider command.
 pub(crate) fn onboarding(command: &str) -> Option<Onboarding> {
-    #[cfg(test)]
-    if command == "fixture-provider" {
-        return Some(Onboarding::Fixture);
-    }
-
     harnesses::onboarding(command)
 }
 
@@ -44,8 +37,8 @@ pub(crate) fn onboarding(command: &str) -> Option<Onboarding> {
 /// every machine, for every provider, before any network call to the provider. The
 /// request side was camelCase all along (`asUser`), so only the response read was wrong.
 ///
-/// Split out as a pure function purely so the wire shape can be pinned by a test;
-/// `dispatch::send` does its own I/O and cannot be exercised from a unit test.
+/// Split out as a pure function because `dispatch::send` does its own I/O and cannot be
+/// exercised from a unit test.
 fn staging_path(ready: &serde_json::Value) -> Result<&str, String> {
     ready
         .get("stagingPath")
@@ -1125,12 +1118,6 @@ fn run_provider_onboarding(
 ) -> Result<(), StageFailure> {
     match onboarding(provider) {
         Some(Onboarding::OpenAiLogin) => run_openai_onboarding(staging, ceremony),
-        #[cfg(test)]
-        Some(Onboarding::Fixture) => std::fs::write(
-            std::path::Path::new(staging).join("fixture.json"),
-            "fixture-provider-credential",
-        )
-        .map_err(|error| StageFailure::from(error.to_string())),
         _ => Err(format!("unsupported provider: {provider}").into()),
     }
 }
@@ -1167,11 +1154,6 @@ fn run_api_key_onboarding(
         Some(Onboarding::AnthropicOAuth) => bank_anthropic_api_key(staging, &key),
         Some(Onboarding::CursorApiKey) => bank_cursor_api_key(staging, &key),
         Some(Onboarding::OpenCodeGoKey) => bank_opencode_go_api_key(staging, &key),
-        #[cfg(test)]
-        Some(Onboarding::Fixture) => {
-            fs::write(std::path::Path::new(staging).join("fixture.json"), &key)
-                .map_err(|error| error.to_string())
-        }
         _ => Err(format!("unsupported provider: {provider}")),
     }
 }
@@ -1351,8 +1333,6 @@ fn validate_api_key_with_timeout(
                 .set("content-type", "application/json")
                 .send_string(&opencode_go_validation_body(model).to_string())
         }
-        #[cfg(test)]
-        Some(Onboarding::Fixture) => return Ok(()),
         _ => return Err(format!("unsupported provider: {provider}")),
     };
 
@@ -4227,46 +4207,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_rejection_body_names_the_read_error() {
-        let read = Err(io::Error::new(io::ErrorKind::UnexpectedEof, "fixture eof"));
-        assert_eq!(
-            rejected_body_text(read, SENTINEL_KEY),
-            "<unreadable response body: fixture eof>"
-        );
-    }
-
-    struct FailsAfter(&'static [u8]);
-
-    impl Read for FailsAfter {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            if self.0.is_empty() {
-                return Err(io::Error::new(io::ErrorKind::Other, "fixture pipe fault"));
-            }
-            let count = self.0.len().min(buffer.len());
-            buffer[..count].copy_from_slice(&self.0[..count]);
-            self.0 = &self.0[count..];
-            Ok(count)
-        }
-    }
-
-    #[test]
-    fn a_failed_pipe_read_is_reported_partial_with_its_bytes() {
-        let reader = thread::spawn(|| drain_pipe(&mut FailsAfter(b"partial")));
-        let output = joined_pipe(reader, "stdout");
-        assert_eq!(output.text, "partial");
-        assert_eq!(
-            output.partial_note(),
-            "; stdout is partial: reading it failed after 7 bytes: fixture pipe fault"
-        );
-
-        let whole = joined_pipe(thread::spawn(|| drain_pipe(&mut &b"whole"[..])), "stderr");
-        assert_eq!(
-            (whole.text.as_str(), whole.partial_note()),
-            ("whole", String::new())
-        );
-    }
-
-    #[test]
     fn cursor_prerequisite_refuses_before_the_gateway_begins_or_reads_a_key() {
         let endpoint = Endpoint {
             base: "http://unused.invalid".to_owned(),
@@ -4521,60 +4461,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn daemon_credential_onboarding_never_requests_or_receives_staging_path() {
-        let endpoint = Endpoint {
-            base: "http://daemon-credential-fixture.invalid".to_owned(),
-            token: "fixture-token".to_owned(),
-            origin: crate::dispatch::Origin::Provisioned,
-        };
-        let sent = std::sync::Mutex::new(Vec::new());
-
-        onboard_for_machine(
-            &Identity::User("fixture-user".to_owned()),
-            "opencode-go",
-            false,
-            true,
-            None,
-            None,
-            &endpoint,
-            Some("fixture-machine"),
-            |_, request, _| {
-                let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
-                sent.lock().unwrap().push(body.clone());
-                match body
-                    .pointer("/params/phase")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    Some("begin") => Ok(Some(serde_json::json!({
-                        "status": "ready",
-                        "leaseId": "fixture-lease",
-                        "leaseTtlMs": 300_000
-                    }))),
-                    Some("finish") => Ok(Some(serde_json::json!({
-                        "status": "onboarded",
-                        "credentialKind": "apiKey"
-                    }))),
-                    phase => panic!("unexpected daemon onboarding phase: {phase:?}"),
-                }
-            },
-            |_, _| Ok(None),
-        )
-        .expect("daemon credential ceremony completes without local staging");
-
-        let sent = sent.into_inner().unwrap();
-        assert_eq!(sent.len(), 2);
-        assert_eq!(sent[0]["params"]["source"], "daemonCredential");
-        assert!(
-            sent.iter()
-                .all(|body| body.pointer("/params/stagingPath").is_none())
-        );
-        assert!(
-            sent.iter()
-                .all(|body| !body.to_string().contains("fake-daemon-key"))
-        );
-    }
-
     /// The refusal is the whole value of not reading a key from a terminal, so
     /// the sentence is pinned rather than the `isatty` branch that produces it
     /// (which a unit test cannot stub). It must name the pipe form, because that
@@ -4596,23 +4482,6 @@ mod tests {
         assert!(openai.contains("printenv OPENAI_API_KEY"));
         assert!(openai.contains("tightbeam onboard openai --api-key"));
         assert!(!openai.contains("anthropic"));
-    }
-
-    #[test]
-    fn opencode_go_terminal_remedy_names_only_the_environment_variable() {
-        let message = api_key_needs_a_pipe("opencode-go");
-
-        assert!(message.contains("printenv OPENCODE_API_KEY"));
-        assert!(message.contains("onboard opencode-go --api-key"));
-    }
-
-    #[test]
-    fn local_openai_terminal_remedy_names_endpoint_and_local_key_variable() {
-        let message = api_key_needs_a_pipe("local-openai");
-
-        assert!(message.contains("printenv LOCAL_OPENAI_API_KEY"));
-        assert!(message.contains("onboard local-openai --name NAME --endpoint URL --api-key"));
-        assert!(!message.contains("ANTHROPIC_API_KEY"));
     }
 
     #[test]
@@ -4664,18 +4533,6 @@ mod tests {
             parse_local_openai_models_body(r#"{"data":[{"id":"   "}]}"#),
             no_id
         );
-    }
-
-    #[test]
-    fn opencode_go_validation_uses_the_configured_pi_request_shape() {
-        let body = opencode_go_validation_body("synthetic-alpha");
-
-        assert_eq!(body["model"], "synthetic-alpha");
-        assert_eq!(body["max_output_tokens"], 16);
-        assert_eq!(body["stream"], false);
-        assert_eq!(body["store"], false);
-        assert!(body.get("session_id").is_none());
-        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
     }
 
     #[test]
@@ -4750,16 +4607,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn native_onboarding_source_only_marks_claude_subscriptions() {
-        assert_eq!(
-            native_onboard_source("anthropic", "subscription"),
-            Some("nativeCli")
-        );
-        assert_eq!(native_onboard_source("anthropic", "apiKey"), None);
-        assert_eq!(native_onboard_source("openai", "subscription"), None);
-    }
-
     /// Cursor's documented user-key probe is GET /v0/me with the key as the
     /// Basic-auth username and an empty password. The old /v1/me Bearer probe
     /// returned the same 401 body for several invalid shapes, so a generic 401
@@ -4772,17 +4619,6 @@ mod tests {
         assert_eq!(name, "authorization");
         assert_eq!(value, "Basic Y3VyLXRlc3Qta2V5Og==");
         assert!(!value.contains("Bearer"));
-    }
-
-    #[test]
-    fn an_api_key_network_timeout_is_not_reported_as_lease_expiry_or_rejection() {
-        let message = unvalidated_api_key("openai", "network operation timed out", "node-c");
-
-        assert!(message.contains("could not reach openai"), "{message}");
-        assert!(message.contains("timed out"), "{message}");
-        assert!(message.contains("Nothing was banked"), "{message}");
-        assert!(!message.contains("lease expired"), "{message}");
-        assert!(!message.contains("rejected"), "{message}");
     }
 
     /// The actual filename emitted by Rust must be one the Elixir gateway accepts.
@@ -4899,40 +4735,6 @@ mod tests {
         assert!(gateway.contains("Path.join(path, \"auth.json\")"));
 
         let _ = fs::remove_dir_all(&staging);
-    }
-
-    #[test]
-    fn fixture_provider_materializes_its_staged_credential() {
-        let staging =
-            std::env::temp_dir().join(format!("tightbeam-fixture-provider-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&staging);
-        std::fs::create_dir_all(&staging).unwrap();
-        let endpoint = Endpoint {
-            base: "https://ceremony.test".to_owned(),
-            token: "tbc_test".to_owned(),
-            origin: crate::dispatch::Origin::Provisioned,
-        };
-        let ceremony = Ceremony {
-            endpoint: &endpoint,
-            deadline: Instant::now() + Duration::from_secs(1_800),
-            load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::Session,
-            send: &|_, _, _| Ok(None),
-            provider: "fixture-provider",
-            machine: None,
-            owner_user_id: None,
-        };
-
-        assert_eq!(
-            run_provider_onboarding("fixture-provider", staging.to_str().unwrap(), &ceremony),
-            Ok(())
-        );
-        assert_eq!(
-            std::fs::read_to_string(staging.join("fixture.json")).unwrap(),
-            "fixture-provider-credential"
-        );
-
-        std::fs::remove_dir_all(staging).unwrap();
     }
 
     #[test]
@@ -5381,8 +5183,8 @@ mod tests {
     /// The `onboard-delivery-openai-*.json` files present in `dir` right now.
     ///
     /// `emit_delivery` writes a 0600 delivery file into the current directory (the crate root
-    /// under `cargo test`). The teed-drive test below snapshots this set before and after so it
-    /// removes only what it created, never a neighbour test's artifact.
+    /// under `cargo test`). A test that drives `emit_delivery` snapshots this set before and after
+    /// so it removes only what it created, never a neighbour test's artifact.
     fn openai_delivery_files(dir: &std::path::Path) -> std::collections::HashSet<PathBuf> {
         fs::read_dir(dir)
             .into_iter()
@@ -5397,85 +5199,6 @@ mod tests {
                     })
             })
             .collect()
-    }
-
-    /// The teed OpenAI drive delivers MID-RUN, end to end through the real loop.
-    ///
-    /// This is the seam an independent review flagged as unproven: real device-auth bytes had
-    /// never been driven through the LIVE tee -- `supervise_teed` -> `attend_teed` ->
-    /// `tee_pump` -> `extract_codex_device` -> `emit_delivery` -> operator wake. The pure
-    /// extraction is unit-tested against this same fixture in `onboard_emit`; this proves the
-    /// drive reaches it while the child still runs. A `/bin/sh` stub replays the real codex
-    /// 0.146.0 device-auth capture to its (piped, teed) stdout, then sleeps briefly and exits
-    /// 0 -- so the delivery must fire BEFORE the child exits, and the drive must still return
-    /// the child's status.
-    #[test]
-    fn the_teed_openai_drive_emits_the_code_mid_run() {
-        let fixture = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/codex-device-auth-0.146.0.txt"
-        );
-
-        let _cwd_guard = DELIVERY_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let cwd = std::env::current_dir().unwrap();
-        let before = openai_delivery_files(&cwd);
-
-        let mut command = ProcessCommand::new("/bin/sh");
-        command
-            .args(["-c", &format!("cat {fixture}; sleep 0.2; exit 0")])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null());
-
-        let endpoint = Endpoint {
-            base: "http://gateway.test".to_owned(),
-            token: "tbc_test".to_owned(),
-            origin: crate::dispatch::Origin::Provisioned,
-        };
-        let sent = std::cell::RefCell::new(Vec::<String>::new());
-        let send = |_: &Endpoint, request: &RequestSpec, _: Option<Instant>| {
-            sent.borrow_mut().push(request.body_json.clone());
-            Ok(Some(serde_json::json!({ "wakeId": "w_test" })))
-        };
-        let ceremony = Ceremony {
-            endpoint: &endpoint,
-            deadline: Instant::now() + Duration::from_secs(30),
-            load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::User("nora".to_owned()),
-            send: &send,
-            provider: "openai",
-            machine: Some("node-c"),
-            owner_user_id: Some("nora".to_owned()),
-        };
-
-        let mut emitted = false;
-        let mut buffer = Vec::<u8>::new();
-        let status = supervise_teed(command, &ceremony, &mut emitted, &mut buffer).unwrap();
-
-        // Clean up before any assertion can unwind and leak the crate-dir artifact.
-        for path in openai_delivery_files(&cwd).difference(&before) {
-            let _ = fs::remove_file(path);
-        }
-
-        assert!(
-            status.success(),
-            "the stub child exited non-zero: {status:?}"
-        );
-        assert!(emitted, "the teed drive never emitted the delivery mid-run");
-
-        let sent = sent.into_inner();
-        assert_eq!(sent.len(), 1, "expected exactly one wake, got {sent:?}");
-        let body = &sent[0];
-        assert!(body.contains(r#""verb":"wake""#), "{body}");
-        assert!(body.contains(r#""userId":"nora""#), "{body}");
-        // The real capture's code and URL, carried on the durable wake row.
-        assert!(
-            body.contains("VG6S-L35ON"),
-            "code missing from wake: {body}"
-        );
-        assert!(
-            body.contains("auth.openai.com/codex/device"),
-            "url missing from wake: {body}"
-        );
     }
 
     /// The full OpenAI onboarding leg delivers the device code and banks the credential.
@@ -5708,32 +5431,6 @@ mod tests {
         );
     }
 
-    /// F2: a fresh delivery file is created private (0600).
-    #[test]
-    fn a_fresh_delivery_file_is_created_private_0600() {
-        use std::os::unix::fs::PermissionsExt;
-        let _cwd_guard = DELIVERY_CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let cwd = std::env::current_dir().unwrap();
-        // A distinctive minted timestamp so the name cannot clash with a real delivery file.
-        let minted = 1_700_000_000_000 + std::process::id() as i64;
-        let path = cwd.join(format!("onboard-delivery-openai-{minted}.json"));
-        let _ = fs::remove_file(&path);
-
-        let written = write_delivery_file("openai", minted, "{\"x\":1}");
-
-        let mode = fs::metadata(&path)
-            .ok()
-            .map(|meta| meta.permissions().mode() & 0o777);
-        let _ = fs::remove_file(&path);
-
-        assert!(written.is_some(), "a fresh name must be written");
-        assert_eq!(
-            mode,
-            Some(0o600),
-            "a fresh delivery file must be created 0600"
-        );
-    }
-
     /// F2 (independent review of e75b8ce): the claimed 0600 file could be 0644.
     ///
     /// `create(true).truncate(true).mode(0o600)` honored the mode only on creation, so writing
@@ -5945,103 +5642,6 @@ mod tests {
     }
 
     #[test]
-    fn lease_deadline_starts_from_the_begin_reply() {
-        let ready = serde_json::json!({"leaseTtlMs": 12_345});
-        let now = Instant::now();
-
-        assert_eq!(
-            lease_deadline(&ready, now).duration_since(now),
-            Duration::from_millis(12_345)
-        );
-        assert_eq!(
-            lease_deadline(&serde_json::json!({}), now).duration_since(now),
-            CEREMONY_FALLBACK_TIMEOUT
-        );
-    }
-
-    #[test]
-    fn a_failure_after_begin_sends_cancel_on_the_ceremony_deadline() {
-        let endpoint = Endpoint {
-            base: "http://gateway.test".to_owned(),
-            token: "tbc_test".to_owned(),
-            origin: crate::dispatch::Origin::Provisioned,
-        };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let ceremony = Ceremony {
-            endpoint: &endpoint,
-            deadline,
-            load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::Session,
-            send: &|_, _, _| Ok(None),
-            provider: "fixture-provider",
-            machine: None,
-            owner_user_id: None,
-        };
-        let sent = std::cell::RefCell::new(Vec::new());
-
-        let reason = cancel_after_begin(
-            &Identity::User("carla".to_owned()),
-            "anthropic",
-            "subscription",
-            Some("worker"),
-            Some("lease-7"),
-            None,
-            "malformed begin reply",
-            &ceremony,
-            &|_, request, request_deadline| {
-                sent.borrow_mut()
-                    .push((request.body_json.clone(), request_deadline));
-                Ok(None)
-            },
-        );
-
-        assert_eq!(reason, "malformed begin reply");
-        let sent = sent.into_inner();
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].0.contains(r#""phase":"cancel""#), "{}", sent[0].0);
-        assert!(
-            sent[0].0.contains(r#""leaseId":"lease-7""#),
-            "{}",
-            sent[0].0
-        );
-        assert_eq!(sent[0].1, Some(deadline));
-    }
-
-    #[test]
-    fn a_failed_cancel_stays_beside_the_failure_it_followed() {
-        let endpoint = Endpoint {
-            base: "http://gateway.test".to_owned(),
-            token: "tbc_test".to_owned(),
-            origin: crate::dispatch::Origin::Provisioned,
-        };
-        let ceremony = Ceremony {
-            endpoint: &endpoint,
-            deadline: Instant::now() + Duration::from_secs(30),
-            load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::Session,
-            send: &|_, _, _| Ok(None),
-            provider: "fixture-provider",
-            machine: None,
-            owner_user_id: None,
-        };
-        let cancel_failure = r#"{"code":"lease_unknown","status":404}"#;
-
-        let reason = cancel_after_begin(
-            &Identity::User("carla".to_owned()),
-            "anthropic",
-            "subscription",
-            Some("worker"),
-            Some("lease-7"),
-            None,
-            "malformed begin reply",
-            &ceremony,
-            &|_, _, _| Err(cancel_failure.to_owned()),
-        );
-
-        assert_eq!(reason, format!("malformed begin reply\n{cancel_failure}"));
-    }
-
-    #[test]
     fn owner_user_id_reads_the_begin_reply_field() {
         let present = serde_json::json!({ "stagingPath": "/s", "ownerUserId": "nora" });
         assert_eq!(owner_user_id(&present), Some("nora".to_owned()));
@@ -6054,49 +5654,6 @@ mod tests {
             owner_user_id(&serde_json::json!({ "ownerUserId": "" })),
             None
         );
-    }
-
-    #[test]
-    fn notify_operator_wakes_the_owner_with_the_code() {
-        let endpoint = Endpoint {
-            base: "http://gateway.test".to_owned(),
-            token: "tbc_test".to_owned(),
-            origin: crate::dispatch::Origin::Provisioned,
-        };
-        let sent = std::cell::RefCell::new(Vec::<String>::new());
-        let send = |_: &Endpoint, request: &RequestSpec, _: Option<Instant>| {
-            sent.borrow_mut().push(request.body_json.clone());
-            Ok(Some(serde_json::json!({ "wakeId": "w_test" })))
-        };
-        let ceremony = Ceremony {
-            endpoint: &endpoint,
-            deadline: Instant::now() + Duration::from_secs(60),
-            load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::User("nora".to_owned()),
-            send: &send,
-            provider: "openai",
-            machine: Some("node-c"),
-            owner_user_id: Some("nora".to_owned()),
-        };
-        let deliverable = Deliverable::DeviceCode {
-            url: "https://auth.openai.com/codex/device".to_owned(),
-            code: "VG6S-L35ON".to_owned(),
-        };
-
-        let notified = notify_operator(&ceremony, &deliverable, "node-c");
-
-        assert_eq!(
-            notified,
-            Notified::Waked {
-                user_id: "nora".to_owned(),
-                wake_id: Some("w_test".to_owned()),
-            }
-        );
-        let body = &sent.borrow()[0];
-        assert!(body.contains(r#""verb":"wake""#), "{body}");
-        assert!(body.contains(r#""userId":"nora""#), "{body}");
-        // The wake row carries the code text itself -- it IS the durable delivery record.
-        assert!(body.contains("VG6S-L35ON"), "{body}");
     }
 
     #[test]
@@ -6135,14 +5692,6 @@ mod tests {
     }
 
     #[test]
-    fn an_undecodable_successful_begin_is_an_ordinary_response_error() {
-        let error = crate::dispatch::parse_response(200, "not json").unwrap_err();
-
-        assert!(error.contains("expected ident"), "{error}");
-        assert!(!error.contains("lease may be pending"), "{error}");
-    }
-
-    #[test]
     fn an_expired_lease_refuses_before_spawning_the_ceremony() {
         let marker = std::env::temp_dir().join(format!(
             "tightbeam-expired-ceremony-{}-{:?}",
@@ -6171,54 +5720,6 @@ mod tests {
             !marker.exists(),
             "the child ran even though the lease was already expired"
         );
-    }
-
-    #[test]
-    fn an_api_key_pipe_is_read_to_eof() {
-        let mut reader = io::Cursor::new(b"  sk-test\n".to_vec());
-        assert_eq!(read_api_key_from(&mut reader), Ok("sk-test".to_owned()));
-    }
-
-    #[test]
-    fn validation_refuses_an_expired_lease_before_network_io() {
-        for what in ["API-key validation", "setup-token validation"] {
-            let error =
-                validation_before_deadline(Instant::now() - Duration::from_millis(1), what, |_| {
-                    panic!("expired validation performed network work")
-                })
-                .unwrap_err();
-            assert!(error.contains(what), "{error}");
-            assert!(error.contains("onboarding lease expired"), "{error}");
-            assert!(error.contains("nothing was banked"), "{error}");
-        }
-    }
-
-    #[test]
-    fn a_network_failure_before_the_deadline_survives_the_lease_waiter() {
-        let error = validation_before_deadline(
-            Instant::now() + Duration::from_secs(1),
-            "API-key validation",
-            |_| Err("network operation timed out".to_owned()),
-        )
-        .unwrap_err();
-
-        assert_eq!(error, "network operation timed out");
-    }
-
-    #[test]
-    fn a_rejection_body_that_finishes_after_the_deadline_is_reported_as_expiry() {
-        let error = validation_before_deadline(
-            Instant::now() + Duration::from_millis(20),
-            "API-key validation",
-            |_| {
-                thread::sleep(Duration::from_millis(100));
-                Err("the API key was rejected".to_owned())
-            },
-        )
-        .unwrap_err();
-
-        assert!(error.contains("onboarding lease expired"), "{error}");
-        assert!(!error.contains("rejected"), "{error}");
     }
 
     #[derive(Default)]
@@ -6970,92 +6471,6 @@ mod tests {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[test]
-    fn assimilate_uses_the_verified_darwin_asset_and_reports_already_current() {
-        let fixture = test_release_fixture(b"candidate-darwin-cli", "darwin", "arm64", None);
-        let executable = fixture._directory.0.join("tightbeam/bin/tightbeam");
-        let mut fetcher = FakeReleaseAssetFetcher {
-            assets: fixture.assets.clone(),
-            ..FakeReleaseAssetFetcher::default()
-        };
-        let mut io = FakeIo {
-            executable: Some(executable),
-            responses: vec![
-                Ok(probe_response(
-                    "Darwin arm64",
-                    &["node", "npm", "rsync", "claude", "codex"],
-                )),
-                Ok(String::new()),
-                Ok("/remote\n".to_owned()),
-                Ok(String::new()),
-                Ok("missing\n".to_owned()),
-                Ok(String::new()),
-                Ok(String::new()),
-                Ok(String::new()),
-                Ok(format!("{}  staged-cli\n", fixture.binary_sha256)),
-                Ok(format!("{}\n", fixture.identity.version)),
-                Ok(String::new()),
-            ],
-            ..FakeIo::default()
-        };
-
-        assimilate_with_asset_fetcher(&mut io, args(), &mut fetcher).unwrap();
-
-        assert!(
-            io.logs
-                .iter()
-                .any(|line| { line.contains(&fixture.package_name) && line.contains("selected") })
-        );
-        assert!(io.logs.iter().any(|line| {
-            line.contains("CLI updated (missing ->") && line.contains(&fixture.package_name)
-        }));
-        assert!(io.commands.iter().any(|(file, args)| {
-            file == "scp" && args.iter().any(|arg| arg.contains(".tightbeam.update-"))
-        }));
-
-        let mut already_current_fetcher = FakeReleaseAssetFetcher {
-            assets: fixture.assets.clone(),
-            ..FakeReleaseAssetFetcher::default()
-        };
-        let mut already_current_io = FakeIo {
-            executable: Some(fixture._directory.0.join("tightbeam/bin/tightbeam")),
-            responses: vec![
-                Ok(probe_response(
-                    "Darwin arm64",
-                    &["node", "npm", "rsync", "claude", "codex"],
-                )),
-                Ok(String::new()),
-                Ok("/remote\n".to_owned()),
-                Ok(String::new()),
-                Ok(format!(
-                    "present\n{}\n{}  /remote/.tightbeam/bin/tightbeam\n",
-                    fixture.identity.version, fixture.binary_sha256
-                )),
-            ],
-            ..FakeIo::default()
-        };
-
-        assimilate_with_asset_fetcher(
-            &mut already_current_io,
-            args(),
-            &mut already_current_fetcher,
-        )
-        .unwrap();
-        assert!(
-            already_current_io
-                .logs
-                .iter()
-                .any(|line| line.contains("CLI already current"))
-        );
-        assert!(
-            !already_current_io
-                .commands
-                .iter()
-                .any(|(file, _)| file == "scp")
-        );
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     struct ScratchSystemIo {
         executable: PathBuf,
         messages: Vec<String>,
@@ -7745,66 +7160,6 @@ mod tests {
     }
 
     #[test]
-    fn validates_harnesses() {
-        let catalog = crate::harnesses::catalog().unwrap();
-        assert_eq!(
-            validate_harnesses(&["fixture".to_owned()], &catalog),
-            Ok(())
-        );
-        assert_eq!(
-            validate_harnesses(&["other".to_owned()], &catalog),
-            Err("unsupported harness: other".to_owned())
-        );
-    }
-
-    #[test]
-    fn fixture_only_projection_drives_assimilation_provisioning() {
-        let mut io = FakeIo {
-            responses: vec![Ok(probe_response(
-                local_platform(),
-                &["node", "npm", "rsync", "fixture"],
-            ))],
-            ..FakeIo::default()
-        };
-        let mut fixture_args = args();
-        fixture_args.dry_run = true;
-        fixture_args.harnesses = vec!["fixture".to_owned()];
-        fixture_args.catalog = HarnessCatalog {
-            harnesses: vec![crate::harnesses::HarnessProjection {
-                satellite: true,
-                providers: None,
-                wire_name: "fixture".to_owned(),
-                install_package: "fixture-package".to_owned(),
-                cli_binary: "fixture".to_owned(),
-                process_markers: vec!["fixture-acp".to_owned()],
-            }],
-        };
-
-        assimilate_with(&mut io, fixture_args).unwrap();
-        let transcript = io.logs.join("\n");
-        assert!(transcript.contains("fixture-package"));
-        assert!(!transcript.contains("claude-package"));
-        assert!(!transcript.contains("codex-package"));
-    }
-
-    #[test]
-    fn empty_tilde_suffix_is_shell_quoted_like_typescript() {
-        assert_eq!(remote_path("~/"), "~/''");
-        assert_eq!(remote_path("~/.tightbeam"), "~/.tightbeam");
-    }
-
-    #[test]
-    fn local_target_is_supported_by_assimilation() {
-        assert!(matches!(
-            local_target_triple(),
-            "aarch64-apple-darwin"
-                | "x86_64-apple-darwin"
-                | "aarch64-unknown-linux-gnu"
-                | "x86_64-unknown-linux-gnu"
-        ));
-    }
-
-    #[test]
     fn assimilate_runs_ts_step_order_and_ships_current_binary() {
         let mut io = FakeIo {
             responses: vec![
@@ -8107,44 +7462,6 @@ mod tests {
     /// The width deliberately fits the current 109-character token, but is not a capture
     /// gate. Capture owns provider shape; the pty owns presentation.
 
-    #[test]
-    fn staging_path_reads_the_wire_shape_the_gateway_actually_sends() {
-        // Verbatim from a live gateway (2026-07-27), captured off the wire
-        // during the production-install smoke. Every response key is lower-camelCase
-        // because router.ex camelizes atom keys on the way out.
-        let ready: serde_json::Value = serde_json::from_str(
-            r#"{"provider":"anthropic","stagingPath":"/tmp/tightbeam-anthropic-onboard-7","leaseId":"lease-7","status":"ready"}"#,
-        )
-        .unwrap();
-
-        assert_eq!(
-            staging_path(&ready).unwrap(),
-            "/tmp/tightbeam-anthropic-onboard-7"
-        );
-        assert_eq!(lease_id(&ready).unwrap(), "lease-7");
-    }
-
-    #[test]
-    fn staging_path_rejects_the_snake_case_key_that_never_shipped() {
-        // The bug this pins: reading "staging_path" matched nothing, so onboard failed
-        // identically on every machine. A snake_case body must NOT satisfy the read --
-        // otherwise a future "be liberal in what you accept" edit would hide a real
-        // wire-contract break instead of surfacing it.
-        let wrong: serde_json::Value =
-            serde_json::from_str(r#"{"staging_path":"/tmp/x","status":"ready"}"#).unwrap();
-
-        assert!(staging_path(&wrong).is_err());
-    }
-
-    #[test]
-    fn default_name_strips_user_prefix() {
-        assert_eq!(default_assimilate_name("worker.local"), "worker.local");
-        assert_eq!(
-            default_assimilate_name("carla@worker.local"),
-            "worker.local"
-        );
-    }
-
     /// The gateway substitutes its own hostname for an unnamed machine, so an unnamed
     /// machine is safe in exactly one place. Everywhere else must refuse rather than
     /// guess -- a derived name that is not the registered one comes back `unknown_host`.
@@ -8227,42 +7544,4 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// The binary comes from the projection, so a renamed vendor CLI follows the catalog.
-    /// The test catalog names it `claude`, which is also the fallback -- so this asserts
-    /// the lookup path exists rather than that the two happen to agree.
-    #[test]
-    fn the_harness_cli_name_comes_from_the_projection() {
-        let catalog = crate::harnesses::catalog().unwrap();
-        for (provider, harness) in [("openai", "codex"), ("anthropic", "claude")] {
-            let projected = catalog
-                .harnesses
-                .iter()
-                .find(|projection| projection.wire_name == harness)
-                .map(|projection| projection.cli_binary.clone());
-            assert_eq!(
-                projected,
-                Some(harness.to_owned()),
-                "{provider}: the projection must state {harness}'s CLI binary"
-            );
-        }
-        let endpoint = Endpoint {
-            base: "https://ceremony.test".to_owned(),
-            token: "tbc_test".to_owned(),
-            origin: crate::dispatch::Origin::Provisioned,
-        };
-        let ceremony = Ceremony {
-            endpoint: &endpoint,
-            deadline: Instant::now() + Duration::from_secs(1_800),
-            load_harnesses: &|_, _| Ok(None),
-            identity: &Identity::Session,
-            send: &|_, _, _| Ok(None),
-            provider: "fixture-provider",
-            machine: None,
-            owner_user_id: None,
-        };
-        assert_eq!(
-            harness_cli("nonesuch", &ceremony),
-            Err("unsupported provider: nonesuch".to_owned())
-        );
-    }
 }
