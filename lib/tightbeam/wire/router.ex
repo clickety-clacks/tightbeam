@@ -5448,6 +5448,12 @@ defmodule Tightbeam.Wire.Router do
   # Parameters the verb does not know: a strict described verb refuses them; every
   # other verb keeps them, as it always has, and they are counted and logged by
   # name only.
+  defp unknown_params("harness-health-transitions", params, _auth, _conn)
+       when not is_map(params) do
+    {:error, 400, "invalid",
+     "supply snapshot or a nonnegative after cursor with a limit of 1 to 100"}
+  end
+
   defp unknown_params(verb, params, auth, conn) when is_map(params) do
     keys = UnknownParams.unknown(params, Map.get(@param_keys, verb, %{}))
 

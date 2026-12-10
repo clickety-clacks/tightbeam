@@ -1092,6 +1092,13 @@ defmodule Tightbeam.Wire.RouterTest do
     }
 
     for params <- [
+          nil,
+          false,
+          true,
+          0,
+          "invalid",
+          [],
+          [1],
           %{},
           %{snapshot: false},
           %{snapshot: "true"},
