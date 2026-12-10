@@ -340,7 +340,8 @@ defmodule Tightbeam.Wire.Router do
       "features" => [
         "stale-turn-settlement-v1",
         "transcript-filters-v1",
-        "test-provider-base-urls-v1"
+        "test-provider-base-urls-v1",
+        "userModelSwitch"
       ],
       "adapters" => snapshot.adapters,
       "adaptersAsOf" => snapshot.as_of,
@@ -997,8 +998,8 @@ defmodule Tightbeam.Wire.Router do
     conn = Plug.Conn.fetch_query_params(conn)
     key = conn.query_params["sessionKey"] || ""
 
-    with {:ok, device} <- device_auth(conn),
-         {:ok, _session} <- visible_session(key, device, conn),
+    with {:ok, principal} <- session_status_principal(conn),
+         {:ok, _session} <- visible_session(key, principal, conn),
          status when not is_nil(status) <- session_status(conn).(key) do
       json(conn, 200, status)
     else
@@ -4027,6 +4028,24 @@ defmodule Tightbeam.Wire.Router do
 
   defp session_status(conn),
     do: deps(conn)[:session_status] || (&Tightbeam.Gateway.session_status/1)
+
+  defp session_status_principal(conn) do
+    if Tightbeam.Wire.OperatorSession.operator_token?(bearer_token(conn), deps(conn)) do
+      case Tightbeam.Wire.OperatorSession.resolve_user(db(conn), conn.query_params["asUser"]) do
+        {:ok, user} ->
+          Tightbeam.RequestContext.resolve_principal("user", user.user_id)
+          {:ok, user}
+
+        {:error, "not_found"} ->
+          {:error, 404, "not_found", nil}
+
+        {:error, "invalid_message"} ->
+          {:error, 400, "invalid_message", "asUser is required"}
+      end
+    else
+      device_auth(conn)
+    end
+  end
 
   defp cli_auth(conn) do
     with {:ok, auth} <- cli_token_auth(conn),

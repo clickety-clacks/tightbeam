@@ -20,6 +20,7 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
   }
 
   alias Tightbeam.GatewayTurnFixture.CoordinatorStub
+  alias Tightbeam.Wire.Router
 
   @default_preferences [
     {"synthetic-first", "low", nil},
@@ -431,6 +432,7 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
 
     with_gateway(
       fn %{db: db, config: config, lane: lane} ->
+        assert %{is_admin: false} = Devices.add_user(db, "chat-owner", false)
         first = Model.new("synthetic-first", effort: "low")
         second = Model.new("synthetic-second", effort: "high", context: "wide")
         corrected = Model.new("synthetic-corrected")
@@ -440,7 +442,7 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
 
         assert %{session_key: session_key} =
                  spawn.(%{
-                   origin: "user:synthetic-owner",
+                   origin: "user:chat-owner",
                    session_key: nil,
                    params: %{
                      archetype: "synthetic-ring",
@@ -464,14 +466,14 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
         {:ok, _ref, nil} =
           ConnRegistry.register(ConnRegistry, %{
             pid: self(),
-            user_id: "synthetic-owner",
+            user_id: "chat-owner",
             device_id: "role-choice",
             is_admin: false,
             subscriptions: MapSet.new(["chat"])
           })
 
         assert :appended =
-                 Gateway.deliver_prompt(session_key, "user:synthetic-owner", "select",
+                 Gateway.deliver_prompt(session_key, "user:chat-owner", "select",
                    db: db,
                    lane_manager: lane,
                    conn_registry: ConnRegistry,
@@ -531,12 +533,30 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
         assert :ok =
                  GenServer.call(Tightbeam.LaneManager, {:register_lane, session_key})
 
-        assert %{ok: true, requested: %{model: "synthetic-corrected"}} =
-                 Gateway.handlers(config)["tune"].(%{
-                   origin: "user:synthetic-owner",
-                   session_key: session_key,
-                   params: %{setting: "set_model", model: "synthetic-corrected"}
-                 })
+        body =
+          JSON.encode!(%{
+            verb: "tune",
+            asUser: "chat-owner",
+            sessionKey: session_key,
+            params: %{setting: "set_model", model: "synthetic-corrected"}
+          })
+
+        reply =
+          Plug.Test.conn(:post, "/agent/dispatch", body)
+          |> Plug.Conn.put_req_header("content-type", "application/json")
+          |> Plug.Conn.put_req_header("authorization", "Bearer chat-test-token")
+          |> Plug.Conn.put_req_header(
+            "x-tightbeam-cli-version",
+            Tightbeam.CliCompatibility.required_version()
+          )
+          |> Router.call(
+            Router.init(db: db, cli_token: "chat-test-token", handlers: Gateway.handlers(config))
+          )
+
+        assert reply.status == 200
+
+        assert %{"result" => %{"ok" => true, "requested" => %{"model" => "synthetic-corrected"}}} =
+                 JSON.decode!(reply.resp_body)
 
         assert_receive {:model_attempt, ^corrected}
         assert Org.get(db, session_key).model == corrected
