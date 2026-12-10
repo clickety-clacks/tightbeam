@@ -13362,7 +13362,7 @@ defmodule Tightbeam.GatewayTest do
 
       assert %{ok: false, code: unquote(expected_code), cleanup_status: "verified"} =
                Gateway.handlers(config)["tune"].(%{
-                 origin: "user:flynn",
+                 origin: "user:carla",
                  session_key: "k1",
                  params: %{setting: "set_harness", harness: "codex", model: ref}
                })
