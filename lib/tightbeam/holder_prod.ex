@@ -202,6 +202,8 @@ defmodule Tightbeam.HolderProd do
 
   # Judge the holder once. Every pending wake it created covers the agent,
   # including wakes addressed elsewhere or linked to a different obligation.
+  # Delivery waits for the holder's queued and running turns, so a holder with
+  # either is not prodded. The queued turn carrying its own prod is exempt.
   # Admission history stays in the existing table, with an agent episode key.
   @candidates """
   WITH holders AS MATERIALIZED (
@@ -236,7 +238,8 @@ defmodule Tightbeam.HolderProd do
               WHEN p.deliveredTurnSeq IS NOT NULL THEN p.firedAt END,
          NOT EXISTS (
            SELECT 1 FROM turns t INDEXED BY turns_pending
-           WHERE t.sessionKey=e.holderKey AND t.status IN ('queued','running') AND t.status='running'
+           WHERE t.sessionKey=e.holderKey AND t.status IN ('queued','running')
+             AND (t.status='running' OR t.seq IS NOT p.deliveredTurnSeq)
          ) AND NOT EXISTS (
            SELECT 1 FROM wakes w INDEXED BY holder_prod_agent_pending_creator
            WHERE w.creatorSessionKey=e.holderKey AND w.state='pending'
@@ -402,9 +405,15 @@ defmodule Tightbeam.HolderProd do
 
         n
       else
+        # A prod waiting behind its holder's queued or running turn cannot be
+        # delivered yet and is judged again when it can, so it holds no slot.
         [[reserved]] =
           Txn.q(txn, """
-          SELECT COUNT(*) FROM wakes INDEXED BY holder_prod_pending WHERE #{@pending_prod}
+          SELECT COUNT(*) FROM wakes INDEXED BY holder_prod_pending
+          WHERE #{@pending_prod} AND NOT EXISTS (
+            SELECT 1 FROM turns t INDEXED BY turns_pending
+            WHERE t.sessionKey=wakes.sessionKey AND t.status IN ('queued','running')
+          )
           """)
 
         reserved + delivered_in_hour(txn, at)
