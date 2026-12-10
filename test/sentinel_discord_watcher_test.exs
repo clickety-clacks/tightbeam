@@ -8,7 +8,9 @@ defmodule Tightbeam.SentinelDiscordWatcherTest do
   @cli Path.expand("../cli/target/release/tightbeam", __DIR__)
 
   setup do
-    root = Path.join(System.tmp_dir!(), "tb-discord-watcher-#{System.unique_integer([:positive])}")
+    root =
+      Path.join(System.tmp_dir!(), "tb-discord-watcher-#{System.unique_integer([:positive])}")
+
     base = Path.join(root, "runtime")
     previous = Application.get_env(:tightbeam, :kungfu_bundle_root_dir)
     Application.put_env(:tightbeam, :kungfu_bundle_root_dir, @bundles)
@@ -46,7 +48,11 @@ defmodule Tightbeam.SentinelDiscordWatcherTest do
 
   test "a mention and the reply a subscriber asks for traverse the real CLI and gateway", ctx do
     handlers =
-      Gateway.handlers(%{db: ctx.db, base_dir: ctx.base, wake_scheduler: :missing_discord_scheduler})
+      Gateway.handlers(%{
+        db: ctx.db,
+        base_dir: ctx.base,
+        wake_scheduler: :missing_discord_scheduler
+      })
 
     Tightbeam.Rules.load!(ctx.base, Map.keys(handlers))
 
@@ -168,7 +174,10 @@ defmodule Tightbeam.SentinelDiscordWatcherTest do
 
     assert {"sentinels/discord/message", mention} in facts
     assert {"sentinels/discord/mention", mention} in facts
-    refute Enum.any?(facts, fn {_kind, payload} -> payload |> JSON.encode!() =~ "fixture-bot-token" end)
+
+    refute Enum.any?(facts, fn {_kind, payload} ->
+             payload |> JSON.encode!() =~ "fixture-bot-token"
+           end)
 
     {:ok, prompts} =
       DB.query(ctx.db, "SELECT prompt FROM wakes WHERE sessionKey='answerer' ORDER BY createdAt")
