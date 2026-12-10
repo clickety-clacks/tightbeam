@@ -45,7 +45,8 @@ defmodule Tightbeam.HarklightAccounts do
   The environment an Agent call runs with. When neither the gateway nor the
   account configures an identity directory, Tightbeam supplies its own
   identity and state directories under its base directory. What an account
-  says wins, including `null`. These are set per call and are not exported to
+  says wins, including `null`. `HARKLIGHT_API_VERSION` is always Tightbeam's
+  own (`api_version/0`). These are set per call and are not exported to
   sessions.
   """
   def agent_env(account) do
@@ -55,9 +56,25 @@ defmodule Tightbeam.HarklightAccounts do
           do: [],
           else: own_directories()
 
-      {:ok, Map.to_list(Map.merge(Map.new(own), Map.new(settings)))}
+      {:ok,
+       own
+       |> Map.new()
+       |> Map.merge(Map.new(settings))
+       |> Map.put("HARKLIGHT_API_VERSION", api_version())
+       |> Map.to_list()}
     end
   end
+
+  # The Harklight API version Tightbeam's code and guidance are written for.
+  # Every Agent call declares it through `HARKLIGHT_API_VERSION`, so a newer
+  # bundled Agent still reads and writes the shape this release understands.
+  # Move it only together with the code and guidance for the new shape.
+  @api_version_file Path.expand("../../priv/harklight-api-version", __DIR__)
+  @external_resource @api_version_file
+  @api_version @api_version_file |> File.read!() |> String.trim()
+
+  @doc "The Harklight API version this Tightbeam speaks."
+  def api_version, do: @api_version
 
   defp own_directories do
     if System.get_env("HARKLIGHT_IDENTITY_DIR") do

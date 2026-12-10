@@ -8,7 +8,8 @@ without a second message; retry of an operation the journal does not hold is
 operation_absent (exit 1); a second retract is 409 already_retracted; messages
 and message-get read without changing anything. The Server is the directory
 named by HARKLIGHT_STAND_IN_SERVER; each --state-dir is one Agent journal.
-HARKLIGHT_DEVICE_PORT=1 means the Server cannot be reached. A file named
+HARKLIGHT_DEVICE_PORT=1 means the Server cannot be reached. A call without
+Tightbeam's HARKLIGHT_API_VERSION is refused. A file named
 fail-execute-once in the Server directory fails the next submit once.
 """
 import fcntl
@@ -18,6 +19,12 @@ import sys
 import uuid
 
 server = os.environ["HARKLIGHT_STAND_IN_SERVER"]
+# `tightbeam harklight-agent` must declare Tightbeam's Harklight API version.
+pin_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../priv/harklight-api-version")
+with open(pin_file) as handle:
+    if os.environ.get("HARKLIGHT_API_VERSION") != handle.read().strip():
+        print(json.dumps({"error": "api_version_not_declared"}))
+        sys.exit(2)
 args = sys.argv[1:]
 state = None
 while args and args[0].startswith("--"):

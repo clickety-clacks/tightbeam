@@ -240,7 +240,8 @@ defmodule Tightbeam.HarklightAgentTest do
     previous_accounts = Application.fetch_env(:tightbeam, :harklight_accounts)
 
     previous_values =
-      for key <- ~w(HARKLIGHT_IDENTITY_DIR HARKLIGHT_CA_FILE), do: {key, System.get_env(key)}
+      for key <- ~w(HARKLIGHT_IDENTITY_DIR HARKLIGHT_CA_FILE HARKLIGHT_API_VERSION),
+        do: {key, System.get_env(key)}
 
     on_exit(fn ->
       System.put_env("PATH", previous_path)
@@ -256,23 +257,33 @@ defmodule Tightbeam.HarklightAgentTest do
 
     File.write!(executable, """
     #!/bin/sh
-    printf '%s|%s|%s\n' "${HARKLIGHT_IDENTITY_DIR-unset}" "${HARKLIGHT_CA_FILE-unset}" "$*"
+    printf '%s|%s|%s|%s\n' "${HARKLIGHT_IDENTITY_DIR-unset}" "${HARKLIGHT_CA_FILE-unset}" "${HARKLIGHT_API_VERSION-unset}" "$*"
     """)
 
     File.chmod!(executable, 0o755)
     System.put_env("PATH", tmp <> ":" <> previous_path)
     System.put_env("HARKLIGHT_IDENTITY_DIR", "/local-identity")
     System.put_env("HARKLIGHT_CA_FILE", "/local-ca.pem")
+    # Tightbeam's own API version wins over an inherited or configured one.
+    System.put_env("HARKLIGHT_API_VERSION", "2099-01-01")
 
     Application.put_env(:tightbeam, :harklight_accounts, %{
-      "hosted" => %{"HARKLIGHT_IDENTITY_DIR" => "/hosted-identity", "HARKLIGHT_CA_FILE" => nil}
+      "hosted" => %{
+        "HARKLIGHT_IDENTITY_DIR" => "/hosted-identity",
+        "HARKLIGHT_CA_FILE" => nil,
+        "HARKLIGHT_API_VERSION" => "2099-01-01"
+      }
     })
 
     assert {:ok, default} = HarklightAgent.runner([], :pending)
-    assert default.(["journal-id"]) == {"/local-identity|/local-ca.pem|journal-id\n", 0}
+    version = Tightbeam.HarklightAccounts.api_version()
+    assert version == "2026-12-09"
+
+    assert default.(["journal-id"]) ==
+             {"/local-identity|/local-ca.pem|#{version}|journal-id\n", 0}
 
     assert {:ok, hosted} = HarklightAgent.runner([harklight_account: "hosted"], :pending)
-    assert hosted.(["journal-id"]) == {"/hosted-identity|unset|journal-id\n", 0}
+    assert hosted.(["journal-id"]) == {"/hosted-identity|unset|#{version}|journal-id\n", 0}
 
     assert HarklightAgent.runner([harklight_account: "missing"], :pending) ==
              {:error, "harklight_account_unknown"}

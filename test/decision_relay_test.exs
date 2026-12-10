@@ -329,7 +329,9 @@ defmodule Tightbeam.DecisionRelayTest do
     observer = Path.join(ctx.tmp, "observer")
 
     {output, 0} =
-      System.cmd(ctx.harklight.agent, ["--state-dir", observer | args], env: ctx.harklight.env)
+      System.cmd(ctx.harklight.agent, ["--state-dir", observer | args],
+        env: [{"HARKLIGHT_API_VERSION", Tightbeam.HarklightAccounts.api_version()} | ctx.harklight.env]
+      )
 
     JSON.decode!(output)
   end

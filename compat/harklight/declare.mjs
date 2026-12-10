@@ -1,7 +1,7 @@
 // The compatibility statement a release carries, computed from the matrix cells that passed.
 // A cell that failed or was not run is left out; nothing here is written by hand.
 //
-// Usage: node compat/harklight/declare.mjs <tightbeam|harklight-agent|harklight-server> <version> <results dir> <compatibility.json out>
+// Usage: node compat/harklight/declare.mjs <tightbeam|harklight-agent|harklight-server> <version> <results dir> <compatibility.json out> [<Harklight API version>]
 // Reads every cell.json under <results dir> (written by compat/harklight/action.yml), writes
 // compatibility.json and prints the release-notes line.
 import fs from 'node:fs';
@@ -33,7 +33,7 @@ export function readCells(resultsDir) {
   return cells;
 }
 
-export function declare(product, version, cells) {
+export function declare(product, version, cells, apiVersion = null) {
   const key = KEYS[product];
   if (!key) throw new Error(`Unknown product ${product}.`);
   const others = OTHERS[key];
@@ -44,9 +44,11 @@ export function declare(product, version, cells) {
   // A Tightbeam package that ships its own Agent says which; whether it passed shows in the list above.
   const ships = [...new Set(cells.filter(cell => cell.bundledAgent === true && cell.versions?.[key] === version)
     .map(cell => cell.versions.harklightAgent).filter(Boolean))];
+  // A Tightbeam release names the Harklight API version its code speaks (priv/harklight-api-version).
   const line = `Compatible with ${NAMES[others[0]]}: ${list(supported[others[0]])}. ` +
     `${NAMES[others[1]]}: ${list(supported[others[1]])}.` +
-    (ships.length ? ` Ships Harklight Agent: ${ships.join(', ')}.` : '');
+    (ships.length ? ` Ships Harklight Agent: ${ships.join(', ')}.` : '') +
+    (apiVersion ? ` Harklight API version: ${apiVersion}.` : '');
   const compatibility = {
     format: 'harklight-compatibility/v1',
     product,
@@ -54,15 +56,16 @@ export function declare(product, version, cells) {
     statement: line,
     ...Object.fromEntries(others.map(other => [other, { supportedVersions: supported[other] }])),
     ...(ships.length ? { shipsHarklightAgent: ships[0] } : {}),
+    ...(apiVersion ? { harklightApiVersion: apiVersion } : {}),
     tested: passed.map(cell => ({ versions: cell.versions, run: cell.run })),
   };
   return { line, compatibility };
 }
 
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').at(-1))) {
-  const [product, version, resultsDir, out] = process.argv.slice(2);
-  if (!out) throw new Error('Usage: declare.mjs <product> <version> <results dir> <compatibility.json out>');
-  const { line, compatibility } = declare(product, version, readCells(resultsDir));
+  const [product, version, resultsDir, out, apiVersion] = process.argv.slice(2);
+  if (!out) throw new Error('Usage: declare.mjs <product> <version> <results dir> <compatibility.json out> [<Harklight API version>]');
+  const { line, compatibility } = declare(product, version, readCells(resultsDir), apiVersion || null);
   fs.writeFileSync(out, `${JSON.stringify(compatibility, null, 2)}\n`);
   process.stdout.write(`${line}\n`);
 }
