@@ -23,6 +23,7 @@ defmodule Tightbeam.Wire.SeamTest do
   alias Tightbeam.{
     DB,
     Gateway,
+    HarklightLifecycle,
     Org,
     Roles,
     Rules,
@@ -536,6 +537,155 @@ defmodule Tightbeam.Wire.SeamTest do
              "outcome" => "committed",
              "wakeEffect" => "subscribed"
            } = result
+  end
+
+  test "a Progress due time crosses the wire to the Agent on send and update, and settles with them",
+       ctx do
+    handle = "069c53c7-765f-48d1-bda7-98b58ad94194"
+    parent = self()
+
+    prepared = %{
+      sender: "sender",
+      session: handle,
+      message: %{
+        title: "Index rebuild",
+        message_type: "progress",
+        progress: %{percent: 10, stage: "Build"}
+      },
+      files: [],
+      supersedes: [],
+      supersedes_local: []
+    }
+
+    progress_committed = fn op, revision ->
+      harklight_frame(%{
+        kind: "committed",
+        operation: "progress",
+        op_id: op,
+        response: %{message: %{item_id: "server-item", revision: revision}}
+      })
+    end
+
+    runner = fn
+      ["capabilities", "--local"] ->
+        harklight_frame(%{cli_features: %{progress_kind: true}})
+
+      ["journal-id"] ->
+        harklight_frame(%{kind: "journal", journal_id: "wire-fixture-journal"})
+
+      ["send", "--prepare", "--op-id", op | args] ->
+        send(parent, {:prepare_args, args})
+        harklight_frame(harklight_prepared(op, handle, prepared))
+
+      ["send", "--execute", "--op-id", op] ->
+        harklight_frame(harklight_committed(op, handle, prepared, []))
+
+      ["progress" | rest] = args ->
+        op = List.last(rest)
+        send(parent, {:progress_args, Enum.drop(args, -2)})
+
+        if "--next-update-due" in args,
+          do: harklight_frame(%{kind: "outcome_unknown", operation: "progress", op_id: op}, 7),
+          else: progress_committed.(op, 3)
+
+      ["retry", "--op-id", op, "--journal-id", "wire-fixture-journal"] ->
+        send(parent, {:progress_retried, op})
+        progress_committed.(op, 2)
+    end
+
+    handlers =
+      Gateway.handlers(%{
+        db: ctx.db,
+        base_dir: ctx.opts[:base_dir],
+        harklight_send_runner: runner
+      })
+
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+    session = create_session(ctx.db, "wire-harklight-progress-due", "carla")
+    Org.set_host(ctx.db, session.session_key, Tightbeam.Placement.local_host_name())
+
+    sent =
+      ok!(
+        dispatch_cli(ctx, session.cli_token, %{
+          verb: "harklight-send",
+          params: %{
+            harklightSession: "new",
+            senderId: "sender",
+            title: "Index rebuild",
+            messageType: "progress",
+            progress: 10,
+            progressStage: "Build",
+            nextUpdateDue: "2026-12-10T09:33:20Z"
+          }
+        })
+      )
+
+    assert sent["outcome"] == "committed"
+    assert_received {:prepare_args, args}
+    assert ["--next-update-due", "2026-12-10T09:33:20Z"] = Enum.take(args, -2)
+
+    assert {:ok, [["2026-12-10T09:33:20Z"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT json_extract(payload,'$.request.next_update_due') FROM harklight_send_operations WHERE opId=?1",
+               [sent["opId"]]
+             )
+
+    # The update's outcome is uncertain: its saved request carries the due time
+    # and settling retries that same operation.
+    uncertain =
+      JSON.decode!(
+        dispatch_cli(ctx, session.cli_token, %{
+          verb: "harklight-progress",
+          params: %{messageId: "server-item", percent: 40, stage: "Index", nextUpdateDue: "6h"}
+        }).resp_body
+      )["error"]
+
+    assert uncertain["outcome"] == "outcome_unknown"
+    op = uncertain["opId"]
+
+    assert_received {:progress_args, progress_args}
+
+    assert progress_args == [
+             "progress",
+             "--session",
+             handle,
+             "--request",
+             "server-item",
+             "--percent",
+             "40",
+             "--stage",
+             "Index",
+             "--next-update-due",
+             "6h"
+           ]
+
+    assert %{request: saved} = HarklightLifecycle.lookup_change(ctx.db, "server-item")
+    assert saved == progress_args ++ ["--op-id", op]
+
+    settled =
+      ok!(
+        dispatch_cli(ctx, session.cli_token, %{
+          verb: "harklight-settle",
+          params: %{messageId: "server-item"}
+        })
+      )
+
+    assert_received {:progress_retried, ^op}
+    assert settled["outcome"] == "committed"
+
+    # Omitted, nothing is passed and Harklight applies its default.
+    updated =
+      ok!(
+        dispatch_cli(ctx, session.cli_token, %{
+          verb: "harklight-progress",
+          params: %{messageId: "server-item", percent: 60, stage: "Index"}
+        })
+      )
+
+    assert updated["outcome"] == "committed"
+    assert_received {:progress_args, omitted}
+    refute "--next-update-due" in omitted
   end
 
   test "committed Harklight sends expose mapped contradiction matches in the result", ctx do
