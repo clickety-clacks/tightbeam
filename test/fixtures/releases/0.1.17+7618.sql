@@ -5,6 +5,14 @@ CREATE TABLE schema_stamp (
   stampedAt INTEGER NOT NULL
 );
 INSERT INTO schema_stamp VALUES('holder-role-provenance-v1-0118',1735689600000);
+CREATE TABLE org_settings (
+  key       TEXT PRIMARY KEY,
+  value     TEXT NOT NULL,
+  updatedAt INTEGER NOT NULL
+);
+INSERT INTO org_settings VALUES('first-run-tour','pending',1735689600000);
+INSERT INTO org_settings VALUES('record-event-feed-activation:assignment.opened','1735689600000',1735689600000);
+INSERT INTO org_settings VALUES('record-event-feed-activation:work_item.filed','1735689600000',1735689600000);
 CREATE TABLE rail_remedy_episodes (
   statute TEXT NOT NULL,
   subject TEXT NOT NULL,
@@ -98,8 +106,10 @@ CREATE TABLE lifecycle_events (
   subject TEXT    NOT NULL,
   detail  TEXT
 );
-INSERT INTO lifecycle_events VALUES(1,1735689600000,'condition_fact_filed','1','kind=decision-request-filed scope=dr_00000000-0000-4000-8000-000000000001 by=process:tightbeam');
-INSERT INTO lifecycle_events VALUES(2,1735689600000,'decision_request_opened','dr_00000000-0000-4000-8000-000000000001','raiser=agent:fixture:holder kind=operator owner=fixture assignment=asg_00000000-0000-4000-8000-000000000002');
+INSERT INTO lifecycle_events VALUES(1,1735689600000,'spinup','claude@fixture','reached; directories ensured; DENIED: host fixture is not ready for claude: adapter deployment failed: Adapter installation is disabled for release fixture seeding. (correct the reported npm failure in /fixture/base/adapters on fixture, then rerun the ACP adapter installation)');
+INSERT INTO lifecycle_events VALUES(2,1735689600000,'spinup','codex@fixture','reached; directories ensured; DENIED: host fixture is not ready for codex: adapter deployment failed: Adapter installation is disabled for release fixture seeding. (correct the reported npm failure in /fixture/base/adapters on fixture, then rerun the ACP adapter installation)');
+INSERT INTO lifecycle_events VALUES(3,1735689600000,'condition_fact_filed','1','kind=decision-request-filed scope=dr_00000000-0000-4000-8000-000000000001 by=process:tightbeam');
+INSERT INTO lifecycle_events VALUES(4,1735689600000,'decision_request_opened','dr_00000000-0000-4000-8000-000000000001','raiser=agent:fixture:holder kind=operator owner=fixture assignment=asg_00000000-0000-4000-8000-000000000002');
 CREATE TABLE rail_sweep_cleanup (
   id INTEGER PRIMARY KEY CHECK (id = 0)
 );
@@ -162,10 +172,10 @@ CREATE TABLE admin_projection_versions (
   item        TEXT,
   PRIMARY KEY (resource, primaryKey)
 );
-INSERT INTO admin_projection_versions VALUES('identity','served',1,1735689600000,'f555cff8ad625b978f2915e19e3830f9f518a0927446ffa174424960df892440','{"conflicts":[],"liveRevision":"6dae81361d9c8284ae2f67b313a0f082c528b00f","name":"served","sessionRevisions":{},"staleness":[],"state":"ready"}');
-INSERT INTO admin_projection_versions VALUES('kungfu','harklight-decision-briefings',1,1735689600000,'4d57d8454642cb3a32013419fa91d2935d25d049a349b70714a6697460ba29a2','{"documents":[],"installedRevision":null,"name":"harklight-decision-briefings","phrases":[],"purpose":"An example template to configure, not a built-in conversion: Tightbeam ships only the decision-request-filed rule hook. It routes decision requests through a configurable investigator, preserves its Harklight conversation, and reconciles staged catchup without duplicate briefings. A filed decision request is already a proper ask; a Harklight briefing is optional and a refused briefing send does not block it.","rootArchetype":"harklight-decision-briefings.orchestrator","status":"available"}');
+INSERT INTO admin_projection_versions VALUES('config','first-run-tour',1,1735689600000,NULL,NULL);
+INSERT INTO admin_projection_versions VALUES('identity','served',1,1735689600000,'5f1a081a44e72f8c3668b81aba8489fbcc141a236bd72171cba503268beb7991','{"conflicts":[],"liveRevision":"4801f6f1d7987ffd7cd90b5de78b7ccc1c9fe98a","name":"served","sessionRevisions":{},"staleness":[],"state":"ready"}');
 INSERT INTO admin_projection_versions VALUES('kungfu','sentinels',1,1735689600000,'3fb6c11897e5c5d0ee3761a7dbdc67cd3cbb61144ae25dd2485fd1d21d3f1dda','{"documents":[],"installedRevision":null,"name":"sentinels","phrases":[],"purpose":"Share generic event subscription tools and a read-only Matrix event watcher.","rootArchetype":"default","status":"available"}');
-INSERT INTO admin_projection_versions VALUES('kungfu','uncle-enzo',1,1735689600000,'b99113c6702e85f5692727ced6d7d36d6675c311da18ef127aa12c7cd5fd28ac','{"documents":[],"installedRevision":null,"name":"uncle-enzo","phrases":["I want each feature to have one owner who sees it through.","I want my agents to coordinate with each other directly.","I want one agent to talk to, and I don''t want it buried in status traffic.","My coordinators spend more time messaging each other than shipping."],"purpose":"Run your organization with executives who hold your intent and talk to you, and deliverators who own getting each feature or concern delivered.","rootArchetype":"uncle-enzo.exec","status":"available"}');
+INSERT INTO admin_projection_versions VALUES('kungfu','uncle-enzo',1,1735689600000,'616361252b118498dd19d835169704ad24166788a00af882d2a48ef8652c6e78','{"documents":[{"content":"# Uncle Enzo capabilities\n\nExec holds the operator''s intent and deliverators own assigned outcomes. For work that uses GitHub, deliverators and generics can use the elected GitHub skills directly. The deliverator retains feature ownership and can give a generic a bounded independent review. They provide change, observation, integration and release procedures. Repository policy supplies the branches, review rules and release method.\n","path":"capabilities.md","sha256":"b456f4160ac4fe9a4a3ba23ffecdd37e343e13fe86cf1012ab92b0d8e815ba05"}],"installedRevision":null,"name":"uncle-enzo","phrases":["I want each feature to have one owner who sees it through.","I want my agents to coordinate with each other directly.","I want one agent to talk to, and I don''t want it buried in status traffic.","My coordinators spend more time messaging each other than shipping."],"purpose":"Run your organization with executives who hold your intent and talk to you, and deliverators who own getting each feature or concern delivered.","rootArchetype":"uncle-enzo.exec","status":"available"}');
 INSERT INTO admin_projection_versions VALUES('users','fixture',1,1735689600000,NULL,NULL);
 CREATE TABLE identity_publication_markers (
   invocationId      TEXT NOT NULL,
@@ -363,13 +373,6 @@ CREATE TABLE harness_pointers (
   reason           TEXT NOT NULL CHECK (reason IN ('created','loaded','fallback')),
   createdAt        INTEGER NOT NULL
 );
-CREATE TABLE org_settings (
-  key       TEXT PRIMARY KEY,
-  value     TEXT NOT NULL,
-  updatedAt INTEGER NOT NULL
-);
-INSERT INTO org_settings VALUES('record-event-feed-activation:assignment.opened','1735689600000',1735689600000);
-INSERT INTO org_settings VALUES('record-event-feed-activation:work_item.filed','1735689600000',1735689600000);
 CREATE TABLE critical_leases (
   sessionKey   TEXT PRIMARY KEY REFERENCES sessions(sessionKey),
   reason       TEXT NOT NULL,
@@ -400,10 +403,10 @@ CREATE TABLE work_items (
   createdBySession TEXT NULL,
   createdInTurnSeq INTEGER NULL,
   createdContextKnown INTEGER NOT NULL DEFAULT 0,
-  createdAt INTEGER NOT NULL, deliveryOwnerSessionKey TEXT NULL REFERENCES sessions(sessionKey),
+  createdAt INTEGER NOT NULL, deliveryOwnerSessionKey TEXT NULL REFERENCES sessions(sessionKey), closeReason TEXT CHECK (closeReason IS NULL OR (state = 'closed' AND closeReason IN ('completed', 'canceled', 'superseded'))),
   CHECK((specRefName IS NULL) = (specRefSha256 IS NULL))
 );
-INSERT INTO work_items VALUES('wi_00000000-0000-4000-8000-000000000003','Fixture work',NULL,NULL,0,'fixture','open',NULL,NULL,NULL,NULL,'agent:fixture:opener',NULL,1,1735689600000,NULL);
+INSERT INTO work_items VALUES('wi_00000000-0000-4000-8000-000000000003','Fixture work',NULL,NULL,0,'fixture','open',NULL,NULL,NULL,NULL,'agent:fixture:opener',NULL,1,1735689600000,NULL,NULL);
 CREATE TABLE work_item_versions (
   workItemId TEXT PRIMARY KEY REFERENCES work_items(id),
   rowVersion INTEGER NOT NULL CHECK(rowVersion > 0)
@@ -414,6 +417,15 @@ CREATE TABLE work_item_priorities (
   priority INTEGER NOT NULL
 );
 INSERT INTO work_item_priorities VALUES('wi_00000000-0000-4000-8000-000000000003',4);
+CREATE TABLE work_item_waits (
+  workItemId TEXT PRIMARY KEY REFERENCES work_items(id),
+  wakeId TEXT NOT NULL UNIQUE REFERENCES wakes(wakeId),
+  releasedAt INTEGER NULL
+);
+CREATE TABLE work_item_wait_handoff_cards (
+  assignmentId TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
+  workItemId TEXT NOT NULL REFERENCES work_items(id)
+);
 CREATE TABLE assignment_files (
   assignmentId TEXT NOT NULL REFERENCES assignments(id),
   path TEXT NOT NULL,
@@ -1024,8 +1036,15 @@ INSERT INTO supervision_liveness_migrations VALUES('harness-health-recovery-sche
 INSERT INTO supervision_liveness_migrations VALUES('harness-recovery-notices/v1',1735689600000,0,'release_upgrade','process:tightbeam');
 INSERT INTO supervision_liveness_migrations VALUES('0.1.9/pending-recognition-v1',1735689600000,0,'release_upgrade','process:tightbeam');
 INSERT INTO supervision_liveness_migrations VALUES('0.1.15/pending-recognition-fact-wait-v1',1735689600000,0,'release_upgrade','process:tightbeam');
+INSERT INTO supervision_liveness_migrations VALUES('pending-recognition-data-format/v1',1735689600000,0,'release_upgrade','process:tightbeam');
+INSERT INTO supervision_liveness_migrations VALUES('pending-recognition-failures/v1',1735689600000,0,'release_upgrade','process:tightbeam');
+INSERT INTO supervision_liveness_migrations VALUES('harklight-briefing-binding-key/v1',1735689600000,0,'release_upgrade','process:tightbeam');
+INSERT INTO supervision_liveness_migrations VALUES('harklight-briefing-multi-binding/v1',1735689600000,0,'release_upgrade','process:tightbeam');
 INSERT INTO supervision_liveness_migrations VALUES('row-reaction-cancellation/v1',1735689600000,0,'release_upgrade','process:tightbeam');
 INSERT INTO supervision_liveness_migrations VALUES('retirement-continuation-cancellation/v1',1735689600000,0,'release_upgrade','process:tightbeam');
+INSERT INTO supervision_liveness_migrations VALUES('holder-prod-agent-pending/v1',1735689600000,0,'release_upgrade','process:tightbeam');
+INSERT INTO supervision_liveness_migrations VALUES('holder-prod-unused-indexes-retired/v1',1735689600000,0,'release_upgrade','process:tightbeam');
+INSERT INTO supervision_liveness_migrations VALUES('wake-holder-activity-retired/v1',1735689600000,0,'release_upgrade','process:tightbeam');
 CREATE TABLE IF NOT EXISTS "decision_requests" (
   id                TEXT PRIMARY KEY,
   kind              TEXT NOT NULL DEFAULT 'statute' CHECK (kind IN ('statute','effort','operator','agent')),
@@ -1390,6 +1409,16 @@ CREATE TABLE harklight_listener_outages (
   diagnostic TEXT,
   checkpoint INTEGER NOT NULL DEFAULT -1
 );
+CREATE TABLE harklight_outage_recoveries (
+  handle TEXT PRIMARY KEY REFERENCES harklight_wake_handles(handle),
+  episode TEXT NOT NULL
+);
+CREATE TABLE harklight_focus_subscriptions (
+  sessionKey TEXT PRIMARY KEY REFERENCES sessions(sessionKey),
+  subscribedAt INTEGER NOT NULL,
+  expiresAt INTEGER NOT NULL,
+  expiryWakeId TEXT NOT NULL
+);
 CREATE TABLE harklight_operation_pauses (
   opId TEXT PRIMARY KEY,
   diagnostic TEXT NOT NULL
@@ -1444,24 +1473,6 @@ CREATE TABLE harklight_handoff_receipts (
   journalId TEXT,
   completedAt INTEGER
 );
-CREATE TABLE harklight_decision_briefings (
-  requestId TEXT PRIMARY KEY,
-  ownerUserId TEXT NOT NULL,
-  state TEXT NOT NULL CHECK(state IN (
-    'staged','reuse_staged','admitted','reserved','pending','bound',
-    'reused','unresolved','excluded'
-  )),
-  disposition TEXT NOT NULL,
-  actorSessionKey TEXT,
-  sessionKey TEXT,
-  wakeId TEXT,
-  sendOpId TEXT,
-  handle TEXT,
-  senderId TEXT,
-  messageId TEXT,
-  createdAt INTEGER NOT NULL,
-  updatedAt INTEGER NOT NULL
-);
 CREATE TABLE harklight_bounces (
   advisoryId TEXT PRIMARY KEY,
   itemId TEXT NOT NULL,
@@ -1504,7 +1515,7 @@ CREATE TABLE rail_scope_migrations (
   reportJson  TEXT NOT NULL,
   completedAt INTEGER NOT NULL
 );
-INSERT INTO rail_scope_migrations VALUES('rail-scope-v1','{"flagged_conditions":[],"removed_entries":[],"result_revision":"6dae81361d9c8284ae2f67b313a0f082c528b00f","rewritten_names":[],"schema":"tightbeam-rail-scope-migration/v1","source_revision":"b8064c420da61dc3c396f6c45c83885b2dbe8b15","status":"complete","stops":[]}',1735689600000);
+INSERT INTO rail_scope_migrations VALUES('rail-scope-v1','{"flagged_conditions":[],"removed_entries":[],"result_revision":"4801f6f1d7987ffd7cd90b5de78b7ccc1c9fe98a","rewritten_names":[],"schema":"tightbeam-rail-scope-migration/v1","source_revision":"623b20abf38927c39cf10bf8111dbdd047594944","status":"complete","stops":[]}',1735689600000);
 CREATE TABLE harness_switch_contexts (
   contextId TEXT PRIMARY KEY,
   sessionKey TEXT NOT NULL REFERENCES sessions(sessionKey),
@@ -1622,8 +1633,8 @@ CREATE TABLE IF NOT EXISTS "sessions" (
   spawnedBy TEXT, handle TEXT UNIQUE, archetype TEXT NOT NULL, overrides TEXT,
   identityName TEXT, identityRevision TEXT, identityRenderContract TEXT,
   identityGuidanceDigest TEXT, cliToken TEXT,
-  harness TEXT NOT NULL CHECK (harness IN ('claude','codex','pi','cursor')),
-  provider TEXT NOT NULL CHECK (provider IN ('anthropic','openai','cursor','opencode_go','local_openai')),
+  harness TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
+  provider TEXT NOT NULL CHECK (typeof(provider) = 'text' AND trim(provider, char(9,10,11,12,13,32)) <> ''),
   model TEXT NOT NULL, thinkingLevel TEXT, modelContext TEXT,
   host TEXT NOT NULL DEFAULT 'local', clearedThroughSeq INTEGER NOT NULL DEFAULT 0,
   state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','retired')),
@@ -1638,7 +1649,7 @@ CREATE TABLE IF NOT EXISTS "subagent_markers" (
   kind TEXT NOT NULL CHECK (kind IN ('subagent_start','subagent_stop')),
   principal TEXT NOT NULL REFERENCES sessions(sessionKey),
   subagentRef TEXT NOT NULL, sourceEventRef TEXT NOT NULL,
-  harness TEXT NOT NULL CHECK (harness IN ('claude','codex','pi','cursor')),
+  harness TEXT NOT NULL CHECK (typeof(harness) = 'text' AND trim(harness, char(9,10,11,12,13,32)) <> ''),
   at INTEGER NOT NULL, assignmentId TEXT, UNIQUE (kind, sourceEventRef)
 );
 CREATE TABLE IF NOT EXISTS "attests" (
@@ -2306,8 +2317,8 @@ CREATE TABLE row_reaction_events (
   event TEXT NOT NULL, facts TEXT NOT NULL, admittedAt INTEGER NOT NULL,
   PRIMARY KEY(org,eventId)
 );
-INSERT INTO row_reaction_events VALUES('fixture','work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003',1,'{"after":{"createdAt":1735689600000,"createdBySession":"agent:fixture:opener","createdByUser":null,"createdContextKnown":1,"deliveryOwnerSessionKey":null,"id":"wi_00000000-0000-4000-8000-000000000003","ownerUserId":"fixture","routingWakeId":null,"slateWakeId":null,"state":"open","title":"Fixture work"},"at":1735689600000,"before":{"deliveredWakeId":null,"sourceRow":null,"workItem":null},"generation":"wi_00000000-0000-4000-8000-000000000003","id":"work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003","kind":"work_item_observation","operation":"created","org":"fixture","principal":{"id":"agent:fixture:opener","kind":"session"},"source":{"id":"wi_00000000-0000-4000-8000-000000000003","kind":"work_item"},"sourceAfter":{"createdAt":1735689600000,"createdBySession":"agent:fixture:opener","createdByUser":null,"createdContextKnown":1,"deliveryOwnerSessionKey":null,"id":"wi_00000000-0000-4000-8000-000000000003","ownerUserId":"fixture","routingWakeId":null,"slateWakeId":null,"state":"open","title":"Fixture work"},"transition":null,"workItemId":"wi_00000000-0000-4000-8000-000000000003"}','{"configured_triage_deadline_ms":null,"open_assignment_count":0,"personal_session_key":"agent:main:clawline:fixture:main","scope_participant_archetypes":["default"],"scope_record_session_groups":[[]],"sessions":[{"archetype":"default","ownerUserId":"fixture","sessionKey":"agent:fixture:opener","state":"active"}],"work_item":{"createdAt":1735689600000,"createdBySession":"agent:fixture:opener","createdByUser":null,"createdContextKnown":1,"deliveryOwnerSessionKey":null,"id":"wi_00000000-0000-4000-8000-000000000003","ownerUserId":"fixture","routingWakeId":null,"slateWakeId":null,"state":"open","title":"Fixture work"}}',1735689600000);
-INSERT INTO row_reaction_events VALUES('fixture','work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002',1,'{"after":{"createdAt":1735689600000,"createdBySession":"agent:fixture:opener","createdByUser":null,"createdContextKnown":1,"deliveryOwnerSessionKey":null,"id":"wi_00000000-0000-4000-8000-000000000003","ownerUserId":"fixture","routingWakeId":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","slateWakeId":null,"state":"open","title":"Fixture work"},"at":1735689600000,"before":{"deliveredWakeId":null,"sourceRow":null,"workItem":null},"generation":"asg_00000000-0000-4000-8000-000000000002","id":"work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002","kind":"work_item_observation","operation":"transition","org":"fixture","principal":{"id":"agent:fixture:opener","kind":"session"},"source":{"id":"asg_00000000-0000-4000-8000-000000000002","kind":"assignment_transition"},"sourceAfter":{"closedAt":null,"closedByProcess":null,"closedBySession":null,"closedByUser":null,"closingAttestId":null,"currentOpenerSessionKey":null,"holderKey":"agent:fixture:holder","id":"asg_00000000-0000-4000-8000-000000000002","openedAt":1735689600000,"openedBySession":"agent:fixture:opener","openedByUser":null,"outcome":null,"reviewsAssignmentId":null,"state":"open","workItemId":"wi_00000000-0000-4000-8000-000000000003"},"transition":{"causal_source":{"id":"asg_00000000-0000-4000-8000-000000000002","kind":"assignment_transition"},"outcome":{"disposition_id":"asg_00000000-0000-4000-8000-000000000002","disposition_kind":"assignment_transition","kind":"disposition","liveness_trigger":{"id":"wi_00000000-0000-4000-8000-000000000003","kind":"routing_bracket"}}},"workItemId":"wi_00000000-0000-4000-8000-000000000003"}','{"configured_triage_deadline_ms":null,"open_assignment_count":1,"personal_session_key":"agent:main:clawline:fixture:main","scope_participant_archetypes":["default"],"scope_record_session_groups":[[]],"sessions":[{"archetype":"default","ownerUserId":"fixture","sessionKey":"agent:fixture:opener","state":"active"}],"work_item":{"createdAt":1735689600000,"createdBySession":"agent:fixture:opener","createdByUser":null,"createdContextKnown":1,"deliveryOwnerSessionKey":null,"id":"wi_00000000-0000-4000-8000-000000000003","ownerUserId":"fixture","routingWakeId":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","slateWakeId":null,"state":"open","title":"Fixture work"}}',1735689600000);
+INSERT INTO row_reaction_events VALUES('fixture','work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003',1,'{"after":{"createdAt":1735689600000,"createdBySession":"agent:fixture:opener","createdByUser":null,"createdContextKnown":1,"deliveryOwnerSessionKey":null,"id":"wi_00000000-0000-4000-8000-000000000003","ownerUserId":"fixture","routingWakeId":null,"slateWakeId":null,"state":"open","title":"Fixture work"},"at":1735689600000,"before":{"deliveredWakeId":null,"sourceRow":null,"workItem":null},"coverage":{"old_session":null},"generation":"wi_00000000-0000-4000-8000-000000000003","id":"work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003","kind":"work_item_observation","operation":"created","org":"fixture","principal":{"id":"agent:fixture:opener","kind":"session"},"source":{"id":"wi_00000000-0000-4000-8000-000000000003","kind":"work_item"},"sourceAfter":{"createdAt":1735689600000,"createdBySession":"agent:fixture:opener","createdByUser":null,"createdContextKnown":1,"deliveryOwnerSessionKey":null,"id":"wi_00000000-0000-4000-8000-000000000003","ownerUserId":"fixture","routingWakeId":null,"slateWakeId":null,"state":"open","title":"Fixture work"},"transition":null,"workItemId":"wi_00000000-0000-4000-8000-000000000003"}','{"configured_triage_deadline_ms":null,"coverage_recipient":"agent:main:clawline:fixture:main","has_assignments":false,"legacy_slate_prompt":null,"open_assignment_count":0,"personal_session_key":"agent:main:clawline:fixture:main","scope_participant_archetypes":["default"],"scope_record_session_groups":[[]],"sessions":[{"archetype":"default","ownerUserId":"fixture","sessionKey":"agent:fixture:opener","state":"active"}],"work_item":{"createdAt":1735689600000,"createdBySession":"agent:fixture:opener","createdByUser":null,"createdContextKnown":1,"deliveryOwnerSessionKey":null,"id":"wi_00000000-0000-4000-8000-000000000003","ownerUserId":"fixture","routingWakeId":null,"slateWakeId":null,"state":"open","title":"Fixture work"},"work_item_followthrough_enabled":false,"work_item_slate_action_current":false,"work_item_supervision":{"recipient":null,"status":"unavailable"},"work_item_wait_active":false}',1735689600000);
+INSERT INTO row_reaction_events VALUES('fixture','work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002',1,'{"after":{"createdAt":1735689600000,"createdBySession":"agent:fixture:opener","createdByUser":null,"createdContextKnown":1,"deliveryOwnerSessionKey":null,"id":"wi_00000000-0000-4000-8000-000000000003","ownerUserId":"fixture","routingWakeId":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","slateWakeId":null,"state":"open","title":"Fixture work"},"at":1735689600000,"before":{"deliveredWakeId":null,"sourceRow":null,"workItem":null},"coverage":{"old_session":"agent:fixture:holder"},"generation":"asg_00000000-0000-4000-8000-000000000002","id":"work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002","kind":"work_item_observation","operation":"transition","org":"fixture","principal":{"id":"agent:fixture:opener","kind":"session"},"source":{"id":"asg_00000000-0000-4000-8000-000000000002","kind":"assignment_transition"},"sourceAfter":{"closedAt":null,"closedByProcess":null,"closedBySession":null,"closedByUser":null,"closingAttestId":null,"currentOpenerSessionKey":null,"holderKey":"agent:fixture:holder","id":"asg_00000000-0000-4000-8000-000000000002","openedAt":1735689600000,"openedBySession":"agent:fixture:opener","openedByUser":null,"outcome":null,"reviewsAssignmentId":null,"state":"open","workItemId":"wi_00000000-0000-4000-8000-000000000003"},"transition":{"causal_source":{"id":"asg_00000000-0000-4000-8000-000000000002","kind":"assignment_transition"},"outcome":{"disposition_id":"asg_00000000-0000-4000-8000-000000000002","disposition_kind":"assignment_transition","kind":"disposition","liveness_trigger":{"id":"wi_00000000-0000-4000-8000-000000000003","kind":"routing_bracket"}}},"workItemId":"wi_00000000-0000-4000-8000-000000000003"}','{"configured_triage_deadline_ms":null,"coverage_recipient":"agent:main:clawline:fixture:main","has_assignments":true,"legacy_slate_prompt":null,"open_assignment_count":1,"personal_session_key":"agent:main:clawline:fixture:main","scope_participant_archetypes":["default"],"scope_record_session_groups":[[]],"sessions":[{"archetype":"default","ownerUserId":"fixture","sessionKey":"agent:fixture:opener","state":"active"}],"work_item":{"createdAt":1735689600000,"createdBySession":"agent:fixture:opener","createdByUser":null,"createdContextKnown":1,"deliveryOwnerSessionKey":null,"id":"wi_00000000-0000-4000-8000-000000000003","ownerUserId":"fixture","routingWakeId":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","slateWakeId":null,"state":"open","title":"Fixture work"},"work_item_followthrough_enabled":false,"work_item_slate_action_current":false,"work_item_supervision":{"recipient":null,"status":"unavailable"},"work_item_wait_active":false}',1735689600000);
 INSERT INTO row_reaction_events VALUES('fixture','attest:att_00000000-0000-4000-8000-000000000009',1,'{"after":{"assignment":{"closedAt":null,"closedByProcess":null,"closedBySession":null,"closedByUser":null,"closingAttestId":null,"currentOpenerSessionKey":null,"holderKey":"agent:fixture:holder","id":"asg_00000000-0000-4000-8000-000000000002","openedAt":1735689600000,"openedBySession":"agent:fixture:opener","openedByUser":null,"outcome":null,"reviewsAssignmentId":null,"state":"open","workItemId":"wi_00000000-0000-4000-8000-000000000003"},"attest":{"artifactId":null,"assignmentId":"asg_00000000-0000-4000-8000-000000000002","byHarness":null,"byProvider":null,"bySession":"agent:fixture:holder","byUser":null,"commitRefs":null,"contentSha256":null,"id":"att_00000000-0000-4000-8000-000000000009","kind":"progress","note":"Fixture progress","producer":null,"producerCommand":null,"ts":1735689600000,"verdictKind":null,"waitId":null},"inserted":true,"lateRequestId":null},"at":1735689600000,"before":{"assignment":{"closedAt":null,"closedByProcess":null,"closedBySession":null,"closedByUser":null,"closingAttestId":null,"currentOpenerSessionKey":null,"holderKey":"agent:fixture:holder","id":"asg_00000000-0000-4000-8000-000000000002","openedAt":1735689600000,"openedBySession":"agent:fixture:opener","openedByUser":null,"outcome":null,"reviewsAssignmentId":null,"state":"open","workItemId":"wi_00000000-0000-4000-8000-000000000003"},"attest":null},"generation":"att_00000000-0000-4000-8000-000000000009","id":"attest:att_00000000-0000-4000-8000-000000000009","kind":"assignment_attest","org":"fixture","principal":{"id":"agent:fixture:holder","kind":"session"},"source":{"id":"att_00000000-0000-4000-8000-000000000009","kind":"attest"}}','{"assignment":{"closedAt":null,"closedByProcess":null,"closedBySession":null,"closedByUser":null,"closingAttestId":null,"currentOpenerSessionKey":null,"holderKey":"agent:fixture:holder","id":"asg_00000000-0000-4000-8000-000000000002","openedAt":1735689600000,"openedBySession":"agent:fixture:opener","openedByUser":null,"outcome":null,"reviewsAssignmentId":null,"state":"open","workItemId":"wi_00000000-0000-4000-8000-000000000003"},"assignment_owner_user_id":"fixture","personal_session_key":"agent:main:clawline:fixture:main","process_notification_recipient":null,"request":null,"ruling_result_recipients":[],"scope_participant_archetypes":["default"],"scope_record_session_groups":[[]],"sessions":[{"archetype":"default","ownerUserId":"fixture","sessionKey":"agent:fixture:holder","state":"active"},{"archetype":"default","ownerUserId":"fixture","sessionKey":"agent:fixture:opener","state":"active"}],"work_item":{"id":"wi_00000000-0000-4000-8000-000000000003","ownerUserId":"fixture","state":"open"}}',1735689600000);
 CREATE TABLE row_reaction_actions (
   id TEXT PRIMARY KEY, org TEXT NOT NULL, eventId TEXT NOT NULL,
@@ -2318,8 +2329,8 @@ CREATE TABLE row_reaction_actions (
   UNIQUE(org,family,eventId,slot),
   FOREIGN KEY(org,eventId) REFERENCES row_reaction_events(org,eventId)
 );
-INSERT INTO row_reaction_actions VALUES('reaction_0000000000000000000000000000000000000000000000000000000000000002','fixture','work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003','r04-work-item','notice','{"value":{"arguments":{"title":"Fixture work","work_item_id":"wi_00000000-0000-4000-8000-000000000003"},"due_at":1735776000000,"on_unavailable":"schedule","origin":"process:tightbeam","owner_user_id":"fixture","reference":{"expected":null,"field":"routingWakeId","id":"wi_00000000-0000-4000-8000-000000000003","resource":"work_item"},"sender_scheduled":true,"session_key":"agent:main:clawline:fixture:main","template":"work-item-routing","wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","work_item_id":"wi_00000000-0000-4000-8000-000000000003"},"slot":"notice","family":"r04-work-item","selected":true,"kind":"notice","identity":["fixture","r04-work-item","work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003","notice"],"withdraw":null,"rule":"r04-work-item-notice","provenance":{"bundle":"substrate","content_sha256":"0000000000000000000000000000000000000000000000000000000000000004","revision":"6dae81361d9c8284ae2f67b313a0f082c528b00f","source":"rules/row-reaction-work-items.toml"},"source_event_id":"work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003"}','0000000000000000000000000000000000000000000000000000000000000005','pending','{"delivery":"queued","emitted":{"due_at":1735776000000,"origin":"process:tightbeam","owner_user_id":"fixture","prompt":"route it or icebox it — work item wi_00000000-0000-4000-8000-000000000003: Fixture work","sender_scheduled":true,"session_key":"agent:main:clawline:fixture:main","wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","work_item_id":"wi_00000000-0000-4000-8000-000000000003"},"intent_wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","requested_due_at":1735776000000,"wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003"}',1,NULL,1735689600000);
-INSERT INTO row_reaction_actions VALUES('reaction_0000000000000000000000000000000000000000000000000000000000000006','fixture','work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002','r04-work-item-withdraw','withdraw','{"value":{"reference":{"expected":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","field":"routingWakeId","id":"wi_00000000-0000-4000-8000-000000000003","resource":"work_item"},"session_key":"agent:main:clawline:fixture:main","wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","withdraw":{"outcome":{"disposition_id":"asg_00000000-0000-4000-8000-000000000002","disposition_kind":"assignment_transition","kind":"disposition","liveness_trigger":{"id":"wi_00000000-0000-4000-8000-000000000003","kind":"routing_bracket"}},"reason_kind":"routing_bracket_satisfied","requester_id":"tightbeam:work-items","source_id":"asg_00000000-0000-4000-8000-000000000002","source_kind":"assignment_transition"}},"slot":"withdraw","family":"r04-work-item-withdraw","selected":true,"kind":"cancel_notice","identity":["fixture","r04-work-item-withdraw","work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002","withdraw"],"withdraw":null,"rule":"r04-work-item-withdraw","provenance":{"bundle":"substrate","content_sha256":"0000000000000000000000000000000000000000000000000000000000000004","revision":"6dae81361d9c8284ae2f67b313a0f082c528b00f","source":"rules/row-reaction-work-items.toml"},"source_event_id":"work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002"}','0000000000000000000000000000000000000000000000000000000000000007','accepted','{"canceled_wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003"}',1,NULL,1735689600000);
+INSERT INTO row_reaction_actions VALUES('reaction_0000000000000000000000000000000000000000000000000000000000000002','fixture','work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003','r04-work-item','notice','{"value":{"arguments":{"title":"Fixture work","work_item_id":"wi_00000000-0000-4000-8000-000000000003"},"due_at":1735776000000,"on_unavailable":"schedule","origin":"process:tightbeam","owner_user_id":"fixture","reference":{"expected":null,"field":"routingWakeId","id":"wi_00000000-0000-4000-8000-000000000003","resource":"work_item"},"sender_scheduled":true,"session_key":"agent:main:clawline:fixture:main","template":"work-item-routing","wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","work_item_id":"wi_00000000-0000-4000-8000-000000000003"},"slot":"notice","family":"r04-work-item","selected":true,"kind":"notice","identity":["fixture","r04-work-item","work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003","notice"],"withdraw":null,"rule":"r04-work-item-notice","provenance":{"bundle":"substrate","content_sha256":"0000000000000000000000000000000000000000000000000000000000000004","revision":"4801f6f1d7987ffd7cd90b5de78b7ccc1c9fe98a","source":"rules/row-reaction-work-items.toml"},"source_event_id":"work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003"}','0000000000000000000000000000000000000000000000000000000000000005','pending','{"compact_slate":false,"delivery":"queued","emitted":{"due_at":1735776000000,"origin":"process:tightbeam","owner_user_id":"fixture","prompt":"route it or icebox it — work item wi_00000000-0000-4000-8000-000000000003: Fixture work","sender_scheduled":true,"session_key":"agent:main:clawline:fixture:main","wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","work_item_id":"wi_00000000-0000-4000-8000-000000000003"},"intent_wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","requested_due_at":1735776000000,"wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003"}',1,NULL,1735689600000);
+INSERT INTO row_reaction_actions VALUES('reaction_0000000000000000000000000000000000000000000000000000000000000006','fixture','work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002','r04-work-item-withdraw','withdraw','{"value":{"reference":{"expected":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","field":"routingWakeId","id":"wi_00000000-0000-4000-8000-000000000003","resource":"work_item"},"session_key":"agent:main:clawline:fixture:main","wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","withdraw":{"outcome":{"disposition_id":"asg_00000000-0000-4000-8000-000000000002","disposition_kind":"assignment_transition","kind":"disposition","liveness_trigger":{"id":"wi_00000000-0000-4000-8000-000000000003","kind":"routing_bracket"}},"reason_kind":"routing_bracket_satisfied","requester_id":"tightbeam:work-items","source_id":"asg_00000000-0000-4000-8000-000000000002","source_kind":"assignment_transition"}},"slot":"withdraw","family":"r04-work-item-withdraw","selected":true,"kind":"cancel_notice","identity":["fixture","r04-work-item-withdraw","work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002","withdraw"],"withdraw":null,"rule":"r04-work-item-withdraw","provenance":{"bundle":"substrate","content_sha256":"0000000000000000000000000000000000000000000000000000000000000004","revision":"4801f6f1d7987ffd7cd90b5de78b7ccc1c9fe98a","source":"rules/row-reaction-work-items.toml"},"source_event_id":"work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002"}','0000000000000000000000000000000000000000000000000000000000000007','accepted','{"canceled_wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003"}',1,NULL,1735689600000);
 CREATE TABLE row_reaction_cutovers (
   source TEXT PRIMARY KEY, watermark TEXT NOT NULL, adoptedAt INTEGER NOT NULL,
   heldCount INTEGER NOT NULL
@@ -2328,6 +2339,19 @@ INSERT INTO row_reaction_cutovers VALUES('terminal-notices/v1','{"wakeRowid":0}'
 INSERT INTO row_reaction_cutovers VALUES('terminal-notices/pending-adoption/v1','{"wakeRowid":0}',1735689600000,0);
 INSERT INTO row_reaction_cutovers VALUES('assignment-attest-notices/v1','{"wakeRowid":0}',1735689600000,0);
 INSERT INTO row_reaction_cutovers VALUES('work-item-references/v1','{"wakeRowid":0}',1735689600000,0);
+CREATE TABLE saved_rules (
+  revision INTEGER PRIMARY KEY,
+  role TEXT NOT NULL,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('rule','reaction','reminder')),
+  definition TEXT NOT NULL,
+  contentSha256 TEXT NOT NULL,
+  checkBytesBase64 TEXT,
+  authoredBy TEXT NOT NULL REFERENCES sessions(sessionKey),
+  authoredAt INTEGER NOT NULL,
+  endedAt INTEGER,
+  endedBy TEXT REFERENCES sessions(sessionKey)
+);
 CREATE TABLE record_fyis (
   recordKind TEXT NOT NULL CHECK (recordKind IN ('attest','assignment','session','decision_request','harness_health_promotion','harness_health_review')),
   recordId   TEXT NOT NULL,
@@ -2449,7 +2473,7 @@ CREATE TABLE cron_wake_schedules (
 );
 CREATE TABLE pending_recognition (
   id TEXT PRIMARY KEY,
-  version INTEGER NOT NULL CHECK(version = 1),
+  version INTEGER NOT NULL CHECK(version IN (1,2)),
   payload BLOB NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   nextAt INTEGER NOT NULL,
@@ -2460,6 +2484,36 @@ CREATE TABLE pending_recognition_waits (
   kind TEXT NOT NULL,
   scope TEXT NOT NULL,
   FOREIGN KEY (recognitionId) REFERENCES pending_recognition(id) ON DELETE CASCADE
+);
+CREATE TABLE pending_recognition_failures (
+  recognitionId TEXT PRIMARY KEY,
+  attempt INTEGER NOT NULL,
+  kind TEXT,
+  sourceRef TEXT,
+  errorClass TEXT NOT NULL,
+  errorCode TEXT,
+  failedAt INTEGER NOT NULL,
+  FOREIGN KEY (recognitionId) REFERENCES pending_recognition(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS "harklight_decision_briefings" (
+  requestId TEXT NOT NULL,
+  ownerUserId TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN (
+    'staged','reuse_staged','admitted','reserved','pending','bound',
+    'reused','unresolved','excluded'
+  )),
+  disposition TEXT NOT NULL,
+  actorSessionKey TEXT,
+  sessionKey TEXT,
+  wakeId TEXT,
+  sendOpId TEXT,
+  handle TEXT,
+  senderId TEXT,
+  messageId TEXT,
+  createdAt INTEGER NOT NULL,
+  updatedAt INTEGER NOT NULL,
+  bindingKey TEXT NOT NULL DEFAULT 'legacy',
+  PRIMARY KEY(requestId,bindingKey)
 );
 CREATE TABLE effort_holder_activity_cancellation_epoch (
   id INTEGER PRIMARY KEY CHECK(id = 0),
@@ -2730,6 +2784,15 @@ CREATE TABLE assignment_holder_prod_attempts (
   admittedAt INTEGER NOT NULL,
   wakeId TEXT UNIQUE
 );
+CREATE TABLE holder_prod_scan_metrics (
+  id INTEGER PRIMARY KEY,
+  scannedAt INTEGER NOT NULL,
+  mode TEXT NOT NULL,
+  readerUs INTEGER NOT NULL,
+  writerUs INTEGER NOT NULL,
+  planned INTEGER NOT NULL,
+  admitted INTEGER NOT NULL
+);
 CREATE TABLE harness_model_rate_limits (
   id TEXT PRIMARY KEY,
   harness TEXT NOT NULL CHECK(length(trim(harness)) > 0),
@@ -2767,13 +2830,53 @@ CREATE TABLE coordinator_outage_retries (
   cycleId TEXT NOT NULL,
   PRIMARY KEY(requestId,holdId)
 );
+CREATE TABLE harness_park_fence_owners (
+  adapterKey TEXT PRIMARY KEY REFERENCES harness_park_fences(adapterKey) ON DELETE CASCADE,
+  closePending INTEGER NOT NULL DEFAULT 0 CHECK (closePending IN (0,1))
+);
+CREATE TABLE harness_rate_limit_reset_owners (
+  incidentId TEXT PRIMARY KEY REFERENCES harness_health_incidents(id) ON DELETE CASCADE,
+  wakeId TEXT NOT NULL,
+  releasedAt INTEGER
+);
+CREATE TABLE turn_terminal_retry_dispositions (
+  turnSeq INTEGER PRIMARY KEY,
+  disposition TEXT NOT NULL CHECK (disposition IN ('wake','adapter','notify'))
+);
+CREATE TABLE wake_messages (
+  messageId INTEGER PRIMARY KEY,
+  prompt TEXT NOT NULL
+);
+CREATE TABLE wake_message_links (
+  wakeId TEXT NOT NULL PRIMARY KEY REFERENCES wakes(wakeId) ON DELETE CASCADE,
+  messageId INTEGER NOT NULL REFERENCES wake_messages(messageId)
+);
+CREATE TABLE wake_triggers (
+  wakeId TEXT NOT NULL PRIMARY KEY REFERENCES wakes(wakeId) ON DELETE CASCADE,
+  dueAt INTEGER NOT NULL,
+  conditionKind TEXT, conditionScope TEXT, conditionAfterId INTEGER,
+  waitMode TEXT CHECK (waitMode IN ('dependency','after-turn')),
+  predicate TEXT,
+  resolverKind TEXT CHECK (resolverKind IN ('assignment','decision_request')),
+  resolverId TEXT, resolverHolder TEXT, resolverAddressee TEXT,
+  originatingTurnSeq INTEGER,
+  recognitionAt INTEGER,
+  recognitionPath TEXT CHECK (recognitionPath IN ('success','reconsideration','fallback','after-turn')),
+  recognitionReason TEXT CHECK (recognitionReason IN ('resolver-terminal','verification-challenged','verification-terminal')),
+  recognitionEvidence TEXT, recognitionDisposition TEXT, recognitionTransition TEXT
+);
+CREATE TABLE cron_wake_jobs (
+  wakeId TEXT NOT NULL PRIMARY KEY REFERENCES wakes(wakeId) ON DELETE CASCADE,
+  schedule TEXT NOT NULL,
+  nextDueAt INTEGER NOT NULL
+);
 DELETE FROM sqlite_sequence;
 INSERT INTO sqlite_sequence VALUES('subagent_markers',0);
 INSERT INTO sqlite_sequence VALUES('messages',2);
 INSERT INTO sqlite_sequence VALUES('session_reparent_events',0);
 INSERT INTO sqlite_sequence VALUES('boot_epochs',1);
+INSERT INTO sqlite_sequence VALUES('lifecycle_events',4);
 INSERT INTO sqlite_sequence VALUES('condition_facts',1);
-INSERT INTO sqlite_sequence VALUES('lifecycle_events',2);
 CREATE INDEX turns_pending
   ON turns (status, sessionKey, seq)
   WHERE status IN ('queued','running');
@@ -3173,10 +3276,6 @@ CREATE INDEX harklight_wake_deliveries_session
   ON harklight_wake_deliveries(sessionKey,handle,eventId);
 CREATE INDEX harklight_handoff_receipts_pending
   ON harklight_handoff_receipts(turnSeq,wakeId) WHERE completedAt IS NULL;
-CREATE UNIQUE INDEX harklight_decision_briefings_operation
-  ON harklight_decision_briefings(sendOpId) WHERE sendOpId IS NOT NULL;
-CREATE INDEX harklight_decision_briefings_thread
-  ON harklight_decision_briefings(handle,senderId,messageId);
 CREATE INDEX harklight_bounces_owed
   ON harklight_bounces(capturedAt,advisoryId) WHERE ackCompletedAt IS NULL;
 CREATE INDEX message_attachment_delivery_latest
@@ -3488,6 +3587,8 @@ CREATE INDEX notice_batch_members_batch
 CREATE INDEX row_reaction_pending ON row_reaction_actions(status,org,eventId);
 CREATE INDEX row_reaction_output ON row_reaction_actions(json_extract(result,'$.wake_id'));
 CREATE INDEX row_reaction_receipt_candidates ON attests(bySession,note) WHERE kind='progress';
+CREATE UNIQUE INDEX saved_rules_current
+  ON saved_rules(role, name) WHERE endedAt IS NULL;
 CREATE INDEX harness_health_recovery_schedule_due
   ON harness_health_recovery_schedules(status,dueAt,holdId);
 CREATE INDEX harness_health_recovery_check_cycle
@@ -3499,8 +3600,18 @@ CREATE INDEX harness_recovery_notice_wake
 CREATE UNIQUE INDEX condition_facts_decision_request_filed
   ON condition_facts (scope) WHERE kind = 'decision-request-filed'
 ;
+CREATE INDEX condition_facts_landing_commit
+  ON condition_facts(json_extract(payload,'$.commit'),ts,id)
+  WHERE kind='landing.observed-merge';
+CREATE INDEX condition_facts_landing_head
+  ON condition_facts(json_extract(payload,'$.headCommit'),ts,id)
+  WHERE kind='landing.observed-merge';
 CREATE INDEX lifecycle_events_subject_kind
 ON lifecycle_events(subject, kind)
+;
+CREATE INDEX lifecycle_events_custody_kind_id
+ON lifecycle_events(kind, id)
+WHERE kind='session_custody_transferred'
 ;
 CREATE INDEX lifecycle_events_idle_cleanup_kind_id
 ON lifecycle_events(kind, id)
@@ -3537,7 +3648,12 @@ CREATE INDEX decision_requests_rest_raiser_order ON decision_requests(raiserId, 
 CREATE INDEX decision_requests_rest_raiser_session_order ON decision_requests(raiserSessionKey, raisedAt, id);
 CREATE INDEX decision_requests_rest_expecter_session_order ON decision_requests(expecterSessionKey, raisedAt, id);
 CREATE INDEX decision_requests_rest_expecter_user_order ON decision_requests(expecterUserId, raisedAt, id);
+CREATE INDEX wakes_wait_links_item ON wakes(work_item_id,createdAt,wakeId);
 CREATE INDEX events_denied_principal ON events(principal) WHERE kind='denied';
+CREATE INDEX events_resume_claim_turn
+ON events(sessionKey, json_extract(payload,'$.turnSeq'), id)
+WHERE verb='resume-claim-committed'
+;
 CREATE TRIGGER supervision_lineage_fire_requires_sidecar
 BEFORE UPDATE OF state ON wakes
 WHEN OLD.state = 'pending' AND NEW.state = 'fired'
@@ -3739,6 +3855,12 @@ BEGIN
   INSERT OR IGNORE INTO retired_workspace_cleanup(sessionKey) VALUES(NEW.sessionKey);
 END;
 CREATE INDEX pending_recognition_waits_fact ON pending_recognition_waits(kind,scope);
+CREATE UNIQUE INDEX harklight_decision_briefings_operation
+  ON harklight_decision_briefings(sendOpId) WHERE sendOpId IS NOT NULL
+;
+CREATE INDEX harklight_decision_briefings_thread
+  ON harklight_decision_briefings(handle,senderId,messageId)
+;
 CREATE INDEX notice_batch_members_source ON notice_batch_members(sourceWakeId);
 CREATE TRIGGER attests_evidence_insert BEFORE INSERT ON attests
 WHEN (NEW.artifactId IS NULL) != (NEW.contentSha256 IS NULL)
@@ -3839,13 +3961,28 @@ CREATE TRIGGER session_reparent_no_update BEFORE UPDATE ON session_reparent_even
 BEGIN SELECT RAISE(ABORT,'session_reparent_events is append-only'); END;
 CREATE TRIGGER session_reparent_no_delete BEFORE DELETE ON session_reparent_events
 BEGIN SELECT RAISE(ABORT,'session_reparent_events is append-only'); END;
+CREATE INDEX wakes_wait_pending_item ON wakes(work_item_id,createdAt,wakeId) WHERE state='pending';
+CREATE INDEX wakes_wait_pending_assignment ON wakes(assignmentId,createdAt,wakeId) WHERE state='pending';
+CREATE INDEX wakes_wait_pending_session ON wakes(sessionKey,createdAt,wakeId) WHERE state='pending';
+CREATE INDEX cannot_proceed_wait_assignment ON assignment_cannot_proceed(assignmentId,createdAt,id);
+CREATE INDEX decision_requests_wait_item ON decision_requests(CASE WHEN json_valid(context) THEN json_extract(context,'$.workItemId') END);
+CREATE INDEX decision_requests_wait_raiser ON decision_requests(COALESCE(currentRaiserSessionKey,raiserSessionKey),raisedAt,id);
+CREATE INDEX turns_wait_item ON turns(jobRef,status);
+CREATE INDEX turns_wait_assignment ON turns(assignmentId,status);
 CREATE INDEX assignments_record_event_holder_order ON assignments(holderKey, openedAt, id);
 CREATE INDEX assignments_record_event_opener_order ON assignments(openedBySession, openedAt, id);
 CREATE INDEX messages_record_event_ids ON messages(recordEventIds, sessionKey, seq, id) WHERE recordEventIds IS NOT NULL;
 CREATE INDEX messages_record_event_reply ON messages(replyToMessageId, sessionKey, seq, id) WHERE replyToMessageId IS NOT NULL;
 CREATE INDEX wakes_record_event_ids ON wakes(recordEventIds, wakeId) WHERE recordEventIds IS NOT NULL;
+CREATE INDEX holder_prod_open_assignments
+  ON assignments(state) WHERE state='open';
+CREATE INDEX holder_prod_settled_block
+  ON assignment_cannot_proceed(assignmentId, settledAt DESC) WHERE settledAt IS NOT NULL;
 CREATE INDEX holder_prod_turn_end
   ON turns(sessionKey, endedAt DESC) WHERE endedAt IS NOT NULL;
+CREATE INDEX holder_prod_legacy_turn_end
+  ON turns(assignmentId, sessionKey, endedAt DESC)
+  WHERE startedAt IS NULL AND endedAt IS NOT NULL;
 CREATE INDEX holder_prod_attempt_episode
   ON assignment_holder_prod_attempts(episodeId, id DESC);
 CREATE INDEX holder_prod_attempt_report_recency
@@ -3853,9 +3990,22 @@ CREATE INDEX holder_prod_attempt_report_recency
 CREATE INDEX holder_prod_wake_delivery
   ON wakes(firedAt) WHERE deliveredTurnSeq IS NOT NULL
     AND origin='process:tightbeam' AND substr(obligationRef,1,26)='assignment-holder-prod-v1:';
+CREATE INDEX holder_prod_pending
+  ON wakes(sessionKey) WHERE state='pending' AND deliveredTurnSeq IS NULL AND origin='process:tightbeam' AND substr(obligationRef,1,26)='assignment-holder-prod-v1:';
+CREATE INDEX holder_prod_scan_time ON holder_prod_scan_metrics(scannedAt);
+CREATE INDEX holder_prod_agent_pending_creator ON wakes(creatorSessionKey) WHERE state='pending';
 CREATE UNIQUE INDEX harness_model_rate_limits_turn ON harness_model_rate_limits(turnSeq) WHERE turnSeq IS NOT NULL;
 CREATE UNIQUE INDEX harness_model_rate_limits_attempt ON harness_model_rate_limits(compactionAttemptKey) WHERE compactionAttemptKey IS NOT NULL;
 CREATE INDEX harness_model_rate_limits_held ON harness_model_rate_limits(harness,host,model,releasedAt);
 CREATE UNIQUE INDEX coordinator_outage_decision_open
   ON coordinator_outage_decisions(ownerUserId) WHERE closedAt IS NULL;
+CREATE INDEX wake_message_links_message
+  ON wake_message_links (messageId);
+CREATE INDEX wake_triggers_due
+  ON wake_triggers(dueAt, wakeId) WHERE dueAt < 253402300799000;
+CREATE INDEX wake_triggers_condition
+  ON wake_triggers(conditionKind, conditionScope, conditionAfterId, wakeId)
+  WHERE conditionKind IS NOT NULL;
+CREATE INDEX cron_wake_jobs_due
+  ON cron_wake_jobs(nextDueAt, wakeId);
 COMMIT;
