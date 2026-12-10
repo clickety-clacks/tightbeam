@@ -553,11 +553,11 @@ defmodule Tightbeam.Wakes do
   defp start_health_redelivery_lanes_in_txn(txn, harness, host) do
     Txn.q(
       txn,
-      "SELECT DISTINCT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued' ORDER BY s.sessionKey",
+      "SELECT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued' GROUP BY s.sessionKey ORDER BY MIN(t.seq)",
       [harness, host]
     )
     |> Enum.each(fn [session_key] ->
-      Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, session_key})
+      Txn.handoff(txn, Tightbeam.LaneManager, Tightbeam.LaneManager.resume_message(session_key))
     end)
 
     :ok
@@ -1739,15 +1739,26 @@ defmodule Tightbeam.Wakes do
         do: :create_source_with_assignment_item,
         else: :create_source
 
+    cron = Map.get(input, :cron)
+    compact? = Tightbeam.FeatureFlags.compact_wake_writes?()
+    compact_cron? = is_binary(cron) and wake.consumer == "cron" and compact?
+
     rows =
-      if input[:compact_trigger] == true and wake.consumer == "prompt" and not wake.digest and
-           is_nil(dated_assignment_id) and Tightbeam.FeatureFlags.compact_wake_writes?() do
-        {inline, trigger} = WakeTriggers.split_for_write(wake, no_deadline())
-        rows = insert_source_in_txn(txn, action, inline)
-        NoticeTransition.apply_in_txn(txn, :create_trigger, trigger)
-        rows
-      else
-        insert_source_in_txn(txn, action, wake)
+      cond do
+        input[:compact_trigger] == true and wake.consumer == "prompt" and not wake.digest and
+          is_nil(dated_assignment_id) and compact? ->
+          {inline, trigger} = WakeTriggers.split_for_write(wake, no_deadline())
+          rows = insert_source_in_txn(txn, action, inline)
+          NoticeTransition.apply_in_txn(txn, :create_trigger, trigger)
+          rows
+
+        compact_cron? ->
+          rows = insert_source_in_txn(txn, action, %{wake | due_at: no_deadline()})
+          Tightbeam.CronWake.store_job_in_txn(txn, wake.wake_id, cron, wake.due_at)
+          rows
+
+        true ->
+          insert_source_in_txn(txn, action, wake)
       end
 
     if dated_continuation? do
@@ -1761,7 +1772,9 @@ defmodule Tightbeam.Wakes do
       ])
     end
 
-    Tightbeam.CronWake.store_schedule_in_txn(txn, wake.wake_id, Map.get(input, :cron))
+    unless compact_cron? do
+      Tightbeam.CronWake.store_schedule_in_txn(txn, wake.wake_id, cron)
+    end
 
     if is_binary(Map.get(input, :replacement_assignment_id)) do
       Tightbeam.QueuedMessageSuppression.record_replacement_request_in_txn(
@@ -3942,7 +3955,13 @@ defmodule Tightbeam.Wakes do
               do: raise("account limit attempt lost its redelivery")
           end
 
-          Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, session_key})
+          # Released with its route: resume at the paced rate, not in a burst.
+          Txn.handoff(
+            txn,
+            Tightbeam.LaneManager,
+            Tightbeam.LaneManager.resume_message(session_key)
+          )
+
           1
 
         {:error, :no_session} ->
@@ -8615,24 +8634,30 @@ defmodule Tightbeam.Wakes do
     end
   end
 
+  @doc false
+  # The due candidates are the outer loop. Without the unary plus the planner
+  # can drive the pass from `deliveredTurnSeq IS NULL` through
+  # wakes_delivered_turn instead, reading every wake ever left undelivered
+  # (hundreds of thousands of rows) on the database owner each pass.
+  def miss_candidates_sql do
+    due_at = WakeTriggers.field_sql("wakes", "trigger_row", "dueAt")
+
+    WakeStore.select_sql() <>
+      """
+      WHERE wakes.wakeId IN (#{WakeStore.due_candidate_ids_sql()})
+        AND #{due_at}<?1 AND consumer='prompt'
+        AND #{prompt_eligibility_sql("trigger_row")}
+        AND +deliveredTurnSeq IS NULL
+      ORDER BY dueAt,wakes.rowid
+      """
+  end
+
   defp detect_misses(state) do
     at = now()
-    due_at = WakeTriggers.field_sql("wakes", "trigger_row", "dueAt")
 
     candidates =
       transaction!(state.db, fn txn ->
-        Txn.q(
-          txn,
-          WakeStore.select_sql() <>
-            """
-            WHERE wakes.wakeId IN (#{WakeStore.due_candidate_ids_sql()})
-              AND #{due_at}<?1 AND consumer='prompt'
-              AND #{prompt_eligibility_sql("trigger_row")}
-              AND deliveredTurnSeq IS NULL
-            ORDER BY dueAt,wakes.rowid
-            """,
-          [at - @miss_lateness_ms]
-        )
+        Txn.q(txn, miss_candidates_sql(), [at - @miss_lateness_ms])
         |> Enum.flat_map(fn row ->
           try do
             wake = WakeStore.decode(row)

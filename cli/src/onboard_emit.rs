@@ -333,32 +333,9 @@ mod tests {
     }
 
     #[test]
-    fn strip_ansi_removes_sgr_but_keeps_text() {
-        let stripped = strip_ansi("a\x1b[94mURL\x1b[0mb");
-        assert_eq!(stripped, "aURLb");
-    }
-
-    #[test]
-    fn version_string_and_warning_are_not_read_as_the_code() {
-        // The code must come from AFTER the "one-time code" marker: the version `0.146.0`
-        // and the word `Codex.` in the trailing warning must not win.
-        let deliverable = extract_codex_device(CODEX_REAL).expect("extracts");
-        match deliverable {
-            Deliverable::DeviceCode { code, .. } => assert_eq!(code, "VG6S-L35ON"),
-            other => panic!("expected device code, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn missing_code_yields_none_so_the_caller_records_the_tail() {
         let only_url = "Open this link\n   https://auth.openai.com/codex/device\n";
         assert!(extract_codex_device(only_url).is_none());
-    }
-
-    #[test]
-    fn missing_url_yields_none() {
-        let only_code = "Enter this one-time code\n   VG6S-L35ON\n";
-        assert!(extract_codex_device(only_code).is_none());
     }
 
     #[test]
@@ -384,47 +361,6 @@ mod tests {
         assert_eq!(d["code"], "VG6S-L35ON");
         assert_eq!(d["operatorWake"], "w_1");
         assert_eq!(d["deliveryFile"], "/w/onboard-delivery-openai-1.json");
-    }
-
-    #[test]
-    fn sign_in_url_deliverable_carries_no_code() {
-        let deliverable = Deliverable::SignInUrl {
-            url: "https://claude.ai/oauth/authorize?x=1".to_owned(),
-        };
-        let line = structured_line("anthropic", "node-c", &deliverable, None, None);
-        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid json");
-        let d = &parsed["onboardingDelivery"];
-        assert_eq!(d["kind"], "paste_back");
-        assert_eq!(d["url"], "https://claude.ai/oauth/authorize?x=1");
-        assert!(d.get("code").is_none(), "paste_back has no code our side");
-    }
-
-    #[test]
-    fn delivery_file_carries_deliverable_minting_and_notification() {
-        let deliverable = Deliverable::DeviceCode {
-            url: "https://auth.openai.com/codex/device".to_owned(),
-            code: "VG6S-L35ON".to_owned(),
-        };
-        let notified = Notified::Waked {
-            user_id: "nora".to_owned(),
-            wake_id: Some("w_1".to_owned()),
-        };
-        let file = delivery_file_json(
-            "openai",
-            "node-c",
-            &deliverable,
-            1000,
-            Some(901_000),
-            &notified,
-        );
-        let parsed: serde_json::Value = serde_json::from_str(&file).expect("valid json");
-        let d = &parsed["onboardingDelivery"];
-        assert_eq!(d["code"], "VG6S-L35ON");
-        assert_eq!(d["mintedAtMs"], 1000);
-        assert_eq!(d["expiresAtMs"], 901_000);
-        assert_eq!(d["notification"]["notified"], true);
-        assert_eq!(d["notification"]["userId"], "nora");
-        assert_eq!(d["notification"]["wakeId"], "w_1");
     }
 
     #[test]

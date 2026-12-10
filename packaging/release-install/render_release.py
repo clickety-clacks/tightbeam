@@ -216,11 +216,17 @@ def verify_candidate_proof(data, assets, provenance, candidate_artifact=False):
                     proof.get("platforms") == ["linux-x86_64"])
     require((proof.get("schema") == "tightbeam-release-candidate-proof/v1" or single_linux) and
             proof.get("repository") == "clickety-clacks/tightbeam" and
-            proof.get("candidate_ref") == "refs/heads/main" and
+            (proof.get("candidate_ref") == "refs/heads/main" or
+             (type(proof.get("candidate_ref")) is str and
+              proof["candidate_ref"].startswith("refs/heads/release-candidate/") and
+              "ci_run_id" not in proof)) and
             proof.get("run_id") == run_id and
             proof.get("source_sha") == release["source_commit"] and
-            proof.get("workflow_sha") == workflow_sha == release["source_commit"],
-            "candidate proof does not bind this main run and exact source commit")
+            proof.get("workflow_sha") == workflow_sha and
+            (workflow_sha == release["source_commit"] or
+             (type(proof.get("ci_run_id")) is str and proof["ci_run_id"].isdigit() and
+              proof["ci_run_id"] == candidate.get("ci_run_id"))),
+            "candidate proof does not bind this candidate run and exact source commit")
 
     packages = proof.get("packages")
     expected_platforms = ("linux-x86_64",) if single_linux else ("darwin-aarch64", "linux-x86_64")
@@ -250,12 +256,18 @@ def verify_candidate_proof(data, assets, provenance, candidate_artifact=False):
     require(f"{release['package_sha256']}  {release['package']}" in checksum_lines and
             f"{proof_sha}  release-candidate-manifest.json" in checksum_lines,
             "candidate SHA256SUMS does not bind the package and proof manifest")
-    return {
+    result = {
         "run_id": run_id,
         "workflow": workflow,
         "workflow_sha": workflow_sha,
         "proof_manifest_sha256": proof_sha,
     }
+    if "ci_run_id" in proof:
+        require(type(proof["ci_run_id"]) is str and proof["ci_run_id"].isdigit() and
+                proof["ci_run_id"] == candidate.get("ci_run_id"),
+                "candidate CI run differs from proof provenance")
+        result["ci_run_id"] = proof["ci_run_id"]
+    return result
 
 
 def main():

@@ -741,16 +741,36 @@ defmodule Tightbeam.SessionLane do
 
   defp reap_abandoned(state, opts) do
     # A managed lane's recovery hands its turns to the lane manager at commit,
-    # so a reply lost after the commit cannot leave them unpublished.
-    seqs =
-      Ledger.recover_running_for_session(
-        state.db,
-        state.session_key,
-        state.lane_owner <> ":recovery",
-        Keyword.put(opts, :publish_to, state.lane_manager)
-      )
+    # so a reply lost after the commit cannot leave them unpublished. Only the
+    # lane manager's repair, which retries, asks for a refused recovery to be
+    # reported; every other caller keeps reading it as nothing recovered.
+    {report_refusal?, opts} = Keyword.pop(opts, :report_refusal, false)
 
-    {{:ok, seqs}, maybe_start(state)}
+    opts =
+      opts
+      |> Keyword.put(:publish_to, state.lane_manager)
+      |> Keyword.put(:raise_refusal, report_refusal?)
+
+    try do
+      seqs =
+        Ledger.recover_running_for_session(
+          state.db,
+          state.session_key,
+          state.lane_owner <> ":recovery",
+          opts
+        )
+
+      {{:ok, seqs}, maybe_start(state)}
+    rescue
+      # The recovery did not settle the turn: report it so the repair is
+      # retried. A caller that did not ask sees the failure as before.
+      error ->
+        cond do
+          not report_refusal? -> reraise(error, __STACKTRACE__)
+          DB.overload_error?(error) -> {{:error, %DB.Overloaded{}}, state}
+          true -> {{:error, error}, state}
+        end
+    end
   end
 
   defp release_recovered_task(state) do
@@ -1415,7 +1435,12 @@ defmodule Tightbeam.SessionLane do
   def error_text(%{"message" => message} = reason) when is_binary(message) do
     JSON.encode!(reason)
   rescue
-    _ -> inspect(reason)
+    error ->
+      Logger.warning(
+        "turn failure reason could not be encoded (#{Tightbeam.ErrorDiagnostic.log_summary(:error, error)})"
+      )
+
+      inspect(reason)
   end
 
   def error_text(reason), do: inspect(reason)

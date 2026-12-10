@@ -1,0 +1,69 @@
+# Tightbeam x harklight-agent compatibility check
+
+Runs a Tightbeam package against a `harklight-agent` binary and a published Harklight Server, with
+throwaway accounts and scratch directories, and reports pass/fail per operation. No login is used:
+the scratch session runs on Tightbeam's local-model provider, answered by a fake model.
+
+    d=$(mktemp -d)
+    ./fetch.sh --tightbeam latest "$d/tb"
+    ./fetch.sh --agent latest "$d/agent" && tar -xzf "$d"/agent/*.tar.gz -C "$d/agent"
+    ./fetch.sh --server latest "$d/server"
+    ./fetch.sh --legacy "$d/legacy"
+    ./run.sh --tightbeam-package "$d"/tb/*.tgz \
+             --agent-binary "$d"/agent/*/harklight-agent \
+             --server-tarball "$d"/server/*.tar.gz \
+             --legacy-dir "$d/legacy" --out "$d/out"
+
+`--server-version X.Y.Z` can replace `--server-tarball`.
+
+Optional: `--baseline-agent-binary` adds the in-place upgrade from that Agent and back;
+`--person-binary` names the Agent that acts as the person (needed when the one under test lacks the
+person commands, 0.2.16 and older); `--pi-prefix` reuses an installed pi CLI; `--sender-prefix P` makes the run send as `Pcompat` and
+`Plegacy` instead of `compat` and `app:compat` (for example `app:tightbeam-e2e/<run-id>/`).
+
+`--stack-fixture PATH` brings the Server up with Harklight's shared e2e stack fixture
+(`fixtures/e2e-stack/stack` in a Harklight Server release) instead of this harness's own bring-up:
+`stack up`, `enroll`, `start`/`stop`, and `upgrade --via` for the protocol-0.1 messages. With a
+sender prefix, the legacy Agent identity is granted `Plegacy`. `result.json` versions then add
+`server_bring_up` and `server_package_sha256`, and `logs/` gets the fixture's `server.log` and
+`fixture.log`. Without it nothing changes.
+
+Needs: Linux x86_64 with glibc 2.39, bash, python3 3.12+, node 22+, npm, openssl, curl, ps, pgrep.
+Network: the npm registry (the pi CLI, and the harness adapters the gateway installs on boot).
+
+Output: `OUT/result.json`, one `COMPAT <operation> PASS|FAIL <detail>` line per check, `OUT/logs/`.
+Exit 0 only if every operation passed; an operation that did not run counts against the result.
+Without `--legacy-dir` the two pre-0.2 message rows are `not_run`.
+
+## Long scenarios
+
+`--scenario NAME` runs one long scenario instead of the compatibility set, with its own operations.
+The compatibility cells never run these.
+
+- `quiet-conversations` (about thirty-five minutes): several conversations are opened and answered.
+  Chat right after an answer and nine minutes after it reaches the sending session; fifteen minutes
+  after the last answer every listener process is gone and the conversations are finished; a gateway
+  start starts no listener for them; conversations an earlier gateway left marked active are each
+  started once, read and finished by a gateway start; a new request in a finished conversation
+  listens again and its answer is delivered; and Chat sent inside the Server's window while the
+  gateway is down for the whole fifteen minutes arrives after the start, before that conversation
+  is finished. Listener processes are counted with `ps`.
+- `shared-feed` (about seven minutes, needs Agent 0.2.22 and Server 0.2.49 or newer): the gateway runs with
+  `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`, its focus follower on as by default. Three sessions open eighteen conversations; there is one
+  listener process for them throughout and the gateway's open file handles do not grow with them.
+  The stream declares the sender its conversations were started under: Chat on one of them is marked
+  delivered, Chat on a conversation another system started on the same connection is not, until that
+  system reads it itself; and a conversation started under a second sender makes the stream declare both.
+  A conversation on a second account gets a second stream, one per account. Answers and Chat reach
+  the session that sent the request, Chat sent while the gateway was down arrives once, what waits
+  in two sessions after an unservable position is recovered in one all-sessions read per account,
+  and after the Server's Chat window it refuses further Chat. Each answer reaches the gateway with
+  the Server's Chat close time, and the gateway finishes the conversations past it and no other.
+  The scenario starts the Server with a three-minute Chat window
+  (`ATTENTION_SERVER_CHAT_WINDOW_MS`). A Server older than 0.2.47 has neither the setting nor the
+  close time: it keeps its ten-minute window and the two close checks fail. A Server older than 0.2.49
+  does not take the stream's declaration, so the stream does not start.
+- `agent-stderr` (a few minutes): the Agent under test runs behind a wrapper that writes, on stderr
+  before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
+  A request sent through Tightbeam and a revision of it must still commit and reach the Server:
+  Tightbeam decodes an Agent command's stdout alone.

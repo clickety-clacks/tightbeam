@@ -39,14 +39,22 @@ defmodule Tightbeam.FeatureFlags do
      :schema, :boolean},
     {"TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", :people_message_relay_session,
      "TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", nil, :data, :raw},
+    {"TIGHTBEAM_DECISION_RELAY_PROCESSES", :decision_relay_processes,
+     "TIGHTBEAM_DECISION_RELAY_PROCESSES", nil, :data, :raw},
     {"harklight_multi_binding", :harklight_multi_binding, "TIGHTBEAM_HARKLIGHT_MULTI_BINDING",
      false, :data, :boolean},
     {"harklight_pending_open_enabled", :harklight_pending_open_enabled,
      "TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED", false, :schema, :boolean},
-    {"harklight_grouped_outage_notices_enabled", :harklight_grouped_outage_notices_enabled,
-     "TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED", false, :schema, :boolean},
+    {"harklight_focus_optin", :harklight_focus_optin, "TIGHTBEAM_HARKLIGHT_FOCUS_OPTIN", true,
+     :schema, :boolean},
+    {"harklight_postclose_chat_clause", :harklight_postclose_chat_clause,
+     "TIGHTBEAM_HARKLIGHT_POSTCLOSE_CHAT_CLAUSE", true, :none, :boolean},
+    {"harklight_shared_feed", :harklight_shared_feed, "TIGHTBEAM_HARKLIGHT_SHARED_FEED", false,
+     :schema, :boolean},
     {"provider_accounts_enabled", :provider_accounts_enabled,
-     "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", false, :schema, :numeric_boolean}
+     "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", false, :schema, :numeric_boolean},
+    {"TIGHTBEAM_TEST_PROVIDER_BASE_URLS", :test_provider_base_urls,
+     "TIGHTBEAM_TEST_PROVIDER_BASE_URLS", nil, :none, :provider_base_urls}
   ]
   @late_startup [
     {"TIGHTBEAM_WORK_ITEM_FOLLOWTHROUGH_ENABLED", :work_item_followthrough_enabled,
@@ -73,14 +81,15 @@ defmodule Tightbeam.FeatureFlags do
               @late_startup ++
               [{"rail_sweep_cleanup", :rail_sweep_cleanup, nil, false, :data, nil}]
 
-  @entries Map.new(@settings, fn {name, key, env, default, storage, _parser} ->
+  @entries Map.new(@settings, fn {name, key, env, default, storage, parser} ->
              {key,
               %{
                 name: name,
                 config_key: key,
                 environment_key: env,
                 default: default,
-                storage: storage
+                storage: storage,
+                parser: parser
               }}
            end)
 
@@ -122,6 +131,10 @@ defmodule Tightbeam.FeatureFlags do
   defp parse("1", :one_only, _env), do: {:ok, true}
   defp parse(_value, :one_only, _env), do: :ignore
   defp parse(value, :raw, _env), do: {:ok, value}
+
+  defp parse(value, :provider_base_urls, env),
+    do: {:ok, Tightbeam.ProviderEndpoints.parse!(value, env)}
+
   defp parse("false", :enable_only, _env), do: :ignore
 
   defp parse("true", type, _env) when type in [:boolean, :enable_only, :numeric_boolean],
@@ -208,7 +221,7 @@ defmodule Tightbeam.FeatureFlags do
   @doc "Whether consumers may use the shipped advisory model metadata."
   def known_models?, do: Tightbeam.KnownModels.Lookup.enabled?()
 
-  @doc "Whether launching the interactive Antigravity CLI is opted in."
+  @doc "Whether the Antigravity harness is opted in."
   @spec antigravity_interactive?() :: boolean()
   def antigravity_interactive?, do: read(:antigravity_interactive) == true
 end

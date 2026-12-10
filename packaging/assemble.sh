@@ -39,7 +39,9 @@ rm -rf _build/npm && mkdir -p "$OUT/bin"
 # version was read above.
 MIX_ENV=prod mix clean
 MIX_ENV=prod mix release tightbeam_gateway --overwrite --quiet
-cargo build --release --manifest-path cli/Cargo.toml
+# The marker makes this CLI run only the bundled Harklight Agent, wherever it
+# is copied. A source build has no marker and finds harklight-agent on PATH.
+TIGHTBEAM_BUNDLED_HARKLIGHT_AGENT=1 cargo build --release --manifest-path cli/Cargo.toml
 cp cli/target/release/tightbeam "$OUT/bin/tightbeam"
 cp packaging/tightbeam-gateway "$OUT/bin/tightbeam-gateway"
 cp packaging/tightbeam-select "$OUT/bin/tightbeam-select"
@@ -63,6 +65,7 @@ catalog_digest=$("$OUT/release/bin/tightbeam_gateway" eval \
 printf 'Known-model catalog source=%s sha256=%s\n' "$catalog_source" "$catalog_digest"
 cp -R packaging/release-install "$OUT/release-install"
 sh packaging/stage-optional-relay.sh "$OUT" "$OS" packaging/relay-source
+sh packaging/stage-harklight-agent.sh "$OUT" "$OS" "$ARCH"
 
 # This identifies packages assembled from a checkout for setup. It carries
 # no upgrade authority. Source archives must still assemble without Git.

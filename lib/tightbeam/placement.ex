@@ -640,7 +640,9 @@ defmodule Tightbeam.Placement do
       {:error, reason} -> {:error, reason}
     end
   rescue
-    _error -> {:error, :transfer_failed}
+    error ->
+      Logger.warning("Attachment delivery raised #{inspect(error.__struct__)}")
+      {:error, :transfer_failed}
   end
 
   def with_turn_directory(config, session, fun) do
@@ -1457,7 +1459,8 @@ defmodule Tightbeam.Placement do
         {"TIGHTBEAM_MACHINE", host},
         {"PATH", path},
         {"TIGHTBEAM_LINEAGE", lineage}
-      ] ++ github_env(config.base_dir) ++ overlay_env
+      ] ++
+        github_env(config.base_dir) ++ overlay_env ++ Tightbeam.ProviderEndpoints.harness_env()
 
     remote_env =
       if host_config.ssh do
@@ -1473,7 +1476,7 @@ defmodule Tightbeam.Placement do
           # local trap: live from a terminal, unreadable from project work.
           "GH_CONFIG_DIR=#{Tightbeam.Harness.Support.shell_quote(Tightbeam.GithubAuth.config_dir(host_config.base_dir))}"
         ] ++
-          Enum.map(overlay_env, fn {name, value} ->
+          Enum.map(overlay_env ++ Tightbeam.ProviderEndpoints.harness_env(), fn {name, value} ->
             "#{name}=#{Tightbeam.Harness.Support.shell_quote(value)}"
           end)
       else
@@ -1539,7 +1542,8 @@ defmodule Tightbeam.Placement do
 
     base =
       if Map.get(config, :provider_accounts_enabled, false) and
-           function_exported?(module, :conversation_directory, 0) do
+           function_exported?(module, :conversation_directory, 0) and
+           not (is_binary(host_config.ssh) and Tightbeam.SatelliteWriterLock.unsupported?(host)) do
         slot_home = Homes.home_path(host_config.base_dir, host, harness, slot)
 
         base

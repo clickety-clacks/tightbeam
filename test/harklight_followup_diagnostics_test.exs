@@ -396,7 +396,8 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
     proxy =
       start_proxy(db, [
         {"SELECT advisoryId,itemId,ackOpId,ackJournalId",
-         {:ok, [["advisory", marker, "op", "journal"]]}},
+         {:ok, [["advisory", marker, "op", "journal", "handle"]]}},
+        {"SELECT json_extract(payload,'$.account')", {:ok, []}},
         {"UPDATE harklight_bounces SET ackCompletedAt", missing_table(marker)}
       ])
 
@@ -433,10 +434,13 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     marker = "private-receipt-database-cause"
     error = missing_table(marker)
-    discovery_db = start_proxy(db, [{:transaction, error}])
+    # Startup discovery reads the turn range first, then scans it in batches.
+    one_turn = {"SELECT MIN(seq),MAX(seq) FROM turns", {:ok, [[1, 1]]}}
+    discovery_db = start_proxy(db, [one_turn, {:transaction, error}])
 
     pending_db =
       start_proxy(db, [
+        one_turn,
         {:transaction, {:ok, :ok}},
         {"SELECT argv,opId,journalId FROM harklight_handoff_receipts", error}
       ])
@@ -493,7 +497,8 @@ defmodule Tightbeam.HarklightFollowupDiagnosticsTest do
     proxy =
       start_proxy(db, [
         {"SELECT advisoryId,itemId,ackOpId,ackJournalId",
-         {:ok, [["advisory", "item", "op", nil]]}},
+         {:ok, [["advisory", "item", "op", nil, "handle"]]}},
+        {"SELECT json_extract(payload,'$.account')", {:ok, []}},
         {"UPDATE harklight_bounces SET ackJournalId", missing_table(marker)}
       ])
 

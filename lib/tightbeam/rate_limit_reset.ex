@@ -32,55 +32,61 @@ defmodule Tightbeam.RateLimitReset do
   # without that event may have been consumed on an unrelated or superseded
   # hold. Leave any extant legacy fence to its own settlement path.
   defp recover_legacy_releases_in_txn(txn) do
-    Txn.q(
-      txn,
-      """
-      WITH releases AS (
-        SELECT e.id, e.ts, i.id AS incidentId, i.harness, i.host,
-               CASE WHEN json_valid(e.detail) THEN e.detail ELSE '{}' END AS payload
-        FROM harness_health_incidents i
-        JOIN lifecycle_events e ON e.subject=i.id AND e.kind='rate_limit_hold_released'
-        WHERE i.state='open' AND i.failureClass='rate-limit-dead' AND i.harness=?2
-          AND NOT EXISTS (
-            SELECT 1 FROM harness_rate_limit_reset_owners owner WHERE owner.incidentId=i.id
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM harness_park_fences f WHERE f.adapterKey=i.harness || ':shared@' || i.host
-          )
-      ), proved AS (
-        SELECT r.incidentId,w.wakeId,r.payload->>'releasedAt' AS releasedAt,
-               row_number() OVER (PARTITION BY r.incidentId ORDER BY r.id DESC) AS ordinal
-        FROM releases r
-        JOIN harness_health_observations o ON o.id=r.payload->>'observationId'
-          AND o.incidentId=r.incidentId AND o.failureClass='rate-limit-dead'
-          AND o.harness=r.harness AND o.host=r.host
-        JOIN wakes w ON w.wakeId='rate-limit-reset:' || o.id AND w.prompt=o.id
-        WHERE w.consumer=?1 AND w.state='fired' AND w.firedAt>=w.dueAt
-          AND w.dueAt=r.payload->>'resetAt'
-          AND json_type(r.payload,'$.resetAt')='integer'
-          AND json_type(r.payload,'$.releasedAt')='integer'
-          AND r.payload->>'releasedAt' BETWEEN w.dueAt AND r.ts
-          AND w.firedAt<=r.ts
-          AND NOT EXISTS (
-            SELECT 1 FROM harness_health_observations newer
-            JOIN wakes pending ON pending.wakeId='rate-limit-reset:' || newer.id
-              AND pending.prompt=newer.id
-            WHERE newer.incidentId=r.incidentId AND pending.consumer=?1
-              AND pending.state IN ('pending','fired') AND pending.wakeId<>w.wakeId
-              AND (
-                pending.dueAt>r.payload->>'releasedAt'
-                OR pending.createdAt>r.payload->>'releasedAt'
-                OR (pending.createdAt=r.payload->>'releasedAt' AND pending.rowid>w.rowid)
-              )
-          )
-      )
-      INSERT INTO harness_rate_limit_reset_owners (incidentId,wakeId,releasedAt)
-      SELECT incidentId,wakeId,releasedAt FROM proved WHERE ordinal=1
-      """,
-      [@consumer, Claude.wire_name()]
-    )
+    Txn.q(txn, legacy_release_recovery_sql(), [@consumer, Claude.wire_name()])
 
     :ok
+  end
+
+  # Startup runs this while holding the single writer. Drive it from the few
+  # open rate-limit incidents: CROSS JOIN fixes that order, and the redundant
+  # failureClass!='other' lets the open-incident partial index serve it. Left
+  # to itself the planner starts from every fired wake, by state.
+  @doc false
+  def legacy_release_recovery_sql do
+    """
+    WITH releases AS (
+      SELECT e.id, e.ts, i.id AS incidentId, i.harness, i.host,
+             CASE WHEN json_valid(e.detail) THEN e.detail ELSE '{}' END AS payload
+      FROM harness_health_incidents i
+      CROSS JOIN lifecycle_events e ON e.subject=i.id AND e.kind='rate_limit_hold_released'
+      WHERE i.state='open' AND i.failureClass='rate-limit-dead' AND i.failureClass!='other'
+        AND i.harness=?2
+        AND NOT EXISTS (
+          SELECT 1 FROM harness_rate_limit_reset_owners owner WHERE owner.incidentId=i.id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM harness_park_fences f WHERE f.adapterKey=i.harness || ':shared@' || i.host
+        )
+    ), proved AS (
+      SELECT r.incidentId,w.wakeId,r.payload->>'releasedAt' AS releasedAt,
+             row_number() OVER (PARTITION BY r.incidentId ORDER BY r.id DESC) AS ordinal
+      FROM releases r
+      CROSS JOIN harness_health_observations o ON o.id=r.payload->>'observationId'
+        AND o.incidentId=r.incidentId AND o.failureClass='rate-limit-dead'
+        AND o.harness=r.harness AND o.host=r.host
+      CROSS JOIN wakes w ON w.wakeId='rate-limit-reset:' || o.id AND w.prompt=o.id
+      WHERE w.consumer=?1 AND w.state='fired' AND w.firedAt>=w.dueAt
+        AND w.dueAt=r.payload->>'resetAt'
+        AND json_type(r.payload,'$.resetAt')='integer'
+        AND json_type(r.payload,'$.releasedAt')='integer'
+        AND r.payload->>'releasedAt' BETWEEN w.dueAt AND r.ts
+        AND w.firedAt<=r.ts
+        AND NOT EXISTS (
+          SELECT 1 FROM harness_health_observations newer
+          CROSS JOIN wakes pending ON pending.wakeId='rate-limit-reset:' || newer.id
+            AND pending.prompt=newer.id
+          WHERE newer.incidentId=r.incidentId AND pending.consumer=?1
+            AND pending.state IN ('pending','fired') AND pending.wakeId<>w.wakeId
+            AND (
+              pending.dueAt>r.payload->>'releasedAt'
+              OR pending.createdAt>r.payload->>'releasedAt'
+              OR (pending.createdAt=r.payload->>'releasedAt' AND pending.rowid>w.rowid)
+            )
+        )
+    )
+    INSERT INTO harness_rate_limit_reset_owners (incidentId,wakeId,releasedAt)
+    SELECT incidentId,wakeId,releasedAt FROM proved WHERE ordinal=1
+    """
   end
 
   def schedule_in_txn(%Txn{} = txn, session, result, reset_at) do

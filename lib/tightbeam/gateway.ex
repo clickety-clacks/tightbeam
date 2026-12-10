@@ -180,6 +180,9 @@ defmodule Tightbeam.Gateway do
     {cli_token, cli_bin, defaults} =
       StartupPhase.run(:provision_gateway, fn -> provision_gateway!(config, preparation) end)
 
+    # Before any Harklight child below can run the Agent.
+    :ok = Tightbeam.HarklightConnection.adopt(db, config.base_dir)
+
     # Bubble recognition stays outside the lane transaction; it can enqueue
     # turns and therefore must not run synchronously inside LaneManager.
     on_terminal = fn _session_key, seq ->
@@ -333,6 +336,7 @@ defmodule Tightbeam.Gateway do
           identity_staleness_check: fn -> emit_identity_staleness_alarm(db) end,
           identity_staleness_interval_ms: @identity_staleness_interval_ms,
           name: Tightbeam.WakeScheduler},
+         {Tightbeam.FileHandleWatch, db: db},
          {Tightbeam.HarklightReceipts, db: db},
          {Tightbeam.HarklightBounces, db: db, runner: Map.get(config, :harklight_bounce_runner)},
          {Tightbeam.HarklightWakes,
@@ -340,6 +344,10 @@ defmodule Tightbeam.Gateway do
           child_opts: [base_dir: config.base_dir, cli_path: Path.join(cli_bin, "tightbeam")]},
          {Tightbeam.HarklightSendRecovery,
           db: db, runner: Map.get(config, :harklight_send_runner)},
+         HarklightWakes.focus_watcher(
+           db: db,
+           child_opts: [base_dir: config.base_dir, cli_path: Path.join(cli_bin, "tightbeam")]
+         ),
          if(FeatureFlags.read(:coordinator_hold_decisions_enabled),
            do: {Tightbeam.CoordinatorHoldDecisions, db: db}
          ),
@@ -379,6 +387,12 @@ defmodule Tightbeam.Gateway do
                do: [ip: {127, 0, 0, 1}],
                else: []
              )
+         ),
+         # After the listener: the relay reads through the gateway's own endpoint.
+         HarklightWakes.decision_relay(
+           db: db,
+           base_dir: config.base_dir,
+           cli: Path.join(cli_bin, "tightbeam")
          )
        ])
     |> Enum.reject(&is_nil/1)
@@ -740,14 +754,24 @@ defmodule Tightbeam.Gateway do
           value -> value
         end
 
-      _ ->
+      # ps exits 1 when no process matches: an ordinary absence.
+      {_out, 1} ->
+        nil
+
+      {_out, status} ->
+        Logger.warning("process inspection ps exited #{status}")
         nil
     end
   rescue
     # `ps` off PATH (System.cmd raises :enoent) must not crash the boot. A nil
     # field makes the `stop` verb refuse rather than mis-signal — the safe
     # degradation, never a fall-through to a node-based stop.
-    _ -> nil
+    exception ->
+      Logger.warning(
+        "process inspection could not run ps (#{ErrorDiagnostic.log_summary(:error, exception)})"
+      )
+
+      nil
   end
 
   defp provision_host_endpoints(db, config, cli_token) do
@@ -903,7 +927,14 @@ defmodule Tightbeam.Gateway do
         _pid -> Tightbeam.Credentials.status(provider, server)
       end
     catch
-      :exit, _reason -> {:unavailable, :credential_server_unavailable}
+      :exit, reason ->
+        unless match?({:noproc, _}, reason) do
+          Logger.warning(
+            "credential status read failed (#{ErrorDiagnostic.log_summary(:exit, reason)})"
+          )
+        end
+
+        {:unavailable, :credential_server_unavailable}
     end
   end
 
@@ -1124,8 +1155,9 @@ defmodule Tightbeam.Gateway do
                 {fact, filed?} ->
                   fact =
                     if is_map(fact) and is_integer(fact[:fact_id]) do
-                      Map.put(
-                        fact,
+                      fact
+                      |> Map.put(:message, ConditionFacts.recorded_message(fact))
+                      |> Map.put(
                         :condition_wake_hint,
                         ConditionFacts.wake_hint(fact.kind, fact.scope)
                       )
@@ -1209,12 +1241,13 @@ defmodule Tightbeam.Gateway do
 
         case p[:action] do
           "status" ->
-            rows = WorkspaceCleanup.statuses(db, if(admin?, do: nil, else: owner || ""), config)
-
             rows =
-              if is_binary(p[:session_key]),
-                do: Enum.filter(rows, &(&1.session_key == p.session_key)),
-                else: rows
+              WorkspaceCleanup.statuses(
+                db,
+                if(admin?, do: nil, else: owner || ""),
+                config,
+                if(is_binary(p[:session_key]), do: p.session_key)
+              )
 
             %{cleanups: rows}
 
@@ -1273,6 +1306,9 @@ defmodule Tightbeam.Gateway do
           runner: Map.get(config, :harklight_send_runner)
         )
       end,
+      {"harklight-show", []} => fn call ->
+        HarklightSend.show(db, call, runner: Map.get(config, :harklight_send_runner))
+      end,
       {"harklight-settle", []} => fn call ->
         HarklightSend.settle(db, call, runner: Map.get(config, :harklight_send_runner))
       end,
@@ -1284,6 +1320,10 @@ defmodule Tightbeam.Gateway do
           runner: Map.get(config, :harklight_send_runner)
         )
       end,
+      {"harklight-focus", []} => fn call ->
+        HarklightWakes.focus_read(call, runner: Map.get(config, :harklight_send_runner))
+      end,
+      {"harklight-focus-subscribe", []} => fn call -> HarklightWakes.focus_subscribe(db, call) end,
       {"harklight-briefings-catchup", []} => fn call ->
         Tightbeam.HarklightBriefings.catchup(db, call, authorized: admin_caller?(db, call))
       end,
@@ -1683,14 +1723,21 @@ defmodule Tightbeam.Gateway do
             |> Placement.hosts(db)
             |> Enum.flat_map(fn
               {name, %{ssh: ssh} = host} when not is_nil(ssh) ->
-                [%{name: name, ssh: ssh, cli_bin: host[:cli_bin]}]
+                [%{name: name, ssh: ssh, cli_bin: host[:cli_bin], base_dir: host[:base_dir]}]
 
               {_name, %{ssh: nil}} ->
                 []
             end)
             |> Enum.sort_by(& &1.name)
 
-          %{hosts: hosts}
+          # The ACP adapter pins this gateway launches with. The CLI brings every
+          # satellite's adapters to exactly these, whatever they hold now.
+          adapters =
+            for module <- Harness.all(), Harness.npm_adapter?(module) do
+              %{package: module.install_package(), version: module.adapter_version()}
+            end
+
+          %{hosts: hosts, adapters: adapters}
         end),
       {"identity-edit", ["identity.updated"]} =>
         identity_mutation_handler(config, db, fn call ->
@@ -3601,9 +3648,28 @@ defmodule Tightbeam.Gateway do
     end
 
     File.chmod!(wrapper, 0o755)
+    install_bundled_harklight_agent(base_dir)
     Enum.each(Harness.all(), fn module -> :ok = module.install_cli_projection(bin_dir) end)
 
     bin_dir
+  end
+
+  # The copied CLI runs `tightbeam harklight-agent` from `../libexec`, so the
+  # packaged Agent travels with it. libexec is on no PATH.
+  defp install_bundled_harklight_agent(base_dir) do
+    if source = Tightbeam.BundledHarklightAgent.path() do
+      destination = Path.join([base_dir, "libexec", "harklight-agent"])
+      File.mkdir_p!(Path.dirname(destination))
+      # Removed first for the same code-signature reason as the CLI above.
+      File.rm(destination)
+
+      if File.regular?(source) do
+        File.cp!(source, destination)
+        File.chmod!(destination, 0o755)
+      else
+        Logger.warning(Tightbeam.BundledHarklightAgent.missing_message())
+      end
+    end
   end
 
   # `bin/tightbeam` still EXISTS when the CLI was not built, because its absence
@@ -3952,7 +4018,7 @@ defmodule Tightbeam.Gateway do
       label = "#{base_label} (#{mime_type}, #{asset.size} bytes): "
 
       if mime_type in ["image/jpeg", "image/png"] do
-        prepare_inline_image(config, session, message, label, asset, mime_type, asset_id)
+        prepare_inline_image(config, message, label, asset, mime_type, asset_id)
       else
         prepare_original_file(config, session, message, label, asset, filename, asset_id, index)
       end
@@ -3973,34 +4039,47 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp prepare_inline_image(config, session, message, label, asset, mime_type, asset_id) do
-    cond do
-      not Harness.inline_attachments?(session.harness) ->
+  defp prepare_inline_image(config, message, label, asset, mime_type, asset_id) do
+    source = Assets.file_path(config.base_dir, asset_id)
+    limit = AttachmentDelivery.max_deliverable_bytes()
+
+    case File.stat(source) do
+      {:ok, %{size: size}} when size > limit ->
         attachment_entry(
           message,
-          label <> "image content blocks are not enabled for this harness; bytes were not sent.",
+          label <> "unavailable: this file exceeds the delivery limit.",
           nil,
           asset_id,
           "not-delivered",
-          %{code: "unsupported-delivery", message: "This file will not reach the agent."}
+          %{code: "over-limit", message: "This file exceeds the delivery limit."}
         )
 
-      true ->
-        source = Assets.file_path(config.base_dir, asset_id)
-        limit = AttachmentDelivery.max_deliverable_bytes()
+      {:ok, %{size: size}} when size != asset.size ->
+        attachment_entry(
+          message,
+          label <> "unavailable: the stored attachment bytes could not be verified.",
+          nil,
+          asset_id,
+          "unknown",
+          %{
+            code: "assessment-unavailable",
+            message: AttachmentDelivery.assessment_unavailable_message()
+          }
+        )
 
-        case File.stat(source) do
-          {:ok, %{size: size}} when size > limit ->
+      {:ok, %{size: size}} ->
+        case File.read(source) do
+          {:ok, bytes} when byte_size(bytes) == size ->
             attachment_entry(
               message,
-              label <> "unavailable: this file exceeds the delivery limit.",
-              nil,
+              label <> "included inline.",
+              %{type: "image", data: Base.encode64(bytes), mimeType: mime_type},
               asset_id,
-              "not-delivered",
-              %{code: "over-limit", message: "This file exceeds the delivery limit."}
+              "delivered",
+              nil
             )
 
-          {:ok, %{size: size}} when size != asset.size ->
+          _ ->
             attachment_entry(
               message,
               label <> "unavailable: the stored attachment bytes could not be verified.",
@@ -4012,78 +4091,50 @@ defmodule Tightbeam.Gateway do
                 message: AttachmentDelivery.assessment_unavailable_message()
               }
             )
-
-          {:ok, %{size: size}} ->
-            case File.read(source) do
-              {:ok, bytes} when byte_size(bytes) == size ->
-                attachment_entry(
-                  message,
-                  label <> "included inline.",
-                  %{type: "image", data: Base.encode64(bytes), mimeType: mime_type},
-                  asset_id,
-                  "delivered",
-                  nil
-                )
-
-              _ ->
-                attachment_entry(
-                  message,
-                  label <> "unavailable: the stored attachment bytes could not be verified.",
-                  nil,
-                  asset_id,
-                  "unknown",
-                  %{
-                    code: "assessment-unavailable",
-                    message: AttachmentDelivery.assessment_unavailable_message()
-                  }
-                )
-            end
-
-          {:error, :enoent} ->
-            attachment_entry(
-              message,
-              label <> "unavailable: the stored attachment bytes could not be read.",
-              nil,
-              asset_id,
-              "not-delivered",
-              %{
-                code: "attachment-unavailable",
-                message: "The stored attachment bytes are unavailable."
-              }
-            )
-
-          {:error, _reason} ->
-            attachment_entry(
-              message,
-              label <> "unavailable: the stored attachment bytes could not be read.",
-              nil,
-              asset_id,
-              "unknown",
-              %{
-                code: "assessment-unavailable",
-                message: AttachmentDelivery.assessment_unavailable_message()
-              }
-            )
         end
+
+      {:error, :enoent} ->
+        attachment_entry(
+          message,
+          label <> "unavailable: the stored attachment bytes could not be read.",
+          nil,
+          asset_id,
+          "not-delivered",
+          %{
+            code: "attachment-unavailable",
+            message: "The stored attachment bytes are unavailable."
+          }
+        )
+
+      {:error, reason} ->
+        Logger.warning("Attachment inline image stat failed (#{reason})")
+
+        attachment_entry(
+          message,
+          label <> "unavailable: the stored attachment bytes could not be read.",
+          nil,
+          asset_id,
+          "unknown",
+          %{
+            code: "assessment-unavailable",
+            message: AttachmentDelivery.assessment_unavailable_message()
+          }
+        )
     end
   end
+
+  # Only the reason's class: an atom, or the tag of a tagged tuple. Never a
+  # path, host output or file content.
+  defp attachment_failure_class(reason) when is_atom(reason), do: reason
+  defp attachment_failure_class({tag, _detail}) when is_atom(tag), do: tag
+  defp attachment_failure_class(_reason), do: :unclassified
 
   defp prepare_original_file(config, session, message, label, asset, filename, asset_id, index) do
     source = Assets.file_path(config.base_dir, asset_id)
     limit = AttachmentDelivery.max_deliverable_bytes()
 
-    case {Harness.original_file_attachments?(session.harness), File.stat(source)} do
-      {false, _stat} ->
-        attachment_entry(
-          message,
-          label <> "original-file delivery is not enabled for this harness; bytes were not sent.",
-          nil,
-          asset_id,
-          "not-delivered",
-          %{code: "unsupported-delivery", message: "This file will not reach the agent."}
-        )
-
-      {true, {:ok, %{size: size}}} when size <= limit and size == asset.size ->
+    case File.stat(source) do
+      {:ok, %{size: size}} when size <= limit and size == asset.size ->
         case Placement.deliver_attachment(config, session, message.id, source, index, filename) do
           {:ok, agent_path, _sha256} ->
             attachment_entry(
@@ -4095,7 +4146,11 @@ defmodule Tightbeam.Gateway do
               nil
             )
 
-          {:error, _reason} ->
+          {:error, reason} ->
+            Logger.warning(
+              "Attachment transfer to the agent workspace failed (#{attachment_failure_class(reason)})"
+            )
+
             attachment_entry(
               message,
               label <>
@@ -4110,7 +4165,7 @@ defmodule Tightbeam.Gateway do
             )
         end
 
-      {true, {:ok, %{size: size}}} when size > limit ->
+      {:ok, %{size: size}} when size > limit ->
         attachment_entry(
           message,
           label <> "unavailable: this file exceeds the delivery limit.",
@@ -4120,7 +4175,7 @@ defmodule Tightbeam.Gateway do
           %{code: "over-limit", message: "This file exceeds the delivery limit."}
         )
 
-      {true, {:ok, _stat}} ->
+      {:ok, _stat} ->
         attachment_entry(
           message,
           label <> "unavailable: the stored attachment bytes could not be verified.",
@@ -4133,7 +4188,7 @@ defmodule Tightbeam.Gateway do
           }
         )
 
-      {true, {:error, :enoent}} ->
+      {:error, :enoent} ->
         attachment_entry(
           message,
           label <> "unavailable: the stored attachment bytes could not be read.",
@@ -4146,7 +4201,9 @@ defmodule Tightbeam.Gateway do
           }
         )
 
-      {true, {:error, _reason}} ->
+      {:error, reason} ->
+        Logger.warning("Attachment original file stat failed (#{reason})")
+
         attachment_entry(
           message,
           label <> "unavailable: the stored attachment bytes could not be read.",
@@ -4412,13 +4469,7 @@ defmodule Tightbeam.Gateway do
                    progress:
                      progress_fun(db, turn.session_key, session.owner_user_id, correlation),
                    session_key: turn.session_key,
-                   turn_seq: turn.seq,
-                   served_identity_digest: fn ->
-                     case Org.get(db, turn.session_key) do
-                       %{harness: "antigravity", identity_guidance_digest: digest} -> digest
-                       _ -> nil
-                     end
-                   end
+                   turn_seq: turn.seq
                  ),
                  active_session
                ) do
@@ -4579,7 +4630,11 @@ defmodule Tightbeam.Gateway do
                     ErrorDiagnostic.put(%{stage: failed_stage, reason: raw_reason}, diagnostic)
                   )
                 rescue
-                  _ ->
+                  exception ->
+                    Logger.warning(
+                      "turn failure detail fell back to inspected terms (#{ErrorDiagnostic.log_summary(:error, exception)})"
+                    )
+
                     JSON.encode!(
                       ErrorDiagnostic.put(
                         %{stage: inspect(failed_stage), term: inspect(raw_reason)},
@@ -5185,7 +5240,11 @@ defmodule Tightbeam.Gateway do
                     {:error, refusal} -> refusal
                   end
 
-                {:error, _reason} ->
+                {:error, reason} ->
+                  Logger.warning(
+                    "stale turn settlement lane unavailable (#{ErrorDiagnostic.log_summary(:error, reason)})"
+                  )
+
                   %{code: "turn_status_ambiguous", message: "turn liveness is ambiguous"}
               end
           end
@@ -5259,19 +5318,19 @@ defmodule Tightbeam.Gateway do
   # Check when the lane claims the turn. An accepted or already queued turn
   # can outlive the credentials that made its placement usable.
   @doc false
-  def admit_turn_route(_db, %{harness: "antigravity"} = session, turn) do
-    with :ok <- Tightbeam.Harness.Antigravity.admit_live(turn),
-         true <- Tightbeam.Harness.Antigravity.configured?() do
-      :ok
-    else
-      {:error, {:antigravity_unavailable, profile}} ->
-        disabled_turn_route(session, "Antigravity #{profile} turns are unavailable.")
+  def admit_turn_route(_db, %{harness: "antigravity"} = session, _turn) do
+    cond do
+      not Tightbeam.FeatureFlags.antigravity_interactive?() ->
+        disabled_turn_route(session, "Antigravity is not enabled on this gateway.")
 
-      false ->
+      not Tightbeam.Harness.Antigravity.configured?() ->
         disabled_turn_route(
           session,
           "Antigravity requires a configured runtime and native profile."
         )
+
+      true ->
+        :ok
     end
   end
 
@@ -7297,7 +7356,11 @@ defmodule Tightbeam.Gateway do
         {:error, reason} when is_atom(reason) ->
           %{code: to_string(reason), message: Atom.to_string(reason) |> String.replace("_", " ")}
 
-        {:error, _reason} ->
+        {:error, reason} ->
+          Logger.warning(
+            "account operation #{action} failed (#{ErrorDiagnostic.log_summary(:error, reason)})"
+          )
+
           %{code: "account_operation_failed", message: "account operation failed"}
 
         {:ok, _} ->
@@ -7795,6 +7858,24 @@ defmodule Tightbeam.Gateway do
           credential_validity: "unverified"
         ] ++ facts
       )
+    )
+  end
+
+  defp onboard_failed(
+         _message,
+         {:native_claude_executable_unavailable, explanation},
+         provider,
+         machine,
+         phase,
+         facts
+       ) do
+    onboard_failed(
+      "native_claude_executable_unavailable: " <> explanation,
+      :native_claude_executable_unavailable,
+      provider,
+      machine,
+      phase,
+      facts
     )
   end
 
@@ -12381,12 +12462,8 @@ defmodule Tightbeam.Gateway do
   defp move_session_workdir(config, %{harness: "antigravity"} = session, host)
        when session.host != host do
     with {:ok, destination} <- Placement.account_target(config, host) do
-      verify_copy = fn source_path, destination_path ->
-        Tightbeam.Harness.Antigravity.discard_moved_identity_hook(
-          destination,
-          source_path,
-          destination_path
-        )
+      verify_copy = fn _source_path, destination_path ->
+        Tightbeam.Harness.Antigravity.discard_moved_identity_hook(destination, destination_path)
       end
 
       Placement.move_workdir(config, session.session_key, session.host, host, verify_copy)
@@ -12618,7 +12695,15 @@ defmodule Tightbeam.Gateway do
         health
       catch
         # No catalog server is a boot shape, not evidence of anything.
-        :exit, _ -> :unavailable_server
+        :exit, {:noproc, _} ->
+          :unavailable_server
+
+        :exit, reason ->
+          Logger.warning(
+            "turn credential check could not read the model catalog (#{ErrorDiagnostic.log_summary(:exit, reason)})"
+          )
+
+          :unavailable_server
       end
 
     case health do
@@ -13187,7 +13272,12 @@ defmodule Tightbeam.Gateway do
       try do
         Tightbeam.Placement.workdir_path(config, session)
       rescue
-        _ -> nil
+        exception ->
+          Logger.warning(
+            "retired workspace lookup failed (#{ErrorDiagnostic.log_summary(:error, exception)})"
+          )
+
+          nil
       end
 
     status = WorkspaceCleanup.status(db, key) || %{cleanup: "queued", reasons: []}
@@ -13993,7 +14083,12 @@ defmodule Tightbeam.Gateway do
       _ -> error
     end
   rescue
-    _ -> error
+    exception ->
+      Logger.warning(
+        "recorded turn failure could not be rendered (#{ErrorDiagnostic.log_summary(:error, exception)})"
+      )
+
+      error
   end
 
   def recorded_turn_failure_sentence(nil), do: "reason unrecorded"
@@ -14371,7 +14466,11 @@ defmodule Tightbeam.Gateway do
       {:ok, []} ->
         {:error, "unknown_assignment", "unknown assignment: #{assignment_id}"}
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        Logger.warning(
+          "assignment stop could not read assignment state (#{ErrorDiagnostic.log_summary(:error, reason)})"
+        )
+
         {:error, "server_error", "could not read assignment state"}
     end
   end
@@ -14466,11 +14565,20 @@ defmodule Tightbeam.Gateway do
            }) do
       :unconfirmed
     else
+      {:error, reason} -> harness_cancel_not_sent(:error, reason)
       _ -> :not_sent
     end
   rescue
-    _ -> :not_sent
+    exception -> harness_cancel_not_sent(:error, exception)
   catch
-    _, _ -> :not_sent
+    kind, reason -> harness_cancel_not_sent(kind, reason)
+  end
+
+  defp harness_cancel_not_sent(kind, reason) do
+    Logger.warning(
+      "assignment stop could not send the harness cancel (#{ErrorDiagnostic.log_summary(kind, reason)})"
+    )
+
+    :not_sent
   end
 end

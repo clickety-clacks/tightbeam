@@ -27,6 +27,10 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
       ~r/\AALTER TABLE harklight_decision_briefings ADD COLUMN bindingKey TEXT NOT NULL DEFAULT 'legacy'\z/,
       ~r/\ACREATE UNIQUE INDEX harklight_decision_briefings_binding\s+ON harklight_decision_briefings\(requestId,bindingKey\)\s*\z/
     ],
+    {:marker, {"supervision_liveness_migrations", "harklight-briefing-multi-binding/v1"}} => [
+      ~r/\ADROP TABLE harklight_decision_briefings\z/,
+      ~r/\AALTER TABLE harklight_decision_briefings_multi_binding RENAME TO harklight_decision_briefings\z/
+    ],
     {:stored_shape, :route_identifiers} => [
       ~r/\ADROP TABLE (sessions|subagent_markers)\z/
     ],
@@ -668,7 +672,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   end
 
   @tag :tmp_dir
-  test "briefing binding migration preserves legacy rows and the previous write contract", %{
+  test "briefing migrations preserve legacy rows and the rollback floor's write contract", %{
     tmp_dir: tmp
   } do
     db = restore_fixture(tmp, Path.join(__DIR__, "fixtures/releases/0.1.17+5741.sql"))
@@ -685,6 +689,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
 
     assert {:ok, steps} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
     assert Enum.any?(steps, &(&1.name == :harklight_briefing_binding_key))
+    assert Enum.any?(steps, &(&1.name == :harklight_briefing_multi_binding))
     assert :ok = Schema.ensure_all(db)
 
     assert {:ok,
@@ -708,20 +713,20 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
                [request]
              )
 
-    # The preceding binary omits bindingKey and upserts by requestId.
+    # The rollback floor, v0.1.17+7322, upserts by request and binding.
     assert {:ok, _} =
              DB.query(
                db,
                """
                INSERT INTO harklight_decision_briefings
-                 (requestId,ownerUserId,state,disposition,createdAt,updatedAt)
-               VALUES (?1,'fixture','bound','previous writer',2,2)
-               ON CONFLICT(requestId) DO UPDATE SET disposition=excluded.disposition
+                 (requestId,bindingKey,ownerUserId,state,disposition,createdAt,updatedAt)
+               VALUES (?1,'legacy','fixture','bound','rollback floor writer',2,2)
+               ON CONFLICT(requestId,bindingKey) DO UPDATE SET disposition=excluded.disposition
                """,
                [request]
              )
 
-    assert {:ok, [["legacy", "previous writer", "fixture-op"]]} =
+    assert {:ok, [["legacy", "rollback floor writer", "fixture-op"]]} =
              DB.query(
                db,
                """
@@ -731,8 +736,174 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
                [request]
              )
 
+    # Releases before the floor upsert by requestId alone, which the rebuilt
+    # ledger no longer supports.
+    assert {:error, error} =
+             DB.query(
+               db,
+               """
+               INSERT INTO harklight_decision_briefings
+                 (requestId,ownerUserId,state,disposition,createdAt,updatedAt)
+               VALUES (?1,'fixture','bound','previous writer',3,3)
+               ON CONFLICT(requestId) DO UPDATE SET disposition=excluded.disposition
+               """,
+               [request]
+             )
+
+    assert Exception.message(error) =~ "ON CONFLICT clause does not match"
+
     assert :ok = Schema.ensure_all(db)
     assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+  end
+
+  @tag :tmp_dir
+  test "the multi-binding rebuild keeps every briefing and keys the ledger by binding", %{
+    tmp_dir: tmp
+  } do
+    db = restore_fixture(tmp, Path.join(__DIR__, "fixtures/releases/0.1.17+7322.sql"))
+
+    assert :ok =
+             DB.execute(db, """
+             INSERT INTO harklight_decision_briefings
+               (requestId,bindingKey,ownerUserId,state,disposition,actorSessionKey,sessionKey,
+                wakeId,sendOpId,handle,senderId,messageId,createdAt,updatedAt)
+             VALUES
+               ('dr_00000000-0000-4000-8000-000000000001','legacy','fixture','bound','bound',
+                'fixture-actor','fixture-compiler','fixture-wake-1','fixture-op-1',
+                'fixture-handle','fixture-sender','fixture-item',1,2),
+               ('dr_00000000-0000-4000-8000-000000000002','legacy','fixture','pending','pending',
+                NULL,'fixture-compiler','fixture-wake-2','fixture-op-2',NULL,NULL,NULL,3,4),
+               ('dr_00000000-0000-4000-8000-000000000003','fixture-action','fixture','reserved',
+                'reserved',NULL,'fixture-compiler','fixture-wake-3','fixture-op-3',
+                NULL,NULL,NULL,5,6),
+               ('dr_00000000-0000-4000-8000-000000000004','legacy','fixture','staged','staged',
+                NULL,NULL,NULL,NULL,NULL,NULL,NULL,7,8)
+             """)
+
+    before = briefing_rows(db)
+
+    assert {:ok, steps} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+    assert [:harklight_briefing_multi_binding] = Enum.map(steps, & &1.name)
+    assert :ok = Schema.ensure_all(db)
+
+    assert briefing_rows(db) == before
+
+    assert {:ok, [["requestId", 1], ["bindingKey", 2]]} =
+             DB.query(db, """
+             SELECT name,pk FROM pragma_table_info('harklight_decision_briefings')
+             WHERE pk>0 ORDER BY pk
+             """)
+
+    assert {:ok, indexes} =
+             DB.query(db, """
+             SELECT name,sql FROM sqlite_schema
+             WHERE type='index' AND tbl_name='harklight_decision_briefings'
+             ORDER BY name
+             """)
+
+    assert [
+             ["harklight_decision_briefings_operation", operation_sql],
+             ["harklight_decision_briefings_thread", thread_sql],
+             ["sqlite_autoindex_harklight_decision_briefings_1", nil]
+           ] = indexes
+
+    assert operation_sql =~ ~r/\(sendOpId\) WHERE sendOpId IS NOT NULL/
+    assert thread_sql =~ ~r/\(handle,senderId,messageId\)/
+
+    assert {:ok, [[4, "release_upgrade"]]} =
+             DB.query(db, """
+             SELECT affectedRows,cause FROM supervision_liveness_migrations
+             WHERE migrationId='harklight-briefing-multi-binding/v1'
+             """)
+
+    # Two bindings for one request and a reused operation is refused.
+    assert {:ok, []} =
+             DB.query(db, """
+             INSERT INTO harklight_decision_briefings
+               (requestId,bindingKey,ownerUserId,state,disposition,sendOpId,createdAt,updatedAt)
+             VALUES ('dr_00000000-0000-4000-8000-000000000001','fixture-action','fixture',
+                     'reserved','second binding','fixture-op-5',9,9)
+             """)
+
+    assert {:error, error} =
+             DB.query(db, """
+             INSERT INTO harklight_decision_briefings
+               (requestId,bindingKey,ownerUserId,state,disposition,sendOpId,createdAt,updatedAt)
+             VALUES ('dr_00000000-0000-4000-8000-000000000001','fixture-other','fixture',
+                     'reserved','reused operation','fixture-op-5',9,9)
+             """)
+
+    assert Exception.message(error) =~ "UNIQUE constraint failed"
+
+    after_insert = briefing_rows(db)
+    assert :ok = Schema.ensure_all(db)
+    assert briefing_rows(db) == after_insert
+    assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+    assert {:ok, []} = DB.query(db, "PRAGMA foreign_key_check")
+    assert {:ok, [["ok"]]} = DB.query(db, "PRAGMA integrity_check")
+  end
+
+  @tag :tmp_dir
+  test "an interrupted multi-binding rebuild keeps the request key and resumes on boot", %{
+    tmp_dir: tmp
+  } do
+    db = restore_fixture(tmp, Path.join(__DIR__, "fixtures/releases/0.1.17+7322.sql"))
+
+    assert :ok =
+             DB.execute(db, """
+             INSERT INTO harklight_decision_briefings
+               (requestId,ownerUserId,state,disposition,sendOpId,createdAt,updatedAt)
+             VALUES ('dr_00000000-0000-4000-8000-000000000001','fixture','reserved',
+                     'reserved','fixture-op',1,1)
+             """)
+
+    before = briefing_rows(db)
+
+    assert :ok =
+             DB.execute(db, """
+             CREATE TEMP TRIGGER interrupt_multi_binding_upgrade
+             BEFORE INSERT ON supervision_liveness_migrations
+             WHEN NEW.migrationId='harklight-briefing-multi-binding/v1'
+             BEGIN SELECT RAISE(ABORT, 'interrupted multi-binding upgrade'); END;
+             """)
+
+    assert_raise DB.Error, ~r/interrupted multi-binding upgrade/, fn -> Schema.ensure_all(db) end
+
+    assert {:ok, [["requestId", 1]]} =
+             DB.query(db, """
+             SELECT name,pk FROM pragma_table_info('harklight_decision_briefings') WHERE pk>0
+             """)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "SELECT name FROM sqlite_schema WHERE name='harklight_decision_briefings_multi_binding'"
+             )
+
+    assert briefing_rows(db) == before
+
+    assert :ok = DB.execute(db, "DROP TRIGGER interrupt_multi_binding_upgrade")
+    assert :ok = Schema.ensure_all(db)
+    assert briefing_rows(db) == before
+
+    assert {:ok, [["requestId", 1], ["bindingKey", 2]]} =
+             DB.query(db, """
+             SELECT name,pk FROM pragma_table_info('harklight_decision_briefings')
+             WHERE pk>0 ORDER BY pk
+             """)
+
+    assert {:ok, []} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
+  end
+
+  defp briefing_rows(db) do
+    {:ok, rows} =
+      DB.query(db, """
+      SELECT requestId,bindingKey,ownerUserId,state,disposition,actorSessionKey,sessionKey,
+             wakeId,sendOpId,handle,senderId,messageId,createdAt,updatedAt
+      FROM harklight_decision_briefings ORDER BY requestId,bindingKey
+      """)
+
+    rows
   end
 
   @tag :tmp_dir

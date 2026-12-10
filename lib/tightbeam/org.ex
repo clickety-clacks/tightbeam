@@ -1689,7 +1689,12 @@ defmodule Tightbeam.Org do
   end
 
   @doc """
-  Serialize release of a set of archetype names with every durable reference.
+  Serialize release of a set of archetype names with every live reference.
+
+  Only non-retired sessions and the default-archetype setting reference an
+  archetype for release. Retired sessions keep the archetype name they ran
+  under as history; read paths fall back when that archetype is no longer
+  installed, so history never blocks a release and is never rewritten.
 
   Each enumerated reference carries the supported command sequence that clears
   it. The enumeration and its remedies therefore cannot acquire separate case
@@ -1774,7 +1779,8 @@ defmodule Tightbeam.Org do
         txn
         |> Txn.q(
           select_session_sql() <>
-            " WHERE archetype IN (#{placeholders}) ORDER BY createdAt, sessionKey",
+            " WHERE archetype IN (#{placeholders}) AND state != 'retired'" <>
+            " ORDER BY createdAt, sessionKey",
           archetypes
         )
         |> Enum.map(&session_archetype_reference/1)
@@ -1811,17 +1817,19 @@ defmodule Tightbeam.Org do
   defp session_archetype_reference(row) do
     session = to_session(row)
 
-    repoint = %{
-      verb: "identity-repoint",
-      session_key: session.session_key,
-      params: %{archetype: "default"}
-    }
-
+    # Retiring clears the reference and keeps the name as history. A Main or
+    # built-in session is not retired, so it moves to the default archetype.
     clear_commands =
-      if session.state == "active" and session.kind != "main" and not session.is_built_in do
-        [%{verb: "retire", session_key: session.session_key, params: %{}}, repoint]
+      if session.kind != "main" and not session.is_built_in do
+        [%{verb: "retire", session_key: session.session_key, params: %{}}]
       else
-        [repoint]
+        [
+          %{
+            verb: "identity-repoint",
+            session_key: session.session_key,
+            params: %{archetype: "default"}
+          }
+        ]
       end
 
     %{

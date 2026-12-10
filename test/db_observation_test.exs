@@ -42,6 +42,70 @@ defmodule Tightbeam.DBObservationTest do
     refute records =~ "private_parameter_sentinel"
   end
 
+  test "a slow owner statement logs its SQL text and calling code without bound values", %{
+    db: db
+  } do
+    Application.put_env(:tightbeam, :slow_owner_statement_ms, 0)
+    on_exit(fn -> Application.delete_env(:tightbeam, :slow_owner_statement_ms) end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, [["private_parameter_sentinel"]]} =
+                 DB.transaction(db, fn txn ->
+                   DB.Txn.q(txn, "SELECT ?1 AS slow_owner_probe", ["private_parameter_sentinel"])
+                 end)
+      end)
+
+    assert log =~ ~r/database owner statement took \d+ms; caller=Tightbeam\.DBObservationTest\./
+    assert log =~ "operation=db.transaction sql=SELECT ?1 AS slow_owner_probe"
+    refute log =~ "private_parameter_sentinel"
+
+    Application.put_env(:tightbeam, :slow_owner_statement_ms, 60_000)
+
+    quiet =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, _} = DB.transaction(db, fn txn -> DB.Txn.q(txn, "SELECT 1", []) end)
+      end)
+
+    refute quiet =~ "database owner statement took"
+  end
+
+  test "a statement still holding the owner is reported while it runs" do
+    Application.put_env(:tightbeam, :db_owner_watchdog_threshold_ms, 50)
+    Application.put_env(:tightbeam, :db_owner_watchdog_interval_ms, 20)
+
+    on_exit(fn ->
+      Application.delete_env(:tightbeam, :db_owner_watchdog_threshold_ms)
+      Application.delete_env(:tightbeam, :db_owner_watchdog_interval_ms)
+    end)
+
+    # A fresh owner, so its watchdog starts with the short interval.
+    db = start_supervised!({DB, path: ":memory:", name: nil}, id: :watched_owner)
+
+    sql =
+      "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<?1) SELECT count(*) FROM c"
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, [[5_000_000]]} =
+                 DB.transaction(db, fn txn -> DB.Txn.q(txn, sql, [5_000_000]) end)
+      end)
+
+    assert log =~
+             ~r/database owner statement still running after \d+ms; caller=Tightbeam\.DBObservationTest\./
+
+    assert log =~ "operation=db.transaction sql=WITH RECURSIVE c(x)"
+    refute log =~ "5000000"
+
+    quiet =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:ok, _} = DB.transaction(db, fn txn -> DB.Txn.q(txn, "SELECT 1", []) end)
+        Process.sleep(100)
+      end)
+
+    refute quiet =~ "still running"
+  end
+
   test "slow transactions retain only the five longest spans with callback attribution", %{db: db} do
     alias Tightbeam.{ClockedDBObservation, DBObservationTestClock}
 

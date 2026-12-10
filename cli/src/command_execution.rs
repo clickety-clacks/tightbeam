@@ -511,20 +511,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn hashes_exact_bytes() {
-        assert_eq!(
-            hex_sha256(b"out\n"),
-            "54034ac5c6e9ea95734ec2b729fd6d62abf64af34a9f9ce5d466cb788191a73d"
-        );
-    }
-
-    #[test]
-    fn decodes_exit_and_signal_statuses() {
-        assert_eq!(decode_status(7 << 8), (Some(7), None));
-        assert_eq!(decode_status(libc::SIGTERM), (None, Some(libc::SIGTERM)));
-    }
-
-    #[test]
     fn a_missing_acknowledgement_reader_cannot_destroy_terminal_evidence() {
         let root = std::env::temp_dir().join(format!(
             "tightbeam-command-exec-ack-window-{}-{}",

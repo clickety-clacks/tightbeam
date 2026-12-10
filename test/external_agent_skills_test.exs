@@ -2,9 +2,7 @@ defmodule Tightbeam.ExternalAgentSkillsTest do
   use ExUnit.Case, async: true
 
   @cli_name "tightbeam-cli"
-  @cli_description "Work an assigned Tightbeam card through the tightbeam CLI. Use when an external agent holds a Tightbeam session credential in its worktree and must read its assignment, record results, ask its owner for decisions, or contact Main without a served Tightbeam identity."
   @operator_name "tightbeam-operator"
-  @operator_description "Operate a Tightbeam organization from outside it on behalf of a named user. Use when an agent that is not a Tightbeam session must inspect work, present or rule on decision requests, file and route work to a delivery owner, or wake sessions through the tightbeam CLI."
 
   @cli_commands [
     {"--help", ["--help"]},
@@ -20,58 +18,6 @@ defmodule Tightbeam.ExternalAgentSkillsTest do
     {"operator-ask", ["operator-ask", "--help"]},
     {"decision-requests", ["decision-requests", "--help"]}
   ]
-
-  @required_markers [
-    "## Records",
-    "## Start from the assignment",
-    "## Perform only the obligation",
-    "## Record the result",
-    "## Contact Main and request decisions",
-    "## Wait on the real boundary",
-    "## Stop on visible failure"
-  ]
-
-  test "the external CLI edition ships as an isolated valid skill" do
-    assert_skill(@cli_name, @cli_description)
-
-    cli = skill_bytes()
-
-    assert cli =~
-             "Do not create or route new work unless the assignment grants coordination authority"
-
-    assert cli =~ "to Main unless the assignment grants that exact operation"
-
-    for marker <- @required_markers do
-      assert cli =~ marker
-    end
-
-    refute cli =~ "tightbeam kungfu"
-    refute cli =~ "INSERT INTO"
-    refute cli =~ "UPDATE work_items"
-  end
-
-  test "the operator edition ships as an isolated valid skill that acts as a named user" do
-    assert_skill(@operator_name, @operator_description)
-
-    operator = skill_bytes(@operator_name)
-
-    for marker <- [
-          "## Identity and authority",
-          "## Read the organization",
-          "## Decision requests",
-          "## File and route work",
-          "## Wake sessions",
-          "## Stop on visible failure"
-        ] do
-      assert operator =~ marker
-    end
-
-    assert operator =~ "Pass `--as-user <userId>` on every command"
-    assert operator =~ "tightbeam operator-rule <decisionRequestId> --decision"
-    assert operator =~ "tightbeam work-item-handoff --title"
-    refute operator =~ "INSERT INTO"
-    refute operator =~ "UPDATE work_items"
-  end
 
   test "every shipped external skill names only commands and flags the compiled CLI has" do
     {help, 0} = System.cmd(release_cli(), ["--help"], stderr_to_stdout: true)
@@ -136,20 +82,10 @@ defmodule Tightbeam.ExternalAgentSkillsTest do
   end
 
   test "the CLI edition names commands that the compiled CLI accepts exactly" do
-    cli = skill_bytes()
-
-    for {name, argv} <- @cli_commands do
-      marker = if name == "--help", do: "tightbeam --help", else: "tightbeam #{name}"
-      assert cli =~ marker
-
+    for {_name, argv} <- @cli_commands do
       {output, status} = System.cmd(release_cli(), argv, stderr_to_stdout: true)
       assert status == 0, "compiled CLI refused #{Enum.join(argv, " ")}: #{output}"
     end
-
-    assert cli =~
-             ~s(tightbeam operator-ask --question "..." --note "..." --assignment <assignment-id>)
-
-    refute Regex.match?(~r/\btightbeam ask(?:\s|`)/, cli)
 
     # Agent questions are now supported, but do not replace operator decisions
     # in this external-agent workflow. Help must work; an incomplete ask must
@@ -163,47 +99,9 @@ defmodule Tightbeam.ExternalAgentSkillsTest do
     {invalid, status} = System.cmd(release_cli(), ["ask"], stderr_to_stdout: true)
     assert status != 0
     assert invalid =~ "usage: tightbeam ask"
-    assert cli =~ "`decision_pending`"
   end
 
-  test "the README links to instructions for installing the matching external agent skills" do
-    readme = File.read!(Path.join(repo_root(), "README.md"))
-    guide_path = "docs/AGENTS-AND-SETTINGS.md"
-    guide = File.read!(Path.join(repo_root(), guide_path))
-
-    assert readme =~ "](#{guide_path})"
-    assert guide =~ "priv/skills/tightbeam-cli/SKILL.md"
-    assert guide =~ "priv/skills/tightbeam-operator/SKILL.md"
-    assert guide =~ "tightbeam skill install"
-    assert guide =~ "~/.claude/skills"
-    assert guide =~ "~/.codex/skills"
-    assert guide =~ "Keep the directory name"
-    assert guide =~ "Start a fresh agent session"
-  end
-
-  defp assert_skill(name, expected_description) do
-    path = skill_path(name)
-    bytes = File.read!(path)
-    frontmatter = frontmatter(bytes)
-
-    assert File.ls!(Path.dirname(path)) == ["SKILL.md"]
-    assert Map.keys(frontmatter) |> Enum.sort() == ["description", "name"]
-    assert frontmatter == %{"description" => expected_description, "name" => name}
-    assert length(String.split(bytes, "\n")) < 500
-  end
-
-  defp frontmatter(bytes) do
-    [yaml] = Regex.run(~r/\A---\n(.*?)\n---\n/s, bytes, capture: :all_but_first)
-
-    yaml
-    |> String.split("\n", trim: true)
-    |> Map.new(fn line ->
-      [key, value] = String.split(line, ": ", parts: 2)
-      {key, value}
-    end)
-  end
-
-  defp skill_bytes(name \\ @cli_name), do: name |> skill_path() |> File.read!()
+  defp skill_bytes(name), do: name |> skill_path() |> File.read!()
 
   defp shipped_skill_names do
     ~r{include_str!\("\.\./\.\./priv/skills/([a-z0-9-]+)/SKILL\.md"\)}

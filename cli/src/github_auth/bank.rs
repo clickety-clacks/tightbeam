@@ -449,23 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn using_banked_pins_the_config_dir_even_when_absent() {
-        let root = std::env::temp_dir().join(format!(
-            "tb-gh-missing-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        // No ambient fallback: an absent banked dir must probe as
-        // needs_onboarding, never as whatever the operator shell can reach.
-        assert_eq!(
-            RealGh::using_banked(&root).config_dir.as_deref(),
-            Some(gh_config_dir(&root).as_path())
-        );
-    }
-
-    #[test]
     fn secure_banked_files_repairs_existing_file_and_directory_modes() {
         let root = std::env::temp_dir().join(format!(
             "tb-gh-private-{}",

@@ -553,7 +553,7 @@ mod tests {
         .to_string();
         let gh = FakeGh::new(true)
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(0, "", ""),
             )
             .output(
