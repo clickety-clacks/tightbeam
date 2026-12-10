@@ -4335,6 +4335,7 @@ defmodule Tightbeam.CliIntegrationTest do
   @tag :health_transition_cli
   test "real CLI replays normalized health facts and preserves the exact observation", ctx do
     args = ["harness-health-transitions"]
+
     env = [
       {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
       {"TIGHTBEAM_TOKEN", "tbc_cli_integration"},
@@ -4356,7 +4357,7 @@ defmodule Tightbeam.CliIntegrationTest do
     assert {:pending, _} = Tightbeam.HarnessHealth.observe(ctx.db, input)
 
     {output, 0} =
-      System.cmd(ctx.binary, args ++ ["--as-user", "flynn", "--snapshot"],
+      System.cmd(ctx.binary, args ++ ["--as-user", ctx.session.owner_user_id, "--snapshot"],
         cd: ctx.outside,
         env: env
       )
@@ -4372,7 +4373,7 @@ defmodule Tightbeam.CliIntegrationTest do
              })
 
     {output, 0} =
-      System.cmd(ctx.binary, args ++ ["--as-user", "flynn", "--snapshot"],
+      System.cmd(ctx.binary, args ++ ["--as-user", ctx.session.owner_user_id, "--snapshot"],
         cd: ctx.outside,
         env: env
       )
@@ -4394,12 +4395,18 @@ defmodule Tightbeam.CliIntegrationTest do
              })
 
     {output, 0} =
-      System.cmd(ctx.binary, args ++ ["--as-user", "flynn", "--after", to_string(cursor), "--limit", "2"],
+      System.cmd(
+        ctx.binary,
+        args ++
+          ["--as-user", ctx.session.owner_user_id, "--after", to_string(cursor), "--limit", "2"],
         cd: ctx.outside,
         env: env
       )
 
-    assert %{"hasMore" => false, "transitions" => [%{"transition" => "recovery", "observedAt" => 1_020}]} =
+    assert %{
+             "hasMore" => false,
+             "transitions" => [%{"transition" => "recovery", "observedAt" => 1_020}]
+           } =
              JSON.decode!(output)
 
     assert {:ok, []} =
@@ -4417,7 +4424,11 @@ defmodule Tightbeam.CliIntegrationTest do
     # The isolated, separately sealed publisher fixture can read this same live test endpoint.
     if rig = System.get_env("WATCHDOG_SYNTHETIC_RIG") do
       {output, status} =
-        System.cmd("python3", [rig, ctx.binary], cd: ctx.outside, env: env, stderr_to_stdout: true)
+        System.cmd("python3", [rig, ctx.binary],
+          cd: ctx.outside,
+          env: env,
+          stderr_to_stdout: true
+        )
 
       assert status == 0, output
       IO.puts(output)

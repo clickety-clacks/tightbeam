@@ -75,7 +75,10 @@ defmodule Tightbeam.HarnessHealthTransitions do
           incomplete()
         else
           as_of_ms = System.system_time(:millisecond)
-          [[cursor]] = Txn.q(txn, @transitions <> "SELECT COALESCE(MAX(cursor), 0) FROM transitions")
+
+          [[cursor]] =
+            Txn.q(txn, @transitions <> "SELECT COALESCE(MAX(cursor), 0) FROM transitions")
+
           events = txn |> Txn.q(@open) |> Enum.map(&event/1)
           %{asOfMs: as_of_ms, nextCursor: cursor, openIncidents: events}
         end
@@ -102,7 +105,10 @@ defmodule Tightbeam.HarnessHealthTransitions do
   defp incomplete?(txn, cursor), do: Txn.q(txn, @incomplete, [cursor]) == [[1]]
 
   defp incomplete do
-    %{code: "incomplete_history", message: "a normalized health transition lacks its linked evidence"}
+    %{
+      code: "incomplete_history",
+      message: "a normalized health transition lacks its linked evidence"
+    }
   end
 
   defp page(txn, cursor, limit) do
@@ -116,7 +122,12 @@ defmodule Tightbeam.HarnessHealthTransitions do
         row -> row.cursor
       end
 
-    %{asOfMs: as_of_ms, nextCursor: last_cursor, hasMore: length(rows) > limit, transitions: events}
+    %{
+      asOfMs: as_of_ms,
+      nextCursor: last_cursor,
+      hasMore: length(rows) > limit,
+      transitions: events
+    }
   end
 
   def read(_db, _params) do

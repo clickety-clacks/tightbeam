@@ -10,7 +10,9 @@ defmodule Tightbeam.HarnessHealthTransitionsTest do
     %{db: db}
   end
 
-  test "cursor follows committed outage and recovery order and preserves observation time", %{db: db} do
+  test "cursor follows committed outage and recovery order and preserves observation time", %{
+    db: db
+  } do
     for {harness, observation_ms} <- [{"claude", 2_000}, {"codex", 1_000}] do
       input = %{
         harness: harness,
@@ -48,6 +50,7 @@ defmodule Tightbeam.HarnessHealthTransitionsTest do
 
     more = HarnessHealthTransitions.read(db, %{after: cursor, limit: 100})
     refute more.hasMore
+
     assert Enum.map(more.transitions, &{&1.harness, &1.transition}) ==
              [{"claude", "recovery"}, {"codex", "outage"}, {"codex", "recovery"}]
 
@@ -55,6 +58,7 @@ defmodule Tightbeam.HarnessHealthTransitionsTest do
              more.transitions
 
     refute recovery == opening
+
     assert %{transitions: [], nextCursor: last, hasMore: false} =
              HarnessHealthTransitions.read(db, %{after: more.nextCursor, limit: 10})
 
@@ -85,7 +89,9 @@ defmodule Tightbeam.HarnessHealthTransitionsTest do
 
     assert %{
              nextCursor: cursor,
-             openIncidents: [%{id: ^id, observationId: ^observation, cursor: cursor, current: true}]
+             openIncidents: [
+               %{id: ^id, observationId: ^observation, cursor: cursor, current: true}
+             ]
            } = HarnessHealthTransitions.read(db, %{snapshot: true})
 
     assert {:resolved, _} =
@@ -104,6 +110,8 @@ defmodule Tightbeam.HarnessHealthTransitionsTest do
              DB.query(db, "UPDATE condition_facts SET kind='unrelated-fact' WHERE id=?1", [cursor])
 
     assert %{code: "incomplete_history"} = HarnessHealthTransitions.read(db, %{snapshot: true})
-    assert %{code: "incomplete_history"} = HarnessHealthTransitions.read(db, %{after: 0, limit: 100})
+
+    assert %{code: "incomplete_history"} =
+             HarnessHealthTransitions.read(db, %{after: 0, limit: 100})
   end
 end
