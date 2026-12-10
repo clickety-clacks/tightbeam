@@ -1,7 +1,5 @@
 cli/src/account_identity.rs
-cli/src/accounts_cli.rs
 cli/src/args.rs
-cli/src/capacity_cli.rs
 cli/src/capacity_probe.rs
 cli/src/capacity_probe/native.rs
 cli/src/catalog_probe.rs
