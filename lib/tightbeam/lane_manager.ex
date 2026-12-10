@@ -249,8 +249,15 @@ defmodule Tightbeam.LaneManager do
   end
 
   def handle_cast({:resume_route, adapter_key}, state) do
-    {:noreply,
-     enqueue_resumes(state, HarnessProcess.queued_route_sessions(state.db, adapter_key))}
+    case HarnessProcess.queued_route_sessions(state.db, adapter_key) do
+      {:ok, sessions} ->
+        {:noreply, enqueue_resumes(state, sessions)}
+
+      {:error, reason} ->
+        # The next consistency pass resumes the route's sessions instead.
+        log_failure("could not read a lifted park's queued sessions", "error", reason)
+        {:noreply, state}
+    end
   end
 
   @impl true

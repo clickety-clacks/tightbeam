@@ -807,15 +807,8 @@ defmodule Tightbeam.HarnessProcess do
   def queued_route_sessions(db, adapter_key) do
     [harness, host] = String.split(adapter_key, ":shared@", parts: 2)
 
-    case DB.query(db, queued_route_sql(), [harness, host]) do
-      {:ok, rows} ->
-        Enum.map(rows, &hd/1)
-
-      {:error, _reason} ->
-        # The lane manager's next consistency pass resumes them instead.
-        Logger.error("could not read the queued sessions of #{adapter_key}")
-        []
-    end
+    with {:ok, rows} <- DB.query(db, queued_route_sql(), [harness, host]),
+         do: {:ok, Enum.map(rows, &hd/1)}
   end
 
   def refresh_after_route_settlement_in_txn(txn, row) do

@@ -42,9 +42,8 @@ defmodule Tightbeam.HarnessHealthTest do
     def handle_cast({:resume_lane, key}, state), do: handle_cast({:ensure_lane, key}, state)
 
     def handle_cast({:resume_route, adapter_key}, {db, _parent} = state) do
-      db
-      |> Tightbeam.HarnessProcess.queued_route_sessions(adapter_key)
-      |> Enum.each(&handle_cast({:ensure_lane, &1}, state))
+      {:ok, sessions} = Tightbeam.HarnessProcess.queued_route_sessions(db, adapter_key)
+      Enum.each(sessions, &handle_cast({:ensure_lane, &1}, state))
 
       {:noreply, state}
     end
