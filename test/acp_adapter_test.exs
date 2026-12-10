@@ -214,6 +214,129 @@ defmodule Tightbeam.Acp.AdapterTest do
     refute Enum.any?(captured_requests(capture_path), &(&1["method"] == "session/prompt"))
   end
 
+  for source <- [:reply, :notification] do
+    @withdrawal_source source
+    test "a complete grouped-empty #{@withdrawal_source} withdraws populated model choices" do
+      {adapter, _capture_path} =
+        start_adapter(harness: :codex, fail_mode: "review-grouped-withdraw")
+
+      assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+      assert {:ok, ["gpt-new"]} = Adapter.advertised_model_ids(adapter, sid)
+      assert {:ok, [model]} = Adapter.switchable_models(adapter, sid)
+      assert Model.to_ref(model) == "gpt-new"
+
+      case @withdrawal_source do
+        :reply ->
+          assert :ok = Adapter.apply_model(adapter, sid, Model.new("gpt-new"))
+
+        :notification ->
+          send(
+            adapter,
+            {:acp_notification, "session/update",
+             %{
+               "sessionId" => sid,
+               "update" => %{
+                 "sessionUpdate" => "config_option_update",
+                 "configOptions" => [
+                   %{"id" => "model", "options" => [%{"group" => "models", "options" => []}]}
+                 ]
+               }
+             }}
+          )
+      end
+
+      assert {:ok, []} = Adapter.advertised_model_ids(adapter, sid)
+      assert {:ok, []} = Adapter.switchable_models(adapter, sid)
+    end
+  end
+
+  for operation <- [:ordinary, :strict] do
+    @label_operation operation
+    test "#{@label_operation} apply refreshes a label changed only by the complete reply" do
+      owner = self()
+
+      {adapter, _capture_path} =
+        start_adapter(
+          harness: :codex,
+          fail_mode: "review-label-reply",
+          on_running_model: fn sid, report -> send(owner, {:label_report, sid, report}) end
+        )
+
+      assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+      assert {:ok, before} = Adapter.current_model(adapter, sid)
+      assert_receive {:label_report, ^sid, %{id: "gpt-new", label: "Initial label"}}
+      assert Adapter.current_model_label(adapter, sid) == "Initial label"
+
+      case @label_operation do
+        :ordinary ->
+          assert :ok = Adapter.apply_model(adapter, sid, Model.new("gpt-new"))
+
+        :strict ->
+          assert {:ok, ^before} =
+                   Adapter.apply_model_strict(adapter, sid, Model.new("gpt-new"), before)
+      end
+
+      assert {:ok, ^before} = Adapter.current_model(adapter, sid)
+      assert Adapter.current_model_label(adapter, sid) == "Refreshed label"
+      assert_receive {:label_report, ^sid, %{id: "gpt-new", label: "Refreshed label"}}
+      assert {:ok, ["gpt-new"]} = Adapter.advertised_model_ids(adapter, sid)
+      assert {:ok, [offered]} = Adapter.switchable_models(adapter, sid)
+      assert Model.to_ref(offered) == "gpt-new"
+    end
+
+    test "#{@label_operation} apply preserves a label notification over the worker reply" do
+      {adapter, capture_path} =
+        start_adapter(harness: :codex, fail_mode: "review-label-notification")
+
+      assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+      assert {:ok, before} = Adapter.current_model(adapter, sid)
+
+      apply =
+        Task.async(fn ->
+          case @label_operation do
+            :ordinary -> Adapter.apply_model(adapter, sid, Model.new("gpt-new"))
+            :strict -> Adapter.apply_model_strict(adapter, sid, Model.new("gpt-new"), before)
+          end
+        end)
+
+      assert eventually(fn ->
+               Enum.any?(captured_requests(capture_path), fn request ->
+                 request["method"] == "session/set_config_option" and
+                   request["configId"] == "model"
+               end)
+             end)
+
+      send(
+        adapter,
+        {:acp_notification, "session/update",
+         %{
+           "sessionId" => sid,
+           "update" => %{
+             "sessionUpdate" => "config_option_update",
+             "configOptions" => [
+               %{
+                 "id" => "model",
+                 "currentValue" => "gpt-new",
+                 "options" => [%{"value" => "gpt-new", "name" => "Notification label"}]
+               },
+               %{"id" => "reasoning_effort", "currentValue" => before.effort}
+             ]
+           }
+         }}
+      )
+
+      assert Adapter.current_model_label(adapter, sid) == "Notification label"
+      Tightbeam.Acp.Conn.notify(Adapter.conn(adapter), "test/release_model_config", %{})
+      result = Task.await(apply)
+      assert result == if(@label_operation == :ordinary, do: :ok, else: {:ok, before})
+      assert Adapter.current_model_label(adapter, sid) == "Notification label"
+      assert {:ok, ^before} = Adapter.current_model(adapter, sid)
+      assert {:ok, ["gpt-new"]} = Adapter.advertised_model_ids(adapter, sid)
+      assert {:ok, [offered]} = Adapter.switchable_models(adapter, sid)
+      assert Model.to_ref(offered) == "gpt-new"
+    end
+  end
+
   test "partial set-config replies preserve the last complete advertised ID list" do
     {adapter, _capture_path} = start_adapter(harness: :codex, fail_mode: "review-partial-config")
 
@@ -549,6 +672,12 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     const modelOptions = failMode === "fast-review-withdraw"
       ? (fastValues[sid] === true ? [] : [{value:"o3", name:"Opaque model"}])
+      : failMode === "review-grouped-withdraw"
+        ? (models[sid] === "gpt-new"
+            ? [{ group: "models", options: [] }]
+            : [{ value: "gpt-new", name: "Initial model" }])
+      : failMode.startsWith("review-label-")
+        ? [{ value: "gpt-new", name: models[sid] === "gpt-new" ? "Refreshed label" : "Initial label" }]
       : failMode === "review-grouped"
       ? [{ group: "catalog", name: "Models", options: [
           { value: "o3", name: "Reasoner" },
@@ -592,7 +721,8 @@ defmodule Tightbeam.Acp.AdapterTest do
       }] : []),
       ...(["missing-model-option-advertisement", "no-model-option"].includes(failMode) ? [] : [{
         id: "model",
-        currentValue: models[sid] || (failMode === "cursor-wire-enum" ? "auto-smart[optimize_for=balanced]" : "haiku"),
+        currentValue: failMode.startsWith("review-label-") ? "gpt-new" :
+          models[sid] || (failMode === "cursor-wire-enum" ? "auto-smart[optimize_for=balanced]" : "haiku"),
         options: modelOptions
       }]),
       { id: "effort", currentValue: efforts[sid] || "default" },
@@ -601,6 +731,7 @@ defmodule Tightbeam.Acp.AdapterTest do
   };
   const capture = (m) => fs.appendFileSync(capturePath, JSON.stringify({ method: m.method, clientCapabilities: m.params.clientCapabilities, mcpServers: m.params.mcpServers, modeId: m.params.modeId, configId: m.params.configId, value: m.params.value, cwd: m.params.cwd, sessionId: m.params.sessionId, prompt: m.params.prompt, meta: m.params._meta }) + "\n");
   let pendingPrompt = null;
+  let pendingModelConfig = null;
   let permissionSession = null;
   const stalledPrompts = new Map();
   rl.on("line", (line) => {
@@ -616,6 +747,11 @@ defmodule Tightbeam.Acp.AdapterTest do
       return;
     }
     switch (m.method) {
+      case "test/release_model_config": {
+        const reply = pendingModelConfig;
+        pendingModelConfig = null;
+        return send(reply);
+      }
       case "initialize":
         capture(m);
         if (["close-registry", "close-cli"].includes(failMode)) {
@@ -698,6 +834,11 @@ defmodule Tightbeam.Acp.AdapterTest do
       case "session/set_config_option": {
         capture(m);
         if (unloadedFork(m.params.sessionId)) return sessionNotFound(m.id);
+        if (failMode === "review-label-notification" && m.params.configId === "model") {
+          models[m.params.sessionId] = m.params.value;
+          pendingModelConfig = { id: m.id, result: configOptions(m.params.sessionId) };
+          return;
+        }
         if (failMode === "resident-two-claude-models" &&
             m.params.configId === "model" && m.params.value === "claude-sonnet-5") {
           models[m.params.sessionId] = "sonnet";

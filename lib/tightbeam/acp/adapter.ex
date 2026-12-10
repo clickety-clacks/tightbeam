@@ -892,7 +892,7 @@ defmodule Tightbeam.Acp.Adapter do
           residency
 
         {kind, _} when kind in [:apply_model, :apply_model_strict] ->
-          [:models, :known, :switchable_models, :advertised_model_ids]
+          [:models, :known, :config_options, :switchable_models, :advertised_model_ids]
 
         _ ->
           residency ++ [:chunks]
@@ -3050,6 +3050,7 @@ defmodule Tightbeam.Acp.Adapter do
       %{"options" => []} -> put_in(state.switchable_models[sid], [])
       %{"options" => options} when is_list(options) and models == [] ->
         case exact_model_option_ids(result) do
+          {:ok, []} -> put_in(state.switchable_models[sid], [])
           {:ok, [_ | _]} -> update_in(state.switchable_models, &Map.delete(&1, sid))
           _ -> state
         end
