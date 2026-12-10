@@ -8,7 +8,7 @@ use std::process::Command;
 
 pub const ACCOUNT: &str = "tightbeam-cursor";
 pub const LAUNCHER: &str = "/usr/local/libexec/tightbeam-cursor-launcher";
-const CURSOR_VERSION: &str = "2026.12.04-3564be9";
+const CURSOR_VERSION: &str = "2026.12.10-878bda3";
 
 /// The pinned Cursor operand is obtainable: Cursor publishes every agent-cli
 /// version at this URL shape (the same one its installer script downloads
@@ -18,7 +18,7 @@ const CURSOR_VERSION: &str = "2026.12.04-3564be9";
 /// platform-specific, so its pin is a per-platform table. All five digests
 /// mirror the adapter's (`@launcher_sha256` / `@bundle_sha256_by_platform`);
 /// `test/cursor_registration_test.exs` pins the parity, and every digest was
-/// verified against the real downloaded archives (ops, 2026-12-08).
+/// verified against the real downloaded archives (ops, 2026-12-10).
 const CURSOR_DOWNLOAD_URL: &str =
     "https://downloads.cursor.com/lab/{CURSOR_VERSION}/{OS}/{ARCH}/agent-cli-package.tar.gz";
 const CURSOR_LAUNCHER_SHA256: &str =
@@ -27,22 +27,22 @@ const CURSOR_BUNDLE_SHA256_BY_PLATFORM: [(&str, &str, &str); 4] = [
     (
         "darwin",
         "arm64",
-        "3a45124a2ba61825089f0c1470dd04a908c2bb2221949f7834451a799aacbc4f",
+        "e5cbd7b443c0d76835f24affde1ac7dbe29d27df9d179d68b962880bda41fd13",
     ),
     (
         "darwin",
         "x64",
-        "e1b07f66f1c3eb06d14511cede2a5dc9e5cc19701d18d2d174e9a9235928715f",
+        "aa14672596cb51eb15d9c3d75b8e5ccf4298eda7f6373cc35ce1383823983b99",
     ),
     (
         "linux",
         "x64",
-        "df944b3078198d36480813907e6e5b1fb83ec10e83f1cff6f11891b6844ccccc",
+        "6a6869f76a1aefc54b70466363910439a17324ebbf2530d117526e8d787ad3ac",
     ),
     (
         "linux",
         "arm64",
-        "d3e62748242ce02fcb8a05fad915407c61e6bf505ba0f30381fd337061ba73b5",
+        "42a4988790958703963bb14bc1c75e00a10017ad483e3bf0d6636578f6a442f7",
     ),
 ];
 

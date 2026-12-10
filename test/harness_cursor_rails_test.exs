@@ -30,8 +30,8 @@ defmodule Tightbeam.Harness.CursorRailsTest do
   # A cursor beforeShellExecution stdin payload.
   #
   # PROVENANCE (not hand-invented): the field set and the deny/allow protocol are
-  # transcribed from the real cursor-agent binary v2026.12.04-3564be9
-  # (~/.local/share/cursor-agent/versions/2026.12.04-3564be9/index.js). The
+  # transcribed from the real cursor-agent binary v2026.12.10-878bda3
+  # (~/.local/share/cursor-agent/versions/2026.12.10-878bda3/index.js). The
   # beforeShellExecution input object is built as {command, cwd, sandbox} with the
   # common hook fields (hook_event_name, tool_name, tool_input, ...); the hook's
   # verdict is read from STDOUT as {"permission":"allow"|"ask"|"deny","user_message"}
