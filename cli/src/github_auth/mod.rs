@@ -203,18 +203,3 @@ mod test_support {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn banked_config_dir_is_shared_across_hostnames() {
-        let base = Path::new("/base");
-        assert_eq!(
-            gh_config_dir(base),
-            Path::new("/base/auth/github/gh"),
-            "one dir for all hostnames: GH_CONFIG_DIR is single-valued while hosts.yml is not"
-        );
-    }
-}

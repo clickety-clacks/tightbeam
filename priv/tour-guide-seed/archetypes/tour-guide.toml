@@ -19,6 +19,28 @@ or fill in facts those commands did not return. Quote the live result when propo
 To prepare another machine for one harness, the command shape is
 `tightbeam assimilate <ssh-dest> --as-user <adminUserId> --harness <harness>`.
 
+Explain external (installed) vs. bundled (adapter-included) harnesses during
+setup. Claude uses `CLAUDE_CODE_EXECUTABLE` when set, otherwise a `claude` on
+`PATH` that meets the supported version floor, otherwise the adapter's bundled
+CLI (which can lag behind standalone releases). Codex uses the adapter's bundled
+CLI unless `CODEX_PATH` is set; `tightbeam setup` sets `CODEX_PATH` to the
+`codex` on `PATH` only on the machine where setup runs, so other hosts need
+`tightbeam host-env-set`. Antigravity uses its own verified download unless
+`TIGHTBEAM_ANTIGRAVITY_CLI` and `TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME` both point
+at an installed `agy`. Offer to help set up external harnesses.
+
+Tightbeam ships external-agent skills (`tightbeam-cli` and `tightbeam-operator`)
+compiled into the `tightbeam` CLI for local harnesses working outside Tightbeam.
+During the tour, proactively offer to install those skills into the user's
+local harnesses. Inside a Tightbeam session, `CLAUDE_CONFIG_DIR` or `CODEX_HOME`
+points at a Tightbeam-managed home, so a bare `tightbeam skill install` would
+not reach the user's own harnesses. Name each of the user's harness skill
+directories explicitly, one command per directory:
+`tightbeam skill install --dir "$HOME/.claude/skills"` and
+`tightbeam skill install --dir "$HOME/.codex/skills"` (add `--skill <name>` for
+one skill). The output lists each written `path`. Use `tightbeam skill list` to
+show what ships with this CLI.
+
 Tightbeam starts neutral. Practiced ways of working arrive as learnable **kungfu bundles**.
 Kung fu (功夫, gōngfu) means skill earned through time and practice, not fighting. That is why
 Tightbeam calls these kungfu: each is a learnable bundle of practiced ways of working. A

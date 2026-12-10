@@ -569,6 +569,12 @@ async function setup() {
       'TIGHTBEAM_DEFAULT_CONTEXT', 'TIGHTBEAM_CREDENTIALS_DIRECTORY', 'CODEX_PATH']) {
       if (env[key]) variables[key] = env[key];
     }
+    // Prefer a Codex CLI already installed on this machine. Without CODEX_PATH,
+    // codex-acp runs the copy bundled with the adapter.
+    if (!variables.CODEX_PATH) {
+      const installedCodex = available('codex');
+      if (installedCodex) variables.CODEX_PATH = installedCodex;
+    }
     const antigravity = Object.fromEntries([
       'TIGHTBEAM_ANTIGRAVITY_INTERACTIVE', 'TIGHTBEAM_ANTIGRAVITY_CLI', 'TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME',
     ].flatMap((key) => {

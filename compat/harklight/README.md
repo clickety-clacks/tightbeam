@@ -48,9 +48,14 @@ The compatibility cells never run these.
   listens again and its answer is delivered; and Chat sent inside the Server's window while the
   gateway is down for the whole fifteen minutes arrives after the start, before that conversation
   is finished. Listener processes are counted with `ps`.
-- `shared-feed` (about six minutes, needs Agent 0.2.19 and Server 0.2.47 or newer): the gateway runs with
-  `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`. Three sessions open eighteen conversations; there is one
+- `shared-feed` (about seven minutes, needs Agent 0.2.19 and Server 0.2.49 or newer): the gateway runs with
+  `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true` and `TIGHTBEAM_HARKLIGHT_FOCUS_OPTIN=false` (the focus follower
+  reads the connection without a declaration; with it on, the check of another system's Chat fails and an
+  answer that waited while the gateway was down can be missing from the stream's pending read). Three sessions open eighteen conversations; there is one
   listener process for them throughout and the gateway's open file handles do not grow with them.
+  The stream declares the sender its conversations were started under: Chat on one of them is marked
+  delivered, Chat on a conversation another system started on the same connection is not, until that
+  system reads it itself; and a conversation started under a second sender makes the stream declare both.
   A conversation on a second account gets a second stream, one per account. Answers and Chat reach
   the session that sent the request, Chat sent while the gateway was down arrives once, what waits
   in two sessions after an unservable position is recovered in one all-sessions read per account,
@@ -58,7 +63,8 @@ The compatibility cells never run these.
   the Server's Chat close time, and the gateway finishes the conversations past it and no other.
   The scenario starts the Server with a three-minute Chat window
   (`ATTENTION_SERVER_CHAT_WINDOW_MS`). A Server older than 0.2.47 has neither the setting nor the
-  close time: it keeps its ten-minute window and the two close checks fail.
+  close time: it keeps its ten-minute window and the two close checks fail. A Server older than 0.2.49
+  does not take the stream's declaration, so the stream does not start.
 - `agent-stderr` (a few minutes): the Agent under test runs behind a wrapper that writes, on stderr
   before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
   A request sent through Tightbeam and a revision of it must still commit and reach the Server:

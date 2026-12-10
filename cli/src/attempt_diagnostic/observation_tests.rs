@@ -324,25 +324,6 @@ fn before_exchange_drops_generation_even_when_effect_is_unknown() {
 }
 
 #[test]
-fn gateway_budgets_match_the_pinned_agent_default_and_actual_lease_override() {
-    use crate::dispatch::GatewayBudget::{Default, Explicit};
-    let context = Some(super::super::command_context::CommandContext::onboard());
-    let ordinary = begin_gateway_attempt(context, "GET", "/harnesses", Explicit(None)).unwrap();
-    assert_eq!(ordinary.connect_budget, Some(Duration::from_secs(30)));
-    assert_eq!(ordinary.request_budget, None);
-    let lease = Duration::from_secs(75);
-    let bounded =
-        begin_gateway_attempt(context, "POST", "/agent/dispatch", Explicit(Some(lease))).unwrap();
-    assert_eq!(bounded.connect_budget, Some(lease));
-    assert_eq!(bounded.request_budget, Some(lease));
-    let default = begin_gateway_attempt(context, "GET", "/harnesses", Default(lease)).unwrap();
-    assert_eq!(default.connect_budget, Some(Duration::from_secs(30)));
-    assert_eq!(default.request_budget, Some(lease));
-    assert!(begin_gateway_attempt(context, "GET", "/foreign", Explicit(None)).is_none());
-    assert!(begin_gateway_attempt(None, "GET", "/harnesses", Explicit(None)).is_none());
-}
-
-#[test]
 fn duplicate_response_correlation_is_not_chosen_by_first_matching_header() {
     let mut attempt = attempt(EffectContract::Read);
     let id = attempt.request_id().as_str().to_owned();

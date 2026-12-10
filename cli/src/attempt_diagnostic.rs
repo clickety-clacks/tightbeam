@@ -218,26 +218,6 @@ pub(crate) mod test_fixtures {
             }
         }
 
-        pub(crate) fn db_timeout() -> Self {
-            Self {
-                request_id: RequestId("req_abcdefghijklmnopqrstuv".to_owned()),
-                operation: TransportOperation("cli.add_user"),
-                listener_generation: None,
-                diagnostic: Some(FailureDiagnostic {
-                    code: DiagnosticCode::DbTimeout,
-                    operation: DiagnosticOperation::Database(DbOperation("db.transaction")),
-                    cause: Some(AttemptCause::DbCallerTimeout),
-                    elapsed_ms: 5_037,
-                    timeout: TimeoutBudget::OtpDbCall { budget_ms: 5_000 },
-                    gateway_accepted: GatewayAccepted::Yes,
-                    effect_kind: EffectKind::Write,
-                    effect_state: EffectState::Unknown,
-                    action: Action::DoNotRetryReport,
-                }),
-                receipt: ReceiptAvailability::NotApplicable,
-            }
-        }
-
         pub(crate) fn uncertain_write() -> Self {
             Self {
                 request_id: RequestId("req_abcdefghijklmnopqrstuv".to_owned()),

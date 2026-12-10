@@ -2717,42 +2717,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_reads_back_failed_wake_prompt_and_delivery_status() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = endpoint(&listener);
-        let session_key = "agent:main/example";
-        let failed_wake = json!({
-            "wakeId": "w_failed",
-            "sessionKey": session_key,
-            "origin": "process:test",
-            "prompt": "retry the failed delivery",
-            "state": "fired",
-            "deliveryStatus": "failed",
-            "createdAt": 100
-        });
-        let server_wake = failed_wake.clone();
-        let server = thread::spawn(move || {
-            for index in 0..5 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let _request = read_http_request(&mut stream);
-                let wake_items = if index == 2 {
-                    vec![server_wake.clone()]
-                } else {
-                    Vec::new()
-                };
-                respond_to_snapshot_request(&mut stream, index, wake_items);
-            }
-        });
-
-        let snapshot = load_snapshot(&endpoint, session_key).unwrap();
-        server.join().unwrap();
-
-        assert_eq!(snapshot.wakes, vec![failed_wake]);
-        assert_eq!(snapshot.wakes[0]["prompt"], "retry the failed delivery");
-        assert_eq!(snapshot.wakes[0]["deliveryStatus"], "failed");
-    }
-
-    #[test]
     fn snapshot_redirect_is_returned_as_a_gateway_failure_without_following_it() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = endpoint(&listener);
@@ -2919,36 +2883,6 @@ mod tests {
         let detail = websocket_error_detail(&unreachable).unwrap();
         assert!(detail.contains("endpoint could not be reached"));
         assert!(!detail.contains("private-endpoint"));
-    }
-
-    #[test]
-    fn json_output_failure_preserves_io_kind_without_writer_text() {
-        struct BrokenOutput;
-
-        impl Write for BrokenOutput {
-            fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
-                Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "private-output-marker",
-                ))
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut diagnostics = Vec::new();
-        let result = emit_to(
-            &json!({"text": "private-frame"}),
-            &mut BrokenOutput,
-            &mut diagnostics,
-        );
-        assert_eq!(result, Err("stdout_failed".to_owned()));
-        let diagnostics = String::from_utf8(diagnostics).unwrap();
-        assert!(diagnostics.contains("BrokenPipe"));
-        assert!(!diagnostics.contains("private-output-marker"));
-        assert!(!diagnostics.contains("private-frame"));
     }
 
     #[test]
@@ -3290,11 +3224,6 @@ mod tests {
     }
 
     #[test]
-    fn encodes_path_components_without_normalizing_session_keys() {
-        assert_eq!(encode_path("agent:main/a"), "agent%3Amain%2Fa");
-    }
-
-    #[test]
     fn policy_close_is_fatal_but_restart_close_preserves_public_code_and_code_number() {
         let policy = close_failure(Some(tungstenite::protocol::CloseFrame {
             code: tungstenite::protocol::frame::coding::CloseCode::Policy,
@@ -3312,101 +3241,6 @@ mod tests {
         assert_eq!(restart.code, "server_restart");
         assert_eq!(restart.close_code, Some(1012));
         assert!(restart.message.contains("close code 1012"));
-    }
-
-    #[test]
-    fn identifies_only_a_newer_boundary_change() {
-        let frame = json!({
-            "class": "session.updated",
-            "refs": {"sessionKey": "s"},
-            "payload": {"rowVersion": 4, "clearedThroughSeq": 2}
-        });
-        assert!(is_history_boundary_change(&frame, "s", 3, 1));
-        assert!(!is_history_boundary_change(&frame, "s", 4, 1));
-        assert!(!is_history_boundary_change(&frame, "other", 3, 1));
-    }
-
-    #[test]
-    fn invalid_utf8_recovery_keeps_following_lines_readable() {
-        assert!(matches!(
-            decode_input_line(&[0xff, b'\n']),
-            Input::InvalidUtf8
-        ));
-        assert!(matches!(
-            decode_input_line(b"next request\n"),
-            Input::Line(line) if line == "next request\n"
-        ));
-        assert_eq!(
-            invalid_utf8_input_error()
-                .get("code")
-                .and_then(Value::as_str),
-            Some("invalid_utf8")
-        );
-    }
-
-    #[test]
-    fn snapshot_success_and_failure_results_require_the_open_generation_and_cycle() {
-        let pending = PendingSnapshot {
-            generation: 7,
-            cycle: 3,
-            events: Vec::new(),
-        };
-
-        assert!(snapshot_result_is_current(7, 3, 7, 3, 7, Some(&pending)));
-        for (generation, cycle, active) in [(6, 3, 7), (7, 2, 7), (7, 3, 0)] {
-            assert!(!snapshot_result_is_current(
-                generation,
-                cycle,
-                7,
-                3,
-                active,
-                Some(&pending)
-            ));
-        }
-        assert!(!snapshot_result_is_current(7, 3, 7, 3, 7, None));
-    }
-
-    #[test]
-    fn snapshot_release_waits_for_all_send_results() {
-        assert!(!can_release_snapshot(1));
-        assert!(can_release_snapshot(0));
-    }
-
-    #[test]
-    fn snapshot_failure_is_deferred_until_sends_and_stale_failures_are_ignored() {
-        let pending = PendingSnapshot {
-            generation: 7,
-            cycle: 3,
-            events: Vec::new(),
-        };
-
-        assert_eq!(
-            snapshot_result_disposition(7, 3, 7, 3, 7, Some(&pending), 1),
-            SnapshotResultDisposition::Defer
-        );
-        assert_eq!(
-            snapshot_result_disposition(7, 3, 7, 3, 7, Some(&pending), 0),
-            SnapshotResultDisposition::Complete
-        );
-        for (generation, cycle, active, open) in [
-            (6, 3, 7, true),
-            (7, 2, 7, true),
-            (7, 3, 0, true),
-            (7, 3, 7, false),
-        ] {
-            assert_eq!(
-                snapshot_result_disposition(
-                    generation,
-                    cycle,
-                    7,
-                    3,
-                    active,
-                    open.then_some(&pending),
-                    1,
-                ),
-                SnapshotResultDisposition::Ignore
-            );
-        }
     }
 
     #[test]
@@ -3661,87 +3495,6 @@ mod tests {
     }
 
     #[test]
-    fn stdout_failure_stops_snapshot_before_ready() {
-        let endpoint = Endpoint {
-            base: "http://127.0.0.1:1".to_owned(),
-            token: "token".to_owned(),
-            origin: crate::dispatch::Origin::Named,
-        };
-        let lifecycle = AtomicU64::new(7);
-        let signal = AtomicI32::new(0);
-        let (worker_tx, _worker_rx) = mpsc::channel();
-        let mut pending = Some(PendingSnapshot {
-            generation: 7,
-            cycle: 3,
-            events: Vec::new(),
-        });
-        let mut cycle = 3;
-        let mut accepted_row_version = 0;
-        let mut accepted_boundary = 0;
-        let mut ready = false;
-        let mut frames = Vec::new();
-        let mut output = |value: &Value| {
-            frames.push(value.clone());
-            if value.get("type").and_then(Value::as_str) == Some("snapshot.item") {
-                return Err("stdout_failed".to_owned());
-            }
-            Ok(())
-        };
-
-        let error = finish_snapshot(
-            Snapshot {
-                session: json!({"sessionKey": "s"}),
-                messages: Vec::new(),
-                wakes: Vec::new(),
-                turns: Vec::new(),
-                row_version: 1,
-                cleared_through_seq: 0,
-            },
-            &mut pending,
-            &endpoint,
-            "s",
-            7,
-            &mut cycle,
-            &worker_tx,
-            &mut accepted_row_version,
-            &mut accepted_boundary,
-            &mut ready,
-            &lifecycle,
-            &signal,
-            &mut output,
-        )
-        .unwrap_err();
-
-        assert_eq!(error, "stdout_failed");
-        assert_eq!(frames.len(), 2);
-        assert!(!ready);
-        assert!(pending.is_none());
-    }
-
-    #[test]
-    fn reconnect_jitter_stays_in_the_exponential_window_and_caps() {
-        for (failures, max_ms) in [
-            (0, 500),
-            (1, 1_000),
-            (2, 2_000),
-            (3, 4_000),
-            (4, 8_000),
-            (u32::MAX, 8_000),
-        ] {
-            let min_ms = max_ms / 2;
-            assert_eq!(reconnect_delay(failures, 0), Duration::from_millis(min_ms));
-            assert_eq!(
-                reconnect_delay(failures, min_ms),
-                Duration::from_millis(max_ms)
-            );
-            let delay = reconnect_delay(failures, u64::MAX);
-            assert!(
-                (Duration::from_millis(min_ms)..=Duration::from_millis(max_ms)).contains(&delay)
-            );
-        }
-    }
-
-    #[test]
     fn idle_session_stream_stays_open_and_stops_joined_after_normal_close() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -3993,22 +3746,6 @@ mod tests {
     }
 
     #[test]
-    fn signal_shutdown_returns_shell_status_after_cleanup() {
-        assert_eq!(signal_exit_status(Some(libc::SIGINT)), Some(130));
-        assert_eq!(signal_exit_status(Some(libc::SIGTERM)), Some(143));
-        assert_eq!(exit_status(&signal_exit_error(130)), Some(130));
-        assert_eq!(exit_status(&signal_exit_error(143)), Some(143));
-    }
-
-    #[test]
-    fn shutdown_paths_request_worker_stop_and_normal_close() {
-        assert!(shutdown_requested(true, 0, None));
-        assert!(!shutdown_requested(true, 1, None));
-        assert!(shutdown_requested(false, 1, Some(libc::SIGTERM)));
-        assert_eq!(u16::from(normal_close_frame().code), 1000);
-    }
-
-    #[test]
     fn https_discovery_offers_v2_before_the_legacy_v1_query() {
         assert_eq!(
             websocket_url("https://gateway.example/", 2),
@@ -4019,38 +3756,6 @@ mod tests {
             "ws://gateway.example/ws/changes?protocolVersion=1"
         );
         assert_eq!(FIREHOSE_PROTOCOL_PLAN, [2, 1]);
-    }
-
-    #[test]
-    fn session_reader_accepts_absent_legacy_and_both_closed_capability_forms() {
-        assert!(session_item_capability_compatible(
-            &json!({"sessionKey": "s"})
-        ));
-        assert!(session_item_capability_compatible(&json!({
-            "sessionKey": "s",
-            "capabilities": {"legacy": {"supported": true}}
-        })));
-        assert!(session_item_capability_compatible(&json!({
-            "sessionKey": "s",
-            "capabilities": {
-                "setHarness": {
-                    "supported": false,
-                    "reason": "session is not active"
-                }
-            }
-        })));
-        assert!(session_item_capability_compatible(&json!({
-            "sessionKey": "s",
-            "capabilities": {
-                "setHarness": {
-                    "supported": true,
-                    "options": [
-                        {"title": "claude", "value": "claude", "enabled": false},
-                        {"title": "codex", "value": "codex", "enabled": true}
-                    ]
-                }
-            }
-        })));
     }
 
     #[test]

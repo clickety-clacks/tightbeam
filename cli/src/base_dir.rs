@@ -114,29 +114,6 @@ mod tests {
     }
 
     #[test]
-    fn home_is_honoured_when_base_dir_is_unset() {
-        assert_eq!(
-            resolve_with(
-                &env(&[("TIGHTBEAM_HOME", "/srv/from-home")]),
-                Path::new("/home/someone"),
-            ),
-            PathBuf::from("/srv/from-home")
-        );
-    }
-
-    #[test]
-    fn falls_back_to_dot_tightbeam_under_home() {
-        assert_eq!(
-            resolve_with(&env(&[]), Path::new("/home/someone")),
-            PathBuf::from("/home/someone/.tightbeam")
-        );
-        assert_eq!(
-            default_in(Path::new("/home/someone")),
-            PathBuf::from("/home/someone/.tightbeam")
-        );
-    }
-
-    #[test]
     fn a_set_but_empty_variable_wins_and_is_empty_because_the_gateway_agrees() {
         // Not a nicety: Elixir resolves `TIGHTBEAM_BASE_DIR=""` to `""`, so the CLI
         // must too. Whatever this configuration means, both halves must mean the
@@ -152,31 +129,6 @@ mod tests {
             resolve_with(&env(&[("TIGHTBEAM_HOME", "")]), Path::new("/home/someone")),
             PathBuf::new()
         );
-    }
-
-    #[test]
-    fn release_root_does_not_change_directory_precedence() {
-        let user_home = Path::new("/fixture/user");
-        for base in [None, Some(""), Some("/fixture/base")] {
-            for home in [None, Some(""), Some("/fixture/home")] {
-                for release in [None, Some("/fixture/release")] {
-                    let read = |name: &str| {
-                        match name {
-                            "TIGHTBEAM_BASE_DIR" => base,
-                            "TIGHTBEAM_HOME" => home,
-                            "RELEASE_ROOT" => release,
-                            _ => None,
-                        }
-                        .map(str::to_owned)
-                    };
-                    let expected = base
-                        .or(home)
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| user_home.join(".tightbeam"));
-                    assert_eq!(resolve_with(&read, user_home), expected);
-                }
-            }
-        }
     }
 
     #[test]

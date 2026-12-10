@@ -208,6 +208,16 @@ inputs and its original `--op-id`. If an older Server definitively refuses late
 Chat as closed, keep that refusal with the original event. Answer with a new
 Tightbeam Harklight send only if you already have authority for that contact.
 
+`tightbeam harklight-follow --message <id>` (or `--handle <handle>`) gives
+you wakes about another session's message or conversation sent through
+`tightbeam harklight-send`; the follow ends when the conversation finishes or
+the message is retracted or superseded.
+`tightbeam harklight-listener-restore --handle <handle>` restores your
+session's Gateway-managed listener on its existing delivery route.
+`tightbeam harklight-briefings-catchup [--limit <count>]` reconciles all your
+open decision requests, stages each disposition and admits at most `<count>`
+uncovered briefings; without `--limit` it only stages.
+
 If the gateway reports a paused or held feed, run
 `tightbeam harklight-retry --session "$HARKLIGHT_HANDLE"` and read its outcome.
 Escalate repeated failures with the recorded diagnostic. If multiple readers

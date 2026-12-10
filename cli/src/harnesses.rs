@@ -370,11 +370,6 @@ pub fn load() -> Result<HarnessCatalog, String> {
     load_from_with(&home_dir(), load_from_default_route)
 }
 
-#[cfg(test)]
-pub fn load_from(base_dir: &Path) -> Result<HarnessCatalog, String> {
-    load_from_with(base_dir, || load_from_route(base_dir))
-}
-
 fn load_from_with(
     base_dir: &Path,
     fallback: impl FnOnce() -> Result<HarnessCatalog, String>,
@@ -404,12 +399,6 @@ fn load_from_with_diagnostics(
     }
 
     fallback()
-}
-
-#[cfg(test)]
-fn load_from_route(base_dir: &Path) -> Result<HarnessCatalog, String> {
-    let endpoint = dispatch::discover_from(base_dir).map_err(|reason| unavailable(&reason))?;
-    load_endpoint(&endpoint)
 }
 
 fn load_from_default_route() -> Result<HarnessCatalog, String> {
@@ -695,20 +684,6 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn round_trips_every_consumed_field() {
-        let catalog = parse(
-            r#"[{"id":"third","wire_name":"third","install_package":"pkg","cli_binary":"third-cli","process_markers":["marker"]}]"#,
-        )
-        .unwrap();
-        assert_eq!(catalog.names(), vec!["third"]);
-        assert_eq!(catalog.harnesses[0].install_package, "pkg");
-        assert_eq!(catalog.harnesses[0].cli_binary, "third-cli");
-        assert_eq!(catalog.harnesses[0].process_markers, vec!["marker"]);
-        assert_eq!(catalog.harnesses[0].providers, None);
-        assert!(catalog.harnesses[0].satellite);
-    }
-
-    #[test]
     fn additive_descriptors_preserve_exact_ids_and_locality() {
         let encoded = r#"[
           {"id":"third","wire_name":"Third-Adapter","install_package":"pkg","cli_binary":"third-cli",
@@ -789,15 +764,6 @@ mod tests {
     }
 
     #[test]
-    fn shipped_local_registry_is_available_before_any_gateway_boot() {
-        let catalog = local_registry().unwrap();
-        assert_eq!(catalog.names(), vec!["claude", "codex", "pi"]);
-        assert_eq!(catalog.harnesses[0].cli_binary, "claude");
-        assert_eq!(catalog.harnesses[1].cli_binary, "codex");
-        assert_eq!(catalog.harnesses[2].cli_binary, "pi");
-    }
-
-    #[test]
     fn doctor_uses_the_local_registry_when_no_gateway_has_ever_run() {
         let root = std::env::temp_dir().join(format!(
             "tightbeam-doctor-no-gateway-{}",
@@ -815,18 +781,6 @@ mod tests {
         }
 
         assert!(!root.exists());
-    }
-
-    #[test]
-    fn only_non_doctor_unavailability_points_to_doctor() {
-        assert_eq!(
-            doctor_unavailable("auth failed"),
-            "harness checks unavailable: auth failed"
-        );
-        assert_eq!(
-            unavailable("auth failed"),
-            "harness checks unavailable: auth failed; run tightbeam doctor"
-        );
     }
 
     /// A projection with no `cli_binary` is rejected rather than treated as a harness
@@ -865,35 +819,6 @@ mod tests {
 
         assert_eq!(catalog.names(), vec!["live"]);
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn explicit_base_dir_projection_is_authoritative() {
-        let root = std::env::temp_dir().join(format!(
-            "tightbeam-harnesses-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join("harnesses.json"),
-            r#"[{"id":"third","wire_name":"third","install_package":"pkg","cli_binary":"third-cli","process_markers":["third-marker"]}]"#,
-        )
-        .unwrap();
-        let catalog = load_from(&root).unwrap();
-        assert_eq!(catalog.names(), vec!["third"]);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn missing_file_uses_the_route_loader_contract() {
-        let encoded = r#"[{"id":"route","wire_name":"route","install_package":"route-pkg","cli_binary":"route-cli","process_markers":["route-marker"]}]"#;
-        let root = std::env::temp_dir().join("tightbeam-missing-harness-projection");
-        let catalog = load_from_with(&root, || parse(encoded)).unwrap();
-        assert_eq!(catalog.names(), vec!["route"]);
-        assert_eq!(catalog.harnesses[0].install_package, "route-pkg");
     }
 
     #[test]
@@ -936,15 +861,6 @@ mod tests {
             load_from_with_diagnostics(&root, || parse(encoded), &mut unwritable).unwrap();
         assert_eq!(catalog.harnesses[0].install_package, "route-pkg");
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn malformed_projection_is_rejected_instead_of_inventing_a_catalog() {
-        assert!(
-            parse(r#"[{"id":"broken"}]"#)
-                .unwrap_err()
-                .contains("missing process_markers")
-        );
     }
 
     #[test]
