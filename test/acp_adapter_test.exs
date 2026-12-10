@@ -152,8 +152,10 @@ defmodule Tightbeam.Acp.AdapterTest do
       start_adapter(harness: :codex, fail_mode: "codex-switchable-variants")
 
     assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
+
     assert {:ok, ["gpt-5.6-sol", "gpt-5.6-terra"]} =
              Adapter.advertised_model_ids(adapter, sid)
+
     assert {:ok, [_ | _]} = Adapter.switchable_models(adapter, sid)
 
     send(
@@ -6195,6 +6197,7 @@ defmodule Tightbeam.Acp.AdapterTest do
       assert log =~ "running-model report failed"
       assert Adapter.knows_session?(adapter, "sess-1")
     end
+
     test "review complete Fast reply withdrawing the current model advertisement" do
       {adapter, capture} = start_adapter(harness: :codex, fail_mode: "fast-review-withdraw")
       assert {:ok, sid} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
@@ -6222,7 +6225,10 @@ defmodule Tightbeam.Acp.AdapterTest do
 
     test "review configured initialization observes the final complete advertisement" do
       {adapter, _capture} = start_adapter(harness: :codex, fail_mode: "review-edited-options")
-      assert {:ok, sid} = Adapter.new_session(adapter, Model.new("gpt-new"), "/tmp", [], "guidance")
+
+      assert {:ok, sid} =
+               Adapter.new_session(adapter, Model.new("gpt-new"), "/tmp", [], "guidance")
+
       assert {:ok, []} = Adapter.advertised_model_ids(adapter, sid)
     end
   end

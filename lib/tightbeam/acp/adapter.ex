@@ -545,7 +545,13 @@ defmodule Tightbeam.Acp.Adapter do
         db = Keyword.get(opts, :db, DB)
         expected = Antigravity.satellite_command(config)
 
-        case HarnessProcess.verify_satellite_launch(db, opts, "antigravity", expected, destination) do
+        case HarnessProcess.verify_satellite_launch(
+               db,
+               opts,
+               "antigravity",
+               expected,
+               destination
+             ) do
           {:ok, command} -> {command, []}
           {:error, reason} -> raise ArgumentError, "Antigravity CLI launch refused: #{reason}"
         end
@@ -1963,7 +1969,9 @@ defmodule Tightbeam.Acp.Adapter do
         {:ok, response} ->
           stop_reason = response["stopReason"] || "unknown"
           reply = %{stop_reason: stop_reason, text: text, messages: messages}
-          prompt_meta = Map.put(reply, :non_text_work?, state.prompts[sid][:non_text_work] == true)
+
+          prompt_meta =
+            Map.put(reply, :non_text_work?, state.prompts[sid][:non_text_work] == true)
 
           case prompt_result_error(state.harness, prompt_meta) do
             {:error, reason} ->
@@ -2696,11 +2704,12 @@ defmodule Tightbeam.Acp.Adapter do
         # ACP can emit one update per output chunk or progress message. Once
         # the row exists, keep nonterminal updates in adapter memory so only
         # first sight and terminal updates take the database writer.
-        pending = %{
-          fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
-          context_usage_before: context_usage_before
-        }
-        |> put_pending_output(output)
+        pending =
+          %{
+            fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
+            context_usage_before: context_usage_before
+          }
+          |> put_pending_output(output)
 
         pending =
           if compaction_from,
@@ -2720,7 +2729,10 @@ defmodule Tightbeam.Acp.Adapter do
              ) do
           {:ok, :started} ->
             pending =
-              put_pending_output(%{fields: %{}, context_usage_before: context_usage_before}, output)
+              put_pending_output(
+                %{fields: %{}, context_usage_before: context_usage_before},
+                output
+              )
 
             pending =
               if compaction_from,
@@ -2730,11 +2742,12 @@ defmodule Tightbeam.Acp.Adapter do
             put_in(state.pending_tool_calls[key], pending)
 
           {:ok, :buffered} ->
-            pending = %{
-              fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
-              context_usage_before: context_usage_before
-            }
-            |> put_pending_output(output)
+            pending =
+              %{
+                fields: Tightbeam.ToolCalls.merge_pending(pending_fields, fields),
+                context_usage_before: context_usage_before
+              }
+              |> put_pending_output(output)
 
             pending =
               if compaction_from,
@@ -3047,7 +3060,9 @@ defmodule Tightbeam.Acp.Adapter do
     models = canonical_offered_models(state.preset, result)
 
     case model_config_option(result) do
-      %{"options" => []} -> put_in(state.switchable_models[sid], [])
+      %{"options" => []} ->
+        put_in(state.switchable_models[sid], [])
+
       %{"options" => options} when is_list(options) and models == [] ->
         case exact_model_option_ids(result) do
           {:ok, []} -> put_in(state.switchable_models[sid], [])
@@ -3058,7 +3073,8 @@ defmodule Tightbeam.Acp.Adapter do
       _ when models == [] ->
         state
 
-      _ -> put_in(state.switchable_models[sid], models)
+      _ ->
+        put_in(state.switchable_models[sid], models)
     end
   end
 
