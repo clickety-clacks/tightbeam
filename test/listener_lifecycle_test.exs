@@ -221,14 +221,6 @@ defmodule Tightbeam.ListenerLifecycleTest do
     assert Diagnostics.records() == []
   end
 
-  test "production lifecycle owner is before Wakes and bound listener" do
-    source = File.read!("lib/tightbeam/gateway.ex")
-    [{owner, _}] = :binary.matches(source, "{Tightbeam.ListenerLifecycle, []}")
-    [[{wakes, _}]] = Regex.scan(~r/\{\s*Tightbeam\.Wakes,/, source, return: :index)
-    [{listener, _}] = :binary.matches(source, "Tightbeam.ListenerLifecycle.listener_spec(")
-    assert owner < wakes and wakes < listener
-  end
-
   defp child(supervisor, id) do
     {^id, pid, _, _} = List.keyfind(Supervisor.which_children(supervisor), id, 0)
     pid

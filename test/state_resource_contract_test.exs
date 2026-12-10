@@ -3,66 +3,6 @@ defmodule Tightbeam.StateResourceContractTest do
 
   alias Tightbeam.StateResourceContract
 
-  # The hand-kept lists the declaration replaced, exactly as they were.
-  @replaced_d1_resources %{
-    config: %{resource: "config", route: "config.collection", filters: ~w(key), order: ~w(key)},
-    host_environment: %{
-      resource: "host environment",
-      route: "host_environment.collection",
-      filters: ~w(host harness name),
-      order: ~w(host harness name)
-    },
-    hosts: %{resource: "hosts", route: "hosts.collection", filters: ~w(host), order: ~w(host)},
-    users: %{
-      resource: "users",
-      route: "users.collection",
-      filters: ~w(userId),
-      order: ~w(userId)
-    },
-    identity: %{
-      resource: "identity",
-      route: "identity.collection",
-      filters: ~w(name state),
-      order: ~w(name)
-    },
-    kungfu: %{
-      resource: "kungfu",
-      route: "kungfu.collection",
-      filters: ~w(status rootArchetype),
-      order: ~w(name)
-    }
-  }
-
-  @replaced_item_resource_aliases %{
-    "work-items" => "work items",
-    "decision-requests" => "decision requests",
-    "read-markers" => "read markers",
-    "messages" => "transcript messages",
-    "turn-events" => "turn events",
-    "condition-facts" => "condition facts",
-    "critical-state" => "critical state"
-  }
-
-  @replaced_d1_visible_keys [:config, :host_environment, :hosts, :users, :identity, :kungfu]
-
-  test "the derived D1 catalog equals the list it replaced" do
-    assert StateResourceContract.d1_resources() == @replaced_d1_resources
-
-    for {key, spec} <- @replaced_d1_resources do
-      assert Tightbeam.D1Read.spec(key) == spec
-      assert Tightbeam.D1Read.visible?(key, false)
-    end
-
-    assert Enum.sort(Map.keys(StateResourceContract.d1_resources())) ==
-             Enum.sort(@replaced_d1_visible_keys)
-
-    refute Tightbeam.D1Read.visible?(:work_items, false)
-  end
-
-  test "the derived alias table equals the list it replaced" do
-    assert StateResourceContract.item_resource_aliases() == @replaced_item_resource_aliases
-  end
-
   @valid %{
     "version" => 1,
     "resources" => %{

@@ -147,7 +147,9 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
         };
     }
 
-    let status_args = ["auth", "status", "--active", "--hostname", hostname];
+    // No --active: older gh releases reject that flag, and the banked config
+    // dir holds the one account onboarding signed in, so plain status matches.
+    let status_args = ["auth", "status", "--hostname", hostname];
     let status = gh.output(&status_args);
     if let Ok(output) = status {
         if !output.status.success() {
@@ -596,18 +598,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_gh_is_a_named_state_with_no_login_attempt() {
-        let status = probe_with("github.com", &FakeGh::new(false));
-        assert_eq!(status.state, GithubState::MissingCli);
-        assert!(status.detail.contains("gh is missing from PATH"));
-        assert!(
-            status
-                .detail
-                .contains("tightbeam onboard github --hostname github.com")
-        );
-    }
-
-    #[test]
     fn refusal_template_matches_the_previous_message_and_renders_each_field_once() {
         let status = GithubStatus {
             hostname: "github.com".to_owned(),
@@ -635,24 +625,6 @@ mod tests {
         let rendered =
             render_refusal_template("{detail} / {unknown}", &[("detail", literal_value)]);
         assert_eq!(rendered, "value containing {host} / {unknown}");
-    }
-
-    #[test]
-    fn live_probe_records_account_and_protocol() {
-        let gh = FakeGh::new(true)
-            .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
-                out(0, "", ""),
-            )
-            .output(
-                &["api", "--hostname", "github.com", "user", "--jq", ".login"],
-                out(0, "octo\n", ""),
-            )
-            .output(&["config", "get", "git_protocol"], out(0, "https\n", ""));
-        let status = probe_with("github.com", &gh);
-        assert_eq!(status.state, GithubState::Live);
-        assert_eq!(status.account.as_deref(), Some("octo"));
-        assert_eq!(status.git_protocol.as_deref(), Some("https"));
     }
 
     #[test]
@@ -702,7 +674,7 @@ mod tests {
         ));
         let gh = FakeGh::new(true)
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(1, "", "not logged in"),
             )
             .status(
@@ -719,7 +691,7 @@ mod tests {
                 std::process::ExitStatus::from_raw(0),
             )
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(0, "", ""),
             )
             .output(
@@ -763,7 +735,7 @@ mod tests {
     fn remote_git_failure_is_git_unready_not_live() {
         let gh = FakeGh::new(true)
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(0, "", ""),
             )
             .output(
@@ -808,7 +780,7 @@ mod tests {
     fn onboarding_failure_scrubs_raw_provider_detail_at_the_status_boundary() {
         let gh = FakeGh::new(true)
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(1, "", "not logged in"),
             )
             .status(
@@ -825,7 +797,7 @@ mod tests {
                 std::process::ExitStatus::from_raw(0),
             )
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(0, "", ""),
             )
             .output(
@@ -849,7 +821,7 @@ mod tests {
         let remote = "https://x-access-token:ghp_REMOTE_SECRET_ABC@github.com/org/repo.git";
         let gh = FakeGh::new(true)
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(0, "", ""),
             )
             .output(

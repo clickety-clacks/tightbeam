@@ -527,6 +527,66 @@ defmodule Tightbeam.GithubAuthE2ETest do
              end)
   end
 
+  @tag timeout: 90_000
+  test "a gh without the --active flag still reports the true auth state", ctx do
+    # Older packaged gh releases reject `gh auth status --active` as an
+    # unknown flag. The probes must not read that as "not signed in".
+    install_gh_without_active_flag!(ctx)
+
+    {_stdout, 0} =
+      run_cli(ctx, ctx.local, "live", "local-fixture", ["onboard", "github"],
+        stderr_to_stdout: false
+      )
+
+    {guard_output, 0} =
+      run_cli(ctx, ctx.local, "live", "local-fixture", ["github-auth-check"],
+        input: tool_call("gh pr list --repo example/project")
+      )
+
+    assert guard_output == ""
+
+    assert {:ok, %{account: "fixture-user"}} =
+             with_fixture_env(ctx, ctx.local, "live", "local-fixture", fn ->
+               GithubAuth.probe(ctx.local, "github.com", @remote)
+             end)
+
+    {rate_limited, 1} =
+      run_cli(ctx, ctx.local, "auth_rate_limited", "local-fixture", ["github-auth-check"],
+        input: tool_call("gh pr list --repo example/project")
+      )
+
+    assert rate_limited =~ "failed phase gh auth status; rate_limited:"
+    assert rate_limited =~ "resets at 2026-12-08T19:55:32Z"
+    refute rate_limited =~ "unknown flag"
+
+    assert {:error, :rate_limited, _detail} =
+             with_fixture_env(ctx, ctx.local, "auth_rate_limited", "local-fixture", fn ->
+               GithubAuth.probe(ctx.local, "github.com", @remote)
+             end)
+
+    {not_signed_in, 1} =
+      run_cli(ctx, ctx.satellite, "live", "satellite-fixture", ["github-auth-check"],
+        input: tool_call("gh pr list --repo example/project")
+      )
+
+    assert not_signed_in =~ "failed phase gh auth status; needs_onboarding:"
+    assert not_signed_in =~ "not logged into any accounts"
+    refute not_signed_in =~ "unknown flag"
+    refute not_signed_in =~ @secret
+
+    assert {:error, :needs_onboarding, detail} =
+             with_fixture_env(ctx, ctx.satellite, "live", "satellite-fixture", fn ->
+               GithubAuth.probe(ctx.satellite, "github.com", @remote)
+             end)
+
+    assert detail =~ "not logged into any accounts"
+    refute detail =~ "unknown flag"
+
+    refute Enum.any?(fixture_calls(ctx), fn {_program, _dir, args} ->
+             args =~ "--active"
+           end)
+  end
+
   test "timeout is unknown in both probes and never authorizes work", ctx do
     {_stdout, 0} =
       run_cli(ctx, ctx.local, "live", "local-fixture", ["onboard", "github"],
@@ -769,6 +829,25 @@ defmodule Tightbeam.GithubAuthE2ETest do
         ;;
     esac
     """
+  end
+
+  # An older gh, which rejects `auth status --active` as an unknown flag, in
+  # front of the current fixture for every other call.
+  defp install_gh_without_active_flag!(ctx) do
+    current = Path.join(ctx.root, "gh-current")
+    File.rename!(Path.join(ctx.bin, "gh"), current)
+
+    write_executable!(Path.join(ctx.bin, "gh"), """
+    #!/bin/sh
+    case " $* " in
+      *" --active "*)
+        printf 'gh|%s|%s\n' "$GH_CONFIG_DIR" "$*" >> "$GH_FIXTURE_LOG"
+        printf 'unknown flag: --active\n\nUsage:  gh auth status [flags]\n' >&2
+        exit 1
+        ;;
+    esac
+    exec '#{current}' "$@"
+    """)
   end
 
   defp git_fixture do

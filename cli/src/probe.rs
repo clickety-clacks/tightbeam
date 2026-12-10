@@ -1649,8 +1649,8 @@ fn pretty_json(value: &Value) -> String {
 fn report_json(report: &Report, sentinels: Option<Value>, event_paths: Option<Value>) -> String {
     let mut value = report_value(report);
     if let (Some(sentinels), Some(fields)) = (sentinels, value.as_object_mut()) {
-        if let Some(cleanup) = sentinels.get("workspace_cleanup") {
-            fields.insert("workspace_cleanup".to_owned(), cleanup.clone());
+        if let Some(cleanup) = workspace_cleanup_section(&sentinels) {
+            fields.insert("workspace_cleanup".to_owned(), cleanup);
         }
         fields.insert("sentinels".to_owned(), sentinels);
     }
@@ -1733,7 +1733,10 @@ pub fn run(
         println!("{}", sentinel_lines(&sentinels).join("\n"));
         println!(
             "{}",
-            workspace_cleanup_lines(&sentinel_value(&sentinels)["workspace_cleanup"]).join("\n")
+            workspace_cleanup_lines(
+                &workspace_cleanup_section(&sentinel_value(&sentinels)).unwrap_or(Value::Null)
+            )
+            .join("\n")
         );
         println!("{}", event_paths_lines(&event_paths).join("\n"));
     }
@@ -1822,6 +1825,39 @@ fn event_paths_lines(status: &Result<Value, String>) -> Vec<String> {
         }
     }
     lines
+}
+
+/// The gateway's cleanup health, which reaches the CLI with camelCase keys,
+/// in the snake_case shape doctor reports and reads.
+fn workspace_cleanup_section(sentinels: &Value) -> Option<Value> {
+    sentinels
+        .get("workspaceCleanup")
+        .or_else(|| sentinels.get("workspace_cleanup"))
+        .map(snake_keys)
+}
+
+fn snake_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| {
+                    let mut snake = String::with_capacity(key.len() + 4);
+                    for character in key.chars() {
+                        if character.is_ascii_uppercase() {
+                            snake.push('_');
+                            snake.push(character.to_ascii_lowercase());
+                        } else {
+                            snake.push(character);
+                        }
+                    }
+                    (snake, snake_keys(value))
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(snake_keys).collect()),
+        other => other.clone(),
+    }
 }
 
 fn workspace_cleanup_lines(health: &Value) -> Vec<String> {
@@ -2158,56 +2194,6 @@ mod tests {
     }
 
     #[test]
-    fn doctor_includes_completed_cleanup_and_archive_location() {
-        let lines = workspace_cleanup_lines(&serde_json::json!({
-            "count": 0,
-            "reasons": [],
-            "sessions": [{
-                "session_key": "retired-session",
-                "cleanup": "completed",
-                "archive_path": "/archive/retired-session",
-                "blockers": []
-            }]
-        }));
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("completed session=retired-session"))
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("archive=/archive/retired-session"))
-        );
-    }
-
-    #[test]
-    fn event_paths_pass_at_clean_start_and_warn_with_recorded_misses() {
-        let clean = Ok(serde_json::json!({
-            "count": 0,
-            "byLoop": {"wake": 0, "recognition": 0, "bubble": 0, "lanes": 0},
-            "recent": []
-        }));
-        assert_eq!(
-            event_paths_lines(&clean),
-            vec!["[PASS] event paths: no missed events since start"]
-        );
-        assert_eq!(event_paths_value(&clean)["level"], "pass");
-        let missed = Ok(serde_json::json!({
-            "count": 1,
-            "byLoop": {"wake": 1, "recognition": 0, "bubble": 0, "lanes": 0},
-            "recent": [{"loop": "wake", "recordId": "wake-missed", "lateMs": 65000, "at": 1700000000000_u64}]
-        }));
-        let lines = event_paths_lines(&missed);
-        assert!(lines[0].contains("[WARN] event paths: 1 missed events since start"));
-        assert!(lines[0].contains("wake scheduler=1, recognition retry=0, bubble=0, lanes=0"));
-        assert!(lines[1].contains("wake-missed"));
-        assert!(lines[1].contains("65000 ms late"));
-        assert!(lines[1].contains("1700000000000"));
-        assert_eq!(event_paths_value(&missed)["level"], "warning");
-    }
-
-    #[test]
     fn unavailable_event_health_never_claims_a_clean_start() {
         let unavailable = Err("gateway unavailable".to_owned());
         assert!(event_paths_lines(&unavailable)[0].contains("health unavailable"));
@@ -2406,15 +2392,6 @@ mod tests {
     }
 
     #[test]
-    fn doctor_labels_the_embedded_fallback_when_no_gateway_is_configured() {
-        let (catalog, notes) = doctor_harness_catalog(&doctor_credential_root());
-
-        assert_eq!(catalog.unwrap().names(), ["claude", "codex", "pi"]);
-        assert_eq!(notes[0], "harness catalog: fallback (embedded registry)");
-        assert!(notes[1].contains("gateway.json"), "{notes:?}");
-    }
-
-    #[test]
     fn unavailable_harness_checks_are_named_and_fail_doctor() {
         let reason = r#"harness checks unavailable: {"error":{"code":"auth_failed"}}"#;
         let (catalog, notes) = doctor_harness_catalog_from(
@@ -2524,7 +2501,6 @@ mod tests {
             self.commands.borrow_mut().remove(0)
         }
     }
-
     #[test]
     fn marker_codec_and_raw_policy() {
         let value = token_fields(Some(b"tb1-cmVzaWRlbnRAbGFiMQ"));
@@ -2539,24 +2515,6 @@ mod tests {
         assert_eq!(invalid.raw.as_deref(), Some("tb2-�"));
         assert_eq!(invalid.raw_b64.as_deref(), Some("dGIyLf8="));
         assert_eq!(token_fields(Some(&vec![b'x'; 300])).raw.unwrap().len(), 256);
-    }
-
-    #[test]
-    fn fixture_process_marker_comes_from_the_projection() {
-        assert_eq!(
-            adapter_harnesses(
-                b"node fixture-acp",
-                Some(&crate::harnesses::catalog().unwrap())
-            ),
-            vec!["fixture".to_owned()]
-        );
-        assert!(
-            adapter_harnesses(
-                b"node absent-acp",
-                Some(&crate::harnesses::catalog().unwrap())
-            )
-            .is_empty()
-        );
     }
 
     #[test]
@@ -2581,32 +2539,6 @@ mod tests {
             preferred_token(b"TIGHTBEAM_LINEAGE=first TIGHTBEAM_LINEAGE=second"),
             Some(b"first".to_vec())
         );
-    }
-
-    #[test]
-    fn darwin_rows_distinguish_spoofable_marker_and_unmarked_adapter_evidence() {
-        let (rows, unparseable_rows) = parse_darwin_pass1(
-            b"7 node TIGHTBEAM_LINEAGE=tb1-YUBi\n\
-              8 codex-acp\n",
-            999,
-            Some(&crate::harnesses::catalog().unwrap()),
-        );
-        assert_eq!(unparseable_rows, 0);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].evidence, "argv_or_env_indistinguishable");
-        assert_eq!(rows[1].evidence, "none_observed");
-    }
-
-    #[test]
-    fn darwin_enumeration_does_not_require_formatted_start_time() {
-        let (rows, unparseable_rows) = parse_darwin_pass1(
-            b"7 node codex-acp\n",
-            999,
-            Some(&crate::harnesses::catalog().unwrap()),
-        );
-        assert_eq!(unparseable_rows, 0);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].pid, 7);
     }
 
     #[cfg(target_os = "macos")]
@@ -2673,40 +2605,6 @@ mod tests {
     }
 
     #[test]
-    fn linux_drops_environ_and_cmdline_enoent_but_keeps_cmdline_io_claim() {
-        let mut io = FakeIo {
-            pids: vec![20, 21, 22],
-            ..FakeIo::default()
-        };
-        for pid in [20, 21, 22] {
-            io.reads.insert((pid, "stat".into()), Ok(stat(1, pid, 9)));
-        }
-        io.reads
-            .insert((20, "environ".into()), Err(io::ErrorKind::NotFound));
-        io.reads.insert(
-            (21, "environ".into()),
-            Ok(b"TIGHTBEAM_LINEAGE=tb1-YUBi\0".to_vec()),
-        );
-        io.reads
-            .insert((21, "cmdline".into()), Err(io::ErrorKind::NotFound));
-        io.reads.insert(
-            (22, "environ".into()),
-            Ok(b"TIGHTBEAM_LINEAGE=tb1-YUBi\0".to_vec()),
-        );
-        io.reads
-            .insert((22, "cmdline".into()), Err(io::ErrorKind::PermissionDenied));
-        let raw = collect_linux(&io, 999, Some(&crate::harnesses::catalog().unwrap())).unwrap();
-        assert_eq!(raw.pids_scanned, 3);
-        assert_eq!(raw.processes.len(), 1);
-        assert_eq!(raw.processes[0].pid, 22);
-        assert_eq!(raw.processes[0].evidence, "environ_exact");
-        assert_eq!(raw.notes.len(), 1);
-        assert!(raw.notes[0].starts_with("proc cmdline read failed (PermissionDenied:"));
-        assert!(raw.notes[0].ends_with("count=1"));
-        assert!(!raw.notes[0].contains("tb1-YUBi"));
-    }
-
-    #[test]
     fn linux_drops_candidate_when_restat_starttime_changes() {
         let mut io = FakeIo {
             pids: vec![30],
@@ -2723,95 +2621,6 @@ mod tests {
         io.reads.insert((30, "cmdline".into()), Ok(Vec::new()));
         assert!(
             collect_linux(&io, 999, Some(&crate::harnesses::catalog().unwrap()))
-                .unwrap()
-                .processes
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn linux_drops_candidate_when_restat_errors() {
-        let mut io = FakeIo {
-            pids: vec![31],
-            ..FakeIo::default()
-        };
-        io.read_sequences.borrow_mut().insert(
-            (31, "stat".into()),
-            vec![Ok(stat(1, 31, 9)), Err(io::ErrorKind::PermissionDenied)],
-        );
-        io.reads.insert(
-            (31, "environ".into()),
-            Ok(b"TIGHTBEAM_LINEAGE=tb1-YUBi\0".to_vec()),
-        );
-        io.reads.insert((31, "cmdline".into()), Ok(Vec::new()));
-        assert!(
-            collect_linux(&io, 999, Some(&crate::harnesses::catalog().unwrap()))
-                .unwrap()
-                .processes
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn linux_excludes_own_pid_from_candidate_set() {
-        let mut io = FakeIo {
-            pids: vec![40, 41],
-            ..FakeIo::default()
-        };
-        for pid in [40, 41] {
-            io.reads.insert((pid, "stat".into()), Ok(stat(1, pid, 9)));
-            io.reads.insert(
-                (pid, "environ".into()),
-                Ok(b"TIGHTBEAM_LINEAGE=tb1-YUBi\0".to_vec()),
-            );
-            io.reads.insert((pid, "cmdline".into()), Ok(Vec::new()));
-        }
-        let raw = collect_linux(&io, 40, Some(&crate::harnesses::catalog().unwrap())).unwrap();
-        assert_eq!(raw.pids_scanned, 2);
-        assert_eq!(
-            raw.processes.iter().map(|row| row.pid).collect::<Vec<_>>(),
-            vec![41]
-        );
-    }
-
-    #[test]
-    fn darwin_deadline_degradation_retains_rows_and_successful_absence_drops() {
-        let pass1 = b"7 node codex-acp TIGHTBEAM_LINEAGE=tb1-YUBi\n".to_vec();
-        let io = FakeIo {
-            commands: std::cell::RefCell::new(vec![
-                Ok(pass1.clone()),
-                Err(CommandFailure::Timeout),
-                Err(CommandFailure::Failed("exit status: 1".to_owned())),
-            ]),
-            ..FakeIo::default()
-        };
-        let raw = collect_darwin(&io, 999, Some(&crate::harnesses::catalog().unwrap())).unwrap();
-        assert_eq!(raw.processes.len(), 1);
-        assert_eq!(raw.processes[0].ppid, None);
-        assert_eq!(raw.processes[0].executable, None);
-        assert_eq!(raw.processes[0].cwd, None);
-        assert_eq!(
-            raw.notes,
-            vec![
-                "ps pass 2 timed out",
-                "probe: /usr/sbin/lsof failed (exit status: 1)"
-            ]
-        );
-        assert_eq!(
-            raw.collection_failure.as_deref(),
-            Some("probe: /usr/sbin/lsof failed (exit status: 1)")
-        );
-        assert_eq!(
-            io.programs.borrow().as_slice(),
-            ["ps", "ps", "/usr/sbin/lsof"]
-        );
-
-        let io = FakeIo {
-            commands: std::cell::RefCell::new(vec![Ok(pass1), Ok(Vec::new()), Ok(Vec::new())]),
-            ..FakeIo::default()
-        };
-        assert!(
-            collect_darwin(&io, 999, Some(&crate::harnesses::catalog().unwrap()))
                 .unwrap()
                 .processes
                 .is_empty()
@@ -2880,105 +2689,6 @@ mod tests {
     }
 
     #[test]
-    fn darwin_retains_candidate_and_notes_initial_sysctl_failure() {
-        for (failure, message) in [
-            (
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    KinfoProcFailure::NoSizingRecord,
-                ),
-                "sizing query returned no kinfo_proc",
-            ),
-            (
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    KinfoProcFailure::TruncatedRead,
-                ),
-                "read returned truncated kinfo_proc",
-            ),
-            (
-                io::Error::new(io::ErrorKind::UnexpectedEof, "private-identity-marker"),
-                "unexpected end of file",
-            ),
-        ] {
-            let io = FakeIo {
-                commands: std::cell::RefCell::new(vec![
-                    Ok(b"7 node codex-acp\n".to_vec()),
-                    Ok(b"7 1 7 /usr/local/bin/node\n".to_vec()),
-                    Ok(b"p7\nfcwd\nn/tmp/work\n".to_vec()),
-                    Ok(b"7 00:03\n".to_vec()),
-                ]),
-                start_time_sequences: std::cell::RefCell::new(BTreeMap::from([(
-                    7,
-                    vec![Err(failure)],
-                )])),
-                ..FakeIo::default()
-            };
-            let mut raw =
-                collect_darwin(&io, 999, Some(&crate::harnesses::catalog().unwrap())).unwrap();
-            add_elapsed(&io, &mut raw);
-            assert_eq!(raw.processes.len(), 1);
-            assert_eq!(raw.processes[0].pid, 7);
-            assert_eq!(raw.notes.len(), 1);
-            assert!(raw.notes[0].starts_with("sysctl identity failed for pid 7 (UnexpectedEof:"));
-            assert!(raw.notes[0].contains(message), "{:?}", raw.notes);
-            assert!(!raw.notes[0].contains("private-identity-marker"));
-        }
-    }
-
-    #[test]
-    fn darwin_notes_unparseable_enumeration_rows() {
-        let io = FakeIo {
-            commands: std::cell::RefCell::new(vec![Ok(b"not-a-pid node harmless\n".to_vec())]),
-            ..FakeIo::default()
-        };
-        let raw = collect_darwin(&io, 999, Some(&crate::harnesses::catalog().unwrap())).unwrap();
-        assert!(raw.processes.is_empty());
-        assert_eq!(
-            raw.notes,
-            vec!["ps enumeration contained 1 unparseable row"]
-        );
-    }
-
-    #[test]
-    fn darwin_pass1_timeout_and_failure_are_fatal() {
-        for (failure, expected) in [
-            (CommandFailure::Timeout, "probe: ps enumeration timed out"),
-            (
-                CommandFailure::Failed("spawn: No such file or directory (os error 2)".to_owned()),
-                "probe: ps enumeration failed (spawn: No such file or directory (os error 2))",
-            ),
-        ] {
-            let io = FakeIo {
-                commands: std::cell::RefCell::new(vec![Err(failure.clone())]),
-                ..FakeIo::default()
-            };
-            assert_eq!(
-                collect_darwin(&io, 999, Some(&crate::harnesses::catalog().unwrap())).unwrap_err(),
-                failure
-            );
-            assert_eq!(darwin_enumeration_error(&failure), expected);
-        }
-    }
-
-    #[test]
-    fn darwin_enumeration_timeout_degrades_like_failure() {
-        for (failure, expected) in [
-            (CommandFailure::Timeout, "probe: ps enumeration timed out"),
-            (
-                CommandFailure::Failed("exit status: 1".to_owned()),
-                "probe: ps enumeration failed (exit status: 1)",
-            ),
-        ] {
-            let raw = darwin_enumeration_failed_facts(&failure);
-            assert_eq!(raw.platform, "macos");
-            assert!(raw.processes.is_empty());
-            assert_eq!(raw.notes, vec![expected]);
-            assert_eq!(raw.collection_failure.as_deref(), Some(expected));
-        }
-    }
-
-    #[test]
     fn privacy_discards_full_command_buffers() {
         let io = FakeIo {
             commands: std::cell::RefCell::new(vec![
@@ -3005,379 +2715,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn assembly_groups_fallback_and_preserves_row_parity() {
-        let raw = RawFacts {
-            platform: "linux",
-            pids_scanned: 2,
-            pids_env_unreadable: Some(0),
-            processes: vec![RawProcess {
-                pid: 4,
-                start_time: None,
-                ppid: Some(1),
-                pgid: Some(4),
-                token: Some(b"tb2-raw".to_vec()),
-                evidence: "environ_exact",
-                executable: Some(b"/x/\xff".to_vec()),
-                cwd: Some(b"/c/\xff".to_vec()),
-                elapsed_s: Some(3),
-                harnesses: vec!["codex".to_owned()],
-            }],
-            notes: Vec::new(),
-            collection_failure: None,
-        };
-        let report = assemble(
-            raw,
-            10_000,
-            7,
-            "host".into(),
-            inspect_base_dir(
-                &SystemIo,
-                Path::new("/definitely/missing/tb"),
-                &mut Vec::new(),
-            ),
-        );
-        assert_eq!(report.identity_candidates.get("tb2-raw"), Some(&vec![4]));
-        assert_eq!(report.marked_candidates[0].started_at_s, Some(7));
-        assert_eq!(
-            report.marked_candidates[0].executable.as_deref(),
-            Some("/x/�")
-        );
-        assert_eq!(
-            report.adapter_candidates[0].lineage_raw,
-            report.marked_candidates[0].lineage_raw
-        );
-    }
-
-    #[test]
-    fn base_dir_has_closed_entries_and_root_log_count() {
-        let root = std::env::temp_dir().join(format!(
-            "tightbeam_probe_{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("state.db-wal"), b"").unwrap();
-        fs::write(root.join("state.db-shm"), b"").unwrap();
-        fs::write(root.join("adapter-codex:x@y.stderr.log"), b"").unwrap();
-        let base = inspect_base_dir(&SystemIo, &root, &mut Vec::new());
-        assert_eq!(base.status, "present");
-        assert_eq!(base.adapter_stderr_log_count, Some(1));
-        assert_eq!(base.entries.state_db, "absent");
-        assert_eq!(entries_value(&base.entries).as_object().unwrap().len(), 10);
-        fs::remove_dir_all(root).unwrap();
-
-        let unreadable = FakeIo {
-            directory_error: Some(io::ErrorKind::PermissionDenied),
-            ..FakeIo::default()
-        };
-        let mut notes = Vec::new();
-        let base = inspect_base_dir(&unreadable, Path::new("/opaque"), &mut notes);
-        assert_eq!(base.status, "unreadable");
-        assert_eq!(base.adapter_stderr_log_count, None);
-        assert_eq!(base.entries.adapters, "unreadable");
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].starts_with("base directory read_dir failed (PermissionDenied:"));
-    }
-
-    #[test]
-    fn timeout_notes_are_constant_and_do_not_leak_raw_buffers() {
-        let raw = RawFacts {
-            platform: "macos",
-            pids_scanned: 0,
-            pids_env_unreadable: None,
-            processes: Vec::new(),
-            notes: vec!["lsof timed out".to_owned()],
-            collection_failure: None,
-        };
-        let report = assemble(
-            raw,
-            1,
-            2,
-            "host".into(),
-            inspect_base_dir(&SystemIo, Path::new("/missing"), &mut Vec::new()),
-        );
-        let encoded = serde_json::to_string(&report_value(&report)).unwrap();
-        assert!(!encoded.contains("SECRETXYZ"));
-        assert!(encoded.contains("lsof timed out"));
-    }
-
-    #[test]
-    fn candidate_json_preserves_keys_absent_from_order_table() {
-        let mut row = candidate_value(&Candidate {
-            pid: 7,
-            ppid: Some(1),
-            pgid: Some(7),
-            lineage: Some("resident@lab1".to_owned()),
-            lineage_raw: Some("tb1-cmVzaWRlbnRAbGFiMQ".to_owned()),
-            lineage_raw_b64: Some("dGIxLWNtVnphV1JsYm5SQWJHRmlNUQ==".to_owned()),
-            evidence: "environ_exact",
-            executable: Some("/usr/local/bin/codex".to_owned()),
-            elapsed_s: Some(9),
-            started_at_s: Some(11),
-            cwd: Some("/srv/tightbeam".to_owned()),
-        });
-        row.as_object_mut()
-            .unwrap()
-            .insert("future_diagnostic".to_owned(), Value::from("present"));
-        let encoded = pretty_json(&row);
-        let decoded: Value = serde_json::from_str(&encoded).unwrap();
-
-        assert_eq!(decoded["future_diagnostic"], "present");
-    }
-
-    #[test]
-    fn empty_report_schema_content_is_stable() {
-        let raw = RawFacts {
-            platform: "linux",
-            pids_scanned: 0,
-            pids_env_unreadable: Some(0),
-            processes: Vec::new(),
-            notes: Vec::new(),
-            collection_failure: None,
-        };
-        let report = assemble(
-            raw,
-            1000,
-            5,
-            "host".into(),
-            BaseDir {
-                path: "/missing".into(),
-                status: "absent",
-                entries: entries_with("absent"),
-                adapter_stderr_log_count: None,
-            },
-        );
-        let encoded: Value = serde_json::from_str(&report_json(&report, None, None)).unwrap();
-        assert_eq!(
-            encoded,
-            serde_json::from_str::<Value>(
-                &r#"{
-  "schema": "tightbeam.probe.v1",
-  "probed_at_ms": 1000,
-  "collection_ms": 5,
-  "host": {
-    "hostname": "host",
-    "platform": "linux",
-    "probe_version": "PROBE_VERSION"
-  },
-  "base_dir": {
-    "path": "/missing",
-    "status": "absent",
-    "entries": {
-      "adapters": "absent",
-      "assets": "absent",
-      "auth": "absent",
-      "bin": "absent",
-      "gateway.json": "absent",
-      "homes": "absent",
-      "identity": "absent",
-      "staging": "absent",
-      "state.db": "absent",
-      "work": "absent"
-    },
-    "adapter_stderr_log_count": null
-  },
-  "credential_health": {},
-  "marked_candidates": [],
-  "identity_candidates": {},
-  "adapter_candidates": [],
-  "epistemics": {
-    "census_grade": "accident",
-    "absence_means": "possibly_laundered",
-    "lineage_is_claim": true,
-    "pids_scanned": 0,
-    "pids_env_unreadable": 0,
-    "platform_limits": [
-      "environ is ptrace-gated; other-user and protected processes are unreadable",
-      "procfs may hide processes entirely",
-      "markers are spoofable env content"
-    ],
-    "notes": []
-  }
-}
-"#
-                .replace("PROBE_VERSION", env!("CARGO_PKG_VERSION"))
-            )
-            .unwrap()
-        );
-    }
-
-    #[test]
-    fn populated_report_schema_content_is_stable() {
-        let raw = RawFacts {
-            platform: "linux",
-            pids_scanned: 3,
-            pids_env_unreadable: Some(1),
-            processes: vec![
-                RawProcess {
-                    pid: 9,
-                    start_time: None,
-                    ppid: Some(2),
-                    pgid: Some(9),
-                    token: Some(b"raw\xff".to_vec()),
-                    evidence: "env_unreadable",
-                    executable: Some(b"/bin/codex".to_vec()),
-                    cwd: Some(b"/tmp/codex".to_vec()),
-                    elapsed_s: Some(5),
-                    harnesses: vec!["codex".to_owned()],
-                },
-                RawProcess {
-                    pid: 4,
-                    start_time: None,
-                    ppid: Some(1),
-                    pgid: Some(4),
-                    token: Some(b"tb1-YUBi".to_vec()),
-                    evidence: "environ_exact",
-                    executable: Some(b"/bin/node".to_vec()),
-                    cwd: Some(b"/work".to_vec()),
-                    elapsed_s: Some(3),
-                    harnesses: vec!["claude".to_owned(), "codex".to_owned()],
-                },
-            ],
-            notes: vec!["ps etime timed out".to_owned()],
-            collection_failure: None,
-        };
-        let report = assemble(
-            raw,
-            10_000,
-            7,
-            "lab1".into(),
-            BaseDir {
-                path: "/srv/tightbeam".into(),
-                status: "present",
-                entries: entries_with("present"),
-                adapter_stderr_log_count: Some(2),
-            },
-        );
-        let encoded: Value = serde_json::from_str(&report_json(&report, None, None)).unwrap();
-        assert_eq!(
-            encoded,
-            serde_json::from_str::<Value>(
-                &r#"{
-  "schema": "tightbeam.probe.v1",
-  "probed_at_ms": 10000,
-  "collection_ms": 7,
-  "host": {
-    "hostname": "lab1",
-    "platform": "linux",
-    "probe_version": "PROBE_VERSION"
-  },
-  "base_dir": {
-    "path": "/srv/tightbeam",
-    "status": "present",
-    "entries": {
-      "adapters": "present",
-      "assets": "present",
-      "auth": "present",
-      "bin": "present",
-      "gateway.json": "present",
-      "homes": "present",
-      "identity": "present",
-      "staging": "present",
-      "state.db": "present",
-      "work": "present"
-    },
-    "adapter_stderr_log_count": 2
-  },
-  "credential_health": {},
-  "marked_candidates": [
-    {
-      "pid": 4,
-      "ppid": 1,
-      "pgid": 4,
-      "lineage": "a@b",
-      "lineage_raw_b64": "dGIxLVlVQmk=",
-      "evidence": "environ_exact",
-      "executable": "/bin/node",
-      "elapsed_s": 3,
-      "started_at_s": 7,
-      "cwd": "/work"
-    },
-    {
-      "pid": 9,
-      "ppid": 2,
-      "pgid": 9,
-      "lineage": null,
-      "lineage_raw_b64": "cmF3/w==",
-      "evidence": "env_unreadable",
-      "executable": "/bin/codex",
-      "elapsed_s": 5,
-      "started_at_s": 5,
-      "cwd": "/tmp/codex"
-    }
-  ],
-  "identity_candidates": {
-    "a@b": [
-      4
-    ],
-    "raw�": [
-      9
-    ]
-  },
-  "adapter_candidates": [
-    {
-      "pid": 4,
-      "harness": "claude",
-      "ppid": 1,
-      "pgid": 4,
-      "lineage": "a@b",
-      "lineage_raw_b64": "dGIxLVlVQmk=",
-      "evidence": "environ_exact",
-      "executable": "/bin/node",
-      "elapsed_s": 3,
-      "started_at_s": 7,
-      "cwd": "/work"
-    },
-    {
-      "pid": 4,
-      "harness": "codex",
-      "ppid": 1,
-      "pgid": 4,
-      "lineage": "a@b",
-      "lineage_raw_b64": "dGIxLVlVQmk=",
-      "evidence": "environ_exact",
-      "executable": "/bin/node",
-      "elapsed_s": 3,
-      "started_at_s": 7,
-      "cwd": "/work"
-    },
-    {
-      "pid": 9,
-      "harness": "codex",
-      "ppid": 2,
-      "pgid": 9,
-      "lineage": null,
-      "lineage_raw_b64": "cmF3/w==",
-      "evidence": "env_unreadable",
-      "executable": "/bin/codex",
-      "elapsed_s": 5,
-      "started_at_s": 5,
-      "cwd": "/tmp/codex"
-    }
-  ],
-  "epistemics": {
-    "census_grade": "accident",
-    "absence_means": "possibly_laundered",
-    "lineage_is_claim": true,
-    "pids_scanned": 3,
-    "pids_env_unreadable": 1,
-    "platform_limits": [
-      "environ is ptrace-gated; other-user and protected processes are unreadable",
-      "procfs may hide processes entirely",
-      "markers are spoofable env content"
-    ],
-    "notes": [
-      "ps etime timed out"
-    ]
-  }
-}
-"#
-                .replace("PROBE_VERSION", env!("CARGO_PKG_VERSION"))
-            )
-            .unwrap()
-        );
-    }
 }

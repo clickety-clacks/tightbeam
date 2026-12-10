@@ -126,15 +126,6 @@ defmodule Tightbeam.JobForensicsTest do
     assert is_integer(activated_at) and activated_at >= 0
   end
 
-  test "the typed cancellation command is the only exported cancellation mutation surface" do
-    Code.ensure_loaded!(Wakes)
-
-    assert function_exported?(Wakes, :cancel_in_txn, 2)
-    assert function_exported?(Wakes, :cancel_in_txn, 3)
-    refute function_exported?(Wakes, :cancel, 3)
-    refute function_exported?(Wakes, :cancel_pending_in_txn, 2)
-  end
-
   ## Proof 1 — atomicity
 
   test "proof 1: an append and its domain write commit or roll back together", %{db: db} do

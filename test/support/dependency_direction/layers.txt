@@ -119,6 +119,7 @@ policy Tightbeam.Capacity.ReadPolicy
 policy Tightbeam.Capacity.Summary
 policy Tightbeam.Containment
 policy Tightbeam.CriticalLeases
+policy Tightbeam.DecisionRelayAllowlist
 policy Tightbeam.DeployReadiness
 policy Tightbeam.DiagnosticExpiry
 policy Tightbeam.Diagnostics
@@ -208,6 +209,7 @@ edges Tightbeam.Assets
 edges Tightbeam.Capacity.Collector
 edges Tightbeam.Capacity.Service
 edges Tightbeam.Credentials
+edges Tightbeam.DecisionRelay
 edges Tightbeam.Devices
 edges Tightbeam.Firehose
 edges Tightbeam.Firehose.Hub

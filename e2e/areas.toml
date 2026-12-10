@@ -9,8 +9,7 @@
 # nothing beyond what the selection itself adds (core, for `major`).
 #
 # Each tested area has ExUnit tests in e2e/ tagged `area: "<name>"`. An area
-# here with no tests (for example `harklight`, reserved for the Harklight
-# compatibility suite) is reported as selected-without-tests, never as passed.
+# here with no tests is reported as selected-without-tests, never as passed.
 #
 # `manual = true` areas have no tests at all. Pi and Cursor are excluded from
 # automated testing (operator ruling). When a run's change range touches one,
@@ -120,13 +119,48 @@ paths = [
 ]
 
 [area.harklight]
-# Reserved for the Harklight compatibility suite (real Server and the
-# Harklight Agent bundled in the package). No tests yet.
+# The Harklight compatibility harness (compat/harklight) against a real
+# published Harklight Server and the harklight-agent bundled in the package.
 paths = [
-  "lib/tightbeam/harklight_*.ex",
+  "lib/tightbeam/harklight*.ex",
   "lib/tightbeam/bundled_harklight_agent.ex",
   "cli/src/harklight_*.rs",
   "packaging/stage-harklight-agent.sh",
+  "compat/harklight/**",
+  "e2e/harklight_test.exs",
+  "e2e/support/harklight.ex",
+]
+
+[area.workspace-cleanup]
+# Retired-session storage: workspace cleanup, archives, harness history
+# retention and the cleanup status listing.
+paths = [
+  "lib/tightbeam/workspace_cleanup.ex",
+  "lib/tightbeam/workspace_inventory.py",
+  "cli/src/probe.rs",
+]
+
+[area.guidance]
+# The guidance check (e2e/guidance_test.exs). Agent-facing behavior and the
+# guidance agents read about it change together. `paths` is the agent-facing
+# code: commands, options, CLI help, the wire contract and seeded rules. A
+# change there selects this area, and the check then fails unless the same
+# change range also touches a `guidance` path. Bumping the date in
+# guidance-last-updated.txt counts as touching the guidance.
+paths = [
+  "cli/src/**",
+  "priv/wire_commands.json",
+  "lib/tightbeam/wire/**",
+  "priv/seed/archetypes/**",
+  "priv/seed/rails/**",
+  "priv/seed/rules/**",
+]
+guidance = [
+  "guidance-last-updated.txt",
+  "priv/skills/**",
+  "priv/guidance/**",
+  "priv/seed/guidance/**",
+  "priv/kungfu/**",
 ]
 
 [area."manual:pi"]

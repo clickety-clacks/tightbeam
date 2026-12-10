@@ -98,30 +98,62 @@ env -u HARKLIGHT_CA_FILE -u HARKLIGHT_DEVICE_PORT tightbeam harklight-agent \
 Set `HARKLIGHT_CA_FILE` there too, and `"HARKLIGHT_DEVICE_PORT": null` so the
 connection uses the port saved at setup and not the default connection's.
 
+### Decision requests while every agent is stopped
+
+When usage limits or harness holds stop every active coordinator, Tightbeam
+files its own decision request for each admin user. With Harklight connected
+as above, the gateway also starts a relay for each admin user that sends that
+request to Harklight on the default connection, with no agent or model. The
+message says what it is and gives the exact command to answer with, for
+example:
+
+```sh
+tightbeam operator-rule <request id> --decision 'Capacity is restored, retry now' --as-user <user>
+```
+
+Waiting needs no answer. Replies in Harklight record nothing. Each request is
+sent once, and its message is taken down when the request is answered or
+withdrawn. The relay runs as its own process, `tightbeam decision-relay`,
+reads Tightbeam as the admin user through the gateway's local discovery, and
+keeps its state and its own Harklight Agent journal in
+`<base directory>/decision-relay/`. It only reads Tightbeam, so its failure
+never changes a decision request; the gateway logs it and starts it again
+after ten seconds. The gateway decides at start: it runs the relay when the
+default connection's identity directory (`HARKLIGHT_IDENTITY_DIR`, or
+`<base directory>/harklight/identity`) holds an enrollment, and not
+otherwise.
+
 ### One stream per connection
 
 With `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true` in the gateway's environment (the
 `harklight_shared_feed` [feature flag](feature-flags.md), off by default, needs
-Harklight Agent 0.2.19 or newer), the gateway follows each connection on one
-stream and hands every row to its conversation itself. It no longer starts a
-Harklight Agent process per conversation.
+Harklight Agent 0.2.22 or newer and Harklight Server 0.2.49 or newer), the
+gateway follows each connection on one stream and hands every row to its
+conversation itself. It no longer starts a Harklight Agent process per
+conversation.
 
-That stream reads every conversation of the enrolled device, so a connection
-it runs on must be Tightbeam's alone:
+That stream hears every conversation of the Harklight account and tells the
+Server which are Tightbeam's: it declares the sender IDs its conversations
+were started under, and the Server marks delivered only those conversations.
+A conversation another system started under a sender ID of its own, on the
+same connection or another, is left waiting for that system's own reader. So:
 
-- A connection that was copied from the Agent's default directories is the
-  same device as your own `harklight-agent` and does not qualify. The stream
-  would be served your own agents' conversations as well, and Harklight would
-  show them as delivered.
-- Start conversations on it with `tightbeam harklight-send`, never by running
-  the Agent yourself. A session that runs `tightbeam harklight-agent` itself on
-  the gateway's connection gets its messages marked delivered with nobody
-  receiving them, and can lose rows that were waiting for it to the stream's
-  recovery. The gateway does not follow such a conversation and sends no wakes
-  for it.
+- A sender ID the gateway uses must be used by nothing else on the Harklight
+  account. Another gateway on the same account, a test one for example, needs
+  sender IDs of its own.
+- Start conversations under those sender IDs with `tightbeam harklight-send`,
+  never by running the Agent yourself. A session that runs
+  `tightbeam harklight-agent` itself with one of them gets its messages marked
+  delivered with nobody receiving them, and can lose rows that were waiting
+  for it to the stream's pending reads. The gateway does not follow such a
+  conversation and sends no wakes for it.
+- Nothing may read the gateway's connection without declaring its own sender
+  IDs (`harklight-agent read` or `listen` without `--owner`): such a reader
+  marks delivered what it reads, Tightbeam's conversations included, and what
+  it read can be missing when the stream next reads what is waiting.
 
-To give Tightbeam a connection of its own before turning the setting on:
-finish open conversations, stop the gateway, move
+Tightbeam can also have a connection of its own. To set one up before turning
+the setting on: finish open conversations, stop the gateway, move
 `<base directory>/harklight/identity` aside (setup refuses an invitation where
 an enrollment exists), run `tightbeam harklight-agent setup '<invitation
 link>'` with a new invitation as above, then start the gateway. Do the setup

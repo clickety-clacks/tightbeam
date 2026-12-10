@@ -387,6 +387,12 @@ defmodule Tightbeam.Gateway do
                do: [ip: {127, 0, 0, 1}],
                else: []
              )
+         ),
+         # After the listener: the relay reads through the gateway's own endpoint.
+         HarklightWakes.decision_relay(
+           db: db,
+           base_dir: config.base_dir,
+           cli: Path.join(cli_bin, "tightbeam")
          )
        ])
     |> Enum.reject(&is_nil/1)
@@ -748,14 +754,24 @@ defmodule Tightbeam.Gateway do
           value -> value
         end
 
-      _ ->
+      # ps exits 1 when no process matches: an ordinary absence.
+      {_out, 1} ->
+        nil
+
+      {_out, status} ->
+        Logger.warning("process inspection ps exited #{status}")
         nil
     end
   rescue
     # `ps` off PATH (System.cmd raises :enoent) must not crash the boot. A nil
     # field makes the `stop` verb refuse rather than mis-signal — the safe
     # degradation, never a fall-through to a node-based stop.
-    _ -> nil
+    exception ->
+      Logger.warning(
+        "process inspection could not run ps (#{ErrorDiagnostic.log_summary(:error, exception)})"
+      )
+
+      nil
   end
 
   defp provision_host_endpoints(db, config, cli_token) do
@@ -911,7 +927,14 @@ defmodule Tightbeam.Gateway do
         _pid -> Tightbeam.Credentials.status(provider, server)
       end
     catch
-      :exit, _reason -> {:unavailable, :credential_server_unavailable}
+      :exit, reason ->
+        unless match?({:noproc, _}, reason) do
+          Logger.warning(
+            "credential status read failed (#{ErrorDiagnostic.log_summary(:exit, reason)})"
+          )
+        end
+
+        {:unavailable, :credential_server_unavailable}
     end
   end
 
@@ -1218,12 +1241,13 @@ defmodule Tightbeam.Gateway do
 
         case p[:action] do
           "status" ->
-            rows = WorkspaceCleanup.statuses(db, if(admin?, do: nil, else: owner || ""), config)
-
             rows =
-              if is_binary(p[:session_key]),
-                do: Enum.filter(rows, &(&1.session_key == p.session_key)),
-                else: rows
+              WorkspaceCleanup.statuses(
+                db,
+                if(admin?, do: nil, else: owner || ""),
+                config,
+                if(is_binary(p[:session_key]), do: p.session_key)
+              )
 
             %{cleanups: rows}
 
@@ -1699,14 +1723,21 @@ defmodule Tightbeam.Gateway do
             |> Placement.hosts(db)
             |> Enum.flat_map(fn
               {name, %{ssh: ssh} = host} when not is_nil(ssh) ->
-                [%{name: name, ssh: ssh, cli_bin: host[:cli_bin]}]
+                [%{name: name, ssh: ssh, cli_bin: host[:cli_bin], base_dir: host[:base_dir]}]
 
               {_name, %{ssh: nil}} ->
                 []
             end)
             |> Enum.sort_by(& &1.name)
 
-          %{hosts: hosts}
+          # The ACP adapter pins this gateway launches with. The CLI brings every
+          # satellite's adapters to exactly these, whatever they hold now.
+          adapters =
+            for module <- Harness.all(), Harness.npm_adapter?(module) do
+              %{package: module.install_package(), version: module.adapter_version()}
+            end
+
+          %{hosts: hosts, adapters: adapters}
         end),
       {"identity-edit", ["identity.updated"]} =>
         identity_mutation_handler(config, db, fn call ->
@@ -4599,7 +4630,11 @@ defmodule Tightbeam.Gateway do
                     ErrorDiagnostic.put(%{stage: failed_stage, reason: raw_reason}, diagnostic)
                   )
                 rescue
-                  _ ->
+                  exception ->
+                    Logger.warning(
+                      "turn failure detail fell back to inspected terms (#{ErrorDiagnostic.log_summary(:error, exception)})"
+                    )
+
                     JSON.encode!(
                       ErrorDiagnostic.put(
                         %{stage: inspect(failed_stage), term: inspect(raw_reason)},
@@ -5205,7 +5240,11 @@ defmodule Tightbeam.Gateway do
                     {:error, refusal} -> refusal
                   end
 
-                {:error, _reason} ->
+                {:error, reason} ->
+                  Logger.warning(
+                    "stale turn settlement lane unavailable (#{ErrorDiagnostic.log_summary(:error, reason)})"
+                  )
+
                   %{code: "turn_status_ambiguous", message: "turn liveness is ambiguous"}
               end
           end
@@ -7317,7 +7356,11 @@ defmodule Tightbeam.Gateway do
         {:error, reason} when is_atom(reason) ->
           %{code: to_string(reason), message: Atom.to_string(reason) |> String.replace("_", " ")}
 
-        {:error, _reason} ->
+        {:error, reason} ->
+          Logger.warning(
+            "account operation #{action} failed (#{ErrorDiagnostic.log_summary(:error, reason)})"
+          )
+
           %{code: "account_operation_failed", message: "account operation failed"}
 
         {:ok, _} ->
@@ -7815,6 +7858,24 @@ defmodule Tightbeam.Gateway do
           credential_validity: "unverified"
         ] ++ facts
       )
+    )
+  end
+
+  defp onboard_failed(
+         _message,
+         {:native_claude_executable_unavailable, explanation},
+         provider,
+         machine,
+         phase,
+         facts
+       ) do
+    onboard_failed(
+      "native_claude_executable_unavailable: " <> explanation,
+      :native_claude_executable_unavailable,
+      provider,
+      machine,
+      phase,
+      facts
     )
   end
 
@@ -12634,7 +12695,15 @@ defmodule Tightbeam.Gateway do
         health
       catch
         # No catalog server is a boot shape, not evidence of anything.
-        :exit, _ -> :unavailable_server
+        :exit, {:noproc, _} ->
+          :unavailable_server
+
+        :exit, reason ->
+          Logger.warning(
+            "turn credential check could not read the model catalog (#{ErrorDiagnostic.log_summary(:exit, reason)})"
+          )
+
+          :unavailable_server
       end
 
     case health do
@@ -13203,7 +13272,12 @@ defmodule Tightbeam.Gateway do
       try do
         Tightbeam.Placement.workdir_path(config, session)
       rescue
-        _ -> nil
+        exception ->
+          Logger.warning(
+            "retired workspace lookup failed (#{ErrorDiagnostic.log_summary(:error, exception)})"
+          )
+
+          nil
       end
 
     status = WorkspaceCleanup.status(db, key) || %{cleanup: "queued", reasons: []}
@@ -14009,7 +14083,12 @@ defmodule Tightbeam.Gateway do
       _ -> error
     end
   rescue
-    _ -> error
+    exception ->
+      Logger.warning(
+        "recorded turn failure could not be rendered (#{ErrorDiagnostic.log_summary(:error, exception)})"
+      )
+
+      error
   end
 
   def recorded_turn_failure_sentence(nil), do: "reason unrecorded"
@@ -14387,7 +14466,11 @@ defmodule Tightbeam.Gateway do
       {:ok, []} ->
         {:error, "unknown_assignment", "unknown assignment: #{assignment_id}"}
 
-      {:error, _reason} ->
+      {:error, reason} ->
+        Logger.warning(
+          "assignment stop could not read assignment state (#{ErrorDiagnostic.log_summary(:error, reason)})"
+        )
+
         {:error, "server_error", "could not read assignment state"}
     end
   end
@@ -14482,11 +14565,20 @@ defmodule Tightbeam.Gateway do
            }) do
       :unconfirmed
     else
+      {:error, reason} -> harness_cancel_not_sent(:error, reason)
       _ -> :not_sent
     end
   rescue
-    _ -> :not_sent
+    exception -> harness_cancel_not_sent(:error, exception)
   catch
-    _, _ -> :not_sent
+    kind, reason -> harness_cancel_not_sent(kind, reason)
+  end
+
+  defp harness_cancel_not_sent(kind, reason) do
+    Logger.warning(
+      "assignment stop could not send the harness cancel (#{ErrorDiagnostic.log_summary(kind, reason)})"
+    )
+
+    :not_sent
   end
 end

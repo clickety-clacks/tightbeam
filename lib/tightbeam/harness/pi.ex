@@ -2,6 +2,9 @@ defmodule Tightbeam.Harness.Pi do
   @moduledoc false
   @behaviour Tightbeam.Harness
 
+  require Logger
+
+  alias Tightbeam.ErrorDiagnostic
   alias Tightbeam.Harness.Support
   alias Tightbeam.Model
   alias Tightbeam.LocalOpenAi.Providers
@@ -350,10 +353,19 @@ defmodule Tightbeam.Harness.Pi do
 
   defp named_route_configured?(target, name) do
     case target.() do
-      {:ok, target} -> Providers.configured?(target, name)
-      {:error, _reason} -> false
+      {:ok, target} ->
+        Providers.configured?(target, name)
+
+      {:error, reason} ->
+        Logger.warning("pi named route target lookup failed (#{target_failure(reason)})")
+
+        false
     end
   end
+
+  # Placement refuses with a bare atom such as :unknown_host.
+  defp target_failure(reason) when is_atom(reason), do: "error #{reason}"
+  defp target_failure(reason), do: ErrorDiagnostic.log_summary(:error, reason)
 
   @impl true
   def credential_env_vars, do: []

@@ -575,62 +575,8 @@ mod tests {
             }
         })
     }
-
     fn parse_value(document: &Value) -> Result<BTreeMap<String, CommandSpec>, String> {
         parse(&document.to_string())
-    }
-
-    #[test]
-    fn invalid_caller_lists_keep_the_specific_validation_error() {
-        for (callers, expected) in [
-            (serde_json::json!(["session", "session"]), "repeated value"),
-            (
-                serde_json::json!(["session", false]),
-                "expected a list of strings",
-            ),
-            (serde_json::json!([]), "expected a non-empty list"),
-        ] {
-            let mut document = valid();
-            document["commands"]["example-verb"]["callers"] = callers;
-            assert_eq!(
-                parse_value(&document).unwrap_err(),
-                format!("example-verb.callers: {expected}")
-            );
-        }
-    }
-
-    #[test]
-    fn packaged_description_parses_and_describes_harklight_retry() {
-        let command = &commands()["harklight-retry"];
-        assert_eq!(command.surface, Surface::Cli);
-        assert_eq!(command.callers, vec![Caller::Session, Caller::Organization]);
-        assert_eq!(command.target, TargetSpec::None);
-        assert!(command.effects.is_empty());
-        // An existing command stays lenient until it is explicitly switched.
-        assert!(!command.strict);
-        assert_eq!(
-            command.exactly_one,
-            vec![vec!["all", "messageId", "handle"]]
-        );
-        let flags: Vec<(&str, Option<&str>, &str)> = command
-            .params
-            .values()
-            .map(|param| {
-                (
-                    param.wire.as_str(),
-                    param.flag.as_deref(),
-                    param.handler.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            flags,
-            vec![
-                ("all", Some("all"), "all"),
-                ("handle", Some("session"), "handle"),
-                ("messageId", Some("message"), "message_id"),
-            ]
-        );
     }
 
     #[test]

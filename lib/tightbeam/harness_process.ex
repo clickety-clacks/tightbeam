@@ -539,17 +539,12 @@ defmodule Tightbeam.HarnessProcess do
     with false <- route_park_marker_in_txn?(txn, adapter_key),
          [[known_owner]] <- releasable_fence(txn, adapter_key, reason),
          {:ok, reset} <- admission_release(txn, adapter_key, reason, known_owner) do
-      delete_fence_in_txn(txn, adapter_key)
+      # The failed-park sweep owns its own post-commit resumes (LaneManager).
+      delete_fence_in_txn(txn, adapter_key, reason != :sweep)
 
       if reset do
         Tightbeam.RateLimitReset.released_in_txn(txn, reset)
-        sessions = queued_shared_lanes_in_txn(txn, adapter_key)
-
-        if reason != :sweep do
-          Enum.each(sessions, &DB.Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, &1}))
-        end
-
-        {:timed, sessions}
+        {:timed, queued_shared_lanes_in_txn(txn, adapter_key)}
       else
         :released
       end
@@ -604,18 +599,33 @@ defmodule Tightbeam.HarnessProcess do
     end
   end
 
+  # Migration and other ownerless transactions have no post-commit outbox; the
+  # lane manager's startup and sweep passes resume what they release. Without a
+  # running lane manager the cast goes nowhere and its reconcile resumes them.
+  defp resume_route_in_txn(%DB.Txn{outbox: token, outbox_owner: owner} = txn, adapter_key)
+       when is_reference(token) and owner == self() do
+    DB.Txn.handoff(
+      txn,
+      Tightbeam.LaneManager,
+      Tightbeam.LaneManager.resume_route_message(adapter_key)
+    )
+  end
+
+  defp resume_route_in_txn(%DB.Txn{}, _adapter_key), do: :ok
+
+  defp queued_route_sql do
+    """
+    SELECT s.sessionKey FROM sessions s
+    JOIN turns t ON t.sessionKey=s.sessionKey
+    WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued'
+    GROUP BY s.sessionKey ORDER BY MIN(t.seq)
+    """
+  end
+
   defp queued_shared_lanes_in_txn(txn, adapter_key) do
     [harness, host] = String.split(adapter_key, ":shared@", parts: 2)
 
-    DB.Txn.q(
-      txn,
-      """
-      SELECT DISTINCT s.sessionKey FROM sessions s
-      JOIN turns t ON t.sessionKey=s.sessionKey
-      WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued'
-      """,
-      [harness, host]
-    )
+    DB.Txn.q(txn, queued_route_sql(), [harness, host])
     |> Enum.map(&hd/1)
   end
 
@@ -754,11 +764,18 @@ defmodule Tightbeam.HarnessProcess do
     :ok
   end
 
-  defp delete_fence_in_txn(txn, adapter_key) do
+  defp delete_fence_in_txn(txn, adapter_key, resume? \\ true) do
     DB.Txn.q(txn, "DELETE FROM harness_park_fences WHERE adapterKey = ?1", [adapter_key])
 
     if DB.Txn.changes(txn) == 1 do
       Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+
+      # Every lift of a shared route's park, whatever released it, resumes the
+      # sessions it held at the paced rate; none waits for the lane manager's
+      # next consistency pass, which would start them all at once. The lane
+      # manager reads the route's queued sessions after commit.
+      if resume? and String.contains?(adapter_key, ":shared@"),
+        do: resume_route_in_txn(txn, adapter_key)
     end
 
     :ok
@@ -781,17 +798,17 @@ defmodule Tightbeam.HarnessProcess do
   end
 
   def resume_queued_in_txn(txn, harness, host) do
-    DB.Txn.q(
-      txn,
-      """
-      SELECT DISTINCT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey
-      WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued'
-      """,
-      [harness, host]
-    )
-    |> Enum.each(fn [key] -> DB.Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, key}) end)
-
+    resume_route_in_txn(txn, "#{harness}:shared@#{host}")
     :ok
+  end
+
+  @doc false
+  # Active sessions on a shared route with queued work, oldest waiting first.
+  def queued_route_sessions(db, adapter_key) do
+    [harness, host] = String.split(adapter_key, ":shared@", parts: 2)
+
+    with {:ok, rows} <- DB.query(db, queued_route_sql(), [harness, host]),
+         do: {:ok, Enum.map(rows, &hd/1)}
   end
 
   def refresh_after_route_settlement_in_txn(txn, row) do
@@ -1239,7 +1256,12 @@ defmodule Tightbeam.HarnessProcess do
           reason
         )
 
-      {:error, _identity_reason} ->
+      {:error, identity_reason} ->
+        # An identity file not yet written is the ordinary boot shape.
+        unless identity_not_yet_written?(identity_reason) do
+          log_cause("boot identity first read", :error, identity_reason)
+        end
+
         recover_boot_identity_until(db, row, reason)
 
       # A read that timed out is no more an identity than one that failed;
@@ -1255,6 +1277,19 @@ defmodule Tightbeam.HarnessProcess do
       {:error, reason} -> unidentified(db, row, reason)
     end
   end
+
+  # The same absence test HarnessProcess.Recovery uses: locally enoent, and
+  # over ssh a status-1 read whose message names the missing file.
+  defp identity_not_yet_written?({:identity_unavailable, :enoent}), do: true
+
+  defp identity_not_yet_written?({:identity_unavailable, 1, message}) when is_binary(message),
+    do: String.contains?(message, "No such file")
+
+  defp identity_not_yet_written?(_reason), do: false
+
+  defp termination_unproved?(:termination_unproved), do: true
+  defp termination_unproved?({:termination_unproved, _reason}), do: true
+  defp termination_unproved?(_reason), do: false
 
   defp boot_uncertain(db, row, reason) do
     :ok =
@@ -1368,9 +1403,15 @@ defmodule Tightbeam.HarnessProcess do
     else
       {:error, identity_failure} ->
         case settle_for_reconcile(db, row, reason) do
-          {:ok, settled} -> reconcile_settlement(settled)
-          :already_resolved -> :already_resolved
-          {:error, _} -> unidentified(db, row, identity_failure)
+          {:ok, settled} ->
+            reconcile_settlement(settled)
+
+          :already_resolved ->
+            :already_resolved
+
+          {:error, settle_reason} ->
+            log_cause("reconcile settlement after identity failure", :error, settle_reason)
+            unidentified(db, row, identity_failure)
         end
     end
   end
@@ -1383,7 +1424,13 @@ defmodule Tightbeam.HarnessProcess do
       :already_resolved ->
         :already_resolved
 
-      {:error, _} ->
+      {:error, settle_reason} ->
+        # An unproved termination is the expected refusal for a live process,
+        # which the kill below then handles.
+        unless termination_unproved?(settle_reason) do
+          log_cause("reconcile settlement", :error, settle_reason)
+        end
+
         with {:ok, recovered} <- recover_identity_until(db, row, deadline(identity_wait_ms())) do
           kill(db, recovered, terminal_state, cleanup_scope)
         else
@@ -2084,7 +2131,9 @@ defmodule Tightbeam.HarnessProcess do
     _ = Port.close(port)
     :ok
   rescue
-    _ -> :ok
+    error ->
+      log_cause("command port cleanup", :error, error)
+      :ok
   end
 
   # command descendants are reaped before a cancelled command port closes.
@@ -2111,7 +2160,9 @@ defmodule Tightbeam.HarnessProcess do
       _ -> []
     end
   rescue
-    _ -> []
+    error ->
+      log_cause("command descendant census", :error, error)
+      []
   end
 
   defp descendants_from(pid, children_by_parent, seen) do
@@ -2134,8 +2185,31 @@ defmodule Tightbeam.HarnessProcess do
         _ = System.cmd(kill, ["-KILL", Integer.to_string(pid)], stderr_to_stdout: true)
     end
   rescue
-    _ -> :ok
+    error ->
+      log_cause("command process kill", :error, error)
+      :ok
   end
+
+  # A class summary only: no process IDs, paths, identity records or output.
+  # Code-defined reason atoms are named directly.
+  defp log_cause(operation, kind, reason) do
+    Logger.warning("harness process #{operation} failed (#{cause_summary(kind, reason)})")
+  end
+
+  defp cause_summary(kind, reason) when is_atom(reason) and not is_nil(reason),
+    do: "#{kind} #{reason}"
+
+  # The posix code or remote exit status, never the remote output.
+  defp cause_summary(kind, {:identity_unavailable, posix}) when is_atom(posix),
+    do: "#{kind} identity_unavailable #{posix}"
+
+  defp cause_summary(kind, {:identity_unavailable, status, _output}) when is_integer(status),
+    do: "#{kind} identity_unavailable status #{status}"
+
+  defp cause_summary(kind, {tag, _detail}) when is_atom(tag) and not is_nil(tag),
+    do: "#{kind} #{tag}"
+
+  defp cause_summary(kind, reason), do: ErrorDiagnostic.log_summary(kind, reason)
 
   defp latest_unresolved(db, key) do
     {:ok, rows} =

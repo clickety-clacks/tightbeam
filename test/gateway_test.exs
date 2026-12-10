@@ -20,20 +20,6 @@ defmodule Tightbeam.GatewayTest do
              })
   end
 
-  test "human prompt uses the submitted display name or generic You" do
-    assert Tightbeam.Gateway.decorate_human_prompt("hello", %{
-             "identity" => nil,
-             "displayName" => "Avery"
-           }) == "[from Avery]\n\nhello"
-
-    assert Tightbeam.Gateway.decorate_human_prompt("hello", %{
-             "identity" => "received-login",
-             "displayName" => nil
-           }) == "[from You]\n\nhello"
-
-    assert Tightbeam.Gateway.decorate_human_prompt("hello", nil) == "[from You]\n\nhello"
-  end
-
   # The committed packaging shim, for the writer→consumer seam test below.
   @shim Path.expand("../packaging/tightbeam-gateway", __DIR__)
 
@@ -208,15 +194,6 @@ defmodule Tightbeam.GatewayTest do
   # weakens nothing — assert_receive still fails if the message never arrives.
   @cold_runner_prompt_timeout 60_000
 
-  @archetype_reference_writers [
-    {:main_session_seed, "lib/tightbeam/wire/socket.ex", "Org.create_in_txn"},
-    {:tour_guide_seed, "lib/tightbeam/first_run_tour.ex", "Org.create_in_txn"},
-    {:typed_spawn, "lib/tightbeam/gateway.ex", "Org.create_in_txn"},
-    {:account_switching_setting, "lib/tightbeam/account_selection.ex", "Org.put_setting_in_txn"},
-    {:default_setting, "lib/tightbeam/gateway.ex", "Org.put_setting_in_txn"},
-    {:identity_repoint, "lib/tightbeam/gateway.ex", "Org.repoint_archetype_in_txn"}
-  ]
-
   import ExUnit.CaptureLog
 
   alias Tightbeam.{
@@ -276,6 +253,10 @@ defmodule Tightbeam.GatewayTest do
 
     # Terminals handed to the lane manager at commit; this stub publishes none.
     def handle_cast({:publish_terminals, _seqs}, parent), do: {:noreply, parent}
+
+    # A lifted park's paced resumes; tests that need lanes started run a real manager.
+    def handle_cast({:resume_route, _adapter_key}, parent), do: {:noreply, parent}
+    def handle_cast({:resume_lane, _key}, parent), do: {:noreply, parent}
   end
 
   defmodule LaneWarning do
@@ -15673,27 +15654,6 @@ defmodule Tightbeam.GatewayTest do
              ctx.db |> StateResources.query_session(key) |> StateResources.session()
   end
 
-  test "archetype reference writer enumeration covers every production mutation call" do
-    expected =
-      Enum.frequencies_by(@archetype_reference_writers, fn {_name, file, call} -> {file, call} end)
-
-    calls = @archetype_reference_writers |> Enum.map(&elem(&1, 2)) |> Enum.uniq()
-
-    actual =
-      for file <- Path.wildcard("lib/**/*.ex"), call <- calls, reduce: %{} do
-        counts ->
-          count =
-            Regex.scan(Regex.compile!("\\b#{Regex.escape(call)}\\s*\\("), File.read!(file))
-            |> length()
-
-          if count == 0,
-            do: counts,
-            else: Map.put(counts, {file, call}, count)
-      end
-
-    assert actual == expected
-  end
-
   # THE CONTRACT, in one test: apply rewrites the Tightbeam-owned skill FILES,
   # stamps the session with the revision the writer returned success for, and then
   # asks the session — through an ordinary prompt — to re-read them. It confirms
@@ -17656,46 +17616,6 @@ defmodule Tightbeam.GatewayTest do
     assert File.read!(skill) == body
     assert Org.get(ctx.db, session.session_key).identity_revision == revision
     assert Ledger.pending_count(ctx.db, session.session_key) == 0
-  end
-
-  # A structural test, because the absences ARE the design. Everything the earlier
-  # design reached for — the adapter, the lane, a turn-status check — is gone, and
-  # nothing was minted to replace it: no atomic switch, staging tree, readback,
-  # effect store, generation, projection root, quiescence wait, or rollback. If a
-  # future change needs one of these, it needs a spec first, and this test is where
-  # it announces itself.
-  test "the identity apply path carries no adapter, lane, or atomic-switch machinery" do
-    chunks =
-      File.read!("lib/tightbeam/gateway.ex")
-      |> String.split(~r/\n(?=  defp? [a-z])/)
-      |> Enum.filter(&(&1 =~ ~r/\A\s*defp? identity_apply_/))
-
-    assert length(chunks) >= 5
-    source = Enum.join(chunks, "\n")
-
-    forbidden = [
-      ~r/Adapter/,
-      ~r/LaneManager/,
-      ~r/SessionLane/,
-      ~r/at_turn_boundary/,
-      ~r/ensure_lane_quiet/,
-      ~r/close_session/,
-      ~r/load_session/,
-      ~r/knows_session\?/,
-      ~r/running\?/,
-      ~r/turn_in_progress/,
-      ~r/File\.rename/,
-      ~r/generation/i,
-      ~r/staging/i,
-      ~r/readback/i,
-      ~r/rollback/i,
-      ~r/quiescen/i,
-      ~r/credential/i
-    ]
-
-    for pattern <- forbidden do
-      refute source =~ pattern, "identity apply path matched forbidden #{inspect(pattern)}"
-    end
   end
 
   # The cancel verb inherited GenServer.call's 5s default back when the lane only

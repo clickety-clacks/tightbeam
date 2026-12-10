@@ -14,6 +14,8 @@ defmodule Tightbeam.HarnessHealth do
   recycling remain outside this module.
   """
 
+  require Logger
+
   alias Tightbeam.{
     ConditionFacts,
     DB,
@@ -534,6 +536,10 @@ defmodule Tightbeam.HarnessHealth do
     end
   end
 
+  defp missing_table?(%DB.Error{message: "no such table" <> _}), do: true
+  defp missing_table?("no such table" <> _), do: true
+  defp missing_table?(_reason), do: false
+
   defp ensure_current_schema(db) do
     case DB.query(
            db,
@@ -549,7 +555,14 @@ defmodule Tightbeam.HarnessHealth do
       {:ok, []} ->
         migrate_predecessor!(db)
 
-      {:error, _missing_stamp_table} ->
+      {:error, stamp_error} ->
+        # A missing stamp table is the ordinary fresh or predecessor shape.
+        unless missing_table?(stamp_error) do
+          Logger.warning(
+            "harness health schema stamp read failed (#{ErrorDiagnostic.log_summary(:error, stamp_error)})"
+          )
+        end
+
         case DB.query(
                db,
                "SELECT name FROM sqlite_schema WHERE name GLOB 'harness_health_*' ORDER BY name"
@@ -3952,8 +3965,15 @@ defmodule Tightbeam.HarnessHealth do
     case DB.transaction(db, fn txn ->
            prod_shape_gate_in_txn(txn, harness, host, System.system_time(:millisecond))
          end) do
-      {:ok, result} -> result
-      {:error, _} -> {:unavailable, %{incidentIds: [], failureClasses: [], earliestExpiryAt: nil}}
+      {:ok, result} ->
+        result
+
+      {:error, reason} ->
+        Logger.warning(
+          "harness health prod-shape gate failed (#{ErrorDiagnostic.log_summary(:error, reason)})"
+        )
+
+        {:unavailable, %{incidentIds: [], failureClasses: [], earliestExpiryAt: nil}}
     end
   end
 

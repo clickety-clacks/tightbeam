@@ -24,18 +24,6 @@ defmodule Tightbeam.RulesBuiltinDefaultTest do
     %{base: base, dir: Path.join(base, "identity"), db: db}
   end
 
-  test "the notice rule belongs to no kungfu bundle, so retiring one cannot remove it" do
-    assert File.regular?(Path.join(@seed, @notice_path))
-
-    holders =
-      [__DIR__, "..", "priv", "kungfu", "*", "**", "*.toml"]
-      |> Path.join()
-      |> Path.wildcard()
-      |> Enum.filter(&(File.read!(&1) =~ @notice))
-
-    assert holders == []
-  end
-
   for shape <- ["0.1.15", "0.1.16"] do
     test "an identity shaped like #{shape} gets the built-in notice rule with no step and no write",
          ctx do

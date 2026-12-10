@@ -68,6 +68,7 @@ def fixtures():
          'steps': [{'name': 'Compile', 'conclusion': 'success'},
                    {'name': recovery.GATE, 'number': 17, 'conclusion': 'failure'}]},
         {'name': 'package ${{ matrix.platform }}', 'status': 'completed', 'conclusion': 'skipped'},
+        {'name': 'package ${{ matrix.platform }}', 'status': 'completed', 'conclusion': 'skipped'},
         {'name': 'proof', 'status': 'completed', 'conclusion': 'skipped'}]
     return run, jobs, {'darwin-aarch64': LOG}, {'darwin-aarch64': [TEST]}
 

@@ -16,6 +16,7 @@ mod command_execution;
 mod contain;
 mod cursor_execution_identity;
 mod cursor_rails;
+mod decision_relay;
 mod dispatch;
 mod first_run;
 mod github_auth;
@@ -73,6 +74,16 @@ fn main() {
             Ok(status) => std::process::exit(status),
             Err(error) => {
                 eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.first().is_some_and(|arg| arg == "decision-relay") {
+        match decision_relay::run_relay(&args[1..]) {
+            Ok(status) => std::process::exit(status),
+            Err(error) => {
+                eprintln!("decision-request relay stopped: {error}");
                 std::process::exit(1);
             }
         }

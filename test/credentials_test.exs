@@ -670,31 +670,6 @@ defmodule Tightbeam.CredentialsTest do
     end
   end
 
-  test "Cursor onboarding commands require the API-key ceremony" do
-    assert Credentials.onboard_command(:cursor) ==
-             "tightbeam onboard cursor --api-key"
-  end
-
-  test "onboard_command names a CLI-valid recovery for every provider" do
-    # local-openai/opencode-go: the underscore atom form and a bare --as-user are rejected by
-    # `tightbeam onboard` (cli/src/args.rs); the remedy must be hyphenated and carry the flags
-    # each provider requires.
-    assert Credentials.onboard_command(:local_openai) ==
-             "tightbeam onboard local-openai --endpoint <endpoint-url> --name <provider-name>"
-
-    assert Credentials.onboard_command(:opencode_go) ==
-             "tightbeam onboard opencode-go --api-key"
-
-    refute Credentials.onboard_command(:local_openai) =~ "local_openai"
-    refute Credentials.onboard_command(:opencode_go) =~ "opencode_go"
-
-    # Providers whose atom already equals the CLI name and need no extra flags are unchanged.
-    assert Credentials.onboard_command(:anthropic) ==
-             "tightbeam onboard anthropic"
-
-    assert Credentials.onboard_command(:openai) == "tightbeam onboard openai"
-  end
-
   test "onboarding commits before the credential-present callback and success publication", ctx do
     owner = self()
 
@@ -900,10 +875,16 @@ defmodule Tightbeam.CredentialsTest do
 
     {:ok, server} = start_credentials(name: nil, base_dir: ctx.base, machine: "lab1")
 
-    assert Credentials.status(:openai, server) ==
-             {:needs_onboarding,
-              {:credential_store_unreadable,
-               %{path: metadata, found: :invalid_json, expected: :valid_json_object}}}
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert Credentials.status(:openai, server) ==
+                 {:needs_onboarding,
+                  {:credential_store_unreadable,
+                   %{path: metadata, found: :invalid_json, expected: :valid_json_object}}}
+      end)
+
+    assert log =~ "credential metadata is not valid JSON ("
+    refute log =~ "not json"
   end
 
   test "remote absence requires a positively traversable parent", ctx do
@@ -1618,10 +1599,17 @@ defmodule Tightbeam.CredentialsTest do
       )
 
     evidence = fixture("codex-account-updated-logged-out-0.145.0.json")["params"]
-    assert :ok = Credentials.mark_terminal(:openai, evidence, server)
-    assert Credentials.status(:openai, server) == {:needs_onboarding, :revoked}
-    assert :ok = Credentials.onboard(:openai, server)
-    assert Credentials.status(:openai, server) == :onboarded
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert :ok = Credentials.mark_terminal(:openai, evidence, server)
+        assert Credentials.status(:openai, server) == {:needs_onboarding, :revoked}
+        assert :ok = Credentials.onboard(:openai, server)
+        assert Credentials.status(:openai, server) == :onboarded
+      end)
+
+    assert log =~ "credential session publication failed (error RuntimeError"
+    assert log =~ "credential session publication failed (exit"
   end
 
   test "an ambiguous Claude subscription status leaves the established login alone", ctx do

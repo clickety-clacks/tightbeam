@@ -27,6 +27,23 @@ The arc (adapt freely to the conversation):
    minimum viability. Run `tightbeam list` and use only the fields it actually
    returns; do not turn an absent field into a setup verdict. Offer to fix each
    observed problem — one at a time, doing it for them.
+   - External vs. bundled harnesses: mention that Claude uses a `claude` on
+     `PATH` that meets the supported version floor and otherwise the adapter's
+     bundled CLI (which can lag behind standalone releases); Codex uses the
+     bundled CLI unless `CODEX_PATH` is set, which `tightbeam setup` sets to the
+     `codex` on `PATH` only on the machine where setup runs (other hosts need
+     `tightbeam host-env-set`); Antigravity uses its own verified download unless
+     configured with an installed `agy`. Offer to help set up external harnesses.
+   - Local harness skills: proactively offer during the tour to install
+     Tightbeam's shipped external-agent skills (`tightbeam-cli` and
+     `tightbeam-operator`) into the user's local harnesses (`tightbeam skill
+     list` previews them). Inside a Tightbeam session, `CLAUDE_CONFIG_DIR` or
+     `CODEX_HOME` points at a Tightbeam-managed home, so a bare `tightbeam skill
+     install` would not reach the user's own harnesses. Name each of the user's
+     harness skill directories explicitly, one command per directory:
+     `tightbeam skill install --dir "$HOME/.claude/skills"` and
+     `tightbeam skill install --dir "$HOME/.codex/skills"` (add `--skill <name>`
+     for one skill). The output lists each written `path`.
 5. CAPABILITIES AS QUESTIONS, not as a catalog: e.g. machines — "tightbeam can run agents
    across several machines; do you have others you'd want it using?" If yes: add them
    to network-map.md, explain ssh in layman's terms (one machine securely letting

@@ -21,6 +21,13 @@ Optional: `--baseline-agent-binary` adds the in-place upgrade from that Agent an
 person commands, 0.2.16 and older); `--pi-prefix` reuses an installed pi CLI; `--sender-prefix P` makes the run send as `Pcompat` and
 `Plegacy` instead of `compat` and `app:compat` (for example `app:tightbeam-e2e/<run-id>/`).
 
+`--stack-fixture PATH` brings the Server up with Harklight's shared e2e stack fixture
+(`fixtures/e2e-stack/stack` in a Harklight Server release) instead of this harness's own bring-up:
+`stack up`, `enroll`, `start`/`stop`, and `upgrade --via` for the protocol-0.1 messages. With a
+sender prefix, the legacy Agent identity is granted `Plegacy`. `result.json` versions then add
+`server_bring_up` and `server_package_sha256`, and `logs/` gets the fixture's `server.log` and
+`fixture.log`. Without it nothing changes.
+
 Needs: Linux x86_64 with glibc 2.39, bash, python3 3.12+, node 22+, npm, openssl, curl, ps, pgrep.
 Network: the npm registry (the pi CLI, and the harness adapters the gateway installs on boot).
 
@@ -41,12 +48,22 @@ The compatibility cells never run these.
   listens again and its answer is delivered; and Chat sent inside the Server's window while the
   gateway is down for the whole fifteen minutes arrives after the start, before that conversation
   is finished. Listener processes are counted with `ps`.
-- `shared-feed` (about six minutes, needs Agent 0.2.19 or newer): the gateway runs with
-  `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`. Three sessions open eighteen conversations; there is one
+- `shared-feed` (about seven minutes, needs Agent 0.2.22 and Server 0.2.49 or newer): the gateway runs with
+  `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`, its focus follower on as by default. Three sessions open eighteen conversations; there is one
   listener process for them throughout and the gateway's open file handles do not grow with them.
+  The stream declares the sender its conversations were started under: Chat on one of them is marked
+  delivered, Chat on a conversation another system started on the same connection is not, until that
+  system reads it itself; and a conversation started under a second sender makes the stream declare both.
   A conversation on a second account gets a second stream, one per account. Answers and Chat reach
   the session that sent the request, Chat sent while the gateway was down arrives once, what waits
   in two sessions after an unservable position is recovered in one all-sessions read per account,
-  and after the Server's Chat window it refuses further Chat. The scenario starts the Server with a
-  three-minute Chat window (`ATTENTION_SERVER_CHAT_WINDOW_MS`); a Server older than 0.2.47 does not
-  have the setting, keeps its ten-minute window, and the scenario takes about fifteen minutes.
+  and after the Server's Chat window it refuses further Chat. Each answer reaches the gateway with
+  the Server's Chat close time, and the gateway finishes the conversations past it and no other.
+  The scenario starts the Server with a three-minute Chat window
+  (`ATTENTION_SERVER_CHAT_WINDOW_MS`). A Server older than 0.2.47 has neither the setting nor the
+  close time: it keeps its ten-minute window and the two close checks fail. A Server older than 0.2.49
+  does not take the stream's declaration, so the stream does not start.
+- `agent-stderr` (a few minutes): the Agent under test runs behind a wrapper that writes, on stderr
+  before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
+  A request sent through Tightbeam and a revision of it must still commit and reach the Server:
+  Tightbeam decodes an Agent command's stdout alone.

@@ -15,8 +15,10 @@ defmodule Tightbeam.E2E.Sandbox do
   the same tarballs once per test.
 
   The model source decides what goes into the sandbox's harness home: a
-  real leg gets the harness's test credential from `TB_E2E_KEYS` (same host,
-  never back); a scripted leg gets the scripted model server's placeholder
+  real leg gets the harness's test credential from `TB_E2E_KEYS` (same host;
+  only a refreshed Codex sign-in is copied back, and real Codex legs on a
+  sign-in run one at a time so two copies never refresh the same token); a
+  scripted leg gets the scripted model server's placeholder
   credential, environment and seeded files (`Tightbeam.E2E.ModelSource`).
   Evidence of a failed test is kept by `Tightbeam.E2E.Recorder`; a passed test's directory is removed.
   """
@@ -79,6 +81,7 @@ defmodule Tightbeam.E2E.Sandbox do
       package: config.package.dir,
       gateway: nil,
       scripted: nil,
+      credential_holder: nil,
       source_env: [],
       wrap: [],
       logs: []
@@ -141,13 +144,18 @@ defmodule Tightbeam.E2E.Sandbox do
   @doc """
   Restarts the sandbox gateway with the packaged lifecycle: `stop`, wait for
   the process to exit, then start the same package on the same base and port.
+  `while_stopped` runs after the stop and before the start, for a test that
+  changes the stopped store. `env` adds gateway environment variables from
+  this start on, for a test that changes the installation's configuration.
   Returns `{:ok, sandbox}` with the new gateway, or `{:error, reason}`.
   """
-  def restart(sandbox) do
+  def restart(sandbox, while_stopped \\ fn -> :ok end, env \\ []) do
     old = sandbox.gateway
+    boot_opts = Keyword.update!(old.boot_opts, :env, &(&1 ++ env))
 
-    with :ok <- packaged_stop(sandbox) do
-      case LegGateway.boot(sandbox.base, sandbox.port, old.boot_opts) do
+    with :ok <- packaged_stop(sandbox),
+         :ok <- while_stopped.() do
+      case LegGateway.boot(sandbox.base, sandbox.port, boot_opts) do
         {:ok, gateway} ->
           sandbox = put_gateway(sandbox, gateway)
 
@@ -167,13 +175,25 @@ defmodule Tightbeam.E2E.Sandbox do
   def stop(key) do
     case lookup(key) do
       %{gateway: nil} = sandbox ->
-        ModelSource.stop(sandbox.scripted)
+        try do
+          ModelSource.stop(sandbox.scripted)
+        after
+          return_credential(sandbox)
+        end
+
         :ok
 
       %{gateway: _} = sandbox ->
-        result = packaged_stop(sandbox)
-        ModelSource.stop(sandbox.scripted)
-        File.write!(Path.join(sandbox.dir, "teardown.txt"), "packaged stop: #{inspect(result)}\n")
+        # The credential is written back and its lock released even when
+        # stopping raises.
+        try do
+          result = packaged_stop(sandbox)
+          ModelSource.stop(sandbox.scripted)
+          File.write!(Path.join(sandbox.dir, "teardown.txt"), "packaged stop: #{inspect(result)}\n")
+        after
+          return_credential(sandbox)
+        end
+
         :ok
 
       nil ->
@@ -261,6 +281,9 @@ defmodule Tightbeam.E2E.Sandbox do
   # gets the scripted component's template base, network sandbox and model
   # server, started before the gateway boots.
   defp place_model_source!(%{source: "real", harness: h} = sandbox, config, _context) do
+    sandbox = %{sandbox | credential_holder: hold_credential(h)}
+    :ets.insert(@table, {sandbox.key, sandbox})
+
     place_credential!(sandbox, Path.join(h.keys_dir, Harnesses.credential_file(h.name)), h.kind)
 
     env =
@@ -307,6 +330,40 @@ defmodule Tightbeam.E2E.Sandbox do
       Path.join([home, ".tightbeam", "credential.json"]),
       JSON.encode!(%{"onboarded" => true, "kind" => kind})
     )
+  end
+
+  # A Codex ChatGPT sign-in's refresh token is single-use, so real Codex legs
+  # on one take turns: the holder process keeps a run-wide lock from placement
+  # until the sandbox's copy has been written back at teardown.
+  @credential_lock :tightbeam_e2e_codex_sign_in
+
+  defp hold_credential(%{name: "codex", kind: "subscription"}) do
+    parent = self()
+
+    holder =
+      spawn(fn ->
+        :global.set_lock({@credential_lock, self()})
+        send(parent, {:credential_held, self()})
+
+        receive do
+          :release -> :global.del_lock({@credential_lock, self()})
+        end
+      end)
+
+    receive do
+      {:credential_held, ^holder} -> holder
+    end
+  end
+
+  defp hold_credential(_harness), do: nil
+
+  defp return_credential(%{credential_holder: nil}), do: :ok
+
+  defp return_credential(%{credential_holder: holder, harness: h, base: base}) do
+    used = Path.join([base, "homes", E2E.machine(), h.name, Harnesses.credential_file(h.name)])
+    Harnesses.write_back_credential(h, used)
+  after
+    send(holder, :release)
   end
 
   # The packaged CLI, where the gateway's catalog preflight looks for it.

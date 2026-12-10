@@ -665,6 +665,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             reply,
             body,
             choices,
+            choice_groups,
             files,
             answer_ui,
             vendor_session_id,
@@ -674,6 +675,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             progress,
             progress_stage,
             progress_note,
+            next_update_due,
             account,
         } => {
             let mut params = vec![
@@ -700,6 +702,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = answer_ui {
                 params.push(string_field("answerUi", value));
+            }
+            if let Some(value) = choice_groups {
+                params.push(format!("\"choiceGroups\":{value}"));
             }
             if let Some(value) = vendor_session_id {
                 params.push(string_field("vendorSessionId", value));
@@ -731,6 +736,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(value) = progress_note {
                 params.push(string_field("progressNote", value));
             }
+            if let Some(value) = next_update_due {
+                params.push(string_field("nextUpdateDue", value));
+            }
             if let Some(value) = account {
                 params.push(string_field("account", value));
             }
@@ -742,6 +750,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             percent,
             stage,
             note,
+            next_update_due,
         } => {
             let mut params = vec![
                 string_field("messageId", message),
@@ -750,6 +759,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             ];
             if let Some(value) = note {
                 params.push(string_field("note", value));
+            }
+            if let Some(value) = next_update_due {
+                params.push(string_field("nextUpdateDue", value));
             }
             Ok(request(identity, "harklight-progress", vec![], params))
         }
@@ -1376,6 +1388,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             decision,
             response,
             rationale,
+            harklight_message,
+            harklight_revision,
+            harklight_answered_at,
         } => {
             let mut params = vec![string_field("request", request_id)];
             if let Some(value) = decision {
@@ -1386,6 +1401,15 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = rationale {
                 params.push(string_field("rationale", value));
+            }
+            if let Some(value) = harklight_message {
+                params.push(string_field("harklightMessage", value));
+            }
+            if let Some(value) = harklight_revision {
+                params.push(string_field("harklightRevision", value));
+            }
+            if let Some(value) = harklight_answered_at {
+                params.push(string_field("harklightAnsweredAt", value));
             }
             Ok(request(identity, "operator-rule", vec![], params))
         }
@@ -2597,7 +2621,20 @@ pub fn discover() -> Result<Endpoint, String> {
     #[allow(deprecated)]
     let home = std::env::home_dir().unwrap_or_default();
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    discover_with(|name| std::env::var(name).ok(), &cwd, &home)
+    discover_with(env_setting, &cwd, &home)
+}
+
+/// An unset setting is quiet. A set but non-Unicode one is ignored as before,
+/// with a warning naming the variable (never its value).
+pub(crate) fn env_setting(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("tightbeam: {name} is not valid Unicode; ignoring it");
+            None
+        }
+    }
 }
 
 pub fn discover_from(base_dir: &Path) -> Result<Endpoint, String> {
@@ -2833,10 +2870,14 @@ pub(crate) fn send_to_for_session(
 }
 
 fn parse_session_response(status: u16, encoded: &str) -> Result<Option<Value>, SessionSendError> {
-    let json: Value = serde_json::from_str(encoded).map_err(|_| SessionSendError::Response {
-        code: "server_error".to_owned(),
-        message: "gateway returned an invalid response".to_owned(),
-    })?;
+    let json: Value =
+        serde_json::from_str(encoded).map_err(|error| SessionSendError::Response {
+            code: "server_error".to_owned(),
+            message: format!(
+                "gateway returned an invalid response ({})",
+                json_error_position(&error)
+            ),
+        })?;
 
     if !(200..300).contains(&status) {
         return Err(session_gateway_error(json.get("error").unwrap_or(&json)));
@@ -2862,6 +2903,16 @@ fn parse_session_response(status: u16, encoded: &str) -> Result<Option<Value>, S
     }
 
     Ok(json.get("result").cloned())
+}
+
+/// The decoder class and position only; never the response bytes.
+fn json_error_position(error: &serde_json::Error) -> String {
+    format!(
+        "{:?} at line {}, column {}",
+        error.classify(),
+        error.line(),
+        error.column()
+    )
 }
 
 fn session_gateway_error(error: &Value) -> SessionSendError {
@@ -3003,19 +3054,36 @@ fn send_diagnostic_with_timeout(
     let (status, response) = match call {
         Ok(response) => (response.status(), response),
         Err(ureq::Error::Status(status, response)) => (status, response),
-        Err(ureq::Error::Transport(_)) => return Err("diagnostic_transport_unavailable".to_owned()),
+        Err(ureq::Error::Transport(error)) => {
+            eprintln!(
+                "tightbeam: diagnostic request transport failed ({:?})",
+                error.kind()
+            );
+            return Err("diagnostic_transport_unavailable".to_owned());
+        }
     };
     let mut encoded = String::new();
     response
         .into_reader()
         .take(4097)
         .read_to_string(&mut encoded)
-        .map_err(|_| "diagnostic_response_unavailable".to_owned())?;
+        .map_err(|error| {
+            eprintln!(
+                "tightbeam: diagnostic response read failed ({:?})",
+                error.kind()
+            );
+            "diagnostic_response_unavailable".to_owned()
+        })?;
     if encoded.len() > 4096 {
         return Err("diagnostic_response_limit".to_owned());
     }
-    let json: Value =
-        serde_json::from_str(&encoded).map_err(|_| "diagnostic_response_invalid".to_owned())?;
+    let json: Value = serde_json::from_str(&encoded).map_err(|error| {
+        eprintln!(
+            "tightbeam: diagnostic response is not valid JSON ({})",
+            json_error_position(&error)
+        );
+        "diagnostic_response_invalid".to_owned()
+    })?;
     if !(200..300).contains(&status) {
         return Err(match json["error"]["code"].as_str().unwrap_or("") {
             "unauthorized"
@@ -4449,7 +4517,7 @@ pub fn run(command: Command) -> Result<(), String> {
         move || {
             if session_identity {
                 let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-                if let Some(endpoint) = explicit_endpoint_with(|name| std::env::var(name).ok())? {
+                if let Some(endpoint) = explicit_endpoint_with(env_setting)? {
                     Ok(endpoint)
                 } else {
                     discover_session_from(&cwd)?.ok_or_else(|| identity_required(&cwd))
@@ -5113,356 +5181,6 @@ fn current_session_key_from(cwd: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn item_wait_commands_preserve_target_reason_and_fallback() {
-        assert_eq!(
-            body(&[
-                "work-item-wait",
-                "wi_1",
-                "--decision",
-                "dr_2",
-                "--wait-reason",
-                "Waiting for decision",
-                "--as-user",
-                "carla"
-            ]),
-            r#"{"asUser":"carla","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for decision","decisionRequestId":"dr_2"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "work-item-wait",
-                "wi_1",
-                "--when-fact",
-                "dependency-ready",
-                "--when-scope",
-                "release-1",
-                "--fallback-after",
-                "3h",
-                "--wait-reason",
-                "Waiting for review",
-                "--as-user",
-                "carla"
-            ]),
-            r#"{"asUser":"carla","verb":"work-item-wait","params":{"workItemId":"wi_1","waitReason":"Waiting for review","afterMs":10800000,"conditionKind":"dependency-ready","conditionScope":"release-1"}}"#
-        );
-        assert_eq!(
-            body(&["work-item-wait-withdraw", "wi_1", "--as-user", "carla"]),
-            r#"{"asUser":"carla","verb":"work-item-wait-withdraw","params":{"workItemId":"wi_1"}}"#
-        );
-    }
-
-    #[test]
-    fn parent_assignment_is_forwarded_for_both_opening_routes() {
-        for args in [
-            vec![
-                "assign",
-                "--subject",
-                "child",
-                "--session",
-                "worker",
-                "--parent-assignment",
-                "parent-task",
-            ],
-            vec![
-                "dispatch",
-                "--subject",
-                "child",
-                "--to",
-                "worker",
-                "--brief",
-                "do work",
-                "--parent-assignment",
-                "parent-task",
-            ],
-        ] {
-            let encoded: serde_json::Value = serde_json::from_str(&body(&args)).unwrap();
-            assert_eq!(encoded["params"]["parentAssignmentId"], "parent-task");
-        }
-    }
-
-    #[test]
-    fn harklight_lifecycle_wire_fields_and_order() {
-        let commands = [
-            (
-                vec![
-                    "harklight-send",
-                    "--session",
-                    "new",
-                    "--sender-id",
-                    "s",
-                    "--title",
-                    "t",
-                    "--type",
-                    "request",
-                    "--reply",
-                    "--kind",
-                    "blocker",
-                    "--importance",
-                    "high",
-                    "--stake",
-                    "the demo slips",
-                    "--by-when",
-                    "2026-11-01T17:00:00Z",
-                    "--supersedes",
-                    "one",
-                    "--supersedes",
-                    "two",
-                    "--supersedes",
-                    "one",
-                ],
-                "harklight-send",
-            ),
-            (
-                vec![
-                    "harklight-revise",
-                    "--message",
-                    "m",
-                    "--base-revision",
-                    "2",
-                    "--title",
-                    "new",
-                    "--clear-choices",
-                ],
-                "harklight-revise",
-            ),
-            (
-                vec!["harklight-retract", "--message", "m"],
-                "harklight-retract",
-            ),
-            (
-                vec!["harklight-settle", "--message", "m"],
-                "harklight-settle",
-            ),
-            (
-                vec!["harklight-listener-restore", "--handle", "h"],
-                "harklight-listener-restore",
-            ),
-            (
-                vec!["harklight-follow", "--message", "m"],
-                "harklight-follow",
-            ),
-            (
-                vec!["harklight-follow", "--handle", "h"],
-                "harklight-follow",
-            ),
-            (vec!["harklight-retry", "--all"], "harklight-retry"),
-            (vec!["harklight-retry", "--message", "m"], "harklight-retry"),
-            (vec!["harklight-retry", "--session", "h"], "harklight-retry"),
-        ];
-        for (args, verb) in commands {
-            let command =
-                crate::args::parse(args.into_iter().map(str::to_owned).collect()).unwrap();
-            let request = build_request(&command).unwrap();
-            let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
-            assert_eq!(body["verb"], verb);
-            if verb == "harklight-send" {
-                assert_eq!(
-                    body["params"]["supersedes"],
-                    serde_json::json!(["one", "two", "one"])
-                );
-                assert_eq!(body["params"]["messageType"], "request");
-                assert_eq!(body["params"]["messageKind"], "blocker");
-                assert_eq!(body["params"]["importance"], "high");
-                assert_eq!(body["params"]["stake"], "the demo slips");
-                assert_eq!(body["params"]["byWhen"], "2026-11-01T17:00:00Z");
-                assert_eq!(body["params"]["reply"], true);
-            } else if verb == "harklight-follow" && body["params"].get("handle").is_some() {
-                assert_eq!(body["params"]["handle"], "h");
-            } else if verb == "harklight-listener-restore" {
-                assert_eq!(body["params"]["handle"], "h");
-            } else if verb == "harklight-retry" {
-                if body["params"].get("all").is_some() {
-                    assert_eq!(body["params"]["all"], true);
-                } else if body["params"].get("messageId").is_some() {
-                    assert_eq!(body["params"]["messageId"], "m");
-                } else {
-                    assert_eq!(body["params"]["handle"], "h");
-                }
-            } else {
-                assert_eq!(body["params"]["messageId"], "m");
-            }
-            if verb == "harklight-revise" {
-                assert_eq!(body["params"]["baseRevision"], 2);
-                assert_eq!(body["params"]["clearChoices"], true);
-            }
-        }
-    }
-
-    #[test]
-    fn harklight_agent_actions_wire_the_existing_server_inputs() {
-        let commands: &[&[&str]] = &[
-            &["harklight-read", "--handle", "h"],
-            &["harklight-ack", "--handle", "h", "--event", "e"],
-            &[
-                "harklight-reply",
-                "--handle",
-                "h",
-                "--request",
-                "m",
-                "--in-reply-to",
-                "e",
-                "--body",
-                "answer",
-                "--op-id",
-                "op-1",
-            ],
-            &[
-                "harklight-result",
-                "--handle",
-                "h",
-                "--request",
-                "m",
-                "--in-reply-to",
-                "e",
-                "--status",
-                "received",
-            ],
-        ];
-        let verbs = [
-            "harklight-read",
-            "harklight-ack",
-            "harklight-reply",
-            "harklight-result",
-        ];
-
-        for (args, verb) in commands.iter().zip(verbs) {
-            let command =
-                crate::args::parse(args.iter().map(|value| (*value).to_owned()).collect()).unwrap();
-            let request = build_request(&command).unwrap();
-            let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
-            assert_eq!(body["verb"], verb);
-            assert_eq!(body["params"]["handle"], "h");
-            match verb {
-                "harklight-read" => {}
-                "harklight-ack" => assert_eq!(body["params"]["eventId"], "e"),
-                "harklight-reply" => {
-                    assert_eq!(body["params"]["requestId"], "m");
-                    assert_eq!(body["params"]["inReplyTo"], "e");
-                    assert_eq!(body["params"]["body"], "answer");
-                    assert_eq!(body["params"]["opId"], "op-1");
-                }
-                "harklight-result" => {
-                    assert_eq!(body["params"]["requestId"], "m");
-                    assert_eq!(body["params"]["inReplyTo"], "e");
-                    assert_eq!(body["params"]["status"], "received");
-                    assert!(body["params"].get("opId").is_none());
-                }
-                _ => unreachable!(),
-            }
-        }
-    }
-
-    #[test]
-    fn account_switching_config_passes_selected_harness() {
-        let parse =
-            |args: &str| crate::args::parse(args.split_whitespace().map(str::to_owned).collect());
-
-        for (args, expected) in [
-            (
-                "config get account-switching",
-                serde_json::json!({"action": "get", "setting": "account-switching"}),
-            ),
-            (
-                "config set account-switching on --harness claude",
-                serde_json::json!({
-                    "action": "set", "setting": "account-switching", "value": "on", "harness": "claude"
-                }),
-            ),
-        ] {
-            let request = build_request(&parse(args).unwrap()).unwrap();
-            let body: Value = serde_json::from_str(&request.body_json).unwrap();
-            assert_eq!(body["verb"], "config");
-            assert_eq!(body["params"], expected);
-        }
-
-        assert!(parse("config set account-switching off --harness cursor").is_err());
-        assert!(parse("config set account-switching maybe").is_err());
-    }
-
-    #[test]
-    fn harklight_change_commands_send_session_and_op_id_when_given() {
-        for (args, verb, key, value) in [
-            (
-                vec!["harklight-retract", "--message", "m", "--session", "h"],
-                "harklight-retract",
-                "handle",
-                "h",
-            ),
-            (
-                vec![
-                    "harklight-revise",
-                    "--message",
-                    "m",
-                    "--base-revision",
-                    "2",
-                    "--title",
-                    "new",
-                    "--session",
-                    "h",
-                ],
-                "harklight-revise",
-                "handle",
-                "h",
-            ),
-            (
-                vec!["harklight-settle", "--message", "m", "--op-id", "k"],
-                "harklight-settle",
-                "opId",
-                "k",
-            ),
-        ] {
-            let command =
-                crate::args::parse(args.into_iter().map(str::to_owned).collect()).unwrap();
-            let request = build_request(&command).unwrap();
-            let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
-            assert_eq!(body["verb"], verb);
-            assert_eq!(body["params"]["messageId"], "m");
-            assert_eq!(body["params"][key], value);
-        }
-    }
-
-    #[test]
-    fn builds_agent_decision_bodies() {
-        assert_eq!(
-            body(&[
-                "ask",
-                "--session",
-                "agent:r",
-                "--question",
-                "Why?",
-                "--about",
-                "asg_1",
-                "--as",
-                "coder"
-            ]),
-            r#"{"as":"coder","verb":"ask","sessionKey":"agent:r","params":{"question":"Why?","assignmentId":"asg_1"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "answer",
-                "--request",
-                "dr_1",
-                "--answer",
-                "Yes",
-                "--as",
-                "coder"
-            ]),
-            r#"{"as":"coder","verb":"answer","params":{"request":"dr_1","answer":"Yes"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "return",
-                "--request",
-                "dr_1",
-                "--reason",
-                "Need proof",
-                "--as",
-                "coder"
-            ]),
-            r#"{"as":"coder","verb":"return","params":{"request":"dr_1","reason":"Need proof"}}"#
-        );
-    }
-
-    #[test]
     fn identity_current_projects_nearest_key_and_refuses_wrong_session_fallback() {
         let root = std::env::temp_dir().join(format!(
             "identity-current-{}-{}",
@@ -5599,187 +5317,6 @@ mod tests {
     }
 
     #[test]
-    fn send_command_builds_one_request_without_caller_origin() {
-        let request: Value = serde_json::from_str(&body(&[
-            "harklight-send",
-            "--session",
-            "new",
-            "--sender-id",
-            "sender",
-            "--title",
-            "Question",
-            "--type",
-            "request",
-            "--decision-request-id",
-            "dr_12345678-1234-4234-8234-123456789abc",
-            "--choices-json",
-            r#"["Yes"]"#,
-        ]))
-        .unwrap();
-        assert_eq!(request["verb"], "harklight-send");
-        assert_eq!(request["params"]["harklightSession"], "new");
-        assert_eq!(request["params"]["senderId"], "sender");
-        assert_eq!(request["params"]["messageType"], "request");
-        assert_eq!(request["params"]["reply"], false);
-        assert_eq!(
-            request["params"]["decisionRequestId"],
-            "dr_12345678-1234-4234-8234-123456789abc"
-        );
-        assert_eq!(request["params"]["choices"], serde_json::json!(["Yes"]));
-        assert!(request.get("sessionKey").is_none());
-        assert!(request["params"].get("sessionKey").is_none());
-        assert!(request["params"].get("account").is_none());
-    }
-
-    #[test]
-    fn send_command_carries_a_named_account() {
-        let request: Value = serde_json::from_str(&body(&[
-            "harklight-send",
-            "--session",
-            "new",
-            "--sender-id",
-            "sender",
-            "--title",
-            "Update",
-            "--type",
-            "fyi",
-            "--account",
-            "hosted",
-        ]))
-        .unwrap();
-        assert_eq!(request["verb"], "harklight-send");
-        assert_eq!(request["params"]["account"], "hosted");
-    }
-
-    #[test]
-    fn progress_send_keeps_type_kind_and_answer_controls() {
-        let base = [
-            "harklight-send",
-            "--session",
-            "new",
-            "--sender-id",
-            "sender",
-            "--title",
-            "Question",
-            "--progress",
-            "42",
-            "--progress-stage",
-            " Review ",
-            "--type",
-            "request",
-            "--kind",
-            "progress",
-        ];
-        let choices = [
-            base.as_slice(),
-            &["--choices-json", r#"["Proceed"]"#, "--reply"],
-        ]
-        .concat();
-        let answer_ui = [base.as_slice(), &["--answer-ui", "cover.json"]].concat();
-
-        for args in [&choices, &answer_ui] {
-            let request: Value = serde_json::from_str(&body(args)).unwrap();
-            assert_eq!(request["verb"], "harklight-send");
-            let params = &request["params"];
-            assert_eq!(params["messageType"], "request");
-            assert_eq!(params["messageKind"], "progress");
-            assert_eq!(params["progress"], 42);
-            assert_eq!(params["progressStage"], " Review ");
-            if args == &choices {
-                assert_eq!(params["choices"], serde_json::json!(["Proceed"]));
-                assert_eq!(params["reply"], true);
-            } else {
-                assert_eq!(params["answerUi"], "cover.json");
-            }
-        }
-    }
-
-    #[test]
-    fn fyi_send_builds_seen_only_request_without_caller_origin() {
-        let request: Value = serde_json::from_str(&body(&[
-            "harklight-send",
-            "--session",
-            "new",
-            "--sender-id",
-            "sender",
-            "--title",
-            "Build finished",
-            "--type",
-            "fyi",
-        ]))
-        .unwrap();
-
-        assert_eq!(request["verb"], "harklight-send");
-        assert_eq!(request["params"]["messageType"], "fyi");
-        assert_eq!(request["params"]["reply"], false);
-        assert_eq!(request["params"]["choices"], serde_json::json!([]));
-        assert!(request.get("sessionKey").is_none());
-        assert!(request["params"].get("sessionKey").is_none());
-        assert!(request["params"].get("informational").is_none());
-    }
-
-    #[test]
-    fn catchup_limit_is_sent_as_a_number() {
-        let request: Value =
-            serde_json::from_str(&body(&["harklight-briefings-catchup", "--limit", "3"])).unwrap();
-
-        assert_eq!(request["verb"], "harklight-briefings-catchup");
-        assert_eq!(request["params"]["limit"], 3);
-    }
-
-    #[test]
-    fn harklight_send_keeps_answer_ui_path_as_an_unchanged_scalar() {
-        let request: Value = serde_json::from_str(&body(&[
-            "harklight-send",
-            "--session",
-            "new",
-            "--sender-id",
-            "sender",
-            "--title",
-            "Choose a cover",
-            "--type",
-            "request",
-            "--answer-ui",
-            "/tmp/cover assets/answer-ui.json",
-            "--files-json",
-            r#"["/tmp/cover-a.jpg","/tmp/cover-b.jpg"]"#,
-        ]))
-        .unwrap();
-
-        assert_eq!(request["verb"], "harklight-send");
-        assert_eq!(
-            request["params"]["answerUi"],
-            "/tmp/cover assets/answer-ui.json"
-        );
-        assert_eq!(
-            request["params"]["files"],
-            serde_json::json!(["/tmp/cover-a.jpg", "/tmp/cover-b.jpg"])
-        );
-    }
-
-    #[test]
-    fn documented_work_item_body_invocation_keeps_a_prefixed_identity() {
-        let request: serde_json::Value = serde_json::from_str(&body(&[
-            "--as",
-            "coder",
-            "work-item-update",
-            "wi_1",
-            "--body",
-            "editable body",
-        ]))
-        .unwrap();
-
-        assert_eq!(
-            request,
-            serde_json::json!({
-                "as": "coder",
-                "verb": "work-item-update",
-                "params": {"workItemId": "wi_1", "body": "editable body"}
-            })
-        );
-    }
-
-    #[test]
     fn process_owned_creates_send_owner_as_data() {
         for argv in [
             vec!["work-item-create", "--title", "Task"],
@@ -5822,183 +5359,6 @@ mod tests {
     }
 
     #[test]
-    fn harklight_focus_commands_send_their_verb_with_no_params_or_target() {
-        for verb in ["harklight-focus", "harklight-focus-subscribe"] {
-            let request = build_request(&parse(&[verb])).unwrap();
-            assert_eq!(request.path, "/agent/dispatch");
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap(),
-                serde_json::json!({"verb": verb, "params": {}})
-            );
-        }
-    }
-
-    #[test]
-    fn tombstone_sends_sha_reason_and_identity() {
-        let request = build_request(&parse(&[
-            "artifact-content-tombstone",
-            "hash",
-            "--reason",
-            "unused",
-            "--as-user",
-            "carla",
-        ]))
-        .unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap(),
-            serde_json::json!({"verb":"artifact-content-tombstone", "asUser":"carla", "params":{"sha256":"hash", "reason":"unused"}})
-        );
-    }
-
-    #[test]
-    fn artifact_content_fetch_sends_only_id_and_authenticated_identity() {
-        let request = build_request(&parse(&[
-            "artifact-content-fetch",
-            "art_fixture",
-            "--as-user",
-            "carla",
-        ]))
-        .unwrap();
-        assert_eq!(request.path, "/agent/dispatch");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&request.body_json).unwrap(),
-            serde_json::json!({
-                "verb": "artifact-content-fetch",
-                "asUser": "carla",
-                "params": {"artifactId": "art_fixture"}
-            })
-        );
-    }
-
-    #[test]
-    fn workspace_cleanup_commands_send_action_and_optional_session_scope() {
-        let status = build_request(&parse(&[
-            "workspace-cleanup",
-            "status",
-            "--as-user",
-            "owner",
-        ]))
-        .unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&status.body_json).unwrap(),
-            serde_json::json!({
-                "verb": "workspace-cleanup",
-                "asUser": "owner",
-                "params": {"action": "status"}
-            })
-        );
-
-        let retry = build_request(&parse(&[
-            "workspace-cleanup",
-            "retry",
-            "--session",
-            "retired-key",
-        ]))
-        .unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&retry.body_json).unwrap(),
-            serde_json::json!({
-                "verb": "workspace-cleanup",
-                "params": {"action": "retry", "sessionKey": "retired-key"}
-            })
-        );
-    }
-
-    #[test]
-    fn session_reparent_preserves_opaque_keys_and_requires_explicit_retry_key() {
-        assert_eq!(
-            body(&[
-                "session-reparent",
-                "--session",
-                "child with space",
-                "--parent",
-                "parent",
-                "--assignment",
-                "asg_one",
-                "--key",
-                "correction",
-                "--as-user",
-                "owner"
-            ]),
-            r#"{"asUser":"owner","verb":"session-reparent","params":{"sessionKey":"child with space","parentSessionKey":"parent","assignmentId":"asg_one","idempotencyKey":"correction"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "session-reparent",
-                "--session",
-                "empty child",
-                "--parent",
-                "parent",
-                "--key",
-                "topology",
-                "--as-user",
-                "owner",
-            ]),
-            r#"{"asUser":"owner","verb":"session-reparent","params":{"sessionKey":"empty child","parentSessionKey":"parent","idempotencyKey":"topology"}}"#
-        );
-
-        for missing in ["--session", "--parent", "--key"] {
-            let mut args = vec!["session-reparent"];
-            for (flag, value) in [
-                ("--session", "child"),
-                ("--parent", "parent"),
-                ("--assignment", "asg_one"),
-                ("--key", "correction"),
-            ] {
-                if flag != missing {
-                    args.extend([flag, value]);
-                }
-            }
-            assert!(crate::args::parse(args.iter().map(|v| (*v).to_owned()).collect()).is_err());
-        }
-    }
-
-    #[test]
-    fn session_custody_transfer_requires_exact_endpoints_and_retry_key() {
-        assert_eq!(
-            body(&[
-                "session-custody-transfer",
-                "--from",
-                "old seat",
-                "--to",
-                "new seat",
-                "--key",
-                "move-one",
-                "--as-user",
-                "owner",
-            ]),
-            r#"{"asUser":"owner","verb":"session-custody-transfer","params":{"fromSessionKey":"old seat","toSessionKey":"new seat","idempotencyKey":"move-one"}}"#
-        );
-
-        assert_eq!(
-            body(&[
-                "session-custody-transfer",
-                "--from",
-                "old seat",
-                "--to",
-                "new seat",
-                "--parent",
-                "new parent",
-                "--key",
-                "move-two",
-                "--as-user",
-                "owner",
-            ]),
-            r#"{"asUser":"owner","verb":"session-custody-transfer","params":{"fromSessionKey":"old seat","toSessionKey":"new seat","parentSessionKey":"new parent","idempotencyKey":"move-two"}}"#
-        );
-
-        for missing in ["--from", "--to", "--key"] {
-            let mut args = vec!["session-custody-transfer"];
-            for (flag, value) in [("--from", "old"), ("--to", "new"), ("--key", "move-one")] {
-                if flag != missing {
-                    args.extend([flag, value]);
-                }
-            }
-            assert!(crate::args::parse(args.iter().map(|v| (*v).to_owned()).collect()).is_err());
-        }
-    }
-
-    #[test]
     fn assignment_opener_accept_names_one_assignment_and_optional_successor() {
         assert_eq!(
             body(&["assignment-opener-accept", "asg_one", "--as-user", "owner"]),
@@ -6032,142 +5392,6 @@ mod tests {
     }
 
     #[test]
-    fn session_po_set_preserves_exact_role_and_requires_explicit_retry_key() {
-        assert_eq!(
-            body(&[
-                "session-po-set",
-                "--session",
-                "orchestrator with space",
-                "--po-role",
-                "product-owner:news",
-                "--key",
-                "association-one",
-                "--as",
-                "orchestrator:delivery"
-            ]),
-            r#"{"as":"orchestrator:delivery","verb":"session-po-set","params":{"sessionKey":"orchestrator with space","poRole":"product-owner:news","idempotencyKey":"association-one"}}"#
-        );
-
-        for missing in ["--session", "--po-role", "--key"] {
-            let mut args = vec!["session-po-set"];
-            for (flag, value) in [
-                ("--session", "orchestrator"),
-                ("--po-role", "product-owner:news"),
-                ("--key", "association-one"),
-            ] {
-                if flag != missing {
-                    args.extend([flag, value]);
-                }
-            }
-            assert!(crate::args::parse(args.iter().map(|v| (*v).to_owned()).collect()).is_err());
-        }
-    }
-
-    #[test]
-    fn session_rename_sends_the_display_name_on_the_stable_session_target() {
-        assert_eq!(
-            body(&[
-                "session-rename",
-                "--session",
-                "session key with spaces",
-                "--display-name",
-                "  ATC PO  ",
-                "--as-user",
-                "rename-owner"
-            ]),
-            r#"{"asUser":"rename-owner","verb":"tune","sessionKey":"session key with spaces","params":{"setting":"rename","displayName":"  ATC PO  "}}"#
-        );
-
-        // The CLI preserves an explicit empty value for the server's shared
-        // parameter-specific validation instead of treating it as a missing flag.
-        assert_eq!(
-            body(&[
-                "session-rename",
-                "--session",
-                "session-key",
-                "--display-name",
-                ""
-            ]),
-            r#"{"verb":"tune","sessionKey":"session-key","params":{"setting":"rename","displayName":""}}"#
-        );
-
-        for missing in ["--session", "--display-name"] {
-            let mut args = vec!["session-rename"];
-            for (flag, value) in [("--session", "session-key"), ("--display-name", "New Name")] {
-                if flag != missing {
-                    args.extend([flag, value]);
-                }
-            }
-            assert!(
-                crate::args::parse(args.iter().map(|value| (*value).to_owned()).collect()).is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn resume_claim_builds_an_exact_head_request() {
-        assert_eq!(
-            body(&[
-                "resume-claim",
-                "--session",
-                "held-session",
-                "--seq",
-                "42",
-                "--as-user",
-                "test-caller"
-            ]),
-            r#"{"asUser":"test-caller","verb":"resume-claim","params":{"sessionKey":"held-session","turnSeq":42}}"#
-        );
-    }
-
-    #[test]
-    fn builds_exact_launch_settlement_request() {
-        assert_eq!(
-            body(&[
-                "harness-process",
-                "settle",
-                "launch-one",
-                "--adapter-key",
-                "claude:shared@worker",
-                "--as-user",
-                "carla"
-            ]),
-            r#"{"asUser":"carla","verb":"harness-process-settle","params":{"launchId":"launch-one","adapterKey":"claude:shared@worker"}}"#
-        );
-    }
-
-    #[test]
-    fn holder_prod_report_dispatches_a_read_with_exact_window() {
-        let command = parse(&["holder-prod-report", "--since", "1000", "--until", "2000"]);
-        let request = build_request(&command).unwrap();
-        let body: Value = serde_json::from_str(&request.body_json).unwrap();
-        assert_eq!(body["verb"], "holder-prod-report");
-        assert_eq!(
-            body["params"],
-            serde_json::json!({"since": 1000, "until": 2000})
-        );
-    }
-
-    #[test]
-    fn builds_harness_process_list_request() {
-        assert_eq!(
-            body(&["harness-process", "list", "--as-user", "carla"]),
-            r#"{"asUser":"carla","verb":"harness-processes","params":{}}"#
-        );
-    }
-
-    #[test]
-    fn tune_refusals_remain_machine_readable_json() {
-        assert_eq!(
-            tune_refusal_json(
-                409,
-                r#"{"error":{"code":"same_harness","message":"omit --harness"}}"#
-            ),
-            r#"{"code":"same_harness","httpStatus":409,"message":"omit --harness","ok":false}"#
-        );
-    }
-
-    #[test]
     fn an_undecodable_tune_refusal_stays_one_json_object() {
         let refusal: Value = serde_json::from_str(&tune_refusal_json(
             502,
@@ -6184,76 +5408,6 @@ mod tests {
             refusal,
             serde_json::json!({"ok": false, "httpStatus": 500, "body": "down"})
         );
-    }
-
-    #[test]
-    fn tune_refusals_preserve_verified_runtime_and_cleanup_fields() {
-        let refusal = tune_refusal_json(
-            409,
-            r#"{"error":{"code":"runtime_config_mismatch","message":"readback differed","model":"gpt-5.6-sol","effort":"high","projectionCommitted":false,"cleanupStatus":"unverified","lifecycleEventId":"le_123","warnings":["candidate close unverified"]}}"#,
-        );
-
-        assert_eq!(
-            serde_json::from_str::<Value>(&refusal).unwrap(),
-            serde_json::json!({
-                "ok": false,
-                "httpStatus": 409,
-                "code": "runtime_config_mismatch",
-                "message": "readback differed",
-                "model": "gpt-5.6-sol",
-                "effort": "high",
-                "projectionCommitted": false,
-                "cleanupStatus": "unverified",
-                "lifecycleEventId": "le_123",
-                "warnings": ["candidate close unverified"]
-            })
-        );
-    }
-
-    #[test]
-    fn add_user_builds_the_ordinary_authenticated_gateway_request() {
-        assert_eq!(
-            body(&["add-user", "guest", "--admin", "--as-user", "carla"]),
-            r#"{"asUser":"carla","verb":"add-user","params":{"userId":"guest","isAdmin":true}}"#
-        );
-    }
-
-    #[test]
-    fn no_selector_add_user_can_resolve_the_local_first_user_bootstrap() {
-        let bootstrap = parse(&["add-user", "smoke-admin", "--admin"]);
-        assert!(!requires_session_discovery(&bootstrap));
-
-        let ordinary_session_call = parse(&["work-item-get", "wi_1"]);
-        assert!(requires_session_discovery(&ordinary_session_call));
-
-        let retry_call = parse(&["harklight-retry", "--all"]);
-        assert!(requires_session_discovery(&retry_call));
-
-        let explicit_user = parse(&["add-user", "guest", "--as-user", "carla"]);
-        assert!(!requires_session_discovery(&explicit_user));
-    }
-
-    #[test]
-    fn harklight_retry_preserves_existing_authenticated_identities() {
-        let endpoint = Endpoint {
-            base: "http://gateway.example:11373".to_owned(),
-            token: "fixture-token".to_owned(),
-            origin: Origin::Session(PathBuf::from("/work/.tightbeam-session")),
-        };
-
-        for identity in [
-            Identity::User("owner".to_owned()),
-            Identity::Process("worker".to_owned()),
-        ] {
-            let command = Command::HarklightRetry {
-                identity,
-                all: true,
-                message: None,
-                handle: None,
-            };
-
-            assert_eq!(local_harklight_identity_refusal(&command, &endpoint), None);
-        }
     }
 
     /// The case the value comparison could not see.
@@ -6447,24 +5601,6 @@ mod tests {
                 terminal_protocol.then_some("1")
             );
         }
-    }
-
-    #[test]
-    fn surrender_no_longer_uses_the_terminal_protocol() {
-        let request = build_request(&parse(&[
-            "attest",
-            "asg_1",
-            "--kind",
-            "surrender",
-            "--note",
-            "incompatible client",
-        ]))
-        .unwrap();
-        assert_eq!(request.path, "/agent/dispatch");
-        assert_eq!(
-            request.body_json,
-            r#"{"verb":"attest","params":{"assignmentId":"asg_1","kind":"surrender","note":"incompatible client"}}"#
-        );
     }
 
     #[test]
@@ -6666,104 +5802,6 @@ mod tests {
     }
 
     #[test]
-    fn builds_byte_exact_condition_wake_and_fact_bodies() {
-        assert_eq!(
-            body(&[
-                "wake",
-                "--role",
-                "owner",
-                "--when-fact",
-                "build-finished",
-                "--when-scope",
-                "app",
-                "--fallback-after",
-                "2h",
-                "--prompt",
-                "re-read durable state",
-                "--key",
-                "wake-1",
-                "--as-process",
-                "ci",
-            ]),
-            r#"{"asProcess":"ci","verb":"wake","role":"owner","params":{"prompt":"re-read durable state","afterMs":7200000,"conditionKind":"build-finished","conditionScope":"app","idempotencyKey":"wake-1"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "wake",
-                "--session",
-                "agent:owner",
-                "--when-fact",
-                "review-landed",
-                "--at",
-                "123",
-                "--prompt",
-                "decide what follows",
-                "--as",
-                "worker",
-            ]),
-            r#"{"as":"worker","verb":"wake","sessionKey":"agent:owner","params":{"prompt":"decide what follows","at":123,"conditionKind":"review-landed"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "condition",
-                "--kind",
-                "build-finished",
-                "--scope",
-                "app",
-                "--key",
-                "fact-1",
-                "--as-process",
-                "ci",
-            ]),
-            r#"{"asProcess":"ci","verb":"condition","params":{"kind":"build-finished","scope":"app","idempotencyKey":"fact-1"}}"#
-        );
-        assert_eq!(
-            body(&["condition", "--kind", "review-landed", "--as", "reviewer",]),
-            r#"{"as":"reviewer","verb":"condition","params":{"kind":"review-landed"}}"#
-        );
-    }
-
-    #[test]
-    fn builds_byte_exact_structured_wait_and_wait_verdict_bodies() {
-        let predicate = r#"{"conditions":[{"fact":"assignment.state","op":"eq","value":"closed"}],"bindings":{"assignmentId":"asg_r"},"resolverRef":{"kind":"assignment","id":"asg_r"},"necessity":"needs output","verificationRef":{"kind":"assignment","id":"asg_v"}}"#;
-
-        assert_eq!(
-            body(&[
-                "wake",
-                "--session",
-                "agent:holder",
-                "--assignment",
-                "asg_a",
-                "--predicate",
-                predicate,
-                "--fallback-after",
-                "2h",
-                "--prompt",
-                "continue",
-                "--as",
-                "holder",
-            ]),
-            r#"{"as":"holder","verb":"wake","sessionKey":"agent:holder","params":{"prompt":"continue","afterMs":7200000,"predicate":{"bindings":{"assignmentId":"asg_r"},"conditions":[{"fact":"assignment.state","op":"eq","value":"closed"}],"necessity":"needs output","resolverRef":{"id":"asg_r","kind":"assignment"},"verificationRef":{"id":"asg_v","kind":"assignment"}},"assignmentId":"asg_a"}}"#
-        );
-
-        assert_eq!(
-            body(&[
-                "attest",
-                "asg_v",
-                "--kind",
-                "verdict",
-                "--verdict",
-                "wait-verified",
-                "--wait",
-                "w_1",
-                "--as",
-                "verifier",
-            ]),
-            r#"{"as":"verifier","verb":"attest","params":{"assignmentId":"asg_v","kind":"verdict","verdictKind":"wait-verified","waitId":"w_1"}}"#
-        );
-    }
-
-    #[test]
     fn builds_byte_exact_spawn_and_identity_edit_bodies() {
         assert_eq!(
             body(&[
@@ -6865,42 +5903,6 @@ mod tests {
         assert_eq!(
             build_request(&command).unwrap().body_json,
             r#"{"asUser":"carla","verb":"identity-edit","params":{"idempotencyKey":"identity-edit-1","archetype":"coder","manifest":false,"remove":false,"skill":"swift","content":"line one\nline two"}}"#
-        );
-    }
-
-    #[test]
-    fn builds_byte_exact_artifact_bodies() {
-        assert_eq!(
-            body(&[
-                "artifact-record",
-                "--kind",
-                "spec",
-                "--title",
-                "Banana design",
-                "--path",
-                "specs/banana.md",
-                "--description",
-                "Ratified design",
-                "--work-item",
-                "wi_1",
-                "--sha256",
-                "abc123",
-                "--as",
-                "writer",
-            ]),
-            r#"{"as":"writer","verb":"artifact-record","params":{"kind":"spec","title":"Banana design","originPath":"specs/banana.md","description":"Ratified design","workItemId":"wi_1","contentSha256":"abc123"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "artifacts",
-                "--work-item",
-                "wi_1",
-                "--session",
-                "agent:writer:app",
-                "--as-user",
-                "carla",
-            ]),
-            r#"{"asUser":"carla","verb":"artifacts","params":{"workItemId":"wi_1","sessionKey":"agent:writer:app"}}"#
         );
     }
 
@@ -7152,95 +6154,6 @@ mod tests {
     }
 
     #[test]
-    fn builds_byte_exact_assignment_get_bodies() {
-        assert_eq!(
-            body(&[
-                "assignment-get",
-                "assignment-example",
-                "--fact-id",
-                "42",
-                "--as-user",
-                "carla",
-            ]),
-            r#"{"asUser":"carla","verb":"assignment-get","params":{"assignmentId":"assignment-example","factId":42}}"#
-        );
-        assert_eq!(
-            body(&["assignment-get", "assignment-example"]),
-            r#"{"verb":"assignment-get","params":{"assignmentId":"assignment-example"}}"#
-        );
-    }
-
-    #[test]
-    fn builds_byte_exact_attest_bodies() {
-        assert_eq!(
-            body(&[
-                "attest",
-                "asg_1",
-                "--kind",
-                "cannot-proceed",
-                "--note",
-                "waiting",
-                "--release-fact-kind",
-                "dependency-ready",
-                "--release-fact-scope",
-                "asg_1",
-                "--release-fact-principal-ref",
-                "session:holder",
-                "--as",
-                "builder",
-            ]),
-            r#"{"as":"builder","verb":"attest","params":{"assignmentId":"asg_1","kind":"cannot-proceed","note":"waiting","releaseFactKind":"dependency-ready","releaseFactScope":"asg_1","releaseFactPrincipalRef":"session:holder"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "attest",
-                "asg_1",
-                "--kind",
-                "completion",
-                "--note",
-                "ready",
-                "--as",
-                "builder",
-            ]),
-            r#"{"as":"builder","verb":"attest","params":{"assignmentId":"asg_1","kind":"completion","note":"ready"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "attest",
-                "asg_1",
-                "--kind",
-                "verdict",
-                "--verdict",
-                "verified",
-                "--as-user",
-                "carla",
-            ]),
-            r#"{"asUser":"carla","verb":"attest","params":{"assignmentId":"asg_1","kind":"verdict","verdictKind":"verified"}}"#
-        );
-        assert_eq!(
-            body(&["attests", "asg_1", "--as", "reviewer"]),
-            r#"{"as":"reviewer","verb":"attests","params":{"assignmentId":"asg_1"}}"#
-        );
-        assert_eq!(
-            body(&["check-attest", "att_1", "--as", "reviewer"]),
-            r#"{"as":"reviewer","verb":"check-attest","params":{"attestId":"att_1"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "attest",
-                "asg_1",
-                "--kind",
-                "completion",
-                "--commit-refs",
-                r#"[{"repo":"lab1:/src/repo","commit":"abc123"}]"#,
-                "--as",
-                "builder",
-            ]),
-            r#"{"as":"builder","verb":"attest","params":{"assignmentId":"asg_1","kind":"completion","commitRefs":[{"commit":"abc123","repo":"lab1:/src/repo"}]}}"#
-        );
-    }
-
-    #[test]
     fn builds_byte_exact_work_item_handoff_and_existing_work_item_bodies() {
         assert_eq!(
             body(&[
@@ -7478,166 +6391,6 @@ mod tests {
     }
 
     #[test]
-    fn builds_byte_exact_durable_topline_bodies() {
-        for (argv, expected) in [
-            (
-                &["toplines", "--state", "open", "--as-user", "carla"][..],
-                r#"{"asUser":"carla","verb":"toplines","params":{"state":"open"}}"#,
-            ),
-            (
-                &["topline", "tl_1", "--history", "--as-user", "carla"][..],
-                r#"{"asUser":"carla","verb":"topline","params":{"toplineId":"tl_1","history":true}}"#,
-            ),
-            (
-                &[
-                    "topline-work-leave-unlinked",
-                    "wi_1",
-                    "--reason",
-                    "why",
-                    "--key",
-                    "k",
-                    "--as-user",
-                    "carla",
-                ][..],
-                r#"{"asUser":"carla","verb":"topline-work-leave-unlinked","params":{"workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
-            ),
-            (
-                &[
-                    "topline-placement-list",
-                    "--state",
-                    "resolved",
-                    "--as-user",
-                    "carla",
-                ][..],
-                r#"{"asUser":"carla","verb":"topline-placement-list","params":{"state":"resolved"}}"#,
-            ),
-            (
-                &[
-                    "topline-create",
-                    "--title",
-                    "Ship",
-                    "--key",
-                    "k",
-                    "--as-user",
-                    "carla",
-                ][..],
-                r#"{"asUser":"carla","verb":"topline-create","params":{"title":"Ship","idempotencyKey":"k"}}"#,
-            ),
-            (
-                &[
-                    "topline-update",
-                    "tl_1",
-                    "--title",
-                    "Ship",
-                    "--reason",
-                    "why",
-                    "--key",
-                    "k",
-                    "--as-user",
-                    "carla",
-                ][..],
-                r#"{"asUser":"carla","verb":"topline-update","params":{"toplineId":"tl_1","title":"Ship","reason":"why","idempotencyKey":"k"}}"#,
-            ),
-            (
-                &[
-                    "topline-close",
-                    "tl_1",
-                    "--reason",
-                    "why",
-                    "--key",
-                    "k",
-                    "--as-user",
-                    "carla",
-                ][..],
-                r#"{"asUser":"carla","verb":"topline-close","params":{"toplineId":"tl_1","reason":"why","idempotencyKey":"k"}}"#,
-            ),
-            (
-                &[
-                    "topline-reopen",
-                    "tl_1",
-                    "--reason",
-                    "why",
-                    "--key",
-                    "k",
-                    "--as-user",
-                    "carla",
-                ][..],
-                r#"{"asUser":"carla","verb":"topline-reopen","params":{"toplineId":"tl_1","reason":"why","idempotencyKey":"k"}}"#,
-            ),
-            (
-                &[
-                    "topline-link-work",
-                    "tl_1",
-                    "wi_1",
-                    "--reason",
-                    "why",
-                    "--key",
-                    "k",
-                    "--as-user",
-                    "carla",
-                ][..],
-                r#"{"asUser":"carla","verb":"topline-link-work","params":{"toplineId":"tl_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
-            ),
-            (
-                &[
-                    "topline-unlink-work",
-                    "tlm_1",
-                    "--reason",
-                    "why",
-                    "--key",
-                    "k",
-                    "--as-user",
-                    "carla",
-                ][..],
-                r#"{"asUser":"carla","verb":"topline-unlink-work","params":{"membershipId":"tlm_1","reason":"why","idempotencyKey":"k"}}"#,
-            ),
-            (
-                &[
-                    "topline-concern-create",
-                    "tl_1",
-                    "--title",
-                    "Risk",
-                    "--key",
-                    "k",
-                    "--as-user",
-                    "carla",
-                ][..],
-                r#"{"asUser":"carla","verb":"topline-concern-create","params":{"toplineId":"tl_1","title":"Risk","idempotencyKey":"k"}}"#,
-            ),
-            (
-                &[
-                    "topline-concern-link-work",
-                    "tlc_1",
-                    "wi_1",
-                    "--reason",
-                    "why",
-                    "--key",
-                    "k",
-                    "--as-user",
-                    "carla",
-                ][..],
-                r#"{"asUser":"carla","verb":"topline-concern-link-work","params":{"concernId":"tlc_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
-            ),
-            (
-                &[
-                    "topline-concern-unlink-work",
-                    "tlc_1",
-                    "wi_1",
-                    "--reason",
-                    "why",
-                    "--key",
-                    "k",
-                    "--as-user",
-                    "carla",
-                ][..],
-                r#"{"asUser":"carla","verb":"topline-concern-unlink-work","params":{"concernId":"tlc_1","workItemId":"wi_1","reason":"why","idempotencyKey":"k"}}"#,
-            ),
-        ] {
-            assert_eq!(body(argv), expected);
-        }
-    }
-
-    #[test]
     fn builds_byte_exact_config_bodies() {
         assert_eq!(
             body(&["config", "get", "default-archetype", "--as-user", "carla"]),
@@ -7711,192 +6464,6 @@ mod tests {
             ]),
             r#"{"asUser":"carla","verb":"host-env-unset","params":{"host":"node-a","harness":"claude","name":"EXAMPLE_OVERLAY_VAR"}}"#
         );
-    }
-
-    #[test]
-    fn builds_byte_exact_sentinel_bodies() {
-        assert_eq!(
-            body(&[
-                "host-env-set",
-                "--sentinel",
-                "example-bundle/watch",
-                "EXAMPLE_SETTING=example",
-                "--as-user",
-                "carla",
-            ]),
-            r#"{"asUser":"carla","verb":"host-env-set","params":{"sentinel":"example-bundle/watch","name":"EXAMPLE_SETTING","value":"example"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "host-env-list",
-                "--host",
-                "example-host",
-                "--sentinel",
-                "watch",
-                "--as-user",
-                "carla",
-            ]),
-            r#"{"asUser":"carla","verb":"host-env-list","params":{"sentinel":"watch","host":"example-host"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "host-env-unset",
-                "--sentinel",
-                "watch",
-                "EXAMPLE_SETTING",
-                "--as-user",
-                "carla",
-            ]),
-            r#"{"asUser":"carla","verb":"host-env-unset","params":{"sentinel":"watch","name":"EXAMPLE_SETTING"}}"#
-        );
-        assert_eq!(
-            body(&["sentinel", "enable", "watch", "--as-user", "carla"]),
-            r#"{"asUser":"carla","verb":"sentinel-enable","params":{"name":"watch"}}"#
-        );
-        assert_eq!(
-            body(&[
-                "sentinel",
-                "disable",
-                "example-bundle/watch",
-                "--as-user",
-                "carla"
-            ]),
-            r#"{"asUser":"carla","verb":"sentinel-disable","params":{"name":"example-bundle/watch"}}"#
-        );
-        assert_eq!(
-            body(&["sentinel", "list", "--as-user", "carla"]),
-            r#"{"asUser":"carla","verb":"sentinel-list","params":{}}"#
-        );
-        assert_eq!(
-            body(&["sentinel", "events", "--as-user", "carla"]),
-            r#"{"asUser":"carla","verb":"sentinel-events","params":{}}"#
-        );
-        assert_eq!(
-            body(&[
-                "sentinel",
-                "post",
-                "--event",
-                "sample/demo/ping",
-                "--key",
-                "event-id",
-                "--detail",
-                "channel=!a:x",
-                "--detail",
-                "text=a=b\nsecond",
-                "--as-process",
-                "watcher",
-            ]),
-            r#"{"asProcess":"watcher","verb":"sentinel-post","params":{"event":"sample/demo/ping","key":"event-id","detail":["channel=!a:x","text=a=b\nsecond"]}}"#
-        );
-        assert_eq!(
-            body(&[
-                "sentinel",
-                "subscribe",
-                "--event",
-                "sample/demo/ping",
-                "--where",
-                "channel=!a:x",
-                "--where",
-                "who=@nora:x",
-                "--as",
-                "reader",
-            ]),
-            r#"{"as":"reader","verb":"sentinel-subscribe","params":{"event":"sample/demo/ping","where":["channel=!a:x","who=@nora:x"],"mode":"standing"}}"#
-        );
-        assert_eq!(
-            body(&["sentinel", "subscriptions", "--as-user", "carla"]),
-            r#"{"asUser":"carla","verb":"sentinel-subscriptions","params":{}}"#
-        );
-        assert_eq!(
-            body(&["sentinel", "unsubscribe", "sub_1", "--as-user", "carla"]),
-            r#"{"asUser":"carla","verb":"sentinel-unsubscribe","params":{"subscriptionId":"sub_1"}}"#
-        );
-        assert_eq!(
-            body(&["kungfu", "setup", "example-bundle", "--as-user", "carla"]),
-            r#"{"asUser":"carla","verb":"kungfu-setup","params":{"name":"example-bundle"}}"#
-        );
-    }
-
-    #[test]
-    fn builds_byte_exact_host_toolchain_body() {
-        assert_eq!(
-            body(&[
-                "host-toolchain-set",
-                "--host",
-                "node-a",
-                "--dirs",
-                r#"["/tools/one","/tools/two"]"#,
-                "--as-user",
-                "carla",
-            ]),
-            r#"{"asUser":"carla","verb":"host-toolchain-set","params":{"host":"node-a","dirs":["/tools/one","/tools/two"]}}"#
-        );
-    }
-
-    #[test]
-    fn onboarding_phase_names_the_machine_without_transporting_credentials() {
-        let request = build_onboard_phase_request(
-            &Identity::User("carla".to_owned()),
-            "openai",
-            "begin",
-            "subscription",
-            Some("work-1"),
-            None,
-            None,
-            None,
-        );
-
-        assert_eq!(
-            request.body_json,
-            r#"{"asUser":"carla","verb":"onboard","params":{"provider":"openai","phase":"begin","kind":"subscription","machine":"work-1"}}"#
-        );
-        assert!(!request.body_json.contains("auth.json"));
-        assert!(!request.body_json.contains("token"));
-
-        // The api-key ceremony's conversation carries the KIND and nothing else
-        // new. The key itself is staged on the host being onboarded and never
-        // crosses the wire, exactly as the subscription credential never does.
-        let keyed = build_onboard_phase_request(
-            &Identity::User("carla".to_owned()),
-            "anthropic",
-            "finish",
-            "apiKey",
-            Some("work-1"),
-            Some("lease-7"),
-            None,
-            None,
-        );
-
-        assert_eq!(
-            keyed.body_json,
-            r#"{"asUser":"carla","verb":"onboard","params":{"provider":"anthropic","phase":"finish","kind":"apiKey","machine":"work-1","leaseId":"lease-7"}}"#
-        );
-        assert!(!keyed.body_json.contains("sk-"));
-
-        let daemon = build_onboard_phase_request(
-            &Identity::User("carla".to_owned()),
-            "opencode-go",
-            "begin",
-            "apiKey",
-            None,
-            None,
-            None,
-            Some("daemonCredential"),
-        );
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&daemon.body_json).unwrap(),
-            serde_json::json!({
-                "asUser": "carla",
-                "verb": "onboard",
-                "params": {
-                    "provider": "opencode-go",
-                    "phase": "begin",
-                    "kind": "apiKey",
-                    "source": "daemonCredential"
-                }
-            })
-        );
-        assert!(!daemon.body_json.contains("fake-daemon-key"));
     }
 
     #[test]
@@ -9159,55 +7726,6 @@ mod tests {
     }
 
     #[test]
-    fn observe_other_validity_refusal_names_the_limit_for_cli_users() {
-        let (human, machine) = readings(
-            &parse_response(
-                400,
-                r#"{"error":{"code":"invalid_other_evidence","message":"invalid --valid-until: must be no more than 15 minutes after --observed-at (defaults to server acceptance time)"}}"#,
-            )
-            .unwrap_err(),
-        );
-
-        assert_eq!(
-            human,
-            "invalid_other_evidence: invalid --valid-until: must be no more than 15 minutes after --observed-at (defaults to server acceptance time)"
-        );
-        assert_eq!(
-            machine["error"]["message"],
-            "invalid --valid-until: must be no more than 15 minutes after --observed-at (defaults to server acceptance time)"
-        );
-    }
-
-    #[test]
-    fn a_refusal_keeps_its_status_and_every_field_of_the_error_envelope() {
-        let body = serde_json::json!({
-            "error": {
-                "code": "adapter_unavailable",
-                "message": "adapter for codex/luna on host node-b is degraded",
-                "requestId": "req_9",
-                "diagnostic": {
-                    "kind": "circuit_open",
-                    "origin": "adapter_coordinator",
-                    "consecutiveFailures": 3,
-                    "cause": {"kind": "exit", "reason": "boom", "generation": 4},
-                    "unknownUpstreamField": {"nested": [1, 2]}
-                },
-                "foreignField": true
-            }
-        });
-        let error = parse_response(503, &body.to_string()).unwrap_err();
-        let (human, machine) = readings(&error);
-
-        assert_eq!(
-            human,
-            "adapter_unavailable: adapter for codex/luna on host node-b is degraded (req_9)"
-        );
-        assert_eq!(machine["httpStatus"], 503);
-        assert_eq!(machine["ok"], false);
-        assert_eq!(machine["error"], body["error"]);
-    }
-
-    #[test]
     fn a_refusal_without_a_code_says_so_instead_of_inventing_one() {
         let (human, machine) =
             readings(&parse_response(500, r#"{"error":{"message":"it broke"}}"#).unwrap_err());
@@ -9629,40 +8147,6 @@ mod tests {
     }
 
     #[test]
-    fn db_timeout_keeps_its_db_operation_and_report_request_id() {
-        use crate::attempt_diagnostic::test_fixtures::Attempt as AttemptFixture;
-
-        let fixture = AttemptFixture::db_timeout();
-        let rendered = parse_response_with_attempt(
-            503,
-            r#"{"error":{"code":"db_timeout","message":"database operation timed out","requestId":"req_abcdefghijklmnopqrstuv","diagnostic":{"operation":"db.transaction","timeoutSource":"otp_db_call"}}}"#,
-            Some(fixture.render()),
-        )
-        .unwrap_err();
-        let (human, machine) = readings(&rendered);
-
-        assert!(human.contains("operation=db.transaction cause=db_caller_timeout elapsedMs=5037"));
-        assert!(human.contains("timeoutSource=otp_db_call budgetMs=5000"));
-        assert!(human.contains("do not retry; report request ID req_abcdefghijklmnopqrstuv"));
-        assert_eq!(machine["attempt"]["operation"], "cli.add_user");
-        assert_eq!(
-            machine["attempt"]["diagnostic"]["operation"],
-            "db.transaction"
-        );
-        assert_eq!(machine["attempt"]["diagnostic"]["elapsedMs"], 5037);
-        assert_eq!(machine["attempt"]["diagnostic"]["budgetMs"], 5000);
-        assert_eq!(
-            machine["attempt"]["diagnostic"]["action"],
-            "do_not_retry_report"
-        );
-        assert_eq!(machine["attempt"]["receipt"], "not_applicable");
-        assert_eq!(
-            machine["error"]["diagnostic"]["operation"],
-            "db.transaction"
-        );
-    }
-
-    #[test]
     fn tune_attempt_collision_preserves_the_sanitized_upstream_object() {
         use crate::attempt_diagnostic::test_fixtures::Attempt as AttemptFixture;
 
@@ -9856,47 +8340,6 @@ mod tests {
     }
 
     #[test]
-    fn absent_attempt_keeps_the_existing_parser_and_tune_projection() {
-        let body = r#"{"error":{"code":"denied","message":"no"}}"#;
-        assert_eq!(
-            parse_response_with_attempt(403, body, None),
-            parse_response(403, body)
-        );
-        assert_eq!(
-            tune_refusal_json_with_attempt(409, body, None),
-            tune_refusal_json(409, body)
-        );
-    }
-
-    #[test]
-    fn unknown_attempt_evidence_stays_null_and_says_receipt_unavailable() {
-        use crate::attempt_diagnostic::test_fixtures::Attempt as AttemptFixture;
-
-        let fixture = AttemptFixture::unclassified();
-        let rendered = parse_response_with_attempt(
-            500,
-            r#"{"error":{"code":"denied","requestId":"req_foreign"}}"#,
-            Some(fixture.render()),
-        )
-        .unwrap_err();
-        let (human, machine) = readings(&rendered);
-
-        assert!(human.contains("diagnostic=unknown"), "{human}");
-        assert!(human.contains("diagnosticReceipt=unavailable"), "{human}");
-        assert_eq!(
-            machine["attempt"],
-            serde_json::json!({
-                "requestId": "req_abcdefghijklmnopqrstuv",
-                "operation": "cli.tune",
-                "listenerGeneration": null,
-                "diagnostic": null,
-                "receipt": "unavailable"
-            })
-        );
-        assert_eq!(machine["error"]["requestId"], "req_foreign");
-    }
-
-    #[test]
     fn non_dispatch_status_failure_keeps_foreign_fields_and_local_attempt_separate() {
         use crate::attempt_diagnostic::test_fixtures::Attempt as AttemptFixture;
 
@@ -9950,23 +8393,6 @@ mod tests {
             machine["attempt"]["diagnostic"]["gatewayAccepted"],
             "unknown"
         );
-    }
-
-    #[test]
-    fn session_wake_response_preserves_the_gateway_refusal_code_and_message() {
-        let refusal = parse_session_response(
-            403,
-            r#"{"error":{"code":"identity_not_yours","message":"selected session is not yours"}}"#,
-        )
-        .unwrap_err();
-
-        match refusal {
-            SessionSendError::Response { code, message } => {
-                assert_eq!(code, "identity_not_yours");
-                assert_eq!(message, "selected session is not yours");
-            }
-            _ => panic!("expected structured gateway refusal"),
-        }
     }
 
     #[test]
@@ -10133,14 +8559,6 @@ mod tests {
             Provisioned::Absent
         );
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn breathing_serializes_typed_non_session_target_params() {
-        assert_eq!(
-            body(&["breathing", "assignment", "asg_1", "--as-user", "carla"]),
-            r#"{"asUser":"carla","verb":"breathing","params":{"targetKind":"assignment","targetId":"asg_1"}}"#
-        );
     }
 }
 

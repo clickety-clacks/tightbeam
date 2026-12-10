@@ -310,8 +310,19 @@ defmodule Tightbeam.Harness.Cursor do
         :error
     end
   rescue
-    ErlangError -> :error
+    error in ErlangError ->
+      Logger.warning(
+        "cursor workspace group lookup could not run (#{lookup_launch_failure(error)})"
+      )
+
+      :error
   end
+
+  # System.cmd's launch failure carries the posix code, e.g. :enoent.
+  defp lookup_launch_failure(%ErlangError{original: posix}) when is_atom(posix),
+    do: "error ErlangError #{posix}"
+
+  defp lookup_launch_failure(error), do: Tightbeam.ErrorDiagnostic.log_summary(:error, error)
 
   defp primary_gid do
     case :persistent_term.get({__MODULE__, :primary_gid}, nil) do

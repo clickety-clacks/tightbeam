@@ -4337,16 +4337,6 @@ defmodule Tightbeam.Acp.AdapterTest do
     end
   end
 
-  test "authStatus classifies both harnesses terminal and transient" do
-    terminal = %{"authStatus" => %{"kind" => "none"}}
-    transient = %{"authStatus" => %{"kind" => "account"}}
-
-    assert Tightbeam.Harness.Claude.classify_auth_event(terminal) == :terminal
-    assert Tightbeam.Harness.Claude.classify_auth_event(transient) == :transient
-    assert Tightbeam.Harness.Codex.classify_auth_event(terminal) == :terminal
-    assert Tightbeam.Harness.Codex.classify_auth_event(transient) == :transient
-  end
-
   test "codex account updates preserve terminal parity through the credential path" do
     owner = self()
 

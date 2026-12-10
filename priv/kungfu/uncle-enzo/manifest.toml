@@ -109,3 +109,12 @@ many = true
 name = "github-evidence"
 records = ["work_item", "assignment", "attest"]
 many = true
+
+[[mementos]]
+name = "docs-updated"
+records = ["attest"]
+many = true
+
+[[mementos]]
+name = "no-docs-needed"
+records = ["attest"]

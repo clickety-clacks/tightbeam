@@ -553,11 +553,11 @@ defmodule Tightbeam.Wakes do
   defp start_health_redelivery_lanes_in_txn(txn, harness, host) do
     Txn.q(
       txn,
-      "SELECT DISTINCT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued' ORDER BY s.sessionKey",
+      "SELECT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued' GROUP BY s.sessionKey ORDER BY MIN(t.seq)",
       [harness, host]
     )
     |> Enum.each(fn [session_key] ->
-      Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, session_key})
+      Txn.handoff(txn, Tightbeam.LaneManager, Tightbeam.LaneManager.resume_message(session_key))
     end)
 
     :ok
@@ -3955,7 +3955,13 @@ defmodule Tightbeam.Wakes do
               do: raise("account limit attempt lost its redelivery")
           end
 
-          Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, session_key})
+          # Released with its route: resume at the paced rate, not in a burst.
+          Txn.handoff(
+            txn,
+            Tightbeam.LaneManager,
+            Tightbeam.LaneManager.resume_message(session_key)
+          )
+
           1
 
         {:error, :no_session} ->

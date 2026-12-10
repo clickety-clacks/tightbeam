@@ -96,4 +96,53 @@ defmodule Tightbeam.DecisionWatchCLITest do
     refute String.contains?(line, credential)
     Port.close(watcher)
   end
+
+  test "an unreachable gateway names the connection cause" do
+    base = Path.join(System.tmp_dir!(), "decision-watch-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(base)
+    on_exit(fn -> File.rm_rf!(base) end)
+
+    {:ok, listener} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+    {:ok, port} = :inet.port(listener)
+    :ok = :gen_tcp.close(listener)
+
+    File.write!(
+      Path.join(base, "gateway.json"),
+      JSON.encode!(%{port: port, cliToken: "tbc_synthetic_decision_watch"})
+    )
+
+    cli = Path.expand("../cli/target/release/tightbeam", __DIR__)
+
+    watcher =
+      Port.open({:spawn_executable, cli}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        {:args, ["decision-watch", "--as-user", "reader"]},
+        {:env,
+         [
+           {~c"TIGHTBEAM_BASE_DIR", String.to_charlist(base)},
+           {~c"TIGHTBEAM_URL", false},
+           {~c"TIGHTBEAM_TOKEN", false}
+         ]},
+        {:cd, base}
+      ])
+
+    output = collect_output(watcher, "")
+    assert output =~ "decision Firehose connection failed ("
+    refute output =~ "tbc_synthetic_decision_watch"
+  end
+
+  defp collect_output(port, acc) do
+    receive do
+      {^port, {:data, data}} ->
+        collect_output(port, acc <> data)
+
+      {^port, {:exit_status, status}} ->
+        assert status == 1
+        acc
+    after
+      5_000 -> flunk("decision-watch did not exit: #{acc}")
+    end
+  end
 end
