@@ -147,7 +147,9 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
         };
     }
 
-    let status_args = ["auth", "status", "--active", "--hostname", hostname];
+    // No --active: older gh releases reject that flag, and the banked config
+    // dir holds the one account onboarding signed in, so plain status matches.
+    let status_args = ["auth", "status", "--hostname", hostname];
     let status = gh.output(&status_args);
     if let Ok(output) = status {
         if !output.status.success() {
@@ -672,7 +674,7 @@ mod tests {
         ));
         let gh = FakeGh::new(true)
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(1, "", "not logged in"),
             )
             .status(
@@ -689,7 +691,7 @@ mod tests {
                 std::process::ExitStatus::from_raw(0),
             )
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(0, "", ""),
             )
             .output(
@@ -733,7 +735,7 @@ mod tests {
     fn remote_git_failure_is_git_unready_not_live() {
         let gh = FakeGh::new(true)
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(0, "", ""),
             )
             .output(
@@ -778,7 +780,7 @@ mod tests {
     fn onboarding_failure_scrubs_raw_provider_detail_at_the_status_boundary() {
         let gh = FakeGh::new(true)
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(1, "", "not logged in"),
             )
             .status(
@@ -795,7 +797,7 @@ mod tests {
                 std::process::ExitStatus::from_raw(0),
             )
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(0, "", ""),
             )
             .output(
@@ -819,7 +821,7 @@ mod tests {
         let remote = "https://x-access-token:ghp_REMOTE_SECRET_ABC@github.com/org/repo.git";
         let gh = FakeGh::new(true)
             .output(
-                &["auth", "status", "--active", "--hostname", "github.com"],
+                &["auth", "status", "--hostname", "github.com"],
                 out(0, "", ""),
             )
             .output(

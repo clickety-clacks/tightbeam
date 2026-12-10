@@ -153,7 +153,7 @@ Required behavior:
 1. Verify `gh` is executable on the relevant `PATH`.
 2. Create the banked config dir (`auth/github/gh`, 0700) and run every gh and
    git invocation below with `GH_CONFIG_DIR` pointing at it.
-3. Run `gh auth status --active --hostname <host>`.
+3. Run `gh auth status --hostname <host>`.
 4. If status is already live in the banked dir, write capability metadata and
    finish.
 5. If status is not live, drive `gh auth login --hostname <host> --web
@@ -182,7 +182,7 @@ independently.
 GitHub CLI probe:
 
 ```sh
-gh auth status --active --hostname <host>
+gh auth status --hostname <host>
 gh api --hostname <host> user --jq .login
 ```
 
@@ -301,7 +301,7 @@ a session on that host and attach its result.
 
 1. Compare the projected `$GH_CONFIG_DIR` with
    `$TIGHTBEAM_HOME/auth/github/gh`.
-2. Run `gh auth status --active --hostname <host>`.
+2. Run `gh auth status --hostname <host>`.
 3. If the operation has a remote, run `git ls-remote <remote> HEAD`.
 
 The live probe is authoritative. The capability metadata under
@@ -397,7 +397,7 @@ Session/project status should expose only non-secret fields. Suggested display:
   `needs_onboarding` and names `tightbeam onboard github --hostname github.com`.
 - A project on a satellite does not pass because the gateway has GitHub auth;
   it passes only after the satellite probe passes.
-- A local project where `gh auth status --active` and `git ls-remote` both pass
+- A local project where `gh auth status` and `git ls-remote` both pass
   reports GitHub `live`.
 - A `gh` login that exists but cannot `git ls-remote` reports `git_unready`,
   not `live`.
