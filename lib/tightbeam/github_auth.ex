@@ -80,9 +80,10 @@ defmodule Tightbeam.GithubAuth do
     env = env(base_dir)
 
     with {:gh, path} when is_binary(path) <- {:gh, System.find_executable("gh")},
+         # No --active, as in cli/src/github_auth/probe.rs: older gh rejects it.
          {:auth, {:ok, {_out, 0}}} <-
            {:auth,
-            bounded_cmd("gh", ["auth", "status", "--active", "--hostname", hostname],
+            bounded_cmd("gh", ["auth", "status", "--hostname", hostname],
               stderr_to_stdout: true,
               env: env
             )},
