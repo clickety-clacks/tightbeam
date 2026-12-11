@@ -5324,6 +5324,128 @@ defmodule Tightbeam.WorkItemBracketsTest do
            ) == Enum.sort([item.id, first.id, second.id, handed.id])
   end
 
+  test "one opt-in rail follows filings and committed edits without duplicating captured filings",
+       ctx do
+    enable_insert_capture(ctx)
+    path = Path.join(ctx.law_base, "identity/rules/filed-or-modified.toml")
+
+    rule = """
+    [[reaction]]
+    name = "filed-or-modified"
+    family = "filed-or-modified"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_filed_or_modified"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = { op = "concat", args = ["w_filed_", { op = "sha256", args = [{ ref = "event.id" }] }] }, session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "Work item changed", due_at = 4102444800000, on_unavailable = "schedule" }
+    """
+
+    File.write!(path, rule)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+
+    first = create(ctx, {:user, "carla"}, %{title: "First filing"})
+    second = create(ctx, {:user, "carla"}, %{title: "Second filing"})
+    assert %{title: "Edited title"} = update(ctx, first.id, %{title: "Edited title"})
+
+    assert %{bodyUpdate: %{changed: true}} =
+             update(ctx, second.id, %{body: "body-private-sentinel"})
+
+    assert %{title: "Combined", isBug: true} =
+             update(ctx, second.id, %{title: "Combined", is_bug: true})
+
+    assert %{workItem: %{state: "closed"}} =
+             ctx.handlers["work-item-close"].(
+               work_item_call("work-item-close", {:user, "carla"}, %{work_item_id: first.id})
+             )
+
+    update(ctx, first.id, %{title: "Edited title"})
+
+    assert %{bodyUpdate: %{changed: false}} =
+             update(ctx, second.id, %{body: "body-private-sentinel"})
+
+    assert %{code: "invalid_body_patch"} =
+             update(ctx, second.id, %{title: "Refused", body: "must not write"})
+
+    failed_call =
+      work_item_call("work-item-create", {:user, "carla"}, %{title: "Rolled-back filing"})
+      |> Map.put(:on_routing_wake_scheduled_in_txn, fn _txn, _wake ->
+        raise "fixture refuses filing after admission"
+      end)
+
+    assert_raise RuntimeError, "fixture refuses filing after admission", fn ->
+      ctx.handlers["work-item-create"].(failed_call)
+    end
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM work_items WHERE title='Rolled-back filing'")
+
+    assert [first_capture] = insert_events(ctx.db, first.id)
+    assert [second_capture] = insert_events(ctx.db, second.id)
+    assert is_binary(first_capture["canonicalFiling"])
+    assert is_binary(second_capture["canonicalFiling"])
+
+    occurrences = fn ->
+      assert {:ok, rows} =
+               DB.query(ctx.db, """
+               SELECT e.event, a.status, a.result
+               FROM row_reaction_events e JOIN row_reaction_actions a
+                 ON a.org=e.org AND a.eventId=e.eventId
+               WHERE a.family='filed-or-modified'
+               """)
+
+      Enum.map(rows, fn [encoded, status, result] ->
+        refute encoded =~ "body-private-sentinel"
+        assert status in ["accepted", "pending"]
+        assert is_binary(JSON.decode!(result)["wake_id"])
+        JSON.decode!(encoded)
+      end)
+    end
+
+    observed = occurrences.()
+    assert length(observed) == 6
+
+    assert Enum.sort(for e <- observed, e["operation"] == "created", do: e["workItemId"]) ==
+             Enum.sort([first.id, second.id])
+
+    assert Enum.sort(
+             for e <- observed,
+                 e["operation"] == "modified",
+                 do: {e["workItemId"], e["changedFields"]}
+           ) ==
+             Enum.sort([
+               {first.id, ["title"]},
+               {second.id, ["body"]},
+               {second.id, ["title", "isBug"]}
+             ])
+
+    first_id = first.id
+
+    assert [%{"workItemId" => ^first_id, "after" => %{"state" => "closed"}}] =
+             Enum.filter(observed, &(&1["operation"] == "transition"))
+
+    # The legacy canonical selector and the umbrella both match the next
+    # filing; a single rail still elects only one action for that occurrence.
+    File.write!(
+      path,
+      String.replace(
+        rule,
+        ~s(["work_item_filed_or_modified"]),
+        ~s(["work_item_filed_or_modified", "work_item_observation"])
+      )
+    )
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    third = create(ctx, {:user, "carla"}, %{title: "Overlapping selectors"})
+
+    assert [%{"operation" => "created"}] =
+             Enum.filter(occurrences.(), &(&1["workItemId"] == third.id))
+  end
+
   test "managed insert keeps initial and final images apart from updates and savepoint rollback",
        ctx do
     enable_insert_capture(ctx)
