@@ -5867,6 +5867,9 @@ defmodule Tightbeam.HarklightWakesTest do
     assert prompt =~ "harklight-agent 0.2.19 at #{agent}"
     assert prompt =~ "not yet verified"
 
+    # The version notice can arrive before the first listener starts.
+    assert eventually(fn -> listens.() == 2 end)
+
     :ok = stop_supervised(HarklightWakes)
     start_supervised!({HarklightWakes, db: db})
     assert eventually(fn -> listens.() == 3 end)
