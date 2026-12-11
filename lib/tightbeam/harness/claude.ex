@@ -10,7 +10,7 @@ defmodule Tightbeam.Harness.Claude do
 
   # ACP 0.115.1 pins Claude Agent SDK 0.3.337, which bundles Claude Code
   # 2.1.337. Its ACP v1 core, which Tightbeam negotiates, is dist/v1/acp-agent.js.
-  @adapter_version "0.115.1"
+  @adapter_version "0.117.0"
   @adapter_package "claude-agent-acp"
   @adapter_bundle "v1/acp-agent.js"
   @credential_env_vars %{
