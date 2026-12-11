@@ -238,12 +238,19 @@ defmodule Tightbeam.Wire.OperatorHistoryTest do
     assert Enum.map(repeated_owner["items"], & &1["id"]) == [selected_message.id]
 
     repeated_other = read(ctx, ctx.selected, "asUser=owner&asUser=other")
-    assert_error(repeated_other, 404, "not_found")
-    refute repeated_other.resp_body =~ "private selected content"
+    assert repeated_other.status == 200
+    assert Enum.map(body(repeated_other)["items"], & &1["id"]) == [selected_message.id]
+
+    selected_identity =
+      body(repeated_other)["page"]["oldestCursor"]
+      |> Base.url_decode64!(padding: false)
+      |> JSON.decode!()
+
+    assert selected_identity["principalKind"] == "user"
+    assert selected_identity["principalId"] == "other"
 
     for {selection, user} <- [
           {ctx.selected, "unknown"},
-          {ctx.hidden, "owner"},
           {%{session_key: "missing"}, "owner"}
         ] do
       response = read(ctx, selection, "asUser=" <> user)
@@ -254,6 +261,8 @@ defmodule Tightbeam.Wire.OperatorHistoryTest do
     invalid_bearer_read = read(ctx, ctx.selected, "asUser=owner", "invalid-token")
     assert invalid_bearer_read.status == 200
     assert Enum.map(body(invalid_bearer_read)["items"], & &1["id"]) == [selected_message.id]
+
+    assert_error(read(ctx, ctx.hidden, "asUser=owner", "invalid-token"), 404, "not_found")
 
     invalid_bearer_identity =
       body(invalid_bearer_read)["page"]["oldestCursor"]
@@ -316,7 +325,7 @@ defmodule Tightbeam.Wire.OperatorHistoryTest do
     assert changed_cursor["principalId"] == ctx.admin.user_id
   end
 
-  test "org reads expose session collections with unchanged owner and admin visibility", ctx do
+  test "named Chat reads leave wake visibility owner scoped", ctx do
     append(ctx, ctx.selected, "ordinary reads")
 
     wake =
@@ -374,7 +383,15 @@ defmodule Tightbeam.Wire.OperatorHistoryTest do
                &(Map.get(&1, "content") == expected or Map.get(&1, "prompt") == expected)
              )
 
-      assert_error(read_resource(ctx, ctx.hidden, resource, "asUser=owner"), 404, "not_found")
+      foreign = read_resource(ctx, ctx.hidden, resource, "asUser=owner")
+
+      if resource == "wakes" do
+        assert_error(foreign, 404, "not_found")
+      else
+        assert foreign.status == 200, foreign.resp_body
+        assert body(foreign)["items"] == []
+      end
+
       assert read_resource(ctx, ctx.hidden, resource, "asUser=#{ctx.admin.user_id}").status == 200
 
       for token <- [ctx.selected.cli_token, ctx.owner.token] do
