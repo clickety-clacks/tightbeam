@@ -5371,15 +5371,18 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert %{code: "invalid_body_patch"} =
              update(ctx, second.id, %{title: "Refused", body: "must not write"})
 
-    failed_call =
-      work_item_call("work-item-create", {:user, "carla"}, %{title: "Rolled-back filing"})
-      |> Map.put(:on_routing_wake_scheduled_in_txn, fn _txn, _wake ->
-        raise "fixture refuses filing after admission"
-      end)
+    assert :ok =
+             DB.execute(ctx.db, """
+             CREATE TEMP TRIGGER refuse_filing_capture BEFORE INSERT ON main.row_reaction_events
+             WHEN json_extract(NEW.event,'$.kind')='work_item_state_created'
+             BEGIN SELECT RAISE(ABORT, 'test: filing capture refused'); END
+             """)
 
-    assert_raise RuntimeError, "fixture refuses filing after admission", fn ->
-      ctx.handlers["work-item-create"].(failed_call)
+    assert_raise DB.Error, ~r/filing capture refused/, fn ->
+      create(ctx, {:user, "carla"}, %{title: "Rolled-back filing"})
     end
+
+    assert :ok = DB.execute(ctx.db, "DROP TRIGGER temp.refuse_filing_capture")
 
     assert {:ok, [[0]]} =
              DB.query(ctx.db, "SELECT count(*) FROM work_items WHERE title='Rolled-back filing'")
