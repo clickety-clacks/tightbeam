@@ -6120,7 +6120,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{session_key: key} =
              Gateway.handlers(config)["spawn"].(%{
-               origin: "user:flynn",
+               origin: "user:#{ctx.device.user_id}",
                session_key: nil,
                params: %{
                  display_name: "Provisioned route",
@@ -9760,7 +9760,7 @@ defmodule Tightbeam.GatewayTest do
                "claude",
                "CLAUDE_CODE_EXECUTABLE",
                executable,
-               "user:flynn"
+               "user:#{ctx.device.user_id}"
              )
     File.ln_s!(replacement, executable <> ".new")
     File.rename!(executable <> ".new", executable)
