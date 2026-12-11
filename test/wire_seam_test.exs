@@ -615,6 +615,7 @@ defmodule Tightbeam.Wire.SeamTest do
             messageType: "progress",
             progress: 10,
             progressStage: "Build",
+            blocked: "Waiting for the index snapshot",
             nextUpdateDue: "2026-12-10T09:33:20Z"
           }
         })
@@ -622,12 +623,13 @@ defmodule Tightbeam.Wire.SeamTest do
 
     assert sent["outcome"] == "committed"
     assert_received {:prepare_args, args}
-    assert ["--next-update-due", "2026-12-10T09:33:20Z"] = Enum.take(args, -2)
+    assert ["--blocked", "Waiting for the index snapshot", "--next-update-due", "2026-12-10T09:33:20Z"] =
+             Enum.take(args, -4)
 
-    assert {:ok, [["2026-12-10T09:33:20Z"]]} =
+    assert {:ok, [["2026-12-10T09:33:20Z", "Waiting for the index snapshot"]]} =
              DB.query(
                ctx.db,
-               "SELECT json_extract(payload,'$.request.next_update_due') FROM harklight_send_operations WHERE opId=?1",
+               "SELECT json_extract(payload,'$.request.next_update_due'), json_extract(payload,'$.request.blocked') FROM harklight_send_operations WHERE opId=?1",
                [sent["opId"]]
              )
 
@@ -637,7 +639,13 @@ defmodule Tightbeam.Wire.SeamTest do
       JSON.decode!(
         dispatch_cli(ctx, session.cli_token, %{
           verb: "harklight-progress",
-          params: %{messageId: "server-item", percent: 40, stage: "Index", nextUpdateDue: "6h"}
+          params: %{
+            messageId: "server-item",
+            percent: 40,
+            stage: "Index",
+            blocked: "Snapshot is still pending",
+            nextUpdateDue: "6h"
+          }
         }).resp_body
       )["error"]
 
@@ -656,6 +664,8 @@ defmodule Tightbeam.Wire.SeamTest do
              "40",
              "--stage",
              "Index",
+             "--blocked",
+             "Snapshot is still pending",
              "--next-update-due",
              "6h"
            ]
