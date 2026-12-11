@@ -194,7 +194,7 @@ defmodule Tightbeam.HarklightAgent do
   # Passed through as given (an RFC 3339 time or a duration such as 6h); the
   # Agent parses it.
   defp blocked_args(args, nil), do: args
-  defp blocked_args(args, reason), do: args ++ ["--blocked", reason]
+  defp blocked_args(args, reason), do: args ++ ["--blocked=#{reason}"]
 
   defp next_update_due_args(args, nil), do: args
   defp next_update_due_args(args, value), do: args ++ ["--next-update-due", value]

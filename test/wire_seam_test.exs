@@ -623,8 +623,8 @@ defmodule Tightbeam.Wire.SeamTest do
 
     assert sent["outcome"] == "committed"
     assert_received {:prepare_args, args}
-    assert ["--blocked", "Waiting for the index snapshot", "--next-update-due", "2026-12-10T09:33:20Z"] =
-             Enum.take(args, -4)
+    assert ["--blocked=Waiting for the index snapshot", "--next-update-due", "2026-12-10T09:33:20Z"] =
+             Enum.take(args, -3)
 
     assert {:ok, [["2026-12-10T09:33:20Z", "Waiting for the index snapshot"]]} =
              DB.query(
@@ -632,6 +632,15 @@ defmodule Tightbeam.Wire.SeamTest do
                "SELECT json_extract(payload,'$.request.next_update_due'), json_extract(payload,'$.request.blocked') FROM harklight_send_operations WHERE opId=?1",
                [sent["opId"]]
              )
+
+    rejected =
+      dispatch_cli(ctx, session.cli_token, %{
+        verb: "harklight-progress",
+        params: %{messageId: "server-item", percent: 40, stage: "Index", blocked: nil}
+      })
+
+    assert JSON.decode!(rejected.resp_body)["error"]["code"] == "invalid_harklight_progress"
+    refute_received {:progress_args, _}
 
     # The update's outcome is uncertain: its saved request carries the due time
     # and settling retries that same operation.
@@ -643,7 +652,7 @@ defmodule Tightbeam.Wire.SeamTest do
             messageId: "server-item",
             percent: 40,
             stage: "Index",
-            blocked: "Snapshot is still pending",
+            blocked: "- Snapshot is still pending",
             nextUpdateDue: "6h"
           }
         }).resp_body
@@ -664,8 +673,7 @@ defmodule Tightbeam.Wire.SeamTest do
              "40",
              "--stage",
              "Index",
-             "--blocked",
-             "Snapshot is still pending",
+             "--blocked=- Snapshot is still pending",
              "--next-update-due",
              "6h"
            ]
