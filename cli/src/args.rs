@@ -1389,7 +1389,12 @@ COMMANDS:
         --effort <level> | --fast on|off | --host <host>)
       Change one runtime control on an existing session. Model identity remains
       separate fields. Same-harness model, effort, and Fast changes preserve the
-      engine conversation. A harness change keeps the Tightbeam session, role,
+      engine conversation.
+      If the serving Claude adapter explicitly rejects the exact model requested
+      by tune, the command returns model_unavailable and leaves the current
+      selection in place. Ambiguous or conflicting rejection details can return
+      model_apply_failed.
+      A harness change keeps the Tightbeam session, role,
       assignments and graph position. By default it leaves the transcript visible
       and sends a bounded handoff from the prior conversation on the first turn
       in the new harness. The applied result's legacy engineContext value "reset"

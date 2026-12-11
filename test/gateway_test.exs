@@ -452,6 +452,15 @@ defmodule Tightbeam.GatewayTest do
 
     def handle_call({:knows_session?, _sid}, _from, parent), do: {:reply, false, parent}
 
+    def handle_call(
+          {:new_candidate_session, _model, _cwd, _mcp, _guidance},
+          _from,
+          {parent, failure} = state
+        ) do
+      send(parent, :candidate_prepare_attempted)
+      {:reply, {:error, failure}, state}
+    end
+
     def handle_call({:new_candidate_session, _model, _cwd, _mcp, _guidance}, _from, parent) do
       send(parent, :candidate_prepare_attempted)
       {:reply, {:error, :deliberate_candidate_failure}, parent}
@@ -6093,6 +6102,45 @@ defmodule Tightbeam.GatewayTest do
     end
   end
 
+  test "cold spawn forwards an unverified model when provisioning changes the installed candidate", ctx do
+    base_dir = role_test_base("model-after-provision")
+    Archetypes.load!(base_dir)
+    ensure_global_registry()
+    host = Placement.local_host_name()
+    caller = self()
+
+    config =
+      gateway_config(base_dir, ctx.db, 0)
+      |> Map.put(:sh_out, &without_availability_selector/1)
+      |> Map.put(:patch_adapter, fn _harness, path ->
+        File.write!(path, "#!/bin/sh\n# Provisioned adapter fixture\nexit 0\n")
+        send(caller, {:replaced_adapter, path})
+        :ok
+      end)
+
+    assert %{session_key: key} =
+             Gateway.handlers(config)["spawn"].(%{
+               origin: "user:#{ctx.device.user_id}",
+               session_key: nil,
+               params: %{
+                 display_name: "Provisioned route",
+                 host: host,
+                 harness: "claude",
+                 model: "claude-fable-5-2",
+                 idempotency_key: "provisioned-route-model"
+               }
+             })
+
+    assert_receive {:replaced_adapter, path}
+    assert File.read!(path) =~ "Provisioned adapter fixture"
+    assert Org.get(ctx.db, key).model == Model.new("claude-fable-5-2")
+  end
+
+  defp without_availability_selector([command | args]) do
+    refute Enum.any?(args, &String.contains?(&1, "function inspectLaunch"))
+    System.cmd(command, args)
+  end
+
   test "fresh PDO and orchestrator spawns resolve their defaults without changing coder choice",
        ctx do
     base_dir = role_test_base("engineering-default-spawn")
@@ -9631,6 +9679,56 @@ defmodule Tightbeam.GatewayTest do
     end
   end
 
+  for {label, message_ref, detail_ref, expected_code} <- [
+        {"exact message", "claude-fable-5-2", nil, "model_unavailable"},
+        {"exact nested detail", nil, "claude-fable-5-2", "model_unavailable"},
+        {"different ID", "a-different-model", nil, "model_apply_failed"},
+        {"exact message conflicts with detail", "claude-fable-5-2", "a-different-model",
+         "model_apply_failed"},
+        {"exact detail conflicts with message", "a-different-model", "claude-fable-5-2",
+         "model_apply_failed"}
+      ] do
+    test "same-harness tune preserves the stored selection on #{label}", ctx do
+      ref = "claude-fable-5-2"
+      sid = "serving-model-refusal"
+      reason = model_refusal_fixture(ref, unquote(message_ref), unquote(detail_ref))
+      config = claude_tune_fixture(ctx, sid, resident: false, load_result: {:error, reason})
+      pointer = Org.current_pointer(ctx.db, "k1")
+      model = Org.get(ctx.db, "k1").model
+      counts = spawn_creation_counts(ctx.db)
+
+      assert %{ok: false, code: unquote(expected_code)} =
+               tune_claude_fixture(config, %{setting: "set_model", model: ref})
+
+      assert_receive {:tune_session_loaded, ^sid, %Model{family: ^ref}, _cwd, _mcp, _guidance}
+      assert Org.current_pointer(ctx.db, "k1") == pointer
+      assert Org.get(ctx.db, "k1").model == model
+      assert spawn_creation_counts(ctx.db) == counts
+      refute_received {:tune_session_created, _}
+      refute_received {:tune_session_closed, _}
+    end
+  end
+
+  defp model_refusal_fixture(ref, message_ref, detail_ref) do
+    prefix = "Invalid value for config option model: "
+
+    raw = %{
+      "code" => -32_000,
+      "message" => if(message_ref, do: prefix <> message_ref, else: "Internal error"),
+      "data" => %{"details" => if(detail_ref, do: prefix <> detail_ref)}
+    }
+
+    diagnostic =
+      Tightbeam.ErrorDiagnostic.from_reason(raw,
+        operation: "session/set_config_option",
+        origin: "acp_adapter",
+        config_id: "model",
+        value: ref
+      )
+
+    Tightbeam.ErrorDiagnostic.diagnosed(raw, diagnostic)
+  end
+
   defp claude_tune_fixture(ctx, sid, opts) do
     base_dir = role_test_base(sid)
     Archetypes.load!(base_dir)
@@ -9642,6 +9740,39 @@ defmodule Tightbeam.GatewayTest do
     start_supervised!({CoordinatorStub, adapter})
     put_host_catalog(host, "claude", ["claude-sonnet-4-6"])
     gateway_config(base_dir, ctx.db, 0)
+  end
+
+  test "warm tune uses its serving response after the configured executable symlink changes", ctx do
+    config = claude_tune_fixture(ctx, "prior-serving-engine", resident: true)
+    host = Placement.local_host_name()
+    executable = Path.join(config.base_dir, "selected-claude")
+    older = executable <> "-older"
+    replacement = executable <> "-replacement"
+    File.write!(older, "#!/bin/sh\nprintf '2.1.291\\n'\n")
+    File.write!(replacement, "#!/bin/sh\nprintf '2.1.334\\n'\n")
+    File.chmod!(older, 0o700)
+    File.chmod!(replacement, 0o700)
+    File.ln_s!(older, executable)
+    assert {:ok, _overlay} =
+             Placement.set_env_overlay(
+               ctx.db,
+               host,
+               "claude",
+               "CLAUDE_CODE_EXECUTABLE",
+               executable,
+               "user:#{ctx.device.user_id}"
+             )
+    File.ln_s!(replacement, executable <> ".new")
+    File.rename!(executable <> ".new", executable)
+    config = Map.put(config, :sh_out, &without_availability_selector/1)
+
+    assert %{ok: true} =
+             tune_claude_fixture(config, %{setting: "set_model", model: "claude-fable-5-2"})
+
+    assert_receive {:tune_session_switched, "prior-serving-engine",
+                    %Model{family: "claude-fable-5-2"}, _cwd, _mcp, _guidance}
+
+    assert Org.get(ctx.db, "k1").model.family == "claude-fable-5-2"
   end
 
   defp tune_claude_fixture(config, params \\ %{setting: "set_model", model: "claude-sonnet-4-6"}) do
@@ -13208,6 +13339,39 @@ defmodule Tightbeam.GatewayTest do
     end
 
     assert :none = Ledger.claim_next(ctx.db, "k1", "test")
+  end
+
+  for {label, message_ref, detail_ref, expected_code} <- [
+        {"exact nested detail", nil, "gpt-5.6-sol", "model_unavailable"},
+        {"exact message conflicts with detail", "gpt-5.6-sol", "gpt-different",
+         "model_apply_failed"},
+        {"exact detail conflicts with message", "gpt-different", "gpt-5.6-sol",
+         "model_apply_failed"}
+      ] do
+    test "switch destination #{label} preserves the source configuration", ctx do
+      ref = "gpt-5.6-sol"
+      reason = model_refusal_fixture(ref, unquote(message_ref), unquote(detail_ref))
+      failure = {:session_prepare_failed, reason, "refused-destination",
+                 %{status: "verified", reason: nil}}
+      candidate = start_supervised!({FailingCandidateAdapterStub, {self(), failure}})
+      {config, _host} = queued_harness_switch_config!(ctx, "switch-model-refusal", candidate)
+      Org.append_pointer(ctx.db, "k1", "source-session", "created")
+      source = Org.get(ctx.db, "k1")
+      pointer = Org.current_pointer(ctx.db, "k1")
+      counts = spawn_creation_counts(ctx.db)
+
+      assert %{ok: false, code: unquote(expected_code), cleanup_status: "verified"} =
+               Gateway.handlers(config)["tune"].(%{
+                 origin: "user:carla",
+                 session_key: "k1",
+                 params: %{setting: "set_harness", harness: "codex", model: ref}
+               })
+
+      assert_receive :candidate_prepare_attempted
+      assert Org.get(ctx.db, "k1") == source
+      assert Org.current_pointer(ctx.db, "k1") == pointer
+      assert spawn_creation_counts(ctx.db) == counts
+    end
   end
 
   test "queued set_harness candidate failure leaves source, history, and queue intact", ctx do

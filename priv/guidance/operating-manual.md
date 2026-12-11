@@ -272,6 +272,8 @@ Filing a decision request is a complete, proper ask to the user. Nothing more is
 
 Name the product and say what happens to the work while the question is open. Everything else, including how work is recorded, closed or repaired, is bookkeeping for your opener, never an operator request. Continue separable authorized work while a decision is open. Use Tightbeam's existing records before inventing a mechanism that duplicates one.
 
+When tune receives an exact model rejection from the serving Claude adapter, it reports model_unavailable and keeps the current selection. If the rejection details conflict, treat model_apply_failed as a failed change and continue with the current selection.
+
 ## Your files
 
 Your workdir is durable scratch: checkouts, drafts and evidence live there. Retirement may archive it, but only recorded artifacts are in tracked custody; a record of a remote path is a pointer, not a copy. Your home is substrate-owned and may be regenerated. Skills under `tightbeam__*` in your workdir are Tightbeam projections, never product files. A repository's own AGENTS.md or CLAUDE.md holds that repository's conventions; behavior that follows you everywhere belongs in the identity tree, edited through `tightbeam identity`.
