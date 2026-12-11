@@ -1254,7 +1254,7 @@ COMMANDS:
       day. If it is below 100% and not updated by then, a reminder arrives as a wake.
       Add --reply to request Chat on the session route where Harklight supports it.
       Harklight decides which types, kinds, choices, and answer UI it accepts with progress.
-      FYI is acknowledged with Seen; request needs a choice, --reply, or --answer-ui. Importance is
+      FYI offers an Acknowledged checkmark; request needs a choice, --reply, or --answer-ui. Importance is
       your view; Harklight's ranking decides the priority the recipient sees.
       Correct and resend only after a definite refusal;
       settle an uncertain send with the same operation.
@@ -3642,7 +3642,7 @@ fn parse_flags(
                     return Err("--answer-ui requires --type request; add --type request or remove --answer-ui".to_owned());
                 }
                 None => {
-                    return Err("--type is required: use --type fyi for a Seen-only message or --type request for choices or a reply".to_owned());
+                    return Err("--type is required: use --type fyi for a message the person can acknowledge or --type request for choices or a reply".to_owned());
                 }
             };
             if progress.is_none() && answer_ui.is_some() && message_type != "request" {
@@ -6892,7 +6892,7 @@ mod tests {
                 "--title",
                 "Question",
             ])),
-            Err("--type is required: use --type fyi for a Seen-only message or --type request for choices or a reply".to_owned())
+            Err("--type is required: use --type fyi for a message the person can acknowledge or --type request for choices or a reply".to_owned())
         );
     }
 

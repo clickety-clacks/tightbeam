@@ -11095,7 +11095,8 @@ defmodule Tightbeam.Gateway do
     case {session, caller} do
       {%{state: "active"} = active, %{owner_user_id: caller_owner}} ->
         if caller_owner == active.owner_user_id or admin_caller?(db, call) or
-             repair_tune_authorized?(db, call, active),
+             repair_tune_authorized?(db, call, active) or
+             participant_model_tune?(db, call, active),
            do: {:ok, active},
            else: {:error, tune_error("not_found", "session not found")}
 
@@ -11103,6 +11104,17 @@ defmodule Tightbeam.Gateway do
         {:error, tune_error("not_found", "session not found")}
     end
   end
+
+  defp participant_model_tune?(
+         db,
+         %{user_model_switch: true, principal: {:user, user_id}, params: params},
+         session
+       ) do
+    params[:setting] in ["set_model", "set_harness"] and is_binary(params[:model]) and
+      model_choice_participant?(db, session.session_key, user_id)
+  end
+
+  defp participant_model_tune?(_db, _call, _session), do: false
 
   defp repair_tune_authorized?(db, %{repair_assignment_id: assignment_id} = call, session) do
     with {:ok, assignment} <- repair_assignment(db, assignment_id),
@@ -14687,6 +14699,25 @@ defmodule Tightbeam.Gateway do
         _ ->
           nil
       end
+    end
+  end
+
+  # The refusal record identifies the first-turn model-choice flow. The turn
+  # carries the dispatch origin independently of the display-only submitter.
+  @doc false
+  def model_choice_participant?(db, session_key, user_id) do
+    origin = "user:" <> user_id
+
+    case DB.query(
+           db,
+           "SELECT seq, origin, status FROM turns WHERE sessionKey = ?1 ORDER BY seq DESC LIMIT 1",
+           [session_key]
+         ) do
+      {:ok, [[seq, ^origin, status]]} when status in ["failed", "failed_unknown"] ->
+        is_list(stored_role_model_choices(db, session_key, seq))
+
+      _ ->
+        false
     end
   end
 

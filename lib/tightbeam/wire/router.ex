@@ -340,7 +340,8 @@ defmodule Tightbeam.Wire.Router do
       "features" => [
         "stale-turn-settlement-v1",
         "transcript-filters-v1",
-        "test-provider-base-urls-v1"
+        "test-provider-base-urls-v1",
+        "userModelSwitch"
       ],
       "adapters" => snapshot.adapters,
       "adaptersAsOf" => snapshot.as_of,
@@ -443,6 +444,12 @@ defmodule Tightbeam.Wire.Router do
 
                   _ ->
                     call
+                end
+
+              call =
+                case {auth, verb, principal} do
+                  {:org, "tune", {:user, _}} -> Map.put(call, :user_model_switch, true)
+                  _ -> call
                 end
 
               dispatch_with_artifact_upload(conn, call)
@@ -997,9 +1004,17 @@ defmodule Tightbeam.Wire.Router do
     conn = Plug.Conn.fetch_query_params(conn)
     key = conn.query_params["sessionKey"] || ""
 
-    with {:ok, device} <- device_auth(conn),
-         {:ok, _session} <- visible_session(key, device, conn) do
-      if conn.query_params["switchableModelsOnly"] == "true" do
+    switchable_only? = conn.query_params["switchableModelsOnly"] == "true"
+
+    scope =
+      if switchable_only? do
+        with {:ok, device} <- device_auth(conn), do: visible_session(key, device, conn)
+      else
+        session_status_session(key, conn)
+      end
+
+    with {:ok, _session} <- scope do
+      if switchable_only? do
         case switchable_model_status(conn).(key) do
           nil -> error(conn, 404, "not_found")
           status when is_map(status) -> json(conn, 200, status)
@@ -4040,6 +4055,33 @@ defmodule Tightbeam.Wire.Router do
 
   defp switchable_model_status(conn),
     do: deps(conn)[:switchable_model_status] || (&Tightbeam.Gateway.switchable_model_status/1)
+
+  defp session_status_session(key, conn) do
+    if Tightbeam.Wire.OperatorSession.operator_token?(bearer_token(conn), deps(conn)) do
+      case Tightbeam.Wire.OperatorSession.resolve_user(db(conn), conn.query_params["asUser"]) do
+        {:ok, user} ->
+          Tightbeam.RequestContext.resolve_principal("user", user.user_id)
+
+          case visible_session(key, user, conn) do
+            {:error, 404, "not_found", nil} = error ->
+              if Tightbeam.Gateway.model_choice_participant?(db(conn), key, user.user_id),
+                do: {:ok, :participant},
+                else: error
+
+            visible ->
+              visible
+          end
+
+        {:error, "not_found"} ->
+          {:error, 404, "not_found", nil}
+
+        {:error, "invalid_message"} ->
+          {:error, 400, "invalid_message", "asUser is required"}
+      end
+    else
+      with {:ok, device} <- device_auth(conn), do: visible_session(key, device, conn)
+    end
+  end
 
   defp cli_auth(conn) do
     with {:ok, auth} <- cli_token_auth(conn),
