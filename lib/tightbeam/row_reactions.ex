@@ -32,22 +32,16 @@ defmodule Tightbeam.RowReactions do
     to: Tightbeam.RowReactions.WorkItemFollowthrough,
     as: :terminal_in_txn
 
-  def observe_work_item_edit_in_txn(txn, item, principal, changed_fields) do
+  def observe_work_item_edit_in_txn(txn, item_id, source, changed_fields) do
     if Enum.any?(
          Rules.reaction_rails(txn),
          &Plan.matches_event?(&1, %{"kind" => "work_item_modified"})
        ) do
       observe_work_item_in_txn(
         txn,
-        item.id,
+        item_id,
         "modified",
-        %{
-          kind: "work_item_update",
-          id: item.rowVersion,
-          at: item.rowVersion,
-          principal: principal,
-          changed_fields: Enum.map(changed_fields, &Atom.to_string/1)
-        },
+        Map.put(source, :changed_fields, Enum.map(changed_fields, &Atom.to_string/1)),
         %{}
       )
     end
@@ -62,7 +56,7 @@ defmodule Tightbeam.RowReactions do
       case {source.kind, operation} do
         {"row_capture", "state_created"} -> "work_item_state_created"
         {"row_capture", _} -> "work_item_state_change"
-        {"work_item_update", "modified"} -> "work_item_modified"
+        {_, "modified"} -> "work_item_modified"
         _ -> "work_item_observation"
       end
 

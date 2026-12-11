@@ -337,13 +337,14 @@ defmodule Tightbeam.WorkItems do
 
             {:ok, item, created?, routing_wake} ->
               owner = params.delivery_owner_session_key
+              event = owner_change_event("delivery_owner_handoff", call.principal)
 
               {item, {card_state, card_id}, owner_changed?} =
                 write_delivery_owner_in_txn(
                   txn,
                   item,
                   owner,
-                  owner_change_event("delivery_owner_handoff", call.principal),
+                  event,
                   fn updated ->
                     case Tightbeam.Assignments.ensure_delivery_owner_card_in_txn(
                            txn,
@@ -376,6 +377,10 @@ defmodule Tightbeam.WorkItems do
                 )
               else
                 raise "delivery-owner handoff did not schedule its wake"
+              end
+
+              if owner_changed? and not created? do
+                observe_delivery_owner_edit_in_txn(txn, item.id, event)
               end
 
               Publisher.maybe_accepted_in_txn(txn, call, %{id: item.id})
@@ -667,8 +672,13 @@ defmodule Tightbeam.WorkItems do
 
             Tightbeam.RowReactions.observe_work_item_edit_in_txn(
               txn,
-              updated,
-              params[:principal],
+              updated.id,
+              %{
+                kind: "work_item_update",
+                id: updated.rowVersion,
+                at: updated.rowVersion,
+                principal: params[:principal]
+              },
               changed
             )
 
@@ -836,12 +846,20 @@ defmodule Tightbeam.WorkItems do
   def transfer_delivery_owner_in_txn(txn, item_id, source, target, event) do
     case fetch_in_txn(txn, item_id) do
       %{state: "open", deliveryOwnerSessionKey: ^source} = item ->
-        write_delivery_owner_in_txn(txn, item, target, event)
+        {_item, _result, changed?} = write_delivery_owner_in_txn(txn, item, target, event)
+
+        if changed?, do: observe_delivery_owner_edit_in_txn(txn, item_id, event)
         :ok
 
       _ ->
         raise "selected work item changed during custody transfer"
     end
+  end
+
+  defp observe_delivery_owner_edit_in_txn(txn, item_id, event) do
+    Tightbeam.RowReactions.observe_work_item_edit_in_txn(txn, item_id, event, [
+      :deliveryOwnerSessionKey
+    ])
   end
 
   defp observe_owner_change_in_txn(txn, item, receiver, event) do

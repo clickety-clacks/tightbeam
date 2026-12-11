@@ -82,8 +82,9 @@ Its waiting, running, waits and questions fields also require wait links.
 Use `events = ["work_item_filed_or_modified"]` in an explicitly configured
 row-reaction rail. The selector matches ordinary filings, successful
 `work-item-update` edits, and lifecycle changes across work items under the
-rule's existing scope. An ordinary edit reports the changed field names in
-`event.changedFields`. The event carries no body text. No-op or refused
+rule's existing scope. A handoff of an existing item or session custody
+transfer also matches when it changes the item's delivery owner. An ordinary
+edit reports the changed field names in `event.changedFields`. The event carries no body text. No-op or refused
 writes do not match. A request combining body and metadata remains invalid.
 
 Canonical filings and lifecycle writes keep their existing occurrence IDs.
