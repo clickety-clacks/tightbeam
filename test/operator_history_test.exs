@@ -287,17 +287,28 @@ defmodule Tightbeam.Wire.OperatorHistoryTest do
            ).status == 200
 
     assert read(ctx, ctx.hidden, "asUser=" <> ctx.admin.user_id).status == 200
-    assert_error(read(ctx, ctx.hidden, "asUser=owner"), 404, "not_found")
+    assert read(ctx, ctx.hidden, "asUser=owner").status == 200
 
     {:ok, _} = DB.query(ctx.db, "UPDATE users SET isAdmin=0 WHERE userId=?1", [ctx.admin.user_id])
-    assert_error(read(ctx, ctx.hidden, "asUser=" <> ctx.admin.user_id), 404, "not_found")
+    demoted = read(ctx, ctx.selected, "asUser=" <> ctx.admin.user_id)
+    assert demoted.status == 200
+
+    demoted_identity =
+      body(demoted)["page"]["oldestCursor"]
+      |> Base.url_decode64!(padding: false)
+      |> JSON.decode!()
+
+    assert demoted_identity["principalKind"] == "user"
+    assert demoted_identity["principalId"] == ctx.admin.user_id
 
     {:ok, _} =
       DB.query(ctx.db, "UPDATE sessions SET ownerUserId='other' WHERE sessionKey=?1", [
         ctx.selected.session_key
       ])
 
-    assert_error(read(ctx, ctx.selected, "asUser=owner"), 404, "not_found")
+    transferred = read(ctx, ctx.selected, "asUser=owner")
+    assert transferred.status == 200
+    assert Enum.map(body(transferred)["items"], & &1["id"]) == [selected_message.id]
   end
 
   test "cursors remain bound to selected session and current user principal", ctx do
