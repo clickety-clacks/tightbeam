@@ -435,7 +435,7 @@ defmodule Tightbeam.Wire.SeamTest do
         harklight_frame(%{kind: "journal", journal_id: "wire-fixture-journal"})
 
       ["send", "--prepare", "--op-id", op | _] = args ->
-        assert "--reply" in args
+        refute "--reply" in args
         refute "--vendor-session-id" in args
 
         for pair <- [

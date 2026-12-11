@@ -1488,8 +1488,6 @@ defmodule Tightbeam.HarklightWakesTest do
     reason = "Harklight refused the supplied combination"
 
     for {fields, message_args, choices} <- cases do
-      reply = if fields[:reply], do: ["--reply"], else: []
-
       runner = fn
         ["journal-id"] ->
           {JSON.encode!(%{"kind" => "journal", "journal_id" => "journal-1"}), 0}
@@ -1499,7 +1497,6 @@ defmodule Tightbeam.HarklightWakesTest do
                    ["--session", "new", "--sender-id", "sender", "--title", "Question"] ++
                      message_args ++
                      ["--importance", "high"] ++
-                     reply ++
                      ["--progress", "42", "--progress-stage", " Review "] ++ choices
 
           {JSON.encode!(%{
@@ -2933,7 +2930,7 @@ defmodule Tightbeam.HarklightWakesTest do
       ["send", "--prepare", "--op-id", op | args] ->
         refute "--controller" in args
         refute "--route" in args
-        assert "--reply" in args
+        refute "--reply" in args
 
         for pair <- [
               ["--type", "request"],
