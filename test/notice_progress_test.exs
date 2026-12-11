@@ -1,7 +1,7 @@
 defmodule Tightbeam.NoticeProgressTest do
   use Tightbeam.TestCase, async: true
 
-  alias Tightbeam.{DB, NoticeProgress, Schema, Wakes}
+  alias Tightbeam.{DB, NoticeProgress, Schema}
   alias Tightbeam.DB.Txn
 
   test "notice progress and legacy readers keep their answers on partial records" do
@@ -15,31 +15,30 @@ defmodule Tightbeam.NoticeProgressTest do
       """)
 
     cases = [
-      # Wake state, fired time, receipt, batch, member, carrier receipt, progress, rumination
-      {"pending", nil, nil, nil, nil, nil, :pending, :pending},
-      {"pending", 2, nil, nil, nil, nil, :staged, :staged},
-      {"fired", nil, nil, nil, nil, nil, :staged, :delivered},
-      {"pending", nil, 1, nil, nil, nil, :delivered, :pending},
-      {"pending", 2, 2, nil, nil, nil, :delivered, :staged},
-      {"canceled", 2, 1, nil, nil, nil, :cancelled, :none},
-      {"pending", nil, nil, "open", "active", nil, :staged, :staged},
-      {"pending", nil, nil, "sealed", "included", nil, :sealed, :staged},
-      {"pending", nil, nil, "sealed", "active", nil, :staged, :staged},
-      {"pending", nil, nil, "delivery_pending", "included", nil, :sealed, :staged},
-      {"pending", nil, nil, "delivery_pending", "canceled", nil, :pending, :pending},
-      {"pending", nil, nil, "delivery_pending", "included", 1, :delivered, :staged},
-      {"pending", nil, nil, "delivered", "included", nil, :delivered, :pending},
-      {"pending", nil, nil, "delivered", "active", 1, :pending, :pending},
-      {"pending", nil, nil, "delivery_pending", "active", 1, :staged, :staged},
-      {"fired", 2, nil, "delivery_failed", "included", nil, :sealed, :delivered}
+      # Wake state, fired time, receipt, batch, member, carrier receipt, progress
+      {"pending", nil, nil, nil, nil, nil, :pending},
+      {"pending", 2, nil, nil, nil, nil, :staged},
+      {"fired", nil, nil, nil, nil, nil, :staged},
+      {"pending", nil, 1, nil, nil, nil, :delivered},
+      {"pending", 2, 2, nil, nil, nil, :delivered},
+      {"canceled", 2, 1, nil, nil, nil, :cancelled},
+      {"pending", nil, nil, "open", "active", nil, :staged},
+      {"pending", nil, nil, "sealed", "included", nil, :sealed},
+      {"pending", nil, nil, "sealed", "active", nil, :staged},
+      {"pending", nil, nil, "delivery_pending", "included", nil, :sealed},
+      {"pending", nil, nil, "delivery_pending", "canceled", nil, :pending},
+      {"pending", nil, nil, "delivery_pending", "included", 1, :delivered},
+      {"pending", nil, nil, "delivered", "included", nil, :delivered},
+      {"pending", nil, nil, "delivered", "active", 1, :pending},
+      {"pending", nil, nil, "delivery_pending", "active", 1, :staged},
+      {"fired", 2, nil, "delivery_failed", "included", nil, :sealed}
     ]
 
-    for {{state, fired_at, receipt, batch_state, member, carrier_receipt, progress, rumination},
-         index} <-
+    for {{state, fired_at, receipt, batch_state, member, carrier_receipt, progress}, index} <-
           Enum.with_index(cases, 1) do
       id = "notice-#{index}"
 
-      assert {:ok, {^progress, ^rumination, has_receipt, recipient}} =
+      assert {:ok, {^progress, has_receipt, recipient}} =
                DB.transaction(db, fn txn ->
                  insert_wake(txn, id, state, fired_at, receipt)
 
@@ -67,18 +66,18 @@ defmodule Tightbeam.NoticeProgressTest do
                      [id]
                    )
 
-                 {NoticeProgress.read_in_txn(txn, id),
-                  Wakes.rumination_status_in_txn(txn, id, "sender"), has_receipt, recipient}
+                 {NoticeProgress.read_in_txn(txn, id), has_receipt, recipient}
                end)
 
       assert has_receipt == if(receipt, do: 1, else: 0)
       assert recipient == if(receipt == 1, do: "recipient", else: nil)
-      assert Wakes.rumination_exists?(db, id, "sender") == rumination in [:staged, :delivered]
     end
 
     assert {:ok, nil} = DB.transaction(db, &NoticeProgress.read_in_txn(&1, "absent"))
   end
 
+  # Rows carry the retired rumination marker that older releases wrote; the
+  # progress readers ignore it.
   defp insert_wake(txn, id, state, fired_at, receipt) do
     Txn.q(
       txn,

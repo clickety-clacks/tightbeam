@@ -676,25 +676,6 @@ defmodule Tightbeam.EscalationDeliveryFixture do
                params: %{work_item_id: item.id, delivery_owner_session_key: "mid"}
              })
 
-    # Dispatching a work-item-linked assignment requires the dispatcher to have
-    # ruminated on the item first (a fired rumination wake it created).
-    rumination =
-      Wakes.schedule(ctx.db, %{
-        session_key: "mid",
-        origin: @origin,
-        prompt: "ruminate on #{item.id}",
-        due_at: System.system_time(:millisecond),
-        work_item_id: item.id,
-        rumination: true,
-        creator_session_key: "mid"
-      })
-
-    :ok =
-      DB.execute(
-        ctx.db,
-        "UPDATE wakes SET state='fired' WHERE wakeId='#{rumination.wake_id}'"
-      )
-
     assignment =
       Assignments.__handle__(ctx.db, "dispatch", %{
         verb: "dispatch",
@@ -781,7 +762,7 @@ defmodule Tightbeam.EscalationDeliveryFixture do
              {"lib/tightbeam/delivery.ex", "Delivery.deliver_prompt_in_txn/5",
               "deliver_waiting_human_post_in_txn/6"} => 1,
              {"lib/tightbeam/assignments.ex", "Delivery.deliver_prompt_in_txn/5",
-              "open_dispatch_result/2"} => 1,
+              "dispatch_result/2"} => 1,
              {"lib/tightbeam/wakes.ex", "Delivery.deliver_prompt_in_txn/5", "fire_in_txn/3"} => 1,
              {"lib/tightbeam/wakes.ex", "Delivery.deliver_prompt_in_txn/5",
               "deliver_wait_in_txn/3"} => 1,

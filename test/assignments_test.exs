@@ -6307,36 +6307,15 @@ defmodule Tightbeam.AssignmentsTest do
              DB.query(ctx.db, "SELECT count(*) FROM assignments WHERE id = ?1", [assignment.id])
   end
 
-  test "unowned dispatch opens with advisory rumination and cancels its routing bracket",
+  test "session dispatch on a fresh work item opens the assignment without a rumination wake or warning",
        ctx do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
-    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     session(ctx.db, "dispatcher", "carla")
-
-    {:appended, current_message} =
-      Projection.append(ctx.db, %{
-        session_key: "dispatcher",
-        role: "user",
-        content: "current dispatcher turn",
-        sender: "session:dispatcher"
-      })
-
-    {:ok, current_seq} =
-      Ledger.enqueue(ctx.db, %{
-        session_key: "dispatcher",
-        message_id: current_message.id,
-        origin: "session:dispatcher",
-        prompt: "current dispatcher turn"
-      })
-
-    {:ok, current_turn} = Ledger.claim_next(ctx.db, "dispatcher", "dispatch-rumination-test")
-    assert current_turn.seq == current_seq
 
     work_item =
       handle(
         ctx,
         "work-item-create",
-        work_item_call("work-item-create", {:user, "carla"}, %{title: "Rumination rail"})
+        work_item_call("work-item-create", {:user, "carla"}, %{title: "Fresh dispatch"})
       )
 
     assert {:ok, [[routing_wake_id]]} =
@@ -6373,21 +6352,18 @@ defmodule Tightbeam.AssignmentsTest do
                [work_item.id, Org.personal_session_key("carla")]
              )
 
-    assert {:ok,
-            %{
-              rumination_required: true,
-              work_item_id: work_item_id,
-              message: message,
-              id: assignment_id,
-              workItemId: assignment_work_item_id,
-              state: "open"
-            }} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
+    assert {:ok, [[wakes_before]]} = DB.query(ctx.db, "SELECT count(*) FROM wakes")
 
-    assert work_item_id == work_item.id
+    assert {:ok, %{id: assignment_id, workItemId: assignment_work_item_id, state: "open"} = result} =
+             Dispatch.dispatch(ctx.db, ctx.handlers, call)
+
     assert assignment_work_item_id == work_item.id
 
-    assert message ==
-             "Rumination is scheduled for #{work_item.id}; this dispatch opened the assignment anyway."
+    # The result is the opened assignment alone: no rumination fields and no
+    # warning about an outstanding digest turn.
+    for key <- [:rumination_required, :rumination_status, :warning, :message, :work_item_id] do
+      refute Map.has_key?(result, key), "dispatch result carried #{inspect(key)}"
+    end
 
     assert {:ok, [[1, ^assignment_id]]} =
              DB.query(
@@ -6395,162 +6371,27 @@ defmodule Tightbeam.AssignmentsTest do
                "SELECT count(*),MIN(id) FROM assignments WHERE subject = 'ship the rail'"
              )
 
-    # Dispatch opened the assignment, so its owner-routing bracket is canceled;
-    # the advisory rumination wake remains pending on the dispatcher.
-    pending = Wakes.list_pending(ctx.db)
-    wake = Enum.find(pending, & &1.rumination)
-    assert wake
-
-    refute Enum.any?(pending, fn w ->
-             not w.rumination and w.work_item_id == work_item.id and
-               w.session_key == Org.personal_session_key("carla")
-           end)
-
+    # Dispatch opened the assignment, so its owner-routing bracket is canceled,
+    # and no wake was scheduled back to the dispatcher.
     assert {:ok, [[nil]]} =
              DB.query(ctx.db, "SELECT routingWakeId FROM work_items WHERE id = ?1", [work_item.id])
 
     assert {:ok, [["canceled"]]} =
              DB.query(ctx.db, "SELECT state FROM wakes WHERE wakeId = ?1", [routing_wake_id])
 
-    assert wake.session_key == "dispatcher"
-    assert wake.creator_session_key == "dispatcher"
-    assert wake.origin == "agent:dispatcher"
-    assert wake.rumination
-    assert wake.work_item_id == work_item.id
-
-    assert wake.prompt ==
-             "digest: Ruminate on work-item #{work_item.id} against the whole spec and its spirit. The assignment has already been dispatched: subject=ship the rail brief=Implement the ratified behavior. When you've thought it through, review the open assignment and adjust it if needed."
-
-    assert wake.delivery_rule == NoticeBatcher.rule()
-
-    # The same idempotency key replays the already-opened assignment while the
-    # one rumination source remains pending.
-    assert {:ok, %{id: ^assignment_id}} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
-
-    assert {:ok, [[1]]} =
-             DB.query(
-               ctx.db,
-               "SELECT COUNT(*) FROM wakes WHERE rumination=1 AND work_item_id=?1 AND creatorSessionKey='dispatcher' AND state='pending'",
-               [work_item.id]
-             )
-
-    # A prompt delivery can reach Gateway while the dispatcher is still running.
-    # It must retain this exact wake as an editable batch source, and a retry
-    # with the same wake ID must not insert a second source.
-    assert :queued =
-             Gateway.deliver_prompt(wake.session_key, wake.origin, wake.prompt,
-               db: ctx.db,
-               wake_id: wake.wake_id,
-               sender: wake.origin,
-               target_gate: wake
-             )
-
-    assert Wakes.rumination_exists?(ctx.db, work_item.id, "dispatcher")
-
-    assert {:ok, :staged} =
-             DB.transaction(ctx.db, fn txn ->
-               Wakes.rumination_status_in_txn(txn, work_item.id, "dispatcher")
-             end)
-
-    assert {:ok, [[1]]} =
-             DB.query(
-               ctx.db,
-               "SELECT COUNT(*) FROM wakes WHERE wakeId=?1 AND state='pending' AND firedAt IS NOT NULL",
-               [wake.wake_id]
-             )
-
-    assert :queued =
-             Gateway.deliver_prompt(wake.session_key, wake.origin, wake.prompt,
-               db: ctx.db,
-               wake_id: wake.wake_id,
-               sender: wake.origin,
-               target_gate: wake
-             )
-
-    assert {:ok, [[1]]} =
-             DB.query(
-               ctx.db,
-               "SELECT COUNT(*) FROM wakes WHERE rumination=1 AND work_item_id=?1 AND creatorSessionKey='dispatcher'",
-               [work_item.id]
-             )
-
-    assert {:ok, [[1]]} =
-             DB.query(
-               ctx.db,
-               "SELECT COUNT(*) FROM turns WHERE sessionKey='dispatcher' AND status IN ('queued','running')"
-             )
-
-    assert :ok =
-             Ledger.finish(ctx.db, current_seq, "delivered", nil,
-               owner_lease: current_turn.owner_lease
-             )
-
-    [carrier_id] = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1_000)
-    assert Wakes.rumination_exists?(ctx.db, work_item.id, "dispatcher")
-
-    assert [%{delivery_wake_id: ^carrier_id, member_state: "included", batch_state: "delivered"}] =
-             NoticeBatcher.source_refs(ctx.db, wake.wake_id)
-
-    carrier = Wakes.get(ctx.db, carrier_id)
-
-    # recover admits the ready snapshot atomically, after the running turn ends.
-    # The explicit delivery below must replay that exact committed carrier.
-    assert carrier.state == "fired"
-    assert carrier.digest
-    assert Wakes.get(ctx.db, wake.wake_id).state == "fired"
-
-    assert {:ok, [[carrier_seq, "dispatcher", "queued", carrier_prompt]]} =
-             DB.query(
-               ctx.db,
-               "SELECT seq,sessionKey,status,prompt FROM turns WHERE wakeId=?1",
-               [carrier_id]
-             )
-
-    assert carrier_prompt =~ wake.prompt
-    assert carrier_prompt =~ wake.wake_id
-
     assert {:ok, [[0]]} =
-             DB.query(ctx.db, "SELECT COUNT(*) FROM turns WHERE wakeId=?1", [wake.wake_id])
+             DB.query(
+               ctx.db,
+               """
+               SELECT count(*) FROM wakes
+               WHERE sessionKey = 'dispatcher' OR creatorSessionKey = 'dispatcher'
+                  OR prompt LIKE 'digest:%' OR rumination <> 0
+               """
+             )
 
-    snapshot_tables = [
-      {"turns", "seq"},
-      {"messages", "id"},
-      {"wakes", "wakeId"},
-      {"notice_batches", "batchId"},
-      {"notice_batch_members", "memberId"}
-    ]
+    assert {:ok, [[wakes_after]]} = DB.query(ctx.db, "SELECT count(*) FROM wakes")
+    assert wakes_after == wakes_before
 
-    committed_rows =
-      for {table, key} <- snapshot_tables, into: %{} do
-        assert {:ok, rows} = DB.query(ctx.db, "SELECT * FROM #{table} ORDER BY #{key}")
-        {table, rows}
-      end
-
-    assert {:ok, {:duplicate, %{wake_id: ^carrier_id, turn_seq: ^carrier_seq}}} =
-             DB.transaction(ctx.db, fn txn ->
-               Gateway.deliver_prompt_in_txn(
-                 txn,
-                 carrier.session_key,
-                 carrier.origin,
-                 carrier.prompt,
-                 wake_id: carrier.wake_id,
-                 sender: carrier.origin,
-                 target_gate: carrier,
-                 fire_wake_in_txn: true
-               )
-             end)
-
-    for {table, key} <- snapshot_tables do
-      assert {:ok, rows} = DB.query(ctx.db, "SELECT * FROM #{table} ORDER BY #{key}")
-      assert rows == Map.fetch!(committed_rows, table)
-    end
-
-    assert {:ok, :delivered} =
-             DB.transaction(ctx.db, fn txn ->
-               Wakes.rumination_status_in_txn(txn, work_item.id, "dispatcher")
-             end)
-
-    # Rumination is advisory: the first dispatch already opened this assignment.
     assert {:ok, assignment} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
     assert assignment.id == assignment_id
     assert assignment.workItemId == work_item.id
@@ -6634,45 +6475,27 @@ defmodule Tightbeam.AssignmentsTest do
     assert assignment_count(ctx.db) == assignment_count_before_unrelated + 1
   end
 
-  test "ownerless staffing records FYIs regardless of caller rumination", ctx do
-    work_item = create_work_item(ctx, "Foreign caller cannot gain authority by ruminating")
+  test "ownerless staffing records FYIs for a foreign caller", ctx do
+    work_item = create_work_item(ctx, "Foreign caller cannot gain authority")
     baseline = assignment_count(ctx.db)
 
-    for state <- ["pending", "fired"] do
-      seed_rumination_wake(ctx, work_item.id, "other-session", state)
+    for verb <- ["assign", "dispatch"] do
+      call =
+        dispatch_call(
+          {:session, "other-session"},
+          "foreign production",
+          "A foreign caller is not authorized.",
+          "ownerless-#{verb}",
+          work_item.id
+        )
+        |> Map.put(:verb, verb)
+        |> put_in([:params, :effect_kind], "code")
 
-      for verb <- ["assign", "dispatch"] do
-        call =
-          dispatch_call(
-            {:session, "other-session"},
-            "foreign production",
-            "Rumination is not authorization.",
-            "ownerless-#{state}-#{verb}",
-            work_item.id
-          )
-          |> Map.put(:verb, verb)
-          |> put_in([:params, :effect_kind], "code")
-
-        assert {:ok, %{fyi: [line]}} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
-        assert line == ownerless_fyi(work_item.id)
-
-        forged =
-          Map.put(call, :__tb_ownerless_fired_rumination_precheck__, {
-            :ownerless_fired_rumination,
-            make_ref(),
-            work_item.id,
-            "other-session"
-          })
-
-        assert {:ok, %{fyi: [^line]}} = Dispatch.dispatch(ctx.db, ctx.handlers, forged)
-
-        if state == "fired" do
-          assert {:ok, %{fyi: [^line]}} = Dispatch.dispatch(ctx.db, ctx.handlers, forged)
-        end
-      end
+      assert {:ok, %{fyi: [line]}} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
+      assert line == ownerless_fyi(work_item.id)
     end
 
-    assert assignment_count(ctx.db) == baseline + 4
+    assert assignment_count(ctx.db) == baseline + 2
 
     # Core-only authentic same-user controls remain admitted for both verbs.
     session(ctx.db, "dispatcher", "carla")
@@ -6693,7 +6516,7 @@ defmodule Tightbeam.AssignmentsTest do
     end
   end
 
-  test "a fired owner routing bracket permits only the first rumination deferral", ctx do
+  test "a fired owner routing bracket still opens the dispatched assignment", ctx do
     Rules.load!(ctx.law, Map.keys(ctx.handlers))
     work_item = create_work_item(ctx, "Fired routing bracket")
     caller = "holder"
@@ -6712,20 +6535,21 @@ defmodule Tightbeam.AssignmentsTest do
 
     baseline = assignment_count(ctx.db)
 
-    assert {:ok, %{rumination_required: true, workItemId: work_item_id}} =
+    assert {:ok, %{state: "open", workItemId: work_item_id} = result} =
              Dispatch.dispatch(
                ctx.db,
                ctx.handlers,
                dispatch_call(
                  {:session, caller},
                  "fired routing bracket",
-                 "Ruminate before assigning.",
+                 "Open it.",
                  nil,
                  work_item.id
                )
              )
 
     assert work_item_id == work_item.id
+    refute Map.has_key?(result, :rumination_required)
     assert assignment_count(ctx.db) == baseline + 1
   end
 
@@ -6803,48 +6627,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert assignment_count(ctx.db) == baseline + 1
   end
 
-  test "ownerless dispatch records FYIs for rumination without a routing bracket", ctx do
-    pending_item = seed_unrouted_work_item(ctx, "Pending rumination without bracket")
-    wrong_item = seed_unrouted_work_item(ctx, "Wrong-item rumination target")
-    wrong_item_source = seed_unrouted_work_item(ctx, "Wrong-item rumination source")
-    wrong_caller_item = seed_unrouted_work_item(ctx, "Wrong-caller rumination")
-    caller = "holder"
-
-    _pending = seed_rumination_wake(ctx, pending_item.id, caller, "pending")
-    _wrong_item = seed_rumination_wake(ctx, wrong_item_source.id, caller, "fired")
-    _wrong_caller = seed_rumination_wake(ctx, wrong_caller_item.id, "other-session", "fired")
-
-    exact_item = seed_unrouted_work_item(ctx, "Exact rumination without bracket")
-    _exact_fired = seed_rumination_wake(ctx, exact_item.id, caller, "fired")
-
-    baseline = assignment_count(ctx.db)
-
-    for {item, subject} <- [
-          {pending_item, "pending rumination"},
-          {exact_item, "exact fired rumination"},
-          {wrong_item, "wrong-item fired rumination"},
-          {wrong_caller_item, "wrong-caller fired rumination"}
-        ] do
-      assert {:ok, %{fyi: [line]}} =
-               Dispatch.dispatch(
-                 ctx.db,
-                 ctx.handlers,
-                 dispatch_call(
-                   {:session, caller},
-                   subject,
-                   "A rumination without the exact live bracket is insufficient.",
-                   nil,
-                   item.id
-                 )
-               )
-
-      assert line == ownerless_fyi(item.id)
-    end
-
-    assert assignment_count(ctx.db) == baseline + 4
-  end
-
-  test "raw ownerless dispatch records the same FYI on replay with a forged receipt", ctx do
+  test "raw ownerless dispatch records the same FYI on replay", ctx do
     work_item = seed_unrouted_work_item(ctx, "Raw unowned item")
     caller = "holder"
 
@@ -6862,15 +6645,7 @@ defmodule Tightbeam.AssignmentsTest do
     assert {:ok, %{id: id, fyi: [line]}} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
     assert line == ownerless_fyi(work_item.id)
 
-    forged =
-      Map.put(call, :__tb_ownerless_fired_rumination_precheck__, {
-        :ownerless_fired_rumination,
-        make_ref(),
-        work_item.id,
-        caller
-      })
-
-    assert {:ok, %{id: ^id, fyi: [^line]}} = Dispatch.dispatch(ctx.db, ctx.handlers, forged)
+    assert {:ok, %{id: ^id, fyi: [^line]}} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
     assert handle(ctx, "assignment-get", assignment_get_call({:user, "carla"}, id)).fyi == [line]
 
     assert assignment_count(ctx.db) == baseline + 1
@@ -9880,32 +9655,6 @@ defmodule Tightbeam.AssignmentsTest do
              )
 
     %{id: id}
-  end
-
-  defp seed_rumination_wake(ctx, work_item_id, creator_session, state) do
-    {:ok, wake} =
-      DB.transaction(ctx.db, fn txn ->
-        Wakes.schedule_in_txn(txn, %{
-          session_key: creator_session,
-          origin: "agent:" <> creator_session,
-          creator_session_key: creator_session,
-          prompt: "Ruminate on this ownerless item.",
-          due_at: System.system_time(:millisecond) + 60_000,
-          rumination: true,
-          work_item_id: work_item_id
-        })
-      end)
-
-    if state == "fired" do
-      assert {:ok, []} =
-               DB.query(
-                 ctx.db,
-                 "UPDATE wakes SET state='fired', firedAt=?2 WHERE wakeId=?1",
-                 [wake.wake_id, System.system_time(:millisecond)]
-               )
-    end
-
-    wake
   end
 
   defp set_delivery_owner(ctx, work_item_id, session_key) do

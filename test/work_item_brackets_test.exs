@@ -2849,7 +2849,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert slate_wake_id(ctx.db, item.id) == nil
   end
 
-  ## Proof 10 — dispatch replay bypasses rumination and the terminal guard.
+  ## Proof 10 — dispatch replay bypasses the terminal guard.
 
   test "Proof 10: a keyed dispatch replay returns the original across any workItemId, even disposed",
        ctx do
@@ -2870,9 +2870,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
       assert replay.id == orig.id
       assert replay.workItemId == item.id
     end
-
-    # ZERO rumination wakes were created by the replays.
-    assert rumination_wake_count(ctx.db) == 0
   end
 
   test "Proof 10 (added): a keyed assign replay through Dispatch is statute-inert", ctx do
@@ -6288,11 +6285,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
       )
 
     row
-  end
-
-  defp rumination_wake_count(db) do
-    {:ok, [[count]]} = DB.query(db, "SELECT count(*) FROM wakes WHERE rumination = 1")
-    count
   end
 
   defp work_item_count(db) do

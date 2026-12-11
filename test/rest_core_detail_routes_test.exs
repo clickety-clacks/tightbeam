@@ -49,7 +49,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     "assignments" =>
       ~w(id subject holderKey holderRole holderFallback openedByUser openedBySession openedAt state outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider files effectKind derivedStatus fyi rowVersion),
     "wakes" =>
-      ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey rumination workItemId assignmentId canceledAt targetGate class classElection deliveryRule digest summon deliveryStatus rowVersion waitOn),
+      ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey workItemId assignmentId canceledAt targetGate class classElection deliveryRule digest summon deliveryStatus rowVersion waitOn),
     "turns" =>
       ~w(seq sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness replyAttention status owner adapterGen requestRef error createdAt startedAt endedAt publishedAt triggerSource batchMemberCount rowVersion),
     "decision requests" =>
@@ -100,7 +100,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
   @boolean_fields %{
     "work items" => ~w(isBug createdContextKnown started running),
     "assignments" => ~w(holderFallback),
-    "wakes" => ~w(rumination digest summon),
+    "wakes" => ~w(digest summon),
     "turns" => [],
     "decision requests" => [],
     "sessions" => ~w(isBuiltIn adopted),
@@ -4313,7 +4313,9 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert item["reresolve"] == "lineage"
     assert item["firedBy"] == "fallback"
     assert item["classElection"] == "sender"
-    assert item["rumination"] and item["digest"] and item["summon"]
+    assert item["digest"] and item["summon"]
+    # A row an older release marked for rumination reads as an ordinary wake.
+    refute Map.has_key?(item, "rumination")
     assert_opaque(item["prompt"])
   end
 
