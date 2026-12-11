@@ -26,11 +26,12 @@ defmodule Tightbeam.E2E.Case do
   defmacro __using__(opts) do
     area = Keyword.fetch!(opts, :area)
     source = Keyword.get(opts, :source, "scripted")
+    async = Keyword.get(opts, :async, true)
 
     case Keyword.get(opts, :legs) do
       :none ->
         quote do
-          use ExUnit.Case, async: true
+          use ExUnit.Case, async: unquote(async)
           @moduletag area: unquote(area)
         end
 

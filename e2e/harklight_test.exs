@@ -1,15 +1,15 @@
 # The harklight area: the Harklight compatibility harness (compat/harklight)
 # run against the package under test, a real published Harklight Server and
 # the harklight-agent bundled in the package. Each operation the harness
-# proves is one result row (see Tightbeam.E2E.Harklight). Each run below is
-# its own module, so they run at the same time; each brings up its own
-# Server, gateways and ports.
+# proves is one result row (see Tightbeam.E2E.Harklight). Each scenario
+# brings up its own Server and gateways. Run them serially so their
+# startup work does not contend with the gateway's Pi preflight.
 #
 # A test that times out or dies before its rows are written is still
 # recorded, as a failed row for the whole run (Tightbeam.E2E.Recorder).
 
 defmodule Tightbeam.E2E.HarklightCompatTest do
-  use Tightbeam.E2E.Case, area: "harklight", legs: :none
+  use Tightbeam.E2E.Case, area: "harklight", legs: :none, async: false
 
   @moduletag per_check: "compat"
   @moduletag timeout: 90 * 60_000
@@ -29,7 +29,7 @@ for {scenario, module} <- [
       {"agent-stderr", Tightbeam.E2E.HarklightAgentStderrTest}
     ] do
   defmodule module do
-    use Tightbeam.E2E.Case, area: "harklight", legs: :none
+    use Tightbeam.E2E.Case, area: "harklight", legs: :none, async: false
 
     @moduletag per_check: scenario
     # A long scenario waits out Tightbeam's quiet period more than once.
