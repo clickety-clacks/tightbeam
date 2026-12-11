@@ -1179,11 +1179,14 @@ COMMANDS:
       For a message Tightbeam has no send record for, --session <handle> names its
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
-  harklight-progress --message <id> --percent <0..100> --stage <label> [--note <text>]
+  harklight-progress --message <id> [--percent <0..100> --stage <label> [--note <text>]]
       [--progress-plan-json <object>] [--next-update-due <when>]
       Update a Progress message in place, preserving its reply thread.
-      --next-update-due says when you will update it next: an RFC 3339 time or a
-      duration from now such as 45m, 6h or 2d. Harklight's default is one day.
+      Omit --percent and --stage to edit only the plan with --progress-plan-json.
+      Use null to clear steps or current_step, or omit a member to keep it.
+      --next-update-due accepts an RFC 3339 time or a duration such as 45m, 6h or
+      2d. A plan-only edit without a due time keeps its existing deadline.
+      An ordinary Progress report without a due time defaults to one day.
       If it is below 100% and not updated by then, a reminder arrives as a wake.
   harklight-settle (--message <id> [--op-id <key>] | --op-id <key>)
       Settle one unresolved Harklight operation using its saved request and original operation ID.
@@ -1251,8 +1254,6 @@ COMMANDS:
       [--progress-plan-json <object>] [--next-update-due <when>]
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
-      Omit --percent and --stage to edit only the plan with --progress-plan-json.
-      Use null to clear steps or current_step, or omit a member to keep it.
       For Progress, --next-update-due says when you will update it next: an RFC 3339
       time or a duration from now such as 45m, 6h or 2d. Harklight's default is one
       day. If it is below 100% and not updated by then, a reminder arrives as a wake.

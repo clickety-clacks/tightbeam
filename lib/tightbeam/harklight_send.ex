@@ -1075,12 +1075,16 @@ defmodule Tightbeam.HarklightSend do
   # The due time is passed to the Agent as given; the Agent parses it.
   defp text_or_nil?(value), do: is_nil(value) or is_binary(value)
 
+  defp valid_progress_plan?(params) do
+    not Map.has_key?(params, :progress_plan_json) or is_binary(params[:progress_plan_json])
+  end
+
   defp change_args("progress", p, record) do
     if Enum.all?(Map.keys(p), &(&1 in ~w(message_id percent stage note progress_plan_json next_update_due)a)) and
          (valid_progress?(p[:percent], p[:stage], p[:note]) or
             (is_binary(p[:progress_plan_json]) and
                Enum.all?([:percent, :stage, :note], &is_nil(p[&1])))) and
-         text_or_nil?(p[:progress_plan_json]) and text_or_nil?(p[:next_update_due]) do
+         valid_progress_plan?(p) and text_or_nil?(p[:next_update_due]) do
       {:ok,
        HarklightAgent.progress_args(
          record.handle,
@@ -1529,7 +1533,7 @@ defmodule Tightbeam.HarklightSend do
       not (is_list(supersedes) and Enum.all?(supersedes, &is_binary/1)) ->
         {:error, "invalid_harklight_send"}
 
-      not text_or_nil?(params[:progress_plan_json]) or not text_or_nil?(params[:next_update_due]) ->
+      not valid_progress_plan?(params) or not text_or_nil?(params[:next_update_due]) ->
         {:error, "invalid_harklight_send"}
 
       not is_nil(params[:filing_wake_id]) and
