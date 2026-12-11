@@ -1015,6 +1015,8 @@ jobs:
 
   propose-fixture:
     needs: generate-fixture
+    # Publish and promote are mutually exclusive, so one upstream job is skipped.
+    if: ${{ !cancelled() && needs.generate-fixture.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1041,7 +1043,14 @@ jobs:
           cp "fixture/$identity.sql" "$folder/"
           mapfile -t fixtures < <(find "$folder" -maxdepth 1 -name '*.sql' | sort -Vr)
           for obsolete in "${fixtures[@]:4}"; do
-            rm -- "$obsolete"
+            # Tests may pin older fixtures to exercise a specific migration.
+            if git grep --quiet --fixed-strings -e "${obsolete##*/}" -- test e2e ":(exclude)$folder"; then
+              continue
+            else
+              status=$?
+              if (( status != 1 )); then exit "$status"; fi
+              rm -- "$obsolete"
+            fi
           done
           git add -A "$folder"
           if git diff --cached --quiet; then
