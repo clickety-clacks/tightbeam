@@ -12,7 +12,7 @@ defmodule Tightbeam.Harness.Cursor do
   alias Tightbeam.Harness.{CursorRails, Support}
   alias Tightbeam.Model
 
-  @adapter_version "2026.12.04-3564be9"
+  @adapter_version "2026.12.10-bbb5732"
   # The `cursor-agent` launcher script is byte-identical across all four
   # published platform archives; only `index.js` differs per platform. Both
   # verified against the real archives (ops, 2026-12-08); the CLI's admin
