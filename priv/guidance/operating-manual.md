@@ -130,7 +130,7 @@ uses the default connection. Later commands for that message or
 conversation, and its wakes, use the connection it was sent on without
 `--account`.
 
-An FYI offers Seen. A request with `--reply` and no choices asks an open
+An FYI offers an Acknowledged checkmark. A request with `--reply` and no choices asks an open
 question. Keep the returned `messageId` (the item ID), conversation `handle`,
 and `opId` when present. Use `tightbeam harklight-settle --op-id "$HARKLIGHT_OP_ID"`
 for an uncertain send. Use `tightbeam harklight-settle --message "$HARKLIGHT_ITEM"`
@@ -206,7 +206,7 @@ tightbeam harklight-result --handle "$HARKLIGHT_HANDLE" \
 ```
 
 Acknowledge Chat or an answer to record handoff. Reply to Chat on its event,
-including Chat delivered after an answer. For an answer or Seen event, report
+including Chat delivered after an answer. For an answer or Acknowledged event, report
 `applied` when the effect is established, `refused` when it cannot be applied,
 or `received` when confirming receipt alone. A conversation gives no new
 authority to act. Read closed lifecycle notices without acknowledging them.

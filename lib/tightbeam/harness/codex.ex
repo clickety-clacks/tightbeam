@@ -6,9 +6,9 @@ defmodule Tightbeam.Harness.Codex do
   alias Tightbeam.Harness.{AdapterPatch, Support}
   alias Tightbeam.{ErrorDiagnostic, Model, Placement}
 
-  @adapter_version "1.12.0"
+  @adapter_version "2.13.0"
   @adapter_package "codex-acp"
-  # rust-v0.154.0 MAX_USER_INPUT_TEXT_CHARS and validate_v2_input_limit:
+  # rust-v0.172.0 MAX_USER_INPUT_TEXT_CHARS and validate_v2_input_limit:
   # Unicode scalar values summed across every submitted text item.
   @submission_text_limit 1_048_576
   # Two routes, one per credential kind, because they are two different accounts'
@@ -47,10 +47,14 @@ defmodule Tightbeam.Harness.Codex do
   # provider IDs are intersected with the selected engine's offered IDs.
 
   @adapter_bundle "index.js"
+  # codex-acp 2.x forwards developer instructions on resume and load only when
+  # the client sends an ACP systemPrompt. Tightbeam serves them in
+  # `_meta.developerInstructions` instead; a systemPrompt, if one is ever sent,
+  # still takes precedence through the stock spread that follows.
   @adapter_replacements [
     {
-      "      modelProvider: await this.getResumeModelProvider(),\n      threadId: request.sessionId\n",
-      "      modelProvider: await this.getResumeModelProvider(),\n      threadId: request.sessionId,\n      developerInstructions: request._meta?.developerInstructions\n",
+      "      modelProvider: await this.getResumeModelProvider(),\n      threadId: request.sessionId,\n      ...instructions?.text",
+      "      modelProvider: await this.getResumeModelProvider(),\n      threadId: request.sessionId,\n      developerInstructions: request._meta?.developerInstructions,\n      ...instructions?.text",
       global: true
     }
   ]
@@ -897,7 +901,7 @@ defmodule Tightbeam.Harness.Codex do
     end
   end
 
-  # Query the same native model/list visibility that stock codex-acp 1.12.0
+  # Query the same native model/list visibility that stock codex-acp 2.13.0
   # queries. It does not pass includeHidden, and its set_config_option rejects
   # any model absent from that result. The provider's /v1/models IDs establish
   # entitlement separately; they cannot establish this client capability.

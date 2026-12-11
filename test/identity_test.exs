@@ -262,7 +262,7 @@ defmodule Tightbeam.IdentityTest do
              %{
                name: "sentinels",
                purpose:
-                 "Share generic event subscription tools and a read-only Matrix event watcher.",
+                 "Share generic event subscription tools, a read-only Matrix event watcher and a Discord bot watcher that can post replies.",
                phrases: [],
                root_archetype: "default",
                primary: false

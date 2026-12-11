@@ -2687,6 +2687,7 @@ defmodule Tightbeam.Wire.RouterTest do
     # The release version comes from its single home; the seam only asserts the
     # body carries it, not a hardcoded string that every bump would break.
     assert body["version"] == Tightbeam.CliCompatibility.required_version()
+    assert "userModelSwitch" in body["features"]
 
     # build is the compile-time rev-list count: a positive integer, and the exact
     # value the stamp captured — never runtime git.
@@ -4642,6 +4643,38 @@ defmodule Tightbeam.Wire.RouterTest do
     # literal instead of leaning on this transform.
     assert conn.resp_body =~ ~s("credentialKind":"api_key")
     refute conn.resp_body =~ "apiKey"
+  end
+
+  test "session status uses the attributed user for a Chat service read", ctx do
+    Devices.add_user(ctx.db, "status-owner", false)
+    Devices.add_user(ctx.db, "status-other", false)
+    session = create_session(ctx.db, "chat-status", "status-owner")
+    path = "/api/session-status?sessionKey=#{session.session_key}"
+
+    projection = %{
+      sessionKey: session.session_key,
+      display: %{harness: "claude", model: "fable"},
+      lastTurnError: "model refused",
+      roleModelChoices: [%{harness: "codex", model: "alternate"}]
+    }
+
+    opts = Keyword.put(ctx.opts, :session_status, fn _key -> projection end)
+
+    get = fn suffix, token ->
+      conn(:get, path <> suffix)
+      |> put_req_header("authorization", "Bearer #{token}")
+      |> Router.call(Router.init(opts))
+    end
+
+    response = get.("&asUser=status-owner", "tbc_test")
+    assert response.status == 200
+    assert JSON.decode!(response.resp_body) == JSON.decode!(JSON.encode!(projection))
+
+    assert get.("&asUser=status-other", "tbc_test").status == 404
+    assert get.("&asUser=missing-user", "tbc_test").status == 404
+    assert get.("", "tbc_test").status == 400
+    assert get.("&asUser=status-owner", session.cli_token).status == 401
+    assert get.("&asUser=status-owner", "wrong-token").status == 401
   end
 
   test "facts-read routes as a read verb and list sessions use createdAt on the wire", ctx do
