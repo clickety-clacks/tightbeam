@@ -79,6 +79,41 @@ class PlatformProofTest(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(['git', *args], cwd=self.repo, text=True).strip()
 
+    def test_fixture_proposal_retains_pinned_upgrades_and_prunes_unreferenced_history(self):
+        workflow = (ROOT / '.github/workflows/publish-release.yml').read_text()
+        job = workflow.split('  propose-fixture:\n', 1)[1].split('  installer-smoke:\n', 1)[0]
+        self.assertIn('    needs: generate-fixture\n', job)
+        self.assertIn("if: ${{ !cancelled() && needs.generate-fixture.result == 'success' }}", job)
+
+        folder = self.repo / 'test/fixtures/releases'
+        folder.mkdir(parents=True)
+        for version in range(1, 7):
+            (folder / f'1.0.0+{version}.sql').write_text(f'SELECT {version};\n')
+        (self.repo / 'test/upgrade_test.exs').write_text('restore("1.0.0+1.sql")\n')
+        self.git('add', 'test')
+        self.git('commit', '-qm', 'Existing upgrade fixtures')
+        origin = self.root / 'origin.git'
+        self.git('init', '--bare', '-q', str(origin))
+        self.git('remote', 'add', 'origin', str(origin))
+
+        download = self.repo / 'fixture'
+        download.mkdir()
+        (download / '1.0.0+7.sql').write_text('SELECT 7;\n')
+        env = dict(os.environ, RELEASE_TAG='v1.0.0+7', GITHUB_STEP_SUMMARY=str(self.root / 'summary'))
+        env.pop('GH_TOKEN', None)
+        # Git operates against the local bare remote. The GitHub PR call is synthetic.
+        gh = 'gh() { case "$*" in "pr list "*) ;; "pr create "*) echo https://example.invalid/pull/1 ;; *) return 1 ;; esac; }\n'
+        script = workflow_script('publish-release.yml', 'Open a fixture pull request')
+        result = subprocess.run(['bash', '-euo', 'pipefail', '-c', gh + script], cwd=self.repo,
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(path.name for path in folder.glob('*.sql')),
+                         [f'1.0.0+{version}.sql' for version in (1, 4, 5, 6, 7)])
+        self.assertEqual(self.git('show', 'HEAD:test/fixtures/releases/1.0.0+1.sql'), 'SELECT 1;')
+        self.assertEqual(self.git('show', 'HEAD:test/fixtures/releases/1.0.0+7.sql'), 'SELECT 7;')
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/release-fixture/1.0.0+7'),
+                         f"{self.git('rev-parse', 'HEAD')}\trefs/heads/release-fixture/1.0.0+7")
+
     def package(self, platform, agent=None):
         package = self.evidence / f'packages/{platform}/tightbeam-1.0.0-{platform}.tgz'
         package.parent.mkdir(parents=True, exist_ok=True)
