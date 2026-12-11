@@ -1380,9 +1380,17 @@ def scenario_quiet(w):
     def chat(op, handle, item, label):
         text = f"{label}-{uuid.uuid4().hex[:8]}"
         rc, d, raw = g.person("person-reply", "--item-id", item, "--text", text)
-        got = g.wait_event(handle, is_chat(text))
-        R.check(op, rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
-                f"{label}: person-reply rc={rc}, turns of the sending session carrying it={len(got)}" + ("" if rc == 0 else " " + raw))
+        matches_chat = is_chat(text)
+        got = g.wait_event(handle, matches_chat)
+        model_saw_chat = False
+        if rc == 0 and len(got) == 1:
+            # Delivery is recorded before the model request reaches the test server.
+            event_id = got[0]["event_id"]
+            model_saw_chat = bool(g.wait(lambda: g.model_saw(event_id)))
+            got = [event for event in g.events(handle) if matches_chat(event)]
+        R.check(op, rc == 0 and len(got) == 1 and model_saw_chat,
+                f"{label}: person-reply rc={rc}, turns of the sending session carrying it={len(got)}, "
+                f"model saw Chat={model_saw_chat}" + ("" if rc == 0 else " " + raw))
 
     states = lambda: dict(g.db("SELECT state,count(*) FROM harklight_wake_handles GROUP BY state"))
     g.start()
