@@ -1879,7 +1879,14 @@ defmodule Tightbeam.StateResources do
   end
 
   def query_turn_by_seq(db, %{key: seq, principal: principal}) do
-    detail_selection(db, "turns", principal, &query_turn_in_txn(&1, seq))
+    detail_selection(db, "turns", principal, fn txn ->
+      turn = query_turn_in_txn(txn, seq)
+
+      case Map.get(principal, :turn_session_key) do
+        nil -> turn
+        session_key -> if match?(%{session_key: ^session_key}, turn), do: turn
+      end
+    end)
   end
 
   def query_turn_by_seq(db, seq) do

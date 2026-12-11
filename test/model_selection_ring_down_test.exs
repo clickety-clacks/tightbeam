@@ -542,7 +542,32 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
         assert message["sender"] == "user:chat-participant"
         assert %{"item" => ^message} = read.(session_path <> "/messages/" <> message["id"], [])
         assert %{"items" => [turn_item]} = read.(session_path <> "/turns", [])
-        assert %{"item" => ^turn_item} = read.("/api/turns/#{turn_item["seq"]}", [])
+        turn_path = "/api/turns/#{turn_item["seq"]}"
+        turn_query = URI.encode_query(asUser: "chat-participant", sessionKey: session_key)
+        assert %{"item" => ^turn_item} = read.(turn_path, [{"sessionKey", session_key}])
+        assert request.(:get, turn_path <> "?asUser=chat-participant", nil).status == 404
+        assert request.(:get, turn_path <> "?asUser=synthetic-owner", nil).status == 200
+
+        assert %{session_key: other_session} =
+                 spawn.(%{
+                   origin: "user:synthetic-owner",
+                   session_key: nil,
+                   params: %{
+                     archetype: "synthetic-ring",
+                     display_name: "Other conversation",
+                     idempotency_key: "other-conversation"
+                   }
+                 })
+
+        assert {:ok, other_seq} =
+                 Ledger.enqueue(db, %{
+                   session_key: other_session,
+                   message_id: "other-message",
+                   origin: "user:synthetic-owner",
+                   prompt: "Other conversation"
+                 })
+
+        assert request.(:get, "/api/turns/#{other_seq}?" <> turn_query, nil).status == 404
 
         for collection <- ["/record-events", "/tool-calls", "/turn-events"] do
           assert %{"items" => _items} = read.(session_path <> collection, [])

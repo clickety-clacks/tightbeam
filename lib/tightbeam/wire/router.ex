@@ -1289,6 +1289,10 @@ defmodule Tightbeam.Wire.Router do
   defp core_detail_request(%{"activeTurnSeqs" => ["true"]} = query, "work items"),
     do: state_detail_request(Map.delete(query, "activeTurnSeqs"))
 
+  defp core_detail_request(%{"sessionKey" => [session_key]} = query, "turns")
+       when session_key != "",
+       do: state_detail_request(Map.delete(query, "sessionKey"))
+
   defp core_detail_request(query, _resource), do: state_detail_request(query)
 
   defp core_detail_item(conn, spec, key, principal) do
@@ -1447,8 +1451,16 @@ defmodule Tightbeam.Wire.Router do
 
   defp core_detail_auth(conn, _resource), do: state_bearer_auth(conn)
 
+  defp core_detail_route_principal(auth, %{"sessionKey" => [session_key]} = query, conn, "turns")
+       when session_key != "" do
+    with {:ok, principal} <- state_principal(auth, query, conn) do
+      principal = named_session_read_principal(auth, query, conn, principal)
+      {:ok, Map.put(principal, :turn_session_key, session_key)}
+    end
+  end
+
   defp core_detail_route_principal(:org, query, conn, resource)
-       when resource in ["sessions", "transcript messages", "tool calls", "turn events", "turns"] do
+       when resource in ["sessions", "transcript messages", "tool calls", "turn events"] do
     with {:ok, principal} <- state_principal(:org, query, conn) do
       {:ok, named_session_read_principal(:org, query, conn, principal)}
     end
