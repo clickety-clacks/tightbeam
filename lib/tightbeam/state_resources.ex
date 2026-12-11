@@ -516,7 +516,7 @@ defmodule Tightbeam.StateResources do
 
     {visibility, visibility_params} =
       cond do
-        is_admin ->
+        is_admin or match?(%{named_session_read: true}, principal) ->
           {"1 = 1", []}
 
         principal_kind == "user" ->
@@ -849,7 +849,12 @@ defmodule Tightbeam.StateResources do
                 (?3 = 'user' AND sessions.ownerUserId = ?4)
               )
              """,
-           [id, if(is_admin, do: 1, else: 0), kind, principal_id]
+           [
+             id,
+             bool_int(is_admin or match?(%{named_session_read: true}, principal)),
+             kind,
+             principal_id
+           ]
          ) do
       [row] -> session_query_row(row)
       [] -> nil

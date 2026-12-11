@@ -482,28 +482,52 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
             session_status: &Gateway.session_status(&1, db)
           )
 
-        gateway_request = fn conn ->
-          conn
-          |> Plug.Conn.put_req_header("content-type", "application/json")
-          |> Plug.Conn.put_req_header("authorization", "Bearer chat-test-token")
-          |> Plug.Conn.put_req_header(
-            "x-tightbeam-cli-version",
-            Tightbeam.CliCompatibility.required_version()
-          )
-          |> Router.call(router)
+        server =
+          start_supervised!({Bandit, plug: {Router, router}, ip: {127, 0, 0, 1}, port: 0})
+
+        {:ok, {_address, port}} = ThousandIsland.listener_info(server)
+
+        request = fn method, path, body ->
+          url = String.to_charlist("http://127.0.0.1:#{port}" <> path)
+
+          headers = [
+            {~c"authorization", ~c"Bearer chat-test-token"},
+            {~c"x-tightbeam-cli-version",
+             to_charlist(Tightbeam.CliCompatibility.required_version())}
+          ]
+
+          request = if body, do: {url, headers, ~c"application/json", body}, else: {url, headers}
+
+          assert {:ok, {{_version, status, _reason}, _headers, resp_body}} =
+                   :httpc.request(method, request, [], body_format: :binary)
+
+          %{status: status, resp_body: resp_body}
         end
 
         dispatch = fn verb, user, params ->
           body =
             JSON.encode!(%{verb: verb, asUser: user, sessionKey: session_key, params: params})
 
-          gateway_request.(Plug.Test.conn(:post, "/agent/dispatch", body))
+          request.(:post, "/agent/dispatch", body)
         end
 
         session_status = fn user ->
           query = URI.encode_query(%{asUser: user, sessionKey: session_key})
-          gateway_request.(Plug.Test.conn(:get, "/api/session-status?" <> query))
+          request.(:get, "/api/session-status?" <> query, nil)
         end
+
+        session_path = "/api/sessions/" <> URI.encode(session_key, &URI.char_unreserved?/1)
+
+        read = fn path, params ->
+          query = URI.encode_query([{"asUser", "chat-participant"} | params])
+          reply = request.(:get, path <> "?" <> query, nil)
+          assert reply.status == 200, reply.resp_body
+          JSON.decode!(reply.resp_body)
+        end
+
+        assert %{"item" => %{"sessionKey" => ^session_key}} = read.(session_path, [])
+        assert %{"items" => []} = read.(session_path <> "/messages", [])
+        assert %{"items" => []} = read.("/api/sessions", [])
 
         assert session_status.("chat-participant").status == 404
 
@@ -512,6 +536,26 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                  deviceId: "chat-test",
                  clientMessageId: "c_role_choice"
                }).status == 200
+
+        assert %{"items" => [message]} = read.(session_path <> "/messages", [])
+        assert message["content"] == "select"
+        assert message["sender"] == "user:chat-participant"
+        assert %{"item" => ^message} = read.(session_path <> "/messages/" <> message["id"], [])
+        assert %{"items" => [turn_item]} = read.(session_path <> "/turns", [])
+        assert %{"item" => ^turn_item} = read.("/api/turns/#{turn_item["seq"]}", [])
+
+        for collection <- ["/record-events", "/tool-calls", "/turn-events"] do
+          assert %{"items" => _items} = read.(session_path <> collection, [])
+        end
+
+        assert {:ok, true, _} =
+                 Tightbeam.ReadMarkers.set(db, "chat-participant", "test-link", "selected")
+
+        assert {:ok, true, _} =
+                 Tightbeam.ReadMarkers.set(db, "synthetic-owner", "test-link", "owner-marker")
+
+        assert %{"item" => %{"userId" => "chat-participant", "marker" => "selected"}} =
+                 read.("/api/read-markers/test-link", [])
 
         assert {:ok, turn} = Ledger.claim_next(db, session_key, "ring-test")
 

@@ -4867,25 +4867,31 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert JSON.decode!(detail.resp_body)["error"]["code"] == "projection_invalid"
   end
 
-  test "creator-scoped work item subsets read only authorized IDs in creation order", ctx do
+  test "creator-scoped work item subsets read only IDs filed by the named session in creation order",
+       ctx do
     reader = outsider_device(ctx)
     creator = ctx.admin_session.session_key
     old = projection_fixture_item(ctx, creator, 10, reader.user_id)
     newest = projection_fixture_item(ctx, creator, 20, reader.user_id)
     _unselected = projection_fixture_item(ctx, creator, 30, reader.user_id)
-    private = projection_fixture_item(ctx, creator, 40, ctx.admin_device.user_id)
+    foreign_owned = projection_fixture_item(ctx, creator, 40, ctx.admin_device.user_id)
     wrong_creator = projection_fixture_item(ctx, nil, 50, reader.user_id)
     unknown = "wi_" <> Tightbeam.Id.uuid4()
 
     base =
       "/api/work-items?asUser=#{reader.user_id}&createdBySession=" <> URI.encode_www_form(creator)
 
-    ids = Enum.map_join([newest, unknown, private, old, wrong_creator, newest], &("&ids=" <> &1))
+    ids =
+      Enum.map_join(
+        [newest, unknown, foreign_owned, old, wrong_creator, newest],
+        &("&ids=" <> &1)
+      )
+
     {response, trace} = traced_get(ctx, base <> ids, "tbc_core_detail")
 
     assert response.status == 200
     assert %{"items" => items, "page" => page} = JSON.decode!(response.resp_body)
-    assert Enum.map(items, & &1["id"]) == [old, newest]
+    assert Enum.map(items, & &1["id"]) == [old, newest, foreign_owned]
 
     assert page == %{
              "oldestCursor" => nil,
@@ -4917,7 +4923,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     partial = get(ctx, base <> ids, "tbc_core_detail")
     assert partial.status == 200
 
-    assert %{"items" => [%{"id" => ^old}], "page" => partial_page} =
+    assert %{"items" => [%{"id" => ^old}, %{"id" => ^foreign_owned}], "page" => partial_page} =
              JSON.decode!(partial.resp_body)
 
     assert partial_page == Map.put(page, "partial", true)

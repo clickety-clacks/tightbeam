@@ -221,6 +221,10 @@ defmodule Tightbeam.StateVisibility do
     end
   end
 
+  defp do_core_detail_visible?(_db, resource, _row, %{named_session_read: true})
+       when resource in ["transcript messages", "turns"],
+       do: true
+
   defp do_core_detail_visible?(_db, _resource, _row, %{is_admin: true}), do: true
 
   defp do_core_detail_visible?(db, "attests", row, principal) do
