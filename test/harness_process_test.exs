@@ -653,6 +653,18 @@ defmodule Tightbeam.HarnessProcessTest do
     Tightbeam.HarnessProcessFixture.run!(tmp, 43)
   end
 
+  test "boot survives a satellite answering late that its identity file is missing", %{
+    tmp_dir: tmp
+  } do
+    Tightbeam.HarnessProcessFixture.run!(tmp, 45)
+  end
+
+  test "a satellite read killed at its deadline is a timeout, never the kill's exit status", %{
+    tmp_dir: tmp
+  } do
+    Tightbeam.HarnessProcessFixture.run!(tmp, 46)
+  end
+
   defp start_process_db do
     db = String.to_atom("satellite_harness_process_#{System.unique_integer([:positive])}")
     start_supervised!(Supervisor.child_spec({DB, path: ":memory:", name: db}, id: db))
