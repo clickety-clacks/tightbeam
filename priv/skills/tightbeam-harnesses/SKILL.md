@@ -18,8 +18,10 @@ The full proof table lives in `harness-support.md`.
 - CAP-002 model+effort: Codex and Pi PARITY; Pi uses provider/model values and
   `thought_level`. Claude
   `DIV-MODEL-CLAUDE-ENVIRONMENT` because its offered set can depend on cwd and
-  settings. A refusal must preserve a loaded session. Cursor's local
-  authenticated inventory is intersected with its ACP-selectable refs. Cursor
+  settings. A refusal must preserve a loaded session.
+  Cursor’s catalog comes from its authenticated local inventory. A running
+  Cursor session advertises its own ACP model options, whose wire values can
+  differ from the public model refs. Cursor
   exposes no separate effort.
 - CAP-003 slash commands: PARITY passthrough. Claude
   `/clear /compact /model` are verified. Codex vocabulary includes `/status

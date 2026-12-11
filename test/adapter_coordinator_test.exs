@@ -269,6 +269,58 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     assert [_single_launch] = HarnessProcess.list(ctx.db)
   end
 
+  test "ready adapter lookup never starts a cold adapter and returns the same ready generation",
+       ctx do
+    path = Path.join(ctx.test_dir, "ready-lookup.js")
+    capture = Path.join(ctx.test_dir, "ready-lookup.jsonl")
+
+    File.write!(path, """
+    const fs = require("node:fs");
+    const rl = require("node:readline").createInterface({ input: process.stdin });
+    rl.on("line", (line) => {
+      const message = JSON.parse(line);
+      fs.appendFileSync(#{JSON.encode!(capture)}, JSON.stringify({ method: message.method }) + "\\n");
+      if (message.method === "initialize") {
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1 } }) + "\\n");
+      }
+    });
+    """)
+
+    coordinator =
+      start_supervised!(
+        {AdapterCoordinator,
+         adapter_sup: ctx.sup,
+         adapter_context: fn _ -> [] end,
+         adapter_opts: fn _, _ ->
+           [
+             harness: :claude,
+             cmd: [System.find_executable("node"), path],
+             home: ctx.test_dir,
+             cwd: ctx.test_dir
+           ]
+         end,
+         db: ctx.db,
+         name: :ready_lookup_coordinator}
+      )
+
+    key = {:claude, "shared", "testhost"}
+    assert {:error, :adapter_not_ready} = AdapterCoordinator.ready_adapter(coordinator, key)
+    assert DynamicSupervisor.count_children(ctx.sup).active == 0
+    refute File.exists?(capture)
+
+    assert {:ok, adapter, generation} = AdapterCoordinator.adapter_for(coordinator, key)
+    assert eventually(fn -> AdapterCoordinator.ready?(coordinator, key) end)
+    assert {:ok, ^adapter, ^generation} = AdapterCoordinator.ready_adapter(coordinator, key)
+
+    methods =
+      capture
+      |> File.read!()
+      |> String.split("\\n", trim: true)
+      |> Enum.map(&JSON.decode!(&1)["method"])
+
+    assert methods == ["initialize"]
+  end
+
   test "gateway turn checkout reuses an ordinary live adapter while initialize is pending", ctx do
     path = Path.join(ctx.test_dir, "slow-untracked.js")
     marker = Path.join(ctx.test_dir, "slow-untracked.initializing")

@@ -37,7 +37,7 @@ defmodule Tightbeam.Wire.Router do
   - GET  /api/trackable-sessions — static {sessions: []} (client probe).
   - PATCH  /api/streams/:key   — tune(rename). DELETE /api/streams/:key —
     retire (absent session + idempotencyKey still dispatches; else 404).
-  - GET  /api/session-status?sessionKey= — sessionStatus projection
+  - GET  /api/session-status?sessionKey= — sessionStatus; `switchableModelsOnly=true` reads exact ACP option IDs
     (owner or admin; picker surface).
   - POST /api/session-control  — body {sessionKey, action}; actions map to
     verbs (cancel_current_run → cancel, set_* → tune); unknown action → 400.
@@ -1004,11 +1004,30 @@ defmodule Tightbeam.Wire.Router do
     conn = Plug.Conn.fetch_query_params(conn)
     key = conn.query_params["sessionKey"] || ""
 
-    with {:ok, _session} <- session_status_session(key, conn),
-         status when not is_nil(status) <- session_status(conn).(key) do
-      json(conn, 200, status)
+    switchable_only? = conn.query_params["switchableModelsOnly"] == "true"
+
+    scope =
+      if switchable_only? do
+        with {:ok, device} <- device_auth(conn), do: visible_session(key, device, conn)
+      else
+        session_status_session(key, conn)
+      end
+
+    with {:ok, _session} <- scope do
+      if switchable_only? do
+        case switchable_model_status(conn).(key) do
+          nil -> error(conn, 404, "not_found")
+          status when is_map(status) -> json(conn, 200, status)
+          {:error, status, code, message} -> error(conn, status, code, message)
+        end
+      else
+        case session_status(conn).(key) do
+          nil -> error(conn, 404, "not_found")
+          status when is_map(status) -> json(conn, 200, status)
+          {:error, status, code, message} -> error(conn, status, code, message)
+        end
+      end
     else
-      nil -> error(conn, 404, "not_found")
       {:error, status, code, message} -> error(conn, status, code, message)
     end
   end
@@ -4033,6 +4052,9 @@ defmodule Tightbeam.Wire.Router do
 
   defp session_status(conn),
     do: deps(conn)[:session_status] || (&Tightbeam.Gateway.session_status/1)
+
+  defp switchable_model_status(conn),
+    do: deps(conn)[:switchable_model_status] || (&Tightbeam.Gateway.switchable_model_status/1)
 
   defp session_status_session(key, conn) do
     if Tightbeam.Wire.OperatorSession.operator_token?(bearer_token(conn), deps(conn)) do

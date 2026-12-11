@@ -209,6 +209,11 @@ defmodule Tightbeam.AdapterCoordinator do
   @spec ready?(GenServer.server(), adapter_key()) :: boolean()
   def ready?(server \\ __MODULE__, key), do: GenServer.call(server, {:ready?, key})
 
+  @doc "Return only an already-ready adapter; never starts or waits for one."
+  @spec ready_adapter(GenServer.server(), adapter_key()) :: checkout()
+  def ready_adapter(server \\ __MODULE__, key),
+    do: GenServer.call(server, {:ready_adapter, key})
+
   @doc "The canonical key string `<harness>:<preset>@<host>`, exactly as /version renders it."
   @spec key_name(adapter_key()) :: String.t()
   def key_name({harness, archetype, host}), do: "#{harness}:#{archetype}@#{host}"
@@ -486,6 +491,31 @@ defmodule Tightbeam.AdapterCoordinator do
     {:reply, match?(%{ready: true}, state.adapters[key]), state}
   end
 
+  def handle_call({:ready_adapter, key}, _from, state) do
+    park_error = parent_park_error(key, state.db)
+    entry = Map.get(state.adapters, key, fresh_entry())
+
+    result =
+      cond do
+        park_error ->
+          park_error
+
+        entry.circuit == :open ->
+          {:error, degraded(entry)}
+
+        Tightbeam.HarnessProcess.fenced?(state.db, key) ->
+          {:error, {:park_fenced, key_name(key)}}
+
+        ready_entry?(entry) ->
+          checkout(entry)
+
+        true ->
+          {:error, :adapter_not_ready}
+      end
+
+    {:reply, result, state}
+  end
+
   def handle_call({:last_failure, key, generation}, _from, state) do
     # ATTEMPT-SCOPED: serve the reason only to the generation it belongs to. A
     # caller whose adapter died while the coordinator has not yet processed that
@@ -758,7 +788,14 @@ defmodule Tightbeam.AdapterCoordinator do
   def handle_cast({:running_model, key, generation, pid, sid, report, observed_at}, state) do
     case state.adapters[key] do
       %{pid: ^pid, generation: ^generation} ->
-        Tightbeam.RunningModel.report(state.running_model, key, generation, sid, report, observed_at)
+        Tightbeam.RunningModel.report(
+          state.running_model,
+          key,
+          generation,
+          sid,
+          report,
+          observed_at
+        )
 
       _ ->
         :ok
@@ -873,7 +910,11 @@ defmodule Tightbeam.AdapterCoordinator do
                  Tightbeam.HarnessProcess.reconcile_key(db, key, cleanup_scope, runner)
 
                _ ->
-                 Tightbeam.HarnessProcess.park(db, Map.put(row, :command_runner, runner), cleanup_scope)
+                 Tightbeam.HarnessProcess.park(
+                   db,
+                   Map.put(row, :command_runner, runner),
+                   cleanup_scope
+                 )
              end
 
            {key, generation, if(result == :already_resolved, do: :ok, else: result)}
@@ -1559,7 +1600,11 @@ defmodule Tightbeam.AdapterCoordinator do
         if absorbed? do
           {:noreply, state}
         else
-          case Tightbeam.HarnessProcess.settle_proven_dead(state.db, key, state.harness_process_runner) do
+          case Tightbeam.HarnessProcess.settle_proven_dead(
+                 state.db,
+                 key,
+                 state.harness_process_runner
+               ) do
             :ok ->
               :ok
 
@@ -1868,7 +1913,9 @@ defmodule Tightbeam.AdapterCoordinator do
         state
       end
 
-    if settle?, do: reconcile_launch_generation(state.db, key, deadline, state.harness_process_runner)
+    if settle?,
+      do: reconcile_launch_generation(state.db, key, deadline, state.harness_process_runner)
+
     state
   end
 
@@ -1937,7 +1984,11 @@ defmodule Tightbeam.AdapterCoordinator do
       |> Keyword.put(:connection_generation, generation)
       |> Keyword.put(:on_running_model, fn sid, report ->
         observed_at = Tightbeam.RunningModel.observation_stamp()
-        GenServer.cast(coordinator, {:running_model, key, generation, self(), sid, report, observed_at})
+
+        GenServer.cast(
+          coordinator,
+          {:running_model, key, generation, self(), sid, report, observed_at}
+        )
       end)
       |> Keyword.put(:on_ready, fn ->
         send(coordinator, {:adapter_ready, key, self(), generation, token})

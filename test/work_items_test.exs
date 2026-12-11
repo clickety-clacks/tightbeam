@@ -43,7 +43,7 @@ defmodule Tightbeam.WorkItemsTest do
   end
 
   test "close reasons are atomic, immutable on retry and reset on reopen", ctx do
-    owner = {:user, "carla"}
+    owner = {:user, "test-owner"}
     item = create(ctx, owner, %{title: "Disposition reason"})
 
     dispose = fn action, params ->
@@ -86,7 +86,7 @@ defmodule Tightbeam.WorkItemsTest do
   end
 
   test "iceboxing and failure keep their separate reasons", ctx do
-    owner = {:user, "carla"}
+    owner = {:user, "test-owner"}
     item = create(ctx, owner, %{title: "Paused then failed"})
 
     for {verb, state, reason} <- [
@@ -103,7 +103,7 @@ defmodule Tightbeam.WorkItemsTest do
   end
 
   test "an older work item table upgrades without inferring outcomes", ctx do
-    owner = {:user, "carla"}
+    owner = {:user, "test-owner"}
     item = create(ctx, owner, %{title: "Previously closed"})
     assert :ok = DB.execute(ctx.db, "ALTER TABLE work_items DROP COLUMN closeReason")
     assert :ok = DB.execute(ctx.db, "UPDATE work_items SET state='closed'")

@@ -6,7 +6,7 @@ Claude or Codex. Its column states only a local contract or a named divergence.
 | Capability | claude | codex | cursor | Mechanism / proof boundary |
 |---|---|---|---|---|
 | CAP-001 sessions/turns/cancel/load | parity | parity | local ACP contract | Shared ACP session seam. |
-| CAP-002 model + effort | `DIV-MODEL-CLAUDE-ENVIRONMENT` | parity | local authenticated inventory; no separate effort | Cursor advertises only the intersection of its authenticated inventory and ACP-selectable refs. |
+| CAP-002 model + effort | `DIV-MODEL-CLAUDE-ENVIRONMENT` | parity | local authenticated inventory; no separate effort | Cursor’s catalog comes from its authenticated local inventory. A running Cursor session advertises its own ACP model options, whose wire values can differ from the public model refs. |
 | CAP-003 slash commands | parity | parity | ACP passthrough only | Cursor vendor vocabulary is not enumerated or promised. |
 | CAP-004 projected identity | parity | parity | local instruction projection | Cursor instruction metadata is pinned by its session-config vector. |
 | CAP-005 native skills | parity | parity | local `.cursor/skills` projection | Cursor materializes the reserved namespace under `.cursor/skills`. |
