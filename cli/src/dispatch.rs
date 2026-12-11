@@ -675,6 +675,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             progress,
             progress_stage,
             progress_note,
+            progress_plan_json,
             next_update_due,
             account,
         } => {
@@ -736,6 +737,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(value) = progress_note {
                 params.push(string_field("progressNote", value));
             }
+            if let Some(value) = progress_plan_json {
+                params.push(string_field("progressPlanJson", value));
+            }
             if let Some(value) = next_update_due {
                 params.push(string_field("nextUpdateDue", value));
             }
@@ -750,15 +754,19 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             percent,
             stage,
             note,
+            progress_plan_json,
             next_update_due,
         } => {
-            let mut params = vec![
-                string_field("messageId", message),
-                format!("\"percent\":{percent}"),
-                string_field("stage", stage),
-            ];
+            let mut params = vec![string_field("messageId", message)];
+            if let (Some(percent), Some(stage)) = (percent, stage) {
+                params.push(format!("\"percent\":{percent}"));
+                params.push(string_field("stage", stage));
+            }
             if let Some(value) = note {
                 params.push(string_field("note", value));
+            }
+            if let Some(value) = progress_plan_json {
+                params.push(string_field("progressPlanJson", value));
             }
             if let Some(value) = next_update_due {
                 params.push(string_field("nextUpdateDue", value));

@@ -176,6 +176,12 @@ tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
   --percent 50 --stage "Verification" --next-update-due 2h
 ```
 
+Add `--progress-plan-json '{"steps":["Build","Verify"],"current_step":"Build"}'`
+to a Progress send or update. To edit only the plan, run
+`tightbeam harklight-progress --message "$HARKLIGHT_ITEM" --progress-plan-json '{"current_step":"Verify"}'`.
+An omitted plan member keeps its value. Use `null` to clear a member. The
+existing next-update deadline rules apply.
+
 `--next-update-due` tells the person when to expect your next update. It takes
 an RFC 3339 time or a duration from now such as `45m`, `6h` or `2d`. Without
 it, the next update is due one day after this one. If the bar is below 100%

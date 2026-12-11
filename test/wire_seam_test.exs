@@ -686,6 +686,21 @@ defmodule Tightbeam.Wire.SeamTest do
     assert updated["outcome"] == "committed"
     assert_received {:progress_args, omitted}
     refute "--next-update-due" in omitted
+
+    plan = ~s({"current_step":null})
+
+    planned =
+      ok!(
+        dispatch_cli(ctx, session.cli_token, %{
+          verb: "harklight-progress",
+          params: %{messageId: "server-item", progressPlanJson: plan}
+        })
+      )
+
+    assert planned["outcome"] == "committed"
+    assert_received {:progress_args,
+                     ["progress", "--session", ^handle, "--request", "server-item",
+                      "--progress-plan-json", ^plan]}
   end
 
   test "committed Harklight sends expose mapped contradiction matches in the result", ctx do
