@@ -4515,7 +4515,10 @@ fn parse_flags(
         "harklight-briefings-catchup" => {
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| {
-                    !matches!(flag.as_str(), "as" | "as-user" | "as-process" | "limit" | "rule")
+                    !matches!(
+                        flag.as_str(),
+                        "as" | "as-user" | "as-process" | "limit" | "rule"
+                    )
                 })
                 || parsed.duplicates.contains("limit")
                 || parsed.duplicates.contains("rule")
@@ -5967,7 +5970,9 @@ fn validate_account_flags(
         return Err(format!("{verb} reads accept --as-user or --as-process"));
     }
     if !parsed.duplicates.is_empty() || !parsed.missing_values.is_empty() {
-        return Err(format!("{verb} does not accept repeated options or options missing values"));
+        return Err(format!(
+            "{verb} does not accept repeated options or options missing values"
+        ));
     }
     for flag in ["as", "as-user", "as-process"] {
         if let Some(value) = parsed.flags.get(flag) {

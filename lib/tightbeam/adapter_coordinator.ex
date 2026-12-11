@@ -788,7 +788,14 @@ defmodule Tightbeam.AdapterCoordinator do
   def handle_cast({:running_model, key, generation, pid, sid, report, observed_at}, state) do
     case state.adapters[key] do
       %{pid: ^pid, generation: ^generation} ->
-        Tightbeam.RunningModel.report(state.running_model, key, generation, sid, report, observed_at)
+        Tightbeam.RunningModel.report(
+          state.running_model,
+          key,
+          generation,
+          sid,
+          report,
+          observed_at
+        )
 
       _ ->
         :ok
@@ -903,7 +910,11 @@ defmodule Tightbeam.AdapterCoordinator do
                  Tightbeam.HarnessProcess.reconcile_key(db, key, cleanup_scope, runner)
 
                _ ->
-                 Tightbeam.HarnessProcess.park(db, Map.put(row, :command_runner, runner), cleanup_scope)
+                 Tightbeam.HarnessProcess.park(
+                   db,
+                   Map.put(row, :command_runner, runner),
+                   cleanup_scope
+                 )
              end
 
            {key, generation, if(result == :already_resolved, do: :ok, else: result)}
@@ -1589,7 +1600,11 @@ defmodule Tightbeam.AdapterCoordinator do
         if absorbed? do
           {:noreply, state}
         else
-          case Tightbeam.HarnessProcess.settle_proven_dead(state.db, key, state.harness_process_runner) do
+          case Tightbeam.HarnessProcess.settle_proven_dead(
+                 state.db,
+                 key,
+                 state.harness_process_runner
+               ) do
             :ok ->
               :ok
 
@@ -1898,7 +1913,9 @@ defmodule Tightbeam.AdapterCoordinator do
         state
       end
 
-    if settle?, do: reconcile_launch_generation(state.db, key, deadline, state.harness_process_runner)
+    if settle?,
+      do: reconcile_launch_generation(state.db, key, deadline, state.harness_process_runner)
+
     state
   end
 
@@ -1967,7 +1984,11 @@ defmodule Tightbeam.AdapterCoordinator do
       |> Keyword.put(:connection_generation, generation)
       |> Keyword.put(:on_running_model, fn sid, report ->
         observed_at = Tightbeam.RunningModel.observation_stamp()
-        GenServer.cast(coordinator, {:running_model, key, generation, self(), sid, report, observed_at})
+
+        GenServer.cast(
+          coordinator,
+          {:running_model, key, generation, self(), sid, report, observed_at}
+        )
       end)
       |> Keyword.put(:on_ready, fn ->
         send(coordinator, {:adapter_ready, key, self(), generation, token})

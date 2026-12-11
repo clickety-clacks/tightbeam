@@ -352,7 +352,10 @@ defmodule Tightbeam.ProviderAccounts do
           )
           """)
 
-        if Txn.q(txn, "SELECT 1 FROM pragma_table_info('account_pointer_residency') WHERE name='reportAfter'") == [] do
+        if Txn.q(
+             txn,
+             "SELECT 1 FROM pragma_table_info('account_pointer_residency') WHERE name='reportAfter'"
+           ) == [] do
           Txn.exec(txn, "ALTER TABLE account_pointer_residency ADD COLUMN reportAfter INTEGER")
         else
           :ok

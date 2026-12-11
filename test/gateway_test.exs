@@ -12986,8 +12986,10 @@ defmodule Tightbeam.GatewayTest do
 
     assert_received {:move_rsync, argv}
     assert "--exclude=/.tightbeam-session" in argv
+
     assert_received {:move_verification, "worker", "discard_identity_hook", _destination, true,
                      true}
+
     assert File.read!(Path.join(destination_fixture, "memory.md")) == "fixture workspace"
     assert Org.get(ctx.db, "k1").host == "testhost"
     assert File.exists?(Path.join(source, ".tightbeam-session"))
