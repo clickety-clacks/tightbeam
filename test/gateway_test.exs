@@ -5529,6 +5529,16 @@ defmodule Tightbeam.GatewayTest do
       lane_manager: ctx.lane
     )
 
+    # Keep an independent pending workload after the first notices form a batch.
+    for n <- 1..200 do
+      Wakes.schedule(ctx.db, %{
+        session_key: "k1",
+        origin: "process:tightbeam",
+        prompt: "pending scale notice #{n}",
+        due_at: 0
+      })
+    end
+
     Roles.create!(ctx.db, "inspect-po", "carla", "k1")
 
     association =
