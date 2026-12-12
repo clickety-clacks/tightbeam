@@ -657,6 +657,45 @@ defmodule Tightbeam.StaleTurnSettlementTest do
       )
   end
 
+  test "an unavailable adapter coordinator leaves the turn ambiguous and logs why", ctx do
+    target = stale_turn!(ctx.db, "k1", "coordinator gone", 50)
+    before = mutation_snapshot(ctx.db, target)
+    :ok = stop_supervised(AdapterCoordinator)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, %{code: "turn_status_ambiguous"}} =
+                 Dispatch.dispatch(
+                   ctx.db,
+                   ctx.handlers,
+                   settle_call("k1", target, "cancel", "coordinator gone", "coordinator-gone")
+                 )
+      end)
+
+    assert log =~
+             "stale turn settlement generation_fence failed (coordinator_unavailable: exit noproc: process unavailable); settlement is ambiguous"
+
+    assert mutation_snapshot(ctx.db, target) == before
+  end
+
+  test "a crash inside the settlement callback is an ambiguous refusal and is logged", ctx do
+    target = stale_turn!(ctx.db, "k1", "callback crash", 51)
+    request = request!("k1", target, "cancel", "callback crash", "callback-crash")
+    gateway = start_supervised!({Task, fn -> Process.sleep(:infinity) end})
+    request = %{request | gateway_pid: gateway}
+    before = mutation_snapshot(ctx.db, target)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, %{code: "turn_status_ambiguous"}} =
+                 StaleTurnSettlement.settle(ctx.db, request, fn -> raise "fence check crashed" end)
+      end)
+
+    assert log =~ "stale turn settlement settle_callback failed (error RuntimeError"
+    refute log =~ "fence check crashed"
+    assert mutation_snapshot(ctx.db, target) == before
+  end
+
   test "losing the gateway owner at the final fence check rolls back settlement", ctx do
     target = stale_turn!(ctx.db, "k1", "final fence", 50)
     request = request!("k1", target, "cancel", "caller disappeared", "final-fence")

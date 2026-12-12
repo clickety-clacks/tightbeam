@@ -27,10 +27,11 @@ done
 mix deps.get >/dev/null
 
 # The run's scratch directory. Each sandbox gateway runs in its own session,
-# so it would outlive an interrupted harness (a cancelled workflow, a timeout,
-# a kill). On interruption this script stops every sandbox gateway with its
-# packaged stop, ends anything still running from the run directory, and
-# removes it.
+# so it would outlive a harness that is interrupted (a cancelled workflow, a
+# timeout) or dies on its own (a crash, a kill). Whenever the harness ends,
+# this script stops every sandbox gateway still recorded under the run
+# directory with its packaged stop, ends anything still running from there,
+# and removes it. After a clean run there is nothing left to stop.
 scratch="${TB_E2E_SCRATCH:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
 mkdir -p "$scratch"
 TB_E2E_RUN_ROOT=$(mktemp -d "$scratch/e2e-XXXXXX")
@@ -43,9 +44,10 @@ stop_leftovers() {
     [ -f "$state" ] && [ -x "$gateway" ] || continue
     TIGHTBEAM_BASE_DIR=$(dirname "$state") "$gateway" stop >/dev/null 2>&1 || true
   done
-  pkill -TERM -f "$TB_E2E_RUN_ROOT/" 2>/dev/null || true
-  sleep 5
-  pkill -KILL -f "$TB_E2E_RUN_ROOT/" 2>/dev/null || true
+  if pkill -TERM -f "$TB_E2E_RUN_ROOT/" 2>/dev/null; then
+    sleep 5
+    pkill -KILL -f "$TB_E2E_RUN_ROOT/" 2>/dev/null || true
+  fi
 }
 
 interrupted() {
@@ -69,5 +71,7 @@ mix run --no-start e2e/run.exs "$@" &
 child=$!
 wait "$child"
 status=$?
+trap '' INT TERM HUP
+stop_leftovers
 rm -rf "$TB_E2E_RUN_ROOT"
 exit "$status"

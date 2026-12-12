@@ -34,8 +34,8 @@ Each harness leg gets its model replies from one of two sources:
   adapters run, but each sandbox gateway runs in a loopback-only network
   sandbox with a local scripted model server, from a template base with the
   adapters installed and placeholder credentials and catalog seeded. No test
-  credential is needed. A scripted test fails if its sandbox attempted any
-  outside connection. The scripted component lives in `e2e/sandbox/` and
+  credential is needed. Outside connection attempts are blocked and
+  reported in the result; they never fail a test. The scripted component lives in `e2e/sandbox/` and
   `e2e/fake_model/`; until it is present, and on macOS for now, scripted
   legs are reported **not run**.
 - **real**: the harness uses its test credential against the provider. Only
@@ -52,6 +52,13 @@ From GitHub (normal use), on the self-hosted `tb-e2e` runners:
 gh workflow run e2e.yml -f package=candidate:<run-id> -f select=full
 gh workflow run e2e.yml -f package=build:<sha> -f select=major -f change=<base>..<sha> -f platforms=linux
 ```
+
+The workflow runs the harness from the commit the package was built from (the
+candidate run's commit, the tag's commit, or the `build:` sha), so a package is
+judged by the checks that existed when it was built. A consequence: a harness
+fix made after a candidate is cut does not apply to that candidate's run. A
+`file:` package names no commit and runs with the dispatched commit's harness.
+A package built from a commit that has no harness is refused.
 
 Outside `full`, a platform job whose run did not pass without anything
 failing (exit 3, for example scripted legs on macOS before they can run there)
@@ -90,8 +97,51 @@ the map.
 - **converse, streams, cancel, queueing, concurrency, slash-commands,
   restart-recovery, wakes**: the client journeys J1–J8 of
   [SMOKE.md](SMOKE.md).
-- **harklight**: reserved for the Harklight compatibility suite; no tests
-  yet. A selected area without tests is listed as such, never as passed.
+- **harklight**: the Harklight compatibility harness in
+  [compat/harklight](../compat/harklight/README.md), run unchanged against
+  the package under test, the published Harklight Server release marked
+  latest (tarball checked against its `SHA256SUMS`) and the `harklight-agent`
+  bundled in the package as the Agent under test. It runs the compatibility
+  set and the scenarios `quiet-conversations`, `shared-feed` and
+  `agent-stderr` at the same time, and records one result row per operation, named
+  `<run>: <operation>`. Its session's model is a local fake on Tightbeam's
+  local-model provider, so it needs no harness leg or credential and runs
+  even when no leg can. The run's `harklight` block records the Server tag
+  and sha256, how the Server was brought up (Harklight's shared e2e stack
+  fixture from that release when it ships one), the bundled Agent's version
+  and sha256, and the Chat window: the Server's real window, so the long
+  scenarios take about half an hour.
+  - A run that writes no operations, or a test that times out or dies before
+    writing them, still leaves a row (`not_run` or `fail`) for that run.
+  - On Linux, a `harklight` row that is `not_run` (for example, a package
+    with no bundled Agent) makes a `full` run `incomplete`.
+  - `shared-feed` tests an Agent feature that needs a bundled Agent 0.2.22
+    or newer. For a package that bundles an older Agent, its run is recorded
+    as `not_applicable` with that reason; from 0.2.22 on it runs and counts.
+  - The Harklight releases are Linux x86_64. On another platform each
+    harklight run is recorded as `not_applicable`, which never affects the
+    status.
+- **workspace-cleanup**: retired-session storage through the packaged CLI.
+  A retired workspace holding unpushed work, a linked worktree made before the
+  workspace moved and one whose repository is gone moves whole into its
+  archive and stays held, reporting each repository's real state; its
+  recorded artifact moves with it and stays readable; acknowledging the work
+  lets cleanup finish in the archive. Held moves cut short, one unrecorded
+  and one stopped while removing its source, stay held. The session's real harness history
+  moves into its archive, while a thread a live session points at stays in
+  place. Rows an older release left stuck or finished before history moved
+  are brought forward on upgrade. An archive record from before the archive
+  directory was configured is settled once, and `workspace-cleanup status`
+  and `doctor` answer promptly over thousands of cleanup rows.
+- **guidance**: needs no harness leg. It fails when the run's
+  change touches agent-facing code (`paths` in `[area.guidance]`) but no
+  guidance (`guidance` in the same table). The failure tells the author to
+  update the guidance if needed and at minimum bump the date in
+  `guidance-last-updated.txt`. The change compared is `--change`, or for
+  `full` the changes since the previous release; with neither, this checkout
+  against its merge-base on `origin/main`.
+
+A selected area without tests is listed as such, never as passed.
 
 `full` runs every area on every harness, plus the real legs. `major`
 runs the changed areas plus core. `flag:<name>` runs the areas listed in the
@@ -125,10 +175,13 @@ started from the extracted package with `bin/tightbeam-gateway` and stopped
 with the packaged `tightbeam-gateway stop` against the sandbox base. The
 gateway installs its ACP adapters with npm at boot, as it does for a user.
 A failed test's logs and a copy of its `state.db` are kept under
-`OUT/evidence/`; credential homes are never copied out. If the run is
-interrupted (a cancelled workflow, a timeout, a kill), `scripts/e2e.sh` stops
-every sandbox gateway with its packaged stop, ends anything still running from
-the run's scratch directory, and removes it.
+`OUT/evidence/`; credential homes are never copied out. The `e2e.yml`
+artifact carries that directory as `evidence.tar.gz`, because some kept file
+names contain characters an artifact upload refuses. Whenever the harness
+ends, including when it is interrupted (a cancelled workflow, a timeout) or
+dies on its own, `scripts/e2e.sh` stops any sandbox gateway still running with
+its packaged stop, ends anything still running from the run's scratch
+directory, and removes it.
 
 ## Test hosts
 
@@ -187,10 +240,12 @@ The run's status is one of:
 
 - `passed`: something ran and nothing failed; in `full`, every leg ran except
   real legs without a working test credential;
-- `failed`: a test failed;
+- `failed`: a test failed, or the scripted model source failed to prepare
+  (in any selection);
 - `incomplete`: a `full` run in which nothing failed, but a leg did not run
   for another reason (for example, scripted legs that cannot run on this
-  host). Not a pass;
+  host), or a test or check recorded `not_run` (for example, the harklight
+  area on Linux). A `not_applicable` row does not count. Not a pass;
 - `nothing_run`: no test ran. Not a pass.
 
 Each leg that did not run is listed at the top of the summary with its reason.

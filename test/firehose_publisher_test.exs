@@ -470,20 +470,22 @@ defmodule Tightbeam.Firehose.PublisherTest do
     assert {:ok, assignment} = Dispatch.dispatch(db, handlers, dispatch)
     dispatch_observed = observed_state_classes()
 
-    _dispatched_turn = finish_next_turn!(db, "effect-target", "lane:effects")
+    # Keep the holder busy so the next dispatch stages its delivery as a wake.
+    {:ok, running_turn} = Ledger.claim_next(db, "effect-target", "lane:effects")
+    _ = observed_state_classes()
 
     work_item_create = %{
       verb: "work-item-create",
       origin: "user:carla",
       principal: {:user, "carla"},
       session_key: nil,
-      params: %{title: "Exercise the rumination dispatch effect"}
+      params: %{title: "Exercise the linked dispatch effect"}
     }
 
     assert {:ok, work_item} = Dispatch.dispatch(db, handlers, work_item_create)
     _ = observed_classes()
 
-    rumination_dispatch = %{
+    linked_dispatch = %{
       verb: "dispatch",
       origin: "agent:effect-dispatcher",
       principal: {:session, "effect-dispatcher"},
@@ -491,39 +493,42 @@ defmodule Tightbeam.Firehose.PublisherTest do
       target_role: nil,
       role_fallback: false,
       params: %{
-        subject: "Effect rumination dispatch",
+        subject: "Effect linked dispatch",
         brief: "Exercise the committed internal wake path.",
         work_item_id: work_item.id
       }
     }
 
-    assert {:ok, %{state: "open", rumination_required: true, work_item_id: work_item_id}} =
-             Dispatch.dispatch(db, handlers, rumination_dispatch)
+    assert {:ok, %{state: "open", workItemId: work_item_id} = linked} =
+             Dispatch.dispatch(db, handlers, linked_dispatch)
 
     assert work_item_id == work_item.id
-    rumination_classes = observed_classes()
+    refute Map.has_key?(linked, :rumination_required)
+    linked_classes = observed_classes()
 
-    assert rumination_classes == [
-             "wake.scheduled",
+    assert linked_classes == [
              "wake.canceled",
              "message.created",
              "session_record_event.created",
              "session_record_event.created",
-             "session.updated",
-             "message.created",
+             "wake.scheduled",
              "work_item.updated",
              "verb.accepted",
              "assignment.opened"
            ]
 
+    :ok =
+      Ledger.finish(db, running_turn.seq, "delivered", nil, owner_lease: running_turn.owner_lease)
+
+    _ = observed_state_classes()
     assert :ok = Wakes.fire_due(scheduler)
     dispatch_delivery_effects = observed_state_classes()
 
     dispatch_events =
-      dispatch_observed ++ state_classes(rumination_classes) ++ dispatch_delivery_effects
+      dispatch_observed ++ state_classes(linked_classes) ++ dispatch_delivery_effects
 
-    # The rumination's asynchronous wake delivery has its own wake.fired event;
-    # the dispatch handler's declared effects describe its direct commit effects.
+    # The staged delivery's asynchronous wake firing has its own wake.fired
+    # event; the dispatch handler's declared effects describe its commit effects.
     assert "wake.fired" in dispatch_events
 
     assert_per_verb_effects!(
@@ -532,7 +537,7 @@ defmodule Tightbeam.Firehose.PublisherTest do
       Enum.reject(dispatch_events, &(&1 == "wake.fired"))
     )
 
-    _rumination_turn = finish_next_turn!(db, "effect-dispatcher", "lane:effects")
+    _staged_turn = finish_next_turn!(db, "effect-target", "lane:effects")
 
     tests_passed = %{
       verb: "attest",

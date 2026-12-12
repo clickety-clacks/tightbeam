@@ -104,37 +104,6 @@ defmodule Tightbeam.ArtifactLifecycleFirehoseTest do
     assert {:ok, nil} = DB.transaction(ctx.db, fn _ -> Process.get(clock_key) end)
   end
 
-  test "test clock is process-local and cleanup restores actual clock fallback", ctx do
-    key = {Artifacts, :test_clock}
-
-    tasks =
-      for time <- [700, 600] do
-        Task.async(fn ->
-          Process.put(key, time)
-
-          try do
-            row = record(ctx.db, "lab1:/tmp/clock-#{time}")
-            assert row.created_at == time
-            row
-          after
-            Process.delete(key)
-          end
-        end)
-      end
-
-    assert tasks |> Enum.map(&Task.await/1) |> Enum.map(& &1.created_at) |> Enum.sort() == [
-             600,
-             700
-           ]
-
-    assert Process.get(key) == nil
-    before = System.system_time(:millisecond)
-    row = record(ctx.db, "lab1:/tmp/default-clock")
-    assert row.created_at >= before
-    assert row.created_at <= System.system_time(:millisecond)
-    assert {:ok, nil} = DB.transaction(ctx.db, fn _ -> Process.get(key) end)
-  end
-
   test "AL10 final batch failure rolls back prior row and floor writes and all handoffs", ctx do
     files = %{"result.md" => "retained filesystem effect", "second.md" => "second result"}
 

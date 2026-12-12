@@ -58,6 +58,12 @@ hostname it is asked to use:
   usable for the hostname.
 - `insufficient_scope`: auth exists, but a required operation is refused because
   the grant is too narrow.
+- `rate_limited`: the account's GitHub API rate limit is exhausted. `gh auth
+  status` reports this the same way as an invalid token, so the probe asks
+  GitHub's rate-limit endpoint (which still answers while the limit is
+  exhausted) before deciding the token is invalid. The detail names the reset
+  time when GitHub gives one. Onboarding again does not help; wait for the
+  reset.
 - `git_unready`: `gh` is live, but `git` cannot use the configured protocol or
   credential helper for repository operations.
 - `unknown`: the host could not be asked or the probe timed out. This is never
@@ -147,7 +153,7 @@ Required behavior:
 1. Verify `gh` is executable on the relevant `PATH`.
 2. Create the banked config dir (`auth/github/gh`, 0700) and run every gh and
    git invocation below with `GH_CONFIG_DIR` pointing at it.
-3. Run `gh auth status --active --hostname <host>`.
+3. Run `gh auth status --hostname <host>`.
 4. If status is already live in the banked dir, write capability metadata and
    finish.
 5. If status is not live, drive `gh auth login --hostname <host> --web
@@ -176,7 +182,7 @@ independently.
 GitHub CLI probe:
 
 ```sh
-gh auth status --active --hostname <host>
+gh auth status --hostname <host>
 gh api --hostname <host> user --jq .login
 ```
 
@@ -295,7 +301,7 @@ a session on that host and attach its result.
 
 1. Compare the projected `$GH_CONFIG_DIR` with
    `$TIGHTBEAM_HOME/auth/github/gh`.
-2. Run `gh auth status --active --hostname <host>`.
+2. Run `gh auth status --hostname <host>`.
 3. If the operation has a remote, run `git ls-remote <remote> HEAD`.
 
 The live probe is authoritative. The capability metadata under
@@ -320,6 +326,7 @@ With a matching projection, keep the probe's actual state and failed phase:
 | `needs_onboarding` | `needs-onboarding` only when the probe demonstrates that no active authenticated account is usable; run `tightbeam onboard github --hostname <host>`. |
 | `missing_cli` | `missing-cli`; restore `gh` on the operation host's supported `PATH`, then probe again. |
 | `insufficient_scope` | `insufficient-scope`; report the refused operation and required grant to the operator for a scoped repair, then probe again. |
+| `rate_limited` | `rate-limited`; wait for the reset time in the detail, then probe again. Do not onboard again or ask the operator to sign in. |
 | `git_unready` | `git-unready`; repair the remote, protocol, or credential helper identified by `git ls-remote`, then probe again. |
 | `unknown` | `unknown`; report the failed phase and reason (including a timeout or transport failure) as unresolved, then diagnose that cause before another bounded probe. Do not infer missing authentication. |
 
@@ -336,7 +343,8 @@ Attach this mandatory evidence block to the ask:
 - live-probe state, failed phase and nonsecret reason, and account if known;
 - diagnosis: `projection-broken-stale-overlay`,
   `projection-broken-session-predates-reservation`, `needs-onboarding`,
-  `missing-cli`, `insufficient-scope`, `git-unready`, or `unknown`;
+  `missing-cli`, `insufficient-scope`, `rate-limited`, `git-unready`, or
+  `unknown`;
 - state-appropriate repair command, or the unresolved diagnostic for `unknown`.
 
 Record paths and state only. Never record token bytes or `hosts.yml` contents.
@@ -389,7 +397,7 @@ Session/project status should expose only non-secret fields. Suggested display:
   `needs_onboarding` and names `tightbeam onboard github --hostname github.com`.
 - A project on a satellite does not pass because the gateway has GitHub auth;
   it passes only after the satellite probe passes.
-- A local project where `gh auth status --active` and `git ls-remote` both pass
+- A local project where `gh auth status` and `git ls-remote` both pass
   reports GitHub `live`.
 - A `gh` login that exists but cannot `git ls-remote` reports `git_unready`,
   not `live`.

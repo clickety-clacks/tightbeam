@@ -24,12 +24,6 @@ defmodule Tightbeam.HarnessProcessTest do
     Tightbeam.HarnessProcessFixture.run!(tmp, 3)
   end
 
-  test "the ruled-out shared listener seam stays absent" do
-    refute function_exported?(HarnessProcess, :assert_zero_listeners, 2)
-    refute function_exported?(HarnessProcess, :assert_zero_listeners, 3)
-    refute function_exported?(Tightbeam.Acp.Adapter, :listener_guard_for_test, 6)
-  end
-
   test "the coordinator records group identity during real adapter boot", %{tmp_dir: tmp} do
     Tightbeam.HarnessProcessFixture.run!(tmp, 4)
   end
@@ -506,6 +500,8 @@ defmodule Tightbeam.HarnessProcessTest do
     tmp_dir: tmp
   } do
     Tightbeam.HarnessProcessFixture.run!(tmp, 14)
+    # The not-yet-written identity is the ordinary boot shape, not a failure.
+    refute File.read!(Path.join(tmp, "runtime.log")) =~ "boot identity first read failed"
   end
 
   test "boot reconciliation clears a fence with no unresolved launch", %{tmp_dir: tmp} do
@@ -655,6 +651,18 @@ defmodule Tightbeam.HarnessProcessTest do
 
   test "boot recovers a live identity from a nil-PID row before cleanup", %{tmp_dir: tmp} do
     Tightbeam.HarnessProcessFixture.run!(tmp, 43)
+  end
+
+  test "boot survives a satellite answering late that its identity file is missing", %{
+    tmp_dir: tmp
+  } do
+    Tightbeam.HarnessProcessFixture.run!(tmp, 45)
+  end
+
+  test "a satellite read killed at its deadline is a timeout, never the kill's exit status", %{
+    tmp_dir: tmp
+  } do
+    Tightbeam.HarnessProcessFixture.run!(tmp, 46)
   end
 
   defp start_process_db do

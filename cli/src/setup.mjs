@@ -130,7 +130,9 @@ async function ask(iterator, prompt) {
 // same label too early fails with status 5 (Input/output error). Wait a bounded
 // time for the label to disappear, then bootstrap; after a reload, retry a
 // status-5 bootstrap once. loaded() throws when launchctl's state is unreadable.
-function bootstrapLaunchd({ target, reload, bootout, loaded, bootstrap, sleep, now, waitMs = 30000, pollMs = 250 }) {
+// Kickstart after bootstrap because macOS 15 can leave RunAtLoad jobs pending
+// in a speculative state instead of spawning them.
+function bootstrapLaunchd({ target, reload, bootout, loaded, bootstrap, kickstart, sleep, now, waitMs = 30000, pollMs = 250 }) {
   if (reload) {
     bootout();
     const deadline = now() + waitMs;
@@ -150,6 +152,7 @@ function bootstrapLaunchd({ target, reload, bootout, loaded, bootstrap, sleep, n
     const detail = result.stderr?.trim() ? `: ${result.stderr.trim()}` : '';
     throw new Error(`launchctl bootstrap of ${target} failed with status ${result.status}${detail}`);
   }
+  kickstart();
 }
 // END launchd-reload
 
@@ -206,6 +209,7 @@ function service(kind, mode) {
           bootstrap: () => system
             ? command('sudo', ['launchctl', 'bootstrap', domain, file], { stdio: ['inherit', 'inherit', 'pipe'] })
             : command('launchctl', ['bootstrap', domain, file], { stdio: ['inherit', 'inherit', 'pipe'] }),
+          kickstart: () => execute('launchctl', ['kickstart', target]),
           sleep: sleepSync,
           now: Date.now,
         });
@@ -565,6 +569,12 @@ async function setup() {
       'TIGHTBEAM_DEFAULT_CONTEXT', 'TIGHTBEAM_CREDENTIALS_DIRECTORY', 'CODEX_PATH']) {
       if (env[key]) variables[key] = env[key];
     }
+    // Prefer a Codex CLI already installed on this machine. Without CODEX_PATH,
+    // codex-acp runs the copy bundled with the adapter.
+    if (!variables.CODEX_PATH) {
+      const installedCodex = available('codex');
+      if (installedCodex) variables.CODEX_PATH = installedCodex;
+    }
     const antigravity = Object.fromEntries([
       'TIGHTBEAM_ANTIGRAVITY_INTERACTIVE', 'TIGHTBEAM_ANTIGRAVITY_CLI', 'TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME',
     ].flatMap((key) => {
@@ -682,7 +692,7 @@ async function setup() {
     add(needsPair, `Pair this computer and create the first Tightbeam administrator for ${account.username}.`);
     for (const { provider } of pending) add(true, `Set up your ${provider} credential for agent turns.`);
     for (const { provider, key, native } of withoutKeys) {
-      notes.push(native ? `Run tightbeam onboard ${provider} in a terminal to sign in.` :
+      notes.push(native ? `Run tightbeam onboard ${provider} --as-user ${receipt?.admin ?? account.username} in a terminal to sign in.` :
         `Skip ${provider} credential setup until you provide ${key}.`);
     }
     add(needsMain, 'Create your main Tightbeam conversation.');

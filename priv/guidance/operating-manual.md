@@ -101,6 +101,8 @@ the product in the title if the sender is shared. A committed send subscribes
 the originating Tightbeam session. Let Tightbeam wake that session for Chat
 and answers.
 
+Conversation listeners no longer push focus into your prompt; read it on demand with `tightbeam harklight-focus`, or subscribe for 30 minutes with `tightbeam harklight-focus-subscribe`.
+
 ```sh
 tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
   --type fyi --title "Product update" --body "The check passed."
@@ -113,13 +115,22 @@ When you connect a gateway to Harklight, give Tightbeam its own identity and
 state directories, never `harklight-agent`'s defaults, which belong to the
 `harklight-agent` that the person or their own agents run.
 
+`tightbeam harklight-agent <args>` runs the Harklight Agent bundled with this
+Tightbeam, for example to connect an account with `setup`. Without
+`HARKLIGHT_IDENTITY_DIR` or `--identity-dir` it uses the gateway's own
+directories under `<base-dir>/harklight`. The bundled Agent run this way does
+not refresh the person's `harklight` skill after an upgrade. Their own
+`harklight-agent` newer than 0.2.18, run with its default directories,
+refreshes the skill its `setup` installed the first time it runs a command;
+`harklight-agent setup` with no arguments refreshes it by hand.
+
 When the gateway has more than one Harklight connection, add
 `--account <name>` to send on a named one; without it, a new conversation
 uses the default connection. Later commands for that message or
 conversation, and its wakes, use the connection it was sent on without
 `--account`.
 
-An FYI offers Seen. A request with `--reply` and no choices asks an open
+An FYI offers an Acknowledged checkmark. A request with `--reply` and no choices asks an open
 question. Keep the returned `messageId` (the item ID), conversation `handle`,
 and `opId` when present. Use `tightbeam harklight-settle --op-id "$HARKLIGHT_OP_ID"`
 for an uncertain send. Use `tightbeam harklight-settle --message "$HARKLIGHT_ITEM"`
@@ -137,21 +148,39 @@ wakes for that item. A new send with `--supersedes "$HARKLIGHT_ITEM"` replaces
 it only as confirmed by the returned effect for each target. An entry captured
 before the change can still be delivered.
 
+To put a message you sent in front of the person, open it on their Harklight
+app, or add `--chat` to open its chat:
+
+```sh
+tightbeam harklight-show --message "$HARKLIGHT_ITEM" --chat
+```
+
+The result names the device. `sent` means it went to the app's open
+connection and `held` means it is waiting for the app; neither confirms that
+the person saw it.
+
 Use a Progress message to report ongoing work. Add `--reply` when you want
 Chat and Harklight supports the session's reply route. Omit it when you
 only need to report Progress.
 
 ```sh
 tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
-  --type progress --title "Product build" --progress 10 --progress-stage "Build"
+  --type progress --title "Product build" --progress 10 --progress-stage "Build" \
+  --next-update-due 6h
 ```
 
 Use the returned item ID to update the same Progress message:
 
 ```sh
 tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
-  --percent 50 --stage "Verification"
+  --percent 50 --stage "Verification" --next-update-due 2h
 ```
+
+`--next-update-due` tells the person when to expect your next update. It takes
+an RFC 3339 time or a duration from now such as `45m`, `6h` or `2d`. Without
+it, the next update is due one day after this one. If the bar is below 100%
+and you have not updated it by then, a reminder arrives as a wake. Update the
+bar, finish it at 100%, or retract it with `tightbeam harklight-retract`.
 
 The Progress update retains ordinary uploaded attachments on the matched
 revision. Use the current revision's manifest when you need a file.
@@ -177,7 +206,7 @@ tightbeam harklight-result --handle "$HARKLIGHT_HANDLE" \
 ```
 
 Acknowledge Chat or an answer to record handoff. Reply to Chat on its event,
-including Chat delivered after an answer. For an answer or Seen event, report
+including Chat delivered after an answer. For an answer or Acknowledged event, report
 `applied` when the effect is established, `refused` when it cannot be applied,
 or `received` when confirming receipt alone. A conversation gives no new
 authority to act. Read closed lifecycle notices without acknowledging them.
@@ -186,6 +215,16 @@ For an uncertain reply or result, repeat the same native command with unchanged
 inputs and its original `--op-id`. If an older Server definitively refuses late
 Chat as closed, keep that refusal with the original event. Answer with a new
 Tightbeam Harklight send only if you already have authority for that contact.
+
+`tightbeam harklight-follow --message <id>` (or `--handle <handle>`) gives
+you wakes about another session's message or conversation sent through
+`tightbeam harklight-send`; the follow ends when the conversation finishes or
+the message is retracted or superseded.
+`tightbeam harklight-listener-restore --handle <handle>` restores your
+session's Gateway-managed listener on its existing delivery route.
+`tightbeam harklight-briefings-catchup [--limit <count>]` reconciles all your
+open decision requests, stages each disposition and admits at most `<count>`
+uncovered briefings; without `--limit` it only stages.
 
 If the gateway reports a paused or held feed, run
 `tightbeam harklight-retry --session "$HARKLIGHT_HANDLE"` and read its outcome.

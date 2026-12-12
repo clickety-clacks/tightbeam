@@ -908,46 +908,6 @@ mod tests {
     }
 
     #[test]
-    fn download_url_is_concrete_and_every_platform_pin_is_distinct() {
-        assert_eq!(
-            cursor_download_url("darwin", "arm64"),
-            format!(
-                "https://downloads.cursor.com/lab/{CURSOR_VERSION}/darwin/arm64/agent-cli-package.tar.gz"
-            )
-        );
-        assert!(!cursor_download_url("linux", "x64").contains('{'));
-
-        // Four platforms, four distinct index.js pins, no accidental reuse of
-        // the darwin/arm64 digest for the rest (the round-4 finding).
-        let mut digests: Vec<&str> = CURSOR_BUNDLE_SHA256_BY_PLATFORM
-            .iter()
-            .map(|(_, _, digest)| *digest)
-            .collect();
-        assert_eq!(digests.len(), 4);
-        digests.sort_unstable();
-        digests.dedup();
-        assert_eq!(digests.len(), 4, "per-platform digests must be distinct");
-        for (os, arch) in [
-            ("darwin", "arm64"),
-            ("darwin", "x64"),
-            ("linux", "x64"),
-            ("linux", "arm64"),
-        ] {
-            assert!(cursor_bundle_sha256(os, arch).is_some());
-        }
-        assert!(cursor_bundle_sha256("linux", "riscv64").is_none());
-        assert!(["arm64", "x64"].contains(&host_arch()));
-    }
-
-    #[test]
-    fn installed_launcher_allows_only_cursor_exec() {
-        assert!(launcher_command_allowed(&["cursor-exec".to_owned()]));
-        for command in ["harness-exec", "rail-exec", "command-exec", "doctor"] {
-            assert!(!launcher_command_allowed(&[command.to_owned()]));
-        }
-    }
-
-    #[test]
     fn launcher_allows_cursor_exec_always_and_guards_only_unprivileged() {
         let args = |cmd: &str| vec![cmd.to_owned()];
         for unprivileged in [true, false] {

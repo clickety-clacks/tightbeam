@@ -36,6 +36,7 @@ features can add runtime children.
     - `Tightbeam.HarklightBounces`
     - `Tightbeam.HarklightWakes`
     - `Tightbeam.HarklightSendRecovery`
+    - `Tightbeam.HarklightFocus`
     - `Tightbeam.CoordinatorHoldDecisions`
     - `Tightbeam.Spinup.Flight`
     - `Tightbeam.AdapterSupervisor`
@@ -48,6 +49,7 @@ features can add runtime children.
     - `Tightbeam.HarnessHealth.RecoveryScheduler`
     - `Tightbeam.SentinelSupervisor`
     - `Bandit (HTTP and WebSocket listener)`
+    - `Tightbeam.DecisionRelay`
 <!-- supervision:end -->
 
 ## Modules

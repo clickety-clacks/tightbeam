@@ -1,6 +1,9 @@
 defmodule Tightbeam.HarklightBounces do
   @moduledoc """
-  Hears Harklight bounce advisories and wakes the agent they bounce to.
+  Hears Harklight bounce and Progress reminder advisories and wakes the agent
+  they are for. A Progress reminder (`progress_update_due`) travels the same way
+  as a bounce and is recorded and acknowledged like one; only its wake text
+  differs.
 
   A bounce reaches Tightbeam two ways and both end in `process_in_txn/3`, which
   is keyed by the advisory's own ID, so each advisory wakes once however often
@@ -18,7 +21,7 @@ defmodule Tightbeam.HarklightBounces do
   or the notice turns out to be moot or delivered. A notice that is moot, or on
   an item that has ended, is recorded and never acknowledged. Only messages
   Tightbeam itself sent (its own request records) are handled; the rest, and
-  every advisory type other than the bounce types, are left alone. Nothing here
+  every advisory type other than those `kind/1` names, are left alone. Nothing here
   resends a message.
   """
 
@@ -94,11 +97,14 @@ defmodule Tightbeam.HarklightBounces do
     * `:full`: the message had not been opened when it bounced
       (`unseen_interval_elapsed`, current and historical, and `full_bounce`).
     * `:soft`: it had been opened but not acted on by then (`soft_bounce`).
+    * `:progress_reminder`: a Progress message below 100% passed its
+      next-update due time with no update (`progress_update_due`).
   """
   def kind(%{"advisory_type" => type}) when type in ["unseen_interval_elapsed", "full_bounce"],
     do: :full
 
   def kind(%{"advisory_type" => "soft_bounce"}), do: :soft
+  def kind(%{"advisory_type" => "progress_update_due"}), do: :progress_reminder
   def kind(_), do: :ignore
 
   ## Feed path
@@ -404,13 +410,37 @@ defmodule Tightbeam.HarklightBounces do
 
   defp prompt(txn, recipient, entries) do
     sections =
-      for kind <- [:full, :soft],
+      for kind <- [:full, :soft, :progress_reminder],
           group = Enum.filter(entries, &(kind(&1.advisory) == kind)),
           group != [] do
         section(kind, group, {txn, recipient})
       end
 
     Enum.join(sections, "\n\n")
+  end
+
+  # A Progress reminder: the bar named, its percent and due time as Harklight
+  # evaluated them, and what the sender can do about it.
+  defp section(:progress_reminder, group, ctx) do
+    one? = length(group) == 1
+
+    subject =
+      if one?,
+        do:
+          "Harklight Progress reminder: the Progress message below was not updated by its due time.",
+        else:
+          "Harklight Progress reminder: the #{length(group)} Progress messages below were not updated by their due times."
+
+    Enum.join(
+      [subject | Enum.map(group, &reminder_line(&1, ctx))] ++
+        [
+          "Send an update with `tightbeam harklight-progress --message <message id> --percent <0..100> --stage <label>`; " <>
+            "add `--next-update-due <when>` (an RFC 3339 time or a duration such as 45m, 6h or 2d) to say when the next update is due, otherwise it is due one day later. " <>
+            "If the work is done, send the update at 100%; if the bar no longer applies, retract it with `tightbeam harklight-retract --message <message id>`. " <>
+            "Harklight reminds at most twice per update."
+        ],
+      "\n"
+    )
   end
 
   # What was true when Harklight bounced it, said as of then and of the version
@@ -465,6 +495,37 @@ defmodule Tightbeam.HarklightBounces do
       end
 
     "#{head}: #{revision}#{at}.#{receiver_clause(entry, ctx)}"
+  end
+
+  defp reminder_line(%{advisory: advisory, item: item, reg: reg} = entry, ctx) do
+    ids = "message #{reg.message_id}, conversation #{reg.handle}, started by #{reg.origin}"
+
+    head =
+      case title(item) || title(reg.title) do
+        nil ->
+          "- Progress message #{reg.message_id} (conversation #{reg.handle}, started by #{reg.origin})"
+
+        title ->
+          "- #{quoted(title)} (#{ids})"
+      end
+
+    percent =
+      if is_integer(advisory["percent"]), do: "at #{advisory["percent"]}%, ", else: ""
+
+    due =
+      case advisory["due_at_ms"] do
+        at when is_integer(at) -> "update was due at #{time(at)}"
+        _ -> "update is overdue"
+      end
+
+    reminder =
+      case advisory["reminder"] do
+        1 -> "; this is reminder 1 of 2"
+        2 -> "; this is reminder 2 of 2, the last until the next update"
+        _ -> ""
+      end
+
+    "#{head}: #{percent}#{due}#{reminder}.#{receiver_clause(entry, ctx)}"
   end
 
   defp receiver_clause(%{reg: reg}, {txn, recipient}) do
@@ -635,7 +696,7 @@ defmodule Tightbeam.HarklightBounces do
 
       case settle(result, advisory, op) do
         :acknowledged ->
-          complete(db, advisory, "acknowledged")
+          acknowledged(db, advisory)
 
         :gone ->
           complete(db, advisory, "gone")
@@ -763,6 +824,23 @@ defmodule Tightbeam.HarklightBounces do
     do: :refused
 
   defp settle(_other, _advisory, _op), do: :pending
+
+  # The feed can report the advisory delivered, and label the row, before this
+  # acknowledgment is recorded. A succeeded acknowledgment is recorded as such.
+  defp acknowledged(db, advisory) do
+    case DB.query(
+           db,
+           "UPDATE harklight_bounces SET ackCompletedAt=?2,ackOutcome='acknowledged' WHERE advisoryId=?1 AND (ackCompletedAt IS NULL OR ackOutcome='delivered')",
+           [advisory, System.system_time(:millisecond)]
+         ) do
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        HarklightFailures.log_db_failure("bounce acknowledgment completion", reason)
+        :pending
+    end
+  end
 
   defp complete(db, advisory, outcome) do
     case DB.query(

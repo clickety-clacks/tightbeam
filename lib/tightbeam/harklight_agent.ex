@@ -37,9 +37,42 @@ defmodule Tightbeam.HarklightAgent do
   end
 
   # Direct calls keep System.cmd's inherited environment and working directory;
-  # a named account's settings are applied over that environment.
-  def run(executable, args, env \\ []),
-    do: System.cmd(executable, args, stderr_to_stdout: true, env: env)
+  # a named account's settings are applied over that environment. Callers decode
+  # the Agent's stdout. Its stderr, such as a note that an upgrade could not
+  # refresh the Harklight skill, is kept apart and follows stdout only when the
+  # command failed or stdout does not decode, so diagnostics still carry it.
+  def run(executable, args, env \\ []) do
+    stderr =
+      Path.join(
+        System.tmp_dir!(),
+        "tightbeam-harklight-#{Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)}.stderr"
+      )
+
+    try do
+      {stdout, status} =
+        System.cmd("/bin/sh", ["-c", ~s(exec "$@" 2>"$0"), stderr, executable | args], env: env)
+
+      case File.read(stderr) do
+        {:ok, errors} when errors != "" ->
+          if status == 0 and decodes?(stdout),
+            do: {stdout, status},
+            else: {stdout <> errors, status}
+
+        _ ->
+          {stdout, status}
+      end
+    after
+      File.rm(stderr)
+    end
+  end
+
+  defp decodes?(output) do
+    match?({:ok, _}, JSON.decode(output)) or
+      case String.split(output, "\n", trim: true) |> Enum.reject(&(String.trim(&1) == "")) do
+        [] -> false
+        lines -> Enum.all?(lines, &match?({:ok, _}, JSON.decode(&1)))
+      end
+  end
 
   # Listener calls go through the manager's custody and lifetime-lock path.
   @feed_admission_timeout 30_000
@@ -133,12 +166,15 @@ defmodule Tightbeam.HarklightAgent do
     if rerouted?, do: args ++ ["--rerouted"], else: args
   end
 
+  def show_args(item, chat?),
+    do: ["show", "--item-id", item] ++ if(chat?, do: ["--chat"], else: [])
+
   def reply_args(item, entry, body),
     do: ["reply", "--item-id", item, "--in-reply-to", entry, "--body", body]
 
   def result_args(item, status), do: ["result", "--item-id", item, "--status", status]
 
-  def progress_args(handle, item, percent, stage, note) do
+  def progress_args(handle, item, percent, stage, note, next_update_due \\ nil) do
     args = [
       "progress",
       "--session",
@@ -151,8 +187,14 @@ defmodule Tightbeam.HarklightAgent do
       stage
     ]
 
-    if is_nil(note), do: args, else: args ++ ["--note", note]
+    args = if is_nil(note), do: args, else: args ++ ["--note", note]
+    next_update_due_args(args, next_update_due)
   end
+
+  # Passed through as given (an RFC 3339 time or a duration such as 6h); the
+  # Agent parses it.
+  defp next_update_due_args(args, nil), do: args
+  defp next_update_due_args(args, value), do: args ++ ["--next-update-due", value]
 
   def retract_args(item, entry), do: reply_target_args(["retract", "--item-id", item], entry)
 
@@ -194,11 +236,22 @@ defmodule Tightbeam.HarklightAgent do
 
     args = if is_nil(agent_type), do: args, else: args ++ ["--type", agent_type]
     args = if input.answer_ui, do: args ++ ["--answer-ui", input.answer_ui], else: args
+
+    args =
+      if input[:choice_groups_path],
+        do: args ++ ["--choice-groups-json", input.choice_groups_path],
+        else: args
+
     args = if input.message_kind, do: args ++ ["--kind", input.message_kind], else: args
     args = if input.importance, do: args ++ ["--importance", input.importance], else: args
     args = if input.stake, do: args ++ ["--stake", input.stake], else: args
     args = if input.by_when, do: args ++ ["--by-when", input.by_when], else: args
-    args = if input.reply, do: args ++ ["--reply"], else: args
+
+    args =
+      if input.reply and not (agent_type == "request" and input.choices != []),
+        do: args ++ ["--reply"],
+        else: args
+
     args = if input.body, do: args ++ ["--body", input.body], else: args
 
     args =
@@ -213,6 +266,7 @@ defmodule Tightbeam.HarklightAgent do
         do: args,
         else: args ++ ["--progress-note", input.progress_note]
 
+    args = next_update_due_args(args, input[:next_update_due])
     args = Enum.reduce(input.choices, args, fn choice, acc -> acc ++ ["--choice", choice] end)
     args = Enum.reduce(input.files, args, fn file, acc -> acc ++ ["--file", file] end)
     Enum.reduce(supersedes, args, fn id, acc -> acc ++ ["--supersedes", id] end)

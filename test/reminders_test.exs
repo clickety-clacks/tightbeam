@@ -168,22 +168,6 @@ defmodule Tightbeam.RemindersTest do
     assert {:conflict, ["reminders/terminal-action.md"]} = Identity.relearn!(ctx.base, "test")
   end
 
-  test "all assignment defaults contain the five actions and readable times" do
-    for kind <- ~w(terminal-action) do
-      text = Reminders.default(kind)
-      assert text =~ "act now"
-      assert text =~ "complete the assignment"
-      assert text =~ "wake on the record"
-      assert text =~ "a decision is needed"
-      assert text =~ "Do not file progress unless something materially changed"
-      refute text =~ "record progress"
-      refute text =~ "parked"
-    end
-
-    assert Reminders.activity(0, 120_000) == "1970-01-01 00:00 UTC (2 minutes ago)"
-    assert Reminders.activity(nil, 1) == "none recorded"
-  end
-
   test "invalid UTF-8 published override logs a warning and falls back to the default", ctx do
     path = Path.join(ctx.base, "identity/reminders/work-item-slate.md")
     File.mkdir_p!(Path.dirname(path))

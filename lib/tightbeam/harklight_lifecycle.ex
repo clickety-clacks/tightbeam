@@ -728,17 +728,21 @@ defmodule Tightbeam.HarklightLifecycle do
     end
   end
 
-  def complete_in_txn(txn, handle) do
+  # `follows` is :keep where the conversation may be followed again for a row
+  # that arrives after it finished: its followers are then still its followers.
+  def complete_in_txn(txn, handle, follows \\ :end) do
     Txn.q(
       txn,
       "UPDATE harklight_subscription_ends SET state='ended',acknowledgment=CASE WHEN acknowledgment='pending' AND ackEventId IS NULL THEN 'not_needed' ELSE acknowledgment END WHERE handle=?1",
       [handle]
     )
 
-    Txn.q(
-      txn,
-      "UPDATE harklight_wake_follows SET state='ended',endedAt=?2 WHERE handle=?1 AND state='open'",
-      [handle, System.system_time(:millisecond)]
-    )
+    if follows == :end do
+      Txn.q(
+        txn,
+        "UPDATE harklight_wake_follows SET state='ended',endedAt=?2 WHERE handle=?1 AND state='open'",
+        [handle, System.system_time(:millisecond)]
+      )
+    end
   end
 end

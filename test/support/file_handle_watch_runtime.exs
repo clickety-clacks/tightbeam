@@ -165,8 +165,9 @@ if File.exists?("/proc/self/limits") do
   Enum.each(held, &(:ok = :file.close(&1)))
   Process.sleep(500)
 
-  # A jump straight to exhaustion, where listing the handles itself fails,
-  # still warns and files the fact.
+  # A jump straight to exhaustion still warns and files the fact. A check that
+  # runs while the handles are being taken can still list them, and reports the
+  # count it saw; one that runs at the limit cannot, and reports that.
   exhaust = fn exhaust, held ->
     case :file.open(Path.join(base, "state.db"), [:raw, :read]) do
       {:ok, fd} -> exhaust.(exhaust, [fd | held])
@@ -178,8 +179,19 @@ if File.exists?("/proc/self/limits") do
   text = warnings.(5_000)
   Enum.each(held, &(:ok = :file.close(&1)))
 
-  assert text ==
-           "gateway open file handles at unknown (emfile) of soft limit #{limit} (above 80%)"
+  assert text, "no file-handle warning after exhausting #{limit}"
+
+  case Regex.run(
+         ~r/^gateway open file handles at (\d+) of soft limit #{limit} \(above 80%\)$/,
+         text
+       ) do
+    [_, count] ->
+      assert String.to_integer(count) * 100 > limit * 80
+
+    nil ->
+      assert text ==
+               "gateway open file handles at unknown (emfile) of soft limit #{limit} (above 80%)"
+  end
 
   assert length(await_facts.(3)) == 3
 else

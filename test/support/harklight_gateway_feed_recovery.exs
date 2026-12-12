@@ -39,6 +39,7 @@ for {key, value} <- [
       default_harness: :fixture,
       default_model: Model.new("fixture-model"),
       drain_timeout_ms: 1_000,
+      harklight_focus_optin: false,
       kungfu_bundle_root_dir: Path.expand("fixtures/kungfu", __DIR__)
     ],
     do: Application.put_env(:tightbeam, key, value)

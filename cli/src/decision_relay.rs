@@ -1,0 +1,1094 @@
+// `tightbeam decision-relay --as-user <owner> --state-dir <dir>` puts the
+// decision requests Tightbeam files while every coordinator is held onto the
+// owner's Harklight, with no model and no agent turn. The gateway starts one
+// per admin user when Tightbeam has Harklight configured.
+//
+// Reads go through this CLI's own owner-scoped commands (decision-watch,
+// decision-requests-catchup, decision-request), so the organization
+// credential stays inside the CLI. Harklight calls go through
+// `tightbeam harklight-agent`, the Agent this Tightbeam ships. The relay
+// never writes to Tightbeam and never records a ruling: the message tells the
+// owner the exact command to answer with.
+//
+// Notices and catch-up rows are hints. Only an exact owner-scoped read of a
+// request may cause a send or a closure; an unreadable request is unknown,
+// never closed.
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const RAISER: &str = "process:tightbeam/coordinator-hold";
+pub const SENDER: &str = "app:tightbeam/decision-request-relay";
+const RETRY_LABEL: &str = "Capacity is restored, retry now";
+const RUN_TIMEOUT: Duration = Duration::from_secs(45);
+const READY_TIMEOUT: Duration = Duration::from_secs(120);
+const CATCHUP_PAGES: usize = 100;
+const WATCH_BUFFER: usize = 2048;
+// Phases that end a request's work. Nothing retries from them.
+const SETTLED: &[&str] = &["closed", "refused", "blocked", "retract-refused", "ignored"];
+const STATUSES: &[&str] = &[
+    "open",
+    "ruled",
+    "withdrawn",
+    "superseded",
+    "consumed",
+    "returned",
+];
+
+type Record = Map<String, Value>;
+
+/// UUIDv4 wire format with deterministic digest bits, so lost relay or Agent
+/// state cannot produce a second operation or conversation for a request.
+pub fn stable_id(request_id: &str, purpose: &str) -> String {
+    let digest =
+        Sha256::digest(format!("organization-decision-relay/v1/{purpose}/{request_id}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn shell_quote(value: &str) -> String {
+    let safe = !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "@%+=:,./_-".contains(ch));
+    if safe {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\"'\"'"))
+    }
+}
+
+fn save(path: &Path, value: &Value) -> Result<(), String> {
+    let parent = path.parent().ok_or("state path has no directory")?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let temp = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&temp).map_err(|error| error.to_string())?;
+    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    file.write_all(text.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|error| error.to_string())?;
+    std::fs::rename(&temp, path).map_err(|error| error.to_string())?;
+    std::fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| error.to_string())
+}
+
+/// Runs a command and parses its stdout as JSON (anything else is `{}`).
+/// Command error output is never copied into state or logs.
+fn run(args: &[String], cwd: &Path) -> Result<(i32, Value), String> {
+    let mut child = Command::new(&args[0])
+        .args(&args[1..])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("could not run {}: {error}", args[0]))?;
+    let mut stdout = child.stdout.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + RUN_TIMEOUT;
+    let status = loop {
+        match child.try_wait().map_err(|error| error.to_string())? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{} timed out",
+                    args.get(1).map_or("", String::as_str)
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let text = reader.join().unwrap_or_default();
+    let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+    Ok((status.code().unwrap_or(-1), value))
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
+    value.get(key).unwrap_or(&Value::Null)
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn phase(record: &Record) -> &str {
+    record.get("phase").and_then(Value::as_str).unwrap_or("")
+}
+
+fn set_phase(record: &mut Record, phase: &str) {
+    record.insert("phase".into(), json!(phase));
+}
+
+fn labels(row: &Value) -> Vec<String> {
+    field(row, "options")
+        .as_array()
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(|option| text(option, "label").map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A complete exact read of `request_id`. With `hold`, also one of the
+/// coordinator-hold requests this relay carries.
+fn valid_row(row: &Value, request_id: &str, hold: bool) -> bool {
+    let Some(object) = row.as_object() else {
+        return false;
+    };
+    let options_ok = field(row, "options").as_array().is_some_and(|options| {
+        options
+            .iter()
+            .all(|option| option.is_object() && text(option, "label").is_some())
+    });
+    text(row, "id") == Some(request_id)
+        && object.get("kind").is_some_and(Value::is_string)
+        && object.get("raiserId").is_some_and(Value::is_string)
+        && (!hold
+            || (text(row, "kind") == Some("operator") && text(row, "raiserId") == Some(RAISER)))
+        && text(row, "status").is_some_and(|status| STATUSES.contains(&status))
+        && field(row, "rowVersion")
+            .as_i64()
+            .is_some_and(|version| version > 0)
+        && object.get("question").is_some_and(Value::is_string)
+        && options_ok
+}
+
+/// What a scoped lookup of already-sent messages found.
+#[derive(PartialEq)]
+enum Found {
+    Sent,
+    Absent,
+    Unknown,
+}
+
+pub struct Relay {
+    owner: String,
+    cli: PathBuf,
+    root: PathBuf,
+    path: PathBuf,
+    state: Value,
+}
+
+impl Relay {
+    fn new(owner: String, cli: PathBuf, root: PathBuf) -> Result<Self, String> {
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        let path = root.join("relay.json");
+        let mut relay = Relay {
+            owner,
+            cli,
+            root,
+            path,
+            state: json!({}),
+        };
+        relay.load()?;
+        Ok(relay)
+    }
+
+    fn load(&mut self) -> Result<(), String> {
+        self.state = match std::fs::read_to_string(&self.path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|error| error.to_string())?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({"requests": {}}),
+            Err(error) => return Err(error.to_string()),
+        };
+        Ok(())
+    }
+
+    fn persist(&self) -> Result<(), String> {
+        save(&self.path, &self.state)
+    }
+
+    fn requests(&mut self) -> &mut Map<String, Value> {
+        self.state
+            .as_object_mut()
+            .expect("state is an object")
+            .entry("requests")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .expect("requests is an object")
+    }
+
+    fn record(&mut self, rid: &str) -> Option<Record> {
+        self.requests().get(rid).and_then(Value::as_object).cloned()
+    }
+
+    /// Stores a request's record and saves the whole state.
+    fn put(&mut self, rid: &str, record: &Record) -> Result<(), String> {
+        self.requests()
+            .insert(rid.to_owned(), Value::Object(record.clone()));
+        self.persist()
+    }
+
+    fn source_versions(&mut self) -> &mut Map<String, Value> {
+        self.state
+            .as_object_mut()
+            .expect("state is an object")
+            .entry("sourceVersions")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .expect("sourceVersions is an object")
+    }
+
+    fn report(&self, rid: &str, phase: &str) {
+        eprintln!("{}", json!({"request_id": rid, "phase": phase}));
+    }
+
+    fn tightbeam(&self, args: &[&str]) -> Result<(i32, Value), String> {
+        let mut argv = vec![self.cli.to_string_lossy().into_owned()];
+        argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+        argv.extend(["--as-user".to_owned(), self.owner.clone()]);
+        run(&argv, &self.root)
+    }
+
+    fn agent(&self, args: &[String]) -> Result<(i32, Value), String> {
+        let mut argv = vec![
+            self.cli.to_string_lossy().into_owned(),
+            "harklight-agent".to_owned(),
+            "--state-dir".to_owned(),
+            self.root.join("agent").to_string_lossy().into_owned(),
+        ];
+        argv.extend(args.iter().cloned());
+        run(&argv, &self.root)
+    }
+
+    fn agent_str(&self, args: &[&str]) -> Result<(i32, Value), String> {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        self.agent(&args)
+    }
+
+    fn detail(&self, rid: &str) -> Result<Option<Value>, String> {
+        let (code, data) = self.tightbeam(&["decision-request", "--request", rid])?;
+        let row = field(&data, "decisionRequest");
+        if code != 0 || !valid_row(row, rid, false) {
+            self.report(rid, "exact-detail-unknown");
+            return Ok(None);
+        }
+        Ok(Some(row.clone()))
+    }
+
+    fn accept(
+        &mut self,
+        rid: &str,
+        record: &mut Record,
+        code: i32,
+        data: &Value,
+    ) -> Result<bool, String> {
+        if code == 2 {
+            let conflict = text(data, "error") == Some("idempotency_conflict")
+                && field(data, "status").as_i64() == Some(409);
+            set_phase(record, if conflict { "lookup" } else { "refused" });
+            let refusal: Map<String, Value> = ["kind", "status", "error", "op_id", "request_id"]
+                .iter()
+                .map(|key| ((*key).to_owned(), field(data, key).clone()))
+                .collect();
+            record.insert("refusal".into(), Value::Object(refusal));
+            self.put(rid, record)?;
+            if conflict {
+                self.find_sent(rid, record, true)?;
+            } else {
+                self.report(rid, "definite-refusal; manual correction required");
+            }
+            return Ok(phase(record) == "sent");
+        }
+        if data.get("op_id") != record.get("op_id") {
+            self.report(rid, "unconfirmed-operation");
+            return Ok(false);
+        }
+        if code == 0 && text(data, "kind") == Some("committed") {
+            if let Some(item) = text(data, "item_id") {
+                set_phase(record, "sent");
+                record.insert("item_id".into(), json!(item));
+                record.insert("session".into(), field(data, "session_handle").clone());
+                self.put(rid, record)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn op_id(record: &Record) -> String {
+        record
+            .get("op_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn recover(&mut self, rid: &str, record: &mut Record) -> Result<&'static str, String> {
+        let op = Self::op_id(record);
+        let journal = text(&self.state, "journal_id")
+            .unwrap_or_default()
+            .to_owned();
+        let (code, data) = self.agent_str(&["retry", "--op-id", &op, "--journal-id", &journal])?;
+        if self.accept(rid, record, code, &data)? {
+            return Ok("sent");
+        }
+        match phase(record) {
+            "refused" => return Ok("refused"),
+            "lookup" => return Ok("lookup"),
+            _ => {}
+        }
+        if code == 1
+            && text(&data, "kind") == Some("operation_absent")
+            && text(&data, "op_id") == Some(op.as_str())
+        {
+            return Ok("absent");
+        }
+        self.report(rid, "send-unresolved; retained same operation id");
+        Ok("unknown")
+    }
+
+    /// The message: what it is and how to answer it in Tightbeam. Option C
+    /// (answering from Harklight) would add choices here and a separate
+    /// answer step; this relay has no answer path.
+    fn message(&self, rid: &str, question: &str, options: &[String]) -> String {
+        let retry = options.iter().any(|option| option == RETRY_LABEL).then(|| {
+            [
+                "tightbeam",
+                "operator-rule",
+                rid,
+                "--decision",
+                RETRY_LABEL,
+                "--as-user",
+                &self.owner,
+            ]
+            .iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+        });
+        let instructions = format!(
+            "Waiting needs no action: this request stays open if unanswered, and Tightbeam resumes \
+             work as capacity returns. Replies here do not record a Tightbeam answer.\n{}",
+            match retry {
+                Some(command) => format!(
+                    "Only if capacity is restored and you want to retry now, run this exact command \
+                     in Tightbeam:\n{command}"
+                ),
+                None => "No retry choice is currently available.".to_owned(),
+            }
+        );
+        format!(
+            "This is Tightbeam's own decision request, passed on by Tightbeam's decision-request \
+             relay. No agent or model is involved.\n\n{question}\n\n{instructions}\n\nExact \
+             Tightbeam options:\n{}\n\nTightbeam request ID: {rid}\n",
+            options.join("\n")
+        )
+    }
+
+    fn content_matches(record: &Record, question: &Value, options: &[String]) -> bool {
+        record.get("question") == Some(question) && record.get("options") == Some(&json!(options))
+    }
+
+    fn send(&mut self, rid: &str, row: &Value, record: &mut Record) -> Result<(), String> {
+        let options = labels(row);
+        let question = field(row, "question");
+        if record.get("question").is_some_and(|saved| !saved.is_null())
+            && !Self::content_matches(record, question, &options)
+        {
+            set_phase(record, "blocked");
+            self.put(rid, record)?;
+            self.report(rid, "saved-content-changed; manual resolution required");
+            return Ok(());
+        }
+        match phase(record) {
+            "refused" => {
+                self.report(rid, "definite-refusal; manual correction required");
+                return Ok(());
+            }
+            "lookup" => {
+                self.find_sent(rid, record, true)?;
+                return Ok(());
+            }
+            "recover" => {
+                if self.find_sent(rid, record, false)? != Found::Absent {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        if matches!(phase(record), "recover" | "submitting") {
+            if self.recover(rid, record)? != "absent" {
+                return Ok(());
+            }
+            // Absence proven in the original journal; never prepare after unknown.
+            set_phase(record, "new");
+        }
+        if phase(record) == "new" {
+            let question = question.as_str().ok_or("invalid decision question")?;
+            let body = self.message(rid, question, &options);
+            let args = vec![
+                "send".to_owned(),
+                "--prepare".to_owned(),
+                "--op-id".to_owned(),
+                Self::op_id(record),
+                "--session".to_owned(),
+                stable_id(rid, "session"),
+                "--sender-id".to_owned(),
+                SENDER.to_owned(),
+                "--display-name".to_owned(),
+                "Tightbeam".to_owned(),
+                "--title".to_owned(),
+                "Tightbeam is waiting for your decision".to_owned(),
+                "--body".to_owned(),
+                body,
+                "--importance".to_owned(),
+                "high".to_owned(),
+                "--kind".to_owned(),
+                "blocker".to_owned(),
+                "--type".to_owned(),
+                "fyi".to_owned(),
+            ];
+            // Freeze exact inputs before contacting Harklight.
+            record.insert("args".into(), json!(args));
+            record.insert("question".into(), json!(question));
+            record.insert("options".into(), json!(options));
+            set_phase(record, "preparing");
+            self.put(rid, record)?;
+        }
+        if phase(record) == "preparing" {
+            let args: Vec<String> = record
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|args| {
+                    args.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (code, data) = self.agent(&args)?;
+            if self.accept(rid, record, code, &data)? {
+                return Ok(());
+            }
+            if code != 0
+                || text(&data, "kind") != Some("prepared")
+                || text(&data, "op_id") != Some(Self::op_id(record).as_str())
+            {
+                self.report(rid, "preparation-unconfirmed");
+                return Ok(());
+            }
+            set_phase(record, "prepared");
+            record.insert("prepared".into(), data);
+            self.put(rid, record)?;
+        }
+        if phase(record) == "prepared" {
+            let Some(current) = self.detail(rid)? else {
+                return Ok(());
+            };
+            if text(&current, "status") != Some("open") {
+                set_phase(record, "closed");
+                self.put(rid, record)?;
+                return Ok(());
+            }
+            if !Self::content_matches(record, field(&current, "question"), &labels(&current)) {
+                set_phase(record, "blocked");
+                self.put(rid, record)?;
+                self.report(rid, "decision-request-changed-before-send");
+                return Ok(());
+            }
+            // Durable intent precedes the only submit. Crashes resume via retry.
+            set_phase(record, "submitting");
+            self.put(rid, record)?;
+            let op = Self::op_id(record);
+            let (code, data) = self.agent_str(&["send", "--execute", "--op-id", &op])?;
+            if !self.accept(rid, record, code, &data)? {
+                self.report(rid, "submission-unconfirmed");
+            }
+        }
+        Ok(())
+    }
+
+    /// Read-only, scoped server lookup; works with a fresh Agent journal.
+    /// Matches the sender AND an exact request-id line, never the title.
+    fn find_sent(
+        &mut self,
+        rid: &str,
+        record: &mut Record,
+        conflict: bool,
+    ) -> Result<Found, String> {
+        let session = stable_id(rid, "session");
+        let marker = format!("Tightbeam request ID: {rid}");
+        let mut page: Option<String> = None;
+        let mut found: Vec<Value> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let mut args = vec![
+                "messages".to_owned(),
+                "--session".to_owned(),
+                session.clone(),
+            ];
+            if let Some(page) = &page {
+                args.extend(["--page".to_owned(), page.clone()]);
+            }
+            let (code, data) = self.agent(&args)?;
+            let Some(messages) = field(&data, "messages").as_array() else {
+                self.report(rid, "message-lookup-failed");
+                return Ok(Found::Unknown);
+            };
+            if code != 0 {
+                self.report(rid, "message-lookup-failed");
+                return Ok(Found::Unknown);
+            }
+            for message in messages {
+                let body = field(field(message, "message"), "body")
+                    .as_str()
+                    .unwrap_or("");
+                if text(message, "session") == Some(session.as_str())
+                    && text(message, "sender") == Some(SENDER)
+                    && body.lines().any(|line| line == marker)
+                {
+                    found.push(message.clone());
+                }
+            }
+            page = text(&data, "next_page")
+                .filter(|next| !next.is_empty())
+                .map(str::to_owned);
+            let Some(next) = &page else { break };
+            if !seen.insert(next.clone()) {
+                self.report(rid, "invalid-message-pagination");
+                return Ok(Found::Unknown);
+            }
+        }
+        if found.len() == 1 {
+            set_phase(record, "sent");
+            record.insert("item_id".into(), field(&found[0], "item_id").clone());
+            record.insert("session".into(), field(&found[0], "session").clone());
+            self.put(rid, record)?;
+            return Ok(Found::Sent);
+        }
+        if !found.is_empty() || conflict {
+            set_phase(record, "blocked");
+            self.put(rid, record)?;
+            self.report(rid, "sent-message-recovery-needs-manual-resolution");
+            return Ok(Found::Unknown);
+        }
+        Ok(Found::Absent)
+    }
+
+    fn recover_closed(&mut self, rid: &str, record: &mut Record) -> Result<(), String> {
+        // Never execute a pending send after closure, even if it was prepared.
+        if self.find_sent(rid, record, false)? == Found::Absent {
+            set_phase(record, "closed");
+            self.put(rid, record)?;
+        }
+        Ok(())
+    }
+
+    fn retract(&mut self, rid: &str, record: &mut Record) -> Result<(), String> {
+        let item = record
+            .get("item_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let (code, data) = self.agent_str(&["message-get", "--item-id", &item])?;
+        let message = field(&data, "message");
+        if code != 0 || text(message, "item_id") != Some(item.as_str()) {
+            self.report(rid, "retraction-read-failed");
+            return Ok(());
+        }
+        let terminal = text(field(message, "terminal"), "state");
+        if matches!(terminal, Some("answered" | "retracted")) {
+            set_phase(record, "closed");
+            self.put(rid, record)?;
+            return Ok(());
+        }
+        let op = stable_id(rid, "retract");
+        let (code, data) = self.agent_str(&["retract", "--item-id", &item, "--op-id", &op])?;
+        let committed = code == 0
+            && text(&data, "kind") == Some("committed")
+            && text(&data, "op_id") == Some(op.as_str());
+        let already = code == 2
+            && field(&data, "status").as_i64() == Some(409)
+            && matches!(
+                text(&data, "error"),
+                Some("already_closed" | "already_retracted")
+            );
+        if committed || already {
+            set_phase(record, "closed");
+            self.put(rid, record)?;
+        } else if code == 2 {
+            set_phase(record, "retract-refused");
+            let refusal: Map<String, Value> = ["kind", "status", "error", "op_id"]
+                .iter()
+                .map(|key| ((*key).to_owned(), field(&data, key).clone()))
+                .collect();
+            record.insert("refusal".into(), Value::Object(refusal));
+            self.put(rid, record)?;
+            self.report(rid, "retraction-refused; manual resolution required");
+        } else {
+            self.report(rid, "retraction-unconfirmed");
+        }
+        Ok(())
+    }
+
+    /// Tracks the hint durably before the first fallible exact read; a hint
+    /// grants no authority to send or close.
+    fn reconcile(&mut self, rid: &str, hinted: Option<i64>, retrying: bool) -> Result<(), String> {
+        if rid.is_empty() {
+            self.report("discovery", "unusable-request-id");
+            return Ok(());
+        }
+        let mut record = self.record(rid).unwrap_or_else(|| {
+            let mut record = Record::new();
+            record.insert("op_id".into(), json!(stable_id(rid, "send")));
+            set_phase(&mut record, "recover");
+            record
+        });
+        if let Some(hinted) = hinted {
+            let observed = record
+                .get("observedVersion")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            record.insert("observedVersion".into(), json!(observed.max(hinted)));
+        }
+        self.put(rid, &record)?;
+        let result = self.reconcile_exact(rid, hinted, retrying);
+        // Schedule only retained transient work. Preserve the deadline across
+        // duplicate events; attempts increment only when due.
+        if let Some(mut record) = self.record(rid) {
+            let settled = SETTLED.contains(&phase(&record));
+            let pending = phase(&record) != "sent"
+                || record.get("close_pending").and_then(Value::as_bool) == Some(true);
+            if settled || !pending {
+                record.remove("retry");
+            } else if !record.contains_key("retry") {
+                record.insert("retry".into(), json!({"attempts": 0, "at": now() + 5.0}));
+            }
+            self.put(rid, &record)?;
+        }
+        result
+    }
+
+    fn reconcile_exact(
+        &mut self,
+        rid: &str,
+        hinted: Option<i64>,
+        retrying: bool,
+    ) -> Result<(), String> {
+        let Some(row) = self.detail(rid)? else {
+            return Ok(());
+        };
+        let mut record = self.record(rid).ok_or("request record missing")?;
+        if !valid_row(&row, rid, true) {
+            // A valid owner-scoped request of another kind or raiser is out of
+            // scope: never a closure inference or permission to send.
+            set_phase(&mut record, "ignored");
+            return self.put(rid, &record);
+        }
+        let version = field(&row, "rowVersion").as_i64().expect("validated");
+        let hinted = record
+            .get("observedVersion")
+            .and_then(Value::as_i64)
+            .or(hinted);
+        let prior = self.source_versions().get(rid).and_then(Value::as_i64);
+        if hinted.is_some_and(|hinted| version < hinted) {
+            self.report(rid, "detail-behind-notice; rebuild-required");
+            return Err("detail is behind notice".into());
+        }
+        if prior.is_some_and(|prior| version < prior) {
+            self.report(rid, "detail-version-regressed");
+            return Ok(());
+        }
+        if SETTLED.contains(&phase(&record)) {
+            return Ok(());
+        }
+        let close_pending = record.get("close_pending").and_then(Value::as_bool) == Some(true);
+        if prior == Some(version) && phase(&record) == "sent" && !close_pending {
+            return Ok(());
+        }
+        let open = text(&row, "status") == Some("open");
+        record.insert("close_pending".into(), json!(!open));
+        self.put(rid, &record)?;
+        if open {
+            let deferred = record
+                .get("retry")
+                .and_then(|retry| retry.get("at"))
+                .and_then(Value::as_f64)
+                .is_some_and(|at| at > now());
+            if !retrying && deferred {
+                return Ok(());
+            }
+            if !matches!(phase(&record), "sent" | "closed") {
+                self.send(rid, &row, &mut record)?;
+            }
+        } else {
+            if !matches!(phase(&record), "sent" | "closed" | "refused") {
+                self.recover_closed(rid, &mut record)?;
+            }
+            if phase(&record) == "sent" {
+                self.retract(rid, &mut record)?;
+            }
+        }
+        if matches!(phase(&record), "closed" | "refused") || (phase(&record) == "sent" && open) {
+            self.source_versions()
+                .insert(rid.to_owned(), json!(version));
+        }
+        self.put(rid, &record)
+    }
+
+    fn retry_timeout(&mut self) -> Option<Duration> {
+        let soonest = self
+            .requests()
+            .values()
+            .filter_map(|record| record.get("retry")?.get("at")?.as_f64())
+            .fold(None, |soonest: Option<f64>, at| {
+                Some(soonest.map_or(at, |soonest| soonest.min(at)))
+            })?;
+        Some(Duration::from_secs_f64((soonest - now()).max(0.0)))
+    }
+
+    fn retry_due(&mut self) -> Result<(), String> {
+        let at = now();
+        let due: Vec<String> = self
+            .requests()
+            .iter()
+            .filter(|(_, record)| {
+                record
+                    .get("retry")
+                    .and_then(|retry| retry.get("at"))
+                    .and_then(Value::as_f64)
+                    .is_some_and(|due| due <= at)
+            })
+            .map(|(rid, _)| rid.clone())
+            .collect();
+        for rid in due {
+            let Some(mut record) = self.record(&rid) else {
+                continue;
+            };
+            let attempt = record
+                .get("retry")
+                .and_then(|retry| retry.get("attempts"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                + 1;
+            // Persist the next deadline before external calls (also crash-safe).
+            let backoff = (5.0 * 2f64.powi(attempt.min(6) as i32)).min(300.0);
+            record.insert(
+                "retry".into(),
+                json!({"attempts": attempt, "at": at + backoff}),
+            );
+            self.put(&rid, &record)?;
+            // The exact owner-scoped read is repeated before any retry action.
+            if let Err(error) = self.reconcile(&rid, None, true) {
+                self.report(&rid, &format!("pending-retry-{error}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn journal(&mut self) -> Result<(), String> {
+        let (code, data) = self.agent_str(&["journal-id"])?;
+        let journal = match text(&data, "journal_id") {
+            Some(journal) if code == 0 => journal.to_owned(),
+            _ => return Err("Agent journal unavailable".into()),
+        };
+        let previous = text(&self.state, "journal_id").map(str::to_owned);
+        if previous.is_some_and(|previous| previous != journal) {
+            for record in self.requests().values_mut() {
+                if let Some(record) = record.as_object_mut() {
+                    if !matches!(phase(record), "sent" | "closed" | "refused") {
+                        set_phase(record, "lookup");
+                    }
+                }
+            }
+        }
+        self.state["journal_id"] = json!(journal);
+        self.persist()
+    }
+
+    fn catchup(&mut self) -> Result<(), String> {
+        let mut cursor: Option<Value> = None;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..CATCHUP_PAGES {
+            let mut args = vec!["decision-requests-catchup", "--limit", "50"];
+            let encoded = cursor.as_ref().map(Value::to_string);
+            if let Some(encoded) = &encoded {
+                args.extend(["--cursor", encoded.as_str()]);
+            }
+            let (code, page) = self.tightbeam(&args)?;
+            let Some(rows) = field(&page, "decisionRequests").as_array().cloned() else {
+                return Err("catch-up unknown; rebuild required".into());
+            };
+            if code != 0 {
+                return Err("catch-up unknown; rebuild required".into());
+            }
+            // Keep every identifiable hint, even when its row is unreadable.
+            for row in &rows {
+                match text(row, "id").filter(|id| !id.is_empty()) {
+                    Some(id) => {
+                        let version = field(row, "sourceVersion").as_i64();
+                        self.reconcile(id, version, false)?;
+                    }
+                    None => self.report(
+                        "catchup",
+                        "unreadable-row-without-id; manual recovery required",
+                    ),
+                }
+            }
+            // Omissions are unresolved work, never an empty result or closure.
+            let omissions = match page.get("omissions") {
+                None => Vec::new(),
+                Some(Value::Array(omissions)) => omissions.clone(),
+                Some(_) => return Err("malformed omissions; view remains unknown".into()),
+            };
+            for omitted in &omissions {
+                match text(omitted, "requestId").filter(|id| !id.is_empty()) {
+                    Some(id) => self.reconcile(id, None, false)?,
+                    None => self.report("catchup", "omission-without-id; manual recovery required"),
+                }
+            }
+            let next = page.get("nextCursor").ok_or("catch-up cursor missing")?;
+            if next.is_null() {
+                return Ok(());
+            }
+            let (Some(raised), Some(request)) =
+                (field(next, "raisedAt").as_i64(), text(next, "requestId"))
+            else {
+                return Err("invalid keyset cursor".into());
+            };
+            if !seen.insert((raised, request.to_owned())) {
+                return Err("catch-up cursor did not advance".into());
+            }
+            cursor = Some(next.clone());
+        }
+        Err("bounded catch-up exhausted; view unknown".into())
+    }
+}
+
+/// The owner's decision lifecycle stream. A reader thread buffers frames while
+/// catch-up runs; overflow, EOF or a malformed line ends the stream.
+struct Stream {
+    child: Child,
+    frames: Receiver<Option<Value>>,
+}
+
+enum Next {
+    Frame(Value),
+    Ended,
+    RetryDue,
+}
+
+impl Stream {
+    fn open(relay: &Relay) -> Result<Self, String> {
+        let mut child = Command::new(&relay.cli)
+            .args(["decision-watch", "--as-user", &relay.owner])
+            .current_dir(&relay.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("could not start decision-watch: {error}"))?;
+        let stdout = child.stdout.take().expect("piped");
+        let (sender, frames): (SyncSender<Option<Value>>, _) = mpsc::sync_channel(WATCH_BUFFER);
+        let pid = child.id();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                // An unreadable or malformed line ends the stream; its cause
+                // goes to the gateway log.
+                let frame = match line.map(|line| serde_json::from_str::<Value>(&line)) {
+                    Ok(Ok(frame)) => Some(frame),
+                    Ok(Err(error)) => {
+                        eprintln!("decision-watch line is not JSON: {error}");
+                        None
+                    }
+                    Err(error) => {
+                        eprintln!("decision-watch output could not be read: {error}");
+                        None
+                    }
+                };
+                let ended = frame.is_none();
+                match sender.try_send(frame) {
+                    Ok(()) if !ended => continue,
+                    Ok(()) => return,
+                    Err(TrySendError::Full(_)) => {
+                        // Overflow loses overlap: never continue with a partial view.
+                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                        break;
+                    }
+                    Err(TrySendError::Disconnected(_)) => return,
+                }
+            }
+            let _ = sender.send(None);
+        });
+        Ok(Stream { child, frames })
+    }
+
+    fn next(&self, timeout: Option<Duration>) -> Next {
+        let frame = match timeout {
+            Some(timeout) => match self.frames.recv_timeout(timeout) {
+                Ok(frame) => frame,
+                Err(RecvTimeoutError::Timeout) => return Next::RetryDue,
+                Err(RecvTimeoutError::Disconnected) => None,
+            },
+            None => match self.frames.recv() {
+                Ok(frame) => frame,
+                // The reader thread is gone: the stream has ended.
+                Err(mpsc::RecvError) => None,
+            },
+        };
+        frame.map_or(Next::Ended, Next::Frame)
+    }
+
+    fn close(mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+fn session(relay: &mut Relay, stream: &Stream) -> Result<(), String> {
+    let ready = match stream.frames.recv_timeout(READY_TIMEOUT) {
+        Ok(Some(frame)) => frame,
+        Ok(None) | Err(RecvTimeoutError::Disconnected) => {
+            return Err("subscription not ready; no catch-up performed".into());
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            return Err("watch readiness timed out; rebuild subscription".into());
+        }
+    };
+    if text(&ready, "type") != Some("subscription_ready")
+        || text(&ready, "subscriptionId") != Some("decision-watch")
+    {
+        return Err("subscription not ready; no catch-up performed".into());
+    }
+    relay.journal()?;
+    relay.catchup()?;
+    // Including tracked IDs absent from catch-up: exact-read before any closure.
+    let tracked: Vec<String> = relay.requests().keys().cloned().collect();
+    for rid in tracked {
+        relay.reconcile(&rid, None, false)?;
+    }
+    let mut seq = 0_i64;
+    loop {
+        // Timers exist only while a durable transient operation is outstanding.
+        relay.retry_due()?;
+        let frame = match stream.next(relay.retry_timeout()) {
+            Next::RetryDue => continue,
+            Next::Ended => {
+                return Err("watch disconnected or malformed; rebuild subscription".into());
+            }
+            Next::Frame(frame) => frame,
+        };
+        let change = text(&frame, "type") == Some("change")
+            && text(&frame, "class") == Some("decision_request.changed")
+            && field(&frame, "schemaVersion").as_i64() == Some(2)
+            && text(&frame, "subscriptionId") == Some("decision-watch");
+        if change {
+            if field(&frame, "seq").as_i64() != Some(seq + 1) {
+                return Err("watch sequence gap; rebuild required".into());
+            }
+            seq += 1;
+            let rid = text(field(&frame, "refs"), "decisionRequestId");
+            let version = field(field(&frame, "payload"), "sourceVersion");
+            let (Some(rid), Some(version)) = (rid, version.as_i64()) else {
+                return Err("invalid decision notice; rebuild required".into());
+            };
+            relay.reconcile(rid, Some(version), false)?;
+        } else if text(&frame, "type") != Some("heartbeat") {
+            return Err("unknown watch envelope; verify contract before continuing".into());
+        }
+    }
+}
+
+fn parse(args: &[String]) -> Result<(String, PathBuf), String> {
+    let usage = "usage: tightbeam decision-relay --as-user <userId> --state-dir <dir>";
+    let mut owner = None;
+    let mut state = None;
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        let value = rest.next().ok_or(usage)?;
+        match flag.as_str() {
+            "--as-user" if owner.is_none() => owner = Some(value.clone()),
+            "--state-dir" if state.is_none() => state = Some(PathBuf::from(value)),
+            _ => return Err(usage.into()),
+        }
+    }
+    match (owner, state) {
+        (Some(owner), Some(state)) if !owner.is_empty() => Ok((owner, state)),
+        _ => Err(usage.into()),
+    }
+}
+
+fn close_inherited_on_exec() -> Result<(), String> {
+    let unlisted = |error: std::io::Error| format!("cannot list open descriptors: {error}");
+    let mut fds = Vec::new();
+    for entry in std::fs::read_dir("/dev/fd").map_err(unlisted)? {
+        let name = entry.map_err(unlisted)?.file_name();
+        let name = name.to_string_lossy();
+        match name.parse::<i32>() {
+            Ok(fd) => fds.push(fd),
+            Err(error) => return Err(format!("unexpected descriptor name {name}: {error}")),
+        }
+    }
+    for fd in fds.into_iter().filter(|fd| *fd > 2) {
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok(())
+}
+
+/// Runs until the stream ends or fails; the caller starts it again, which
+/// rebuilds the subscription and catch-up.
+pub fn run_relay(args: &[String]) -> Result<i32, String> {
+    let (owner, state) = parse(args)?;
+    unsafe { libc::umask(0o077) };
+    // The gateway's lifetime lock is inherited as an open descriptor. Keep it
+    // in this process only, so a command the relay started cannot hold it
+    // after the relay is gone.
+    close_inherited_on_exec()?;
+    let cli = std::env::current_exe().map_err(|error| error.to_string())?;
+    let root = std::path::absolute(&state).map_err(|error| error.to_string())?;
+    let mut relay = Relay::new(owner, cli, root)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(relay.root.join("lock"))
+        .map_err(|error| error.to_string())?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Ok(0);
+    }
+    // Read state after taking the lock (another run may just have finished).
+    relay.load()?;
+    let stream = Stream::open(&relay)?;
+    let result = session(&mut relay, &stream);
+    stream.close();
+    result.map(|()| 0)
+}

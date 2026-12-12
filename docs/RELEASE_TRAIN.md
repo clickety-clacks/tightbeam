@@ -113,7 +113,8 @@ gh workflow run e2e.yml -f package=candidate:<candidate-run-id> -f select=full
 ```
 
 It runs separately from the candidate build, so a provider outage during a
-journey cannot fail the candidate run. [E2E.md](E2E.md) describes the result.
+journey cannot fail the candidate run. It runs the harness from the
+candidate's own commit, so checks added to `main` after the cut do not judge it. [E2E.md](E2E.md) describes the result.
 The dispatcher records the outcome as a Tightbeam fact,
 `tightbeam-e2e-full-passed` when every platform's `e2e-result.json` says
 `passed`, otherwise `tightbeam-e2e-full-failed`, scoped to the candidate's

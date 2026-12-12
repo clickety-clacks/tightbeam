@@ -2849,7 +2849,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert slate_wake_id(ctx.db, item.id) == nil
   end
 
-  ## Proof 10 — dispatch replay bypasses rumination and the terminal guard.
+  ## Proof 10 — dispatch replay bypasses the terminal guard.
 
   test "Proof 10: a keyed dispatch replay returns the original across any workItemId, even disposed",
        ctx do
@@ -2870,9 +2870,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
       assert replay.id == orig.id
       assert replay.workItemId == item.id
     end
-
-    # ZERO rumination wakes were created by the replays.
-    assert rumination_wake_count(ctx.db) == 0
   end
 
   test "Proof 10 (added): a keyed assign replay through Dispatch is statute-inert", ctx do
@@ -3418,6 +3415,15 @@ defmodule Tightbeam.WorkItemBracketsTest do
                    DB.query(ctx.db, "UPDATE wakes SET dueAt=0 WHERE wakeId=?1", [wait.wakeId])
 
           assert :ok = Wakes.fire_due(item_wait_scheduler(ctx))
+
+          # The fallback delivers a turn. A holder with a turn waiting is not
+          # prodded, so that turn runs before the holder is judged again.
+          assert {:ok, turn} = Ledger.claim_next(ctx.db, "new-owner", "item-wait-fallback-test")
+
+          assert :ok =
+                   Ledger.finish(ctx.db, turn.seq, "delivered", nil,
+                     owner_lease: turn.owner_lease
+                   )
       end
 
       refute get(ctx, item.id).wait.active
@@ -5318,6 +5324,236 @@ defmodule Tightbeam.WorkItemBracketsTest do
            ) == Enum.sort([item.id, first.id, second.id, handed.id])
   end
 
+  test "one opt-in rail follows filings and committed edits without duplicating captured filings",
+       ctx do
+    enable_insert_capture(ctx)
+    {path, rule} = install_filed_or_modified_rule(ctx)
+
+    first = create(ctx, {:user, "carla"}, %{title: "First filing"})
+    second = create(ctx, {:user, "carla"}, %{title: "Second filing"})
+    assert %{title: "Edited title"} = update(ctx, first.id, %{title: "Edited title"})
+
+    assert %{bodyUpdate: %{changed: true}} =
+             update(ctx, second.id, %{body: "body-private-sentinel"})
+
+    assert %{title: "Combined", isBug: true} =
+             update(ctx, second.id, %{title: "Combined", is_bug: true})
+
+    assert %{workItem: %{state: "closed"}} =
+             ctx.handlers["work-item-close"].(
+               work_item_call("work-item-close", {:user, "carla"}, %{work_item_id: first.id})
+             )
+
+    update(ctx, first.id, %{title: "Edited title"})
+
+    assert %{bodyUpdate: %{changed: false}} =
+             update(ctx, second.id, %{body: "body-private-sentinel"})
+
+    assert %{code: "invalid_body_patch"} =
+             update(ctx, second.id, %{title: "Refused", body: "must not write"})
+
+    assert :ok =
+             DB.execute(ctx.db, """
+             CREATE TEMP TRIGGER refuse_filing_capture BEFORE INSERT ON main.row_reaction_events
+             WHEN json_extract(NEW.event,'$.kind')='work_item_state_created'
+             BEGIN SELECT RAISE(ABORT, 'test: filing capture refused'); END
+             """)
+
+    assert_raise DB.Error, ~r/filing capture refused/, fn ->
+      create(ctx, {:user, "carla"}, %{title: "Rolled-back filing"})
+    end
+
+    assert :ok = DB.execute(ctx.db, "DROP TRIGGER temp.refuse_filing_capture")
+
+    assert {:ok, [[0]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM work_items WHERE title='Rolled-back filing'")
+
+    assert [first_capture] = insert_events(ctx.db, first.id)
+    assert [second_capture] = insert_events(ctx.db, second.id)
+    assert is_binary(first_capture["canonicalFiling"])
+    assert is_binary(second_capture["canonicalFiling"])
+
+    occurrences = fn ->
+      assert {:ok, rows} =
+               DB.query(ctx.db, """
+               SELECT e.event, a.status, a.result
+               FROM row_reaction_events e JOIN row_reaction_actions a
+                 ON a.org=e.org AND a.eventId=e.eventId
+               WHERE a.family='filed-or-modified'
+               """)
+
+      Enum.map(rows, fn [encoded, status, result] ->
+        refute encoded =~ "body-private-sentinel"
+        assert status in ["accepted", "pending"]
+        assert is_binary(JSON.decode!(result)["wake_id"])
+        JSON.decode!(encoded)
+      end)
+    end
+
+    observed = occurrences.()
+    assert length(observed) == 6
+
+    assert Enum.sort(for e <- observed, e["operation"] == "created", do: e["workItemId"]) ==
+             Enum.sort([first.id, second.id])
+
+    assert Enum.sort(
+             for e <- observed,
+                 e["operation"] == "modified",
+                 do: {e["workItemId"], e["changedFields"]}
+           ) ==
+             Enum.sort([
+               {first.id, ["title"]},
+               {second.id, ["body"]},
+               {second.id, ["title", "isBug"]}
+             ])
+
+    first_id = first.id
+
+    assert [%{"workItemId" => ^first_id, "after" => %{"state" => "closed"}}] =
+             Enum.filter(observed, &(&1["operation"] == "transition"))
+
+    # The legacy canonical selector and the umbrella both match the next
+    # filing; a single rail still elects only one action for that occurrence.
+    File.write!(
+      path,
+      String.replace(
+        rule,
+        ~s(["work_item_filed_or_modified"]),
+        ~s(["work_item_filed_or_modified", "work_item_observation"])
+      )
+    )
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    third = create(ctx, {:user, "carla"}, %{title: "Overlapping selectors"})
+
+    assert [%{"operation" => "created"}] =
+             Enum.filter(occurrences.(), &(&1["workItemId"] == third.id))
+  end
+
+  for capture <- [false, true] do
+    @owner_edit_capture capture
+    test "the filing and edit rail follows delivery-owner changes with state capture=#{capture}",
+         ctx do
+      if @owner_edit_capture, do: enable_insert_capture(ctx)
+      assert Tightbeam.FeatureFlags.read(:row_reaction_work_item_state_capture) ==
+               @owner_edit_capture
+
+      install_filed_or_modified_rule(ctx)
+      session(ctx.db, "handoff-owner", "carla")
+      session(ctx.db, "custody-successor", "carla")
+      item = create(ctx, {:user, "carla"}, %{title: "Delivery-owner edits"})
+
+      handoff =
+        work_item_call("work-item-handoff", {:user, "carla"}, %{
+          work_item_id: item.id,
+          delivery_owner_session_key: "handoff-owner",
+          brief: "Coordinate this work."
+        })
+
+      assert %{created: false, workItem: %{deliveryOwnerSessionKey: "handoff-owner"}} =
+               ctx.handlers["work-item-handoff"].(handoff)
+
+      assert %{created: false, workItem: %{deliveryOwnerSessionKey: "handoff-owner"}} =
+               ctx.handlers["work-item-handoff"].(handoff)
+
+      transfer =
+        work_item_call("session-custody-transfer", {:user, "carla"}, %{
+          from_session_key: "handoff-owner",
+          to_session_key: "custody-successor",
+          idempotency_key: "transfer-owner-edit"
+        })
+
+      result = ctx.handlers["session-custody-transfer"].(transfer)
+      assert %{"eventId" => transfer_id} = result
+      assert ctx.handlers["session-custody-transfer"].(transfer) == result
+      assert get(ctx, item.id).workItem.deliveryOwnerSessionKey == "custody-successor"
+
+      assert %{deliveryOwnerSessionKey: "holder", title: "Renamed"} =
+               update(ctx, item.id, %{delivery_owner_session_key: "holder", title: "Renamed"})
+
+      assert {:ok, rows} =
+               DB.query(
+                 ctx.db,
+                 """
+                 SELECT e.event, a.result FROM row_reaction_events e
+                 JOIN row_reaction_actions a ON a.org=e.org AND a.eventId=e.eventId
+                 WHERE a.family='filed-or-modified' AND json_extract(e.event,'$.workItemId')=?1
+                 """,
+                 [item.id]
+               )
+
+      actions =
+        Enum.map(rows, fn [encoded, result] ->
+          assert Wakes.get(ctx.db, JSON.decode!(result)["wake_id"]).state == "pending"
+          JSON.decode!(encoded)
+        end)
+
+      assert length(actions) == 4
+      assert Enum.count(actions, &(&1["operation"] == "created")) == 1
+
+      edits =
+        for %{"kind" => "work_item_modified"} = event <- actions, into: %{} do
+          {event["source"]["kind"], event}
+        end
+
+      assert %{
+               "delivery_owner_handoff" => %{
+                 "source" => %{"id" => handoff_id},
+                 "changedFields" => ["deliveryOwnerSessionKey"],
+                 "after" => %{"deliveryOwnerSessionKey" => "handoff-owner"}
+               },
+               "session_custody_transfer" => %{
+                 "source" => %{"id" => ^transfer_id},
+                 "changedFields" => ["deliveryOwnerSessionKey"],
+                 "after" => %{"deliveryOwnerSessionKey" => "custody-successor"}
+               },
+               "work_item_update" => %{
+                 "source" => %{"id" => update_version},
+                 "changedFields" => ["title", "deliveryOwnerSessionKey"],
+                 "after" => %{"deliveryOwnerSessionKey" => "holder"}
+               }
+             } = edits
+
+      assert is_integer(update_version)
+
+      for {source, id} <- [
+            {"delivery_owner_handoff", handoff_id},
+            {"session_custody_transfer", transfer_id}
+          ] do
+        legacy_id = "work-item:#{item.id}:coverage_changed:#{source}:#{id}"
+        assert {:ok, [[^legacy_id]]} =
+                 DB.query(ctx.db, "SELECT eventId FROM row_reaction_events WHERE eventId=?1", [
+                   legacy_id
+                 ])
+      end
+    end
+  end
+
+  defp install_filed_or_modified_rule(ctx) do
+    path = Path.join(ctx.law_base, "identity/rules/filed-or-modified.toml")
+
+    rule = """
+    [[reaction]]
+    name = "filed-or-modified"
+    family = "filed-or-modified"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_filed_or_modified"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = { op = "concat", args = ["w_filed_", { op = "sha256", args = [{ ref = "event.id" }] }] }, session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "Work item changed", due_at = 4102444800000, on_unavailable = "schedule" }
+    """
+
+    File.write!(path, rule)
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+
+    {path, rule}
+  end
+
   test "managed insert keeps initial and final images apart from updates and savepoint rollback",
        ctx do
     enable_insert_capture(ctx)
@@ -6279,11 +6515,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
       )
 
     row
-  end
-
-  defp rumination_wake_count(db) do
-    {:ok, [[count]]} = DB.query(db, "SELECT count(*) FROM wakes WHERE rumination = 1")
-    count
   end
 
   defp work_item_count(db) do

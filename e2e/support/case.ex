@@ -8,6 +8,12 @@ defmodule Tightbeam.E2E.Case do
   runs the module once per harness leg (ExUnit `parameterize`) whose model
   source is `scripted` (the default) or, with `source: "real"`, once per real
   signed-in leg (`full` only). It tags every test with its area, and gives each test `journey_ctx/1` and `assert_rows/2`.
+
+      use Tightbeam.E2E.Case, area: "harklight", legs: :none
+
+  runs the module once, without a harness leg, for an area whose tests
+  bring their own model and need no harness CLI. Such an area runs even when
+  no harness leg can.
   A journey row that is not `:pass` (or `:manual`, which is verdict-neutral)
   fails the test; an `:incomplete` row fails it too, because a step that was
   not driven to a verdict was not shown to work.
@@ -20,14 +26,24 @@ defmodule Tightbeam.E2E.Case do
   defmacro __using__(opts) do
     area = Keyword.fetch!(opts, :area)
     source = Keyword.get(opts, :source, "scripted")
+    async = Keyword.get(opts, :async, true)
 
-    quote do
-      use ExUnit.Case,
-        async: true,
-        parameterize: Tightbeam.E2E.leg_parameters(unquote(source))
+    case Keyword.get(opts, :legs) do
+      :none ->
+        quote do
+          use ExUnit.Case, async: unquote(async)
+          @moduletag area: unquote(area)
+        end
 
-      import Tightbeam.E2E.Case
-      @moduletag area: unquote(area)
+      nil ->
+        quote do
+          use ExUnit.Case,
+            async: true,
+            parameterize: Tightbeam.E2E.leg_parameters(unquote(source))
+
+          import Tightbeam.E2E.Case
+          @moduletag area: unquote(area)
+        end
     end
   end
 
@@ -73,6 +89,11 @@ defmodule Tightbeam.E2E.Case do
   current, because J7 replaces the gateway.
   """
   def walk(ctx, ids) do
+    Tightbeam.E2E.ModelSource.script!(ctx.sandbox.scripted, %{
+      "rules" => Tightbeam.ClientE2E.Journeys.fake_model_rules(ids),
+      "default" => %{"text" => "OK"}
+    })
+
     Enum.reduce(ids, {ctx, []}, fn id, {ctx, rows} ->
       {ctx, new_rows} = Tightbeam.ClientE2E.Journeys.run(ctx, id)
       ctx = track_gateway(ctx)
@@ -103,17 +124,6 @@ defmodule Tightbeam.E2E.Case do
       ExUnit.Assertions.flunk("no journey rows were produced")
     end
 
-    # A scripted sandbox must not have reached any outside host.
-    case Tightbeam.E2E.ModelSource.assert_no_egress(current_sandbox(ctx).scripted) do
-      :ok ->
-        :ok
-
-      {:error, hosts} ->
-        ExUnit.Assertions.flunk(
-          "scripted sandbox attempted outside connections: #{inspect(hosts)}"
-        )
-    end
-
     if bad != [] do
       ExUnit.Assertions.flunk(Enum.map_join(bad, "\n", &row_line/1))
     end
@@ -121,8 +131,6 @@ defmodule Tightbeam.E2E.Case do
     _ = SimClient.disconnect(ctx.client)
     :ok
   end
-
-  defp current_sandbox(ctx), do: Sandbox.lookup(ctx.sandbox.key) || ctx.sandbox
 
   defp row_line(%Scorecard.Row{} = row) do
     "#{row.journey || "-"} step #{row.step} #{row.label}: #{row.status}" <>

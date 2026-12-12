@@ -4,7 +4,9 @@
 Everything is real except the language model: a published (or candidate) Tightbeam package runs a
 scratch gateway, a published Server runs with throwaway accounts, and a session on Tightbeam's
 local-model provider is answered by a tiny fake model, so no login is needed. Every harklight-agent
-call the gateway makes passes through a recording shim.
+call the gateway makes passes through a recording shim, which runs the Agent named by --agent-binary.
+A package that ships its own Agent (libexec/harklight-agent) runs only that file, so in this scratch
+copy of the package that file is replaced by a hand-off to the shim.
 
 Exit 0 only when every operation passed. An operation that could not be run is "not_run" and fails
 the run.
@@ -53,6 +55,25 @@ REQUIRED = [
 UPGRADE_REQUIRED = ["upgrade.hot_swap", "upgrade.restart", "upgrade.journaled_ops", "upgrade.rollback"]
 
 
+def reseal_manifest(root, relative):
+    """The gateway refuses to start unless every package file matches release/lib/tightbeam-*/build-manifest.json.
+    After replacing one file in this scratch copy, record its new hash the way the package build does."""
+    import glob
+    import hashlib
+    manifests = glob.glob(f"{root}/release/lib/tightbeam-*/build-manifest.json")
+    if not manifests:
+        return
+    manifest = json.load(open(manifests[0]))
+    sha = lambda b: hashlib.sha256(b).hexdigest()
+    for entry in manifest["files"]:
+        if entry["path"] == relative:
+            entry["sha256"] = sha(open(f"{root}/{relative}", "rb").read())
+    encoded = "".join(f"{len(e['path'].encode())}:{e['path']}:{e['sha256']}\n" for e in manifest["files"])
+    manifest["buildIdentity"] = sha(f"{manifest['format']}\n{encoded}".encode())
+    with open(manifests[0], "w") as f:
+        json.dump(manifest, f, separators=(",", ":"))
+
+
 # ---------------------------------------------------------------- results
 class Results:
     def __init__(self, out, required):
@@ -69,22 +90,23 @@ class Results:
         return bool(ok)
 
     def skip(self, op, reason):
-        """Records why an operation could not be attempted; it stays not_run and still fails the run."""
+        """Records why an attempt at an operation could not be made; its row is not_run and fails the run,
+        even when other checks of the same operation passed."""
         reason = f"[{self.scope}] {reason}" if self.scope else reason
         self.skipped.setdefault(op, reason)
         print(f"COMPAT {op} NOT_RUN {reason[:400]}", flush=True)
         self.write()
 
     def operations(self):
+        # A row passes only when it has checks, all of them passed, and no attempt at it was skipped: an
+        # operation partly never attempted must not pass on the strength of its other checks.
         rows = []
-        for name in self.required + sorted(set(self.checks) - set(self.required)):
-            c = self.checks.get(name)
-            if not c:
-                rows.append({"name": name, "status": "not_run", "detail": self.skipped.get(name, "no check ran"), "checks": []})
-                continue
+        for name in self.required + sorted((set(self.checks) | set(self.skipped)) - set(self.required)):
+            c = self.checks.get(name, [])
             bad = [d for ok, d in c if not ok]
-            rows.append({"name": name, "status": "fail" if bad else "pass", "detail": bad[0] if bad else "",
-                         "checks": [{"pass": ok, "detail": d} for ok, d in c]})
+            status = "fail" if bad else "not_run" if not c or name in self.skipped else "pass"
+            detail = bad[0] if bad else self.skipped.get(name, "no check ran") if status == "not_run" else ""
+            rows.append({"name": name, "status": status, "detail": detail, "checks": [{"pass": ok, "detail": d} for ok, d in c]})
         return rows
 
     def passed(self):
@@ -238,6 +260,9 @@ class World:
         self.baseline = a.baseline_agent_binary and os.path.abspath(a.baseline_agent_binary)
         self.server_proc = None
         self.legacy = None
+        # Harklight's shared e2e stack fixture (fixtures/e2e-stack/stack in a Server release), when given.
+        self.fixture = a.stack_fixture and os.path.abspath(a.stack_fixture)
+        self.stack_root = f"{self.work}/stack"
         self.n = 0
 
     def log(self, *x):
@@ -261,6 +286,26 @@ class World:
         self.tb_dir = untar(os.path.abspath(self.a.tightbeam_package), f"{w}/tightbeam")
         self.srv_dir = untar(os.path.abspath(self.a.server_tarball), f"{w}/server")
         self.TB = f"{self.tb_dir}/bin/tightbeam"
+        bundled = f"{self.tb_dir}/libexec/harklight-agent"
+        bundled_version = None
+        if os.path.exists(bundled):
+            bundled_version = self.run([bundled, "--version"], env=self.base_env())[1].split()[-1]
+            # A packaged gateway runs only this file, never PATH. Hand it to the recording shim on the
+            # gateway's PATH, which runs --agent-binary, so the cell tests the Agent it names.
+            os.remove(bundled)
+            with open(bundled, "w") as f:
+                f.write("""#!/bin/bash
+self=$(readlink -f "$0")
+IFS=: read -ra dirs <<<"$PATH"
+for d in "${dirs[@]}"; do
+  f="$d/harklight-agent"
+  if [[ -x "$f" && "$(readlink -f "$f")" != "$self" ]]; then exec "$f" "$@"; fi
+done
+echo "compat: no recording shim for harklight-agent on PATH" >&2
+exit 127
+""")
+            os.chmod(bundled, 0o755)
+            reseal_manifest(self.tb_dir, "libexec/harklight-agent")
         prov = parse(open(f"{self.tb_dir}/release-provenance.json").read()) if os.path.exists(f"{self.tb_dir}/release-provenance.json") else None
         if not prov:
             prov = parse(open(f"{self.tb_dir}/setup-build.json").read())
@@ -271,9 +316,14 @@ class World:
         if self.baseline:
             extra["baseline_agent"] = v(self.baseline)
         extra["person_side_agent"] = v(self.person_bin)
+        if bundled_version:
+            extra["bundled_agent"] = bundled_version
         for k, val in list(self.R.versions.items()) + list(extra.items()):
             print(f"COMPAT VERSION {k} {val}", flush=True)
         self.R.versions.update(extra)
+        # A Server that has the Chat window test setting runs the shared-feed scenario with a short window.
+        settable = tuple(int(x) for x in re.findall(r"\d+", info["version"])[:3]) >= (0, 2, 47)
+        self.chat_window_s = SHORT_CHAT_WINDOW_S if self.a.scenario == "shared-feed" and settable else CHAT_WINDOW_S
 
         pi = self.a.pi_prefix and os.path.abspath(self.a.pi_prefix)
         if not pi:
@@ -294,14 +344,56 @@ class World:
             except Exception as e:
                 self.log(traceback.format_exc())
                 self.R.check("message_get.sender_message", False, f"could not create a protocol-0.1 message: {e}")
+                if self.fixture:
+                    self.stack("down")
                 shutil.rmtree(self.state, ignore_errors=True)
-        if not os.path.exists(self.state):
-            self.bootstrap(self.srv_dir)
-        self.server_start(self.srv_dir)
+        if self.fixture:
+            if not os.path.exists(self.stack_root):
+                self.stack_up(os.path.abspath(self.a.server_tarball))
+            srv = self.stack_server()
+            fixture_versions = {"server_bring_up": "stack fixture", "server_package_sha256": srv.get("package_sha256")}
+            for k, val in fixture_versions.items():
+                print(f"COMPAT VERSION {k} {val}", flush=True)
+            self.R.versions.update(fixture_versions)
+        else:
+            if not os.path.exists(self.state):
+                self.bootstrap(self.srv_dir)
+            self.server_start(self.srv_dir)
         self.proxy = LossyProxy(self.ports["proxy"], self.ports["device"])
         self.person_identity = f"{w}/person/identity"
         self.enroll(self.person_identity, "compat person")
         self.penv = self.hl_env(self.person_identity, f"{w}/person/state", self.ports["device"])
+
+    # ---- Server bring-up through the stack fixture (--stack-fixture)
+    def stack(self, verb, *args):
+        rc, out, err = self.run(["python3", "-I", self.fixture, verb, "--root", self.stack_root, *args], env=self.base_env(PATH=os.environ.get("PATH", "/usr/bin:/bin")), timeout=600)
+        assert rc == 0, f"stack {verb} failed: " + (out + err)[-600:]
+        return out
+
+    def stack_server(self):
+        return json.load(open(f"{self.stack_root}/stack.json"))["servers"]["main"]
+
+    def stack_up(self, package):
+        window = [] if self.chat_window_s == CHAT_WINDOW_S else ["--chat-window-ms", str(self.chat_window_s * 1000)]
+        self.stack("up", "--server-package", package, *window)
+        srv = self.stack_server()
+        if window and not srv.get("settings_read", {}).get("ATTENTION_SERVER_CHAT_WINDOW_MS"):
+            self.log("the fixture-started Server does not read ATTENTION_SERVER_CHAT_WINDOW_MS; using the real Chat window")
+            self.chat_window_s = CHAT_WINDOW_S
+        for key in ("device", "enroll", "owner", "origin"):
+            self.ports[key] = srv["ports"][key]
+        self.ca, self.state = srv["ca_file"], srv["state_dir"]
+
+    def stack_enroll(self, directory, label, senders=None, agent=None):
+        """Enrolls through the fixture and links `directory` to the identity it made."""
+        name = re.sub(r"[^a-z0-9]+", "-", os.path.relpath(directory, self.work).lower()).strip("-")
+        args = ["agent", name, "--sender-grant", senders] if senders else ["device", name]
+        self.stack("enroll", *args, "--agent", agent or self.agent, "--label", label)
+        made = self.stack_server()["people"]
+        ident = next(p["identities"][name] for p in made.values() if name in p["identities"])
+        os.makedirs(os.path.dirname(directory), exist_ok=True)
+        os.symlink(ident["env"]["HARKLIGHT_IDENTITY_DIR"], directory)
+        return ident
 
     def bootstrap(self, srv):
         rc, out, err = self.run([f"{srv}/bin/harklight-bootstrap", self.state, "localhost"], env=self.base_env())
@@ -312,9 +404,13 @@ class World:
         open(f"{self.state}/server.env", "w").write(env + "export RELEASE_DISTRIBUTION=none\n")
 
     def server_start(self, srv, extra=""):
+        if self.fixture:
+            self.stack("start")
+            return
         log = open(f"{self.logs}/server.log", "a")
+        window = "" if self.chat_window_s == CHAT_WINDOW_S else f"ATTENTION_SERVER_CHAT_WINDOW_MS={self.chat_window_s * 1000};"
         self.server_proc = subprocess.Popen(
-            ["bash", "-c", f'set -a; . "{self.state}/server.env"; {extra} exec "{srv}/bin/attention_server" start'],
+            ["bash", "-c", f'set -a; . "{self.state}/server.env"; {window} {extra} exec "{srv}/bin/attention_server" start'],
             env=self.base_env(), stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
         for _ in range(90):
             if listening(self.ports["device"]):
@@ -326,6 +422,10 @@ class World:
         raise RuntimeError("Harklight Server did not start; see logs/server.log")
 
     def server_stop(self):
+        if self.fixture:
+            if os.path.exists(f"{self.stack_root}/stack.json") and self.stack_server().get("running"):
+                self.stack("stop")
+            return
         p = self.server_proc
         if p and p.poll() is None:
             os.killpg(p.pid, signal.SIGTERM)
@@ -339,6 +439,9 @@ class World:
             time.sleep(1)
 
     def enroll(self, directory, label, srv=None, senders=None):
+        if self.fixture:
+            self.stack_enroll(directory, label, senders)
+            return
         srv = srv or self.srv_dir
         tool, env = f"{srv}/bin/harklight", self.base_env()
         os.makedirs(os.path.dirname(directory), exist_ok=True)
@@ -367,6 +470,8 @@ class World:
         old = untar(pick(r"harklight-server-0\.1\..*\.tar\.gz"), f"{w}/s-old")
         oa = untar(pick(r"harklight-agent-0\.1\..*\.tar\.gz"), f"{w}/a-old") + "/harklight-agent"
         bridge = untar(pick(r"harklight-server-0\.2\.16-.*\.tar\.gz"), f"{w}/s-bridge")
+        if self.fixture:
+            return self.make_legacy_stack(pick, oa)
         self.bootstrap(old)
         origin = f"export ATTENTION_SERVER_ORIGIN_PORT={self.ports['origin']} ATTENTION_SERVER_ORIGIN_BIND=127.0.0.1;"
         self.server_start(old, origin)
@@ -386,7 +491,29 @@ class World:
         assert rc == 0, "store conversion failed: " + (out + err)[-400:]
         self.legacy = {"identity": identity, "messages": msgs}
 
+    def make_legacy_stack(self, pick, oa):
+        """The same protocol-0.1 messages, with the fixture: old Server, old Agent, then its documented upgrade."""
+        w = f"{self.work}/legacy"
+        self.stack_up(pick(r"harklight-server-0\.1\..*\.tar\.gz"))
+        identity = f"{w}/identity"
+        ident = self.stack_enroll(identity, "compat legacy", senders=LEGACY_SENDER, agent=oa)
+        env = self.base_env(**ident["env"])
+        env["HARKLIGHT_AGENT_STATE_DIR"] = f"{w}/old-state"
+        msgs = []
+        for i in range(4):
+            rc, out, err = self.run([oa, "send", "--session", "new", "--route", "other", "--sender-id", LEGACY_SENDER, "--title", f"legacy {i}", "--body", "protocol 0.1", "--type", "fyi"], env=env)
+            j = json_lines(out)[-1]
+            msgs.append({"message_id": j["request"], "session": j["session"]})
+        self.stack("upgrade", "--server-package", os.path.abspath(self.a.server_tarball), "--via", pick(r"harklight-server-0\.2\.16-.*\.tar\.gz"))
+        srv = self.stack_server()
+        self.ports["device"], self.ca = srv["ports"]["device"], srv["ca_file"]
+        self.legacy = {"identity": identity, "messages": msgs}
+
     def cleanup(self):
+        if self.fixture and os.path.exists(f"{self.stack_root}/stack.json"):
+            for src in (f"{self.stack_root}/main/logs/server.log", f"{self.stack_root}/fixture.log"):
+                if os.path.exists(src):
+                    shutil.copy(src, f"{self.logs}/{os.path.basename(src)}")
         try:
             self.server_stop()
         finally:
@@ -1009,7 +1136,7 @@ def scenario_default(w):
 
 
 OPTIN = ["TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE=true", "TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING=true", "TIGHTBEAM_HARKLIGHT_FOCUS_OPTIN=true",
-         "TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED=true", "TIGHTBEAM_HARKLIGHT_POSTCLOSE_CHAT_CLAUSE=true"]
+         "TIGHTBEAM_HARKLIGHT_POSTCLOSE_CHAT_CLAUSE=true"]
 
 
 def scenario_optin(w):
@@ -1253,9 +1380,17 @@ def scenario_quiet(w):
     def chat(op, handle, item, label):
         text = f"{label}-{uuid.uuid4().hex[:8]}"
         rc, d, raw = g.person("person-reply", "--item-id", item, "--text", text)
-        got = g.wait_event(handle, is_chat(text))
-        R.check(op, rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
-                f"{label}: person-reply rc={rc}, turns of the sending session carrying it={len(got)}" + ("" if rc == 0 else " " + raw))
+        matches_chat = is_chat(text)
+        got = g.wait_event(handle, matches_chat)
+        model_saw_chat = False
+        if rc == 0 and len(got) == 1:
+            # Delivery is recorded before the model request reaches the test server.
+            event_id = got[0]["event_id"]
+            model_saw_chat = bool(g.wait(lambda: g.model_saw(event_id)))
+            got = [event for event in g.events(handle) if matches_chat(event)]
+        R.check(op, rc == 0 and len(got) == 1 and model_saw_chat,
+                f"{label}: person-reply rc={rc}, turns of the sending session carrying it={len(got)}, "
+                f"model saw Chat={model_saw_chat}" + ("" if rc == 0 else " " + raw))
 
     states = lambda: dict(g.db("SELECT state,count(*) FROM harklight_wake_handles GROUP BY state"))
     g.start()
@@ -1332,8 +1467,13 @@ def scenario_quiet(w):
         g.stop()
 
 
-SHARED_REQUIRED = ["one_stream.open", "one_stream.grows", "one_stream.answers", "one_stream.calls",
-                   "chat.in_window", "start.catch_up", "recovery.two_sessions", "server.chat_closed", "one_stream.end"]
+# The Server's Chat window, and the one the shared-feed scenario sets where the Server has the setting.
+CHAT_WINDOW_S = 10 * 60
+SHORT_CHAT_WINDOW_S = 3 * 60
+SHARED_REQUIRED = ["one_stream.open", "one_stream.grows", "one_stream.answers", "one_stream.calls", "chat.in_window",
+                   "owners.declared", "owners.own_delivered", "owners.other_pending", "owners.other_reads",
+                   "owners.new_sender", "one_stream.accounts", "start.catch_up", "recovery.two_sessions", "server.chat_closed", "close.given",
+                   "close.finished", "one_stream.end"]
 
 
 def gateway_fds(g):
@@ -1368,8 +1508,9 @@ def listener_args(g):
 
 def scenario_shared(w):
     """One Harklight stream per account: conversations of several sessions share one listener process, and its
-    count and the gateway's open file handles stay flat as conversations are added. Takes about fifteen minutes."""
-    g = Gateway(w, "shared", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"])
+    count and the gateway's open file handles stay flat as conversations are added. Takes about fifteen minutes,
+    or about six with a Server whose Chat window the scenario can shorten."""
+    g = Gateway(w, "shared", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"], accounts=True)
     R = g.R
     g.start()
     try:
@@ -1420,15 +1561,72 @@ def scenario_shared(w):
         R.check("chat.in_window", rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
                 f"Chat after an answer, inside the Server's window: rc={rc}, turns of the sending session carrying it={len(got)}")
 
+        # The stream declares the senders its conversations were started under, and the Server marks delivered
+        # only what they started. Another system sends on the same connection under its own sender, directly
+        # through the Agent: the stream hears its Chat and leaves it waiting for that system's own reader.
+        def delivered(item, text):
+            entry = next((e for e in g.item(item)[1] if e.get("text") == text), {})
+            return (entry.get("delivery") or {}).get("delivered") is True
+
+        declares = lambda sender: bool(streams()) and all(sender in a.split(" --owner ")[1:] for a in streams())
+        R.check("owners.declared", declares(SENDER), f"the stream's listen declares the sender of its conversations ({SENDER}): {declares(SENDER)}")
+        other = f"{SENDER}-another-system"
+        rc, out, err = g.cli("send", "--session", "new", "--sender-id", other, "--type", "request", "--title", "another system",
+                             "--body", "pick", "--choice", "Yes", "--choice", "No", "--reply")
+        theirs = next((j["item_id"] for j in json_lines(out) if j.get("item_id")), None)
+        assert rc == 0 and theirs, f"direct send failed: {(out + err)[-300:]}"
+        rc_o, text_o, raw = chat((None, None, theirs), "another-system")
+        rc_m, text_m, raw = chat(convs[2], "owned")
+        got = heard(convs[2], is_chat(text_m))
+        g.wait(lambda: delivered(convs[2][2], text_m), 30)
+        R.check("owners.own_delivered", rc_m == 0 and len(got) == 1 and delivered(convs[2][2], text_m),
+                f"Chat on a conversation the gateway started: turns carrying it={len(got)}, marked delivered={delivered(convs[2][2], text_m)}")
+        # Ours was sent after theirs, so the stream has read past theirs.
+        R.check("owners.other_pending", rc_o == 0 and not delivered(theirs, text_o),
+                f"Chat on another system's conversation on the same connection, read past by the stream: marked delivered={delivered(theirs, text_o)}")
+        rc, out, err = g.cli("read", "--all-sessions", "--owner", other)
+        mine = [r for r in json_lines(out) if r.get("owned") is True and (r.get("data") or {}).get("item_id") == theirs
+                and (r.get("data") or {}).get("text") == text_o]
+        R.check("owners.other_reads", rc == 0 and len(mine) == 1 and delivered(theirs, text_o),
+                f"that system's own read: rc={rc}, its Chat served to it={len(mine)}, marked delivered={delivered(theirs, text_o)}")
+
+        # A conversation started under a sender the stream has not declared: the stream starts again declaring it.
+        added = f"{SENDER}-second-function"
+        rc, d, raw = g.tb("harklight-send", "--session", "new", "--sender-id", added, "--type", "request", "--title", "shared new sender",
+                          "--body", "pick", "--choices-json", CHOICES, "--reply")
+        assert rc == 0 and d.get("outcome") == "committed", f"send under a new sender failed: {raw}"
+        fresh = (g.key, d["handle"], d["messageId"])
+        g.wait(lambda: declares(added), 90)
+        rc, text, raw = chat(fresh, "new-sender")
+        got = heard(fresh, is_chat(text))
+        g.wait(lambda: delivered(fresh[2], text), 30)
+        R.check("owners.new_sender", declares(added) and declares(SENDER) and len(streams()) == 1 and rc == 0 and len(got) == 1 and delivered(fresh[2], text),
+                f"a conversation under a new sender ({added}): stream declares it={declares(added)}, stream processes={len(streams())}, "
+                f"its Chat delivered={len(got)}, marked delivered={delivered(fresh[2], text)}")
+
+        # A second account is a second connection, with a stream of its own.
+        ok, d, raw = g.send("--type", "request", "--title", "shared second account", "--body", "pick", "--choices-json", CHOICES, "--reply",
+                            "--account", "second")
+        assert ok, f"send --account failed: {raw}"
+        second = (g.key, d["handle"], d["messageId"])
+        g.wait(lambda: len(streams()) == 2, 90)
+        rc, text, raw = chat(second, "second-account")
+        got = heard(second, is_chat(text))
+        positions = g.db("SELECT account FROM harklight_account_feeds ORDER BY account")
+        R.check("one_stream.accounts", rc == 0 and len(got) == 1 and len(streams()) == 2 and not scoped() and [p[0] for p in positions] == ["", "second"],
+                f"two accounts: all-sessions stream processes={len(streams())}, per-conversation={len(scoped())}, "
+                f"Chat on the second account delivered={len(got)}, saved positions for accounts={[p[0] for p in positions]}")
+
         # Chat sent while the gateway is down arrives once after its start.
         g.stop()
         rc, text, raw = chat(convs[7], "while-down")
         g.start()
         got = heard(convs[7], is_chat(text), 90)
-        R.check("start.catch_up", rc == 0 and len(got) == 1 and len(g.listeners()) == 1 and not scoped(),
+        R.check("start.catch_up", rc == 0 and len(got) == 1 and len(g.listeners()) == 2 and not scoped(),
                 f"Chat sent while the gateway was down: turns carrying it={len(got)}; {shape()}")
 
         # A position the Server cannot serve: what waits in two sessions' conversations is recovered in one read.
+        # The Server refuses a position outside what it retains, ahead of it or aged out, the same way.
         g.stop()
         g.db("UPDATE harklight_account_feeds SET rev=999999999", write=True)
         rc1, text, raw = chat(convs[8], "while-expired")
@@ -1436,23 +1634,73 @@ def scenario_shared(w):
         g.start()
         one = heard(convs[8], is_chat(text), 90)
         two = heard(convs[13], is_terminal(convs[13][2]), 90)
-        position = g.db("SELECT rev,recoveryToken FROM harklight_account_feeds")
-        recovered = len(position) == 1 and position[0][0] is not None and position[0][0] < 999999999 and position[0][1] is None
+        g.wait(lambda: all(p[0] not in (None, 999999999) for p in g.db("SELECT rev FROM harklight_account_feeds")), 60)
+        position = g.db("SELECT rev,recoveryToken FROM harklight_account_feeds ORDER BY account")
+        recovered = len(position) == 2 and all(p[0] is not None and p[0] < 999999999 and p[1] is None for p in position)
         R.check("recovery.two_sessions", rc1 == 0 and rc2 == 0 and len(one) == 1 and len(two) == 1 and recovered and convs[8][0] != convs[13][0],
                 f"after an unservable position: chat delivered={len(one)}, another session's answer delivered={len(two)}, position afterwards={position}")
 
         # Once the Server closes Chat on an answered message nothing more can arrive for it.
-        time.sleep(max(answered + 10 * 60 + 45 - time.time(), 0))
+        time.sleep(max(answered + w.chat_window_s + 45 - time.time(), 0))
         rc, text, raw = chat(convs[0], "after-close")
         R.check("server.chat_closed", rc != 0, f"the Server refuses Chat after its window: rc={rc} {raw[:200]}")
+
+        # The Server's close time reaches the gateway on each answer, and the gateway finishes a conversation by it:
+        # the three answered first are past their window, the others have a request open or a window still running.
+        given = g.db("SELECT count(*),count(json_extract(rawLine,'$.data.chat.closes_at_ms')) FROM harklight_wake_entries WHERE entryKind='terminal'")
+        R.check("close.given", given[0][0] == 4 and given[0][1] == 4, f"answers captured={given[0][0]}, carrying the Server's Chat close time={given[0][1]}")
+        closed = {c[1] for c in (convs[0], convs[2], convs[4])}
+        finished = lambda: {r[0] for r in g.db("SELECT handle FROM harklight_wake_handles WHERE state='complete'")}
+        g.wait(lambda: closed <= finished(), 60)
+        # The answer given during the recovery step is later: its window may or may not have closed by now.
+        done = finished()
+        R.check("close.finished", closed <= done <= closed | {convs[13][1]},
+                f"conversations past the Server's Chat window={len(closed)}, finished={len(done)}, "
+                f"all of those={closed <= done}, none with a request open={done <= closed | {convs[13][1]}}")
         ids = [e["event_id"] for key, directory in sessions for e in g.events(key=key)]
-        R.check("one_stream.end", len(g.listeners()) == 1 and not scoped() and len(ids) == len(set(ids)),
+        R.check("one_stream.end", len(g.listeners()) == 2 and not scoped() and len(ids) == len(set(ids)),
                 f"{shape()}; events delivered={len(ids)}, distinct={len(set(ids))}")
     finally:
         g.stop()
 
 
-LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": (SHARED_REQUIRED, scenario_shared)}
+# An upgraded Agent that cannot refresh its Harklight skill says so on stderr and carries on.
+STDERR_NOTE = ("Could not refresh the Harklight skill at /compat/.claude/skills/harklight/SKILL.md after upgrading "
+               "to harklight-agent 0.0.0: Permission denied (os error 13). Run `harklight-agent setup` to try again.")
+STDERR_REQUIRED = ["stderr.send", "stderr.revise"]
+
+
+def scenario_agent_stderr(w):
+    """Tightbeam reads an Agent command's result from stdout alone: a note the Agent writes on stderr
+    before its result does not change what Tightbeam decodes. The Agent under test runs behind a
+    wrapper that writes the note an upgraded Agent writes when it cannot refresh its skill."""
+    g = Gateway(w, "agent-stderr")
+    R = g.R
+    noisy = f"{g.d}/noisy-harklight-agent"
+    with open(noisy, "w") as f:
+        f.write(f"#!/bin/bash\necho '{STDERR_NOTE}' >&2\nexec '{w.agent}' \"$@\"\n")
+    os.chmod(noisy, 0o755)
+    g.use(noisy)
+    g.start()
+    try:
+        g.setup_org()
+        ok, d, raw = g.send("--type", "request", "--title", "stderr", "--body", "pick", "--choices-json", CHOICES, "--reply")
+        item = d.get("messageId")
+        message = (g.item(item)[0].get("message") or {}) if ok else {}
+        R.check("stderr.send", ok and d.get("outcome") == "committed" and message.get("title") == "stderr",
+                f"outcome={d.get('outcome')} server title={message.get('title')}" + ("" if ok else " " + raw))
+        if not needs(R, ["stderr.revise"], "the message from stderr.send", item):
+            return
+        rc, d, raw = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "stderr revised")
+        title = (g.item(item)[0].get("message") or {}).get("title")
+        R.check("stderr.revise", rc == 0 and title == "stderr revised",
+                f"rc={rc} outcome={d.get('outcome')} server title={title}" + ("" if rc == 0 else " " + raw))
+    finally:
+        g.stop()
+
+
+LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": (SHARED_REQUIRED, scenario_shared),
+        "agent-stderr": (STDERR_REQUIRED, scenario_agent_stderr)}
 
 
 def main():
@@ -1465,9 +1713,14 @@ def main():
     ap.add_argument("--baseline-agent-binary", help="also run the in-place upgrade from this Agent, and back")
     ap.add_argument("--person-binary", help="Agent used to act as the person (default: the one under test; needs the person commands)")
     ap.add_argument("--pi-prefix", help="existing npm prefix that already has the pi CLI")
+    ap.add_argument("--sender-prefix", default="", help="prefix for the sender ids the run uses, e.g. app:tightbeam-e2e/<run-id>/ (senders become <prefix>compat and <prefix>legacy)")
+    ap.add_argument("--stack-fixture", help="Harklight's e2e stack fixture (fixtures/e2e-stack/stack from a Server release) to bring the Server up with, instead of this harness's own bring-up")
     ap.add_argument("--only", help="comma-separated scenarios (debugging; the run then cannot pass)")
     ap.add_argument("--scenario", choices=sorted(LONG), help="run this long scenario instead of the compatibility set")
     a = ap.parse_args()
+    if a.sender_prefix:
+        global SENDER, LEGACY_SENDER
+        SENDER, LEGACY_SENDER = f"{a.sender_prefix}compat", f"{a.sender_prefix}legacy"
     if os.path.exists(a.out) and os.listdir(a.out):
         sys.exit("--out must be a new or empty directory")
     os.makedirs(a.out, exist_ok=True)

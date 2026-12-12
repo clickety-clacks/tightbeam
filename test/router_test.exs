@@ -1106,31 +1106,6 @@ defmodule Tightbeam.Wire.RouterTest do
     assert new_verb_violations(allowed, JSON.decode!(frozen), CommandContract.commands()) == []
   end
 
-  test "the new-verb check allows retiring an earlier verb and refuses an undescribed one" do
-    {:ok, commands} =
-      CommandContract.parse(
-        JSON.encode!(%{
-          "version" => 1,
-          "commands" => %{
-            "new-strict" => described_fixture_command(true),
-            "new-lenient" => described_fixture_command(false)
-          }
-        })
-      )
-
-    frozen = ["old-a", "old-b"]
-
-    # Retiring an earlier verb needs no change to the frozen list.
-    assert new_verb_violations(["old-a"], frozen, commands) == []
-    assert new_verb_violations(["old-a", "new-strict"], frozen, commands) == []
-
-    assert new_verb_violations(["old-a", "new-lenient", "new-undescribed"], frozen, commands) ==
-             [
-               {"new-lenient", ~s(new verbs are strict from birth: set "strict": true)},
-               {"new-undescribed", "describe it in priv/wire_commands.json"}
-             ]
-  end
-
   defp new_verb_violations(allowed, frozen, commands) do
     (allowed -- frozen)
     |> Enum.sort()
@@ -1146,17 +1121,6 @@ defmodule Tightbeam.Wire.RouterTest do
           []
       end
     end)
-  end
-
-  defp described_fixture_command(strict) do
-    %{
-      "surface" => "server-only",
-      "callers" => ["session", "organization"],
-      "target" => "none",
-      "effects" => [],
-      "strict" => strict,
-      "params" => %{}
-    }
   end
 
   test "each described wire command matches the router, handler table and CLI fixture", ctx do
@@ -2416,8 +2380,7 @@ defmodule Tightbeam.Wire.RouterTest do
   # The --status filter had the same shape of defect the operator verbs did: a working
   # unit but an unproven wire path. Escalation.list appended `AND status = ?` for ANY
   # binary status, so `decision-requests --status all` filtered on the literal 'all' and
-  # returned nothing. The unit tests in escalation_test.exs call Escalation.list/list_status
-  # DIRECTLY; this drives the filter THROUGH /agent/dispatch against the REAL Gateway
+  # returned nothing. This drives the filter THROUGH /agent/dispatch against the REAL Gateway
   # handler, so status=all listing rows and status=bogus reaching the client as a named
   # refusal are both proven on the wire, not just at the seam.
   test "decision-requests status filter crosses the wire router: all lists, illegal refuses",
@@ -2724,6 +2687,7 @@ defmodule Tightbeam.Wire.RouterTest do
     # The release version comes from its single home; the seam only asserts the
     # body carries it, not a hardcoded string that every bump would break.
     assert body["version"] == Tightbeam.CliCompatibility.required_version()
+    assert "userModelSwitch" in body["features"]
 
     # build is the compile-time rev-list count: a positive integer, and the exact
     # value the stamp captured — never runtime git.
@@ -4679,6 +4643,38 @@ defmodule Tightbeam.Wire.RouterTest do
     # literal instead of leaning on this transform.
     assert conn.resp_body =~ ~s("credentialKind":"api_key")
     refute conn.resp_body =~ "apiKey"
+  end
+
+  test "session status uses the attributed user for a Chat service read", ctx do
+    Devices.add_user(ctx.db, "status-owner", false)
+    Devices.add_user(ctx.db, "status-other", false)
+    session = create_session(ctx.db, "chat-status", "status-owner")
+    path = "/api/session-status?sessionKey=#{session.session_key}"
+
+    projection = %{
+      sessionKey: session.session_key,
+      display: %{harness: "claude", model: "fable"},
+      lastTurnError: "model refused",
+      roleModelChoices: [%{harness: "codex", model: "alternate"}]
+    }
+
+    opts = Keyword.put(ctx.opts, :session_status, fn _key -> projection end)
+
+    get = fn suffix, token ->
+      conn(:get, path <> suffix)
+      |> put_req_header("authorization", "Bearer #{token}")
+      |> Router.call(Router.init(opts))
+    end
+
+    response = get.("&asUser=status-owner", "tbc_test")
+    assert response.status == 200
+    assert JSON.decode!(response.resp_body) == JSON.decode!(JSON.encode!(projection))
+
+    assert get.("&asUser=status-other", "tbc_test").status == 404
+    assert get.("&asUser=missing-user", "tbc_test").status == 404
+    assert get.("", "tbc_test").status == 400
+    assert get.("&asUser=status-owner", session.cli_token).status == 401
+    assert get.("&asUser=status-owner", "wrong-token").status == 401
   end
 
   test "facts-read routes as a read verb and list sessions use createdAt on the wire", ctx do

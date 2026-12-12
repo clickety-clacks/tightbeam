@@ -73,6 +73,16 @@ client-visible change to responses, fields, delivery, or stored data that Chat,
 Tuner, ATC, or the Harklight Tightbeam adapter may depend on, or state
 "None".
 
+## Guidance changes with behavior
+
+When a change alters agent-facing behavior (commands, options, CLI help, the
+wire contract, seeded rails and rules), update the guidance agents read about
+it in the same change: the shipped skills, the operating manual, seeded and
+kungfu guidance. At minimum bump the date in `guidance-last-updated.txt`. The
+e2e `guidance` area (`e2e/guidance_test.exs`) fails a run whose change touches
+agent-facing code without touching guidance. Both path lists are in
+`[area.guidance]` in `e2e/areas.toml`.
+
 ## Keep the substrate neutral
 
 The substrate (`priv/seed`, `priv/guidance`, `priv/skills`, and Main's default

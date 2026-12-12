@@ -133,8 +133,7 @@ defmodule Tightbeam.RowReactions.Store do
 
       candidates =
         for rail <- Rules.reaction_rails(txn),
-            rail.mode == :event,
-            event["kind"] in rail.events,
+            Tightbeam.RowReactions.Plan.matches_event?(rail, event),
             effect <- rail.effects,
             do: {rail, effect}
 
@@ -480,7 +479,7 @@ defmodule Tightbeam.RowReactions.Store do
               rail.mode == :event,
               rail.name == stored["rule"],
               rail.family == stored["family"],
-              event["kind"] in rail.events,
+              Tightbeam.RowReactions.Plan.matches_event?(rail, event),
               effect <- rail.effects,
               effect["slot"] == stored["slot"],
               do: %{rail | effects: [effect]}

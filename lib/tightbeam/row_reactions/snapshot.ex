@@ -145,7 +145,12 @@ defmodule Tightbeam.RowReactions.Snapshot do
   end
 
   def current(txn, %{"kind" => kind, "workItemId" => id} = event, _recorded)
-      when kind in ["work_item_observation", "work_item_state_change", "work_item_state_created"] do
+      when kind in [
+             "work_item_observation",
+             "work_item_state_change",
+             "work_item_state_created",
+             "work_item_modified"
+           ] do
     item =
       one(
         txn,
@@ -590,7 +595,12 @@ defmodule Tightbeam.RowReactions.Snapshot do
        do: {id, nil}
 
   defp subtree_subject(%{"kind" => kind, "workItemId" => id})
-       when kind in ["work_item_observation", "work_item_state_change", "work_item_state_created"],
+       when kind in [
+              "work_item_observation",
+              "work_item_state_change",
+              "work_item_state_created",
+              "work_item_modified"
+            ],
        do: {nil, id}
 
   defp subtree_subject(_event), do: nil

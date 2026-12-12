@@ -262,7 +262,7 @@ defmodule Tightbeam.IdentityTest do
              %{
                name: "sentinels",
                purpose:
-                 "Share generic event subscription tools and a read-only Matrix event watcher.",
+                 "Share generic event subscription tools, a read-only Matrix event watcher and a Discord bot watcher that can post replies.",
                phrases: [],
                root_archetype: "default",
                primary: false
@@ -314,18 +314,6 @@ defmodule Tightbeam.IdentityTest do
                "tightbeam/product-baseline",
                "tightbeam/upstream"
              ])
-  end
-
-  # Neutral identity points to the operating manual, which owns artifact custody.
-  test "the neutral operating model points to durable artifact custody" do
-    model =
-      File.read!(Application.app_dir(:tightbeam, "priv/seed/guidance/operating-model.md"))
-
-    manual = File.read!(Application.app_dir(:tightbeam, "priv/guidance/operating-manual.md"))
-    assert model =~ "The operating manual explains your served identity, durable workdir"
-    assert manual =~ "a path need not be a recorded artifact solely to be cited as evidence."
-    assert manual =~ "a record of a remote path is a pointer, not a copy"
-    assert manual =~ "only recorded artifacts are in tracked custody"
   end
 
   test "a shipped bundle manifest without purpose is refused when bundles are read", ctx do

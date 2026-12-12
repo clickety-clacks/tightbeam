@@ -64,11 +64,17 @@ fn use_own_directories(command: &mut Command, args: &[String]) -> Result<(), Str
     Ok(())
 }
 
+/// The Harklight API version this Tightbeam speaks, the same file the gateway
+/// reads. The Agent declares it on every request, so a newer Agent still
+/// reads and writes the shape this release's guidance describes.
+pub const API_VERSION: &str = include_str!("../../priv/harklight-api-version").trim_ascii();
+
 /// Returns only when the Agent could not be started.
 pub fn run(args: &[String]) -> String {
     match program() {
         Ok(program) => {
             let mut command = Command::new(&program);
+            command.env("HARKLIGHT_API_VERSION", API_VERSION);
             if let Err(error) = use_own_directories(&mut command, args) {
                 return error;
             }

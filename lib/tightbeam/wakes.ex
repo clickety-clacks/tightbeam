@@ -80,7 +80,6 @@ defmodule Tightbeam.Wakes do
           condition_after_id: integer() | nil,
           fired_by: String.t() | nil,
           creator_session_key: String.t() | nil,
-          rumination: boolean(),
           work_item_id: String.t() | nil,
           target_gate: integer(),
           reresolve: String.t() | nil,
@@ -553,11 +552,11 @@ defmodule Tightbeam.Wakes do
   defp start_health_redelivery_lanes_in_txn(txn, harness, host) do
     Txn.q(
       txn,
-      "SELECT DISTINCT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued' ORDER BY s.sessionKey",
+      "SELECT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued' GROUP BY s.sessionKey ORDER BY MIN(t.seq)",
       [harness, host]
     )
     |> Enum.each(fn [session_key] ->
-      Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, session_key})
+      Txn.handoff(txn, Tightbeam.LaneManager, Tightbeam.LaneManager.resume_message(session_key))
     end)
 
     :ok
@@ -1634,8 +1633,7 @@ defmodule Tightbeam.Wakes do
   the wake's `dueAt` and signs the row with the rule that decided it. Ordinary
   prompt wakes use the batch route across origins and class elections; an
   explicit time or condition still controls when its source becomes ready.
-  Dispatch rumination is also a prompt wake and joins that recipient's next-turn
-  batch. Non-prompt consumers remain outside recipient batching.
+  Non-prompt consumers remain outside recipient batching.
   """
   @spec schedule_in_txn(Txn.t(), map()) :: wake()
   def schedule_in_txn(%Txn{} = txn, input) do
@@ -1682,7 +1680,6 @@ defmodule Tightbeam.Wakes do
       condition_after_id: condition_after_id,
       fired_by: nil,
       creator_session_key: Map.get(input, :creator_session_key),
-      rumination: Map.get(input, :rumination, false),
       work_item_id: Map.get(input, :work_item_id),
       assignment_id: Map.get(input, :assignment_id),
       canceled_at: nil,
@@ -1739,15 +1736,26 @@ defmodule Tightbeam.Wakes do
         do: :create_source_with_assignment_item,
         else: :create_source
 
+    cron = Map.get(input, :cron)
+    compact? = Tightbeam.FeatureFlags.compact_wake_writes?()
+    compact_cron? = is_binary(cron) and wake.consumer == "cron" and compact?
+
     rows =
-      if input[:compact_trigger] == true and wake.consumer == "prompt" and not wake.digest and
-           is_nil(dated_assignment_id) and Tightbeam.FeatureFlags.compact_wake_writes?() do
-        {inline, trigger} = WakeTriggers.split_for_write(wake, no_deadline())
-        rows = insert_source_in_txn(txn, action, inline)
-        NoticeTransition.apply_in_txn(txn, :create_trigger, trigger)
-        rows
-      else
-        insert_source_in_txn(txn, action, wake)
+      cond do
+        input[:compact_trigger] == true and wake.consumer == "prompt" and not wake.digest and
+          is_nil(dated_assignment_id) and compact? ->
+          {inline, trigger} = WakeTriggers.split_for_write(wake, no_deadline())
+          rows = insert_source_in_txn(txn, action, inline)
+          NoticeTransition.apply_in_txn(txn, :create_trigger, trigger)
+          rows
+
+        compact_cron? ->
+          rows = insert_source_in_txn(txn, action, %{wake | due_at: no_deadline()})
+          Tightbeam.CronWake.store_job_in_txn(txn, wake.wake_id, cron, wake.due_at)
+          rows
+
+        true ->
+          insert_source_in_txn(txn, action, wake)
       end
 
     if dated_continuation? do
@@ -1761,7 +1769,9 @@ defmodule Tightbeam.Wakes do
       ])
     end
 
-    Tightbeam.CronWake.store_schedule_in_txn(txn, wake.wake_id, Map.get(input, :cron))
+    unless compact_cron? do
+      Tightbeam.CronWake.store_schedule_in_txn(txn, wake.wake_id, cron)
+    end
 
     if is_binary(Map.get(input, :replacement_assignment_id)) do
       Tightbeam.QueuedMessageSuppression.record_replacement_request_in_txn(
@@ -1862,7 +1872,6 @@ defmodule Tightbeam.Wakes do
       wake.condition_scope,
       wake.condition_after_id,
       wake.creator_session_key,
-      if(wake.rumination, do: 1, else: 0),
       wake.work_item_id,
       wake.assignment_id,
       wake.target_gate,
@@ -3942,7 +3951,13 @@ defmodule Tightbeam.Wakes do
               do: raise("account limit attempt lost its redelivery")
           end
 
-          Txn.handoff(txn, Tightbeam.LaneManager, {:ensure_lane, session_key})
+          # Released with its route: resume at the paced rate, not in a burst.
+          Txn.handoff(
+            txn,
+            Tightbeam.LaneManager,
+            Tightbeam.LaneManager.resume_message(session_key)
+          )
+
           1
 
         {:error, :no_session} ->
@@ -4253,7 +4268,6 @@ defmodule Tightbeam.Wakes do
       wake.reresolve_seed,
       wake.reresolve_rung,
       wake.creator_session_key,
-      if(wake.rumination, do: 1, else: 0),
       wake.work_item_id,
       wake.assignment_id,
       wake.target_gate,
@@ -4651,7 +4665,6 @@ defmodule Tightbeam.Wakes do
         source.condition_scope,
         source.condition_after_id,
         source.creator_session_key,
-        if(source.rumination, do: 1, else: 0),
         source.work_item_id,
         source.assignment_id,
         if(ordinary_address?, do: 1, else: source.target_gate),
@@ -6961,47 +6974,6 @@ defmodule Tightbeam.Wakes do
       share: if(turns > 0, do: coordination / turns),
       by_class: Map.new(by_class, fn [class, count] -> {class, count} end)
     }
-  end
-
-  @doc "Whether a rumination wake is staged for, or has reached, this caller's next turn."
-  @spec rumination_exists?(db(), String.t(), String.t()) :: boolean()
-  def rumination_exists?(db \\ Tightbeam.DB, work_item_id, caller_session) do
-    {:ok, rows} =
-      DB.query(
-        db,
-        """
-        SELECT 1 FROM wakes
-        WHERE rumination = 1 AND work_item_id = ?1 AND creatorSessionKey = ?2
-          AND #{NoticeProgress.sql("wakes", :rumination)} IN ('delivered','staged')
-        LIMIT 1
-        """,
-        [work_item_id, caller_session]
-      )
-
-    rows != []
-  end
-
-  @doc false
-  @spec rumination_status_in_txn(Txn.t(), String.t(), String.t()) ::
-          :delivered | :staged | :pending | :none
-  def rumination_status_in_txn(%Txn{} = txn, work_item_id, caller_session) do
-    case Txn.q(
-           txn,
-           """
-           SELECT #{NoticeProgress.sql("wakes", :rumination)}
-           FROM wakes
-           WHERE rumination=1 AND work_item_id=?1 AND creatorSessionKey=?2
-             AND state IN ('pending','fired')
-           ORDER BY CASE state WHEN 'fired' THEN 0 ELSE 1 END, createdAt, wakeId
-           LIMIT 1
-           """,
-           [work_item_id, caller_session]
-         ) do
-      [["delivered"]] -> :delivered
-      [["staged"]] -> :staged
-      [["pending"]] -> :pending
-      [] -> :none
-    end
   end
 
   ## Scheduler process
