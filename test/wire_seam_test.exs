@@ -999,10 +999,13 @@ defmodule Tightbeam.Wire.SeamTest do
 
   test "real CLI keeps mementos through prepare, execute, update and original-op settlement",
        ctx do
+    previous_accounts = Application.get_env(:tightbeam, :harklight_accounts, %{})
+    Application.put_env(:tightbeam, :harklight_accounts, %{"named" => %{}})
+    on_exit(fn -> Application.put_env(:tightbeam, :harklight_accounts, previous_accounts) end)
     parent = self()
     values = [" topline:7 ", "Case", "Case", "", "snow ☃", "line\nbreak"]
     handle = "6fa5adf2-b315-4be3-807f-b9832b2ad220"
-    {:ok, journal} = Agent.start_link(fn -> %{} end)
+    journal = start_supervised!({Agent, fn -> %{} end})
 
     runner = fn args, account ->
       assert account == "named"
@@ -1087,6 +1090,7 @@ defmodule Tightbeam.Wire.SeamTest do
 
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
     base = ctx.opts[:base_dir]
+    File.mkdir_p!(base)
 
     File.write!(
       Path.join(base, ".tightbeam-session"),
@@ -1165,7 +1169,7 @@ defmodule Tightbeam.Wire.SeamTest do
         if command == "harklight-progress" do
           assert code != 0, output
           operation = List.last(argv)
-          assert {_, 0} = run.(["harklight-settle", "--op-id", operation])
+          assert {_, 0} = run.(["harklight-settle", "--message", "server-item", "--account", "named"])
 
           assert_receive {:memento_argv,
                           ["retry", "--op-id", ^operation, "--journal-id", "memento-journal"]}
