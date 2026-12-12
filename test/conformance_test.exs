@@ -2044,6 +2044,14 @@ defmodule Tightbeam.ConformanceSupport do
       File.chmod!(adapter, 0o755)
     end
 
+    for module <- [Tightbeam.Harness.Claude, Tightbeam.Harness.Codex] do
+      manifest =
+        Path.join([base, "adapters", "node_modules", module.install_package(), "package.json"])
+
+      File.mkdir_p!(Path.dirname(manifest))
+      File.write!(manifest, JSON.encode!(%{"version" => module.adapter_version()}))
+    end
+
     File.write!(Path.join(rules_dir, "fixture.toml"), serialize_rules(fixture["rule"]))
 
     scripts =

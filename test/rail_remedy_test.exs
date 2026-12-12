@@ -63,6 +63,14 @@ defmodule Tightbeam.RailRemedyTest do
       File.chmod!(adapter, 0o755)
     end
 
+    for module <- [Tightbeam.Harness.Claude, Tightbeam.Harness.Codex] do
+      manifest =
+        Path.join([base_dir, "adapters", "node_modules", module.install_package(), "package.json"])
+
+      File.mkdir_p!(Path.dirname(manifest))
+      File.write!(manifest, JSON.encode!(%{"version" => module.adapter_version()}))
+    end
+
     handlers =
       Gateway.handlers(%{
         db: db,

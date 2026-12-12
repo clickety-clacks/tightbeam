@@ -260,7 +260,9 @@ defmodule Tightbeam.Harness.Codex do
       |> Map.put_new(:patch_adapter, &patch_local/1)
       |> Map.put_new(:remote_patch, &patch_remote(target, &1, &2))
 
-    Tightbeam.Spinup.ensure_adapter(target, __MODULE__, adapter_binary(target))
+    Tightbeam.Spinup.ensure_adapter(target, __MODULE__, adapter_binary(target),
+      verify_version: @adapter_version
+    )
   end
 
   @impl true

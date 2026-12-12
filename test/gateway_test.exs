@@ -7685,7 +7685,7 @@ defmodule Tightbeam.GatewayTest do
         :openai, "testhost-d" -> {:needs_onboarding, :missing}
         :openai, "testhost-b" -> :onboarded
       end)
-      |> Map.put(:sh, fn _command -> {"", 0} end)
+      |> Map.put(:sh, &successful_readiness_probe/1)
 
     assert %{session_key: session_key} =
              Gateway.handlers(config)["spawn"].(%{
@@ -7718,7 +7718,7 @@ defmodule Tightbeam.GatewayTest do
       |> Map.put(:default_harness, :codex)
       |> Map.put(:default_model, Model.new("gpt-5.6-sol", effort: "medium"))
       |> Map.put(:credential_status, fn :openai, _host -> :onboarded end)
-      |> Map.put(:sh, fn _command -> {"", 0} end)
+      |> Map.put(:sh, &successful_readiness_probe/1)
 
     assert %{session_key: session_key} =
              Gateway.handlers(config)["spawn"].(%{
@@ -7762,7 +7762,7 @@ defmodule Tightbeam.GatewayTest do
         :openai, "testhost-d" -> flunk("suppressed key must not read credential state")
         :openai, "testhost-b" -> :onboarded
       end)
-      |> Map.put(:sh, fn _command -> {"", 0} end)
+      |> Map.put(:sh, &successful_readiness_probe/1)
 
     spawn = Gateway.handlers(config)["spawn"]
 
@@ -7864,7 +7864,7 @@ defmodule Tightbeam.GatewayTest do
       |> Map.put(:default_harness, :codex)
       |> Map.put(:default_model, Model.new("gpt-5.6-sol", effort: "medium"))
       |> Map.put(:credential_status, fn :openai, _host -> :onboarded end)
-      |> Map.put(:sh, fn _command -> {"", 0} end)
+      |> Map.put(:sh, &successful_readiness_probe/1)
 
     assert %{session_key: spawned} =
              Gateway.handlers(config)["spawn"].(%{
@@ -7896,7 +7896,7 @@ defmodule Tightbeam.GatewayTest do
       if List.last(command) == "true" and Enum.member?(command, "testhost-d") do
         {"ssh: connect to host testhost-d port 22: Connection refused", 255}
       else
-        {"", 0}
+        successful_readiness_probe(command)
       end
     end
 
@@ -7939,7 +7939,7 @@ defmodule Tightbeam.GatewayTest do
         send(parent, {:spinup_probe, host})
       end
 
-      {"", 0}
+      successful_readiness_probe(command)
     end
 
     config =
@@ -7983,7 +7983,7 @@ defmodule Tightbeam.GatewayTest do
         degrade_host_catalog("testhost-d", "codex", :catalog_refreshed)
       end
 
-      {"", 0}
+      successful_readiness_probe(command)
     end
 
     config =
@@ -19667,11 +19667,17 @@ defmodule Tightbeam.GatewayTest do
   defp successful_readiness_probe(command) do
     script = Enum.join(command, " ")
 
-    if String.contains?(script, "cat ") and
-         String.contains?(script, "/@agentclientprotocol/claude-agent-acp/package.json") do
-      {JSON.encode!(%{"version" => Tightbeam.Harness.Claude.adapter_version()}), 0}
-    else
-      {"", 0}
+    cond do
+      String.contains?(script, "cat ") and
+          String.contains?(script, "/@agentclientprotocol/claude-agent-acp/package.json") ->
+        {JSON.encode!(%{"version" => Tightbeam.Harness.Claude.adapter_version()}), 0}
+
+      String.contains?(script, "cat ") and
+          String.contains?(script, "/@agentclientprotocol/codex-acp/package.json") ->
+        {JSON.encode!(%{"version" => Tightbeam.Harness.Codex.adapter_version()}), 0}
+
+      true ->
+        {"", 0}
     end
   end
 
