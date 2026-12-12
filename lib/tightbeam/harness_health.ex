@@ -911,7 +911,7 @@ defmodule Tightbeam.HarnessHealth do
                      'harness_health_recovery_checks','harness_health_recovery_check_cycle','harness_health_recovery_warnings')
           )
         ) OR (
-          type IN ('trigger','index') AND tbl_name IN ('#{Enum.join(@target_object_names, "','")}')
+          type IN ('trigger','index') AND sql IS NOT NULL AND tbl_name IN ('#{Enum.join(@target_object_names, "','")}')
         )
         ORDER BY type,name
         """
