@@ -292,6 +292,7 @@ defmodule Tightbeam.HarklightWakes do
     resumed INTEGER NOT NULL DEFAULT 0,
     stopped INTEGER NOT NULL DEFAULT 0,
     expired INTEGER,
+    fromAccount INTEGER NOT NULL DEFAULT 0,
     CHECK ((rev IS NULL) = (token IS NULL))
   );
   """
@@ -319,6 +320,16 @@ defmodule Tightbeam.HarklightWakes do
   END
   """
 
+  @scoped_resume_choice_sql """
+  CASE
+    WHEN EXISTS(SELECT 1 FROM harklight_pending_opens o
+      WHERE o.handle=h.handle AND o.fromAccount=1)
+    THEN (SELECT CASE WHEN o.stopped=1 THEN '#{@pending_stopped}' END
+      FROM harklight_pending_opens o WHERE o.handle=h.handle)
+    WHEN #{@earlier_unopened_sql} THEN '#{@first_open_pending}'
+  END
+  """
+
   defp pending_open_enabled?,
     do: Tightbeam.FeatureFlags.read(:harklight_pending_open_enabled)
 
@@ -335,14 +346,14 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp first_open_held_sql do
-    if pending_open_enabled?(), do: @pending_first_open_held_sql, else: @earlier_unopened_sql
+    "#{choice_sql()}='#{@first_open_pending}'"
   end
 
   defp choice_sql do
     if pending_open_enabled?() do
       @pending_choice_sql
     else
-      "CASE WHEN #{@earlier_unopened_sql} THEN '#{@first_open_pending}' END"
+      @scoped_resume_choice_sql
     end
   end
 
@@ -366,7 +377,52 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp ensure_pending_open_schema(db) do
-    if pending_open_enabled?(), do: DB.execute(db, @pending_open_ddl), else: :ok
+    DB.transaction(db, fn txn ->
+      columns = Txn.q(txn, "PRAGMA table_info(harklight_pending_opens)")
+      :ok = Txn.exec(txn, @pending_open_ddl)
+
+      unless Enum.any?(columns, &(Enum.at(&1, 1) == "fromAccount")) do
+        if columns != [] do
+          :ok =
+            Txn.exec(
+              txn,
+              "ALTER TABLE harklight_pending_opens ADD COLUMN fromAccount INTEGER NOT NULL DEFAULT 0"
+            )
+        end
+
+        backfill_scoped_resumes(txn)
+      end
+
+      :ok
+    end)
+    |> case do
+      {:ok, :ok} -> :ok
+      error -> error
+    end
+  end
+
+  defp backfill_scoped_resumes(txn) do
+    # Older shared-feed captures have a feed frame revision but no scoped
+    # checkpoint. A scoped capture writes its checkpoint with the event.
+    # Legacy entries and Agent-origin captures do not have that revision.
+    if Txn.q(txn, "SELECT 1 FROM sqlite_schema WHERE name='harklight_account_feeds'") != [] do
+      Txn.q(
+        txn,
+        """
+        INSERT INTO harklight_pending_opens(handle,fromAccount)
+        SELECT h.handle,1 FROM harklight_wake_handles h
+        WHERE h.state IN ('active','unavailable') AND h.lastCursor>0
+          AND NOT EXISTS(SELECT 1 FROM harklight_feed_checkpoints c WHERE c.handle=h.handle)
+          AND (
+            EXISTS(SELECT 1 FROM harklight_wake_entries e WHERE e.handle=h.handle
+              AND e.eventId GLOB 'v2_*' AND json_type(e.rawLine,'$.rev')='integer')
+            OR EXISTS(SELECT 1 FROM harklight_wake_suppressed_entries e WHERE e.handle=h.handle
+              AND e.eventId GLOB 'v2_*' AND json_type(e.rawLine,'$.rev')='integer')
+          )
+        ON CONFLICT(handle) DO UPDATE SET fromAccount=1
+        """
+      )
+    end
   end
 
   # Opt-in focus commands and their watcher (Tightbeam.HarklightFocus).
@@ -6308,9 +6364,9 @@ defmodule Tightbeam.HarklightWakes do
           end
         end)
 
-        # A row of the account's stream is at the account's position, which is
-        # not this conversation's: its own is neither compared nor moved.
-        if mode != :account do
+        if mode == :account do
+          HarklightFeedPosition.want_scoped_resume_in_txn(txn, handle)
+        else
           Txn.q(
             txn,
             """

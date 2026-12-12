@@ -20,6 +20,19 @@ defmodule Tightbeam.HarklightFeedPosition do
 
   def earlier_unopened_sql, do: @earlier_unopened_sql
 
+  # Account and scoped revisions are different. A scoped pending read gives
+  # us the scoped revision and only the events the Server has not served.
+  def want_scoped_resume_in_txn(txn, handle) do
+    Txn.q(
+      txn,
+      """
+      INSERT INTO harklight_pending_opens(handle,fromAccount) VALUES(?1,1)
+      ON CONFLICT(handle) DO UPDATE SET fromAccount=1
+      """,
+      [handle]
+    )
+  end
+
   # An expired position is recorded with the wish, so that a position which has
   # moved since is followed instead.
   def want_pending_open_in_txn(txn, handle),
@@ -35,17 +48,31 @@ defmodule Tightbeam.HarklightFeedPosition do
 
   def start(db, handle, pending_open?, check \\ fn _txn -> :ok end) do
     if pending_open? do
-      DB.transaction(db, fn txn ->
-        :ok = check.(txn)
-        feed_start_in_txn(txn, handle)
-      end)
+      pending_start(db, handle, check)
     else
-      case DB.query(db, "SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1", [handle]) do
-        {:ok, [[rev]]} -> {:ok, {:after, rev, :agent_recovers}}
-        {:ok, []} -> {:ok, :snapshot}
+      case DB.query(
+             db,
+             """
+             SELECT c.rev,COALESCE(p.fromAccount,0) FROM harklight_wake_handles h
+             LEFT JOIN harklight_feed_checkpoints c ON c.handle=h.handle
+             LEFT JOIN harklight_pending_opens p ON p.handle=h.handle
+             WHERE h.handle=?1
+             """,
+             [handle]
+           ) do
+        {:ok, [[_, 1]]} -> pending_start(db, handle, check)
+        {:ok, [[rev, 0]]} when is_integer(rev) -> {:ok, {:after, rev, :agent_recovers}}
+        {:ok, _} -> {:ok, :snapshot}
         error -> error
       end
     end
+  end
+
+  defp pending_start(db, handle, check) do
+    DB.transaction(db, fn txn ->
+      :ok = check.(txn)
+      feed_start_in_txn(txn, handle)
+    end)
   end
 
   # How a feed starts is decided here only.
@@ -87,8 +114,11 @@ defmodule Tightbeam.HarklightFeedPosition do
         true -> :snapshot
       end
 
-    case Txn.q(txn, "SELECT rev,token FROM harklight_pending_opens WHERE handle=?1", [handle]) do
-      [[open_rev, token]] when is_binary(token) -> {:pending, {open_rev, token}, nil}
+    case Txn.q(txn, "SELECT rev,token,fromAccount FROM harklight_pending_opens WHERE handle=?1", [
+           handle
+         ]) do
+      [[open_rev, token, _]] when is_binary(token) -> {:pending, {open_rev, token}, nil}
+      [[nil, nil, 1]] -> {:pending, {nil, nil}, nil}
       [] when is_integer(rev) -> {:after, rev}
       _ -> {:pending, {nil, nil}, older}
     end

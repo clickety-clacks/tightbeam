@@ -521,30 +521,29 @@ defmodule Tightbeam.HarklightHub do
   # to the shared stream is finished first: the Server does not offer rows it
   # served to one attempt to another.
   defp finish_conversation_opens(state) do
-    if FeatureFlags.read(:harklight_pending_open_enabled) do
-      case DB.query(
-             state.db,
-             """
-             SELECT o.handle,o.rev,o.token FROM harklight_pending_opens o
-             JOIN harklight_wake_handles h ON h.handle=o.handle
-             WHERE o.token IS NOT NULL AND o.stopped=0 AND #{@account_sql}=?1
-             ORDER BY o.handle
-             """,
-             [key(state.account)]
-           ) do
-        {:ok, opens} ->
-          Enum.reduce_while(opens, :ok, fn [handle, rev, token], :ok ->
-            case finish_conversation_open(state, handle, rev, token) do
-              :ok -> {:cont, :ok}
-              error -> {:halt, error}
-            end
-          end)
+    pending = if FeatureFlags.read(:harklight_pending_open_enabled), do: 1, else: 0
 
-        {:error, reason} ->
-          db_error("shared feed pending-open read", reason)
-      end
-    else
-      :ok
+    case DB.query(
+           state.db,
+           """
+           SELECT o.handle,o.rev,o.token FROM harklight_pending_opens o
+           JOIN harklight_wake_handles h ON h.handle=o.handle
+           WHERE o.token IS NOT NULL AND o.stopped=0 AND #{@account_sql}=?1
+             AND (?2=1 OR o.fromAccount=1)
+           ORDER BY o.handle
+           """,
+           [key(state.account), pending]
+         ) do
+      {:ok, opens} ->
+        Enum.reduce_while(opens, :ok, fn [handle, rev, token], :ok ->
+          case finish_conversation_open(state, handle, rev, token) do
+            :ok -> {:cont, :ok}
+            error -> {:halt, error}
+          end
+        end)
+
+      {:error, reason} ->
+        db_error("shared feed pending-open read", reason)
     end
   end
 
