@@ -462,7 +462,13 @@ defmodule Tightbeam.DecisionRelayTest do
 
     if reports_author?(ctx) do
       await(fn -> get_in(read_message(ctx, item), ["result", "status"]) == "refused" end)
-      assert %{"answer" => %{"state" => "refused", "reported" => true}} = tracked(ctx, id)
+
+      # The relay saves that it reported the result after Harklight records it.
+      await(fn ->
+        match?(%{"answer" => %{"state" => "refused", "reported" => true}}, tracked(ctx, id))
+      end)
+
+      assert %{"answer" => %{"refusal" => "not_open"}} = tracked(ctx, id)
     else
       await(fn -> ignored?(ctx, id, "answer-author-missing") end)
     end
