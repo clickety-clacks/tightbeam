@@ -48,6 +48,20 @@ defmodule Tightbeam.SessionPoAssociations do
     end
   end
 
+  @doc "Read current associations keyed by exact session incarnation."
+  def get_many(_db, []), do: %{}
+
+  def get_many(db, session_keys) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        select_sql() <> " WHERE a.sessionKey IN (SELECT value FROM json_each(?1))",
+        [JSON.encode!(session_keys)]
+      )
+
+    Map.new(rows, fn [key | _] = row -> {key, association(row)} end)
+  end
+
   @doc false
   def get_in_txn(%Txn{} = txn, session_key) do
     case Txn.q(txn, select_sql() <> " WHERE a.sessionKey=?1", [session_key]) do

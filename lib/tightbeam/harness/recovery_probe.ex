@@ -569,17 +569,73 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       @prompt
     ]
 
-    case run_cli(binary, binary_args(args), "codex", host_config, path, home, @error_limit,
+    # `codex exec --json` reports a failed request as JSON events on stdout;
+    # stderr carries only progress notes. Capture both to find the error.
+    case run_cli(binary, binary_args(args), "codex", host_config, path, home, @help_output_limit,
            timeout_ms: timeout_ms,
-           schema: @schema_text
+           schema: @schema_text,
+           capture_stdout: true
          ) do
-      {:ok, _bounded_stderr} -> {:succeeded, nil}
-      {:exit, status, error} when status != 0 -> {:failed, error}
-      {:timeout, error} -> {:inconclusive, error}
-      {:transport_error, output} -> {:inconclusive, diagnostic(output)}
-      {:error, reason} -> {:failed, diagnostic(reason)}
+      {:ok, _output} ->
+        {:succeeded, nil}
+
+      {:exit, status, output} when status != 0 ->
+        error = codex_error(output)
+
+        if model_not_offered?(error),
+          do: {:uncheckable, error},
+          else: {:failed, error}
+
+      {:timeout, output} ->
+        {:inconclusive, codex_error(output)}
+
+      {:transport_error, output} ->
+        {:inconclusive, diagnostic(output)}
+
+      {:error, reason} ->
+        {:failed, diagnostic(reason)}
     end
   end
+
+  # The last error event's message, else the last line that is not an event.
+  defp codex_error(output) do
+    lines = output |> String.split(["\r\n", "\n"]) |> Enum.map(&String.trim/1)
+
+    event_error =
+      lines
+      |> Enum.flat_map(fn line ->
+        case JSON.decode(line) do
+          {:ok, %{"type" => "turn.failed", "error" => %{"message" => message}}}
+          when is_binary(message) ->
+            [message]
+
+          {:ok, %{"type" => "error", "message" => message}} when is_binary(message) ->
+            [message]
+
+          _ ->
+            []
+        end
+      end)
+      |> List.last()
+
+    event_error ||
+      lines
+      |> Enum.reject(&(&1 == "" or match?({:ok, %{"type" => _}}, JSON.decode(&1))))
+      |> List.last() || output
+  end
+
+  @doc """
+  Whether a recorded Codex error says the account's model catalog does not
+  offer the route's model (HTTP 400 `model_not_found`).
+  """
+  def model_not_offered?(error) when is_binary(error) do
+    case JSON.decode(error) do
+      {:ok, %{"status" => 400, "error" => %{"code" => "model_not_found"}}} -> true
+      _ -> false
+    end
+  end
+
+  def model_not_offered?(_error), do: false
 
   defp binary_args(args), do: List.flatten(args)
 

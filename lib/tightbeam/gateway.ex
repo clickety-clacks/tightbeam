@@ -3510,7 +3510,7 @@ defmodule Tightbeam.Gateway do
 
   # An agent reading `inspect` sees the identity as FIELDS, the same way it
   # supplies them back on spawn.
-  defp inspect_session(db, session) do
+  defp inspect_session(session, associations, fyis) do
     item =
       session
       |> Map.take([
@@ -3530,12 +3530,9 @@ defmodule Tightbeam.Gateway do
       |> Map.merge(published_identity(session.model))
       |> Map.put(:capabilities, StateResources.session(session)["capabilities"])
 
-    item = Map.put(item, :po_association, SessionPoAssociations.get(db, session.session_key))
+    item = Map.put(item, :po_association, Map.get(associations, session.session_key))
 
-    case Map.get(
-           Tightbeam.RecordFyis.list_many(db, "session", [session.session_key]),
-           session.session_key
-         ) do
+    case Map.get(fyis, session.session_key) do
       nil -> item
       fyi -> Map.put(item, :fyi, fyi)
     end
@@ -5880,7 +5877,7 @@ defmodule Tightbeam.Gateway do
     candidate =
       Identity.edit!(
         config.base_dir,
-        p.archetype,
+        p[:archetype],
         target,
         p[:content],
         call.origin
@@ -5893,6 +5890,7 @@ defmodule Tightbeam.Gateway do
     do: {:skill, name, remove}
 
   defp identity_edit_target(%{manifest: true}), do: :manifest
+  defp identity_edit_target(%{operating_manual: true}), do: :operating_manual
   defp identity_edit_target(_params), do: :guidance
 
   defp identity_relearn_result(config, _db, %{params: %{action: "abort"}}) do
@@ -8590,12 +8588,15 @@ defmodule Tightbeam.Gateway do
             do: Org.list_all(db),
             else: Org.list_for_user(db, caller.owner_user_id, false)
 
-        keys = MapSet.new(sessions, & &1.session_key)
+        session_keys = Enum.map(sessions, & &1.session_key)
+        keys = MapSet.new(session_keys)
+        associations = SessionPoAssociations.get_many(db, session_keys)
+        fyis = Tightbeam.RecordFyis.list_many(db, "session", session_keys)
 
         wakes =
           Wakes.list_pending(db)
           |> Enum.filter(&MapSet.member?(keys, &1.session_key))
-          |> Enum.map(&inspect_wake(db, &1))
+          |> inspect_wakes(db)
 
         {models, partial} = picker_catalog(config.base_dir, gateway_db(config))
 
@@ -8621,7 +8622,7 @@ defmodule Tightbeam.Gateway do
 
         result =
           %{
-            sessions: Enum.map(sessions, &inspect_session(db, &1)),
+            sessions: Enum.map(sessions, &inspect_session(&1, associations, fyis)),
             wakes: wakes,
             recurring_wakes:
               db
@@ -8652,11 +8653,15 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp inspect_wake(db, wake) do
-    case NoticeBatcher.source_refs(db, wake.wake_id) do
-      [] -> wake
-      refs -> Map.put(wake, :batch_refs, refs)
-    end
+  defp inspect_wakes(wakes, db) do
+    refs = NoticeBatcher.source_refs_many(db, Enum.map(wakes, & &1.wake_id))
+
+    Enum.map(wakes, fn wake ->
+      case Map.get(refs, wake.wake_id, []) do
+        [] -> wake
+        batch_refs -> Map.put(wake, :batch_refs, batch_refs)
+      end
+    end)
   end
 
   defp maybe_put_inspected_batch(result, db, call, caller) do
@@ -8671,7 +8676,7 @@ defmodule Tightbeam.Gateway do
               do: Map.take(source, [:wake_id, :session_key, :due_at, :prompt]),
               else: source
           end)
-          |> Enum.map(&inspect_wake(db, &1))
+          |> inspect_wakes(db)
 
         result
         |> Map.put(:wakes, Enum.uniq_by(result.wakes ++ sources, & &1.wake_id))
