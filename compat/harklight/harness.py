@@ -1239,6 +1239,90 @@ def restart_and_cursors_pending(g, h, item):
     R.check("listen.expired_cursor", len(got) == 1, f"saved position unservable: chat delivered turns={len(got)}")
 
 
+# Opt-in: a person's Chat and answer that wait while a conversation is not open
+# must each reach the sending session once when the gateway opens it (the
+# caller-owned pending read). The focus follower stays on, as by default, so a
+# reader that marks the answer delivered before that read loses it.
+PENDING_ANSWER_REQUIRED = ["pending_answer.first_open", "pending_answer.expired_position",
+                           "pending_answer.explicit_retry", "pending_answer.no_replay"]
+
+
+def scenario_pending_answer(w):
+    g = Gateway(w, "pending-answer", ["TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED=true"])
+    R = g.R
+    g.start()
+    opened = []
+    try:
+        g.setup_org()
+        for op, how in (("pending_answer.first_open", "first"), ("pending_answer.expired_position", "expired"),
+                        ("pending_answer.explicit_retry", "earlier")):
+            got = step(R, op, lambda: waiting_answer(g, op, how))
+            if got:
+                opened.append(got)
+        step(R, "pending_answer.no_replay", lambda: no_replay(g, opened))
+    finally:
+        g.stop()
+
+
+def waiting_answer(g, op, how):
+    R = g.R
+    ok, d, raw = g.send("--type", "request", "--title", f"pending answer {how}", "--choices-json", CHOICES)
+    h, item = d.get("handle"), d.get("messageId")
+    if not needs(R, [op], f"the {how} request", h, item):
+        return None
+    placed = g.wait(lambda: g.db("SELECT rev FROM harklight_feed_checkpoints WHERE handle=?", (h,)), 60)
+    g.stop()
+    # Only this conversation's stopped state is set back; the person's Chat and
+    # answer below are real Server writes.
+    if g.db("SELECT name FROM sqlite_master WHERE type='table' AND name='harklight_pending_opens'"):
+        g.db("DELETE FROM harklight_pending_opens WHERE handle=?", (h,), write=True)
+    if how == "expired":
+        g.db("UPDATE harklight_feed_checkpoints SET rev=999999999 WHERE handle=?", (h,), write=True)
+    else:
+        g.db("DELETE FROM harklight_feed_checkpoints WHERE handle=?", (h,), write=True)
+        g.db("UPDATE harklight_wake_handles SET lastCursor=0 WHERE handle=?", (h,), write=True)
+    if how == "earlier":
+        g.db("UPDATE harklight_send_operations SET payload=json_set(payload,'$.request.protocol',1) WHERE handle=?", (h,), write=True)
+    text = f"waiting-{how}-{uuid.uuid4().hex[:6]}"
+    rc_chat, _, raw_chat = g.person("person-reply", "--item-id", item, "--text", text)
+    rc_answer, _, raw_answer = g.person("answer", "--item-id", item, "--request-revision", "1", "--choice", "choice-1")
+    if rc_chat or rc_answer:
+        R.check(op, False, f"person writes: person-reply rc={rc_chat} answer rc={rc_answer} {raw_chat} {raw_answer}")
+        return None
+    g.start()
+    held = ""
+    if how == "earlier":
+        time.sleep(10)
+        early = g.events(h)
+        held = f", before retry turns={len(early)}"
+        if early:
+            R.check(op, False, f"an earlier conversation opened without explicit retry: turns={len(early)}")
+            return None
+        rc, d, raw = g.tb("harklight-retry", "--session", h)
+        if rc != 0:
+            R.check(op, False, f"harklight-retry rc={rc} {raw}")
+            return None
+    chat = g.wait_event(h, is_chat(text), 120)
+    answer = g.wait_event(h, is_terminal(item), 60)
+    R.check(op, len(chat) == 1 and len(answer) == 1,
+            f"{how} position (checkpoint placed={bool(placed)}){held}: waiting Chat turns={len(chat)}, waiting answer turns={len(answer)}")
+    return (h, item, text) if chat and answer else None
+
+
+def no_replay(g, opened):
+    R = g.R
+    if not needs(R, ["pending_answer.no_replay"], "a delivered waiting answer", opened or None):
+        return
+    g.stop()
+    g.start()
+    time.sleep(15)
+    counts = [(len([e for e in g.events(h) if is_chat(text)(e)]), len([e for e in g.events(h) if is_terminal(item)(e)]))
+              for h, item, text in opened]
+    rows = [n for h, _, _ in opened for (n,) in g.db("SELECT count(*) FROM harklight_wake_entries WHERE handle=?", (h,))]
+    R.check("pending_answer.no_replay", all(c == (1, 1) for c in counts) and all(n == 2 for n in rows),
+            f"after restart (Chat, answer) turns per conversation={counts}, captured events per conversation={rows}")
+
+
 def scenario_legacy(w, name, flags, op):
     if not w.legacy:
         return
@@ -1701,6 +1785,7 @@ def scenario_agent_stderr(w):
 
 LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": (SHARED_REQUIRED, scenario_shared),
         "agent-stderr": (STDERR_REQUIRED, scenario_agent_stderr)}
+LONG["pending-answer"] = (PENDING_ANSWER_REQUIRED, scenario_pending_answer)
 
 
 def main():
