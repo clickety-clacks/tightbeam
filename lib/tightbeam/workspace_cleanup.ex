@@ -2461,7 +2461,11 @@ defmodule Tightbeam.WorkspaceCleanup do
       cd / || exit 0
       use_root=$1
       use_real=$(CDPATH= cd -P "$use_root" 2>/dev/null && pwd -P) || use_real=$use_root
-      inside='$0 == a || $0 == b || index($0, a "/") == 1 || index($0, b "/") == 1 { print; exit }'
+      # The paths reach awk through its environment, not its arguments: some
+      # awks rewrite their own arguments in place, so "a=<path>" would show up
+      # in ps as the path itself and the check would find its own awk.
+      inside='BEGIN { a = ENVIRON["use_root"]; b = ENVIRON["use_real"] } $0 == a || $0 == b || index($0, a "/") == 1 || index($0, b "/") == 1 { print; exit }'
+      export use_root use_real
       if [ -d /proc/self/fd ] && [ -r /proc/self/cmdline ]; then
         used=$(find /proc -mindepth 2 -maxdepth 3 ! -path "/proc/$$/*" \\( -path '/proc/[0-9]*/cwd' -o -path '/proc/[0-9]*/exe' -o -path '/proc/[0-9]*/fd/*' \\) \\( -lname "$use_root" -o -lname "$use_root/*" -o -lname "$use_real" -o -lname "$use_real/*" \\) -print 2>/dev/null | head -n 1)
         if [ -n "$used" ]; then
@@ -2469,13 +2473,13 @@ defmodule Tightbeam.WorkspaceCleanup do
         else
           for cmdline in /proc/[0-9]*/cmdline; do
             [ "$cmdline" != "/proc/$$/cmdline" ] || continue
-            used=$(tr '\\000' '\\n' < "$cmdline" 2>/dev/null | awk -v a="$use_root" -v b="$use_real" "$inside")
+            used=$(tr '\\000' '\\n' < "$cmdline" 2>/dev/null | awk "$inside")
             [ -z "$used" ] || break
           done
         fi
       elif command -v lsof >/dev/null 2>&1 && open_files=$(lsof -n -P -w -Fn 2>/dev/null) && [ -n "$open_files" ]; then
         used=$( { printf '%s\\n' "$open_files" | sed -n 's/^n//p'; ps -axww -o command= 2>/dev/null | tr ' ' '\\n'; } |
-                awk -v a="$use_root" -v b="$use_real" "$inside")
+                awk "$inside")
       else
         used=.
       fi
