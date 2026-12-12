@@ -18,6 +18,7 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
   """
 
   @component_roots %{
+    harklight_connection_binding: :sender_item,
     pending_recognition: :format_1,
     holder_prod_agent_pending: :missing,
     harklight_briefing_storage: :request_key,
@@ -26,6 +27,19 @@ defmodule Tightbeam.Schema.UpgradeRegistry do
     wake_storage: :missing_objects
   }
   @steps [
+    %{
+      id: :harklight_connection_binding,
+      domain: :harklight_connection_binding,
+      domain_reason:
+        "Harklight binding storage is independent of the global stamp; the payload already persists the connection.",
+      predecessor: :sender_item,
+      target: :connection_sender_item,
+      phase: :harklight_connection_binding,
+      transformation: :ensure_schema,
+      previous_release:
+        {:starts,
+         "Rollback floor: this migration's first release. Older binaries can recreate global uniqueness or route lifecycle reads across connections. Do not boot them on the migrated database; restore a pre-upgrade backup only with reconciliation of later sends and replies."}
+    },
     %{
       id: :holder_prod_agent_pending,
       domain: :holder_prod_agent_pending,

@@ -2548,6 +2548,7 @@ defmodule Tightbeam.Schema do
   @harness_process_upgrade_phase :harness_process_storage
   @wake_storage_upgrade_phase :wake_storage
   @upgrade_registry Tightbeam.Schema.UpgradeRegistry.assemble!(@legacy_upgrade_edges, [
+                      :harklight_connection_binding,
                       @recognition_upgrade_phase,
                       @holder_prod_upgrade_phase,
                       @harklight_briefing_upgrade_phase,
@@ -2720,6 +2721,11 @@ defmodule Tightbeam.Schema do
   @doc false
   def recognition_data_format_upgrades do
     Map.get(@upgrade_registry.phases, @recognition_upgrade_phase, [])
+  end
+
+  @doc false
+  def ensure_harklight_binding_storage(db) do
+    run_storage_steps(db, :harklight_connection_binding, Tightbeam.HarklightBindingSchema)
   end
 
   @doc false

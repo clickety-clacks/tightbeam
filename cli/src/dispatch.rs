@@ -756,6 +756,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             note,
             blocked,
             next_update_due,
+            account,
         } => {
             let mut params = vec![
                 string_field("messageId", message),
@@ -771,6 +772,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(value) = next_update_due {
                 params.push(string_field("nextUpdateDue", value));
             }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
             Ok(request(identity, "harklight-progress", vec![], params))
         }
         Command::HarklightRevise {
@@ -783,6 +787,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             clear_choices,
             session,
             in_reply_to,
+            account,
         } => {
             let mut params = vec![
                 string_field("messageId", message),
@@ -803,6 +808,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(entry) = in_reply_to {
                 params.push(string_field("inReplyTo", entry));
             }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
             Ok(request(identity, "harklight-revise", vec![], params))
         }
         Command::HarklightRetract {
@@ -810,6 +818,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             message,
             session,
             in_reply_to,
+            account,
         } => {
             let mut params = vec![string_field("messageId", message)];
             if let Some(session) = session {
@@ -818,12 +827,16 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(entry) = in_reply_to {
                 params.push(string_field("inReplyTo", entry));
             }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
             Ok(request(identity, "harklight-retract", vec![], params))
         }
         Command::HarklightSettle {
             identity,
             message,
             op_id,
+            account,
         } => {
             let mut params = Vec::new();
             if let Some(message) = message {
@@ -831,6 +844,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(op_id) = op_id {
                 params.push(string_field("opId", op_id));
+            }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
             }
             Ok(request(identity, "harklight-settle", vec![], params))
         }
@@ -901,31 +917,35 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             identity,
             message,
             handle,
+            account,
         } => {
             let selector = match (message, handle) {
                 (Some(message), None) => string_field("messageId", message),
                 (None, Some(handle)) => string_field("handle", handle),
                 _ => unreachable!("the parser requires exactly one Harklight follow selector"),
             };
-            Ok(request(
-                identity,
-                "harklight-follow",
-                vec![],
-                vec![selector],
-            ))
+            let mut params = vec![selector];
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
+            Ok(request(identity, "harklight-follow", vec![], params))
         }
         Command::HarklightRetry {
             identity,
             all,
             message,
             handle,
+            account,
         } => {
-            let params = match (all, message, handle) {
+            let mut params = match (all, message, handle) {
                 (true, None, None) => vec!["\"all\":true".to_owned()],
                 (false, Some(message), None) => vec![string_field("messageId", message)],
                 (false, None, Some(handle)) => vec![string_field("handle", handle)],
                 _ => unreachable!("the parser requires exactly one Harklight retry selector"),
             };
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
             Ok(request(identity, "harklight-retry", vec![], params))
         }
         Command::Described {
@@ -5278,6 +5298,48 @@ mod tests {
 
     fn body(values: &[&str]) -> String {
         build_request(&parse(values)).unwrap().body_json
+    }
+
+    #[test]
+    fn harklight_item_connection_selection_preserves_empty_default_on_the_wire() {
+        for argv in [
+            vec!["harklight-show", "--message", "item"],
+            vec![
+                "harklight-progress",
+                "--message",
+                "item",
+                "--percent",
+                "40",
+                "--stage",
+                "Review",
+            ],
+            vec![
+                "harklight-revise",
+                "--message",
+                "item",
+                "--base-revision",
+                "1",
+                "--title",
+                "Title",
+            ],
+            vec!["harklight-retract", "--message", "item"],
+            vec!["harklight-settle", "--message", "item"],
+            vec!["harklight-follow", "--message", "item"],
+            vec!["harklight-retry", "--message", "item"],
+        ] {
+            for selector in ["--account=", "--account=hosted", "--account=default"] {
+                let mut selected = argv.clone();
+                selected.push(selector);
+                let command =
+                    args::parse(selected.iter().map(|arg| arg.to_string()).collect()).unwrap();
+                let request = build_request(&command).unwrap();
+                let body: Value = serde_json::from_str(&request.body_json).unwrap();
+                assert_eq!(
+                    body["params"]["account"],
+                    selector.strip_prefix("--account=").unwrap()
+                );
+            }
+        }
     }
 
     #[test]

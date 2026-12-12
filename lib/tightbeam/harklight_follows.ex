@@ -15,11 +15,15 @@ defmodule Tightbeam.HarklightFollows do
 
   defp follow_target(db, call, kind, target, opts) do
     with :ok <- origin!(db, call),
-         {:ok, resolved} <- resolve(db, kind, target),
+         {:ok, scope} <- Tightbeam.HarklightLookup.scope(db, call.params),
+         {:ok, resolved} <- resolve(db, kind, target, scope),
          :ok <- origin_handle(db, resolved),
          {:ok, resolved} <- settled(resolved, kind, target) do
       record(db, call.session_key, kind, resolved, opts)
     else
+      {:error, result} when is_map(result) ->
+        result
+
       {:error, {:unresolved, id, sender_id, handle}} ->
         result("message", "refused", "none", id, handle, sender_id, unresolved_reason(id))
 
@@ -70,7 +74,7 @@ defmodule Tightbeam.HarklightFollows do
   end
 
   defp target(params) do
-    case Map.to_list(params) do
+    case Map.to_list(Map.delete(params, :account)) do
       [{:message_id, message}] when is_binary(message) and message != "" ->
         {:ok, "message", message}
 
@@ -82,8 +86,8 @@ defmodule Tightbeam.HarklightFollows do
     end
   end
 
-  defp resolve(db, "message", message_id) do
-    case HarklightLifecycle.lookup(db, message_id) do
+  defp resolve(db, "message", message_id, scope) do
+    case HarklightLifecycle.lookup(db, message_id, scope) do
       nil ->
         {:error, {:unknown, "message", message_id}}
 
@@ -103,7 +107,7 @@ defmodule Tightbeam.HarklightFollows do
     end
   end
 
-  defp resolve(db, "conversation", handle) do
+  defp resolve(db, "conversation", handle, _scope) do
     case DB.query(
            db,
            """
@@ -160,7 +164,7 @@ defmodule Tightbeam.HarklightFollows do
                      txn,
                      """
                      SELECT 1 FROM harklight_send_operations s
-                     LEFT JOIN harklight_subscription_ends e ON e.senderId=s.senderId AND e.messageId=s.messageId
+                     LEFT JOIN harklight_subscription_ends e ON e.handle=s.handle AND e.senderId=s.senderId AND e.messageId=s.messageId
                      WHERE s.sessionKey=?1 AND s.senderId=?2 AND s.messageId=?3
                        AND s.handle=?4 AND s.state='bound' AND e.messageId IS NULL
                      LIMIT 1
@@ -241,7 +245,7 @@ defmodule Tightbeam.HarklightFollows do
         """
         SELECT s.sessionKey,s.messageId,CASE WHEN e.messageId IS NULL THEN 'open' ELSE 'ended' END
         FROM harklight_send_operations s
-        LEFT JOIN harklight_subscription_ends e ON e.senderId=s.senderId AND e.messageId=s.messageId
+        LEFT JOIN harklight_subscription_ends e ON e.handle=s.handle AND e.senderId=s.senderId AND e.messageId=s.messageId
         WHERE s.handle=?1 AND s.state='bound'
         ORDER BY s.createdAt,s.messageId
         """,

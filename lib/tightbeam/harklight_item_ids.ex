@@ -21,25 +21,28 @@ defmodule Tightbeam.HarklightItemIds do
 
   def ensure_schema(db) do
     if enabled?() or capture_enabled?() do
-      DB.execute(db, """
-      CREATE TABLE IF NOT EXISTS harklight_item_ids (
-        handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
-        senderId TEXT NOT NULL,
-        messageId TEXT NOT NULL,
-        itemId TEXT NOT NULL UNIQUE,
-        PRIMARY KEY(handle,senderId,messageId)
-      );
-      """)
+      :ok =
+        DB.execute(db, """
+        CREATE TABLE IF NOT EXISTS harklight_item_ids (
+          handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
+          senderId TEXT NOT NULL,
+          messageId TEXT NOT NULL,
+          itemId TEXT NOT NULL,
+          PRIMARY KEY(handle,senderId,messageId)
+        );
+        """)
+
+      Tightbeam.HarklightBindingSchema.ensure_item_schema(db)
     else
       :ok
     end
   end
 
-  def migrated_in_txn(txn, item_id) do
+  def migrated_in_txn(txn, item_id, handle) do
     case Txn.q(
            txn,
-           "SELECT handle,senderId,messageId FROM harklight_item_ids WHERE itemId=?1",
-           [item_id]
+           "SELECT handle,senderId,messageId FROM harklight_item_ids WHERE itemId=?1 AND handle=?2",
+           [item_id, handle]
          ) do
       [[handle, sender_id, message_id]] -> {:ok, handle, sender_id, message_id}
       [] -> :unregistered

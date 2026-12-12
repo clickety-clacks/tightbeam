@@ -155,6 +155,16 @@ app, or add `--chat` to open its chat:
 tightbeam harklight-show --message "$HARKLIGHT_ITEM" --chat
 ```
 
+An item ID can appear on different Harklight connections. Unique matches work as
+before. An ambiguous item command reports the matching connections and exact
+`--account` options; choose one for progress, show, revise, retract, settlement,
+message follows or message retries. Existing conversation handles and operation
+IDs also select their recorded routes. `--account default` chooses the implicit
+gateway connection unless a configured connection is literally named `default`;
+in that case, `--account=` chooses the implicit connection and `--account default`
+chooses the named one. Sending keeps its existing account behavior.
+
+
 The result names the device. `sent` means it went to the app's open
 connection and `held` means it is waiting for the app; neither confirms that
 the person saw it.

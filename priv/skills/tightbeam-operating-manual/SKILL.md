@@ -111,3 +111,7 @@ After relearn (or `relearn --resolve`) publishes the merged identity, run
 `tightbeam identity apply --all` at a boundary that does not interrupt running
 turns, then read `tightbeam identity status`. Do not call the relearn done while
 any session you are responsible for remains stale.
+
+For Harklight item IDs shared by connections, use the ambiguity result’s exact
+`--account` spelling or the existing operation/conversation selector. See the
+Harklight section of the operating manual for implicit and named default accounts.

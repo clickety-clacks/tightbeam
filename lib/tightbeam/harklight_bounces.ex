@@ -266,12 +266,20 @@ defmodule Tightbeam.HarklightBounces do
     item = candidate.item || %{}
 
     direct =
-      Txn.q(txn, @registration_sql <> " WHERE r.messageId=?1", [candidate.item_id])
+      Txn.q(txn, @registration_sql <> " WHERE r.messageId=?1 AND r.handle=?2", [
+        candidate.item_id,
+        candidate.handle || item["session"]
+      ])
       |> Enum.filter(fn [_, sender | _] -> is_nil(item["sender"]) or sender == item["sender"] end)
 
     rows =
       if HarklightItemIds.enabled?() do
-        case {direct, HarklightItemIds.migrated_in_txn(txn, candidate.item_id)} do
+        case {direct,
+              HarklightItemIds.migrated_in_txn(
+                txn,
+                candidate.item_id,
+                candidate.handle || item["session"]
+              )} do
           {[], {:ok, handle, sender, message_id}} ->
             Txn.q(
               txn,
