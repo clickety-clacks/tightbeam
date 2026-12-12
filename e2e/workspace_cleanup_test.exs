@@ -574,17 +574,22 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
   # A long-running process working in `dir`. The sandbox runs the gateway in
   # its own user namespace, where a process outside it cannot be inspected;
   # the service joins that namespace, as a service the gateway's host runs
-  # would be visible to it.
+  # would be visible to it. A host without user namespaces (macOS) runs the
+  # service directly.
   defp start_service!(ctx, dir) do
-    own = File.read_link!("/proc/self/ns/user")
-
     gateway =
-      ctx.sandbox.gateway.os_pid
-      |> Tightbeam.ClientE2E.LegGateway.descendant_pids()
-      |> Enum.find(fn pid ->
-        (Tightbeam.ClientE2E.LegGateway.process_command(pid) || "") =~ "beam.smp" and
-          File.read_link("/proc/#{pid}/ns/user") not in [{:ok, own}, {:error, :enoent}]
-      end)
+      case File.read_link("/proc/self/ns/user") do
+        {:ok, own} ->
+          ctx.sandbox.gateway.os_pid
+          |> Tightbeam.ClientE2E.LegGateway.descendant_pids()
+          |> Enum.find(fn pid ->
+            (Tightbeam.ClientE2E.LegGateway.process_command(pid) || "") =~ "beam.smp" and
+              File.read_link("/proc/#{pid}/ns/user") not in [{:ok, own}, {:error, :enoent}]
+          end)
+
+        {:error, _} ->
+          nil
+      end
 
     {executable, args} =
       if gateway,
@@ -604,7 +609,7 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     port = Port.open({:spawn_executable, executable}, [:binary, args: args, cd: dir])
     {:os_pid, pid} = Port.info(port, :os_pid)
     Process.sleep(500)
-    assert File.exists?("/proc/#{pid}"), "the service did not start"
+    assert {_, 0} = System.cmd("kill", ["-0", to_string(pid)]), "the service did not start"
     pid
   end
 
