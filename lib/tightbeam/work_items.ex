@@ -29,7 +29,7 @@ defmodule Tightbeam.WorkItems do
     WorkItemSummary
   }
 
-  alias Tightbeam.DB.Txn
+  alias Tightbeam.DB.{CaptureStage, Txn}
 
   require Logger
   alias Tightbeam.Firehose.Publisher
@@ -164,6 +164,8 @@ defmodule Tightbeam.WorkItems do
                 priority = call.params[:priority] || default_priority_in_txn(txn)
                 created_at = now()
 
+                position = CaptureStage.position_in_txn(txn)
+
                 Txn.q(
                   txn,
                   """
@@ -187,6 +189,7 @@ defmodule Tightbeam.WorkItems do
                   ]
                 )
 
+                mark_filing_capture_in_txn(txn, position, id)
                 publish_work_item_filed_record_event_in_txn(txn, id)
                 put_priority_in_txn(txn, id, priority)
                 stamp_version_in_txn(txn, id, created_at)
@@ -334,13 +337,14 @@ defmodule Tightbeam.WorkItems do
 
             {:ok, item, created?, routing_wake} ->
               owner = params.delivery_owner_session_key
+              event = owner_change_event("delivery_owner_handoff", call.principal)
 
               {item, {card_state, card_id}, owner_changed?} =
                 write_delivery_owner_in_txn(
                   txn,
                   item,
                   owner,
-                  owner_change_event("delivery_owner_handoff", call.principal),
+                  event,
                   fn updated ->
                     case Tightbeam.Assignments.ensure_delivery_owner_card_in_txn(
                            txn,
@@ -373,6 +377,10 @@ defmodule Tightbeam.WorkItems do
                 )
               else
                 raise "delivery-owner handoff did not schedule its wake"
+              end
+
+              if owner_changed? and not created? do
+                observe_delivery_owner_edit_in_txn(txn, item.id, event)
               end
 
               Publisher.maybe_accepted_in_txn(txn, call, %{id: item.id})
@@ -468,6 +476,8 @@ defmodule Tightbeam.WorkItems do
       is_bug = Map.get(params, :is_bug, false)
       created_at = now()
 
+      position = CaptureStage.position_in_txn(txn)
+
       Txn.q(
         txn,
         """
@@ -491,6 +501,7 @@ defmodule Tightbeam.WorkItems do
         ]
       )
 
+      mark_filing_capture_in_txn(txn, position, id)
       publish_work_item_filed_record_event_in_txn(txn, id)
       put_priority_in_txn(txn, id, priority)
       stamp_version_in_txn(txn, id, created_at)
@@ -613,6 +624,17 @@ defmodule Tightbeam.WorkItems do
   defp publish_item_result_in_txn(txn, call, _item, false),
     do: Publisher.maybe_observed_accepted_in_txn(txn, call)
 
+  defp mark_filing_capture_in_txn(txn, position, id) do
+    stage = CaptureStage.match_update_in_txn(txn, "work_item.state", position, id, nil, "open")
+
+    CaptureStage.consume_in_txn(
+      txn,
+      "work_item.state",
+      stage,
+      "work-item:#{id}:created:work_item:#{id}"
+    )
+  end
+
   defp publish_work_item_filed_record_event_in_txn(txn, work_item_id) do
     case Tightbeam.RecordEvents.work_item_filed_in_txn(txn, work_item_id) do
       nil ->
@@ -634,11 +656,37 @@ defmodule Tightbeam.WorkItems do
         unknown(params[:work_item_id])
 
       item ->
-        if Map.has_key?(params, :body) or Map.get(params, :clear_body, false) do
-          update_body_in_txn(txn, item, params)
-        else
-          update_metadata_in_txn(txn, item, params)
+        result =
+          if Map.has_key?(params, :body) or Map.get(params, :clear_body, false) do
+            update_body_in_txn(txn, item, params)
+          else
+            update_metadata_in_txn(txn, item, params)
+          end
+
+        case result do
+          {:updated, updated, true} ->
+            fields =
+              ~w(title body specRefName specRefSha256 isBug priority deliveryOwnerSessionKey)a
+
+            changed = Enum.filter(fields, &(Map.fetch!(item, &1) != Map.fetch!(updated, &1)))
+
+            Tightbeam.RowReactions.observe_work_item_edit_in_txn(
+              txn,
+              updated.id,
+              %{
+                kind: "work_item_update",
+                id: updated.rowVersion,
+                at: updated.rowVersion,
+                principal: params[:principal]
+              },
+              changed
+            )
+
+          _ ->
+            :ok
         end
+
+        result
     end
   end
 
@@ -798,12 +846,20 @@ defmodule Tightbeam.WorkItems do
   def transfer_delivery_owner_in_txn(txn, item_id, source, target, event) do
     case fetch_in_txn(txn, item_id) do
       %{state: "open", deliveryOwnerSessionKey: ^source} = item ->
-        write_delivery_owner_in_txn(txn, item, target, event)
+        {_item, _result, changed?} = write_delivery_owner_in_txn(txn, item, target, event)
+
+        if changed?, do: observe_delivery_owner_edit_in_txn(txn, item_id, event)
         :ok
 
       _ ->
         raise "selected work item changed during custody transfer"
     end
+  end
+
+  defp observe_delivery_owner_edit_in_txn(txn, item_id, event) do
+    Tightbeam.RowReactions.observe_work_item_edit_in_txn(txn, item_id, event, [
+      :deliveryOwnerSessionKey
+    ])
   end
 
   defp observe_owner_change_in_txn(txn, item, receiver, event) do
@@ -1316,25 +1372,26 @@ defmodule Tightbeam.WorkItems do
   end
 
   defp arm_routing_in_txn(txn, id, principal, at) do
-    actions =
-      observe_item(txn, id, "created", %{
-        kind: "work_item",
-        id: id,
-        principal: principal,
-        at: at,
-        before: nil,
-        after:
-          Tightbeam.RowReactions.Snapshot.current(
-            txn,
-            %{"kind" => "work_item_observation", "workItemId" => id},
-            %{}
-          )["work_item"]
-      })
+    observe_item(txn, id, "created", %{
+      kind: "work_item",
+      id: id,
+      principal: principal,
+      at: at,
+      before: nil,
+      after:
+        Tightbeam.RowReactions.Snapshot.current(
+          txn,
+          %{"kind" => "work_item_observation", "workItemId" => id},
+          %{}
+        )["work_item"]
+    })
 
-    Enum.find_value(actions, fn action ->
-      wake_id = get_in(action, ["result", "wake_id"])
-      if wake_id, do: Wakes.get_in_txn(txn, wake_id)
-    end)
+    # A matching rail may schedule other notices on the filing occurrence.
+    # Only the wake installed in the routing slot belongs to the doorbell.
+    case Txn.q(txn, "SELECT routingWakeId FROM work_items WHERE id=?1", [id]) do
+      [[wake_id]] when is_binary(wake_id) -> Wakes.get_in_txn(txn, wake_id)
+      _ -> nil
+    end
   end
 
   defp wait_result(db, call, operation) do
