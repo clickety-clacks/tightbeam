@@ -35,8 +35,9 @@ defmodule Tightbeam.E2E.FirehoseRetireTest do
 
     retire(ctx, first)
 
-    # The retired session's own feed is closed with the policy code.
-    assert {:closed, 1008} == await_close(session_feed.ws, @wait_ms),
+    # The retired session's own feed is closed with the policy code, well
+    # inside the 15 s heartbeat, so the close comes from the retirement itself.
+    assert {:closed, 1008} == await_close(session_feed.ws, 10_000),
            "the retired session's change feed was not closed with 1008"
 
     # The owner's feed is still open and sees the retirement.
