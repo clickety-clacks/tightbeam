@@ -68,8 +68,88 @@ def fixtures():
          'steps': [{'name': 'Compile', 'conclusion': 'success'},
                    {'name': recovery.GATE, 'number': 17, 'conclusion': 'failure'}]},
         {'name': 'package ${{ matrix.platform }}', 'status': 'completed', 'conclusion': 'skipped'},
+        {'name': 'package ${{ matrix.platform }}', 'status': 'completed', 'conclusion': 'skipped'},
         {'name': 'proof', 'status': 'completed', 'conclusion': 'skipped'}]
     return run, jobs, {'darwin-aarch64': LOG}, {'darwin-aarch64': [TEST]}
+
+
+class TargetedModeTest(unittest.TestCase):
+    def request(self, tests):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'targeted-tests.json'
+            args = type('Args', (), {'tests': json.dumps(tests), 'output': output})
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('GITHUB_OUTPUT', None)
+                recovery.targeted_request(args)
+            return output.read_text()
+
+    def test_linux_selectors_need_no_prior_failure_and_are_written_canonically(self):
+        written = self.request({'linux-x86_64': [CARGO_TEST, TEST]})
+        self.assertEqual(written, json.dumps({'linux-x86_64': sorted([CARGO_TEST, TEST])},
+                                             separators=(',', ':')) + '\n')
+
+    def test_darwin_empty_invalid_and_duplicate_selectors_are_refused(self):
+        for tests in ({'darwin-aarch64': [TEST]}, {'linux-x86_64': [TEST], 'darwin-aarch64': [TEST]},
+                      {'linux-x86_64': []}, {'linux-x86_64': ['--all']}, {'linux-x86_64': ['test/../x.exs:1']},
+                      {'linux-x86_64': [TEST, TEST]}, [TEST]):
+            with self.assertRaises(ValueError, msg=tests):
+                self.request(tests)
+
+
+class TargetedExecuteTest(unittest.TestCase):
+    def execute(self, tests, outputs):
+        """Run targeted_execute with each call printing its canned output and status."""
+        with tempfile.TemporaryDirectory() as directory:
+            request = Path(directory) / 'targeted-tests.json'
+            request.write_text(recovery.canonical({'linux-x86_64': sorted(tests)}))
+            args = type('Args', (), {'request': str(request), 'platform': 'linux-x86_64',
+                                     'output': str(Path(directory) / 'result')})()
+            calls = iter(outputs)
+
+            def call(argv, stdout=None, **kwargs):
+                text, status = next(calls)
+                stdout.write(text)
+                return status
+
+            with patch.object(recovery.subprocess, 'check_output', return_value=SHA + '\n'), \
+                 patch.object(recovery.subprocess, 'call', side_effect=call) as mocked, \
+                 patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('GITHUB_STEP_SUMMARY', None)
+                status = recovery.targeted_execute(args)
+            result = json.loads((Path(args.output) / 'result.json').read_text())
+            return status, result, [c.args[0] for c in mocked.call_args_list]
+
+    def test_each_exunit_selector_runs_alone_and_must_run_a_test(self):
+        other = 'test/db_observation_test.exs:45'
+        status, result, argv = self.execute(
+            [TEST, other],
+            [('Finished in 0.1 seconds\n1 test, 0 failures\n', 0),
+             ('Finished in 0.1 seconds\n1 test, 0 failures (3 excluded)\n', 0)])
+        self.assertEqual(status, 0)
+        self.assertEqual(result['result'], 'passed')
+        self.assertEqual(argv, [['scripts/verify_mix.sh', TEST], ['scripts/verify_mix.sh', other]])
+
+    def test_an_exunit_selector_that_matches_no_test_fails(self):
+        status, result, _ = self.execute(
+            [TEST], [('Finished in 0.1 seconds\n0 tests, 0 failures (12 excluded)\n', 0)])
+        self.assertEqual(status, 1)
+        self.assertEqual(result['result'], 'failed')
+        self.assertEqual(result['mix_test_evidence'], {TEST: False})
+
+    def test_a_cargo_name_that_matches_no_test_fails(self):
+        status, result, argv = self.execute(
+            [CARGO_TEST], [('test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; '
+                            '673 filtered out; finished in 0.00s\n', 0)])
+        self.assertEqual(argv, [['cargo', 'test', CARGO_TEST, '--', '--exact']])
+        self.assertEqual(status, 1)
+        self.assertEqual(result['cargo_test_evidence'], {CARGO_TEST: False})
+
+    def test_a_cargo_name_observed_to_run_and_pass_passes(self):
+        status, result, _ = self.execute(
+            [CARGO_TEST], [(f'test {CARGO_TEST} ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; '
+                            '0 measured; 672 filtered out; finished in 0.01s\n', 0)])
+        self.assertEqual(status, 0)
+        self.assertEqual(result['result'], 'passed')
 
 
 class RecoveryTest(unittest.TestCase):

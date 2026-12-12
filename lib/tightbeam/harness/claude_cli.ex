@@ -3,10 +3,18 @@ defmodule Tightbeam.Harness.ClaudeCli do
 
   alias Tightbeam.Harness.{Claude, Support}
 
-  # Existing standalone CLIs must meet Anthropic's minimum for Opus 5.5.
+  # Existing standalone CLIs must meet Anthropic's minimum for Opus 5.5. This
+  # floor admits the CLI an earlier managed pin boots with to reach reconciliation.
   @floor "2.1.280"
+  # The pinned adapter passes a session's MCP servers and settings to Claude Code
+  # over stdin, which Claude Code accepts from 2.1.328; an older executable exits
+  # at session/new ("unknown option '--initialize-fields=settings'"). Launches of
+  # the pin need at least this, so an older CLI on PATH falls back to the bundle.
+  @pin_floor "2.1.328"
   @managed_upgrade_versions ~w(0.59.0 0.66.0 0.73.0 0.79.0)
-  @previous_bundle_version "0.81.0"
+  # Earlier managed pins whose bundled CLI meets the floor, mapped to the module
+  # that exports their CLI resolver.
+  @previous_bundles %{"0.81.0" => "dist/acp-agent.js", "0.102.0" => "dist/claude-cli.js"}
   @timeout_ms 10_000
   @selection_env_names ["PATH", "CLAUDE_CODE_EXECUTABLE"]
 
@@ -27,7 +35,7 @@ defmodule Tightbeam.Harness.ClaudeCli do
     }
   }
 
-  function checkCli(file, source) {
+  function checkCli(file, source, minimum) {
     if (!file) return { problem: source };
     // The SDK invokes script overrides through Node and native CLIs directly.
     const script = /\.(?:js|mjs|tsx|ts|jsx)$/.test(file);
@@ -41,18 +49,17 @@ defmodule Tightbeam.Harness.ClaudeCli do
       .exec((result.stdout || '').trim());
     if (result.status !== 0 || !version) return { problem: source };
 
-    const [major, minor, patch] = floor.split('.').map(Number);
+    const [major, minor, patch] = minimum.split('.').map(Number);
     const order = Number(version[2]) - major || Number(version[3]) - minor || Number(version[4]) - patch;
-    return { source, version: version[1], executable, command,
+    return { source, version: version[1], executable, command, floor: minimum,
       supported: order > 0 || (order === 0 && !version[5]) };
   }
 
-  async function checkBundle(dir, pinned) {
+  async function checkBundle(dir, module, minimum) {
     // Import the same resolver used by the adapter, without starting ACP.
-    const module = pinned ? 'dist/claude-cli.js' : 'dist/acp-agent.js';
     try {
       const { claudeCliPath } = await import(pathToFileURL(path.join(dir, module)).href);
-      return checkCli(await claudeCliPath(), 'bundle');
+      return checkCli(await claudeCliPath(), 'bundle', minimum);
     } catch {
       return { problem: 'bundle' };
     }
@@ -60,8 +67,13 @@ defmodule Tightbeam.Harness.ClaudeCli do
 
   async function inspectLaunch() {
     if (cwd) process.chdir(cwd);
-    const entry = fs.realpathSync(adapter);
-    fs.accessSync(entry, fs.constants.X_OK);
+    let entry;
+    try {
+      entry = fs.realpathSync(adapter);
+      fs.accessSync(entry, fs.constants.X_OK);
+    } catch {
+      return { problem: 'adapter', adapter };
+    }
     let dir = path.dirname(entry);
     while (!fs.existsSync(path.join(dir, 'package.json'))) {
       const parent = path.dirname(dir);
@@ -69,37 +81,43 @@ defmodule Tightbeam.Harness.ClaudeCli do
       dir = parent;
     }
     const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-    if (pkg.name !== packageName) return { problem: 'package' };
+    if (pkg.name !== packageName) return { problem: 'package', packageName: pkg.name };
+    packageVersion = pkg.version;
 
     const override = process.env.CLAUDE_CODE_EXECUTABLE;
     const pinned = pkg.version === expected;
 
     // Let managed predecessors reach the existing installer at boot. Older
-    // pins need a standalone CLI; the outgoing pin has a supported bundle.
-    const previousBundle = pkg.version === previousBundleVersion;
+    // pins need a standalone CLI; earlier bundled pins have a supported bundle.
+    const previousBundle = Object.hasOwn(previousBundles, pkg.version);
     if (managedUpgrade && (previousBundle || managedUpgradeVersions.includes(pkg.version)) &&
         dir === fs.realpathSync(path.join(path.dirname(adapter), '..', packageName))) {
       let cli = override !== undefined
-        ? checkCli(override, 'override')
-        : checkCli(lookup('claude'), 'path');
+        ? checkCli(override, 'override', floor)
+        : checkCli(lookup('claude'), 'path', floor);
       if (previousBundle && override === undefined && !cli.supported) {
-        cli = await checkBundle(dir, false);
+        cli = await checkBundle(dir, previousBundles[pkg.version], floor);
       }
       return { ...cli, pinned, managedUpgrade: true };
     }
 
     if (!pinned && pkg.version !== '0.59.0') return { problem: 'package' };
-    if (override !== undefined) return { ...checkCli(override, 'override'), pinned };
+    const minimum = pinned ? pinFloor : floor;
+    if (override !== undefined) return { ...checkCli(override, 'override', minimum), pinned };
 
-    const cliOnPath = checkCli(lookup('claude'), 'path');
+    const cliOnPath = checkCli(lookup('claude'), 'path', minimum);
     if (cliOnPath.supported) return { ...cliOnPath, pinned };
 
-    return { ...await checkBundle(dir, pinned), pinned };
+    // The pin exports its resolver from claude-cli.js; 0.59.0 from acp-agent.js.
+    return { ...await checkBundle(dir, pinned ? 'dist/claude-cli.js' : 'dist/acp-agent.js', minimum), pinned };
   }
 
+  // The installed adapter version rides every answer so a refusal can name it.
+  let packageVersion;
   inspectLaunch()
-    .catch(() => ({ problem: 'probe' }))
-    .then(result => process.stdout.write(JSON.stringify(result)));
+    .catch(error => ({ problem: 'probe', detail: String((error && error.message) || error) }))
+    .then(result => process.stdout.write(JSON.stringify(
+      packageVersion === undefined ? result : { ...result, packageVersion })));
   """
 
   @doc "Check and pin the executable on the launch host before the adapter is started."
@@ -138,8 +156,9 @@ defmodule Tightbeam.Harness.ClaudeCli do
     "const packageName = #{JSON.encode!(Claude.install_package())};\n" <>
       "const expected = #{JSON.encode!(Claude.adapter_version())};\n" <>
       "const managedUpgradeVersions = #{JSON.encode!(@managed_upgrade_versions)};\n" <>
-      "const previousBundleVersion = #{JSON.encode!(@previous_bundle_version)};\n" <>
-      "const floor = #{JSON.encode!(@floor)};\n" <> @probe
+      "const previousBundles = #{JSON.encode!(@previous_bundles)};\n" <>
+      "const floor = #{JSON.encode!(@floor)};\n" <>
+      "const pinFloor = #{JSON.encode!(@pin_floor)};\n" <> @probe
   end
 
   @doc false
@@ -203,18 +222,54 @@ defmodule Tightbeam.Harness.ClaudeCli do
          host
        )
        when source in ["override", "bundle"] do
-    reason = "#{label(source)} reports #{version}. Claude Code #{@floor} or newer is required"
-    refusal(host, if(result["pinned"], do: reason, else: reason <> ". " <> package_remedy()))
+    reason =
+      "#{label(source)} reports #{version}. Claude Code #{result["floor"] || @floor} or newer is required"
+
+    refusal(
+      host,
+      if(result["pinned"], do: reason, else: reason <> ". " <> package_remedy(result, host))
+    )
   end
 
   defp check_result({:ok, %{"supported" => true, "pinned" => true} = selection}, _host),
     do: {:ok, selection}
 
-  defp check_result({:ok, %{"pinned" => false}}, host), do: refusal(host, package_remedy())
-  defp check_result({:ok, %{"problem" => "package"}}, host), do: refusal(host, package_remedy())
+  defp check_result({:ok, %{"pinned" => false} = result}, host),
+    do: refusal(host, package_remedy(result, host))
+
+  defp check_result({:ok, %{"problem" => "package"} = result}, host),
+    do: refusal(host, package_remedy(result, host))
+
+  defp check_result({:ok, %{"problem" => "adapter"} = result}, host) do
+    refusal(
+      host,
+      "the Claude adapter is not installed on #{host}" <>
+        if(is_binary(result["adapter"]),
+          do: " (nothing runnable at #{result["adapter"]})",
+          else: ""
+        ) <>
+        "; this gateway needs #{Claude.install_package()} #{Claude.adapter_version()}"
+    )
+  end
+
+  defp check_result({:ok, %{"problem" => "bundle", "pinned" => true}}, host) do
+    refusal(
+      host,
+      "no supported Claude Code CLI was found on #{host}: `claude` on PATH is missing or " <>
+        "older than #{@pin_floor}, and the adapter's bundled Claude Code could not be run"
+    )
+  end
 
   defp check_result({:ok, %{"problem" => source}}, host) when source in ["override", "bundle"],
     do: refusal(host, "could not run #{label(source)} with --version")
+
+  defp check_result({:ok, %{"problem" => "probe", "detail" => detail}}, host)
+       when is_binary(detail),
+       do:
+         refusal(
+           host,
+           "could not resolve the Claude ACP executable or its SDK on the launch host: #{detail}"
+         )
 
   defp check_result(_, host),
     do: refusal(host, "could not resolve the Claude ACP executable or its SDK on the launch host")
@@ -222,8 +277,23 @@ defmodule Tightbeam.Harness.ClaudeCli do
   defp label("override"), do: "the CLAUDE_CODE_EXECUTABLE override"
   defp label("bundle"), do: "the bundled Claude Code executable"
 
-  defp package_remedy,
-    do: "the Claude ACP package must be reconciled to #{Claude.adapter_version()}"
+  defp package_remedy(result, host) do
+    expected = Claude.adapter_version()
+
+    found =
+      case result do
+        %{"packageName" => name} when is_binary(name) ->
+          "the Claude adapter on #{host} is the package #{name}, not #{Claude.install_package()}; "
+
+        %{"packageVersion" => version} when is_binary(version) ->
+          "the Claude adapter on #{host} is #{version}; this gateway needs #{expected}, so "
+
+        _ ->
+          ""
+      end
+
+    found <> "the Claude ACP package must be reconciled to #{expected}"
+  end
 
   defp refusal(host, reason),
     do:

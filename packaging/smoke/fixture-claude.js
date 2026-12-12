@@ -9,7 +9,7 @@ if (!root || __filename !== path.join(root, "tools", "claude")) process.exit(64)
 
 const args = process.argv.slice(2).join(" ");
 if (args === "--version") {
-  console.log("2.1.321 (synthetic smoke CLI)");
+  console.log("2.1.328 (synthetic smoke CLI)");
   process.exit(0);
 }
 

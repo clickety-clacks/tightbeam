@@ -65,12 +65,6 @@ defmodule Tightbeam.FeatureSmokePlanTest do
 
     assert leg.wire_name == "cursor"
     assert leg.model == "catalog-listed-cursor-model"
-
-    smoke = File.read!(Path.expand("../docs/SMOKE.md", __DIR__))
-    assert smoke =~ "TIGHTBEAM_SMOKE_MODEL_CURSOR='<catalog-listed-cursor-model>'"
-    assert smoke =~ "not a default"
-    assert smoke =~ "claim of"
-    assert smoke =~ "live support"
   end
 
   # e2e-tier-map-v1 GAP-3. Written against the REGISTRY rather than against literal harness

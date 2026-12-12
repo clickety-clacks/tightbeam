@@ -6,7 +6,7 @@ defmodule Tightbeam.WakeStore do
 
   @columns ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt
     reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy
-    creatorSessionKey rumination work_item_id assignmentId canceledAt targetGate class
+    creatorSessionKey work_item_id assignmentId canceledAt targetGate class
     classElection deliveryRule digest summon ownerUserId obligationRef waitMode predicate
     resolverKind resolverId resolverHolder resolverAddressee necessity verificationAssignmentId
     verificationHolderKey selectedPolicyName verificationState verificationAttestId
@@ -107,15 +107,25 @@ defmodule Tightbeam.WakeStore do
       AND f.id>w.conditionAfterId
     """
 
+    # Companion rows outlive their wake, so seeking them by kind would walk
+    # every same-kind wait ever filed. Collect the pending companions once
+    # (LIMIT -1 keeps the subquery from being flattened back into that seek)
+    # and join the fact window to them: cost follows the pending count, not
+    # trigger history.
     mixed = """
     AND NOT EXISTS (SELECT 1 FROM wake_triggers t WHERE t.wakeId=w.wakeId)
     UNION ALL
       SELECT #{columns}
     FROM condition_facts f
-    CROSS JOIN wake_triggers t INDEXED BY wake_triggers_condition ON t.conditionKind=f.kind
-    CROSS JOIN wakes w ON w.wakeId=t.wakeId
-    WHERE #{fact_filter} AND w.state='pending' AND w.firedAt IS NULL
-      AND f.id>t.conditionAfterId
+    CROSS JOIN (
+      SELECT w.rowid AS rid, t.conditionKind AS kind, t.conditionAfterId AS afterId
+      FROM wakes w INDEXED BY wakes_due
+      CROSS JOIN wake_triggers t ON t.wakeId=w.wakeId
+      WHERE w.state='pending' AND w.firedAt IS NULL AND t.conditionKind IS NOT NULL
+      LIMIT -1
+    ) pending ON pending.kind=f.kind
+    CROSS JOIN wakes w ON w.rowid=pending.rid
+    WHERE #{fact_filter} AND f.id>pending.afterId
     """
 
     case {layout, result} do
@@ -188,7 +198,6 @@ defmodule Tightbeam.WakeStore do
         condition_after_id,
         fired_by,
         creator_session_key,
-        rumination,
         work_item_id,
         assignment_id,
         canceled_at,
@@ -242,7 +251,6 @@ defmodule Tightbeam.WakeStore do
       condition_after_id: condition_after_id,
       fired_by: fired_by,
       creator_session_key: creator_session_key,
-      rumination: rumination == 1,
       work_item_id: work_item_id,
       assignment_id: assignment_id,
       canceled_at: canceled_at,

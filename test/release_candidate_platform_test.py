@@ -79,11 +79,46 @@ class PlatformProofTest(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(['git', *args], cwd=self.repo, text=True).strip()
 
-    def package(self, platform):
+    def test_fixture_proposal_retains_pinned_upgrades_and_prunes_unreferenced_history(self):
+        workflow = (ROOT / '.github/workflows/publish-release.yml').read_text()
+        job = workflow.split('  propose-fixture:\n', 1)[1].split('  installer-smoke:\n', 1)[0]
+        self.assertIn('    needs: generate-fixture\n', job)
+        self.assertIn("if: ${{ !cancelled() && needs.generate-fixture.result == 'success' }}", job)
+
+        folder = self.repo / 'test/fixtures/releases'
+        folder.mkdir(parents=True)
+        for version in range(1, 7):
+            (folder / f'1.0.0+{version}.sql').write_text(f'SELECT {version};\n')
+        (self.repo / 'test/upgrade_test.exs').write_text('restore("1.0.0+1.sql")\n')
+        self.git('add', 'test')
+        self.git('commit', '-qm', 'Existing upgrade fixtures')
+        origin = self.root / 'origin.git'
+        self.git('init', '--bare', '-q', str(origin))
+        self.git('remote', 'add', 'origin', str(origin))
+
+        download = self.repo / 'fixture'
+        download.mkdir()
+        (download / '1.0.0+7.sql').write_text('SELECT 7;\n')
+        env = dict(os.environ, RELEASE_TAG='v1.0.0+7', GITHUB_STEP_SUMMARY=str(self.root / 'summary'))
+        env.pop('GH_TOKEN', None)
+        # Git operates against the local bare remote. The GitHub PR call is synthetic.
+        gh = 'gh() { case "$*" in "pr list "*) ;; "pr create "*) echo https://example.invalid/pull/1 ;; *) return 1 ;; esac; }\n'
+        script = workflow_script('publish-release.yml', 'Open a fixture pull request')
+        result = subprocess.run(['bash', '-euo', 'pipefail', '-c', gh + script], cwd=self.repo,
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(path.name for path in folder.glob('*.sql')),
+                         [f'1.0.0+{version}.sql' for version in (1, 4, 5, 6, 7)])
+        self.assertEqual(self.git('show', 'HEAD:test/fixtures/releases/1.0.0+1.sql'), 'SELECT 1;')
+        self.assertEqual(self.git('show', 'HEAD:test/fixtures/releases/1.0.0+7.sql'), 'SELECT 7;')
+        self.assertEqual(self.git('ls-remote', 'origin', 'refs/heads/release-fixture/1.0.0+7'),
+                         f"{self.git('rev-parse', 'HEAD')}\trefs/heads/release-fixture/1.0.0+7")
+
+    def package(self, platform, agent=None):
         package = self.evidence / f'packages/{platform}/tightbeam-1.0.0-{platform}.tgz'
         package.parent.mkdir(parents=True, exist_ok=True)
         record = {'format': 'tightbeam-release-provenance/v1', 'repository': 'clickety-clacks/tightbeam',
-                  'tag': 'v1.0.0+2', 'commit': self.sha}
+                  'tag': 'v1.0.0+2', 'commit': self.sha, **getattr(self, 'embedded_branch', {})}
         with tarfile.open(package, 'w:gz') as archive:
             value = canonical(record)
             member = tarfile.TarInfo('tightbeam/release-provenance.json')
@@ -94,6 +129,11 @@ class PlatformProofTest(unittest.TestCase):
             member.size = len(binary)
             member.mode = 0o755
             archive.addfile(member, io.BytesIO(binary))
+            if agent:
+                value = canonical({'version': agent})
+                member = tarfile.TarInfo('tightbeam/libexec/harklight-agent.json')
+                member.size = len(value)
+                archive.addfile(member, io.BytesIO(value))
         toolchain = self.evidence / f'toolchains/{platform}.txt'
         toolchain.parent.mkdir(exist_ok=True)
         toolchain.write_text('Erlang/OTP 28\nElixir 1.19.5\nrustc 1.90\npackage smoke: OK\n')
@@ -205,6 +245,141 @@ class PlatformProofTest(unittest.TestCase):
         self.staging(platform='all')
         self.staging('verify', platform='all')
         self.assertEqual(len(list(self.stage.glob('*.tgz'))), 2)
+
+    def test_stage_provenance_names_each_platforms_bundled_harklight_agent(self):
+        self.package(LINUX, agent='0.2.17')
+        self.package(DARWIN, agent='0.2.18')
+        self.create('all')
+        self.staging(platform='all')
+        self.staging('verify', platform='all')
+        provenance = json.loads((self.stage / 'release-provenance.json').read_bytes())
+        self.assertEqual(provenance['harklight_agent'], {DARWIN: '0.2.18', LINUX: '0.2.17'})
+        output, _ = self.render_install('release-install')
+        self.launcher_proof_check(output, verify_hash=True)
+
+    def test_release_branch_candidate_is_verified_staged_and_published_like_main(self):
+        # A release-candidate/* branch candidate goes through the real candidate
+        # staging steps, then the publish workflow's real verification and
+        # release-provenance steps, then the installer renderer and launcher.
+        branch = 'release-candidate/1.0.0-example'
+        ref = 'refs/heads/' + branch
+        origin = self.root / 'origin.git'
+        self.command('git', 'init', '-q', '--bare', origin)
+        self.git('remote', 'add', 'origin', str(origin))
+        self.git('push', '-q', 'origin', 'main', f'{self.sha}:{ref}')
+        shutil.rmtree(self.evidence)
+        self.evidence = self.repo / 'evidence'
+        self.evidence.mkdir()
+        self.input = self.evidence / 'candidate-input.json'
+        self.input.write_bytes(canonical({'schema': 'tightbeam-release-candidate-input/v1',
+                                          'repository': 'clickety-clacks/tightbeam',
+                                          'candidate_ref': ref, 'source_sha': self.sha,
+                                          'protected_base_sha': self.base, 'reviewed_feature_shas': [self.sha]}))
+        self.embedded_branch = {'candidate_ref': ref, 'protected_base_sha': self.base}
+        self.package(LINUX)
+        self.package(DARWIN)
+        tooling = self.root / 'release-tooling'
+        for directory in ('scripts', 'packaging/release-install'):
+            shutil.copytree(ROOT / directory, tooling / directory, ignore=shutil.ignore_patterns('__pycache__'))
+        api_path = self.root / 'api.json'
+        run = {'id': 12345, 'event': 'workflow_dispatch', 'head_branch': branch, 'head_sha': self.sha,
+               'status': 'completed', 'conclusion': 'success', 'workflow_id': 77}
+        api_path.write_text(json.dumps(run))
+        tools = self.root / 'bin'
+        tools.mkdir()
+        gh = tools / 'gh'
+        gh.write_text(f'#!{sys.executable}\n' + '''import os,sys
+from pathlib import Path
+path=sys.argv[2]
+if path.endswith('/actions/workflows/77'): print('.github/workflows/release-candidate.yml')
+elif path.endswith('/actions/runs/12345'): print(Path(os.environ['CI_TEST_API']).read_text())
+else: raise SystemExit('unexpected API request: '+path)
+''')
+        gh.chmod(0o755)
+        env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'], CI_TEST_API=str(api_path),
+                   RUNNER_TEMP=str(self.root), GITHUB_REPOSITORY='clickety-clacks/tightbeam',
+                   GITHUB_RUN_ID='12345', GITHUB_SERVER_URL='https://github.com', GITHUB_WORKSPACE=str(self.repo),
+                   GITHUB_ENV=str(self.root / 'env'), GITHUB_OUTPUT=str(self.root / 'outputs'),
+                   GITHUB_STEP_SUMMARY=str(self.root / 'summary'), PROOF_PLATFORM='all',
+                   CANDIDATE_REF=ref, CANDIDATE_SHA=self.sha, WORKFLOW_SHA=self.sha, CI_RUN_ID='',
+                   MANUAL_BRANCH='true')
+        def shell(filename, step, success=True):
+            Path(env['GITHUB_ENV']).write_text('')
+            result = subprocess.run(['bash', '-eo', 'pipefail', '-c', workflow_script(filename, step)],
+                                    cwd=self.repo, env=env, capture_output=True, text=True)
+            if success:
+                self.assertEqual(result.returncode, 0, step + '\n' + result.stdout + result.stderr)
+            else:
+                self.assertNotEqual(result.returncode, 0, step)
+            env.update(line.split('=', 1) for line in Path(env['GITHUB_ENV']).read_text().splitlines())
+            return result
+
+        shell('release-candidate.yml', 'Create and verify the complete proof manifest')
+        shell('release-candidate.yml', 'Create the selector-ready staging payload')
+        self.evidence.rename(self.repo / 'candidate-evidence')
+        self.evidence = self.repo / 'candidate-evidence'
+        self.proof = self.evidence / 'release-candidate-manifest.json'
+        self.stage = self.repo / 'candidate-stage'
+        self.assertEqual(json.loads(self.proof.read_bytes())['candidate_ref'], ref)
+
+        # The soak install of the unpublished branch candidate.
+        output, _ = self.render_install('candidate-soak')
+        self.launcher_proof_check(output, verify_hash=True)
+
+        # Publication derives the ref from the candidate run; nothing supplies it.
+        del env['CANDIDATE_REF']
+        env.update(CANDIDATE_RUN_ID='12345', RELEASE_TAG='v1.0.0+2')
+        shell('publish-release.yml', 'Verify successful candidate workflow run')
+        self.assertEqual(env['CANDIDATE_REF'], ref)
+        shell('publish-release.yml', 'Verify candidate commit and unused release tag')
+        shell('publish-release.yml', 'Verify candidate proof and package checksums')
+        shell('publish-release.yml', 'Verify selector-ready candidate staging artifact')
+
+        release_dir = self.root / 'release'
+        release_dir.mkdir()
+        for path in self.stage.glob('*.tgz'):
+            shutil.copyfile(path, release_dir / path.name)
+        shutil.copyfile(self.proof, release_dir / self.proof.name)
+        env.update(release_dir=str(release_dir), INSTALL_APPROVED_SHA=self.sha, SOAK_OUTCOME='healthy',
+                   SOAKED_SHA=self.sha, darwin=next(release_dir.glob('*darwin*')).name,
+                   linux=next(release_dir.glob('*linux*')).name)
+        script = workflow_script('publish-release.yml', 'Prepare release from the verified candidate bytes')
+        script = script[script.index('(\n  cd "$release_dir"'):]
+        result = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], cwd=self.repo,
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in (env['darwin'], env['linux']):
+            self.assertEqual((release_dir / name).read_bytes(), (self.stage / name).read_bytes())
+        stage = self.stage
+        self.stage = release_dir
+        output, _ = self.render_install('release-install')
+        self.launcher_proof_check(output)
+        self.stage = stage
+
+        # The launcher admits only main or a release-candidate/* branch.
+        path = output / 'release-candidate-manifest.json'
+        saved = path.read_bytes()
+        for wrong in ('refs/heads/feature/example', 'refs/heads/release-candidates/x'):
+            path.write_bytes(canonical(dict(json.loads(saved), candidate_ref=wrong)))
+            self.launcher_proof_check(output, success=False)
+        path.write_bytes(saved)
+
+        # A run from another branch, a proof from a different ref and a moved
+        # branch head each refuse publication.
+        run['head_branch'] = 'feature/example'
+        api_path.write_text(json.dumps(run))
+        shell('publish-release.yml', 'Verify successful candidate workflow run', success=False)
+        run['head_branch'] = 'release-candidate/1.0.0-other'
+        api_path.write_text(json.dumps(run))
+        shell('publish-release.yml', 'Verify successful candidate workflow run')
+        shell('publish-release.yml', 'Verify candidate proof and package checksums', success=False)
+        run['head_branch'] = branch
+        api_path.write_text(json.dumps(run))
+        shell('publish-release.yml', 'Verify successful candidate workflow run')
+        self.git('push', '-q', '--force', 'origin', f'{self.base}:{ref}')
+        shell('publish-release.yml', 'Verify candidate commit and unused release tag', success=False)
+        self.git('push', '-q', '--force', 'origin', f'{self.sha}:{ref}')
+        shell('publish-release.yml', 'Verify candidate commit and unused release tag')
 
     def render_install(self, purpose='candidate-soak', success=True):
         package = next(self.stage.glob('*linux-x86_64*.tgz'))

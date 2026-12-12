@@ -4,6 +4,7 @@ kernel Tightbeam.DB
 kernel Tightbeam.DB.CaptureStage
 kernel Tightbeam.DB.Reader
 kernel Tightbeam.DBObservation
+kernel Tightbeam.DBOwnerWatchdog
 kernel Tightbeam.ErrorDiagnostic
 kernel Tightbeam.EventLog
 kernel Tightbeam.Id
@@ -26,6 +27,7 @@ core Tightbeam.CommandExecutions
 core Tightbeam.ConditionFacts
 core Tightbeam.Ephemeral
 core Tightbeam.ExecutionMap
+core Tightbeam.FileHandleWatch
 core Tightbeam.FirstRunTour
 core Tightbeam.Gateway
 core Tightbeam.HarnessSwitchContext
@@ -117,6 +119,7 @@ policy Tightbeam.Capacity.ReadPolicy
 policy Tightbeam.Capacity.Summary
 policy Tightbeam.Containment
 policy Tightbeam.CriticalLeases
+policy Tightbeam.DecisionRelayAllowlist
 policy Tightbeam.DeployReadiness
 policy Tightbeam.DiagnosticExpiry
 policy Tightbeam.Diagnostics
@@ -206,6 +209,7 @@ edges Tightbeam.Assets
 edges Tightbeam.Capacity.Collector
 edges Tightbeam.Capacity.Service
 edges Tightbeam.Credentials
+edges Tightbeam.DecisionRelay
 edges Tightbeam.Devices
 edges Tightbeam.Firehose
 edges Tightbeam.Firehose.Hub
@@ -213,15 +217,19 @@ edges Tightbeam.Firehose.Publisher
 edges Tightbeam.Firehose.Rebuild
 edges Tightbeam.Firehose.Registry
 edges Tightbeam.GithubAuth
+edges Tightbeam.HarklightAccounts
 edges Tightbeam.HarklightAgent
 edges Tightbeam.HarklightAgentActions
 edges Tightbeam.HarklightBounces
 edges Tightbeam.HarklightBriefings
 edges Tightbeam.HarklightChild
+edges Tightbeam.HarklightCompatibility
 edges Tightbeam.HarklightFailures
 edges Tightbeam.HarklightFeedCustody
+edges Tightbeam.HarklightFocus
 edges Tightbeam.HarklightFollows
 edges Tightbeam.HarklightHoldReason
+edges Tightbeam.HarklightHub
 edges Tightbeam.HarklightItemIds
 edges Tightbeam.HarklightLifecycle
 edges Tightbeam.HarklightListenerOutage

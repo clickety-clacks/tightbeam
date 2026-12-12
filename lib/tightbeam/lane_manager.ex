@@ -2,6 +2,13 @@ defmodule Tightbeam.LaneManager do
   @moduledoc """
   Maintains lanes from admission, lane state reports and process monitors.
   A slow consistency check repairs work whose signal was lost.
+
+  Sessions released together from a harness park (a quota or outage on their
+  model account ending) are resumed gradually rather than all at once: each
+  `{:resume_lane, session}` joins one FIFO, and every `resume_step_ms` the
+  manager starts the next `adapter_load_soft_cap` of them, the same per-step
+  bound the adapter coordinator already applies to session starts. Every queued
+  session is started in order; none is dropped.
   """
 
   use GenServer
@@ -20,8 +27,13 @@ defmodule Tightbeam.LaneManager do
     :before_turn,
     wake_scheduler: Tightbeam.WakeScheduler,
     park_recovery: nil,
+    resume_step_ms: 1_000,
+    resume_batch: 3,
+    resume_queue: :queue.new(),
+    resume_timer: nil,
     lanes: %{},
     reaping: %{},
+    repair_retries: %{},
     provider_accounts_enabled: false
   ]
 
@@ -53,6 +65,22 @@ defmodule Tightbeam.LaneManager do
   # Migration and other ownerless transactions have no post-commit outbox; the
   # startup pass publishes what they leave.
   def publish_terminals_in_txn(%DB.Txn{}, _seqs, _server), do: :ok
+
+  @doc """
+  Message for `DB.Txn.handoff/3` (or a cast) that resumes a session released
+  from a park. The lane starts at the paced resume rate, never in a burst.
+  """
+  @spec resume_message(String.t()) :: {:resume_lane, String.t()}
+  def resume_message(session_key) when is_binary(session_key), do: {:resume_lane, session_key}
+
+  @doc """
+  Message for `DB.Txn.handoff/3` that resumes, at the paced rate, every session
+  with queued work on a shared route whose park was lifted (`adapterKey`
+  `<harness>:shared@<host>`). The manager reads those sessions after commit.
+  """
+  @spec resume_route_message(String.t()) :: {:resume_route, String.t()}
+  def resume_route_message(adapter_key) when is_binary(adapter_key),
+    do: {:resume_route, adapter_key}
 
   @doc "Force a reconcile pass now (also used by tests)."
   @spec reconcile(GenServer.server()) :: :ok
@@ -120,7 +148,9 @@ defmodule Tightbeam.LaneManager do
       before_turn: Keyword.get(opts, :before_turn, fn _ -> :ok end),
       wake_scheduler: Keyword.get(opts, :wake_scheduler, Tightbeam.WakeScheduler),
       provider_accounts_enabled: Keyword.get(opts, :provider_accounts_enabled, false),
-      interval: Keyword.get(opts, :interval, 180_000)
+      interval: Keyword.get(opts, :interval, 180_000),
+      resume_step_ms: Keyword.get(opts, :resume_step_ms, 1_000),
+      resume_batch: Application.get_env(:tightbeam, :adapter_load_soft_cap, 3)
     }
 
     # Boot owns whole-gateway recovery. The runtime supervisor can replace
@@ -214,7 +244,39 @@ defmodule Tightbeam.LaneManager do
     {:noreply, state}
   end
 
+  def handle_cast({:resume_lane, session_key}, state) do
+    {:noreply, enqueue_resumes(state, [session_key])}
+  end
+
+  def handle_cast({:resume_route, adapter_key}, state) do
+    case HarnessProcess.queued_route_sessions(state.db, adapter_key) do
+      {:ok, sessions} ->
+        {:noreply, enqueue_resumes(state, sessions)}
+
+      {:error, reason} ->
+        # The next consistency pass resumes the route's sessions instead.
+        log_failure("could not read a lifted park's queued sessions", "error", reason)
+        {:noreply, state}
+    end
+  end
+
   @impl true
+  def handle_info(:resume_step, state) do
+    {batch, rest} = take_resumes(state.resume_queue, state.resume_batch, [])
+
+    for session_key <- batch do
+      ensure(state, session_key)
+      SessionLane.nudge(session_key)
+    end
+
+    timer =
+      if :queue.is_empty(rest),
+        do: nil,
+        else: Process.send_after(self(), :resume_step, state.resume_step_ms)
+
+    {:noreply, %{state | resume_queue: rest, resume_timer: timer}}
+  end
+
   def handle_info(:tick, state) do
     schedule(state.interval)
     {:noreply, do_reconcile(state, :scheduled)}
@@ -236,11 +298,7 @@ defmodule Tightbeam.LaneManager do
     ordinary =
       if Enum.any?(released, &is_binary/1), do: Ledger.pending_sessions(state.db), else: []
 
-    for session_key <- Enum.uniq(timed ++ ordinary) do
-      ensure(state, session_key)
-      SessionLane.nudge(session_key)
-    end
-
+    state = enqueue_resumes(state, timed ++ ordinary)
     {:noreply, %{state | park_recovery: nil}}
   end
 
@@ -251,14 +309,37 @@ defmodule Tightbeam.LaneManager do
 
   def handle_info({ref, result}, state) when is_map_key(state.reaping, ref) do
     Process.demonitor(ref, [:flush])
+    {key, mode} = Map.fetch!(state.reaping, ref)
+    state = %{state | reaping: Map.delete(state.reaping, ref)}
 
     case result do
-      {:ok, [_ | _]} -> republish_terminals(state)
-      {:error, reason} -> log_failure("lane repair task failed", "error", reason)
-      _ -> :ok
-    end
+      {:error, reason} ->
+        log_failure("lane repair task failed", "error", reason)
+        {:noreply, retry_repair_later(state, key, mode)}
 
-    {:noreply, %{state | reaping: Map.delete(state.reaping, ref)}}
+      # The lane could not be reached; the session's work is still owed.
+      :no_lane ->
+        if owed_work?(state, key),
+          do: {:noreply, retry_repair_later(state, key, mode)},
+          else: {:noreply, clear_repair_retry(state, key)}
+
+      outcome ->
+        if match?({:ok, [_ | _]}, outcome), do: republish_terminals(state)
+        {:noreply, settle_repair_retry(state, key, mode)}
+    end
+  end
+
+  # A failed repair is retried for its session with backoff, with the intent it
+  # was started with. Only the current retry's timer acts.
+  def handle_info({:retry_repair, key, token}, state) do
+    case Map.get(Map.get(state, :repair_retries, %{}), key) do
+      %{token: ^token, mode: mode} = retry ->
+        retries = Map.put(state.repair_retries, key, %{retry | token: nil})
+        {:noreply, repair_lane(%{state | repair_retries: retries}, key, mode)}
+
+      _stale ->
+        {:noreply, state}
+    end
   end
 
   def handle_info({:DOWN, ref, :process, pid, reason}, state) do
@@ -272,11 +353,17 @@ defmodule Tightbeam.LaneManager do
         {:noreply, repair_lane(state, key)}
 
       _ ->
-        if reason != :normal and Map.has_key?(state.reaping, ref) do
-          log_failure("lane repair task exited", "exit", reason)
-        end
+        case Map.pop(state.reaping, ref) do
+          {nil, _reaping} ->
+            {:noreply, state}
 
-        {:noreply, %{state | reaping: Map.delete(state.reaping, ref)}}
+          {{key, mode}, reaping} when reason != :normal ->
+            log_failure("lane repair task exited", "exit", reason)
+            {:noreply, retry_repair_later(%{state | reaping: reaping}, key, mode)}
+
+          {_key, reaping} ->
+            {:noreply, %{state | reaping: reaping}}
+        end
     end
   end
 
@@ -291,10 +378,13 @@ defmodule Tightbeam.LaneManager do
     # only startup and an explicit reconcile sweep for unpublished terminals.
     unless detect, do: republish_terminals(state)
 
+    # A session waiting its turn in the resume queue is started by the queue;
+    # repairing it here would start the paced backlog in one burst.
     Enum.reduce(
       Enum.uniq(
         Ledger.pending_sessions(state.db) ++ Tightbeam.RuntimeChanges.pending_sessions(state.db)
-      ),
+      )
+      |> Enum.reject(&:queue.member(&1, state.resume_queue)),
       state,
       fn session_key, acc ->
         active? =
@@ -395,27 +485,126 @@ defmodule Tightbeam.LaneManager do
   end
 
   defp repair_lane(state, session_key, mode \\ :manual) do
-    ensure(state, session_key)
+    # A pending startup obligation is met by whichever repair runs next: the
+    # repair that recovers an interrupted turn must carry the startup intent.
+    mode =
+      case Map.get(state.repair_retries, session_key) do
+        %{mode: :startup} -> :startup
+        _ -> mode
+      end
 
-    if Enum.any?(state.reaping, fn {_ref, key} -> key == session_key end) do
-      state
-    else
-      task =
-        Task.Supervisor.async_nolink(state.task_sup, fn ->
-          SessionLane.repair(session_key, mode == :scheduled, retry_interrupted: mode == :startup)
-        end)
+    cond do
+      Enum.any?(state.reaping, fn {_ref, {key, _mode}} -> key == session_key end) ->
+        state
 
-      %{state | reaping: Map.put(state.reaping, task.ref, session_key)}
+      # A refused start is retried for this session with this intent.
+      match?({:error, _}, ensure(state, session_key)) ->
+        retry_repair_later(state, session_key, mode)
+
+      true ->
+        task =
+          Task.Supervisor.async_nolink(state.task_sup, fn ->
+            SessionLane.repair(session_key, mode == :scheduled,
+              retry_interrupted: mode == :startup,
+              report_refusal: true
+            )
+          end)
+
+        %{state | reaping: Map.put(state.reaping, task.ref, {session_key, mode})}
+    end
+  end
+
+  # One pending retry per session. A failure while a retry timer is pending
+  # keeps that timer, raising the intent to a startup repair if this one was.
+  defp retry_repair_later(state, key, mode) do
+    retries = Map.get(state, :repair_retries, %{})
+
+    case Map.get(retries, key) do
+      %{token: token} = retry when is_reference(token) ->
+        mode = if mode == :startup, do: :startup, else: retry.mode
+        Map.put(state, :repair_retries, Map.put(retries, key, %{retry | mode: mode}))
+
+      retry ->
+        attempt = if retry, do: retry.attempt, else: 0
+        mode = if retry && retry.mode == :startup, do: :startup, else: mode
+        token = make_ref()
+        delay = min(1_000 * Integer.pow(2, attempt), 30_000)
+        Process.send_after(self(), {:retry_repair, key, token}, delay)
+        entry = %{token: token, attempt: attempt + 1, mode: mode}
+        Map.put(state, :repair_retries, Map.put(retries, key, entry))
+    end
+  end
+
+  # Queued or running turns, or accepted runtime changes, still need the lane.
+  defp owed_work?(state, key) do
+    case DB.query(
+           state.db,
+           "SELECT 1 FROM turns WHERE sessionKey=?1 AND status IN ('queued','running') LIMIT 1",
+           [key]
+         ) do
+      {:ok, []} -> Tightbeam.RuntimeChanges.pending(state.db, key) != []
+      {:ok, _rows} -> true
+      {:error, reason} -> owed_unknown(reason)
+    end
+  rescue
+    error -> owed_unknown(error)
+  end
+
+  # Unreadable owed work is treated as owed, and the cause is kept.
+  defp owed_unknown(reason) do
+    log_failure("could not read a session's owed work", "error", reason)
+    true
+  end
+
+  defp clear_repair_retry(state, key),
+    do: Map.update(state, :repair_retries, %{}, &Map.delete(&1, key))
+
+  # A successful repair settles the pending retry unless that retry carries a
+  # startup obligation this repair did not meet; that retry still runs.
+  defp settle_repair_retry(state, key, mode) do
+    case Map.get(Map.get(state, :repair_retries, %{}), key) do
+      %{mode: :startup} when mode != :startup -> state
+      _ -> clear_repair_retry(state, key)
+    end
+  end
+
+  defp enqueue_resumes(state, session_keys) do
+    queue =
+      Enum.reduce(session_keys, state.resume_queue, fn session_key, queue ->
+        if :queue.member(session_key, queue), do: queue, else: :queue.in(session_key, queue)
+      end)
+
+    timer =
+      if is_nil(state.resume_timer) and not :queue.is_empty(queue) do
+        send(self(), :resume_step)
+        :scheduled
+      else
+        state.resume_timer
+      end
+
+    %{state | resume_queue: queue, resume_timer: timer}
+  end
+
+  defp take_resumes(queue, 0, batch), do: {Enum.reverse(batch), queue}
+
+  defp take_resumes(queue, n, batch) do
+    case :queue.out(queue) do
+      {{:value, session_key}, rest} -> take_resumes(rest, n - 1, [session_key | batch])
+      {:empty, queue} -> {Enum.reverse(batch), queue}
     end
   end
 
   defp ensure(state, session_key) do
-    case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
-      [{pid, _}] ->
-        if not Process.alive?(pid), do: start_lane(state, session_key)
+    result =
+      case Registry.lookup(Tightbeam.LaneRegistry, session_key) do
+        [{pid, _}] -> if Process.alive?(pid), do: :ok, else: start_lane(state, session_key)
+        [] -> start_lane(state, session_key)
+      end
 
-      [] ->
-        start_lane(state, session_key)
+    case result do
+      {:error, {:already_started, _pid}} -> :ok
+      {:error, _reason} = error -> error
+      _started -> :ok
     end
   end
 

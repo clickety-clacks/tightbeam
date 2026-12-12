@@ -31,7 +31,6 @@ Tightbeam.Assignments -> Tightbeam.StateVisibility
 Tightbeam.Assignments -> Tightbeam.Supervision
 Tightbeam.AttachmentDelivery -> Tightbeam.Assets
 Tightbeam.AttachmentDelivery -> Tightbeam.Firehose.Publisher
-Tightbeam.AttachmentDelivery -> Tightbeam.Harness
 Tightbeam.AttestEvidence -> Tightbeam.FileEffectEvidence
 Tightbeam.AttestEvidence -> Tightbeam.OperationalEvidence
 Tightbeam.AttestEvidence -> Tightbeam.Rules

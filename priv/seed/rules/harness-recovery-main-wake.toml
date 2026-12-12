@@ -1,4 +1,5 @@
 [[reaction]]
+archetypes = ["*"]
 name = "harness-recovery-main-wake"
 family = "harness-recovery"
 events = ["harness_health_hold"]

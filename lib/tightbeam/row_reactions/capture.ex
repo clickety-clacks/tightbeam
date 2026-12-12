@@ -62,7 +62,9 @@ defmodule Tightbeam.RowReactions.Capture do
       rows = CaptureStage.rows_in_txn(txn)
 
       rows
-      |> Enum.filter(fn [_seq, _path, _id, _before, _after, source_id] -> is_nil(source_id) end)
+      |> Enum.filter(fn [_seq, _path, _id, before, _after, source_id] ->
+        is_nil(before) or is_nil(source_id)
+      end)
       |> Enum.group_by(fn
         [seq, "assignment.state", id | _] -> {"assignment.state", id, seq}
         [seq, path, id, nil | _] -> {path, id, seq}
@@ -70,7 +72,7 @@ defmodule Tightbeam.RowReactions.Capture do
       end)
       |> Enum.sort_by(fn {_id, changes} -> hd(hd(changes)) end)
       |> Enum.each(fn {{path, id, _group}, changes} ->
-        [_seq, _path, _id, before_state | _] = hd(changes)
+        [_seq, _path, _id, before_state, _after, source_id] = hd(changes)
         [_seq, _path, _id, _before, after_state | _] = List.last(changes)
 
         if before_state != after_state do
@@ -82,6 +84,7 @@ defmodule Tightbeam.RowReactions.Capture do
             requestId: envelope && envelope[:request_id],
             at: System.system_time(:millisecond),
             principal: source_principal(envelope),
+            canonical_filing: if(is_nil(before_state), do: source_id),
             before: if(before_state, do: %{"state" => before_state}),
             after: %{"state" => after_state}
           }

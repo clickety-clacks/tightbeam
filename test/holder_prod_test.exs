@@ -576,7 +576,7 @@ defmodule Tightbeam.HolderProdTest do
       assert %{warnings: [%{code: "missing_wait_reason", message: message}]} =
                gateway_wake(ctx.db, "other", trigger)
 
-      assert message =~ "140 characters"
+      assert message =~ "short explanation"
       assert message =~ "--wait-reason"
     end
 

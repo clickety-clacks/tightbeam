@@ -20,6 +20,7 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
   }
 
   alias Tightbeam.GatewayTurnFixture.CoordinatorStub
+  alias Tightbeam.Wire.Router
 
   @default_preferences [
     {"synthetic-first", "low", nil},
@@ -423,14 +424,16 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
     end)
   end
 
-  test "user-started first-turn refusal keeps the harness text and lists literal role choices" do
+  test "a non-owner first-turn author can read the refusal and choose a model through Chat" do
     preferences = [
       {"synthetic-first", "low", nil, "fixture"},
       {"synthetic-second", "high", "wide", "codex"}
     ]
 
     with_gateway(
-      fn %{db: db, config: config, lane: lane} ->
+      fn %{db: db, config: config} ->
+        assert %{is_admin: false} = Devices.add_user(db, "chat-participant", false)
+        assert %{is_admin: false} = Devices.add_user(db, "chat-outsider", false)
         first = Model.new("synthetic-first", effort: "low")
         second = Model.new("synthetic-second", effort: "high", context: "wide")
         corrected = Model.new("synthetic-corrected")
@@ -470,13 +473,114 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
             subscriptions: MapSet.new(["chat"])
           })
 
-        assert :appended =
-                 Gateway.deliver_prompt(session_key, "user:synthetic-owner", "select",
-                   db: db,
-                   lane_manager: lane,
-                   conn_registry: ConnRegistry,
-                   client_message_id: "role-choice-client"
-                 )
+        router =
+          Router.init(
+            db: db,
+            base_dir: config.base_dir,
+            cli_token: "chat-test-token",
+            handlers: Gateway.handlers(config),
+            session_status: &Gateway.session_status(&1, db)
+          )
+
+        server =
+          start_supervised!({Bandit, plug: {Router, router}, ip: {127, 0, 0, 1}, port: 0})
+
+        {:ok, {_address, port}} = ThousandIsland.listener_info(server)
+
+        request = fn method, path, body ->
+          url = String.to_charlist("http://127.0.0.1:#{port}" <> path)
+
+          headers = [
+            {~c"authorization", ~c"Bearer chat-test-token"},
+            {~c"x-tightbeam-cli-version",
+             to_charlist(Tightbeam.CliCompatibility.required_version())}
+          ]
+
+          request = if body, do: {url, headers, ~c"application/json", body}, else: {url, headers}
+
+          assert {:ok, {{_version, status, _reason}, _headers, resp_body}} =
+                   :httpc.request(method, request, [], body_format: :binary)
+
+          %{status: status, resp_body: resp_body}
+        end
+
+        dispatch = fn verb, user, params ->
+          body =
+            JSON.encode!(%{verb: verb, asUser: user, sessionKey: session_key, params: params})
+
+          request.(:post, "/agent/dispatch", body)
+        end
+
+        session_status = fn user ->
+          query = URI.encode_query(%{asUser: user, sessionKey: session_key})
+          request.(:get, "/api/session-status?" <> query, nil)
+        end
+
+        session_path = "/api/sessions/" <> URI.encode(session_key, &URI.char_unreserved?/1)
+
+        read = fn path, params ->
+          query = URI.encode_query([{"asUser", "chat-participant"} | params])
+          reply = request.(:get, path <> "?" <> query, nil)
+          assert reply.status == 200, reply.resp_body
+          JSON.decode!(reply.resp_body)
+        end
+
+        assert %{"item" => %{"sessionKey" => ^session_key}} = read.(session_path, [])
+        assert %{"items" => []} = read.(session_path <> "/messages", [])
+        assert %{"items" => []} = read.("/api/sessions", [])
+
+        assert session_status.("chat-participant").status == 404
+
+        assert dispatch.("post", "chat-participant", %{
+                 content: "select",
+                 deviceId: "chat-test",
+                 clientMessageId: "c_role_choice"
+               }).status == 200
+
+        assert %{"items" => [message]} = read.(session_path <> "/messages", [])
+        assert message["content"] == "select"
+        assert message["sender"] == "user:chat-participant"
+        assert %{"item" => ^message} = read.(session_path <> "/messages/" <> message["id"], [])
+        assert %{"items" => [turn_item]} = read.(session_path <> "/turns", [])
+        turn_path = "/api/turns/#{turn_item["seq"]}"
+        turn_query = URI.encode_query(asUser: "chat-participant", sessionKey: session_key)
+        assert %{"item" => ^turn_item} = read.(turn_path, [{"sessionKey", session_key}])
+        assert request.(:get, turn_path <> "?asUser=chat-participant", nil).status == 404
+        assert request.(:get, turn_path <> "?asUser=synthetic-owner", nil).status == 200
+
+        assert %{session_key: other_session} =
+                 spawn.(%{
+                   origin: "user:synthetic-owner",
+                   session_key: nil,
+                   params: %{
+                     archetype: "synthetic-ring",
+                     display_name: "Other conversation",
+                     idempotency_key: "other-conversation"
+                   }
+                 })
+
+        assert {:ok, other_seq} =
+                 Ledger.enqueue(db, %{
+                   session_key: other_session,
+                   message_id: "other-message",
+                   origin: "user:synthetic-owner",
+                   prompt: "Other conversation"
+                 })
+
+        assert request.(:get, "/api/turns/#{other_seq}?" <> turn_query, nil).status == 404
+
+        for collection <- ["/record-events", "/tool-calls", "/turn-events"] do
+          assert %{"items" => _items} = read.(session_path <> collection, [])
+        end
+
+        assert {:ok, true, _} =
+                 Tightbeam.ReadMarkers.set(db, "chat-participant", "test-link", "selected")
+
+        assert {:ok, true, _} =
+                 Tightbeam.ReadMarkers.set(db, "synthetic-owner", "test-link", "owner-marker")
+
+        assert %{"item" => %{"userId" => "chat-participant", "marker" => "selected"}} =
+                 read.("/api/read-markers/test-link", [])
 
         assert {:ok, turn} = Ledger.claim_next(db, session_key, "ring-test")
 
@@ -516,33 +620,56 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
                           }
                         }}
 
-        assert %{lastTurnError: ^reason, roleModelChoices: choices} =
-                 Gateway.session_status(session_key, db)
+        status = session_status.("chat-participant")
+        assert status.status == 200
 
-        assert choices == [
-                 %{
-                   "model" => "synthetic-second",
-                   "harness" => "codex",
-                   "context" => "wide",
-                   "effort" => "high"
-                 }
-               ]
+        assert %{
+                 "lastTurnError" => ^reason,
+                 "display" => %{"harness" => "fixture"},
+                 "roleModelChoices" => [
+                   %{
+                     "model" => "synthetic-second",
+                     "harness" => "codex",
+                     "context" => "wide",
+                     "effort" => "high"
+                   }
+                 ]
+               } = JSON.decode!(status.resp_body)
+
+        assert session_status.("chat-outsider").status == 404
 
         assert :ok =
                  GenServer.call(Tightbeam.LaneManager, {:register_lane, session_key})
 
-        assert %{ok: true, requested: %{model: "synthetic-corrected"}} =
-                 Gateway.handlers(config)["tune"].(%{
-                   origin: "user:synthetic-owner",
-                   session_key: session_key,
-                   params: %{setting: "set_model", model: "synthetic-corrected"}
-                 })
+        choice = %{setting: "set_model", model: "synthetic-corrected"}
+        assert dispatch.("tune", "chat-outsider", choice).status == 404
+
+        harness_choice = %{
+          setting: "set_harness",
+          model: "synthetic-corrected",
+          harness: "fixture"
+        }
+
+        assert dispatch.("tune", "chat-outsider", harness_choice).status == 404
+        same_harness = dispatch.("tune", "chat-participant", harness_choice)
+        assert %{"error" => %{"code" => "same_harness"}} = JSON.decode!(same_harness.resp_body)
+
+        assert dispatch.("tune", "chat-participant", %{
+                 setting: "rename",
+                 displayName: "Other action"
+               }).status == 404
+
+        reply = dispatch.("tune", "chat-participant", choice)
+        assert reply.status == 200
+
+        assert %{"result" => %{"ok" => true, "requested" => %{"model" => "synthetic-corrected"}}} =
+                 JSON.decode!(reply.resp_body)
 
         assert_receive {:model_attempt, ^corrected}
         assert Org.get(db, session_key).model == corrected
 
         assert {:ok, [["failed"]]} =
-                 DB.query(db, "SELECT status FROM turns WHERE seq = ?1", [turn.seq])
+                 DB.query(db, "SELECT status FROM turns WHERE sessionKey = ?1", [session_key])
       end,
       preferences
     )
@@ -685,7 +812,7 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
       first = Model.new("synthetic-first", effort: "low")
       session_key = "pi-typed-prompt-failure"
 
-      # The JSON-RPC error the patched pi-acp 0.0.34 sends after retry exhaustion.
+      # The JSON-RPC error the patched pi-acp 0.0.35 sends after retry exhaustion.
       exhausted = %{
         "code" => -32_603,
         "message" => "Internal error: pi retry exhausted after 4 attempts: Request timed out.",

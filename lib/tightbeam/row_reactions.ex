@@ -4,10 +4,10 @@ defmodule Tightbeam.RowReactions do
   alias Tightbeam.DB.{CaptureStage, Txn}
   alias Tightbeam.HarnessHealth.RecoverySchedule
   alias Tightbeam.HarnessHealth.RecoveryScheduler
-  alias Tightbeam.RowReactions.{Assign, Cutover, Notice, Snapshot, Store}
+  alias Tightbeam.RowReactions.{Assign, Cutover, Notice, Plan, Snapshot, Store}
   require Logger
 
-  @captured_kinds ~w(work_item_state_change work_item_state_created assignment_state_change)
+  @captured_kinds ~w(work_item_state_change work_item_state_created work_item_modified assignment_state_change)
   def captured_kind?(kind), do: kind in @captured_kinds
 
   defmodule CapturedAssignmentStartInvalid do
@@ -32,6 +32,23 @@ defmodule Tightbeam.RowReactions do
     to: Tightbeam.RowReactions.WorkItemFollowthrough,
     as: :terminal_in_txn
 
+  def observe_work_item_edit_in_txn(txn, item_id, source, changed_fields) do
+    if Enum.any?(
+         Rules.reaction_rails(txn),
+         &Plan.matches_event?(&1, %{"kind" => "work_item_modified"})
+       ) do
+      observe_work_item_in_txn(
+        txn,
+        item_id,
+        "modified",
+        Map.put(source, :changed_fields, Enum.map(changed_fields, &Atom.to_string/1)),
+        %{}
+      )
+    end
+
+    :ok
+  end
+
   def observe_work_item_in_txn(txn, id, operation, source, before, transition \\ nil) do
     Cutover.adopt(txn)
 
@@ -39,6 +56,7 @@ defmodule Tightbeam.RowReactions do
       case {source.kind, operation} do
         {"row_capture", "state_created"} -> "work_item_state_created"
         {"row_capture", _} -> "work_item_state_change"
+        {_, "modified"} -> "work_item_modified"
         _ -> "work_item_observation"
       end
 
@@ -76,6 +94,19 @@ defmodule Tightbeam.RowReactions do
 
       # Expressions and durable replay must see the same nested key types.
       event = event |> JSON.encode!() |> JSON.decode!()
+
+      event =
+        case source do
+          %{changed_fields: fields} ->
+            Map.put(event, "changedFields", fields)
+
+          %{canonical_filing: occurrence} when is_binary(occurrence) ->
+            Map.put(event, "canonicalFiling", occurrence)
+
+          _ ->
+            event
+        end
+
       event = Tightbeam.RowReactions.Capture.project_existing_in_txn(txn, event, source)
 
       # A repeated observation reads its captured event, rather than inventing
@@ -824,7 +855,7 @@ defmodule Tightbeam.RowReactions do
           rail.mode == :event,
           rail.name == plan["rule"],
           rail.family == plan["family"],
-          event["kind"] in rail.events,
+          Plan.matches_event?(rail, event),
           effect <- rail.effects,
           effect["slot"] == plan["slot"],
           do: %{rail | effects: [effect]}
@@ -1217,7 +1248,12 @@ defmodule Tightbeam.RowReactions do
     work_item_id =
       case event["kind"] do
         kind
-        when kind in ["work_item_observation", "work_item_state_change", "work_item_state_created"] ->
+        when kind in [
+               "work_item_observation",
+               "work_item_state_change",
+               "work_item_state_created",
+               "work_item_modified"
+             ] ->
           event["workItemId"]
 
         "assignment" ->

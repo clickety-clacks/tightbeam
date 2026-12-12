@@ -1,4 +1,4 @@
-purpose = "Share generic event subscription tools and a read-only Matrix event watcher."
+purpose = "Share generic event subscription tools, a read-only Matrix event watcher and a Discord bot watcher that can post replies."
 root_archetype = "default"
 
 [[sentinels]]
@@ -23,4 +23,44 @@ details = [
   { name = "sender", description = "User ID of the message author." },
   { name = "mentioned", description = "Exact Matrix user ID mentioned by the message." },
   { name = "text", description = "Full message body reported by Matrix." },
+]
+
+[[sentinels]]
+name = "discord"
+command = "sentinels/discord"
+requires = ["DISCORD_BOT_TOKEN"]
+
+[[sentinels.events]]
+name = "message"
+description = "A default or reply message someone posted in a channel the bot can see, in any server the bot has joined, including the bot's own replies. Joins, pins and other system messages are not posted."
+details = [
+  { name = "guild", description = "ID of the Discord server." },
+  { name = "channel", description = "ID of the channel or thread." },
+  { name = "message", description = "ID of the message; pass it as reply_to to answer it." },
+  { name = "author", description = "User ID of the message author." },
+  { name = "author_name", description = "Display name of the author, or the username when none is set." },
+  { name = "text", description = "Full message text reported by Discord." },
+]
+
+[[sentinels.events]]
+name = "mention"
+description = "A message that @mentions the bot, directly or through the bot's own role. Not posted for the bot's own messages."
+details = [
+  { name = "guild", description = "ID of the Discord server." },
+  { name = "channel", description = "ID of the channel or thread." },
+  { name = "message", description = "ID of the message; pass it as reply_to to answer it." },
+  { name = "author", description = "User ID of the message author." },
+  { name = "author_name", description = "Display name of the author, or the username when none is set." },
+  { name = "text", description = "Full message text reported by Discord." },
+]
+
+[[sentinels.events]]
+name = "reply"
+description = "The outcome of a message the bot was asked to post. To post one, subscribe once: tightbeam sentinel subscribe --event sentinels/discord/reply --mode once --where channel=<channel> --where reply_to=<message> --where text=<reply>. Omit reply_to to post without answering a message. Use --mode once: a standing subscription is posted only once and never fulfilled. The watcher posts the text as the bot and this event wakes the subscriber with the result."
+details = [
+  { name = "channel", description = "ID of the channel the text was posted to." },
+  { name = "reply_to", description = "ID of the message answered, or empty." },
+  { name = "text", description = "The text exactly as requested." },
+  { name = "message", description = "ID of the posted message, or empty when Discord refused it." },
+  { name = "error", description = "Discord's reason for refusing the message, or empty when it was posted." },
 ]

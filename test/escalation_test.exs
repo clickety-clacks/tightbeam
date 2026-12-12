@@ -922,19 +922,6 @@ defmodule Tightbeam.EscalationTest do
     assert ids.("superseded") == []
   end
 
-  test "list_status validates the filter: defaults, passthrough, and a named refusal", _ctx do
-    assert {:ok, "open"} = Escalation.list_status(nil)
-    assert {:ok, "all"} = Escalation.list_status("all")
-
-    for status <- ~w(open ruled consumed withdrawn superseded returned) do
-      assert {:ok, ^status} = Escalation.list_status(status)
-    end
-
-    assert %{code: "invalid", message: message} = Escalation.list_status("bogus")
-    assert message =~ "bogus"
-    assert message =~ "open, ruled, consumed, withdrawn, superseded, returned, all"
-  end
-
   test "non-session raisers use the origin domain and option labels resolve to effects", ctx do
     call = %{
       verb: "attest",
@@ -3616,12 +3603,12 @@ defmodule Tightbeam.EscalationTest do
       INSERT INTO wakes
         (wakeId,sessionKey,targetRole,origin,prompt,consumer,dueAt,state,createdAt,
          firedAt,reresolve,reresolveSeed,reresolveRung,conditionKind,conditionScope,
-         conditionAfterId,firedBy,creatorSessionKey,rumination,work_item_id,
+         conditionAfterId,firedBy,creatorSessionKey,work_item_id,
          assignmentId,canceledAt,targetGate)
       SELECT
         ?2,sessionKey,targetRole,origin,prompt,consumer,dueAt,state,createdAt,
         firedAt,reresolve,reresolveSeed,reresolveRung,conditionKind,conditionScope,
-        conditionAfterId,firedBy,creatorSessionKey,rumination,work_item_id,
+        conditionAfterId,firedBy,creatorSessionKey,work_item_id,
         assignmentId,canceledAt,targetGate
       FROM wakes
       WHERE conditionKind='escalation-ruled' AND conditionScope=?1

@@ -1,5 +1,8 @@
 defmodule Tightbeam.Reminders do
   @moduledoc "Reminder wording from the published identity, with shipped defaults."
+
+  require Logger
+
   alias Tightbeam.DB.Txn
 
   @fields %{
@@ -49,11 +52,58 @@ defmodule Tightbeam.Reminders do
   defp published(nil, _kind), do: nil
 
   defp published(base, kind) do
-    bytes = Tightbeam.Identity.published_file_bytes!(base, "reminders/#{kind}.md")
-    if String.valid?(bytes) and String.trim(bytes) != "", do: bytes
+    if File.dir?(Path.join(base, "identity")) do
+      bytes = Tightbeam.Identity.published_file_bytes!(base, "reminders/#{kind}.md")
+
+      cond do
+        not String.valid?(bytes) ->
+          Logger.warning("Published reminder template #{kind} is not valid UTF-8; using default")
+          nil
+
+        String.trim(bytes) != "" ->
+          bytes
+
+        true ->
+          nil
+      end
+    end
   rescue
-    _ -> nil
+    error in ErlangError ->
+      unless error.original == :enoent do
+        Logger.warning(
+          "Published reminder template #{kind} read failed (#{inspect(error.__struct__)})"
+        )
+      end
+
+      nil
+
+    error in RuntimeError ->
+      unless missing_published_override?(error.message) do
+        Logger.warning(
+          "Published reminder template #{kind} read failed (#{inspect(error.__struct__)})"
+        )
+      end
+
+      nil
+
+    error ->
+      Logger.warning(
+        "Published reminder template #{kind} read failed (#{inspect(error.__struct__)})"
+      )
+
+      nil
   end
+
+  defp missing_published_override?(message) when is_binary(message) do
+    String.contains?(message, [
+      "does not exist in",
+      "exists on disk, but not in",
+      "invalid object name",
+      "not a git repository"
+    ])
+  end
+
+  defp missing_published_override?(_), do: false
 
   def activity(nil, _now), do: "none recorded"
 

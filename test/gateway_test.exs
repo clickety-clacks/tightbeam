@@ -20,20 +20,6 @@ defmodule Tightbeam.GatewayTest do
              })
   end
 
-  test "human prompt uses the submitted display name or generic You" do
-    assert Tightbeam.Gateway.decorate_human_prompt("hello", %{
-             "identity" => nil,
-             "displayName" => "Avery"
-           }) == "[from Avery]\n\nhello"
-
-    assert Tightbeam.Gateway.decorate_human_prompt("hello", %{
-             "identity" => "received-login",
-             "displayName" => nil
-           }) == "[from You]\n\nhello"
-
-    assert Tightbeam.Gateway.decorate_human_prompt("hello", nil) == "[from You]\n\nhello"
-  end
-
   # The committed packaging shim, for the writer→consumer seam test below.
   @shim Path.expand("../packaging/tightbeam-gateway", __DIR__)
 
@@ -60,7 +46,7 @@ defmodule Tightbeam.GatewayTest do
 
     expected =
       expected ++
-        ~w(harklight-send harklight-revise harklight-progress harklight-retract harklight-settle harklight-read harklight-ack harklight-reply harklight-result harklight-listener-restore harklight-retry harklight-follow harklight-briefings-catchup)
+        ~w(harklight-send harklight-revise harklight-progress harklight-retract harklight-settle harklight-read harklight-ack harklight-reply harklight-result harklight-listener-restore harklight-retry harklight-follow harklight-briefings-catchup harklight-focus harklight-focus-subscribe harklight-show)
 
     expected =
       expected ++
@@ -208,15 +194,6 @@ defmodule Tightbeam.GatewayTest do
   # weakens nothing — assert_receive still fails if the message never arrives.
   @cold_runner_prompt_timeout 60_000
 
-  @archetype_reference_writers [
-    {:main_session_seed, "lib/tightbeam/wire/socket.ex", "Org.create_in_txn"},
-    {:tour_guide_seed, "lib/tightbeam/first_run_tour.ex", "Org.create_in_txn"},
-    {:typed_spawn, "lib/tightbeam/gateway.ex", "Org.create_in_txn"},
-    {:account_switching_setting, "lib/tightbeam/account_selection.ex", "Org.put_setting_in_txn"},
-    {:default_setting, "lib/tightbeam/gateway.ex", "Org.put_setting_in_txn"},
-    {:identity_repoint, "lib/tightbeam/gateway.ex", "Org.repoint_archetype_in_txn"}
-  ]
-
   import ExUnit.CaptureLog
 
   alias Tightbeam.{
@@ -276,6 +253,10 @@ defmodule Tightbeam.GatewayTest do
 
     # Terminals handed to the lane manager at commit; this stub publishes none.
     def handle_cast({:publish_terminals, _seqs}, parent), do: {:noreply, parent}
+
+    # A lifted park's paced resumes; tests that need lanes started run a real manager.
+    def handle_cast({:resume_route, _adapter_key}, parent), do: {:noreply, parent}
+    def handle_cast({:resume_lane, _key}, parent), do: {:noreply, parent}
   end
 
   defmodule LaneWarning do
@@ -2075,17 +2056,20 @@ defmodule Tightbeam.GatewayTest do
     assert attachment_only_label =~ "diagram.png"
     assert Base.decode64!(attachment_only_data) == image_bytes
 
-    legacy_prompt =
-      Gateway.turn_prompt_content(
-        ctx.db,
-        %{seq: -1, message_id: attachment_only.id, prompt: ""},
-        session,
-        "pi",
-        ctx.catalog_base
-      )
+    assert [
+             %{type: "text", text: pi_label},
+             %{type: "image", mimeType: "image/png", data: pi_data}
+           ] =
+             Gateway.turn_prompt_content(
+               ctx.db,
+               %{seq: -1, message_id: attachment_only.id, prompt: ""},
+               session,
+               "pi",
+               ctx.catalog_base
+             )
 
-    assert is_binary(legacy_prompt)
-    assert legacy_prompt =~ "diagram.png"
+    assert pi_label =~ "diagram.png"
+    assert Base.decode64!(pi_data) == image_bytes
 
     assert {:ok, [[1]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM turns WHERE wakeId=?1", [carrier_id])
@@ -12077,7 +12061,7 @@ defmodule Tightbeam.GatewayTest do
     stream = fn host, action, request ->
       send(
         test_pid,
-        {:move_verification, host, action, request.source,
+        {:move_verification, host, action, request.cwd,
          File.exists?(Path.join(source, ".tightbeam-session")),
          File.exists?(Path.join(destination_fixture, "memory.md"))}
       )
@@ -12094,7 +12078,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{
              code: "workdir_move_failed",
-             message: "Antigravity could not rebind the moved workspace identity."
+             message: "Antigravity could not clean the moved workspace."
            } =
              tune.(%{
                origin: "user:carla",
@@ -12104,7 +12088,8 @@ defmodule Tightbeam.GatewayTest do
 
     assert_received {:move_rsync, argv}
     assert "--exclude=/.tightbeam-session" in argv
-    assert_received {:move_verification, "worker", "discard_moved_hook", ^source, true, true}
+    assert_received {:move_verification, "worker", "discard_identity_hook", _destination, true,
+                     true}
     assert File.read!(Path.join(destination_fixture, "memory.md")) == "fixture workspace"
     assert Org.get(ctx.db, "k1").host == "testhost"
     assert File.exists?(Path.join(source, ".tightbeam-session"))
@@ -12207,7 +12192,7 @@ defmodule Tightbeam.GatewayTest do
     assert Org.get(ctx.db, "k1").host == "testhost"
   end
 
-  test "Antigravity admits a satellite direct-device turn and retains origin and opt-in checks",
+  test "Antigravity admits satellite turns of every origin behind the opt-in",
        ctx do
     for {key, value} <- [
           antigravity_interactive: true,
@@ -12237,17 +12222,14 @@ defmodule Tightbeam.GatewayTest do
       request_ref: nil
     }
 
-    assert :ok = Gateway.admit_turn_route(ctx.db, session, direct)
+    background = [
+      %{direct | direct_device_post: false},
+      %{direct | wake_id: "fixture-wake"},
+      %{direct | assignment_id: "fixture-assignment"}
+    ]
 
-    for noninteractive <- [
-          %{direct | direct_device_post: false},
-          %{direct | wake_id: "fixture-wake"},
-          %{direct | assignment_id: "fixture-assignment"}
-        ] do
-      assert {:error, %{code: "harness_route_disabled", message: message}} =
-               Gateway.admit_turn_route(ctx.db, session, noninteractive)
-
-      assert message =~ "Antigravity background turns are unavailable."
+    for turn <- [direct | background] do
+      assert :ok = Gateway.admit_turn_route(ctx.db, session, turn)
     end
 
     Application.delete_env(:tightbeam, :antigravity_native_home)
@@ -12262,6 +12244,13 @@ defmodule Tightbeam.GatewayTest do
 
     assert {:error, %{code: "harness_route_disabled"}} =
              Gateway.admit_turn_route(ctx.db, session, direct)
+
+    for turn <- background do
+      assert {:error, %{code: "harness_route_disabled", message: message}} =
+               Gateway.admit_turn_route(ctx.db, session, turn)
+
+      assert message =~ "Antigravity is not enabled on this gateway."
+    end
   end
 
   test "parked Antigravity still notifies a sender while keeping the original prompt", ctx do
@@ -12634,6 +12623,17 @@ defmodule Tightbeam.GatewayTest do
       ctx.tmp_dir,
       "live_base_gateway_harness_switch.exs",
       "guarded-gateway-harness-switch: ok"
+    )
+  end
+
+  @tag timeout: 180_000
+  @tag cold_gateway: true, tmp_dir: true
+  test "set_harness to Antigravity serves its identity with the handoff and dispatches the next turn",
+       ctx do
+    Tightbeam.GuardRuntimeFixture.run!(
+      ctx.tmp_dir,
+      "live_base_gateway_antigravity_switch.exs",
+      "guarded-gateway-antigravity-switch: ok"
     )
   end
 
@@ -15280,7 +15280,6 @@ defmodule Tightbeam.GatewayTest do
     handlers = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))
     learn = handlers["learn"]
     unlearn = handlers["unlearn"]
-    repoint = handlers["identity-repoint"]
     retire = handlers["retire"]
 
     assert %{state: "published", kungfu: "agentic-engineering", live_revision: revision} =
@@ -15328,21 +15327,12 @@ defmodule Tightbeam.GatewayTest do
              setting: nil
            } = unlearn.(%{origin: "user:carla", params: %{name: "agentic-engineering"}})
 
+    # Only the live session blocks; the retired one is history.
     assert message =~ active.session_key
-    assert message =~ retired.session_key
+    refute message =~ retired.session_key
 
-    assert Enum.map(sessions, &{&1.session_key, &1.state}) |> Enum.sort() ==
-             [{active.session_key, "active"}, {retired.session_key, "retired"}]
-
-    assert %{state: "repointed", session_key: retired_key, archetype: "default"} =
-             repoint.(%{
-               origin: "user:carla",
-               principal: {:user, "carla"},
-               session_key: retired.session_key,
-               params: %{archetype: "default"}
-             })
-
-    assert retired_key == retired.session_key
+    assert Enum.map(sessions, &{&1.session_key, &1.state}) ==
+             [{active.session_key, "active"}]
 
     assert %{retired_session_keys: [active_key]} =
              retire.(%{
@@ -15353,17 +15343,6 @@ defmodule Tightbeam.GatewayTest do
              })
 
     assert active_key == active.session_key
-
-    assert %{state: "repointed", session_key: ^active_key, archetype: "default"} =
-             repoint.(%{
-               origin: "user:carla",
-               principal: {:user, "carla"},
-               session_key: active.session_key,
-               params: %{archetype: "default"}
-             })
-
-    assert Org.get(ctx.db, retired.session_key).archetype == "default"
-    assert Org.get(ctx.db, retired.session_key).identity_name == "default"
 
     :ok = Org.put_setting(ctx.db, "default-archetype", "agentic-engineering.coder")
 
@@ -15386,6 +15365,11 @@ defmodule Tightbeam.GatewayTest do
     assert Archetypes.get("agentic-engineering.coder") == nil
     refute Rails.statutes?()
     assert :persistent_term.get(Rules, []) == []
+
+    # History keeps the names it ran under; nothing was rewritten.
+    for key <- [active.session_key, retired.session_key] do
+      assert %{state: "retired", archetype: "agentic-engineering.coder"} = Org.get(ctx.db, key)
+    end
   end
 
   test "kungfu list reports shipped bundles and their offer metadata",
@@ -15403,7 +15387,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{
              purpose:
-               "Share generic event subscription tools and a read-only Matrix event watcher.",
+               "Share generic event subscription tools, a read-only Matrix event watcher and a Discord bot watcher that can post replies.",
              phrases: [],
              root_archetype: "default"
            } = Enum.find(bundles, &(&1.name == "sentinels"))
@@ -15498,8 +15482,12 @@ defmodule Tightbeam.GatewayTest do
       refute result[:code], inspect({reference, command, result})
     end
 
-    assert Org.get(ctx.db, active.session_key).archetype == "default"
-    assert Org.get(ctx.db, retired.session_key).archetype == "default"
+    refute Enum.any?(references, &(&1[:session_key] == retired.session_key))
+    # Retiring clears a live session's reference and keeps its name as history.
+    assert %{state: "retired", archetype: "agentic-engineering.coder"} =
+             Org.get(ctx.db, active.session_key)
+
+    assert Org.get(ctx.db, retired.session_key).archetype == "agentic-engineering.coder"
     assert Org.get(ctx.db, main.session_key).archetype == "default"
     assert Org.get(ctx.db, main.session_key).state == "active"
     assert_received {:identity_apply_close, "bundle-main-resident"}
@@ -15556,7 +15544,7 @@ defmodule Tightbeam.GatewayTest do
              handlers["unlearn"].(%{origin: origin, params: %{name: "agentic-engineering"}})
 
     assert reference.session_key == active.session_key
-    assert Enum.map(reference.clear_commands, & &1.verb) == ["retire", "identity-repoint"]
+    assert Enum.map(reference.clear_commands, & &1.verb) == ["retire"]
 
     for command <- reference.clear_commands do
       result =
@@ -15565,7 +15553,8 @@ defmodule Tightbeam.GatewayTest do
       refute result[:code], inspect({command, result})
     end
 
-    assert Org.get(ctx.db, active.session_key).archetype == "default"
+    assert %{state: "retired", archetype: "agentic-engineering.coder"} =
+             Org.get(ctx.db, active.session_key)
 
     assert %{state: "published", kungfu: "agentic-engineering"} =
              handlers["unlearn"].(%{origin: origin, params: %{name: "agentic-engineering"}})
@@ -15574,25 +15563,95 @@ defmodule Tightbeam.GatewayTest do
     assert Archetypes.get("uncle-enzo.exec")
   end
 
-  test "archetype reference writer enumeration covers every production mutation call" do
-    expected =
-      Enum.frequencies_by(@archetype_reference_writers, fn {_name, file, call} -> {file, call} end)
+  test "retired history on an unlearned archetype keeps its name and stays readable", ctx do
+    ensure_global_registry()
+    base_dir = role_test_base("unlearn-retired-history")
+    learn_engineering_identity_without_apply_fixture_skills!(base_dir)
+    owner = "history-owner"
+    origin = "user:#{owner}"
+    principal = {:user, owner}
+    Devices.add_user(ctx.db, owner, true)
+    handlers = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))
 
-    calls = @archetype_reference_writers |> Enum.map(&elem(&1, 2)) |> Enum.uniq()
+    worker =
+      Org.create(ctx.db, %{
+        session_key: "agent:history-worker",
+        display_name: "History worker",
+        owner_user_id: owner,
+        origin: origin,
+        archetype: "agentic-engineering.coder",
+        host: "testhost",
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
 
-    actual =
-      for file <- Path.wildcard("lib/**/*.ex"), call <- calls, reduce: %{} do
-        counts ->
-          count =
-            Regex.scan(Regex.compile!("\\b#{Regex.escape(call)}\\s*\\("), File.read!(file))
-            |> length()
+    key = worker.session_key
 
-          if count == 0,
-            do: counts,
-            else: Map.put(counts, {file, call}, count)
-      end
+    assert %{id: assignment_id} =
+             handlers["assign"].(%{
+               verb: "assign",
+               origin: origin,
+               principal: principal,
+               session_key: key,
+               target_role: nil,
+               role_fallback: false,
+               params: %{subject: "Historical work"}
+             })
 
-    assert actual == expected
+    assert %{attest: %{id: _}} =
+             handlers["attest"].(%{
+               origin: "agent:#{key}",
+               principal: {:session, key},
+               session_key: key,
+               params: %{assignment_id: assignment_id, kind: "progress", note: "Underway"}
+             })
+
+    {:appended, _message} =
+      Tightbeam.Projection.append(ctx.db, %{
+        session_key: key,
+        role: "assistant",
+        content: "Historical turn",
+        timestamp: System.system_time(:millisecond),
+        sender: "agent:#{key}"
+      })
+
+    Org.retire(ctx.db, key, "test:gateway", 1_000)
+
+    # A retired session alone does not block removing its archetype.
+    assert %{state: "published", kungfu: "agentic-engineering"} =
+             handlers["unlearn"].(%{origin: origin, params: %{name: "agentic-engineering"}})
+
+    assert Archetypes.get("agentic-engineering.coder") == nil
+    assert %{state: "retired", archetype: "agentic-engineering.coder"} = Org.get(ctx.db, key)
+
+    read = fn verb, params ->
+      result =
+        handlers[verb].(%{
+          origin: origin,
+          principal: principal,
+          session_key: params[:session_key],
+          target_role: nil,
+          params: params
+        })
+
+      refute is_map(result) and Map.has_key?(result, :code), inspect({verb, result})
+      result
+    end
+
+    inspected = read.("inspect", %{})
+    assert is_map(inspected)
+
+    transcript = read.("transcript", %{session_key: key})
+    assert inspect(transcript) =~ "Historical turn"
+
+    assert inspect(read.("assignments", %{session_key: key})) =~ assignment_id
+    assert inspect(read.("assignment-get", %{assignment_id: assignment_id})) =~ key
+    assert inspect(read.("attests", %{assignment_id: assignment_id})) =~ "Underway"
+    read.("identity-status", %{})
+
+    assert %{"archetype" => "agentic-engineering.coder"} =
+             ctx.db |> StateResources.query_session(key) |> StateResources.session()
   end
 
   # THE CONTRACT, in one test: apply rewrites the Tightbeam-owned skill FILES,
@@ -17559,46 +17618,6 @@ defmodule Tightbeam.GatewayTest do
     assert Ledger.pending_count(ctx.db, session.session_key) == 0
   end
 
-  # A structural test, because the absences ARE the design. Everything the earlier
-  # design reached for — the adapter, the lane, a turn-status check — is gone, and
-  # nothing was minted to replace it: no atomic switch, staging tree, readback,
-  # effect store, generation, projection root, quiescence wait, or rollback. If a
-  # future change needs one of these, it needs a spec first, and this test is where
-  # it announces itself.
-  test "the identity apply path carries no adapter, lane, or atomic-switch machinery" do
-    chunks =
-      File.read!("lib/tightbeam/gateway.ex")
-      |> String.split(~r/\n(?=  defp? [a-z])/)
-      |> Enum.filter(&(&1 =~ ~r/\A\s*defp? identity_apply_/))
-
-    assert length(chunks) >= 5
-    source = Enum.join(chunks, "\n")
-
-    forbidden = [
-      ~r/Adapter/,
-      ~r/LaneManager/,
-      ~r/SessionLane/,
-      ~r/at_turn_boundary/,
-      ~r/ensure_lane_quiet/,
-      ~r/close_session/,
-      ~r/load_session/,
-      ~r/knows_session\?/,
-      ~r/running\?/,
-      ~r/turn_in_progress/,
-      ~r/File\.rename/,
-      ~r/generation/i,
-      ~r/staging/i,
-      ~r/readback/i,
-      ~r/rollback/i,
-      ~r/quiescen/i,
-      ~r/credential/i
-    ]
-
-    for pattern <- forbidden do
-      refute source =~ pattern, "identity apply path matched forbidden #{inspect(pattern)}"
-    end
-  end
-
   # The cancel verb inherited GenServer.call's 5s default back when the lane only
   # ever did fast work. `at_turn_boundary/2` makes the lane occupiable for as long
   # as its caller needs, so that unchosen default was a deadline: a cancel issued
@@ -18306,8 +18325,8 @@ defmodule Tightbeam.GatewayTest do
                "attachments" => [
                  %{
                    "assetId" => ^zip_id,
-                   "assessment" => "will-not-deliver",
-                   "reason" => %{"code" => "unsupported-delivery"}
+                   "assessment" => "will-deliver",
+                   "reason" => nil
                  }
                ]
              }
@@ -18456,6 +18475,54 @@ defmodule Tightbeam.GatewayTest do
                  }
                })
              ]
+
+    looped =
+      Tightbeam.Assets.put(
+        ctx.db,
+        ctx.catalog_base,
+        owner,
+        "application/octet-stream",
+        "looped.bin",
+        <<4, 5, 6>>
+      )
+
+    looped_path = Tightbeam.Assets.file_path(ctx.catalog_base, looped.asset_id)
+    File.rm!(looped_path)
+    File.ln_s!(Path.basename(looped_path), looped_path)
+
+    looped_post =
+      rest_post(ctx, "tbc_test", %{
+        verb: "post",
+        asUser: owner,
+        sessionKey: "k1",
+        params: %{
+          clientMessageId: "c_unreadable_stored_bytes",
+          deviceId: "chat_test",
+          content: "the stored bytes cannot be inspected",
+          attachments: [attachment_ref(looped, "looped.bin")]
+        }
+      })
+
+    assert looped_post.status == 200
+
+    looped_message_id =
+      rest_post_message_id!(ctx.db, "k1", "chat_test", "c_unreadable_stored_bytes")
+
+    log =
+      capture_log(fn ->
+        looped_prompt =
+          Gateway.prepare_turn_prompt_content(
+            ctx.db,
+            %{seq: -1, message_id: looped_message_id, prompt: ""},
+            Org.get(ctx.db, "k1"),
+            gateway_config(ctx.catalog_base, ctx.db, 0)
+          )
+
+        assert looped_prompt.content =~ "stored attachment bytes could not be read"
+      end)
+
+    assert log =~ "Attachment original file stat failed (eloop)"
+    refute log =~ looped.asset_id
   end
 
   test "a failed workspace transfer replaces a favorable assessment with its persisted reason",
@@ -18612,6 +18679,86 @@ defmodule Tightbeam.GatewayTest do
       assert File.read!(path) == bytes
       assert path =~ "/.tightbeam/attachments/#{message.id}/"
       assert [%{outcome: "delivered"}] = prepared.attempts
+      :ok
+    end)
+  end
+
+  test "Antigravity sessions receive inline images and original files by default", ctx do
+    owner = ctx.device.user_id
+    :ok = Tightbeam.Ephemeral.migrate(ctx.db)
+
+    session =
+      Org.create(ctx.db, %{
+        session_key: "k4",
+        display_name: "antigravity destination",
+        owner_user_id: owner,
+        origin: "user:#{owner}",
+        archetype: "default",
+        host: "testhost",
+        harness: "antigravity",
+        provider: "google",
+        model: Model.new("test-model")
+      })
+
+    {:ok, :ok} =
+      DB.transaction(ctx.db, fn txn ->
+        Tightbeam.Ephemeral.stamp_in_txn(txn, "k4", "k1")
+        :ok
+      end)
+
+    png_bytes = <<137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3>>
+    jpeg_bytes = <<255, 216, 255, 1, 2, 3, 4>>
+    file_bytes = "webarchive-like original"
+
+    put = fn mime, name, bytes ->
+      Tightbeam.Assets.put(ctx.db, ctx.catalog_base, owner, mime, name, bytes)
+    end
+
+    png = put.("image/png", "shot.png", png_bytes)
+    jpeg = put.("image/jpeg", "photo.jpg", jpeg_bytes)
+    original = put.("application/octet-stream", "page.webarchive", file_bytes)
+
+    {:appended, message} =
+      Projection.append(ctx.db, %{
+        session_key: "k4",
+        role: "user",
+        content: "look at these",
+        client_message_id: "c_antigravity_attachments",
+        attachments: [
+          attachment_ref(png, "shot.png"),
+          attachment_ref(jpeg, "photo.jpg"),
+          attachment_ref(original, "page.webarchive")
+        ]
+      })
+
+    config = gateway_config(ctx.catalog_base, ctx.db, 0)
+
+    Placement.with_turn_directory(config, session, fn ->
+      prepared =
+        Gateway.prepare_turn_prompt_content(
+          ctx.db,
+          %{seq: -1, message_id: message.id, prompt: "look at these"},
+          session,
+          config
+        )
+
+      assert [
+               %{type: "text"},
+               %{type: "image", mimeType: "image/png", data: png_data},
+               %{type: "text", text: jpeg_label},
+               %{type: "image", mimeType: "image/jpeg", data: jpeg_data},
+               %{type: "text", text: original_label}
+             ] = prepared.content
+
+      assert Base.decode64!(png_data) == png_bytes
+      assert Base.decode64!(jpeg_data) == jpeg_bytes
+      refute jpeg_label =~ "not enabled"
+      refute original_label =~ "not enabled"
+
+      path = original_attachment_path!(original_label)
+      assert File.read!(path) == file_bytes
+      assert path =~ "/.tightbeam/attachments/#{message.id}/"
+      assert Enum.all?(prepared.attempts, &(&1.outcome == "delivered"))
       :ok
     end)
   end

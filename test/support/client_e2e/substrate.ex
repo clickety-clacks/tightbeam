@@ -58,6 +58,59 @@ defmodule Tightbeam.ClientE2E.Substrate do
     |> List.first()
   end
 
+  @doc """
+  The turn that delivered one human post: its own turn when it was delivered
+  directly, or, when it was queued behind a running turn and delivered in a
+  notice batch, the carrier turn its source wake records as its delivery
+  (`deliveredTurnSeq`). The row's `messageId` is the message that turn
+  delivered, which a carrier's reply names in `replyToMessageId`, and its
+  `enqueuedAt` is when the post was accepted (a carrier turn is created later,
+  at release).
+  """
+  @spec delivery_turn_for_client_message(base_dir(), String.t(), String.t()) :: map() | nil
+  def delivery_turn_for_client_message(base_dir, session_key, client_message_id) do
+    direct =
+      base_dir
+      |> query("""
+      SELECT t.seq, t.sessionKey, t.status, t.origin, t.error, t.createdAt, t.startedAt,
+             t.endedAt, t.messageId, t.createdAt AS enqueuedAt
+      FROM turns t JOIN messages m ON m.id = t.messageId
+      WHERE m.clientMessageId = #{quote_string(client_message_id)}
+      """)
+      |> List.first()
+
+    direct ||
+      base_dir
+      |> query("""
+      SELECT t.seq, t.sessionKey, t.status, t.origin, t.error, t.createdAt, t.startedAt,
+             t.endedAt, t.messageId, w.createdAt AS enqueuedAt
+      FROM wakes w JOIN turns t ON t.seq = w.deliveredTurnSeq
+      WHERE w.sourceClientIdentity IS NOT NULL
+        AND json_extract(w.sourceClientIdentity, '$.targetSessionKey') = #{quote_string(session_key)}
+        AND json_extract(w.sourceClientIdentity, '$.clientMessageId') = #{quote_string(client_message_id)}
+      """)
+      |> List.first()
+  end
+
+  @doc """
+  The source wake of a human post that was queued behind a running turn. It
+  exists from the moment the post is accepted; the notice batch and its
+  membership are created only when the batch is released, in the same
+  transaction as the carrier turn.
+  """
+  @spec queued_post_sources(base_dir(), String.t(), String.t()) :: [map()]
+  def queued_post_sources(base_dir, session_key, client_message_id) do
+    query(base_dir, """
+    SELECT wakeId, state, deliveredTurnSeq, createdAt,
+           json_extract(sourceClientIdentity, '$.deviceId') AS deviceId
+    FROM wakes
+    WHERE sourceClientIdentity IS NOT NULL
+      AND json_extract(sourceClientIdentity, '$.targetSessionKey') = #{quote_string(session_key)}
+      AND json_extract(sourceClientIdentity, '$.clientMessageId') = #{quote_string(client_message_id)}
+    ORDER BY createdAt
+    """)
+  end
+
   @doc "The identified user history rows for one post, in stream order."
   @spec human_post_rows(base_dir(), String.t(), String.t()) :: [map()]
   def human_post_rows(base_dir, session_key, client_message_id) do
@@ -191,7 +244,7 @@ defmodule Tightbeam.ClientE2E.Substrate do
   def messages(base_dir, session_key) do
     query(base_dir, """
     SELECT seq, id, role, content, sender, deviceId, clientMessageId,
-           replyToClientMessageId, timestamp
+           replyToMessageId, replyToClientMessageId, timestamp
     FROM messages WHERE sessionKey = #{quote_string(session_key)} ORDER BY seq
     """)
   end
@@ -271,12 +324,38 @@ defmodule Tightbeam.ClientE2E.Substrate do
   """
   @spec turn_by_wake_id(base_dir(), String.t()) :: map() | nil
   def turn_by_wake_id(base_dir, wake_id) do
-    base_dir
-    |> query("""
-    SELECT seq, status, wakeId, messageId, origin, error
-    FROM turns WHERE wakeId = #{quote_string(wake_id)}
-    """)
-    |> List.first()
+    direct =
+      base_dir
+      |> query("""
+      SELECT seq, status, wakeId, messageId, origin, error
+      FROM turns WHERE wakeId = #{quote_string(wake_id)}
+      """)
+      |> List.first()
+
+    direct || carrier_turn(base_dir, wake_id)
+  end
+
+  # Under notice batching a wake can be delivered inside a batch whose turn
+  # carries the batch's own wakeId. The wake's row records the turn that
+  # delivered it (`deliveredTurnSeq`); that turn is returned with
+  # `deliveredWakeId` set to the dispatched id. Gateways older than that
+  # column never batch, so they have no carrier turn to find.
+  defp carrier_turn(base_dir, wake_id) do
+    recorded? =
+      query(
+        base_dir,
+        "SELECT 1 AS present FROM pragma_table_info('wakes') WHERE name = 'deliveredTurnSeq'"
+      ) != []
+
+    if recorded? do
+      base_dir
+      |> query("""
+      SELECT t.seq, t.status, t.wakeId, t.messageId, t.origin, t.error, w.wakeId AS deliveredWakeId
+      FROM wakes w JOIN turns t ON t.seq = w.deliveredTurnSeq
+      WHERE w.wakeId = #{quote_string(wake_id)}
+      """)
+      |> List.first()
+    end
   end
 
   @doc """

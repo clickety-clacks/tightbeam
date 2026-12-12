@@ -14,6 +14,8 @@ defmodule Tightbeam.TurnFailureNoticeTest do
     def init(state), do: {:ok, state}
     def handle_call({:ensure_lane, _key}, _from, state), do: {:reply, :ok, state}
     def handle_cast({:ensure_lane, _key}, state), do: {:noreply, state}
+    def handle_cast({:resume_lane, _key}, state), do: {:noreply, state}
+    def handle_cast({:resume_route, _adapter_key}, state), do: {:noreply, state}
   end
 
   setup do
@@ -206,7 +208,6 @@ defmodule Tightbeam.TurnFailureNoticeTest do
     assert retried.origin == origin
     assert retried.trigger_source == "human"
     refute retried.direct_device_post
-    assert :background = Tightbeam.Harness.Antigravity.profile(retried)
   end
 
   test "health redelivery of a failed batch carrier retains its notice identity", ctx do

@@ -33,6 +33,7 @@ PROOF_KEYS = {
     "workflow_sha",
 }
 CI_PROOF_KEYS = {"ci_run_id", "ci_run_attempt", "ci_jobs"}
+TARGETED_PROOF_KEYS = {"test_mode", "targeted_tests"}
 
 
 class Refusal(ValueError):
@@ -144,12 +145,27 @@ def verify_embedded_provenance(path: Path, expected: dict[str, Any]) -> None:
         ):
             refuse(f"{path.name}: embedded release provenance does not match the exact release")
 
+def bundled_agent_version(path: Path) -> str | None:
+    """The Harklight Agent version a package says it bundles, if it bundles one."""
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive:
+            if member.name == "tightbeam/libexec/harklight-agent.json" and member.isfile():
+                with archive.extractfile(member) as contents:
+                    return str(json.load(contents)["version"])
+    return None
+
+
 def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[str, Any]) -> dict[str, Path]:
     platforms = expected["platforms"]
     complete = platforms == PLATFORMS
     keys = PROOF_KEYS if complete else PROOF_KEYS | {"platforms"}
     if expected["ci_run_id"]:
         keys = keys | CI_PROOF_KEYS
+    if "test_mode" in proof:
+        # The manifest verifier has already bound the targeted selectors.
+        if proof["test_mode"] != "targeted" or expected["ci_run_id"]:
+            refuse("candidate proof has an unexpected test mode")
+        keys = keys | TARGETED_PROOF_KEYS
     if set(proof) != keys:
         refuse("candidate proof has an unexpected schema")
     if expected["ci_run_id"]:
@@ -199,7 +215,8 @@ def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[st
     return packages
 
 
-def provenance_value(expected: dict[str, Any], proof_sha: str, package_names: list[str]) -> dict[str, Any]:
+def provenance_value(expected: dict[str, Any], proof_sha: str, package_names: list[str],
+                     packages: dict[str, Path]) -> dict[str, Any]:
     value = {
         "format": "tightbeam-release-candidate-provenance/v1",
         "repository": expected["repository"],
@@ -217,6 +234,10 @@ def provenance_value(expected: dict[str, Any], proof_sha: str, package_names: li
     }
     if expected["ci_run_id"]:
         value["candidate"]["ci_run_id"] = expected["ci_run_id"]
+    agents = {platform: bundled_agent_version(path) for platform, path in packages.items()}
+    agents = {platform: version for platform, version in agents.items() if version}
+    if agents:
+        value["harklight_agent"] = agents
     return value
 
 
@@ -228,7 +249,7 @@ def expected_stage_files(stage_root: Path, proof_path: Path, packages: dict[str,
         f"tightbeam-{expected['version']}-{platform}-{expected['source_sha'][:7]}.tgz"
         for platform in expected["platforms"]
     ]
-    provenance = provenance_value(expected, proof_sha, names)
+    provenance = provenance_value(expected, proof_sha, names, packages)
     expected_files: dict[str, str] = {}
     for platform, name in zip(expected["platforms"], names, strict=True):
         package_path = stage_root / name
@@ -270,7 +291,7 @@ def create(args: argparse.Namespace, expected: dict[str, Any], proof_path: Path,
             shutil.copyfile(packages[platform], stage_root / name)
         shutil.copyfile(proof_path, stage_root / "release-candidate-manifest.json")
         proof_sha = digest(proof_path)
-        provenance = provenance_value(expected, proof_sha, names)
+        provenance = provenance_value(expected, proof_sha, names, packages)
         (stage_root / "release-provenance.json").write_text(
             json.dumps(provenance, indent=2, sort_keys=True) + "\n"
         )
