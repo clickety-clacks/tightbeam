@@ -4708,6 +4708,182 @@ defmodule Tightbeam.HarnessHealthTest do
     refute Tightbeam.HarnessProcess.parked?(ctx.db, {:codex, "shared", "testhost"})
   end
 
+  # Captured from `codex exec --json` (codex-cli 0.162.1) signed into a ChatGPT
+  # account whose catalog lacks the model; only the model name is replaced.
+  @codex_catalog_missing_stdout ~S"""
+  {"type":"thread.started","thread_id":"01a25f21-6e2c-7403-a2a2-b42647d385b4"}
+  {"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `gpt-catalog-missing` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
+  {"type":"turn.started"}
+  {"type":"error","message":"{\"type\":\"error\",\"status\":400,\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The 'gpt-catalog-missing' model is not supported when using Codex with a ChatGPT account.\",\"code\":\"model_not_found\",\"subreason\":\"model_not_in_accessible_catalog\"}}"}
+  {"type":"turn.failed","error":{"message":"{\"type\":\"error\",\"status\":400,\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The 'gpt-catalog-missing' model is not supported when using Codex with a ChatGPT account.\",\"code\":\"model_not_found\",\"subreason\":\"model_not_in_accessible_catalog\"}}"}}
+  """
+
+  @codex_usage_limit_stdout ~S"""
+  {"type":"thread.started","thread_id":"01a25f21-6e2c-7403-a2a2-b42647d385b5"}
+  {"type":"turn.started"}
+  {"type":"turn.failed","error":{"message":"You've hit your usage limit. Try again later."}}
+  """
+
+  for {second_answer, released?} <- [catalog_missing: true, usage_limit: false] do
+    @tag :tmp_dir
+    @tag second_answer: second_answer
+    @tag released?: released?
+    test "a recovery cycle whose second Codex model answers #{second_answer} " <>
+           if(released?, do: "releases the hold", else: "keeps the fence"),
+         ctx do
+      base_dir = ctx.tmp_dir
+      register_hosts(ctx.db, [{"testhost", %{ssh: nil, base_dir: base_dir}}])
+
+      second_stdout =
+        if ctx.second_answer == :catalog_missing,
+          do: @codex_catalog_missing_stdout,
+          else: @codex_usage_limit_stdout
+
+      second_session = "agent:harness-health:codex-second-model"
+
+      Org.create(ctx.db, %{
+        session_key: second_session,
+        display_name: "Second Codex model",
+        owner_user_id: "carla",
+        origin: "user:carla",
+        archetype: "coder",
+        host: "testhost",
+        harness: "codex",
+        provider: "openai",
+        model: Model.new("gpt-catalog-missing")
+      })
+
+      fake = write_recovery_codex!(base_dir, "gpt-catalog-missing", second_stdout)
+
+      assert {:ok, _} =
+               Tightbeam.Placement.set_env_overlay(
+                 ctx.db,
+                 "testhost",
+                 "codex",
+                 "CODEX_PATH",
+                 fake,
+                 "test"
+               )
+
+      failure_turn =
+        fail_health_turn!(
+          ctx.db,
+          ctx.main_session,
+          "codex-catalog-route-one",
+          "Codex usage limit",
+          @captured_codex_rate_limit
+        )
+
+      fail_health_turn!(
+        ctx.db,
+        second_session,
+        "codex-catalog-route-two",
+        "Codex usage limit",
+        @captured_codex_rate_limit
+      )
+
+      assert {:ok, [[incident_id]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT incidentId FROM harness_health_observations WHERE correlationId=?1",
+                 ["harness-turn:#{failure_turn.seq}:rate-limit-dead"]
+               )
+
+      assert {:ok, %{"routesComplete" => true, "routes" => routes}} =
+               DB.transaction(ctx.db, fn txn ->
+                 Tightbeam.RowReactions.Snapshot.harness_health_hold(txn, incident_id)
+               end)
+
+      assert routes |> Enum.map(& &1["model"]) |> Enum.sort() == ["gpt-5", "gpt-catalog-missing"]
+      assert Tightbeam.HarnessProcess.parked?(ctx.db, {:codex, "shared", "testhost"})
+
+      assert {:ok, cycle_id} =
+               Tightbeam.HarnessHealth.RecoverySchedule.retry_now(ctx.db, incident_id)
+
+      assert [%{"cycle_id" => ^cycle_id}] =
+               Tightbeam.HarnessHealth.RecoverySchedule.fire_due(
+                 ctx.db,
+                 System.system_time(:millisecond)
+               )
+
+      task_sup = start_supervised!(Task.Supervisor)
+      assert :ok = RecoveryCheck.start_cycle(ctx.db, base_dir, task_sup, incident_id, cycle_id)
+
+      for check <- Task.Supervisor.children(task_sup) do
+        ref = Process.monitor(check)
+        assert_receive {:DOWN, ^ref, :process, ^check, _reason}, 50_000
+      end
+
+      assert {:ok, [["gpt-5", "succeeded", nil], ["gpt-catalog-missing", outcome, excerpt]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT model,outcome,errorExcerpt FROM harness_health_recovery_checks WHERE holdId=?1 AND cycleId=?2 ORDER BY model",
+                 [incident_id, cycle_id]
+               )
+
+      # The excerpt is the provider's error, not Codex's stderr progress note.
+      refute excerpt =~ "Reading additional input from stdin"
+
+      if ctx.released? do
+        assert outcome == "uncheckable"
+
+        assert %{"status" => 400, "error" => %{"code" => "model_not_found"}} =
+                 JSON.decode!(excerpt)
+
+        assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+        refute Tightbeam.HarnessProcess.parked?(ctx.db, {:codex, "shared", "testhost"})
+      else
+        assert outcome == "failed"
+        assert excerpt == "You've hit your usage limit. Try again later."
+        assert HarnessHealth.get(ctx.db, incident_id).state == "open"
+        assert Tightbeam.HarnessProcess.parked?(ctx.db, {:codex, "shared", "testhost"})
+      end
+    end
+  end
+
+  # A Codex CLI that reads stdin to end of file like `codex exec`, succeeds for
+  # every model but `failing_model`, and answers that one as Codex does: JSON
+  # events on stdout, a progress note on stderr, exit status 1.
+  defp write_recovery_codex!(dir, failing_model, failing_stdout) do
+    help =
+      "--ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -C -m -s -c " <>
+        "--disable --output-schema --json"
+
+    features =
+      ~w(shell_tool unified_exec code_mode_host multi_agent apps plugins hooks browser_use
+         browser_use_external computer_use in_app_browser image_generation view_image sleep_tool
+         goals tool_suggest skill_search memories workspace_dependencies
+         skill_mcp_dependency_install)
+      |> Enum.join(" ")
+
+    stdout_file = Path.join(dir, "failing-model-stdout.jsonl")
+    File.write!(stdout_file, failing_stdout)
+    fake = Path.join(dir, "codex")
+
+    File.write!(fake, """
+    #!/bin/sh
+    cat >/dev/null
+    case "$1 $2" in
+      "exec --help") echo "#{help}"; exit 0 ;;
+      "features list") echo "#{features}"; exit 0 ;;
+    esac
+    model=
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-m" ]; then model=$2; fi
+      shift
+    done
+    if [ "$model" = "#{failing_model}" ]; then
+      echo "Reading additional input from stdin..." >&2
+      cat #{Tightbeam.Harness.Support.shell_quote(stdout_file)}
+      exit 1
+    fi
+    echo '{"type":"turn.completed"}'
+    """)
+
+    File.chmod!(fake, 0o755)
+    fake
+  end
+
   test "operator retry reports provider limit and credential refusal without releasing the fence",
        ctx do
     failure_turn =
