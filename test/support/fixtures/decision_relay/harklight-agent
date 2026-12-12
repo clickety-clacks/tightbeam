@@ -10,12 +10,15 @@ and message-get read without changing anything. The Server is the directory
 named by HARKLIGHT_STAND_IN_SERVER; each --state-dir is one Agent journal.
 HARKLIGHT_DEVICE_PORT=1 means the Server cannot be reached. A call without
 Tightbeam's HARKLIGHT_API_VERSION is refused. A file named
-fail-execute-once in the Server directory fails the next submit once.
+fail-execute-once in the Server directory fails the next submit once. While
+a file named hold-prepare exists, a prepare writes prepare-waiting and waits
+for hold-prepare to be removed, so a test can change Tightbeam in between.
 """
 import fcntl
 import json
 import os
 import sys
+import time
 import uuid
 
 server = os.environ["HARKLIGHT_STAND_IN_SERVER"]
@@ -58,6 +61,10 @@ def store(path, value):
 
 
 os.makedirs(server, exist_ok=True)
+if command == "send" and "--prepare" in args and os.path.exists(os.path.join(server, "hold-prepare")):
+    open(os.path.join(server, "prepare-waiting"), "w").close()
+    while os.path.exists(os.path.join(server, "hold-prepare")):
+        time.sleep(0.05)
 lock = open(os.path.join(server, "lock"), "a")
 fcntl.flock(lock, fcntl.LOCK_EX)
 with open(os.path.join(server, "calls.log"), "a") as log:
