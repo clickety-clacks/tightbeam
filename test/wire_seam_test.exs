@@ -584,7 +584,7 @@ defmodule Tightbeam.Wire.SeamTest do
         op = List.last(rest)
         send(parent, {:progress_args, Enum.drop(args, -2)})
 
-        if "--next-update-due" in args,
+        if "--next-update-due" in args or "--progress-plan-json" in args,
           do: harklight_frame(%{kind: "outcome_unknown", operation: "progress", op_id: op}, 7),
           else: progress_committed.(op, 3)
 
@@ -709,6 +709,53 @@ defmodule Tightbeam.Wire.SeamTest do
     assert updated["outcome"] == "committed"
     assert_received {:progress_args, omitted}
     refute "--next-update-due" in omitted
+
+    rejected =
+      dispatch_cli(ctx, session.cli_token, %{
+        verb: "harklight-progress",
+        params: %{messageId: "server-item", percent: 40, stage: "Index", progressPlanJson: nil}
+      })
+
+    assert JSON.decode!(rejected.resp_body)["error"]["code"] == "invalid_harklight_progress"
+    refute_received {:progress_args, _}
+
+    plan = ~s({"current_step":null})
+
+    planned =
+      JSON.decode!(
+        dispatch_cli(ctx, session.cli_token, %{
+          verb: "harklight-progress",
+          params: %{messageId: "server-item", progressPlanJson: plan}
+        }).resp_body
+      )["error"]
+
+    assert planned["outcome"] == "outcome_unknown"
+    plan_op = planned["opId"]
+    assert_received {:progress_args, plan_args}
+
+    assert plan_args == [
+             "progress",
+             "--session",
+             handle,
+             "--request",
+             "server-item",
+             "--progress-plan-json",
+             plan
+           ]
+
+    assert %{request: saved_plan} = HarklightLifecycle.lookup_change(ctx.db, "server-item")
+    assert saved_plan == plan_args ++ ["--op-id", plan_op]
+
+    settled_plan =
+      ok!(
+        dispatch_cli(ctx, session.cli_token, %{
+          verb: "harklight-settle",
+          params: %{messageId: "server-item"}
+        })
+      )
+
+    assert_received {:progress_retried, ^plan_op}
+    assert settled_plan["outcome"] == "committed"
   end
 
   test "committed Harklight sends expose mapped contradiction matches in the result", ctx do
@@ -1272,6 +1319,7 @@ defmodule Tightbeam.Wire.SeamTest do
 
     for {verb, extra} <- [
           {"harklight-progress", %{percent: 42, stage: "Review"}},
+          {"harklight-progress", %{progressPlanJson: ~s({"steps":null,"current_step":null})}},
           {"harklight-revise", %{baseRevision: 2, title: "Revised"}},
           {"harklight-retract", %{}}
         ] do

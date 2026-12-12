@@ -276,6 +276,7 @@ pub enum Command {
         progress: Option<u32>,
         progress_stage: Option<String>,
         progress_note: Option<String>,
+        progress_plan_json: Option<String>,
         blocked: Option<String>,
         next_update_due: Option<String>,
         account: Option<String>,
@@ -283,9 +284,10 @@ pub enum Command {
     HarklightProgress {
         identity: Identity,
         message: String,
-        percent: u32,
-        stage: String,
+        percent: Option<u32>,
+        stage: Option<String>,
         note: Option<String>,
+        progress_plan_json: Option<String>,
         blocked: Option<String>,
         next_update_due: Option<String>,
         account: Option<String>,
@@ -1186,13 +1188,16 @@ COMMANDS:
       For a message Tightbeam has no send record for, --session <handle> names its
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
-  harklight-progress --message <id> --percent <0..100> --stage <label> [--note <text>] [--account <name>]
-      [--blocked <reason>] [--next-update-due <when>]
+  harklight-progress --message <id> [--percent <0..100> --stage <label> [--note <text>]] [--account <name>]
+      [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
       Update a Progress message in place, preserving its reply thread.
+      Omit --percent and --stage to edit only the plan with --progress-plan-json.
+      Use null to clear steps or current_step, or omit a member to keep it.
       --blocked marks Progress as blocked and shows the reason. It can be used
       with --next-update-due.
-      --next-update-due says when you will update it next: an RFC 3339 time or a
-      duration from now such as 45m, 6h or 2d. Harklight's default is one day.
+      --next-update-due accepts an RFC 3339 time or a duration such as 45m, 6h or
+      2d. A plan-only edit without a due time keeps its existing deadline.
+      An ordinary Progress report without a due time defaults to one day.
       If it is below 100% and not updated by then, a reminder arrives as a wake.
   harklight-settle (--message <id> [--op-id <key>] | --op-id <key>) [--account <name>]
       Settle one unresolved Harklight operation using its saved request and original operation ID.
@@ -1264,7 +1269,7 @@ COMMANDS:
       [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
-      [--blocked <reason>] [--next-update-due <when>]
+      [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
       --blocked marks Progress as blocked and shows the reason. It can be used
@@ -3650,13 +3655,14 @@ fn parse_flags(
                             | "progress"
                             | "progress-stage"
                             | "progress-note"
+                            | "progress-plan-json"
                             | "blocked"
                             | "next-update-due"
                             | "account"
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--blocked <reason>] [--next-update-due <when>]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3785,6 +3791,7 @@ fn parse_flags(
                 progress,
                 progress_stage,
                 progress_note,
+                progress_plan_json: flags.get("progress-plan-json").cloned(),
                 blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
                 account: nonempty(flags, "account"),
@@ -3801,6 +3808,7 @@ fn parse_flags(
                             | "percent"
                             | "stage"
                             | "note"
+                            | "progress-plan-json"
                             | "blocked"
                             | "next-update-due"
                             | "account"
@@ -3809,22 +3817,32 @@ fn parse_flags(
             {
                 return Err("invalid Harklight Progress command flags".to_owned());
             }
-            let percent = flags
-                .get("percent")
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|n| *n <= 100)
-                .ok_or("--percent must be an integer from 0 to 100")?;
-            let stage = flags
-                .get("stage")
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
-                .ok_or("--stage requires a nonblank label")?;
+            let plan_only = flags.contains_key("progress-plan-json")
+                && !["percent", "stage", "note"]
+                    .iter()
+                    .any(|key| flags.contains_key(*key));
+            let (percent, stage) = if plan_only {
+                (None, None)
+            } else {
+                let percent = flags
+                    .get("percent")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|n| *n <= 100)
+                    .ok_or("--percent must be an integer from 0 to 100")?;
+                let stage = flags
+                    .get("stage")
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .ok_or("--stage requires a nonblank label")?;
+                (Some(percent), Some(stage))
+            };
             Ok(Command::HarklightProgress {
                 identity: identity(flags)?,
                 message: nonempty(flags, "message").ok_or("--message is required")?,
                 percent,
                 stage,
                 note: flags.get("note").cloned(),
+                progress_plan_json: flags.get("progress-plan-json").cloned(),
                 blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
                 account: flags.get("account").cloned(),
@@ -6523,7 +6541,7 @@ mod tests {
             assert!(
                 matches!(parse(strings(&["harklight-progress", "--message", "m", "--percent", percent,
                 "--stage", " arbitrary stage ", "--note", " exact\n "])),
-                Ok(Command::HarklightProgress { stage, note: Some(note), .. })
+                Ok(Command::HarklightProgress { stage: Some(stage), note: Some(note), .. })
                 if stage == " arbitrary stage " && note == " exact\n ")
             );
             assert!(
@@ -6586,6 +6604,7 @@ mod tests {
                 "Index"
             ])),
             Ok(Command::HarklightProgress {
+                progress_plan_json: None,
                 blocked: None,
                 next_update_due: None,
                 ..
@@ -6853,6 +6872,7 @@ mod tests {
                 progress: None,
                 progress_stage: None,
                 progress_note: None,
+                progress_plan_json: None,
                 blocked: None,
                 next_update_due: None,
                 account: None,
