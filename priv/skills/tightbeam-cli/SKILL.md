@@ -52,6 +52,17 @@ tightbeam harklight-result --handle <handle> --request <request-id> \
 
 Reading an entry does not acknowledge it. With Harklight Agent 0.2, use `harklight-ack` to confirm handoff of a delivered person chat or answer. Read closed lifecycle notices without acknowledging them. Reply to the request and event from a delivered person chat, or report a result for a delivered answer. Use received when the answer arrived but its effect is not confirmed, applied after applying the authorized outcome, and refused when it cannot be applied. For reply and result, an operation ID is optional. If the outcome is uncertain, retry the same native command with unchanged inputs and the operation ID returned in the response. Do not repeat an effect under a different ID while the first operation is unresolved.
 
+## Harklight Agent capture
+
+The Harklight Agent service invokes `tightbeam harklight-capture --session <full-session-key>`
+in the receiving gateway's normal authenticated CLI context. It writes exactly one v1
+envelope as a UTF-8 JSON object to stdin and closes stdin.
+
+Exit 0 means Tightbeam durably recorded the event with a wake, a held wake obligation,
+or a proven closed disposition for that item with no eligible follower. An equivalent
+replay also exits 0. A nonzero exit leaves the event queued for the Agent to retry.
+Capture itself sends no Server acknowledgment and records no application result.
+
 ## Start from the assignment
 
 Run the CLI from the assignment worktree. Let it discover the nearest

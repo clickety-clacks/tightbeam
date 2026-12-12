@@ -37,6 +37,17 @@
         "limit": {"type": "integer"}
       }
     },
+    "harklight-capture": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "originSession": {"type": "string", "flag": "session", "required": true},
+        "envelope": {"type": "object", "stdin": true, "required": true}
+      }
+    },
     "harklight-focus": {
       "surface": "cli",
       "callers": ["session", "organization"],

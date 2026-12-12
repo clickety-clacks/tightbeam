@@ -35,6 +35,7 @@
   "harklight-ack": ["harklight-ack", "--handle", "fixture", "--event", "fixture"],
   "harklight-briefings-catchup": ["harklight-briefings-catchup"],
   "harklight-focus": ["harklight-focus"],
+  "harklight-capture": ["harklight-capture", "--session", "fixture"],
   "harklight-focus-subscribe": ["harklight-focus-subscribe"],
   "harklight-follow": ["harklight-follow", "--handle", "fixture"],
   "harklight-listener-restore": ["harklight-listener-restore", "--handle", "fixture"],

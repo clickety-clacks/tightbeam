@@ -61,6 +61,179 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     %{db: db, call: call, main: main}
   end
 
+  test "late capture on a completed handle needs an exact end or own supersede", %{
+    db: db,
+    call: call
+  } do
+    first = pending(db, call, "first")
+    second = pending(db, call, "second")
+    assert %{state: "registered"} = bind(db, call, first)
+    {encoded, 0} = committed(second)
+
+    receipt =
+      put_in(JSON.decode!(encoded)["response"], ["message", "via"], %{
+        "kind" => "device",
+        "id" => "device-2"
+      })
+
+    assert %{state: "registered"} =
+             HarklightWakes.bind_send(
+               db,
+               call,
+               second.op,
+               second.payload,
+               JSON.encode!(receipt),
+               second.handle,
+               "app:example",
+               "i13"
+             )
+
+    envelope = %{
+      "version" => 1,
+      "account" => "second",
+      "connectionId" => "device-2",
+      "sessionHandle" => second.handle,
+      "opId" => second.op,
+      "senderId" => "app:example",
+      "itemId" => "i13",
+      "eventId" => "terminal:i13:superseded:1",
+      "feedPosition" => "77",
+      "requestRevision" => 1,
+      "terminal" => %{"state" => "superseded", "at_ms" => 1}
+    }
+
+    capture = fn event ->
+      HarklightWakes.receive_agent_event(
+        db,
+        %{call | params: %{origin_session: call.session_key, envelope: event}}
+      )
+    end
+
+    # Same sender and item ID on another account must never qualify this handle.
+    HarklightLifecycle.retract_committed(db, HarklightLifecycle.lookup(db, first.op), Id.uuid4())
+
+    rows(db, "UPDATE harklight_wake_handles SET state='complete' WHERE handle=?1", [second.handle])
+
+    assert %{code: "harklight_origin_unavailable"} = capture.(envelope)
+
+    rows(
+      db,
+      """
+      INSERT INTO harklight_follow_message_ends(senderId,messageId,handle,opId,replacementId,endedBySessionKey,endKind)
+      VALUES('app:example','i13',?1,?2,'i14','another-session','superseded')
+      """,
+      [second.handle, Id.uuid4()]
+    )
+
+    assert %{code: "harklight_origin_unavailable"} = capture.(envelope)
+
+    rows(db, "UPDATE harklight_follow_message_ends SET endedBySessionKey=?1 WHERE handle=?2", [
+      call.session_key,
+      second.handle
+    ])
+
+    rows(db, "UPDATE harklight_wake_handles SET state='unavailable' WHERE handle=?1", [
+      second.handle
+    ])
+
+    assert %{code: "harklight_origin_unavailable"} = capture.(envelope)
+
+    rows(db, "UPDATE harklight_wake_handles SET state='complete' WHERE handle=?1", [second.handle])
+
+    assert %{code: "harklight_origin_unavailable"} =
+             capture.(%{envelope | "terminal" => %{"state" => "expired"}})
+
+    assert [] == rows(db, "SELECT eventId FROM harklight_agent_captures")
+    assert %{accepted: true} = capture.(envelope)
+    assert %{accepted: true} = capture.(envelope)
+    assert %{code: "harklight_capture_conflict"} = capture.(%{envelope | "feedPosition" => "78"})
+
+    assert [[saved]] =
+             rows(db, "SELECT rawLine FROM harklight_wake_suppressed_entries WHERE handle=?1", [
+               second.handle
+             ])
+
+    assert JSON.decode!(saved)["capture"] === envelope
+    assert [] == rows(db, "SELECT wakeId FROM harklight_wake_deliveries")
+  end
+
+  test "Agent capture binds overlapping event and item IDs to each enrolled send", %{
+    db: db,
+    call: call
+  } do
+    event = "entry:overlap"
+    raw = %{"kind" => "reply", "author" => "person", "entry_id" => "overlap", "text" => "Hello"}
+
+    for account <- ["first", "second"] do
+      record = pending(db, call, account)
+      device = "device-" <> account
+
+      envelope = %{
+        "version" => 1,
+        "connectionId" => device,
+        "account" => account,
+        "sessionHandle" => record.handle,
+        "opId" => record.op,
+        "senderId" => "app:example",
+        "itemId" => "i13",
+        "requestRevision" => nil,
+        "eventId" => event,
+        "feedPosition" => "763",
+        "entry" => raw
+      }
+
+      receive_capture = fn changes ->
+        HarklightWakes.receive_agent_event(db, %{
+          principal: {:process, "harklight-capture"},
+          transport_session_key: nil,
+          params: %{origin_session: call.session_key, envelope: Map.merge(envelope, changes)}
+        })
+      end
+
+      assert %{code: _} = receive_capture.(%{})
+      {encoded, 0} = committed(record)
+
+      response =
+        JSON.decode!(encoded)["response"]
+        |> put_in(["message", "via"], %{"kind" => "device", "id" => device})
+
+      assert %{state: "registered"} =
+               HarklightWakes.bind_send(
+                 db,
+                 call,
+                 record.op,
+                 record.payload,
+                 JSON.encode!(response),
+                 record.handle,
+                 "app:example",
+                 "i13"
+               )
+
+      assert %{code: _} = receive_capture.(%{"connectionId" => "wrong"})
+      assert %{code: _} = receive_capture.(%{"account" => nil})
+      assert %{accepted: true, event_id: ^event, connection_id: ^device} = receive_capture.(%{})
+      assert %{accepted: true} = receive_capture.(%{})
+
+      assert %{code: "harklight_capture_conflict"} =
+               receive_capture.(%{"entry" => Map.put(raw, "text", "Changed")})
+
+      assert [[1, line]] =
+               rows(db, "SELECT feedCursor,rawLine FROM harklight_wake_entries WHERE handle=?1", [
+                 record.handle
+               ])
+
+      assert JSON.decode!(line)["capture"] == envelope
+
+      assert [[1]] =
+               rows(db, "SELECT COUNT(*) FROM harklight_wake_deliveries WHERE handle=?1", [
+                 record.handle
+               ])
+    end
+
+    assert [[2]] =
+             rows(db, "SELECT COUNT(*) FROM harklight_agent_captures WHERE eventId=?1", [event])
+  end
+
   test "settlement and original-operation updates keep colliding account items independent", %{
     db: db,
     call: call,

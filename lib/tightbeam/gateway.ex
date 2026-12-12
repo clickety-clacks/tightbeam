@@ -1282,6 +1282,9 @@ defmodule Tightbeam.Gateway do
       {"people-event", []} => people_dispatch,
       {"people-lookup", []} => people_dispatch,
       {"people-wait", []} => people_dispatch,
+      {"harklight-capture", []} => fn call ->
+        HarklightWakes.receive_agent_event(db, call)
+      end,
       {"harklight-send", []} => fn call ->
         HarklightSend.send_request(db, call, runner: Map.get(config, :harklight_send_runner))
       end,
