@@ -574,16 +574,29 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
          cycle_id
        )
        when is_list(routes) and routes != [] do
-    Enum.all?(routes, fn route ->
-      case Txn.q(
-             txn,
-             "SELECT outcome FROM harness_health_recovery_checks WHERE holdId=?1 AND cycleId=?2 AND routeKey=?3",
-             [hold_id, cycle_id, route_key(route)]
-           ) do
-        [["succeeded"]] -> true
-        _ -> false
-      end
-    end)
+    # A route whose model the account's catalog does not offer cannot be
+    # checked, so it does not hold the lane for routes that succeeded.
+    outcomes =
+      Enum.map(routes, fn route ->
+        case Txn.q(
+               txn,
+               "SELECT outcome,errorExcerpt FROM harness_health_recovery_checks WHERE holdId=?1 AND cycleId=?2 AND routeKey=?3",
+               [hold_id, cycle_id, route_key(route)]
+             ) do
+          [["succeeded", _excerpt]] ->
+            :succeeded
+
+          [["uncheckable", excerpt]] ->
+            if Tightbeam.Harness.RecoveryProbe.model_not_offered?(excerpt),
+              do: :model_not_offered,
+              else: :blocking
+
+          _ ->
+            :blocking
+        end
+      end)
+
+    :succeeded in outcomes and :blocking not in outcomes
   end
 
   defp all_current_routes_succeeded?(_txn, _hold_id, _hold, _cycle_id), do: false

@@ -13,6 +13,18 @@ Tightbeam's HARKLIGHT_API_VERSION is refused. A file named
 fail-execute-once in the Server directory fails the next submit once. While
 a file named hold-prepare exists, a prepare writes prepare-waiting and waits
 for hold-prepare to be removed, so a test can change Tightbeam in between.
+
+Answers take the shapes a released Server 0.2.54 and Agent 0.2.26 returned:
+a request's --choices-json entries {id, label} become value actions whose
+value is the id; an answer is a terminal {state answered, at_ms,
+answer_author, outcome}, where a tapped choice is outcome {kind choice, id,
+label}, typed text equal to a choice's value is that choice, and other typed
+text is {kind reply, text}; a message's revision is 1. `answer` acts as the
+person's client: --choice LABEL or --comment TEXT, with the author taken from
+HARKLIGHT_STAND_IN_ANSWER_AUTHOR (person by default; "missing" leaves it
+out, as an older Server does). `result` with the same operation id repeats;
+a different one after a result is 409 already_closed. `listen --follow`
+prints a line whenever the session's messages change.
 """
 import fcntl
 import json
@@ -74,6 +86,17 @@ if os.environ.get("HARKLIGHT_DEVICE_PORT") == "1":
     sys.exit(1)
 
 db_path = os.path.join(server, "server.json")
+if command == "listen":
+    lock.close()
+    session = option("--session")
+    seen = None
+    while True:
+        current = json.dumps([m for m in load(db_path, {"messages": []})["messages"] if m["session"] == session])
+        if current != seen:
+            seen = current
+            print(json.dumps({"kind": "message", "session": session}), flush=True)
+        time.sleep(0.1)
+
 db = load(db_path, {"messages": [], "ops": {}})
 os.makedirs(state, exist_ok=True)
 journal_path = os.path.join(state, "journal.json")
@@ -90,8 +113,18 @@ def commit(op):
             "item_id": item,
             "session": a[a.index("--session") + 1],
             "sender": a[a.index("--sender-id") + 1],
-            "message": {"title": a[a.index("--title") + 1], "body": a[a.index("--body") + 1]},
+            "message": {
+                "title": a[a.index("--title") + 1],
+                "body": a[a.index("--body") + 1],
+                "message_type": a[a.index("--type") + 1],
+                "answer_ui": {"actions": [
+                    {"id": c["id"], "kind": "value", "label": c["label"], "value": c["id"]}
+                    for c in load(a[a.index("--choices-json") + 1], [])
+                ]},
+            },
+            "revision": 1,
             "terminal": None,
+            "result": None,
         })
         db["ops"][op] = item
         store(db_path, db)
@@ -144,6 +177,39 @@ elif command == "retract":
     found[0]["terminal"] = {"state": "retracted"}
     store(db_path, db)
     out({"kind": "committed", "op_id": option("--op-id")})
+elif command == "answer":
+    found = [m for m in db["messages"] if m["item_id"] == option("--item-id")]
+    if not found:
+        out({"kind": "refused", "status": 404, "error": "not_found"}, 2)
+    if found[0]["terminal"]:
+        out({"kind": "refused", "status": 409, "error": "already_closed"}, 2)
+    actions = found[0]["message"]["answer_ui"]["actions"]
+    if option("--choice") is not None:
+        action = next(a for a in actions if a["label"] == option("--choice"))
+    else:
+        action = next((a for a in actions if a["value"] == option("--comment")), None)
+    if action:
+        outcome = {"kind": "choice", "id": action["id"], "label": action["label"]}
+    else:
+        outcome = {"kind": "reply", "text": option("--comment")}
+    terminal = {"state": "answered", "at_ms": int(time.time() * 1000), "outcome": outcome}
+    author = os.environ.get("HARKLIGHT_STAND_IN_ANSWER_AUTHOR", "person")
+    if author != "missing":
+        terminal["answer_author"] = author
+    found[0]["terminal"] = terminal
+    store(db_path, db)
+    out({"kind": "committed"})
+elif command == "result":
+    found = [m for m in db["messages"] if m["item_id"] == option("--item-id")]
+    if not found:
+        out({"kind": "refused", "status": 404, "error": "not_found"}, 2)
+    op = option("--op-id")
+    current = found[0].get("result")
+    if current and current["result_ref"] != op:
+        out({"kind": "refused", "status": 409, "error": "already_closed", "op_id": op}, 2)
+    found[0]["result"] = {"status": option("--status"), "result_ref": op, "revision": 1}
+    store(db_path, db)
+    out({"kind": "committed", "op_id": op})
 else:
     print("stand-in: unsupported command " + command, file=sys.stderr)
     sys.exit(64)
