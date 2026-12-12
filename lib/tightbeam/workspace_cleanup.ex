@@ -1312,7 +1312,16 @@ defmodule Tightbeam.WorkspaceCleanup do
 
     threshold = stuck_attempt_limit(config)
 
-    stuck? = "mount_boundary" in reasons or (signature != [] and streak >= threshold)
+    # A workspace waiting on a process or an outside worktree is retaken with
+    # backoff until it is free. A held workspace already in its archive stays
+    # marked stuck, so an older build, which has no loss scan in the archive,
+    # leaves it alone.
+    waiting? = Enum.any?(reasons, &(&1 in ["workspace_in_use", "linked_worktree_outside"]))
+
+    stuck? =
+      "mount_boundary" in reasons or Map.get(summary, :held_archive) == true or
+        (signature != [] and streak >= threshold and not waiting?)
+
     actions = blocker_operator_actions(reasons)
 
     {summary
@@ -1330,6 +1339,10 @@ defmodule Tightbeam.WorkspaceCleanup do
 
       "mount_boundary" ->
         "Move or remove the nested mount, then retry the cleanup."
+
+      "workspace_in_use" ->
+        "The workspace stays where it is: a running process uses the listed path. " <>
+          "Cleanup retries and moves it once nothing uses it."
 
       "linked_worktree_outside" ->
         "The workspace stays where it is: a listed repository has a linked worktree " <>
@@ -1511,7 +1524,7 @@ defmodule Tightbeam.WorkspaceCleanup do
          artifact_path_spelling_mismatch artifact_path_unrepresentable cleanup_incomplete
          cleanup_result_unconfirmed cleanup_runner_failed cleanup_runner_result_invalid
          cleanup_runner_timeout_invalid directory_remove_failed directory_unavailable
-         entry_changed entry_remove_failed linked_worktree_outside mount_boundary
+         entry_changed entry_remove_failed linked_worktree_outside mount_boundary workspace_in_use
          retirement_host_unavailable
          retirement_route_changed route_changed symlink_route uncaptured_work
          unrecorded_inventory_unavailable unsupported_newline_path workspace_path_invalid
@@ -2255,6 +2268,31 @@ defmodule Tightbeam.WorkspaceCleanup do
       done
     )
 
+    # A linked worktree outside the workspace, of a repository inside it,
+    # stops working if the repository moves; the report names the repository.
+    # Uses $repo and $rel of the repository being scanned.
+    report_outside_worktree() {
+      common=$(git_in_repo rev-parse --git-common-dir 2>/dev/null) || common=
+      case "$common" in
+        ""|/*) ;;
+        *) common=$repo/$common ;;
+      esac
+      common_real=$(CDPATH= cd -P "$common" 2>/dev/null && pwd -P) || common_real=
+      case "$common_real" in
+        "$scan_root_real"/*)
+          printf '%s\n' "$1" | sed -n 's/^worktree //p' | while IFS= read -r tree; do
+            case "$tree" in
+              "$scan_root"|"$scan_root"/*|"$scan_root_real"|"$scan_root_real"/*) continue ;;
+            esac
+            if [ -e "$tree" ]; then
+              printf 'X\t%s\n' "$(emit_path "$rel")"
+              break
+            fi
+          done
+          ;;
+      esac
+    }
+
     # Prints one L line when the repository holds work that no durable remote has.
     # The line carries a digest of the repository state; an acknowledgement is
     # bound to that digest, so changed work needs a fresh acknowledgement.
@@ -2263,8 +2301,15 @@ defmodule Tightbeam.WorkspaceCleanup do
       repo=$1
       rel=$2
       bare=$3
-      under_protected "$rel" && return 0
       export GIT_CEILING_DIRECTORIES=${repo%/*}
+      if under_protected "$rel"; then
+        # A recorded artifact keeps its repository, but a move into the
+        # archive still breaks an outside worktree of it. In the archive it
+        # has already moved, and a kept repository is never removed.
+        [ "$archive_held" -eq 0 ] && command -v git >/dev/null 2>&1 &&
+          report_outside_worktree "$(git_in_repo worktree list --porcelain 2>/dev/null)"
+        return 0
+      fi
       if ! command -v git >/dev/null 2>&1; then
         is_acknowledged git "$rel@" || emit_loss git "$rel" "git unavailable; repository state unknown"
         return 0
@@ -2301,27 +2346,7 @@ defmodule Tightbeam.WorkspaceCleanup do
         emit_loss git "$rel" "Git worktree list unavailable; repository state unknown"
         return 0
       }
-      # A linked worktree outside the workspace, of a repository inside it,
-      # stops working if the repository moves; the report names the repository.
-      common=$(git_in_repo rev-parse --git-common-dir 2>/dev/null) || common=
-      case "$common" in
-        ""|/*) ;;
-        *) common=$repo/$common ;;
-      esac
-      common_real=$(CDPATH= cd -P "$common" 2>/dev/null && pwd -P) || common_real=
-      case "$common_real" in
-        "$scan_root_real"/*)
-          printf '%s\n' "$worktrees" | sed -n 's/^worktree //p' | while IFS= read -r tree; do
-            case "$tree" in
-              "$scan_root"|"$scan_root"/*|"$scan_root_real"|"$scan_root_real"/*) continue ;;
-            esac
-            if [ -e "$tree" ]; then
-              printf 'X\t%s\n' "$(emit_path "$rel")"
-              break
-            fi
-          done
-          ;;
-      esac
+      report_outside_worktree "$worktrees"
       # Include detached HEADs of all linked worktrees, including those outside
       # the workdir. Git's bare worktree record omits HEAD itself.
       detached=$(printf '%s\\n' "$worktrees" | awk '/^HEAD / { head = $2 } /^detached/ { print head }')
@@ -2426,6 +2451,42 @@ defmodule Tightbeam.WorkspaceCleanup do
       ! find "$1" -xdev -type d -exec sh -c 'stat -c %d "$@" 2>/dev/null || stat -f %d "$@"' sh {} + |
         grep -qvx "$tree_device"
     }
+
+    # The first path inside the tree that a running process on this host uses:
+    # its working directory, its executable, an open file, or a path among
+    # its arguments. Linux answers from /proc, other hosts from lsof and ps.
+    # A host with neither cannot rule a process out, so the tree counts as in
+    # use and "." is printed. Prints nothing, and fails, when nothing uses it.
+    workspace_in_use() (
+      cd / || exit 0
+      use_root=$1
+      use_real=$(CDPATH= cd -P "$use_root" 2>/dev/null && pwd -P) || use_real=$use_root
+      inside='$0 == a || $0 == b || index($0, a "/") == 1 || index($0, b "/") == 1 { print; exit }'
+      if [ -d /proc/self/fd ] && [ -r /proc/self/cmdline ]; then
+        used=$(find /proc -mindepth 2 -maxdepth 3 ! -path "/proc/$$/*" \\( -path '/proc/[0-9]*/cwd' -o -path '/proc/[0-9]*/exe' -o -path '/proc/[0-9]*/fd/*' \\) \\( -lname "$use_root" -o -lname "$use_root/*" -o -lname "$use_real" -o -lname "$use_real/*" \\) -print 2>/dev/null | head -n 1)
+        if [ -n "$used" ]; then
+          used=$(readlink "$used" 2>/dev/null) || used=.
+        else
+          for cmdline in /proc/[0-9]*/cmdline; do
+            [ "$cmdline" != "/proc/$$/cmdline" ] || continue
+            used=$(tr '\\000' '\\n' < "$cmdline" 2>/dev/null | awk -v a="$use_root" -v b="$use_real" "$inside")
+            [ -z "$used" ] || break
+          done
+        fi
+      elif command -v lsof >/dev/null 2>&1 && open_files=$(lsof -n -P -w -Fn 2>/dev/null) && [ -n "$open_files" ]; then
+        used=$( { printf '%s\\n' "$open_files" | sed -n 's/^n//p'; ps -axww -o command= 2>/dev/null | tr ' ' '\\n'; } |
+                awk -v a="$use_root" -v b="$use_real" "$inside")
+      else
+        used=.
+      fi
+      [ -n "$used" ] || exit 1
+      case "$used" in
+        "$use_root"/*) used=${used#"$use_root"/} ;;
+        "$use_real"/*) used=${used#"$use_real"/} ;;
+        "$use_root"|"$use_real") used=. ;;
+      esac
+      printf '%s\\n' "$used"
+    )
 
     exact_keep_path() (
       set +f
@@ -2551,7 +2612,18 @@ defmodule Tightbeam.WorkspaceCleanup do
     # first, so the workspace is never judged apart from what already moved.
     if [ "$scan_only" -eq 0 ] && [ -n "$archive" ] && [ -d "$archive" ] && [ ! -L "$archive" ] &&
        [ -d "$root" ] && [ ! -L "$root" ]; then
-      if ! tree_on_one_device "$root"; then
+      outside_worktrees=$(scan_losses | sed -n 's/^X[[:space:]]//p')
+      if [ -n "$outside_worktrees" ]; then
+        for outside_hex in $outside_worktrees; do
+          printf 'E\tlinked_worktree_outside\t%s\n' "$outside_hex"
+        done
+        printf 'DONE\t1\n'
+        exit 2
+      elif in_use=$(workspace_in_use "$root"); then
+        emit_error workspace_in_use "$in_use"
+        printf 'DONE\t1\n'
+        exit 2
+      elif ! tree_on_one_device "$root"; then
         emit_error mount_boundary .
         printf 'DONE\t1\n'
         exit 2
@@ -2629,6 +2701,15 @@ defmodule Tightbeam.WorkspaceCleanup do
           scan_output=$(scan_losses)
           outside_worktrees=$(printf '%s\n' "$scan_output" | sed -n 's/^X[[:space:]]//p')
           scan_output=$(printf '%s\n' "$scan_output" | grep -v '^X' || :)
+          # A repository a linked worktree outside still uses is neither
+          # removed nor moved, with or without losses or an acknowledgement.
+          if [ -n "$outside_worktrees" ] && [ "$scan_only" -eq 0 ]; then
+            for outside_hex in $outside_worktrees; do
+              printf 'E\tlinked_worktree_outside\t%s\n' "$outside_hex"
+            done
+            loss_hold=1
+            had_error=1
+          fi
           if inventory_output=$(scan_unrecorded); then
             inventory_keep=$(printf '%s\\n' "$inventory_output" | sed -n 's/^K[[:space:]]//p')
             retained_dirs=$(printf '%s\\n' "$inventory_output" | sed -n 's/^D[[:space:]]//p')
@@ -2676,9 +2757,10 @@ defmodule Tightbeam.WorkspaceCleanup do
               printf 'H\n'
             elif [ "$inventory_failed" -eq 0 ] && [ -n "$archive" ]; then
               if [ -n "$outside_worktrees" ]; then
-                for outside_hex in $outside_worktrees; do
-                  printf 'E\tlinked_worktree_outside\t%s\n' "$outside_hex"
-                done
+                :
+              elif in_use=$(workspace_in_use "$root"); then
+                # A running process works in it; it moves once nothing does.
+                emit_error workspace_in_use "$in_use"
               elif ! tree_on_one_device "$root"; then
                 emit_error mount_boundary .
               elif move_workspace "$workspace_root" "$archive"; then
