@@ -514,6 +514,11 @@ impl Relay {
             let Some(current) = self.detail(rid)? else {
                 return Ok(());
             };
+            // This read stands alone: hold it to the same checks before use.
+            if !hold_row(&current) || !complete_hold(&current) {
+                self.report(rid, "exact-detail-unknown");
+                return Ok(());
+            }
             if text(&current, "status") != Some("open") {
                 set_phase(record, "closed");
                 self.put(rid, record)?;
@@ -1094,8 +1099,8 @@ fn close_inherited_on_exec() -> Result<(), String> {
     Ok(())
 }
 
-/// Runs until the stream ends or fails; the caller starts it again, which
-/// rebuilds the subscription and catch-up.
+/// Subscribes again, with a fresh catch-up, each time a live watch ends.
+/// Returns only when a subscription fails; the gateway then starts it again.
 pub fn run_relay(args: &[String]) -> Result<i32, String> {
     let (owner, state) = parse(args)?;
     unsafe { libc::umask(0o077) };

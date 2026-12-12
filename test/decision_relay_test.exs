@@ -196,7 +196,7 @@ defmodule Tightbeam.DecisionRelayTest do
         # Retiring any session the owner holds closes the owner's change feeds.
         Org.retire(ctx.db, retiring.session_key, "user:" <> @owner)
         later = file(ctx, @owner, "after-retirement")
-        await(fn -> sent(ctx, later) end)
+        assert [_] = await(fn -> sent(ctx, later) end)
       end)
 
     assert log =~ "decision-watch: gateway policy closed the connection"
@@ -252,6 +252,47 @@ defmodule Tightbeam.DecisionRelayTest do
     await(fn -> sent(ctx, hold) end)
     assert sent(ctx, answered) == []
     assert sent(ctx, withdrawn) == []
+  end
+
+  test "an incomplete read after preparing leaves the send pending", ctx do
+    if ctx.harklight.stand_in do
+      server = ctx.harklight.server
+      File.mkdir_p!(server)
+      File.write!(Path.join(server, "hold-prepare"), "")
+      start_relay(ctx)
+      id = file(ctx, @owner, "incomplete-read")
+      await(fn -> File.exists?(Path.join(server, "prepare-waiting")) end)
+
+      # The send's own read of the request, after preparing, comes back
+      # without usable options. (A hold is never stored without options;
+      # this stands in for an incomplete response.)
+      {:ok, [[options]]} =
+        DB.query(ctx.db, "SELECT options FROM decision_requests WHERE id=?1", [id])
+
+      {:ok, _} = DB.query(ctx.db, "UPDATE decision_requests SET options='{}' WHERE id=?1", [id])
+      File.rm!(Path.join(server, "hold-prepare"))
+
+      await(fn ->
+        Enum.any?(calls(ctx), fn [cmd | args] -> cmd == "send" and "--prepare" in args end) and
+          match?(%{"phase" => "prepared", "retry" => _}, tracked(ctx, id))
+      end)
+
+      refute Enum.any?(calls(ctx), fn [cmd | args] -> cmd == "send" and "--execute" in args end)
+
+      # A complete read again: the same prepared operation is sent, once.
+      {:ok, _} =
+        DB.query(ctx.db, "UPDATE decision_requests SET options=?2 WHERE id=?1", [id, options])
+
+      [message] = await(fn -> sent(ctx, id) end)
+      assert message["sender"] == "app:tightbeam/decision-request-relay"
+
+      [prepared] =
+        for [cmd | args] <- calls(ctx), cmd == "send", "--prepare" in args, do: op_id(args)
+
+      assert Enum.any?(calls(ctx), fn [cmd | args] ->
+               cmd == "send" and "--execute" in args and op_id(args) == prepared
+             end)
+    end
   end
 
   defp relay_port, do: :sys.get_state(DecisionRelay).relays[@owner]
