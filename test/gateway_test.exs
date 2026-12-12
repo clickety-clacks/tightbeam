@@ -730,19 +730,24 @@ defmodule Tightbeam.GatewayTest do
       if context[:inspect_disk] do
         base = Path.join(System.tmp_dir!(), "inspect-scale-#{System.unique_integer([:positive])}")
         on_exit(fn -> File.rm_rf!(base) end)
-        path = Path.join(base, "state.db")
-        start_memory_fixture(path)
+        prepared = Tightbeam.GuardRuntimeFixture.prepare!(base, "schema_shape_runtime.exs")
+
+        start_memory_fixture(
+          path: Path.join(prepared.base, "state.db"),
+          guard_inputs: [],
+          payload_root: prepared.payload
+        )
       else
         start_memory_fixture()
       end
     end
   end
 
-  defp start_memory_fixture(db_path \\ ":memory:") do
+  defp start_memory_fixture(db_opts \\ [path: ":memory:"]) do
     db = :"gateway_db_#{System.unique_integer([:positive])}"
     registry = :"gateway_registry_#{System.unique_integer([:positive])}"
     start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
-    start_supervised!({DB, path: db_path, name: db, guard_inputs: []})
+    start_supervised!({DB, Keyword.put(db_opts, :name, db)})
     :ok = Tightbeam.Schema.ensure_all(db)
     start_supervised!({ConnRegistry, name: registry})
     # Named globally, like CoordinatorStub: a prompt delivery reaches its lane
