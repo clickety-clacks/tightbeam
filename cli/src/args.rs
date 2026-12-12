@@ -276,6 +276,7 @@ pub enum Command {
         progress: Option<u32>,
         progress_stage: Option<String>,
         progress_note: Option<String>,
+        blocked: Option<String>,
         next_update_due: Option<String>,
         account: Option<String>,
     },
@@ -285,6 +286,7 @@ pub enum Command {
         percent: u32,
         stage: String,
         note: Option<String>,
+        blocked: Option<String>,
         next_update_due: Option<String>,
     },
     HarklightBriefingsCatchup {
@@ -1179,8 +1181,10 @@ COMMANDS:
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
   harklight-progress --message <id> --percent <0..100> --stage <label> [--note <text>]
-      [--next-update-due <when>]
+      [--blocked <reason>] [--next-update-due <when>]
       Update a Progress message in place, preserving its reply thread.
+      --blocked marks Progress as blocked and shows the reason. It can be used
+      with --next-update-due.
       --next-update-due says when you will update it next: an RFC 3339 time or a
       duration from now such as 45m, 6h or 2d. Harklight's default is one day.
       If it is below 100% and not updated by then, a reminder arrives as a wake.
@@ -1247,9 +1251,11 @@ COMMANDS:
       [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
-      [--next-update-due <when>]
+      [--blocked <reason>] [--next-update-due <when>]
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
+      --blocked marks Progress as blocked and shows the reason. It can be used
+      with --next-update-due.
       For Progress, --next-update-due says when you will update it next: an RFC 3339
       time or a duration from now such as 45m, 6h or 2d. Harklight's default is one
       day. If it is below 100% and not updated by then, a reminder arrives as a wake.
@@ -3599,12 +3605,13 @@ fn parse_flags(
                             | "progress"
                             | "progress-stage"
                             | "progress-note"
+                            | "blocked"
                             | "next-update-due"
                             | "account"
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--next-update-due <when>]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--blocked <reason>] [--next-update-due <when>]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3733,6 +3740,7 @@ fn parse_flags(
                 progress,
                 progress_stage,
                 progress_note,
+                blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
                 account: nonempty(flags, "account"),
             })
@@ -3748,6 +3756,7 @@ fn parse_flags(
                             | "percent"
                             | "stage"
                             | "note"
+                            | "blocked"
                             | "next-update-due"
                     )
                 })
@@ -3770,6 +3779,7 @@ fn parse_flags(
                 percent,
                 stage,
                 note: flags.get("note").cloned(),
+                blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
             })
         }
@@ -6517,6 +6527,7 @@ mod tests {
                 "Index"
             ])),
             Ok(Command::HarklightProgress {
+                blocked: None,
                 next_update_due: None,
                 ..
             })
@@ -6783,6 +6794,7 @@ mod tests {
                 progress: None,
                 progress_stage: None,
                 progress_note: None,
+                blocked: None,
                 next_update_due: None,
                 account: None,
             })

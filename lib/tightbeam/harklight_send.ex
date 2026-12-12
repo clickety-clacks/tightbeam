@@ -1075,9 +1075,14 @@ defmodule Tightbeam.HarklightSend do
   # The due time is passed to the Agent as given; the Agent parses it.
   defp text_or_nil?(value), do: is_nil(value) or is_binary(value)
 
+  defp valid_blocked_reason?(params) do
+    not Map.has_key?(params, :blocked) or is_binary(params[:blocked])
+  end
+
   defp change_args("progress", p, record) do
-    if Enum.all?(Map.keys(p), &(&1 in ~w(message_id percent stage note next_update_due)a)) and
-         valid_progress?(p[:percent], p[:stage], p[:note]) and text_or_nil?(p[:next_update_due]) do
+    if Enum.all?(Map.keys(p), &(&1 in ~w(message_id percent stage note blocked next_update_due)a)) and
+         valid_progress?(p[:percent], p[:stage], p[:note]) and
+         valid_blocked_reason?(p) and text_or_nil?(p[:next_update_due]) do
       {:ok,
        HarklightAgent.progress_args(
          record.handle,
@@ -1085,7 +1090,8 @@ defmodule Tightbeam.HarklightSend do
          p.percent,
          p.stage,
          p[:note],
-         p[:next_update_due]
+         p[:next_update_due],
+         p[:blocked]
        )}
     else
       {:error, "invalid_harklight_progress"}
@@ -1458,7 +1464,7 @@ defmodule Tightbeam.HarklightSend do
       ~w(
         harklight_session sender_id title message_type message_kind importance stake by_when reply
         body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
-        next_update_due account
+        blocked next_update_due account
       )a
 
     session = params[:harklight_session]
@@ -1525,7 +1531,7 @@ defmodule Tightbeam.HarklightSend do
       not (is_list(supersedes) and Enum.all?(supersedes, &is_binary/1)) ->
         {:error, "invalid_harklight_send"}
 
-      not text_or_nil?(params[:next_update_due]) ->
+      not valid_blocked_reason?(params) or not text_or_nil?(params[:next_update_due]) ->
         {:error, "invalid_harklight_send"}
 
       not is_nil(params[:filing_wake_id]) and
@@ -1543,7 +1549,8 @@ defmodule Tightbeam.HarklightSend do
         {:error, "invalid_harklight_progress"}
 
       is_nil(progress) and
-          (message_type == "progress" or not is_nil(stage) or not is_nil(note)) ->
+          (message_type == "progress" or not is_nil(stage) or not is_nil(note) or
+             not is_nil(params[:blocked])) ->
         {:error, "invalid_harklight_progress"}
 
       is_nil(message_type) ->
@@ -1622,6 +1629,7 @@ defmodule Tightbeam.HarklightSend do
            progress: progress,
            progress_stage: stage,
            progress_note: note,
+           blocked: params[:blocked],
            next_update_due: params[:next_update_due],
            decision_request_id: decision_request_id
          }}
@@ -1794,7 +1802,10 @@ defmodule Tightbeam.HarklightSend do
 
       # A retry executes the Agent's prepared send, which carries the due time;
       # the value as given is kept with the saved request.
-      request = put_unless_nil(request, "next_update_due", input.next_update_due)
+      request =
+        request
+        |> put_unless_nil("blocked", input.blocked)
+        |> put_unless_nil("next_update_due", input.next_update_due)
 
       {:ok, request, files}
     else
