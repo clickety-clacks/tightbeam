@@ -38,7 +38,9 @@ defmodule Tightbeam.GatewayTest do
       expected ++
         ~w(ask answer return read-marker-set read-marker-clear artifact-content-fetch workspace-cleanup)
 
-    expected = expected ++ ~w(artifact-content-capacity artifact-content-promote artifact-content-tombstone)
+    expected =
+      expected ++
+        ~w(artifact-content-capacity artifact-content-promote artifact-content-tombstone)
 
     expected =
       expected ++
@@ -722,14 +724,25 @@ defmodule Tightbeam.GatewayTest do
   end
 
   setup context do
-    if context[:cold_gateway], do: %{}, else: start_memory_fixture()
+    if context[:cold_gateway] do
+      %{}
+    else
+      if context[:inspect_disk] do
+        base = Path.join(System.tmp_dir!(), "inspect-scale-#{System.unique_integer([:positive])}")
+        on_exit(fn -> File.rm_rf!(base) end)
+        path = Path.join(base, "state.db")
+        start_memory_fixture(path)
+      else
+        start_memory_fixture()
+      end
+    end
   end
 
-  defp start_memory_fixture do
+  defp start_memory_fixture(db_path \\ ":memory:") do
     db = :"gateway_db_#{System.unique_integer([:positive])}"
     registry = :"gateway_registry_#{System.unique_integer([:positive])}"
     start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
-    start_supervised!({DB, path: ":memory:", name: db})
+    start_supervised!({DB, path: db_path, name: db, guard_inputs: []})
     :ok = Tightbeam.Schema.ensure_all(db)
     start_supervised!({ConnRegistry, name: registry})
     # Named globally, like CoordinatorStub: a prompt delivery reaches its lane
@@ -4853,7 +4866,8 @@ defmodule Tightbeam.GatewayTest do
     assert_receive {:candidate_created, _sid, %Model{family: "claude-opus-5-5"}}
   end
 
-  test "effort reporting uses exact advisory metadata only when the runtime entry is absent", ctx do
+  test "effort reporting uses exact advisory metadata only when the runtime entry is absent",
+       ctx do
     previous = Application.fetch_env(:tightbeam, :known_models)
     Application.put_env(:tightbeam, :known_models, true)
 
@@ -4879,6 +4893,7 @@ defmodule Tightbeam.GatewayTest do
     assert Enum.map(options, & &1.value) == ["low", "medium", "high", "xhigh", "max"]
 
     put_host_catalog("testhost", "claude", [{"claude-haiku-5-5", ["low"]}])
+
     assert %{options: [%{value: "low"}]} =
              Gateway.session_status("k1", ctx.db).capabilities.setReasoning
   end
@@ -4976,7 +4991,8 @@ defmodule Tightbeam.GatewayTest do
     refute message =~ "for codex on host testhost: {:unavailable,"
   end
 
-  test "Claude spawn checks the harness credential when the subscription catalog is absent", ctx do
+  test "Claude spawn checks the harness credential when the subscription catalog is absent",
+       ctx do
     base_dir = role_test_base("claude-no-subscription-catalog")
     Archetypes.load!(base_dir)
     owner = self()
@@ -5484,6 +5500,86 @@ defmodule Tightbeam.GatewayTest do
       "live_base_gateway_removed_batch.exs",
       "guarded-gateway-removed-batch: ok"
     )
+  end
+
+  @tag timeout: 300_000, inspect_disk: true, inspect_scale: true
+  test "inspect preserves all sessions and wakes at organization scale", ctx do
+    base_dir = role_test_base("inspect-scale")
+    Archetypes.load!(base_dir)
+    for n <- 1..320, do: create_session(ctx.db, "inspect-scale-#{n}", "carla")
+    create_session(ctx.db, "inspect-other-owner", "tron")
+
+    for n <- 1..200 do
+      Wakes.schedule(ctx.db, %{
+        session_key: "k1",
+        origin: "process:tightbeam",
+        prompt: "scale notice #{n}",
+        due_at: 0,
+        class: "fyi"
+      })
+    end
+
+    NoticeBatcher.recover(ctx.db, System.system_time(:millisecond),
+      conn_registry: ctx.registry,
+      lane_manager: ctx.lane
+    )
+
+    Roles.create!(ctx.db, "inspect-po", "carla", "k1")
+
+    association =
+      Tightbeam.SessionPoAssociations.handle(ctx.db, %{
+        principal: {:user, "carla"},
+        params: %{session_key: "k1", po_role: "inspect-po", idempotency_key: "scale-po"}
+      })["association"]
+
+    {:ok, :ok} =
+      DB.transaction(ctx.db, fn txn ->
+        Tightbeam.RecordFyis.put_in_txn(txn, "session", "k1", ["stored fixture FYI"])
+      end)
+
+    if System.get_env("INSPECT_HISTORY") == "1",
+      do: Tightbeam.InspectMeasurement.seed_history(ctx.db)
+
+    handler = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))["inspect"]
+    call = %{origin: "user:carla", principal: {:user, "carla"}, params: %{}}
+    expected_sessions = Org.list_for_user(ctx.db, "carla", false)
+
+    expected_wakes =
+      Wakes.list_pending(ctx.db)
+      |> Enum.filter(&(&1.session_key in Enum.map(expected_sessions, fn s -> s.session_key end)))
+      |> Enum.map(fn wake ->
+        case NoticeBatcher.source_refs(ctx.db, wake.wake_id) do
+          [] -> wake
+          refs -> Map.put(wake, :batch_refs, refs)
+        end
+      end)
+
+    samples = if System.get_env("INSPECT_HISTORY") == "1", do: 5, else: 1
+
+    for sample <- 1..samples do
+      {result, measurement} = Tightbeam.InspectMeasurement.run(fn -> handler.(call) end)
+      {untraced_us, ^result} = :timer.tc(fn -> handler.(call) end)
+      measurement = Map.put(measurement, :untraced_us, untraced_us)
+
+      assert Enum.map(result.sessions, & &1.session_key) ==
+               Enum.map(expected_sessions, & &1.session_key)
+
+      assert result.wakes == expected_wakes
+
+      assert %{po_association: ^association, fyi: ["stored fixture FYI"]} =
+               Enum.find(result.sessions, &(&1.session_key == "k1"))
+
+      for session <- result.sessions, session.session_key != "k1" do
+        assert session.po_association == nil
+        refute Map.has_key?(session, :fyi)
+      end
+
+      if samples > 1,
+        do:
+          IO.puts(
+            "inspect-scale sample=#{sample} sessions=#{length(result.sessions)} wakes=#{length(result.wakes)} #{inspect(measurement, limit: :infinity)}"
+          )
+    end
   end
 
   @tag pr230_behavior_repair: true
@@ -7251,7 +7347,8 @@ defmodule Tightbeam.GatewayTest do
     assert codex =~ "switching between accounts"
     refute Map.has_key?(call.("set", %{value: "on"}), :warnings)
 
-    assert %{value: %{"claude" => "off"}} = disabled =
+    assert %{value: %{"claude" => "off"}} =
+             disabled =
              call.("set", %{value: "off", harness: "claude"})
 
     refute Map.has_key?(disabled, :warnings)
@@ -10242,7 +10339,11 @@ defmodule Tightbeam.GatewayTest do
         end)
       end)
 
-      Application.put_env(:tightbeam, :antigravity_cli, Path.join(ctx.cred_base, "unavailable-agy"))
+      Application.put_env(
+        :tightbeam,
+        :antigravity_cli,
+        Path.join(ctx.cred_base, "unavailable-agy")
+      )
 
       Application.put_env(
         :tightbeam,
@@ -11960,7 +12061,8 @@ defmodule Tightbeam.GatewayTest do
     refute_received {:unexpected_command, _}
   end
 
-  test "a disabled Antigravity host move never contacts a satellite under either registry flag", ctx do
+  test "a disabled Antigravity host move never contacts a satellite under either registry flag",
+       ctx do
     previous = Application.fetch_env(:tightbeam, :registry_routes)
     base_dir = move_test_base(ctx.db, "antigravity-local-only")
 
@@ -12088,8 +12190,10 @@ defmodule Tightbeam.GatewayTest do
 
     assert_received {:move_rsync, argv}
     assert "--exclude=/.tightbeam-session" in argv
+
     assert_received {:move_verification, "worker", "discard_identity_hook", _destination, true,
                      true}
+
     assert File.read!(Path.join(destination_fixture, "memory.md")) == "fixture workspace"
     assert Org.get(ctx.db, "k1").host == "testhost"
     assert File.exists?(Path.join(source, ".tightbeam-session"))
