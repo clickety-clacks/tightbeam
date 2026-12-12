@@ -60,8 +60,8 @@ defmodule Tightbeam.Schema.UpgradePlan do
           applied? =
             case step do
               :harklight_item_identity ->
-                if Tightbeam.HarklightItemIds.enabled?() or
-                     Tightbeam.HarklightItemIds.capture_enabled?(),
+                if Application.get_env(:tightbeam, :harklight_item_id_matching, false) or
+                     Application.get_env(:tightbeam, :harklight_item_id_capture, false),
                    do: table_exists?(txn, table) and Txn.q(txn, "SELECT id FROM #{table}") != [],
                    else: true
 
