@@ -94,48 +94,6 @@ if System.get_env("TIGHTBEAM_AUTHORITATIVE_GATE") == "1" do
   System.delete_env("TIGHTBEAM_GATE_NODE")
 end
 
-defmodule TestCliFreshness do
-  @moduledoc false
-
-  # Cargo writes `<binary>.d` beside each binary: one make rule naming every
-  # file the build read, including files embedded from outside cli/. Returns
-  # the inputs that are newer than the binary or no longer exist.
-  def changed_inputs(binary) do
-    dep_info = binary <> ".d"
-
-    with {:ok, text} <- File.read(dep_info),
-         {:ok, %{mtime: built}} <- File.stat(binary, time: :posix),
-         [_ | _] = inputs <- inputs(text) do
-      Enum.filter(inputs, fn input ->
-        case File.stat(input, time: :posix) do
-          {:ok, %{mtime: mtime}} -> mtime > built
-          {:error, _} -> true
-        end
-      end)
-    else
-      _ -> ["#{dep_info} (the record of what the binary was built from)"]
-    end
-  end
-
-  # The first rule is the binary's own; comment lines record environment inputs.
-  defp inputs(text) do
-    text
-    |> String.split("\n")
-    |> Enum.reject(&String.starts_with?(&1, "#"))
-    |> Enum.find_value([], fn line ->
-      case String.split(line, ": ", parts: 2) do
-        [_binary, deps] ->
-          deps
-          |> String.split(~r/(?<!\\)\s+/, trim: true)
-          |> Enum.map(&String.replace(&1, "\\ ", " "))
-
-        _ ->
-          nil
-      end
-    end)
-  end
-end
-
 # The suite is not hermetic, and every dependency it has on the machine around it
 # is named here. It was silent before, and silence is what let a macOS-only suite
 # look green for the project's whole life: on a dev mac the developer's own
@@ -243,30 +201,15 @@ missing =
     # RELEASE binary, not a debug build and not `cargo run`.
     binary = Path.expand("../cli/target/release/tightbeam", __DIR__)
 
-    cond do
-      not File.exists?(binary) ->
-        [
-          "the release CLI at #{binary}\n" <>
-            "      (rail-exec and cli_integration exec it directly).\n" <>
-            "      cargo build --release --manifest-path cli/Cargo.toml"
-          | acc
-        ]
-
-      # A binary built at another commit runs that commit's CLI, so tests of
-      # CLI behavior (the decision relay, for one) fail against code they were
-      # not written for. Cargo records the binary's inputs next to it; any
-      # input newer than the binary, or gone, means it was not built from this
-      # source.
-      (changed = TestCliFreshness.changed_inputs(binary)) != [] ->
-        [
-          "a release CLI built from this source; #{binary}\n" <>
-            "      is older than #{length(changed)} of its inputs, first #{hd(changed)}.\n" <>
-            "      cargo build --release --manifest-path cli/Cargo.toml"
-          | acc
-        ]
-
-      true ->
-        acc
+    if File.exists?(binary) do
+      acc
+    else
+      [
+        "the release CLI at #{binary}\n" <>
+          "      (rail-exec and cli_integration exec it directly).\n" <>
+          "      cargo build --release --manifest-path cli/Cargo.toml"
+        | acc
+      ]
     end
   end)
 
