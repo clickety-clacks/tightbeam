@@ -102,6 +102,72 @@ connection copied into Tightbeam's directories at its first start; see the
 release notes for what that means and the reconnect steps below to give it a
 separate connection.
 
+### Self-hosted browser setup
+
+Self-hosted browser setup requires published Harklight Server 0.2.58 or newer
+and a Tightbeam package bundling Harklight Agent 0.2.30 or newer. Check that
+package's Agent with `tightbeam harklight-agent --version` and
+`tightbeam harklight-agent setup --help`.
+
+Use `--server` with the dashboard's HTTPS origin, including its port when it
+is not 443. This is the web sign-in address and its configured dashboard
+port. Use the existing dashboard address and trust configuration. For a
+dashboard at `https://localhost:58457`, create a new connection with fresh
+identity and state directories:
+
+```sh
+dir="${TIGHTBEAM_BASE_DIR:-${TIGHTBEAM_HOME:-$HOME/.tightbeam}}/harklight/self-hosted"
+env -u HARKLIGHT_CA_FILE -u HARKLIGHT_DEVICE_PORT tightbeam harklight-agent \
+  --identity-dir "$dir/identity" --state-dir "$dir/state" \
+  setup --server https://localhost:58457 --browser auto
+```
+
+Choose an unused directory if `self-hosted` already holds a connection or
+journal. Replace the example origin with the existing dashboard HTTPS origin
+and its port. If the dashboard uses a private CA, add
+`--ca-file /absolute/path/dashboard-ca.pem` for its existing approved CA to
+this setup command. That option applies to
+the Agent's HTTPS connection to this dashboard; the browser uses its own
+existing trust. After Connect, the Agent saves the approved native endpoint
+and its trust separately. Keep the dashboard CA out of the gateway account's
+`HARKLIGHT_CA_FILE` override so subsequent commands use that saved trust.
+
+Setup suggests a name such as `Tightbeam on studio-mac`. Accept the suggested
+name at the terminal prompt; without a terminal, setup uses it automatically.
+Optionally add `--label '<connection name>'` to override it. The display name
+does not change account keys.
+
+`--browser auto` launches the local browser through the operating system's
+opener (`xdg-open` on Linux, `open` on macOS), and prints the link as well.
+For a remote or headless agent, use `--browser link` instead. Open the printed
+link in the person's browser, sign in, check the exact connection name, and
+select **Connect**. Setup activates this connection only after Connect.
+Both the Agent and the browser need to reach the selected dashboard;
+`localhost` refers to each one's own computer.
+
+Add this entry to the existing `TIGHTBEAM_HARKLIGHT_ACCOUNTS` object, with
+absolute paths matching setup. Keep every existing entry, including `hosted`:
+
+```json
+{
+  "self-hosted": {
+    "HARKLIGHT_IDENTITY_DIR": "/absolute/base/harklight/self-hosted/identity",
+    "HARKLIGHT_AGENT_STATE_DIR": "/absolute/base/harklight/self-hosted/state",
+    "HARKLIGHT_CA_FILE": null,
+    "HARKLIGHT_DEVICE_PORT": null
+  }
+}
+```
+
+The `null` values clear inherited overrides for this new connection only.
+Existing default and named connections keep their identity, state and trust
+settings. With the installation owner's approval, apply the additive service
+environment and start or restart the gateway through its service manager.
+Then select this route with `tightbeam harklight-send --account self-hosted`;
+`--account hosted` still selects Hosted, and omitting `--account` still uses
+the default connection. The browser setup command itself does not configure
+or start the Tightbeam gateway.
+
 ### Decision requests while every agent is stopped
 
 When usage limits or harness holds stop every active coordinator, Tightbeam
