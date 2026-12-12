@@ -134,7 +134,7 @@ defmodule Tightbeam.Dispatch do
 
       {:replay, assignment} ->
         # A keyed replay bypasses the rail entirely (statute inertness): the
-        # original assignment is returned, no rumination, no terminal guard.
+        # original assignment is returned, no terminal guard.
         :ok =
           append_event_with_handoff(
             db,

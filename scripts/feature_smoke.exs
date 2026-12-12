@@ -2023,11 +2023,8 @@ defmodule FeatureSmoke do
   end
 
   # --- dispatch (happy path: opens the assignment + wakes the holder) --------
-  # NOTE: the rumination REROUTE only fires for a SESSION caller (users don't
-  # ruminate), which needs the caller session's own bearer token — session-token
-  # plumbing this HTTP smoke doesn't do yet. The reroute is covered by unit tests
-  # (assignments_test.exs). Here we drive dispatch as the user and assert it opens
-  # the assignment atomically (the verb's wiring through router→dispatch→handler).
+  # Drive dispatch as the user and assert it opens the assignment atomically
+  # (the verb's wiring through router→dispatch→handler).
   defp check_dispatch_opens_assignment(state) do
     wi =
       ok!(state, "work-item-create", %{
@@ -2437,17 +2434,6 @@ defmodule FeatureSmoke do
     )
 
     coordinator
-  end
-
-  defp dispatch_after_rumination!(state, parent_key, params) do
-    result = ok!(state, "dispatch", params)
-
-    if result["ruminationRequired"] || result["rumination_required"] do
-      await_lane_idle!(state, parent_key, "after the staffing work item's rumination")
-      ok!(state, "dispatch", params)
-    else
-      result
-    end
   end
 
   defp ok!(state, verb, params) do

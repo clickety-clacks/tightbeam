@@ -53,21 +53,6 @@ defmodule Tightbeam.NoticeProgress do
     """
   end
 
-  # Rumination historically treats fired as delivered even without a turn,
-  # and counts live membership as staged without looking at turn receipts.
-  def sql(wake, :rumination) do
-    """
-    CASE
-      WHEN #{wake}.state='fired' THEN 'delivered'
-      WHEN #{wake}.state='pending'
-        AND (#{wake}.firedAt IS NOT NULL OR #{sql("#{wake}.wakeId", :live_membership)})
-        THEN 'staged'
-      WHEN #{wake}.state='pending' THEN 'pending'
-      ELSE 'cancelled'
-    END
-    """
-  end
-
   def sql(source_id, :live_membership) do
     """
     EXISTS (

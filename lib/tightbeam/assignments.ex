@@ -1564,7 +1564,8 @@ defmodule Tightbeam.Assignments do
 
   @doc false
   def __handle__(db, "assign", call), do: assign_result(db, Map.put(call, :verb, "assign"))
-  def __handle__(db, "dispatch", call), do: dispatch_result(db, Map.put(call, :verb, "dispatch"))
+  def __handle__(db, "dispatch", call),
+    do: dispatch_result(db, Map.put(call, :verb, "dispatch"))
   def __handle__(db, "attest", call), do: attest_result(db, call)
   def __handle__(db, "attests", call), do: attests_result(db, call)
   def __handle__(db, "assignment-get", call), do: assignment_get_result(db, call)
@@ -1586,8 +1587,8 @@ defmodule Tightbeam.Assignments do
   The dispatch-chokepoint precheck (work-item-brackets §Mechanism total order):
   hoisted ABOVE `Rules.decide` so both the terminal guard and the rail see the
   replay outcome first. For a keyed assign/dispatch, an idempotency hit returns
-  the ORIGINAL assignment and bypasses work-item state, statutes, the terminal
-  guard, and rumination. On a miss, a workItemId pointing at a non-open item is
+  the ORIGINAL assignment and bypasses work-item state, statutes and the
+  terminal guard. On a miss, a workItemId pointing at a non-open item is
   refused BEFORE any statute or remedy episode can fire. Assign's pre-lookup
   validations (authority, subject, key-format, files) run verbatim first.
   """
@@ -1709,80 +1710,6 @@ defmodule Tightbeam.Assignments do
   end
 
   defp dispatch_result(db, call) do
-    case {call.params[:work_item_id], call.principal} do
-      {work_item_id, {:session, caller_session}} when not is_nil(work_item_id) ->
-        case transaction(db, fn txn ->
-               case Wakes.rumination_status_in_txn(txn, work_item_id, caller_session) do
-                 :delivered ->
-                   :delivered
-
-                 status when status in [:pending, :staged] ->
-                   {:rumination_warning, work_item_id, status}
-
-                 :none ->
-                   wake =
-                     Wakes.schedule_in_txn(txn, %{
-                       session_key: caller_session,
-                       origin: call.origin,
-                       creator_session_key: caller_session,
-                       prompt:
-                         "digest: Ruminate on work-item #{work_item_id} against the whole spec and its spirit. The assignment has already been dispatched: subject=#{call.params[:subject]} brief=#{call.params[:brief]}. When you've thought it through, review the open assignment and adjust it if needed.",
-                       due_at: now(),
-                       rumination: true,
-                       work_item_id: work_item_id
-                     })
-
-                   Wakes.publish_change_in_txn(txn, "wake.scheduled", wake.wake_id)
-                   {:rumination_warning, work_item_id, :scheduled}
-               end
-             end) do
-          :delivered ->
-            open_dispatch_result(db, call)
-
-          {:rumination_warning, work_item_id, status} ->
-            open_dispatch_result(db, call)
-            |> add_rumination_warning(work_item_id, status)
-
-          result ->
-            result
-        end
-
-      _ ->
-        open_dispatch_result(db, call)
-    end
-  end
-
-  defp add_rumination_warning(
-         {:accepted_in_txn, event_id, %{assignment: assignment}},
-         work_item_id,
-         status
-       )
-       when is_map(assignment) do
-    {:accepted_in_txn, event_id,
-     %{assignment: add_rumination_warning(assignment, work_item_id, status)}}
-  end
-
-  defp add_rumination_warning(%{id: assignment_id} = assignment, work_item_id, status)
-       when is_binary(assignment_id) do
-    message =
-      "Rumination is #{status} for #{work_item_id}; this dispatch opened the assignment anyway."
-
-    Logger.warning(
-      "dispatch_rumination_pending workItemId=#{work_item_id} assignmentId=#{assignment_id} status=#{status}"
-    )
-
-    Map.merge(assignment, %{
-      rumination_required: true,
-      work_item_id: work_item_id,
-      rumination_status: status,
-      warning: message,
-      message: message
-    })
-  end
-
-  defp add_rumination_warning(result, _work_item_id, _status), do: result
-
-  defp open_dispatch_result(db, call) do
     with :ok <- principal_allowed(call.principal, "dispatch"),
          :ok <- valid_subject(call.params[:subject]),
          :ok <- valid_idempotency_key(call.params[:idempotency_key]),

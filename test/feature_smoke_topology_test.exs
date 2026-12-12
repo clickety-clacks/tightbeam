@@ -4,7 +4,7 @@ defmodule Tightbeam.FeatureSmokeTopologyTest do
   import Plug.Conn
   import Plug.Test
 
-  alias Tightbeam.{DB, FeatureSmokeTopology, Gateway, Model, Org, Roles, Rules, Schema, Wakes}
+  alias Tightbeam.{DB, FeatureSmokeTopology, Gateway, Model, Org, Roles, Rules, Schema}
   alias Tightbeam.Wire.Router
 
   setup do
@@ -121,7 +121,7 @@ defmodule Tightbeam.FeatureSmokeTopologyTest do
     assert_refused(ctx, other)
   end
 
-  test "effort parent keeps its identity, item, and advisory rumination for both dispatches",
+  test "effort parent keeps its identity and item for both dispatches, with no rumination wake",
        ctx do
     call = fn verb, params -> ok!(ctx, nil, verb, params) end
     call_as = fn key, verb, params -> ok!(ctx, key, verb, params) end
@@ -139,9 +139,11 @@ defmodule Tightbeam.FeatureSmokeTopologyTest do
     assert %{
              "id" => first_id,
              "workItemId" => ^wi,
-             "openedBySession" => "parent",
-             "ruminationRequired" => true
-           } = call_as.("parent", "dispatch", staffing(wi))
+             "openedBySession" => "parent"
+           } = opened = call_as.("parent", "dispatch", staffing(wi))
+
+    refute Map.has_key?(opened, "ruminationRequired")
+    refute Map.has_key?(opened, "warning")
 
     assert {:ok, [[1, ^first_id]]} =
              DB.query(
@@ -150,45 +152,15 @@ defmodule Tightbeam.FeatureSmokeTopologyTest do
                [wi]
              )
 
-    # Own the real normal-path local publication/doorbell dependencies. No
-    # provider is started and no topology or wake rows are stamped by SQL.
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
-    start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
-
-    scheduler =
-      start_supervised!(
-        {Wakes,
-         db: ctx.db,
-         name: nil,
-         tick_ms: 60_000,
-         deliver: fn _ -> flunk("normal rumination used legacy callback") end}
-      )
-
-    assert :ok = Wakes.fire_due(scheduler)
-    assert Wakes.rumination_exists?(ctx.db, wi, "parent")
-
-    assert {:ok, [[source_id, prompt, "fired"]]} =
-             DB.query(
-               ctx.db,
-               "SELECT wakeId,prompt,state FROM wakes WHERE rumination=1 AND work_item_id=?1 AND creatorSessionKey='parent'",
-               [wi]
-             )
-
-    assert [%{delivery_wake_id: carrier_id, member_state: "included", batch_state: "delivered"}] =
-             Tightbeam.NoticeBatcher.source_refs(ctx.db, source_id)
-
-    assert {:ok, [["parent", "queued", content]]} =
-             DB.query(
-               ctx.db,
-               "SELECT t.sessionKey,t.status,m.content FROM turns t JOIN messages m ON m.id=t.messageId WHERE t.wakeId=?1",
-               [carrier_id]
-             )
-
-    assert content =~ source_id
-    assert content =~ prompt
-
+    # The first dispatch on the item schedules nothing back to the dispatcher.
     assert {:ok, [[0]]} =
-             DB.query(ctx.db, "SELECT count(*) FROM turns WHERE wakeId=?1", [source_id])
+             DB.query(
+               ctx.db,
+               """
+               SELECT count(*) FROM wakes
+               WHERE sessionKey='parent' OR creatorSessionKey='parent' OR prompt LIKE 'digest:%'
+               """
+             )
 
     first = call_as.("parent", "dispatch", staffing(wi))
     second = call_as.("parent", "dispatch", Map.put(staffing(wi), "sessionKey", "replacement"))

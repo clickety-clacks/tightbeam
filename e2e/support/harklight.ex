@@ -159,6 +159,7 @@ defmodule Tightbeam.E2E.Harklight do
            server_sha256: sha256(server["file"]),
            legacy_dir: legacy,
            stack_fixture: stack_fixture(server["file"], Path.join(dir, "fixture")),
+           pi_prefix: pi_prefix(Path.join(dir, "pi")),
            agent: agent,
            agent_sha256: sha256(agent),
            agent_version: agent_version(agent)
@@ -202,6 +203,46 @@ defmodule Tightbeam.E2E.Harklight do
 
     case Path.wildcard(Path.join(dir, "*/fixtures/e2e-stack/stack")) do
       [stack] -> if String.contains?(harness_help(), "--stack-fixture"), do: stack
+      _ -> nil
+    end
+  end
+
+  # The pi CLI every scenario's gateway runs, installed once per run and run
+  # once before any gateway starts. Each scenario installing its own while the
+  # others boot left a cold pi that could miss the gateway's two-second startup
+  # probe ("pi: exec failed: timed out after 2000ms"). The package is the one
+  # the harness itself would install.
+  defp pi_prefix(dir) do
+    with true <- String.contains?(harness_help(), "--pi-prefix"),
+         [_, package] <-
+           Regex.run(
+             ~r/^PI_PACKAGE = "([^"]+)"/m,
+             File.read!(Path.join(repo_root(), "compat/harklight/harness.py"))
+           ) do
+      home = Path.join(dir, "home")
+      File.mkdir_p!(home)
+
+      case System.cmd("npm", ["install", "--prefix", dir, package],
+             env: [{"HOME", home}],
+             stderr_to_stdout: true
+           ) do
+        {_, 0} ->
+          :ok
+
+        {out, code} ->
+          raise "could not install #{package} (exit #{code}): #{String.slice(out, -800, 800)}"
+      end
+
+      pi = Path.join(dir, "node_modules/.bin/pi")
+
+      case System.cmd(pi, ["--version"], env: [{"HOME", home}], stderr_to_stdout: true) do
+        {_, 0} ->
+          dir
+
+        {out, code} ->
+          raise "the installed pi CLI did not run (exit #{code}): #{String.trim(out)}"
+      end
+    else
       _ -> nil
     end
   end
@@ -290,7 +331,8 @@ defmodule Tightbeam.E2E.Harklight do
           do: ["--legacy-dir", inputs.legacy_dir],
           else: ["--scenario", name]
         ) ++
-        if(inputs.stack_fixture, do: ["--stack-fixture", inputs.stack_fixture], else: [])
+        if(inputs.stack_fixture, do: ["--stack-fixture", inputs.stack_fixture], else: []) ++
+        if(inputs[:pi_prefix], do: ["--pi-prefix", inputs.pi_prefix], else: [])
 
     log = Path.join(work, "harness.log")
 

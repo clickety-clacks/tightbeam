@@ -49,7 +49,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     "assignments" =>
       ~w(id subject holderKey holderRole holderFallback openedByUser openedBySession openedAt state outcome closedAt closedByUser closedBySession closedByProcess closingAttestId revocationReason workItemId reviewsAssignmentId parentAssignmentId holderHarness holderProvider files effectKind derivedStatus fyi rowVersion),
     "wakes" =>
-      ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey rumination workItemId assignmentId canceledAt targetGate class classElection deliveryRule digest summon deliveryStatus rowVersion waitOn),
+      ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy creatorSessionKey workItemId assignmentId canceledAt targetGate class classElection deliveryRule digest summon deliveryStatus rowVersion waitOn),
     "turns" =>
       ~w(seq sessionKey messageId wakeId origin prompt roleRef roleFallback assignmentId jobRef model thinkingLevel modelContext harness replyAttention status owner adapterGen requestRef error createdAt startedAt endedAt publishedAt triggerSource batchMemberCount rowVersion),
     "decision requests" =>
@@ -100,7 +100,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
   @boolean_fields %{
     "work items" => ~w(isBug createdContextKnown started running),
     "assignments" => ~w(holderFallback),
-    "wakes" => ~w(rumination digest summon),
+    "wakes" => ~w(digest summon),
     "turns" => [],
     "decision requests" => [],
     "sessions" => ~w(isBuiltIn adopted),
@@ -4313,7 +4313,9 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert item["reresolve"] == "lineage"
     assert item["firedBy"] == "fallback"
     assert item["classElection"] == "sender"
-    assert item["rumination"] and item["digest"] and item["summon"]
+    assert item["digest"] and item["summon"]
+    # A row an older release marked for rumination reads as an ordinary wake.
+    refute Map.has_key?(item, "rumination")
     assert_opaque(item["prompt"])
   end
 
@@ -4867,25 +4869,31 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     assert JSON.decode!(detail.resp_body)["error"]["code"] == "projection_invalid"
   end
 
-  test "creator-scoped work item subsets read only authorized IDs in creation order", ctx do
+  test "creator-scoped work item subsets read only IDs filed by the named session in creation order",
+       ctx do
     reader = outsider_device(ctx)
     creator = ctx.admin_session.session_key
     old = projection_fixture_item(ctx, creator, 10, reader.user_id)
     newest = projection_fixture_item(ctx, creator, 20, reader.user_id)
     _unselected = projection_fixture_item(ctx, creator, 30, reader.user_id)
-    private = projection_fixture_item(ctx, creator, 40, ctx.admin_device.user_id)
+    foreign_owned = projection_fixture_item(ctx, creator, 40, ctx.admin_device.user_id)
     wrong_creator = projection_fixture_item(ctx, nil, 50, reader.user_id)
     unknown = "wi_" <> Tightbeam.Id.uuid4()
 
     base =
       "/api/work-items?asUser=#{reader.user_id}&createdBySession=" <> URI.encode_www_form(creator)
 
-    ids = Enum.map_join([newest, unknown, private, old, wrong_creator, newest], &("&ids=" <> &1))
+    ids =
+      Enum.map_join(
+        [newest, unknown, foreign_owned, old, wrong_creator, newest],
+        &("&ids=" <> &1)
+      )
+
     {response, trace} = traced_get(ctx, base <> ids, "tbc_core_detail")
 
     assert response.status == 200
     assert %{"items" => items, "page" => page} = JSON.decode!(response.resp_body)
-    assert Enum.map(items, & &1["id"]) == [old, newest]
+    assert Enum.map(items, & &1["id"]) == [old, newest, foreign_owned]
 
     assert page == %{
              "oldestCursor" => nil,
@@ -4917,7 +4925,7 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
     partial = get(ctx, base <> ids, "tbc_core_detail")
     assert partial.status == 200
 
-    assert %{"items" => [%{"id" => ^old}], "page" => partial_page} =
+    assert %{"items" => [%{"id" => ^old}, %{"id" => ^foreign_owned}], "page" => partial_page} =
              JSON.decode!(partial.resp_body)
 
     assert partial_page == Map.put(page, "partial", true)

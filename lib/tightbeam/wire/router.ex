@@ -1289,6 +1289,10 @@ defmodule Tightbeam.Wire.Router do
   defp core_detail_request(%{"activeTurnSeqs" => ["true"]} = query, "work items"),
     do: state_detail_request(Map.delete(query, "activeTurnSeqs"))
 
+  defp core_detail_request(%{"sessionKey" => [session_key]} = query, "turns")
+       when session_key != "",
+       do: state_detail_request(Map.delete(query, "sessionKey"))
+
   defp core_detail_request(query, _resource), do: state_detail_request(query)
 
   defp core_detail_item(conn, spec, key, principal) do
@@ -1447,12 +1451,38 @@ defmodule Tightbeam.Wire.Router do
 
   defp core_detail_auth(conn, _resource), do: state_bearer_auth(conn)
 
+  defp core_detail_route_principal(auth, %{"sessionKey" => [session_key]} = query, conn, "turns")
+       when session_key != "" do
+    with {:ok, principal} <- state_principal(auth, query, conn) do
+      principal = named_session_read_principal(auth, query, conn, principal)
+      {:ok, Map.put(principal, :turn_session_key, session_key)}
+    end
+  end
+
+  defp core_detail_route_principal(:org, query, conn, resource)
+       when resource in ["sessions", "transcript messages", "tool calls", "turn events"] do
+    with {:ok, principal} <- state_principal(:org, query, conn) do
+      {:ok, named_session_read_principal(:org, query, conn, principal)}
+    end
+  end
+
   defp core_detail_route_principal(auth, query, conn, resource)
        when resource in ["sessions", "transcript messages", "read markers"],
        do: observer_read_route_principal(auth, query, conn)
 
   defp core_detail_route_principal(auth, query, conn, _resource),
     do: state_principal(auth, query, conn)
+
+  # Keep the selected user as the principal. Only these named projections
+  # use the organization bearer to read across session ownership.
+  defp named_session_read_principal(:org, %{"asUser" => [user_id]}, conn, principal) do
+    case Tightbeam.Wire.OperatorSession.resolve_user(db(conn), user_id) do
+      {:ok, _user} -> Map.put(principal, :named_session_read, true)
+      {:error, _} -> principal
+    end
+  end
+
+  defp named_session_read_principal(_auth, _query, _conn, principal), do: principal
 
   defp read_marker_collection_principal(auth, query, conn),
     do: observer_read_route_principal(auth, query, conn)
@@ -2106,6 +2136,18 @@ defmodule Tightbeam.Wire.Router do
           {:ok, user, _session} ->
             Tightbeam.RequestContext.resolve_principal("user", user.user_id)
             principal = %{kind: "user", id: user.user_id, is_admin: user.is_admin}
+
+            principal =
+              if resource in [
+                   "transcript messages",
+                   "record events",
+                   "tool calls",
+                   "turn events",
+                   "turns"
+                 ],
+                 do: Map.put(principal, :named_session_read, true),
+                 else: principal
+
             {:ok, principal, Map.delete(query, "asUser")}
 
           {:error, _} ->
@@ -2123,13 +2165,16 @@ defmodule Tightbeam.Wire.Router do
         {:ok, observer_principal(), Map.delete(query, "asUser")}
 
       user_id ->
-        session_collection_principal(
-          :org,
-          Map.put(query, "asUser", [user_id]),
-          conn,
-          session_key,
-          "transcript messages"
-        )
+        with {:ok, principal, request} <-
+               session_collection_principal(
+                 :org,
+                 Map.put(query, "asUser", [user_id]),
+                 conn,
+                 session_key,
+                 "transcript messages"
+               ) do
+          {:ok, Map.delete(principal, :named_session_read), request}
+        end
     end
   end
 
@@ -2882,6 +2927,15 @@ defmodule Tightbeam.Wire.Router do
           d1_core_state_collection(conn, request, boundary, principal, spec)
 
         :work_items ->
+          principal =
+            case request.filters["createdBySession"] do
+              [session_key] when session_key != "" ->
+                named_session_read_principal(auth, query, conn, principal)
+
+              _ ->
+                principal
+            end
+
           d1_work_item_collection(conn, request, boundary, principal, spec)
 
         :decision_requests ->
