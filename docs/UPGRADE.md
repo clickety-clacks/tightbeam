@@ -167,7 +167,8 @@ new yes before acting; read-only inventory can proceed while waiting.
       release's version, say which org lines look deliberate, and offer to
       apply the release's version while keeping them, or to delete an
       override that is only an old copy. Publish only what the user chooses,
-      through `tightbeam identity edit`. Relearn itself is expected to merge
+      through `tightbeam identity edit` (for the shared manual,
+      `tightbeam identity edit --operating-manual --file <path>`). Relearn itself is expected to merge
       these files in 0.1.10.
    5. **Roll out to existing agents.** Publishing does not reach agents that
       are already running. `tightbeam identity apply --all` rewrites their

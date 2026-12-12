@@ -774,8 +774,9 @@ pub enum Command {
     IdentityEdit {
         identity: Identity,
         idempotency_key: String,
-        archetype: String,
+        archetype: Option<String>,
         manifest: bool,
+        operating_manual: bool,
         skill: Option<String>,
         remove: bool,
         content: Option<String>,
@@ -1656,6 +1657,12 @@ COMMANDS:
   identity edit <archetype> [--manifest | --skill <name> [--rm]] [--key <idempotencyKey>]
                 [--file <path>]
       Edit the served identity. Without --file, content is read from stdin.
+  identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]
+      Replace the org's shared guidance/operating-manual.md, which every
+      archetype includes, flat or kungfu-qualified, and publish it. The file
+      is the whole manual, not a fragment. To reverse an edit, publish the
+      previous text the same way. `identity status <archetype>` shows the
+      guidance each archetype is now served.
   identity relearn [--abort | --resolve] [--key <idempotencyKey>]
       Re-import and merge the neutral seed plus every learned kungfu bundle;
       resolve or abort a conflict.
@@ -1953,6 +1960,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "json",
     "keep-open-descendants",
     "manifest",
+    "operating-manual",
     "redaction-confirmed",
     "reply",
     "resolve",
@@ -6096,15 +6104,18 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
             Ok(Command::IdentityCurrent)
         }
         Some("edit") => {
-            let archetype = parsed.positional.get(2).cloned().ok_or_else(|| {
-                "usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>]".to_owned()
-            })?;
-            if parsed.positional.len() != 3 {
-                return Err("usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>]".to_owned());
+            const USAGE: &str = "usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>] | tightbeam identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]";
+            let operating_manual = flags.contains_key("operating-manual");
+            let archetype = parsed.positional.get(2).cloned();
+            if parsed.positional.len() != if operating_manual { 2 } else { 3 } {
+                return Err(USAGE.to_owned());
             }
             let manifest = flags.contains_key("manifest");
             let skill = nonempty(flags, "skill");
             let remove = flags.contains_key("rm");
+            if operating_manual && (manifest || skill.is_some() || remove) {
+                return Err("--operating-manual edits the shared manual; it takes no --manifest, --skill or --rm".to_owned());
+            }
             if manifest && skill.is_some() {
                 return Err("--manifest and --skill are mutually exclusive".to_owned());
             }
@@ -6136,6 +6147,7 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
                 idempotency_key: nonempty(flags, "key").unwrap_or_else(generated_key),
                 archetype,
                 manifest,
+                operating_manual,
                 skill,
                 remove,
                 content,

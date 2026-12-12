@@ -550,9 +550,11 @@ defmodule Tightbeam.Wakes do
   end
 
   defp start_health_redelivery_lanes_in_txn(txn, harness, host) do
+    # Repeat the turns_pending predicate so SQLite can use its partial index.
+    # Equality alone does not imply the IN predicate to SQLite's planner.
     Txn.q(
       txn,
-      "SELECT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued' GROUP BY s.sessionKey ORDER BY MIN(t.seq)",
+      "SELECT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status IN ('queued','running') AND t.status='queued' GROUP BY s.sessionKey ORDER BY MIN(t.seq)",
       [harness, host]
     )
     |> Enum.each(fn [session_key] ->

@@ -34,6 +34,7 @@ const WATCH_BUFFER: usize = 2048;
 const SETTLED: &[&str] = &["closed", "refused", "blocked", "retract-refused", "ignored"];
 const STATUSES: &[&str] = &[
     "open",
+    "answered",
     "ruled",
     "withdrawn",
     "superseded",
@@ -162,27 +163,32 @@ fn labels(row: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A complete exact read of `request_id`. With `hold`, also one of the
-/// coordinator-hold requests this relay carries.
-fn valid_row(row: &Value, request_id: &str, hold: bool) -> bool {
-    let Some(object) = row.as_object() else {
-        return false;
-    };
+/// An exact read of `request_id` that says which request it is and where it
+/// stands. Enough to tell a coordinator hold from any other request.
+fn readable_row(row: &Value, request_id: &str) -> bool {
+    text(row, "id") == Some(request_id)
+        && text(row, "kind").is_some()
+        && text(row, "raiserId").is_some()
+        && text(row, "status").is_some()
+        && field(row, "rowVersion")
+            .as_i64()
+            .is_some_and(|version| version > 0)
+}
+
+/// One of the coordinator-hold requests this relay carries.
+fn hold_row(row: &Value) -> bool {
+    text(row, "kind") == Some("operator") && text(row, "raiserId") == Some(RAISER)
+}
+
+/// A hold request complete enough to send or close.
+fn complete_hold(row: &Value) -> bool {
     let options_ok = field(row, "options").as_array().is_some_and(|options| {
         options
             .iter()
             .all(|option| option.is_object() && text(option, "label").is_some())
     });
-    text(row, "id") == Some(request_id)
-        && object.get("kind").is_some_and(Value::is_string)
-        && object.get("raiserId").is_some_and(Value::is_string)
-        && (!hold
-            || (text(row, "kind") == Some("operator") && text(row, "raiserId") == Some(RAISER)))
-        && text(row, "status").is_some_and(|status| STATUSES.contains(&status))
-        && field(row, "rowVersion")
-            .as_i64()
-            .is_some_and(|version| version > 0)
-        && object.get("question").is_some_and(Value::is_string)
+    text(row, "status").is_some_and(|status| STATUSES.contains(&status))
+        && text(row, "question").is_some()
         && options_ok
 }
 
@@ -291,7 +297,7 @@ impl Relay {
     fn detail(&self, rid: &str) -> Result<Option<Value>, String> {
         let (code, data) = self.tightbeam(&["decision-request", "--request", rid])?;
         let row = field(&data, "decisionRequest");
-        if code != 0 || !valid_row(row, rid, false) {
+        if code != 0 || !readable_row(row, rid) {
             self.report(rid, "exact-detail-unknown");
             return Ok(None);
         }
@@ -508,6 +514,11 @@ impl Relay {
             let Some(current) = self.detail(rid)? else {
                 return Ok(());
             };
+            // This read stands alone: hold it to the same checks before use.
+            if !hold_row(&current) || !complete_hold(&current) {
+                self.report(rid, "exact-detail-unknown");
+                return Ok(());
+            }
             if text(&current, "status") != Some("open") {
                 set_phase(record, "closed");
                 self.put(rid, record)?;
@@ -702,11 +713,16 @@ impl Relay {
             return Ok(());
         };
         let mut record = self.record(rid).ok_or("request record missing")?;
-        if !valid_row(&row, rid, true) {
-            // A valid owner-scoped request of another kind or raiser is out of
-            // scope: never a closure inference or permission to send.
+        if !hold_row(&row) {
+            // An owner-scoped request of another kind or raiser is out of
+            // scope, whatever its shape: never a closure inference or
+            // permission to send.
             set_phase(&mut record, "ignored");
             return self.put(rid, &record);
+        }
+        if !complete_hold(&row) {
+            self.report(rid, "exact-detail-unknown");
+            return Ok(());
         }
         let version = field(&row, "rowVersion").as_i64().expect("validated");
         let hinted = record
@@ -908,10 +924,25 @@ impl Stream {
             .current_dir(&relay.root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("could not start decision-watch: {error}"))?;
         let stdout = child.stdout.take().expect("piped");
+        // Why the watch ended goes to the gateway log with the relay's own
+        // lines. Forwarded rather than inherited: a watch left behind by a
+        // killed relay must not hold the gateway's end open.
+        let stderr = child.stderr.take().expect("piped");
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                match line {
+                    Ok(line) => eprintln!("decision-watch: {line}"),
+                    Err(error) => {
+                        eprintln!("decision-watch errors could not be read: {error}");
+                        return;
+                    }
+                }
+            }
+        });
         let (sender, frames): (SyncSender<Option<Value>>, _) = mpsc::sync_channel(WATCH_BUFFER);
         let pid = child.id();
         std::thread::spawn(move || {
@@ -975,6 +1006,9 @@ impl Stream {
     }
 }
 
+/// Runs one subscription. `Ok` means a live watch ended, as when the gateway
+/// closes it or asks for a fresh subscription: the caller subscribes again,
+/// and the new catch-up covers anything in between.
 fn session(relay: &mut Relay, stream: &Stream) -> Result<(), String> {
     let ready = match stream.frames.recv_timeout(READY_TIMEOUT) {
         Ok(Some(frame)) => frame,
@@ -1003,9 +1037,7 @@ fn session(relay: &mut Relay, stream: &Stream) -> Result<(), String> {
         relay.retry_due()?;
         let frame = match stream.next(relay.retry_timeout()) {
             Next::RetryDue => continue,
-            Next::Ended => {
-                return Err("watch disconnected or malformed; rebuild subscription".into());
-            }
+            Next::Ended => return Ok(()),
             Next::Frame(frame) => frame,
         };
         let change = text(&frame, "type") == Some("change")
@@ -1023,6 +1055,8 @@ fn session(relay: &mut Relay, stream: &Stream) -> Result<(), String> {
                 return Err("invalid decision notice; rebuild required".into());
             };
             relay.reconcile(rid, Some(version), false)?;
+        } else if text(&frame, "type") == Some("reload_required") {
+            return Ok(());
         } else if text(&frame, "type") != Some("heartbeat") {
             return Err("unknown watch envelope; verify contract before continuing".into());
         }
@@ -1065,8 +1099,8 @@ fn close_inherited_on_exec() -> Result<(), String> {
     Ok(())
 }
 
-/// Runs until the stream ends or fails; the caller starts it again, which
-/// rebuilds the subscription and catch-up.
+/// Subscribes again, with a fresh catch-up, each time a live watch ends.
+/// Returns only when a subscription fails; the gateway then starts it again.
 pub fn run_relay(args: &[String]) -> Result<i32, String> {
     let (owner, state) = parse(args)?;
     unsafe { libc::umask(0o077) };
@@ -1087,8 +1121,11 @@ pub fn run_relay(args: &[String]) -> Result<i32, String> {
     }
     // Read state after taking the lock (another run may just have finished).
     relay.load()?;
-    let stream = Stream::open(&relay)?;
-    let result = session(&mut relay, &stream);
-    stream.close();
-    result.map(|()| 0)
+    loop {
+        let stream = Stream::open(&relay)?;
+        let result = session(&mut relay, &stream);
+        stream.close();
+        result?;
+        eprintln!("decision watch ended; subscribing again");
+    }
 }

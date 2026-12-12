@@ -10,7 +10,9 @@ defmodule Tightbeam.DecisionRelayTest do
   use Tightbeam.TestCase, async: false
   @moduletag :tmp_dir
 
-  alias Tightbeam.{DB, DecisionRelay, Devices, Escalation, Gateway, Rules, Schema}
+  import ExUnit.CaptureLog
+
+  alias Tightbeam.{DB, DecisionRelay, Devices, Escalation, Gateway, Model, Org, Rules, Schema}
   alias Tightbeam.Firehose.Hub
   alias Tightbeam.Wire.Router
 
@@ -182,6 +184,155 @@ defmodule Tightbeam.DecisionRelayTest do
     end
   end
 
+  test "an owner's session retiring does not restart the relay", ctx do
+    start_relay(ctx)
+    before = file(ctx, @owner, "before-retirement")
+    await(fn -> sent(ctx, before) end)
+    relay = relay_port()
+    retiring = session(ctx, "retiring")
+
+    log =
+      capture_log(fn ->
+        # Retiring any session the owner holds closes the owner's change feeds.
+        Org.retire(ctx.db, retiring.session_key, "user:" <> @owner)
+        later = file(ctx, @owner, "after-retirement")
+        assert [_] = await(fn -> sent(ctx, later) end)
+      end)
+
+    assert log =~ "decision-watch: gateway policy closed the connection"
+    assert log =~ "decision watch ended; subscribing again"
+    refute log =~ "exited"
+    assert relay_port() == relay
+    assert length(sent(ctx, before)) == 1
+  end
+
+  test "a request that is not a coordinator hold is set aside, not retried", ctx do
+    start_relay(ctx)
+    raiser = session(ctx, "raiser")
+    asked = session(ctx, "asked")
+    answered = ask(ctx, raiser, asked, "Which build should I use?")
+    withdrawn = ask(ctx, raiser, asked, "Which host should I use?")
+
+    refute match?(
+             %{code: _},
+             Escalation.answer(ctx.db, %{
+               verb: "answer",
+               origin: "session:" <> asked.session_key,
+               principal: {:session, asked.session_key},
+               session_key: nil,
+               params: %{request_id: answered, answer: "The current build"}
+             })
+           )
+
+    refute match?(
+             %{code: _},
+             Escalation.withdraw(ctx.db, %{
+               verb: "withdraw",
+               origin: "session:" <> raiser.session_key,
+               principal: {:session, raiser.session_key},
+               session_key: nil,
+               params: %{request_id: withdrawn, reason: "No longer needed"}
+             })
+           )
+
+    assert status(ctx, answered) == "answered"
+    assert status(ctx, withdrawn) == "withdrawn"
+
+    # Both are read once and settled; nothing is left waiting to retry.
+    await(fn ->
+      Enum.all?([answered, withdrawn], fn id ->
+        case tracked(ctx, id) do
+          %{"phase" => "ignored"} = record -> not Map.has_key?(record, "retry")
+          _ -> false
+        end
+      end)
+    end)
+
+    hold = file(ctx, @owner, "after-agent-requests")
+    await(fn -> sent(ctx, hold) end)
+    assert sent(ctx, answered) == []
+    assert sent(ctx, withdrawn) == []
+  end
+
+  test "an incomplete read after preparing leaves the send pending", ctx do
+    if ctx.harklight.stand_in do
+      server = ctx.harklight.server
+      File.mkdir_p!(server)
+      File.write!(Path.join(server, "hold-prepare"), "")
+      start_relay(ctx)
+      id = file(ctx, @owner, "incomplete-read")
+      await(fn -> File.exists?(Path.join(server, "prepare-waiting")) end)
+
+      # The send's own read of the request, after preparing, comes back
+      # without usable options. (A hold is never stored without options;
+      # this stands in for an incomplete response.)
+      {:ok, [[options]]} =
+        DB.query(ctx.db, "SELECT options FROM decision_requests WHERE id=?1", [id])
+
+      {:ok, _} = DB.query(ctx.db, "UPDATE decision_requests SET options='{}' WHERE id=?1", [id])
+      File.rm!(Path.join(server, "hold-prepare"))
+
+      await(fn ->
+        Enum.any?(calls(ctx), fn [cmd | args] -> cmd == "send" and "--prepare" in args end) and
+          match?(%{"phase" => "prepared", "retry" => _}, tracked(ctx, id))
+      end)
+
+      refute Enum.any?(calls(ctx), fn [cmd | args] -> cmd == "send" and "--execute" in args end)
+
+      # A complete read again: the same prepared operation is sent, once.
+      {:ok, _} =
+        DB.query(ctx.db, "UPDATE decision_requests SET options=?2 WHERE id=?1", [id, options])
+
+      [message] = await(fn -> sent(ctx, id) end)
+      assert message["sender"] == "app:tightbeam/decision-request-relay"
+
+      [prepared] =
+        for [cmd | args] <- calls(ctx), cmd == "send", "--prepare" in args, do: op_id(args)
+
+      assert Enum.any?(calls(ctx), fn [cmd | args] ->
+               cmd == "send" and "--execute" in args and op_id(args) == prepared
+             end)
+    end
+  end
+
+  defp relay_port, do: :sys.get_state(DecisionRelay).relays[@owner]
+
+  defp session(ctx, name) do
+    Org.create(ctx.db, %{
+      session_key: "agent:#{name}:app",
+      display_name: name,
+      owner_user_id: @owner,
+      origin: "user:#{@owner}",
+      archetype: "default",
+      host: "testhost",
+      harness: "claude",
+      provider: "anthropic",
+      model: Model.new("fable")
+    })
+  end
+
+  defp ask(ctx, raiser, asked, question) do
+    %{id: id} =
+      Escalation.ask(ctx.db, %{
+        verb: "ask",
+        origin: "session:" <> raiser.session_key,
+        principal: {:session, raiser.session_key},
+        session_key: asked.session_key,
+        params: %{question: question}
+      })
+
+    id
+  end
+
+  defp tracked(ctx, id) do
+    with {:ok, text} <- File.read(Path.join(relay_dir(ctx), "relay.json")),
+         {:ok, %{"requests" => requests}} <- JSON.decode(text) do
+      requests[id]
+    else
+      _ -> nil
+    end
+  end
+
   defp calls(ctx) do
     case File.read(Path.join(ctx.harklight.server, "calls.log")) do
       {:ok, text} -> text |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
@@ -330,7 +481,9 @@ defmodule Tightbeam.DecisionRelayTest do
 
     {output, 0} =
       System.cmd(ctx.harklight.agent, ["--state-dir", observer | args],
-        env: [{"HARKLIGHT_API_VERSION", Tightbeam.HarklightAccounts.api_version()} | ctx.harklight.env]
+        env: [
+          {"HARKLIGHT_API_VERSION", Tightbeam.HarklightAccounts.api_version()} | ctx.harklight.env
+        ]
       )
 
     JSON.decode!(output)
