@@ -337,6 +337,133 @@ defmodule Tightbeam.HarnessHealthTest do
     refute ConditionFacts.harness_failure_standing?(ctx.db, "claude", "testhost", "other")
   end
 
+  for installed <- [false, true] do
+    test "overlapping other expiry retains the shared hold (installed=#{installed})", ctx do
+      at = System.system_time(:millisecond)
+      first = open_overlapping_other(ctx, "first expiry", at, at + 500)
+      last = open_overlapping_other(ctx, "last expiry", at, at + 1_500)
+      if unquote(installed), do: install_old_resolution_trigger(ctx.db)
+
+      assert {:ok, {:unavailable, _}} =
+               DB.transaction(ctx.db, fn txn ->
+                 HarnessHealth.prod_shape_gate_in_txn(txn, "claude", "testhost", at + 1_000)
+               end)
+
+      assert {:ok, [["expired", nil]]} =
+               DB.query(ctx.db, "SELECT state,expiryFactId FROM harness_health_incidents WHERE id=?1", [first.id])
+
+      assert HarnessHealth.get(ctx.db, last.id).state == "open"
+      assert ConditionFacts.harness_failure_standing?(ctx.db, "claude", "testhost", "other")
+      assert_other_retractions(ctx.db, 0)
+
+      assert {:ok, :available} =
+               DB.transaction(ctx.db, fn txn ->
+                 HarnessHealth.prod_shape_gate_in_txn(txn, "claude", "testhost", at + 2_000)
+               end)
+
+      assert {:ok, [["expired", fact]]} =
+               DB.query(ctx.db, "SELECT state,expiryFactId FROM harness_health_incidents WHERE id=?1", [last.id])
+
+      assert is_integer(fact)
+      refute ConditionFacts.harness_failure_standing?(ctx.db, "claude", "testhost", "other")
+      assert_other_retractions(ctx.db, 1)
+      assert :available = HarnessHealth.prod_shape_gate(ctx.db, "claude", "testhost")
+      assert_other_retractions(ctx.db, 1)
+    end
+
+    test "non-last other resolution retains evidence and hold (installed=#{installed})", ctx do
+      at = System.system_time(:millisecond)
+      first = open_overlapping_other(ctx, "first resolution", at, at + 10_000)
+      last = open_overlapping_other(ctx, "remaining resolution", at, at + 20_000)
+      if unquote(installed), do: install_old_resolution_trigger(ctx.db)
+      [member | _] = ctx.sessions
+      probe = "normal fixture turn delivered"
+
+      assert {:resolved, resolved} =
+               HarnessHealth.resolve_other(ctx.db, %{
+                 harness: "claude",
+                 host: "testhost",
+                 incident_id: first.id,
+                 session_key: member.session,
+                 principal: {:session, member.session},
+                 observed_state: probe,
+                 exact_probe: probe,
+                 output_digest: :crypto.hash(:sha256, probe) |> Base.encode16(case: :lower),
+                 recovery_condition_digest:
+                   :crypto.hash(:sha256, "a normal provider turn completes")
+                   |> Base.encode16(case: :lower),
+                 recovery_satisfied: true,
+                 world_status: "PROVEN",
+                 redaction_confirmed: true,
+                 cause: probe,
+                 observed_at: at + 1,
+                 accepted_at: at + 1,
+                 idempotency_key: "overlapping-recovery"
+               })
+
+      assert resolved.state == "resolved"
+      assert is_binary(resolved.resolutionObservationId)
+      assert is_nil(resolved.resolvedFactId)
+      assert {:ok, [["normal-turn-success", id]]} =
+               DB.query(ctx.db, "SELECT evidenceKind,incidentId FROM harness_health_observations WHERE id=?1", [resolved.resolutionObservationId])
+
+      assert id == first.id
+      assert HarnessHealth.get(ctx.db, last.id).state == "open"
+      assert ConditionFacts.harness_failure_standing?(ctx.db, "claude", "testhost", "other")
+      assert_other_retractions(ctx.db, 0)
+    end
+  end
+
+  defp open_overlapping_other(ctx, description, at, expires_at) do
+    [member | _] = ctx.sessions
+
+    assert {:opened, opened} =
+             HarnessHealth.observe_other(ctx.db, %{
+               harness: "claude",
+               host: "testhost",
+               source_session_key: member.session,
+               principal: {:session, member.session},
+               description: description,
+               evidence_mode: "exact_error",
+               observed_state: "fixture transport failed",
+               exact_observed_error: "fixture transport reset",
+               exact_probe: "fixture health readback",
+               recovery_condition: "a normal provider turn completes",
+               not_known_class_reason: "not one of the named failure classes",
+               observed_at: at,
+               accepted_at: at,
+               valid_until: expires_at,
+               world_status: "UNKNOWN",
+               redaction_confirmed: true,
+               idempotency_key: description
+             })
+
+    opened
+  end
+
+  defp assert_other_retractions(db, count) do
+    assert {:ok, [[^count]]} =
+             DB.query(db, "SELECT COUNT(*) FROM condition_facts WHERE kind='harness-other-restored'")
+  end
+
+  defp install_old_resolution_trigger(db) do
+    # Published fixture bytes retain the exact trigger installed by the previous release.
+    fixture = File.read!(Path.join(__DIR__, "fixtures/releases/0.1.17+7618.sql"))
+    [old_trigger] = Regex.run(~r/CREATE TRIGGER harness_health_incident_resolution_once.*?END;/s, fixture)
+    assert String.contains?(old_trigger, "OLD.failureClass = 'other' AND NOT EXISTS")
+    assert {:ok, before_rows} = DB.query(db, "SELECT * FROM harness_health_incidents ORDER BY id")
+    assert :ok = DB.execute(db, "DROP TRIGGER harness_health_incident_resolution_once")
+    assert :ok = DB.execute(db, old_trigger)
+
+    assert {:ok, []} =
+             DB.query(db, "UPDATE harness_health_schema_stamp SET shape='harness-health-other-v1-019',predecessorObjectSetSha256='c811a7a0584197a7111e317f128b1bd9c08b21450511654b84f691ecc325a150'")
+
+    assert :ok = Tightbeam.Schema.ensure_all(db)
+    assert {:ok, ^before_rows} = DB.query(db, "SELECT * FROM harness_health_incidents ORDER BY id")
+    assert {:ok, [["harness-health-other-v2-019"]]} = DB.query(db, "SELECT shape FROM harness_health_schema_stamp")
+    assert :ok = Tightbeam.Schema.ensure_all(db)
+  end
+
   test "other evidence validity can exceed fifteen minutes",
        ctx do
     at = System.system_time(:millisecond)

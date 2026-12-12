@@ -564,7 +564,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     assert [
              %{
                selected_by: {:marker, "harness_health_schema_stamp"},
-               target: "harness-health-other-v1-019"
+               target: "harness-health-other-v2-019"
              },
              %{
                selected_by: {:stored_shape, :toplines_bootstrap},

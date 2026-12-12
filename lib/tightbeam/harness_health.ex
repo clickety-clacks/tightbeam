@@ -49,14 +49,16 @@ defmodule Tightbeam.HarnessHealth do
   @prod_shape_consumers ["assignment_prodder"]
   @failure_evidence ~w(authoritative-provider terminal-failure)
   @evidence_window_ms 120_000
-  @harness_health_schema_stamp "harness-health-other-v1-019"
+  @harness_health_schema_stamp "harness-health-other-v2-019"
+  @previous_schema_stamp "harness-health-other-v1-019"
+  @previous_object_set_sha256 "c811a7a0584197a7111e317f128b1bd9c08b21450511654b84f691ecc325a150"
   # Schema.ensure_all invokes module bootstraps before the repository's final
   # stamp is installed. HarnessHealth must not migrate at any intermediate
   # stamp: this one exact stamp is the reviewed execution-time predecessor.
   @harness_health_predecessor_stamp "cannot-proceed-v1-019"
   @legacy_object_set_sha256 "97ec5ee389c4f1b8d1b932dcfbc9fc59472a9c721a82968b013f63f54b52ebaf"
   @legacy_two_class_object_set_sha256 "be16933e4a429970358325fe941e258e6838e0e0b789a5d0b470bdb1269dcc3e"
-  @target_object_set_sha256 "c811a7a0584197a7111e317f128b1bd9c08b21450511654b84f691ecc325a150"
+  @target_object_set_sha256 "94d6782d13c02369cfa3ad0c519b1596ccb04294768693e54023a76b583bb2e5"
   @target_object_names ~w(
     harness_health_observations harness_health_observation_window
     harness_health_observation_incident harness_health_incidents
@@ -449,7 +451,7 @@ defmodule Tightbeam.HarnessHealth do
      NEW.state = 'resolved' AND NEW.resolvedAt IS NOT NULL AND
        NEW.resolutionObservationId IS NOT NULL AND
        (NEW.resolvedFactId IS NOT NULL OR
-        (OLD.failureClass = 'other' AND NOT EXISTS (
+        (OLD.failureClass = 'other' AND EXISTS (
           SELECT 1 FROM harness_health_incidents remaining
           WHERE remaining.id != OLD.id AND remaining.harness = OLD.harness AND
                 remaining.host = OLD.host AND remaining.failureClass = 'other' AND
@@ -464,7 +466,7 @@ defmodule Tightbeam.HarnessHealth do
     OR
     (OLD.state = 'open' AND NEW.state = 'expired' AND NEW.expiredAt IS NOT NULL AND
      (NEW.expiryFactId IS NOT NULL OR
-      (OLD.failureClass = 'other' AND NOT EXISTS (
+      (OLD.failureClass = 'other' AND EXISTS (
         SELECT 1 FROM harness_health_incidents remaining
         WHERE remaining.id != OLD.id AND remaining.harness = OLD.harness AND
               remaining.host = OLD.host AND remaining.failureClass = 'other' AND
@@ -516,6 +518,12 @@ defmodule Tightbeam.HarnessHealth do
   END;
   """
 
+  @resolution_trigger Regex.run(
+                        ~r/CREATE TRIGGER IF NOT EXISTS harness_health_incident_resolution_once.*?END;/s,
+                        @ddl
+                      )
+                      |> hd()
+
   @spec ensure_schema(DB.server()) :: :ok | {:error, term()}
   def ensure_schema(db \\ DB) do
     case DB.query(db, "SELECT shape FROM schema_stamp") do
@@ -549,6 +557,9 @@ defmodule Tightbeam.HarnessHealth do
         validate_target_schema!(db)
         :ok
 
+      {:ok, [[@previous_schema_stamp, _predecessor, _object_set]]} ->
+        replace_resolution_trigger!(db)
+
       {:ok, rows} when rows != [] ->
         raise_schema_conflict!("unknown target stamp #{inspect(rows)}")
 
@@ -577,6 +588,29 @@ defmodule Tightbeam.HarnessHealth do
             raise_schema_conflict!("cannot inspect predecessor objects: #{inspect(error)}")
         end
     end
+  end
+
+  @doc false
+  def ensure_resolution_schema(db), do: ensure_current_schema(db)
+
+  defp replace_resolution_trigger!(db) do
+    validate_target_schema!(db, @previous_schema_stamp, @previous_object_set_sha256)
+
+    {:ok, :ok} =
+      DB.transaction(db, fn txn ->
+        :ok = Txn.exec(txn, "DROP TRIGGER harness_health_incident_resolution_once")
+        :ok = Txn.exec(txn, @resolution_trigger)
+
+        Txn.q(
+          txn,
+          "UPDATE harness_health_schema_stamp SET shape=?1 WHERE shape=?2",
+          [@harness_health_schema_stamp, @previous_schema_stamp]
+        )
+
+        :ok
+      end)
+
+    validate_target_schema!(db)
   end
 
   defp create_fresh_schema!(db) do
@@ -857,11 +891,15 @@ defmodule Tightbeam.HarnessHealth do
     end
   end
 
-  defp validate_target_schema!(db) do
+  defp validate_target_schema!(
+         db,
+         shape \\ @harness_health_schema_stamp,
+         expected_digest \\ @target_object_set_sha256
+       ) do
     {:ok, object_rows} =
       DB.query(
         db,
-        "SELECT type,name,COALESCE(sql,'') FROM sqlite_schema WHERE name GLOB 'harness_health_*' ORDER BY type,name"
+        "SELECT type,name,COALESCE(sql,'') FROM sqlite_schema WHERE name IN ('#{Enum.join(@target_object_names, "','")}') ORDER BY type,name"
       )
 
     actual_objects = object_rows |> Enum.map(&Enum.at(&1, 1)) |> Enum.sort()
@@ -871,10 +909,10 @@ defmodule Tightbeam.HarnessHealth do
 
     actual_digest = object_set_digest(object_rows)
 
-    unless actual_digest == @target_object_set_sha256,
+    unless actual_digest == expected_digest,
       do: raise_schema_conflict!("target object-set digest is not exact: #{actual_digest}")
 
-    with {:ok, [[@harness_health_schema_stamp, predecessor, digest]]} <-
+    with {:ok, [[^shape, predecessor, digest]]} <-
            DB.query(
              db,
              "SELECT shape,predecessorStamp,predecessorObjectSetSha256 FROM harness_health_schema_stamp"
@@ -888,7 +926,8 @@ defmodule Tightbeam.HarnessHealth do
            Enum.map(incidents, &Enum.at(&1, 1)) ==
              ~w(id harness host failureClass state openedAt openObservationId openedFactId resolvedAt resolutionObservationId resolvedFactId descriptionDigest expiresAt expiredAt expiryFactId),
          true <-
-           (predecessor == "fresh" and digest == @target_object_set_sha256) or
+           (predecessor == "fresh" and
+              digest in [@target_object_set_sha256, @previous_object_set_sha256]) or
              (is_binary(digest) and byte_size(digest) == 64 and
                 digest in [@legacy_object_set_sha256, @legacy_two_class_object_set_sha256]) do
       :ok

@@ -3374,6 +3374,7 @@ defmodule Tightbeam.Schema do
     # FYI lines are additive current-build storage beside accepted records.
     :ok = Tightbeam.RecordFyis.ensure_schema(db)
     # Model-scoped rate-limit records are additive storage beside harness health.
+    :ok = Tightbeam.HarnessHealth.ensure_resolution_schema(db)
     :ok = Tightbeam.HarnessHealth.ModelRateLimit.ensure_schema(db)
     :ok = Tightbeam.HarnessHealth.RecoverySchedule.ensure_schema(db)
     :ok = Tightbeam.HarnessHealth.RecoveryCheck.ensure_schema(db)
