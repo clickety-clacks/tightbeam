@@ -1046,12 +1046,18 @@ defmodule Tightbeam.HarklightSend do
   defp change_record(db, message, nil), do: HarklightLifecycle.lookup(db, message)
 
   defp change_record(db, message, handle) do
-    # A handle selects its saved account even when this item is unrecorded.
-    # A different conversation in that account still retains the existing
-    # mismatch refusal; another account's item cannot establish that mismatch.
-    with {:ok, account} <- HarklightAccounts.for_handle(db, handle) do
-      HarklightLifecycle.lookup(db, message, {:handle, handle}) ||
-        HarklightLifecycle.lookup(db, message, {:account, account})
+    # An original operation is qualified already; the existing handle check
+    # can reject a contradiction. Short item IDs stay within the handle's
+    # saved account even when that account's item is unrecorded locally.
+    case HarklightLifecycle.lookup(db, message, :operation) do
+      nil ->
+        with {:ok, account} <- HarklightAccounts.for_handle(db, handle) do
+          HarklightLifecycle.lookup(db, message, {:handle, handle}) ||
+            HarklightLifecycle.lookup(db, message, {:account, account})
+        end
+
+      operation ->
+        operation
     end
   end
 

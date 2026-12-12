@@ -317,7 +317,9 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
              HarklightSend.change_request(
                db,
                %{call | params: %{message_id: "i13", percent: 20, stage: "Build"}},
-               "progress", runner: runner)
+               "progress",
+               runner: runner
+             )
 
     assert HarklightLifecycle.lookup_change(db, "i13").op_id == change
 
@@ -404,6 +406,14 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
              original
 
     assert rows(db, "SELECT * FROM harklight_subscription_ends") == []
+
+    assert %{outcome: "refused", code: "harklight_session_mismatch"} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: first.op, handle: second.handle}},
+               "retract",
+               runner: fn _ -> flunk("contradicting original operation reached Agent") end
+             )
   end
 
   test "identity migration preserves predecessor rows and reopens idempotently", %{

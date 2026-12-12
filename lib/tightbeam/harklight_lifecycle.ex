@@ -66,6 +66,7 @@ defmodule Tightbeam.HarklightLifecycle do
            WHERE COALESCE(json_extract(s.payload,'$.operation_kind'),'send')<>'change'
              AND (s.opId=?1 OR s.messageId=?1 OR json_extract(s.payload,'$.request.message.message_id')=?1)
              AND ((?2='selector' AND (s.opId=?1 OR COALESCE(json_extract(s.payload,'$.account'),'')=''))
+                  OR (?2='operation' AND s.opId=?1)
                   OR (?2='account' AND COALESCE(json_extract(s.payload,'$.account'),'')=?3)
                   OR (?2='handle' AND COALESCE(s.handle,json_extract(s.payload,'$.request.session_handle'))=?3))
            ORDER BY CASE WHEN s.opId=?1 THEN 0 ELSE 1 END,s.createdAt LIMIT 1
@@ -94,6 +95,7 @@ defmodule Tightbeam.HarklightLifecycle do
   end
 
   defp scope_values(:selector), do: {"selector", ""}
+  defp scope_values(:operation), do: {"operation", ""}
   defp scope_values({:account, account}), do: {"account", account || ""}
   defp scope_values({:handle, handle}), do: {"handle", handle}
 
