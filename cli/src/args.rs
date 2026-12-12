@@ -2273,6 +2273,15 @@ fn split_work_item_update_args(args: Vec<String>) -> Flags {
     }
 }
 
+fn harklight_mementos(parsed: &Flags) -> Result<Option<Vec<String>>, String> {
+    if parsed.missing_values.contains("memento") {
+        return Err(
+            "--memento requires a value (use an explicit empty string for an empty memento)".into(),
+        );
+    }
+    Ok(parsed.repeated.get("memento").cloned())
+}
+
 fn inline_mementos(parsed: &Flags) -> Result<Vec<(String, String)>, String> {
     parsed
         .repeated
@@ -3817,7 +3826,7 @@ fn parse_flags(
                 blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
                 account: nonempty(flags, "account"),
-                mementos: parsed.repeated.get("memento").cloned(),
+                mementos: harklight_mementos(parsed)?,
             })
         }
         "harklight-progress" => {
@@ -3869,7 +3878,7 @@ fn parse_flags(
                 blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
                 account: nonempty(flags, "account"),
-                mementos: parsed.repeated.get("memento").cloned(),
+                mementos: harklight_mementos(parsed)?,
                 clear_mementos: flags.contains_key("clear-mementos"),
             })
         }
@@ -3952,7 +3961,7 @@ fn parse_flags(
                         session: nonempty(flags, "session"),
                         in_reply_to,
                         account: nonempty(flags, "account"),
-                        mementos: parsed.repeated.get("memento").cloned(),
+                        mementos: harklight_mementos(parsed)?,
                         clear_mementos: flags.contains_key("clear-mementos"),
                     })
                 }

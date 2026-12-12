@@ -1185,6 +1185,24 @@ defmodule Tightbeam.Wire.SeamTest do
         end
       end
     end
+
+    {missing, code} =
+      run.([
+        "harklight-send",
+        "--session",
+        "new",
+        "--sender-id",
+        "sender",
+        "--title",
+        "Missing value",
+        "--type",
+        "fyi",
+        "--memento"
+      ])
+
+    assert code != 0
+    assert missing =~ "--memento requires a value"
+    refute_receive {:memento_argv, _}
   end
 
   defp repeated_mementos(args) do
