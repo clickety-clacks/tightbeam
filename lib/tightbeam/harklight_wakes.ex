@@ -232,6 +232,13 @@ defmodule Tightbeam.HarklightWakes do
   );
   CREATE UNIQUE INDEX IF NOT EXISTS harklight_wake_follows_open
     ON harklight_wake_follows(sessionKey,kind,handle,messageId) WHERE state='open';
+  CREATE TABLE IF NOT EXISTS harklight_agent_captures (
+    connectionId TEXT NOT NULL,
+    eventId TEXT NOT NULL,
+    opId TEXT NOT NULL REFERENCES harklight_send_operations(opId),
+    envelope TEXT NOT NULL,
+    PRIMARY KEY(connectionId,eventId)
+  );
   CREATE TABLE IF NOT EXISTS harklight_wake_entries (
     handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
     eventId TEXT NOT NULL,
@@ -6427,6 +6434,142 @@ defmodule Tightbeam.HarklightWakes do
   defp capture_change_in_txn(_txn, _handle, _frame, _held_catch_up?),
     do: {:error, "unexpected_feed_record"}
 
+  @doc false
+  def receive_agent_event(db, %{params: %{origin_session: session, envelope: envelope}} = call)
+      when is_binary(session) do
+    case {call.principal, call.transport_session_key} do
+      {{:session, ^session}, ^session} -> receive_bound(db, session, envelope)
+      {{:process, "harklight-capture"}, nil} -> receive_bound(db, session, envelope)
+      _ -> %{code: "forbidden"}
+    end
+  end
+
+  def receive_agent_event(_db, _call), do: %{code: "invalid_harklight_capture"}
+
+  defp receive_bound(db, session, envelope) do
+    case capture_agent_event(db, session, envelope) do
+      :ok ->
+        %{accepted: true, connection_id: envelope["connectionId"], event_id: envelope["eventId"]}
+
+      {:error, code} ->
+        %{code: code}
+    end
+  end
+
+  defp capture_agent_event(db, session, envelope) do
+    with {:ok, frame_kind, data, entry} <- Tightbeam.HarklightCapture.decode(envelope) do
+      case DB.transaction(db, fn txn ->
+             capture_agent_in_txn(txn, session, envelope, frame_kind, data, entry)
+           end) do
+        {:ok, outcome} -> outcome
+        {:error, _} -> {:error, "harklight_capture_unavailable"}
+      end
+    end
+  end
+
+  defp capture_agent_in_txn(txn, session, envelope, kind, data, entry) do
+    %{
+      "connectionId" => connection,
+      "account" => account,
+      "sessionHandle" => handle,
+      "opId" => op,
+      "senderId" => sender,
+      "itemId" => item,
+      "eventId" => event
+    } = envelope
+
+    # The committed Server message identifies its originating enrolled device.
+    # A friendly account name and a journal instance UUID cannot prove this.
+    bound =
+      Txn.q(
+        txn,
+        """
+        SELECT h.lastCursor FROM harklight_send_operations s
+        JOIN harklight_wake_handles h ON h.handle=s.handle AND h.sessionKey=s.sessionKey AND h.host=s.host
+        WHERE s.opId=?1 AND s.state='bound' AND s.sessionKey=?2 AND s.handle=?3
+          AND s.senderId=?4 AND s.messageId=?5 AND s.host=?6
+          AND json_extract(s.payload,'$.account') IS ?7
+          AND json_extract(s.result,'$.message.via.kind')='device'
+          AND json_extract(s.result,'$.message.via.id')=?8
+        """,
+        [op, session, handle, sender, item, Placement.local_host_name(), account, connection]
+      )
+
+    with [[last_cursor]] <- bound do
+      case Txn.q(
+             txn,
+             "SELECT envelope FROM harklight_agent_captures WHERE connectionId=?1 AND eventId=?2",
+             [connection, event]
+           ) do
+        [[saved]] ->
+          if JSON.decode!(saved) === envelope,
+            do: :ok,
+            else: {:error, "harklight_capture_conflict"}
+
+        [] ->
+          cursor = last_cursor + 1
+
+          line =
+            JSON.encode!(%{
+              "kind" => kind,
+              "data" => data,
+              "capture" => envelope,
+              "item_id" => item,
+              "session_handle" => handle,
+              "event_id" => event,
+              "feed_cursor" => cursor,
+              "request_revision" => envelope["requestRevision"],
+              "request" => %{"sender_id" => sender, "message_id" => item},
+              "entry" => entry
+            })
+
+          with :ok <-
+                 capture_event_in_txn(
+                   txn,
+                   handle,
+                   line,
+                   event,
+                   cursor,
+                   sender,
+                   item,
+                   envelope["requestRevision"],
+                   entry["kind"],
+                   entry["author"]
+                 ) do
+            # A subscriber may have closed while delivery was pending. Success
+            # requires an actual delivery or the existing held-terminal obligation.
+            case Txn.q(
+                   txn,
+                   """
+                   SELECT 1 FROM harklight_wake_deliveries WHERE handle=?1 AND eventId=?2
+                   UNION ALL SELECT 1 FROM harklight_held_terminals WHERE handle=?1 AND eventId=?2
+                   LIMIT 1
+                   """,
+                   [handle, event]
+                 ) do
+              [[1]] ->
+                Txn.q(
+                  txn,
+                  """
+                  INSERT INTO harklight_agent_captures(connectionId,eventId,opId,envelope)
+                  VALUES(?1,?2,?3,?4)
+                  """,
+                  [connection, event, op, JSON.encode!(envelope)]
+                )
+
+                :ok
+
+              [] ->
+                # Abort the transaction, including its cursor and suppression row.
+                raise "harklight capture has no wake recipient or pending obligation"
+            end
+          end
+      end
+    else
+      [] -> {:error, "harklight_capture_binding_mismatch"}
+    end
+  end
+
   defp capture_consumer_event(
          txn,
          handle,
@@ -7026,6 +7169,17 @@ defmodule Tightbeam.HarklightWakes do
     action_instruction(handle, event) <>
       "Reconcile any earlier effect before applying the answer once. " <>
       "Report its disposition with `tightbeam harklight-result --handle #{handle} --request #{message} --in-reply-to #{event} --status applied|refused|received [--op-id <uuid>]`. If the outcome is uncertain, retry the same command with unchanged inputs and the operation ID returned in the response."
+  end
+
+  defp handling_instruction(
+         %{"kind" => "acknowledged", "capture" => _},
+         handle,
+         _event,
+         _message,
+         _agent
+       ) do
+    "A person acknowledged this Harklight item. Read the conversation with " <>
+      "`tightbeam harklight-read --handle #{handle}`."
   end
 
   defp handling_instruction(_, _handle, _event, _message, _agent) do

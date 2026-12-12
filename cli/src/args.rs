@@ -253,6 +253,10 @@ pub enum Command {
         verb: String,
         params: serde_json::Value,
     },
+    HarklightCapture {
+        session: String,
+        envelope: serde_json::Value,
+    },
     HarklightSend {
         identity: Identity,
         session: String,
@@ -1262,6 +1266,8 @@ COMMANDS:
       Wait for eligible operations as the relay, up to timeout_ms (default 15000, max 20000).
   people-lookup --json '<object>'
       Read the neutral conversation and its delivered revision mappings as the relay.
+  harklight-capture --session <sessionKey>
+      Accept one Harklight Agent v1 capture object from stdin.
   harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>]
       [--type fyi|request|progress] [--kind blocker|success]
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
@@ -2437,7 +2443,10 @@ fn parse_described(command: &CommandSpec, parsed: &Flags) -> Result<Command, Str
                 flags.contains_key(flag).then(String::new),
             ),
             (Some(flag), None) => (format!("--{flag}"), flags.get(flag).cloned()),
-            (None, None) => unreachable!("a CLI command's caller parameters have a spelling"),
+            (None, None) => {
+                params.push((param.wire.clone(), stdin_object(&mut std::io::stdin())?));
+                continue;
+            }
         };
         let Some(raw) = raw else {
             if param.required {
@@ -2869,7 +2878,7 @@ fn parse_reporting_ignored(
     supplied_catalog: Option<&HarnessCatalog>,
 ) -> (Result<Command, String>, Vec<String>) {
     let parsed = split_args(args);
-    let result = parse_flags(&parsed, supplied_catalog);
+    let result = parse_flags(&parsed, supplied_catalog, &mut std::io::stdin());
     let ignored = match &result {
         Ok(Command::Help | Command::CommandHelp(_)) | Err(_) => Vec::new(),
         Ok(_) => parsed.ignored_flags(),
@@ -2898,9 +2907,29 @@ impl Flags {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn parse_with_input(
+    argv: Vec<String>,
+    catalog: &HarnessCatalog,
+    input: &mut dyn std::io::Read,
+) -> Result<Command, String> {
+    parse_flags(&split_args(argv), Some(catalog), input)
+}
+
+fn stdin_object(input: &mut dyn std::io::Read) -> Result<serde_json::Value, String> {
+    let value: serde_json::Value = serde_json::from_reader(input)
+        .map_err(|_| "expected one JSON object on stdin")?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err("expected one JSON object on stdin".into())
+    }
+}
+
 fn parse_flags(
     parsed: &Flags,
     supplied_catalog: Option<&HarnessCatalog>,
+    input: &mut dyn std::io::Read,
 ) -> Result<Command, String> {
     let command = parsed.positional.first().map(String::as_str);
     // `-h` never becomes a flag: split_args only recognizes `--`-prefixed names, so it
@@ -3595,6 +3624,14 @@ fn parse_flags(
                 verb: verb.to_owned(),
                 params,
             })
+        }
+        "harklight-capture" => {
+            if parsed.positional.len() != 1 || flags.len() != 1 || !parsed.duplicates.is_empty() {
+                return Err("usage: tightbeam harklight-capture --session <sessionKey>".into());
+            }
+            let session = nonempty(flags, "session").ok_or("--session is required")?;
+            let envelope = stdin_object(input)?;
+            Ok(Command::HarklightCapture { session, envelope })
         }
         "harklight-send" => {
             if parsed.positional.len() != 1
@@ -6428,6 +6465,17 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn harklight_capture_requires_one_stdin_object() {
+        let catalog = crate::harnesses::catalog().unwrap();
+        let argv = strings(&["harklight-capture", "--session", "origin"]);
+        for input in ["", "null", "[]", "{} {}", "{} trailing"] {
+            assert!(parse_with_input(argv.clone(), &catalog, &mut input.as_bytes()).is_err());
+        }
+        let parsed = parse_with_input(argv, &catalog, &mut b" {}\n".as_slice()).unwrap();
+        assert!(matches!(parsed, Command::HarklightCapture { session, .. } if session == "origin"));
+    }
+
     #[test]
     fn accounts_distinguishes_rest_reads_from_mutations() {
         assert!(matches!(

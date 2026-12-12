@@ -652,6 +652,15 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             path: "/agent/dispatch",
             body_json: serde_json::json!({ "verb": verb, "params": params }).to_string(),
         }),
+        Command::HarklightCapture { session, envelope } => Ok(request(
+            &Identity::Process("harklight-capture".into()),
+            "harklight-capture",
+            vec![],
+            vec![
+                string_field("originSession", session),
+                format!("\"envelope\":{envelope}"),
+            ],
+        )),
         Command::HarklightSend {
             identity,
             session,
@@ -4804,7 +4813,20 @@ where
             }
             let request = build_request(&command)?;
             let mut command_failure = None;
-            if let Some(result) = send_request(&endpoint, &request, None)? {
+            let result = send_request(&endpoint, &request, None)?;
+            if let Command::HarklightCapture { envelope, .. } = &command {
+                let receipt = result.as_ref().ok_or("missing Harklight capture receipt")?;
+                if receipt.get("accepted") != Some(&Value::Bool(true))
+                    || !["connectionId", "eventId"].iter().all(|key| {
+                        envelope.get(*key).and_then(Value::as_str).is_some_and(|id| {
+                            !id.is_empty() && receipt.get(*key).and_then(Value::as_str) == Some(id)
+                        })
+                    })
+                {
+                    return Err("gateway did not confirm this Harklight capture".into());
+                }
+            }
+            if let Some(result) = result {
                 if matches!(command, Command::Wake { .. })
                     || matches!(&command, Command::ConfigSet { setting, .. } if setting == "account-switching")
                 {
@@ -5103,6 +5125,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::GithubAuthCheck { .. }
         | Command::DecisionWatch { .. }
         | Command::UpdateClients { .. }
+        | Command::HarklightCapture { .. }
         | Command::Assimilate(_) => None,
     }
 }
@@ -5300,7 +5323,7 @@ mod tests {
         for (expected, argv) in cases {
             let result = match argv {
                 Some(argv) => {
-                    args::parse_with_catalog(argv, &catalog).and_then(|command| match command {
+                    args::parse_with_input(argv, &catalog, &mut b"{}".as_slice()).and_then(|command| match command {
                         Command::Assimilate(_) => Ok(build_register_host_request(
                             &Identity::Session,
                             "fixture",

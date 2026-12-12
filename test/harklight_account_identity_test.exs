@@ -61,6 +61,83 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     %{db: db, call: call, main: main}
   end
 
+  test "Agent capture binds overlapping event and item IDs to each enrolled send", %{
+    db: db,
+    call: call
+  } do
+    event = "entry:overlap"
+    raw = %{"kind" => "reply", "author" => "person", "entry_id" => "overlap", "text" => "Hello"}
+
+    for account <- ["first", "second"] do
+      record = pending(db, call, account)
+      device = "device-" <> account
+
+      envelope = %{
+        "version" => 1,
+        "connectionId" => device,
+        "account" => account,
+        "sessionHandle" => record.handle,
+        "opId" => record.op,
+        "senderId" => "app:example",
+        "itemId" => "i13",
+        "requestRevision" => nil,
+        "eventId" => event,
+        "feedPosition" => "763",
+        "entry" => raw
+      }
+
+      receive_capture = fn changes ->
+        HarklightWakes.receive_agent_event(db, %{
+          principal: {:process, "harklight-capture"},
+          transport_session_key: nil,
+          params: %{origin_session: call.session_key, envelope: Map.merge(envelope, changes)}
+        })
+      end
+
+      assert %{code: _} = receive_capture.(%{})
+      {encoded, 0} = committed(record)
+
+      response =
+        JSON.decode!(encoded)["response"]
+        |> put_in(["message", "via"], %{"kind" => "device", "id" => device})
+
+      assert %{state: "registered"} =
+               HarklightWakes.bind_send(
+                 db,
+                 call,
+                 record.op,
+                 record.payload,
+                 JSON.encode!(response),
+                 record.handle,
+                 "app:example",
+                 "i13"
+               )
+
+      assert %{code: _} = receive_capture.(%{"connectionId" => "wrong"})
+      assert %{code: _} = receive_capture.(%{"account" => nil})
+      assert %{accepted: true, event_id: ^event, connection_id: ^device} = receive_capture.(%{})
+      assert %{accepted: true} = receive_capture.(%{})
+
+      assert %{code: "harklight_capture_conflict"} =
+               receive_capture.(%{"entry" => Map.put(raw, "text", "Changed")})
+
+      assert [[1, line]] =
+               rows(db, "SELECT feedCursor,rawLine FROM harklight_wake_entries WHERE handle=?1", [
+                 record.handle
+               ])
+
+      assert JSON.decode!(line)["capture"] == envelope
+
+      assert [[1]] =
+               rows(db, "SELECT COUNT(*) FROM harklight_wake_deliveries WHERE handle=?1", [
+                 record.handle
+               ])
+    end
+
+    assert [[2]] =
+             rows(db, "SELECT COUNT(*) FROM harklight_agent_captures WHERE eventId=?1", [event])
+  end
+
   test "settlement and original-operation updates keep colliding account items independent", %{
     db: db,
     call: call,
