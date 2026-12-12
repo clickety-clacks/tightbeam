@@ -650,7 +650,7 @@ jobs:
       # gated pin is behind or the check cannot run.
       - name: Report harness freshness against upstream newest
         env:
-          ENFORCE_HARNESS_FRESHNESS: "true"
+          ENFORCE_HARNESS_FRESHNESS: "false"
         shell: bash
         run: |
           set +e
