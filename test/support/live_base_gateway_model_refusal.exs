@@ -97,22 +97,31 @@ defmodule GuardModelRefusal do
         runner = Keyword.fetch!(opts, :runner)
         source = deliver!(db, lane, "source", "source-client", "SOURCE")
 
-        assert {:error, %{reason: reason, record_in_txn: record, terminal_publish: publish}} =
+        assert {:error,
+                %{
+                  terminal: terminal,
+                  reason: reason,
+                  record_in_txn: record,
+                  terminal_publish: publish
+                }} =
                  runner.(Map.put(source, :session_key, "source"))
 
+        assert_receive {:adapter_key, {:claude, "shared", "testhost"}}
+        refute_received {:adapter_key, _}
+        assert terminal == "failed"
         assert reason =~ "Invalid params"
 
-        assert {:ok, true} =
+        assert {:ok, committed} =
                  DB.transaction(db, fn txn ->
-                   assert Ledger.finish_in_txn(txn, source.seq, "failed", reason,
+                   assert Ledger.finish_in_txn(txn, source.seq, terminal, reason,
                             owner_lease: source.owner_lease
                           )
 
                    record.(txn)
-                   true
                  end)
 
-        publish.("failed")
+        if is_function(committed, 0), do: committed.()
+        publish.(terminal)
 
         [failure] =
           EventLog.lifecycle_events(db)
@@ -144,6 +153,8 @@ defmodule GuardModelRefusal do
         assert {:ok, %{record_in_txn: success_record, terminal_publish: success_publish}} =
                  runner.(Map.put(recovery, :session_key, "recovery"))
 
+        assert_receive {:adapter_key, {:claude, "shared", "testhost"}}
+        refute_received {:adapter_key, _}
         assert :ok = Tightbeam.GatewayTurnFixture.commit_success!(db, recovery, success_record)
         success_publish.("delivered")
 
@@ -158,6 +169,16 @@ defmodule GuardModelRefusal do
         prompts = Enum.filter(requests(capture), &(&1["method"] == "session/prompt"))
         assert [prompt] = prompts
         refute prompt["params"]["sessionId"] == refused_sid
+
+        [working_selection] =
+          requests(capture)
+          |> Enum.filter(fn m ->
+            m["method"] == "session/set_config_option" and
+              m["params"]["configId"] == "model" and
+              m["params"]["value"] == "synthetic-working"
+          end)
+
+        assert prompt["params"]["sessionId"] == working_selection["params"]["sessionId"]
 
         assert Enum.any?(
                  prompt["params"]["prompt"],
