@@ -182,7 +182,9 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
              HarklightSend.change_request(
                db,
                %{call | params: %{message_id: "i13", handle: second.handle}},
-               "retract", runner: retract)
+               "retract",
+               runner: retract
+             )
 
     assert rows(db, "SELECT handle,state FROM harklight_subscription_ends") == [
              [second.handle, "ended"]
