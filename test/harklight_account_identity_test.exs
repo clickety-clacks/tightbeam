@@ -680,10 +680,26 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     ok.(["harklight-show", "--message", named.op, "--account", "first"])
     assert_receive {:item_command, "show", "second", _}
 
+    # An organization credential cannot substitute for the active originating
+    # session, even when it selects the correct named connection.
+    File.rm!(Path.join(tmp, ".tightbeam-session"))
+
     {refused, status} =
-      run.(["harklight-show", "--message", "i13", "--account", "second", "--as-user", "owner"])
+      System.cmd(
+        binary,
+        ["harklight-show", "--message", "i13", "--account", "second", "--as-user", "owner"],
+        cd: tmp,
+        stderr_to_stdout: true,
+        env: [
+          {"TIGHTBEAM_URL", "http://127.0.0.1:#{port}"},
+          {"TIGHTBEAM_TOKEN", "tbc_item_account"},
+          {"TIGHTBEAM_BASE_DIR", tmp},
+          {"TIGHTBEAM_SESSION_DISCOVERY_ROOT", tmp}
+        ]
+      )
 
     assert status != 0, refused
+    assert refused =~ "harklight_origin_unavailable"
     refute_receive {:item_command, _, _, _}
   end
 
