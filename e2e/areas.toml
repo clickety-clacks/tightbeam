@@ -140,6 +140,16 @@ paths = [
   "cli/src/probe.rs",
 ]
 
+[area.identity]
+# Publishing the served identity through `tightbeam identity edit` and
+# reading back what each archetype is served.
+paths = [
+  "lib/tightbeam/identity.ex",
+  "lib/tightbeam/identity/**",
+  "lib/tightbeam/archetypes.ex",
+  "priv/guidance/operating-manual.md",
+]
+
 [area.guidance]
 # The guidance check (e2e/guidance_test.exs). Agent-facing behavior and the
 # guidance agents read about it change together. `paths` is the agent-facing

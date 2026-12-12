@@ -676,6 +676,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             progress_stage,
             progress_note,
             progress_plan_json,
+            blocked,
             next_update_due,
             account,
         } => {
@@ -740,6 +741,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(value) = progress_plan_json {
                 params.push(string_field("progressPlanJson", value));
             }
+            if let Some(value) = blocked {
+                params.push(string_field("blocked", value));
+            }
             if let Some(value) = next_update_due {
                 params.push(string_field("nextUpdateDue", value));
             }
@@ -755,6 +759,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             stage,
             note,
             progress_plan_json,
+            blocked,
             next_update_due,
         } => {
             let mut params = vec![string_field("messageId", message)];
@@ -767,6 +772,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = progress_plan_json {
                 params.push(string_field("progressPlanJson", value));
+            }
+            if let Some(value) = blocked {
+                params.push(string_field("blocked", value));
             }
             if let Some(value) = next_update_due {
                 params.push(string_field("nextUpdateDue", value));
@@ -2138,16 +2146,20 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             idempotency_key,
             archetype,
             manifest,
+            operating_manual,
             skill,
             remove,
             content,
         } => {
-            let mut params = vec![
-                string_field("idempotencyKey", idempotency_key),
-                string_field("archetype", archetype),
-                format!("\"manifest\":{manifest}"),
-                format!("\"remove\":{remove}"),
-            ];
+            let mut params = vec![string_field("idempotencyKey", idempotency_key)];
+            if let Some(value) = archetype {
+                params.push(string_field("archetype", value));
+            }
+            params.push(format!("\"manifest\":{manifest}"));
+            if *operating_manual {
+                params.push("\"operatingManual\":true".to_owned());
+            }
+            params.push(format!("\"remove\":{remove}"));
             if let Some(value) = skill {
                 params.push(string_field("skill", value));
             }
@@ -5902,8 +5914,9 @@ mod tests {
         let command = Command::IdentityEdit {
             identity: Identity::User("carla".to_owned()),
             idempotency_key: "identity-edit-1".to_owned(),
-            archetype: "coder".to_owned(),
+            archetype: Some("coder".to_owned()),
             manifest: false,
+            operating_manual: false,
             skill: Some("swift".to_owned()),
             remove: false,
             content: Some("line one\nline two".to_owned()),

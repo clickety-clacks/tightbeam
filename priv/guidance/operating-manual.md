@@ -173,7 +173,7 @@ Use the returned item ID to update the same Progress message:
 
 ```sh
 tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
-  --percent 50 --stage "Verification" --next-update-due 2h
+  --percent 50 --stage "Verification" --blocked "Waiting for test data" --next-update-due 2h
 ```
 
 Add `--progress-plan-json '{"steps":["Build","Verify"],"current_step":"Build"}'`
@@ -182,6 +182,12 @@ to a Progress send or update. To edit only the plan, run
 An omitted plan member keeps its value. Use `null` to clear a member. A
 plan-only edit keeps the deadline and reminder cycle unless you supply a
 new deadline.
+
+Use `--blocked <reason>` on send or update to show why Progress is blocked.
+A later Progress report without `--blocked` reports ordinary Progress; a
+plan-only edit keeps the current blocked status. You can supply `--blocked`
+and `--next-update-due` on the same update, and the due time and reminders
+work as usual.
 
 `--next-update-due` tells the person when to expect your next update. It takes
 an RFC 3339 time or a duration from now such as `45m`, `6h` or `2d`. Without

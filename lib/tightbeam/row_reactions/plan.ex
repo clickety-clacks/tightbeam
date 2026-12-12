@@ -153,13 +153,36 @@ defmodule Tightbeam.RowReactions.Plan do
 
   defp terminal_handoff?(_rail), do: false
 
+  @filed_or_modified "work_item_filed_or_modified"
+
+  def matches_event?(%{mode: :event, events: events}, event) do
+    event["kind"] in events or
+      (@filed_or_modified in events and filed_or_modified?(event))
+  end
+
+  def matches_event?(_rail, _event), do: false
+
+  defp filed_or_modified?(%{"kind" => "work_item_observation", "operation" => "created"}),
+    do: true
+
+  defp filed_or_modified?(%{
+         "kind" => "work_item_observation",
+         "source" => %{"kind" => "work_item_transition"}
+       }),
+       do: true
+
+  defp filed_or_modified?(%{"kind" => "work_item_state_created"} = event),
+    do: not Map.has_key?(event, "canonicalFiling")
+
+  defp filed_or_modified?(%{"kind" => kind}),
+    do: kind in ["work_item_modified", "work_item_state_change"]
+
   # A nonmatching rail still supplies its typed withdrawal parameters. They
   # cannot admit work; they describe how an already pending output is canceled.
   def evaluate(rails, event, facts, audience_overrides \\ %{}) do
     plans =
       for rail <- rails,
-          rail.mode == :event,
-          event["kind"] in rail.events,
+          matches_event?(rail, event),
           context = context(rail, event, facts),
           effect <- rail.effects do
         identity = [event["org"], rail.family, event["id"], effect["slot"]]
