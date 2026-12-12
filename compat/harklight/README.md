@@ -88,7 +88,10 @@ The compatibility cells never run these.
 Agent and the supplied released capable Server. It verifies exact ordered and
 duplicate strings on FYI and ordinary Progress sends, keep/replace/clear for
 revise and Progress updates, legacy omission, saved named-account routing,
-Agent readback and absence from person item/entry reads. It uses no direct
+Agent readback and absence from person item/entry reads. Metadata-only revise
+omits title and metadata-only Progress omits percent/stage; ordered, empty-string
+and clear updates must advance only the agent revision while preserving Seen,
+person request revision, title/report and conversation entries. It uses no direct
 HTTPS write or search path. Use the normal package, Agent and Server arguments
 above and retain their exact package provenance and hashes.
 
@@ -97,3 +100,14 @@ source implementation alone does not establish released support. Do not change
 the bundled Agent pin to an unpublished or guessed version; qualify the real
 published package and its hashes before enabling this scenario in release
 acceptance. A result from controlled test frames is not released-package proof.
+
+Native person-feed and notification evidence must be distinguished from these
+CLI reads. The shared fixture's legacy device enrollment is classified as an
+agent connection by the current Server source; it cannot establish native
+person-feed omission. The field-absence check remains required and must pass
+with the real person route before claiming person visibility qualification.
+The Server owner's native-person HTTP tests cover unchanged person feed head,
+empty changes and push state on metadata-only edits. Those source tests are
+upstream evidence, not a released-package result from this scenario. Retain the
+exact released Server evidence with the future qualification; resolve the
+native person fixture route before claiming that feed/push proof here.

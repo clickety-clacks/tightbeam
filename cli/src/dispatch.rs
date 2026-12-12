@@ -826,16 +826,18 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             session,
             in_reply_to,
         } => {
-            let mut params = vec![
-                string_field("messageId", message),
-                string_field("title", title),
+            let mut params = vec![string_field("messageId", message)];
+            if let Some(title) = title {
+                params.push(string_field("title", title));
+            }
+            params.extend([
                 format!("\"baseRevision\":{base_revision}"),
                 format!("\"clearChoices\":{clear_choices}"),
                 format!(
                     "\"choices\":{}",
                     serde_json::to_string(choices).expect("choices are JSON serializable")
                 ),
-            ];
+            ]);
             if let Some(body) = body {
                 params.push(string_field("body", body));
             }

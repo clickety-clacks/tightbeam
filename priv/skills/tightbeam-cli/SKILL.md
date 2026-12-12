@@ -310,7 +310,11 @@ Use repeated `--memento <value>` on `harklight-send`, `harklight-revise` and
 `harklight-progress`. Values keep their exact spelling, whitespace, order and
 duplicates. Send omission attaches no mementos. On revise and Progress updates,
 omission keeps the current array; repeated values replace it;
-`--clear-mementos` clears it. Keep the commands' existing required inputs.
+`--clear-mementos` clears it. A memento-only revise may omit `--title` (keep
+`--base-revision`); a memento-only Progress update may omit `--percent` and
+`--stage`. These forms keep the current title or report without inventing visible
+fields. Supply mementos or clear explicitly. Ordinary visible edits retain their
+required inputs.
 The saved prepared send and uncertain updates retain their original operation
 IDs and values during settlement; do not restate flags for execution/retry.
 These flags require a bundled Agent and Server release that supports mementos.

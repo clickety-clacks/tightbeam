@@ -1049,28 +1049,34 @@ defmodule Tightbeam.Wire.SeamTest do
 
         ["retry", "--op-id", ^op, "--journal-id", "memento-journal"] ->
           case Agent.get(journal, &Map.get(&1, op)) do
-            nil ->
+            {:change, action} ->
               harklight_frame(%{
                 kind: "committed",
-                operation: "progress",
+                operation: action,
                 op_id: op,
                 response: %{message: %{item_id: "server-item", revision: 2}}
               })
 
-            metadata ->
+            metadata when is_map(metadata) ->
               harklight_frame(harklight_committed(op, handle, metadata, []))
           end
 
         ["progress" | _] ->
+          Agent.update(journal, &Map.put(&1, op, {:change, "progress"}))
           harklight_frame(%{kind: "outcome_unknown", op_id: op}, 7)
 
         ["revise" | _] ->
-          harklight_frame(%{
-            kind: "committed",
-            operation: "revise",
-            op_id: op,
-            response: %{message: %{item_id: "server-item", revision: 2}}
-          })
+          if "--title" in args do
+            harklight_frame(%{
+              kind: "committed",
+              operation: "revise",
+              op_id: op,
+              response: %{message: %{item_id: "server-item", revision: 2}}
+            })
+          else
+            Agent.update(journal, &Map.put(&1, op, {:change, "revise"}))
+            harklight_frame(%{kind: "outcome_unknown", op_id: op}, 7)
+          end
       end
     end
 
@@ -1193,6 +1199,69 @@ defmodule Tightbeam.Wire.SeamTest do
           assert code == 0, output
         end
       end
+    end
+
+    # These forms carry only metadata: no current title/report is invented.
+    for {extra, expected, clear} <- [
+          {flags, values, false},
+          {["--memento", ""], [""], false},
+          {["--clear-mementos"], [], true}
+        ],
+        command <- ["harklight-revise", "harklight-progress"] do
+      revision = if command == "harklight-revise", do: ["--base-revision", "2"], else: []
+
+      {output, code} =
+        run.([command, "--message", "server-item", "--account", "named"] ++ revision ++ extra)
+
+      assert code != 0, output
+      assert output =~ "outcome_unknown"
+      assert_receive {:memento_argv, ["journal-id"]}
+      assert_receive {:memento_argv, argv}
+      assert repeated_mementos(argv) == expected
+      assert "--clear-mementos" in argv == clear
+
+      for flag <- [
+            "--title",
+            "--body",
+            "--choice",
+            "--clear-choices",
+            "--percent",
+            "--stage",
+            "--note",
+            "--blocked",
+            "--next-update-due"
+          ] do
+        refute flag in argv
+      end
+
+      if command == "harklight-revise",
+        do: assert(Enum.chunk_every(argv, 2, 1) |> Enum.member?(["--base-revision", "2"]))
+
+      operation = List.last(argv)
+      assert {_, 0} = run.(["harklight-settle", "--message", "server-item", "--account", "named"])
+
+      assert_receive {:memento_argv,
+                      ["retry", "--op-id", ^operation, "--journal-id", "memento-journal"]}
+    end
+
+    # No metadata, a partial visible edit, and explicit blank titles keep the
+    # ordinary required-input rules, before any Agent invocation.
+    for {command, extra, diagnostic} <- [
+          {"harklight-revise", ["--base-revision", "2"], "--title is required"},
+          {"harklight-revise", ["--base-revision", "2", "--body", "visible", "--memento", "x"],
+           "--title is required"},
+          {"harklight-revise", ["--base-revision", "2", "--title", "", "--clear-mementos"],
+           "--title is required"},
+          {"harklight-revise", ["--memento", "x"], "--base-revision is required"},
+          {"harklight-progress", [], "--percent must be"},
+          {"harklight-progress", ["--note", "visible", "--memento", "x"], "--percent must be"},
+          {"harklight-progress", ["--percent", "20", "--clear-mementos"], "--stage requires"},
+          {"harklight-progress", ["--memento"], "--memento requires a value"}
+        ] do
+      {output, code} = run.([command, "--message", "server-item", "--account", "named"] ++ extra)
+      assert code != 0
+      assert output =~ diagnostic
+      refute_receive {:memento_argv, _}
     end
 
     {missing, code} =

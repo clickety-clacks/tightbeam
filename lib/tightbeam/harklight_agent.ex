@@ -223,11 +223,10 @@ defmodule Tightbeam.HarklightAgent do
       "--item-id",
       item,
       "--base-revision",
-      to_string(params.base_revision),
-      "--title",
-      params.title
+      to_string(params.base_revision)
     ]
 
+    args = if params[:title], do: args ++ ["--title", params.title], else: args
     args = if params[:body], do: args ++ ["--body", params.body], else: args
     args = if params[:clear_choices], do: args ++ ["--clear-choices"], else: args
     args = reply_target_args(args, params[:in_reply_to])

@@ -1889,7 +1889,11 @@ def scenario_setup_naming(w):
 MEMENTOS_REQUIRED = ["mementos.send", "mementos.progress_send", "mementos.legacy",
                      "mementos.revise.keep", "mementos.revise.replace", "mementos.revise.clear",
                      "mementos.progress.keep", "mementos.progress.replace", "mementos.progress.clear",
-                     "mementos.account", "mementos.agent_read", "mementos.person_hidden"]
+                     "mementos.account", "mementos.agent_read", "mementos.person_hidden",
+                     "mementos.revise.metadata_replace", "mementos.revise.metadata_empty",
+                     "mementos.revise.metadata_clear", "mementos.progress.metadata_replace",
+                     "mementos.progress.metadata_empty", "mementos.progress.metadata_clear",
+                     "mementos.person_unchanged", "mementos.seen", "mementos.conversation_entries"]
 
 
 def scenario_mementos(w):
@@ -1939,6 +1943,39 @@ def scenario_mementos(w):
                     label = f"mementos.{update}.{mode}"
                     R.check(label, rc == 0, f"update rc={rc}: {raw}")
                     current = check(item, account, expected, label)
+                # Metadata-only updates keep the person's title/report, revision,
+                # Seen and conversation entries while advancing the agent revision.
+                person_item, _ = g.item(item)
+                rc, _, raw = g.person("answer", "--item-id", item,
+                                      "--request-revision", str(person_item.get("request_revision")),
+                                      "--choice", "seen")
+                R.check("mementos.seen", rc == 0, f"mark Seen rc={rc}: {raw}")
+                before, entries_before = g.item(item)
+                R.check("mementos.seen", before.get("seen") is True, "Seen established before metadata edits")
+                # Account-wide feed revision and agent-only mementos are not
+                # person item fields on a native person connection.
+                def visible(value):
+                    if isinstance(value, dict):
+                        return {k: visible(v) for k, v in value.items() if k not in ("mementos", "rev")}
+                    return [visible(v) for v in value] if isinstance(value, list) else value
+                for mode, extra, expected in [
+                        ("metadata_replace", ["--memento", "metadata", "--memento", "metadata"], ["metadata", "metadata"]),
+                        ("metadata_empty", ["--memento", ""], [""]),
+                        ("metadata_clear", ["--clear-mementos"], [])]:
+                    old_revision = (current.get("message") or {}).get("revision")
+                    required = ["--base-revision", str(old_revision)] if update == "revise" else []
+                    rc, changed, raw = g.tb(f"harklight-{update}", "--message", item, *select, *required, *extra)
+                    label = f"mementos.{update}.{mode}"
+                    R.check(label, rc == 0, f"metadata-only rc={rc}: {raw}")
+                    current = check(item, account, expected, label)
+                    R.check(label, (current.get("message") or {}).get("revision") == old_revision + 1,
+                            "agent revision advanced once")
+                    after, entries_after = g.item(item)
+                    R.check("mementos.person_unchanged", visible(after) == visible(before),
+                            "person item fields including request_revision/title/report unchanged")
+                    R.check("mementos.seen", after.get("seen") is True, "metadata edit preserves Seen")
+                    R.check("mementos.conversation_entries", entries_after == entries_before,
+                            "no conversation entry added by metadata edit")
             ok, sent, raw = g.send("--type", "fyi", "--title", "Legacy omission", *select)
             data = read(sent["messageId"], account) if ok else {}
             R.check("mementos.legacy", ok and (data.get("message") or {}).get("message", {}).get("mementos") in (None, []), f"legacy omission sent={ok}")

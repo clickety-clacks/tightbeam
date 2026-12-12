@@ -308,7 +308,7 @@ pub enum Command {
         identity: Identity,
         message: String,
         base_revision: i64,
-        title: String,
+        title: Option<String>,
         body: Option<String>,
         choices: Vec<String>,
         clear_choices: bool,
@@ -1191,7 +1191,7 @@ COMMANDS:
       Without HARKLIGHT_IDENTITY_DIR or --identity-dir it uses the identity and state
       directories under <base-dir>/harklight, as the gateway does; HARKLIGHT_AGENT_STATE_DIR
       still sets the state directory. Run `tightbeam harklight-agent --help` for its commands.
-  harklight-revise --message <id> [--memento <value>]... [--clear-mementos] [--account <name>] --base-revision <n> --title <text>
+  harklight-revise --message <id> [--memento <value>]... [--clear-mementos] [--account <name>] --base-revision <n> [--title <text>]
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
@@ -1199,6 +1199,7 @@ COMMANDS:
       its Harklight session. Harklight decides whether the revision is allowed.
       {{HARKLIGHT_MEMENTOS}}
       Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
+      A memento-only edit may omit --title; other visible edits still require it.
   harklight-retract --message <id> [--account <name>] [--session <handle>] [--in-reply-to <entry-id>]
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
@@ -1220,6 +1221,7 @@ COMMANDS:
       If it is below 100% and not updated by then, a reminder arrives as a wake.
       {{HARKLIGHT_MEMENTOS}}
       Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
+      A memento-only edit may omit --percent and --stage and keeps the current report.
   harklight-settle (--message <id> [--account <name>] [--op-id <key>] | --op-id <key>)
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
@@ -3857,9 +3859,23 @@ fn parse_flags(
             {
                 return Err("invalid Harklight Progress command flags".to_owned());
             }
+            let mementos = harklight_mementos(parsed)?;
+            let metadata_only = (mementos.is_some() || flags.contains_key("clear-mementos"))
+                && ![
+                    "percent",
+                    "stage",
+                    "note",
+                    "progress-plan-json",
+                    "blocked",
+                    "next-update-due",
+                ]
+                .iter()
+                .any(|key| flags.contains_key(*key));
             let plan_only = flags.contains_key("progress-plan-json")
-                && !["percent", "stage", "note"].iter().any(|key| flags.contains_key(*key));
-            let (percent, stage) = if plan_only {
+                && !["percent", "stage", "note"]
+                    .iter()
+                    .any(|key| flags.contains_key(*key));
+            let (percent, stage) = if plan_only || metadata_only {
                 (None, None)
             } else {
                 let percent = flags
@@ -3884,7 +3900,7 @@ fn parse_flags(
                 blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
                 account: nonempty(flags, "account"),
-                mementos: harklight_mementos(parsed)?,
+                mementos,
                 clear_mementos: flags.contains_key("clear-mementos"),
             })
         }
@@ -3956,18 +3972,29 @@ fn parse_flags(
                     if clear_choices && !choices.is_empty() {
                         return Err("use choices or --clear-choices, not both".to_owned());
                     }
+                    let mementos = harklight_mementos(parsed)?;
+                    let metadata_only = (mementos.is_some()
+                        || flags.contains_key("clear-mementos"))
+                        && !["title", "body", "choices-json", "clear-choices"]
+                            .iter()
+                            .any(|key| flags.contains_key(*key));
+                    let title = if metadata_only {
+                        None
+                    } else {
+                        Some(nonempty(flags, "title").ok_or("--title is required")?)
+                    };
                     Ok(Command::HarklightRevise {
                         identity,
                         message,
                         base_revision,
-                        title: nonempty(flags, "title").ok_or("--title is required")?,
+                        title,
                         body: flags.get("body").cloned(),
                         choices,
                         clear_choices,
                         session: nonempty(flags, "session"),
                         in_reply_to,
                         account: nonempty(flags, "account"),
-                        mementos: harklight_mementos(parsed)?,
+                        mementos,
                         clear_mementos: flags.contains_key("clear-mementos"),
                     })
                 }
