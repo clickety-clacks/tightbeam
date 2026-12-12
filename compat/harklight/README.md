@@ -80,3 +80,20 @@ The compatibility cells never run these.
   before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
   A request sent through Tightbeam and a revision of it must still commit and reach the Server:
   Tightbeam decodes an Agent command's stdout alone.
+
+
+### Mementos released-package qualification
+
+`run.sh --scenario mementos` exercises the actual Tightbeam package, its bundled
+Agent and the supplied released capable Server. It verifies exact ordered and
+duplicate strings on FYI and ordinary Progress sends, keep/replace/clear for
+revise and Progress updates, legacy omission, saved named-account routing,
+Agent readback and absence from person item/entry reads. It uses no direct
+HTTPS write or search path. Use the normal package, Agent and Server arguments
+above and retain their exact package provenance and hashes.
+
+This scenario is opt-in while the required Agent release is unavailable. The
+source implementation alone does not establish released support. Do not change
+the bundled Agent pin to an unpublished or guessed version; qualify the real
+published package and its hashes before enabling this scenario in release
+acceptance. A result from controlled test frames is not released-package proof.

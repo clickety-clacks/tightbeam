@@ -1124,6 +1124,12 @@ defmodule Tightbeam.HarklightSend do
   # The due time is passed to the Agent as given; the Agent parses it.
   defp text_or_nil?(value), do: is_nil(value) or is_binary(value)
 
+  defp valid_mementos?(params) do
+    (not Map.has_key?(params, :mementos) or
+       (is_list(params[:mementos]) and Enum.all?(params.mementos, &is_binary/1))) and
+      (not Map.has_key?(params, :clear_mementos) or is_boolean(params[:clear_mementos]))
+  end
+
   defp valid_progress_plan?(params) do
     not Map.has_key?(params, :progress_plan_json) or is_binary(params[:progress_plan_json])
   end
@@ -1135,12 +1141,12 @@ defmodule Tightbeam.HarklightSend do
   defp change_args("progress", p, record) do
     if Enum.all?(
          Map.keys(p),
-         &(&1 in ~w(message_id account percent stage note progress_plan_json blocked next_update_due)a)
+         &(&1 in ~w(message_id account percent stage note progress_plan_json blocked next_update_due mementos clear_mementos)a)
        ) and
          (valid_progress?(p[:percent], p[:stage], p[:note]) or
             (is_binary(p[:progress_plan_json]) and
                Enum.all?([:percent, :stage, :note], &is_nil(p[&1])))) and
-         valid_progress_plan?(p) and valid_blocked_reason?(p) and
+         valid_mementos?(p) and valid_progress_plan?(p) and valid_blocked_reason?(p) and
          text_or_nil?(p[:next_update_due]) do
       {:ok,
        HarklightAgent.progress_args(
@@ -1152,7 +1158,8 @@ defmodule Tightbeam.HarklightSend do
          p[:next_update_due],
          p[:progress_plan_json],
          p[:blocked]
-       )}
+       )
+       |> HarklightAgent.memento_update_args(p)}
     else
       {:error, "invalid_harklight_progress"}
     end
@@ -1170,9 +1177,10 @@ defmodule Tightbeam.HarklightSend do
 
     if Enum.all?(
          Map.keys(p),
-         &(&1 in ~w(message_id account base_revision title body choices clear_choices handle in_reply_to)a)
+         &(&1 in ~w(message_id account base_revision title body choices clear_choices handle in_reply_to mementos clear_mementos)a)
        ) and
-         is_integer(p[:base_revision]) and p.base_revision > 0 and is_binary(p[:title]) and
+         valid_mementos?(p) and is_integer(p[:base_revision]) and p.base_revision > 0 and
+         is_binary(p[:title]) and
          p.title != "" and
          (is_nil(p[:body]) or is_binary(p.body)) and is_list(choices) and
          Enum.all?(choices, &is_binary/1) and
@@ -1524,7 +1532,7 @@ defmodule Tightbeam.HarklightSend do
       ~w(
         harklight_session sender_id title message_type message_kind importance stake by_when reply
         body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
-        progress_plan_json blocked next_update_due account
+        progress_plan_json blocked next_update_due account mementos
       )a
 
     session = params[:harklight_session]
@@ -1591,7 +1599,8 @@ defmodule Tightbeam.HarklightSend do
       not (is_list(supersedes) and Enum.all?(supersedes, &is_binary/1)) ->
         {:error, "invalid_harklight_send"}
 
-      not valid_progress_plan?(params) or not valid_blocked_reason?(params) or
+      not valid_mementos?(params) or not valid_progress_plan?(params) or
+        not valid_blocked_reason?(params) or
           not text_or_nil?(params[:next_update_due]) ->
         {:error, "invalid_harklight_send"}
 
@@ -1686,6 +1695,7 @@ defmodule Tightbeam.HarklightSend do
            files: files,
            answer_ui: answer_ui,
            vendor: vendor,
+           mementos: params[:mementos],
            supersedes: supersedes,
            progress: progress,
            progress_stage: stage,

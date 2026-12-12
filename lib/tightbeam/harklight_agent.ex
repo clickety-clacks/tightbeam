@@ -198,6 +198,7 @@ defmodule Tightbeam.HarklightAgent do
         else: args ++ ["--percent", to_string(percent), "--stage", stage]
 
     args = if is_nil(note), do: args, else: args ++ ["--note", note]
+
     args
     |> progress_plan_args(plan_json)
     |> blocked_args(blocked)
@@ -230,7 +231,9 @@ defmodule Tightbeam.HarklightAgent do
     args = if params[:body], do: args ++ ["--body", params.body], else: args
     args = if params[:clear_choices], do: args ++ ["--clear-choices"], else: args
     args = reply_target_args(args, params[:in_reply_to])
+
     Enum.reduce(choices, args, fn choice, acc -> acc ++ ["--choice", choice] end)
+    |> memento_update_args(params)
   end
 
   defp reply_target_args(args, nil), do: args
@@ -292,6 +295,21 @@ defmodule Tightbeam.HarklightAgent do
 
     args = Enum.reduce(input.choices, args, fn choice, acc -> acc ++ ["--choice", choice] end)
     args = Enum.reduce(input.files, args, fn file, acc -> acc ++ ["--file", file] end)
+
     Enum.reduce(supersedes, args, fn id, acc -> acc ++ ["--supersedes", id] end)
+    |> memento_args(input[:mementos])
+  end
+
+  defp memento_args(args, nil), do: args
+
+  defp memento_args(args, values),
+    do: Enum.reduce(values, args, fn value, acc -> acc ++ ["--memento", value] end)
+
+  def memento_update_args(args, params) do
+    args = memento_args(args, params[:mementos])
+
+    if params[:clear_mementos] == true or params[:mementos] == [],
+      do: args ++ ["--clear-mementos"],
+      else: args
   end
 end

@@ -1884,10 +1884,88 @@ def scenario_setup_naming(w):
     R.check("naming.routing", all(devices) and len(set(devices)) == 2, "two distinct approved connection keys")
 
 
+# Opt-in released-package qualification. Do not substitute a development Agent
+# or infer support from a version number; the input provenance is recorded by World.
+MEMENTOS_REQUIRED = ["setup", "mementos.send", "mementos.progress_send", "mementos.legacy",
+                     "mementos.revise.keep", "mementos.revise.replace", "mementos.revise.clear",
+                     "mementos.progress.keep", "mementos.progress.replace", "mementos.progress.clear",
+                     "mementos.account", "mementos.agent_read", "mementos.person_hidden"]
+
+
+def scenario_mementos(w):
+    g = Gateway(w, "mementos", accounts=True)
+    R = g.R
+    initial = [" topline:example ", "Case", "Case", "", "snow ☃", "line\nbreak"]
+
+    def field(value, key):
+        if isinstance(value, dict):
+            if key in value:
+                return value[key]
+            for nested in value.values():
+                found = field(nested, key)
+                if found is not None:
+                    return found
+        elif isinstance(value, list):
+            for nested in value:
+                found = field(nested, key)
+                if found is not None:
+                    return found
+        return None
+
+    def read(item, account):
+        env = g.hlenv if account is None else w.hl_env(f"{g.d}/identity2", f"{g.d}/state2", w.ports["proxy"])
+        rc, out, err = w.run([g.agent, "message-get", "--item-id", item], env=env)
+        data = parse(out)
+        R.check("mementos.agent_read", rc == 0 and isinstance(data, dict), f"agent read rc={rc}")
+        return data or {}
+
+    def check(item, account, expected, operation):
+        data = read(item, account)
+        actual = field(data, "mementos")
+        R.check(operation, actual == expected, f"agent-visible exact ordered strings match={actual == expected}")
+        rc, person, raw = g.person("item-get", "--item-id", item, "--entries")
+        def hidden(value):
+            if isinstance(value, dict):
+                return "mementos" not in value and all(hidden(v) for v in value.values())
+            return not isinstance(value, list) or all(hidden(v) for v in value)
+        R.check("mementos.person_hidden", rc == 0 and hidden(person), f"person item/entries rc={rc}, field absent={hidden(person)}")
+        return data
+
+    g.start()
+    try:
+        g.setup_org()
+        for account in [None, "second"]:
+            select = [] if account is None else ["--account", account]
+            flags = [part for value in initial for part in ["--memento", value]]
+            for update in ["revise", "progress"]:
+                send = ["--type", "fyi"] if update == "revise" else ["--progress", "10", "--progress-stage", "Build"]
+                ok, sent, raw = g.send(*send, "--title", "Memento tracking", "--body", "", *select, *flags)
+                op = "mementos.send" if update == "revise" else "mementos.progress_send"
+                R.check(op, ok, f"send account={account!r}: {raw}")
+                if not ok:
+                    continue
+                item = sent["messageId"]
+                saved = g.db("SELECT json_extract(payload,'$.account') FROM harklight_send_operations WHERE opId=?", (sent["opId"],))
+                R.check("mementos.account", saved == [(account,)], f"saved account={saved}")
+                current = check(item, account, initial, op)
+                for mode, extra, expected in [("keep", [], initial), ("replace", ["--memento", "replacement", "--memento", "replacement"], ["replacement", "replacement"]), ("clear", ["--clear-mementos"], [])]:
+                    required = ["--base-revision", str(field(current, "revision")), "--title", "Memento revision"] if update == "revise" else ["--percent", "20", "--stage", "Build"]
+                    rc, changed, raw = g.tb(f"harklight-{update}", "--message", item, *select, *required, *extra)
+                    label = f"mementos.{update}.{mode}"
+                    R.check(label, rc == 0, f"update rc={rc}: {raw}")
+                    current = check(item, account, expected, label)
+            ok, sent, raw = g.send("--type", "fyi", "--title", "Legacy omission", *select)
+            data = read(sent["messageId"], account) if ok else {}
+            R.check("mementos.legacy", ok and field(data, "mementos") in (None, []), f"legacy omission sent={ok}")
+    finally:
+        g.stop()
+
+
 LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": (SHARED_REQUIRED, scenario_shared),
         "agent-stderr": (STDERR_REQUIRED, scenario_agent_stderr),
         "setup-naming": (SETUP_NAMING_REQUIRED, scenario_setup_naming)}
 LONG["pending-answer"] = (PENDING_ANSWER_REQUIRED, scenario_pending_answer)
+LONG["mementos"] = (MEMENTOS_REQUIRED, scenario_mementos)
 
 
 def main():

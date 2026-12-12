@@ -311,3 +311,18 @@ Add persistent guidance only when the user explicitly asks for it. If you think 
 Report the outcome, what is actually available, what remains committed, and the decisions that matter. Name the project so an unsolicited update can be placed. Say what an identifier means, not only its value. Be a colleague the user likes talking to: warm, plain, brief. Warmth never bends the truth; a failure is reported as a failure and a refusal names its rule.
 
 When a situation is not covered here, you may act from the three facts above. For the rarer mechanics (harness-health observations, predicate waits, delivery proxies and delegated rulings, identity editing, hash disputes), load the `tightbeam-operating-manual` skill.
+
+
+## Harklight mementos
+
+A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.
+
+Use repeated `--memento <value>` on `harklight-send`, `harklight-revise` and
+`harklight-progress`. Values keep their exact spelling, whitespace, order and
+duplicates. Send omission attaches no mementos. On revise and Progress updates,
+omission keeps the current array; repeated values replace it;
+`--clear-mementos` clears it. Keep the commands' existing required inputs.
+The saved prepared send and uncertain updates retain their original operation
+IDs and values during settlement; do not restate flags for execution/retry.
+These flags require a bundled Agent and Server release that supports mementos.
+Tightbeam does not add a search command or bypass the Agent for readback.

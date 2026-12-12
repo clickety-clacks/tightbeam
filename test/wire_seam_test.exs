@@ -623,7 +623,12 @@ defmodule Tightbeam.Wire.SeamTest do
 
     assert sent["outcome"] == "committed"
     assert_received {:prepare_args, args}
-    assert ["--blocked=Waiting for the index snapshot", "--next-update-due", "2026-12-10T09:33:20Z"] =
+
+    assert [
+             "--blocked=Waiting for the index snapshot",
+             "--next-update-due",
+             "2026-12-10T09:33:20Z"
+           ] =
              Enum.take(args, -3)
 
     assert {:ok, [["2026-12-10T09:33:20Z", "Waiting for the index snapshot"]]} =
@@ -990,6 +995,194 @@ defmodule Tightbeam.Wire.SeamTest do
 
     assert JSON.decode!(response.resp_body)["error"]["code"] == "unknown_review_target"
     assert assignment_id(ctx.db, "review a ghost") == nil
+  end
+
+  test "real CLI keeps mementos through prepare, execute, update and original-op settlement",
+       ctx do
+    parent = self()
+    values = [" topline:7 ", "Case", "Case", "", "snow ☃", "line\nbreak"]
+    handle = "6fa5adf2-b315-4be3-807f-b9832b2ad220"
+    {:ok, journal} = Agent.start_link(fn -> %{} end)
+
+    runner = fn args, account ->
+      assert account == "named"
+      send(parent, {:memento_argv, args})
+
+      op =
+        case Enum.find_index(args, &(&1 == "--op-id")) do
+          nil -> nil
+          index -> Enum.at(args, index + 1)
+        end
+
+      case args do
+        ["journal-id"] ->
+          harklight_frame(%{kind: "journal", journal_id: "memento-journal"})
+
+        ["capabilities", "--local"] ->
+          harklight_frame(%{cli_features: %{progress_kind: true}})
+
+        ["send", "--prepare" | _] ->
+          metadata = %{
+            sender: "sender",
+            session: handle,
+            message: %{
+              title: "Tracking",
+              body: "",
+              message_type: "progress",
+              progress: %{percent: 10, stage: "Build"}
+            },
+            files: [],
+            supersedes: [],
+            supersedes_local: []
+          }
+
+          Agent.update(journal, &Map.put(&1, op, metadata))
+          harklight_frame(harklight_prepared(op, handle, metadata))
+
+        ["send", "--execute", "--op-id", ^op] ->
+          harklight_frame(%{kind: "outcome_unknown", op_id: op}, 7)
+
+        ["retry", "--op-id", ^op, "--journal-id", "memento-journal"] ->
+          case Agent.get(journal, &Map.get(&1, op)) do
+            nil ->
+              harklight_frame(%{
+                kind: "committed",
+                operation: "progress",
+                op_id: op,
+                response: %{message: %{item_id: "server-item", revision: 2}}
+              })
+
+            metadata ->
+              harklight_frame(harklight_committed(op, handle, metadata, []))
+          end
+
+        ["progress" | _] ->
+          harklight_frame(%{kind: "outcome_unknown", op_id: op}, 7)
+
+        ["revise" | _] ->
+          harklight_frame(%{
+            kind: "committed",
+            operation: "revise",
+            op_id: op,
+            response: %{message: %{item_id: "server-item", revision: 2}}
+          })
+      end
+    end
+
+    handlers =
+      Gateway.handlers(%{
+        db: ctx.db,
+        base_dir: ctx.opts[:base_dir],
+        harklight_send_runner: runner
+      })
+
+    session = create_session(ctx.db, "memento-origin", "carla")
+    Org.set_host(ctx.db, session.session_key, Tightbeam.Placement.local_host_name())
+    opts = Router.init(Keyword.put(ctx.opts, :handlers, handlers))
+
+    server =
+      start_supervised!(
+        {Bandit, plug: {Router, opts}, port: 0, ip: {127, 0, 0, 1}, startup_log: false}
+      )
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+    base = ctx.opts[:base_dir]
+
+    File.write!(
+      Path.join(base, ".tightbeam-session"),
+      JSON.encode!(%{
+        url: "http://127.0.0.1:#{port}",
+        token: session.cli_token,
+        sessionKey: session.session_key
+      })
+    )
+
+    run = fn args ->
+      System.cmd(Path.expand("../cli/target/release/tightbeam", __DIR__), args,
+        cd: base,
+        stderr_to_stdout: true,
+        env: [
+          {"TIGHTBEAM_URL", nil},
+          {"TIGHTBEAM_TOKEN", nil},
+          {"TIGHTBEAM_SESSION_DISCOVERY_ROOT", base}
+        ]
+      )
+    end
+
+    flags = Enum.flat_map(values, &["--memento", &1])
+
+    {pending, status} =
+      run.(
+        [
+          "harklight-send",
+          "--session",
+          "new",
+          "--sender-id",
+          "sender",
+          "--title",
+          "Tracking",
+          "--body",
+          "",
+          "--progress",
+          "10",
+          "--progress-stage",
+          "Build",
+          "--account",
+          "named"
+        ] ++ flags
+      )
+
+    assert status != 0, pending
+    assert pending =~ "outcome_unknown"
+    assert_receive {:memento_argv, ["journal-id"]}
+    assert_receive {:memento_argv, ["capabilities", "--local"]}
+    assert_receive {:memento_argv, ["send", "--prepare" | _] = prepared}
+    assert repeated_mementos(prepared) == values
+    assert_receive {:memento_argv, ["send", "--execute", "--op-id", op]}
+    assert {settled, 0} = run.(["harklight-settle", "--op-id", op])
+    assert settled =~ "committed"
+    assert_receive {:memento_argv, ["retry", "--op-id", ^op, "--journal-id", "memento-journal"]}
+
+    for {extra, expected, clear} <- [
+          {[], [], false},
+          {flags, values, false},
+          {["--clear-mementos"], [], true}
+        ] do
+      for command <- ["harklight-revise", "harklight-progress"] do
+        required =
+          if command == "harklight-revise",
+            do: ["--base-revision", "1", "--title", "Revised"],
+            else: ["--percent", "20", "--stage", "Build"]
+
+        {output, code} =
+          run.([command, "--message", "server-item", "--account", "named"] ++ required ++ extra)
+
+        assert_receive {:memento_argv, ["journal-id"]}
+        assert_receive {:memento_argv, argv}
+        assert repeated_mementos(argv) == expected
+        assert "--clear-mementos" in argv == clear
+
+        if command == "harklight-progress" do
+          assert code != 0, output
+          operation = List.last(argv)
+          assert {_, 0} = run.(["harklight-settle", "--op-id", operation])
+
+          assert_receive {:memento_argv,
+                          ["retry", "--op-id", ^operation, "--journal-id", "memento-journal"]}
+        else
+          assert code == 0, output
+        end
+      end
+    end
+  end
+
+  defp repeated_mementos(args) do
+    args
+    |> Enum.chunk_every(2, 1, :discard)
+    |> Enum.flat_map(fn
+      ["--memento", value] -> [value]
+      _ -> []
+    end)
   end
 
   defp harklight_frame(frame, status \\ 0), do: {JSON.encode!(frame) <> "\n", status}

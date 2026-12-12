@@ -284,6 +284,7 @@ pub enum Command {
         blocked: Option<String>,
         next_update_due: Option<String>,
         account: Option<String>,
+        mementos: Option<Vec<String>>,
     },
     HarklightProgress {
         identity: Identity,
@@ -295,6 +296,8 @@ pub enum Command {
         blocked: Option<String>,
         next_update_due: Option<String>,
         account: Option<String>,
+        mementos: Option<Vec<String>>,
+        clear_mementos: bool,
     },
     HarklightBriefingsCatchup {
         identity: Identity,
@@ -312,6 +315,8 @@ pub enum Command {
         session: Option<String>,
         in_reply_to: Option<String>,
         account: Option<String>,
+        mementos: Option<Vec<String>>,
+        clear_mementos: bool,
     },
     HarklightRetract {
         identity: Identity,
@@ -1184,7 +1189,7 @@ COMMANDS:
       Without HARKLIGHT_IDENTITY_DIR or --identity-dir it uses the identity and state
       directories under <base-dir>/harklight, as the gateway does; HARKLIGHT_AGENT_STATE_DIR
       still sets the state directory. Run `tightbeam harklight-agent --help` for its commands.
-  harklight-revise --message <id> [--account <name>] --base-revision <n> --title <text>
+  harklight-revise --message <id> [--memento <value>]... [--clear-mementos] [--account <name>] --base-revision <n> --title <text>
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
@@ -1196,7 +1201,7 @@ COMMANDS:
       For a message Tightbeam has no send record for, --session <handle> names its
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
-  harklight-progress --message <id> [--account <name>] [--percent <0..100> --stage <label> [--note <text>]]
+  harklight-progress --message <id> [--memento <value>]... [--clear-mementos] [--account <name>] [--percent <0..100> --stage <label> [--note <text>]]
       [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
@@ -1234,6 +1239,9 @@ COMMANDS:
       Original send-operation UUIDs and explicit handles use their saved account.
       Open a message you sent, or with --chat its chat, on the user's Harklight app.
       The result names the device and says whether it was sent or is held for it.
+      Mementos: repeat --memento <value> to attach strings in their given order.
+      On revise/progress, omission keeps them; --clear-mementos clears them.
+      A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.
   harklight-focus
       Show what the user is looking at in Harklight right now and when it last changed.
   harklight-focus-subscribe
@@ -1277,7 +1285,7 @@ COMMANDS:
   harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>]
       [--type fyi|request|progress] [--kind blocker|success]
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
-      [--reply] [--supersedes <id>]...
+      [--reply] [--supersedes <id>]... [--memento <value>]...
       [--body <text>] [--choices-json <array>] [--choice-groups-json <array>]
       [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
@@ -1988,6 +1996,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "api-key",
     "clear-spec-ref",
     "clear-choices",
+    "clear-mementos",
     "clear-delivery-owner",
     "clear",
     "daemon-credential",
@@ -3664,6 +3673,7 @@ fn parse_flags(
                             | "answer-ui"
                             | "vendor-session-id"
                             | "supersedes"
+                            | "memento"
                             | "progress"
                             | "progress-stage"
                             | "progress-note"
@@ -3807,6 +3817,7 @@ fn parse_flags(
                 blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
                 account: nonempty(flags, "account"),
+                mementos: parsed.repeated.get("memento").cloned(),
             })
         }
         "harklight-progress" => {
@@ -3818,6 +3829,8 @@ fn parse_flags(
                             | "as-process"
                             | "account"
                             | "message"
+                            | "memento"
+                            | "clear-mementos"
                             | "percent"
                             | "stage"
                             | "note"
@@ -3856,6 +3869,8 @@ fn parse_flags(
                 blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
                 account: nonempty(flags, "account"),
+                mementos: parsed.repeated.get("memento").cloned(),
+                clear_mementos: flags.contains_key("clear-mementos"),
             })
         }
         "harklight-revise" | "harklight-retract" | "harklight-settle" => {
@@ -3872,7 +3887,9 @@ fn parse_flags(
                         && !(revise
                             && matches!(
                                 flag.as_str(),
-                                "base-revision"
+                                "memento"
+                                    | "clear-mementos"
+                                    | "base-revision"
                                     | "title"
                                     | "body"
                                     | "choices-json"
@@ -3935,6 +3952,8 @@ fn parse_flags(
                         session: nonempty(flags, "session"),
                         in_reply_to,
                         account: nonempty(flags, "account"),
+                        mementos: parsed.repeated.get("memento").cloned(),
+                        clear_mementos: flags.contains_key("clear-mementos"),
                     })
                 }
             }
@@ -6892,6 +6911,7 @@ mod tests {
                 blocked: None,
                 next_update_due: None,
                 account: None,
+                mementos: None,
             })
         );
 
