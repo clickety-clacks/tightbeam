@@ -598,7 +598,8 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
     report = JSON.decode!(stored)
     assert report["retry_requested"]["by"] == "unknown"
-    assert report["retry_outcome"]["status"] == "incomplete"
+    # A held workspace in its archive stays marked stuck for older builds.
+    assert report["retry_outcome"]["status"] == "stuck"
 
     {:ok, [[event]]} =
       DB.query(
@@ -607,7 +608,7 @@ defmodule Tightbeam.WorkspaceCleanupTest do
         [ctx.session.session_key]
       )
 
-    assert JSON.decode!(event)["status"] == "incomplete"
+    assert JSON.decode!(event)["status"] == "stuck"
   end
 
   test "cleanup status is owner scoped and retry rejects a different owner", ctx do

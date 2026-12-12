@@ -276,6 +276,7 @@ pub enum Command {
         progress: Option<u32>,
         progress_stage: Option<String>,
         progress_note: Option<String>,
+        blocked: Option<String>,
         next_update_due: Option<String>,
         account: Option<String>,
     },
@@ -285,6 +286,7 @@ pub enum Command {
         percent: u32,
         stage: String,
         note: Option<String>,
+        blocked: Option<String>,
         next_update_due: Option<String>,
     },
     HarklightBriefingsCatchup {
@@ -774,8 +776,9 @@ pub enum Command {
     IdentityEdit {
         identity: Identity,
         idempotency_key: String,
-        archetype: String,
+        archetype: Option<String>,
         manifest: bool,
+        operating_manual: bool,
         skill: Option<String>,
         remove: bool,
         content: Option<String>,
@@ -1178,10 +1181,12 @@ COMMANDS:
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
   harklight-progress --message <id> --percent <0..100> --stage <label> [--note <text>]
-      [--next-update-due <when>]
+      [--blocked <reason>] [--next-update-due <when>]
       Update a Progress message in place, preserving its reply thread.
       --message also accepts the original send operation ID, selecting that
       send's saved account when item IDs overlap across accounts.
+      --blocked marks Progress as blocked and shows the reason. It can be used
+      with --next-update-due.
       --next-update-due says when you will update it next: an RFC 3339 time or a
       duration from now such as 45m, 6h or 2d. Harklight's default is one day.
       If it is below 100% and not updated by then, a reminder arrives as a wake.
@@ -1248,9 +1253,11 @@ COMMANDS:
       [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
-      [--next-update-due <when>]
+      [--blocked <reason>] [--next-update-due <when>]
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
+      --blocked marks Progress as blocked and shows the reason. It can be used
+      with --next-update-due.
       For Progress, --next-update-due says when you will update it next: an RFC 3339
       time or a duration from now such as 45m, 6h or 2d. Harklight's default is one
       day. If it is below 100% and not updated by then, a reminder arrives as a wake.
@@ -1658,6 +1665,12 @@ COMMANDS:
   identity edit <archetype> [--manifest | --skill <name> [--rm]] [--key <idempotencyKey>]
                 [--file <path>]
       Edit the served identity. Without --file, content is read from stdin.
+  identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]
+      Replace the org's shared guidance/operating-manual.md, which every
+      archetype includes, flat or kungfu-qualified, and publish it. The file
+      is the whole manual, not a fragment. To reverse an edit, publish the
+      previous text the same way. `identity status <archetype>` shows the
+      guidance each archetype is now served.
   identity relearn [--abort | --resolve] [--key <idempotencyKey>]
       Re-import and merge the neutral seed plus every learned kungfu bundle;
       resolve or abort a conflict.
@@ -1955,6 +1968,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "json",
     "keep-open-descendants",
     "manifest",
+    "operating-manual",
     "redaction-confirmed",
     "reply",
     "resolve",
@@ -3593,12 +3607,13 @@ fn parse_flags(
                             | "progress"
                             | "progress-stage"
                             | "progress-note"
+                            | "blocked"
                             | "next-update-due"
                             | "account"
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--next-update-due <when>]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--blocked <reason>] [--next-update-due <when>]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3727,6 +3742,7 @@ fn parse_flags(
                 progress,
                 progress_stage,
                 progress_note,
+                blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
                 account: nonempty(flags, "account"),
             })
@@ -3742,6 +3758,7 @@ fn parse_flags(
                             | "percent"
                             | "stage"
                             | "note"
+                            | "blocked"
                             | "next-update-due"
                     )
                 })
@@ -3764,6 +3781,7 @@ fn parse_flags(
                 percent,
                 stage,
                 note: flags.get("note").cloned(),
+                blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
             })
         }
@@ -6098,15 +6116,18 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
             Ok(Command::IdentityCurrent)
         }
         Some("edit") => {
-            let archetype = parsed.positional.get(2).cloned().ok_or_else(|| {
-                "usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>]".to_owned()
-            })?;
-            if parsed.positional.len() != 3 {
-                return Err("usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>]".to_owned());
+            const USAGE: &str = "usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>] | tightbeam identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]";
+            let operating_manual = flags.contains_key("operating-manual");
+            let archetype = parsed.positional.get(2).cloned();
+            if parsed.positional.len() != if operating_manual { 2 } else { 3 } {
+                return Err(USAGE.to_owned());
             }
             let manifest = flags.contains_key("manifest");
             let skill = nonempty(flags, "skill");
             let remove = flags.contains_key("rm");
+            if operating_manual && (manifest || skill.is_some() || remove) {
+                return Err("--operating-manual edits the shared manual; it takes no --manifest, --skill or --rm".to_owned());
+            }
             if manifest && skill.is_some() {
                 return Err("--manifest and --skill are mutually exclusive".to_owned());
             }
@@ -6138,6 +6159,7 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
                 idempotency_key: nonempty(flags, "key").unwrap_or_else(generated_key),
                 archetype,
                 manifest,
+                operating_manual,
                 skill,
                 remove,
                 content,
@@ -6507,6 +6529,7 @@ mod tests {
                 "Index"
             ])),
             Ok(Command::HarklightProgress {
+                blocked: None,
                 next_update_due: None,
                 ..
             })
@@ -6773,6 +6796,7 @@ mod tests {
                 progress: None,
                 progress_stage: None,
                 progress_note: None,
+                blocked: None,
                 next_update_due: None,
                 account: None,
             })

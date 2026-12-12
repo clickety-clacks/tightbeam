@@ -35,6 +35,48 @@ credentials, sessions, and work records. It defaults to `~/.tightbeam`.
 Check your configured base directory before removing any program files so
 you can preserve your data.
 
+## Edit the shared operating manual
+
+Every archetype's guidance includes `guidance/operating-manual.md`, whether
+the archetype is the org's own (`default`) or comes from a learned kungfu
+bundle (`<bundle>.<name>`). An org can replace that shared manual with its
+own text. First run `tightbeam identity status` and compare its
+`liveRevision` and `sourceRevision`. If they differ, main holds changes that
+were never published: the working-tree file below is not what archetypes are
+served, and this edit would publish those changes too. Take the served text
+from the live revision instead
+(`git -C <base_dir>/identity show tightbeam/live:guidance/operating-manual.md`),
+or settle main first. When they match, an admin publishes the manual with:
+
+```sh
+cp <base_dir>/identity/guidance/operating-manual.md manual-before.md
+cp manual-before.md manual.md   # edit manual.md
+tightbeam identity edit --operating-manual --file manual.md
+```
+
+If `<base_dir>/identity/guidance/operating-manual.md` does not exist, the
+org has no copy of its own yet and every archetype is served the manual
+shipped with Tightbeam. Start from that text instead: it is
+`priv/guidance/operating-manual.md` in the Tightbeam release you run, and in
+the Tightbeam source at that release's tag. Keep it as `manual-before.md`.
+
+The file is the whole manual, not an addition to it. The edit goes through
+the same validation and publication as any `identity edit`: it is refused,
+and nothing changes live, if the manual does not render for every archetype
+or if the live identity moved while it was being made. A successful edit
+returns the new `liveRevision`.
+
+Check what each archetype is now served with
+`tightbeam identity status <archetype>`; its `guidance` field holds the
+rendered guidance per harness. Publishing does not reach running sessions;
+`tightbeam identity apply --all` asks them to re-read.
+
+To reverse the edit, publish the earlier text through the same command:
+
+```sh
+tightbeam identity edit --operating-manual --file manual-before.md
+```
+
 ## Further reference
 
 - [Smoke runbook](SMOKE.md) for checking core user journeys.
