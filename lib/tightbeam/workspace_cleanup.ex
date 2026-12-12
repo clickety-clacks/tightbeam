@@ -2268,6 +2268,31 @@ defmodule Tightbeam.WorkspaceCleanup do
       done
     )
 
+    # A linked worktree outside the workspace, of a repository inside it,
+    # stops working if the repository moves; the report names the repository.
+    # Uses $repo and $rel of the repository being scanned.
+    report_outside_worktree() {
+      common=$(git_in_repo rev-parse --git-common-dir 2>/dev/null) || common=
+      case "$common" in
+        ""|/*) ;;
+        *) common=$repo/$common ;;
+      esac
+      common_real=$(CDPATH= cd -P "$common" 2>/dev/null && pwd -P) || common_real=
+      case "$common_real" in
+        "$scan_root_real"/*)
+          printf '%s\n' "$1" | sed -n 's/^worktree //p' | while IFS= read -r tree; do
+            case "$tree" in
+              "$scan_root"|"$scan_root"/*|"$scan_root_real"|"$scan_root_real"/*) continue ;;
+            esac
+            if [ -e "$tree" ]; then
+              printf 'X\t%s\n' "$(emit_path "$rel")"
+              break
+            fi
+          done
+          ;;
+      esac
+    }
+
     # Prints one L line when the repository holds work that no durable remote has.
     # The line carries a digest of the repository state; an acknowledgement is
     # bound to that digest, so changed work needs a fresh acknowledgement.
@@ -2276,8 +2301,14 @@ defmodule Tightbeam.WorkspaceCleanup do
       repo=$1
       rel=$2
       bare=$3
-      under_protected "$rel" && return 0
       export GIT_CEILING_DIRECTORIES=${repo%/*}
+      if under_protected "$rel"; then
+        # A recorded artifact keeps its repository, but a move into the
+        # archive still breaks an outside worktree of it.
+        command -v git >/dev/null 2>&1 &&
+          report_outside_worktree "$(git_in_repo worktree list --porcelain 2>/dev/null)"
+        return 0
+      fi
       if ! command -v git >/dev/null 2>&1; then
         is_acknowledged git "$rel@" || emit_loss git "$rel" "git unavailable; repository state unknown"
         return 0
@@ -2314,27 +2345,7 @@ defmodule Tightbeam.WorkspaceCleanup do
         emit_loss git "$rel" "Git worktree list unavailable; repository state unknown"
         return 0
       }
-      # A linked worktree outside the workspace, of a repository inside it,
-      # stops working if the repository moves; the report names the repository.
-      common=$(git_in_repo rev-parse --git-common-dir 2>/dev/null) || common=
-      case "$common" in
-        ""|/*) ;;
-        *) common=$repo/$common ;;
-      esac
-      common_real=$(CDPATH= cd -P "$common" 2>/dev/null && pwd -P) || common_real=
-      case "$common_real" in
-        "$scan_root_real"/*)
-          printf '%s\n' "$worktrees" | sed -n 's/^worktree //p' | while IFS= read -r tree; do
-            case "$tree" in
-              "$scan_root"|"$scan_root"/*|"$scan_root_real"|"$scan_root_real"/*) continue ;;
-            esac
-            if [ -e "$tree" ]; then
-              printf 'X\t%s\n' "$(emit_path "$rel")"
-              break
-            fi
-          done
-          ;;
-      esac
+      report_outside_worktree "$worktrees"
       # Include detached HEADs of all linked worktrees, including those outside
       # the workdir. Git's bare worktree record omits HEAD itself.
       detached=$(printf '%s\\n' "$worktrees" | awk '/^HEAD / { head = $2 } /^detached/ { print head }')
@@ -2600,7 +2611,14 @@ defmodule Tightbeam.WorkspaceCleanup do
     # first, so the workspace is never judged apart from what already moved.
     if [ "$scan_only" -eq 0 ] && [ -n "$archive" ] && [ -d "$archive" ] && [ ! -L "$archive" ] &&
        [ -d "$root" ] && [ ! -L "$root" ]; then
-      if in_use=$(workspace_in_use "$root"); then
+      outside_worktrees=$(scan_losses | sed -n 's/^X[[:space:]]//p')
+      if [ -n "$outside_worktrees" ]; then
+        for outside_hex in $outside_worktrees; do
+          printf 'E\tlinked_worktree_outside\t%s\n' "$outside_hex"
+        done
+        printf 'DONE\t1\n'
+        exit 2
+      elif in_use=$(workspace_in_use "$root"); then
         emit_error workspace_in_use "$in_use"
         printf 'DONE\t1\n'
         exit 2
