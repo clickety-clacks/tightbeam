@@ -101,13 +101,21 @@ the bundled Agent pin to an unpublished or guessed version; qualify the real
 published package and its hashes before enabling this scenario in release
 acceptance. A result from controlled test frames is not released-package proof.
 
-Native person-feed and notification evidence must be distinguished from these
-CLI reads. The shared fixture's legacy device enrollment is classified as an
-agent connection by the current Server source; it cannot establish native
-person-feed omission. The field-absence check remains required and must pass
-with the real person route before claiming person visibility qualification.
-The Server owner's native-person HTTP tests cover unchanged person feed head,
-empty changes and push state on metadata-only edits. Those source tests are
-upstream evidence, not a released-package result from this scenario. Retain the
-exact released Server evidence with the future qualification; resolve the
-native person fixture route before claiming that feed/push proof here.
+The scenario requires the released Server's `--stack-fixture`. Its person
+observer signs in as a genuine browser through the published owner CLI and
+`/sign-in/code`, using the documented person API version. One-time code and
+session bytes remain private and are never included in trace/results. All
+Tightbeam message mutations still use the bundled Agent. The browser sets Seen
+through the viewed endpoint, then compares complete person item and entries
+responses and the person change feed after each metadata-only mutation. Person
+request revision, Seen, title/report, conversation entries and feed head must
+stay unchanged while the Agent revision advances. The observer uses a person
+browser session; it does not claim native-device enrollment. Legacy device
+enrollment and Agent read/listen cannot establish person-feed omission.
+
+This prepared browser path is source-backed but unrun against the future
+released capable bundle. Notification/push queue preservation is upstream
+Server-owner evidence unless a separate push fixture actually exercises it;
+this scenario does not register a push device or prove notification delivery.
+Retain the exact released Server evidence with package qualification and do not
+report it as a result of the controlled Agent test.

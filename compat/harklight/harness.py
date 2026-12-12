@@ -1893,13 +1893,85 @@ MEMENTOS_REQUIRED = ["mementos.send", "mementos.progress_send", "mementos.legacy
                      "mementos.revise.metadata_replace", "mementos.revise.metadata_empty",
                      "mementos.revise.metadata_clear", "mementos.progress.metadata_replace",
                      "mementos.progress.metadata_empty", "mementos.progress.metadata_clear",
-                     "mementos.person_unchanged", "mementos.seen", "mementos.conversation_entries"]
+                     "mementos.person_unchanged", "mementos.seen", "mementos.conversation_entries",
+                     "mementos.person_browser", "mementos.person_feed"]
 
 
 def scenario_mementos(w):
+    assert w.fixture, "mementos requires the released Server --stack-fixture for browser sign-in"
     g = Gateway(w, "mementos", accounts=True)
     R = g.R
     initial = [" topline:example ", "Case", "Case", "", "snow ☃", "line\nbreak"]
+
+    # This is a genuine person browser. Legacy fixture enrollment and Agent
+    # read/listen are agent-classified and cannot observe the person feed.
+    class PersonBrowser:
+        def __init__(self):
+            import ssl
+            srv = w.stack_server()
+            self.host, self.port = srv["name"], srv["ports"]["dashboard"]
+            self.origin = f"https://{self.host}:{self.port}"
+            self.context = ssl.create_default_context(cafile=srv["ca_file"])
+            self.cookie = None
+            owner = next(iter(srv["people"].values()))
+            # Invoke the released owner CLI privately. The generic stack
+            # wrapper logs stdout, including its one-time code, to fixture.log.
+            rc, out, _ = w.run([
+                f"{srv['package_dir']}/bin/harklight", "owner", "sign-in-code",
+                "--connect", srv["connect"], "--name", srv["name"],
+                "--port", str(srv["ports"]["owner"]), "--ca", srv["ca_file"],
+                "--cert", owner["owner_cert"], "--key", owner["owner_key"],
+                "--person", owner["person_id"]], env=w.base_env(), private=True)
+            code = re.search(r"One-time code: (\S+)", out) if rc == 0 else None
+            assert code, "released owner CLI did not issue a browser sign-in code"
+            self.request("/sign-in/code", {"code": code.group(1)})
+            R.check("mementos.person_browser", bool(self.cookie), "genuine browser session established")
+            assert self.cookie, "person browser sign-in did not establish its session"
+
+        def request(self, path, body=None):
+            import http.client
+            from http.cookies import SimpleCookie
+            headers = {"Origin": self.origin, "Harklight-Api-Version": "2026-12-12",
+                       "Accept": "application/json"}
+            if self.cookie:
+                headers["Cookie"] = self.cookie
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            conn = http.client.HTTPSConnection(self.host, self.port, context=self.context, timeout=60)
+            try:
+                conn.request("GET" if body is None else "POST", path,
+                             body=None if body is None else json.dumps(body).encode(), headers=headers)
+                response = conn.getresponse()
+                data = response.read()
+                # Session bytes stay only in memory, never in trace/results.
+                for name, value in response.getheaders():
+                    if name.lower() == "set-cookie":
+                        cookies = SimpleCookie(value)
+                        if "__Host-harklight" in cookies:
+                            self.cookie = cookies["__Host-harklight"].OutputString(attrs=[])
+                assert response.status in (200, 204), f"person browser {path} HTTP {response.status}"
+                return json.loads(data) if data else {}
+            finally:
+                conn.close()
+
+        def item(self, item):
+            return self.request(f"/v2/items/{item}")
+
+        def entries(self, item):
+            return self.request(f"/v2/items/{item}/entries")
+
+        def head(self):
+            position = 0
+            while True:
+                batch = self.request(f"/v2/changes?after={position}")
+                position = batch["rev"]
+                if not batch["more"]:
+                    return position
+
+    def hidden(value):
+        if isinstance(value, dict):
+            return "mementos" not in value and all(hidden(v) for v in value.values())
+        return not isinstance(value, list) or all(hidden(v) for v in value)
 
     def read(item, account):
         env = g.hlenv if account is None else w.hl_env(f"{g.d}/identity2", f"{g.d}/state2", w.ports["proxy"])
@@ -1912,17 +1984,14 @@ def scenario_mementos(w):
         data = read(item, account)
         actual = (data.get("message") or {}).get("message", {}).get("mementos")
         R.check(operation, actual == expected, f"agent-visible exact ordered strings match={actual == expected}")
-        rc, person, raw = g.person("item-get", "--item-id", item, "--entries")
-        def hidden(value):
-            if isinstance(value, dict):
-                return "mementos" not in value and all(hidden(v) for v in value.values())
-            return not isinstance(value, list) or all(hidden(v) for v in value)
-        R.check("mementos.person_hidden", rc == 0 and hidden(person), f"person item/entries rc={rc}, field absent={hidden(person)}")
+        person, entries = person_browser.item(item), person_browser.entries(item)
+        R.check("mementos.person_hidden", hidden(person) and hidden(entries), "browser person item/entries omit mementos")
         return data
 
     g.start()
     try:
         g.setup_org()
+        person_browser = PersonBrowser()
         for account in [None, "second"]:
             select = [] if account is None else ["--account", account]
             flags = [part for value in initial for part in ["--memento", value]]
@@ -1945,19 +2014,11 @@ def scenario_mementos(w):
                     current = check(item, account, expected, label)
                 # Metadata-only updates keep the person's title/report, revision,
                 # Seen and conversation entries while advancing the agent revision.
-                person_item, _ = g.item(item)
-                rc, _, raw = g.person("answer", "--item-id", item,
-                                      "--request-revision", str(person_item.get("request_revision")),
-                                      "--choice", "seen")
-                R.check("mementos.seen", rc == 0, f"mark Seen rc={rc}: {raw}")
-                before, entries_before = g.item(item)
-                R.check("mementos.seen", before.get("seen") is True, "Seen established before metadata edits")
-                # Account-wide feed revision and agent-only mementos are not
-                # person item fields on a native person connection.
-                def visible(value):
-                    if isinstance(value, dict):
-                        return {k: visible(v) for k, v in value.items() if k not in ("mementos", "rev")}
-                    return [visible(v) for v in value] if isinstance(value, list) else value
+                person_browser.request(f"/v2/items/{item}/seen", {})
+                before, entries_before = person_browser.item(item), person_browser.entries(item)
+                R.check("mementos.seen", before["item"].get("seen") is True,
+                        "person Seen established through the pinned viewed endpoint")
+                head = person_browser.head()
                 for mode, extra, expected in [
                         ("metadata_replace", ["--memento", "metadata", "--memento", "metadata"], ["metadata", "metadata"]),
                         ("metadata_empty", ["--memento", ""], [""]),
@@ -1970,12 +2031,15 @@ def scenario_mementos(w):
                     current = check(item, account, expected, label)
                     R.check(label, (current.get("message") or {}).get("revision") == old_revision + 1,
                             "agent revision advanced once")
-                    after, entries_after = g.item(item)
-                    R.check("mementos.person_unchanged", visible(after) == visible(before),
+                    after, entries_after = person_browser.item(item), person_browser.entries(item)
+                    R.check("mementos.person_unchanged", after == before,
                             "person item fields including request_revision/title/report unchanged")
-                    R.check("mementos.seen", after.get("seen") is True, "metadata edit preserves Seen")
+                    R.check("mementos.seen", after["item"].get("seen") is True, "metadata edit preserves Seen")
                     R.check("mementos.conversation_entries", entries_after == entries_before,
                             "no conversation entry added by metadata edit")
+                    batch = person_browser.request(f"/v2/changes?after={head}")
+                    R.check("mementos.person_feed", batch["rev"] == head and batch["changes"] == [] and not batch["more"],
+                            "person feed head unchanged and no change emitted")
             ok, sent, raw = g.send("--type", "fyi", "--title", "Legacy omission", *select)
             data = read(sent["messageId"], account) if ok else {}
             R.check("mementos.legacy", ok and (data.get("message") or {}).get("message", {}).get("mementos") in (None, []), f"legacy omission sent={ok}")
@@ -2003,7 +2067,7 @@ def main():
     ap.add_argument("--sender-prefix", default="", help="prefix for the sender ids the run uses, e.g. app:tightbeam-e2e/<run-id>/ (senders become <prefix>compat and <prefix>legacy)")
     ap.add_argument("--stack-fixture", help="Harklight's e2e stack fixture (fixtures/e2e-stack/stack from a Server release) to bring the Server up with, instead of this harness's own bring-up")
     ap.add_argument("--only", help="comma-separated scenarios (debugging; the run then cannot pass)")
-    ap.add_argument("--scenario", choices=sorted(LONG), help="run only this opt-in scenario (setup-naming requires --stack-fixture; checks real setup default and explicit connection names)")
+    ap.add_argument("--scenario", choices=sorted(LONG), help="run only this opt-in scenario (setup-naming and mementos require --stack-fixture)")
     a = ap.parse_args()
     if a.sender_prefix:
         global SENDER, LEGACY_SENDER
