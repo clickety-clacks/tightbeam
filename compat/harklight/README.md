@@ -48,6 +48,13 @@ The compatibility cells never run these.
   listens again and its answer is delivered; and Chat sent inside the Server's window while the
   gateway is down for the whole fifteen minutes arrives after the start, before that conversation
   is finished. Listener processes are counted with `ps`.
+- `pending-answer` (about five minutes): the gateway runs with `TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED=true`,
+  its focus follower on as by default. For three conversations whose position is set back while the gateway is
+  stopped (never opened, an unservable saved position, and an earlier conversation that opens only by
+  `harklight-retry`), the person sends Chat and answers before the gateway starts. Each waiting Chat and each
+  waiting answer reaches the sending session exactly once, the earlier conversation shows nothing before its
+  retry, and a further restart replays neither. Agent 0.2.21, whose `focus --follow` marks answers delivered,
+  fails this scenario; 0.2.22 and newer pass.
 - `shared-feed` (about seven minutes, needs Agent 0.2.22 and Server 0.2.49 or newer): the gateway runs with
   `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`, its focus follower on as by default. Three sessions open eighteen conversations; there is one
   listener process for them throughout and the gateway's open file handles do not grow with them.
