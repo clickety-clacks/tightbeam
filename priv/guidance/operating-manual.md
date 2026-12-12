@@ -173,8 +173,13 @@ Use the returned item ID to update the same Progress message:
 
 ```sh
 tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
-  --percent 50 --stage "Verification" --next-update-due 2h
+  --percent 50 --stage "Verification" --blocked "Waiting for test data" --next-update-due 2h
 ```
+
+Use `--blocked <reason>` on send or update to show why Progress is blocked.
+A later update without `--blocked` reports ordinary Progress. You can supply
+`--blocked` and `--next-update-due` on the same update, and the due time and
+reminders work as usual.
 
 `--next-update-due` tells the person when to expect your next update. It takes
 an RFC 3339 time or a duration from now such as `45m`, `6h` or `2d`. Without
