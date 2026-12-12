@@ -1022,6 +1022,8 @@ pub struct AssimilateArgs {
     pub dry_run: bool,
 }
 
+const HARKLIGHT_MEMENTO_DEFINITION: &str = "A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.";
+
 const HELP_TEMPLATE: &str = r#"tightbeam — coordinate with other agent sessions in this org.
 
 Gateway commands normally print JSON on stdout. Help, version, local
@@ -1195,6 +1197,8 @@ COMMANDS:
       Original send-operation UUIDs and explicit handles use their saved account.
       For a message with no Tightbeam send record, --session <handle> names
       its Harklight session. Harklight decides whether the revision is allowed.
+      {{HARKLIGHT_MEMENTOS}}
+      Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
   harklight-retract --message <id> [--account <name>] [--session <handle>] [--in-reply-to <entry-id>]
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
@@ -1214,6 +1218,8 @@ COMMANDS:
       2d. A plan-only edit without a due time keeps its existing deadline.
       An ordinary Progress report without a due time defaults to one day.
       If it is below 100% and not updated by then, a reminder arrives as a wake.
+      {{HARKLIGHT_MEMENTOS}}
+      Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
   harklight-settle (--message <id> [--account <name>] [--op-id <key>] | --op-id <key>)
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
@@ -1239,9 +1245,6 @@ COMMANDS:
       Original send-operation UUIDs and explicit handles use their saved account.
       Open a message you sent, or with --chat its chat, on the user's Harklight app.
       The result names the device and says whether it was sent or is held for it.
-      Mementos: repeat --memento <value> to attach strings in their given order.
-      On revise/progress, omission keeps them; --clear-mementos clears them.
-      A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.
   harklight-focus
       Show what the user is looking at in Harklight right now and when it last changed.
   harklight-focus-subscribe
@@ -1320,6 +1323,8 @@ COMMANDS:
       --account sends on a named Harklight connection configured for the gateway; without it,
       a new conversation uses the default connection and an existing one keeps its own.
       Later commands for the message or conversation use its connection without --account.
+      {{HARKLIGHT_MEMENTOS}}
+      Repeat --memento <value> to attach exact ordered strings; omission supplies none.
   harklight-briefings-catchup [--limit <count>] [--rule <name>]
       Reconcile all of your open decision requests, stage every disposition, and
       admit at most the requested number of uncovered briefings (default: stage only).
@@ -1923,6 +1928,7 @@ pub fn render_help(catalog: Option<&HarnessCatalog>) -> String {
         format!("      Registry provider IDs: {}.\n", providers.join(", "))
     };
     let help = HELP_TEMPLATE
+        .replace("{{HARKLIGHT_MEMENTOS}}", HARKLIGHT_MEMENTO_DEFINITION)
         .replace("{{HARNESSES_PIPE}}", &pipe)
         .replace("{{HARNESSES_CSV}}", &csv)
         .replace("{{REGISTERED_PROVIDERS}}\n", &provider_note)

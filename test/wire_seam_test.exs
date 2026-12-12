@@ -1115,6 +1115,15 @@ defmodule Tightbeam.Wire.SeamTest do
       )
     end
 
+    for command <- ["harklight-send", "harklight-revise", "harklight-progress"] do
+      assert {help, 0} = run.([command, "--help"])
+
+      assert help =~
+               "A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do."
+
+      assert help =~ "--memento"
+    end
+
     flags = Enum.flat_map(values, &["--memento", &1])
 
     {pending, status} =
