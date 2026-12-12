@@ -24,6 +24,7 @@ defmodule Tightbeam.ConditionFacts do
     harness-rate-limit-dead harness-rate-limit-restored
     harness-adapter-unavailable harness-adapter-restored
     harness-model-unavailable harness-model-restored
+    harness-version-seen
     harness-task-crash harness-task-restored
     harness-interrupted-outcome-unknown harness-interrupted-outcome-reconciled
     harness-other-unavailable harness-other-restored

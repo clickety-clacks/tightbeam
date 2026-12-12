@@ -46,6 +46,20 @@ defmodule Tightbeam.Harness.Support do
   # succeeds, and a warning spliced into a JSON body is a malformed catalog. The
   # SCRIPT's own stderr is merged inside the script (`exec 2>&1`), so a failure
   # still carries its reason; only ssh's is kept out.
+  # Match Conn's shell lookup/escaping and inherited process cwd, carrying
+  # local environment overlays in process options without dumping their values.
+  def system_cmd_out({:harness_launch_probe, command, env}) do
+    shell_cmd = Enum.map_join(command, " ", &shell_quote/1)
+
+    # Drop shell/Node/SSH diagnostics before exec. Capture even shell startup
+    # errors at the port boundary so they cannot reach gateway stderr; an
+    # unusable captured readback simply leaves the launch unattributed.
+    System.cmd(System.find_executable("sh"), ["-c", "exec 2>/dev/null\nexec " <> shell_cmd],
+      env: env,
+      stderr_to_stdout: true
+    )
+  end
+
   def system_cmd_out([command | args]), do: System.cmd(command, args)
 
   # Generous enough for a slow model-list response, bounded because a probe runs

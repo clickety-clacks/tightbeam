@@ -30,7 +30,7 @@ The arc (adapt freely to the conversation):
    - External vs. bundled harnesses: mention that Claude uses a `claude` on
      `PATH` that meets the supported version floor and otherwise the adapter's
      bundled CLI (which can lag behind standalone releases); Codex uses the
-     bundled CLI unless `CODEX_PATH` is set, which `tightbeam setup` sets to the
+     bundled CLI unless `CODEX_PATH` is set to a nonempty value, which `tightbeam setup` sets to the
      `codex` on `PATH` only on the machine where setup runs (other hosts need
      `tightbeam host-env-set`); Antigravity uses its own verified download unless
      configured with an installed `agy`. Offer to help set up external harnesses.
