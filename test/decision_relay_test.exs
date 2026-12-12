@@ -106,8 +106,7 @@ defmodule Tightbeam.DecisionRelayTest do
     assert second_message["message"]["body"] =~ "No retry choice is currently available."
 
     # Relay and Agent state lost: the derived operation finds the sent messages.
-    stop_supervised!(DecisionRelay)
-    File.rm_rf!(Path.join(ctx.base, "decision-relay"))
+    stop_relay_and_lose_state(ctx)
     start_relay(ctx)
     await(fn -> tracked_as_sent(ctx, [first, second]) end)
 
@@ -360,8 +359,7 @@ defmodule Tightbeam.DecisionRelayTest do
       # still recorded, against the request's own options.
       second = file(ctx, @owner, "tapped-while-down")
       [%{"item_id" => second_item}] = await(fn -> sent(ctx, second) end)
-      stop_supervised!(DecisionRelay)
-      File.rm_rf!(Path.join(ctx.base, "decision-relay"))
+      stop_relay_and_lose_state(ctx)
       tap(ctx, second_item, "Wait")
       start_relay(ctx)
       await(fn -> status(ctx, second) == "ruled" end)
@@ -479,6 +477,14 @@ defmodule Tightbeam.DecisionRelayTest do
   end
 
   defp relay_port, do: :sys.get_state(DecisionRelay).relays[@owner]
+
+  # Stopping the relay kills it, but an Agent command it started can still be
+  # writing under its directory for a moment, which makes a removal fail.
+  defp stop_relay_and_lose_state(ctx) do
+    dir = Path.join(ctx.base, "decision-relay")
+    stop_supervised!(DecisionRelay)
+    await(fn -> match?({:ok, _}, File.rm_rf(dir)) end)
+  end
 
   # The relay's decision-watch process: wrapper, then relay, then the watch.
   defp watch_pid(port), do: await(fn -> relay_child(port, "decision-watch") end)
