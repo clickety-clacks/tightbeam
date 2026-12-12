@@ -17,7 +17,7 @@ tightbeam work-item-get <item>
 tightbeam work-item-wait-withdraw <item>
 ```
 
-The reason is required: one nonblank line, at most 140 characters, validated by
+The reason is required: one nonblank line, validated by
 the same `WaitReason` contract as other waits. The item owner, an admin or the
 current delivery-owner session may record or withdraw a wait. Owner/admin
 sessions retain their usual authority. An item with an open assignment must
@@ -34,9 +34,8 @@ A completed assignment, answered/ruled decision or matching fact releases the
 wait. A target ending another way wakes for reconsideration. An already resolved
 or terminal target is recognized immediately. Fallback expiry also releases the
 wait and identifies that outcome without claiming the dependency succeeded.
-Assignment and decision waits have no deadline: only the target ending releases
-them. `--fallback-after` is refused for assignment and decision targets; it belongs
-to events only. The continuation goes once to the current active delivery owner, with the
+Assignment and decision waits have no deadline unless `--fallback-after` is given:
+otherwise only the target ending releases them. The continuation goes once to the current active delivery owner, with the
 personal Main fallback for an ownerless item or retired owner.
 
 The item keeps its wait if assignments open or close while it stands. Their

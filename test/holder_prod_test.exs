@@ -509,14 +509,13 @@ defmodule Tightbeam.HolderProdTest do
       for {reason, code} <- [
             {nil, "missing_reason"},
             {"  ", "missing_reason"},
-            {"first\nsecond", "invalid_wait_reason"},
-            {String.duplicate("a", 141), "wait_reason_too_long"}
+            {"first\nsecond", "invalid_wait_reason"}
           ] do
         params = if is_nil(reason), do: trigger, else: Map.put(trigger, :wait_reason, reason)
         assert %{code: ^code} = gateway_wake(ctx.db, "holder", params)
       end
 
-      reason = String.duplicate("é", 140)
+      reason = String.duplicate("é", 400)
 
       assert %{wake_id: wake_id, wait_reason: ^reason} =
                gateway_wake(ctx.db, "holder", Map.put(trigger, :wait_reason, reason))
@@ -563,12 +562,12 @@ defmodule Tightbeam.HolderProdTest do
       assert %{code: "invalid_wait_reason"} =
                gateway_wake(ctx.db, "other", Map.put(trigger, :wait_reason, "two\nlines"))
 
-      assert %{code: "wait_reason_too_long"} =
-               gateway_wake(
-                 ctx.db,
-                 "other",
-                 Map.put(trigger, :wait_reason, String.duplicate("a", 141))
-               )
+      long = String.duplicate("a", 400)
+
+      assert %{wake_id: long_id, wait_reason: ^long} =
+               gateway_wake(ctx.db, "other", Map.put(trigger, :wait_reason, long))
+
+      assert Wakes.get(ctx.db, long_id).wait_reason == long
     end
   end
 
@@ -577,7 +576,7 @@ defmodule Tightbeam.HolderProdTest do
       assert %{warnings: [%{code: "missing_wait_reason", message: message}]} =
                gateway_wake(ctx.db, "other", trigger)
 
-      assert message =~ "140 characters"
+      assert message =~ "short explanation"
       assert message =~ "--wait-reason"
     end
 
@@ -649,9 +648,8 @@ defmodule Tightbeam.HolderProdTest do
 
     assert %{code: "missing_reason"} = attest.(nil)
     assert %{code: "missing_reason"} = attest.("  ")
-    assert %{code: "wait_reason_too_long"} = attest.(String.duplicate("a", 141))
     assert %{code: "invalid_wait_reason"} = attest.("first\nsecond")
-    reason = String.duplicate("a", 140)
+    reason = String.duplicate("a", 400)
 
     assert %{cannotProceed: %{reason: ^reason}, decisionWake: %{wake_id: decision_wake}} =
              attest.(reason)
