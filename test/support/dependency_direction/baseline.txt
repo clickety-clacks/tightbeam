@@ -109,7 +109,6 @@ Tightbeam.Gateway -> Tightbeam.DeliveryResponsibilities
 Tightbeam.Gateway -> Tightbeam.Devices
 Tightbeam.Gateway -> Tightbeam.DiagnosticExpiry
 Tightbeam.Gateway -> Tightbeam.Dispatch
-Tightbeam.Gateway -> Tightbeam.EffortCheckin
 Tightbeam.Gateway -> Tightbeam.Escalation
 Tightbeam.Gateway -> Tightbeam.FactProducers
 Tightbeam.Gateway -> Tightbeam.FeatureFlags

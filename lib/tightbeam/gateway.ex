@@ -25,7 +25,6 @@ defmodule Tightbeam.Gateway do
     Placement,
     DB,
     Devices,
-    EffortCheckin,
     AttestFileCheck,
     ErrorDiagnostic,
     Escalation,
@@ -326,12 +325,7 @@ defmodule Tightbeam.Gateway do
           deliver: deliver,
           delivery_opts: delivery_config,
           internal_consumers: %{
-            "rate_limit_reset" => &Tightbeam.RateLimitReset.release(db, &1),
-            # These internal consumers remain only to drain wakes persisted by
-            # pre-removal releases. They intentionally neither read generations
-            # nor send effort-check-in decisions/notices.
-            "effort_probe" => &EffortCheckin.ignore_retired_wake(db, &1),
-            "effort_deadline" => &EffortCheckin.ignore_retired_wake(db, &1)
+            "rate_limit_reset" => &Tightbeam.RateLimitReset.release(db, &1)
           },
           identity_staleness_check: fn -> emit_identity_staleness_alarm(db) end,
           identity_staleness_interval_ms: @identity_staleness_interval_ms,

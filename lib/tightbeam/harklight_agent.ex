@@ -174,25 +174,40 @@ defmodule Tightbeam.HarklightAgent do
 
   def result_args(item, status), do: ["result", "--item-id", item, "--status", status]
 
-  def progress_args(handle, item, percent, stage, note, next_update_due \\ nil, blocked \\ nil) do
+  def progress_args(
+        handle,
+        item,
+        percent,
+        stage,
+        note,
+        next_update_due \\ nil,
+        plan_json \\ nil,
+        blocked \\ nil
+      ) do
     args = [
       "progress",
       "--session",
       handle,
       "--request",
-      item,
-      "--percent",
-      to_string(percent),
-      "--stage",
-      stage
+      item
     ]
 
+    args =
+      if is_nil(percent),
+        do: args,
+        else: args ++ ["--percent", to_string(percent), "--stage", stage]
+
     args = if is_nil(note), do: args, else: args ++ ["--note", note]
-    args |> blocked_args(blocked) |> next_update_due_args(next_update_due)
+    args
+    |> progress_plan_args(plan_json)
+    |> blocked_args(blocked)
+    |> next_update_due_args(next_update_due)
   end
 
   # Passed through as given (an RFC 3339 time or a duration such as 6h); the
   # Agent parses it.
+  defp progress_plan_args(args, nil), do: args
+  defp progress_plan_args(args, value), do: args ++ ["--progress-plan-json", value]
   defp blocked_args(args, nil), do: args
   defp blocked_args(args, reason), do: args ++ ["--blocked=#{reason}"]
 
@@ -269,7 +284,12 @@ defmodule Tightbeam.HarklightAgent do
         do: args,
         else: args ++ ["--progress-note", input.progress_note]
 
-    args = args |> blocked_args(input[:blocked]) |> next_update_due_args(input[:next_update_due])
+    args =
+      args
+      |> progress_plan_args(input[:progress_plan_json])
+      |> blocked_args(input[:blocked])
+      |> next_update_due_args(input[:next_update_due])
+
     args = Enum.reduce(input.choices, args, fn choice, acc -> acc ++ ["--choice", choice] end)
     args = Enum.reduce(input.files, args, fn file, acc -> acc ++ ["--file", file] end)
     Enum.reduce(supersedes, args, fn id, acc -> acc ++ ["--supersedes", id] end)
