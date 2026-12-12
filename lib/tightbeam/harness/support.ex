@@ -453,7 +453,7 @@ defmodule Tightbeam.Harness.Support do
         adapter_binary: adapter,
         sh: launch_probe_shell(profile),
         find_executable: fn
-          "cursor-agent" -> Path.join([base, "2026.12.04-3564be9", "cursor-agent"])
+          "cursor-agent" -> Path.join([base, "2026.12.10-878bda3", "cursor-agent"])
           executable -> System.find_executable(executable)
         end,
         realpath: fn path -> {:ok, path} end,
