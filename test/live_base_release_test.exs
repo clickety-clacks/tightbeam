@@ -5,6 +5,9 @@ defmodule Tightbeam.LiveBaseReleaseTest do
   alias Tightbeam.{DB, LiveBaseAdmission, LiveBaseGuard, LiveBaseRelease, Schema}
   import ExUnit.CaptureLog
 
+  # The stamp written by 0.1.16, the oldest release that upgrades directly.
+  @floor_stamp "artifact-process-attribution-v1-015"
+
   setup do
     suffix = System.unique_integer([:positive])
     root = Path.join(File.cwd!(), ".tmp-live-base-release-#{suffix}")
@@ -117,7 +120,7 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     transition =
       JSON.encode!(%{
         "base" => LiveBaseAdmission.canonical!(base),
-        "expectedSchema" => Schema.live_base_upgrade_predecessor(),
+        "expectedSchema" => @floor_stamp,
         "source" => "unmarked",
         "target" => identity
       })
@@ -129,7 +132,7 @@ defmodule Tightbeam.LiveBaseReleaseTest do
 
         assert admission.decision.source == "unmarked"
         assert admission.decision.target == identity
-        assert admission.decision.expected_schema == Schema.live_base_upgrade_predecessor()
+        assert admission.decision.expected_schema == @floor_stamp
       end)
 
     assert_warning_once(override_log)
@@ -217,7 +220,7 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     end
   end
 
-  test "a released package derives the exact unmarked transition without operator input", %{
+  test "a released package leaves an unmarked base to the explicit transition", %{
     root: root,
     app: app,
     base: base
@@ -225,115 +228,13 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     write_provenance!(root)
     {:ok, manifest} = LiveBaseGuard.generate_manifest(LiveBaseAdmission.payload_files!(app))
     File.write!(Path.join(app, "build-manifest.json"), JSON.encode!(manifest))
+    seed_predecessor!(base)
+    before = File.read!(Path.join(base, "state.db"))
 
-    File.mkdir_p!(base)
-    {:ok, conn} = Sqlite3.open(Path.join(base, "state.db"))
+    assert_transition_refusal(fn -> LiveBaseAdmission.prepare!(base, payload_root: app) end)
 
-    :ok =
-      Sqlite3.execute(
-        conn,
-        "CREATE TABLE schema_stamp(shape TEXT); INSERT INTO schema_stamp VALUES ('#{Schema.live_base_upgrade_predecessor()}');"
-      )
-
-    :ok = Sqlite3.close(conn)
-
-    admission = LiveBaseAdmission.prepare!(base, payload_root: app)
-    assert admission.marker == :absent
-    assert admission.decision.source == "unmarked"
-    assert admission.decision.expected_schema == Schema.live_base_upgrade_predecessor()
-
-    {:ok, db} =
-      DB.start_link(
-        path: Path.join(base, "state.db"),
-        name: nil,
-        guard_inputs: [],
-        payload_root: app
-      )
-
-    predecessor = Schema.live_base_upgrade_predecessor()
-
-    assert {:ok, [[^predecessor]]} =
-             DB.query(db, "SELECT shape FROM schema_stamp")
-
-    :ok = GenServer.stop(db)
-  end
-
-  test "a released package upgrades a real predecessor, marks it, and restarts marked", %{
-    root: root,
-    app: app,
-    base: base
-  } do
-    write_provenance!(root)
-    {:ok, manifest} = LiveBaseGuard.generate_manifest(LiveBaseAdmission.payload_files!(app))
-    File.write!(Path.join(app, "build-manifest.json"), JSON.encode!(manifest))
-    seed_real_predecessor!(base, app)
-    identity = manifest["buildIdentity"]
-
-    {:ok, predecessor} = Sqlite3.open(Path.join(base, "state.db"))
-
-    {:ok, index_stmt} =
-      Sqlite3.prepare(
-        predecessor,
-        "SELECT name FROM sqlite_master WHERE type='index' " <>
-          "AND name='assignments_reviews_assignment'"
-      )
-
-    assert {:ok, []} = Sqlite3.fetch_all(predecessor, index_stmt)
-    :ok = Sqlite3.release(predecessor, index_stmt)
-    :ok = Sqlite3.close(predecessor)
-
+    assert File.read!(Path.join(base, "state.db")) == before
     refute File.exists?(Path.join(base, "build-owner.json"))
-
-    {:ok, db} =
-      DB.start_link(
-        path: Path.join(base, "state.db"),
-        name: nil,
-        guard_inputs: [],
-        payload_root: app
-      )
-
-    :ok = Schema.ensure_all(db)
-    target = hd(Schema.guard_compatible_stamps())
-    assert {:ok, [[^target]]} = DB.query(db, "SELECT shape FROM schema_stamp")
-
-    assert {:ok, [[_applied_at]]} =
-             DB.query(db, "SELECT appliedAt FROM hot_query_indexes_migration WHERE id=0")
-
-    assert {:ok, [[index_sql]]} =
-             DB.query(
-               db,
-               "SELECT sql FROM sqlite_master WHERE type='index' " <>
-                 "AND name='assignment_revocation_generation_reopened'"
-             )
-
-    refute index_sql =~ "WHERE"
-
-    assert %{
-             "format" => "tightbeam-build-owner/v1",
-             "buildIdentity" => ^identity
-           } = JSON.decode!(File.read!(Path.join(base, "build-owner.json")))
-
-    :ok = GenServer.stop(db)
-
-    {:ok, restarted} =
-      DB.start_link(
-        path: Path.join(base, "state.db"),
-        name: nil,
-        guard_inputs: [],
-        payload_root: app
-      )
-
-    {:ok, [[applied_at_before_restart]]} =
-      DB.query(restarted, "SELECT appliedAt FROM hot_query_indexes_migration WHERE id=0")
-
-    assert :ok = Schema.ensure_all(restarted)
-    assert {:ok, [[^target]]} = DB.query(restarted, "SELECT shape FROM schema_stamp")
-
-    assert {:ok, [[^applied_at_before_restart]]} =
-             DB.query(restarted, "SELECT appliedAt FROM hot_query_indexes_migration WHERE id=0")
-
-    assert File.exists?(Path.join(base, "build-owner.json"))
-    :ok = GenServer.stop(restarted)
   end
 
   test "a released package automatically upgrades an earlier marked build", %{
@@ -463,41 +364,6 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     assert File.read!(marker_path) == JSON.encode!(previous_marker)
   end
 
-  test "a failed released migration leaves the predecessor and no marker", %{
-    root: root,
-    app: app,
-    base: base
-  } do
-    write_provenance!(root)
-    {:ok, manifest} = LiveBaseGuard.generate_manifest(LiveBaseAdmission.payload_files!(app))
-    File.write!(Path.join(app, "build-manifest.json"), JSON.encode!(manifest))
-    seed_real_predecessor!(base, app)
-    install_migration_failure_trigger!(base)
-
-    {:ok, db} =
-      DB.start_link(
-        path: Path.join(base, "state.db"),
-        name: nil,
-        guard_inputs: [],
-        payload_root: app
-      )
-
-    assert_raise Schema.ShapeError, ~r/migration .* failed: .*synthetic migration failure/, fn ->
-      Schema.ensure_all(db)
-    end
-
-    predecessor = Schema.live_base_upgrade_predecessor()
-    assert {:ok, [[^predecessor]]} = DB.query(db, "SELECT shape FROM schema_stamp")
-    assert {:ok, [[0]]} = DB.query(db, "PRAGMA ignore_check_constraints")
-    assert :ok = DB.execute(db, "CREATE TEMP TABLE check_probe(n INTEGER CHECK(n > 0))")
-    assert {:error, reason} = DB.execute(db, "INSERT INTO check_probe VALUES(-1)")
-    assert reason =~ "CHECK constraint failed"
-    assert {:ok, columns} = DB.query(db, "PRAGMA table_info(decision_requests)")
-    refute Enum.any?(columns, fn [_, name | _] -> name == "ruledViaPrincipal" end)
-    refute File.exists?(Path.join(base, "build-owner.json"))
-    :ok = GenServer.stop(db)
-  end
-
   test "a failed automatic marked-build migration preserves the previous marker", %{
     root: root,
     app: app,
@@ -522,169 +388,13 @@ defmodule Tightbeam.LiveBaseReleaseTest do
         payload_root: app
       )
 
-    assert_raise Schema.ShapeError, ~r/migration .* failed: .*synthetic migration failure/, fn ->
+    assert_raise DB.Error, ~r/synthetic migration failure/, fn ->
       Schema.ensure_all(db)
     end
 
-    predecessor = Schema.live_base_upgrade_predecessor()
-    assert {:ok, [[^predecessor]]} = DB.query(db, "SELECT shape FROM schema_stamp")
+    assert {:ok, [[@floor_stamp]]} = DB.query(db, "SELECT shape FROM schema_stamp")
     assert File.read!(marker_path) == previous_bytes
     :ok = GenServer.stop(db)
-  end
-
-  test "a failed lifecycle index build rolls back its indexes and cannot stamp a successful boot",
-       %{
-         root: root,
-         app: app,
-         base: base
-       } do
-    write_provenance!(root)
-    {:ok, manifest} = LiveBaseGuard.generate_manifest(LiveBaseAdmission.payload_files!(app))
-    File.write!(Path.join(app, "build-manifest.json"), JSON.encode!(manifest))
-    seed_real_predecessor!(base, app)
-    {:ok, conn} = Sqlite3.open(Path.join(base, "state.db"))
-
-    :ok =
-      Sqlite3.execute(conn, """
-      CREATE TABLE lifecycle_events_subject_kind(x);
-      INSERT INTO lifecycle_events(ts,kind,subject,detail) VALUES(0,'synthetic','preserved','raw history');
-      """)
-
-    :ok = Sqlite3.close(conn)
-
-    {:ok, db} =
-      DB.start_link(
-        path: Path.join(base, "state.db"),
-        name: nil,
-        guard_inputs: [],
-        payload_root: app
-      )
-
-    capture_log(fn ->
-      assert_raise Schema.ShapeError, ~r/lifecycle runtime index migration failed/, fn ->
-        Schema.ensure_all(db)
-      end
-    end)
-
-    assert {:ok, []} =
-             DB.query(
-               db,
-               "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='lifecycle_events'"
-             )
-
-    assert {:ok, [["raw history"]]} =
-             DB.query(db, "SELECT detail FROM lifecycle_events WHERE subject='preserved'")
-
-    assert {:ok, [[0]]} = DB.query(db, "PRAGMA ignore_check_constraints")
-    assert {:ok, [[1]]} = DB.query(db, "PRAGMA foreign_keys")
-    refute File.exists?(Path.join(base, "build-owner.json"))
-    :ok = GenServer.stop(db)
-  end
-
-  @tag timeout: 600_000
-  test "a large guarded predecessor migration preserves rows and restarts marked",
-       %{
-         root: root,
-         app: app,
-         base: base
-       } do
-    write_provenance!(root)
-    {:ok, manifest} = LiveBaseGuard.generate_manifest(LiveBaseAdmission.payload_files!(app))
-    File.write!(Path.join(app, "build-manifest.json"), JSON.encode!(manifest))
-    seed_real_predecessor!(base, app)
-    seed_migration_population!(base)
-    # The captured predecessor has no lifecycle indexes. Prove upgrade builds
-    # them over populated history, rather than seeding already-indexed rows.
-    {:ok, before_upgrade} = Sqlite3.open(Path.join(base, "state.db"))
-    {:ok, index_query} = Sqlite3.prepare(before_upgrade, "PRAGMA index_list(lifecycle_events)")
-    {:ok, []} = Sqlite3.fetch_all(before_upgrade, index_query)
-    :ok = Sqlite3.release(before_upgrade, index_query)
-    :ok = Sqlite3.close(before_upgrade)
-    refute File.exists?(Path.join(base, "build-owner.json"))
-
-    {:ok, db} =
-      DB.start_link(
-        path: Path.join(base, "state.db"),
-        name: nil,
-        guard_inputs: [],
-        payload_root: app
-      )
-
-    log =
-      capture_log(fn ->
-        {elapsed, :ok} = :timer.tc(fn -> Schema.ensure_all(db) end)
-
-        IO.puts(
-          "M6 guarded migration: elapsed_us=#{elapsed} decisions=20000 lifecycle_events=150000"
-        )
-      end)
-
-    # The census must be allowed to become faster. Unbounded migration waits
-    # are proved independently in DBCallTimeoutTest; this populated fixture
-    # retains the guarded upgrade, integrity and restart assertions.
-    assert log =~ "database startup call migration_transaction: finished elapsed_ms="
-    assert log =~ "terminal census begin"
-    assert log =~ "stamp begin"
-    assert log =~ "runtime checks restored"
-    assert log =~ "database migration lifecycle_runtime_indexes: committed"
-    assert log =~ "lifecycle index lifecycle_events_subject_kind: finished elapsed_ms="
-    IO.puts(log)
-
-    target = hd(Schema.guard_compatible_stamps())
-    assert {:ok, [[^target]]} = DB.query(db, "SELECT shape FROM schema_stamp")
-
-    assert {:ok, [[20_000, 200_010_000]]} =
-             DB.query(
-               db,
-               "SELECT COUNT(*), SUM(raisedAt) FROM decision_requests WHERE id LIKE 'm6-%'"
-             )
-
-    assert {:ok, [[150_000]]} =
-             DB.query(
-               db,
-               "SELECT COUNT(*) FROM lifecycle_events WHERE kind = 'synthetic_m6_history'"
-             )
-
-    assert {:ok, [[0]]} = DB.query(db, "PRAGMA ignore_check_constraints")
-    assert {:ok, [[1]]} = DB.query(db, "PRAGMA foreign_keys")
-    assert {:ok, [[5000]]} = DB.query(db, "PRAGMA busy_timeout")
-    assert {:ok, []} = DB.query(db, "PRAGMA foreign_key_check")
-
-    assert {:error, _} =
-             DB.execute(db, "UPDATE decision_requests SET status = 'invalid' WHERE id = 'm6-1'")
-
-    :ok = Tightbeam.LifecycleRuntimeFixture.seed!(db)
-    :ok = Tightbeam.LifecycleRuntimeFixture.assert_plans_and_results!(db)
-
-    {:ok, indexes_before_restart} =
-      DB.query(
-        db,
-        "SELECT name,rootpage FROM sqlite_master WHERE type='index' AND tbl_name='lifecycle_events' ORDER BY name"
-      )
-
-    marker = File.read!(Path.join(base, "build-owner.json"))
-    assert JSON.decode!(marker)["buildIdentity"] == manifest["buildIdentity"]
-    :ok = GenServer.stop(db)
-
-    {:ok, restarted} =
-      DB.start_link(
-        path: Path.join(base, "state.db"),
-        name: nil,
-        guard_inputs: [],
-        payload_root: app
-      )
-
-    assert :ok = Schema.ensure_all(restarted)
-    assert {:ok, [[^target]]} = DB.query(restarted, "SELECT shape FROM schema_stamp")
-    assert File.read!(Path.join(base, "build-owner.json")) == marker
-
-    assert DB.query(
-             restarted,
-             "SELECT name,rootpage FROM sqlite_master WHERE type='index' AND tbl_name='lifecycle_events' ORDER BY name"
-           ) ==
-             {:ok, indexes_before_restart}
-
-    :ok = GenServer.stop(restarted)
   end
 
   test "a valid explicit transition remains authoritative for a released package", %{
@@ -700,7 +410,7 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     transition =
       JSON.encode!(%{
         "base" => LiveBaseAdmission.canonical!(base),
-        "expectedSchema" => Schema.live_base_upgrade_predecessor(),
+        "expectedSchema" => @floor_stamp,
         "source" => "unmarked",
         "target" => manifest["buildIdentity"]
       })
@@ -710,7 +420,7 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     assert admission.marker == :absent
     assert admission.decision.source == "unmarked"
     assert admission.decision.target == manifest["buildIdentity"]
-    assert admission.decision.expected_schema == Schema.live_base_upgrade_predecessor()
+    assert admission.decision.expected_schema == @floor_stamp
   end
 
   test "invalid explicit input never falls back to automatic release admission", %{
@@ -731,7 +441,7 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     mismatched =
       JSON.encode!(%{
         "base" => LiveBaseAdmission.canonical!(base),
-        "expectedSchema" => Schema.live_base_upgrade_predecessor(),
+        "expectedSchema" => @floor_stamp,
         "source" => "unmarked",
         "target" => String.duplicate("f", 64)
       })
@@ -744,26 +454,20 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     refute File.exists?(Path.join(base, "build-owner.json"))
   end
 
-  test "tagged provenance authorizes only the exact supported predecessor", %{
+  test "tagged provenance derives no transition for an unmarked base", %{
     root: root,
     app: app
   } do
     write_provenance!(root)
 
-    assert {:ok, transition} =
+    assert :none ==
              LiveBaseRelease.automatic_transition(
                app,
                "/tmp/live-base-release-test",
                String.duplicate("b", 64),
-               [[Schema.live_base_upgrade_predecessor()]]
+               [[@floor_stamp]],
+               :absent
              )
-
-    assert transition == %{
-             "base" => "/tmp/live-base-release-test",
-             "expectedSchema" => Schema.live_base_upgrade_predecessor(),
-             "source" => "unmarked",
-             "target" => String.duplicate("b", 64)
-           }
   end
 
   test "missing provenance leaves ordinary explicit-transition refusal intact", %{app: app} do
@@ -772,7 +476,8 @@ defmodule Tightbeam.LiveBaseReleaseTest do
                app,
                "/tmp/live-base-release-test",
                String.duplicate("b", 64),
-               [[Schema.live_base_upgrade_predecessor()]]
+               [[@floor_stamp]],
+               owner_marker(String.duplicate("c", 64))
              )
   end
 
@@ -791,7 +496,7 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     :ok =
       Sqlite3.execute(
         conn,
-        "CREATE TABLE schema_stamp(shape TEXT); INSERT INTO schema_stamp VALUES ('#{Schema.live_base_upgrade_predecessor()}');"
+        "CREATE TABLE schema_stamp(shape TEXT); INSERT INTO schema_stamp VALUES ('#{@floor_stamp}');"
       )
 
     :ok = Sqlite3.close(conn)
@@ -813,7 +518,8 @@ defmodule Tightbeam.LiveBaseReleaseTest do
         app,
         "/tmp/live-base-release-test",
         String.duplicate("b", 64),
-        [[Schema.live_base_upgrade_predecessor()]]
+        [[@floor_stamp]],
+        owner_marker(String.duplicate("c", 64))
       )
     end
   end
@@ -848,7 +554,8 @@ defmodule Tightbeam.LiveBaseReleaseTest do
                app,
                "/tmp/live-base-release-test",
                String.duplicate("b", 64),
-               [[hd(Schema.guard_compatible_stamps())]]
+               [["unknown-schema-shape"]],
+               owner_marker(String.duplicate("c", 64))
              )
   end
 
@@ -884,10 +591,18 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     )
   end
 
-  defp seed_real_predecessor!(base, app) do
-    Tightbeam.SchemaShapeRuntimeFixture.seed_operator_predecessor!(
-      Path.join(base, "state.db"),
-      app
+  # A database written by the oldest release that upgrades directly, owned by
+  # an earlier build.
+  defp seed_real_predecessor!(base, _app) do
+    File.mkdir_p!(base)
+    fixture = File.read!(Path.join(__DIR__, "fixtures/releases/0.1.16+4304.sql"))
+    {:ok, conn} = Sqlite3.open(Path.join(base, "state.db"))
+    :ok = Sqlite3.execute(conn, fixture)
+    :ok = Sqlite3.close(conn)
+
+    File.write!(
+      Path.join(base, "build-owner.json"),
+      JSON.encode!(owner_marker(String.duplicate("b", 64)))
     )
   end
 
@@ -941,28 +656,6 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     assert length(Regex.scan(Regex.compile!(Regex.escape(warning)), log)) == 1
   end
 
-  defp seed_migration_population!(base) do
-    {:ok, conn} = Sqlite3.open(Path.join(base, "state.db"))
-
-    :ok =
-      Sqlite3.execute(conn, """
-      BEGIN;
-      WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20000)
-      INSERT INTO decision_requests
-        (id, kind, raiserId, raiserSessionKey, ownerUserId, raisedAt, deadlineAt,
-         actionKey, question, options, context, status, decision, ruledBy, ruledAt, rulingFactId)
-      SELECT 'm6-'||x, 'operator', 'session:synthetic', 'synthetic', 'synthetic', x, x+1,
-        'synthetic-m6', 'synthetic migration fixture', '["accept","reject"]', '{}',
-        'ruled', 'accept', 'user:synthetic', x, 1 FROM n;
-      WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<150000)
-      INSERT INTO lifecycle_events(ts, kind, subject, detail)
-        SELECT x, 'synthetic_m6_history', 'synthetic-'||x, 'synthetic historical event' FROM n;
-      COMMIT;
-      """)
-
-    :ok = Sqlite3.close(conn)
-  end
-
   defp install_migration_failure_trigger!(base) do
     path = Path.join(base, "state.db")
     {:ok, conn} = Sqlite3.open(path)
@@ -986,7 +679,7 @@ defmodule Tightbeam.LiveBaseReleaseTest do
     :ok =
       Sqlite3.execute(
         conn,
-        "CREATE TABLE schema_stamp(shape TEXT); INSERT INTO schema_stamp VALUES ('#{Schema.live_base_upgrade_predecessor()}');"
+        "CREATE TABLE schema_stamp(shape TEXT); INSERT INTO schema_stamp VALUES ('#{@floor_stamp}');"
       )
 
     :ok = Sqlite3.close(conn)

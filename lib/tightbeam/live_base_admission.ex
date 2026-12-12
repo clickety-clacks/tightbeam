@@ -173,9 +173,6 @@ defmodule Tightbeam.LiveBaseAdmission do
 
     source_marker =
       case marker do
-        :absent ->
-          :absent
-
         %{"buildIdentity" => source} when source != identity ->
           marker
 
@@ -186,8 +183,7 @@ defmodule Tightbeam.LiveBaseAdmission do
     transition =
       if transition == nil and state == :existing and source_marker != nil and
            manifest.status == :verified and
-           (source_marker == :absent or
-              Tightbeam.LiveBaseRelease.automatic_transition_candidate?(payload)) do
+           Tightbeam.LiveBaseRelease.automatic_transition_candidate?(payload) do
         stamp = read_schema_stamp!(database)
 
         case Tightbeam.LiveBaseRelease.automatic_transition(

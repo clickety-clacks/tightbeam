@@ -28,7 +28,7 @@ defmodule Tightbeam.HarklightSend do
            {:ok, input} <- inputs(call.params),
            {:ok, account} <- account,
            :ok <- HarklightWakes.first_open_pending(db, input.session),
-           {:ok, input, unresolved} <- split_unresolved(db, input),
+           {:ok, input, unresolved} <- split_unresolved(db, Map.put(input, :account, account)),
            {:ok, runner} <- runner(HarklightAccounts.put(opts, account)) do
         input = Map.merge(input, %{unresolved: unresolved, account: account})
 
@@ -138,7 +138,7 @@ defmodule Tightbeam.HarklightSend do
     {pending, usable} =
       Enum.split_with(
         input.supersedes,
-        &match?(%{state: "pending"}, HarklightLifecycle.lookup(db, &1))
+        &match?(%{state: "pending"}, HarklightLifecycle.lookup(db, &1, {:account, input.account}))
       )
 
     cond do
@@ -457,7 +457,7 @@ defmodule Tightbeam.HarklightSend do
     with :ok <- origin!(db, call),
          :ok <- generic_settlement_allowed(db, op_id) do
       send_record = HarklightLifecycle.lookup(db, message)
-      change_record = HarklightLifecycle.lookup_change(db, message)
+      change_record = HarklightLifecycle.lookup_change(db, message, send_record)
 
       cond do
         is_nil(call.params[:message_id]) and
@@ -604,7 +604,7 @@ defmodule Tightbeam.HarklightSend do
 
   defp recover_one(db, message, opts, mode \\ :automatic) do
     send_record = HarklightLifecycle.lookup(db, message)
-    change_record = HarklightLifecycle.lookup_change(db, message)
+    change_record = HarklightLifecycle.lookup_change(db, message, send_record)
 
     cond do
       match?(%{state: "pending"}, send_record) ->
@@ -714,7 +714,7 @@ defmodule Tightbeam.HarklightSend do
     target = change_target_for_settle(send_record, pending)
 
     :global.trans({{__MODULE__, db, "change", message}, self()}, fn ->
-      case HarklightLifecycle.lookup_change(db, message) do
+      case HarklightLifecycle.lookup_change(db, message, send_record) do
         %{state: "pending"} = change ->
           call = %{
             session_key: change.session_key,
@@ -793,13 +793,19 @@ defmodule Tightbeam.HarklightSend do
 
     with :ok <- origin!(db, call) do
       :global.trans({{__MODULE__, db, "change", message}, self()}, fn ->
-        case HarklightLifecycle.unresolved_change(db, message) do
-          nil ->
-            change_request_locked(db, call, command, opts)
+        case change_record(db, message, call.params[:handle]) do
+          {:error, code} ->
+            failure(command, code, early_reason(code), "failed", %{message_id: message})
 
-          change ->
-            record = HarklightLifecycle.lookup(db, message)
-            unresolved_change_result(command, message, record, change)
+          record ->
+            change_scope =
+              record ||
+                if(handle = call.params[:handle], do: %{handle: handle, message_id: message})
+
+            case HarklightLifecycle.unresolved_change(db, message, change_scope) do
+              nil -> change_request_locked(db, call, command, opts)
+              change -> unresolved_change_result(command, message, record, change)
+            end
         end
       end)
     else
@@ -1041,8 +1047,29 @@ defmodule Tightbeam.HarklightSend do
   # refused. Without one, the caller's --session handle is passed through to
   # Harklight, which alone decides whether the change is allowed; the change then
   # touches no wake or subscription state.
+  defp change_record(db, message, nil), do: HarklightLifecycle.lookup(db, message)
+
+  defp change_record(db, message, handle) do
+    # An original operation is qualified already; the existing handle check
+    # can reject a contradiction. Short item IDs stay within the handle's
+    # saved account even when that account's item is unrecorded locally.
+    case HarklightLifecycle.lookup(db, message, :operation) do
+      nil ->
+        with {:ok, account} <- HarklightAccounts.for_handle(db, handle) do
+          HarklightLifecycle.lookup(db, message, {:handle, handle}) ||
+            HarklightLifecycle.lookup(db, message, {:account, account})
+        end
+
+      operation ->
+        operation
+    end
+  end
+
   defp change_target(db, message, handle) do
-    case HarklightLifecycle.lookup(db, message) do
+    case change_record(db, message, handle) do
+      {:error, _} = error ->
+        error
+
       nil when is_nil(handle) ->
         {:error, {:refused, "harklight_session_required"}}
 
@@ -1075,22 +1102,33 @@ defmodule Tightbeam.HarklightSend do
   # The due time is passed to the Agent as given; the Agent parses it.
   defp text_or_nil?(value), do: is_nil(value) or is_binary(value)
 
+  defp valid_progress_plan?(params) do
+    not Map.has_key?(params, :progress_plan_json) or is_binary(params[:progress_plan_json])
+  end
+
   defp valid_blocked_reason?(params) do
     not Map.has_key?(params, :blocked) or is_binary(params[:blocked])
   end
 
   defp change_args("progress", p, record) do
-    if Enum.all?(Map.keys(p), &(&1 in ~w(message_id percent stage note blocked next_update_due)a)) and
-         valid_progress?(p[:percent], p[:stage], p[:note]) and
-         valid_blocked_reason?(p) and text_or_nil?(p[:next_update_due]) do
+    if Enum.all?(
+         Map.keys(p),
+         &(&1 in ~w(message_id percent stage note progress_plan_json blocked next_update_due)a)
+       ) and
+         (valid_progress?(p[:percent], p[:stage], p[:note]) or
+            (is_binary(p[:progress_plan_json]) and
+               Enum.all?([:percent, :stage, :note], &is_nil(p[&1])))) and
+         valid_progress_plan?(p) and valid_blocked_reason?(p) and
+         text_or_nil?(p[:next_update_due]) do
       {:ok,
        HarklightAgent.progress_args(
          record.handle,
          record.item_id,
-         p.percent,
-         p.stage,
+         p[:percent],
+         p[:stage],
          p[:note],
          p[:next_update_due],
+         p[:progress_plan_json],
          p[:blocked]
        )}
     else
@@ -1464,7 +1502,7 @@ defmodule Tightbeam.HarklightSend do
       ~w(
         harklight_session sender_id title message_type message_kind importance stake by_when reply
         body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
-        blocked next_update_due account
+        progress_plan_json blocked next_update_due account
       )a
 
     session = params[:harklight_session]
@@ -1531,7 +1569,8 @@ defmodule Tightbeam.HarklightSend do
       not (is_list(supersedes) and Enum.all?(supersedes, &is_binary/1)) ->
         {:error, "invalid_harklight_send"}
 
-      not valid_blocked_reason?(params) or not text_or_nil?(params[:next_update_due]) ->
+      not valid_progress_plan?(params) or not valid_blocked_reason?(params) or
+          not text_or_nil?(params[:next_update_due]) ->
         {:error, "invalid_harklight_send"}
 
       not is_nil(params[:filing_wake_id]) and
@@ -1550,7 +1589,7 @@ defmodule Tightbeam.HarklightSend do
 
       is_nil(progress) and
           (message_type == "progress" or not is_nil(stage) or not is_nil(note) or
-             not is_nil(params[:blocked])) ->
+             not is_nil(params[:progress_plan_json]) or not is_nil(params[:blocked])) ->
         {:error, "invalid_harklight_progress"}
 
       is_nil(message_type) ->
@@ -1629,6 +1668,7 @@ defmodule Tightbeam.HarklightSend do
            progress: progress,
            progress_stage: stage,
            progress_note: note,
+           progress_plan_json: params[:progress_plan_json],
            blocked: params[:blocked],
            next_update_due: params[:next_update_due],
            decision_request_id: decision_request_id
@@ -1736,7 +1776,7 @@ defmodule Tightbeam.HarklightSend do
     input.supersedes
     |> Enum.uniq()
     |> Enum.reduce_while({:ok, []}, fn id, {:ok, targets} ->
-      record = HarklightLifecycle.lookup(db, id)
+      record = HarklightLifecycle.lookup(db, id, {:account, input.account})
 
       case if(match?(%{sender_id: sender} when sender == input.sender, record),
              do: change_item_id(db, runner, record),
@@ -1804,6 +1844,7 @@ defmodule Tightbeam.HarklightSend do
       # the value as given is kept with the saved request.
       request =
         request
+        |> put_unless_nil("progress_plan_json", input.progress_plan_json)
         |> put_unless_nil("blocked", input.blocked)
         |> put_unless_nil("next_update_due", input.next_update_due)
 

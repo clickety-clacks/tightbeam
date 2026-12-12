@@ -50,7 +50,6 @@ core Tightbeam.QueuedMessageSuppression
 core Tightbeam.ReadMarkers
 core Tightbeam.Readiness
 core Tightbeam.RecordFyis
-core Tightbeam.RetiredEffortWakes
 core Tightbeam.Retirements
 core Tightbeam.RunningModel
 core Tightbeam.RuntimeChanges

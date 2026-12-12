@@ -298,6 +298,7 @@ class World:
         bundled_version = None
         if os.path.exists(bundled):
             bundled_version = self.run([bundled, "--version"], env=self.base_env())[1].split()[-1]
+        if os.path.exists(bundled) and self.a.scenario != "setup-naming":
             # A packaged gateway runs only this file, never PATH. Hand it to the recording shim on the
             # gateway's PATH, which runs --agent-binary, so the cell tests the Agent it names.
             os.remove(bundled)
@@ -1720,6 +1721,10 @@ def scenario_setup_naming(w):
     for key, path in (("setup_naming_cli_sha256", w.TB), ("agent_binary_sha256", w.agent)):
         with open(path, "rb") as f:
             R.versions[key] = hashlib.file_digest(f, "sha256").hexdigest()
+    bundled = f"{w.tb_dir}/libexec/harklight-agent"
+    with open(bundled, "rb") as f:
+        R.versions["bundled_agent_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
+    assert R.versions["bundled_agent_sha256"] == R.versions["agent_binary_sha256"], "setup-naming needs the actual matching bundled Agent"
     R.scope = "setup-naming"
     host = socket.gethostname().split(".")[0]
     expected_default = f"Tightbeam on {host}"

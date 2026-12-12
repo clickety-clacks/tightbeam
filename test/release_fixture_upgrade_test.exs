@@ -9,7 +9,8 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
   @fixtures Path.join(__DIR__, "fixtures/releases")
   @predecessor "0.1.17+5505.sql"
   # Add a filename here when direct skip-release upgrades are supported.
-  @direct_upgrades []
+  # 0.1.16 is the oldest release that upgrades directly to this build.
+  @direct_upgrades ["0.1.16+4304.sql"]
   @preserved_tables ~w(sessions assignments attests artifacts wakes decision_requests work_items)
 
   @tag timeout: 120_000
@@ -102,7 +103,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert sqlite(db, sessions) == original_sessions
     assert sqlite(db, markers) == original_markers
     assert sqlite(db, sequence) == "900\n"
-    assert (original_objects -- String.split(sqlite(db, objects), "\n", trim: true)) == []
+    assert original_objects -- String.split(sqlite(db, objects), "\n", trim: true) == []
     assert intact?(db)
 
     assert sqlite(db, "DROP TABLE subagent_markers_route_identifiers_v1") == ""
@@ -113,7 +114,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     assert sqlite(db, sessions) == original_sessions
     assert sqlite(db, markers) == original_markers
     assert sqlite(db, sequence) == "900\n"
-    assert (original_objects -- String.split(sqlite(db, objects), "\n", trim: true)) == []
+    assert original_objects -- String.split(sqlite(db, objects), "\n", trim: true) == []
     assert_open_route_storage(db)
     assert sqlite(db, "SELECT * FROM harness_switch_contexts ORDER BY contextId") == before
 
@@ -128,12 +129,15 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
            WHERE sessions.sessionKey='agent:fixture:opaque';
            """) ==
              Enum.join(
-               Enum.map([" opaque-harness", "opaque-provider ", " opaque-harness "], &Base.encode16/1) ++
+               Enum.map(
+                 [" opaque-harness", "opaque-provider ", " opaque-harness "],
+                 &Base.encode16/1
+               ) ++
                  ["901"],
                "|"
              ) <> "\n"
 
-    assert (original_objects -- String.split(sqlite(db, objects), "\n", trim: true)) == []
+    assert original_objects -- String.split(sqlite(db, objects), "\n", trim: true) == []
     assert sqlite(db, "SELECT value FROM org_settings WHERE key='first-run-tour'") == ""
     refute File.exists?(Path.join(runtime.base, "identity/archetypes/tour-guide.toml"))
   end
@@ -204,7 +208,10 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     {status, ready?, output} = await_exit(boot(runtime, db, false, false))
     refute status == 0
     refute ready?
-    assert output =~ "cannot disable provider accounts while a credential writer lease remains unsettled"
+
+    assert output =~
+             "cannot disable provider accounts while a credential writer lease remains unsettled"
+
     assert sqlite(db, "SELECT * FROM account_writer_leases") == writer
     assert sqlite(db, "SELECT * FROM provider_accounts") == account
     assert File.read!(credential) == "synthetic credential"
@@ -309,7 +316,10 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     @tag timeout: 120_000
     test "can upgrade #{filename} directly" do
       {runtime, db} = restore(unquote(filename))
-      assert_upgrade(runtime, db, preserved_rows(db))
+      # An older release gains columns on upgrade; compare the columns it wrote.
+      columns = Map.new(@preserved_tables, &{&1, table_columns(db, &1)})
+      rows = fn db -> rows_in_columns(db, columns) end
+      assert_upgrade(runtime, db, rows.(db), rows)
     end
   end
 
@@ -385,7 +395,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     end
   end
 
-  defp assert_upgrade(runtime, db, original) do
+  defp assert_upgrade(runtime, db, original, rows \\ &preserved_rows/1) do
     {status, ready?, output} = await_exit(boot(runtime, db, false))
     assert {status, ready?} == {0, true}, "restart did not complete:\n#{output}"
     assert provider_schema?(db)
@@ -400,11 +410,11 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
              "account_writer_launches\n"
 
     assert intact?(db)
-    assert_rows_after_upgrade(db, original)
+    assert_rows_after_upgrade(db, original, rows)
   end
 
-  defp assert_rows_after_upgrade(db, original) do
-    assert Map.delete(preserved_rows(db), :close_reasons) == Map.delete(original, :close_reasons)
+  defp assert_rows_after_upgrade(db, original, rows \\ &preserved_rows/1) do
+    assert Map.delete(rows.(db), :close_reasons) == Map.delete(original, :close_reasons)
 
     expected_reasons =
       original[:close_reasons] || sqlite(db, "SELECT NULL FROM work_items ORDER BY id")
@@ -438,6 +448,18 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     else
       rows
     end
+  end
+
+  defp table_columns(db, table) do
+    db
+    |> sqlite("SELECT group_concat(name, ',') FROM pragma_table_info('#{table}')")
+    |> String.trim()
+  end
+
+  defp rows_in_columns(db, columns) do
+    Map.new(columns, fn {table, fields} ->
+      {table, sqlite(db, "SELECT #{fields} FROM #{table}")}
+    end)
   end
 
   defp work_item_columns(db), do: sqlite(db, "PRAGMA table_info(work_items)")

@@ -115,10 +115,20 @@ When you connect a gateway to Harklight, give Tightbeam its own identity and
 state directories, never `harklight-agent`'s defaults, which belong to the
 `harklight-agent` that the person or their own agents run.
 
+For a new Hosted connection, run `tightbeam harklight-agent` with fresh explicit
+`--identity-dir` and `--state-dir` paths, then
+`setup --hosted https://app.harklight.net`. Setup suggests the connection
+name; add `--label '<connection name>'` to choose it explicitly.
+Use `--browser link` for a remote or headless agent. The person signs in,
+checks the name and selects Connect. Preserve existing named/default settings
+and existing-server trust. Apply gateway configuration and stop/start changes
+only with the installation owner's approval. See Connecting Harklight in
+`docs/AGENTS-AND-SETTINGS.md` for the named account and reconnect steps.
+
 `tightbeam harklight-agent <args>` runs the Harklight Agent bundled with this
 Tightbeam, for example to connect an account with `setup`. Without
 `HARKLIGHT_IDENTITY_DIR` or `--identity-dir` it uses the gateway's own
-directories under `<base-dir>/harklight`. With bundled Agent 0.2.28 or later,
+directories under `<base-dir>/harklight`. With bundled Agent 0.2.30,
 setup suggests a display name such as `Tightbeam on studio-mac`. Accept the
 suggestion or use `--label` to choose a different display name. The gateway
 account key stays the same. The bundled Agent run this way does
@@ -179,14 +189,22 @@ tightbeam harklight-progress --message "$HARKLIGHT_ITEM" \
   --percent 50 --stage "Verification" --blocked "Waiting for test data" --next-update-due 2h
 ```
 
+Add `--progress-plan-json '{"steps":["Build","Verify"],"current_step":"Build"}'`
+to a Progress send or update. To edit only the plan, run
+`tightbeam harklight-progress --message "$HARKLIGHT_ITEM" --progress-plan-json '{"current_step":"Verify"}'`.
+An omitted plan member keeps its value. Use `null` to clear a member. A
+plan-only edit keeps the deadline and reminder cycle unless you supply a
+new deadline.
+
 Use `--blocked <reason>` on send or update to show why Progress is blocked.
-A later update without `--blocked` reports ordinary Progress. You can supply
-`--blocked` and `--next-update-due` on the same update, and the due time and
-reminders work as usual.
+A later Progress report without `--blocked` reports ordinary Progress; a
+plan-only edit keeps the current blocked status. You can supply `--blocked`
+and `--next-update-due` on the same update, and the due time and reminders
+work as usual.
 
 `--next-update-due` tells the person when to expect your next update. It takes
 an RFC 3339 time or a duration from now such as `45m`, `6h` or `2d`. Without
-it, the next update is due one day after this one. If the bar is below 100%
+it, a regular Progress report sets the next update due one day later. If the bar is below 100%
 and you have not updated it by then, a reminder arrives as a wake. Update the
 bar, finish it at 100%, or retract it with `tightbeam harklight-retract`.
 

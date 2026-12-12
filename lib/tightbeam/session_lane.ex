@@ -592,6 +592,10 @@ defmodule Tightbeam.SessionLane do
           {:change_callback_failed, kind, reason, __STACKTRACE__}
       end
 
+    # An idle lane may have queued turns held by the previous harness's fence.
+    # Re-evaluate admission on the committed route without needing another wake.
+    if match?(%{ok: true}, result), do: send(self(), :nudge)
+
     {:reply, result, state}
   end
 

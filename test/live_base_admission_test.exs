@@ -441,7 +441,7 @@ defmodule Tightbeam.LiveBaseAdmissionTest do
 
       case name do
         "state.db" ->
-          assert_raise RuntimeError, ~r/schema inspection file refused/, fn ->
+          assert_raise LiveBaseAdmission.Refusal, ~r/build_transition_required/, fn ->
             LiveBaseAdmission.prepare!(base, ctx.options)
           end
 

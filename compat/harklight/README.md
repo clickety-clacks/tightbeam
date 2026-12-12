@@ -67,6 +67,8 @@ The compatibility cells never run these.
   `--stack-fixture`): two setups run through `tightbeam harklight-agent`. The Server reports
   `Tightbeam on <short hostname>` for the default and the chosen name for `--label`.
   Both connections keep the same local account key and separate identity and state directories.
+  This scenario uses the actual bundled Agent, which must match `--agent-binary`; it does not
+  replace it with the compatibility recording shim.
 - `agent-stderr` (a few minutes): the Agent under test runs behind a wrapper that writes, on stderr
   before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
   A request sent through Tightbeam and a revision of it must still commit and reach the Server:

@@ -1,0 +1,585 @@
+defmodule Tightbeam.HarklightAccountIdentityTest do
+  use Tightbeam.TestCase, async: false
+
+  alias Tightbeam.{
+    DB,
+    HarklightFollows,
+    HarklightIdentity,
+    HarklightLifecycle,
+    HarklightSend,
+    HarklightWakes,
+    Id,
+    Model,
+    Org,
+    Placement
+  }
+
+  alias Tightbeam.DB.Txn
+
+  setup do
+    db = :"harklight_accounts_#{System.unique_integer([:positive])}"
+    start_supervised!({DB, path: ":memory:", name: db})
+    :ok = ensure_all_schemas(db)
+
+    {:ok, _} =
+      DB.query(
+        db,
+        "INSERT INTO users(userId,isAdmin,creationKind,createdAt) VALUES('owner',0,'admin_add',1)"
+      )
+
+    main =
+      Org.create(db, %{
+        session_key: Org.personal_session_key("owner"),
+        display_name: "Main",
+        kind: "main",
+        owner_user_id: "owner",
+        origin: "user:owner",
+        archetype: "default",
+        host: Placement.local_host_name(),
+        harness: "codex",
+        provider: "openai",
+        model: Model.new("fable")
+      })
+
+    call = %{
+      session_key: main.session_key,
+      principal: {:session, main.session_key},
+      transport_session_key: main.session_key,
+      params: %{}
+    }
+
+    previous = Application.fetch_env(:tightbeam, :harklight_accounts)
+    Application.put_env(:tightbeam, :harklight_accounts, %{"first" => %{}, "second" => %{}})
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :harklight_accounts, value)
+        :error -> Application.delete_env(:tightbeam, :harklight_accounts)
+      end
+    end)
+
+    %{db: db, call: call, main: main}
+  end
+
+  test "settlement and original-operation updates keep colliding account items independent", %{
+    db: db,
+    call: call,
+    main: main
+  } do
+    first = pending(db, call, "first")
+    assert %{state: "registered"} = bind(db, call, first)
+    before = rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op])
+    second = pending(db, call, "second")
+    assert HarklightLifecycle.lookup(db, second.op).handle == second.handle
+
+    # Protocol-2 fixture follows the committed receipt shape captured by the
+    # original-operation investigation; this tests Gateway persistence/routing.
+    runner = fn args, account ->
+      assert account == "second"
+      assert args == ["retry", "--op-id", second.op, "--journal-id", "journal-second"]
+      committed(second)
+    end
+
+    assert %{outcome: "committed", handle: handle, message_id: "i13"} =
+             HarklightSend.settle(db, %{call | params: %{op_id: second.op}}, runner: runner)
+
+    assert handle == second.handle
+    assert rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op]) == before
+
+    assert Enum.sort(rows(db, "SELECT handle FROM harklight_wake_requests")) ==
+             Enum.sort([[first.handle], [second.handle]])
+
+    assert HarklightLifecycle.lookup(db, first.op).account == "first"
+    assert HarklightLifecycle.lookup(db, second.op).account == "second"
+    assert HarklightLifecycle.lookup(db, "i13", {:account, "first"}).op_id == first.op
+    assert HarklightLifecycle.lookup(db, "i13", {:account, "second"}).op_id == second.op
+
+    follower =
+      Org.create(db, %{
+        session_key: "agent:follower",
+        display_name: "Follower",
+        owner_user_id: "owner",
+        origin: "user:owner",
+        spawned_by: main.session_key,
+        archetype: "default",
+        host: Placement.local_host_name(),
+        harness: "codex",
+        provider: "openai",
+        model: Model.new("fable")
+      })
+
+    follow = %{
+      call
+      | session_key: follower.session_key,
+        principal: {:session, follower.session_key},
+        transport_session_key: follower.session_key
+    }
+
+    for record <- [first, second] do
+      assert %{outcome: "committed"} =
+               HarklightFollows.follow(db, %{follow | params: %{message_id: record.op}})
+
+      assert :ok = HarklightWakes.capture_line(db, record.handle, chat(record.handle, 1))
+    end
+
+    assert rows(db, "SELECT count(*) FROM harklight_wake_deliveries WHERE sessionKey=?1", [
+             follower.session_key
+           ]) == [[2]]
+
+    update = fn
+      ["journal-id"], account ->
+        assert account == "second"
+        {JSON.encode!(%{kind: "journal", journal_id: "journal-second"}), 0}
+
+      [
+        "progress",
+        "--session",
+        selected,
+        "--request",
+        "i13",
+        "--percent",
+        "20",
+        "--stage",
+        "Build",
+        "--op-id",
+        op
+      ],
+      account ->
+        assert selected == second.handle
+        assert account == "second"
+
+        {JSON.encode!(%{
+           kind: "committed",
+           operation: "progress",
+           op_id: op,
+           response: %{message: %{item_id: "i13", revision: 2}}
+         }), 0}
+    end
+
+    assert %{outcome: "committed", revision: 2} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: second.op, percent: 20, stage: "Build"}},
+               "progress",
+               runner: update
+             )
+
+    # Ending the second subscription/follow must leave the first active.
+    retract = fn
+      ["journal-id"], "second" ->
+        {JSON.encode!(%{kind: "journal", journal_id: "journal-second"}), 0}
+
+      ["retract", "--item-id", "i13", "--op-id", op], "second" ->
+        {JSON.encode!(%{
+           kind: "committed",
+           operation: "retract",
+           op_id: op,
+           response: %{message: %{item_id: "i13", revision: 3}}
+         }), 0}
+    end
+
+    assert %{outcome: "committed"} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: "i13", handle: second.handle}},
+               "retract",
+               runner: retract
+             )
+
+    assert rows(db, "SELECT handle,state FROM harklight_subscription_ends") == [
+             [second.handle, "ended"]
+           ]
+
+    assert rows(db, "SELECT handle,state FROM harklight_wake_follows ORDER BY handle") ==
+             Enum.sort([[first.handle, "open"], [second.handle, "ended"]])
+
+    assert :ok = HarklightWakes.capture_line(db, first.handle, chat(first.handle, 2))
+
+    assert rows(db, "SELECT count(*) FROM harklight_wake_deliveries WHERE sessionKey=?1", [
+             follower.session_key
+           ]) == [[3]]
+
+    assert rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op]) == before
+  end
+
+  test "bare selectors stay on the default connection even with older colliding accounts",
+       %{db: db, call: call} do
+    first = pending(db, call, "first")
+    second = pending(db, call, "second")
+    for record <- [first, second], do: assert(%{state: "registered"} = bind(db, call, record))
+    first_before = rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op])
+    second_before = rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [second.op])
+
+    # A saved change on a named connection cannot be mistaken for a default
+    # operation, nor prevent that connection's own change from being prepared.
+    named_change = Id.uuid4()
+
+    assert %{state: "pending"} =
+             HarklightWakes.prepare_change(
+               db,
+               call,
+               named_change,
+               "i13",
+               "revise",
+               [
+                 "progress",
+                 "--session",
+                 first.handle,
+                 "--request",
+                 "i13",
+                 "--percent",
+                 "1",
+                 "--stage",
+                 "Pending",
+                 "--op-id",
+                 named_change
+               ],
+               %{
+                 handle: first.handle,
+                 account: "first",
+                 item_id: "i13",
+                 journal_id: "journal-first"
+               }
+             )
+
+    assert HarklightLifecycle.lookup(db, "i13") == nil
+    assert HarklightLifecycle.lookup_change(db, "i13") == nil
+    assert HarklightLifecycle.lookup(db, first.op).account == "first"
+    assert HarklightLifecycle.lookup(db, second.op).account == "second"
+
+    assert %{outcome: "refused"} =
+             HarklightFollows.follow(db, %{call | params: %{message_id: "i13"}})
+
+    assert %{code: "harklight_message_unknown"} =
+             HarklightWakes.retry_command(db, %{params: %{message_id: "i13"}})
+
+    assert %{outcome: "refused"} =
+             HarklightSend.settle(db, %{call | params: %{message_id: "i13"}},
+               runner: fn _ -> flunk("named connection used for bare settlement") end
+             )
+
+    default = pending(db, call, nil)
+    assert %{state: "registered"} = bind(db, call, default)
+    assert HarklightLifecycle.lookup(db, "i13").op_id == default.op
+    assert HarklightLifecycle.lookup(db, "i13", {:account, "first"}).op_id == first.op
+    assert HarklightLifecycle.lookup(db, "i13", {:account, "second"}).op_id == second.op
+
+    runner = fn
+      ["journal-id"], nil ->
+        {JSON.encode!(%{kind: "journal", journal_id: "journal-default"}), 0}
+
+      ["show", "--item-id", "i13", "--op-id", op], nil ->
+        {JSON.encode!(%{
+           kind: "committed",
+           operation: "show",
+           op_id: op,
+           response: %{item_id: "i13"}
+         }), 0}
+
+      [
+        "progress",
+        "--session",
+        handle,
+        "--request",
+        "i13",
+        "--percent",
+        "20",
+        "--stage",
+        "Build",
+        "--op-id",
+        op
+      ],
+      nil ->
+        assert handle == default.handle
+        {JSON.encode!(%{kind: "outcome_unknown", op_id: op}), 7}
+
+      ["retry", "--op-id", op, "--journal-id", "journal-default"], nil ->
+        {JSON.encode!(%{
+           kind: "committed",
+           operation: "progress",
+           op_id: op,
+           response: %{message: %{item_id: "i13", revision: 2}}
+         }), 0}
+
+      ["retract", "--item-id", "i13", "--op-id", op], nil ->
+        {JSON.encode!(%{
+           kind: "committed",
+           operation: "retract",
+           op_id: op,
+           response: %{message: %{item_id: "i13", revision: 3}}
+         }), 0}
+    end
+
+    assert %{outcome: "committed"} =
+             HarklightSend.show(db, %{call | params: %{message_id: "i13"}}, runner: runner)
+
+    assert %{outcome: "outcome_unknown", op_id: change} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: "i13", percent: 20, stage: "Build"}},
+               "progress",
+               runner: runner
+             )
+
+    assert HarklightLifecycle.lookup_change(db, "i13").op_id == change
+
+    assert %{outcome: "committed", handle: handle} =
+             HarklightSend.settle(db, %{call | params: %{message_id: "i13"}}, runner: runner)
+
+    assert handle == default.handle
+
+    assert %{outcome: "committed", handle: followed} =
+             HarklightFollows.follow(db, %{call | params: %{message_id: "i13"}})
+
+    assert followed == default.handle
+
+    assert %{results: [retry]} =
+             HarklightWakes.retry_command(db, %{params: %{message_id: "i13"}})
+
+    assert retry.handle == default.handle
+
+    assert %{outcome: "committed", handle: retracted} =
+             HarklightSend.change_request(db, %{call | params: %{message_id: "i13"}}, "retract",
+               runner: runner
+             )
+
+    assert retracted == default.handle
+    assert rows(db, "SELECT handle FROM harklight_subscription_ends") == [[default.handle]]
+
+    assert rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op]) ==
+             first_before
+
+    assert rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [second.op]) ==
+             second_before
+
+    assert HarklightLifecycle.lookup_change(db, "i13", HarklightLifecycle.lookup(db, first.op)).op_id ==
+             named_change
+  end
+
+  test "an explicit account handle preserves the unrecorded-item route", %{db: db, call: call} do
+    first = pending(db, call, "first")
+    assert %{state: "registered"} = bind(db, call, first)
+    original = rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op])
+    second = pending(db, call, "second")
+    {encoded, 0} = committed(second)
+    response = put_in(JSON.decode!(encoded)["response"], ["message", "item_id"], "i14")
+
+    assert %{state: "registered"} =
+             HarklightWakes.bind_send(
+               db,
+               call,
+               second.op,
+               second.payload,
+               JSON.encode!(response),
+               second.handle,
+               "app:example",
+               "i14"
+             )
+
+    # Even without a local item on the selected handle, its pending-change
+    # lookup must not consult a different connection's outstanding operation.
+    default = pending(db, call, nil)
+    assert %{state: "registered"} = bind(db, call, default)
+    default_change = Id.uuid4()
+
+    assert %{state: "pending"} =
+             HarklightWakes.prepare_change(
+               db,
+               call,
+               default_change,
+               "i13",
+               "retract",
+               ["retract", "--item-id", "i13", "--op-id", default_change],
+               %{handle: default.handle, item_id: "i13", journal_id: "journal-default"}
+             )
+
+    runner = fn
+      ["message-get", "--item-id", "i13"], "second" ->
+        {JSON.encode!(%{
+           message: %{item_id: "i13", session: second.handle, sender: "app:example", revision: 1}
+         }), 0}
+
+      ["journal-id"], "second" ->
+        {JSON.encode!(%{kind: "journal", journal_id: "journal-second"}), 0}
+
+      ["retract", "--item-id", "i13", "--op-id", op], "second" ->
+        {JSON.encode!(%{
+           kind: "committed",
+           operation: "retract",
+           op_id: op,
+           response: %{message: %{item_id: "i13", revision: 2}}
+         }), 0}
+    end
+
+    assert %{outcome: "committed", subscription_effect: "none"} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: "i13", handle: second.handle}},
+               "retract",
+               runner: runner
+             )
+
+    assert rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op]) ==
+             original
+
+    assert rows(db, "SELECT * FROM harklight_subscription_ends") == []
+
+    assert %{op_id: ^default_change, state: "pending"} =
+             HarklightLifecycle.lookup_change(db, "i13")
+
+    assert %{outcome: "refused", code: "harklight_session_mismatch"} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: first.op, handle: second.handle}},
+               "retract",
+               runner: fn _ -> flunk("contradicting original operation reached Agent") end
+             )
+  end
+
+  test "identity migration preserves predecessor rows and reopens idempotently", %{
+    db: db,
+    call: call
+  } do
+    first = pending(db, call, "first")
+    assert %{state: "registered"} = bind(db, call, first)
+    HarklightLifecycle.retract_committed(db, HarklightLifecycle.lookup(db, first.op), Id.uuid4())
+
+    tables =
+      ~w(harklight_send_operations harklight_wake_requests harklight_subscription_ends harklight_follow_message_ends)
+
+    before = Map.new(tables, &{&1, rows(db, "SELECT * FROM #{&1}")})
+
+    # Recreate the exact predecessor key shapes without changing their data.
+    {:ok, :ok} =
+      DB.transaction(db, fn txn ->
+        for table <- tl(tables) do
+          # Both definitions have the same columns; this fixture changes only PK.
+          [[ddl]] = Txn.q(txn, "SELECT sql FROM sqlite_master WHERE name=?1", [table])
+
+          legacy =
+            ddl
+            |> String.replace(
+              "PRIMARY KEY(handle,senderId,messageId)",
+              "PRIMARY KEY(senderId,messageId)"
+            )
+            |> String.replace("CREATE TABLE \"#{table}\"", "CREATE TABLE #{table}_legacy")
+
+          :ok = Txn.exec(txn, legacy)
+
+          :ok =
+            Txn.exec(
+              txn,
+              "INSERT INTO #{table}_legacy SELECT * FROM #{table}; DROP TABLE #{table}; ALTER TABLE #{table}_legacy RENAME TO #{table}"
+            )
+        end
+
+        :ok =
+          Txn.exec(
+            txn,
+            "DROP INDEX harklight_send_bound_request; CREATE UNIQUE INDEX harklight_send_bound_request ON harklight_send_operations(senderId,messageId); DELETE FROM harklight_identity_migration"
+          )
+
+        :ok
+      end)
+
+    {:ok, _} =
+      DB.query(db, """
+      CREATE TRIGGER reject_identity_commit BEFORE INSERT ON harklight_identity_migration
+      BEGIN SELECT RAISE(ABORT,'interrupted identity migration'); END
+      """)
+
+    assert {:error, _} = HarklightIdentity.ensure_schema(db)
+    for table <- tables, do: assert(rows(db, "SELECT * FROM #{table}") == before[table])
+
+    assert [[old_index]] =
+             rows(db, "SELECT sql FROM sqlite_master WHERE name='harklight_send_bound_request'")
+
+    assert old_index =~ "ON harklight_send_operations(senderId,messageId)"
+    {:ok, _} = DB.query(db, "DROP TRIGGER reject_identity_commit")
+    assert :ok = HarklightIdentity.ensure_schema(db)
+    assert :ok = HarklightIdentity.ensure_schema(db)
+    assert :ok = HarklightWakes.ensure_schema(db)
+    for table <- tables, do: assert(rows(db, "SELECT * FROM #{table}") == before[table])
+    second = pending(db, call, "second")
+    assert %{state: "registered"} = bind(db, call, second)
+    assert rows(db, "PRAGMA foreign_key_check") == []
+  end
+
+  defp pending(db, call, account) do
+    op = Id.uuid4()
+    handle = Id.uuid4()
+
+    prepared = %{
+      "sender" => "app:example",
+      "session" => handle,
+      "message" => %{"title" => "Launch", "message_type" => "progress"},
+      "files" => [],
+      "supersedes" => [],
+      "supersedes_local" => []
+    }
+
+    request = %{
+      "protocol" => 2,
+      "op_id" => op,
+      "journal_id" => "journal-" <> (account || "default"),
+      "session_handle" => handle,
+      "prepared" => prepared,
+      "message" => %{"message_id" => op, "sender_id" => "app:example", "title" => "Launch"},
+      "supersedes_targets" => []
+    }
+
+    payload = JSON.encode!(%{"account" => account, "request" => request, "files" => []})
+    assert %{state: "pending"} = HarklightWakes.prepare_send(db, call, op, payload)
+    %{op: op, handle: handle, payload: payload, prepared: prepared}
+  end
+
+  defp bind(db, call, record) do
+    {encoded, 0} = committed(record)
+    result = JSON.encode!(JSON.decode!(encoded)["response"])
+
+    HarklightWakes.bind_send(
+      db,
+      call,
+      record.op,
+      record.payload,
+      result,
+      record.handle,
+      "app:example",
+      "i13"
+    )
+  end
+
+  defp committed(record) do
+    {JSON.encode!(%{
+       kind: "committed",
+       operation: "send",
+       op_id: record.op,
+       request_id: record.op,
+       item_id: "i13",
+       prepared: record.prepared,
+       response: %{
+         rev: 1,
+         message: %{item_id: "i13", sender: "app:example", session: record.handle, revision: 1}
+       }
+     }), 0}
+  end
+
+  defp rows(db, sql, params \\ []) do
+    {:ok, rows} = DB.query(db, sql, params)
+    rows
+  end
+
+  defp chat(handle, cursor) do
+    JSON.encode!(%{
+      kind: "event",
+      session_handle: handle,
+      event_id: to_string(cursor),
+      feed_cursor: cursor,
+      request: %{sender_id: "app:example", message_id: "i13"},
+      request_revision: 1,
+      delivered: false,
+      acted: false,
+      entry: %{kind: "discussion", author: "person", content: "Continue"}
+    })
+  end
+end

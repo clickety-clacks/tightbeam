@@ -391,20 +391,9 @@ defmodule Tightbeam.Schema do
       """
     }
   ]
-  @admission_previous_shape "row-driven-coverage-v1-019"
-  @admission_pre_liveness_previous_shape "row-driven-coverage-pre-liveness-v1-019"
-  @row_driven_coverage_previous_shape "row-driven-waits-v1-019"
-  @coverage_pre_liveness_previous_shape "row-driven-waits-pre-liveness-v1-019"
   @pre_liveness_shape "row-driven-admission-pre-liveness-v1-019"
-  @pre_liveness_rules_shape "row-driven-rules-pre-liveness-v1-019"
-  @pre_liveness_identity_shape "identity-universal-root-render-pre-liveness-v1-019"
-  @row_driven_waits_previous_shape "row-driven-rules-v1-019"
-  @row_driven_rules_previous_shape "liveness-progress-receipts-v1-019"
   @pi_shape "pi-providers-artifact-content-v1-019"
   @addressed_po_shape "addressed-po-consultation-v1-019"
-  # PR31 wrote this stamp before the addressed-PO schema existed. Keep it as
-  # an exact predecessor; the composed schema needs its own unambiguous stamp.
-  @legacy_cursor_provider_shape "cursor-provider-v1-020"
   @cursor_provider_shape "cursor-provider-addressed-po-v1-020"
   @settlement_shape "stale-turn-settlement-v1-019"
   @terminal_credential_shape "terminal-credential-failure-v1-019"
@@ -440,7 +429,6 @@ defmodule Tightbeam.Schema do
   @identity_publication_denial_diagnostic_shape "identity-publication-denial-diagnostic-v1-019"
   @supervision_receipt_cancellation_shape "supervision-receipt-cancellation-v1-019"
   @cursor_provider_previous_shape @addressed_po_shape
-  @liveness_progress_receipts_previous_shape "identity-universal-root-render-v1-019"
   @cannot_proceed_shape "cannot-proceed-v1-019"
   @artifact_durability_objects ~w(
     artifact_contents
@@ -450,7 +438,6 @@ defmodule Tightbeam.Schema do
     artifact_contents_released_retained
   )
   @artifact_durability_current_shapes [
-    @legacy_cursor_provider_shape,
     @cannot_proceed_shape,
     @addressed_po_shape,
     @pi_shape,
@@ -475,14 +462,6 @@ defmodule Tightbeam.Schema do
     @assignment_source_replacement_shape,
     @work_item_owner_link_shape
   ]
-  @identity_render_stamp_previous_shape "effort-request-exit-v1-019"
-  @effort_request_exit_shape "effort-request-exit-v1-019"
-  @effort_request_exit_previous_shape "notice-batching-v1-019"
-  @notice_batching_pre_liveness_shape "notice-batching-pre-liveness-v1-019"
-  @terminal_decision_shape "terminal-operator-decision-parity-v1"
-  @terminal_decision_liveness_shape "terminal-operator-decision-parity-liveness-v1-019"
-  @operator_decision_shape "operator-decision-requests-v1"
-  @model_identity_shape "model-identity-v1"
   @sessions_indexes_ddl """
   CREATE INDEX sessions_owner ON sessions (ownerUserId, state);
   CREATE UNIQUE INDEX sessions_cli_token ON sessions(cliToken);
@@ -495,175 +474,6 @@ defmodule Tightbeam.Schema do
                             "thinkingLevel,modelContext,host,clearedThroughSeq,state,createdAt,updatedAt," <>
                             "mechanicalStatus"
   @cursor_marker_columns "id,kind,principal,subagentRef,sourceEventRef,harness,at,assignmentId"
-  # Exact target for the one stamped predecessor. Legacy wakes acquire no
-  # classification or batching state: every old row copies with NULL class
-  # provenance and false digest/summon flags.
-  @notice_batching_wakes_ddl """
-  CREATE TABLE wakes_notice_batching_v1 (
-    wakeId     TEXT PRIMARY KEY,
-    sessionKey TEXT NOT NULL,
-    targetRole TEXT,
-    origin     TEXT NOT NULL,
-    prompt     TEXT,
-    consumer   TEXT NOT NULL DEFAULT 'prompt',
-    dueAt      INTEGER NOT NULL,
-    state      TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','fired','canceled')),
-    createdAt  INTEGER NOT NULL,
-    firedAt    INTEGER,
-    reresolve  TEXT NULL CHECK (reresolve IN ('lineage')),
-    reresolveSeed TEXT NULL,
-    reresolveRung INTEGER NULL,
-    conditionKind TEXT NULL,
-    conditionScope TEXT NULL,
-    conditionAfterId INTEGER NULL,
-    firedBy TEXT NULL CHECK (firedBy IN ('condition','fallback')),
-    creatorSessionKey TEXT NULL,
-    rumination INTEGER NOT NULL DEFAULT 0,
-    work_item_id TEXT,
-    assignmentId TEXT,
-    canceledAt INTEGER,
-    targetGate INTEGER NOT NULL DEFAULT 1,
-    class TEXT,
-    classElection TEXT CHECK (classElection IN ('sender','classifier','batcher')),
-    deliveryRule TEXT,
-    digest INTEGER NOT NULL DEFAULT 0 CHECK (digest IN (0,1)),
-    summon INTEGER NOT NULL DEFAULT 0 CHECK (summon IN (0,1)),
-    CHECK (consumer != 'prompt' OR prompt IS NOT NULL),
-    CHECK ((class IS NULL) = (classElection IS NULL)),
-    CHECK (digest = 0 OR class IS NOT NULL)
-  );
-  """
-
-  # The one predecessor shape this build can migrate. This is deliberately a
-  # complete target table, not an ALTER inferred from sqlite_master: the stamp
-  # identifies the exact source contract, and this DDL names the exact target.
-  # The temporary name also keeps the live request-site audit honest: this is a
-  # bulk schema copy, not a new decision request that owes a prompt wake.
-  @operator_decision_requests_ddl """
-  CREATE TABLE decision_requests_new (
-    id                TEXT PRIMARY KEY,
-    kind              TEXT NOT NULL DEFAULT 'statute' CHECK (kind IN ('statute','effort','operator')),
-    raiserId          TEXT NOT NULL,
-    raiserSessionKey  TEXT,
-    ownerUserId       TEXT NOT NULL,
-    assignmentId      TEXT,
-    expecterSessionKey TEXT,
-    expecterUserId    TEXT,
-    lineageRung       INTEGER,
-    effortGeneration  INTEGER,
-    deadlineWakeId    TEXT,
-    raisedAt          INTEGER NOT NULL,
-    deadlineAt        INTEGER NOT NULL,
-    statuteName       TEXT,
-    actionKey         TEXT,
-    question          TEXT NOT NULL,
-    options           TEXT,
-    context           TEXT NOT NULL,
-    status            TEXT NOT NULL CHECK (status IN ('open','ruled','consumed','withdrawn','superseded')),
-    decision          TEXT,
-    rationale         TEXT,
-    ruledBy           TEXT,
-    ruledViaPrincipal TEXT,
-    ruledViaSessionKey TEXT,
-    ruledViaSessionState TEXT CHECK (ruledViaSessionState IS NULL OR ruledViaSessionState IN ('known','none')),
-    ruledAt           INTEGER,
-    rulingFactId      INTEGER,
-    consumedAt        INTEGER,
-    parkWakeId        TEXT,
-    withdrawnBy       TEXT,
-    withdrawnReason   TEXT,
-    withdrawnAt       INTEGER,
-    CHECK (
-      (kind = 'statute' AND statuteName IS NOT NULL AND actionKey IS NOT NULL
-       AND expecterSessionKey IS NULL AND expecterUserId IS NULL
-       AND lineageRung IS NULL AND effortGeneration IS NULL AND deadlineWakeId IS NULL
-       AND ruledViaSessionKey IS NULL
-       AND (decision IS NULL OR decision IN ('allow','deny','waived')))
-      OR
-      (kind = 'effort' AND raiserId = 'process:tightbeam'
-       AND raiserSessionKey IS NULL
-       AND statuteName IS NULL AND actionKey IS NULL AND assignmentId IS NOT NULL
-       AND ((expecterSessionKey IS NOT NULL) != (expecterUserId IS NOT NULL))
-       AND lineageRung IS NOT NULL AND effortGeneration IS NOT NULL AND deadlineWakeId IS NOT NULL
-       AND ruledViaSessionKey IS NULL
-       AND (decision IS NULL OR decision IN ('continue','dismiss')))
-      OR
-      (kind = 'operator'
-       AND raiserSessionKey IS NOT NULL
-       AND statuteName IS NULL AND actionKey IS NOT NULL
-       AND expecterSessionKey IS NULL AND expecterUserId IS NULL
-       AND lineageRung IS NULL AND effortGeneration IS NULL
-       AND deadlineWakeId IS NULL
-       AND options IS NOT NULL
-       AND parkWakeId IS NULL AND consumedAt IS NULL
-       AND status <> 'consumed'
-       AND (
-         (status = 'ruled'
-          AND decision IS NOT NULL
-          AND ruledBy = 'user:' || ownerUserId
-          AND ruledAt IS NOT NULL AND rulingFactId IS NOT NULL)
-         OR
-         (status <> 'ruled'
-          AND decision IS NULL AND rationale IS NULL
-          AND ruledBy IS NULL AND ruledAt IS NULL AND rulingFactId IS NULL
-          AND ruledViaSessionKey IS NULL)
-       ))
-    )
-  );
-  """
-
-  @operator_decision_requests_indexes_ddl """
-  CREATE INDEX decision_requests_owner
-    ON decision_requests (ownerUserId, status);
-  CREATE INDEX decision_requests_key
-    ON decision_requests (raiserId, statuteName, actionKey);
-  CREATE UNIQUE INDEX decision_requests_one_open
-    ON decision_requests (raiserId, statuteName, actionKey)
-    WHERE kind = 'statute' AND status = 'open';
-  CREATE UNIQUE INDEX decision_requests_effort_generation
-    ON decision_requests (assignmentId, effortGeneration) WHERE kind = 'effort';
-  CREATE UNIQUE INDEX decision_requests_operator_open
-    ON decision_requests (ownerUserId, raiserId, actionKey)
-    WHERE kind = 'operator' AND status = 'open';
-  """
-
-  @operator_messages_ddl """
-  CREATE TABLE messages_new (
-    seq                    INTEGER PRIMARY KEY AUTOINCREMENT,
-    id                     TEXT NOT NULL UNIQUE,
-    sessionKey             TEXT NOT NULL,
-    role                   TEXT NOT NULL CHECK (role IN ('user','assistant')),
-    content                TEXT NOT NULL,
-    timestamp              INTEGER NOT NULL,
-    sender                 TEXT,
-    deviceId               TEXT,
-    clientMessageId        TEXT,
-    replyToMessageId       TEXT,
-    replyToClientMessageId TEXT,
-    llmVisibleMessageId    TEXT NOT NULL,
-    attachments            TEXT NOT NULL DEFAULT '[]',
-    attentionTier          INTEGER NOT NULL DEFAULT 0,
-    messageType            TEXT,
-    markerKind             TEXT CHECK (
-      markerKind IS NULL OR markerKind IN ('harness-switch','model-retune','session-restart')
-    ),
-    markerFrom             TEXT,
-    markerTo               TEXT,
-    CHECK (
-      (messageType IS 'marker' AND markerKind IS NOT NULL AND markerFrom IS NOT NULL AND markerTo IS NOT NULL)
-      OR
-      (messageType IS NOT 'marker' AND markerKind IS NULL AND markerFrom IS NULL AND markerTo IS NULL)
-    )
-  );
-  """
-
-  @operator_messages_indexes_ddl """
-  CREATE INDEX messages_session ON messages (sessionKey, seq);
-  CREATE UNIQUE INDEX messages_client_dedupe
-    ON messages (sessionKey, deviceId, clientMessageId)
-    WHERE clientMessageId IS NOT NULL AND deviceId IS NOT NULL;
-  """
-
   # These schema objects are shared by the stamped liveness shapes below.
   @shared_liveness_before_cancellations [
     %{
@@ -2670,9 +2480,6 @@ defmodule Tightbeam.Schema do
                                      ]
 
   @doc false
-  def live_base_upgrade_predecessor, do: @operator_decision_shape
-
-  @doc false
   def retirement_cancellation_predecessor_ddl do
     @row_reaction_cancellation_objects
     |> Enum.find(&(&1.name == "wake_cancellations"))
@@ -2689,33 +2496,10 @@ defmodule Tightbeam.Schema do
   # Legacy boot still executes its own migrations. Each admission rank is
   # declared on one of the edges that owns that endpoint. A nil rank means
   # the same endpoint's rank is already declared on another edge.
+  # The upgrade floor is 0.1.16, which writes @artifact_process_attribution_shape.
+  # Edges from stamps that only older releases wrote are gone; the edges below
+  # that stamp remain because a fresh database starts at @pre_liveness_shape.
   @legacy_upgrade_edges [
-    {:model_identity, @model_identity_shape, @terminal_decision_liveness_shape, {47, nil}},
-    {:operator_decision, @operator_decision_shape, @terminal_decision_liveness_shape, {46, nil}},
-    {:notice_batching, @terminal_decision_shape, @effort_request_exit_previous_shape, {44, nil}},
-    {:notice_batching, @terminal_decision_liveness_shape, @effort_request_exit_previous_shape,
-     {45, nil}},
-    {:effort_request_exit, @effort_request_exit_previous_shape, @effort_request_exit_shape,
-     {42, nil}},
-    {:identity_render_stamp, @identity_render_stamp_previous_shape,
-     @liveness_progress_receipts_previous_shape, {41, nil}},
-    {:identity_render_stamp, @notice_batching_pre_liveness_shape, @pre_liveness_identity_shape,
-     {43, nil}},
-    {:liveness_progress_receipts, @liveness_progress_receipts_previous_shape,
-     @row_driven_waits_previous_shape, {40, nil}},
-    {:liveness_progress_receipts, @pre_liveness_identity_shape, @pre_liveness_rules_shape,
-     {37, nil}},
-    {:row_driven_rules, @row_driven_rules_previous_shape, @row_driven_waits_previous_shape,
-     {39, nil}},
-    {:row_driven_waits, @row_driven_waits_previous_shape, @row_driven_coverage_previous_shape,
-     {38, nil}},
-    {:row_driven_waits, @pre_liveness_rules_shape, @coverage_pre_liveness_previous_shape,
-     {36, nil}},
-    {:row_driven_coverage, @row_driven_coverage_previous_shape, @shape, {33, nil}},
-    {:row_driven_coverage, @coverage_pre_liveness_previous_shape, @pre_liveness_shape, {34, nil}},
-    {:wait_admission, @admission_previous_shape, @shape, {31, nil}},
-    {:wait_admission, @admission_pre_liveness_previous_shape, @pre_liveness_shape, {32, nil}},
-    {:o2, @shape, @o2_shape, {30, nil}},
     {:o2, @pre_liveness_shape, @o2_pre_liveness_shape, {35, nil}},
     {:supervision_liveness, @o2_pre_liveness_shape, @o2_shape, {29, nil}},
     {:r1, @o2_shape, @r1_shape, {28, nil}},
@@ -2724,8 +2508,6 @@ defmodule Tightbeam.Schema do
     {:artifact_durability, @reparent_shape, @durability_shape, {25, nil}},
     {:pi_providers, @durability_shape, @pi_shape, {24, nil}},
     {:addressed_po_consultation, @pi_shape, @addressed_po_shape, {23, nil}},
-    {:addressed_po_consultation, @legacy_cursor_provider_shape, @cursor_provider_shape,
-     {21, nil}},
     {:cursor_provider, @addressed_po_shape, @cursor_provider_shape, {22, nil}},
     {:cannot_proceed, @cursor_provider_shape, @cannot_proceed_shape, {20, nil}},
     {:stale_turn_settlement, @cannot_proceed_shape, @settlement_shape, {19, nil}},
@@ -3487,7 +3269,6 @@ defmodule Tightbeam.Schema do
             @durability_shape,
             @pi_shape,
             @addressed_po_shape,
-            @legacy_cursor_provider_shape,
             @cursor_provider_shape,
             @cannot_proceed_shape,
             @settlement_shape,
@@ -5879,7 +5660,6 @@ defmodule Tightbeam.Schema do
           @durability_shape,
           @pi_shape,
           @addressed_po_shape,
-          @legacy_cursor_provider_shape,
           @cursor_provider_shape,
           @cannot_proceed_shape,
           @settlement_shape,
@@ -7906,105 +7686,6 @@ defmodule Tightbeam.Schema do
     end
   end
 
-  @doc false
-  @spec upgrade_effort_request_exit_v1(DB.server()) :: :ok
-  def upgrade_effort_request_exit_v1(db) do
-    :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
-
-    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_effort_request_exit_v1 do
-      case DB.transaction(db, &upgrade_effort_request_exit_v1_in_txn/1) do
-        {:ok, :ok} ->
-          :ok
-
-        {:error, %ShapeError{} = error} ->
-          raise error
-
-        {:error, error} ->
-          raise ShapeError,
-            message:
-              "incompatible_effort_request_exit_v1: migration failed: #{Exception.message(error)}"
-      end
-    after
-      :ok = DB.execute(db, "PRAGMA foreign_keys = ON")
-    end
-  end
-
-  defp upgrade_effort_request_exit_v1_in_txn(%Txn{} = txn) do
-    previous_fk_violations =
-      Tightbeam.Schema.migration_foreign_keys_in_txn(
-        txn,
-        ~w(wake_cancellations decision_requests)
-      )
-
-    case Txn.q(txn, "SELECT shape FROM schema_stamp") do
-      [[@effort_request_exit_previous_shape]] ->
-        :ok
-
-      rows ->
-        raise ShapeError,
-          message: "incompatible_effort_request_exit_v1: predecessor stamp #{inspect(rows)}"
-    end
-
-    for name <- [
-          "wakes_typed_cancellation_required",
-          "wake_cancellations_pending_insert"
-        ] do
-      :ok = Txn.exec(txn, "DROP TRIGGER IF EXISTS #{name}")
-    end
-
-    :ok =
-      Txn.exec(
-        txn,
-        "ALTER TABLE wake_cancellations RENAME TO wake_cancellations_effort_exit_v1"
-      )
-
-    table = Enum.find(@supervision_liveness_objects, &(&1.name == "wake_cancellations"))
-    :ok = Txn.exec(txn, table.sql)
-
-    columns =
-      "wakeId,wakeState,canceledAt,requesterKind,requesterId,reasonKind," <>
-        "causalSourceKind,causalSourceId,outcomeKind,replacementWakeId," <>
-        "dispositionKind,dispositionId,primaryWorkKind,primaryWorkId,workImpactKind," <>
-        "livenessTriggerKind,livenessTriggerId,actionNeeded"
-
-    :ok =
-      Txn.exec(
-        txn,
-        "INSERT INTO wake_cancellations (#{columns}) SELECT #{columns} FROM wake_cancellations_effort_exit_v1"
-      )
-
-    :ok = Txn.exec(txn, "DROP TABLE wake_cancellations_effort_exit_v1")
-
-    for name <- [
-          "wake_cancellations_pending_insert",
-          "wakes_typed_cancellation_required"
-        ] do
-      object = Enum.find(@supervision_liveness_objects, &(&1.name == name))
-      :ok = Txn.exec(txn, object.sql)
-    end
-
-    Txn.q(txn, "UPDATE schema_stamp SET shape=?2, stampedAt=?3 WHERE shape=?1", [
-      @effort_request_exit_previous_shape,
-      @effort_request_exit_shape,
-      System.system_time(:millisecond)
-    ])
-
-    if Txn.changes(txn) != 1,
-      do: raise(ShapeError, message: "incompatible_effort_request_exit_v1: stamp race")
-
-    case Tightbeam.Schema.migration_foreign_keys_in_txn(
-           txn,
-           ~w(wake_cancellations decision_requests)
-         ) -- previous_fk_violations do
-      [] ->
-        :ok
-
-      rows ->
-        raise ShapeError,
-          message: "incompatible_effort_request_exit_v1: foreign key check #{inspect(rows)}"
-    end
-  end
-
   defp ensure_stamp_table(db) do
     # The actual DB owner holds admission; callers cannot supply a Boolean.
     # Revalidation and the first DDL share the owner's BEGIN IMMEDIATE.
@@ -8129,9 +7810,6 @@ defmodule Tightbeam.Schema do
            ] ->
         :ok
 
-      {:ok, [[@legacy_cursor_provider_shape]]} ->
-        :ok
-
       {:ok, [[@addressed_po_shape]]} ->
         :ok
 
@@ -8149,67 +7827,8 @@ defmodule Tightbeam.Schema do
            ] ->
         :ok
 
-      {:ok, [[@shape]]} ->
-        :ok
-
-      {:ok, [[@admission_previous_shape]]} ->
-        upgrade_wait_admission_v1(db, @admission_previous_shape)
-
-      {:ok, [[@admission_pre_liveness_previous_shape]]} ->
-        upgrade_wait_admission_v1(db, @admission_pre_liveness_previous_shape)
-
-      {:ok, [[@row_driven_coverage_previous_shape]]} ->
-        upgrade_row_driven_coverage_v1(db, @row_driven_coverage_previous_shape)
-
-      {:ok, [[@coverage_pre_liveness_previous_shape]]} ->
-        upgrade_row_driven_coverage_v1(db, @coverage_pre_liveness_previous_shape)
-
       {:ok, [[@pre_liveness_shape]]} ->
         :ok
-
-      {:ok, [[@pre_liveness_rules_shape]]} ->
-        upgrade_row_driven_waits_v1(db, @pre_liveness_rules_shape)
-
-      {:ok, [[@pre_liveness_identity_shape]]} ->
-        upgrade_liveness_progress_receipts_v1(db, @pre_liveness_identity_shape)
-
-      {:ok, [[@row_driven_waits_previous_shape]]} ->
-        upgrade_row_driven_waits_v1(db)
-
-      {:ok, [[@row_driven_rules_previous_shape]]} ->
-        upgrade_row_driven_rules_v1(db)
-
-      {:ok, [[@liveness_progress_receipts_previous_shape]]} ->
-        upgrade_liveness_progress_receipts_v1(db)
-
-      {:ok, [[@identity_render_stamp_previous_shape]]} ->
-        :ok = upgrade_identity_render_stamp_v1(db)
-        check_shape(db)
-
-      {:ok, [[@effort_request_exit_previous_shape]]} ->
-        :ok = upgrade_effort_request_exit_v1(db)
-        :ok = upgrade_identity_render_stamp_v1(db)
-        check_shape(db)
-
-      {:ok, [[@notice_batching_pre_liveness_shape]]} ->
-        :ok = upgrade_identity_render_stamp_v1(db, @notice_batching_pre_liveness_shape)
-        check_shape(db)
-
-      {:ok, [[@terminal_decision_shape]]} ->
-        :ok = migrate_notice_batching_v1_019(db, @terminal_decision_shape, true)
-        check_shape(db)
-
-      {:ok, [[@terminal_decision_liveness_shape]]} ->
-        :ok = migrate_notice_batching_v1_019(db, @terminal_decision_liveness_shape, true)
-        check_shape(db)
-
-      {:ok, [[@operator_decision_shape]]} ->
-        :ok = migrate_operator_decision_v1(db)
-        check_shape(db)
-
-      {:ok, [[@model_identity_shape]]} ->
-        :ok = migrate_model_identity_v1(db)
-        check_shape(db)
 
       {:ok, []} ->
         # No stamp. Either a database this build is about to create, or one
@@ -8224,25 +7843,10 @@ defmodule Tightbeam.Schema do
 
           stamped: #{found}
           this build: #{@holder_role_shape}
-        This build can migrate #{@model_identity_shape} or #{@operator_decision_shape}
-        to #{@terminal_decision_liveness_shape}, then #{@effort_request_exit_previous_shape}.
-        It can migrate #{@terminal_decision_shape} through
-        #{@effort_request_exit_previous_shape} to #{@row_driven_waits_previous_shape},
-        then #{@shape}, #{@o2_shape}, #{@r1_shape}, #{@firehose_shape}, and
-        #{@cursor_provider_shape}.
-        It can also migrate
-        #{@effort_request_exit_previous_shape} to #{@effort_request_exit_shape},
-        then through the same row-driven chain to #{@cursor_provider_shape}.
-        It then migrates to #{@cannot_proceed_shape}, followed atomically by
-        #{@settlement_shape}, #{@terminal_credential_shape}, #{@agent_reparent_shape},
-        #{@artifact_origin_shape}, #{@identity_publication_denial_diagnostic_shape},
-        then #{@work_item_owner_link_shape}, #{@assignment_source_replacement_shape},
-        and #{@notice_source_payload_shape}, #{@decision_request_row_schema_shape},
-        then #{@launch_preparation_boot_shape}, followed by #{@evidence_release_shape} and
-        #{@closed_assignment_reconciliation_shape}, followed by
-        #{@artifact_process_attribution_shape} or #{@session_custody_shape},
-        then #{@session_custody_artifact_process_shape}, then #{@attest_lifecycle_actor_shape},
-        and #{@holder_role_shape}.
+        This build upgrades databases written by Tightbeam 0.1.16 or newer, whose
+        stamps run from #{@artifact_process_attribution_shape} to #{@holder_role_shape}.
+        A database written by an older release upgrades through a 0.1.16 or newer
+        release first.
         No migration is defined for the stamped shape above. Keep the database
         in place and run a Tightbeam build that recognizes that exact stamp.
         """
@@ -8408,9 +8012,6 @@ defmodule Tightbeam.Schema do
                   ] ->
                :ok
 
-             [[@legacy_cursor_provider_shape]] ->
-               :ok
-
              [[stamp]]
              when stamp in [
                     @cannot_proceed_shape,
@@ -8573,9 +8174,6 @@ defmodule Tightbeam.Schema do
            ] ->
         :ok
 
-      {:ok, [[@legacy_cursor_provider_shape]]} ->
-        :ok
-
       {:ok, [[stamp]]}
       when stamp in [
              @cannot_proceed_shape,
@@ -8702,9 +8300,6 @@ defmodule Tightbeam.Schema do
                     @assignment_source_replacement_shape,
                     @work_item_owner_link_shape
                   ] ->
-               :ok
-
-             [[@legacy_cursor_provider_shape]] ->
                :ok
 
              [[@cannot_proceed_shape]] ->
@@ -8894,9 +8489,6 @@ defmodule Tightbeam.Schema do
            ] ->
         :ok
 
-      {:ok, [[@legacy_cursor_provider_shape]]} ->
-        :ok
-
       {:ok, [[@cannot_proceed_shape]]} ->
         :ok
 
@@ -8917,16 +8509,13 @@ defmodule Tightbeam.Schema do
            ] ->
         :ok
 
-      {:ok, [[predecessor]]} when predecessor in [@shape, @pre_liveness_shape] ->
+      {:ok, [[@pre_liveness_shape = predecessor]]} ->
         :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
 
         Tightbeam.Schema.Restoration.with_diagnostics :upgrade_o2 do
           case DB.transaction(db, fn txn ->
                  previous_fk_violations =
-                   Tightbeam.Schema.migration_foreign_keys_in_txn(
-                     txn,
-                     if(predecessor == @shape, do: ~w(wake_cancellations), else: [])
-                   )
+                   Tightbeam.Schema.migration_foreign_keys_in_txn(txn, [])
 
                  [[^predecessor]] = Txn.q(txn, "SELECT shape FROM schema_stamp")
                  # Bootstrap the exact legacy episode shape before any O2 module DDL.
@@ -8949,46 +8538,8 @@ defmodule Tightbeam.Schema do
 
                  Txn.q(txn, "ALTER TABLE rail_remedy_episodes ADD COLUMN noticeState TEXT NULL")
 
-                 if predecessor == @shape do
-                   for name <-
-                         ~w(wakes_typed_cancellation_required wake_cancellations_pending_insert) do
-                     :ok = Txn.exec(txn, "DROP TRIGGER #{name}")
-                   end
-
-                   :ok =
-                     Txn.exec(
-                       txn,
-                       "ALTER TABLE wake_cancellations RENAME TO wake_cancellations_o2_previous"
-                     )
-
-                   table = Enum.find(@o2_liveness_objects, &(&1.name == "wake_cancellations"))
-                   :ok = Txn.exec(txn, table.sql)
-
-                   columns =
-                     "wakeId,wakeState,canceledAt,requesterKind,requesterId,reasonKind," <>
-                       "causalSourceKind,causalSourceId,outcomeKind,replacementWakeId," <>
-                       "dispositionKind,dispositionId,primaryWorkKind,primaryWorkId,workImpactKind," <>
-                       "livenessTriggerKind,livenessTriggerId,actionNeeded"
-
-                   :ok =
-                     Txn.exec(
-                       txn,
-                       "INSERT INTO wake_cancellations (#{columns}) SELECT #{columns} FROM wake_cancellations_o2_previous"
-                     )
-
-                   :ok = Txn.exec(txn, "DROP TABLE wake_cancellations_o2_previous")
-
-                   for name <-
-                         ~w(wake_cancellations_pending_insert wakes_typed_cancellation_required) do
-                     object = Enum.find(@supervision_liveness_objects, &(&1.name == name))
-                     :ok = Txn.exec(txn, object.sql)
-                   end
-                 end
-
-                 successor = if predecessor == @shape, do: @o2_shape, else: @o2_pre_liveness_shape
-
                  Txn.q(txn, "UPDATE schema_stamp SET shape=?1,stampedAt=?2 WHERE shape=?3", [
-                   successor,
+                   @o2_pre_liveness_shape,
                    System.system_time(:millisecond),
                    predecessor
                  ])
@@ -8996,10 +8547,8 @@ defmodule Tightbeam.Schema do
                  if Txn.changes(txn) != 1, do: raise(ShapeError, message: "O2 stamp race")
 
                  [] =
-                   Tightbeam.Schema.migration_foreign_keys_in_txn(
-                     txn,
-                     if(predecessor == @shape, do: ~w(wake_cancellations), else: [])
-                   ) -- previous_fk_violations
+                   Tightbeam.Schema.migration_foreign_keys_in_txn(txn, []) --
+                     previous_fk_violations
 
                  :ok
                end) do
@@ -9013,990 +8562,6 @@ defmodule Tightbeam.Schema do
       other ->
         raise ShapeError, message: "incompatible O2 predecessor: #{inspect(other)}"
     end
-  end
-
-  defp upgrade_wait_admission_v1(db, predecessor) do
-    activated = predecessor == @admission_previous_shape
-    successor = if activated, do: @shape, else: @pre_liveness_shape
-
-    case DB.transaction(db, fn txn ->
-           [[^predecessor]] = Txn.q(txn, "SELECT shape FROM schema_stamp")
-
-           if activated do
-             trigger =
-               Enum.find(
-                 @supervision_liveness_enforcement_objects,
-                 &(&1.name == "supervision_liveness_sidecar_insert_coherent")
-               )
-
-             :ok = Txn.exec(txn, "DROP TRIGGER supervision_liveness_sidecar_insert_coherent")
-             :ok = Txn.exec(txn, trigger.sql)
-           end
-
-           Txn.q(txn, "UPDATE schema_stamp SET shape=?1,stampedAt=?2 WHERE shape=?3", [
-             successor,
-             System.system_time(:millisecond),
-             predecessor
-           ])
-
-           if Txn.changes(txn) != 1, do: raise(ShapeError, message: "admission stamp race")
-           :ok
-         end) do
-      {:ok, :ok} -> :ok
-      {:error, error} -> raise error
-    end
-  end
-
-  defp upgrade_identity_render_stamp_v1(
-         db,
-         predecessor \\ @identity_render_stamp_previous_shape
-       ) do
-    successor =
-      if predecessor == @notice_batching_pre_liveness_shape,
-        do: @pre_liveness_identity_shape,
-        else: @liveness_progress_receipts_previous_shape
-
-    case DB.transaction(db, fn txn ->
-           case Txn.q(txn, "SELECT shape FROM schema_stamp") do
-             [[^predecessor]] ->
-               :ok
-
-             rows ->
-               raise ShapeError,
-                 message:
-                   "incompatible_identity_render_stamp_v1: predecessor stamp #{inspect(rows)}"
-           end
-
-           Txn.q(txn, "ALTER TABLE sessions ADD COLUMN identityRenderContract TEXT")
-           Txn.q(txn, "ALTER TABLE sessions ADD COLUMN identityGuidanceDigest TEXT")
-
-           Txn.q(txn, "UPDATE schema_stamp SET shape = ?1, stampedAt = ?2 WHERE shape = ?3", [
-             successor,
-             System.system_time(:millisecond),
-             predecessor
-           ])
-
-           if Txn.changes(txn) != 1,
-             do: raise(ShapeError, message: "incompatible_identity_render_stamp_v1: stamp race")
-
-           :ok
-         end) do
-      {:ok, :ok} -> check_shape(db)
-      {:error, error} -> raise error
-    end
-  end
-
-  defp upgrade_liveness_progress_receipts_v1(
-         db,
-         predecessor \\ @liveness_progress_receipts_previous_shape
-       ) do
-    migration_time = System.system_time(:millisecond)
-    activated = predecessor == @liveness_progress_receipts_previous_shape
-
-    successor =
-      if activated, do: @row_driven_waits_previous_shape, else: @pre_liveness_rules_shape
-
-    :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
-
-    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_liveness_progress_receipts_v1 do
-      case DB.transaction(db, fn txn ->
-             previous_fk_violations =
-               Tightbeam.Schema.migration_foreign_keys_in_txn(
-                 txn,
-                 if(activated, do: ~w(supervision_liveness_receipts), else: [])
-               )
-
-             case Txn.q(txn, "SELECT shape FROM schema_stamp") do
-               [[^predecessor]] ->
-                 :ok
-
-               rows ->
-                 raise ShapeError,
-                   message:
-                     "incompatible_liveness_progress_receipts_v1: predecessor stamp #{inspect(rows)}"
-             end
-
-             # The predecessor stamp carries activation state; physical tables
-             # must never choose which constrained-table migration runs.
-             if activated do
-               :ok =
-                 Txn.exec(txn, "DROP INDEX IF EXISTS supervision_liveness_receipts_assignment")
-
-               :ok =
-                 Txn.exec(
-                   txn,
-                   "ALTER TABLE supervision_liveness_receipts RENAME TO supervision_liveness_receipts_identity_root_v1"
-                 )
-
-               table =
-                 Enum.find(
-                   @supervision_liveness_enforcement_objects,
-                   &(&1.name == "supervision_liveness_receipts")
-                 )
-
-               :ok = Txn.exec(txn, table.sql)
-
-               :ok =
-                 Txn.exec(
-                   txn,
-                   """
-                   INSERT INTO supervision_liveness_receipts
-                     (receiptId,assignmentId,sourceKind,sourceId,sourceAt,acceptedAt,generation,expiresAt)
-                   SELECT receiptId,assignmentId,sourceKind,sourceId,sourceAt,acceptedAt,generation,expiresAt
-                   FROM supervision_liveness_receipts_identity_root_v1
-                   ORDER BY receiptId
-                   """
-                 )
-
-               :ok = Txn.exec(txn, "DROP TABLE supervision_liveness_receipts_identity_root_v1")
-
-               index =
-                 Enum.find(
-                   @supervision_liveness_enforcement_objects,
-                   &(&1.name == "supervision_liveness_receipts_assignment")
-                 )
-
-               :ok = Txn.exec(txn, index.sql)
-             end
-
-             Txn.q(txn, "UPDATE schema_stamp SET shape=?2, stampedAt=?3 WHERE shape=?1", [
-               predecessor,
-               successor,
-               migration_time
-             ])
-
-             if Txn.changes(txn) != 1,
-               do:
-                 raise(ShapeError,
-                   message: "incompatible_liveness_progress_receipts_v1: stamp race"
-                 )
-
-             add_row_driven_rule_columns_in_txn(txn)
-
-             case Tightbeam.Schema.migration_foreign_keys_in_txn(
-                    txn,
-                    if(activated, do: ~w(supervision_liveness_receipts), else: [])
-                  ) -- previous_fk_violations do
-               [] ->
-                 :ok
-
-               rows ->
-                 raise ShapeError,
-                   message:
-                     "incompatible_liveness_progress_receipts_v1: foreign key check #{inspect(rows)}"
-             end
-           end) do
-        {:ok, :ok} ->
-          check_shape(db)
-
-        {:error, %ShapeError{} = error} ->
-          raise error
-
-        {:error, error} ->
-          raise ShapeError,
-            message:
-              "incompatible_liveness_progress_receipts_v1: upgrade failed: #{Exception.message(error)}"
-      end
-    after
-      :ok = DB.execute(db, "PRAGMA foreign_keys = ON")
-    end
-  end
-
-  defp upgrade_row_driven_rules_v1(db) do
-    case DB.transaction(db, fn txn ->
-           previous_fk_violations =
-             Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(wakes))
-
-           case Txn.q(txn, "SELECT shape FROM schema_stamp") do
-             [[@row_driven_rules_previous_shape]] ->
-               :ok
-
-             rows ->
-               raise ShapeError,
-                 message: "incompatible_row_driven_rules_v1: predecessor stamp #{inspect(rows)}"
-           end
-
-           add_row_driven_rule_columns_in_txn(txn)
-
-           Txn.q(txn, "UPDATE schema_stamp SET shape=?2, stampedAt=?3 WHERE shape=?1", [
-             @row_driven_rules_previous_shape,
-             @row_driven_waits_previous_shape,
-             System.system_time(:millisecond)
-           ])
-
-           if Txn.changes(txn) != 1,
-             do: raise(ShapeError, message: "incompatible_row_driven_rules_v1: stamp race")
-
-           case Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(wakes)) --
-                  previous_fk_violations do
-             [] ->
-               :ok
-
-             rows ->
-               raise ShapeError,
-                 message: "incompatible_row_driven_rules_v1: foreign key check #{inspect(rows)}"
-           end
-         end) do
-      {:ok, :ok} -> upgrade_row_driven_waits_v1(db)
-      {:error, error} -> raise error
-    end
-  end
-
-  defp upgrade_row_driven_waits_v1(db, predecessor \\ @row_driven_waits_previous_shape) do
-    successor =
-      if predecessor == @pre_liveness_rules_shape,
-        do: @coverage_pre_liveness_previous_shape,
-        else: @row_driven_coverage_previous_shape
-
-    case DB.transaction(db, fn txn ->
-           previous_fk_violations =
-             Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(wakes))
-
-           case Txn.q(txn, "SELECT shape FROM schema_stamp") do
-             [[^predecessor]] ->
-               :ok
-
-             rows ->
-               raise ShapeError,
-                 message: "incompatible_row_driven_waits_v1: predecessor stamp #{inspect(rows)}"
-           end
-
-           add_row_driven_wait_columns_in_txn(txn)
-           migrate_condition_fact_owners_in_txn(txn)
-
-           if predecessor == @row_driven_waits_previous_shape do
-             trigger =
-               Enum.find(
-                 @supervision_liveness_enforcement_objects,
-                 &(&1.name == "supervision_liveness_sidecar_insert_coherent")
-               )
-
-             :ok = Txn.exec(txn, trigger.sql)
-           end
-
-           Txn.q(txn, "UPDATE schema_stamp SET shape=?2, stampedAt=?3 WHERE shape=?1", [
-             predecessor,
-             successor,
-             System.system_time(:millisecond)
-           ])
-
-           if Txn.changes(txn) != 1,
-             do: raise(ShapeError, message: "incompatible_row_driven_waits_v1: stamp race")
-
-           case Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(wakes)) --
-                  previous_fk_violations do
-             [] ->
-               :ok
-
-             rows ->
-               raise ShapeError,
-                 message: "incompatible_row_driven_waits_v1: foreign key check #{inspect(rows)}"
-           end
-         end) do
-      {:ok, :ok} -> check_shape(db)
-      {:error, error} -> raise error
-    end
-  end
-
-  defp upgrade_row_driven_coverage_v1(db, predecessor) do
-    activated = predecessor == @row_driven_coverage_previous_shape
-    successor = if activated, do: @shape, else: @pre_liveness_shape
-    # The exact predecessor stamp selects this rebuild; no stored-DDL inference.
-    :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
-
-    Tightbeam.Schema.Restoration.with_diagnostics :upgrade_row_driven_coverage_v1 do
-      case DB.transaction(db, fn txn ->
-             previous_fk_violations =
-               Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(wakes))
-
-             [[^predecessor]] = Txn.q(txn, "SELECT shape FROM schema_stamp")
-
-             Txn.q(
-               txn,
-               "ALTER TABLE effort_checkin_generations ADD COLUMN reliefStartedAt INTEGER"
-             )
-
-             Txn.q(
-               txn,
-               "ALTER TABLE effort_checkin_generations ADD COLUMN reliefExcludedMs INTEGER NOT NULL DEFAULT 0"
-             )
-
-             :ok =
-               Txn.exec(
-                 txn,
-                 "ALTER TABLE supervision_watermarks RENAME TO supervision_watermarks_gc_previous"
-               )
-
-             :ok = Txn.exec(txn, Tightbeam.Supervision.watermarks_ddl())
-
-             Txn.q(txn, """
-             INSERT INTO supervision_watermarks
-               (sessionKey,assignmentId,lastEvaluatedTerminal,pendingBranch,pendingAssignment,pendingK,pendingN)
-             SELECT sessionKey,COALESCE(pendingAssignment,''),lastEvaluatedTerminal,pendingBranch,pendingAssignment,pendingK,pendingN
-             FROM supervision_watermarks_gc_previous
-             """)
-
-             :ok = Txn.exec(txn, "DROP TABLE supervision_watermarks_gc_previous")
-
-             if activated do
-               object =
-                 Enum.find(
-                   @supervision_liveness_objects,
-                   &(&1.name == "supervision_liveness_sidecar")
-                 )
-
-               Enum.each(@supervision_liveness_enforcement_objects, fn trigger ->
-                 :ok = Txn.exec(txn, "DROP TRIGGER IF EXISTS #{trigger.name}")
-               end)
-
-               :ok =
-                 Txn.exec(
-                   txn,
-                   "ALTER TABLE supervision_liveness_sidecar RENAME TO supervision_liveness_sidecar_gc_previous"
-                 )
-
-               :ok = Txn.exec(txn, object.sql)
-
-               Txn.q(
-                 txn,
-                 "INSERT INTO supervision_liveness_sidecar SELECT * FROM supervision_liveness_sidecar_gc_previous"
-               )
-
-               :ok = Txn.exec(txn, "DROP TABLE supervision_liveness_sidecar_gc_previous")
-
-               for name <-
-                     ~w(supervision_liveness_assignment supervision_liveness_pending_controller supervision_liveness_retirement_dedupe supervision_liveness_retirement_immutable_update supervision_liveness_retirement_immutable_delete) do
-                 index = Enum.find(@supervision_liveness_objects, &(&1.name == name))
-                 :ok = Txn.exec(txn, index.sql)
-               end
-
-               # O2 activation and the remaining bootstrap pass still follow
-               # this predecessor migration. Keep batch-table references out
-               # of its triggers until NoticeBatcher has created those tables;
-               # the exact current guards are installed by the later guarded
-               # trigger migration in ensure_all/1.
-               previous_batch_delivery_triggers =
-                 Map.new(@supervision_batch_delivery_previous_triggers)
-
-               Enum.each(@supervision_liveness_enforcement_objects, fn trigger ->
-                 sql = Map.get(previous_batch_delivery_triggers, trigger.name, trigger.sql)
-                 :ok = Txn.exec(txn, sql)
-               end)
-             end
-
-             Txn.q(txn, "UPDATE schema_stamp SET shape=?1,stampedAt=?2 WHERE shape=?3", [
-               successor,
-               System.system_time(:millisecond),
-               predecessor
-             ])
-
-             if Txn.changes(txn) != 1, do: raise(ShapeError, message: "coverage stamp race")
-
-             [] =
-               Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(wakes)) --
-                 previous_fk_violations
-
-             :ok
-           end) do
-        {:ok, :ok} -> :ok
-        {:error, error} -> raise error
-      end
-    after
-      :ok = DB.execute(db, "PRAGMA foreign_keys = ON")
-    end
-  end
-
-  defp add_row_driven_wait_columns_in_txn(txn) do
-    for sql <- [
-          "ALTER TABLE condition_facts ADD COLUMN ownerUserId TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN ownerUserId TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN obligationRef TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN waitMode TEXT NULL CHECK (waitMode IN ('dependency','after-turn'))",
-          "ALTER TABLE wakes ADD COLUMN predicate TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN resolverKind TEXT NULL CHECK (resolverKind IN ('assignment','decision_request'))",
-          "ALTER TABLE wakes ADD COLUMN resolverId TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN resolverHolder TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN resolverAddressee TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN necessity TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN verificationAssignmentId TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN verificationHolderKey TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN selectedPolicyName TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN verificationState TEXT NULL CHECK (verificationState IN ('provisional','confirmed','challenged'))",
-          "ALTER TABLE wakes ADD COLUMN verificationAttestId TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN verificationNoticeWakeId TEXT NULL REFERENCES wakes(wakeId)",
-          "ALTER TABLE wakes ADD COLUMN originatingTurnSeq INTEGER NULL",
-          "ALTER TABLE wakes ADD COLUMN recognitionAt INTEGER NULL",
-          "ALTER TABLE wakes ADD COLUMN recognitionPath TEXT NULL CHECK (recognitionPath IN ('success','reconsideration','fallback','after-turn'))",
-          "ALTER TABLE wakes ADD COLUMN recognitionReason TEXT NULL CHECK (recognitionReason IN ('resolver-terminal','verification-challenged','verification-terminal'))",
-          "ALTER TABLE wakes ADD COLUMN recognitionEvidence TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN recognitionDisposition TEXT NULL",
-          "ALTER TABLE wakes ADD COLUMN recognitionTransition TEXT NULL",
-          "ALTER TABLE attests ADD COLUMN waitId TEXT NULL REFERENCES wakes(wakeId)",
-          "CREATE INDEX condition_facts_owner_match ON condition_facts(ownerUserId,kind,scope,id)",
-          "CREATE INDEX wakes_wait_recognition ON wakes(state,waitMode,ownerUserId,recognitionAt,dueAt)"
-        ] do
-      Txn.q(txn, sql)
-    end
-
-    :ok
-  end
-
-  defp migrate_condition_fact_owners_in_txn(txn) do
-    :ok =
-      Txn.exec(txn, """
-      CREATE TEMP TABLE condition_fact_owner_candidates (
-        factId INTEGER NOT NULL,
-        ownerUserId TEXT NOT NULL,
-        source TEXT NOT NULL,
-        UNIQUE(factId, ownerUserId, source)
-      );
-      """)
-
-    for sql <- [
-          """
-          INSERT OR IGNORE INTO condition_fact_owner_candidates(factId,ownerUserId,source)
-          SELECT f.id, u.userId, 'user-origin'
-          FROM condition_facts f JOIN users u ON f.origin='user:' || u.userId
-          """,
-          """
-          INSERT OR IGNORE INTO condition_fact_owner_candidates(factId,ownerUserId,source)
-          SELECT f.id, s.ownerUserId, 'session-origin'
-          FROM condition_facts f JOIN sessions s ON f.origin='session:' || s.sessionKey
-          """,
-          """
-          INSERT OR IGNORE INTO condition_fact_owner_candidates(factId,ownerUserId,source)
-          SELECT f.id, d.ownerUserId, 'decision-request'
-          FROM condition_facts f
-          JOIN decision_requests d ON d.rulingFactId=f.id
-          JOIN users u ON u.userId=d.ownerUserId
-          """,
-          """
-          INSERT OR IGNORE INTO condition_fact_owner_candidates(factId,ownerUserId,source)
-          SELECT f.id, d.ownerUserId, 'late-ruling-marker'
-          FROM condition_facts f
-          JOIN decision_requests d ON d.id=f.scope
-          JOIN users u ON u.userId=d.ownerUserId
-          WHERE f.origin='process:tightbeam' AND f.kind='operator-ruling-late-routed'
-            AND d.kind='operator' AND d.status='ruled'
-          """,
-          """
-          INSERT OR IGNORE INTO condition_fact_owner_candidates(factId,ownerUserId,source)
-          SELECT f.id, s.ownerUserId, 'successor-marker'
-          FROM condition_facts f
-          JOIN assignments a ON a.id=f.scope
-          JOIN sessions s ON s.sessionKey=a.holderKey
-          JOIN users u ON u.userId=s.ownerUserId
-          WHERE f.origin='process:tightbeam' AND f.kind='assignment-successor-created'
-          """
-        ],
-        do: Txn.q(txn, sql)
-
-    Txn.q(
-      txn,
-      """
-      UPDATE condition_facts
-      SET ownerUserId=(
-        SELECT MIN(c.ownerUserId) FROM condition_fact_owner_candidates c
-        WHERE c.factId=condition_facts.id
-      )
-      WHERE 1=(
-        SELECT COUNT(DISTINCT c.ownerUserId) FROM condition_fact_owner_candidates c
-        WHERE c.factId=condition_facts.id
-      )
-      """
-    )
-
-    Txn.q(txn, "SELECT id FROM condition_facts WHERE ownerUserId IS NULL ORDER BY id")
-    |> Enum.each(fn [fact_id] ->
-      Tightbeam.EventLog.lifecycle_in_txn(
-        txn,
-        "condition_fact_owner_unattributed",
-        to_string(fact_id),
-        "migration refused owner attribution: no unique recorded session/user or owning-row provenance"
-      )
-    end)
-
-    :ok = Txn.exec(txn, "DROP TABLE condition_fact_owner_candidates")
-    :ok
-  end
-
-  defp add_row_driven_rule_columns_in_txn(txn) do
-    Txn.q(
-      txn,
-      "ALTER TABLE artifacts ADD COLUMN producedByAssignmentId TEXT NULL REFERENCES assignments(id)"
-    )
-
-    Txn.q(
-      txn,
-      "ALTER TABLE attests ADD COLUMN artifactId TEXT NULL REFERENCES artifacts(artifactId)"
-    )
-
-    Txn.q(txn, "ALTER TABLE attests ADD COLUMN contentSha256 TEXT NULL")
-    Txn.q(txn, "CREATE INDEX artifacts_producer ON artifacts(producedByAssignmentId)")
-    :ok
-  end
-
-  defp migrate_operator_decision_v1(db) do
-    # The reviewed predecessor census explicitly admits historically impossible
-    # operator rows. SQLite revalidates table CHECK constraints while adding a
-    # column, so suspend CHECK enforcement for this one exclusive activation
-    # transaction. The owner-local migration call keeps the prelude, migration,
-    # and restoration in one serialized operation; it has no ordinary client
-    # deadline, while SQLite's busy_timeout still bounds lock waits.
-    case DB.migration_transaction(
-           db,
-           :operator_decision_v1,
-           ["PRAGMA ignore_check_constraints = ON"],
-           ["PRAGMA ignore_check_constraints = OFF"],
-           fn txn ->
-             Logger.info("database migration operator_decision_v1: DDL begin")
-
-             :ok =
-               Txn.exec(
-                 txn,
-                 """
-                 ALTER TABLE decision_requests ADD COLUMN ruledViaPrincipal TEXT;
-                 ALTER TABLE decision_requests ADD COLUMN ruledViaSessionState TEXT
-                   CHECK (ruledViaSessionState IS NULL OR ruledViaSessionState IN ('known','none'));
-                 """
-               )
-
-             Logger.info("database migration operator_decision_v1: terminal census begin")
-
-             :ok =
-               Tightbeam.Escalation.ensure_terminal_parity_in_txn(
-                 txn,
-                 System.system_time(:millisecond)
-               )
-
-             Logger.info("database migration operator_decision_v1: stamp begin")
-
-             Txn.q(
-               txn,
-               "UPDATE schema_stamp SET shape = ?1, stampedAt = ?2 WHERE shape = ?3",
-               [
-                 @terminal_decision_liveness_shape,
-                 System.system_time(:millisecond),
-                 @operator_decision_shape
-               ]
-             )
-
-             if Txn.changes(txn) != 1 do
-               raise ShapeError,
-                 message:
-                   "migration #{@operator_decision_shape} -> #{@terminal_decision_liveness_shape} lost its exact stamp transition"
-             end
-
-             :ok
-           end
-         ) do
-      {:ok, :ok} ->
-        :ok
-
-      {:error, %ShapeError{} = error} ->
-        raise error
-
-      {:error, error} ->
-        raise ShapeError,
-          message:
-            "migration #{@operator_decision_shape} -> #{@terminal_decision_liveness_shape} failed: #{Exception.message(error)}"
-    end
-  end
-
-  defp migrate_model_identity_v1(db) do
-    # SQLite checks child rows during DROP TABLE even when constraints are
-    # deferred. The DB owner is the only connection and serializes this whole
-    # call, so suspend enforcement around the transaction, verify every FK
-    # before commit, and restore enforcement even when the transaction raises.
-    :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
-
-    Tightbeam.Schema.Restoration.with_diagnostics :migrate_model_identity_v1 do
-      case DB.transaction(db, &migrate_model_identity_v1_in_txn/1) do
-        {:ok, :ok} ->
-          :ok
-
-        {:error, %ShapeError{} = error} ->
-          raise error
-
-        {:error, error} ->
-          raise ShapeError,
-            message:
-              "migration #{@model_identity_shape} -> #{@terminal_decision_liveness_shape} failed and was rolled back: #{Exception.message(error)}"
-      end
-    after
-      :ok = DB.execute(db, "PRAGMA foreign_keys = ON")
-    end
-  end
-
-  defp migrate_model_identity_v1_in_txn(%Txn{} = txn) do
-    previous_fk_violations =
-      Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(decision_requests wakes messages))
-
-    # Read every commissioned population before any DDL. A missing table is an
-    # incompatible instance of the stamped predecessor and fails the transaction;
-    # the values are preservation checks, never inputs used to infer a shape.
-    [[decision_request_count]] = Txn.q(txn, "SELECT COUNT(*) FROM decision_requests")
-    [[wake_count]] = Txn.q(txn, "SELECT COUNT(*) FROM wakes")
-    [[message_count]] = Txn.q(txn, "SELECT COUNT(*) FROM messages")
-
-    :ok =
-      Txn.exec(txn, "ALTER TABLE decision_requests RENAME TO decision_requests_model_identity_v1")
-
-    :ok =
-      Txn.exec(
-        txn,
-        """
-        DROP INDEX decision_requests_owner;
-        DROP INDEX decision_requests_key;
-        DROP INDEX decision_requests_one_open;
-        DROP INDEX decision_requests_effort_generation;
-        #{@operator_decision_requests_ddl}
-        """
-      )
-
-    Txn.q(
-      txn,
-      """
-      INSERT INTO decision_requests_new (
-        id, kind, raiserId, raiserSessionKey, ownerUserId, assignmentId,
-        expecterSessionKey, expecterUserId, lineageRung, effortGeneration,
-        deadlineWakeId, raisedAt, deadlineAt, statuteName, actionKey, question,
-        options, context, status, decision, rationale, ruledBy,
-        ruledViaSessionKey, ruledAt, rulingFactId, consumedAt, parkWakeId,
-        withdrawnBy, withdrawnReason, withdrawnAt
-      )
-      SELECT
-        id, kind, raiserId, raiserSessionKey, ownerUserId, assignmentId,
-        expecterSessionKey, expecterUserId, lineageRung, effortGeneration,
-        deadlineWakeId, raisedAt, deadlineAt, statuteName, actionKey, question,
-        options, context, status, decision, rationale, ruledBy,
-        NULL, ruledAt, rulingFactId, consumedAt, parkWakeId,
-        withdrawnBy, withdrawnReason, withdrawnAt
-      FROM decision_requests_model_identity_v1
-      """
-    )
-
-    if Txn.changes(txn) != decision_request_count do
-      raise ShapeError,
-        message:
-          "migration #{@model_identity_shape} -> #{@terminal_decision_liveness_shape} copied #{Txn.changes(txn)} of #{decision_request_count} decision requests"
-    end
-
-    [[^decision_request_count]] = Txn.q(txn, "SELECT COUNT(*) FROM decision_requests_new")
-    [[^wake_count]] = Txn.q(txn, "SELECT COUNT(*) FROM wakes")
-
-    :ok = Txn.exec(txn, @operator_messages_ddl)
-
-    Txn.q(
-      txn,
-      """
-      INSERT INTO messages_new (
-        seq, id, sessionKey, role, content, timestamp, sender, deviceId,
-        clientMessageId, replyToMessageId, replyToClientMessageId,
-        llmVisibleMessageId, attachments, attentionTier,
-        messageType, markerKind, markerFrom, markerTo
-      )
-      SELECT
-        seq, id, sessionKey, role, content, timestamp, sender, deviceId,
-        clientMessageId, replyToMessageId, replyToClientMessageId,
-        llmVisibleMessageId, attachments, attentionTier,
-        NULL, NULL, NULL, NULL
-      FROM messages
-      """
-    )
-
-    if Txn.changes(txn) != message_count do
-      raise ShapeError,
-        message:
-          "migration #{@model_identity_shape} -> #{@terminal_decision_liveness_shape} copied #{Txn.changes(txn)} of #{message_count} messages"
-    end
-
-    [[^message_count]] = Txn.q(txn, "SELECT COUNT(*) FROM messages_new")
-
-    :ok =
-      Txn.exec(
-        txn,
-        """
-        DROP TABLE decision_requests_model_identity_v1;
-        ALTER TABLE decision_requests_new RENAME TO decision_requests;
-        #{@operator_decision_requests_indexes_ddl}
-        DROP INDEX messages_session;
-        DROP INDEX messages_client_dedupe;
-        DROP TABLE messages;
-        ALTER TABLE messages_new RENAME TO messages;
-        #{@operator_messages_indexes_ddl}
-        """
-      )
-
-    case Tightbeam.Schema.migration_foreign_keys_in_txn(txn, ~w(decision_requests wakes messages)) --
-           previous_fk_violations do
-      [] ->
-        :ok
-
-      rows ->
-        raise ShapeError,
-          message:
-            "migration #{@model_identity_shape} -> #{@terminal_decision_liveness_shape} left invalid foreign keys: #{inspect(rows)}"
-    end
-
-    Txn.q(
-      txn,
-      "UPDATE schema_stamp SET shape = ?1, stampedAt = ?2 WHERE shape = ?3",
-      [
-        @terminal_decision_liveness_shape,
-        System.system_time(:millisecond),
-        @model_identity_shape
-      ]
-    )
-
-    if Txn.changes(txn) != 1 do
-      raise ShapeError,
-        message:
-          "migration #{@model_identity_shape} -> #{@terminal_decision_liveness_shape} lost its exact stamp transition"
-    end
-
-    :ok
-  end
-
-  defp migrate_notice_batching_v1_019(db, predecessor, liveness?) do
-    # The database owner serializes this call. Disable enforcement only around
-    # the exact table replacement, then prove every foreign key before commit.
-    :ok = DB.execute(db, "PRAGMA foreign_keys = OFF")
-
-    Tightbeam.Schema.Restoration.with_diagnostics :migrate_notice_batching_v1_019 do
-      case DB.transaction(db, &migrate_notice_batching_v1_019_in_txn(&1, predecessor, liveness?)) do
-        {:ok, :ok} ->
-          :ok
-
-        {:error, %ShapeError{} = error} ->
-          raise error
-
-        {:error, error} ->
-          raise ShapeError,
-            message:
-              "migration #{predecessor} failed and was rolled back: #{Exception.message(error)}"
-      end
-    after
-      :ok = DB.execute(db, "PRAGMA foreign_keys = ON")
-    end
-  end
-
-  defp migrate_notice_batching_v1_019_in_txn(%Txn{} = txn, predecessor, liveness?) do
-    previous_fk_violations =
-      Tightbeam.Schema.migration_foreign_keys_in_txn(
-        txn,
-        if(liveness?, do: ~w(wakes wake_cancellations), else: ~w(wakes))
-      )
-
-    [[wake_count]] = Txn.q(txn, "SELECT COUNT(*) FROM wakes")
-
-    cancellation_object =
-      Enum.find(@supervision_liveness_objects, &(&1.name == "wake_cancellations"))
-
-    cancellation_count =
-      if liveness? do
-        [[count]] = Txn.q(txn, "SELECT COUNT(*) FROM wake_cancellations")
-        count
-      end
-
-    next_shape =
-      if liveness?,
-        do: @effort_request_exit_previous_shape,
-        else: @notice_batching_pre_liveness_shape
-
-    :ok = Txn.exec(txn, @notice_batching_wakes_ddl)
-
-    Txn.q(
-      txn,
-      """
-      INSERT INTO wakes_notice_batching_v1 (
-        wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state,
-        createdAt, firedAt, reresolve, reresolveSeed, reresolveRung,
-        conditionKind, conditionScope, conditionAfterId, firedBy,
-        creatorSessionKey, rumination, work_item_id, assignmentId, canceledAt,
-        targetGate, class, classElection, deliveryRule, digest, summon
-      )
-      SELECT
-        wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state,
-        createdAt, firedAt, reresolve, reresolveSeed, reresolveRung,
-        conditionKind, conditionScope, conditionAfterId, firedBy,
-        creatorSessionKey, rumination, work_item_id, assignmentId, canceledAt,
-        targetGate, NULL, NULL, NULL, 0, 0
-      FROM wakes
-      """
-    )
-
-    if Txn.changes(txn) != wake_count do
-      raise ShapeError,
-        message:
-          "migration #{@terminal_decision_shape} -> #{@notice_batching_pre_liveness_shape} copied #{Txn.changes(txn)} of #{wake_count} wakes"
-    end
-
-    [[^wake_count]] = Txn.q(txn, "SELECT COUNT(*) FROM wakes_notice_batching_v1")
-
-    case Txn.q(
-           txn,
-           """
-           SELECT wakeId FROM wakes_notice_batching_v1
-           WHERE class IS NOT NULL OR classElection IS NOT NULL OR deliveryRule IS NOT NULL
-              OR digest != 0 OR summon != 0
-           LIMIT 1
-           """
-         ) do
-      [] ->
-        :ok
-
-      rows ->
-        raise ShapeError,
-          message:
-            "migration #{@terminal_decision_shape} -> #{@notice_batching_pre_liveness_shape} classified legacy wakes: #{inspect(rows)}"
-    end
-
-    wake_bound_objects =
-      (@supervision_liveness_objects ++ @supervision_liveness_enforcement_objects)
-      |> Enum.filter(fn object ->
-        object.type in ["index", "trigger"] and String.contains?(object.sql, "wakes")
-      end)
-      |> Enum.filter(&owned_object_present?(txn, &1))
-
-    Enum.each(wake_bound_objects, fn object ->
-      :ok = Txn.exec(txn, "DROP #{String.upcase(object.type)} IF EXISTS #{object.name}")
-    end)
-
-    :ok =
-      Txn.exec(
-        txn,
-        """
-        DROP INDEX wakes_due;
-        DROP INDEX wakes_condition;
-        DROP TABLE wakes;
-        ALTER TABLE wakes_notice_batching_v1 RENAME TO wakes;
-        CREATE INDEX wakes_due ON wakes (state, dueAt);
-        CREATE INDEX wakes_delivery ON wakes (state, deliveryRule, sessionKey, class);
-        CREATE INDEX wakes_condition ON wakes (state, conditionKind, conditionScope);
-        """
-      )
-
-    if cancellation_count do
-      target_ddl =
-        String.replace(
-          cancellation_object.sql,
-          "CREATE TABLE IF NOT EXISTS wake_cancellations",
-          "CREATE TABLE IF NOT EXISTS wake_cancellations_notice_batching_v1",
-          global: false
-        )
-
-      :ok = Txn.exec(txn, target_ddl)
-
-      Txn.q(
-        txn,
-        """
-        INSERT INTO wake_cancellations_notice_batching_v1 (
-          wakeId, wakeState, canceledAt, requesterKind, requesterId, reasonKind,
-          causalSourceKind, causalSourceId, outcomeKind, replacementWakeId,
-          dispositionKind, dispositionId, primaryWorkKind, primaryWorkId,
-          workImpactKind, livenessTriggerKind, livenessTriggerId, actionNeeded
-        )
-        SELECT
-          wakeId, wakeState, canceledAt, requesterKind, requesterId, reasonKind,
-          causalSourceKind, causalSourceId, outcomeKind, replacementWakeId,
-          dispositionKind, dispositionId, primaryWorkKind, primaryWorkId,
-          workImpactKind, livenessTriggerKind, livenessTriggerId, actionNeeded
-        FROM wake_cancellations
-        """
-      )
-
-      if Txn.changes(txn) != cancellation_count do
-        raise ShapeError,
-          message:
-            "migration #{@terminal_decision_shape} -> #{@notice_batching_pre_liveness_shape} copied #{Txn.changes(txn)} of #{cancellation_count} wake cancellations"
-      end
-
-      :ok =
-        Txn.exec(
-          txn,
-          """
-          DROP TABLE wake_cancellations;
-          """
-        )
-
-      :ok = Txn.exec(txn, cancellation_object.sql)
-
-      Txn.q(
-        txn,
-        """
-        INSERT INTO wake_cancellations (
-          wakeId, wakeState, canceledAt, requesterKind, requesterId, reasonKind,
-          causalSourceKind, causalSourceId, outcomeKind, replacementWakeId,
-          dispositionKind, dispositionId, primaryWorkKind, primaryWorkId,
-          workImpactKind, livenessTriggerKind, livenessTriggerId, actionNeeded
-        )
-        SELECT
-          wakeId, wakeState, canceledAt, requesterKind, requesterId, reasonKind,
-          causalSourceKind, causalSourceId, outcomeKind, replacementWakeId,
-          dispositionKind, dispositionId, primaryWorkKind, primaryWorkId,
-          workImpactKind, livenessTriggerKind, livenessTriggerId, actionNeeded
-        FROM wake_cancellations_notice_batching_v1
-        """
-      )
-
-      if Txn.changes(txn) != cancellation_count do
-        raise ShapeError,
-          message:
-            "migration #{@terminal_decision_shape} -> #{@notice_batching_pre_liveness_shape} restored #{Txn.changes(txn)} of #{cancellation_count} wake cancellations"
-      end
-
-      :ok = Txn.exec(txn, "DROP TABLE wake_cancellations_notice_batching_v1")
-    end
-
-    # The sidecar admission trigger belongs to the final wake shape. Recreate
-    # it only after the row-driven wait columns exist, not on legacy wakes.
-    # The three batch-aware supervision guards are installed later, after the
-    # batch tables have been bootstrapped. Older predecessor migrations still
-    # perform table renames after this transaction, and SQLite reparses every
-    # trigger during those renames. Keep the exact prior guards in place until
-    # `migrate_supervision_batch_delivery_guards_in_txn/1` can validate and
-    # replace them against an existing notice_batches schema.
-    previous_batch_delivery_triggers =
-      Map.new(@supervision_batch_delivery_previous_triggers)
-
-    wake_bound_objects
-    |> Enum.reject(&(&1.name == "supervision_liveness_sidecar_insert_coherent"))
-    |> Enum.each(fn object ->
-      sql = Map.get(previous_batch_delivery_triggers, object.name, object.sql)
-      :ok = Txn.exec(txn, sql)
-    end)
-
-    case Tightbeam.Schema.migration_foreign_keys_in_txn(
-           txn,
-           if(liveness?, do: ~w(wakes wake_cancellations), else: ~w(wakes))
-         ) -- previous_fk_violations do
-      [] ->
-        :ok
-
-      rows ->
-        raise ShapeError,
-          message:
-            "migration #{@terminal_decision_shape} -> #{@notice_batching_pre_liveness_shape} left invalid foreign keys: #{inspect(rows)}"
-    end
-
-    Txn.q(
-      txn,
-      "UPDATE schema_stamp SET shape = ?1, stampedAt = ?2 WHERE shape = ?3",
-      [
-        next_shape,
-        System.system_time(:millisecond),
-        predecessor
-      ]
-    )
-
-    if Txn.changes(txn) != 1 do
-      raise ShapeError,
-        message:
-          "migration #{@terminal_decision_shape} -> #{next_shape} lost its exact stamp transition"
-    end
-
-    :ok
   end
 
   defp upgrade_pi_providers(db) do
@@ -10023,9 +8588,6 @@ defmodule Tightbeam.Schema do
              @assignment_source_replacement_shape,
              @work_item_owner_link_shape
            ] ->
-        :ok
-
-      {:ok, [[@legacy_cursor_provider_shape]]} ->
         :ok
 
       {:ok, [[@cannot_proceed_shape]]} ->
@@ -10076,13 +8638,6 @@ defmodule Tightbeam.Schema do
 
       {:ok, [[@addressed_po_shape]]} ->
         :ok
-
-      {:ok, [[@legacy_cursor_provider_shape]]} ->
-        migrate_addressed_po_consultation(
-          db,
-          @legacy_cursor_provider_shape,
-          @cursor_provider_shape
-        )
 
       {:ok, [[@pi_shape]]} ->
         migrate_addressed_po_consultation(db, @pi_shape, @addressed_po_shape)
