@@ -3699,7 +3699,7 @@ fn parse_flags(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--memento <value>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
             }
             let progress = flags
                 .get("progress")

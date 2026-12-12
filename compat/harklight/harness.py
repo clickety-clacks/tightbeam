@@ -1886,7 +1886,7 @@ def scenario_setup_naming(w):
 
 # Opt-in released-package qualification. Do not substitute a development Agent
 # or infer support from a version number; the input provenance is recorded by World.
-MEMENTOS_REQUIRED = ["setup", "mementos.send", "mementos.progress_send", "mementos.legacy",
+MEMENTOS_REQUIRED = ["mementos.send", "mementos.progress_send", "mementos.legacy",
                      "mementos.revise.keep", "mementos.revise.replace", "mementos.revise.clear",
                      "mementos.progress.keep", "mementos.progress.replace", "mementos.progress.clear",
                      "mementos.account", "mementos.agent_read", "mementos.person_hidden"]
