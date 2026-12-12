@@ -117,7 +117,8 @@ state directories, never `harklight-agent`'s defaults, which belong to the
 
 For a new Hosted connection, run `tightbeam harklight-agent` with fresh explicit
 `--identity-dir` and `--state-dir` paths, then
-`setup --hosted https://app.harklight.net --label '<connection name>'`.
+`setup --hosted https://app.harklight.net`. Setup suggests the connection
+name; add `--label '<connection name>'` to choose it explicitly.
 Use `--browser link` for a remote or headless agent. The person signs in,
 checks the name and selects Connect. Preserve existing named/default settings
 and existing-server trust. Apply gateway configuration and stop/start changes
@@ -127,7 +128,10 @@ only with the installation owner's approval. See Connecting Harklight in
 `tightbeam harklight-agent <args>` runs the Harklight Agent bundled with this
 Tightbeam, for example to connect an account with `setup`. Without
 `HARKLIGHT_IDENTITY_DIR` or `--identity-dir` it uses the gateway's own
-directories under `<base-dir>/harklight`. The bundled Agent run this way does
+directories under `<base-dir>/harklight`. With bundled Agent 0.2.30,
+setup suggests a display name such as `Tightbeam on studio-mac`. Accept the
+suggestion or use `--label` to choose a different display name. The gateway
+account key stays the same. The bundled Agent run this way does
 not refresh the person's `harklight` skill after an upgrade. Their own
 `harklight-agent` newer than 0.2.18, run with its default directories,
 refreshes the skill its `setup` installed the first time it runs a command;

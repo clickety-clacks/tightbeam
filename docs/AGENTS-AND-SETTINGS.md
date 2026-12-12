@@ -31,7 +31,7 @@ Use a separate base directory and port for each gateway on the same machine. See
 ## Connecting Harklight
 
 These steps use Tightbeam's bundled Harklight Agent with Hosted browser
-setup (verified with Agent 0.2.28). A packaged Tightbeam includes
+setup (verified with bundled Agent 0.2.30). A packaged Tightbeam includes
 the Agent. Check the bundled version's options with
 `tightbeam harklight-agent setup --help`.
 
@@ -52,19 +52,21 @@ or journal. For a base directory other than the default, set
 dir="${TIGHTBEAM_BASE_DIR:-${TIGHTBEAM_HOME:-$HOME/.tightbeam}}/harklight/hosted"
 env -u HARKLIGHT_CA_FILE -u HARKLIGHT_DEVICE_PORT tightbeam harklight-agent \
   --identity-dir "$dir/identity" --state-dir "$dir/state" \
-  setup --hosted https://app.harklight.net --label 'Tightbeam on <computer>'
+  setup --hosted https://app.harklight.net
 ```
 
-Replace `<computer>` with a recognizable computer name. Setup opens the
-browser locally when available. For a remote or headless agent, add
+Setup opens the browser locally when available. For a remote or headless agent, add
 `--browser link` to print a link for the person to open on their own device.
 The person signs in to Harklight, checks the exact connection name, and selects
 **Connect**. Setup completes after that approval. Each connection can be
 revoked independently in Harklight Connections.
 
-Agent 0.2.28 suggests a connection name on a terminal and chooses a default
-when it cannot prompt. The explicit `--label` above sets the name in either
-case.
+Setup suggests a display name such as `Tightbeam on Studio Mac` or
+`Tightbeam on studio-mac`, using the computer name or short hostname.
+Accept or edit the suggestion at the terminal prompt. Without a terminal,
+setup uses the suggested name and prints how to rename it. Add
+`--label '<connection name>'` to choose the display name in advance in either
+case. The gateway account key stays the same.
 Any account name or MCP server entry setup prints belongs to this Agent
 connection; do not copy it into your own agents' settings. Tightbeam routes
 named connections through its gateway settings instead.
