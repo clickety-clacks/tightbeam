@@ -919,10 +919,10 @@ impl Relay {
         // Harklight Server 0.2.56 and later say whether the answer was a tapped
         // choice or written text. Where the Server does not say, the hidden
         // choice id above is what tells a tap from visible text.
-        let input = match text(terminal, "answer_input") {
-            Some(input @ ("selection" | "written")) => input,
-            Some(_) => "other",
+        let input = match terminal.get("answer_input").map(Value::as_str) {
             None => "missing",
+            Some(Some(input @ ("selection" | "written"))) => input,
+            Some(_) => "other",
         };
         let revision = field(message, "revision").as_i64();
         let at = field(terminal, "at_ms").as_i64().and_then(utc);

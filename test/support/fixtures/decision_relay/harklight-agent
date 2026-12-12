@@ -25,7 +25,8 @@ is 1. `answer` acts as the person's client: --choice LABEL or --comment
 TEXT, with the author taken from HARKLIGHT_STAND_IN_ANSWER_AUTHOR (person by
 default; "missing" leaves it out, as a Server before 0.2.54 does).
 HARKLIGHT_STAND_IN_ANSWER_INPUT=missing leaves answer_input out, as a Server
-before 0.2.56 does. `result` with the same operation id repeats;
+before 0.2.56 does; "null" sends it as null, a shape no released Server
+sends, to check that only an absent field counts as unreported. `result` with the same operation id repeats;
 a different one after a result is 409 already_closed. `listen --follow`
 prints a line whenever the session's messages change.
 """
@@ -202,6 +203,8 @@ elif command == "answer":
     entered = os.environ.get("HARKLIGHT_STAND_IN_ANSWER_INPUT", "recorded")
     if entered == "recorded":
         terminal["answer_input"] = "selection" if option("--choice") is not None else "written"
+    elif entered == "null":
+        terminal["answer_input"] = None
     found[0]["terminal"] = terminal
     store(db_path, db)
     out({"kind": "committed"})

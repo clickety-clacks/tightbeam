@@ -445,6 +445,17 @@ defmodule Tightbeam.DecisionRelayTest do
         expected
       end
 
+    # A reported input that is not a string is not a tapped choice.
+    expected =
+      if ctx.harklight.stand_in do
+        id = file(ctx, @owner, "input-null")
+        [%{"item_id" => item}] = await(fn -> sent(ctx, id) end)
+        tap(ctx, item, "Wait", "person", "null")
+        [{id, "answer-input-other"} | expected]
+      else
+        expected
+      end
+
     for {id, reason} <- expected do
       await(fn -> ignored?(ctx, id, reason) end)
       assert status(ctx, id) == "open"
