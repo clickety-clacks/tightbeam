@@ -3642,6 +3642,8 @@ defmodule Tightbeam.Wakes do
   @doc """
   Redeliver messages a provider login refused for their model once a different
   login serves the harness on that host. Called when the serving login changes.
+  The new login is the release, so an incident the refusals opened does not
+  hold them.
   """
   def redeliver_account_model_holds_in_txn(%Txn{} = txn, harness, host) do
     Txn.q(
@@ -3659,12 +3661,6 @@ defmodule Tightbeam.Wakes do
         AND refused.accountId!=serving.accountId
         AND a.redeliveryTurnSeq IS NULL AND a.parentSessionKey IS NULL
         AND a.cycleReleaseCorrelation IS NULL AND a.cycleReleaseTurnSeq IS NULL
-        AND NOT EXISTS (
-          SELECT 1 FROM harness_health_observations observation
-          JOIN harness_health_incidents incident ON incident.id=observation.incidentId
-          WHERE observation.correlationId='harness-turn:' || a.sourceTurnSeq || ':' || a.failureClass
-            AND incident.state='open'
-        )
         AND NOT EXISTS (
           SELECT 1 FROM wake_retry_attempts retry
           WHERE retry.sourceTurnSeq=a.sourceTurnSeq AND retry.retryWakeId IS NOT NULL
@@ -3896,6 +3892,11 @@ defmodule Tightbeam.Wakes do
         ""
       end
 
+    account_model_hold =
+      if failure_class == "model_unavailable" and Tightbeam.ModelLimitReads.account_schema?(txn),
+        do: @account_model_hold_filter,
+        else: ""
+
     Txn.q(
       txn,
       """
@@ -3915,6 +3916,7 @@ defmodule Tightbeam.Wakes do
         AND observed.messageId IS NOT NULL
         AND a.failureClass=?2
         #{auth_scope}
+        #{account_model_hold}
         AND (
           a.redeliveryTurnSeq IS NULL OR
           (?3=1 AND a.redeliveryTurnSeq=observed.seq)

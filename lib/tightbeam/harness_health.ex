@@ -1062,11 +1062,14 @@ defmodule Tightbeam.HarnessHealth do
 
     # A provider login whose plan does not offer the session's model refuses
     # the model before any request. Keep the message, held against that login,
-    # until a different login serves this harness on this host.
+    # until a different login serves this harness on this host. A refusal with
+    # no evidence that another login served this model keeps the wrong-model
+    # behavior: no replay.
     account_model_hold? =
       Keyword.get(opts, :provider_accounts_enabled, false) and
         is_binary(Map.get(turn, :account_id)) and
-        Map.get(assessment, :model_selection_refusal?, false)
+        Map.get(assessment, :model_selection_refusal?, false) and
+        model_last_served_by_other_account_in_txn?(txn, session.host, turn.seq)
 
     replay_class = if account_model_hold?, do: "model_unavailable", else: replay_class
 
@@ -1164,6 +1167,32 @@ defmodule Tightbeam.HarnessHealth do
         end
 
         after_harness_health_commit(result)
+    end
+  end
+
+  # The latest turn that delivered this model through this harness on this host
+  # ran on a different login than the one that refused it.
+  defp model_last_served_by_other_account_in_txn?(txn, host, refused_seq) do
+    Txn.q(
+      txn,
+      """
+      SELECT served.accountId FROM turns refused
+      JOIN turns served
+        ON served.model=refused.model AND served.harness=refused.harness
+          AND served.status='delivered' AND served.seq<refused.seq
+      JOIN sessions server ON server.sessionKey=served.sessionKey AND server.host=?2
+      WHERE refused.seq=?1
+      ORDER BY served.seq DESC LIMIT 1
+      """,
+      [refused_seq, host]
+    )
+    |> case do
+      [[served]] when is_binary(served) ->
+        Txn.q(txn, "SELECT 1 FROM turns WHERE seq=?1 AND accountId!=?2", [refused_seq, served]) ==
+          [[1]]
+
+      _ ->
+        false
     end
   end
 

@@ -39,6 +39,10 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
   @user "tester"
   @model "gpt-test-large"
   @other_model "gpt-test-mini"
+  # Refused by the second login in wording that classifies as model_unavailable.
+  @xl "gpt-test-xl"
+  # Refused by every login: a wrongly configured model.
+  @typo "gpt-test-typo"
 
   # PLAN=limited refuses the large model at selection time, as the lower plan did.
   @fake_acp ~S"""
@@ -57,7 +61,9 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
       currentValue: current[sid] || "gpt-test-mini",
       options: [
         { value: "gpt-test-large", name: "Large" },
-        { value: "gpt-test-mini", name: "Mini" }
+        { value: "gpt-test-mini", name: "Mini" },
+        { value: "gpt-test-xl", name: "XL" },
+        { value: "gpt-test-typo", name: "Typo" }
       ]
     }
   ];
@@ -91,6 +97,14 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
       if (msg.params.configId === "model") {
         record({ method: "set_model", sessionId: sid, value: msg.params.value });
         if (plan === "limited" && msg.params.value === "gpt-test-large") {
+          send({ id: msg.id, error: { code: -32602, message: "Invalid params" } });
+          return;
+        }
+        if (plan === "limited" && msg.params.value === "gpt-test-xl") {
+          send({ id: msg.id, error: { code: -32602, message: "model is not available: gpt-test-xl" } });
+          return;
+        }
+        if (msg.params.value === "gpt-test-typo") {
           send({ id: msg.id, error: { code: -32602, message: "Invalid params" } });
           return;
         }
@@ -257,7 +271,7 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
 
     catalog =
       start_supervised!(
-        {CatalogStub, %{{@host, "codex"} => [entry.(@model), entry.(@other_model)]}}
+        {CatalogStub, %{{@host, "codex"} => Enum.map([@model, @other_model, @xl, @typo], entry)}}
       )
 
     config = %{
@@ -301,7 +315,13 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
          name: LaneManager}
       )
 
-    for {key, model} <- [{"cx-large", @model}, {"cx-mini", @other_model}] do
+    for {key, model} <- [
+          {"cx-large", @model},
+          {"cx-mini", @other_model},
+          {"cx-xl-1", @xl},
+          {"cx-xl-2", @xl},
+          {"cx-typo", @typo}
+        ] do
       Org.create(db, %{
         session_key: key,
         display_name: key,
@@ -368,6 +388,97 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
     # Delivered once.
     refute_receive {:turn_terminal, "cx-large", _}, 500
     assert count_prompts(ctx.capture_path, "WORK_AFTER_SWITCH") == 1
+  end
+
+  test "refusals that open the model-unavailable incident stay held on the refusing login and run after a switch",
+       ctx do
+    # The shared login served the XL model on this route.
+    first = send_message(ctx, "cx-xl-1", "XL_BEFORE_SWITCH")
+    assert_receive {:turn_terminal, "cx-xl-1", ^first}, 10_000
+    assert turn(ctx.db, first) == ["delivered", nil, ctx.full]
+
+    use_account(ctx.db, ctx.limited)
+
+    refused =
+      for key <- ["cx-xl-1", "cx-xl-2"] do
+        seq = send_message(ctx, key, "XL_WORK_" <> key)
+        assert_receive {:turn_terminal, ^key, ^seq}, 10_000
+        assert ["failed", _error, limited] = turn(ctx.db, seq)
+        assert limited == ctx.limited
+        assert [[_key, "model_unavailable", nil]] = redelivery_sources(ctx.db, seq)
+        seq
+      end
+
+    assert [[incident_id]] = open_incidents(ctx.db, "model_unavailable")
+
+    # A model the second login serves succeeds on it and resolves the incident.
+    # The held messages must not go back to the login that refused them.
+    mini = send_message(ctx, "cx-mini", "MINI_ON_SECOND")
+    assert_receive {:turn_terminal, "cx-mini", ^mini}, 10_000
+    assert turn(ctx.db, mini) == ["delivered", nil, ctx.limited]
+    assert Tightbeam.HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+    refute_receive {:turn_terminal, "cx-xl-" <> _, _}, 500
+
+    for seq <- refused,
+        do: assert([[_, "model_unavailable", nil]] = redelivery_sources(ctx.db, seq))
+
+    # The switch back releases both, once each, on the shared login.
+    use_account(ctx.db, ctx.full)
+
+    for key <- ["cx-xl-1", "cx-xl-2"] do
+      assert_receive {:turn_terminal, ^key, seq}, 10_000
+      assert turn(ctx.db, seq) == ["delivered", nil, ctx.full]
+      assert count_prompts(ctx.capture_path, "XL_WORK_" <> key) == 1
+    end
+
+    refute_receive {:turn_terminal, "cx-xl-" <> _, _}, 500
+  end
+
+  test "a switch releases held refusals while their incident is still open", ctx do
+    first = send_message(ctx, "cx-xl-1", "XL_BEFORE_SWITCH")
+    assert_receive {:turn_terminal, "cx-xl-1", ^first}, 10_000
+
+    use_account(ctx.db, ctx.limited)
+
+    for key <- ["cx-xl-1", "cx-xl-2"] do
+      seq = send_message(ctx, key, "XL_WORK_" <> key)
+      assert_receive {:turn_terminal, ^key, ^seq}, 10_000
+    end
+
+    assert [[_incident_id]] = open_incidents(ctx.db, "model_unavailable")
+
+    use_account(ctx.db, ctx.full)
+
+    for key <- ["cx-xl-1", "cx-xl-2"] do
+      assert_receive {:turn_terminal, ^key, seq}, 10_000
+      assert turn(ctx.db, seq) == ["delivered", nil, ctx.full]
+    end
+  end
+
+  test "a model no login served keeps the wrong-model behavior: no replay, even across switches",
+       ctx do
+    refused = send_message(ctx, "cx-typo", "TYPO_WORK")
+    assert_receive {:turn_terminal, "cx-typo", ^refused}, 10_000
+    assert turn(ctx.db, refused) == ["failed", "Invalid params", ctx.full]
+    assert redelivery_sources(ctx.db, refused) == []
+
+    use_account(ctx.db, ctx.limited)
+    use_account(ctx.db, ctx.full)
+
+    refute_receive {:turn_terminal, "cx-typo", _}, 1_000
+    assert redelivery_sources(ctx.db, refused) == []
+    refute prompted?(ctx.capture_path, "TYPO_WORK")
+  end
+
+  defp open_incidents(db, failure_class) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        "SELECT id FROM harness_health_incidents WHERE state='open' AND failureClass=?1",
+        [failure_class]
+      )
+
+    rows
   end
 
   defp use_account(db, account_id) do
