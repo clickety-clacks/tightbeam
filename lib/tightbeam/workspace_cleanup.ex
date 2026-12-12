@@ -2304,8 +2304,9 @@ defmodule Tightbeam.WorkspaceCleanup do
       export GIT_CEILING_DIRECTORIES=${repo%/*}
       if under_protected "$rel"; then
         # A recorded artifact keeps its repository, but a move into the
-        # archive still breaks an outside worktree of it.
-        command -v git >/dev/null 2>&1 &&
+        # archive still breaks an outside worktree of it. In the archive it
+        # has already moved, and a kept repository is never removed.
+        [ "$archive_held" -eq 0 ] && command -v git >/dev/null 2>&1 &&
           report_outside_worktree "$(git_in_repo worktree list --porcelain 2>/dev/null)"
         return 0
       fi
