@@ -754,6 +754,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         }
         Command::HarklightProgress {
             identity,
+            account,
             message,
             percent,
             stage,
@@ -779,10 +780,14 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(value) = next_update_due {
                 params.push(string_field("nextUpdateDue", value));
             }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
             Ok(request(identity, "harklight-progress", vec![], params))
         }
         Command::HarklightRevise {
             identity,
+            account,
             message,
             base_revision,
             title,
@@ -811,10 +816,14 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(entry) = in_reply_to {
                 params.push(string_field("inReplyTo", entry));
             }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
             Ok(request(identity, "harklight-revise", vec![], params))
         }
         Command::HarklightRetract {
             identity,
+            account,
             message,
             session,
             in_reply_to,
@@ -826,10 +835,14 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(entry) = in_reply_to {
                 params.push(string_field("inReplyTo", entry));
             }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
             Ok(request(identity, "harklight-retract", vec![], params))
         }
         Command::HarklightSettle {
             identity,
+            account,
             message,
             op_id,
         } => {
@@ -839,6 +852,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(op_id) = op_id {
                 params.push(string_field("opId", op_id));
+            }
+            if let Some(account) = account {
+                params.push(string_field("account", account));
             }
             Ok(request(identity, "harklight-settle", vec![], params))
         }
@@ -907,6 +923,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         }
         Command::HarklightFollow {
             identity,
+            account,
             message,
             handle,
         } => {
@@ -915,25 +932,28 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 (None, Some(handle)) => string_field("handle", handle),
                 _ => unreachable!("the parser requires exactly one Harklight follow selector"),
             };
-            Ok(request(
-                identity,
-                "harklight-follow",
-                vec![],
-                vec![selector],
-            ))
+            let mut params = vec![selector];
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
+            Ok(request(identity, "harklight-follow", vec![], params))
         }
         Command::HarklightRetry {
             identity,
+            account,
             all,
             message,
             handle,
         } => {
-            let params = match (all, message, handle) {
+            let mut params = match (all, message, handle) {
                 (true, None, None) => vec!["\"all\":true".to_owned()],
                 (false, Some(message), None) => vec![string_field("messageId", message)],
                 (false, None, Some(handle)) => vec![string_field("handle", handle)],
                 _ => unreachable!("the parser requires exactly one Harklight retry selector"),
             };
+            if let Some(account) = account {
+                params.push(string_field("account", account));
+            }
             Ok(request(identity, "harklight-retry", vec![], params))
         }
         Command::Described {

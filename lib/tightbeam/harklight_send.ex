@@ -456,8 +456,10 @@ defmodule Tightbeam.HarklightSend do
 
     with :ok <- origin!(db, call),
          :ok <- generic_settlement_allowed(db, op_id) do
-      send_record = HarklightLifecycle.lookup(db, message)
-      change_record = HarklightLifecycle.lookup_change(db, message, send_record)
+      send_record = HarklightLifecycle.lookup_selected(db, message, call.params)
+
+      change_record =
+        HarklightLifecycle.lookup_change(db, message, send_record, call.params[:account])
 
       cond do
         is_nil(call.params[:message_id]) and
@@ -465,7 +467,12 @@ defmodule Tightbeam.HarklightSend do
           settle_receipt(db, call.session_key, op_id, opts)
 
         is_nil(send_record) and is_nil(change_record) ->
-          settle_unrecorded(call, message, op_id, opts)
+          settle_unrecorded(
+            call,
+            message,
+            op_id,
+            HarklightAccounts.put(opts, call.params[:account])
+          )
 
         op_id_contradicts?(op_id, send_record, change_record) ->
           failure(
@@ -477,7 +484,10 @@ defmodule Tightbeam.HarklightSend do
           )
 
         true ->
-          recover_one(db, message, opts, :explicit)
+          # Continue through the original operation path after item selection.
+          selected = send_record || change_record
+          reference = if call.params[:account], do: selected.op_id, else: message
+          recover_one(db, reference, opts, :explicit)
       end
     else
       {:error, "harklight_native_action"} ->
@@ -793,7 +803,7 @@ defmodule Tightbeam.HarklightSend do
 
     with :ok <- origin!(db, call) do
       :global.trans({{__MODULE__, db, "change", message}, self()}, fn ->
-        case change_record(db, message, call.params[:handle]) do
+        case change_record(db, message, call.params[:handle], call.params) do
           {:error, code} ->
             failure(command, code, early_reason(code), "failed", %{message_id: message})
 
@@ -802,7 +812,12 @@ defmodule Tightbeam.HarklightSend do
               record ||
                 if(handle = call.params[:handle], do: %{handle: handle, message_id: message})
 
-            case HarklightLifecycle.unresolved_change(db, message, change_scope) do
+            case HarklightLifecycle.unresolved_change(
+                   db,
+                   message,
+                   change_scope,
+                   call.params[:account]
+                 ) do
               nil -> change_request_locked(db, call, command, opts)
               change -> unresolved_change_result(command, message, record, change)
             end
@@ -823,8 +838,14 @@ defmodule Tightbeam.HarklightSend do
     op_id = Id.uuid4()
 
     with :ok <- origin!(db, call),
-         record = HarklightLifecycle.lookup(db, message),
-         {:ok, runner} <- runner(HarklightAccounts.put(opts, record && record.account)),
+         record = HarklightLifecycle.lookup_selected(db, message, call.params),
+         {:ok, runner} <-
+           runner(
+             HarklightAccounts.put(
+               opts,
+               if(record, do: record.account, else: call.params[:account])
+             )
+           ),
          {:ok, item_id} <- show_item_id(db, runner, record, message),
          args = HarklightAgent.show_args(item_id, call.params[:chat] == true),
          {:ok, frame} <-
@@ -868,7 +889,7 @@ defmodule Tightbeam.HarklightSend do
   defp change_request_locked(db, call, command, opts) do
     message = call.params[:message_id]
 
-    with {:ok, record} <- change_target(db, message, call.params[:handle]),
+    with {:ok, record} <- change_target(db, message, call.params[:handle], call.params),
          :ok <- resolved(record),
          account = record[:account],
          {:ok, runner} <- runner(HarklightAccounts.put(opts, account)),
@@ -1047,9 +1068,10 @@ defmodule Tightbeam.HarklightSend do
   # refused. Without one, the caller's --session handle is passed through to
   # Harklight, which alone decides whether the change is allowed; the change then
   # touches no wake or subscription state.
-  defp change_record(db, message, nil), do: HarklightLifecycle.lookup(db, message)
+  defp change_record(db, message, nil, params),
+    do: HarklightLifecycle.lookup_selected(db, message, params)
 
-  defp change_record(db, message, handle) do
+  defp change_record(db, message, handle, _params) do
     # An original operation is qualified already; the existing handle check
     # can reject a contradiction. Short item IDs stay within the handle's
     # saved account even when that account's item is unrecorded locally.
@@ -1065,8 +1087,8 @@ defmodule Tightbeam.HarklightSend do
     end
   end
 
-  defp change_target(db, message, handle) do
-    case change_record(db, message, handle) do
+  defp change_target(db, message, handle, params) do
+    case change_record(db, message, handle, params) do
       {:error, _} = error ->
         error
 
@@ -1113,7 +1135,7 @@ defmodule Tightbeam.HarklightSend do
   defp change_args("progress", p, record) do
     if Enum.all?(
          Map.keys(p),
-         &(&1 in ~w(message_id percent stage note progress_plan_json blocked next_update_due)a)
+         &(&1 in ~w(message_id account percent stage note progress_plan_json blocked next_update_due)a)
        ) and
          (valid_progress?(p[:percent], p[:stage], p[:note]) or
             (is_binary(p[:progress_plan_json]) and
@@ -1137,7 +1159,7 @@ defmodule Tightbeam.HarklightSend do
   end
 
   defp change_args("retract", params, record) do
-    if Enum.all?(Map.keys(params), &(&1 in [:message_id, :handle, :in_reply_to])) and
+    if Enum.all?(Map.keys(params), &(&1 in [:message_id, :handle, :in_reply_to, :account])) and
          valid_reply_target?(params[:in_reply_to]),
        do: {:ok, HarklightAgent.retract_args(record.item_id, params[:in_reply_to])},
        else: {:error, "invalid_harklight_retract"}
@@ -1148,7 +1170,7 @@ defmodule Tightbeam.HarklightSend do
 
     if Enum.all?(
          Map.keys(p),
-         &(&1 in ~w(message_id base_revision title body choices clear_choices handle in_reply_to)a)
+         &(&1 in ~w(message_id account base_revision title body choices clear_choices handle in_reply_to)a)
        ) and
          is_integer(p[:base_revision]) and p.base_revision > 0 and is_binary(p[:title]) and
          p.title != "" and

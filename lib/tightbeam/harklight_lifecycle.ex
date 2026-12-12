@@ -55,6 +55,18 @@ defmodule Tightbeam.HarklightLifecycle do
     result
   end
 
+  # An original operation is already qualified. An explicit account chooses
+  # only item IDs; absent selection keeps the existing default-connection rule.
+  def lookup_selected(db, message_id, params) do
+    case params[:account] do
+      account when is_binary(account) ->
+        lookup(db, message_id, :operation) || lookup(db, message_id, {:account, account})
+
+      _ ->
+        lookup(db, message_id)
+    end
+  end
+
   def lookup_in_txn(txn, message_id, scope \\ :selector) do
     {scope_kind, scope_value} = scope_values(scope)
 
@@ -99,7 +111,7 @@ defmodule Tightbeam.HarklightLifecycle do
   defp scope_values({:account, account}), do: {"account", account || ""}
   defp scope_values({:handle, handle}), do: {"handle", handle}
 
-  def lookup_change(db, message_id, record \\ nil) do
+  def lookup_change(db, message_id, record \\ nil, account \\ nil) do
     case DB.query(
            db,
            """
@@ -110,11 +122,11 @@ defmodule Tightbeam.HarklightLifecycle do
              AND (s.opId=?1 OR json_extract(s.payload,'$.message_id')=?1
                   OR (?2 IS NOT NULL AND json_extract(s.payload,'$.item_id')=?2))
              AND ((?3 IS NOT NULL AND json_extract(s.payload,'$.handle')=?3)
-                  OR (?3 IS NULL AND (s.opId=?1 OR COALESCE(json_extract(s.payload,'$.account'),'')='')))
+                  OR (?3 IS NULL AND (s.opId=?1 OR COALESCE(json_extract(s.payload,'$.account'),'')=?4)))
            ORDER BY CASE WHEN r.opId IS NULL THEN 0 ELSE 1 END,s.createdAt DESC,s.opId DESC
            LIMIT 1
            """,
-           [message_id, record && record.message_id, record && record.handle]
+           [message_id, record && record.message_id, record && record.handle, account || ""]
          ) do
       {:ok, [[op_id, session_key, payload, outcome]]} ->
         prepared = JSON.decode!(payload)
@@ -139,8 +151,8 @@ defmodule Tightbeam.HarklightLifecycle do
     end
   end
 
-  def unresolved_change(db, message_id, record \\ nil) do
-    case lookup_change(db, message_id, record) do
+  def unresolved_change(db, message_id, record \\ nil, account \\ nil) do
+    case lookup_change(db, message_id, record, account) do
       %{state: "pending"} = operation -> operation
       _ -> nil
     end

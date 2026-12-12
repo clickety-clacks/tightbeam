@@ -15,7 +15,7 @@ defmodule Tightbeam.HarklightFollows do
 
   defp follow_target(db, call, kind, target, opts) do
     with :ok <- origin!(db, call),
-         {:ok, resolved} <- resolve(db, kind, target),
+         {:ok, resolved} <- resolve(db, kind, target, call.params),
          :ok <- origin_handle(db, resolved),
          {:ok, resolved} <- settled(resolved, kind, target) do
       record(db, call.session_key, kind, resolved, opts)
@@ -70,7 +70,7 @@ defmodule Tightbeam.HarklightFollows do
   end
 
   defp target(params) do
-    case Map.to_list(params) do
+    case Map.to_list(Map.delete(params, :account)) do
       [{:message_id, message}] when is_binary(message) and message != "" ->
         {:ok, "message", message}
 
@@ -82,8 +82,8 @@ defmodule Tightbeam.HarklightFollows do
     end
   end
 
-  defp resolve(db, "message", message_id) do
-    case HarklightLifecycle.lookup(db, message_id) do
+  defp resolve(db, "message", message_id, params) do
+    case HarklightLifecycle.lookup_selected(db, message_id, params) do
       nil ->
         {:error, {:unknown, "message", message_id}}
 
@@ -103,7 +103,7 @@ defmodule Tightbeam.HarklightFollows do
     end
   end
 
-  defp resolve(db, "conversation", handle) do
+  defp resolve(db, "conversation", handle, _params) do
     case DB.query(
            db,
            """

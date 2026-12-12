@@ -60,6 +60,7 @@
       "effects": [],
       "strict": true,
       "params": {
+        "account": {"type": "string", "flag": "account"},
         "messageId": {"type": "string", "flag": "message", "required": true},
         "chat": {"type": "boolean", "flag": "chat"}
       }
@@ -70,6 +71,7 @@
       "target": "none",
       "effects": [],
       "params": {
+        "account": {"type": "string", "flag": "account"},
         "all": {"type": "boolean", "flag": "all"},
         "messageId": {"type": "string", "flag": "message"},
         "handle": {"type": "string", "flag": "session"}

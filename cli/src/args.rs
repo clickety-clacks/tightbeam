@@ -290,6 +290,7 @@ pub enum Command {
         progress_plan_json: Option<String>,
         blocked: Option<String>,
         next_update_due: Option<String>,
+        account: Option<String>,
     },
     HarklightBriefingsCatchup {
         identity: Identity,
@@ -306,17 +307,20 @@ pub enum Command {
         clear_choices: bool,
         session: Option<String>,
         in_reply_to: Option<String>,
+        account: Option<String>,
     },
     HarklightRetract {
         identity: Identity,
         message: String,
         session: Option<String>,
         in_reply_to: Option<String>,
+        account: Option<String>,
     },
     HarklightSettle {
         identity: Identity,
         message: Option<String>,
         op_id: Option<String>,
+        account: Option<String>,
     },
     HarklightListenerRestore {
         identity: Identity,
@@ -351,12 +355,14 @@ pub enum Command {
         identity: Identity,
         message: Option<String>,
         handle: Option<String>,
+        account: Option<String>,
     },
     HarklightRetry {
         identity: Identity,
         all: bool,
         message: Option<String>,
         handle: Option<String>,
+        account: Option<String>,
     },
     /// A command parsed from its wire description (`priv/wire_commands.json`)
     /// because no hand-written parser handles it. Parameters are in wire names.
@@ -1174,22 +1180,22 @@ COMMANDS:
       Without HARKLIGHT_IDENTITY_DIR or --identity-dir it uses the identity and state
       directories under <base-dir>/harklight, as the gateway does; HARKLIGHT_AGENT_STATE_DIR
       still sets the state directory. Run `tightbeam harklight-agent --help` for its commands.
-  harklight-revise --message <id> --base-revision <n> --title <text>
+  harklight-revise --message <id> [--account <name>] --base-revision <n> --title <text>
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
-      Bare item IDs use the default connection, original send-operation UUIDs
-      use their saved account, and explicit handles use their saved account.
+      Bare item IDs use the default connection; --account <name> selects a named one.
+      Original send-operation UUIDs and explicit handles use their saved account.
       For a message with no Tightbeam send record, --session <handle> names
       its Harklight session. Harklight decides whether the revision is allowed.
-  harklight-retract --message <id> [--session <handle>] [--in-reply-to <entry-id>]
-      Bare item IDs use the default connection, original send-operation UUIDs
-      use their saved account, and explicit handles use their saved account.
+  harklight-retract --message <id> [--account <name>] [--session <handle>] [--in-reply-to <entry-id>]
+      Bare item IDs use the default connection; --account <name> selects a named one.
+      Original send-operation UUIDs and explicit handles use their saved account.
       For a message Tightbeam has no send record for, --session <handle> names its
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
-  harklight-progress --message <id> [--percent <0..100> --stage <label> [--note <text>]]
+  harklight-progress --message <id> [--account <name>] [--percent <0..100> --stage <label> [--note <text>]]
       [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
-      Bare item IDs use the default connection, original send-operation UUIDs
-      use their saved account, and explicit handles use their saved account.
+      Bare item IDs use the default connection; --account <name> selects a named one.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Update a Progress message in place, preserving its reply thread.
       Omit --percent and --stage to edit only the plan with --progress-plan-json.
       Use null to clear steps or current_step, or omit a member to keep it.
@@ -1199,9 +1205,9 @@ COMMANDS:
       2d. A plan-only edit without a due time keeps its existing deadline.
       An ordinary Progress report without a due time defaults to one day.
       If it is below 100% and not updated by then, a reminder arrives as a wake.
-  harklight-settle (--message <id> [--op-id <key>] | --op-id <key>)
-      Bare item IDs use the default connection, original send-operation UUIDs
-      use their saved account, and explicit handles use their saved account.
+  harklight-settle (--message <id> [--op-id <key>] | --op-id <key>) [--account <name>]
+      Bare item IDs use the default connection; --account <name> selects a named one.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Settle one unresolved Harklight operation using its saved request and original operation ID.
       For an unresolved send without a server item ID, use its returned opId.
       Use --op-id for a paused handoff receipt from your own dispatched turn.
@@ -1210,18 +1216,18 @@ COMMANDS:
       For a native reply or result, retry the original native command with its returned opId.
   harklight-listener-restore --handle <handle>
       Restore this session's Gateway-managed listener on its existing delivery route.
-  harklight-follow (--message <id> | --handle <handle>)
-      Bare item IDs use the default connection, original send-operation UUIDs
-      use their saved account, and explicit handles use their saved account.
+  harklight-follow (--message <id> | --handle <handle>) [--account <name>]
+      Bare item IDs use the default connection; --account <name> selects a named one.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Follow a message or conversation sent through Tightbeam.
-  harklight-retry (--all | --message <id> | --session <handle>)
-      Bare item IDs use the default connection, original send-operation UUIDs
-      use their saved account, and explicit handles use their saved account.
+  harklight-retry (--all | --message <id> | --session <handle>) [--account <name>]
+      Bare item IDs use the default connection; --account <name> selects a named one.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Retry the bounded listener start for unavailable unanswered conversations.
       Use --session to resume a paused feed from its last saved checkpoint.
-  harklight-show --message <id> [--chat]
-      Bare item IDs use the default connection, original send-operation UUIDs
-      use their saved account, and explicit handles use their saved account.
+  harklight-show --message <id> [--account <name>] [--chat]
+      Bare item IDs use the default connection; --account <name> selects a named one.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Open a message you sent, or with --chat its chat, on the user's Harklight app.
       The result names the device and says whether it was sent or is held for it.
   harklight-focus
@@ -3773,6 +3779,7 @@ fn parse_flags(
                         flag.as_str(),
                         "as" | "as-user"
                             | "as-process"
+                            | "account"
                             | "message"
                             | "percent"
                             | "stage"
@@ -3811,6 +3818,7 @@ fn parse_flags(
                 progress_plan_json: flags.get("progress-plan-json").cloned(),
                 blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
+                account: nonempty(flags, "account"),
             })
         }
         "harklight-revise" | "harklight-retract" | "harklight-settle" => {
@@ -3818,9 +3826,11 @@ fn parse_flags(
             let revise = command == "harklight-revise";
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| {
-                    !matches!(flag.as_str(), "as" | "as-user" | "as-process" | "message")
-                        && !(command != "harklight-settle"
-                            && matches!(flag.as_str(), "session" | "in-reply-to"))
+                    !matches!(
+                        flag.as_str(),
+                        "as" | "as-user" | "as-process" | "message" | "account"
+                    ) && !(command != "harklight-settle"
+                        && matches!(flag.as_str(), "session" | "in-reply-to"))
                         && !(command == "harklight-settle" && flag == "op-id")
                         && !(revise
                             && matches!(
@@ -3847,6 +3857,7 @@ fn parse_flags(
                     message: message.ok_or("--message is required")?,
                     session: nonempty(flags, "session"),
                     in_reply_to,
+                    account: nonempty(flags, "account"),
                 }),
                 "harklight-settle" => {
                     let op_id = nonempty(flags, "op-id");
@@ -3857,6 +3868,7 @@ fn parse_flags(
                         identity,
                         message,
                         op_id,
+                        account: nonempty(flags, "account"),
                     })
                 }
                 _ => {
@@ -3885,6 +3897,7 @@ fn parse_flags(
                         clear_choices,
                         session: nonempty(flags, "session"),
                         in_reply_to,
+                        account: nonempty(flags, "account"),
                     })
                 }
             }
@@ -4000,7 +4013,7 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "message" | "handle"
+                        "as" | "as-user" | "as-process" | "account" | "message" | "handle"
                     )
                 })
             {
@@ -4024,6 +4037,7 @@ fn parse_flags(
                 identity: identity(flags)?,
                 message,
                 handle,
+                account: nonempty(flags, "account"),
             })
         }
         "harklight-retry" => {
@@ -4031,7 +4045,7 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "all" | "message" | "session"
+                        "as" | "as-user" | "as-process" | "account" | "all" | "message" | "session"
                     )
                 })
             {
@@ -4062,6 +4076,7 @@ fn parse_flags(
                 all,
                 message,
                 handle,
+                account: nonempty(flags, "account"),
             })
         }
         "spawn" => {
