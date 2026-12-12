@@ -160,11 +160,29 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
              HarklightSend.change_request(
                db,
                %{call | params: %{message_id: second.op, percent: 20, stage: "Build"}},
-               "progress", runner: update)
+               "progress",
+               runner: update
+             )
 
     # Ending the second subscription/follow must leave the first active.
-    record = HarklightLifecycle.lookup(db, second.op)
-    HarklightLifecycle.retract_committed(db, record, Id.uuid4())
+    retract = fn
+      ["journal-id"], "second" ->
+        {JSON.encode!(%{kind: "journal", journal_id: "journal-second"}), 0}
+
+      ["retract", "--item-id", "i13", "--op-id", op], "second" ->
+        {JSON.encode!(%{
+           kind: "committed",
+           operation: "retract",
+           op_id: op,
+           response: %{message: %{item_id: "i13", revision: 3}}
+         }), 0}
+    end
+
+    assert %{outcome: "committed"} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: "i13", handle: second.handle}},
+               "retract", runner: retract)
 
     assert rows(db, "SELECT handle,state FROM harklight_subscription_ends") == [
              [second.handle, "ended"]

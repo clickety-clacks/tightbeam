@@ -19,6 +19,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
     sentinel_subscriptions: "subscription_schema",
     harklight_pending_supersedes: "harklight_pending_supersedes_migration",
     harklight_account_identity: "harklight_identity_migration",
+    harklight_item_identity: "harklight_item_identity_migration",
     tool_call_transition: "tool_call_transition_migration",
     tool_call_full_output: "tool_call_full_output_migration",
     turn_events: "turn_event_migration",
@@ -58,6 +59,12 @@ defmodule Tightbeam.Schema.UpgradePlan do
         Map.new(@marker_tables, fn {step, table} ->
           applied? =
             case step do
+              :harklight_item_identity ->
+                if Tightbeam.HarklightItemIds.enabled?() or
+                     Tightbeam.HarklightItemIds.capture_enabled?(),
+                   do: table_exists?(txn, table) and Txn.q(txn, "SELECT id FROM #{table}") != [],
+                   else: true
+
               :supervision_receipt_cancellation ->
                 table_exists?(txn, table)
 
@@ -150,8 +157,9 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:stored_shape, :health_redelivery, :cycle},
           {:marker, :health_redelivery_cycle},
           {:stored_shape, :harklight_outage_checkpoint, :current},
-          {:marker, :harklight_pending_supersedes},
+          {:marker, :harklight_item_identity},
           {:marker, :harklight_account_identity},
+          {:marker, :harklight_pending_supersedes},
           {:stored_shape, :assignment_commit_ref_corrections, :current},
           {:stored_shape, :work_item_body, :present}
         ])

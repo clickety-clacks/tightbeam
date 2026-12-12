@@ -20,7 +20,9 @@ defmodule Tightbeam.HarklightIdentity do
                  Txn.exec(txn, """
                  DROP INDEX IF EXISTS harklight_send_bound_request;
                  CREATE UNIQUE INDEX harklight_send_bound_request
-                   ON harklight_send_operations(COALESCE(json_extract(payload,'$.account'),''),senderId,messageId);
+                   ON harklight_send_operations(
+                     CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload,'$.account'),'') END,
+                     senderId,messageId);
 
                  CREATE TABLE harklight_wake_requests_scoped (
                    senderId TEXT NOT NULL,

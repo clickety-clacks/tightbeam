@@ -793,14 +793,13 @@ defmodule Tightbeam.HarklightSend do
 
     with :ok <- origin!(db, call) do
       :global.trans({{__MODULE__, db, "change", message}, self()}, fn ->
-        record = HarklightLifecycle.lookup(db, message)
+        record = change_record(db, message, call.params[:handle])
 
         case HarklightLifecycle.unresolved_change(db, message, record) do
           nil ->
             change_request_locked(db, call, command, opts)
 
           change ->
-            record = HarklightLifecycle.lookup(db, message)
             unresolved_change_result(command, message, record, change)
         end
       end)
@@ -1043,8 +1042,17 @@ defmodule Tightbeam.HarklightSend do
   # refused. Without one, the caller's --session handle is passed through to
   # Harklight, which alone decides whether the change is allowed; the change then
   # touches no wake or subscription state.
+  defp change_record(db, message, nil), do: HarklightLifecycle.lookup(db, message)
+
+  defp change_record(db, message, handle) do
+    # Prefer this conversation when account-local IDs overlap, while keeping
+    # the existing mismatch refusal for a known send on another conversation.
+    HarklightLifecycle.lookup(db, message, {:handle, handle}) ||
+      HarklightLifecycle.lookup(db, message)
+  end
+
   defp change_target(db, message, handle) do
-    case HarklightLifecycle.lookup(db, message, if(handle, do: {:handle, handle}, else: :any)) do
+    case change_record(db, message, handle) do
       nil when is_nil(handle) ->
         {:error, {:refused, "harklight_session_required"}}
 
