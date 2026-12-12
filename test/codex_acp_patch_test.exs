@@ -246,6 +246,15 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
         "test -x #{Support.shell_quote(binary)}"
       )
 
+    codex_manifest =
+      Path.join([base, "adapters", "node_modules", Codex.install_package(), "package.json"])
+
+    codex_version_read =
+      Support.catalog_probe_argv(
+        "fixture@remote",
+        "cat #{Support.shell_quote(codex_manifest)}"
+      )
+
     codex_target = %{
       base_dir: base,
       host_name: "remote",
@@ -267,8 +276,9 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
              Codex.ensure_adapter(codex_target)
 
     assert_receive {:remote_command, ^codex_check}
+    assert_receive {:remote_command, ^codex_version_read}
     assert_receive {:remote_command, patch_command}
-    assert patch_command != codex_check
+    assert patch_command not in [codex_check, codex_version_read]
     refute_receive {:remote_command, _}
     assert File.read!(bundle) == Codex.patch_adapter_source(source)
     assert File.read_link!(binary) == bundle
