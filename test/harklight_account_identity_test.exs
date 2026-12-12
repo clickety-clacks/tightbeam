@@ -202,6 +202,56 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     assert rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op]) == before
   end
 
+  test "an explicit account handle preserves the unrecorded-item route", %{db: db, call: call} do
+    first = pending(db, call, "first")
+    assert %{state: "registered"} = bind(db, call, first)
+    original = rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op])
+    second = pending(db, call, "second")
+    {encoded, 0} = committed(second)
+    response = put_in(JSON.decode!(encoded)["response"], ["message", "item_id"], "i14")
+
+    assert %{state: "registered"} =
+             HarklightWakes.bind_send(
+               db,
+               call,
+               second.op,
+               second.payload,
+               JSON.encode!(response),
+               second.handle,
+               "app:example",
+               "i14"
+             )
+
+    runner = fn
+      ["message-get", "--item-id", "i13"], "second" ->
+        {JSON.encode!(%{
+           message: %{item_id: "i13", session: second.handle, sender: "app:example", revision: 1}
+         }), 0}
+
+      ["journal-id"], "second" ->
+        {JSON.encode!(%{kind: "journal", journal_id: "journal-second"}), 0}
+
+      ["retract", "--item-id", "i13", "--op-id", op], "second" ->
+        {JSON.encode!(%{
+           kind: "committed",
+           operation: "retract",
+           op_id: op,
+           response: %{message: %{item_id: "i13", revision: 2}}
+         }), 0}
+    end
+
+    assert %{outcome: "committed", subscription_effect: "none"} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: "i13", handle: second.handle}},
+               "retract", runner: runner)
+
+    assert rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op]) ==
+             original
+
+    assert rows(db, "SELECT * FROM harklight_subscription_ends") == []
+  end
+
   test "identity migration preserves predecessor rows and reopens idempotently", %{
     db: db,
     call: call

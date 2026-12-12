@@ -793,14 +793,15 @@ defmodule Tightbeam.HarklightSend do
 
     with :ok <- origin!(db, call) do
       :global.trans({{__MODULE__, db, "change", message}, self()}, fn ->
-        record = change_record(db, message, call.params[:handle])
+        case change_record(db, message, call.params[:handle]) do
+          {:error, code} ->
+            failure(command, code, early_reason(code), "failed", %{message_id: message})
 
-        case HarklightLifecycle.unresolved_change(db, message, record) do
-          nil ->
-            change_request_locked(db, call, command, opts)
-
-          change ->
-            unresolved_change_result(command, message, record, change)
+          record ->
+            case HarklightLifecycle.unresolved_change(db, message, record) do
+              nil -> change_request_locked(db, call, command, opts)
+              change -> unresolved_change_result(command, message, record, change)
+            end
         end
       end)
     else
@@ -1045,14 +1046,20 @@ defmodule Tightbeam.HarklightSend do
   defp change_record(db, message, nil), do: HarklightLifecycle.lookup(db, message)
 
   defp change_record(db, message, handle) do
-    # Prefer this conversation when account-local IDs overlap, while keeping
-    # the existing mismatch refusal for a known send on another conversation.
-    HarklightLifecycle.lookup(db, message, {:handle, handle}) ||
-      HarklightLifecycle.lookup(db, message)
+    # A handle selects its saved account even when this item is unrecorded.
+    # A different conversation in that account still retains the existing
+    # mismatch refusal; another account's item cannot establish that mismatch.
+    with {:ok, account} <- HarklightAccounts.for_handle(db, handle) do
+      HarklightLifecycle.lookup(db, message, {:handle, handle}) ||
+        HarklightLifecycle.lookup(db, message, {:account, account})
+    end
   end
 
   defp change_target(db, message, handle) do
     case change_record(db, message, handle) do
+      {:error, _} = error ->
+        error
+
       nil when is_nil(handle) ->
         {:error, {:refused, "harklight_session_required"}}
 
