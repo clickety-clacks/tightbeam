@@ -11,6 +11,9 @@ JSON-null accounts mean the implicit gateway connection; a literal named account
 uniqueness within each connection, including the implicit default. Request and
 lifecycle keys include the existing gateway conversation handle. Origins,
 operation IDs, handles, authorization and prepared payloads remain unchanged.
+A known handle stays on its saved connection: an explicit conflicting account is
+refused before an Agent send. Matching and omitted accounts continue on the saved
+connection; the refusal names it and explains how to continue.
 
 The binding migration copies existing requests and lifecycle rows, replaces the
 keys and indexes, and commits its marker in one database-owner migration

@@ -162,7 +162,10 @@ message follows or message retries. Existing conversation handles and operation
 IDs also select their recorded routes. `--account default` chooses the implicit
 gateway connection unless a configured connection is literally named `default`;
 in that case, `--account=` chooses the implicit connection and `--account default`
-chooses the named one. Sending keeps its existing account behavior.
+chooses the named one. Sending keeps its existing account spelling. A known conversation keeps its
+saved connection. An explicit `--account` naming a different connection is
+refused before sending; the result names the saved connection. Drop `--account`
+to keep using it, or start a new conversation.
 
 
 The result names the device. `sent` means it went to the app's open

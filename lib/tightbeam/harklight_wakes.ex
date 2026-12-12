@@ -746,6 +746,22 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
+  defp validate_binding_account_in_txn(txn, op_id, handle, payload) do
+    account = JSON.decode!(payload)["account"]
+
+    case Txn.q(
+           txn,
+           """
+           SELECT 1 FROM harklight_send_operations WHERE handle=?1 AND opId<>?2 AND state='bound'
+             AND json_extract(payload,'$.account') IS NOT ?3 LIMIT 1
+           """,
+           [handle, op_id, account]
+         ) do
+      [] -> :ok
+      _ -> {:error, "harklight_account_mismatch"}
+    end
+  end
+
   def bind_send(db, call, op_id, payload, result, handle, sender_id, message_id) do
     session_key = call.session_key
 
@@ -768,7 +784,8 @@ defmodule Tightbeam.HarklightWakes do
                     [op_id]
                   ) do
                [[^session_key, ^host, ^payload, nil, nil, nil, nil, "pending"]] ->
-                 with :ok <-
+                 with :ok <- validate_binding_account_in_txn(txn, op_id, handle, payload),
+                      :ok <-
                         Tightbeam.HarklightBriefings.validate_send_binding_in_txn(
                           txn,
                           op_id,
@@ -6947,8 +6964,8 @@ defmodule Tightbeam.HarklightWakes do
       else
         Txn.q(
           txn,
-          "SELECT sessionKey FROM harklight_wake_follows WHERE senderId=?1 AND messageId=?2 AND kind='message' AND state='open'",
-          [sender_id, message_id]
+          "SELECT sessionKey FROM harklight_wake_follows WHERE handle=?3 AND senderId=?1 AND messageId=?2 AND kind='message' AND state='open'",
+          [sender_id, message_id, handle]
         )
         |> List.flatten()
       end

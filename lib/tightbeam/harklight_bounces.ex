@@ -59,7 +59,7 @@ defmodule Tightbeam.HarklightBounces do
   FROM harklight_wake_requests r
   JOIN harklight_wake_handles h ON h.handle=r.handle
   LEFT JOIN harklight_send_operations o
-    ON o.senderId=r.senderId AND o.messageId=r.messageId AND o.state='bound'
+    ON o.handle=r.handle AND o.senderId=r.senderId AND o.messageId=r.messageId AND o.state='bound'
   """
 
   def ensure_schema(db) do
@@ -264,12 +264,21 @@ defmodule Tightbeam.HarklightBounces do
   # In compatibility mode, migrated items are resolved on the read path.
   defp registration(txn, candidate) do
     item = candidate.item || %{}
+    handle = candidate.handle || item["session"]
+    scope = Map.take(candidate, [:account])
 
     direct =
-      Txn.q(txn, @registration_sql <> " WHERE r.messageId=?1 AND r.handle=?2", [
-        candidate.item_id,
-        candidate.handle || item["session"]
-      ])
+      Txn.q(
+        txn,
+        @registration_sql <>
+          " WHERE r.messageId=?1 AND (?2 IS NULL OR r.handle=?2) AND (?3=0 OR json_extract(o.payload,'$.account') IS ?4)",
+        [
+          candidate.item_id,
+          handle,
+          if(Map.has_key?(scope, :account), do: 1, else: 0),
+          scope[:account]
+        ]
+      )
       |> Enum.filter(fn [_, sender | _] -> is_nil(item["sender"]) or sender == item["sender"] end)
 
     rows =
@@ -278,7 +287,8 @@ defmodule Tightbeam.HarklightBounces do
               HarklightItemIds.migrated_in_txn(
                 txn,
                 candidate.item_id,
-                candidate.handle || item["session"]
+                handle,
+                scope
               )} do
           {[], {:ok, handle, sender, message_id}} ->
             Txn.q(
@@ -298,7 +308,7 @@ defmodule Tightbeam.HarklightBounces do
             rows
         end
       else
-        legacy_registration(txn, direct, item)
+        legacy_registration(txn, direct, item, handle, scope)
       end
 
     case rows do
@@ -326,13 +336,21 @@ defmodule Tightbeam.HarklightBounces do
     end
   end
 
-  defp legacy_registration(txn, direct, item) do
+  defp legacy_registration(txn, direct, item, handle, scope) do
     case {direct, item["legacy_message_id"], item["sender"]} do
       {[], legacy, sender} when is_binary(legacy) and is_binary(sender) ->
-        Txn.q(txn, @registration_sql <> " WHERE r.senderId=?1 AND r.messageId=?2", [
-          sender,
-          legacy
-        ])
+        Txn.q(
+          txn,
+          @registration_sql <>
+            " WHERE r.senderId=?1 AND r.messageId=?2 AND (?3 IS NULL OR r.handle=?3) AND (?4=0 OR json_extract(o.payload,'$.account') IS ?5)",
+          [
+            sender,
+            legacy,
+            handle,
+            if(Map.has_key?(scope, :account), do: 1, else: 0),
+            scope[:account]
+          ]
+        )
 
       {rows, _, _} ->
         rows
@@ -624,6 +642,10 @@ defmodule Tightbeam.HarklightBounces do
            end) do
       DB.transaction(db, fn txn ->
         :ok = HarklightItemIds.import_in_txn(txn, legacy)
+
+        candidates =
+          Enum.map(candidates, &Map.put(&1, :account, Keyword.get(opts, :harklight_account)))
+
         process_in_txn(txn, candidates, :read)
       end)
     end

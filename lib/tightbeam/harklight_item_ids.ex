@@ -38,14 +38,19 @@ defmodule Tightbeam.HarklightItemIds do
     end
   end
 
-  def migrated_in_txn(txn, item_id, handle) do
+  def migrated_in_txn(txn, item_id, handle, scope \\ %{}) do
     case Txn.q(
            txn,
-           "SELECT handle,senderId,messageId FROM harklight_item_ids WHERE itemId=?1 AND handle=?2",
-           [item_id, handle]
+           """
+           SELECT i.handle,i.senderId,i.messageId FROM harklight_item_ids i
+           WHERE i.itemId=?1 AND (?2 IS NULL OR i.handle=?2)
+             AND (?3=0 OR EXISTS(SELECT 1 FROM harklight_send_operations s
+               WHERE s.handle=i.handle AND s.state='bound' AND json_extract(s.payload,'$.account') IS ?4))
+           """,
+           [item_id, handle, if(Map.has_key?(scope, :account), do: 1, else: 0), scope[:account]]
          ) do
       [[handle, sender_id, message_id]] -> {:ok, handle, sender_id, message_id}
-      [] -> :unregistered
+      _ -> :unregistered
     end
   end
 

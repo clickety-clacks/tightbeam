@@ -959,15 +959,31 @@ defmodule Tightbeam.HarklightHub do
                LEFT JOIN harklight_command_results c ON c.opId=s.opId
                WHERE s.state='pending' AND s.attemptedAt IS NOT NULL AND c.opId IS NULL
                  AND json_extract(s.payload,'$.request.session_handle')=?1
-                 AND json_extract(s.payload,'$.request.protocol')=2)
+                 AND json_extract(s.payload,'$.request.protocol')=2
+                 AND json_extract(s.payload,'$.account') IS ?2)
            """,
-           [handle]
+           [handle, state.account]
          ) do
-      {:ok, [[known, _]]} when known in ["active", "unavailable"] -> {:ok, handle, row}
-      {:ok, [["complete", _]]} -> reopened(state, handle, row)
-      {:ok, [[nil, 1]]} -> {:keep, handle, row}
-      {:ok, _} -> :pass
-      {:error, reason} -> db_error("shared feed route", reason)
+      {:ok, [[known, _]]} when known in ["active", "unavailable", "complete"] ->
+        case HarklightAccounts.for_handle(state.db, handle) do
+          {:ok, account} when account == state.account ->
+            if known == "complete", do: reopened(state, handle, row), else: {:ok, handle, row}
+
+          {:ok, _} ->
+            :pass
+
+          {:error, reason} ->
+            db_error("shared feed route account", reason)
+        end
+
+      {:ok, [[nil, 1]]} ->
+        {:keep, handle, row}
+
+      {:ok, _} ->
+        :pass
+
+      {:error, reason} ->
+        db_error("shared feed route", reason)
     end
   end
 
