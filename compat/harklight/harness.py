@@ -269,12 +269,20 @@ class World:
         self.trace.write(time.strftime("%H:%M:%S ") + " ".join(str(v) for v in x) + "\n")
         self.trace.flush()
 
-    def run(self, argv, env=None, cwd=None, input=None, timeout=240):
+    def run(self, argv, env=None, cwd=None, input=None, timeout=240, *, private=False):
         if None in argv:
             raise NotSent(f"{os.path.basename(str(argv[0]))} {' '.join(str(a) for a in argv[1:2])} needs a message or value that an earlier step did not produce")
-        p = subprocess.run(argv, env=env, cwd=cwd or self.work, input=input, capture_output=True, text=True, timeout=timeout,
-                           stdin=None if input is not None else subprocess.DEVNULL)
-        self.log("$", " ".join(argv)[:700], "\n rc", p.returncode, "\n out", p.stdout[:5000], "\n err", p.stderr[:2000])
+        try:
+            p = subprocess.run(argv, env=env, cwd=cwd or self.work, input=input, capture_output=True, text=True, timeout=timeout,
+                               stdin=None if input is not None else subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            if private:
+                raise RuntimeError("private fixture command timed out") from None
+            raise
+        if private:
+            self.log("private fixture command exit", p.returncode)
+        else:
+            self.log("$", " ".join(argv)[:700], "\n rc", p.returncode, "\n out", p.stdout[:5000], "\n err", p.stderr[:2000])
         return p.returncode, p.stdout, p.stderr
 
     def base_env(self, **extra):
@@ -365,9 +373,9 @@ exit 127
         self.penv = self.hl_env(self.person_identity, f"{w}/person/state", self.ports["device"])
 
     # ---- Server bring-up through the stack fixture (--stack-fixture)
-    def stack(self, verb, *args):
-        rc, out, err = self.run(["python3", "-I", self.fixture, verb, "--root", self.stack_root, *args], env=self.base_env(PATH=os.environ.get("PATH", "/usr/bin:/bin")), timeout=600)
-        assert rc == 0, f"stack {verb} failed: " + (out + err)[-600:]
+    def stack(self, verb, *args, private=False):
+        rc, out, err = self.run(["python3", "-I", self.fixture, verb, "--root", self.stack_root, *args], env=self.base_env(PATH=os.environ.get("PATH", "/usr/bin:/bin")), timeout=600, private=private)
+        assert rc == 0, f"stack {verb} failed" + ("" if private else ": " + (out + err)[-600:])
         return out
 
     def stack_server(self):
@@ -1699,8 +1707,97 @@ def scenario_agent_stderr(w):
         g.stop()
 
 
+# Setup naming is opt-in: old compatibility cells keep their original operations.
+SETUP_NAMING_REQUIRED = ["naming.default", "naming.explicit", "naming.routing"]
+
+
+def scenario_setup_naming(w):
+    """Real wrapper -> released Agent setup -> invitation approval -> Server readback."""
+    import hashlib
+
+    assert w.fixture, "setup-naming needs --stack-fixture from the Server release"
+    R = w.R
+    for key, path in (("setup_naming_cli_sha256", w.TB), ("agent_binary_sha256", w.agent)):
+        with open(path, "rb") as f:
+            R.versions[key] = hashlib.file_digest(f, "sha256").hexdigest()
+    R.scope = "setup-naming"
+    host = socket.gethostname().split(".")[0]
+    expected_default = f"Tightbeam on {host}"
+    devices = []
+    for name, label in (("default", None), ("explicit", "Compat chosen connection")):
+        d = f"{w.work}/naming-{name}"
+        os.makedirs(d, mode=0o700)
+        invitation = f"{d}/invitation.json"
+        w.stack("owner", "invite", "--output", invitation, private=True)
+        base = f"{d}/base"
+        identity = f"{base}/harklight/identity"
+        # The inherited harness conflicts deliberately. Only Tightbeam's real
+        # wrapper supplies 'tightbeam'; the fixture never supplies it.
+        env = w.base_env(PATH=f"{os.path.dirname(w.agent)}:/usr/bin:/bin",
+                         TIGHTBEAM_BASE_DIR=base, HARKLIGHT_HARNESS="Other Harness",
+                         CLAUDECODE="1", CODEX_THREAD_ID="compat-thread", CODEX_CI="1")
+        args = [w.TB, "harklight-agent", "setup", invitation]
+        if label:
+            args += ["--label", label]
+        output = f"{d}/setup-output"
+        with open(output, "w") as log:
+            proc = subprocess.Popen(args, env=env, cwd=d, stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=log, start_new_session=True)
+        def wait_for(find, what):
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                found = find()
+                if found:
+                    return found
+                assert proc.poll() is None, f"setup ended before {what}; private output retained in scratch"
+                time.sleep(0.5)
+            raise AssertionError(f"setup timed out waiting for {what}")
+        try:
+            code = wait_for(lambda: re.search(r"Code on device:\s+(\S+)", open(output).read()), "approval code").group(1)
+            approval = w.stack("owner", "approve", "--code", code, private=True)
+            expected = label or expected_default
+            # This CLI performs an authenticated Server lookup before approval.
+            assert f"Connection name (unsafe bytes escaped): {expected}\n" in approval, "owner readback name differs"
+            wait_for(lambda: "Sent a test question" in open(output).read(), "test question")
+            def question():
+                rc, out, err = w.run([w.person_bin, "inbox", "--limit", "50"], env=w.penv)
+                assert rc == 0, "person inbox failed"
+                return next((i for i in (parse(out) or {}).get("items", [])
+                             if i.get("terminal") is None and i.get("message", {}).get("title") == "Harklight is connected"), None)
+            item = wait_for(question, "test question in Server inbox")
+            rc, out, err = w.run([w.person_bin, "answer", "--item-id", item["item_id"],
+                                  "--request-revision", str(item["request_revision"]), "--comment", "Ready"], env=w.penv)
+            assert rc == 0, "answer to setup question failed"
+            assert proc.wait(timeout=90) == 0, "setup did not finish successfully"
+            # Read the approved connection through the public device API; no DB
+            # reads, fabricated replies or credential values enter the result.
+            rc, out, err = w.run(["curl", "--silent", "--show-error", "--fail", "--noproxy", "*",
+                                  "--cacert", w.ca, "--cert", f"{identity}/identity.pem",
+                                  "--key", f"{identity}/identity.key",
+                                  f"https://localhost:{w.ports['device']}/v2/me"], env=w.base_env())
+            assert rc == 0, "Server /v2/me readback failed"
+            principal = (parse(out) or {}).get("principal", {})
+            R.check(f"naming.{name}", principal.get("connection_name") == expected,
+                    f"owner approval and /v2/me agree with {'explicit --label' if label else 'Tightbeam on short runtime hostname'}")
+            devices.append(principal.get("device_id"))
+            rc, out, err = w.run([w.TB, "harklight-agent", "accounts"], env=env)
+            accounts = (parse(out) or {}).get("accounts", [])
+            R.check("naming.routing", rc == 0 and [a.get("account") for a in accounts] == ["default"]
+                    and os.path.isfile(f"{identity}/identity.pem")
+                    and os.path.isdir(f"{base}/harklight/state"),
+                    f"{name}: default account key and Tightbeam identity/state directories retained")
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=15)
+    # Each case was enrolled separately, so an existing connection cannot hide
+    # a default-name regression in the second case.
+    R.check("naming.routing", all(devices) and len(set(devices)) == 2, "two distinct approved connection keys")
+
+
 LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": (SHARED_REQUIRED, scenario_shared),
-        "agent-stderr": (STDERR_REQUIRED, scenario_agent_stderr)}
+        "agent-stderr": (STDERR_REQUIRED, scenario_agent_stderr),
+        "setup-naming": (SETUP_NAMING_REQUIRED, scenario_setup_naming)}
 
 
 def main():
@@ -1716,7 +1813,7 @@ def main():
     ap.add_argument("--sender-prefix", default="", help="prefix for the sender ids the run uses, e.g. app:tightbeam-e2e/<run-id>/ (senders become <prefix>compat and <prefix>legacy)")
     ap.add_argument("--stack-fixture", help="Harklight's e2e stack fixture (fixtures/e2e-stack/stack from a Server release) to bring the Server up with, instead of this harness's own bring-up")
     ap.add_argument("--only", help="comma-separated scenarios (debugging; the run then cannot pass)")
-    ap.add_argument("--scenario", choices=sorted(LONG), help="run this long scenario instead of the compatibility set")
+    ap.add_argument("--scenario", choices=sorted(LONG), help="run only this opt-in scenario (setup-naming requires --stack-fixture; checks real setup default and explicit connection names)")
     a = ap.parse_args()
     if a.sender_prefix:
         global SENDER, LEGACY_SENDER

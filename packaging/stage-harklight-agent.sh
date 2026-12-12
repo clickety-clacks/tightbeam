@@ -1,5 +1,5 @@
 #!/bin/sh
-# Put the newest published Harklight Agent release into the payload's libexec/,
+# Put the pinned Harklight Agent release into the payload's libexec/,
 # which is on no PATH. The archive is verified against that release's
 # SHA256SUMS, and libexec/harklight-agent.json records what was taken. Any
 # failed step fails the package build. A person's own harklight-agent is
@@ -13,19 +13,13 @@ case "$2-$3" in
   *) echo "harklight agent: unsupported platform $2-$3" >&2; exit 1 ;;
 esac
 repository=https://github.com/clickety-clacks/harklight-agent
+tag=v0.2.28
 download=$(mktemp -d)
 trap 'rm -rf "$download"' EXIT HUP INT TERM
 fetch() {
   curl --fail --silent --show-error --location --retry 3 "$@"
 }
 
-# releases/latest redirects to the newest full release's tag page.
-latest=$(fetch --output /dev/null --write-out '%{url_effective}' "$repository/releases/latest")
-tag=${latest##*/releases/tag/}
-if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-  echo "harklight agent: cannot read the latest release tag from $latest" >&2
-  exit 1
-fi
 version=${tag#v}
 name="harklight-agent-$version-$target"
 asset="$name.tar.gz"

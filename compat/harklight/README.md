@@ -35,7 +35,7 @@ Output: `OUT/result.json`, one `COMPAT <operation> PASS|FAIL <detail>` line per 
 Exit 0 only if every operation passed; an operation that did not run counts against the result.
 Without `--legacy-dir` the two pre-0.2 message rows are `not_run`.
 
-## Long scenarios
+## Opt-in scenarios
 
 `--scenario NAME` runs one long scenario instead of the compatibility set, with its own operations.
 The compatibility cells never run these.
@@ -63,6 +63,10 @@ The compatibility cells never run these.
   (`ATTENTION_SERVER_CHAT_WINDOW_MS`). A Server older than 0.2.47 has neither the setting nor the
   close time: it keeps its ten-minute window and the two close checks fail. A Server older than 0.2.49
   does not take the stream's declaration, so the stream does not start.
+- `setup-naming` (a few minutes, needs Agent 0.2.28 or newer and the released Server's
+  `--stack-fixture`): two setups run through `tightbeam harklight-agent`. The Server reports
+  `Tightbeam on <short hostname>` for the default and the chosen name for `--label`.
+  Both connections keep the same local account key and separate identity and state directories.
 - `agent-stderr` (a few minutes): the Agent under test runs behind a wrapper that writes, on stderr
   before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
   A request sent through Tightbeam and a revision of it must still commit and reach the Server:
