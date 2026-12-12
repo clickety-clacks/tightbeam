@@ -207,7 +207,9 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
     full = ProviderAccounts.shared_id(db, "codex", @host)
     {:ok, row} = ProviderAccounts.onboarding_target(db, @host, "openai", "codex", "new", "Second")
     limited = row["id"]
-    {:ok, :ok} = ProviderAccounts.mark_signed_in(db, limited, %{"identityReason" => "not_checked"})
+
+    {:ok, :ok} =
+      ProviderAccounts.mark_signed_in(db, limited, %{"identityReason" => "not_checked"})
 
     start_supervised!({ConnRegistry, name: ConnRegistry})
     start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
@@ -254,7 +256,9 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
     end
 
     catalog =
-      start_supervised!({CatalogStub, %{{@host, "codex"} => [entry.(@model), entry.(@other_model)]}})
+      start_supervised!(
+        {CatalogStub, %{{@host, "codex"} => [entry.(@model), entry.(@other_model)]}}
+      )
 
     config = %{
       base_dir: base,

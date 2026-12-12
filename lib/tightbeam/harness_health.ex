@@ -1060,6 +1060,16 @@ defmodule Tightbeam.HarnessHealth do
         assessment.replay_class
       end
 
+    # A provider login whose plan does not offer the session's model refuses
+    # the model before any request. Keep the message, held against that login,
+    # until a different login serves this harness on this host.
+    account_model_hold? =
+      Keyword.get(opts, :provider_accounts_enabled, false) and
+        is_binary(Map.get(turn, :account_id)) and
+        Map.get(assessment, :model_selection_refusal?, false)
+
+    replay_class = if account_model_hold?, do: "model_unavailable", else: replay_class
+
     case assessment.class do
       nil ->
         # The terminal failure path has no assistant output. Preserve a
@@ -1068,6 +1078,9 @@ defmodule Tightbeam.HarnessHealth do
         if replay_class do
           Wakes.record_health_redelivery_source_in_txn(txn, turn.seq, replay_class)
         end
+
+        if account_model_hold?,
+          do: Wakes.rearm_account_redelivery_in_txn(txn, turn.seq, replay_class)
 
         nil
 
@@ -1134,7 +1147,8 @@ defmodule Tightbeam.HarnessHealth do
         if replay_class do
           Wakes.record_health_redelivery_source_in_txn(txn, turn.seq, replay_class)
 
-          if decision in [:switched, :late_failure, :no_replay, :all_exhausted] do
+          if account_model_hold? or
+               decision in [:switched, :late_failure, :no_replay, :all_exhausted] do
             Wakes.rearm_account_redelivery_in_txn(txn, turn.seq, replay_class)
           end
 
