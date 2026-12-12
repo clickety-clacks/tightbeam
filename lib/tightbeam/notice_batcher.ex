@@ -1433,6 +1433,35 @@ defmodule Tightbeam.NoticeBatcher do
     end)
   end
 
+  @doc "Read batch references for source wakes, preserving each source's reference order."
+  def source_refs_many(_db, []), do: %{}
+
+  def source_refs_many(db, source_wake_ids) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT m.sourceWakeId, m.memberId, m.batchId, m.state, b.deliveryWakeId, b.state
+        FROM notice_batch_members m
+        JOIN notice_batches b ON b.batchId=m.batchId
+        WHERE m.sourceWakeId IN (SELECT value FROM json_each(?1))
+        ORDER BY m.addedAt, m.memberId
+        """,
+        [JSON.encode!(source_wake_ids)]
+      )
+
+    Enum.group_by(rows, &hd/1, fn
+      [_source, member_id, batch_id, member_state, wake_id, batch_state] ->
+        %{
+          member_id: member_id,
+          batch_id: batch_id,
+          member_state: member_state,
+          delivery_wake_id: wake_id,
+          batch_state: batch_state
+        }
+    end)
+  end
+
   defp source_readable?(db, source_wake_id, {:user, user_id})
        when is_binary(user_id) and user_id != "" do
     row_exists?(
