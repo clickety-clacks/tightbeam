@@ -61,7 +61,8 @@
       "strict": true,
       "params": {
         "messageId": {"type": "string", "flag": "message", "required": true},
-        "chat": {"type": "boolean", "flag": "chat"}
+        "chat": {"type": "boolean", "flag": "chat"},
+        "account": {"type": "string", "flag": "account"}
       }
     },
     "harklight-retry": {
@@ -72,7 +73,8 @@
       "params": {
         "all": {"type": "boolean", "flag": "all"},
         "messageId": {"type": "string", "flag": "message"},
-        "handle": {"type": "string", "flag": "session"}
+        "handle": {"type": "string", "flag": "session"},
+        "account": {"type": "string", "flag": "account"}
       },
       "exactlyOne": [["all", "messageId", "handle"]]
     }

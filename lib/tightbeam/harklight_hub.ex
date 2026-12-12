@@ -915,8 +915,12 @@ defmodule Tightbeam.HarklightHub do
   defp route(state, %{"data" => %{"item_id" => item}} = row) when is_binary(item) do
     case DB.query(
            state.db,
-           "SELECT DISTINCT handle FROM harklight_wake_requests WHERE messageId=?1",
-           [item]
+           """
+           SELECT DISTINCT r.handle FROM harklight_wake_requests r
+           JOIN harklight_send_operations s ON s.handle=r.handle AND s.senderId=r.senderId AND s.messageId=r.messageId
+           WHERE r.messageId=?1 AND s.state='bound' AND json_extract(s.payload,'$.account') IS ?2
+           """,
+           [item, state.account]
          ) do
       {:ok, [[handle]]} ->
         followed(state, handle, row)
@@ -955,15 +959,31 @@ defmodule Tightbeam.HarklightHub do
                LEFT JOIN harklight_command_results c ON c.opId=s.opId
                WHERE s.state='pending' AND s.attemptedAt IS NOT NULL AND c.opId IS NULL
                  AND json_extract(s.payload,'$.request.session_handle')=?1
-                 AND json_extract(s.payload,'$.request.protocol')=2)
+                 AND json_extract(s.payload,'$.request.protocol')=2
+                 AND json_extract(s.payload,'$.account') IS ?2)
            """,
-           [handle]
+           [handle, state.account]
          ) do
-      {:ok, [[known, _]]} when known in ["active", "unavailable"] -> {:ok, handle, row}
-      {:ok, [["complete", _]]} -> reopened(state, handle, row)
-      {:ok, [[nil, 1]]} -> {:keep, handle, row}
-      {:ok, _} -> :pass
-      {:error, reason} -> db_error("shared feed route", reason)
+      {:ok, [[known, _]]} when known in ["active", "unavailable", "complete"] ->
+        case HarklightAccounts.for_handle(state.db, handle) do
+          {:ok, account} when account == state.account ->
+            if known == "complete", do: reopened(state, handle, row), else: {:ok, handle, row}
+
+          {:ok, _} ->
+            :pass
+
+          {:error, reason} ->
+            db_error("shared feed route account", reason)
+        end
+
+      {:ok, [[nil, 1]]} ->
+        {:keep, handle, row}
+
+      {:ok, _} ->
+        :pass
+
+      {:error, reason} ->
+        db_error("shared feed route", reason)
     end
   end
 

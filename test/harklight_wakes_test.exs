@@ -4534,6 +4534,80 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   @tag shared_feed: true
+  test "a shared feed cannot route a singleton item binding from another account", %{
+    db: db,
+    call: call
+  } do
+    with_hosted_account!()
+    handle = Tightbeam.Id.uuid4()
+    op = Tightbeam.Id.uuid4()
+
+    payload =
+      @payload
+      |> JSON.decode!()
+      |> Map.put("account", "hosted")
+      |> put_in(["request", "session_handle"], handle)
+      |> put_in(["request", "message", "message_id"], "only-hosted")
+      |> JSON.encode!()
+
+    assert %{state: "pending"} = HarklightWakes.prepare_send(db, call, op, payload)
+
+    assert %{state: "registered"} =
+             HarklightWakes.bind_send(
+               db,
+               call,
+               op,
+               payload,
+               @result,
+               handle,
+               "sender",
+               "only-hosted"
+             )
+
+    stream_position!(db, 8)
+
+    rows =
+      [feed_chat(9, "only-hosted", "foreign-account"), feed_chat(10, "request", "local-account")]
+      |> Enum.map_join(" ", &"'#{JSON.encode!(&1)}'")
+
+    fake_harklight_agent!(
+      """
+      printf '%s\n' "$*" >> "$0.calls"
+      case "$*" in
+        'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+          printf '%s\n' #{rows} '{"kind":"caught_up","rev":10}' ;;
+        'message-get --item-id only-hosted')
+          printf '%s\n' '{"kind":"refused","operation":"message-get","status":404}' ; exit 2 ;;
+        *) exit 2 ;;
+      esac
+      exec sleep 300
+      """,
+      "0.2.19"
+    )
+
+    agent = System.find_executable("harklight-agent")
+
+    start_supervised!(
+      {Tightbeam.HarklightHub,
+       db: db, child_opts: Application.get_env(:tightbeam, :harklight_child_opts, [])}
+    )
+
+    assert eventually(fn ->
+             DB.query(db, "SELECT rev FROM harklight_account_feeds WHERE account='' ") ==
+               {:ok, [[10]]}
+           end)
+
+    assert {:ok, [[@handle, "request"]]} =
+             DB.query(db, "SELECT handle,messageId FROM harklight_wake_entries")
+
+    assert File.read!(agent <> ".calls") =~ "message-get --item-id only-hosted"
+    stop_supervised!(Tightbeam.HarklightHub)
+    child_opts = Application.get_env(:tightbeam, :harklight_child_opts, [])
+    assert :ok = Tightbeam.HarklightChild.await_stopped({:account, ""}, child_opts)
+    assert :ok = Tightbeam.HarklightChild.await_stopped({:account, "", :read}, child_opts)
+  end
+
+  @tag shared_feed: true
   test "with the shared feed, conversations of different sessions are followed on one stream " <>
          "and a gateway start continues from the account's position",
        %{db: db, main: main, session: session} do

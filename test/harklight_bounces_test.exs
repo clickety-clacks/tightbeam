@@ -1246,6 +1246,121 @@ defmodule Tightbeam.HarklightBouncesTest do
     assert {:error, _reason} = HarklightBounces.read_pass(db, runner: runner)
   end
 
+  test "duplicate item IDs retain each account's bounce title and acknowledgment route", %{
+    db: db,
+    main: main
+  } do
+    with_hosted_account!()
+    worker = agent(db, "worker", main)
+    conversation(db, @handle, worker)
+    sent(db, @handle, "shared-item")
+    conversation(db, @other_handle, worker)
+    sent(db, @other_handle, "shared-item", "hosted")
+
+    {_calls, runner} =
+      accounts_runner(%{
+        nil => [
+          item("shared-item", @handle,
+            title: "Local current title",
+            advisories: [advisory("adv-local")]
+          )
+        ],
+        "hosted" => [
+          item("shared-item", @other_handle,
+            title: "Hosted current title",
+            advisories: [advisory("adv-hosted")]
+          )
+        ]
+      })
+
+    assert {:ok, summary} = HarklightBounces.read_pass(db, runner: runner)
+    assert Enum.sort(summary.woken) == ["adv-hosted", "adv-local"]
+    prompts = wake_rows(db, "SELECT prompt FROM wakes") |> List.flatten() |> Enum.join("\n")
+    assert prompts =~ "Hosted current title"
+    assert prompts =~ "Local current title"
+    {calls, runner} = accounts_runner(%{})
+    assert {:ok, false} = HarklightBounces.ack_owed(db, runner: runner)
+
+    acks =
+      for {["advisory-ack", "--item-id", item | _], account} <- Agent.get(calls, & &1),
+          do: {item, account}
+
+    assert Enum.sort(acks) == [{"shared-item", nil}, {"shared-item", "hosted"}]
+  end
+
+  test "legacy advisory fallback and migrated lookup retain the duplicate item's handle", %{
+    db: db,
+    main: main
+  } do
+    with_hosted_account!()
+    worker = agent(db, "worker", main)
+    conversation(db, @handle, worker)
+    sent(db, @handle, "same-legacy")
+    conversation(db, @other_handle, worker)
+    sent(db, @other_handle, "same-legacy", "hosted")
+
+    {:ok, _} =
+      DB.query(
+        db,
+        "UPDATE harklight_send_operations SET payload=json_set(payload,'$.request.protocol',1)"
+      )
+
+    previous =
+      for flag <- [:harklight_item_id_capture, :harklight_item_id_matching],
+          do: {flag, Application.fetch_env(:tightbeam, flag)}
+
+    on_exit(fn ->
+      for {flag, value} <- previous do
+        case value do
+          {:ok, value} -> Application.put_env(:tightbeam, flag, value)
+          :error -> Application.delete_env(:tightbeam, flag)
+        end
+      end
+    end)
+
+    Application.put_env(:tightbeam, :harklight_item_id_capture, true)
+    :ok = HarklightItemIds.ensure_schema(db)
+
+    for {matching, has_session} <- [{false, true}, {false, false}, {true, true}, {true, false}] do
+      Application.put_env(:tightbeam, :harklight_item_id_matching, matching)
+
+      ids = [
+        "legacy-local-#{matching}-#{has_session}",
+        "legacy-hosted-#{matching}-#{has_session}"
+      ]
+
+      [local_id, hosted_id] = ids
+
+      {_calls, runner} =
+        accounts_runner(%{
+          nil => [
+            item("same-current", @handle,
+              extra: %{
+                "legacy_message_id" => "same-legacy",
+                "session" => if(has_session, do: @handle, else: nil)
+              },
+              advisories: [advisory(local_id)]
+            )
+          ],
+          "hosted" => [
+            item("same-current", @other_handle,
+              extra: %{
+                "legacy_message_id" => "same-legacy",
+                "session" => if(has_session, do: @other_handle, else: nil)
+              },
+              advisories: [advisory(hosted_id)]
+            )
+          ]
+        })
+
+      assert {:ok, summary} = HarklightBounces.read_pass(db, runner: runner)
+      assert Enum.sort(summary.woken) == Enum.sort(ids)
+    end
+
+    assert Enum.sort([[@handle], [@other_handle]]) ==
+             wake_rows(db, "SELECT DISTINCT handle FROM harklight_bounces ORDER BY handle")
+  end
+
   test "a bounce is acknowledged on its conversation's account", ctx do
     %{db: db, main: main} = ctx
     with_hosted_account!()

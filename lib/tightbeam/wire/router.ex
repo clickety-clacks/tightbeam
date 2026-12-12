@@ -5293,17 +5293,17 @@ defmodule Tightbeam.Wire.Router do
         progress_plan_json blocked next_update_due account
       )a,
     "harklight-progress" =>
-      ~w(message_id percent stage note progress_plan_json blocked next_update_due)a,
+      ~w(message_id percent stage note progress_plan_json blocked next_update_due account)a,
     "harklight-revise" =>
-      ~w(message_id base_revision title body choices clear_choices handle in_reply_to)a,
-    "harklight-retract" => ~w(message_id handle in_reply_to)a,
-    "harklight-settle" => ~w(message_id op_id)a,
+      ~w(message_id base_revision title body choices clear_choices handle in_reply_to account)a,
+    "harklight-retract" => ~w(message_id handle in_reply_to account)a,
+    "harklight-settle" => ~w(message_id op_id account)a,
     "harklight-listener-restore" => ~w(handle)a,
     "harklight-read" => ~w(handle)a,
     "harklight-ack" => ~w(handle event_id)a,
     "harklight-reply" => ~w(handle request_id in_reply_to body op_id)a,
     "harklight-result" => ~w(handle request_id in_reply_to status op_id)a,
-    "harklight-follow" => ~w(message_id handle)a,
+    "harklight-follow" => ~w(message_id handle account)a,
     "harklight-briefings-catchup" => ~w(limit rule)a,
     "work-item-list" =>
       ~w(state status owner_user_id created_by_session created_by_user is_bug spec_ref_name holder_key limit after)a,

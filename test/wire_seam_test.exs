@@ -623,7 +623,12 @@ defmodule Tightbeam.Wire.SeamTest do
 
     assert sent["outcome"] == "committed"
     assert_received {:prepare_args, args}
-    assert ["--blocked=Waiting for the index snapshot", "--next-update-due", "2026-12-10T09:33:20Z"] =
+
+    assert [
+             "--blocked=Waiting for the index snapshot",
+             "--next-update-due",
+             "2026-12-10T09:33:20Z"
+           ] =
              Enum.take(args, -3)
 
     assert {:ok, [["2026-12-10T09:33:20Z", "Waiting for the index snapshot"]]} =
@@ -990,6 +995,567 @@ defmodule Tightbeam.Wire.SeamTest do
 
     assert JSON.decode!(response.resp_body)["error"]["code"] == "unknown_review_target"
     assert assignment_id(ctx.db, "review a ghost") == nil
+  end
+
+  test "connection collisions settle the original operation and deliver only to its origin",
+       ctx do
+    handles = %{
+      nil => "8bffb988-609c-4359-94d4-25da815ef9da",
+      "hosted" => "b86ca416-9025-4c66-a071-0cc8adad9aa2",
+      "default" => "cf7ec490-6dd5-46cf-90b9-1d7dd211d74e"
+    }
+
+    previous = Application.get_env(:tightbeam, :harklight_accounts, %{})
+    Application.put_env(:tightbeam, :harklight_accounts, %{"hosted" => %{}, "default" => %{}})
+    on_exit(fn -> Application.put_env(:tightbeam, :harklight_accounts, previous) end)
+    parent = self()
+
+    runner = fn args, account ->
+      handle = Map.fetch!(handles, account)
+
+      metadata = %{
+        sender: "sender",
+        session: handle,
+        message: %{title: "Question", body: "", message_type: "fyi"},
+        files: [],
+        supersedes: [],
+        supersedes_local: []
+      }
+
+      case args do
+        ["journal-id"] ->
+          harklight_frame(%{kind: "journal", journal_id: "wire-fixture-journal"})
+
+        ["send", "--prepare", "--op-id", op | _] ->
+          harklight_frame(harklight_prepared(op, handle, metadata))
+
+        ["send", "--execute", "--op-id", op] ->
+          send(parent, {:executed, account, op})
+          harklight_frame(harklight_committed(op, handle, metadata, []))
+
+        ["retry", "--op-id", op, "--journal-id", "wire-fixture-journal"] ->
+          send(parent, {:retried, account, op})
+          harklight_frame(harklight_committed(op, handle, metadata, []))
+
+        [command | args] when command in ["progress", "revise", "retract"] ->
+          assert "server-item" in args
+          send(parent, {:changed, command, account})
+          revision = Map.fetch!(%{"progress" => 2, "revise" => 3, "retract" => 4}, command)
+
+          harklight_frame(%{
+            kind: "committed",
+            operation: command,
+            op_id: List.last(args),
+            response: %{message: %{item_id: "server-item", revision: revision}}
+          })
+
+        ["show", "--item-id", "server-item", "--op-id", op] ->
+          send(parent, {:shown, account})
+          harklight_frame(%{kind: "committed", operation: "show", op_id: op, response: %{}})
+      end
+    end
+
+    handlers =
+      Gateway.handlers(%{
+        db: ctx.db,
+        base_dir: ctx.opts[:base_dir],
+        harklight_send_runner: runner
+      })
+
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+
+    origins =
+      for name <- ["connection-one", "connection-two"] do
+        session = create_session(ctx.db, name, "carla")
+        Org.set_host(ctx.db, session.session_key, Tightbeam.Placement.local_host_name())
+        session
+      end
+
+    [local, hosted] = origins
+
+    params = %{
+      harklightSession: "new",
+      senderId: "sender",
+      title: "Question",
+      body: "",
+      messageType: "fyi"
+    }
+
+    first = ok!(dispatch_cli(ctx, local.cli_token, %{verb: "harklight-send", params: params}))
+    assert first["outcome"] == "committed"
+    assert_received {:executed, nil, local_op}
+
+    # Reproduce the deployed constraint after a successful Server commit. The
+    # gateway must keep the second operation pending with its original bytes.
+    :ok =
+      DB.execute(ctx.db, """
+      DROP INDEX harklight_send_bound_request;
+      DROP INDEX harklight_send_bound_account_request;
+      CREATE UNIQUE INDEX harklight_send_bound_request ON harklight_send_operations(senderId,messageId);
+      DELETE FROM harklight_connection_binding_migration;
+      """)
+
+    failed =
+      dispatch_cli(ctx, hosted.cli_token, %{
+        verb: "harklight-send",
+        params: Map.put(params, :account, "hosted")
+      })
+
+    failed_body = JSON.decode!(failed.resp_body)
+    pending = failed_body["result"] || failed_body["error"]
+    assert pending["outcome"] == "outcome_unknown"
+    op = pending["opId"]
+    assert_received {:executed, "hosted", ^op}
+
+    assert %{state: "pending", account: "hosted", handle: hosted_handle} =
+             HarklightLifecycle.lookup(ctx.db, op)
+
+    assert hosted_handle == handles["hosted"]
+    original_payload = HarklightLifecycle.lookup(ctx.db, op).payload
+
+    :ok = Tightbeam.HarklightBindingSchema.ensure_schema(ctx.db)
+    :ok = Tightbeam.HarklightBindingSchema.ensure_schema(ctx.db)
+
+    settled =
+      ok!(dispatch_cli(ctx, hosted.cli_token, %{verb: "harklight-settle", params: %{opId: op}}))
+
+    assert settled["outcome"] == "committed"
+    assert settled["opId"] == op
+    assert settled["handle"] == hosted_handle
+    assert_received {:retried, "hosted", ^op}
+    assert HarklightLifecycle.lookup(ctx.db, op).payload == original_payload
+    assert HarklightLifecycle.lookup(ctx.db, local_op).account == nil
+
+    assert {:ok, [[2]]} =
+             DB.query(
+               ctx.db,
+               "SELECT count(*) FROM harklight_wake_requests WHERE messageId='server-item'"
+             )
+
+    again = dispatch_cli(ctx, hosted.cli_token, %{verb: "harklight-settle", params: %{opId: op}})
+    assert JSON.decode!(again.resp_body)["error"]["code"] == "harklight_already_settled"
+    refute_received {:executed, _, _}
+    refute_received {:retried, _, _}
+
+    conflict =
+      dispatch_cli(ctx, local.cli_token, %{
+        verb: "harklight-send",
+        params: params |> Map.put(:harklightSession, handles[nil]) |> Map.put(:account, "hosted")
+      })
+
+    conflict_error = JSON.decode!(conflict.resp_body)["error"]
+    assert conflict_error["code"] == "harklight_account_mismatch"
+    assert conflict_error["outcome"] == "refused"
+    assert conflict_error["reason"] =~ "implicit gateway connection"
+    assert conflict_error["reason"] =~ "Drop --account"
+    refute_received {:executed, _, _}
+
+    named_default =
+      ok!(
+        dispatch_cli(ctx, local.cli_token, %{
+          verb: "harklight-send",
+          params: Map.put(params, :account, "default")
+        })
+      )
+
+    assert named_default["outcome"] == "committed"
+    assert_received {:executed, "default", _}
+
+    bare =
+      dispatch_cli(ctx, hosted.cli_token, %{
+        verb: "harklight-show",
+        params: %{messageId: "server-item"}
+      })
+
+    ambiguity = JSON.decode!(bare.resp_body)["error"]
+    assert ambiguity["code"] == "harklight_item_ambiguous"
+    assert "--account=" in ambiguity["connections"]
+    assert "--account 'hosted'" in ambiguity["connections"]
+
+    for {selector, account} <- [{"hosted", "hosted"}, {"", nil}, {"default", "default"}] do
+      selected =
+        ok!(
+          dispatch_cli(ctx, hosted.cli_token, %{
+            verb: "harklight-show",
+            params: %{messageId: "server-item", account: selector}
+          })
+        )
+
+      assert selected["outcome"] == "committed"
+      assert_received {:shown, ^account}
+    end
+
+    Application.put_env(:tightbeam, :harklight_accounts, %{"hosted" => %{}})
+
+    assert %{"outcome" => "committed"} =
+             ok!(
+               dispatch_cli(ctx, local.cli_token, %{
+                 verb: "harklight-show",
+                 params: %{messageId: "server-item", account: "default"}
+               })
+             )
+
+    assert_received {:shown, nil}
+
+    followers =
+      for {selector, key} <- [{"default", "follow-local"}, {"hosted", "follow-hosted"}] do
+        follower = create_session(ctx.db, key, "carla")
+        Org.set_host(ctx.db, follower.session_key, Tightbeam.Placement.local_host_name())
+
+        assert %{"outcome" => "committed", "wakeEffect" => "subscribed"} =
+                 ok!(
+                   dispatch_cli(ctx, follower.cli_token, %{
+                     verb: "harklight-follow",
+                     params: %{messageId: "server-item", account: selector}
+                   })
+                 )
+
+        follower
+      end
+
+    [local_follower, hosted_follower] = followers
+
+    for {session, handle, follower} <- [
+          {local, handles[nil], local_follower},
+          {hosted, hosted_handle, hosted_follower}
+        ] do
+      chat = %{
+        "kind" => "entry",
+        "rev" => 1,
+        "data" => %{
+          "item_id" => "server-item",
+          "entry_id" => "same-entry",
+          "request_revision" => 1,
+          "kind" => "reply",
+          "author" => "person",
+          "text" => "Reply"
+        }
+      }
+
+      assert :ok = Tightbeam.HarklightWakes.capture_feed(ctx.db, handle, 1, [chat], :live)
+
+      assert {:ok, [[recipient]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT w.sessionKey FROM harklight_wake_entries e JOIN wakes w ON w.wakeId=e.wakeId WHERE e.handle=?1",
+                 [handle]
+               )
+
+      assert recipient == session.session_key
+
+      assert {:ok, recipients} =
+               DB.query(
+                 ctx.db,
+                 "SELECT d.sessionKey FROM harklight_wake_deliveries d JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId WHERE e.handle=?1 AND e.entryKind='discussion' ORDER BY d.sessionKey",
+                 [handle]
+               )
+
+      assert List.flatten(recipients) == Enum.sort([session.session_key, follower.session_key])
+    end
+
+    terminal = %{
+      "kind" => "message",
+      "rev" => 2,
+      "data" => %{
+        "item_id" => "server-item",
+        "session" => hosted_handle,
+        "revision" => 1,
+        "sender" => "sender",
+        "terminal" => %{"state" => "superseded", "at_ms" => 2}
+      }
+    }
+
+    assert :ok =
+             Tightbeam.HarklightWakes.capture_feed(ctx.db, hosted_handle, 2, [terminal], :live)
+
+    assert {:ok, terminal_recipients} =
+             DB.query(
+               ctx.db,
+               "SELECT d.sessionKey FROM harklight_wake_deliveries d JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId WHERE e.handle=?1 AND e.entryKind='terminal' ORDER BY d.sessionKey",
+               [hosted_handle]
+             )
+
+    assert List.flatten(terminal_recipients) ==
+             Enum.sort([hosted.session_key, hosted_follower.session_key])
+
+    assert {:ok, [[^hosted_handle]]} =
+             DB.query(
+               ctx.db,
+               "SELECT handle FROM harklight_follow_message_ends WHERE messageId='server-item'"
+             )
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               ctx.db,
+               "SELECT count(*) FROM harklight_subscription_ends WHERE handle=?1",
+               [handles[nil]]
+             )
+
+    assert {:ok, [["open"]]} =
+             DB.query(
+               ctx.db,
+               "SELECT state FROM harklight_wake_follows WHERE sessionKey=?1 AND handle=?2",
+               [local_follower.session_key, handles[nil]]
+             )
+
+    assert :ok =
+             Tightbeam.HarklightWakes.capture_feed(
+               ctx.db,
+               handles[nil],
+               2,
+               [put_in(terminal, ["data", "session"], handles[nil])],
+               :live
+             )
+
+    assert {:ok, local_terminal_recipients} =
+             DB.query(
+               ctx.db,
+               "SELECT d.sessionKey FROM harklight_wake_deliveries d JOIN harklight_wake_entries e ON e.handle=d.handle AND e.eventId=d.eventId WHERE e.handle=?1 AND e.entryKind='terminal' ORDER BY d.sessionKey",
+               [handles[nil]]
+             )
+
+    assert List.flatten(local_terminal_recipients) ==
+             Enum.sort([local.session_key, local_follower.session_key])
+
+    for {verb, extra} <- [
+          {"harklight-progress", %{percent: 42, stage: "Review"}},
+          {"harklight-progress", %{progressPlanJson: ~s({"steps":null,"current_step":null})}},
+          {"harklight-revise", %{baseRevision: 2, title: "Revised"}},
+          {"harklight-retract", %{}}
+        ] do
+      result =
+        ok!(
+          dispatch_cli(ctx, hosted.cli_token, %{
+            verb: verb,
+            params: Map.merge(%{messageId: "server-item", account: "hosted"}, extra)
+          })
+        )
+
+      assert result["outcome"] == "committed"
+      assert_received {:changed, command, "hosted"}
+      assert verb == "harklight-" <> command
+    end
+
+    assert {:ok, [[^hosted_handle]]} =
+             DB.query(
+               ctx.db,
+               "SELECT handle FROM harklight_subscription_ends WHERE messageId='server-item'"
+             )
+  end
+
+  test "a known handle keeps its account for matching and omitted selections before refusing a conflict",
+       ctx do
+    previous = Application.get_env(:tightbeam, :harklight_accounts, %{})
+    Application.put_env(:tightbeam, :harklight_accounts, %{"hosted" => %{}, "other" => %{}})
+    on_exit(fn -> Application.put_env(:tightbeam, :harklight_accounts, previous) end)
+    handle = "2dfbdb62-3ce2-494a-933a-628750712743"
+
+    metadata = %{
+      sender: "sender",
+      session: handle,
+      message: %{title: "Question", body: "", message_type: "fyi"},
+      files: [],
+      supersedes: [],
+      supersedes_local: []
+    }
+
+    parent = self()
+
+    runner = fn
+      ["journal-id"], _account ->
+        harklight_frame(%{kind: "journal", journal_id: "wire-fixture-journal"})
+
+      ["send", "--prepare", "--op-id", op | _], account ->
+        send(parent, {:prepared, account})
+        harklight_frame(harklight_prepared(op, handle, metadata))
+
+      ["send", "--execute", "--op-id", op], account ->
+        send(parent, {:sent, account})
+
+        harklight_committed(op, handle, metadata, [])
+        |> Map.put(:item_id, op)
+        |> put_in([:response, :message, :item_id], op)
+        |> harklight_frame()
+    end
+
+    handlers =
+      Gateway.handlers(%{
+        db: ctx.db,
+        base_dir: ctx.opts[:base_dir],
+        harklight_send_runner: runner
+      })
+
+    ctx = %{ctx | opts: Keyword.put(ctx.opts, :handlers, handlers)}
+    session = create_session(ctx.db, "known-handle-account", "carla")
+    Org.set_host(ctx.db, session.session_key, Tightbeam.Placement.local_host_name())
+    base = %{senderId: "sender", title: "Question", body: "", messageType: "fyi"}
+
+    for selection <- [
+          %{harklightSession: "new", account: "hosted"},
+          %{harklightSession: handle},
+          %{harklightSession: handle, account: "hosted"}
+        ] do
+      result =
+        ok!(
+          dispatch_cli(ctx, session.cli_token, %{
+            verb: "harklight-send",
+            params: Map.merge(base, selection)
+          })
+        )
+
+      assert result["outcome"] == "committed"
+      assert result["handle"] == handle
+      assert_received {:prepared, "hosted"}
+      assert_received {:sent, "hosted"}
+    end
+
+    refused =
+      dispatch_cli(ctx, session.cli_token, %{
+        verb: "harklight-send",
+        params: Map.merge(base, %{harklightSession: handle, account: "other"})
+      })
+
+    error = JSON.decode!(refused.resp_body)["error"]
+    assert error["outcome"] == "refused"
+    assert error["code"] == "harklight_account_mismatch"
+    assert error["reason"] =~ "hosted"
+    assert error["reason"] =~ "Drop --account"
+    refute_received {:prepared, _}
+    refute_received {:sent, _}
+    assert {:ok, [[3]]} = DB.query(ctx.db, "SELECT count(*) FROM harklight_send_operations")
+  end
+
+  test "binding upgrade rolls back atomically and preserves legacy and named-default rows", ctx do
+    session = create_session(ctx.db, "binding-upgrade", "carla")
+    host = Tightbeam.Placement.local_host_name()
+    handles = for _ <- 1..3, do: Tightbeam.Id.uuid4()
+
+    for {payload, handle, item} <-
+          Enum.zip([
+            [~s({}), ~s({"account":null}), ~s({"account":"default"})],
+            handles,
+            ["legacy", "null", "named"]
+          ]) do
+      assert {:ok, _} =
+               DB.query(
+                 ctx.db,
+                 "INSERT INTO harklight_wake_handles(handle,sessionKey,host,state,createdAt,updatedAt) VALUES(?1,?2,?3,'active',1,1)",
+                 [handle, session.session_key, host]
+               )
+
+      assert {:ok, _} =
+               DB.query(
+                 ctx.db,
+                 "INSERT INTO harklight_send_operations(opId,sessionKey,host,payload,result,handle,senderId,messageId,state,createdAt,updatedAt) VALUES(?1,?2,?3,?4,'{}',?5,'sender',?6,'bound',1,1)",
+                 [Tightbeam.Id.uuid4(), session.session_key, host, payload, handle, item]
+               )
+
+      assert {:ok, _} =
+               DB.query(ctx.db, "INSERT INTO harklight_wake_requests VALUES('sender',?1,?2)", [
+                 item,
+                 handle
+               ])
+
+      assert {:ok, _} =
+               DB.query(
+                 ctx.db,
+                 "INSERT INTO harklight_subscription_ends(senderId,messageId,handle,opId,state,acknowledgment) VALUES('sender',?1,?2,'operation','ended','not_needed')",
+                 [item, handle]
+               )
+    end
+
+    tables =
+      ~w(harklight_send_operations harklight_wake_requests harklight_subscription_ends harklight_follow_message_ends)
+
+    snapshot = fn ->
+      for table <- tables, do: DB.query(ctx.db, "SELECT * FROM " <> table <> " ORDER BY 1,2,3")
+    end
+
+    before = snapshot.()
+
+    :ok =
+      DB.execute(ctx.db, """
+      DROP INDEX harklight_send_bound_request;
+      DROP INDEX harklight_send_bound_account_request;
+      CREATE UNIQUE INDEX harklight_send_bound_request ON harklight_send_operations(senderId,messageId);
+      DELETE FROM harklight_connection_binding_migration;
+      CREATE TRIGGER refuse_binding_marker BEFORE INSERT ON harklight_connection_binding_migration BEGIN SELECT RAISE(ABORT,'injected migration failure'); END;
+      """)
+
+    assert {:error, _} = Tightbeam.HarklightBindingSchema.ensure_schema(ctx.db)
+    assert snapshot.() == before
+    assert {:ok, []} = DB.query(ctx.db, "SELECT * FROM harklight_connection_binding_migration")
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "SELECT name FROM sqlite_master WHERE name='harklight_send_bound_account_request'"
+             )
+
+    :ok = DB.execute(ctx.db, "DROP TRIGGER refuse_binding_marker")
+    assert :ok = Tightbeam.HarklightBindingSchema.ensure_schema(ctx.db)
+    assert :ok = Tightbeam.HarklightBindingSchema.ensure_schema(ctx.db)
+    assert snapshot.() == before
+    [handle | _] = handles
+
+    insert = fn payload ->
+      DB.query(
+        ctx.db,
+        "INSERT INTO harklight_send_operations(opId,sessionKey,host,payload,result,handle,senderId,messageId,state,createdAt,updatedAt) VALUES(?1,?2,?3,?4,'{}',?5,'sender','legacy','bound',1,1)",
+        [Tightbeam.Id.uuid4(), session.session_key, host, payload, handle]
+      )
+    end
+
+    assert {:error, _} = insert.(~s({"account":null}))
+    assert {:error, _} = insert.(~s({}))
+    assert {:ok, _} = insert.(~s({"account":"default"}))
+    assert {:error, _} = insert.(~s({"account":"default"}))
+    assert {:ok, _} = insert.(~s({"account":"hosted"}))
+    previous = Application.fetch_env(:tightbeam, :harklight_item_id_capture)
+    Application.put_env(:tightbeam, :harklight_item_id_capture, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :harklight_item_id_capture, value)
+        :error -> Application.delete_env(:tightbeam, :harklight_item_id_capture)
+      end
+    end)
+
+    :ok =
+      DB.execute(ctx.db, """
+      DROP TABLE IF EXISTS harklight_connection_item_ids_migration;
+      DROP TABLE IF EXISTS harklight_item_ids;
+      CREATE TABLE harklight_item_ids (
+        handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle), senderId TEXT NOT NULL,
+        messageId TEXT NOT NULL, itemId TEXT NOT NULL UNIQUE, PRIMARY KEY(handle,senderId,messageId)
+      );
+      """)
+
+    [first, second | _] = handles
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO harklight_item_ids VALUES(?1,'sender','legacy-one','same-server-id')",
+               [first]
+             )
+
+    assert :ok = Tightbeam.HarklightItemIds.ensure_schema(ctx.db)
+
+    assert {:ok, _} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO harklight_item_ids VALUES(?1,'sender','legacy-two','same-server-id')",
+               [second]
+             )
+
+    assert {:ok, {{:ok, ^first, "sender", "legacy-one"}, {:ok, ^second, "sender", "legacy-two"}}} =
+             DB.transaction(ctx.db, fn txn ->
+               {
+                 Tightbeam.HarklightItemIds.migrated_in_txn(txn, "same-server-id", first),
+                 Tightbeam.HarklightItemIds.migrated_in_txn(txn, "same-server-id", second)
+               }
+             end)
   end
 
   defp harklight_frame(frame, status \\ 0), do: {JSON.encode!(frame) <> "\n", status}

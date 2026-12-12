@@ -15,6 +15,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
   alias Tightbeam.Schema.RouteIdentifiers
 
   @marker_tables [
+    harklight_connection_binding: "harklight_connection_binding_migration",
     terminal_decision_parity: "decision_request_terminal_epoch",
     sentinel_subscriptions: "subscription_schema",
     harklight_pending_supersedes: "harklight_pending_supersedes_migration",
@@ -150,6 +151,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:marker, :health_redelivery_cycle},
           {:stored_shape, :harklight_outage_checkpoint, :current},
           {:marker, :harklight_pending_supersedes},
+          {:marker, :harklight_connection_binding},
           {:stored_shape, :assignment_commit_ref_corrections, :current},
           {:stored_shape, :work_item_body, :present}
         ])

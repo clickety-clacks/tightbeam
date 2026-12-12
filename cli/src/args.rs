@@ -290,6 +290,7 @@ pub enum Command {
         progress_plan_json: Option<String>,
         blocked: Option<String>,
         next_update_due: Option<String>,
+        account: Option<String>,
     },
     HarklightBriefingsCatchup {
         identity: Identity,
@@ -306,17 +307,20 @@ pub enum Command {
         clear_choices: bool,
         session: Option<String>,
         in_reply_to: Option<String>,
+        account: Option<String>,
     },
     HarklightRetract {
         identity: Identity,
         message: String,
         session: Option<String>,
         in_reply_to: Option<String>,
+        account: Option<String>,
     },
     HarklightSettle {
         identity: Identity,
         message: Option<String>,
         op_id: Option<String>,
+        account: Option<String>,
     },
     HarklightListenerRestore {
         identity: Identity,
@@ -351,12 +355,14 @@ pub enum Command {
         identity: Identity,
         message: Option<String>,
         handle: Option<String>,
+        account: Option<String>,
     },
     HarklightRetry {
         identity: Identity,
         all: bool,
         message: Option<String>,
         handle: Option<String>,
+        account: Option<String>,
     },
     /// A command parsed from its wire description (`priv/wire_commands.json`)
     /// because no hand-written parser handles it. Parameters are in wire names.
@@ -1174,15 +1180,15 @@ COMMANDS:
       Without HARKLIGHT_IDENTITY_DIR or --identity-dir it uses the identity and state
       directories under <base-dir>/harklight, as the gateway does; HARKLIGHT_AGENT_STATE_DIR
       still sets the state directory. Run `tightbeam harklight-agent --help` for its commands.
-  harklight-revise --message <id> --base-revision <n> --title <text>
+  harklight-revise --message <id> --base-revision <n> --title <text> [--account <name>]
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
       For a message with no Tightbeam send record, --session <handle> names
       its Harklight session. Harklight decides whether the revision is allowed.
-  harklight-retract --message <id> [--session <handle>] [--in-reply-to <entry-id>]
+  harklight-retract --message <id> [--session <handle>] [--in-reply-to <entry-id>] [--account <name>]
       For a message Tightbeam has no send record for, --session <handle> names its
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
-  harklight-progress --message <id> [--percent <0..100> --stage <label> [--note <text>]]
+  harklight-progress --message <id> [--percent <0..100> --stage <label> [--note <text>]] [--account <name>]
       [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
       Update a Progress message in place, preserving its reply thread.
       Omit --percent and --stage to edit only the plan with --progress-plan-json.
@@ -1193,7 +1199,7 @@ COMMANDS:
       2d. A plan-only edit without a due time keeps its existing deadline.
       An ordinary Progress report without a due time defaults to one day.
       If it is below 100% and not updated by then, a reminder arrives as a wake.
-  harklight-settle (--message <id> [--op-id <key>] | --op-id <key>)
+  harklight-settle (--message <id> [--op-id <key>] | --op-id <key>) [--account <name>]
       Settle one unresolved Harklight operation using its saved request and original operation ID.
       For an unresolved send without a server item ID, use its returned opId.
       Use --op-id for a paused handoff receipt from your own dispatched turn.
@@ -1202,14 +1208,21 @@ COMMANDS:
       For a native reply or result, retry the original native command with its returned opId.
   harklight-listener-restore --handle <handle>
       Restore this session's Gateway-managed listener on its existing delivery route.
-  harklight-follow (--message <id> | --handle <handle>)
+  harklight-follow (--message <id> | --handle <handle>) [--account <name>]
       Follow a message or conversation sent through Tightbeam.
-  harklight-retry (--all | --message <id> | --session <handle>)
+  harklight-retry (--all | --message <id> | --session <handle>) [--account <name>]
       Retry the bounded listener start for unavailable unanswered conversations.
       Use --session to resume a paused feed from its last saved checkpoint.
-  harklight-show --message <id> [--chat]
+  harklight-show --message <id> [--chat] [--account <name>]
       Open a message you sent, or with --chat its chat, on the user's Harklight app.
       The result names the device and says whether it was sent or is held for it.
+      Item commands accept --account <name> to resolve duplicate item IDs across
+      connections. Unique matches keep their existing behavior. Without a selector,
+      duplicates report the matching connections. Existing --session, --handle and
+      --op-id selectors remain exact. --account default selects the gateway's
+      implicit connection unless a named account called default exists; then use
+      --account= for the implicit connection. This does not change harklight-send.
+
   harklight-focus
       Show what the user is looking at in Harklight right now and when it last changed.
   harklight-focus-subscribe
@@ -2433,7 +2446,16 @@ fn parse_described(command: &CommandSpec, parsed: &Flags) -> Result<Command, Str
         };
         let value = match param.param_type {
             ParamType::Boolean => serde_json::Value::Bool(true),
-            ParamType::String if !raw.is_empty() => serde_json::Value::String(raw),
+            ParamType::String
+                if !raw.is_empty()
+                    || (param.wire == "account"
+                        && matches!(
+                            command.verb.as_str(),
+                            "harklight-show" | "harklight-retry"
+                        )) =>
+            {
+                serde_json::Value::String(raw)
+            }
             ParamType::String => return Err(format!("{name} requires a value")),
             ParamType::Integer => raw
                 .parse::<i64>()
@@ -2854,6 +2876,29 @@ fn parse_reporting_ignored(
     args: Vec<String>,
     supplied_catalog: Option<&HarnessCatalog>,
 ) -> (Result<Command, String>, Vec<String>) {
+    // The implicit connection has an explicit empty spelling for item lookup.
+    // Keep send's existing account parsing unchanged.
+    let args = if matches!(
+        args.first().map(String::as_str),
+        Some(
+            "harklight-show"
+                | "harklight-progress"
+                | "harklight-revise"
+                | "harklight-retract"
+                | "harklight-settle"
+                | "harklight-follow"
+                | "harklight-retry"
+        )
+    ) {
+        args.into_iter()
+            .flat_map(|arg| match arg.strip_prefix("--account=") {
+                Some(value) => vec!["--account".to_owned(), value.to_owned()],
+                None => vec![arg],
+            })
+            .collect()
+    } else {
+        args
+    };
     let parsed = split_args(args);
     let result = parse_flags(&parsed, supplied_catalog);
     let ignored = match &result {
@@ -3766,13 +3811,16 @@ fn parse_flags(
                             | "progress-plan-json"
                             | "blocked"
                             | "next-update-due"
+                            | "account"
                     )
                 })
             {
                 return Err("invalid Harklight Progress command flags".to_owned());
             }
             let plan_only = flags.contains_key("progress-plan-json")
-                && !["percent", "stage", "note"].iter().any(|key| flags.contains_key(*key));
+                && !["percent", "stage", "note"]
+                    .iter()
+                    .any(|key| flags.contains_key(*key));
             let (percent, stage) = if plan_only {
                 (None, None)
             } else {
@@ -3797,6 +3845,7 @@ fn parse_flags(
                 progress_plan_json: flags.get("progress-plan-json").cloned(),
                 blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
+                account: flags.get("account").cloned(),
             })
         }
         "harklight-revise" | "harklight-retract" | "harklight-settle" => {
@@ -3804,9 +3853,11 @@ fn parse_flags(
             let revise = command == "harklight-revise";
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| {
-                    !matches!(flag.as_str(), "as" | "as-user" | "as-process" | "message")
-                        && !(command != "harklight-settle"
-                            && matches!(flag.as_str(), "session" | "in-reply-to"))
+                    !matches!(
+                        flag.as_str(),
+                        "as" | "as-user" | "as-process" | "message" | "account"
+                    ) && !(command != "harklight-settle"
+                        && matches!(flag.as_str(), "session" | "in-reply-to"))
                         && !(command == "harklight-settle" && flag == "op-id")
                         && !(revise
                             && matches!(
@@ -3833,6 +3884,7 @@ fn parse_flags(
                     message: message.ok_or("--message is required")?,
                     session: nonempty(flags, "session"),
                     in_reply_to,
+                    account: flags.get("account").cloned(),
                 }),
                 "harklight-settle" => {
                     let op_id = nonempty(flags, "op-id");
@@ -3843,6 +3895,7 @@ fn parse_flags(
                         identity,
                         message,
                         op_id,
+                        account: flags.get("account").cloned(),
                     })
                 }
                 _ => {
@@ -3871,6 +3924,7 @@ fn parse_flags(
                         clear_choices,
                         session: nonempty(flags, "session"),
                         in_reply_to,
+                        account: flags.get("account").cloned(),
                     })
                 }
             }
@@ -3986,7 +4040,7 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "message" | "handle"
+                        "as" | "as-user" | "as-process" | "message" | "handle" | "account"
                     )
                 })
             {
@@ -4010,6 +4064,7 @@ fn parse_flags(
                 identity: identity(flags)?,
                 message,
                 handle,
+                account: flags.get("account").cloned(),
             })
         }
         "harklight-retry" => {
@@ -4017,7 +4072,7 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "all" | "message" | "session"
+                        "as" | "as-user" | "as-process" | "all" | "message" | "session" | "account"
                     )
                 })
             {
@@ -4048,6 +4103,7 @@ fn parse_flags(
                 all,
                 message,
                 handle,
+                account: flags.get("account").cloned(),
             })
         }
         "spawn" => {
@@ -4546,7 +4602,10 @@ fn parse_flags(
         "harklight-briefings-catchup" => {
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| {
-                    !matches!(flag.as_str(), "as" | "as-user" | "as-process" | "limit" | "rule")
+                    !matches!(
+                        flag.as_str(),
+                        "as" | "as-user" | "as-process" | "limit" | "rule"
+                    )
                 })
                 || parsed.duplicates.contains("limit")
                 || parsed.duplicates.contains("rule")
@@ -5998,7 +6057,9 @@ fn validate_account_flags(
         return Err(format!("{verb} reads accept --as-user or --as-process"));
     }
     if !parsed.duplicates.is_empty() || !parsed.missing_values.is_empty() {
-        return Err(format!("{verb} does not accept repeated options or options missing values"));
+        return Err(format!(
+            "{verb} does not accept repeated options or options missing values"
+        ));
     }
     for flag in ["as", "as-user", "as-process"] {
         if let Some(value) = parsed.flags.get(flag) {
@@ -7121,6 +7182,7 @@ mod tests {
                 identity: Identity::Session,
                 message: Some("message-example".to_owned()),
                 handle: None,
+                account: None,
             })
         );
         assert_eq!(
@@ -7129,6 +7191,7 @@ mod tests {
                 identity: Identity::Session,
                 message: None,
                 handle: Some("handle-example".to_owned()),
+                account: None,
             })
         );
         assert!(parse(strings(&["harklight-follow"])).is_err());
@@ -7153,6 +7216,7 @@ mod tests {
                 all: true,
                 message: None,
                 handle: None,
+                account: None,
             })
         );
         assert_eq!(
@@ -7166,6 +7230,7 @@ mod tests {
                 all: false,
                 message: Some("message-example".to_owned()),
                 handle: None,
+                account: None,
             })
         );
         assert_eq!(
@@ -7175,6 +7240,7 @@ mod tests {
                 all: false,
                 message: None,
                 handle: Some("handle-example".to_owned()),
+                account: None,
             })
         );
 

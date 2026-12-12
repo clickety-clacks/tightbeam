@@ -13,7 +13,7 @@ defmodule Tightbeam.HarklightFeedPosition do
      OR EXISTS(
        SELECT 1 FROM harklight_wake_requests r
        LEFT JOIN harklight_send_operations o
-         ON o.senderId=r.senderId AND o.messageId=r.messageId AND o.state='bound'
+         ON o.handle=r.handle AND o.senderId=r.senderId AND o.messageId=r.messageId AND o.state='bound'
        WHERE r.handle=h.handle AND COALESCE(
          CASE WHEN json_valid(o.payload) THEN json_extract(o.payload,'$.request.protocol') END,0)<>2)))
   """
