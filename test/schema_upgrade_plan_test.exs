@@ -64,6 +64,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
       ~r/\AUPDATE sqlite_master SET sql=\?1 WHERE type='table' AND name='wake_cancellations'\z/
     ],
     {:marker, "harness_health_schema_stamp"} => [
+      ~r/\ADROP TRIGGER harness_health_incident_resolution_once\z/,
       ~r/\ADROP TRIGGER IF EXISTS harness_health_(observation_(assignment_holder|identity_immutable|attachment_once|no_delete)|incident_(identity_immutable|resolution_once|no_delete)|member_immutable_(update|delete)|assignment_(holder|immutable_update|immutable_delete))\z/,
       ~r/\AALTER TABLE harness_health_(observations|incidents|members|assignments) RENAME TO harness_health_\1__pre_other\z/,
       ~r/\ADROP TABLE harness_health_(observations|incidents|members|assignments)__pre_other\z/
@@ -1204,6 +1205,10 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     }
 
     {stamp, [step | earlier]}
+  end
+
+  defp observe_query("UPDATE harness_health_schema_stamp" <> _, [shape, previous], stamp, steps) do
+    {stamp, [observed_step({:marker, "harness_health_schema_stamp"}, previous, shape) | steps]}
   end
 
   defp observe_query("INSERT INTO harness_health_schema_stamp" <> sql, [shape | _], stamp, steps) do

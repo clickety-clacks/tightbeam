@@ -350,7 +350,11 @@ defmodule Tightbeam.HarnessHealthTest do
                end)
 
       assert {:ok, [["expired", nil]]} =
-               DB.query(ctx.db, "SELECT state,expiryFactId FROM harness_health_incidents WHERE id=?1", [first.id])
+               DB.query(
+                 ctx.db,
+                 "SELECT state,expiryFactId FROM harness_health_incidents WHERE id=?1",
+                 [first.id]
+               )
 
       assert HarnessHealth.get(ctx.db, last.id).state == "open"
       assert ConditionFacts.harness_failure_standing?(ctx.db, "claude", "testhost", "other")
@@ -362,7 +366,11 @@ defmodule Tightbeam.HarnessHealthTest do
                end)
 
       assert {:ok, [["expired", fact]]} =
-               DB.query(ctx.db, "SELECT state,expiryFactId FROM harness_health_incidents WHERE id=?1", [last.id])
+               DB.query(
+                 ctx.db,
+                 "SELECT state,expiryFactId FROM harness_health_incidents WHERE id=?1",
+                 [last.id]
+               )
 
       assert is_integer(fact)
       refute ConditionFacts.harness_failure_standing?(ctx.db, "claude", "testhost", "other")
@@ -404,8 +412,13 @@ defmodule Tightbeam.HarnessHealthTest do
       assert resolved.state == "resolved"
       assert is_binary(resolved.resolutionObservationId)
       assert is_nil(resolved.resolvedFactId)
+
       assert {:ok, [["normal-turn-success", id]]} =
-               DB.query(ctx.db, "SELECT evidenceKind,incidentId FROM harness_health_observations WHERE id=?1", [resolved.resolutionObservationId])
+               DB.query(
+                 ctx.db,
+                 "SELECT evidenceKind,incidentId FROM harness_health_observations WHERE id=?1",
+                 [resolved.resolutionObservationId]
+               )
 
       assert id == first.id
       assert HarnessHealth.get(ctx.db, last.id).state == "open"
@@ -443,24 +456,38 @@ defmodule Tightbeam.HarnessHealthTest do
 
   defp assert_other_retractions(db, count) do
     assert {:ok, [[^count]]} =
-             DB.query(db, "SELECT COUNT(*) FROM condition_facts WHERE kind='harness-other-restored'")
+             DB.query(
+               db,
+               "SELECT COUNT(*) FROM condition_facts WHERE kind='harness-other-restored'"
+             )
   end
 
   defp install_old_resolution_trigger(db) do
     # Published fixture bytes retain the exact trigger installed by the previous release.
     fixture = File.read!(Path.join(__DIR__, "fixtures/releases/0.1.17+7618.sql"))
-    [old_trigger] = Regex.run(~r/CREATE TRIGGER harness_health_incident_resolution_once.*?END;/s, fixture)
+
+    [old_trigger] =
+      Regex.run(~r/CREATE TRIGGER harness_health_incident_resolution_once.*?END;/s, fixture)
+
     assert String.contains?(old_trigger, "OLD.failureClass = 'other' AND NOT EXISTS")
     assert {:ok, before_rows} = DB.query(db, "SELECT * FROM harness_health_incidents ORDER BY id")
     assert :ok = DB.execute(db, "DROP TRIGGER harness_health_incident_resolution_once")
     assert :ok = DB.execute(db, old_trigger)
 
     assert {:ok, []} =
-             DB.query(db, "UPDATE harness_health_schema_stamp SET shape='harness-health-other-v1-019',predecessorObjectSetSha256='c811a7a0584197a7111e317f128b1bd9c08b21450511654b84f691ecc325a150'")
+             DB.query(
+               db,
+               "UPDATE harness_health_schema_stamp SET shape='harness-health-other-v1-019',predecessorObjectSetSha256='c811a7a0584197a7111e317f128b1bd9c08b21450511654b84f691ecc325a150'"
+             )
 
     assert :ok = Tightbeam.Schema.ensure_all(db)
-    assert {:ok, ^before_rows} = DB.query(db, "SELECT * FROM harness_health_incidents ORDER BY id")
-    assert {:ok, [["harness-health-other-v2-019"]]} = DB.query(db, "SELECT shape FROM harness_health_schema_stamp")
+
+    assert {:ok, ^before_rows} =
+             DB.query(db, "SELECT * FROM harness_health_incidents ORDER BY id")
+
+    assert {:ok, [["harness-health-other-v2-019"]]} =
+             DB.query(db, "SELECT shape FROM harness_health_schema_stamp")
+
     assert :ok = Tightbeam.Schema.ensure_all(db)
   end
 

@@ -1088,7 +1088,8 @@ defmodule Tightbeam.HarnessHealth do
   @doc false
   def record_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts \\ []) do
     if Keyword.get(opts, :provider_accounts_enabled, false) and
-         Keyword.get(opts, :confirmed_account_auth, false) and failed_stage in [:checkout, :session] do
+         Keyword.get(opts, :confirmed_account_auth, false) and
+         failed_stage in [:checkout, :session] do
       observe_confirmed_account_auth_in_txn(txn, session, turn)
     else
       record_unconfirmed_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts)
@@ -1098,7 +1099,8 @@ defmodule Tightbeam.HarnessHealth do
   defp record_unconfirmed_turn_failure_in_txn(txn, session, turn, failed_stage, assessment, opts) do
     replay_class =
       unless Keyword.get(opts, :provider_accounts_enabled, false) and
-               is_binary(Map.get(turn, :account_id)) and Map.get(assessment, :typed_account_auth?, false) do
+               is_binary(Map.get(turn, :account_id)) and
+               Map.get(assessment, :typed_account_auth?, false) do
         assessment.replay_class
       end
 
@@ -1168,8 +1170,11 @@ defmodule Tightbeam.HarnessHealth do
 
         decision =
           case harness_scope_in_txn(txn, session, turn, observation, assessment.scope) do
-            :harness -> account_exhaustion_decision(txn, session, turn, observation, assessment, opts)
-            :model -> :model_scoped
+            :harness ->
+              account_exhaustion_decision(txn, session, turn, observation, assessment, opts)
+
+            :model ->
+              :model_scoped
           end
 
         result =
@@ -1181,8 +1186,14 @@ defmodule Tightbeam.HarnessHealth do
               observe_in_txn(txn, observation)
 
             :all_exhausted ->
-              opened = observe_in_txn(txn, %{observation | evidence_kind: "authoritative-provider"})
-              HarnessProcess.begin_route_park_in_txn(txn, adapter_key(observation.harness, session.host))
+              opened =
+                observe_in_txn(txn, %{observation | evidence_kind: "authoritative-provider"})
+
+              HarnessProcess.begin_route_park_in_txn(
+                txn,
+                adapter_key(observation.harness, session.host)
+              )
+
               opened
 
             effect ->
@@ -1203,7 +1214,12 @@ defmodule Tightbeam.HarnessHealth do
         end
 
         if decision in [:switched, :late_failure, :no_replay, :all_exhausted] do
-          Tightbeam.RateLimitReset.schedule_account_in_txn(txn, session, turn.account_id, turn.seq)
+          Tightbeam.RateLimitReset.schedule_account_in_txn(
+            txn,
+            session,
+            turn.account_id,
+            turn.seq
+          )
         else
           Tightbeam.RateLimitReset.schedule_in_txn(txn, session, result, assessment.reset_at)
         end
@@ -1456,7 +1472,12 @@ defmodule Tightbeam.HarnessHealth do
   def account_login_unusable_in_txn(txn, account_id, signed_in_at) do
     now = System.system_time(:millisecond)
 
-    case Tightbeam.HarnessHealth.AccountLogin.mark_login_unusable_in_txn(txn, account_id, signed_in_at, now) do
+    case Tightbeam.HarnessHealth.AccountLogin.mark_login_unusable_in_txn(
+           txn,
+           account_id,
+           signed_in_at,
+           now
+         ) do
       {:confirmed, account} ->
         harness_id = Harness.parse!(account.harness).id()
         slot_key = {harness_id, account.slot, account.host}
@@ -2941,7 +2962,11 @@ defmodule Tightbeam.HarnessHealth do
     if HarnessProcess.route_parked_in_txn?(txn, key) and
          (Tightbeam.HarnessRouteCustody.route_unresolved_in_txn?(txn, input.harness, input.host) or
             (input[:cycle_release] != true and
-               Tightbeam.AccountSelectionReads.probe_pending_in_txn?(txn, input.harness, input.host))) do
+               Tightbeam.AccountSelectionReads.probe_pending_in_txn?(
+                 txn,
+                 input.harness,
+                 input.host
+               ))) do
       :already_healthy
     else
       do_resolve_open(txn, input)
