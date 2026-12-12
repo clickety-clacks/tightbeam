@@ -75,6 +75,7 @@ pub fn run(args: &[String]) -> String {
         Ok(program) => {
             let mut command = Command::new(&program);
             command.env("HARKLIGHT_API_VERSION", API_VERSION);
+            command.env("HARKLIGHT_HARNESS", "tightbeam");
             if let Err(error) = use_own_directories(&mut command, args) {
                 return error;
             }

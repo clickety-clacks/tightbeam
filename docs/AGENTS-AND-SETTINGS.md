@@ -30,12 +30,12 @@ Use a separate base directory and port for each gateway on the same machine. See
 
 ## Connecting Harklight
 
-These steps need a release whose package includes the Harklight Agent. On
+These steps use Tightbeam's bundled Harklight Agent 0.2.28 or later. On
 0.1.17+7322 and earlier, follow
 [the earlier version of this section](https://github.com/clickety-clacks/tightbeam/blob/bb886865f60ab788ee64787756bf2ec92c69cbab/docs/AGENTS-AND-SETTINGS.md#connecting-harklight)
-with a separately installed `harklight-agent`, add the `--label` and heed the
-note about its output below, and put its three variables in the service
-environment in the same way. A later upgrade keeps the directories you set.
+with a separately installed `harklight-agent` and put its three variables in
+the service environment as described there. A later upgrade keeps the
+directories you set.
 
 Tightbeam has its own Harklight identity and state directories,
 `<base directory>/harklight/identity` and `<base directory>/harklight/state`,
@@ -50,9 +50,13 @@ full invitation link. For a base directory other than the default, set
 
 ```sh
 env -u HARKLIGHT_CA_FILE -u HARKLIGHT_DEVICE_PORT \
-  tightbeam harklight-agent setup --label 'Tightbeam on <computer>' \
-  '<invitation link>'
+  tightbeam harklight-agent setup '<invitation link>'
 ```
+
+Setup suggests a display name such as `Tightbeam on Studio Mac` or
+`Tightbeam on studio-mac`, using the computer name or short hostname.
+Accept or edit the suggestion at the setup prompt, or pass `--label` to
+choose a name in advance.
 
 Setup prints `Account name: default` and an MCP server entry for the
 connection it just made. That connection is Tightbeam's: do not copy either one
@@ -92,7 +96,7 @@ directories and name them in that connection's settings:
 dir="${TIGHTBEAM_BASE_DIR:-${TIGHTBEAM_HOME:-$HOME/.tightbeam}}/harklight/hosted"
 env -u HARKLIGHT_CA_FILE -u HARKLIGHT_DEVICE_PORT tightbeam harklight-agent \
   --identity-dir "$dir/identity" --state-dir "$dir/state" \
-  setup --label 'Tightbeam on <computer>' '<invitation link>'
+  setup '<invitation link>'
 ```
 
 Set `HARKLIGHT_CA_FILE` there too, and `"HARKLIGHT_DEVICE_PORT": null` so the
