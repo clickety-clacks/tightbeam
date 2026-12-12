@@ -475,19 +475,20 @@ defmodule Tightbeam.DecisionRelayTest do
   defp relay_port, do: :sys.get_state(DecisionRelay).relays[@owner]
 
   # The relay's decision-watch process: wrapper, then relay, then the watch.
-  defp watch_pid(port) do
-    {:os_pid, wrapper} = Port.info(port, :os_pid)
-    [relay] = children(to_string(wrapper))
-    [watch] = Enum.filter(children(relay), &(command(&1) =~ "decision-watch"))
-    watch
-  end
+  defp watch_pid(port), do: await(fn -> relay_child(port, "decision-watch") end)
 
-  # The relay's Harklight listener process.
-  defp listener_pid(port) do
+  # The relay's Harklight listener process, which starts after the send.
+  defp listener_pid(port), do: await(fn -> relay_child(port, " listen ") end)
+
+  defp relay_child(port, text) do
     {:os_pid, wrapper} = Port.info(port, :os_pid)
-    [relay] = children(to_string(wrapper))
-    [listener] = Enum.filter(children(relay), &(command(&1) =~ "listen"))
-    listener
+
+    with [relay] <- children(to_string(wrapper)),
+         [child] <- Enum.filter(children(relay), &(command(&1) =~ text)) do
+      child
+    else
+      _ -> nil
+    end
   end
 
   defp children(pid) do
