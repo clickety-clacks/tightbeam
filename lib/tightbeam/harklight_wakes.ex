@@ -1164,8 +1164,7 @@ defmodule Tightbeam.HarklightWakes do
     params = Map.get(call, :params, %{})
 
     with {:ok, selector} <- retry_selector(params),
-         {:ok, scope} <- Tightbeam.HarklightLookup.scope(db, params),
-         {:ok, targets} <- retry_targets(db, selector, scope),
+         {:ok, targets} <- retry_targets(db, selector, params),
          {:ok, targets} <- retry_target_messages(db, targets, selector) do
       results =
         Enum.map(targets, fn target ->
@@ -1226,7 +1225,7 @@ defmodule Tightbeam.HarklightWakes do
   # that ended before its state was recorded leaves its row looking healthy.
   # Conversations that wait for a choice are left out; that choice is made with a
   # handle or message.
-  defp retry_targets(db, :all, _scope) do
+  defp retry_targets(db, :all, _params) do
     case DB.query(
            db,
            """
@@ -1251,7 +1250,7 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp retry_targets(db, {:session, handle}, _scope) do
+  defp retry_targets(db, {:session, handle}, _params) do
     case retry_target_by_handle(db, handle) do
       {:ok, target} ->
         {:ok, [target]}
@@ -1265,34 +1264,36 @@ defmodule Tightbeam.HarklightWakes do
     end
   end
 
-  defp retry_targets(db, {:message, message_id}, scope) do
-    case HarklightLifecycle.lookup(db, message_id, scope) do
-      nil ->
-        {:error, "harklight_message_unknown",
-         "no Tightbeam Harklight send record exists for message #{message_id}"}
+  defp retry_targets(db, {:message, message_id}, params) do
+    with {:ok, scope} <- Tightbeam.HarklightLookup.scope(db, params) do
+      case HarklightLifecycle.lookup(db, message_id, scope) do
+        nil ->
+          {:error, "harklight_message_unknown",
+           "no Tightbeam Harklight send record exists for message #{message_id}"}
 
-      %{handle: handle} = message when is_binary(handle) and handle != "" ->
-        case retry_target_by_handle(db, handle) do
-          {:ok, target} ->
-            {:ok,
-             [
-               Map.put(target, :selected_message, %{
-                 sender_id: message.sender_id,
-                 message_id: message.message_id || message_id
-               })
-             ]}
+        %{handle: handle} = message when is_binary(handle) and handle != "" ->
+          case retry_target_by_handle(db, handle) do
+            {:ok, target} ->
+              {:ok,
+               [
+                 Map.put(target, :selected_message, %{
+                   sender_id: message.sender_id,
+                   message_id: message.message_id || message_id
+                 })
+               ]}
 
-          :not_found ->
-            {:error, "harklight_message_unresolved",
-             "message #{message_id} has no recorded Harklight handle"}
+            :not_found ->
+              {:error, "harklight_message_unresolved",
+               "message #{message_id} has no recorded Harklight handle"}
 
-          :error ->
-            {:error, "harklight_retry_state_unavailable", "could not read the selected handle"}
-        end
+            :error ->
+              {:error, "harklight_retry_state_unavailable", "could not read the selected handle"}
+          end
 
-      _ ->
-        {:error, "harklight_message_unresolved",
-         "message #{message_id} has no recorded Harklight handle"}
+        _ ->
+          {:error, "harklight_message_unresolved",
+           "message #{message_id} has no recorded Harklight handle"}
+      end
     end
   rescue
     error ->

@@ -168,7 +168,7 @@ defmodule Tightbeam.Wire.CommandContractTest do
     assert "harklight-retry" in entries.agent_verbs
     assert "harklight-retry" in entries.non_target_verbs
     refute "harklight-retry" in entries.strict_verbs
-    assert entries.param_keys["harklight-retry"] == [:all, :handle, :message_id]
+    assert entries.param_keys["harklight-retry"] == [:account, :all, :handle, :message_id]
   end
 
   test "a described verb's router entries come only from the description" do

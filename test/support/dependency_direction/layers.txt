@@ -7,6 +7,7 @@ kernel Tightbeam.DBObservation
 kernel Tightbeam.DBOwnerWatchdog
 kernel Tightbeam.ErrorDiagnostic
 kernel Tightbeam.EventLog
+kernel Tightbeam.HarklightBindingSchema
 kernel Tightbeam.Id
 kernel Tightbeam.Idempotency
 kernel Tightbeam.Keyset
@@ -232,6 +233,7 @@ edges Tightbeam.HarklightHub
 edges Tightbeam.HarklightItemIds
 edges Tightbeam.HarklightLifecycle
 edges Tightbeam.HarklightListenerOutage
+edges Tightbeam.HarklightLookup
 edges Tightbeam.HarklightMessageView
 edges Tightbeam.HarklightReceipts
 edges Tightbeam.HarklightSend

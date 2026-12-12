@@ -4,9 +4,15 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
   alias Tightbeam.{DB, GuardRuntimeFixture, LiveBaseAdmission, Schema}
   alias Tightbeam.Schema.UpgradePlan
 
+  @binding_transition Path.join(__DIR__, "fixtures/harklight_connection_binding_transition.sql")
+  @external_resource @binding_transition
+
   # Match the identified migration and its specific constituent SQL. A
   # recognized stamp or marker gives no blanket exemption to other DDL.
   @constituent_statements %{
+    {:marker, "harklight_connection_binding_migration"} => [
+      Regex.compile!("\\A" <> Regex.escape(String.trim(File.read!(@binding_transition))) <> "\\z")
+    ],
     {:marker, {"supervision_liveness_migrations", "holder-prod-unused-indexes-retired/v1"}} => [
       ~r/\ADROP INDEX IF EXISTS holder_prod_(own_wake|quiet_wake|pending_wake)\z/
     ],
@@ -366,6 +372,68 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
              %{selected_by: {:stored_shape, :route_identifiers}},
              {:unrecognized_schema_transition, "ALTER TABLE sessions ADD COLUMN unexpected TEXT"}
            ] = Enum.reverse(observed)
+  end
+
+  test "connection binding DDL is recognized only with its committed marker" do
+    migration = File.read!(@binding_transition)
+    marker = "INSERT INTO harklight_connection_binding_migration VALUES(0,?1)"
+    unexpected = "ALTER TABLE harklight_wake_requests ADD COLUMN unexpected TEXT"
+
+    observe = fn statements ->
+      {_, steps, nil} =
+        Enum.reduce(statements, {"fixture", [], nil}, fn {sql, params}, state ->
+          observe_statement(sql, params, state)
+        end)
+
+      Enum.reverse(steps)
+    end
+
+    assert [
+             %{selected_by: {:marker, "harklight_connection_binding_migration"}},
+             {:unrecognized_schema_transition, ^unexpected}
+           ] =
+             observe.([
+               {"BEGIN IMMEDIATE", []},
+               {migration, []},
+               {marker, [1]},
+               {unexpected, []},
+               {"COMMIT", []}
+             ])
+
+    # The marker cannot hide a changed migration batch or DDL in another commit.
+    changed = String.trim(migration <> unexpected)
+
+    assert [
+             {:unrecognized_schema_transition, ^changed},
+             %{selected_by: {:marker, "harklight_connection_binding_migration"}}
+           ] =
+             observe.([
+               {"BEGIN IMMEDIATE", []},
+               {changed, []},
+               {marker, [1]},
+               {"COMMIT", []}
+             ])
+
+    assert [
+             {:unrecognized_schema_transition, _},
+             %{selected_by: {:marker, "harklight_connection_binding_migration"}}
+           ] =
+             observe.([
+               {"BEGIN IMMEDIATE", []},
+               {migration, []},
+               {"COMMIT", []},
+               {"BEGIN IMMEDIATE", []},
+               {marker, [1]},
+               {"COMMIT", []}
+             ])
+
+    assert [] =
+             observe.([
+               {"BEGIN IMMEDIATE", []},
+               {migration, []},
+               {marker, [1]},
+               {"ROLLBACK", []}
+             ])
   end
 
   @tag :tmp_dir
@@ -783,7 +851,10 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     before = briefing_rows(db)
 
     assert {:ok, steps} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
-    assert [:harklight_briefing_multi_binding] = Enum.map(steps, & &1.name)
+
+    assert [:harklight_connection_binding, :harklight_briefing_multi_binding] =
+             Enum.map(steps, & &1.name)
+
     assert :ok = Schema.ensure_all(db)
 
     assert briefing_rows(db) == before
@@ -1389,7 +1460,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     cond do
       match =
           Regex.run(
-            ~r/\bINSERT INTO (decision_request_terminal_epoch|supervision_liveness_epoch|supervision_receipt_cancellation_epoch|effort_holder_activity_cancellation_epoch|wake_delivery_backfill|subscription_schema|harklight_pending_supersedes_migration|tool_call_transition_migration|tool_call_full_output_migration|turn_event_migration|retired_workspace_cleanup_migration|ephemeral_migration|cron_wake_migration)\b/,
+            ~r/\bINSERT INTO (decision_request_terminal_epoch|supervision_liveness_epoch|supervision_receipt_cancellation_epoch|effort_holder_activity_cancellation_epoch|wake_delivery_backfill|subscription_schema|harklight_pending_supersedes_migration|harklight_connection_binding_migration|tool_call_transition_migration|tool_call_full_output_migration|turn_event_migration|retired_workspace_cleanup_migration|ephemeral_migration|cron_wake_migration)\b/,
             sql
           ) ->
         [_, marker] = match
@@ -1463,6 +1534,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
         {stamp, [{:unrecognized_schema_transition, sql} | steps]}
 
       String.starts_with?(sql, [
+        "DROP INDEX IF EXISTS harklight_send_bound_request;",
         "ALTER TABLE",
         "DROP TABLE",
         "DROP TRIGGER",
