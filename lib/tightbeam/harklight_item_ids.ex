@@ -38,6 +38,8 @@ defmodule Tightbeam.HarklightItemIds do
     end
   end
 
+  # Record the bridge step without widening itemId uniqueness: the predecessor
+  # resolves a captured legacy item ID globally and expects at most one row.
   defp ensure_scoped_schema(db) do
     case DB.migration_transaction(db, :harklight_item_identity, [], [], fn txn ->
            :ok =
@@ -51,17 +53,6 @@ defmodule Tightbeam.HarklightItemIds do
              [] ->
                :ok =
                  Txn.exec(txn, """
-                 CREATE TABLE harklight_item_ids_scoped (
-                   handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
-                   senderId TEXT NOT NULL,
-                   messageId TEXT NOT NULL,
-                   itemId TEXT NOT NULL,
-                   PRIMARY KEY(handle,senderId,messageId),
-                   UNIQUE(handle,itemId)
-                 );
-                 INSERT INTO harklight_item_ids_scoped SELECT * FROM harklight_item_ids;
-                 DROP TABLE harklight_item_ids;
-                 ALTER TABLE harklight_item_ids_scoped RENAME TO harklight_item_ids;
                  INSERT INTO harklight_item_identity_migration(id) VALUES(0);
                  """)
 
