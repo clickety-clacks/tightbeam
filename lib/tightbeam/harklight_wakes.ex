@@ -709,10 +709,11 @@ defmodule Tightbeam.HarklightWakes do
                      LEFT JOIN harklight_command_results r ON r.opId=s.opId
                      WHERE json_extract(s.payload,'$.operation_kind')='change'
                        AND json_extract(s.payload,'$.message_id')=?1
+                       AND COALESCE(json_extract(s.payload,'$.account'),'')=?2
                        AND s.state='pending' AND r.opId IS NULL
                      LIMIT 1
                      """,
-                     [message_id]
+                     [message_id, context[:account] || ""]
                    )
 
                  if unresolved == [] do

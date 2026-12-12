@@ -202,6 +202,158 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     assert rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op]) == before
   end
 
+  test "bare selectors stay on the default connection even with older colliding accounts",
+       %{db: db, call: call} do
+    first = pending(db, call, "first")
+    second = pending(db, call, "second")
+    for record <- [first, second], do: assert(%{state: "registered"} = bind(db, call, record))
+    first_before = rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op])
+    second_before = rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [second.op])
+
+    # A saved change on a named connection cannot be mistaken for a default
+    # operation, nor prevent that connection's own change from being prepared.
+    named_change = Id.uuid4()
+
+    assert %{state: "pending"} =
+             HarklightWakes.prepare_change(
+               db,
+               call,
+               named_change,
+               "i13",
+               "revise",
+               [
+                 "progress",
+                 "--session",
+                 first.handle,
+                 "--request",
+                 "i13",
+                 "--percent",
+                 "1",
+                 "--stage",
+                 "Pending",
+                 "--op-id",
+                 named_change
+               ],
+               %{
+                 handle: first.handle,
+                 account: "first",
+                 item_id: "i13",
+                 journal_id: "journal-first"
+               }
+             )
+
+    assert HarklightLifecycle.lookup(db, "i13") == nil
+    assert HarklightLifecycle.lookup_change(db, "i13") == nil
+    assert HarklightLifecycle.lookup(db, first.op).account == "first"
+    assert HarklightLifecycle.lookup(db, second.op).account == "second"
+
+    assert %{outcome: "refused"} =
+             HarklightFollows.follow(db, %{call | params: %{message_id: "i13"}})
+
+    assert %{code: "harklight_message_unknown"} =
+             HarklightWakes.retry_command(db, %{params: %{message_id: "i13"}})
+
+    assert %{outcome: "refused"} =
+             HarklightSend.settle(db, %{call | params: %{message_id: "i13"}},
+               runner: fn _ -> flunk("named connection used for bare settlement") end
+             )
+
+    default = pending(db, call, nil)
+    assert %{state: "registered"} = bind(db, call, default)
+    assert HarklightLifecycle.lookup(db, "i13").op_id == default.op
+    assert HarklightLifecycle.lookup(db, "i13", {:account, "first"}).op_id == first.op
+    assert HarklightLifecycle.lookup(db, "i13", {:account, "second"}).op_id == second.op
+
+    runner = fn
+      ["journal-id"], nil ->
+        {JSON.encode!(%{kind: "journal", journal_id: "journal-default"}), 0}
+
+      ["show", "--item-id", "i13", "--op-id", op], nil ->
+        {JSON.encode!(%{
+           kind: "committed",
+           operation: "show",
+           op_id: op,
+           response: %{item_id: "i13"}
+         }), 0}
+
+      [
+        "progress",
+        "--session",
+        handle,
+        "--request",
+        "i13",
+        "--percent",
+        "20",
+        "--stage",
+        "Build",
+        "--op-id",
+        op
+      ],
+      nil ->
+        assert handle == default.handle
+        {JSON.encode!(%{kind: "outcome_unknown", op_id: op}), 7}
+
+      ["retry", "--op-id", op, "--journal-id", "journal-default"], nil ->
+        {JSON.encode!(%{
+           kind: "committed",
+           operation: "progress",
+           op_id: op,
+           response: %{message: %{item_id: "i13", revision: 2}}
+         }), 0}
+
+      ["retract", "--item-id", "i13", "--op-id", op], nil ->
+        {JSON.encode!(%{
+           kind: "committed",
+           operation: "retract",
+           op_id: op,
+           response: %{message: %{item_id: "i13", revision: 3}}
+         }), 0}
+    end
+
+    assert %{outcome: "committed"} =
+             HarklightSend.show(db, %{call | params: %{message_id: "i13"}}, runner: runner)
+
+    assert %{outcome: "outcome_unknown", op_id: change} =
+             HarklightSend.change_request(
+               db,
+               %{call | params: %{message_id: "i13", percent: 20, stage: "Build"}},
+               "progress", runner: runner)
+
+    assert HarklightLifecycle.lookup_change(db, "i13").op_id == change
+
+    assert %{outcome: "committed", handle: handle} =
+             HarklightSend.settle(db, %{call | params: %{message_id: "i13"}}, runner: runner)
+
+    assert handle == default.handle
+
+    assert %{outcome: "committed", handle: followed} =
+             HarklightFollows.follow(db, %{call | params: %{message_id: "i13"}})
+
+    assert followed == default.handle
+
+    assert %{results: [retry]} =
+             HarklightWakes.retry_command(db, %{params: %{message_id: "i13"}})
+
+    assert retry.handle == default.handle
+
+    assert %{outcome: "committed", handle: retracted} =
+             HarklightSend.change_request(db, %{call | params: %{message_id: "i13"}}, "retract",
+               runner: runner
+             )
+
+    assert retracted == default.handle
+    assert rows(db, "SELECT handle FROM harklight_subscription_ends") == [[default.handle]]
+
+    assert rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op]) ==
+             first_before
+
+    assert rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [second.op]) ==
+             second_before
+
+    assert HarklightLifecycle.lookup_change(db, "i13", HarklightLifecycle.lookup(db, first.op)).op_id ==
+             named_change
+  end
+
   test "an explicit account handle preserves the unrecorded-item route", %{db: db, call: call} do
     first = pending(db, call, "first")
     assert %{state: "registered"} = bind(db, call, first)
@@ -244,7 +396,9 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
              HarklightSend.change_request(
                db,
                %{call | params: %{message_id: "i13", handle: second.handle}},
-               "retract", runner: runner)
+               "retract",
+               runner: runner
+             )
 
     assert rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op]) ==
              original
@@ -337,7 +491,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     request = %{
       "protocol" => 2,
       "op_id" => op,
-      "journal_id" => "journal-" <> account,
+      "journal_id" => "journal-" <> (account || "default"),
       "session_handle" => handle,
       "prepared" => prepared,
       "message" => %{"message_id" => op, "sender_id" => "app:example", "title" => "Launch"},

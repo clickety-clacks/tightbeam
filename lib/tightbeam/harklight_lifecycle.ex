@@ -50,12 +50,12 @@ defmodule Tightbeam.HarklightLifecycle do
     """)
   end
 
-  def lookup(db, message_id, scope \\ :any) do
+  def lookup(db, message_id, scope \\ :selector) do
     {:ok, result} = DB.transaction(db, &lookup_in_txn(&1, message_id, scope))
     result
   end
 
-  def lookup_in_txn(txn, message_id, scope \\ :any) do
+  def lookup_in_txn(txn, message_id, scope \\ :selector) do
     {scope_kind, scope_value} = scope_values(scope)
 
     case Txn.q(
@@ -65,7 +65,8 @@ defmodule Tightbeam.HarklightLifecycle do
            FROM harklight_send_operations s LEFT JOIN harklight_command_results r ON r.opId=s.opId
            WHERE COALESCE(json_extract(s.payload,'$.operation_kind'),'send')<>'change'
              AND (s.opId=?1 OR s.messageId=?1 OR json_extract(s.payload,'$.request.message.message_id')=?1)
-             AND (?2='any' OR (?2='account' AND COALESCE(json_extract(s.payload,'$.account'),'')=?3)
+             AND ((?2='selector' AND (s.opId=?1 OR COALESCE(json_extract(s.payload,'$.account'),'')=''))
+                  OR (?2='account' AND COALESCE(json_extract(s.payload,'$.account'),'')=?3)
                   OR (?2='handle' AND COALESCE(s.handle,json_extract(s.payload,'$.request.session_handle'))=?3))
            ORDER BY CASE WHEN s.opId=?1 THEN 0 ELSE 1 END,s.createdAt LIMIT 1
            """,
@@ -92,7 +93,7 @@ defmodule Tightbeam.HarklightLifecycle do
     end
   end
 
-  defp scope_values(:any), do: {"any", ""}
+  defp scope_values(:selector), do: {"selector", ""}
   defp scope_values({:account, account}), do: {"account", account || ""}
   defp scope_values({:handle, handle}), do: {"handle", handle}
 
@@ -106,7 +107,8 @@ defmodule Tightbeam.HarklightLifecycle do
            WHERE json_extract(s.payload,'$.operation_kind')='change'
              AND (s.opId=?1 OR json_extract(s.payload,'$.message_id')=?1
                   OR (?2 IS NOT NULL AND json_extract(s.payload,'$.item_id')=?2))
-             AND (?3 IS NULL OR json_extract(s.payload,'$.handle')=?3)
+             AND ((?3 IS NOT NULL AND json_extract(s.payload,'$.handle')=?3)
+                  OR (?3 IS NULL AND (s.opId=?1 OR COALESCE(json_extract(s.payload,'$.account'),'')='')))
            ORDER BY CASE WHEN r.opId IS NULL THEN 0 ELSE 1 END,s.createdAt DESC,s.opId DESC
            LIMIT 1
            """,
@@ -698,7 +700,11 @@ defmodule Tightbeam.HarklightLifecycle do
       Enum.map(targets, fn target ->
         if target.effect == "ended" do
           record =
-            lookup(db, target.message_id, if(source, do: {:account, source.account}, else: :any))
+            lookup(
+              db,
+              target.message_id,
+              if(source, do: {:account, source.account}, else: :selector)
+            )
 
           case DB.query(
                  db,
