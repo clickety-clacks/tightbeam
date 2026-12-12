@@ -6484,7 +6484,8 @@ defmodule Tightbeam.HarklightWakes do
       Txn.q(
         txn,
         """
-        SELECT h.lastCursor FROM harklight_send_operations s
+        SELECT h.lastCursor,h.state,COALESCE(h.currentReceiverSessionKey,h.sessionKey)
+        FROM harklight_send_operations s
         JOIN harklight_wake_handles h ON h.handle=s.handle AND h.sessionKey=s.sessionKey AND h.host=s.host
         WHERE s.opId=?1 AND s.state='bound' AND s.sessionKey=?2 AND s.handle=?3
           AND s.senderId=?4 AND s.messageId=?5 AND s.host=?6
@@ -6495,7 +6496,7 @@ defmodule Tightbeam.HarklightWakes do
         [op, session, handle, sender, item, Placement.local_host_name(), account, connection]
       )
 
-    with [[last_cursor]] <- bound do
+    with [[last_cursor, state, receiver]] <- bound do
       case Txn.q(
              txn,
              "SELECT envelope FROM harklight_agent_captures WHERE connectionId=?1 AND eventId=?2",
@@ -6523,29 +6524,55 @@ defmodule Tightbeam.HarklightWakes do
               "entry" => entry
             })
 
-          with :ok <-
-                 capture_event_in_txn(
-                   txn,
-                   handle,
-                   line,
-                   event,
-                   cursor,
-                   sender,
-                   item,
-                   envelope["requestRevision"],
-                   entry["kind"],
-                   entry["author"]
-                 ) do
-            # A subscriber may have closed while delivery was pending. Success
-            # requires an actual delivery or the existing held-terminal obligation.
+          # A late observation can outlive this exact item's subscription. Use the
+          # existing recipient policy even on a completed handle when its closure
+          # is proven. An unavailable handle must retry.
+          closed_item? =
+            state in ["active", "complete"] and
+              closed_agent_item?(txn, handle, sender, item, receiver, entry)
+
+          outcome =
+            if closed_item? do
+              capture_for_active_origin(
+                txn,
+                handle,
+                session,
+                last_cursor,
+                line,
+                event,
+                cursor,
+                sender,
+                item,
+                envelope["requestRevision"],
+                entry["kind"],
+                entry["author"]
+              )
+            else
+              capture_event_in_txn(
+                txn,
+                handle,
+                line,
+                event,
+                cursor,
+                sender,
+                item,
+                envelope["requestRevision"],
+                entry["kind"],
+                entry["author"]
+              )
+            end
+
+          with :ok <- outcome do
             case Txn.q(
                    txn,
                    """
                    SELECT 1 FROM harklight_wake_deliveries WHERE handle=?1 AND eventId=?2
                    UNION ALL SELECT 1 FROM harklight_held_terminals WHERE handle=?1 AND eventId=?2
+                   UNION ALL SELECT 1 FROM harklight_wake_suppressed_entries
+                     WHERE ?3=1 AND handle=?1 AND eventId=?2 AND rawLine=?4
                    LIMIT 1
                    """,
-                   [handle, event]
+                   [handle, event, if(closed_item?, do: 1, else: 0), line]
                  ) do
               [[1]] ->
                 Txn.q(
@@ -6568,6 +6595,19 @@ defmodule Tightbeam.HarklightWakes do
     else
       [] -> {:error, "harklight_capture_binding_mismatch"}
     end
+  end
+
+  defp closed_agent_item?(txn, handle, sender, item, receiver, entry) do
+    Txn.q(
+      txn,
+      """
+      SELECT 1 FROM harklight_subscription_ends
+      WHERE handle=?1 AND senderId=?2 AND messageId=?3 AND state='ended'
+      """,
+      [handle, sender, item]
+    ) != [] or
+      (match?(%{"kind" => "terminal", "terminal_state" => "superseded"}, entry) and
+         HarklightLifecycle.supersede_caller_in_txn(txn, sender, item, handle) == receiver)
   end
 
   defp capture_consumer_event(
