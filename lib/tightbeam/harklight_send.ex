@@ -28,7 +28,7 @@ defmodule Tightbeam.HarklightSend do
            {:ok, input} <- inputs(call.params),
            {:ok, account} <- account,
            :ok <- HarklightWakes.first_open_pending(db, input.session),
-           {:ok, input, unresolved} <- split_unresolved(db, input),
+           {:ok, input, unresolved} <- split_unresolved(db, Map.put(input, :account, account)),
            {:ok, runner} <- runner(HarklightAccounts.put(opts, account)) do
         input = Map.merge(input, %{unresolved: unresolved, account: account})
 
@@ -138,7 +138,7 @@ defmodule Tightbeam.HarklightSend do
     {pending, usable} =
       Enum.split_with(
         input.supersedes,
-        &match?(%{state: "pending"}, HarklightLifecycle.lookup(db, &1))
+        &match?(%{state: "pending"}, HarklightLifecycle.lookup(db, &1, {:account, input.account}))
       )
 
     cond do
@@ -457,7 +457,7 @@ defmodule Tightbeam.HarklightSend do
     with :ok <- origin!(db, call),
          :ok <- generic_settlement_allowed(db, op_id) do
       send_record = HarklightLifecycle.lookup(db, message)
-      change_record = HarklightLifecycle.lookup_change(db, message)
+      change_record = HarklightLifecycle.lookup_change(db, message, send_record)
 
       cond do
         is_nil(call.params[:message_id]) and
@@ -604,7 +604,7 @@ defmodule Tightbeam.HarklightSend do
 
   defp recover_one(db, message, opts, mode \\ :automatic) do
     send_record = HarklightLifecycle.lookup(db, message)
-    change_record = HarklightLifecycle.lookup_change(db, message)
+    change_record = HarklightLifecycle.lookup_change(db, message, send_record)
 
     cond do
       match?(%{state: "pending"}, send_record) ->
@@ -714,7 +714,7 @@ defmodule Tightbeam.HarklightSend do
     target = change_target_for_settle(send_record, pending)
 
     :global.trans({{__MODULE__, db, "change", message}, self()}, fn ->
-      case HarklightLifecycle.lookup_change(db, message) do
+      case HarklightLifecycle.lookup_change(db, message, send_record) do
         %{state: "pending"} = change ->
           call = %{
             session_key: change.session_key,
@@ -793,7 +793,9 @@ defmodule Tightbeam.HarklightSend do
 
     with :ok <- origin!(db, call) do
       :global.trans({{__MODULE__, db, "change", message}, self()}, fn ->
-        case HarklightLifecycle.unresolved_change(db, message) do
+        record = HarklightLifecycle.lookup(db, message)
+
+        case HarklightLifecycle.unresolved_change(db, message, record) do
           nil ->
             change_request_locked(db, call, command, opts)
 
@@ -1042,7 +1044,7 @@ defmodule Tightbeam.HarklightSend do
   # Harklight, which alone decides whether the change is allowed; the change then
   # touches no wake or subscription state.
   defp change_target(db, message, handle) do
-    case HarklightLifecycle.lookup(db, message) do
+    case HarklightLifecycle.lookup(db, message, if(handle, do: {:handle, handle}, else: :any)) do
       nil when is_nil(handle) ->
         {:error, {:refused, "harklight_session_required"}}
 
@@ -1728,7 +1730,7 @@ defmodule Tightbeam.HarklightSend do
     input.supersedes
     |> Enum.uniq()
     |> Enum.reduce_while({:ok, []}, fn id, {:ok, targets} ->
-      record = HarklightLifecycle.lookup(db, id)
+      record = HarklightLifecycle.lookup(db, id, {:account, input.account})
 
       case if(match?(%{sender_id: sender} when sender == input.sender, record),
              do: change_item_id(db, runner, record),

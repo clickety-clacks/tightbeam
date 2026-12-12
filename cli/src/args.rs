@@ -1180,6 +1180,8 @@ COMMANDS:
   harklight-progress --message <id> --percent <0..100> --stage <label> [--note <text>]
       [--next-update-due <when>]
       Update a Progress message in place, preserving its reply thread.
+      --message also accepts the original send operation ID, selecting that
+      send's saved account when item IDs overlap across accounts.
       --next-update-due says when you will update it next: an RFC 3339 time or a
       duration from now such as 45m, 6h or 2d. Harklight's default is one day.
       If it is below 100% and not updated by then, a reminder arrives as a wake.
