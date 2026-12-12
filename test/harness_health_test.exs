@@ -5624,7 +5624,7 @@ defmodule Tightbeam.HarnessHealthTest do
     end
   end
 
-  # The JSON-RPC error the patched pi-acp 0.0.35 sends (Tightbeam.Harness.Pi).
+  # The JSON-RPC error the patched pi-acp 0.0.36 sends (Tightbeam.Harness.Pi).
   defp pi_typed_turn_failure(kind, attempts, final_error) do
     message =
       if kind == "pi_retry_exhausted",
