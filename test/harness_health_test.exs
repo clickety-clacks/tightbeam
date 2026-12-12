@@ -462,7 +462,7 @@ defmodule Tightbeam.HarnessHealthTest do
              )
   end
 
-  for corruption <- [:attached_trigger, :fresh_digest] do
+  for corruption <- [:attached_trigger, :fresh_digest, :misplaced_due_index, :fresh_legacy_digest] do
     test "installed v1 refuses #{corruption} without replacing its trigger or stamp", ctx do
       at = System.system_time(:millisecond)
       open_overlapping_other(ctx, "retained during refusal", at, at + 10_000)
@@ -477,6 +477,23 @@ defmodule Tightbeam.HarnessHealthTest do
                    BEGIN
                      SELECT RAISE(ABORT, 'unexpected owned trigger');
                    END;
+                   """)
+
+        :misplaced_due_index ->
+          assert :ok = DB.execute(ctx.db, "DROP INDEX harness_health_recovery_schedule_due")
+
+          assert :ok =
+                   DB.execute(ctx.db, """
+                   CREATE INDEX harness_health_recovery_schedule_due
+                   ON harness_health_recovery_warnings(holdId)
+                   """)
+
+        :fresh_legacy_digest ->
+          assert {:ok, []} =
+                   DB.query(ctx.db, """
+                   UPDATE harness_health_schema_stamp
+                   SET predecessorObjectSetSha256='be16933e4a429970358325fe941e258e6838e0e0b789a5d0b470bdb1269dcc3e'
+                   WHERE shape='harness-health-other-v1-019' AND predecessorStamp='fresh'
                    """)
 
         :fresh_digest ->
