@@ -1069,8 +1069,8 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
              ChangeSocket.handle_info(:firehose_heartbeat, state)
   end
 
-  test "a retirement affecting the authenticated owner closes with policy code", ctx do
-    {:push, {:text, _auth}, state} =
+  test "a retirement of one of the owner's sessions leaves a user socket open", ctx do
+    {:push, {:text, _auth}, _state} =
       inbound(%{"type" => "auth", "token" => ctx.device.token}, ctx.state)
 
     retirement = %{
@@ -1080,10 +1080,7 @@ defmodule Tightbeam.Wire.ChangeSocketTest do
     }
 
     Hub.publish(ctx.hub, retirement)
-    assert_receive :firehose_revoked
-
-    assert {:stop, :normal, 1008, ^state} =
-             ChangeSocket.handle_info(:firehose_revoked, state)
+    refute_receive :firehose_revoked
   end
 
   test "publication before the registration cut is never delivered", ctx do

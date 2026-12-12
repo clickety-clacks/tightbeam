@@ -234,7 +234,8 @@ defmodule Tightbeam.Wire.ChangeSocket do
           user_id: user.user_id,
           is_admin: user.is_admin,
           principal_kind: :user,
-          principal_id: user.user_id
+          principal_id: user.user_id,
+          session_key: selected_session_key
         })
 
       state = %{
