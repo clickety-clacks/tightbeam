@@ -91,8 +91,9 @@ revise and Progress updates, legacy omission, saved named-account routing,
 Agent readback and absence from person item/entry reads. Metadata-only revise
 omits title and metadata-only Progress omits percent/stage; ordered, empty-string
 and clear updates must advance only the agent revision while preserving Seen,
-person request revision, title/report and conversation entries. It uses no direct
-HTTPS write or search path. Use the normal package, Agent and Server arguments
+person request revision, title/report and conversation entries. Tightbeam message
+writes use the bundled Agent; the test observer uses the person browser API.
+No search path is added. Use the normal package, Agent and Server arguments
 above and retain their exact package provenance and hashes.
 
 This scenario is opt-in while the required Agent release is unavailable. The
