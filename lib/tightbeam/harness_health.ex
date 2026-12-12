@@ -1170,15 +1170,17 @@ defmodule Tightbeam.HarnessHealth do
     end
   end
 
-  # The latest turn that delivered this model through this harness on this host
-  # ran on a different login than the one that refused it.
+  # The latest turn that delivered this model (family and context variant)
+  # through this harness on this host ran on a different login than the one
+  # that refused it.
   defp model_last_served_by_other_account_in_txn?(txn, host, refused_seq) do
     Txn.q(
       txn,
       """
       SELECT served.accountId FROM turns refused
       JOIN turns served
-        ON served.model=refused.model AND served.harness=refused.harness
+        ON served.model=refused.model AND served.modelContext IS refused.modelContext
+          AND served.harness=refused.harness
           AND served.status='delivered' AND served.seq<refused.seq
       JOIN sessions server ON server.sessionKey=served.sessionKey AND server.host=?2
       WHERE refused.seq=?1

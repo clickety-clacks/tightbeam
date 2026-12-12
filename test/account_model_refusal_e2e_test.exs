@@ -43,6 +43,8 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
   @xl "gpt-test-xl"
   # Refused by every login: a wrongly configured model.
   @typo "gpt-test-typo"
+  # The second login serves the default context of this family but not its 1M variant.
+  @wide "gpt-test-wide"
 
   # PLAN=limited refuses the large model at selection time, as the lower plan did.
   @fake_acp ~S"""
@@ -63,7 +65,9 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
         { value: "gpt-test-large", name: "Large" },
         { value: "gpt-test-mini", name: "Mini" },
         { value: "gpt-test-xl", name: "XL" },
-        { value: "gpt-test-typo", name: "Typo" }
+        { value: "gpt-test-typo", name: "Typo" },
+        { value: "gpt-test-wide", name: "Wide" },
+        { value: "gpt-test-wide[1m]", name: "Wide 1M" }
       ]
     }
   ];
@@ -102,6 +106,10 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
         }
         if (plan === "limited" && msg.params.value === "gpt-test-xl") {
           send({ id: msg.id, error: { code: -32602, message: "model is not available: gpt-test-xl" } });
+          return;
+        }
+        if (plan === "limited" && msg.params.value === "gpt-test-wide[1m]") {
+          send({ id: msg.id, error: { code: -32602, message: "Invalid params" } });
           return;
         }
         if (msg.params.value === "gpt-test-typo") {
@@ -316,11 +324,13 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
       )
 
     for {key, model} <- [
-          {"cx-large", @model},
-          {"cx-mini", @other_model},
-          {"cx-xl-1", @xl},
-          {"cx-xl-2", @xl},
-          {"cx-typo", @typo}
+          {"cx-large", Model.new(@model)},
+          {"cx-mini", Model.new(@other_model)},
+          {"cx-xl-1", Model.new(@xl)},
+          {"cx-xl-2", Model.new(@xl)},
+          {"cx-typo", Model.new(@typo)},
+          {"cx-wide", Model.new(@wide)},
+          {"cx-wide-1m", Model.new(@wide, context: "1m")}
         ] do
       Org.create(db, %{
         session_key: key,
@@ -331,7 +341,7 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
         host: @host,
         harness: "codex",
         provider: "openai",
-        model: Model.new(model)
+        model: model
       })
     end
 
@@ -468,6 +478,33 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
     refute_receive {:turn_terminal, "cx-typo", _}, 1_000
     assert redelivery_sources(ctx.db, refused) == []
     refute prompted?(ctx.capture_path, "TYPO_WORK")
+  end
+
+  test "evidence is per context variant: a refused 1M variant is held even when the refusing login served the default",
+       ctx do
+    # The shared login served the 1M variant.
+    first = send_message(ctx, "cx-wide-1m", "WIDE_1M_BEFORE_SWITCH")
+    assert_receive {:turn_terminal, "cx-wide-1m", ^first}, 10_000
+    assert turn(ctx.db, first) == ["delivered", nil, ctx.full]
+
+    use_account(ctx.db, ctx.limited)
+
+    # The second login serves the default variant of the same family...
+    default = send_message(ctx, "cx-wide", "WIDE_DEFAULT_ON_SECOND")
+    assert_receive {:turn_terminal, "cx-wide", ^default}, 10_000
+    assert turn(ctx.db, default) == ["delivered", nil, ctx.limited]
+
+    # ...and refuses the 1M variant, which the shared login last served.
+    refused = send_message(ctx, "cx-wide-1m", "WIDE_1M_WORK")
+    assert_receive {:turn_terminal, "cx-wide-1m", ^refused}, 10_000
+    assert turn(ctx.db, refused) == ["failed", "Invalid params", ctx.limited]
+    assert [[_key, "model_unavailable", nil]] = redelivery_sources(ctx.db, refused)
+
+    use_account(ctx.db, ctx.full)
+
+    assert_receive {:turn_terminal, "cx-wide-1m", redelivered}, 10_000
+    assert turn(ctx.db, redelivered) == ["delivered", nil, ctx.full]
+    assert count_prompts(ctx.capture_path, "WIDE_1M_WORK") == 1
   end
 
   defp open_incidents(db, failure_class) do
