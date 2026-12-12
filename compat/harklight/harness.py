@@ -1897,21 +1897,6 @@ def scenario_mementos(w):
     R = g.R
     initial = [" topline:example ", "Case", "Case", "", "snow ☃", "line\nbreak"]
 
-    def field(value, key):
-        if isinstance(value, dict):
-            if key in value:
-                return value[key]
-            for nested in value.values():
-                found = field(nested, key)
-                if found is not None:
-                    return found
-        elif isinstance(value, list):
-            for nested in value:
-                found = field(nested, key)
-                if found is not None:
-                    return found
-        return None
-
     def read(item, account):
         env = g.hlenv if account is None else w.hl_env(f"{g.d}/identity2", f"{g.d}/state2", w.ports["proxy"])
         rc, out, err = w.run([g.agent, "message-get", "--item-id", item], env=env)
@@ -1921,7 +1906,7 @@ def scenario_mementos(w):
 
     def check(item, account, expected, operation):
         data = read(item, account)
-        actual = field(data, "mementos")
+        actual = (data.get("message") or {}).get("message", {}).get("mementos")
         R.check(operation, actual == expected, f"agent-visible exact ordered strings match={actual == expected}")
         rc, person, raw = g.person("item-get", "--item-id", item, "--entries")
         def hidden(value):
@@ -1949,14 +1934,14 @@ def scenario_mementos(w):
                 R.check("mementos.account", saved == [(account,)], f"saved account={saved}")
                 current = check(item, account, initial, op)
                 for mode, extra, expected in [("keep", [], initial), ("replace", ["--memento", "replacement", "--memento", "replacement"], ["replacement", "replacement"]), ("clear", ["--clear-mementos"], [])]:
-                    required = ["--base-revision", str(field(current, "revision")), "--title", "Memento revision"] if update == "revise" else ["--percent", "20", "--stage", "Build"]
+                    required = ["--base-revision", str((current.get("message") or {}).get("revision")), "--title", "Memento revision"] if update == "revise" else ["--percent", "20", "--stage", "Build"]
                     rc, changed, raw = g.tb(f"harklight-{update}", "--message", item, *select, *required, *extra)
                     label = f"mementos.{update}.{mode}"
                     R.check(label, rc == 0, f"update rc={rc}: {raw}")
                     current = check(item, account, expected, label)
             ok, sent, raw = g.send("--type", "fyi", "--title", "Legacy omission", *select)
             data = read(sent["messageId"], account) if ok else {}
-            R.check("mementos.legacy", ok and field(data, "mementos") in (None, []), f"legacy omission sent={ok}")
+            R.check("mementos.legacy", ok and (data.get("message") or {}).get("message", {}).get("mementos") in (None, []), f"legacy omission sent={ok}")
     finally:
         g.stop()
 

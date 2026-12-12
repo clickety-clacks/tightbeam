@@ -1039,6 +1039,8 @@ defmodule Tightbeam.Wire.SeamTest do
             supersedes_local: []
           }
 
+          # Agent prepare preserves this field at prepared.message.mementos.
+          metadata = put_in(metadata, [:message, :mementos], repeated_mementos(args))
           Agent.update(journal, &Map.put(&1, op, metadata))
           harklight_frame(harklight_prepared(op, handle, metadata))
 
@@ -1143,8 +1145,11 @@ defmodule Tightbeam.Wire.SeamTest do
     assert_receive {:memento_argv, ["send", "--prepare" | _] = prepared}
     assert repeated_mementos(prepared) == values
     assert_receive {:memento_argv, ["send", "--execute", "--op-id", op]}
+    original = HarklightLifecycle.lookup(ctx.db, op).payload
+    assert JSON.decode!(original)["request"]["prepared"]["message"]["mementos"] == values
     assert {settled, 0} = run.(["harklight-settle", "--op-id", op])
     assert settled =~ "committed"
+    assert HarklightLifecycle.lookup(ctx.db, op).payload == original
     assert_receive {:memento_argv, ["retry", "--op-id", ^op, "--journal-id", "memento-journal"]}
 
     for {extra, expected, clear} <- [
@@ -1169,7 +1174,9 @@ defmodule Tightbeam.Wire.SeamTest do
         if command == "harklight-progress" do
           assert code != 0, output
           operation = List.last(argv)
-          assert {_, 0} = run.(["harklight-settle", "--message", "server-item", "--account", "named"])
+
+          assert {_, 0} =
+                   run.(["harklight-settle", "--message", "server-item", "--account", "named"])
 
           assert_receive {:memento_argv,
                           ["retry", "--op-id", ^operation, "--journal-id", "memento-journal"]}
