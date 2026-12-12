@@ -3632,6 +3632,54 @@ defmodule Tightbeam.Wakes do
     :ok
   end
 
+  # A message whose model was refused by a provider login stays held while
+  # that login serves the session's harness on its host.
+  @account_model_hold_filter """
+  AND NOT EXISTS (
+    SELECT 1 FROM turns refused
+    JOIN sessions holder ON holder.sessionKey=a.sessionKey
+    JOIN account_serving serving ON serving.harness=holder.harness AND serving.host=holder.host
+    WHERE a.failureClass='model_unavailable' AND refused.seq=a.sourceTurnSeq
+      AND refused.accountId=serving.accountId
+  )
+  """
+
+  @doc """
+  Redeliver messages a provider login refused for their model once a different
+  login serves the harness on that host. Called when the serving login changes.
+  The new login is the release, so an incident the refusals opened does not
+  hold them.
+  """
+  def redeliver_account_model_holds_in_txn(%Txn{} = txn, harness, host) do
+    Txn.q(
+      txn,
+      """
+      SELECT a.idempotencyKey,a.sessionKey,a.sourceMessageId,a.sourceTurnSeq,
+             a.sourceWakeId,a.origin,a.prompt,a.roleRef,a.roleFallback,a.assignmentId,
+             a.jobRef,a.requestRef,a.cycleReleaseCorrelation
+      FROM health_redelivery_attempts a
+      JOIN turns refused ON refused.seq=a.sourceTurnSeq
+      JOIN sessions holder ON holder.sessionKey=a.sessionKey
+      JOIN account_serving serving ON serving.harness=holder.harness AND serving.host=holder.host
+      WHERE holder.harness=?1 AND holder.host=?2 AND a.failureClass='model_unavailable'
+        AND refused.accountId IS NOT NULL AND serving.accountId IS NOT NULL
+        AND refused.accountId!=serving.accountId
+        AND a.redeliveryTurnSeq IS NULL AND a.parentSessionKey IS NULL
+        AND a.cycleReleaseCorrelation IS NULL AND a.cycleReleaseTurnSeq IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM wake_retry_attempts retry
+          WHERE retry.sourceTurnSeq=a.sourceTurnSeq AND retry.retryWakeId IS NOT NULL
+        )
+      ORDER BY a.sourceTurnSeq
+      """,
+      [harness, host]
+    )
+    |> Enum.reduce(0, fn [_, _, _, source_turn_seq | _] = source, count ->
+      # The refused turn is the causal turn recorded for this redelivery.
+      count + redeliver_health_source_in_txn(txn, source, source_turn_seq)
+    end)
+  end
+
   def redeliver_account_switch_in_txn(%Txn{} = txn, failed_turn_seq) do
     case Txn.q(
            txn,
@@ -3703,6 +3751,7 @@ defmodule Tightbeam.Wakes do
                 )
               )
           )
+          #{@account_model_hold_filter}
           """
         else
           """
@@ -3848,6 +3897,11 @@ defmodule Tightbeam.Wakes do
         ""
       end
 
+    account_model_hold =
+      if failure_class == "model_unavailable" and Tightbeam.ModelLimitReads.account_schema?(txn),
+        do: @account_model_hold_filter,
+        else: ""
+
     Txn.q(
       txn,
       """
@@ -3867,6 +3921,7 @@ defmodule Tightbeam.Wakes do
         AND observed.messageId IS NOT NULL
         AND a.failureClass=?2
         #{auth_scope}
+        #{account_model_hold}
         AND (
           a.redeliveryTurnSeq IS NULL OR
           (?3=1 AND a.redeliveryTurnSeq=observed.seq)

@@ -189,7 +189,9 @@ defmodule GuardHarnessSwitch do
             session_key: "k1",
             db: db,
             task_sup: tasks,
-            runner: runner
+            runner: runner,
+            # prove/7 owns the claim and terminal commit explicitly.
+            settlement_reservation: make_ref()
           )
 
         try do

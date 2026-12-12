@@ -160,7 +160,7 @@ defmodule Tightbeam.HarklightFollows do
                      txn,
                      """
                      SELECT 1 FROM harklight_send_operations s
-                     LEFT JOIN harklight_subscription_ends e ON e.senderId=s.senderId AND e.messageId=s.messageId
+                     LEFT JOIN harklight_subscription_ends e ON e.senderId=s.senderId AND e.messageId=s.messageId AND e.handle=s.handle
                      WHERE s.sessionKey=?1 AND s.senderId=?2 AND s.messageId=?3
                        AND s.handle=?4 AND s.state='bound' AND e.messageId IS NULL
                      LIMIT 1
@@ -241,7 +241,7 @@ defmodule Tightbeam.HarklightFollows do
         """
         SELECT s.sessionKey,s.messageId,CASE WHEN e.messageId IS NULL THEN 'open' ELSE 'ended' END
         FROM harklight_send_operations s
-        LEFT JOIN harklight_subscription_ends e ON e.senderId=s.senderId AND e.messageId=s.messageId
+        LEFT JOIN harklight_subscription_ends e ON e.senderId=s.senderId AND e.messageId=s.messageId AND e.handle=s.handle
         WHERE s.handle=?1 AND s.state='bound'
         ORDER BY s.createdAt,s.messageId
         """,

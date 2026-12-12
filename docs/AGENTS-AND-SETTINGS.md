@@ -119,10 +119,12 @@ choice as the ruling. The relay records it only when Harklight reports that a
 person entered the answer (`answer_author` is `person`, which Harklight Server
 0.2.54 and newer report) and the answer is exactly one of the choices. Each
 choice's Harklight value is an id derived from the request, not its label, so
-typing a choice's label is not taken as that choice. Harklight does not record
-whether a choice was tapped or typed: a written answer that is exactly a
-choice's hidden id, which Harklight never shows, still counts as that choice. An
-answer entered by an agent, of unknown author, typed as text, or from an older
+typing a choice's label is not taken as that choice. Harklight Server 0.2.56
+and newer also report whether the answer was a tapped choice or written text
+(`answer_input`), and the relay then records only a tapped choice. Servers
+older than 0.2.56 do not record whether a choice was tapped or typed: there, a
+written answer that is exactly a choice's hidden id, which Harklight never
+shows, still counts as that choice. An answer entered by an agent, of unknown author, typed as text, or from an older
 Server that does not report the author records nothing; the command still
 applies. The relay rules with `--as-process decision-request-relay`, so
 Tightbeam writes the rationale and attributes the ruling to that program on

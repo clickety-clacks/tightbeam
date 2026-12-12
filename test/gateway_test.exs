@@ -12756,6 +12756,83 @@ defmodule Tightbeam.GatewayTest do
     )
   end
 
+  test "a committed harness replacement admits the original queue while the source stays fenced",
+       ctx do
+    base_dir = role_test_base("harness-fenced-source")
+    codex_auth = Tightbeam.Homes.home_path(base_dir, "testhost", :codex)
+    File.mkdir_p!(codex_auth)
+    File.write!(Path.join(codex_auth, "auth.json"), "test-token")
+    Archetypes.load!(base_dir)
+
+    start_supervised!(%{
+      id: :fenced_source_conn_registry,
+      start: {ConnRegistry, :start_link, [[name: Tightbeam.ConnRegistry]]}
+    })
+
+    config = gateway_config(base_dir, ctx.db, 0)
+    local_host = Placement.local_host_name()
+    Org.set_host(ctx.db, "k1", local_host)
+    put_host_catalog(local_host, "codex", [])
+
+    put_host_catalog_entry(local_host, "codex", %{
+      family: "gpt-5.6-sol",
+      efforts: ["medium"],
+      provider: :openai
+    })
+
+    assert {:ok, []} =
+             DB.query(
+               ctx.db,
+               "INSERT INTO harness_park_fences (adapterKey,requestedAt,generation) VALUES (?1,1,'fixture')",
+               ["claude:shared@#{local_host}"]
+             )
+
+    {seq, message} = enqueue_gateway_prompt!(ctx.db, "k1", "user:carla", "original queued input")
+    parent = self()
+
+    lane =
+      start_lane!(ctx.db, "k1", fn turn ->
+        {:ok, [[harness]]} =
+          DB.query(ctx.db, "SELECT harness FROM turns WHERE seq=?1", [turn.seq])
+
+        send(parent, {:swapped_queue_started, turn.seq, turn.message_id, harness})
+        {:ok, %{}}
+      end)
+
+    assert eventually(fn ->
+             not is_nil(GenServer.call(lane, :diagnostic_snapshot).held)
+           end)
+
+    assert {:ok, [["queued"]]} = DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq])
+
+    destination = start_supervised!({AdapterStub, self()})
+    start_supervised!({CoordinatorStub, destination})
+
+    assert %{ok: true, harness: "codex"} =
+             Gateway.handlers(config)["tune"].(%{
+               origin: "user:carla",
+               session_key: "k1",
+               params: %{
+                 setting: "set_harness",
+                 harness: "codex",
+                 model: "gpt-5.6-sol",
+                 effort: "medium"
+               }
+             })
+
+    message_id = message.id
+    assert_receive {:swapped_queue_started, ^seq, ^message_id, "codex"}, 1_000
+    assert Tightbeam.HarnessProcess.parked?(ctx.db, {:claude, "shared", local_host})
+
+    assert eventually(fn ->
+             DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [seq]) ==
+               {:ok, [["delivered"]]}
+           end)
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT COUNT(*) FROM turns WHERE messageId=?1", [message_id])
+  end
+
   test "a committed harness replacement reports and records an unverified source close", ctx do
     base_dir = role_test_base("harness-unverified-source-close")
     codex_auth = Tightbeam.Homes.home_path(base_dir, "testhost", :codex)

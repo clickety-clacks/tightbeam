@@ -27,6 +27,7 @@ defmodule Tightbeam.AccountServing do
         )
 
         Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+        _ = Tightbeam.Wakes.redeliver_account_model_holds_in_txn(txn, harness, host)
         {:ok, revision + 1}
 
       [] when revision == 0 ->

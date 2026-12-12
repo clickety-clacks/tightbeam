@@ -1176,14 +1176,20 @@ COMMANDS:
       still sets the state directory. Run `tightbeam harklight-agent --help` for its commands.
   harklight-revise --message <id> --base-revision <n> --title <text>
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
+      Bare item IDs use the default connection, original send-operation UUIDs
+      use their saved account, and explicit handles use their saved account.
       For a message with no Tightbeam send record, --session <handle> names
       its Harklight session. Harklight decides whether the revision is allowed.
   harklight-retract --message <id> [--session <handle>] [--in-reply-to <entry-id>]
+      Bare item IDs use the default connection, original send-operation UUIDs
+      use their saved account, and explicit handles use their saved account.
       For a message Tightbeam has no send record for, --session <handle> names its
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
   harklight-progress --message <id> [--percent <0..100> --stage <label> [--note <text>]]
       [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
+      Bare item IDs use the default connection, original send-operation UUIDs
+      use their saved account, and explicit handles use their saved account.
       Update a Progress message in place, preserving its reply thread.
       Omit --percent and --stage to edit only the plan with --progress-plan-json.
       Use null to clear steps or current_step, or omit a member to keep it.
@@ -1194,6 +1200,8 @@ COMMANDS:
       An ordinary Progress report without a due time defaults to one day.
       If it is below 100% and not updated by then, a reminder arrives as a wake.
   harklight-settle (--message <id> [--op-id <key>] | --op-id <key>)
+      Bare item IDs use the default connection, original send-operation UUIDs
+      use their saved account, and explicit handles use their saved account.
       Settle one unresolved Harklight operation using its saved request and original operation ID.
       For an unresolved send without a server item ID, use its returned opId.
       Use --op-id for a paused handoff receipt from your own dispatched turn.
@@ -1203,11 +1211,17 @@ COMMANDS:
   harklight-listener-restore --handle <handle>
       Restore this session's Gateway-managed listener on its existing delivery route.
   harklight-follow (--message <id> | --handle <handle>)
+      Bare item IDs use the default connection, original send-operation UUIDs
+      use their saved account, and explicit handles use their saved account.
       Follow a message or conversation sent through Tightbeam.
   harklight-retry (--all | --message <id> | --session <handle>)
+      Bare item IDs use the default connection, original send-operation UUIDs
+      use their saved account, and explicit handles use their saved account.
       Retry the bounded listener start for unavailable unanswered conversations.
       Use --session to resume a paused feed from its last saved checkpoint.
   harklight-show --message <id> [--chat]
+      Bare item IDs use the default connection, original send-operation UUIDs
+      use their saved account, and explicit handles use their saved account.
       Open a message you sent, or with --chat its chat, on the user's Harklight app.
       The result names the device and says whether it was sent or is held for it.
   harklight-focus
