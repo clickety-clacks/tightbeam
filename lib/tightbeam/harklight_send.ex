@@ -798,7 +798,11 @@ defmodule Tightbeam.HarklightSend do
             failure(command, code, early_reason(code), "failed", %{message_id: message})
 
           record ->
-            case HarklightLifecycle.unresolved_change(db, message, record) do
+            change_scope =
+              record ||
+                if(handle = call.params[:handle], do: %{handle: handle, message_id: message})
+
+            case HarklightLifecycle.unresolved_change(db, message, change_scope) do
               nil -> change_request_locked(db, call, command, opts)
               change -> unresolved_change_result(command, message, record, change)
             end

@@ -376,6 +376,23 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
                "i14"
              )
 
+    # Even without a local item on the selected handle, its pending-change
+    # lookup must not consult a different connection's outstanding operation.
+    default = pending(db, call, nil)
+    assert %{state: "registered"} = bind(db, call, default)
+    default_change = Id.uuid4()
+
+    assert %{state: "pending"} =
+             HarklightWakes.prepare_change(
+               db,
+               call,
+               default_change,
+               "i13",
+               "retract",
+               ["retract", "--item-id", "i13", "--op-id", default_change],
+               %{handle: default.handle, item_id: "i13", journal_id: "journal-default"}
+             )
+
     runner = fn
       ["message-get", "--item-id", "i13"], "second" ->
         {JSON.encode!(%{
@@ -406,6 +423,9 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
              original
 
     assert rows(db, "SELECT * FROM harklight_subscription_ends") == []
+
+    assert %{op_id: ^default_change, state: "pending"} =
+             HarklightLifecycle.lookup_change(db, "i13")
 
     assert %{outcome: "refused", code: "harklight_session_mismatch"} =
              HarklightSend.change_request(
