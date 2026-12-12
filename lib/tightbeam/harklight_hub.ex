@@ -529,7 +529,8 @@ defmodule Tightbeam.HarklightHub do
            SELECT o.handle,o.rev,o.token FROM harklight_pending_opens o
            JOIN harklight_wake_handles h ON h.handle=o.handle
            WHERE o.token IS NOT NULL AND o.stopped=0 AND #{@account_sql}=?1
-             AND (?2=1 OR o.fromAccount=1)
+             AND (?2=1 OR EXISTS(
+               SELECT 1 FROM harklight_scoped_resumes r WHERE r.handle=o.handle))
            ORDER BY o.handle
            """,
            [key(state.account), pending]

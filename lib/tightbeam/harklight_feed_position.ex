@@ -25,10 +25,7 @@ defmodule Tightbeam.HarklightFeedPosition do
   def want_scoped_resume_in_txn(txn, handle) do
     Txn.q(
       txn,
-      """
-      INSERT INTO harklight_pending_opens(handle,fromAccount) VALUES(?1,1)
-      ON CONFLICT(handle) DO UPDATE SET fromAccount=1
-      """,
+      "INSERT OR IGNORE INTO harklight_scoped_resumes(handle) VALUES(?1)",
       [handle]
     )
   end
@@ -53,9 +50,9 @@ defmodule Tightbeam.HarklightFeedPosition do
       case DB.query(
              db,
              """
-             SELECT c.rev,COALESCE(p.fromAccount,0) FROM harklight_wake_handles h
+             SELECT c.rev,p.handle IS NOT NULL FROM harklight_wake_handles h
              LEFT JOIN harklight_feed_checkpoints c ON c.handle=h.handle
-             LEFT JOIN harklight_pending_opens p ON p.handle=h.handle
+             LEFT JOIN harklight_scoped_resumes p ON p.handle=h.handle
              WHERE h.handle=?1
              """,
              [handle]
@@ -84,12 +81,15 @@ defmodule Tightbeam.HarklightFeedPosition do
       [handle]
     )
 
-    [[rev, earlier_unopened]] =
+    [[rev, earlier_unopened, from_account]] =
       Txn.q(
         txn,
         """
-        SELECT c.rev,#{@earlier_unopened_sql} FROM harklight_wake_handles h
-        LEFT JOIN harklight_feed_checkpoints c ON c.handle=h.handle WHERE h.handle=?1
+        SELECT c.rev,#{@earlier_unopened_sql},p.handle IS NOT NULL
+        FROM harklight_wake_handles h
+        LEFT JOIN harklight_feed_checkpoints c ON c.handle=h.handle
+        LEFT JOIN harklight_scoped_resumes p ON p.handle=h.handle
+        WHERE h.handle=?1
         """,
         [handle]
       )
@@ -109,16 +109,15 @@ defmodule Tightbeam.HarklightFeedPosition do
     # new conversation starts from a snapshot, and an old one stays unopened.
     older =
       cond do
+        from_account == 1 -> nil
         is_integer(rev) -> {:after, rev, :agent_recovers}
         earlier_unopened == 1 -> nil
         true -> :snapshot
       end
 
-    case Txn.q(txn, "SELECT rev,token,fromAccount FROM harklight_pending_opens WHERE handle=?1", [
-           handle
-         ]) do
-      [[open_rev, token, _]] when is_binary(token) -> {:pending, {open_rev, token}, nil}
-      [[nil, nil, 1]] -> {:pending, {nil, nil}, nil}
+    case Txn.q(txn, "SELECT rev,token FROM harklight_pending_opens WHERE handle=?1", [handle]) do
+      [[open_rev, token]] when is_binary(token) -> {:pending, {open_rev, token}, nil}
+      [] when from_account == 1 -> {:pending, {nil, nil}, nil}
       [] when is_integer(rev) -> {:after, rev}
       _ -> {:pending, {nil, nil}, older}
     end
