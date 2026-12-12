@@ -5386,7 +5386,7 @@ defmodule Tightbeam.Wire.Router do
     "host-toolchain-set" => ~w(dirs host)a,
     "identity-apply" => ~w(all cursor limit session_key)a,
     "identity-edit" =>
-      ~w(archetype content expected_revision idempotency_key manifest name path remove skill)a,
+      ~w(archetype content expected_revision idempotency_key manifest name operating_manual path remove skill)a,
     "identity-relearn" => ~w(action idempotency_key)a,
     "identity-repoint" => ~w(archetype name path session_key)a,
     "identity-status" => ~w(archetype)a,
