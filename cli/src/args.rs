@@ -6409,17 +6409,19 @@ mod tests {
     #[test]
     fn item_wait_accepts_record_fallbacks() {
         for target in ["--assignment", "--decision"] {
-            assert!(parse(strings(&[
-                "work-item-wait",
-                "wi_1",
-                target,
-                "target_1",
-                "--fallback-after",
-                "3h",
-                "--wait-reason",
-                "Waiting for target"
-            ]))
-            .is_ok());
+            assert!(
+                parse(strings(&[
+                    "work-item-wait",
+                    "wi_1",
+                    target,
+                    "target_1",
+                    "--fallback-after",
+                    "3h",
+                    "--wait-reason",
+                    "Waiting for target"
+                ]))
+                .is_ok()
+            );
         }
     }
 

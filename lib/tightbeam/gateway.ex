@@ -8967,8 +8967,7 @@ defmodule Tightbeam.Gateway do
     if Tightbeam.WaitLinks.enabled?() and waiting? and is_nil(wake[:wait_reason]) do
       warning = %{
         code: "missing_wait_reason",
-        message:
-          "Wait scheduled without a reason. Add --wait-reason with a short explanation."
+        message: "Wait scheduled without a reason. Add --wait-reason with a short explanation."
       }
 
       Map.update(wake, :warnings, [warning], &(&1 ++ [warning]))
