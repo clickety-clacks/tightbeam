@@ -150,8 +150,8 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:stored_shape, :health_redelivery, :cycle},
           {:marker, :health_redelivery_cycle},
           {:stored_shape, :harklight_outage_checkpoint, :current},
-          {:marker, :harklight_pending_supersedes},
           {:marker, :harklight_connection_binding},
+          {:marker, :harklight_pending_supersedes},
           {:stored_shape, :assignment_commit_ref_corrections, :current},
           {:stored_shape, :work_item_body, :present}
         ])

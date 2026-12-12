@@ -278,7 +278,8 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
 
     delegated_markers =
       Enum.map(
-        ~w(harklight_pending_supersedes_migration tool_call_transition_migration
+        ~w(harklight_connection_binding_migration harklight_pending_supersedes_migration
+           tool_call_transition_migration
            tool_call_full_output_migration turn_event_migration),
         &{:marker, &1}
       )
