@@ -126,9 +126,11 @@ refreshes the skill its `setup` installed the first time it runs a command;
 
 When the gateway has more than one Harklight connection, add
 `--account <name>` to send on a named one; without it, a new conversation
-uses the default connection. Later commands for that message or
-conversation, and its wakes, use the connection it was sent on without
-`--account`.
+uses the default connection. Bare item IDs also select the default connection
+for show, progress, revise, retract, settle, follow and retry. Add
+`--account <name>` to those item commands to select a named connection.
+Original operation IDs, conversation handles and wakes retain their saved
+connection.
 
 An FYI offers an Acknowledged checkmark. A request with `--reply` and no choices asks an open
 question. Keep the returned `messageId` (the item ID), conversation `handle`,

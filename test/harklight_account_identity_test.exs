@@ -505,6 +505,188 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     assert rows(db, "PRAGMA foreign_key_check") == []
   end
 
+  @tag :tmp_dir
+  test "real CLI selects default and named accounts for the same item through the gateway", %{
+    db: db,
+    call: call,
+    main: main,
+    tmp_dir: tmp
+  } do
+    binary = Path.expand("../cli/target/release/tightbeam", __DIR__)
+    assert File.exists?(binary), "build the release CLI before running this integration test"
+    default = pending(db, call, nil)
+    named = pending(db, call, "second")
+    for record <- [default, named], do: assert(%{state: "registered"} = bind(db, call, record))
+    parent = self()
+
+    runner = fn args, account ->
+      command = hd(args)
+
+      op =
+        case Enum.find_index(args, &(&1 == "--op-id")) do
+          nil -> nil
+          index -> Enum.at(args, index + 1)
+        end
+
+      case command do
+        "journal-id" ->
+          {JSON.encode!(%{kind: "journal", journal_id: "item-account-journal"}), 0}
+
+        "progress" ->
+          send(parent, {:item_command, command, account, op})
+          {JSON.encode!(%{kind: "outcome_unknown", op_id: op}), 7}
+
+        _ ->
+          send(parent, {:item_command, command, account, op})
+          operation = if command == "retry", do: "progress", else: command
+
+          {JSON.encode!(%{
+             kind: "committed",
+             operation: operation,
+             op_id: op,
+             response: %{message: %{item_id: "i13", revision: 2}}
+           }), 0}
+      end
+    end
+
+    Tightbeam.Archetypes.load!(tmp)
+    handlers = Tightbeam.Gateway.handlers(%{db: db, base_dir: tmp, harklight_send_runner: runner})
+    Tightbeam.Rules.load!(tmp, Map.keys(handlers))
+
+    opts =
+      Tightbeam.Wire.Router.init(
+        db: db,
+        base_dir: tmp,
+        handlers: handlers,
+        cli_token: "tbc_item_account",
+        session_status: fn _ -> nil end
+      )
+
+    server =
+      start_supervised!(
+        {Bandit,
+         plug: {Tightbeam.Wire.Router, opts}, port: 0, ip: {127, 0, 0, 1}, startup_log: false}
+      )
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+
+    File.write!(
+      Path.join(tmp, ".tightbeam-session"),
+      JSON.encode!(%{
+        url: "http://127.0.0.1:#{port}",
+        token: main.cli_token,
+        sessionKey: main.session_key
+      })
+    )
+
+    run = fn args ->
+      System.cmd(binary, args,
+        cd: tmp,
+        stderr_to_stdout: true,
+        env: [
+          {"TIGHTBEAM_URL", nil},
+          {"TIGHTBEAM_TOKEN", nil},
+          {"TIGHTBEAM_BASE_DIR", tmp},
+          {"TIGHTBEAM_SESSION_DISCOVERY_ROOT", tmp}
+        ]
+      )
+    end
+
+    ok = fn args ->
+      {output, status} = run.(args)
+      assert status == 0, output
+      JSON.decode!(output)
+    end
+
+    # The same numeric item remains owned and delivered on each saved route.
+    for record <- [default, named] do
+      assert :ok = HarklightWakes.capture_line(db, record.handle, chat(record.handle, 1))
+
+      assert [[origin]] =
+               rows(db, "SELECT sessionKey FROM harklight_wake_deliveries WHERE handle=?1", [
+                 record.handle
+               ])
+
+      assert origin == main.session_key
+    end
+
+    listener = fn manager, handle, _ ->
+      :ok = GenServer.call(manager, {:feed_ready, handle})
+      send(parent, {:item_listener, handle})
+      receive do: (:hold -> :ok)
+    end
+
+    start_supervised!({HarklightWakes, db: db, listener: listener, retry_delays: []})
+
+    for {account, selection, record} <- [
+          {nil, [], default},
+          {"second", ["--account", "second"], named}
+        ] do
+      assert %{"outcome" => "committed"} =
+               ok.(["harklight-show", "--message", "i13"] ++ selection)
+
+      assert_receive {:item_command, "show", ^account, _}
+
+      {unknown, status} =
+        run.(
+          ["harklight-progress", "--message", "i13", "--percent", "20", "--stage", "Build"] ++
+            selection
+        )
+
+      assert status != 0, unknown
+      assert unknown =~ "outcome_unknown"
+      assert_receive {:item_command, "progress", ^account, op}
+
+      assert %{"outcome" => "committed"} =
+               ok.(["harklight-settle", "--message", "i13"] ++ selection)
+
+      assert_receive {:item_command, "retry", ^account, ^op}
+
+      assert %{"outcome" => "committed"} =
+               ok.(
+                 [
+                   "harklight-revise",
+                   "--message",
+                   "i13",
+                   "--base-revision",
+                   "2",
+                   "--title",
+                   "Updated"
+                 ] ++ selection
+               )
+
+      assert_receive {:item_command, "revise", ^account, _}
+      assert %{"handle" => handle} = ok.(["harklight-follow", "--message", "i13"] ++ selection)
+      assert handle == record.handle
+
+      assert %{"results" => [%{"handle" => retried}]} =
+               ok.(["harklight-retry", "--message", "i13"] ++ selection)
+
+      assert retried == record.handle
+      assert_receive {:item_listener, ^retried}, 2_000
+
+      assert %{"outcome" => "committed"} =
+               ok.(["harklight-retract", "--message", "i13"] ++ selection)
+
+      assert_receive {:item_command, "retract", ^account, _}
+
+      assert [["ended"]] =
+               rows(db, "SELECT state FROM harklight_subscription_ends WHERE handle=?1", [
+                 record.handle
+               ])
+    end
+
+    # Qualified operation/handle routes keep their saved account.
+    ok.(["harklight-show", "--message", named.op, "--account", "first"])
+    assert_receive {:item_command, "show", "second", _}
+
+    {refused, status} =
+      run.(["harklight-show", "--message", "i13", "--account", "second", "--as-user", "owner"])
+
+    assert status != 0, refused
+    refute_receive {:item_command, _, _, _}
+  end
+
   defp pending(db, call, account) do
     op = Id.uuid4()
     handle = Id.uuid4()
