@@ -4601,6 +4601,10 @@ defmodule Tightbeam.HarklightWakesTest do
              DB.query(db, "SELECT handle,messageId FROM harklight_wake_entries")
 
     assert File.read!(agent <> ".calls") =~ "message-get --item-id only-hosted"
+    stop_supervised!(Tightbeam.HarklightHub)
+    child_opts = Application.get_env(:tightbeam, :harklight_child_opts, [])
+    assert :ok = Tightbeam.HarklightChild.await_stopped({:account, ""}, child_opts)
+    assert :ok = Tightbeam.HarklightChild.await_stopped({:account, "", :read}, child_opts)
   end
 
   @tag shared_feed: true
