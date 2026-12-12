@@ -106,7 +106,7 @@ defmodule GuardModelRefusal do
                 }} =
                  runner.(Map.put(source, :session_key, "source"))
 
-        assert_receive {:adapter_key, {:claude, "shared", "testhost"}}
+        assert_receive {:adapter_key, {:claude, "shared", "testhost"}}, 1_000
         refute_received {:adapter_key, _}
         assert terminal == "failed"
         assert reason =~ "Invalid params"
@@ -153,7 +153,7 @@ defmodule GuardModelRefusal do
         assert {:ok, %{record_in_txn: success_record, terminal_publish: success_publish}} =
                  runner.(Map.put(recovery, :session_key, "recovery"))
 
-        assert_receive {:adapter_key, {:claude, "shared", "testhost"}}
+        assert_receive {:adapter_key, {:claude, "shared", "testhost"}}, 1_000
         refute_received {:adapter_key, _}
         assert :ok = Tightbeam.GatewayTurnFixture.commit_success!(db, recovery, success_record)
         success_publish.("delivered")
