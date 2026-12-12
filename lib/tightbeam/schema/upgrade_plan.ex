@@ -245,9 +245,6 @@ defmodule Tightbeam.Schema.UpgradePlan do
     end
   end
 
-  defp marker_step(%{stamp: "operator-decision-requests-v1"}, _stamp, :terminal_decision_parity),
-    do: nil
-
   defp marker_step(_snapshot, "decision-request-row-schema-v2-019", :terminal_decision_parity),
     do: nil
 
