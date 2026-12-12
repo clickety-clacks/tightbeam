@@ -916,11 +916,26 @@ impl Relay {
             Some(_) => "other",
             None => "missing",
         };
+        // Harklight Server 0.2.56 and later say whether the answer was a tapped
+        // choice or written text. Where the Server does not say, the hidden
+        // choice id above is what tells a tap from visible text.
+        let input = match text(terminal, "answer_input") {
+            Some(input @ ("selection" | "written")) => input,
+            Some(_) => "other",
+            None => "missing",
+        };
         let revision = field(message, "revision").as_i64();
         let at = field(terminal, "at_ms").as_i64().and_then(utc);
         let item = text(message, "item_id");
-        let answer = match (author, exact, revision, at, item) {
-            ("person", Some(label), Some(revision), Some(at), Some(item)) => json!({
+        let answer = match (author, input, exact, revision, at, item) {
+            (
+                "person",
+                "selection" | "missing",
+                Some(label),
+                Some(revision),
+                Some(at),
+                Some(item),
+            ) => json!({
                 "state": "pending",
                 "label": label,
                 "item": item,
@@ -930,6 +945,8 @@ impl Relay {
             _ => {
                 let reason = if author != "person" {
                     format!("answer-author-{author}")
+                } else if !matches!(input, "selection" | "missing") {
+                    format!("answer-input-{input}")
                 } else if exact.is_none() {
                     "answer-not-an-exact-choice".to_owned()
                 } else {

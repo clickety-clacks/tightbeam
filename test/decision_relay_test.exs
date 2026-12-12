@@ -6,10 +6,12 @@ defmodule Tightbeam.DecisionRelayTest do
   # unless DECISION_RELAY_REAL_HARKLIGHT names a JSON file describing a real
   # Agent and Server with two synthetic enrolled identities of one person:
   # {"agent", "identity_dir", "person_identity_dir", "ca_file", "device_port",
-  # "restart", "reports_answer_author"}. "identity_dir" is Tightbeam's
-  # connection and "person_identity_dir" the person's own client; "restart" is
-  # a shell command that restarts the Server; "reports_answer_author" says
-  # whether the Server reports who entered an answer (0.2.54 and later).
+  # "restart", "reports_answer_author", "reports_answer_input"}. "identity_dir"
+  # is Tightbeam's connection and "person_identity_dir" the person's own
+  # client; "restart" is a shell command that restarts the Server;
+  # "reports_answer_author" says whether the Server reports who entered an
+  # answer (0.2.54 and later), and "reports_answer_input" whether it reports
+  # a tapped choice apart from written text (0.2.56 and later).
   use Tightbeam.TestCase, async: false
   @moduletag :tmp_dir
 
@@ -406,10 +408,27 @@ defmodule Tightbeam.DecisionRelayTest do
     # Typed text, even when it matches a choice, is never read.
     type_answer(ctx, message["item_id"], "Wait")
 
-    expected = [
-      {typed,
-       if(reports_author?(ctx), do: "answer-not-an-exact-choice", else: "answer-author-missing")}
-    ]
+    typed_reason =
+      cond do
+        not reports_author?(ctx) -> "answer-author-missing"
+        reports_input?(ctx) -> "answer-input-written"
+        true -> "answer-not-an-exact-choice"
+      end
+
+    expected = [{typed, typed_reason}]
+
+    # Writing a choice's hidden value makes it that choice in Harklight; a
+    # Server that reports how the answer was entered says it was written.
+    expected =
+      if reports_input?(ctx) do
+        id = file(ctx, @owner, "written-value")
+        [%{"item_id" => item} = sent_message] = await(fn -> sent(ctx, id) end)
+        type_answer(ctx, item, choice_value(sent_message, "Wait"))
+        assert %{"outcome" => %{"kind" => "choice"}} = read_message(ctx, item)["terminal"]
+        [{id, "answer-input-written"} | expected]
+      else
+        expected
+      end
 
     # Authors a released Server reports for answers no person entered; the
     # stand-in uses the Server's recorded shapes (see the fixture).
@@ -443,6 +462,26 @@ defmodule Tightbeam.DecisionRelayTest do
 
     await(fn -> match?(%{"phase" => "closed"}, tracked(ctx, typed)) end)
     assert %{"status" => "ruled", "decision" => "Wait"} = detail(ctx, typed)
+  end
+
+  test "a tap is recorded when Harklight does not say how the answer was entered", ctx do
+    # A Server before 0.2.56 leaves answer_input out; the stand-in does the
+    # same on request. A real Server is run in whichever shape it has.
+    start_relay(ctx)
+    id = file(ctx, @owner, "input-missing")
+    [%{"item_id" => item}] = await(fn -> sent(ctx, id) end)
+    tap(ctx, item, "Wait", "person", "missing")
+
+    if ctx.harklight.stand_in,
+      do: refute(Map.has_key?(read_message(ctx, item)["terminal"], "answer_input"))
+
+    if reports_author?(ctx) do
+      await(fn -> status(ctx, id) == "ruled" end)
+      assert %{"decision" => "Wait"} = detail(ctx, id)
+      await(fn -> get_in(read_message(ctx, item), ["result", "status"]) == "applied" end)
+    else
+      await(fn -> ignored?(ctx, id, "answer-author-missing") end)
+    end
   end
 
   test "a tap on a request that is no longer open is refused and changes nothing", ctx do
@@ -536,6 +575,17 @@ defmodule Tightbeam.DecisionRelayTest do
   end
 
   defp reports_author?(ctx), do: ctx.harklight.stand_in or ctx.harklight.reports_author
+  defp reports_input?(ctx), do: ctx.harklight.stand_in or ctx.harklight.reports_input
+
+  # The hidden value of the sent message's choice with this label.
+  defp choice_value(message, label) do
+    [value] =
+      for %{"kind" => "value", "label" => ^label, "value" => value} <-
+            message["message"]["answer_ui"]["actions"],
+          do: value
+
+    value
+  end
 
   defp choices(message) do
     for %{"kind" => "value", "label" => label} <- message["message"]["answer_ui"]["actions"],
@@ -559,9 +609,11 @@ defmodule Tightbeam.DecisionRelayTest do
   end
 
   # The person taps a choice in their own Harklight client.
-  defp tap(ctx, item, label, author \\ "person") do
+  # On the stand-in, `author` and `input` choose what Harklight reports about
+  # the answer ("missing" leaves it out); a real Server reports what it does.
+  defp tap(ctx, item, label, author \\ "person", input \\ "recorded") do
     if ctx.harklight.stand_in do
-      person(ctx, ["answer", "--item-id", item, "--choice", label], author)
+      person(ctx, ["answer", "--item-id", item, "--choice", label], author, input)
     else
       actions = person(ctx, ["item-get", "--item-id", item])["item"]["message"]["answer_ui"]
       [id] = for %{"label" => ^label, "id" => id} <- actions["actions"], do: id
@@ -574,10 +626,13 @@ defmodule Tightbeam.DecisionRelayTest do
     person(ctx, ["answer", "--item-id", item, "--request-revision", "1", "--comment", text])
   end
 
-  defp person(ctx, args, author \\ "person") do
+  defp person(ctx, args, author \\ "person", input \\ "recorded") do
     env =
       if ctx.harklight.stand_in,
-        do: [{"HARKLIGHT_STAND_IN_ANSWER_AUTHOR", author} | ctx.harklight.env],
+        do: [
+          {"HARKLIGHT_STAND_IN_ANSWER_AUTHOR", author},
+          {"HARKLIGHT_STAND_IN_ANSWER_INPUT", input} | ctx.harklight.env
+        ],
         else: [{"HARKLIGHT_IDENTITY_DIR", ctx.harklight.person_identity}]
 
     {output, 0} =
@@ -689,7 +744,8 @@ defmodule Tightbeam.DecisionRelayTest do
           restart: real["restart"],
           stand_in: false,
           person_identity: real["person_identity_dir"],
-          reports_author: real["reports_answer_author"] == true
+          reports_author: real["reports_answer_author"] == true,
+          reports_input: real["reports_answer_input"] == true
         }
     end
   end
