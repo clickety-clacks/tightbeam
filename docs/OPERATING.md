@@ -40,7 +40,13 @@ you can preserve your data.
 Every archetype's guidance includes `guidance/operating-manual.md`, whether
 the archetype is the org's own (`default`) or comes from a learned kungfu
 bundle (`<bundle>.<name>`). An org can replace that shared manual with its
-own text. An admin publishes it with:
+own text. First run `tightbeam identity status` and compare its
+`liveRevision` and `sourceRevision`. If they differ, main holds changes that
+were never published: the working-tree file below is not what archetypes are
+served, and this edit would publish those changes too. Take the served text
+from the live revision instead
+(`git -C <base_dir>/identity show tightbeam/live:guidance/operating-manual.md`),
+or settle main first. When they match, an admin publishes the manual with:
 
 ```sh
 cp <base_dir>/identity/guidance/operating-manual.md manual-before.md
