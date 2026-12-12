@@ -117,7 +117,9 @@ choice as the ruling. The relay records it only when Harklight reports that a
 person entered the answer (`answer_author` is `person`, which Harklight Server
 0.2.54 and newer report) and the answer is exactly one of the choices. Each
 choice's Harklight value is an id derived from the request, not its label, so
-an answer typed as text is never a choice, even when it matches a label. An
+typing a choice's label is not taken as that choice. Harklight does not record
+whether a choice was tapped or typed: a written answer that is exactly a
+choice's hidden id, which Harklight never shows, still counts as that choice. An
 answer entered by an agent, of unknown author, typed as text, or from an older
 Server that does not report the author records nothing; the command still
 applies. The relay rules with `--as-process decision-request-relay`, so

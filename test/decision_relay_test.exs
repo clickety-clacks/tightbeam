@@ -93,6 +93,7 @@ defmodule Tightbeam.DecisionRelayTest do
     assert body =~ "tightbeam operator-rule #{first} --decision '#{@retry}' --as-user #{@owner}"
     assert body =~ "tap one of the choices"
     assert body =~ "Typed replies do not record a Tightbeam answer."
+    assert body =~ "If the request is still open after you tap, your tap was not recorded"
     assert message["sender"] == "app:tightbeam/decision-request-relay"
     assert message["message"]["message_type"] == "request"
     assert choices(message) == ["Wait", @retry]
@@ -376,6 +377,28 @@ defmodule Tightbeam.DecisionRelayTest do
     end
   end
 
+  test "a tap is still recorded after the Harklight listener ends", ctx do
+    start_relay(ctx)
+    id = file(ctx, @owner, "listener-ended")
+    [%{"item_id" => item}] = await(fn -> sent(ctx, id) end)
+    relay = relay_port()
+
+    # Only the listener ends; the decision watch stays up and nothing else happens in Tightbeam.
+    {_, 0} = System.cmd("kill", [listener_pid(relay)])
+    await(fn -> match?(%{"listener_ends" => _}, tracked(ctx, id)) end)
+    tap(ctx, item, "Wait")
+
+    if reports_author?(ctx) do
+      await(fn -> status(ctx, id) == "ruled" end)
+      assert %{"decision" => "Wait"} = detail(ctx, id)
+      await(fn -> get_in(read_message(ctx, item), ["result", "status"]) == "applied" end)
+    else
+      await(fn -> ignored?(ctx, id, "answer-author-missing") end)
+    end
+
+    assert relay_port() == relay
+  end
+
   test "answers that are not a person's exact choice leave the request to the command", ctx do
     start_relay(ctx)
     typed = file(ctx, @owner, "typed")
@@ -457,6 +480,14 @@ defmodule Tightbeam.DecisionRelayTest do
     [relay] = children(to_string(wrapper))
     [watch] = Enum.filter(children(relay), &(command(&1) =~ "decision-watch"))
     watch
+  end
+
+  # The relay's Harklight listener process.
+  defp listener_pid(port) do
+    {:os_pid, wrapper} = Port.info(port, :os_pid)
+    [relay] = children(to_string(wrapper))
+    [listener] = Enum.filter(children(relay), &(command(&1) =~ "listen"))
+    listener
   end
 
   defp children(pid) do

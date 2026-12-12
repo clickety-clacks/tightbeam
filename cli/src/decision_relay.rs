@@ -457,9 +457,11 @@ impl Relay {
         });
         let instructions = format!(
             "Waiting needs no action: this request stays open if unanswered, and Tightbeam resumes \
-             work as capacity returns.\nTo decide here, tap one of the choices. The relay records \
-             the exact choice you tap as your ruling, attributed to the program {PROCESS}. Typed \
-             replies do not record a Tightbeam answer.\n{}",
+             work as capacity returns.\nTo decide here, tap one of the choices. When Harklight reports \
+             that you made the tap (Harklight Server 0.2.54 or later), the relay records that \
+             choice as your ruling, attributed to the program {PROCESS}, and Harklight shows it \
+             as applied. Typed replies do not record a Tightbeam answer. If the request is still \
+             open after you tap, your tap was not recorded and nothing changed.\n{}",
             match retry {
                 Some(command) => format!(
                     "Only if capacity is restored and you want to retry now, you can also run \
@@ -796,6 +798,43 @@ impl Relay {
             record.insert("retry".into(), json!({"attempts": 0, "at": now() + 5.0}));
         }
         self.put(rid, &record)
+    }
+
+    /// The request's listener has ended: read its message on a retry, backing
+    /// off while listeners keep ending, and start a listener again after.
+    fn listener_ended(&mut self, rid: &str) -> Result<(), String> {
+        let Some(mut record) = self.record(rid) else {
+            return Ok(());
+        };
+        let ends = record
+            .get("listener_ends")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            + 1;
+        let backoff = (5.0 * 2f64.powi(ends.min(6) as i32)).min(300.0);
+        record.insert("listener_ends".into(), json!(ends));
+        record.insert("answer_check".into(), json!(true));
+        record.insert(
+            "retry".into(),
+            json!({"attempts": ends, "at": now() + backoff}),
+        );
+        self.put(rid, &record)?;
+        self.report(
+            rid,
+            "harklight-listener-ended; the message is read on retry",
+        );
+        Ok(())
+    }
+
+    /// A line from a running listener: it is working again.
+    fn listener_heard(&mut self, rid: &str) -> Result<(), String> {
+        let Some(mut record) = self.record(rid) else {
+            return Ok(());
+        };
+        if record.remove("listener_ends").is_some() {
+            self.put(rid, &record)?;
+        }
+        Ok(())
     }
 
     /// A Harklight feed line for a sent request's conversation: read the
@@ -1216,17 +1255,21 @@ struct Stream {
     child: Child,
     events: Receiver<Event>,
     sender: SyncSender<Event>,
-    listeners: std::collections::HashMap<String, Child>,
+    // Each listener with the number that tells its end from a later one's.
+    listeners: std::collections::HashMap<String, (u64, Child)>,
+    started: u64,
 }
 
 enum Event {
     Watch(Option<Value>),
     Answer(String),
+    ListenerEnded(String, u64),
 }
 
 enum Next {
     Frame(Value),
     Answer(String),
+    ListenerEnded(String, u64),
     Ended,
     RetryDue,
 }
@@ -1299,6 +1342,7 @@ impl Stream {
             events,
             sender,
             listeners: std::collections::HashMap::new(),
+            started: 0,
         })
     }
 
@@ -1337,23 +1381,23 @@ impl Stream {
         forward_errors(&mut child, format!("harklight-listen {rid}"));
         let sender = self.sender.clone();
         let request = rid.to_owned();
+        self.started += 1;
+        let generation = self.started;
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 if let Err(error) = line {
                     eprintln!("harklight-listen {request} output could not be read: {error}");
-                    return;
+                    break;
                 }
-                // A full buffer already holds work that reads this message
-                // or rebuilds the subscription, so this hint can be dropped.
-                if let Err(TrySendError::Disconnected(_)) =
-                    sender.try_send(Event::Answer(request.clone()))
-                {
+                // Waits for room rather than dropping the hint.
+                if sender.send(Event::Answer(request.clone())).is_err() {
                     return;
                 }
             }
             eprintln!("harklight-listen {request} ended");
+            let _ = sender.send(Event::ListenerEnded(request, generation));
         });
-        self.listeners.insert(rid.to_owned(), child);
+        self.listeners.insert(rid.to_owned(), (generation, child));
         Ok(())
     }
 
@@ -1373,11 +1417,12 @@ impl Stream {
         match event {
             Event::Watch(frame) => frame.map_or(Next::Ended, Next::Frame),
             Event::Answer(rid) => Next::Answer(rid),
+            Event::ListenerEnded(rid, generation) => Next::ListenerEnded(rid, generation),
         }
     }
 
     fn close(mut self) {
-        for (_, child) in self.listeners.drain() {
+        for (_, (_, child)) in self.listeners.drain() {
             stop(child);
         }
         stop(self.child);
@@ -1399,7 +1444,7 @@ fn stop(mut child: Child) {
 /// Keeps one listener for each sent request still waiting for an answer and
 /// stops the others. A new listener is followed by an exact read of its
 /// message, so an answer that arrived first is not missed. A listener that
-/// ends is not restarted until the next subscription.
+/// ended is started again once its retry has read the message.
 fn listeners(relay: &mut Relay, stream: &mut Stream) -> Result<(), String> {
     let waiting: Vec<String> = relay
         .requests()
@@ -1408,6 +1453,7 @@ fn listeners(relay: &mut Relay, stream: &mut Stream) -> Result<(), String> {
             text(record, "phase") == Some("sent")
                 && text(record, "item_id").is_some()
                 && record.get("answer").is_none()
+                && record.get("retry").is_none()
         })
         .map(|(rid, _)| rid.clone())
         .collect();
@@ -1418,7 +1464,7 @@ fn listeners(relay: &mut Relay, stream: &mut Stream) -> Result<(), String> {
         .cloned()
         .collect();
     for rid in done {
-        if let Some(child) = stream.listeners.remove(&rid) {
+        if let Some((_, child)) = stream.listeners.remove(&rid) {
             stop(child);
         }
     }
@@ -1465,7 +1511,19 @@ fn session(relay: &mut Relay, stream: &mut Stream) -> Result<(), String> {
             Next::RetryDue => continue,
             Next::Ended => return Ok(()),
             Next::Answer(rid) => {
+                relay.listener_heard(&rid)?;
                 relay.answer_hint(&rid)?;
+                continue;
+            }
+            Next::ListenerEnded(rid, generation) => {
+                // Only the current listener's end counts; a stopped one's
+                // end arrives after it was replaced or no longer wanted.
+                if stream.listeners.get(&rid).map(|(current, _)| *current) == Some(generation) {
+                    if let Some((_, child)) = stream.listeners.remove(&rid) {
+                        stop(child);
+                    }
+                    relay.listener_ended(&rid)?;
+                }
                 continue;
             }
             Next::Frame(frame) => frame,
