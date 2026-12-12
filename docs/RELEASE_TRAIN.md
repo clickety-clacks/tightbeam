@@ -65,12 +65,19 @@ Do not build a release candidate until all three gates hold.
    exact candidate branch head, or of `main` dispatched from this repository's
    `main`, and fails otherwise.
 
-   To build a candidate directly from `main` instead, dispatch the workflow
-   on `main` with `candidate_branch=main` and the exact `main` tip SHA.
-3. The workflow checks that the dispatched SHA is the head of the candidate
-   branch (for a `main` candidate, the current `main` tip), runs
-   the full Linux release test gate, builds the Linux package, verifies its
-   evidence, and uploads `release-candidate-proof-<sha>-linux-x86_64` with the
+   To build a candidate from `main` instead, dispatch the workflow on `main`
+   with `candidate_branch=main`. Its `test_mode` defaults to `ci`, which
+   reuses the green `main` CI for the exact source commit and does not rerun
+   the tests: give a SHA in `main` history whose CI passed, or omit it and the
+   workflow selects a green commit from the dispatched revision's `main`
+   history. `test_mode=full` runs the full tests on the exact dispatched
+   `main` revision, and `test_mode=targeted` reruns only the named Linux
+   tests.
+3. The workflow checks the candidate's source: a branch candidate must be the
+   head of its branch, and a `main` candidate must be in `main` history. It
+   runs the full Linux release test gate on that source (a `main` candidate in
+   `ci` mode uses its verified green CI instead), builds the Linux package,
+   verifies its evidence, and uploads `release-candidate-proof-<sha>-linux-x86_64` with the
    canonical manifest, `SHA256SUMS`, package and supporting build evidence.
    For the first install, use
    `release-candidate-stage-<sha>-linux-x86_64` after the Linux test, package,
