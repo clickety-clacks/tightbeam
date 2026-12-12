@@ -902,7 +902,19 @@ defmodule Tightbeam.HarnessHealth do
     {:ok, object_rows} =
       DB.query(
         db,
-        "SELECT type,name,COALESCE(sql,'') FROM sqlite_schema WHERE name IN ('#{Enum.join(@target_object_names, "','")}') ORDER BY type,name"
+        """
+        SELECT type,name,COALESCE(sql,'') FROM sqlite_schema
+        WHERE (
+          name GLOB 'harness_health_*' AND NOT (
+            tbl_name IN ('harness_health_recovery_schedules','harness_health_recovery_checks','harness_health_recovery_warnings') AND
+            name IN ('harness_health_recovery_schedules','harness_health_recovery_schedule_due',
+                     'harness_health_recovery_checks','harness_health_recovery_check_cycle','harness_health_recovery_warnings')
+          )
+        ) OR (
+          type IN ('trigger','index') AND tbl_name IN ('#{Enum.join(@target_object_names, "','")}')
+        )
+        ORDER BY type,name
+        """
       )
 
     actual_objects = object_rows |> Enum.map(&Enum.at(&1, 1)) |> Enum.sort()
@@ -930,7 +942,8 @@ defmodule Tightbeam.HarnessHealth do
              ~w(id harness host failureClass state openedAt openObservationId openedFactId resolvedAt resolutionObservationId resolvedFactId descriptionDigest expiresAt expiredAt expiryFactId),
          true <-
            (predecessor == "fresh" and
-              digest in [@target_object_set_sha256, @previous_object_set_sha256]) or
+              (digest == expected_digest or
+                 (shape == @harness_health_schema_stamp and digest == @previous_object_set_sha256))) or
              (is_binary(digest) and byte_size(digest) == 64 and
                 digest in [@legacy_object_set_sha256, @legacy_two_class_object_set_sha256]) do
       :ok

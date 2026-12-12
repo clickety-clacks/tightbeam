@@ -462,7 +462,50 @@ defmodule Tightbeam.HarnessHealthTest do
              )
   end
 
-  defp install_old_resolution_trigger(db) do
+  for corruption <- [:attached_trigger, :fresh_digest] do
+    test "installed v1 refuses #{corruption} without replacing its trigger or stamp", ctx do
+      at = System.system_time(:millisecond)
+      open_overlapping_other(ctx, "retained during refusal", at, at + 10_000)
+      install_old_resolution_trigger(ctx.db, false)
+
+      case unquote(corruption) do
+        :attached_trigger ->
+          assert :ok =
+                   DB.execute(ctx.db, """
+                   CREATE TRIGGER harness_health_unexpected_closure
+                   BEFORE UPDATE OF state ON harness_health_incidents
+                   BEGIN
+                     SELECT RAISE(ABORT, 'unexpected owned trigger');
+                   END;
+                   """)
+
+        :fresh_digest ->
+          assert {:ok, []} =
+                   DB.query(ctx.db, """
+                   UPDATE harness_health_schema_stamp
+                   SET predecessorObjectSetSha256='94d6782d13c02369cfa3ad0c519b1596ccb04294768693e54023a76b583bb2e5'
+                   WHERE shape='harness-health-other-v1-019' AND predecessorStamp='fresh'
+                   """)
+      end
+
+      schema_sql =
+        "SELECT type,name,sql FROM sqlite_schema WHERE name GLOB 'harness_health_*' ORDER BY type,name"
+
+      assert {:ok, before_objects} = DB.query(ctx.db, schema_sql)
+      assert {:ok, before_stamp} = DB.query(ctx.db, "SELECT * FROM harness_health_schema_stamp")
+      assert {:ok, before_incidents} = DB.query(ctx.db, "SELECT * FROM harness_health_incidents")
+
+      assert_raise ArgumentError, ~r/harness_health_other_schema_conflict/, fn ->
+        Tightbeam.Schema.ensure_all(ctx.db)
+      end
+
+      assert {:ok, ^before_objects} = DB.query(ctx.db, schema_sql)
+      assert {:ok, ^before_stamp} = DB.query(ctx.db, "SELECT * FROM harness_health_schema_stamp")
+      assert {:ok, ^before_incidents} = DB.query(ctx.db, "SELECT * FROM harness_health_incidents")
+    end
+  end
+
+  defp install_old_resolution_trigger(db, migrate \\ true) do
     # Published fixture bytes retain the exact trigger installed by the previous release.
     fixture = File.read!(Path.join(__DIR__, "fixtures/releases/0.1.17+7618.sql"))
 
@@ -480,15 +523,17 @@ defmodule Tightbeam.HarnessHealthTest do
                "UPDATE harness_health_schema_stamp SET shape='harness-health-other-v1-019',predecessorObjectSetSha256='c811a7a0584197a7111e317f128b1bd9c08b21450511654b84f691ecc325a150'"
              )
 
-    assert :ok = Tightbeam.Schema.ensure_all(db)
+    if migrate do
+      assert :ok = Tightbeam.Schema.ensure_all(db)
 
-    assert {:ok, ^before_rows} =
-             DB.query(db, "SELECT * FROM harness_health_incidents ORDER BY id")
+      assert {:ok, ^before_rows} =
+               DB.query(db, "SELECT * FROM harness_health_incidents ORDER BY id")
 
-    assert {:ok, [["harness-health-other-v2-019"]]} =
-             DB.query(db, "SELECT shape FROM harness_health_schema_stamp")
+      assert {:ok, [["harness-health-other-v2-019"]]} =
+               DB.query(db, "SELECT shape FROM harness_health_schema_stamp")
 
-    assert :ok = Tightbeam.Schema.ensure_all(db)
+      assert :ok = Tightbeam.Schema.ensure_all(db)
+    end
   end
 
   test "other evidence validity can exceed fifteen minutes",
