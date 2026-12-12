@@ -4038,7 +4038,6 @@ fn parse_flags(
                 message,
                 handle,
                 account: nonempty(flags, "account"),
-                account: None,
             })
         }
         "harklight-retry" => {
@@ -4078,7 +4077,6 @@ fn parse_flags(
                 message,
                 handle,
                 account: nonempty(flags, "account"),
-                account: None,
             })
         }
         "spawn" => {
