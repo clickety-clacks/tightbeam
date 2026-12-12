@@ -104,22 +104,37 @@ When usage limits or harness holds stop every active coordinator, Tightbeam
 files its own decision request for each admin user. With Harklight connected
 as above, the gateway also starts a relay for each admin user that sends that
 request to Harklight on the default connection, with no agent or model. The
-message says what it is and gives the exact command to answer with, for
-example:
+message is a Harklight request whose choices are the decision request's exact
+options. It says what it is and also gives the exact command to answer with,
+for example:
 
 ```sh
 tightbeam operator-rule <request id> --decision 'Capacity is restored, retry now' --as-user <user>
 ```
 
-Waiting needs no answer. Replies in Harklight record nothing. Each request is
-sent once, and its message is taken down when the request is answered or
-withdrawn. The relay runs as its own process, `tightbeam decision-relay`,
-reads Tightbeam as the admin user through the gateway's local discovery, and
-keeps its state and its own Harklight Agent journal in
-`<base directory>/decision-relay/`. It only reads Tightbeam, so its failure
-never changes a decision request; the gateway logs it and starts it again
-after ten seconds. The gateway decides at start: it runs the relay when the
-default connection's identity directory (`HARKLIGHT_IDENTITY_DIR`, or
+Waiting needs no answer. Tapping one of the choices in Harklight records that
+choice as the ruling. The relay records it only when Harklight reports that a
+person entered the answer (`answer_author` is `person`, which Harklight Server
+0.2.54 and newer report) and the answer is exactly one of the choices. Each
+choice's Harklight value is an id derived from the request, not its label, so
+an answer typed as text is never a choice, even when it matches a label. An
+answer entered by an agent, of unknown author, typed as text, or from an older
+Server that does not report the author records nothing; the command still
+applies. The relay rules with `--as-process decision-request-relay`, so
+Tightbeam writes the rationale and attributes the ruling to that program on
+the owner's behalf. Enabling the relay allowlists exactly that program. The
+relay then reports `applied` to Harklight. If the request was already ruled or
+withdrawn, it reports `refused` and changes nothing.
+
+Each request is sent once, and its message is taken down when the request is
+answered or withdrawn. The relay runs as its own process, `tightbeam
+decision-relay`, reads Tightbeam as the admin user through the gateway's local
+discovery, follows each sent request's Harklight conversation, and keeps its
+state and its own Harklight Agent journal in `<base directory>/decision-relay/`.
+The only change it makes in Tightbeam is that ruling, so its failure never
+changes a decision request; the gateway logs it and starts it again after ten
+seconds. The gateway decides at start: it runs the relay when the default
+connection's identity directory (`HARKLIGHT_IDENTITY_DIR`, or
 `<base directory>/harklight/identity`) holds an enrollment, and not
 otherwise.
 
