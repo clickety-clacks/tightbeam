@@ -77,7 +77,10 @@ is not inferred reparenting. Use actual sessions for commissioned org responsibi
 ## Identity changes
 
 Read `tightbeam identity --help` and `identity status`; use the supported edit,
-manifest and skill seams. Load `tightbeam-skills` for library changes. Authored
+manifest, skill and shared-manual seams. `tightbeam identity edit
+--operating-manual --file <path>` replaces the whole shared
+`guidance/operating-manual.md` that every archetype includes; keep the
+previous text so the same command can reverse it. Load `tightbeam-skills` for library changes. Authored
 source, published identity and a session's received revision are separate facts.
 Apply only within authority at safe boundaries, read back results and preserve
 refusals. Relearn/install is not implied by a prose edit.
