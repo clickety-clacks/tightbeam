@@ -14762,6 +14762,16 @@ defmodule Tightbeam.GatewayTest do
     )
   end
 
+  @tag cold_gateway: true, gateway_model_refusal: true, tmp_dir: true
+  test "a pre-request model refusal is not enrolled or replayed after Gateway route recovery",
+       ctx do
+    Tightbeam.GuardRuntimeFixture.run!(
+      ctx.tmp_dir,
+      "live_base_gateway_model_refusal.exs",
+      "guarded-gateway-model-refusal: ok"
+    )
+  end
+
   @tag error_reason: nil,
        expected_error: nil,
        cold_gateway: true,

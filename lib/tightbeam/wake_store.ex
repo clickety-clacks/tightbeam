@@ -1,7 +1,7 @@
 defmodule Tightbeam.WakeStore do
   @moduledoc false
 
-  alias Tightbeam.{DB, RetiredEffortWakes, WakeMessages, WakeTriggers}
+  alias Tightbeam.{DB, WakeMessages, WakeTriggers}
   alias Tightbeam.DB.Txn
 
   @columns ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt
@@ -290,7 +290,6 @@ defmodule Tightbeam.WakeStore do
   def prompt_eligibility_sql(wake, trigger \\ nil) do
     """
     #{wake}.digest=0 AND COALESCE(#{wake}.deliveryRule,'')<>'turn-boundary-digest r1'
-    AND #{RetiredEffortWakes.retired_prompt_sql(:exclude, wake)}
     AND (#{WakeTriggers.field_sql(wake, trigger, "conditionKind")} IS NULL OR #{wake}.firedAt IS NOT NULL)
     AND (#{WakeTriggers.field_sql(wake, trigger, "waitMode")} IS NULL OR
          #{WakeTriggers.field_sql(wake, trigger, "recognitionAt")} IS NOT NULL)
