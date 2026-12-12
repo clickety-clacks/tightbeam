@@ -398,6 +398,7 @@ defmodule Tightbeam.HarnessPiTest do
             ~s|tightbeamPiTurnError("pi_turn_failed", 1, stringProp(message, "errorMessage"))|,
             ~s|tightbeamPiTurnError("pi_retry_exhausted", piAttempts, ev.finalError)|,
             ~s|: `Retry exhausted${attempts}: ${tightbeamPiSafeError(ev.finalError)}`|
+            "? tightbeamPiSafeError(formatAutoRetryMessage(ev))"
           ] do
         assert patched =~ marker
       end

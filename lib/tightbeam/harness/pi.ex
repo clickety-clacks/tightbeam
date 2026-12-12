@@ -150,10 +150,25 @@ defmodule Tightbeam.Harness.Pi do
           if (ev.success === false) {
   """
 
+  @pi_auto_retry_start ~S"""
+            content: { type: "text", text: formatAutoRetryMessage(ev) }
+  """
+
+  # 0.0.36 appends Pi's raw error to each retry line; keep it redacted and bounded.
+  @pi_auto_retry_start_patched ~S"""
+            content: {
+              type: "text",
+              text: tightbeamPiFailuresEnabled()
+                ? tightbeamPiSafeError(formatAutoRetryMessage(ev))
+                : formatAutoRetryMessage(ev)
+            }
+  """
+
   @adapter_replacements [
     {"function formatAutoRetryMessage(ev) {\n", @pi_turn_failure_helpers},
     {@pi_prompt_rejected, @pi_prompt_rejected_patched},
     {@pi_assistant_error, @pi_assistant_error_patched},
+    {@pi_auto_retry_start, @pi_auto_retry_start_patched},
     {@pi_auto_retry_end, @pi_auto_retry_end_patched}
   ]
 
