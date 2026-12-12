@@ -75,9 +75,11 @@ Do not build a release candidate until all three gates hold.
    tests.
 3. The workflow checks the candidate's source: a branch candidate must be the
    head of its branch, and a `main` candidate must be in `main` history. It
-   runs the full Linux release test gate on that source (a `main` candidate in
-   `ci` mode uses its verified green CI instead), builds the Linux package,
-   verifies its evidence, and uploads `release-candidate-proof-<sha>-linux-x86_64` with the
+   then tests that source as its test mode says: `full` (every branch
+   candidate) runs the full Linux release test gate, `ci` uses the verified
+   green `main` CI, and `targeted` runs only the named Linux tests and skips
+   Darwin tests. It builds the Linux package, verifies its evidence, and
+   uploads `release-candidate-proof-<sha>-linux-x86_64` with the
    canonical manifest, `SHA256SUMS`, package and supporting build evidence.
    For the first install, use
    `release-candidate-stage-<sha>-linux-x86_64` after the Linux test, package,
