@@ -1205,7 +1205,7 @@ COMMANDS:
       2d. A plan-only edit without a due time keeps its existing deadline.
       An ordinary Progress report without a due time defaults to one day.
       If it is below 100% and not updated by then, a reminder arrives as a wake.
-  harklight-settle (--message <id> [--op-id <key>] | --op-id <key>) [--account <name>]
+  harklight-settle (--message <id> [--account <name>] [--op-id <key>] | --op-id <key>)
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
       Settle one unresolved Harklight operation using its saved request and original operation ID.
@@ -1216,11 +1216,11 @@ COMMANDS:
       For a native reply or result, retry the original native command with its returned opId.
   harklight-listener-restore --handle <handle>
       Restore this session's Gateway-managed listener on its existing delivery route.
-  harklight-follow (--message <id> | --handle <handle>) [--account <name>]
+  harklight-follow (--message <id> [--account <name>] | --handle <handle>)
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
       Follow a message or conversation sent through Tightbeam.
-  harklight-retry (--all | --message <id> | --session <handle>) [--account <name>]
+  harklight-retry (--all | --message <id> [--account <name>] | --session <handle>)
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
       Retry the bounded listener start for unavailable unanswered conversations.
@@ -4038,6 +4038,7 @@ fn parse_flags(
                 message,
                 handle,
                 account: nonempty(flags, "account"),
+                account: None,
             })
         }
         "harklight-retry" => {
@@ -4077,6 +4078,7 @@ fn parse_flags(
                 message,
                 handle,
                 account: nonempty(flags, "account"),
+                account: None,
             })
         }
         "spawn" => {
@@ -7150,6 +7152,7 @@ mod tests {
                 identity: Identity::Session,
                 message: Some("message-example".to_owned()),
                 handle: None,
+                account: None,
             })
         );
         assert_eq!(
@@ -7158,6 +7161,7 @@ mod tests {
                 identity: Identity::Session,
                 message: None,
                 handle: Some("handle-example".to_owned()),
+                account: None,
             })
         );
         assert!(parse(strings(&["harklight-follow"])).is_err());
@@ -7182,6 +7186,7 @@ mod tests {
                 all: true,
                 message: None,
                 handle: None,
+                account: None,
             })
         );
         assert_eq!(
@@ -7195,6 +7200,7 @@ mod tests {
                 all: false,
                 message: Some("message-example".to_owned()),
                 handle: None,
+                account: None,
             })
         );
         assert_eq!(
@@ -7204,6 +7210,7 @@ mod tests {
                 all: false,
                 message: None,
                 handle: Some("handle-example".to_owned()),
+                account: None,
             })
         );
 
