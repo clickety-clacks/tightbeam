@@ -48,11 +48,17 @@ cp manual-before.md manual.md   # edit manual.md
 tightbeam identity edit --operating-manual --file manual.md
 ```
 
+If `<base_dir>/identity/guidance/operating-manual.md` does not exist, the
+org has no copy of its own yet and every archetype is served the manual
+shipped with Tightbeam. Start from that text instead: it is
+`priv/guidance/operating-manual.md` in the Tightbeam release you run, and in
+the Tightbeam source at that release's tag. Keep it as `manual-before.md`.
+
 The file is the whole manual, not an addition to it. The edit goes through
 the same validation and publication as any `identity edit`: it is refused,
 and nothing changes live, if the manual does not render for every archetype
 or if the live identity moved while it was being made. A successful edit
-returns the new `live_revision`.
+returns the new `liveRevision`.
 
 Check what each archetype is now served with
 `tightbeam identity status <archetype>`; its `guidance` field holds the
