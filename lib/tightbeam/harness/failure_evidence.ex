@@ -37,7 +37,16 @@ defmodule Tightbeam.Harness.FailureEvidence do
       adapter_retry?: adapter_retry?,
       reset_at: Map.get(provider, :reset_at),
       scope: failure_scope(context, class, authoritative?, detail, reason),
-      replay_class: replay_class(context, class, adapter_retry?, reason, original)
+      replay_class: replay_class(context, class, adapter_retry?, reason, original),
+      # Not replayed on its own: the configured model was refused before any
+      # request. A provider-account caller can still hold it for another login.
+      model_selection_refusal?:
+        context.origin != :compactor and
+          pre_request_model_selection_refusal?(
+            context.stage,
+            reason,
+            ErrorDiagnostic.of(original)
+          )
     }
 
     if Map.get(provider, :account_quota?, false),

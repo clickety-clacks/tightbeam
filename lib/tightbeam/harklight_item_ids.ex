@@ -21,25 +21,64 @@ defmodule Tightbeam.HarklightItemIds do
 
   def ensure_schema(db) do
     if enabled?() or capture_enabled?() do
-      DB.execute(db, """
-      CREATE TABLE IF NOT EXISTS harklight_item_ids (
-        handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
-        senderId TEXT NOT NULL,
-        messageId TEXT NOT NULL,
-        itemId TEXT NOT NULL UNIQUE,
-        PRIMARY KEY(handle,senderId,messageId)
-      );
-      """)
+      :ok =
+        DB.execute(db, """
+        CREATE TABLE IF NOT EXISTS harklight_item_ids (
+          handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
+          senderId TEXT NOT NULL,
+          messageId TEXT NOT NULL,
+          itemId TEXT NOT NULL UNIQUE,
+          PRIMARY KEY(handle,senderId,messageId)
+        );
+        """)
+
+      ensure_scoped_schema(db)
     else
       :ok
     end
   end
 
-  def migrated_in_txn(txn, item_id) do
+  defp ensure_scoped_schema(db) do
+    case DB.migration_transaction(db, :harklight_item_identity, [], [], fn txn ->
+           :ok =
+             Txn.exec(txn, """
+             CREATE TABLE IF NOT EXISTS harklight_item_identity_migration (
+               id INTEGER PRIMARY KEY CHECK(id=0)
+             );
+             """)
+
+           case Txn.q(txn, "SELECT id FROM harklight_item_identity_migration") do
+             [] ->
+               :ok =
+                 Txn.exec(txn, """
+                 CREATE TABLE harklight_item_ids_scoped (
+                   handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
+                   senderId TEXT NOT NULL,
+                   messageId TEXT NOT NULL,
+                   itemId TEXT NOT NULL,
+                   PRIMARY KEY(handle,senderId,messageId),
+                   UNIQUE(handle,itemId)
+                 );
+                 INSERT INTO harklight_item_ids_scoped SELECT * FROM harklight_item_ids;
+                 DROP TABLE harklight_item_ids;
+                 ALTER TABLE harklight_item_ids_scoped RENAME TO harklight_item_ids;
+                 INSERT INTO harklight_item_identity_migration(id) VALUES(0);
+                 """)
+
+             [[0]] ->
+               :ok
+           end
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  def migrated_in_txn(txn, item_id, handle \\ nil) do
     case Txn.q(
            txn,
-           "SELECT handle,senderId,messageId FROM harklight_item_ids WHERE itemId=?1",
-           [item_id]
+           "SELECT handle,senderId,messageId FROM harklight_item_ids WHERE itemId=?1 AND (?2 IS NULL OR handle=?2)",
+           [item_id, handle]
          ) do
       [[handle, sender_id, message_id]] -> {:ok, handle, sender_id, message_id}
       [] -> :unregistered

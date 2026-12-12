@@ -31,6 +31,12 @@ messages and conversations sent through `tightbeam harklight-send` can be follow
 A follow ends when the conversation is finished, or when its message is retracted or
 superseded. Use the native commands below to act on entries delivered to this session.
 
+Item commands (`harklight-show`, `harklight-progress`, `harklight-revise`,
+`harklight-retract`, `harklight-settle`, `harklight-follow`, `harklight-retry`)
+use the default connection for bare item IDs. Add `--account <name>` for a
+named connection. Original operation IDs and explicit conversation handles
+keep their saved connection.
+
 ## Harklight entries
 
 Use the native Tightbeam commands for entries delivered to this session. The handle in the delivered entry belongs to its originating session:

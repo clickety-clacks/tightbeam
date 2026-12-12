@@ -783,7 +783,10 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     before = briefing_rows(db)
 
     assert {:ok, steps} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
-    assert [:harklight_briefing_multi_binding] = Enum.map(steps, & &1.name)
+
+    assert [:harklight_account_identity, :harklight_briefing_multi_binding] =
+             Enum.map(steps, & &1.name)
+
     assert :ok = Schema.ensure_all(db)
 
     assert briefing_rows(db) == before
@@ -1389,7 +1392,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     cond do
       match =
           Regex.run(
-            ~r/\bINSERT INTO (decision_request_terminal_epoch|supervision_liveness_epoch|supervision_receipt_cancellation_epoch|effort_holder_activity_cancellation_epoch|wake_delivery_backfill|subscription_schema|harklight_pending_supersedes_migration|tool_call_transition_migration|tool_call_full_output_migration|turn_event_migration|retired_workspace_cleanup_migration|ephemeral_migration|cron_wake_migration)\b/,
+            ~r/\bINSERT INTO (decision_request_terminal_epoch|supervision_liveness_epoch|supervision_receipt_cancellation_epoch|effort_holder_activity_cancellation_epoch|wake_delivery_backfill|subscription_schema|harklight_pending_supersedes_migration|harklight_identity_migration|harklight_item_identity_migration|tool_call_transition_migration|tool_call_full_output_migration|turn_event_migration|retired_workspace_cleanup_migration|ephemeral_migration|cron_wake_migration)\b/,
             sql
           ) ->
         [_, marker] = match

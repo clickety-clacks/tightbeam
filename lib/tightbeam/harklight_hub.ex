@@ -915,8 +915,8 @@ defmodule Tightbeam.HarklightHub do
   defp route(state, %{"data" => %{"item_id" => item}} = row) when is_binary(item) do
     case DB.query(
            state.db,
-           "SELECT DISTINCT handle FROM harklight_wake_requests WHERE messageId=?1",
-           [item]
+           "SELECT DISTINCT h.handle FROM harklight_wake_requests r JOIN harklight_wake_handles h ON h.handle=r.handle WHERE r.messageId=?1 AND #{@account_sql}=?2",
+           [item, key(state.account)]
          ) do
       {:ok, [[handle]]} ->
         followed(state, handle, row)

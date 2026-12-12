@@ -90,6 +90,10 @@ defmodule Tightbeam.Harness.Codex do
   def cli_binary, do: "codex"
 
   @impl true
+  def check_launch(opts, host, run),
+    do: Tightbeam.Harness.CodexCli.prepare_launch(opts, host, run)
+
+  @impl true
   def wire_projection do
     JSON.encode!(%{
       "id" => "codex",

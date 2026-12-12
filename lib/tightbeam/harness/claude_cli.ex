@@ -123,7 +123,17 @@ defmodule Tightbeam.Harness.ClaudeCli do
   @doc "Check and pin the executable on the launch host before the adapter is started."
   def prepare_launch(opts, host, run) do
     with {:ok, selection} <- select(opts, host, run) do
-      {:ok, put_executable(opts, selection["executable"])}
+      observation = %{
+        harness: "claude",
+        version: selection["version"],
+        host: host,
+        executable: selection["executable"]
+      }
+
+      {:ok,
+       opts
+       |> put_executable(selection["executable"])
+       |> Keyword.put(:harness_version_observation, observation)}
     end
   end
 

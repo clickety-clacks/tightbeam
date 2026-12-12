@@ -15352,12 +15352,13 @@ defmodule Tightbeam.HarklightWakesTest do
 
     assert agent_accounts() == []
 
+    # A named connection uses its qualified original operation selector.
     hosted_op = send_on_account!(db, call, runner, Map.put(params, :account, "hosted"))
 
     assert %{outcome: "committed", wake_effect: "kept"} =
              HarklightSend.change_request(
                db,
-               %{call | params: %{message_id: "hosted-item", base_revision: 1, title: "Revised"}},
+               %{call | params: %{message_id: hosted_op, base_revision: 1, title: "Revised"}},
                "revise",
                runner: runner
              )
@@ -15413,7 +15414,11 @@ defmodule Tightbeam.HarklightWakesTest do
     refute Map.has_key?(JSON.decode!(default_payload), "account")
 
     assert %{account: "hosted", command: "revise"} =
-             HarklightLifecycle.lookup_change(db, "hosted-item")
+             HarklightLifecycle.lookup_change(
+               db,
+               hosted_op,
+               HarklightLifecycle.lookup(db, hosted_op)
+             )
 
     assert {:ok, "hosted"} = Tightbeam.HarklightAccounts.for_handle(db, @hosted_handle)
     assert {:ok, nil} = Tightbeam.HarklightAccounts.for_handle(db, @default_handle)
