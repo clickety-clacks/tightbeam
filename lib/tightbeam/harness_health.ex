@@ -528,7 +528,10 @@ defmodule Tightbeam.HarnessHealth do
   def ensure_schema(db \\ DB) do
     case DB.query(db, "SELECT shape FROM schema_stamp") do
       {:ok, [[@harness_health_predecessor_stamp]]} ->
-        ensure_current_schema(db)
+        case DB.query(db, "SELECT shape FROM harness_health_schema_stamp") do
+          {:ok, [[@previous_schema_stamp]]} -> :ok
+          _ -> ensure_current_schema(db)
+        end
 
       {:ok, [[@harness_health_schema_stamp]]} ->
         ensure_current_schema(db)

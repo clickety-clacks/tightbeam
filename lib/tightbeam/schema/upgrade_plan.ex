@@ -349,6 +349,15 @@ defmodule Tightbeam.Schema.UpgradePlan do
     end
   end
 
+  defp harness_health_step(%{harness_health: "harness-health-other-v1-019"}, _stamp, :final) do
+    step(
+      :harness_health,
+      {:marker, "harness_health_schema_stamp"},
+      "harness-health-other-v1-019",
+      "harness-health-other-v2-019"
+    )
+  end
+
   defp harness_health_step(snapshot, "cannot-proceed-v1-019", phase) do
     bootstrap? = snapshot.stamp == "cannot-proceed-v1-019"
 
@@ -361,15 +370,6 @@ defmodule Tightbeam.Schema.UpgradePlan do
         "harness-health-other-v2-019"
       )
     end
-  end
-
-  defp harness_health_step(%{harness_health: "harness-health-other-v1-019"}, _stamp, :final) do
-    step(
-      :harness_health,
-      {:marker, "harness_health_schema_stamp"},
-      "harness-health-other-v1-019",
-      "harness-health-other-v2-019"
-    )
   end
 
   defp harness_health_step(_snapshot, _stamp, _phase), do: nil
