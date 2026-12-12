@@ -30,73 +30,75 @@ Use a separate base directory and port for each gateway on the same machine. See
 
 ## Connecting Harklight
 
-These steps need a release whose package includes the Harklight Agent. On
-0.1.17+7322 and earlier, follow
-[the earlier version of this section](https://github.com/clickety-clacks/tightbeam/blob/bb886865f60ab788ee64787756bf2ec92c69cbab/docs/AGENTS-AND-SETTINGS.md#connecting-harklight)
-with a separately installed `harklight-agent`, add the `--label` and heed the
-note about its output below, and put its three variables in the service
-environment in the same way. A later upgrade keeps the directories you set.
+These steps use Tightbeam's bundled Harklight Agent with Hosted browser
+setup (verified with Agent 0.2.28). A packaged Tightbeam includes
+the Agent. Check the bundled version's options with
+`tightbeam harklight-agent setup --help`.
 
 Tightbeam has its own Harklight identity and state directories,
 `<base directory>/harklight/identity` and `<base directory>/harklight/state`,
 separate from the ones a `harklight-agent` you run yourself uses. The gateway
 and `tightbeam harklight-agent` use them unless `HARKLIGHT_IDENTITY_DIR` is
-set. A packaged Tightbeam includes the Agent, so there is nothing else to
-install.
+set. Existing default and named connections keep their configured directories
+and trust settings; connecting a new one does not replace them.
 
-On the gateway's machine, as the user the gateway runs as, connect with the
-full invitation link. For a base directory other than the default, set
+On the gateway's machine, as the user the gateway runs as, create a named
+Hosted connection in fresh, separate identity and state directories. Choose
+an unused directory name in place of `hosted` if it already holds a connection
+or journal. For a base directory other than the default, set
 `TIGHTBEAM_BASE_DIR`:
-
-```sh
-env -u HARKLIGHT_CA_FILE -u HARKLIGHT_DEVICE_PORT \
-  tightbeam harklight-agent setup --label 'Tightbeam on <computer>' \
-  '<invitation link>'
-```
-
-Setup prints `Account name: default` and an MCP server entry for the
-connection it just made. That connection is Tightbeam's: do not copy either one
-into your own agents' settings.
-
-Then set this in the gateway service's environment, with the full path written
-out, and restart the gateway with its service manager:
-
-```
-HARKLIGHT_CA_FILE=<base directory>/harklight/identity/invitation-ca.pem
-```
-
-On Linux in quick mode, with the default base directory, this does both. If you
-already have a `harklight.conf`, add the line to it instead:
-
-```sh
-mkdir -p ~/.config/systemd/user/tightbeam.service.d
-printf '[Service]\nEnvironment="HARKLIGHT_CA_FILE=%s"\n' \
-  "$HOME/.tightbeam/harklight/identity/invitation-ca.pem" \
-  > ~/.config/systemd/user/tightbeam.service.d/harklight.conf
-systemctl --user daemon-reload && systemctl --user restart tightbeam
-```
-
-For a connection you enrolled without an invitation, set `HARKLIGHT_CA_FILE`
-to the CA file you enrolled with. Agent sessions the gateway starts on its own
-machine inherit it.
-
-A gateway that already sets `HARKLIGHT_IDENTITY_DIR` keeps using that
-directory. One that used the Agent's default directories before this has its
-connection copied into Tightbeam's directories at its first start; see the
-release notes for what that means and how to connect it separately.
-
-For a named connection in `TIGHTBEAM_HARKLIGHT_ACCOUNTS`, give it its own
-directories and name them in that connection's settings:
 
 ```sh
 dir="${TIGHTBEAM_BASE_DIR:-${TIGHTBEAM_HOME:-$HOME/.tightbeam}}/harklight/hosted"
 env -u HARKLIGHT_CA_FILE -u HARKLIGHT_DEVICE_PORT tightbeam harklight-agent \
   --identity-dir "$dir/identity" --state-dir "$dir/state" \
-  setup --label 'Tightbeam on <computer>' '<invitation link>'
+  setup --hosted https://app.harklight.net --label 'Tightbeam on <computer>'
 ```
 
-Set `HARKLIGHT_CA_FILE` there too, and `"HARKLIGHT_DEVICE_PORT": null` so the
-connection uses the port saved at setup and not the default connection's.
+Replace `<computer>` with a recognizable computer name. Setup opens the
+browser locally when available. For a remote or headless agent, add
+`--browser link` to print a link for the person to open on their own device.
+The person signs in to Harklight, checks the exact connection name, and selects
+**Connect**. Setup completes after that approval. Each connection can be
+revoked independently in Harklight Connections.
+
+Agent 0.2.28 suggests a connection name on a terminal and chooses a default
+when it cannot prompt. The explicit `--label` above sets the name in either
+case.
+Any account name or MCP server entry setup prints belongs to this Agent
+connection; do not copy it into your own agents' settings. Tightbeam routes
+named connections through its gateway settings instead.
+
+Add the new connection to `TIGHTBEAM_HARKLIGHT_ACCOUNTS`, using absolute paths
+in place of the examples below. Preserve every existing entry:
+
+```json
+{
+  "hosted": {
+    "HARKLIGHT_IDENTITY_DIR": "/absolute/base/harklight/hosted/identity",
+    "HARKLIGHT_AGENT_STATE_DIR": "/absolute/base/harklight/hosted/state",
+    "HARKLIGHT_CA_FILE": null,
+    "HARKLIGHT_DEVICE_PORT": null
+  }
+}
+```
+
+The two `null` values remove inherited default-connection overrides for this
+new Hosted connection. The Agent saves and reads its approved Server trust
+and endpoint itself. Keep existing-server CA files and port settings on the
+connections that use them. Do not change the gateway's default trust settings
+to connect a named Hosted account.
+
+Apply service-environment changes and any gateway restart only with the
+installation owner's approval, through its service manager. Then use
+`tightbeam harklight-send --account hosted` for the new connection. Omitting
+`--account` continues to use the gateway's default connection.
+
+A gateway that already sets `HARKLIGHT_IDENTITY_DIR` keeps using that
+directory. One that used the Agent's default directories before this has its
+connection copied into Tightbeam's directories at its first start; see the
+release notes for what that means and the reconnect steps below to give it a
+separate connection.
 
 ### Decision requests while every agent is stopped
 
@@ -169,16 +171,21 @@ same connection or another, is left waiting for that system's own reader. So:
   marks delivered what it reads, Tightbeam's conversations included, and what
   it read can be missing when the stream next reads what is waiting.
 
-Tightbeam can also have a connection of its own. To set one up before turning
-the setting on: finish open conversations, stop the gateway, move
-`<base directory>/harklight/identity` aside (setup refuses an invitation where
-an enrollment exists), run `tightbeam harklight-agent setup '<invitation
-link>'` with a new invitation as above, then start the gateway. Do the setup
-before starting it, or a gateway that has Harklight records copies the Agent's
+To replace a shared default connection with Tightbeam's own connection,
+finish its open conversations first. With the installation owner's approval,
+stop the gateway, complete Hosted browser setup as above using fresh identity
+and state directories, then set the gateway service's `HARKLIGHT_IDENTITY_DIR`
+and `HARKLIGHT_AGENT_STATE_DIR` to those new absolute paths. Remove the old
+`HARKLIGHT_CA_FILE` and `HARKLIGHT_DEVICE_PORT` overrides from that default
+connection so the Agent uses the new connection's saved trust and endpoint.
+Preserve the old directories and any named connections' settings. Start the
+gateway only after setup and configuration are complete; without explicit
+identity configuration, a gateway with Harklight records can copy the Agent's
 default connection again. Conversations started on the earlier connection stay
 with that device and are not followed afterwards, which is why they are
-finished first. A named connection needs the same: its own enrollment, in its
-own directories.
+finished first. For a named connection, complete the same setup in fresh
+directories and update only that entry, with the same owner-approved service
+boundary.
 
 ## Antigravity terminal commands
 
