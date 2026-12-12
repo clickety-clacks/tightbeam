@@ -598,7 +598,8 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
     report = JSON.decode!(stored)
     assert report["retry_requested"]["by"] == "unknown"
-    assert report["retry_outcome"]["status"] == "incomplete"
+    # A held workspace in its archive stays marked stuck for older builds.
+    assert report["retry_outcome"]["status"] == "stuck"
 
     {:ok, [[event]]} =
       DB.query(
@@ -607,7 +608,7 @@ defmodule Tightbeam.WorkspaceCleanupTest do
         [ctx.session.session_key]
       )
 
-    assert JSON.decode!(event)["status"] == "incomplete"
+    assert JSON.decode!(event)["status"] == "stuck"
   end
 
   test "cleanup status is owner scoped and retry rejects a different owner", ctx do
@@ -770,45 +771,6 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
     assert :ok = Schema.ensure_all(ctx.db)
     assert {:ok, [[1]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM retired_workspace_cleanup")
-  end
-
-  test "a 0.1.8 predecessor receives the cleanup migration once", ctx do
-    prepared =
-      Tightbeam.GuardRuntimeFixture.prepare!(
-        Path.join(ctx.base, "predecessor"),
-        "schema_shape_runtime.exs"
-      )
-
-    path = Path.join(prepared.base, "state.db")
-    Tightbeam.SchemaShapeRuntimeFixture.seed_operator_predecessor!(path, prepared.payload)
-    manifest = File.read!(Path.join(prepared.payload, "build-manifest.json")) |> JSON.decode!()
-
-    transition =
-      JSON.encode!(%{
-        "base" => Path.dirname(path),
-        "source" => "unmarked",
-        "target" => manifest["buildIdentity"],
-        "expectedSchema" => "operator-decision-requests-v1"
-      })
-
-    name = :"cleanup_predecessor_#{System.unique_integer([:positive])}"
-
-    db =
-      start_supervised!(
-        Supervisor.child_spec(
-          {DB,
-           name: name,
-           path: path,
-           guard_inputs: [transition: transition],
-           payload_root: prepared.payload},
-          id: name
-        )
-      )
-
-    assert :ok = Schema.ensure_all(db)
-    assert :ok = Schema.ensure_all(db)
-    assert {:ok, [[1]]} = DB.query(db, "SELECT COUNT(*) FROM retired_workspace_cleanup_migration")
-    assert {:ok, []} = DB.query(db, "PRAGMA foreign_key_check")
   end
 
   test "existing archives move once to the configured directory and their records follow", ctx do

@@ -39,7 +39,6 @@ defmodule Tightbeam.Wakes do
     Ledger,
     NoticeBatcher,
     NoticeProgress,
-    RetiredEffortWakes,
     RuleRuntime,
     Supervision,
     WakeMessages,
@@ -550,9 +549,11 @@ defmodule Tightbeam.Wakes do
   end
 
   defp start_health_redelivery_lanes_in_txn(txn, harness, host) do
+    # Repeat the turns_pending predicate so SQLite can use its partial index.
+    # Equality alone does not imply the IN predicate to SQLite's planner.
     Txn.q(
       txn,
-      "SELECT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status='queued' GROUP BY s.sessionKey ORDER BY MIN(t.seq)",
+      "SELECT s.sessionKey FROM sessions s JOIN turns t ON t.sessionKey=s.sessionKey WHERE s.harness=?1 AND s.host=?2 AND s.state='active' AND t.status IN ('queued','running') AND t.status='queued' GROUP BY s.sessionKey ORDER BY MIN(t.seq)",
       [harness, host]
     )
     |> Enum.each(fn [session_key] ->
@@ -815,7 +816,13 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def admit_terminal_revocation_in_txn(%Txn{} = txn, assignment_id, revocation_id, before \\ nil, stage \\ nil)
+  def admit_terminal_revocation_in_txn(
+        %Txn{} = txn,
+        assignment_id,
+        revocation_id,
+        before \\ nil,
+        stage \\ nil
+      )
       when is_binary(revocation_id) do
     with {:ok, event} <- terminal_revocation_event_in_txn(txn, assignment_id, revocation_id) do
       Tightbeam.RowReactions.terminal_in_txn(txn, event, before, stage)
@@ -4975,18 +4982,6 @@ defmodule Tightbeam.Wakes do
        when reason_kind in ["target_unresolvable", "consumer_unavailable"],
        do: true
 
-  defp scheduler_delivery_without_source?(
-         %{
-           requester: %{kind: "process", id: "tightbeam:wake-scheduler"},
-           reason_kind: "consumer_unavailable",
-           causal_source: %{kind: "scheduler_delivery", id: wake_id},
-           outcome: %{kind: "no_replacement"}
-         },
-         %{wake_id: wake_id, consumer: consumer}
-       )
-       when consumer in ["effort_probe", "effort_deadline"],
-       do: true
-
   defp scheduler_delivery_without_source?(_command, _wake), do: false
 
   defp cancellation_reference(command, canceled_at) do
@@ -6451,7 +6446,6 @@ defmodule Tightbeam.Wakes do
   @doc false
   @spec materialize_digests(db(), integer()) :: [String.t()]
   def materialize_digests(db, at) do
-    cancel_retired_effort_wakes(db)
     NoticeBatcher.recover(db, at) ++ legacy_materialize_digests(db, at)
   end
 
@@ -6467,7 +6461,6 @@ defmodule Tightbeam.Wakes do
         FROM wakes
         WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
           AND deliveryRule = ?1
-          AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
         """,
         [@legacy_digest_rule]
       )
@@ -6555,7 +6548,6 @@ defmodule Tightbeam.Wakes do
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
         AND deliveryRule = ?1 AND targetRole = ?2 AND class = ?3
-        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
       ORDER BY createdAt ASC, rowid ASC
       """,
       [@legacy_digest_rule, role, class]
@@ -6571,7 +6563,6 @@ defmodule Tightbeam.Wakes do
       FROM wakes
       WHERE state = 'pending' AND consumer = 'prompt' AND digest = 0
         AND deliveryRule = ?1 AND targetRole IS NULL AND sessionKey = ?2 AND class = ?3
-        AND #{RetiredEffortWakes.retired_prompt_sql(:exclude)}
       ORDER BY createdAt ASC, rowid ASC
       """,
       [@legacy_digest_rule, session_key, class]
@@ -7212,7 +7203,6 @@ defmodule Tightbeam.Wakes do
 
   def handle_cast({:recipient_ready, session_key}, state) do
     DB.background_pass(fn ->
-      cancel_retired_effort_wakes(state.db)
       deliver_eligible_waits(state.db, state.delivery_opts, session_key)
       NoticeBatcher.recover(state.db, now(), state.delivery_opts, session_key)
     end)
@@ -7230,7 +7220,6 @@ defmodule Tightbeam.Wakes do
     # Recognize overdue conditions before recovery forms a carrier. Otherwise
     # a timed source can occupy the recipient ahead of its due condition peers.
     DB.background_pass(fn -> evaluate_conditions(state, :tick) end)
-    cancel_retired_effort_wakes(state.db)
     # Release pre-crash, unclaimed memberships once. Later drains are driven
     # only by recipient readiness and due events.
     try do
@@ -7495,11 +7484,6 @@ defmodule Tightbeam.Wakes do
     recognize_due_dependency_waits(db)
     evaluate_conditions(state, :tick)
 
-    # E's old generations are historical data, not scheduler input. Retire
-    # their pending wake rows without consulting effort_checkin_generations so
-    # an upgrade cannot probe a generation or expire an existing request.
-    cancel_retired_effort_wakes(db)
-
     (deliver_eligible_waits(db, state.delivery_opts) ++ due_prompt_recipients(db))
     |> Enum.uniq()
     |> Enum.each(&NoticeBatcher.recover(db, now(), state.delivery_opts, &1))
@@ -7584,39 +7568,6 @@ defmodule Tightbeam.Wakes do
           clear_retry(state, wake.wake_id)
         end
       end
-    end)
-  end
-
-  defp cancel_retired_effort_wakes(db) do
-    transaction!(db, fn txn ->
-      wake_ids =
-        Txn.q(
-          txn,
-          """
-          SELECT wakeId FROM wakes
-          WHERE state='pending' AND (
-            consumer IN ('effort_probe','effort_deadline') OR
-            (consumer='prompt' AND #{RetiredEffortWakes.retired_prompt_sql(:match)})
-          )
-          ORDER BY rowid
-          """,
-          []
-        )
-        |> Enum.map(&hd/1)
-
-      Enum.each(wake_ids, fn wake_id ->
-        command = %{
-          requester: %{kind: "process", id: "tightbeam:wake-scheduler"},
-          reason_kind: "consumer_unavailable",
-          causal_source: %{kind: "scheduler_delivery", id: wake_id},
-          outcome: %{kind: "no_replacement"},
-          wake_id: wake_id
-        }
-
-        if not cancel_in_txn(txn, command) do
-          raise "retired effort wake could not be canceled: #{wake_id}"
-        end
-      end)
     end)
   end
 
@@ -8672,7 +8623,6 @@ defmodule Tightbeam.Wakes do
           end)
 
         if ready do
-          cancel_retired_effort_wakes(state.db)
           deliver_eligible_waits(state.db, state.delivery_opts, recipient)
           NoticeBatcher.recover(state.db, at, state.delivery_opts, recipient)
 

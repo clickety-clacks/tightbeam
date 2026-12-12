@@ -584,7 +584,7 @@ defmodule Tightbeam.Wire.SeamTest do
         op = List.last(rest)
         send(parent, {:progress_args, Enum.drop(args, -2)})
 
-        if "--next-update-due" in args,
+        if "--next-update-due" in args or "--progress-plan-json" in args,
           do: harklight_frame(%{kind: "outcome_unknown", operation: "progress", op_id: op}, 7),
           else: progress_committed.(op, 3)
 
@@ -615,6 +615,7 @@ defmodule Tightbeam.Wire.SeamTest do
             messageType: "progress",
             progress: 10,
             progressStage: "Build",
+            blocked: "Waiting for the index snapshot",
             nextUpdateDue: "2026-12-10T09:33:20Z"
           }
         })
@@ -622,14 +623,24 @@ defmodule Tightbeam.Wire.SeamTest do
 
     assert sent["outcome"] == "committed"
     assert_received {:prepare_args, args}
-    assert ["--next-update-due", "2026-12-10T09:33:20Z"] = Enum.take(args, -2)
+    assert ["--blocked=Waiting for the index snapshot", "--next-update-due", "2026-12-10T09:33:20Z"] =
+             Enum.take(args, -3)
 
-    assert {:ok, [["2026-12-10T09:33:20Z"]]} =
+    assert {:ok, [["2026-12-10T09:33:20Z", "Waiting for the index snapshot"]]} =
              DB.query(
                ctx.db,
-               "SELECT json_extract(payload,'$.request.next_update_due') FROM harklight_send_operations WHERE opId=?1",
+               "SELECT json_extract(payload,'$.request.next_update_due'), json_extract(payload,'$.request.blocked') FROM harklight_send_operations WHERE opId=?1",
                [sent["opId"]]
              )
+
+    rejected =
+      dispatch_cli(ctx, session.cli_token, %{
+        verb: "harklight-progress",
+        params: %{messageId: "server-item", percent: 40, stage: "Index", blocked: nil}
+      })
+
+    assert JSON.decode!(rejected.resp_body)["error"]["code"] == "invalid_harklight_progress"
+    refute_received {:progress_args, _}
 
     # The update's outcome is uncertain: its saved request carries the due time
     # and settling retries that same operation.
@@ -637,7 +648,13 @@ defmodule Tightbeam.Wire.SeamTest do
       JSON.decode!(
         dispatch_cli(ctx, session.cli_token, %{
           verb: "harklight-progress",
-          params: %{messageId: "server-item", percent: 40, stage: "Index", nextUpdateDue: "6h"}
+          params: %{
+            messageId: "server-item",
+            percent: 40,
+            stage: "Index",
+            blocked: "- Snapshot is still pending",
+            nextUpdateDue: "6h"
+          }
         }).resp_body
       )["error"]
 
@@ -656,6 +673,7 @@ defmodule Tightbeam.Wire.SeamTest do
              "40",
              "--stage",
              "Index",
+             "--blocked=- Snapshot is still pending",
              "--next-update-due",
              "6h"
            ]
@@ -686,6 +704,53 @@ defmodule Tightbeam.Wire.SeamTest do
     assert updated["outcome"] == "committed"
     assert_received {:progress_args, omitted}
     refute "--next-update-due" in omitted
+
+    rejected =
+      dispatch_cli(ctx, session.cli_token, %{
+        verb: "harklight-progress",
+        params: %{messageId: "server-item", percent: 40, stage: "Index", progressPlanJson: nil}
+      })
+
+    assert JSON.decode!(rejected.resp_body)["error"]["code"] == "invalid_harklight_progress"
+    refute_received {:progress_args, _}
+
+    plan = ~s({"current_step":null})
+
+    planned =
+      JSON.decode!(
+        dispatch_cli(ctx, session.cli_token, %{
+          verb: "harklight-progress",
+          params: %{messageId: "server-item", progressPlanJson: plan}
+        }).resp_body
+      )["error"]
+
+    assert planned["outcome"] == "outcome_unknown"
+    plan_op = planned["opId"]
+    assert_received {:progress_args, plan_args}
+
+    assert plan_args == [
+             "progress",
+             "--session",
+             handle,
+             "--request",
+             "server-item",
+             "--progress-plan-json",
+             plan
+           ]
+
+    assert %{request: saved_plan} = HarklightLifecycle.lookup_change(ctx.db, "server-item")
+    assert saved_plan == plan_args ++ ["--op-id", plan_op]
+
+    settled_plan =
+      ok!(
+        dispatch_cli(ctx, session.cli_token, %{
+          verb: "harklight-settle",
+          params: %{messageId: "server-item"}
+        })
+      )
+
+    assert_received {:progress_retried, ^plan_op}
+    assert settled_plan["outcome"] == "committed"
   end
 
   test "committed Harklight sends expose mapped contradiction matches in the result", ctx do

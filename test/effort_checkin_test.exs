@@ -2,7 +2,7 @@ defmodule Tightbeam.EffortCheckinTest do
   use Tightbeam.TestCase, async: false
   alias Tightbeam.Model
 
-  alias Tightbeam.{Assignments, DB, Gateway, Org, Placement, Wakes, WorkItems}
+  alias Tightbeam.{Assignments, DB, Gateway, Org, Placement, Wakes}
 
   setup do
     db = :"effort_retirement_#{System.unique_integer([:positive])}"
@@ -59,102 +59,6 @@ defmodule Tightbeam.EffortCheckinTest do
              ctx.db,
              "SELECT COUNT(*) FROM decision_requests WHERE assignmentId=?1 AND kind='effort'",
              [assignment.id]
-           ) == 0
-  end
-
-  test "upgraded effort wakes and prompts are canceled without changing generations", ctx do
-    assignment = assign(ctx.db)
-    due_at = System.system_time(:millisecond) + 60_000
-
-    probe = old_wake(ctx.db, assignment.id, "effort_probe", due_at)
-    deadline = old_wake(ctx.db, assignment.id, "effort_deadline", due_at)
-
-    holder_prod =
-      Wakes.schedule(ctx.db, %{
-        session_key: "holder",
-        origin: "process:tightbeam",
-        consumer: "prompt",
-        prompt: "[effort check-in] legacy holder prompt",
-        due_at: due_at,
-        assignment_id: assignment.id,
-        obligation_ref: "effort-holder-prod:" <> assignment.id,
-        target_gate: 0
-      })
-
-    expiry_prompt =
-      Wakes.schedule(ctx.db, %{
-        session_key: "parent",
-        origin: "process:tightbeam",
-        consumer: "prompt",
-        prompt: "Effort check-in dr_legacy expired after 24 hours without a decision.",
-        due_at: due_at,
-        assignment_id: assignment.id,
-        target_gate: 0
-      })
-
-    assert {:ok, _} =
-             DB.query(
-               ctx.db,
-               """
-               INSERT INTO effort_checkin_generations
-                 (assignmentId,generation,state,baseHorizonMs,multiplier,armedAt,
-                  terminalSeqWatermark,holderKey,host,root,baseline,wakeId,
-                  agentProdded,artifactWatermark,attestWatermark,workItemWatermark,
-                  reliefExcludedMs)
-               VALUES (?1,1,'armed',86400000,1,?2,0,'holder',?3,'.','{}',?4,0,0,0,0,0)
-               """,
-               [
-                 assignment.id,
-                 System.system_time(:millisecond),
-                 Placement.local_host_name(),
-                 probe.wake_id
-               ]
-             )
-
-    scheduler =
-      start_supervised!(
-        {Wakes,
-         db: ctx.db,
-         name: :effort_retired_scheduler,
-         tick_ms: 60_000,
-         deliver: fn _wake -> :ok end}
-      )
-
-    for wake <- [probe, deadline, holder_prod, expiry_prompt], do: due!(ctx.db, wake.wake_id)
-    assert :ok = Wakes.fire_due(scheduler)
-
-    for wake <- [probe, deadline, holder_prod, expiry_prompt] do
-      assert %{state: "canceled"} = Wakes.get(ctx.db, wake.wake_id)
-
-      assert count(
-               ctx.db,
-               "SELECT COUNT(*) FROM wake_cancellations WHERE wakeId=?1 AND reasonKind='consumer_unavailable'",
-               [wake.wake_id]
-             ) == 1
-    end
-
-    assert count(
-             ctx.db,
-             "SELECT COUNT(*) FROM decision_requests WHERE assignmentId=?1 AND kind='effort'",
-             [assignment.id]
-           ) == 0
-
-    # Historical rows remain, unchanged; the scheduler never queries them.
-    probe_wake_id = probe.wake_id
-
-    assert [["armed", ^probe_wake_id]] =
-             rows(
-               ctx.db,
-               "SELECT state,wakeId FROM effort_checkin_generations WHERE assignmentId=?1",
-               [
-                 assignment.id
-               ]
-             )
-
-    assert count(
-             ctx.db,
-             "SELECT COUNT(*) FROM turns WHERE sessionKey IN ('parent','holder') AND status='queued'",
-             []
            ) == 0
   end
 
@@ -230,52 +134,6 @@ defmodule Tightbeam.EffortCheckinTest do
     assert %{state: "pending"} = Wakes.get(ctx.db, deadline.wake_id)
   end
 
-  test "retired effort wake drains while an open child keeps the work item live", ctx do
-    item =
-      WorkItems.__handle__(ctx.db, "work-item-create", %{
-        verb: "work-item-create",
-        origin: "user:owner",
-        principal: {:user, "owner"},
-        params: %{title: "parent remains live through child"}
-      })
-
-    assign(ctx.db, item.id, "parent assignment", "coordination")
-    child = assign(ctx.db, item.id, "open child assignment", "coordination")
-
-    deadline =
-      old_wake(
-        ctx.db,
-        child.id,
-        "effort_deadline",
-        System.system_time(:millisecond) + 60_000
-      )
-
-    scheduler =
-      start_supervised!(
-        {Wakes,
-         db: ctx.db,
-         name: :effort_retired_child_scheduler,
-         tick_ms: 60_000,
-         deliver: fn _wake -> :ok end}
-      )
-
-    due!(ctx.db, deadline.wake_id)
-    assert :ok = Wakes.fire_due(scheduler)
-
-    assert %{state: "canceled"} = Wakes.get(ctx.db, deadline.wake_id)
-
-    assert [["open"]] = rows(ctx.db, "SELECT state FROM work_items WHERE id=?1", [item.id])
-
-    item_id = item.id
-
-    assert [["open", ^item_id]] =
-             rows(
-               ctx.db,
-               "SELECT state,workItemId FROM assignments WHERE id=?1",
-               [child.id]
-             )
-  end
-
   defp assign(db, work_item_id \\ nil, subject \\ "retired check-in proof", effect_kind \\ nil) do
     result =
       Assignments.__handle__(db, "assign", %{
@@ -308,16 +166,6 @@ defmodule Tightbeam.EffortCheckinTest do
     })
   end
 
-  defp due!(db, wake_id) do
-    {:ok, _} =
-      DB.query(db, "UPDATE wakes SET dueAt=?2 WHERE wakeId=?1", [
-        wake_id,
-        System.system_time(:millisecond) - 1
-      ])
-
-    :ok
-  end
-
   defp session(db, key, owner, host) do
     Org.create(db, %{
       session_key: key,
@@ -332,12 +180,12 @@ defmodule Tightbeam.EffortCheckinTest do
     })
   end
 
-  defp count(db, sql, params \\ []) do
+  defp count(db, sql, params) do
     [[count]] = rows(db, sql, params)
     count
   end
 
-  defp rows(db, sql, params \\ []) do
+  defp rows(db, sql, params) do
     {:ok, result} = DB.query(db, sql, params)
     result
   end

@@ -12,8 +12,9 @@ defmodule Tightbeam.DecisionRelay do
   ends with a gateway restart.
 
   The relay is a separate process started through `Tightbeam.HarklightChild`,
-  whose lifetime lock keeps one relay per owner. It only reads Tightbeam, so
-  its failure never blocks or changes a decision request; when it exits it is
+  whose lifetime lock keeps one relay per owner. The only change it makes in
+  Tightbeam is recording the owner's exact tapped choice as the ruling, so its
+  failure never blocks or changes a decision request; when it exits it is
   started again after ten seconds. This process is a temporary child: nothing
   here can count against the gateway's restart limits.
   """
