@@ -1861,7 +1861,33 @@ SETUP_NAMING_REQUIRED = ["naming.default", "naming.explicit", "naming.routing"]
 def scenario_setup_naming(w):
     """Real wrapper -> released Agent setup -> browser consent -> Server readback."""
     import hashlib
-    from html import unescape
+    from html.parser import HTMLParser
+
+    class ConsentName(HTMLParser):
+        def __init__(self, page):
+            super().__init__()
+            self.name = None
+            self.legacy_name = None
+            self.in_legacy_name = False
+            self.feed(page)
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "input" and attrs.get("name") == "connection_name":
+                self.name = attrs.get("value")
+            if "code" in attrs.get("class", "").split():
+                self.in_legacy_name = True
+                self.legacy_name = ""
+
+        def handle_data(self, data):
+            if self.in_legacy_name:
+                self.legacy_name += data
+
+        def handle_endtag(self, _tag):
+            self.in_legacy_name = False
+
+        def rendered(self):
+            return self.name if self.name is not None else self.legacy_name
 
     assert w.fixture, "setup-naming needs --stack-fixture from the Server release"
     R = w.R
@@ -1919,8 +1945,7 @@ def scenario_setup_naming(w):
             status, body = browser.exchange(path, html=True)
             page = body.decode()
             expected = label or expected_default
-            rendered = re.search(r'<[^>]+class="code"[^>]*>([^<]*)</', page)
-            assert status == 200 and rendered and unescape(rendered.group(1)) == expected, "browser consent name differs"
+            assert status == 200 and ConsentName(page).rendered() == expected, "browser consent name differs"
             assert 'name="decision" value="approve"' in page, "explicit Connect action missing"
             assert proc.poll() is None and not os.path.isfile(f"{identity}/identity.pem"), "setup was not pending before Connect"
             status, body = browser.exchange(path, "decision=approve", html=True)
