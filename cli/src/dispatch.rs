@@ -2361,6 +2361,23 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 string_list_field("detail", details),
             ],
         )),
+        Command::SentinelActivity {
+            identity,
+            guild,
+            channels,
+            from,
+            until,
+        } => Ok(request(
+            identity,
+            "sentinel-activity",
+            vec![],
+            vec![
+                string_field("guild", guild),
+                string_list_field("channels", channels),
+                format!("\"from\":{from}"),
+                format!("\"until\":{until}"),
+            ],
+        )),
         Command::SentinelDemand { identity, prefixes } => Ok(request(
             identity,
             "sentinel-demand",
@@ -5157,6 +5174,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::SentinelList { identity }
         | Command::SentinelEvents { identity }
         | Command::SentinelPost { identity, .. }
+        | Command::SentinelActivity { identity, .. }
         | Command::SentinelDemand { identity, .. }
         | Command::SentinelSubscribe { identity, .. }
         | Command::SentinelSubscriptions { identity }
