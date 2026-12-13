@@ -57,7 +57,11 @@ defmodule Tightbeam.E2E.IdentitySharedGuidanceTest do
 
     for {archetype, served} <- before_status do
       assert served != %{}, "identity status #{archetype} served no guidance"
-      for {_harness, text} <- served, do: refute(text =~ @marker)
+
+      for {_harness, text} <- served do
+        assert text =~ prior
+        refute text =~ @marker
+      end
     end
 
     guidance_path = Path.join([ctx.base_dir, "identity", "guidance", "org-policy.md"])
@@ -82,6 +86,7 @@ defmodule Tightbeam.E2E.IdentitySharedGuidanceTest do
 
     for archetype <- archetypes do
       served = guidance(ctx, archetype, user)
+      assert Map.keys(served) == Map.keys(before_status[archetype])
 
       for {harness, text} <- served,
           do:
@@ -110,7 +115,7 @@ defmodule Tightbeam.E2E.IdentitySharedGuidanceTest do
     end
 
     File.write!(
-      Path.join(ctx.sandbox.dir, "shared-guidance.txt"),
+      Path.join(ctx.base_dir, "shared-guidance.log"),
       "published=#{published_revision}\nreversed=#{reversed_revision}\n"
     )
 
