@@ -1054,16 +1054,28 @@ def rerouted_and_session_end(g):
     calls = g.wait(lambda: g.calls(r"^receipt .*--agent compat follower --rerouted"), 40)
     R.check("receipt.rerouted", rc == 0 and len(got) == 1 and any(c == "0" for c, _ in calls or []),
             f"follower rc={rc} turns={len(got)} rerouted receipt exits={[c for c, _ in calls or []]}")
-    # a conversation whose only session retires is marked gone
+    # retiring a conversation's only session runs `session end`. Servers before the session-end refusal
+    # mark the conversation gone (exit 0); Servers that refuse session end answer 403 session_end_disabled,
+    # so the Agent exits 2 and the conversation stays available.
     key3, dir3 = g.spawn("compat retiree", "compat-retiree")
     ok, d, raw = g.send("--type", "request", "--title", "owner retires", "--choices-json", CHOICES, session_dir=dir3)
     h, item = d.get("handle"), d.get("messageId")
     g.db("SELECT 1")
     rc, out, err = g.admin("retire", "--session", key3)
     calls = g.wait(lambda: g.calls(rf"^session end --session {h}"), 45)
-    avail = (g.item(item)[0].get("availability") or {}).get("state")
-    R.check("session.end", rc == 0 and any(c == "0" for c, _ in calls or []),
-            f"retire rc={rc} session end exits={[c for c, _ in calls or []]} server availability={avail}" + ("" if calls else " " + err[-250:]))
+    row = g.item(item)[0]
+    avail = (row.get("availability") or {}).get("state")
+    exits = [c for c, _ in calls or []]
+    ended = "0" in exits
+    refused, probe = False, ""
+    if not ended and "2" in exits:
+        # confirm the exit 2 is the Server's intentional refusal, not another error
+        prc, pout, perr = g.cli("session", "end", "--session", h)
+        disabled = "session_end_disabled" in pout + perr
+        refused = prc == 2 and disabled and bool(row) and avail == "not_listening"
+        probe = f" refusal probe rc={prc} session_end_disabled={disabled} item readable={bool(row)}"
+    R.check("session.end", rc == 0 and (ended or refused),
+            f"retire rc={rc} session end exits={exits} server availability={avail}{probe}" + ("" if calls else " " + err[-250:]))
 
 
 def bounce(g):
