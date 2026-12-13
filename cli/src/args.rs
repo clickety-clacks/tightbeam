@@ -284,6 +284,7 @@ pub enum Command {
         blocked: Option<String>,
         next_update_due: Option<String>,
         account: Option<String>,
+        mementos: Option<Vec<String>>,
     },
     HarklightProgress {
         identity: Identity,
@@ -295,6 +296,8 @@ pub enum Command {
         blocked: Option<String>,
         next_update_due: Option<String>,
         account: Option<String>,
+        mementos: Option<Vec<String>>,
+        clear_mementos: bool,
     },
     HarklightBriefingsCatchup {
         identity: Identity,
@@ -305,13 +308,15 @@ pub enum Command {
         identity: Identity,
         message: String,
         base_revision: i64,
-        title: String,
+        title: Option<String>,
         body: Option<String>,
         choices: Vec<String>,
         clear_choices: bool,
         session: Option<String>,
         in_reply_to: Option<String>,
         account: Option<String>,
+        mementos: Option<Vec<String>>,
+        clear_mementos: bool,
     },
     HarklightRetract {
         identity: Identity,
@@ -1017,6 +1022,8 @@ pub struct AssimilateArgs {
     pub dry_run: bool,
 }
 
+const HARKLIGHT_MEMENTO_DEFINITION: &str = "A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.";
+
 const HELP_TEMPLATE: &str = r#"tightbeam — coordinate with other agent sessions in this org.
 
 Gateway commands normally print JSON on stdout. Help, version, local
@@ -1184,19 +1191,22 @@ COMMANDS:
       Without HARKLIGHT_IDENTITY_DIR or --identity-dir it uses the identity and state
       directories under <base-dir>/harklight, as the gateway does; HARKLIGHT_AGENT_STATE_DIR
       still sets the state directory. Run `tightbeam harklight-agent --help` for its commands.
-  harklight-revise --message <id> [--account <name>] --base-revision <n> --title <text>
+  harklight-revise --message <id> [--memento <value>]... [--clear-mementos] [--account <name>] --base-revision <n> [--title <text>]
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
       For a message with no Tightbeam send record, --session <handle> names
       its Harklight session. Harklight decides whether the revision is allowed.
+      {{HARKLIGHT_MEMENTOS}}
+      Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
+      A memento-only edit may omit --title; other visible edits still require it.
   harklight-retract --message <id> [--account <name>] [--session <handle>] [--in-reply-to <entry-id>]
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
       For a message Tightbeam has no send record for, --session <handle> names its
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
-  harklight-progress --message <id> [--account <name>] [--percent <0..100> --stage <label> [--note <text>]]
+  harklight-progress --message <id> [--memento <value>]... [--clear-mementos] [--account <name>] [--percent <0..100> --stage <label> [--note <text>]]
       [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
@@ -1209,6 +1219,9 @@ COMMANDS:
       2d. A plan-only edit without a due time keeps its existing deadline.
       An ordinary Progress report without a due time defaults to one day.
       If it is below 100% and not updated by then, a reminder arrives as a wake.
+      {{HARKLIGHT_MEMENTOS}}
+      Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
+      A memento-only edit may omit --percent and --stage and keeps the current report.
   harklight-settle (--message <id> [--account <name>] [--op-id <key>] | --op-id <key>)
       Bare item IDs use the default connection; --account <name> selects a named one.
       Original send-operation UUIDs and explicit handles use their saved account.
@@ -1277,7 +1290,7 @@ COMMANDS:
   harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>]
       [--type fyi|request|progress] [--kind blocker|success]
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
-      [--reply] [--supersedes <id>]...
+      [--reply] [--supersedes <id>]... [--memento <value>]...
       [--body <text>] [--choices-json <array>] [--choice-groups-json <array>]
       [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
@@ -1312,6 +1325,8 @@ COMMANDS:
       --account sends on a named Harklight connection configured for the gateway; without it,
       a new conversation uses the default connection and an existing one keeps its own.
       Later commands for the message or conversation use its connection without --account.
+      {{HARKLIGHT_MEMENTOS}}
+      Repeat --memento <value> to attach exact ordered strings; omission supplies none.
   harklight-briefings-catchup [--limit <count>] [--rule <name>]
       Reconcile all of your open decision requests, stage every disposition, and
       admit at most the requested number of uncovered briefings (default: stage only).
@@ -1915,6 +1930,7 @@ pub fn render_help(catalog: Option<&HarnessCatalog>) -> String {
         format!("      Registry provider IDs: {}.\n", providers.join(", "))
     };
     let help = HELP_TEMPLATE
+        .replace("{{HARKLIGHT_MEMENTOS}}", HARKLIGHT_MEMENTO_DEFINITION)
         .replace("{{HARNESSES_PIPE}}", &pipe)
         .replace("{{HARNESSES_CSV}}", &csv)
         .replace("{{REGISTERED_PROVIDERS}}\n", &provider_note)
@@ -1988,6 +2004,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "api-key",
     "clear-spec-ref",
     "clear-choices",
+    "clear-mementos",
     "clear-delivery-owner",
     "clear",
     "daemon-credential",
@@ -2262,6 +2279,15 @@ fn split_work_item_update_args(args: Vec<String>) -> Flags {
         missing_values,
         body_operations,
     }
+}
+
+fn harklight_mementos(parsed: &Flags) -> Result<Option<Vec<String>>, String> {
+    if parsed.missing_values.contains("memento") {
+        return Err(
+            "--memento requires a value (use an explicit empty string for an empty memento)".into(),
+        );
+    }
+    Ok(parsed.repeated.get("memento").cloned())
 }
 
 fn inline_mementos(parsed: &Flags) -> Result<Vec<(String, String)>, String> {
@@ -3664,6 +3690,7 @@ fn parse_flags(
                             | "answer-ui"
                             | "vendor-session-id"
                             | "supersedes"
+                            | "memento"
                             | "progress"
                             | "progress-stage"
                             | "progress-note"
@@ -3674,7 +3701,7 @@ fn parse_flags(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--memento <value>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3807,6 +3834,7 @@ fn parse_flags(
                 blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
                 account: nonempty(flags, "account"),
+                mementos: harklight_mementos(parsed)?,
             })
         }
         "harklight-progress" => {
@@ -3818,6 +3846,8 @@ fn parse_flags(
                             | "as-process"
                             | "account"
                             | "message"
+                            | "memento"
+                            | "clear-mementos"
                             | "percent"
                             | "stage"
                             | "note"
@@ -3829,9 +3859,23 @@ fn parse_flags(
             {
                 return Err("invalid Harklight Progress command flags".to_owned());
             }
+            let mementos = harklight_mementos(parsed)?;
+            let metadata_only = (mementos.is_some() || flags.contains_key("clear-mementos"))
+                && ![
+                    "percent",
+                    "stage",
+                    "note",
+                    "progress-plan-json",
+                    "blocked",
+                    "next-update-due",
+                ]
+                .iter()
+                .any(|key| flags.contains_key(*key));
             let plan_only = flags.contains_key("progress-plan-json")
-                && !["percent", "stage", "note"].iter().any(|key| flags.contains_key(*key));
-            let (percent, stage) = if plan_only {
+                && !["percent", "stage", "note"]
+                    .iter()
+                    .any(|key| flags.contains_key(*key));
+            let (percent, stage) = if plan_only || metadata_only {
                 (None, None)
             } else {
                 let percent = flags
@@ -3856,6 +3900,8 @@ fn parse_flags(
                 blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
                 account: nonempty(flags, "account"),
+                mementos,
+                clear_mementos: flags.contains_key("clear-mementos"),
             })
         }
         "harklight-revise" | "harklight-retract" | "harklight-settle" => {
@@ -3872,7 +3918,9 @@ fn parse_flags(
                         && !(revise
                             && matches!(
                                 flag.as_str(),
-                                "base-revision"
+                                "memento"
+                                    | "clear-mementos"
+                                    | "base-revision"
                                     | "title"
                                     | "body"
                                     | "choices-json"
@@ -3924,17 +3972,30 @@ fn parse_flags(
                     if clear_choices && !choices.is_empty() {
                         return Err("use choices or --clear-choices, not both".to_owned());
                     }
+                    let mementos = harklight_mementos(parsed)?;
+                    let metadata_only = (mementos.is_some()
+                        || flags.contains_key("clear-mementos"))
+                        && !["title", "body", "choices-json", "clear-choices"]
+                            .iter()
+                            .any(|key| flags.contains_key(*key));
+                    let title = if metadata_only {
+                        None
+                    } else {
+                        Some(nonempty(flags, "title").ok_or("--title is required")?)
+                    };
                     Ok(Command::HarklightRevise {
                         identity,
                         message,
                         base_revision,
-                        title: nonempty(flags, "title").ok_or("--title is required")?,
+                        title,
                         body: flags.get("body").cloned(),
                         choices,
                         clear_choices,
                         session: nonempty(flags, "session"),
                         in_reply_to,
                         account: nonempty(flags, "account"),
+                        mementos,
+                        clear_mementos: flags.contains_key("clear-mementos"),
                     })
                 }
             }
@@ -6892,6 +6953,7 @@ mod tests {
                 blocked: None,
                 next_update_due: None,
                 account: None,
+                mementos: None,
             })
         );
 

@@ -300,3 +300,22 @@ not happen or the operation has a documented idempotency key.
 
 Never write directly to a Tightbeam database, identity tree, credential store, or generated
 projection. Never claim an effect that the returned result and durable rows do not show.
+
+
+## Harklight mementos
+
+A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.
+
+Use repeated `--memento <value>` on `harklight-send`, `harklight-revise` and
+`harklight-progress`. Values keep their exact spelling, whitespace, order and
+duplicates. Send omission attaches no mementos. On revise and Progress updates,
+omission keeps the current array; repeated values replace it;
+`--clear-mementos` clears it. A memento-only revise may omit `--title` (keep
+`--base-revision`); a memento-only Progress update may omit `--percent` and
+`--stage`. These forms keep the current title or report without inventing visible
+fields. Supply mementos or clear explicitly. Ordinary visible edits retain their
+required inputs.
+The saved prepared send and uncertain updates retain their original operation
+IDs and values during settlement; do not restate flags for execution/retry.
+These flags require a bundled Agent and Server release that supports mementos.
+Tightbeam does not add a search command or bypass the Agent for readback.

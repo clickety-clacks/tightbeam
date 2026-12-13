@@ -5290,12 +5290,12 @@ defmodule Tightbeam.Wire.Router do
     "harklight-send" => ~w(
         harklight_session sender_id title message_type message_kind importance stake by_when reply
         body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
-        progress_plan_json blocked next_update_due account
+        progress_plan_json blocked next_update_due account mementos
       )a,
     "harklight-progress" =>
-      ~w(message_id account percent stage note progress_plan_json blocked next_update_due)a,
+      ~w(message_id account percent stage note progress_plan_json blocked next_update_due mementos clear_mementos)a,
     "harklight-revise" =>
-      ~w(message_id account base_revision title body choices clear_choices handle in_reply_to)a,
+      ~w(message_id account base_revision title body choices clear_choices handle in_reply_to mementos clear_mementos)a,
     "harklight-retract" => ~w(message_id account handle in_reply_to)a,
     "harklight-settle" => ~w(message_id account op_id)a,
     "harklight-listener-restore" => ~w(handle)a,

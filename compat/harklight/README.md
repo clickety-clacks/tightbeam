@@ -80,3 +80,57 @@ The compatibility cells never run these.
   before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
   A request sent through Tightbeam and a revision of it must still commit and reach the Server:
   Tightbeam decodes an Agent command's stdout alone.
+
+
+### Mementos released-package qualification
+
+`run.sh --scenario mementos` exercises the actual Tightbeam package, its bundled
+Agent and the supplied released capable Server. It verifies exact ordered and
+duplicate strings on FYI and ordinary Progress sends, keep/replace/clear for
+revise and Progress updates, legacy omission, saved named-account routing,
+Agent readback and absence from person item/entry reads. Metadata-only revise
+omits title and metadata-only Progress omits percent/stage; ordered, empty-string
+and clear updates must advance only the agent revision while preserving Seen,
+person request revision, title/report and conversation entries. Tightbeam message
+writes use the bundled Agent; the test observer uses the person browser API.
+No search path is added. Use the normal package, Agent and Server arguments
+above and retain their exact package provenance and hashes.
+
+This scenario is opt-in. Use the pinned published Agent and a compatible
+published Server, retaining the exact archive hashes. The actual bundled Agent
+is preserved and must match the supplied released binary; it is not replaced
+by the compatibility recording shim. Controlled test frames do not establish
+released-package support.
+
+The scenario requires the released Server's `--stack-fixture`. It passes the
+documented `up --env ATTENTION_SERVER_SIGN_IN_S1=1` startup option to its fresh
+scratch Server before enrollment. It does not change any production authentication. The observer trusts the
+fixture CA and verifies its hostname using the fixture's X.509 profile.
+Its person observer signs in as a genuine browser through the published owner CLI and
+`/sign-in/code`, using the documented person API version. One-time code and
+session bytes remain private and are never included in trace/results. All
+Tightbeam message mutations still use the bundled Agent. The browser consumes
+an inbox snapshot and starts its feed at the first page's revision, then sets
+Seen through the viewed endpoint with the current person request revision.
+It compares complete person item and entries
+responses and the person change feed after each metadata-only mutation. Person
+request revision, Seen, title/report, conversation entries and feed head must
+stay unchanged while the Agent revision advances. Before checking feed silence,
+the same person feed must advance for the test item's viewed event as a positive
+control. The observer uses a person
+browser session; it does not claim native-device enrollment. Legacy device
+enrollment and Agent read/listen cannot establish person-feed omission.
+
+A prepared browser fixture does not establish package support; retain the
+actual run result and exact input hashes. Notification/push queue preservation is upstream
+Server-owner evidence unless a separate push fixture actually exercises it;
+this scenario does not register a push device or prove notification delivery.
+Retain the exact released Server evidence with package qualification and do not
+report it as a result of the controlled Agent test.
+
+To requalify a corrected Server's Progress behavior, use
+`--scenario mementos-progress` with the same package arguments. It runs the
+same fixture and strict assertions for Progress send, ordinary updates and
+metadata-only replace/empty/clear on both accounts. It does not rerun FYI/revise
+or legacy omission and does not credit those operations as part of that scoped
+result; retain the full journey's evidence separately.

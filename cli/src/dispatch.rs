@@ -663,6 +663,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         )),
         Command::HarklightSend {
             identity,
+            mementos,
             session,
             sender_id,
             title,
@@ -759,10 +760,18 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(value) = account {
                 params.push(string_field("account", value));
             }
+            if let Some(mementos) = mementos {
+                params.push(format!(
+                    "\"mementos\":{}",
+                    serde_json::to_string(mementos).expect("mementos are strings")
+                ));
+            }
             Ok(request(identity, "harklight-send", vec![], params))
         }
         Command::HarklightProgress {
             identity,
+            mementos,
+            clear_mementos,
             account,
             message,
             percent,
@@ -792,10 +801,21 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             if let Some(account) = account {
                 params.push(string_field("account", account));
             }
+            if let Some(mementos) = mementos {
+                params.push(format!(
+                    "\"mementos\":{}",
+                    serde_json::to_string(mementos).expect("mementos are strings")
+                ));
+            }
+            if *clear_mementos {
+                params.push("\"clearMementos\":true".to_owned());
+            }
             Ok(request(identity, "harklight-progress", vec![], params))
         }
         Command::HarklightRevise {
             identity,
+            mementos,
+            clear_mementos,
             account,
             message,
             base_revision,
@@ -806,16 +826,18 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             session,
             in_reply_to,
         } => {
-            let mut params = vec![
-                string_field("messageId", message),
-                string_field("title", title),
+            let mut params = vec![string_field("messageId", message)];
+            if let Some(title) = title {
+                params.push(string_field("title", title));
+            }
+            params.extend([
                 format!("\"baseRevision\":{base_revision}"),
                 format!("\"clearChoices\":{clear_choices}"),
                 format!(
                     "\"choices\":{}",
                     serde_json::to_string(choices).expect("choices are JSON serializable")
                 ),
-            ];
+            ]);
             if let Some(body) = body {
                 params.push(string_field("body", body));
             }
@@ -827,6 +849,15 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(account) = account {
                 params.push(string_field("account", account));
+            }
+            if let Some(mementos) = mementos {
+                params.push(format!(
+                    "\"mementos\":{}",
+                    serde_json::to_string(mementos).expect("mementos are strings")
+                ));
+            }
+            if *clear_mementos {
+                params.push("\"clearMementos\":true".to_owned());
             }
             Ok(request(identity, "harklight-revise", vec![], params))
         }
@@ -5342,8 +5373,8 @@ mod tests {
 
         for (expected, argv) in cases {
             let result = match argv {
-                Some(argv) => {
-                    args::parse_with_input(argv, &catalog, &mut b"{}".as_slice()).and_then(|command| match command {
+                Some(argv) => args::parse_with_input(argv, &catalog, &mut b"{}".as_slice())
+                    .and_then(|command| match command {
                         Command::Assimilate(_) => Ok(build_register_host_request(
                             &Identity::Session,
                             "fixture",
@@ -5356,8 +5387,7 @@ mod tests {
                             Ok(build_update_clients_request(&identity))
                         }
                         _ => build_request(&command),
-                    })
-                }
+                    }),
                 None => Err("missing CLI arguments".to_owned()),
             };
 
