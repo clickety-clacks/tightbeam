@@ -199,8 +199,7 @@ defmodule Tightbeam.Firehose.Publisher do
   defp signal_current_state_from_acceptance(txn, %{verb: verb, params: params}, result)
        when verb in ~w(assign dispatch attest revoke-assignment reopen-assignment) and is_map(result) do
     row = result[:assignment] || result
-    signal_current_state(txn, "assignment_current_state", row[:id] || params[:assignment_id])
-    signal_current_state(txn, "work_item_current_state", row[:workItemId])
+    assignment_subject_changed_in_txn(txn, row[:id] || params[:assignment_id], row[:workItemId])
   end
 
   defp signal_current_state_from_acceptance(_txn, _call, _result), do: :ok
@@ -305,8 +304,12 @@ defmodule Tightbeam.Firehose.Publisher do
       "work_item.updated" ->
         signal_current_state(txn, "work_item_current_state", refs["workItemId"])
 
-      "assignment.reopened" ->
-        signal_current_state(txn, "assignment_current_state", payload[:id] || payload["id"])
+      assignment_class when assignment_class in ["assignment.opened", "assignment.reopened"] ->
+        assignment_subject_changed_in_txn(
+          txn,
+          payload[:id] || payload["id"],
+          refs["workItemId"] || payload[:workItemId] || payload["workItemId"]
+        )
 
       _ ->
         :ok
@@ -484,9 +487,14 @@ defmodule Tightbeam.Firehose.Publisher do
     )
   end
 
-  def assignment_changed_in_txn(txn, assignment_id, work_item_id, session_key) do
+  @doc false
+  def assignment_subject_changed_in_txn(txn, assignment_id, work_item_id) do
     signal_current_state(txn, "assignment_current_state", assignment_id)
     signal_current_state(txn, "work_item_current_state", work_item_id)
+  end
+
+  def assignment_changed_in_txn(txn, assignment_id, work_item_id, session_key) do
+    assignment_subject_changed_in_txn(txn, assignment_id, work_item_id)
     assignment_observation_in_txn(txn, "assignment.changed", assignment_id, work_item_id, session_key)
   end
 

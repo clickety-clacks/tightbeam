@@ -4339,6 +4339,91 @@ defmodule Tightbeam.WorkItemBracketsTest do
              DB.query(ctx.db, "SELECT count(*) FROM wake_cancellations WHERE wakeId=?1", [wake_id])
   end
 
+  for path <- [:handoff, :custody] do
+    @current_state_assignment_path path
+    test "assignment current-state signal fires on #{path} without startup recovery", ctx do
+      File.write!(Path.join(ctx.law_base, "identity/rules/current-state-owner.toml"), """
+      [[reaction]]
+      name = "current-state-owner"
+      family = "current-state-owner"
+      policy_context = "organization"
+      archetypes = ["*"]
+      events = ["assignment_current_state"]
+      when = { op = "eq", args = [{ ref = "facts.assignment.holderKey" }, "eligible-owner"] }
+
+      [[reaction.effects]]
+      slot = "cancel"
+      kind = "cancel_notice"
+      when = true
+      value = { wake_id = "w_assignment_owner_signal" }
+      """)
+
+      Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+      session(ctx.db, "eligible-owner", "carla")
+      wake_id = "w_assignment_owner_signal"
+
+      Wakes.schedule(ctx.db, %{
+        wake_id: wake_id,
+        session_key: "eligible-owner",
+        owner_user_id: "carla",
+        origin: "process:tightbeam",
+        prompt: "Wait for eligible holder",
+        due_at: 4_102_444_800_000,
+        sender_scheduled: true
+      })
+
+      scheduler = start_supervised!({Wakes, db: ctx.db, deliver: fn _ -> :ok end})
+      kind = "assignment_current_state"
+
+      id =
+        case @current_state_assignment_path do
+          :handoff ->
+            item = create(ctx, {:user, "carla"}, %{title: "Handoff opens a coordination card"})
+
+            assert %{created: false, workItem: %{deliveryOwnerSessionKey: "eligible-owner"}} =
+                     ctx.handlers["work-item-handoff"].(
+                       work_item_call("work-item-handoff", {:user, "carla"}, %{
+                         work_item_id: item.id,
+                         delivery_owner_session_key: "eligible-owner",
+                         brief: "Coordinate the work."
+                       })
+                     )
+
+            assert {:ok, [[id]]} =
+                     DB.query(ctx.db, "SELECT id FROM assignments WHERE workItemId=?1", [item.id])
+
+            id
+
+          :custody ->
+            {:ok, card} = disp_assign(ctx, {:user, "carla"}, "holder", "Transfer custody", nil)
+            :sys.get_state(scheduler)
+            assert current_state_actions(ctx.db, kind, card.id) == []
+
+            call =
+              work_item_call("session-custody-transfer", {:user, "carla"}, %{
+                from_session_key: "holder",
+                to_session_key: "eligible-owner",
+                idempotency_key: "assignment-current-state-custody"
+              })
+
+            result = ctx.handlers["session-custody-transfer"].(call)
+            assert %{"eventId" => _} = result
+            assert ctx.handlers["session-custody-transfer"].(call) == result
+            card.id
+        end
+
+      :sys.get_state(scheduler)
+      assert [[action_id, "accepted"]] = current_state_actions(ctx.db, kind, id)
+      assert Wakes.get(ctx.db, wake_id).state == "canceled"
+
+      assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+      assert [[^action_id, "accepted"]] = current_state_actions(ctx.db, kind, id)
+
+      assert {:ok, [[1]]} =
+               DB.query(ctx.db, "SELECT count(*) FROM wake_cancellations WHERE wakeId=?1", [wake_id])
+    end
+  end
+
   defp current_state_actions(db, kind, id) do
     assert {:ok, rows} =
              DB.query(db, "SELECT id,status FROM row_reaction_actions WHERE eventId=?1", [
