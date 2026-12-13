@@ -20,6 +20,16 @@ defmodule Tightbeam.HarklightFeedPosition do
 
   def earlier_unopened_sql, do: @earlier_unopened_sql
 
+  # Account and scoped revisions are different. A scoped pending read gives
+  # us the scoped revision and only the events the Server has not served.
+  def want_scoped_resume_in_txn(txn, handle) do
+    Txn.q(
+      txn,
+      "INSERT OR IGNORE INTO harklight_scoped_resumes(handle) VALUES(?1)",
+      [handle]
+    )
+  end
+
   # An expired position is recorded with the wish, so that a position which has
   # moved since is followed instead.
   def want_pending_open_in_txn(txn, handle),
@@ -35,17 +45,31 @@ defmodule Tightbeam.HarklightFeedPosition do
 
   def start(db, handle, pending_open?, check \\ fn _txn -> :ok end) do
     if pending_open? do
-      DB.transaction(db, fn txn ->
-        :ok = check.(txn)
-        feed_start_in_txn(txn, handle)
-      end)
+      pending_start(db, handle, check)
     else
-      case DB.query(db, "SELECT rev FROM harklight_feed_checkpoints WHERE handle=?1", [handle]) do
-        {:ok, [[rev]]} -> {:ok, {:after, rev, :agent_recovers}}
-        {:ok, []} -> {:ok, :snapshot}
+      case DB.query(
+             db,
+             """
+             SELECT c.rev,p.handle IS NOT NULL FROM harklight_wake_handles h
+             LEFT JOIN harklight_feed_checkpoints c ON c.handle=h.handle
+             LEFT JOIN harklight_scoped_resumes p ON p.handle=h.handle
+             WHERE h.handle=?1
+             """,
+             [handle]
+           ) do
+        {:ok, [[_, 1]]} -> pending_start(db, handle, check)
+        {:ok, [[rev, 0]]} when is_integer(rev) -> {:ok, {:after, rev, :agent_recovers}}
+        {:ok, _} -> {:ok, :snapshot}
         error -> error
       end
     end
+  end
+
+  defp pending_start(db, handle, check) do
+    DB.transaction(db, fn txn ->
+      :ok = check.(txn)
+      feed_start_in_txn(txn, handle)
+    end)
   end
 
   # How a feed starts is decided here only.
@@ -57,12 +81,15 @@ defmodule Tightbeam.HarklightFeedPosition do
       [handle]
     )
 
-    [[rev, earlier_unopened]] =
+    [[rev, earlier_unopened, from_account]] =
       Txn.q(
         txn,
         """
-        SELECT c.rev,#{@earlier_unopened_sql} FROM harklight_wake_handles h
-        LEFT JOIN harklight_feed_checkpoints c ON c.handle=h.handle WHERE h.handle=?1
+        SELECT c.rev,#{@earlier_unopened_sql},p.handle IS NOT NULL
+        FROM harklight_wake_handles h
+        LEFT JOIN harklight_feed_checkpoints c ON c.handle=h.handle
+        LEFT JOIN harklight_scoped_resumes p ON p.handle=h.handle
+        WHERE h.handle=?1
         """,
         [handle]
       )
@@ -82,6 +109,7 @@ defmodule Tightbeam.HarklightFeedPosition do
     # new conversation starts from a snapshot, and an old one stays unopened.
     older =
       cond do
+        from_account == 1 -> nil
         is_integer(rev) -> {:after, rev, :agent_recovers}
         earlier_unopened == 1 -> nil
         true -> :snapshot
@@ -89,6 +117,7 @@ defmodule Tightbeam.HarklightFeedPosition do
 
     case Txn.q(txn, "SELECT rev,token FROM harklight_pending_opens WHERE handle=?1", [handle]) do
       [[open_rev, token]] when is_binary(token) -> {:pending, {open_rev, token}, nil}
+      [] when from_account == 1 -> {:pending, {nil, nil}, nil}
       [] when is_integer(rev) -> {:after, rev}
       _ -> {:pending, {nil, nil}, older}
     end
