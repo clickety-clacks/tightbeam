@@ -4209,11 +4209,42 @@ defmodule Tightbeam.WorkItemBracketsTest do
              )
   end
 
+  test "managed capture without an elected effect stores no event or action", ctx do
+    enable_insert_capture(ctx)
+    item = create(ctx, {:user, "carla"}, %{title: "Ignored capture"})
+    assert insert_events(ctx.db, item.id) == []
+
+    retain_test_captures(ctx, "work_item_state_change", "false")
+
+    assert {:ok, [before]} = DB.query(ctx.db, capture_row_counts())
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               :ok
+             end)
+
+    assert {:ok, [["iceboxed"]]} =
+             DB.query(ctx.db, "SELECT state FROM work_items WHERE id=?1", [item.id])
+
+    assert {:ok, [^before]} = DB.query(ctx.db, capture_row_counts())
+  end
+
+  defp capture_row_counts do
+    """
+    SELECT
+      (SELECT count(*) FROM row_reaction_events WHERE json_extract(event,'$.source.kind')='row_capture'),
+      (SELECT count(*) FROM row_reaction_actions a JOIN row_reaction_events e
+        ON a.org=e.org AND a.eventId=e.eventId WHERE json_extract(e.event,'$.source.kind')='row_capture')
+    """
+  end
+
   test "catalog state capture shares the existing source and sees direct writer transactions",
        ctx do
     Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
     on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
     assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+    retain_test_captures(ctx, "work_item_state_change")
 
     direct = create(ctx, {:user, "carla"}, %{title: "Captured direct state"})
 
@@ -4440,6 +4471,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
     on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
     assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+    retain_test_captures(ctx, "work_item_state_change")
 
     assert {:ok, _} =
              DB.query(ctx.db, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
@@ -5212,6 +5244,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
     on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
     assert :ok = Tightbeam.RowReactions.Capture.install(ctx.db)
+    retain_test_captures(ctx, "work_item_state_change")
 
     for {context, state} <- [
           {%{request_id: "req_capture_user", principal_kind: "user", principal_ref: "user:carla"},
@@ -5265,6 +5298,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   test "managed creates and handoffs capture only genuine inserts and preserve filing", ctx do
     enable_insert_capture(ctx)
+    retain_test_captures(ctx, "work_item_state_created")
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: Hub})
     :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: true})
@@ -5329,6 +5363,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
   test "one opt-in rail follows filings and committed edits without duplicating captured filings",
        ctx do
     enable_insert_capture(ctx)
+    retain_test_captures(ctx, "work_item_state_created")
     {path, rule} = install_filed_or_modified_rule(ctx)
 
     first = create(ctx, {:user, "carla"}, %{title: "First filing"})
@@ -5559,6 +5594,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
   test "managed insert keeps initial and final images apart from updates and savepoint rollback",
        ctx do
     enable_insert_capture(ctx)
+    retain_test_captures(ctx, "work_item_state_change")
 
     File.write!(Path.join(ctx.law_base, "identity/rules/managed-insert-image.toml"), """
     [[reaction]]
@@ -5615,6 +5651,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   test "failure to store creation rolls back the item, card and staged publications", ctx do
     enable_insert_capture(ctx)
+    retain_test_captures(ctx, "work_item_state_created")
     alias Tightbeam.Firehose.Hub
     hub = start_supervised!({Hub, name: Hub})
     :ok = Hub.register(hub, self(), %{mode: :all, db: ctx.db, user_id: "carla", is_admin: true})
@@ -5749,6 +5786,26 @@ defmodule Tightbeam.WorkItemBracketsTest do
     end
   end
 
+  defp retain_test_captures(ctx, kind, predicate \\ "true") do
+    File.write!(Path.join(ctx.law_base, "identity/rules/retain-test-captures.toml"), """
+    [[reaction]]
+    name = "retain-test-captures"
+    family = "retain-test-captures"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["#{kind}"]
+    when = #{predicate}
+
+    [[reaction.effects]]
+    slot = "cancel"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_missing_capture_fixture" }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+  end
+
   defp enable_insert_capture(ctx) do
     Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)
     on_exit(fn -> Application.delete_env(:tightbeam, :row_reaction_work_item_state_capture) end)
@@ -5877,6 +5934,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
   test "assignment capture keeps savepoints, no-ops and the ordered canonical update separate",
        ctx do
     enable_assignment_capture(ctx)
+    retain_test_captures(ctx, "assignment_state_change")
 
     {:ok, card} = disp_assign(ctx, {:user, "carla"}, "holder", "Interrupted card", nil)
     {:ok, blocked} = disp_assign(ctx, {:user, "carla"}, "holder", "Blocked card", nil)
@@ -6116,14 +6174,22 @@ defmodule Tightbeam.WorkItemBracketsTest do
                    DB.transaction(ctx.db, &raw_assignment_close(&1, card.id))
                  end)
 
-        assert [event] = assignment_capture_events(ctx.db, card.id)
+        assert {:ok, [["closed"]]} =
+                 DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [card.id])
 
-        assert {:ok, [[^expected]]} =
-                 DB.query(
-                   ctx.db,
-                   "SELECT count(*) FROM row_reaction_actions WHERE eventId=?1 AND slot='cancel'",
-                   [event["id"]]
-                 )
+        events = assignment_capture_events(ctx.db, card.id)
+        assert length(events) == expected
+
+        if expected == 1 do
+          [event] = events
+
+          assert {:ok, [[1]]} =
+                   DB.query(
+                     ctx.db,
+                     "SELECT count(*) FROM row_reaction_actions WHERE eventId=?1 AND slot='cancel'",
+                     [event["id"]]
+                   )
+        end
       end
     end
   end
