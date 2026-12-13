@@ -1058,7 +1058,9 @@ def rerouted_and_session_end(g):
     calls = g.wait(lambda: g.calls(r"^receipt .*--agent compat follower --rerouted"), 40)
     R.check("receipt.rerouted", rc == 0 and len(got) == 1 and any(c == "0" for c, _ in calls or []),
             f"follower rc={rc} turns={len(got)} rerouted receipt exits={[c for c, _ in calls or []]}")
-    # a conversation whose only session retires is marked gone
+    # retiring a conversation's only session runs `session end`. Servers before the session-end refusal
+    # mark the conversation gone (exit 0); Servers that refuse session end answer 403 session_end_disabled,
+    # so the Agent exits 2 and the conversation stays available.
     key3, dir3 = g.spawn("compat retiree", "compat-retiree")
     ok, d, raw = g.send("--type", "request", "--title", "owner retires", "--choices-json", CHOICES, session_dir=dir3)
     h, item = d.get("handle"), d.get("messageId")
@@ -1066,8 +1068,11 @@ def rerouted_and_session_end(g):
     rc, out, err = g.admin("retire", "--session", key3)
     calls = g.wait(lambda: g.calls(rf"^session end --session {h}"), 45)
     avail = (g.item(item)[0].get("availability") or {}).get("state")
-    R.check("session.end", rc == 0 and any(c == "0" for c, _ in calls or []),
-            f"retire rc={rc} session end exits={[c for c, _ in calls or []]} server availability={avail}" + ("" if calls else " " + err[-250:]))
+    exits = [c for c, _ in calls or []]
+    ended = "0" in exits
+    refused = "2" in exits and avail != "gone"
+    R.check("session.end", rc == 0 and (ended or refused),
+            f"retire rc={rc} session end exits={exits} server availability={avail}" + ("" if calls else " " + err[-250:]))
 
 
 def bounce(g):
