@@ -38,32 +38,41 @@ defmodule Tightbeam.HarklightItemIds do
     end
   end
 
+  # The bridge stamped the old migration without removing global item uniqueness.
+  # A new marker distinguishes this upgrade; already scoped storage stays intact.
   defp ensure_scoped_schema(db) do
     case DB.migration_transaction(db, :harklight_item_identity, [], [], fn txn ->
            :ok =
              Txn.exec(txn, """
-             CREATE TABLE IF NOT EXISTS harklight_item_identity_migration (
+             CREATE TABLE IF NOT EXISTS harklight_item_keys_v2 (
                id INTEGER PRIMARY KEY CHECK(id=0)
              );
              """)
 
-           case Txn.q(txn, "SELECT id FROM harklight_item_identity_migration") do
+           case Txn.q(txn, "SELECT id FROM harklight_item_keys_v2") do
              [] ->
-               :ok =
-                 Txn.exec(txn, """
-                 CREATE TABLE harklight_item_ids_scoped (
-                   handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
-                   senderId TEXT NOT NULL,
-                   messageId TEXT NOT NULL,
-                   itemId TEXT NOT NULL,
-                   PRIMARY KEY(handle,senderId,messageId),
-                   UNIQUE(handle,itemId)
-                 );
-                 INSERT INTO harklight_item_ids_scoped SELECT * FROM harklight_item_ids;
-                 DROP TABLE harklight_item_ids;
-                 ALTER TABLE harklight_item_ids_scoped RENAME TO harklight_item_ids;
-                 INSERT INTO harklight_item_identity_migration(id) VALUES(0);
-                 """)
+               if Txn.q(txn, """
+                  SELECT 1 FROM pragma_index_list('harklight_item_ids') i
+                  WHERE i.[unique]=1 AND
+                    (SELECT group_concat(name, ',') FROM pragma_index_info(i.name))='itemId'
+                  """) != [] do
+                 :ok =
+                   Txn.exec(txn, """
+                   CREATE TABLE harklight_item_ids_scoped (
+                     handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
+                     senderId TEXT NOT NULL,
+                     messageId TEXT NOT NULL,
+                     itemId TEXT NOT NULL,
+                     PRIMARY KEY(handle,senderId,messageId),
+                     UNIQUE(handle,itemId)
+                   );
+                   INSERT INTO harklight_item_ids_scoped SELECT * FROM harklight_item_ids;
+                   DROP TABLE harklight_item_ids;
+                   ALTER TABLE harklight_item_ids_scoped RENAME TO harklight_item_ids;
+                   """)
+               end
+
+               Txn.exec(txn, "INSERT INTO harklight_item_keys_v2(id) VALUES(0);")
 
              [[0]] ->
                :ok

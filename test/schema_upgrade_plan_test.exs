@@ -1397,7 +1397,7 @@ defmodule Tightbeam.SchemaUpgradePlanTest do
     cond do
       match =
           Regex.run(
-            ~r/\bINSERT INTO (decision_request_terminal_epoch|supervision_liveness_epoch|supervision_receipt_cancellation_epoch|effort_holder_activity_cancellation_epoch|wake_delivery_backfill|subscription_schema|harklight_pending_supersedes_migration|harklight_identity_migration|harklight_item_identity_migration|tool_call_transition_migration|tool_call_full_output_migration|turn_event_migration|retired_workspace_cleanup_migration|ephemeral_migration|cron_wake_migration)\b/,
+            ~r/\bINSERT INTO (decision_request_terminal_epoch|supervision_liveness_epoch|supervision_receipt_cancellation_epoch|effort_holder_activity_cancellation_epoch|wake_delivery_backfill|subscription_schema|harklight_pending_supersedes_migration|harklight_account_keys_v2|harklight_item_keys_v2|tool_call_transition_migration|tool_call_full_output_migration|turn_event_migration|retired_workspace_cleanup_migration|ephemeral_migration|cron_wake_migration)\b/,
             sql
           ) ->
         [_, marker] = match
