@@ -1063,12 +1063,19 @@ def rerouted_and_session_end(g):
     g.db("SELECT 1")
     rc, out, err = g.admin("retire", "--session", key3)
     calls = g.wait(lambda: g.calls(rf"^session end --session {h}"), 45)
-    avail = (g.item(item)[0].get("availability") or {}).get("state")
+    row = g.item(item)[0]
+    avail = (row.get("availability") or {}).get("state")
     exits = [c for c, _ in calls or []]
     ended = "0" in exits
-    refused = "2" in exits and avail != "gone"
+    refused, probe = False, ""
+    if not ended and "2" in exits:
+        # confirm the exit 2 is the Server's intentional refusal, not another error
+        prc, pout, perr = g.cli("session", "end", "--session", h)
+        disabled = "session_end_disabled" in pout + perr
+        refused = prc == 2 and disabled and bool(row) and avail == "not_listening"
+        probe = f" refusal probe rc={prc} session_end_disabled={disabled} item readable={bool(row)}"
     R.check("session.end", rc == 0 and (ended or refused),
-            f"retire rc={rc} session end exits={exits} server availability={avail}" + ("" if calls else " " + err[-250:]))
+            f"retire rc={rc} session end exits={exits} server availability={avail}{probe}" + ("" if calls else " " + err[-250:]))
 
 
 def bounce(g):
