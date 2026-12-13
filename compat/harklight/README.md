@@ -96,11 +96,11 @@ writes use the bundled Agent; the test observer uses the person browser API.
 No search path is added. Use the normal package, Agent and Server arguments
 above and retain their exact package provenance and hashes.
 
-This scenario is opt-in while the required Agent release is unavailable. The
-source implementation alone does not establish released support. Do not change
-the bundled Agent pin to an unpublished or guessed version; qualify the real
-published package and its hashes before enabling this scenario in release
-acceptance. A result from controlled test frames is not released-package proof.
+This scenario is opt-in. Use the pinned published Agent and a compatible
+published Server, retaining the exact archive hashes. The actual bundled Agent
+is preserved and must match the supplied released binary; it is not replaced
+by the compatibility recording shim. Controlled test frames do not establish
+released-package support.
 
 The scenario requires the released Server's `--stack-fixture`. Its person
 observer signs in as a genuine browser through the published owner CLI and
@@ -110,7 +110,9 @@ Tightbeam message mutations still use the bundled Agent. The browser sets Seen
 through the viewed endpoint, then compares complete person item and entries
 responses and the person change feed after each metadata-only mutation. Person
 request revision, Seen, title/report, conversation entries and feed head must
-stay unchanged while the Agent revision advances. The observer uses a person
+stay unchanged while the Agent revision advances. Before checking feed silence,
+the same person feed must advance for the test item's viewed event as a positive
+control. The observer uses a person
 browser session; it does not claim native-device enrollment. Legacy device
 enrollment and Agent read/listen cannot establish person-feed omission.
 

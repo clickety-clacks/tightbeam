@@ -298,7 +298,7 @@ class World:
         bundled_version = None
         if os.path.exists(bundled):
             bundled_version = self.run([bundled, "--version"], env=self.base_env())[1].split()[-1]
-        if os.path.exists(bundled) and self.a.scenario != "setup-naming":
+        if os.path.exists(bundled) and self.a.scenario not in ("setup-naming", "mementos"):
             # A packaged gateway runs only this file, never PATH. Hand it to the recording shim on the
             # gateway's PATH, which runs --agent-binary, so the cell tests the Agent it names.
             os.remove(bundled)
@@ -1894,13 +1894,25 @@ MEMENTOS_REQUIRED = ["mementos.send", "mementos.progress_send", "mementos.legacy
                      "mementos.revise.metadata_clear", "mementos.progress.metadata_replace",
                      "mementos.progress.metadata_empty", "mementos.progress.metadata_clear",
                      "mementos.person_unchanged", "mementos.seen", "mementos.conversation_entries",
-                     "mementos.person_browser", "mementos.person_feed"]
+                     "mementos.person_browser", "mementos.person_feed", "mementos.person_feed_live",
+                     "mementos.bundled_agent"]
 
 
 def scenario_mementos(w):
     assert w.fixture, "mementos requires the released Server --stack-fixture for browser sign-in"
     g = Gateway(w, "mementos", accounts=True)
     R = g.R
+    import hashlib
+    bundled = f"{w.tb_dir}/libexec/harklight-agent"
+    with open(bundled, "rb") as f:
+        bundled_hash = hashlib.file_digest(f, "sha256").hexdigest()
+    with open(w.agent, "rb") as f:
+        supplied_hash = hashlib.file_digest(f, "sha256").hexdigest()
+    R.versions["bundled_agent_sha256"] = bundled_hash
+    R.versions["agent_binary_sha256"] = supplied_hash
+    R.check("mementos.bundled_agent", bundled_hash == supplied_hash,
+            "actual untouched bundled Agent matches the verified released input")
+    assert bundled_hash == supplied_hash, "mementos needs the actual matching bundled Agent"
     initial = [" topline:example ", "Case", "Case", "", "snow ☃", "line\nbreak"]
 
     # This is a genuine person browser. Legacy fixture enrollment and Agent
@@ -2014,11 +2026,15 @@ def scenario_mementos(w):
                     current = check(item, account, expected, label)
                 # Metadata-only updates keep the person's title/report, revision,
                 # Seen and conversation entries while advancing the agent revision.
+                head_before_seen = person_browser.head()
                 person_browser.request(f"/v2/items/{item}/seen", {})
+                head_after_seen = person_browser.head()
+                R.check("mementos.person_feed_live", head_after_seen > head_before_seen,
+                        "same person feed advances for the test item's known viewed event")
                 before, entries_before = person_browser.item(item), person_browser.entries(item)
                 R.check("mementos.seen", before["item"].get("seen") is True,
                         "person Seen established through the pinned viewed endpoint")
-                head = person_browser.head()
+                head = head_after_seen
                 for mode, extra, expected in [
                         ("metadata_replace", ["--memento", "metadata", "--memento", "metadata"], ["metadata", "metadata"]),
                         ("metadata_empty", ["--memento", ""], [""]),
