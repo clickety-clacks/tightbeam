@@ -110,8 +110,10 @@ fixture CA and verifies its hostname using the fixture's X.509 profile.
 Its person observer signs in as a genuine browser through the published owner CLI and
 `/sign-in/code`, using the documented person API version. One-time code and
 session bytes remain private and are never included in trace/results. All
-Tightbeam message mutations still use the bundled Agent. The browser sets Seen
-through the viewed endpoint, then compares complete person item and entries
+Tightbeam message mutations still use the bundled Agent. The browser consumes
+an inbox snapshot and starts its feed at the first page's revision, then sets
+Seen through the viewed endpoint with the current person request revision.
+It compares complete person item and entries
 responses and the person change feed after each metadata-only mutation. Person
 request revision, Seen, title/report, conversation entries and feed head must
 stay unchanged while the Agent revision advances. Before checking feed silence,
@@ -120,8 +122,8 @@ control. The observer uses a person
 browser session; it does not claim native-device enrollment. Legacy device
 enrollment and Agent read/listen cannot establish person-feed omission.
 
-This prepared browser path is source-backed but unrun against the future
-released capable bundle. Notification/push queue preservation is upstream
+A prepared browser fixture does not establish package support; retain the
+actual run result and exact input hashes. Notification/push queue preservation is upstream
 Server-owner evidence unless a separate push fixture actually exercises it;
 this scenario does not register a push device or prove notification delivery.
 Retain the exact released Server evidence with package qualification and do not
