@@ -370,7 +370,8 @@ exit 127
             self.server_start(self.srv_dir)
         self.proxy = LossyProxy(self.ports["proxy"], self.ports["device"])
         self.person_identity = f"{w}/person/identity"
-        self.enroll(self.person_identity, "compat person")
+        if self.a.scenario != "setup-naming":
+            self.enroll(self.person_identity, "compat person")
         self.penv = self.hl_env(self.person_identity, f"{w}/person/state", self.ports["device"])
 
     # ---- Server bring-up through the stack fixture (--stack-fixture)
@@ -384,7 +385,7 @@ exit 127
 
     def stack_up(self, package):
         window = [] if self.chat_window_s == CHAT_WINDOW_S else ["--chat-window-ms", str(self.chat_window_s * 1000)]
-        sign_in = ["--env", "ATTENTION_SERVER_SIGN_IN_S1=1"] if self.a.scenario in ("mementos", "mementos-progress") else []
+        sign_in = ["--env", "ATTENTION_SERVER_SIGN_IN_S1=1"] if self.a.scenario in ("setup-naming", "mementos", "mementos-progress") else []
         self.stack("up", "--server-package", package, *window, *sign_in)
         srv = self.stack_server()
         if window and not srv.get("settings_read", {}).get("ATTENTION_SERVER_CHAT_WINDOW_MS"):
@@ -394,11 +395,11 @@ exit 127
             self.ports[key] = srv["ports"][key]
         self.ca, self.state = srv["ca_file"], srv["state_dir"]
 
-    def stack_enroll(self, directory, label, senders=None, agent=None):
+    def stack_enroll(self, directory, label, senders=None, agent=None, *, private=False):
         """Enrolls through the fixture and links `directory` to the identity it made."""
         name = re.sub(r"[^a-z0-9]+", "-", os.path.relpath(directory, self.work).lower()).strip("-")
         args = ["agent", name, "--sender-grant", senders] if senders else ["device", name]
-        self.stack("enroll", *args, "--agent", agent or self.agent, "--label", label)
+        self.stack("enroll", *args, "--agent", agent or self.agent, "--label", label, private=private)
         made = self.stack_server()["people"]
         ident = next(p["identities"][name] for p in made.values() if name in p["identities"])
         os.makedirs(os.path.dirname(directory), exist_ok=True)
@@ -521,7 +522,10 @@ exit 127
 
     def cleanup(self):
         if self.fixture and os.path.exists(f"{self.stack_root}/stack.json"):
-            for src in (f"{self.stack_root}/main/logs/server.log", f"{self.stack_root}/fixture.log"):
+            fixture_logs = [f"{self.stack_root}/main/logs/server.log"]
+            if self.a.scenario != "setup-naming":
+                fixture_logs.append(f"{self.stack_root}/fixture.log")
+            for src in fixture_logs:
                 if os.path.exists(src):
                     shutil.copy(src, f"{self.logs}/{os.path.basename(src)}")
         try:
@@ -1793,13 +1797,71 @@ def scenario_agent_stderr(w):
         g.stop()
 
 
+class OwnerBrowser:
+    """Use the fixture's verified HTTPS origin and an in-memory owner cookie."""
+
+    def __init__(self, w):
+        import ssl
+        srv = w.stack_server()
+        self.host, self.port = srv["name"], srv["ports"]["dashboard"]
+        self.origin = f"https://{self.host}:{self.port}"
+        self.context = ssl.create_default_context(cafile=srv["ca_file"])
+        # The published fixture CA has the legacy X.509 profile without
+        # AKI. Keep CA/hostname verification, matching the fixture tools,
+        # without Python 3.13+'s additional strict-profile requirement.
+        self.context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        self.cookie = None
+        owner = next(iter(srv["people"].values()))
+        # Invoke the released owner CLI privately. The generic stack
+        # wrapper logs stdout, including its one-time code, to fixture.log.
+        rc, out, _ = w.run([
+            f"{srv['package_dir']}/bin/harklight", "owner", "sign-in-code",
+            "--connect", srv["connect"], "--name", srv["name"],
+            "--port", str(srv["ports"]["owner"]), "--ca", srv["ca_file"],
+            "--cert", owner["owner_cert"], "--key", owner["owner_key"],
+            "--person", owner["person_id"]], env=w.base_env(), private=True)
+        code = re.search(r"One-time code: (\S+)", out) if rc == 0 else None
+        assert code, "released owner CLI did not issue a browser sign-in code"
+        status, _ = self.exchange("/sign-in/code", {"code": code.group(1)})
+        assert status in (200, 204), f"owner browser sign-in HTTP {status}"
+        assert self.cookie, "person browser sign-in did not establish its session"
+
+    def exchange(self, path, body=None, *, html=False):
+        import http.client
+        from http.cookies import SimpleCookie
+        headers = {"Origin": self.origin, "Harklight-Api-Version": "2026-12-12",
+                   "Accept": "text/html" if html else "application/json"}
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        if body is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded" if html else "application/json"
+            if not html:
+                body = json.dumps(body)
+        conn = http.client.HTTPSConnection(self.host, self.port, context=self.context, timeout=60)
+        try:
+            conn.request("GET" if body is None else "POST", path,
+                         body=None if body is None else body.encode(), headers=headers)
+            response = conn.getresponse()
+            data = response.read()
+            # Session bytes stay only in memory, never in trace/results.
+            for name, value in response.getheaders():
+                if name.lower() == "set-cookie":
+                    cookies = SimpleCookie(value)
+                    if "__Host-harklight" in cookies:
+                        self.cookie = cookies["__Host-harklight"].OutputString(attrs=[])
+            return response.status, data
+        finally:
+            conn.close()
+
+
 # Setup naming is opt-in: old compatibility cells keep their original operations.
 SETUP_NAMING_REQUIRED = ["naming.default", "naming.explicit", "naming.routing"]
 
 
 def scenario_setup_naming(w):
-    """Real wrapper -> released Agent setup -> invitation approval -> Server readback."""
+    """Real wrapper -> released Agent setup -> browser consent -> Server readback."""
     import hashlib
+    from html import unescape
 
     assert w.fixture, "setup-naming needs --stack-fixture from the Server release"
     R = w.R
@@ -1813,12 +1875,11 @@ def scenario_setup_naming(w):
     R.scope = "setup-naming"
     host = socket.gethostname().split(".")[0]
     expected_default = f"Tightbeam on {host}"
+    browser = OwnerBrowser(w)
     devices = []
     for name, label in (("default", None), ("explicit", "Compat chosen connection")):
         d = f"{w.work}/naming-{name}"
         os.makedirs(d, mode=0o700)
-        invitation = f"{d}/invitation.json"
-        w.stack("owner", "invite", "--output", invitation, private=True)
         base = f"{d}/base"
         identity = f"{base}/harklight/identity"
         # The inherited harness conflicts deliberately. Only Tightbeam's real
@@ -1826,11 +1887,13 @@ def scenario_setup_naming(w):
         env = w.base_env(PATH=f"{os.path.dirname(w.agent)}:/usr/bin:/bin",
                          TIGHTBEAM_BASE_DIR=base, HARKLIGHT_HARNESS="Other Harness",
                          CLAUDECODE="1", CODEX_THREAD_ID="compat-thread", CODEX_CI="1")
-        args = [w.TB, "harklight-agent", "setup", invitation]
+        args = [w.TB, "harklight-agent", "setup", "--server", browser.origin,
+                "--ca-file", w.ca, "--account", "default",
+                "--browser", "link", "--json"]
         if label:
             args += ["--label", label]
         output = f"{d}/setup-output"
-        with open(output, "w") as log:
+        with os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as log:
             proc = subprocess.Popen(args, env=env, cwd=d, stdin=subprocess.DEVNULL,
                                     stdout=log, stderr=log, start_new_session=True)
         def wait_for(find, what):
@@ -1839,40 +1902,69 @@ def scenario_setup_naming(w):
                 found = find()
                 if found:
                     return found
-                assert proc.poll() is None, f"setup ended before {what}; private output retained in scratch"
+                assert proc.poll() is None, f"setup ended before {what}"
                 time.sleep(0.5)
             raise AssertionError(f"setup timed out waiting for {what}")
         try:
-            code = wait_for(lambda: re.search(r"Code on device:\s+(\S+)", open(output).read()), "approval code").group(1)
-            approval = w.stack("owner", "approve", "--code", code, private=True)
+            def approval_url():
+                for event in json_lines(open(output).read()):
+                    if event.get("event") == "approval_required":
+                        return event.get("url")
+                return None
+
+            url = wait_for(approval_url, "browser approval link")
+            match = re.fullmatch(re.escape(browser.origin) + r"(/account/agents/connect/[A-Za-z0-9_-]+)", url)
+            assert match, "approval link is outside the fixture consent endpoint"
+            path = match.group(1)
+            status, body = browser.exchange(path, html=True)
+            page = body.decode()
             expected = label or expected_default
-            # This CLI performs an authenticated Server lookup before approval.
-            assert f"Connection name (unsafe bytes escaped): {expected}\n" in approval, "owner readback name differs"
-            wait_for(lambda: "Sent a test question" in open(output).read(), "test question")
-            def question():
-                rc, out, err = w.run([w.person_bin, "inbox", "--limit", "50"], env=w.penv)
-                assert rc == 0, "person inbox failed"
-                return next((i for i in (parse(out) or {}).get("items", [])
-                             if i.get("terminal") is None and i.get("message", {}).get("title") == "Harklight is connected"), None)
-            item = wait_for(question, "test question in Server inbox")
-            rc, out, err = w.run([w.person_bin, "answer", "--item-id", item["item_id"],
-                                  "--request-revision", str(item["request_revision"]), "--comment", "Ready"], env=w.penv)
-            assert rc == 0, "answer to setup question failed"
+            rendered = re.search(r'<[^>]+class="code"[^>]*>([^<]*)</', page)
+            assert status == 200 and rendered and unescape(rendered.group(1)) == expected, "browser consent name differs"
+            assert 'name="decision" value="approve"' in page, "explicit Connect action missing"
+            assert proc.poll() is None and not os.path.isfile(f"{identity}/identity.pem"), "setup was not pending before Connect"
+            status, body = browser.exchange(path, "decision=approve", html=True)
+            assert status == 200 and b"Agent connected" in body, "browser Connect was not confirmed"
+
+            # Browser setup normally completes directly. If a compatible Agent
+            # sends the optional question, verify and answer it through the Server.
+            wait_for(lambda: "Sent a test question" in open(output).read() or proc.poll() is not None,
+                     "browser setup completion")
+            question_sent = "Sent a test question" in open(output).read()
+            if question_sent:
+                if not os.path.exists(w.person_identity):
+                    w.stack_enroll(w.person_identity, "compat person", agent=w.person_bin, private=True)
+                def question():
+                    rc, out, err = w.run([w.person_bin, "inbox", "--limit", "50"], env=w.penv, private=True)
+                    assert rc == 0, "person inbox failed"
+                    return next((i for i in (parse(out) or {}).get("items", [])
+                                 if i.get("terminal") is None and i.get("message", {}).get("title") == "Harklight is connected"), None)
+                item = wait_for(question, "test question in Server inbox")
+                rc, out, err = w.run([w.person_bin, "answer", "--item-id", item["item_id"],
+                                      "--request-revision", str(item["request_revision"]), "--comment", "Ready"], env=w.penv, private=True)
+                assert rc == 0, "answer to setup question failed"
             assert proc.wait(timeout=90) == 0, "setup did not finish successfully"
+            events = json_lines(open(output).read())
+            assert any(event.get("event") == "enrollment" and event.get("state") == "approved"
+                       for event in events), "Agent did not report approved enrollment"
             # Read the approved connection through the public device API; no DB
             # reads, fabricated replies or credential values enter the result.
             rc, out, err = w.run(["curl", "--silent", "--show-error", "--fail", "--noproxy", "*",
                                   "--cacert", w.ca, "--cert", f"{identity}/identity.pem",
                                   "--key", f"{identity}/identity.key",
-                                  f"https://localhost:{w.ports['device']}/v2/me"], env=w.base_env())
+                                  f"https://localhost:{w.ports['device']}/v2/me"], env=w.base_env(), private=True)
             assert rc == 0, "Server /v2/me readback failed"
             principal = (parse(out) or {}).get("principal", {})
+            question_proof = "the test question was answered" if question_sent else "browser setup emitted no test question"
             R.check(f"naming.{name}", principal.get("connection_name") == expected,
-                    f"owner approval and /v2/me agree with {'explicit --label' if label else 'Tightbeam on short runtime hostname'}")
+                    f"browser consent and /v2/me agree with {'explicit --label' if label else 'Tightbeam on short runtime hostname'} ({question_proof})")
             devices.append(principal.get("device_id"))
-            rc, out, err = w.run([w.TB, "harklight-agent", "accounts"], env=env)
+            rc, out, err = w.run([w.TB, "harklight-agent", "accounts"], env=env, private=True)
             accounts = (parse(out) or {}).get("accounts", [])
-            R.check("naming.routing", rc == 0 and [a.get("account") for a in accounts] == ["default"]
+            # Browser activation installs identity material. A journal command
+            # exercises the wrapper's state path, which setup initializes lazily.
+            journal_rc, _, _ = w.run([w.TB, "harklight-agent", "journal-id"], env=env, private=True)
+            R.check("naming.routing", rc == 0 and journal_rc == 0 and [a.get("account") for a in accounts] == ["default"]
                     and os.path.isfile(f"{identity}/identity.pem")
                     and os.path.isdir(f"{base}/harklight/state"),
                     f"{name}: default account key and Tightbeam identity/state directories retained")
@@ -1880,6 +1972,7 @@ def scenario_setup_naming(w):
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGTERM)
                 proc.wait(timeout=15)
+            os.unlink(output)
     # Each case was enrolled separately, so an existing connection cannot hide
     # a default-name regression in the second case.
     R.check("naming.routing", all(devices) and len(set(devices)) == 2, "two distinct approved connection keys")
@@ -1916,60 +2009,12 @@ def scenario_mementos(w, updates=("revise", "progress")):
     assert bundled_hash == supplied_hash, "mementos needs the actual matching bundled Agent"
     initial = [" topline:example ", "Case", "Case", "", "snow ☃", "line\nbreak"]
 
-    # This is a genuine person browser. Legacy fixture enrollment and Agent
-    # read/listen are agent-classified and cannot observe the person feed.
-    class PersonBrowser:
-        def __init__(self):
-            import ssl
-            srv = w.stack_server()
-            self.host, self.port = srv["name"], srv["ports"]["dashboard"]
-            self.origin = f"https://{self.host}:{self.port}"
-            self.context = ssl.create_default_context(cafile=srv["ca_file"])
-            # The published fixture CA has the legacy X.509 profile without
-            # AKI. Keep CA/hostname verification, matching the fixture tools,
-            # without Python 3.13+'s additional strict-profile requirement.
-            self.context.verify_flags &= ~ssl.VERIFY_X509_STRICT
-            self.cookie = None
-            owner = next(iter(srv["people"].values()))
-            # Invoke the released owner CLI privately. The generic stack
-            # wrapper logs stdout, including its one-time code, to fixture.log.
-            rc, out, _ = w.run([
-                f"{srv['package_dir']}/bin/harklight", "owner", "sign-in-code",
-                "--connect", srv["connect"], "--name", srv["name"],
-                "--port", str(srv["ports"]["owner"]), "--ca", srv["ca_file"],
-                "--cert", owner["owner_cert"], "--key", owner["owner_key"],
-                "--person", owner["person_id"]], env=w.base_env(), private=True)
-            code = re.search(r"One-time code: (\S+)", out) if rc == 0 else None
-            assert code, "released owner CLI did not issue a browser sign-in code"
-            self.request("/sign-in/code", {"code": code.group(1)})
-            R.check("mementos.person_browser", bool(self.cookie), "genuine browser session established")
-            assert self.cookie, "person browser sign-in did not establish its session"
-
-        def request(self, path, body=None):
-            import http.client
-            from http.cookies import SimpleCookie
-            headers = {"Origin": self.origin, "Harklight-Api-Version": "2026-12-12",
-                       "Accept": "application/json"}
-            if self.cookie:
-                headers["Cookie"] = self.cookie
-            if body is not None:
-                headers["Content-Type"] = "application/json"
-            conn = http.client.HTTPSConnection(self.host, self.port, context=self.context, timeout=60)
-            try:
-                conn.request("GET" if body is None else "POST", path,
-                             body=None if body is None else json.dumps(body).encode(), headers=headers)
-                response = conn.getresponse()
-                data = response.read()
-                # Session bytes stay only in memory, never in trace/results.
-                for name, value in response.getheaders():
-                    if name.lower() == "set-cookie":
-                        cookies = SimpleCookie(value)
-                        if "__Host-harklight" in cookies:
-                            self.cookie = cookies["__Host-harklight"].OutputString(attrs=[])
-                assert response.status in (200, 204), f"person browser {path} HTTP {response.status}"
-                return json.loads(data) if data else {}
-            finally:
-                conn.close()
+    # Agent-classified enrollment cannot observe the person feed.
+    class PersonBrowser(OwnerBrowser):
+        def request(self, path):
+            status, data = self.exchange(path)
+            assert status in (200, 204), f"person browser HTTP {status}"
+            return json.loads(data) if data else {}
 
         def item(self, item):
             return self.request(f"/v2/items/{item}")
@@ -2020,7 +2065,8 @@ def scenario_mementos(w, updates=("revise", "progress")):
     g.start()
     try:
         g.setup_org()
-        person_browser = PersonBrowser()
+        person_browser = PersonBrowser(w)
+        R.check("mementos.person_browser", bool(person_browser.cookie), "genuine browser session established")
         for account in [None, "second"]:
             select = [] if account is None else ["--account", account]
             flags = [part for value in initial for part in ["--memento", value]]
