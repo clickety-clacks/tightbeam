@@ -1992,12 +1992,24 @@ def scenario_mementos(w):
             return self.request(f"/v2/items/{item}/entries")
 
         def head(self):
-            position = 0
+            # A seeded person's log need not retain revision zero. The public
+            # snapshot contract starts the feed at the first inbox page's rev,
+            # after consuming every page of that snapshot.
+            from urllib.parse import quote
+            page = self.request("/v2/inbox")
+            position = page["rev"]
+            while page.get("next_page"):
+                page = self.request("/v2/inbox?page=" + quote(page["next_page"], safe=""))
+            return position
+
+        def changes(self, position):
+            changes = []
             while True:
                 batch = self.request(f"/v2/changes?after={position}")
+                changes.extend(batch["changes"])
                 position = batch["rev"]
                 if not batch["more"]:
-                    return position
+                    return position, changes
 
     def hidden(value):
         if isinstance(value, dict):
@@ -2046,10 +2058,13 @@ def scenario_mementos(w):
                 # Metadata-only updates keep the person's title/report, revision,
                 # Seen and conversation entries while advancing the agent revision.
                 head_before_seen = person_browser.head()
-                person_browser.request(f"/v2/items/{item}/seen", {})
-                head_after_seen = person_browser.head()
-                R.check("mementos.person_feed_live", head_after_seen > head_before_seen,
-                        "same person feed advances for the test item's known viewed event")
+                person_revision = person_browser.item(item)["item"]["request_revision"]
+                person_browser.request(f"/v2/items/{item}/seen", {"request_revision": person_revision})
+                head_after_seen, seen_changes = person_browser.changes(head_before_seen)
+                seen_item = any(change["kind"] == "item" and change["data"]["item_id"] == item
+                                and change["data"].get("seen") is True for change in seen_changes)
+                R.check("mementos.person_feed_live", head_after_seen > head_before_seen and seen_item,
+                        "same person feed carries the test item's known viewed event")
                 before, entries_before = person_browser.item(item), person_browser.entries(item)
                 R.check("mementos.seen", before["item"].get("seen") is True,
                         "person Seen established through the pinned viewed endpoint")
