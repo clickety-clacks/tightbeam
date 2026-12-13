@@ -104,3 +104,9 @@ and recovery behavior.
 The selector requires a reader that understands it and the edit observation
 before it is configured. It does not grant write access, install a rail,
 enable a writer, or extend an existing live state-capture soak.
+
+A maintenance caller can select an unreferenced generic capture by
+organization and event ID for removal. An action, including an accepted
+notice with an undelivered wake, keeps its event. A pending Recognition
+reference or unreadable pointer also prevents removal. There is no
+automatic retention schedule.
