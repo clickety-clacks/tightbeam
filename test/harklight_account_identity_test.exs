@@ -609,73 +609,167 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
              )
   end
 
-  test "identity migration preserves predecessor rows and reopens idempotently", %{
+  test "item keys widen a stamped bridge and preserve already widened storage", %{
     db: db,
     call: call
   } do
+    Application.put_env(:tightbeam, :harklight_item_id_capture, true)
+    on_exit(fn -> Application.delete_env(:tightbeam, :harklight_item_id_capture) end)
     first = pending(db, call, "first")
-    assert %{state: "registered"} = bind(db, call, first)
-    HarklightLifecycle.retract_committed(db, HarklightLifecycle.lookup(db, first.op), Id.uuid4())
+    second = pending(db, call, "second")
+    for record <- [first, second], do: assert(%{state: "registered"} = bind(db, call, record))
 
-    tables =
-      ~w(harklight_send_operations harklight_wake_requests harklight_subscription_ends harklight_follow_message_ends)
+    {:ok, _} =
+      DB.query(db, """
+      CREATE TABLE harklight_item_ids (
+        handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
+        senderId TEXT NOT NULL, messageId TEXT NOT NULL, itemId TEXT NOT NULL UNIQUE,
+        PRIMARY KEY(handle,senderId,messageId));
+      CREATE TABLE harklight_item_identity_migration(id INTEGER PRIMARY KEY CHECK(id=0));
+      INSERT INTO harklight_item_identity_migration VALUES(0);
+      """)
 
-    before = Map.new(tables, &{&1, rows(db, "SELECT * FROM #{&1}")})
+    {:ok, _} =
+      DB.query(db, "INSERT INTO harklight_item_ids VALUES(?1,'app:example','legacy','i13')", [
+        first.handle
+      ])
 
-    # Recreate the exact predecessor key shapes without changing their data.
-    {:ok, :ok} =
-      DB.transaction(db, fn txn ->
-        for table <- tl(tables) do
-          # Both definitions have the same columns; this fixture changes only PK.
-          [[ddl]] = Txn.q(txn, "SELECT sql FROM sqlite_master WHERE name=?1", [table])
+    assert :ok = Tightbeam.HarklightItemIds.ensure_schema(db)
 
-          legacy =
-            ddl
-            |> String.replace(
-              "PRIMARY KEY(handle,senderId,messageId)",
-              "PRIMARY KEY(senderId,messageId)"
-            )
-            |> String.replace("CREATE TABLE \"#{table}\"", "CREATE TABLE #{table}_legacy")
+    {:ok, _} =
+      DB.query(db, "INSERT INTO harklight_item_ids VALUES(?1,'app:example','legacy','i13')", [
+        second.handle
+      ])
 
-          :ok = Txn.exec(txn, legacy)
+    before = rows(db, "SELECT * FROM harklight_item_ids ORDER BY handle")
+
+    schema =
+      rows(
+        db,
+        "SELECT name,rootpage,sql FROM sqlite_schema WHERE tbl_name='harklight_item_ids' ORDER BY name"
+      )
+
+    {:ok, _} = DB.query(db, "DELETE FROM harklight_item_keys_v2")
+    assert :ok = Tightbeam.HarklightItemIds.ensure_schema(db)
+
+    assert schema ==
+             rows(
+               db,
+               "SELECT name,rootpage,sql FROM sqlite_schema WHERE tbl_name='harklight_item_ids' ORDER BY name"
+             )
+
+    assert before == rows(db, "SELECT * FROM harklight_item_ids ORDER BY handle")
+    assert :ok = Tightbeam.HarklightItemIds.ensure_schema(db)
+  end
+
+  test "already widened account storage is stamped without rebuilding", %{db: db, call: call} do
+    first = pending(db, call, "first")
+    second = pending(db, call, "second")
+    for record <- [first, second], do: assert(%{state: "registered"} = bind(db, call, record))
+    {:ok, _} = DB.query(db, "DELETE FROM harklight_account_keys_v2")
+
+    before =
+      rows(
+        db,
+        "SELECT name,rootpage,sql FROM sqlite_schema WHERE name LIKE 'harklight_%' ORDER BY name"
+      )
+
+    assert :ok = HarklightIdentity.ensure_schema(db)
+
+    assert before ==
+             rows(
+               db,
+               "SELECT name,rootpage,sql FROM sqlite_schema WHERE name LIKE 'harklight_%' ORDER BY name"
+             )
+
+    assert :ok = HarklightIdentity.ensure_schema(db)
+    assert [[2]] = rows(db, "SELECT COUNT(*) FROM harklight_send_operations WHERE state='bound'")
+  end
+
+  for layout <- [:prebridge, :bridge] do
+    test "identity migration preserves #{layout} rows and reopens idempotently", %{
+      db: db,
+      call: call
+    } do
+      first = pending(db, call, "first")
+      assert %{state: "registered"} = bind(db, call, first)
+
+      HarklightLifecycle.retract_committed(
+        db,
+        HarklightLifecycle.lookup(db, first.op),
+        Id.uuid4()
+      )
+
+      tables =
+        ~w(harklight_send_operations harklight_wake_requests harklight_subscription_ends harklight_follow_message_ends)
+
+      before = Map.new(tables, &{&1, rows(db, "SELECT * FROM #{&1}")})
+
+      # Recreate the exact predecessor key shapes without changing their data.
+      {:ok, :ok} =
+        DB.transaction(db, fn txn ->
+          for table <- tl(tables) do
+            # Both definitions have the same columns; this fixture changes only PK.
+            [[ddl]] = Txn.q(txn, "SELECT sql FROM sqlite_master WHERE name=?1", [table])
+
+            legacy =
+              ddl
+              |> String.replace(
+                "PRIMARY KEY(handle,senderId,messageId)",
+                "PRIMARY KEY(senderId,messageId)"
+              )
+              |> String.replace("CREATE TABLE \"#{table}\"", "CREATE TABLE #{table}_legacy")
+
+            :ok = Txn.exec(txn, legacy)
+
+            :ok =
+              Txn.exec(
+                txn,
+                "INSERT INTO #{table}_legacy SELECT * FROM #{table}; DROP TABLE #{table}; ALTER TABLE #{table}_legacy RENAME TO #{table}"
+              )
+          end
 
           :ok =
             Txn.exec(
               txn,
-              "INSERT INTO #{table}_legacy SELECT * FROM #{table}; DROP TABLE #{table}; ALTER TABLE #{table}_legacy RENAME TO #{table}"
+              "DROP INDEX harklight_send_bound_request; CREATE UNIQUE INDEX harklight_send_bound_request ON harklight_send_operations(senderId,messageId); DELETE FROM harklight_account_keys_v2"
             )
-        end
 
-        :ok =
-          Txn.exec(
-            txn,
-            "DROP INDEX harklight_send_bound_request; CREATE UNIQUE INDEX harklight_send_bound_request ON harklight_send_operations(senderId,messageId); DELETE FROM harklight_identity_migration"
-          )
+          :ok
+        end)
 
-        :ok
-      end)
+      if unquote(layout) == :bridge do
+        {:ok, _} =
+          DB.query(db, """
+          CREATE TABLE harklight_identity_migration(id INTEGER PRIMARY KEY CHECK(id=0));
+          INSERT INTO harklight_identity_migration VALUES(0);
+          CREATE UNIQUE INDEX harklight_follow_message_ends_scoped
+            ON harklight_follow_message_ends(handle,senderId,messageId);
+          """)
+      end
 
-    {:ok, _} =
-      DB.query(db, """
-      CREATE TRIGGER reject_identity_commit BEFORE INSERT ON harklight_identity_migration
-      BEGIN SELECT RAISE(ABORT,'interrupted identity migration'); END
-      """)
+      {:ok, _} =
+        DB.query(db, """
+        CREATE TRIGGER reject_identity_commit BEFORE INSERT ON harklight_account_keys_v2
+        BEGIN SELECT RAISE(ABORT,'interrupted identity migration'); END
+        """)
 
-    assert {:error, _} = HarklightIdentity.ensure_schema(db)
-    for table <- tables, do: assert(rows(db, "SELECT * FROM #{table}") == before[table])
+      assert {:error, _} = HarklightIdentity.ensure_schema(db)
+      for table <- tables, do: assert(rows(db, "SELECT * FROM #{table}") == before[table])
 
-    assert [[old_index]] =
-             rows(db, "SELECT sql FROM sqlite_master WHERE name='harklight_send_bound_request'")
+      assert [[old_index]] =
+               rows(db, "SELECT sql FROM sqlite_master WHERE name='harklight_send_bound_request'")
 
-    assert old_index =~ "ON harklight_send_operations(senderId,messageId)"
-    {:ok, _} = DB.query(db, "DROP TRIGGER reject_identity_commit")
-    assert :ok = HarklightIdentity.ensure_schema(db)
-    assert :ok = HarklightIdentity.ensure_schema(db)
-    assert :ok = HarklightWakes.ensure_schema(db)
-    for table <- tables, do: assert(rows(db, "SELECT * FROM #{table}") == before[table])
-    second = pending(db, call, "second")
-    assert %{state: "registered"} = bind(db, call, second)
-    assert rows(db, "PRAGMA foreign_key_check") == []
+      assert old_index =~ "ON harklight_send_operations(senderId,messageId)"
+      {:ok, _} = DB.query(db, "DROP TRIGGER reject_identity_commit")
+      assert :ok = HarklightIdentity.ensure_schema(db)
+      assert :ok = HarklightIdentity.ensure_schema(db)
+      assert :ok = HarklightWakes.ensure_schema(db)
+      for table <- tables, do: assert(rows(db, "SELECT * FROM #{table}") == before[table])
+      second = pending(db, call, "second")
+      assert %{state: "registered"} = bind(db, call, second)
+      assert rows(db, "PRAGMA foreign_key_check") == []
+    end
   end
 
   @tag :tmp_dir
