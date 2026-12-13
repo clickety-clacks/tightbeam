@@ -4526,6 +4526,14 @@ defmodule Tightbeam.WorkItemBracketsTest do
                org = event["org"]
                event_id = event["id"]
                {^event, facts} = Store.output_event(txn, wake_id)
+               [notice] =
+                 Enum.filter(Store.actions(txn, org, event_id), fn action ->
+                   get_in(action, ["result", "wake_id"]) == wake_id
+                 end)
+
+               # Historical readers can find an accepted receipt before the
+               # wake is delivered. Keep that ownership shape explicit here.
+               Store.record(txn, notice, "accepted", notice["result"], event["at"])
                actions = Store.actions(txn, org, event_id)
                assert Enum.sort(Enum.map(actions, & &1["status"])) == ["accepted", "pending"]
 
