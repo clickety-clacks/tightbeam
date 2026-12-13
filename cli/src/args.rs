@@ -796,6 +796,7 @@ pub enum Command {
         archetype: Option<String>,
         manifest: bool,
         operating_manual: bool,
+        guidance: Option<String>,
         skill: Option<String>,
         remove: bool,
         content: Option<String>,
@@ -1709,6 +1710,10 @@ COMMANDS:
   identity edit <archetype> [--manifest | --skill <name> [--rm]] [--key <idempotencyKey>]
                 [--file <path>]
       Edit the served identity. Without --file, content is read from stdin.
+  identity edit --guidance <name> [--file <path>] [--key <idempotencyKey>]
+      Replace the whole guidance/<name>.md file used by #include and publish
+      it through the same mechanism as --operating-manual. Without --file,
+      read stdin. Reverse an edit by publishing the previous text the same way.
   identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]
       Replace the org's shared guidance/operating-manual.md, which every
       archetype includes, flat or kungfu-qualified, and publish it. The file
@@ -6254,17 +6259,22 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
             Ok(Command::IdentityCurrent)
         }
         Some("edit") => {
-            const USAGE: &str = "usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>] | tightbeam identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]";
+            const USAGE: &str = "usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>] | tightbeam identity edit --guidance <name> [--file <path>] [--key <idempotencyKey>] | tightbeam identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]";
             let operating_manual = flags.contains_key("operating-manual");
+            let guidance = nonempty(flags, "guidance");
+            let shared_guidance = operating_manual || guidance.is_some();
             let archetype = parsed.positional.get(2).cloned();
-            if parsed.positional.len() != if operating_manual { 2 } else { 3 } {
+            if parsed.positional.len() != if shared_guidance { 2 } else { 3 } {
                 return Err(USAGE.to_owned());
             }
             let manifest = flags.contains_key("manifest");
             let skill = nonempty(flags, "skill");
             let remove = flags.contains_key("rm");
-            if operating_manual && (manifest || skill.is_some() || remove) {
-                return Err("--operating-manual edits the shared manual; it takes no --manifest, --skill or --rm".to_owned());
+            if operating_manual && guidance.is_some() {
+                return Err("--operating-manual and --guidance are mutually exclusive".to_owned());
+            }
+            if shared_guidance && (manifest || skill.is_some() || remove) {
+                return Err("shared guidance edits take no --manifest, --skill or --rm".to_owned());
             }
             if manifest && skill.is_some() {
                 return Err("--manifest and --skill are mutually exclusive".to_owned());
@@ -6298,6 +6308,7 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
                 archetype,
                 manifest,
                 operating_manual,
+                guidance,
                 skill,
                 remove,
                 content,

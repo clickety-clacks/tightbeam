@@ -5887,7 +5887,8 @@ defmodule Tightbeam.Gateway do
     do: {:skill, name, remove}
 
   defp identity_edit_target(%{manifest: true}), do: :manifest
-  defp identity_edit_target(%{operating_manual: true}), do: :operating_manual
+  defp identity_edit_target(%{operating_manual: true}), do: {:guidance, "operating-manual"}
+  defp identity_edit_target(%{guidance: name}) when is_binary(name), do: {:guidance, name}
   defp identity_edit_target(_params), do: :guidance
 
   defp identity_relearn_result(config, _db, %{params: %{action: "abort"}}) do

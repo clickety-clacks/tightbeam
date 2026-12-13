@@ -2207,6 +2207,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             archetype,
             manifest,
             operating_manual,
+            guidance,
             skill,
             remove,
             content,
@@ -2218,6 +2219,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             params.push(format!("\"manifest\":{manifest}"));
             if *operating_manual {
                 params.push("\"operatingManual\":true".to_owned());
+            }
+            if let Some(value) = guidance {
+                params.push(string_field("guidance", value));
             }
             params.push(format!("\"remove\":{remove}"));
             if let Some(value) = skill {
@@ -5990,6 +5994,7 @@ mod tests {
             archetype: Some("coder".to_owned()),
             manifest: false,
             operating_manual: false,
+            guidance: None,
             skill: Some("swift".to_owned()),
             remove: false,
             content: Some("line one\nline two".to_owned()),
