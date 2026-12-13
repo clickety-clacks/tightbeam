@@ -10,7 +10,7 @@ additive schema work and rollout ownership.
 
 A wake's `waitReason` explains why its sender scheduled it. Its prompt tells the
 recipient what to do. The reason uses the existing `WaitReason` contract: a
-nonblank single line of at most 140 characters. `wake --wait-reason` accepts this
+nonblank single line. `wake --wait-reason` accepts this
 field on timed, recurring, conditional, dependency and after-turn declarations.
 Existing item waits use the same field and validator.
 
