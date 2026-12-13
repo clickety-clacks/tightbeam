@@ -5,7 +5,7 @@ defmodule Tightbeam.Firehose.Publisher do
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.{Hub, Registry}
-  alias Tightbeam.StateResources
+  alias Tightbeam.{StateResources, Wakes}
 
   # Each publishing verb's class and serializer, derived from the state
   # resource declaration (priv/state_resources.json).
@@ -193,21 +193,16 @@ defmodule Tightbeam.Firehose.Publisher do
   defp signal_current_state_from_acceptance(txn, %{verb: verb, params: params}, result)
        when verb in ~w(work-item-create work-item-handoff work-item-update work-item-icebox work-item-reopen work-item-close work-item-fail) and
               is_map(result) do
-    signal_current_state(txn, "work_item_current_state", result[:id] || params[:work_item_id])
+    Wakes.rails_work_item_changed_in_txn(txn, result[:id] || params[:work_item_id])
   end
 
   defp signal_current_state_from_acceptance(txn, %{verb: verb, params: params}, result)
        when verb in ~w(assign dispatch attest revoke-assignment reopen-assignment) and is_map(result) do
     row = result[:assignment] || result
-    assignment_subject_changed_in_txn(txn, row[:id] || params[:assignment_id], row[:workItemId])
+    Wakes.rails_assignment_changed_in_txn(txn, row[:id] || params[:assignment_id], row[:workItemId])
   end
 
   defp signal_current_state_from_acceptance(_txn, _call, _result), do: :ok
-
-  defp signal_current_state(txn, kind, id) when is_binary(id),
-    do: Txn.handoff(txn, Tightbeam.WakeScheduler, {:rails_subject_changed, kind, id})
-
-  defp signal_current_state(_txn, _kind, _id), do: :ok
 
   @spec observed_accepted_in_txn(Txn.t(), map()) :: :ok
   def observed_accepted_in_txn(%Txn{} = txn, call) do
@@ -302,10 +297,10 @@ defmodule Tightbeam.Firehose.Publisher do
   def committed_in_txn(%Txn{} = txn, class, payload, refs, hub) do
     case class do
       "work_item.updated" ->
-        signal_current_state(txn, "work_item_current_state", refs["workItemId"])
+        Wakes.rails_work_item_changed_in_txn(txn, refs["workItemId"])
 
       assignment_class when assignment_class in ["assignment.opened", "assignment.reopened"] ->
-        assignment_subject_changed_in_txn(
+        Wakes.rails_assignment_changed_in_txn(
           txn,
           payload[:id] || payload["id"],
           refs["workItemId"] || payload[:workItemId] || payload["workItemId"]
@@ -487,14 +482,8 @@ defmodule Tightbeam.Firehose.Publisher do
     )
   end
 
-  @doc false
-  def assignment_subject_changed_in_txn(txn, assignment_id, work_item_id) do
-    signal_current_state(txn, "assignment_current_state", assignment_id)
-    signal_current_state(txn, "work_item_current_state", work_item_id)
-  end
-
   def assignment_changed_in_txn(txn, assignment_id, work_item_id, session_key) do
-    assignment_subject_changed_in_txn(txn, assignment_id, work_item_id)
+    Wakes.rails_assignment_changed_in_txn(txn, assignment_id, work_item_id)
     assignment_observation_in_txn(txn, "assignment.changed", assignment_id, work_item_id, session_key)
   end
 

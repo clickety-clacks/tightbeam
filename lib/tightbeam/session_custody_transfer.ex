@@ -353,7 +353,7 @@ defmodule Tightbeam.SessionCustodyTransfer do
     |> Enum.each(fn assignment_id ->
       case Txn.q(txn, "SELECT workItemId FROM assignments WHERE id=?1", [assignment_id]) do
         [[item]] ->
-          Tightbeam.Firehose.Publisher.assignment_subject_changed_in_txn(txn, assignment_id, item)
+          Wakes.rails_assignment_changed_in_txn(txn, assignment_id, item)
           if is_binary(item), do: Wakes.readdress_accountability_notices_in_txn(txn, item)
 
         _ ->

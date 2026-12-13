@@ -7101,6 +7101,21 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
+  def rails_assignment_changed_in_txn(txn, assignment_id, work_item_id) do
+    signal_rails_subject_in_txn(txn, "assignment_current_state", assignment_id)
+    rails_work_item_changed_in_txn(txn, work_item_id)
+  end
+
+  @doc false
+  def rails_work_item_changed_in_txn(txn, work_item_id),
+    do: signal_rails_subject_in_txn(txn, "work_item_current_state", work_item_id)
+
+  defp signal_rails_subject_in_txn(txn, kind, id) when is_binary(id),
+    do: schedule_changed_in_txn(txn, {:rails_subject_changed, kind, id})
+
+  defp signal_rails_subject_in_txn(_txn, _kind, _id), do: :ok
+
+  @doc false
   def recipient_ready(server \\ Tightbeam.WakeScheduler, session_key) do
     GenServer.cast(server, {:recipient_ready, session_key})
   end
