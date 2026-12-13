@@ -2082,14 +2082,19 @@ def scenario_mementos(w):
                     R.check(label, (current.get("message") or {}).get("revision") == old_revision + 1,
                             "agent revision advanced once")
                     after, entries_after = person_browser.item(item), person_browser.entries(item)
+                    context = f"account={account!r} update={update} mode={mode}"
                     R.check("mementos.person_unchanged", after == before,
-                            "person item fields including request_revision/title/report unchanged")
+                            "person item fields including request_revision/title/report unchanged; " + context +
+                            ("" if after == before else " diff=" + json.dumps({"before": before, "after": after}, ensure_ascii=False)))
                     R.check("mementos.seen", after["item"].get("seen") is True, "metadata edit preserves Seen")
                     R.check("mementos.conversation_entries", entries_after == entries_before,
-                            "no conversation entry added by metadata edit")
+                            "no conversation entry added by metadata edit; " + context +
+                            ("" if entries_after == entries_before else " diff=" + json.dumps({"before": entries_before, "after": entries_after}, ensure_ascii=False)))
                     batch = person_browser.request(f"/v2/changes?after={head}")
-                    R.check("mementos.person_feed", batch["rev"] == head and batch["changes"] == [] and not batch["more"],
-                            "person feed head unchanged and no change emitted")
+                    quiet = batch["rev"] == head and batch["changes"] == [] and not batch["more"]
+                    R.check("mementos.person_feed", quiet,
+                            "person feed head unchanged and no change emitted; " + context +
+                            ("" if quiet else " diff=" + json.dumps({"before_head": head, "after": batch}, ensure_ascii=False)))
             ok, sent, raw = g.send("--type", "fyi", "--title", "Legacy omission", *select)
             data = read(sent["messageId"], account) if ok else {}
             R.check("mementos.legacy", ok and (data.get("message") or {}).get("message", {}).get("mementos") in (None, []), f"legacy omission sent={ok}")
