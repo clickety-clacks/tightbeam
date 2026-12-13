@@ -104,3 +104,18 @@ and recovery behavior.
 The selector requires a reader that understands it and the edit observation
 before it is configured. It does not grant write access, install a rail,
 enable a writer, or extend an existing live state-capture soak.
+
+### Current-state Rails selectors
+
+Use `work_item_current_state` or `assignment_current_state` for a rule
+whose eligibility depends on the current record. These selectors recheck
+after committed changes and at startup. A rail that lists a current-state
+selector elects only for the listed current-state subjects. Use a separate
+occurrence rail for recurring effects such as an effect on every reopen.
+
+One organization, family, subject kind and ID, and effect slot identify an
+action. A subject that has never qualified can elect on its first eligible
+check. A settled or withdrawn slot keeps its receipt if the same subject
+qualifies again. A scheduled notice still goes through normal delivery and
+withdrawal checks. Use a reader that supports the selector and its action
+recovery before configuring current-state rails.

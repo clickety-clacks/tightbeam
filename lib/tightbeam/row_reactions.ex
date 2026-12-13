@@ -7,7 +7,7 @@ defmodule Tightbeam.RowReactions do
   alias Tightbeam.RowReactions.{Assign, Cutover, Notice, Plan, Snapshot, Store}
   require Logger
 
-  @captured_kinds ~w(work_item_state_change work_item_state_created work_item_modified assignment_state_change)
+  @captured_kinds ~w(work_item_state_change work_item_state_created work_item_modified assignment_state_change work_item_current_state assignment_current_state)
   def captured_kind?(kind), do: kind in @captured_kinds
 
   defmodule CapturedAssignmentStartInvalid do
@@ -656,6 +656,90 @@ defmodule Tightbeam.RowReactions do
     Store.actions(txn, event["org"], event["id"])
   end
 
+  @state_subjects [
+    {"work_item_current_state", "work_items"},
+    {"assignment_current_state", "assignments"}
+  ]
+
+  def recheck_current_state(db, kind, id) do
+    DB.transaction(db, fn txn ->
+      if ready?(txn) and current_state_loaded?(Rules.reaction_rails(txn), kind) do
+        recheck_current_state_in_txn(txn, kind, id)
+      end
+
+      :ok
+    end)
+  end
+
+  defp recover_current_state_in_txn(txn) do
+    rails = Rules.reaction_rails(txn)
+
+    for {kind, table} <- @state_subjects,
+        current_state_loaded?(rails, kind),
+        [id] <- Txn.q(txn, "SELECT id FROM #{table}") do
+      recheck_current_state_in_txn(txn, kind, id)
+    end
+  end
+
+  defp current_state_loaded?(rails, kind) do
+    Enum.any?(rails, &Plan.matches_event?(&1, %{"kind" => kind}))
+  end
+
+  defp recheck_current_state_in_txn(txn, kind, id) do
+    case current_state_subject(txn, kind, id) do
+      {owner, row, refs} ->
+        event =
+          Map.merge(refs, %{
+            "id" => "#{kind}:#{id}",
+            "org" => owner,
+            "kind" => kind,
+            "operation" => "current_state",
+            "source" => %{"kind" => kind, "id" => id},
+            "at" => System.system_time(:millisecond),
+            "principal" => %{"kind" => "process", "id" => "tightbeam"},
+            "after" => row
+          })
+
+        facts =
+          event_scope_facts(
+            txn,
+            event,
+            Snapshot.subtree_facts(txn, event, Snapshot.current(txn, event, %{}))
+          )
+
+        existed? = Store.event(txn, owner, event["id"]) != nil
+        actions = Store.admit_captured(txn, event, facts)
+
+        if existed? do
+          reconcile_safely(txn, event)
+        else
+          Enum.each(actions, &execute_action(txn, event, &1, event["at"]))
+        end
+
+      nil ->
+        :ok
+    end
+  end
+
+  defp current_state_subject(txn, "work_item_current_state", id) do
+    event = %{"kind" => "work_item_current_state", "workItemId" => id}
+
+    case Snapshot.current(txn, event, %{})["work_item"] do
+      %{"ownerUserId" => owner} = row -> {owner, row, %{"workItemId" => id}}
+      _ -> nil
+    end
+  end
+
+  defp current_state_subject(txn, "assignment_current_state", id) do
+    case Snapshot.assignment_context(txn, id) do
+      %{owner_user_id: owner, assignment: %{} = assignment} when is_binary(owner) ->
+        {owner, %{"assignment" => assignment}, %{"assignmentId" => id}}
+
+      _ ->
+        nil
+    end
+  end
+
   def recover(db) do
     case DB.transaction(db, fn txn ->
            if ready?(txn) do
@@ -663,6 +747,7 @@ defmodule Tightbeam.RowReactions do
              superseded = Store.resume_unloaded_rail_holds(txn)
              for event <- superseded, do: reconcile_safely(txn, event)
              for {event, _} <- Store.pending_events(txn), do: reconcile_safely(txn, event)
+             recover_current_state_in_txn(txn)
              RecoverySchedule.reconcile_open_holds_in_txn(txn, System.system_time(:millisecond))
            end
 
@@ -806,6 +891,7 @@ defmodule Tightbeam.RowReactions do
     {_event, original} = Store.event(txn, event["org"], event["id"])
 
     facts = current_facts(txn, event, original, transition)
+    event = refresh_current_state_event(event, facts)
 
     {eligible, failed_actions} = Store.reconcile(txn, event, original, facts, at)
     Enum.each(eligible, &execute_action(txn, event, &1, at))
@@ -824,6 +910,7 @@ defmodule Tightbeam.RowReactions do
          true <- plan == owed["plan"],
          {event, original} <- Store.event(txn, org, event_id),
          facts <- current_facts(txn, event, original, nil),
+         event <- refresh_current_state_event(event, facts),
          %{selected: true, kind: "assign", provenance: provenance} = current_plan <-
            current_assignment_plan(txn, event, original, facts, plan),
          true <- provenance == plan["provenance"] do
@@ -877,12 +964,19 @@ defmodule Tightbeam.RowReactions do
     end
   end
 
+  defp refresh_current_state_event(%{"kind" => "work_item_current_state"} = event, facts),
+    do: Map.put(event, "after", facts["work_item"])
+
+  defp refresh_current_state_event(%{"kind" => "assignment_current_state"} = event, facts),
+    do: Map.put(event, "after", %{"assignment" => facts["assignment"]})
+
+  defp refresh_current_state_event(event, _facts), do: event
+
   defp current_facts(txn, event, original, transition) do
-    event_scope_facts(
-      txn,
-      event,
-      Snapshot.subtree_facts(txn, event, Snapshot.current(txn, event, original))
-    )
+    facts = Snapshot.current(txn, event, original)
+    scoped_event = refresh_current_state_event(event, facts)
+
+    event_scope_facts(txn, scoped_event, Snapshot.subtree_facts(txn, scoped_event, facts))
     |> Map.put("transition", transition)
     |> Map.put(
       "reaction_actions",
@@ -1143,9 +1237,13 @@ defmodule Tightbeam.RowReactions do
           after_row = event["after"] || %{}
           Enum.filter([after_row["openedBySession"], after_row["holderKey"]], &is_binary/1)
 
-        "assignment_state_change" ->
+        kind when kind in ["assignment_state_change", "assignment_current_state"] ->
           row = get_in(event, ["after", "assignment"]) || %{}
           Enum.filter([row["openedBySession"], row["holderKey"]], &is_binary/1)
+
+        "work_item_current_state" ->
+          row = event["after"] || %{}
+          Enum.filter([row["createdBySession"], row["deliveryOwnerSessionKey"]], &is_binary/1)
 
         "wake_delivery" ->
           after_row = event["after"] || %{}
@@ -1235,7 +1333,7 @@ defmodule Tightbeam.RowReactions do
         "assignment" ->
           get_in(event, ["terminal", "assignment_id"])
 
-        kind when kind in ["assignment_attest", "assignment_start", "assignment_state_change"] ->
+        kind when kind in ["assignment_attest", "assignment_start", "assignment_state_change", "assignment_current_state"] ->
           get_in(event, ["after", "assignment", "id"])
 
         "wake_delivery" ->
@@ -1252,7 +1350,8 @@ defmodule Tightbeam.RowReactions do
                "work_item_observation",
                "work_item_state_change",
                "work_item_state_created",
-               "work_item_modified"
+               "work_item_modified",
+               "work_item_current_state"
              ] ->
           event["workItemId"]
 

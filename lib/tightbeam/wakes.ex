@@ -7265,6 +7265,18 @@ defmodule Tightbeam.Wakes do
     {:noreply, arm_due_timer(state)}
   end
 
+  def handle_cast({:rails_subject_changed, kind, id}, state) do
+    DB.background_pass(fn ->
+      case Tightbeam.RowReactions.recheck_current_state(state.db, kind, id) do
+        {:ok, :ok} -> :ok
+        {:error, error} ->
+          Logger.warning("Rails current-state recheck failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+      end
+    end)
+
+    {:noreply, state}
+  end
+
   def handle_cast({:source_records_changed, recipient_session_key, wake_id}, state) do
     reconcile_delivery_source_records(state.db, recipient_session_key, wake_id)
     {:noreply, state}

@@ -128,7 +128,10 @@ defmodule Tightbeam.RowReactions.Store do
   # badly. Keep the event and evaluate each existing effect under its own
   # savepoint, retaining a pending action with failure evidence for recovery.
   def admit_captured(txn, event, facts) do
-    if is_nil(event(txn, event["org"], event["id"])) do
+    saved = event(txn, event["org"], event["id"])
+    current_state? = Tightbeam.RowReactions.Plan.current_state_kind?(event["kind"])
+
+    if is_nil(saved) or current_state? do
       stored_facts = Map.delete(facts, Tightbeam.RowReactions.Plan.subtree_facts_key())
       retain = fn ->
         if is_nil(event(txn, event["org"], event["id"])), do: put_event(txn, event, stored_facts)
@@ -136,7 +139,14 @@ defmodule Tightbeam.RowReactions.Store do
 
       # Canonical edits keep their existing observation and replay semantics.
       # A generic capture needs a durable source only if it admits an action.
-      unless get_in(event, ["source", "kind"]) == "row_capture", do: retain.()
+      unless current_state? or get_in(event, ["source", "kind"]) == "row_capture", do: retain.()
+
+      admitted =
+        if saved do
+          MapSet.new(actions(txn, event["org"], event["id"]), & &1["id"])
+        else
+          MapSet.new()
+        end
 
       candidates =
         for rail <- Rules.reaction_rails(txn),
@@ -148,8 +158,11 @@ defmodule Tightbeam.RowReactions.Store do
             Enum.group_by(candidates, fn {rail, effect} ->
               [event["org"], rail.family, event["id"], effect["slot"]]
             end) do
-        case owners do
-          [{rail, effect}] ->
+        case {MapSet.member?(admitted, id(identity)), owners} do
+          {true, _} ->
+            :ok
+
+          {false, [{rail, effect}]} ->
             admit_captured_candidate(txn, event, facts, rail, effect, retain)
 
           _ ->
