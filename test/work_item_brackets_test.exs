@@ -6174,14 +6174,22 @@ defmodule Tightbeam.WorkItemBracketsTest do
                    DB.transaction(ctx.db, &raw_assignment_close(&1, card.id))
                  end)
 
-        assert [event] = assignment_capture_events(ctx.db, card.id)
+        assert {:ok, [["closed"]]} =
+                 DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [card.id])
 
-        assert {:ok, [[^expected]]} =
-                 DB.query(
-                   ctx.db,
-                   "SELECT count(*) FROM row_reaction_actions WHERE eventId=?1 AND slot='cancel'",
-                   [event["id"]]
-                 )
+        events = assignment_capture_events(ctx.db, card.id)
+        assert length(events) == expected
+
+        if expected == 1 do
+          [event] = events
+
+          assert {:ok, [[1]]} =
+                   DB.query(
+                     ctx.db,
+                     "SELECT count(*) FROM row_reaction_actions WHERE eventId=?1 AND slot='cancel'",
+                     [event["id"]]
+                   )
+        end
       end
     end
   end
