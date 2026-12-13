@@ -95,6 +95,12 @@ continues to match the old explicit insert selector, while the umbrella
 matches the canonical filing. Listing the umbrella and the canonical event
 kind in one rule evaluates the rule once for that occurrence.
 
+Generic capture retains an event only when a rule elects an effect or
+the existing action store records work for retry or review. Captured changes
+that elect nothing do not add durable event or action rows. Canonical
+observations and previously retained capture records keep their identities
+and recovery behavior.
+
 The selector requires a reader that understands it and the edit observation
 before it is configured. It does not grant write access, install a rail,
 enable a writer, or extend an existing live state-capture soak.

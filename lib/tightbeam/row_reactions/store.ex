@@ -129,7 +129,14 @@ defmodule Tightbeam.RowReactions.Store do
   # savepoint, retaining a pending action with failure evidence for recovery.
   def admit_captured(txn, event, facts) do
     if is_nil(event(txn, event["org"], event["id"])) do
-      put_event(txn, event, Map.delete(facts, Tightbeam.RowReactions.Plan.subtree_facts_key()))
+      stored_facts = Map.delete(facts, Tightbeam.RowReactions.Plan.subtree_facts_key())
+      retain = fn ->
+        if is_nil(event(txn, event["org"], event["id"])), do: put_event(txn, event, stored_facts)
+      end
+
+      # Canonical edits keep their existing observation and replay semantics.
+      # A generic capture needs a durable source only if it admits an action.
+      unless get_in(event, ["source", "kind"]) == "row_capture", do: retain.()
 
       candidates =
         for rail <- Rules.reaction_rails(txn),
@@ -143,12 +150,13 @@ defmodule Tightbeam.RowReactions.Store do
             end) do
         case owners do
           [{rail, effect}] ->
-            admit_captured_candidate(txn, event, facts, rail, effect)
+            admit_captured_candidate(txn, event, facts, rail, effect, retain)
 
           _ ->
             # No candidate owns this shared key. A held diagnostic action has
             # no receipt or invocation and cannot be mistaken for either rule.
             [_, family, _, slot] = identity
+            retain.()
 
             insert(
               txn,
@@ -186,7 +194,7 @@ defmodule Tightbeam.RowReactions.Store do
     end
   end
 
-  defp admit_captured_candidate(txn, event, facts, rail, effect) do
+  defp admit_captured_candidate(txn, event, facts, rail, effect, retain) do
     checkpoint = Txn.handoff_checkpoint(txn)
     :ok = Txn.exec(txn, "SAVEPOINT capture_candidate")
 
@@ -198,8 +206,10 @@ defmodule Tightbeam.RowReactions.Store do
               Map.put(facts, "original", facts)
             ),
           plan.selected,
-          plan.kind != "assign" or Tightbeam.FeatureFlags.row_reaction_assign_writer?(),
-          do: insert(txn, plan, "pending", nil, event["at"])
+          plan.kind != "assign" or Tightbeam.FeatureFlags.row_reaction_assign_writer?() do
+        retain.()
+        insert(txn, plan, "pending", nil, event["at"])
+      end
 
       :ok = Txn.exec(txn, "RELEASE capture_candidate")
     rescue
@@ -226,6 +236,7 @@ defmodule Tightbeam.RowReactions.Store do
             withdraw: nil
           }
 
+          retain.()
           insert(txn, plan, "pending", nil, event["at"])
 
           record(
