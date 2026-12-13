@@ -4339,9 +4339,14 @@ defmodule Tightbeam.WorkItemBracketsTest do
              DB.query(ctx.db, "SELECT count(*) FROM wake_cancellations WHERE wakeId=?1", [wake_id])
   end
 
-  for path <- [:handoff, :custody] do
+  for path <- [:handoff, :holder_custody, :opener_custody] do
     @current_state_assignment_path path
     test "assignment current-state signal fires on #{path} without startup recovery", ctx do
+      field =
+        if @current_state_assignment_path == :opener_custody,
+          do: "currentOpenerSessionKey",
+          else: "holderKey"
+
       File.write!(Path.join(ctx.law_base, "identity/rules/current-state-owner.toml"), """
       [[reaction]]
       name = "current-state-owner"
@@ -4349,7 +4354,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
       policy_context = "organization"
       archetypes = ["*"]
       events = ["assignment_current_state"]
-      when = { op = "eq", args = [{ ref = "facts.assignment.holderKey" }, "eligible-owner"] }
+      when = { op = "eq", args = [{ ref = "facts.assignment.#{field}" }, "eligible-owner"] }
 
       [[reaction.effects]]
       slot = "cancel"
@@ -4394,14 +4399,24 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
             id
 
-          :custody ->
-            {:ok, card} = disp_assign(ctx, {:user, "carla"}, "holder", "Transfer custody", nil)
+          path when path in [:holder_custody, :opener_custody] ->
+            {opener, source} =
+              case path do
+                :holder_custody ->
+                  {{:user, "carla"}, "holder"}
+
+                :opener_custody ->
+                  session(ctx.db, "original-opener", "carla")
+                  {{:session, "original-opener"}, "original-opener"}
+              end
+
+            {:ok, card} = disp_assign(ctx, opener, "holder", "Transfer custody", nil)
             :sys.get_state(scheduler)
             assert current_state_actions(ctx.db, kind, card.id) == []
 
             call =
               work_item_call("session-custody-transfer", {:user, "carla"}, %{
-                from_session_key: "holder",
+                from_session_key: source,
                 to_session_key: "eligible-owner",
                 idempotency_key: "assignment-current-state-custody"
               })
