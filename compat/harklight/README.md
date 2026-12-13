@@ -102,8 +102,12 @@ is preserved and must match the supplied released binary; it is not replaced
 by the compatibility recording shim. Controlled test frames do not establish
 released-package support.
 
-The scenario requires the released Server's `--stack-fixture`. Its person
-observer signs in as a genuine browser through the published owner CLI and
+The scenario requires the released Server's `--stack-fixture`. On the fresh
+scratch Server, before enrollment, it activates the documented S1 sign-in
+setting with that Server's exact browser origin and an empty overlap roster.
+It does not change any production authentication. The observer trusts the
+fixture CA and verifies its hostname using the fixture's X.509 profile.
+Its person observer signs in as a genuine browser through the published owner CLI and
 `/sign-in/code`, using the documented person API version. One-time code and
 session bytes remain private and are never included in trace/results. All
 Tightbeam message mutations still use the bundled Agent. The browser sets Seen

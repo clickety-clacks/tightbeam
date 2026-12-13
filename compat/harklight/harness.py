@@ -385,6 +385,21 @@ exit 127
     def stack_up(self, package):
         window = [] if self.chat_window_s == CHAT_WINDOW_S else ["--chat-window-ms", str(self.chat_window_s * 1000)]
         self.stack("up", "--server-package", package, *window)
+        if self.a.scenario == "mementos":
+            # Owner codes and the browser session use the published opt-in S1
+            # configuration. Activate it only on this fresh scratch Server,
+            # before any device is enrolled; never on a production identity.
+            self.stack("stop")
+            state_path = f"{self.stack_root}/stack.json"
+            state = json.load(open(state_path))
+            target = state["servers"]["main"]
+            target["settings"].update({
+                "ATTENTION_SERVER_SIGN_IN_S1": "1",
+                "ATTENTION_SERVER_PUBLIC_BASE_URL": target["web_url"].removesuffix("/inbox"),
+                "ATTENTION_SERVER_AUTH_MIGRATION_DEVICES": ""})
+            with open(state_path, "w") as f:
+                json.dump(state, f, indent=2)
+            self.stack("start")
         srv = self.stack_server()
         if window and not srv.get("settings_read", {}).get("ATTENTION_SERVER_CHAT_WINDOW_MS"):
             self.log("the fixture-started Server does not read ATTENTION_SERVER_CHAT_WINDOW_MS; using the real Chat window")
@@ -1924,6 +1939,10 @@ def scenario_mementos(w):
             self.host, self.port = srv["name"], srv["ports"]["dashboard"]
             self.origin = f"https://{self.host}:{self.port}"
             self.context = ssl.create_default_context(cafile=srv["ca_file"])
+            # The published fixture CA has the legacy X.509 profile without
+            # AKI. Keep CA/hostname verification, matching the fixture tools,
+            # without Python 3.13+'s additional strict-profile requirement.
+            self.context.verify_flags &= ~ssl.VERIFY_X509_STRICT
             self.cookie = None
             owner = next(iter(srv["people"].values()))
             # Invoke the released owner CLI privately. The generic stack
