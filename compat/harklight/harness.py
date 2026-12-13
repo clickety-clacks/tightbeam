@@ -298,7 +298,7 @@ class World:
         bundled_version = None
         if os.path.exists(bundled):
             bundled_version = self.run([bundled, "--version"], env=self.base_env())[1].split()[-1]
-        if os.path.exists(bundled) and self.a.scenario not in ("setup-naming", "mementos"):
+        if os.path.exists(bundled) and self.a.scenario not in ("setup-naming", "mementos", "mementos-progress"):
             # A packaged gateway runs only this file, never PATH. Hand it to the recording shim on the
             # gateway's PATH, which runs --agent-binary, so the cell tests the Agent it names.
             os.remove(bundled)
@@ -384,22 +384,8 @@ exit 127
 
     def stack_up(self, package):
         window = [] if self.chat_window_s == CHAT_WINDOW_S else ["--chat-window-ms", str(self.chat_window_s * 1000)]
-        self.stack("up", "--server-package", package, *window)
-        if self.a.scenario == "mementos":
-            # Owner codes and the browser session use the published opt-in S1
-            # configuration. Activate it only on this fresh scratch Server,
-            # before any device is enrolled; never on a production identity.
-            self.stack("stop")
-            state_path = f"{self.stack_root}/stack.json"
-            state = json.load(open(state_path))
-            target = state["servers"]["main"]
-            target["settings"].update({
-                "ATTENTION_SERVER_SIGN_IN_S1": "1",
-                "ATTENTION_SERVER_PUBLIC_BASE_URL": target["web_url"].removesuffix("/inbox"),
-                "ATTENTION_SERVER_AUTH_MIGRATION_DEVICES": ""})
-            with open(state_path, "w") as f:
-                json.dump(state, f, indent=2)
-            self.stack("start")
+        sign_in = ["--env", "ATTENTION_SERVER_SIGN_IN_S1=1"] if self.a.scenario in ("mementos", "mementos-progress") else []
+        self.stack("up", "--server-package", package, *window, *sign_in)
         srv = self.stack_server()
         if window and not srv.get("settings_read", {}).get("ATTENTION_SERVER_CHAT_WINDOW_MS"):
             self.log("the fixture-started Server does not read ATTENTION_SERVER_CHAT_WINDOW_MS; using the real Chat window")
@@ -1913,7 +1899,7 @@ MEMENTOS_REQUIRED = ["mementos.send", "mementos.progress_send", "mementos.legacy
                      "mementos.bundled_agent"]
 
 
-def scenario_mementos(w):
+def scenario_mementos(w, updates=("revise", "progress")):
     assert w.fixture, "mementos requires the released Server --stack-fixture for browser sign-in"
     g = Gateway(w, "mementos", accounts=True)
     R = g.R
@@ -2038,7 +2024,7 @@ def scenario_mementos(w):
         for account in [None, "second"]:
             select = [] if account is None else ["--account", account]
             flags = [part for value in initial for part in ["--memento", value]]
-            for update in ["revise", "progress"]:
+            for update in updates:
                 send = ["--type", "fyi"] if update == "revise" else ["--progress", "10", "--progress-stage", "Build"]
                 ok, sent, raw = g.send(*send, "--title", "Memento tracking", "--body", "", *select, *flags)
                 op = "mementos.send" if update == "revise" else "mementos.progress_send"
@@ -2095,9 +2081,10 @@ def scenario_mementos(w):
                     R.check("mementos.person_feed", quiet,
                             "person feed head unchanged and no change emitted; " + context +
                             ("" if quiet else " diff=" + json.dumps({"before_head": head, "after": batch}, ensure_ascii=False)))
-            ok, sent, raw = g.send("--type", "fyi", "--title", "Legacy omission", *select)
-            data = read(sent["messageId"], account) if ok else {}
-            R.check("mementos.legacy", ok and (data.get("message") or {}).get("message", {}).get("mementos") in (None, []), f"legacy omission sent={ok}")
+            if "revise" in updates:
+                ok, sent, raw = g.send("--type", "fyi", "--title", "Legacy omission", *select)
+                data = read(sent["messageId"], account) if ok else {}
+                R.check("mementos.legacy", ok and (data.get("message") or {}).get("message", {}).get("mementos") in (None, []), f"legacy omission sent={ok}")
     finally:
         g.stop()
 
@@ -2107,6 +2094,10 @@ LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": 
         "setup-naming": (SETUP_NAMING_REQUIRED, scenario_setup_naming)}
 LONG["pending-answer"] = (PENDING_ANSWER_REQUIRED, scenario_pending_answer)
 LONG["mementos"] = (MEMENTOS_REQUIRED, scenario_mementos)
+LONG["mementos-progress"] = (
+    [op for op in MEMENTOS_REQUIRED if not op.startswith("mementos.revise.")
+     and op not in ("mementos.send", "mementos.legacy")],
+    lambda w: scenario_mementos(w, ("progress",)))
 
 
 def main():
@@ -2122,7 +2113,7 @@ def main():
     ap.add_argument("--sender-prefix", default="", help="prefix for the sender ids the run uses, e.g. app:tightbeam-e2e/<run-id>/ (senders become <prefix>compat and <prefix>legacy)")
     ap.add_argument("--stack-fixture", help="Harklight's e2e stack fixture (fixtures/e2e-stack/stack from a Server release) to bring the Server up with, instead of this harness's own bring-up")
     ap.add_argument("--only", help="comma-separated scenarios (debugging; the run then cannot pass)")
-    ap.add_argument("--scenario", choices=sorted(LONG), help="run only this opt-in scenario (setup-naming and mementos require --stack-fixture)")
+    ap.add_argument("--scenario", choices=sorted(LONG), help="run only this opt-in scenario (setup-naming and mementos scenarios require --stack-fixture)")
     a = ap.parse_args()
     if a.sender_prefix:
         global SENDER, LEGACY_SENDER

@@ -102,10 +102,9 @@ is preserved and must match the supplied released binary; it is not replaced
 by the compatibility recording shim. Controlled test frames do not establish
 released-package support.
 
-The scenario requires the released Server's `--stack-fixture`. On the fresh
-scratch Server, before enrollment, it activates the documented S1 sign-in
-setting with that Server's exact browser origin and an empty overlap roster.
-It does not change any production authentication. The observer trusts the
+The scenario requires the released Server's `--stack-fixture`. It passes the
+documented `up --env ATTENTION_SERVER_SIGN_IN_S1=1` startup option to its fresh
+scratch Server before enrollment. It does not change any production authentication. The observer trusts the
 fixture CA and verifies its hostname using the fixture's X.509 profile.
 Its person observer signs in as a genuine browser through the published owner CLI and
 `/sign-in/code`, using the documented person API version. One-time code and
@@ -128,3 +127,10 @@ Server-owner evidence unless a separate push fixture actually exercises it;
 this scenario does not register a push device or prove notification delivery.
 Retain the exact released Server evidence with package qualification and do not
 report it as a result of the controlled Agent test.
+
+To requalify a corrected Server's Progress behavior, use
+`--scenario mementos-progress` with the same package arguments. It runs the
+same fixture and strict assertions for Progress send, ordinary updates and
+metadata-only replace/empty/clear on both accounts. It does not rerun FYI/revise
+or legacy omission and does not credit those operations as part of that scoped
+result; retain the full journey's evidence separately.
