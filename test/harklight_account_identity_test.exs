@@ -61,6 +61,82 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     %{db: db, call: call, main: main}
   end
 
+  test "a remotely committed duplicate stays pending without a second answer subscription", %{
+    db: db,
+    call: call
+  } do
+    first = pending(db, call, "first")
+    assert %{state: "registered"} = bind(db, call, first)
+    before = rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op])
+    second = pending(db, call, "second", first.sender)
+
+    runner = fn args, account ->
+      assert account == "second"
+      assert args == ["retry", "--op-id", second.op, "--journal-id", "journal-second"]
+      committed(second)
+    end
+
+    assert %{outcome: "outcome_unknown", code: "harklight_result_unconfirmed"} =
+             HarklightSend.settle(db, %{call | params: %{op_id: second.op}}, runner: runner)
+
+    assert rows(db, "SELECT state,result,handle FROM harklight_send_operations WHERE opId=?1", [
+             second.op
+           ]) == [["pending", nil, nil]]
+
+    assert rows(db, "SELECT handle FROM harklight_wake_requests") == [[first.handle]]
+
+    assert rows(db, "SELECT handle FROM harklight_wake_handles WHERE handle=?1", [second.handle]) ==
+             []
+
+    assert rows(db, "SELECT * FROM harklight_send_operations WHERE opId=?1", [first.op]) == before
+    assert HarklightLifecycle.lookup(db, "i13", {:account, "second"}) == nil
+
+    assert %{outcome: "refused"} =
+             HarklightFollows.follow(db, %{call | params: %{message_id: "i13"}})
+
+    assert rows(db, "SELECT * FROM harklight_wake_deliveries") == []
+  end
+
+  test "legacy item capture retains global item uniqueness for the predecessor", %{
+    db: db,
+    call: call
+  } do
+    previous = Application.fetch_env(:tightbeam, :harklight_item_id_capture)
+    Application.put_env(:tightbeam, :harklight_item_id_capture, true)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:tightbeam, :harklight_item_id_capture, value)
+        :error -> Application.delete_env(:tightbeam, :harklight_item_id_capture)
+      end
+    end)
+
+    assert :ok = Tightbeam.HarklightItemIds.ensure_schema(db)
+    first = pending(db, call, "first")
+    second = pending(db, call, "second")
+    for record <- [first, second], do: assert(%{state: "registered"} = bind(db, call, record))
+
+    rows(db, "INSERT INTO harklight_item_ids VALUES(?1,?2,?3,'captured-item')", [
+      first.handle,
+      first.sender,
+      first.op
+    ])
+
+    assert {:error, _} =
+             DB.query(db, "INSERT INTO harklight_item_ids VALUES(?1,?2,?3,'captured-item')", [
+               second.handle,
+               second.sender,
+               second.op
+             ])
+
+    assert rows(
+             db,
+             "SELECT handle,messageId FROM harklight_item_ids WHERE itemId='captured-item'"
+           ) == [[first.handle, first.op]]
+
+    assert :ok = Tightbeam.HarklightItemIds.ensure_schema(db)
+  end
+
   test "late capture on a completed handle needs an exact end or own supersede", %{
     db: db,
     call: call
@@ -84,7 +160,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
                second.payload,
                JSON.encode!(receipt),
                second.handle,
-               "app:example",
+               second.sender,
                "i13"
              )
 
@@ -94,7 +170,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
       "connectionId" => "device-2",
       "sessionHandle" => second.handle,
       "opId" => second.op,
-      "senderId" => "app:example",
+      "senderId" => second.sender,
       "itemId" => "i13",
       "eventId" => "terminal:i13:superseded:1",
       "feedPosition" => "77",
@@ -109,7 +185,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
       )
     end
 
-    # Same sender and item ID on another account must never qualify this handle.
+    # The same item ID on another account must never qualify this handle.
     HarklightLifecycle.retract_committed(db, HarklightLifecycle.lookup(db, first.op), Id.uuid4())
 
     rows(db, "UPDATE harklight_wake_handles SET state='complete' WHERE handle=?1", [second.handle])
@@ -120,9 +196,9 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
       db,
       """
       INSERT INTO harklight_follow_message_ends(senderId,messageId,handle,opId,replacementId,endedBySessionKey,endKind)
-      VALUES('app:example','i13',?1,?2,'i14','another-session','superseded')
+      VALUES(?3,'i13',?1,?2,'i14','another-session','superseded')
       """,
-      [second.handle, Id.uuid4()]
+      [second.handle, Id.uuid4(), second.sender]
     )
 
     assert %{code: "harklight_origin_unavailable"} = capture.(envelope)
@@ -174,7 +250,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
         "account" => account,
         "sessionHandle" => record.handle,
         "opId" => record.op,
-        "senderId" => "app:example",
+        "senderId" => record.sender,
         "itemId" => "i13",
         "requestRevision" => nil,
         "eventId" => event,
@@ -205,7 +281,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
                  record.payload,
                  JSON.encode!(response),
                  record.handle,
-                 "app:example",
+                 record.sender,
                  "i13"
                )
 
@@ -234,7 +310,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
              rows(db, "SELECT COUNT(*) FROM harklight_agent_captures WHERE eventId=?1", [event])
   end
 
-  test "settlement and original-operation updates keep colliding account items independent", %{
+  test "settlement and original-operation updates keep account items independent", %{
     db: db,
     call: call,
     main: main
@@ -292,7 +368,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
       assert %{outcome: "committed"} =
                HarklightFollows.follow(db, %{follow | params: %{message_id: record.op}})
 
-      assert :ok = HarklightWakes.capture_line(db, record.handle, chat(record.handle, 1))
+      assert :ok = HarklightWakes.capture_line(db, record.handle, chat(record, 1))
     end
 
     assert rows(db, "SELECT count(*) FROM harklight_wake_deliveries WHERE sessionKey=?1", [
@@ -366,7 +442,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     assert rows(db, "SELECT handle,state FROM harklight_wake_follows ORDER BY handle") ==
              Enum.sort([[first.handle, "open"], [second.handle, "ended"]])
 
-    assert :ok = HarklightWakes.capture_line(db, first.handle, chat(first.handle, 2))
+    assert :ok = HarklightWakes.capture_line(db, first.handle, chat(first, 2))
 
     assert rows(db, "SELECT count(*) FROM harklight_wake_deliveries WHERE sessionKey=?1", [
              follower.session_key
@@ -545,7 +621,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
                second.payload,
                JSON.encode!(response),
                second.handle,
-               "app:example",
+               second.sender,
                "i14"
              )
 
@@ -569,7 +645,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     runner = fn
       ["message-get", "--item-id", "i13"], "second" ->
         {JSON.encode!(%{
-           message: %{item_id: "i13", session: second.handle, sender: "app:example", revision: 1}
+           message: %{item_id: "i13", session: second.handle, sender: second.sender, revision: 1}
          }), 0}
 
       ["journal-id"], "second" ->
@@ -622,38 +698,12 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
 
     before = Map.new(tables, &{&1, rows(db, "SELECT * FROM #{&1}")})
 
-    # Recreate the exact predecessor key shapes without changing their data.
-    {:ok, :ok} =
-      DB.transaction(db, fn txn ->
-        for table <- tl(tables) do
-          # Both definitions have the same columns; this fixture changes only PK.
-          [[ddl]] = Txn.q(txn, "SELECT sql FROM sqlite_master WHERE name=?1", [table])
+    # Remove only the additive bridge indexes to reproduce the predecessor.
+    rows(db, "DROP INDEX harklight_follow_message_ends_scoped")
+    rows(db, "DELETE FROM harklight_identity_migration")
 
-          legacy =
-            ddl
-            |> String.replace(
-              "PRIMARY KEY(handle,senderId,messageId)",
-              "PRIMARY KEY(senderId,messageId)"
-            )
-            |> String.replace("CREATE TABLE \"#{table}\"", "CREATE TABLE #{table}_legacy")
-
-          :ok = Txn.exec(txn, legacy)
-
-          :ok =
-            Txn.exec(
-              txn,
-              "INSERT INTO #{table}_legacy SELECT * FROM #{table}; DROP TABLE #{table}; ALTER TABLE #{table}_legacy RENAME TO #{table}"
-            )
-        end
-
-        :ok =
-          Txn.exec(
-            txn,
-            "DROP INDEX harklight_send_bound_request; CREATE UNIQUE INDEX harklight_send_bound_request ON harklight_send_operations(senderId,messageId); DELETE FROM harklight_identity_migration"
-          )
-
-        :ok
-      end)
+    schema_before =
+      rows(db, "SELECT name,sql FROM sqlite_schema WHERE type='table' ORDER BY name")
 
     {:ok, _} =
       DB.query(db, """
@@ -673,8 +723,20 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     assert :ok = HarklightIdentity.ensure_schema(db)
     assert :ok = HarklightWakes.ensure_schema(db)
     for table <- tables, do: assert(rows(db, "SELECT * FROM #{table}") == before[table])
-    second = pending(db, call, "second")
-    assert %{state: "registered"} = bind(db, call, second)
+
+    assert rows(db, "SELECT name,sql FROM sqlite_schema WHERE type='table' ORDER BY name") ==
+             schema_before
+
+    second = pending(db, call, "second", first.sender)
+    assert %{code: "harklight_send_unavailable"} = bind(db, call, second)
+
+    assert rows(db, "SELECT state FROM harklight_send_operations WHERE opId=?1", [second.op]) == [
+             ["pending"]
+           ]
+
+    assert rows(db, "SELECT handle FROM harklight_wake_requests WHERE handle=?1", [second.handle]) ==
+             []
+
     assert rows(db, "PRAGMA foreign_key_check") == []
   end
 
@@ -771,9 +833,10 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
       JSON.decode!(output)
     end
 
-    # The same numeric item remains owned and delivered on each saved route.
+    # Different senders may share an item ID under the legacy global key.
+    # Account selection still owns each saved route.
     for record <- [default, named] do
-      assert :ok = HarklightWakes.capture_line(db, record.handle, chat(record.handle, 1))
+      assert :ok = HarklightWakes.capture_line(db, record.handle, chat(record, 1))
 
       assert [[origin]] =
                rows(db, "SELECT sessionKey FROM harklight_wake_deliveries WHERE handle=?1", [
@@ -876,12 +939,13 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     refute_receive {:item_command, _, _, _}
   end
 
-  defp pending(db, call, account) do
+  defp pending(db, call, account, sender \\ nil) do
+    sender = sender || "app:" <> (account || "default")
     op = Id.uuid4()
     handle = Id.uuid4()
 
     prepared = %{
-      "sender" => "app:example",
+      "sender" => sender,
       "session" => handle,
       "message" => %{"title" => "Launch", "message_type" => "progress"},
       "files" => [],
@@ -895,13 +959,13 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
       "journal_id" => "journal-" <> (account || "default"),
       "session_handle" => handle,
       "prepared" => prepared,
-      "message" => %{"message_id" => op, "sender_id" => "app:example", "title" => "Launch"},
+      "message" => %{"message_id" => op, "sender_id" => sender, "title" => "Launch"},
       "supersedes_targets" => []
     }
 
     payload = JSON.encode!(%{"account" => account, "request" => request, "files" => []})
     assert %{state: "pending"} = HarklightWakes.prepare_send(db, call, op, payload)
-    %{op: op, handle: handle, payload: payload, prepared: prepared}
+    %{op: op, handle: handle, payload: payload, prepared: prepared, sender: sender}
   end
 
   defp bind(db, call, record) do
@@ -915,7 +979,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
       record.payload,
       result,
       record.handle,
-      "app:example",
+      record.sender,
       "i13"
     )
   end
@@ -930,7 +994,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
        prepared: record.prepared,
        response: %{
          rev: 1,
-         message: %{item_id: "i13", sender: "app:example", session: record.handle, revision: 1}
+         message: %{item_id: "i13", sender: record.sender, session: record.handle, revision: 1}
        }
      }), 0}
   end
@@ -940,13 +1004,13 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     rows
   end
 
-  defp chat(handle, cursor) do
+  defp chat(record, cursor) do
     JSON.encode!(%{
       kind: "event",
-      session_handle: handle,
+      session_handle: record.handle,
       event_id: to_string(cursor),
       feed_cursor: cursor,
-      request: %{sender_id: "app:example", message_id: "i13"},
+      request: %{sender_id: record.sender, message_id: "i13"},
       request_revision: 1,
       delivered: false,
       acted: false,

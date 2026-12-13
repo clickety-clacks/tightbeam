@@ -177,6 +177,8 @@ defmodule Tightbeam.HarklightWakes do
     CHECK ((state='pending' AND result IS NULL AND handle IS NULL AND senderId IS NULL AND messageId IS NULL)
        OR (state='bound' AND result IS NOT NULL AND handle IS NOT NULL AND senderId IS NOT NULL AND messageId IS NOT NULL))
   );
+  CREATE UNIQUE INDEX IF NOT EXISTS harklight_send_bound_request
+    ON harklight_send_operations(senderId,messageId);
   CREATE TABLE IF NOT EXISTS harklight_pending_supersedes (
     opId TEXT NOT NULL REFERENCES harklight_send_operations(opId),
     senderId TEXT NOT NULL,
