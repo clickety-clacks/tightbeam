@@ -423,6 +423,8 @@ defmodule Tightbeam.HarklightWakes do
               AND e.eventId GLOB 'v2_*' AND json_type(e.rawLine,'$.rev')='integer')
             OR EXISTS(SELECT 1 FROM harklight_wake_suppressed_entries e WHERE e.handle=h.handle
               AND e.eventId GLOB 'v2_*' AND json_type(e.rawLine,'$.rev')='integer')
+            OR EXISTS(SELECT 1 FROM harklight_held_terminals e WHERE e.handle=h.handle
+              AND e.eventId GLOB 'v2_*' AND json_type(e.rawLine,'$.rev')='integer')
           )
       """
     )
