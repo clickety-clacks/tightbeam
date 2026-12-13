@@ -4282,6 +4282,18 @@ defmodule Tightbeam.WorkItemBracketsTest do
   end
 
   test "assignment current state elects once on canonical close across reopens", ctx do
+    wake_id = "w_assignment_current_state_target"
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: wake_id,
+      session_key: "holder",
+      owner_user_id: "carla",
+      origin: "process:tightbeam",
+      prompt: "Cancel when the assignment closes",
+      due_at: 4_102_444_800_000,
+      sender_scheduled: true
+    })
+
     File.write!(Path.join(ctx.law_base, "identity/rules/current-state-assignment.toml"), """
     [[reaction]]
     name = "current-state-assignment"
@@ -4295,7 +4307,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     slot = "cancel"
     kind = "cancel_notice"
     when = true
-    value = { wake_id = "w_assignment_current_state_missing" }
+    value = { wake_id = "w_assignment_current_state_target" }
     """)
 
     Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
@@ -4307,6 +4319,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert %{assignment: %{outcome: "completed"}} = complete(ctx, "holder", card.id)
     :sys.get_state(scheduler)
     assert [[action_id, "accepted"]] = current_state_actions(ctx.db, kind, card.id)
+    assert Wakes.get(ctx.db, wake_id).state == "canceled"
 
     assert %{state: "open"} =
              Assignments.__handle__(
@@ -4321,6 +4334,9 @@ defmodule Tightbeam.WorkItemBracketsTest do
     :sys.get_state(scheduler)
     assert :ok = Tightbeam.RowReactions.recover(ctx.db)
     assert [[^action_id, "accepted"]] = current_state_actions(ctx.db, kind, card.id)
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM wake_cancellations WHERE wakeId=?1", [wake_id])
   end
 
   defp current_state_actions(db, kind, id) do
