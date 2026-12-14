@@ -2526,7 +2526,11 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
         } => {
             let encoded_value = if matches!(
                 setting.as_str(),
-                "default-priority" | "holder-prod-hourly-cap" | "holder-prod-quiet-minutes"
+                "default-priority"
+                    | "holder-prod-hourly-cap"
+                    | "holder-prod-quiet-minutes"
+                    | "holder-prod-scan-interval-seconds"
+                    | "holder-prod-per-scan-cap"
             ) {
                 format!("\"value\":{value}")
             } else {

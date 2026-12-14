@@ -8361,7 +8361,7 @@ defmodule Tightbeam.Gateway do
             Tightbeam.Firehose.Publisher.maybe_observed_accepted_in_txn(txn, call)
 
             if result.changed do
-              Tightbeam.HolderProd.Scheduler.changed_in_txn(txn)
+              Tightbeam.HolderProd.Scheduler.changed_in_txn(txn, key, value)
 
               Tightbeam.Firehose.Publisher.committed_in_txn(
                 txn,
@@ -8392,7 +8392,8 @@ defmodule Tightbeam.Gateway do
       code: "invalid",
       message:
         "config supports get/set default-archetype, default-priority, holder-prod-hourly-cap, " <>
-          "holder-prod-mode, or holder-prod-quiet-minutes"
+          "holder-prod-mode, holder-prod-quiet-minutes, holder-prod-scan-interval-seconds, " <>
+          "or holder-prod-per-scan-cap"
     }
   end
 
