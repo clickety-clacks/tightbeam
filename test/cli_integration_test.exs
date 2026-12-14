@@ -277,6 +277,7 @@ defmodule Tightbeam.CliIntegrationTest do
 
     pid = start_supervised!({scheduler, db: ctx.db})
     assert %{timer: nil} = :sys.get_state(pid)
+    set.(scan_interval, 86_400)
     set.(per_scan_cap, 1)
     set.("holder-prod-hourly-cap", 5)
     assert pending.() == 0
@@ -338,8 +339,30 @@ defmodule Tightbeam.CliIntegrationTest do
     assert pending.() == 7
 
     :erlang.trace(pid, true, [:receive])
-    set.(scan_interval, 1)
-    assert %{timer: short_timer} = :sys.get_state(pid)
+    :ok = :sys.suspend(pid)
+
+    short_timer =
+      try do
+        set.(scan_interval, 1)
+        db = Process.whereis(ctx.db)
+        :ok = :sys.suspend(db)
+
+        try do
+          # The CLI write has committed. Defer the scheduler's first read at the real DB boundary.
+          for _ <- 1..128,
+              do: send(db, {:"$gen_call", {self(), make_ref()}, {:query, "SELECT 1", []}})
+
+          assert DB.overloaded?(db)
+          :ok = :sys.resume(pid)
+          assert %{timer: timer} = :sys.get_state(pid)
+          timer
+        after
+          :sys.resume(db)
+        end
+      after
+        :sys.resume(pid)
+      end
+
     assert short_timer != initial_timer
     assert_receive {:trace, ^pid, :receive, {:timeout, ^short_timer, {:scan, _due_at}}}, 5_000
     :erlang.trace(pid, false, [:receive])

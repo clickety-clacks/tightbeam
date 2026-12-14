@@ -13,7 +13,11 @@ defmodule Tightbeam.HolderProd.Scheduler do
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
-  def changed_in_txn(txn), do: Txn.handoff(txn, __MODULE__, :settings_changed)
+  def changed_in_txn(txn, "holder-prod-scan-interval-seconds", seconds),
+    do: Txn.handoff(txn, __MODULE__, {:scan_interval_changed, seconds})
+
+  def changed_in_txn(txn, _setting, _value),
+    do: Txn.handoff(txn, __MODULE__, :settings_changed)
 
   @impl true
   def init(opts) do
@@ -33,6 +37,11 @@ defmodule Tightbeam.HolderProd.Scheduler do
   def handle_continue(:scan, state), do: {:noreply, scan_and_schedule(state)}
 
   @impl true
+  def handle_cast({:scan_interval_changed, seconds}, state) do
+    # Keep the committed cadence even when the activation scan defers.
+    {:noreply, scan_and_schedule(%{state | interval_seconds: seconds})}
+  end
+
   def handle_cast(:settings_changed, state), do: {:noreply, scan_and_schedule(state)}
 
   @impl true

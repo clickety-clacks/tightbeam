@@ -8361,7 +8361,7 @@ defmodule Tightbeam.Gateway do
             Tightbeam.Firehose.Publisher.maybe_observed_accepted_in_txn(txn, call)
 
             if result.changed do
-              Tightbeam.HolderProd.Scheduler.changed_in_txn(txn)
+              Tightbeam.HolderProd.Scheduler.changed_in_txn(txn, key, value)
 
               Tightbeam.Firehose.Publisher.committed_in_txn(
                 txn,
