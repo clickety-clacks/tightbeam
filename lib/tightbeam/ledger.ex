@@ -1419,6 +1419,28 @@ defmodule Tightbeam.Ledger do
     |> Keyword.fetch!(name)
   end
 
+  @doc false
+  @spec measure_finish(db(), (-> {boolean(), result})) :: result when result: var
+  def measure_finish(db \\ Tightbeam.DB, finish) when is_function(finish, 0) do
+    {measurer, measure} = ledger_callback!(:measure_finish)
+    ref = make_ref()
+
+    try do
+      apply(measurer, measure, [
+        db,
+        fn ->
+          {won, result} = finish.()
+          Process.put(ref, result)
+          won == true
+        end
+      ])
+
+      Process.get(ref)
+    after
+      Process.delete(ref)
+    end
+  end
+
   @doc """
   Exactly-one durable terminal transition (CAS). Returns :ok if this caller
   won the transition, :already_terminal otherwise.
@@ -1426,26 +1448,21 @@ defmodule Tightbeam.Ledger do
   @spec finish(db(), integer(), terminal(), String.t() | nil) :: :ok | :already_terminal
   def finish(db \\ Tightbeam.DB, seq, terminal, error \\ nil, opts \\ [])
       when terminal in ~w(delivered canceled failed failed_unknown) do
-    {measurer, measure} = ledger_callback!(:measure_finish)
-
     won =
-      apply(measurer, measure, [
-        db,
-        fn ->
-          {:ok, won} =
-            DB.transaction_then(
-              db,
-              fn txn -> finish_in_txn(txn, seq, terminal, error, opts) end,
-              fn txn, won ->
-                Tightbeam.Wakes.row_commit_in_txn(txn, [])
-                won
-              end,
-              data_kind: "row-commit-effects"
-            )
+      measure_finish(db, fn ->
+        {:ok, won} =
+          DB.transaction_then(
+            db,
+            fn txn -> finish_in_txn(txn, seq, terminal, error, opts) end,
+            fn txn, won ->
+              Tightbeam.Wakes.row_commit_in_txn(txn, [])
+              won
+            end,
+            data_kind: "row-commit-effects"
+          )
 
-          won
-        end
-      ])
+        {won, won}
+      end)
 
     if won, do: :ok, else: :already_terminal
   end
