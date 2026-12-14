@@ -24,7 +24,7 @@ case "${1:-}" in
     image=$(docker build --platform linux/amd64 --quiet \
       -f "$PWD/packaging/linux-package-bookworm.Dockerfile" "$scratch/context")
     docker run --rm --platform linux/amd64 --user "$(id -u):$(id -g)" \
-      -e HOME=/tmp/build-home -e TIGHTBEAM_BOOKWORM_BUILD=1 \
+      -e HOME=/tmp/build-home -e LC_ALL=C.UTF-8 -e TIGHTBEAM_BOOKWORM_BUILD=1 \
       -e GITHUB_SHA -e GITHUB_REPOSITORY -e GITHUB_EVENT_NAME -e GITHUB_REF_TYPE \
       -e GITHUB_REF -e GITHUB_REF_NAME -e GITHUB_WORKFLOW_REF -e GITHUB_WORKFLOW_SHA \
       -e CANDIDATE_BRANCH -e CANDIDATE_REF -e CANDIDATE_SHA \
@@ -66,6 +66,12 @@ case "${1:-}" in
     sha256sum "$archive" "$@"
     for member do
       printf '%s\n' "${member#"$package"/}"
+      LC_ALL=C readelf --wide --dyn-syms "$member" > "$scratch/symbols"
+      awk '$7 == "UND" && $8 ~ /@GLIBC_/ {
+        version = $8
+        sub(/^.*@/, "", version)
+        print ($5 == "WEAK" ? "weak" : "strong"), version
+      }' "$scratch/symbols" | LC_ALL=C sort -u
       LC_ALL=C readelf --version-info "$member" > "$scratch/versions"
       case "$member" in
         */harklight-agent) baseline=0 ;;
