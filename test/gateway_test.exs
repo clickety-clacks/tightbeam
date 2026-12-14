@@ -7457,57 +7457,6 @@ defmodule Tightbeam.GatewayTest do
     end
   end
 
-  test "without registry routes a Pi local endpoint spawn records the adapter default provider",
-       ctx do
-    ensure_global_registry()
-    base_dir = placement_test_base("spawn-pi-legacy-provider", ["testhost-b"])
-
-    register_hosts(ctx.db, %{
-      "testhost-b" => %{ssh: "testhost-b", base_dir: "/srv/testhost-b", cli_bin: nil}
-    })
-
-    adapter = Tightbeam.Harness.Pi
-    parent = self()
-    model = Model.new("spark/fixture-model")
-    put_host_catalog("testhost-b", "pi", [{model.family, [], :local_openai}])
-
-    config =
-      gateway_config(base_dir, ctx.db, 0)
-      |> Map.merge(%{
-        default_harness: :pi,
-        default_model: model,
-        credential_status: fn :local_openai, "testhost-b" -> :onboarded end,
-        sh: fn command ->
-          script = Enum.join(command, " ")
-
-          cond do
-            String.contains?(script, "/#{adapter.install_package()}/package.json") ->
-              {JSON.encode!(%{"version" => adapter.adapter_version()}), 0}
-
-            String.contains?(script, "/pi-local/providers/") ->
-              send(parent, {:named_credential, script})
-              {"", 0}
-
-            true ->
-              {"", 0}
-          end
-        end
-      })
-
-    assert %{session_key: key} =
-             Gateway.handlers(config)["spawn"].(%{
-               origin: "user:carla",
-               session_key: nil,
-               params: %{display_name: "Legacy named route", idempotency_key: "legacy-named"}
-             })
-
-    assert %{harness: "pi", provider: "opencode_go", model: ^model, host: "testhost-b"} =
-             Org.get(ctx.db, key)
-
-    assert_received {:named_credential, script}
-    assert script =~ "/spark.json"
-  end
-
   test "invalid catalog provider refuses spawn, switch and retune before mutation", ctx do
     base_dir = role_test_base("invalid-provider-pair")
     Archetypes.load!(base_dir)

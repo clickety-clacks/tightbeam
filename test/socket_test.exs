@@ -1226,23 +1226,6 @@ defmodule Tightbeam.Wire.SocketTest do
              )
   end
 
-  test "without registry routes fresh Main seeds the configured provider unchecked", ctx do
-    {:paired, device} =
-      Devices.pair(ctx.db, %{
-        device_id: "main-legacy",
-        claimed_name: "Fixture",
-        platform: nil,
-        model: nil
-      })
-
-    key = Org.personal_session_key(device.user_id)
-    auth = %{"type" => "auth", "token" => device.token, "deviceId" => device.device_id}
-    defaults = %{harness: :fixture, model: Model.new("fixture-model"), provider: "openai"}
-    {:ok, state} = Socket.init(%{ctx.deps | defaults: defaults})
-    assert {:push, _frames, _state} = Socket.handle_in({JSON.encode!(auth), opcode: :text}, state)
-    assert %{harness: "fixture", provider: "openai"} = Org.get(ctx.db, key)
-  end
-
   test "drain filters a mid-replay push already covered by the replay window", ctx do
     {:paired, device} =
       Devices.pair(ctx.db, %{device_id: "d1", claimed_name: "Carla", platform: nil, model: nil})

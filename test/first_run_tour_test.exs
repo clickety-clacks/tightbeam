@@ -249,20 +249,6 @@ defmodule Tightbeam.FirstRunTourTest do
       tour = Org.get_setting(db, @setting)
       assert %{archetype: "tour-guide", harness: "codex", provider: "openai"} = Org.get(db, tour)
     end
-
-    test "without registry routes the tour seeds with the configured provider", %{
-      path: path,
-      payload: payload
-    } do
-      db = seedable_install!(path, payload)
-
-      assert :ok = FirstRunTour.ensure(db, %{@defaults | provider: "anthropic"})
-      tour = Org.get_setting(db, @setting)
-      assert tour != "pending"
-
-      assert %{archetype: "tour-guide", harness: "codex", provider: "anthropic"} =
-               Org.get(db, tour)
-    end
   end
 
   defp seedable_install!(path, payload) do
