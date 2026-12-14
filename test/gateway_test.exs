@@ -4893,11 +4893,13 @@ defmodule Tightbeam.GatewayTest do
     start_supervised!({CoordinatorStub, {adapter, self()}})
 
     degrade_host_catalog("testhost", "claude", :refresh_failed)
-    assert %{supported: false} = Gateway.session_status("k1", ctx.db).capabilities.setReasoning
+
+    assert %{supported: true, options: options} =
+             Gateway.session_status("k1", ctx.db).capabilities.setReasoning
 
     degrade_host_catalog("testhost", "claude", :subscription_catalog_unavailable)
 
-    assert %{supported: true, options: options} =
+    assert %{supported: true, options: ^options} =
              Gateway.session_status("k1", ctx.db).capabilities.setReasoning
 
     assert Enum.map(options, & &1.value) == ["low", "medium", "high", "xhigh", "max"]
@@ -9728,7 +9730,7 @@ defmodule Tightbeam.GatewayTest do
       )
 
       Org.append_pointer(ctx.db, "k1", "running-session", "created")
-      put_host_catalog(local_host, harness, [family])
+      put_host_catalog(local_host, harness, [{family, [], String.to_existing_atom(provider)}])
       adapter = start_supervised!({TuneAdapterStub, {self(), resident: true}})
       start_supervised!({CoordinatorStub, {adapter, self()}})
       {seq, _message} = enqueue_gateway_prompt!(ctx.db, "k1", origin, "finish once")
