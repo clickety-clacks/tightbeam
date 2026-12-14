@@ -623,7 +623,11 @@ jobs:
           grep -F "package smoke: OK sha256=$digest " package-smoke.txt > /dev/null
           {
             elixir --version
-            rustc --version
+            if [ "$PLATFORM" = linux-x86_64 ]; then
+              cat "$TIGHTBEAM_LINUX_CLI_DIR/toolchain.txt" "$TIGHTBEAM_LINUX_CLI_DIR/SHA256SUMS"
+            else
+              rustc --version
+            fi
             cat package-smoke.txt
           } > "stage/toolchains/$PLATFORM.txt"
 

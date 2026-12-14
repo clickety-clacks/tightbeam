@@ -47,10 +47,9 @@ if [ "$OS-$ARCH" = linux-x86_64 ] && [ -n "${TIGHTBEAM_LINUX_CLI_DIR:-}" ]; then
     echo "packaging: baseline Linux CLI was built from a different checkout" >&2
     exit 1
   fi
-  expected=$(cut -d' ' -f1 "$cli_dir/SHA256SUMS")
-  actual=$(sha256sum "$cli_dir/tightbeam" | cut -d' ' -f1)
-  if [ "$actual" != "$expected" ] || [ -z "$expected" ]; then
-    echo "packaging: baseline Linux CLI digest mismatch" >&2
+  actual=$(cd "$cli_dir" && sha256sum tightbeam source-sha toolchain.txt)
+  if [ "$actual" != "$(cat "$cli_dir/SHA256SUMS")" ]; then
+    echo "packaging: baseline Linux CLI or build receipt digest mismatch" >&2
     exit 1
   fi
   install -m 0755 "$cli_dir/tightbeam" "$OUT/bin/tightbeam"

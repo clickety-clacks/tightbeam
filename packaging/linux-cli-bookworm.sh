@@ -16,19 +16,27 @@ case "${1:-}" in
     output=$3
     mkdir "$output"
     git archive --format=tar "$source" cli priv > "$scratch/source.tar"
-    docker run --rm --platform linux/amd64 -i "$build_image" sh -euc '
+    docker run --rm --platform linux/amd64 -i -e "CLI_BUILDER_IMAGE=$build_image" "$build_image" sh -euc '
       test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.36"
-      rustc --version >&2
-      cargo --version >&2
-      mkdir /tmp/source
+      mkdir /tmp/source /tmp/output
       tar -xf - -C /tmp/source
       cd /tmp/source
+      {
+        printf "Linux CLI builder: %s\n" "$CLI_BUILDER_IMAGE"
+        getconf GNU_LIBC_VERSION
+        rustc --version
+        cargo --version
+      } > /tmp/output/toolchain.txt
       TIGHTBEAM_BUNDLED_HARKLIGHT_AGENT=1 cargo build --locked --release --manifest-path cli/Cargo.toml >&2
-      cat cli/target/release/tightbeam
-    ' < "$scratch/source.tar" > "$output/tightbeam"
+      cp cli/target/release/tightbeam /tmp/output/
+      tar -C /tmp/output -cf - tightbeam toolchain.txt
+    ' < "$scratch/source.tar" > "$scratch/output.tar"
+    tar -xf "$scratch/output.tar" -C "$output" tightbeam toolchain.txt
     test -s "$output/tightbeam"
+    test -s "$output/toolchain.txt"
+    cat "$output/toolchain.txt"
     printf '%s\n' "$source" > "$output/source-sha"
-    (cd "$output" && sha256sum tightbeam > SHA256SUMS)
+    (cd "$output" && sha256sum tightbeam source-sha toolchain.txt > SHA256SUMS)
     ;;
   verify-archive)
     archive=$2
