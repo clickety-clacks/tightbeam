@@ -391,18 +391,6 @@ defmodule Tightbeam.Spinup do
   defp route_credential_ready?(target, module, home, _provider, _names),
     do: module.credential_ready?(target, home)
 
-  defp legacy_credential_ready?(target, _module, _home, provider, names)
-       when provider == :local_openai and is_list(names),
-       do:
-         Homes.credential_ready?(
-           target,
-           Providers.providers_dir(target.host_config.base_dir),
-           names
-         )
-
-  defp legacy_credential_ready?(target, module, home, _provider, _names),
-    do: module.credential_ready?(target, home)
-
   defp migration_reason(:source_missing), do: "the expected auth file is missing"
   defp migration_reason(:source_not_regular), do: "the expected auth entry is not a regular file"
   defp migration_reason(:source_unreadable), do: "the expected auth file is unreadable"
