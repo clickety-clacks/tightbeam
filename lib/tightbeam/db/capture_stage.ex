@@ -16,7 +16,7 @@ defmodule Tightbeam.DB.CaptureStage do
     :ok =
       Txn.exec(
         txn,
-        "CREATE TEMP TABLE IF NOT EXISTS #{@gate} (active INTEGER PRIMARY KEY CHECK(active=1))"
+        "CREATE TEMP TABLE IF NOT EXISTS #{@gate} (factPath TEXT NOT NULL, operation TEXT NOT NULL, PRIMARY KEY(factPath,operation))"
       )
 
     :ok
@@ -30,7 +30,7 @@ defmodule Tightbeam.DB.CaptureStage do
         CREATE TEMP TRIGGER IF NOT EXISTS capture_#{descriptor.table}_#{descriptor.after}_update
         AFTER UPDATE OF #{descriptor.after} ON main.#{descriptor.table}
         WHEN OLD.#{descriptor.before} IS NOT NEW.#{descriptor.after}
-          AND EXISTS(SELECT 1 FROM #{@gate})
+          AND EXISTS(SELECT 1 FROM #{@gate} WHERE factPath='#{path}' AND operation='update')
         BEGIN
           INSERT INTO #{@stage}(factPath,rowId,beforeState,afterState)
           VALUES('#{path}',NEW.#{hd(descriptor.key_parts)},OLD.#{descriptor.before},NEW.#{descriptor.after});
@@ -46,7 +46,7 @@ defmodule Tightbeam.DB.CaptureStage do
         """
         CREATE TEMP TRIGGER IF NOT EXISTS capture_#{descriptor.table}_#{descriptor.after}_insert
         AFTER INSERT ON main.#{descriptor.table}
-        WHEN EXISTS(SELECT 1 FROM #{@gate})
+        WHEN EXISTS(SELECT 1 FROM #{@gate} WHERE factPath='#{path}' AND operation='insert')
         BEGIN
           INSERT INTO #{@stage}(factPath,rowId,afterState)
           VALUES('#{path}',NEW.#{hd(descriptor.key_parts)},NEW.#{descriptor.after});
@@ -58,8 +58,11 @@ defmodule Tightbeam.DB.CaptureStage do
   # The marker is inserted only after a managed BEGIN and removed before its
   # COMMIT. Autocommit DB.query/execute and reference-fence commits cannot leave
   # a TEMP row for a later transaction to misattribute or combine.
-  def begin_in_txn(txn) do
-    if ready?(txn), do: :ok = Txn.exec(txn, "INSERT INTO temp.#{@gate}(active) VALUES(1)")
+  def begin_in_txn(txn, subscriptions) do
+    Enum.each(subscriptions, fn {path, operation} ->
+      Txn.q(txn, "INSERT INTO temp.#{@gate}(factPath,operation) VALUES(?1,?2)", [path, operation])
+    end)
+
     :ok
   end
 
@@ -70,11 +73,14 @@ defmodule Tightbeam.DB.CaptureStage do
   end
 
   # Use the same resolved flag as the managed transaction adapter.
-  def position_in_txn(txn) do
-    if Application.get_env(:tightbeam, :row_reaction_work_item_state_capture, false) and ready?(txn) do
-      [[position]] =
-        Txn.q(txn, "SELECT COALESCE(MAX(seq),0) FROM temp.#{@stage}")
-
+  def position_in_txn(txn, path, operation) do
+    if Application.get_env(:tightbeam, :row_reaction_work_item_state_capture, false) and
+         ready?(txn) and
+         Txn.q(txn, "SELECT 1 FROM temp.#{@gate} WHERE factPath=?1 AND operation=?2", [
+           path,
+           operation
+         ]) == [[1]] do
+      [[position]] = Txn.q(txn, "SELECT COALESCE(MAX(seq),0) FROM temp.#{@stage}")
       position
     end
   end

@@ -164,7 +164,7 @@ defmodule Tightbeam.WorkItems do
                 priority = call.params[:priority] || default_priority_in_txn(txn)
                 created_at = now()
 
-                position = CaptureStage.position_in_txn(txn)
+                position = CaptureStage.position_in_txn(txn, "work_item.state", "insert")
 
                 Txn.q(
                   txn,
@@ -476,7 +476,7 @@ defmodule Tightbeam.WorkItems do
       is_bug = Map.get(params, :is_bug, false)
       created_at = now()
 
-      position = CaptureStage.position_in_txn(txn)
+      position = CaptureStage.position_in_txn(txn, "work_item.state", "insert")
 
       Txn.q(
         txn,
