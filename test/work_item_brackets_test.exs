@@ -5633,7 +5633,10 @@ defmodule Tightbeam.WorkItemBracketsTest do
                ])
 
       off_item = create(ctx, {:user, "carla"}, %{title: "Ordinary create after restart"})
-      assert %{created: true, workItem: off_handoff} = insert_handoff(ctx, %{title: "Off handoff"})
+
+      assert %{created: true, workItem: off_handoff} =
+               insert_handoff(ctx, %{title: "Off handoff"})
+
       assert insert_events(ctx.db, off_item.id) == []
       assert insert_events(ctx.db, off_handoff.id) == []
     end
@@ -5678,7 +5681,10 @@ defmodule Tightbeam.WorkItemBracketsTest do
       work_item_call(
         "work-item-handoff",
         {:session, "holder"},
-        Map.merge(%{delivery_owner_session_key: "insert-recipient", brief: "Take this work"}, params)
+        Map.merge(
+          %{delivery_owner_session_key: "insert-recipient", brief: "Take this work"},
+          params
+        )
       )
 
     ctx.handlers["work-item-handoff"].(call)
@@ -5795,7 +5801,11 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
     assert {:ok, :ok} =
              Tightbeam.RequestContext.bind(
-               %{request_id: "req_assignment_capture", principal_kind: "user", principal_ref: "user:carla"},
+               %{
+                 request_id: "req_assignment_capture",
+                 principal_kind: "user",
+                 principal_ref: "user:carla"
+               },
                fn ->
                  DB.transaction(ctx.db, fn txn ->
                    Txn.q(txn, "UPDATE assignments SET state=state WHERE id=?1", [card.id])
@@ -6003,14 +6013,22 @@ defmodule Tightbeam.WorkItemBracketsTest do
       """)
 
       Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
-      assert Enum.any?(Rules.effective_snapshot().reactions, &(&1.owner == {:kungfu, "capture-scope"}))
+
+      assert Enum.any?(
+               Rules.effective_snapshot().reactions,
+               &(&1.owner == {:kungfu, "capture-scope"})
+             )
 
       for key <- ["assignment-opener", "eligible-caller", "foreign-caller", "foreign-holder"],
           do: session(ctx.db, key, "carla")
 
       for key <- ["assignment-opener", "eligible-caller", "holder"] do
         assert {:ok, []} =
-                 DB.query(ctx.db, "UPDATE sessions SET archetype='capture-scope.worker' WHERE sessionKey=?1", [key])
+                 DB.query(
+                   ctx.db,
+                   "UPDATE sessions SET archetype='capture-scope.worker' WHERE sessionKey=?1",
+                   [key]
+                 )
       end
 
       enable_assignment_capture(ctx)
@@ -6024,7 +6042,11 @@ defmodule Tightbeam.WorkItemBracketsTest do
         {:ok, card} =
           disp_assign(ctx, {:session, "assignment-opener"}, holder, "Scope fixture", nil)
 
-        envelope = %{request_id: "req_assignment_scope", principal_kind: principal_kind, principal_ref: principal_ref}
+        envelope = %{
+          request_id: "req_assignment_scope",
+          principal_kind: principal_kind,
+          principal_ref: principal_ref
+        }
 
         assert {:ok, []} =
                  Tightbeam.RequestContext.bind(envelope, fn ->
@@ -6096,7 +6118,10 @@ defmodule Tightbeam.WorkItemBracketsTest do
              end)
 
     assert {:ok, [[2]]} =
-             DB.query(ctx.db, "SELECT count(*) FROM row_reaction_actions WHERE family='assignment-order' AND status='pending'")
+             DB.query(
+               ctx.db,
+               "SELECT count(*) FROM row_reaction_actions WHERE family='assignment-order' AND status='pending'"
+             )
 
     stop_supervised!(DB)
     start_supervised!({DB, ctx.db_opts})

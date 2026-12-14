@@ -9,7 +9,10 @@ defmodule Tightbeam.SessionCustodyTransfer do
   end
 
   def handle(db, call, transfer_delivery_owner_in_txn) do
-    handle_call(db, Map.put(call, :transfer_delivery_owner_in_txn, transfer_delivery_owner_in_txn))
+    handle_call(
+      db,
+      Map.put(call, :transfer_delivery_owner_in_txn, transfer_delivery_owner_in_txn)
+    )
   end
 
   defp handle_call(db, %{principal: {:user, owner}} = call), do: handle_owner(db, owner, call)

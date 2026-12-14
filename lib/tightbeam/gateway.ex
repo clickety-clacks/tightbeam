@@ -1542,7 +1542,11 @@ defmodule Tightbeam.Gateway do
         }
       end,
       {"sentinel-activity", []} => fn call ->
-        Tightbeam.SentinelActivity.read(db, call.params, principal_caller(db, call)[:owner_user_id])
+        Tightbeam.SentinelActivity.read(
+          db,
+          call.params,
+          principal_caller(db, call)[:owner_user_id]
+        )
       end,
       {"sentinel-demand", []} => fn call ->
         prefixes = call.params[:kind_prefixes] || []
