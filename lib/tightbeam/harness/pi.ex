@@ -807,7 +807,8 @@ defmodule Tightbeam.Harness.Pi do
 
   @impl true
   def conformance_vectors do
-    adapter_source = "stock pi-acp 0.0.35 fixture bytes\n"
+    adapter_source =
+      Enum.map_join(@adapter_replacements, "\n", fn {source, _patched} -> source end)
 
     valid_model = %{
       "id" => "pi-vector",
@@ -894,10 +895,10 @@ defmodule Tightbeam.Harness.Pi do
       adapter_scope: :unscoped,
       adapter_bundle: @adapter_bundle,
       adapter_version: @adapter_version,
-      stock_adapter: true,
       source: adapter_source,
-      patched: adapter_source,
-      remote_patch_detail: "",
+      patched: patch_adapter_source(adapter_source),
+      local_patch_detail: "; pi adapter patch applied",
+      remote_patch_detail: "; pi adapter patch applied",
       session_meta: %{},
       cli_name: cli_binary(),
       cli_version: "0.84.1",
