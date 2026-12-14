@@ -45,7 +45,6 @@ jobs:
           persist-credentials: false
 
       - uses: erlef/setup-beam@v1
-        if: runner.os == 'macOS'
         with:
           otp-version: "28"
           elixir-version: "1.19.5"

@@ -19,6 +19,8 @@ case "${1:-}" in
     # Start with the exact committed tree and Git ancestry. Reused worktrees may
     # contain native dependencies from a different distro.
     git clone --quiet --no-local --no-checkout . "$scratch/source"
+    # Candidate validation consults the actual upstream refs from inside Docker.
+    git -C "$scratch/source" remote set-url origin "$(git remote get-url origin)"
     git -C "$scratch/source" checkout --quiet --detach "$source"
     mkdir "$scratch/context"
     image=$(docker build --platform linux/amd64 --quiet \
@@ -81,7 +83,7 @@ case "${1:-}" in
         /Name: GLIBC_/ {
           print
           for (i = 1; i < NF; ++i) {
-            if ($i != "Name") continue
+            if ($i != "Name:") continue
             version = $(i + 1)
             sub(/^GLIBC_/, "", version)
             if (version !~ /^[0-9]+\.[0-9]+(\.[0-9]+)?$/) bad = 1

@@ -11,7 +11,8 @@ ENV TIGHTBEAM_OTP_IMAGE=${OTP_IMAGE} TIGHTBEAM_RUST_IMAGE=${RUST_IMAGE}
 COPY --from=otp /usr/local/lib/erlang/ /usr/local/lib/erlang/
 ENV PATH=/opt/elixir/bin:/usr/local/lib/erlang/bin:${PATH}
 ENV TIGHTBEAM_ELIXIR_SHA=ca481510feb6dabc875bba43e44b25c7abafa53bd7a103639851b7aeace8a022
-RUN curl --fail --silent --show-error --location --retry 3 \
+RUN apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/* \
+ && curl --fail --silent --show-error --location --retry 3 \
       https://builds.hex.pm/builds/elixir/v1.19.5-otp-28.zip -o /tmp/elixir.zip \
  && printf '%s  %s\n' "$TIGHTBEAM_ELIXIR_SHA" /tmp/elixir.zip | sha256sum --check \
  && unzip -q /tmp/elixir.zip -d /opt/elixir && rm /tmp/elixir.zip
