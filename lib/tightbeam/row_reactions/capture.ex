@@ -1,7 +1,8 @@
 defmodule Tightbeam.RowReactions.Capture do
   @moduledoc false
 
-  alias Tightbeam.{DB, FeatureFlags, RuleFactCatalog, RowReactions}
+  alias Tightbeam.{DB, FeatureFlags, RuleFactCatalog, RowReactions, Rules}
+  alias Tightbeam.RowReactions.Plan
   alias Tightbeam.DB.CaptureStage
 
   # TEMP schema objects live only on the one SQLite writer connection. They
@@ -27,7 +28,26 @@ defmodule Tightbeam.RowReactions.Capture do
     end
   end
 
-  defdelegate begin_in_txn(txn), to: CaptureStage
+  @capture_kinds [
+    {"work_item_state_change", "work_item.state", "update"},
+    {"work_item_state_created", "work_item.state", "insert"},
+    {"assignment_state_change", "assignment.state", "update"}
+  ]
+
+  def begin_in_txn(txn) do
+    if CaptureStage.ready?(txn) do
+      rails = Rules.reaction_rails(txn)
+
+      subscriptions =
+        for {kind, path, operation} <- @capture_kinds,
+            Enum.any?(rails, &Plan.matches_event?(&1, %{"kind" => kind})),
+            do: {path, operation}
+
+      CaptureStage.begin_in_txn(txn, subscriptions)
+    else
+      :ok
+    end
+  end
 
   # An explicit WorkItems observation and the trigger describe one occurrence.
   # Attach the captured state to that existing identity and mark its stage row

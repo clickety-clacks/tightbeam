@@ -4209,6 +4209,32 @@ defmodule Tightbeam.WorkItemBracketsTest do
              )
   end
 
+  test "only installed occurrence selectors stage their opted-in writes", ctx do
+    alias Tightbeam.DB.CaptureStage
+    enable_insert_capture(ctx)
+    retain_test_captures(ctx, "work_item_state_change")
+
+    item = create(ctx, {:user, "carla"}, %{title: "Selectively captured edit"})
+    {:ok, card} = disp_assign(ctx, {:user, "carla"}, "holder", "Unsubscribed state", nil)
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               Txn.q(txn, "UPDATE work_items SET state='iceboxed' WHERE id=?1", [item.id])
+               raw_assignment_close(txn, card.id)
+
+               assert [[_, "work_item.state", id, "open", "iceboxed", nil]] =
+                        CaptureStage.rows_in_txn(txn)
+
+               assert id == item.id
+               :ok
+             end)
+
+    assert insert_events(ctx.db, item.id) == []
+    assert assignment_capture_events(ctx.db, card.id) == []
+    assert {:ok, [["closed"]]} =
+             DB.query(ctx.db, "SELECT state FROM assignments WHERE id=?1", [card.id])
+  end
+
   test "managed capture without an elected effect stores no event or action", ctx do
     enable_insert_capture(ctx)
     item = create(ctx, {:user, "carla"}, %{title: "Ignored capture"})
