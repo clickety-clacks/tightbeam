@@ -1146,8 +1146,6 @@ defmodule Tightbeam.Wire.SocketTest do
   end
 
   test "fresh Main refuses an invalid provider pair and accepts an exact registered pair", ctx do
-    Application.put_env(:tightbeam, :registry_routes, true)
-
     {:paired, device} =
       Devices.pair(ctx.db, %{
         device_id: "main-pair",
@@ -1182,8 +1180,6 @@ defmodule Tightbeam.Wire.SocketTest do
   end
 
   test "fresh Pi Main requires a configured route during a catalog gap", ctx do
-    Application.put_env(:tightbeam, :registry_routes, true)
-
     {:paired, device} =
       Devices.pair(ctx.db, %{
         device_id: "pi-main",

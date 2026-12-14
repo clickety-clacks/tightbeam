@@ -73,7 +73,6 @@ defmodule Tightbeam.KnownModelsPackageTest do
           cd: extracted,
           env: [
             {"TIGHTBEAM_BASE_DIR", runtime_dir},
-            {"TIGHTBEAM_KNOWN_MODELS", "true"},
             {"TIGHTBEAM_KNOWN_MODELS_REFRESH", "false"}
           ]
         )

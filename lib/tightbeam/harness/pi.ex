@@ -392,11 +392,7 @@ defmodule Tightbeam.Harness.Pi do
 
   @impl true
   def preflight_launch(target, _home, opts) do
-    if typed_turn_failures_enabled?() do
-      with {:ok, _detail} <- ensure_adapter(target), do: {:ok, opts}
-    else
-      {:ok, opts}
-    end
+    with {:ok, _detail} <- ensure_adapter(target), do: {:ok, opts}
   end
 
   @impl true
@@ -410,7 +406,7 @@ defmodule Tightbeam.Harness.Pi do
         Path.join(target.host_config.base_dir, "work/pi-readiness-home")
       )
 
-    failure_flag = if typed_turn_failures_enabled?(), do: "1", else: "0"
+    failure_flag = "1"
 
     controlled = [
       "HOME",
@@ -546,20 +542,12 @@ defmodule Tightbeam.Harness.Pi do
   defp gate_default?(%{family: family}) when family == @probe_model.family, do: true
   defp gate_default?(_entry), do: false
 
-  @doc false
-  def typed_turn_failures_enabled?,
-    do: Tightbeam.FeatureFlags.read(:pi_typed_turn_failures_enabled)
-
   @impl true
   def ensure_adapter(target) do
     target =
-      if typed_turn_failures_enabled?() do
-        target
-        |> Map.put_new(:patch_adapter, &patch_local/1)
-        |> Map.put_new(:remote_patch, &patch_remote(target, &1, &2))
-      else
-        target
-      end
+      target
+      |> Map.put_new(:patch_adapter, &patch_local/1)
+      |> Map.put_new(:remote_patch, &patch_remote(target, &1, &2))
 
     Tightbeam.Spinup.ensure_adapter(target, __MODULE__, adapter_binary(target),
       verify_version: @adapter_version
@@ -1146,7 +1134,7 @@ defmodule Tightbeam.Harness.Pi do
   @impl true
   def failure_evidence(%{"data" => %{"errorKind" => kind}}, %{origin: :turn})
       when kind in ["pi_retry_exhausted", "pi_turn_failed"],
-      do: %{adapter_retry?: typed_turn_failures_enabled?()}
+      do: %{adapter_retry?: true}
 
   def failure_evidence(_reason, _context), do: %{}
 end

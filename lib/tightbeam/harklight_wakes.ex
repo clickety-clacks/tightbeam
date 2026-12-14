@@ -433,7 +433,7 @@ defmodule Tightbeam.HarklightWakes do
   # Opt-in focus commands and their watcher (Tightbeam.HarklightFocus).
   defdelegate focus_read(call, opts), to: Tightbeam.HarklightFocus, as: :read
   defdelegate focus_subscribe(db, call), to: Tightbeam.HarklightFocus, as: :subscribe
-  defdelegate focus_watcher(opts), to: Tightbeam.HarklightFocus, as: :child_spec_if_enabled
+  defdelegate focus_watcher(opts), to: Tightbeam.HarklightFocus, as: :watcher_child_spec
 
   # The decision-request relay (Tightbeam.DecisionRelay), off without a Harklight connection.
   defdelegate decision_relay(opts), to: Tightbeam.DecisionRelay, as: :child_spec
@@ -5874,9 +5874,7 @@ defmodule Tightbeam.HarklightWakes do
          %{baseline: nil} = feed
        )
        when is_map(focus) do
-    if Tightbeam.HarklightFocus.enabled?(),
-      do: {:ok, feed},
-      else: {:ok, schedule_worker_outage_finish(feed)}
+    {:ok, feed}
   end
 
   defp apply_listener_frame(_manager, _handle, %{"kind" => "focus"}, feed), do: {:ok, feed}

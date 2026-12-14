@@ -410,7 +410,6 @@ defmodule Tightbeam.HarnessPiTest do
     end
 
     test "enabled readiness patches only the expected npm version" do
-      Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
       root = tmp_dir!("pi-acp-pin")
       {target, bundle, package_json} = adapter_fixture(root, "0.0.36")
       source = release_bundle()
@@ -435,7 +434,6 @@ defmodule Tightbeam.HarnessPiTest do
     end
 
     test "enabled remote readiness applies the same patch through the remote shell" do
-      Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
       root = tmp_dir!("pi-acp-remote")
       {target, bundle, _package_json} = adapter_fixture(root)
       source = release_bundle()

@@ -4843,16 +4843,6 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "an exact Claude id reaches the local client when remote inventory is unavailable", ctx do
-    previous = Application.fetch_env(:tightbeam, :known_models)
-    Application.put_env(:tightbeam, :known_models, true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
-        :error -> Application.delete_env(:tightbeam, :known_models)
-      end
-    end)
-
     base_dir = role_test_base("claude-exact-model-unavailable-inventory")
     Archetypes.load!(base_dir)
     degrade_host_catalog("testhost", "claude", :refresh_failed)
@@ -4873,16 +4863,6 @@ defmodule Tightbeam.GatewayTest do
 
   test "effort reporting uses exact advisory metadata only when the runtime entry is absent",
        ctx do
-    previous = Application.fetch_env(:tightbeam, :known_models)
-    Application.put_env(:tightbeam, :known_models, true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
-        :error -> Application.delete_env(:tightbeam, :known_models)
-      end
-    end)
-
     start_supervised!({Tightbeam.KnownModels, base_dir: ctx.catalog_base})
     Archetypes.load!(role_test_base("known-model-effort"))
     model = Model.new("claude-haiku-5-5")
@@ -4903,17 +4883,8 @@ defmodule Tightbeam.GatewayTest do
              Gateway.session_status("k1", ctx.db).capabilities.setReasoning
   end
 
-  test "retired Claude subscription effort tiers are shown with Known Models off", ctx do
+  test "retired Claude subscription effort tiers are shown from bundled Known Models", ctx do
     start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
-    previous = Application.fetch_env(:tightbeam, :known_models)
-    Application.delete_env(:tightbeam, :known_models)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
-        :error -> Application.delete_env(:tightbeam, :known_models)
-      end
-    end)
 
     Archetypes.load!(role_test_base("retired-claude-effort"))
     model = Model.new("claude-haiku-5-5")
@@ -5961,7 +5932,6 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "spawn refuses a first preference that became disabled after manifest load", ctx do
-    Application.put_env(:tightbeam, :registry_routes, true)
     previous = Application.get_env(:tightbeam, :enabled_dormant_harnesses)
 
     on_exit(fn ->
@@ -6015,7 +5985,6 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "spawn uses an enabled first preference despite a disabled cached default", ctx do
-    Application.put_env(:tightbeam, :registry_routes, true)
     ensure_global_registry()
     previous = Application.get_env(:tightbeam, :enabled_dormant_harnesses)
 
@@ -6116,9 +6085,7 @@ defmodule Tightbeam.GatewayTest do
 
     spawn = Gateway.handlers(gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, sh))["spawn"]
 
-    for routes? <- [false, true] do
-      Application.put_env(:tightbeam, :registry_routes, routes?)
-
+    for routes? <- [true] do
       # An explicit harness turns the preference ring off.
       assert %{session_key: explicit} =
                spawn.(%{
@@ -6503,7 +6470,6 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "spawn and harness switch refuse disabled and unknown selections before writing", ctx do
-    Application.put_env(:tightbeam, :registry_routes, true)
     previous = Application.fetch_env(:tightbeam, :enabled_dormant_harnesses)
     Application.put_env(:tightbeam, :enabled_dormant_harnesses, [])
 
@@ -7430,7 +7396,6 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "Pi spawn records the exact named provider selected for readiness", ctx do
-    Application.put_env(:tightbeam, :registry_routes, true)
     ensure_global_registry()
     base_dir = placement_test_base("spawn-pi-named-provider", ["testhost-b"])
 
@@ -7544,7 +7509,6 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "invalid catalog provider refuses spawn, switch and retune before mutation", ctx do
-    Application.put_env(:tightbeam, :registry_routes, true)
     base_dir = role_test_base("invalid-provider-pair")
     Archetypes.load!(base_dir)
 
@@ -7595,7 +7559,6 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "a queued switch with a wrong or unknown provider leaves its source untouched", ctx do
-    Application.put_env(:tightbeam, :registry_routes, true)
     base_dir = role_test_base("invalid-queued-provider")
     config = gateway_config(base_dir, ctx.db, 0)
     before = Org.get(ctx.db, "k1")
@@ -11435,7 +11398,6 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "set_reasoning refuses an unresolved retained Pi provider before runtime mutation", ctx do
-    Application.put_env(:tightbeam, :registry_routes, true)
     base_dir = role_test_base("retained-pi-reasoning")
     Archetypes.load!(base_dir)
     ensure_global_registry()
@@ -12076,19 +12038,10 @@ defmodule Tightbeam.GatewayTest do
     refute_received {:unexpected_command, _}
   end
 
-  test "a disabled Antigravity host move never contacts a satellite under either registry flag",
+  test "a disabled Antigravity host move never contacts a satellite by registry routes",
        ctx do
-    previous = Application.fetch_env(:tightbeam, :registry_routes)
     base_dir = move_test_base(ctx.db, "antigravity-local-only")
-
-    on_exit(fn ->
-      File.rm_rf!(base_dir)
-
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :registry_routes, value)
-        :error -> Application.delete_env(:tightbeam, :registry_routes)
-      end
-    end)
+    on_exit(fn -> File.rm_rf!(base_dir) end)
 
     assert {:ok, []} =
              DB.query(
@@ -12102,9 +12055,7 @@ defmodule Tightbeam.GatewayTest do
     sh = fn command -> flunk("remote Antigravity move invoked #{inspect(command)}") end
     tune = Gateway.handlers(gateway_config(base_dir, ctx.db, 0) |> Map.put(:sh, sh))["tune"]
 
-    for routes? <- [false, true] do
-      Application.put_env(:tightbeam, :registry_routes, routes?)
-
+    for routes? <- [true] do
       assert %{code: "antigravity_interactive_disabled"} =
                tune.(%{
                  origin: "user:carla",
@@ -12122,7 +12073,6 @@ defmodule Tightbeam.GatewayTest do
     on_exit(fn -> File.rm_rf!(base_dir) end)
 
     for {key, value} <- [
-          registry_routes: false,
           antigravity_interactive: true,
           antigravity_cli: "/provisioned/agy",
           antigravity_native_home: "/provisioned/native"
@@ -12276,7 +12226,6 @@ defmodule Tightbeam.GatewayTest do
     on_exit(fn -> File.rm_rf!(base_dir) end)
 
     for {key, value} <- [
-          registry_routes: false,
           antigravity_interactive: true,
           antigravity_cli: "/fixture/agy",
           antigravity_native_home: nil
@@ -12421,7 +12370,6 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "set_host refuses a Pi local route without exact destination evidence", ctx do
-    Application.put_env(:tightbeam, :registry_routes, true)
     base_dir = move_test_base(ctx.db, "pi-unresolved-destination")
     on_exit(fn -> File.rm_rf!(base_dir) end)
     source = test_workdir(base_dir, "k1")
@@ -12474,7 +12422,7 @@ defmodule Tightbeam.GatewayTest do
     end
   end
 
-  test "a host move of a legacy Pi local session is refused only with registry routes", ctx do
+  test "a host move of a legacy Pi local session is refused by registry routes", ctx do
     base_dir = move_test_base(ctx.db, "pi-legacy-provider")
     on_exit(fn -> File.rm_rf!(base_dir) end)
     source = test_workdir(base_dir, "k1")
@@ -12513,17 +12461,9 @@ defmodule Tightbeam.GatewayTest do
     Org.set_harness(ctx.db, "k1", "pi", "opencode_go", model)
     before = Org.get(ctx.db, "k1")
 
-    Application.put_env(:tightbeam, :registry_routes, true)
     assert %{code: "invalid_provider"} = tune.(move)
     assert Org.get(ctx.db, "k1") == before
     refute_received :workspace_move
-
-    Application.put_env(:tightbeam, :registry_routes, false)
-    assert tune.(move) == %{ok: true, host: "worker"}
-    assert_received :workspace_move
-
-    assert %{host: "worker", harness: "pi", provider: "opencode_go", model: ^model} =
-             Org.get(ctx.db, "k1")
   end
 
   test "set_harness readiness denial leaves Org unchanged", ctx do

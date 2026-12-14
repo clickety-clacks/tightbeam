@@ -586,16 +586,6 @@ defmodule Tightbeam.HarnessSwitchContextTest do
   end
 
   test "known Claude entries resolve empty-catalog compaction without bypassing credentials" do
-    previous = Application.fetch_env(:tightbeam, :known_models)
-    Application.put_env(:tightbeam, :known_models, true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
-        :error -> Application.delete_env(:tightbeam, :known_models)
-      end
-    end)
-
     start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
     db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
     :ok = Tightbeam.Schema.ensure_all(db)
@@ -624,15 +614,6 @@ defmodule Tightbeam.HarnessSwitchContextTest do
 
   test "retired Claude subscription metadata supports compactor routes and destination sizing" do
     start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
-    previous = Application.fetch_env(:tightbeam, :known_models)
-    Application.put_env(:tightbeam, :known_models, false)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
-        :error -> Application.delete_env(:tightbeam, :known_models)
-      end
-    end)
 
     db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
     :ok = Tightbeam.Schema.ensure_all(db)

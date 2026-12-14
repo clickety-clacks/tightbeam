@@ -534,7 +534,7 @@ defmodule Tightbeam.HarklightLifecycle do
         &(String.starts_with?(&1, "w_harklight_") or String.starts_with?(&1, "wr_"))
       )
 
-    if Tightbeam.FeatureFlags.read(:harklight_postclose_chat_clause) == true and ids != [] do
+    if ids != [] do
       now = System.system_time(:millisecond)
 
       clauses =

@@ -91,9 +91,6 @@ defmodule Tightbeam.TurnFailureNoticeTest do
     assert {:ok, []} =
              DB.query(ctx.db, "UPDATE sessions SET harness='pi' WHERE sessionKey=?1", [reviewer])
 
-    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
-    on_exit(fn -> Application.delete_env(:tightbeam, :pi_typed_turn_failures_enabled) end)
-
     wake =
       Wakes.schedule(ctx.db, %{
         session_key: reviewer,

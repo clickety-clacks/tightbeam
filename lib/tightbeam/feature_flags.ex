@@ -13,7 +13,6 @@ defmodule Tightbeam.FeatureFlags do
   @early_startup [
     {"TIGHTBEAM_HARNESS_VERSION_SEEN", :harness_version_seen, "TIGHTBEAM_HARNESS_VERSION_SEEN",
      false, :data, :boolean},
-    {"TIGHTBEAM_KNOWN_MODELS", :known_models, "TIGHTBEAM_KNOWN_MODELS", false, :none, :boolean},
     {"TIGHTBEAM_KNOWN_MODELS_REFRESH", :known_models_refresh, "TIGHTBEAM_KNOWN_MODELS_REFRESH",
      false, :data, :boolean},
     {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", :antigravity_interactive,
@@ -22,8 +21,6 @@ defmodule Tightbeam.FeatureFlags do
      "TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE", false, :schema, :enable_only},
     {"TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING", :harklight_item_id_matching,
      "TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING", false, :schema, :enable_only},
-    {"TIGHTBEAM_PI_TYPED_TURN_FAILURES", :pi_typed_turn_failures_enabled,
-     "TIGHTBEAM_PI_TYPED_TURN_FAILURES", false, :data, :one_only},
     {"TIGHTBEAM_COORDINATOR_HOLD_DECISIONS", :coordinator_hold_decisions_enabled,
      "TIGHTBEAM_COORDINATOR_HOLD_DECISIONS", true, :data, :boolean},
     {"TIGHTBEAM_DIAGNOSTIC_EXPIRY", :diagnostic_expiry, "TIGHTBEAM_DIAGNOSTIC_EXPIRY", false,
@@ -33,8 +30,6 @@ defmodule Tightbeam.FeatureFlags do
      "TIGHTBEAM_ROW_REACTION_ASSIGN_WRITER", false, :data, :boolean},
     {"TIGHTBEAM_WORK_ITEM_STATE_CAPTURE", :row_reaction_work_item_state_capture,
      "TIGHTBEAM_WORK_ITEM_STATE_CAPTURE", false, :data, :boolean},
-    {"TIGHTBEAM_REGISTRY_ROUTES", :registry_routes, "TIGHTBEAM_REGISTRY_ROUTES", false, :data,
-     :boolean},
     {"harness_switch_context_enabled", :harness_switch_context_enabled,
      "TIGHTBEAM_HARNESS_SWITCH_CONTEXT_ENABLED", true, :data, :boolean},
     {"TIGHTBEAM_PEOPLE_MESSAGING", :people_messaging_enabled, "TIGHTBEAM_PEOPLE_MESSAGING", false,
@@ -47,10 +42,6 @@ defmodule Tightbeam.FeatureFlags do
      false, :data, :boolean},
     {"harklight_pending_open_enabled", :harklight_pending_open_enabled,
      "TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED", false, :schema, :boolean},
-    {"harklight_focus_optin", :harklight_focus_optin, "TIGHTBEAM_HARKLIGHT_FOCUS_OPTIN", true,
-     :schema, :boolean},
-    {"harklight_postclose_chat_clause", :harklight_postclose_chat_clause,
-     "TIGHTBEAM_HARKLIGHT_POSTCLOSE_CHAT_CLAUSE", true, :none, :boolean},
     {"harklight_shared_feed", :harklight_shared_feed, "TIGHTBEAM_HARKLIGHT_SHARED_FEED", false,
      :schema, :boolean},
     {"provider_accounts_enabled", :provider_accounts_enabled,
@@ -59,14 +50,8 @@ defmodule Tightbeam.FeatureFlags do
      "TIGHTBEAM_TEST_PROVIDER_BASE_URLS", nil, :none, :provider_base_urls}
   ]
   @late_startup [
-    {"TIGHTBEAM_WORK_ITEM_FOLLOWTHROUGH_ENABLED", :work_item_followthrough_enabled,
-     "TIGHTBEAM_WORK_ITEM_FOLLOWTHROUGH_ENABLED", false, :data, :enable_only},
     {"TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED", :work_item_indicators_enabled,
      "TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED", false, :none, :boolean},
-    {"TIGHTBEAM_WAIT_LINKS_ENABLED", :wait_links_enabled, "TIGHTBEAM_WAIT_LINKS_ENABLED", false,
-     :data, :enable_only},
-    {"TIGHTBEAM_WORK_ITEM_WAITS_ENABLED", :work_item_waits_enabled,
-     "TIGHTBEAM_WORK_ITEM_WAITS_ENABLED", false, :data, :enable_only},
     {"holder-prod-hourly-cap", :holder_prod_hourly_cap, "TIGHTBEAM_HOLDER_PROD_HOURLY_CAP", 16,
      :data, :cap},
     {nil, :holder_prod_report_only, "TIGHTBEAM_HOLDER_PROD_REPORT_ONLY", false, :data,
@@ -134,8 +119,6 @@ defmodule Tightbeam.FeatureFlags do
     end
   end
 
-  defp parse("1", :one_only, _env), do: {:ok, true}
-  defp parse(_value, :one_only, _env), do: :ignore
   defp parse(value, :raw, _env), do: {:ok, value}
 
   defp parse(value, :provider_base_urls, env),
@@ -193,20 +176,6 @@ defmodule Tightbeam.FeatureFlags do
   def row_reaction_assign_writer?, do: read(:row_reaction_assign_writer) == true
 
   @doc """
-  Whether new routes are validated against the harness registry: the selected
-  adapter must own the catalog entry's credential provider, explicit `--harness`
-  wins over the archetype preference at spawn, and Main and Tour Guide seeding,
-  host moves and queued harness changes resolve their provider through
-  `Tightbeam.Harness.Route`.
-
-  Configured as `config :tightbeam, :registry_routes, true`, or with
-  `TIGHTBEAM_REGISTRY_ROUTES=true` for a packaged gateway. Disabled by default.
-  When disabled, write paths record and check providers as before.
-  """
-  @spec registry_routes?() :: boolean()
-  def registry_routes?, do: read(:registry_routes) == true
-
-  @doc """
   Whether converted post-commit follow-ups are written as data rows (format 2)
   instead of closure rows (format 1).
 
@@ -223,9 +192,6 @@ defmodule Tightbeam.FeatureFlags do
   @doc "Whether ordinary prompt retries write linked payloads."
   @spec compact_wake_writes?() :: boolean()
   def compact_wake_writes?, do: read(:compact_wake_writes) == true
-
-  @doc "Whether consumers may use the shipped advisory model metadata."
-  def known_models?, do: Tightbeam.KnownModels.Lookup.enabled?()
 
   @doc "Whether the Antigravity harness is opted in."
   @spec antigravity_interactive?() :: boolean()

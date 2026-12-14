@@ -1087,8 +1087,6 @@ defmodule Tightbeam.OrgTest do
   end
 
   test "a provider-only change commits even when the harness and model match", %{db: db} do
-    Application.put_env(:tightbeam, :registry_routes, true)
-
     original =
       Org.create(
         db,

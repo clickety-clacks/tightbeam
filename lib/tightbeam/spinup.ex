@@ -374,9 +374,7 @@ defmodule Tightbeam.Spinup do
   end
 
   defp credential_ready?(target, module, home, provider, names) do
-    if Tightbeam.FeatureFlags.registry_routes?(),
-      do: route_credential_ready?(target, module, home, provider, names),
-      else: legacy_credential_ready?(target, module, home, provider, names)
+    route_credential_ready?(target, module, home, provider, names)
   end
 
   # A registry-validated local route always names its endpoint file.

@@ -1945,11 +1945,7 @@ defmodule Tightbeam.Wakes do
 
   @doc false
   def register_work_item_wait_in_txn(txn, input, declaration) do
-    if Tightbeam.WorkItemWaits.enabled?() do
-      register_enabled_work_item_wait_in_txn(txn, input, declaration)
-    else
-      {:error, Tightbeam.WorkItemWaits.disabled_error()}
-    end
+    register_enabled_work_item_wait_in_txn(txn, input, declaration)
   end
 
   defp register_enabled_work_item_wait_in_txn(txn, input, declaration) do
@@ -6003,7 +5999,7 @@ defmodule Tightbeam.Wakes do
       ", (SELECT startedAt FROM turns WHERE turns.wakeId=wakes.wakeId)" <>
       ", (SELECT endedAt FROM turns WHERE turns.wakeId=wakes.wakeId)" <>
       ", " <>
-      if(Tightbeam.WaitLinks.enabled?(), do: Tightbeam.WaitLinks.excluded_sql("wakes"), else: "0")
+      Tightbeam.WaitLinks.excluded_sql("wakes")
   end
 
   defp wake_with_delivery_projection(row) do

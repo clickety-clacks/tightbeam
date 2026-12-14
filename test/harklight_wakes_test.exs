@@ -245,17 +245,6 @@ defmodule Tightbeam.HarklightWakesTest do
       end)
     end
 
-    flag = :harklight_focus_optin
-    previous = Application.fetch_env(:tightbeam, flag)
-    Application.put_env(:tightbeam, flag, tags[:focus_optin] == true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
-        :error -> Application.delete_env(:tightbeam, flag)
-      end
-    end)
-
     db = :"harklight_wakes_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = ensure_all_schemas(db)
@@ -2146,19 +2135,6 @@ defmodule Tightbeam.HarklightWakesTest do
     }
   end
 
-  defp with_postclose_chat_clause(value) do
-    flag = :harklight_postclose_chat_clause
-    previous = Application.fetch_env(:tightbeam, flag)
-    Application.put_env(:tightbeam, flag, value)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
-        :error -> Application.delete_env(:tightbeam, flag)
-      end
-    end)
-  end
-
   defp claimed_prompt(db, wake_id, prompt) do
     {:ok, decorated} =
       DB.transaction(db, &HarklightLifecycle.decorate_turn_in_txn(&1, wake_id, prompt))
@@ -2186,7 +2162,6 @@ defmodule Tightbeam.HarklightWakesTest do
   test "a chat after the message closes carries the minutes left when the agent receives it", %{
     db: db
   } do
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 6 * 60_000 + 30_000)
     prompt = claimed_prompt(db, entry_wake(db, "discussion"), "base")
 
@@ -2200,7 +2175,6 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "a chat received after its window reports no minutes left", %{db: db} do
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) - 5 * 60_000)
 
     assert claimed_prompt(db, entry_wake(db, "discussion"), "base") =~
@@ -2208,7 +2182,6 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "one minute left reads in the singular", %{db: db} do
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 30_000)
 
     assert claimed_prompt(db, entry_wake(db, "discussion"), "base") =~
@@ -2222,7 +2195,6 @@ defmodule Tightbeam.HarklightWakesTest do
     alias Tightbeam.NoticeBatcher
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 6 * 60_000 + 30_000)
     root = entry_wake(db, "discussion")
 
@@ -2258,7 +2230,6 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "a reused prompt's earlier clause is replaced with a fresh one", %{db: db} do
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 60_000)
 
     stale =
@@ -2274,7 +2245,6 @@ defmodule Tightbeam.HarklightWakesTest do
     db: db,
     main: main
   } do
-    with_postclose_chat_clause(true)
     follower = follower_session(db, main, "agent:postclose-follower")
 
     {:ok, _} =
@@ -2299,17 +2269,8 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "a chat without a chat window carries no post-close clause", %{db: db} do
-    with_postclose_chat_clause(true)
-
     assert :ok =
              HarklightWakes.capture_feed(db, @handle, 1, [feed_chat(1, "request", "open")], :live)
-
-    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") == "base"
-  end
-
-  test "the post-close clause stays off while its flag is off", %{db: db} do
-    with_postclose_chat_clause(false)
-    capture_late_chat(db, System.system_time(:millisecond) + 60_000)
 
     assert claimed_prompt(db, entry_wake(db, "discussion"), "base") == "base"
   end
@@ -10687,7 +10648,6 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, [[5]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
   end
 
-  @tag :focus_optin
   test "with opt-in focus a live focus frame is ignored without a database write", %{db: db} do
     :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
     now = System.system_time(:millisecond)
@@ -10749,7 +10709,6 @@ defmodule Tightbeam.HarklightWakesTest do
              ])
   end
 
-  @tag :focus_optin
   test "with opt-in focus the steady timer still finishes a recovered outage", %{db: db} do
     :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
     now = System.system_time(:millisecond)

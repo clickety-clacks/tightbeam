@@ -52,7 +52,7 @@ defmodule Tightbeam.WorkItemIndicators do
     states = StateResources.query_work_item_states(txn, named, principal)
     visible = Enum.filter(named, &is_map_key(states, &1))
     # Waits, questions and running come from wait links and follow their flag.
-    linked = if WaitLinks.enabled?(), do: WaitLinks.linked(txn, visible), else: %{}
+    linked = WaitLinks.linked(txn, visible)
     running = running_cards(txn, visible, principal)
 
     %{

@@ -805,8 +805,6 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
   end
 
   test "a Pi typed prompt failure fails the turn without resolving or replaying anything" do
-    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
-
     with_gateway(fn %{db: db, config: config, lane: lane} ->
       config = Map.put(config, :model_catalog, route_catalog("pi"))
       first = Model.new("synthetic-first", effort: "low")
@@ -954,16 +952,13 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
     end)
   end
 
-  for {label, harness, typed?, enabled?} <- [
-        {"a Pi typed", "pi", true, true},
-        {"a non-Pi typed", "fixture", true, true},
-        {"an untyped Pi", "pi", false, true},
-        {"a Pi typed with the flag off", "pi", true, false}
+  for {label, harness, typed?} <- [
+        {"a Pi typed", "pi", true},
+        {"a non-Pi typed", "fixture", true},
+        {"an untyped Pi", "pi", false}
       ] do
-    @tag harness: harness, typed: typed?, enabled: enabled?
+    @tag harness: harness, typed: typed?
     test "#{label} rate-limit failure of a wake-delivered prompt and its wake retry", ctx do
-      Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, ctx.enabled)
-
       with_gateway(fn %{db: db, config: config} ->
         config = Map.put(config, :model_catalog, route_catalog(ctx.harness))
         first = Model.new("synthetic-first", effort: "low")
@@ -1075,7 +1070,7 @@ defmodule Tightbeam.ModelSelectionRingDownTest do
             session_key
           ])
 
-        if ctx.enabled and ctx.typed and ctx.harness == "pi" do
+        if ctx.typed and ctx.harness == "pi" do
           assert {wake_retries, health_redeliveries, successors, queued} == {0, 0, 0, 0}
         else
           # Controls: another harness's typed failure, or a Pi failure without the
