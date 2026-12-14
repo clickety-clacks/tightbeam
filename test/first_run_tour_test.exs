@@ -165,9 +165,7 @@ defmodule Tightbeam.FirstRunTourTest do
     assert :ok = FirstRunTour.ensure(db, @defaults)
     tour = Org.get_setting(db, @setting)
     assert {:ok, ^tour, false} = Roles.resolve(db, "tour-guide")
-
-    assert [%{session_key: ^tour, handle: nil}] =
-             Org.active_all_by_identity_name(db, "tour-guide")
+    assert [%{session_key: ^tour, handle: nil}] = Org.active_all_by_identity_name(db, "tour-guide")
   end
 
   test "pre-owner-publication interruptions still require admission recovery", %{

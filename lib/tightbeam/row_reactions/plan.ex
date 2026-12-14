@@ -556,9 +556,7 @@ defmodule Tightbeam.RowReactions.Plan do
          %{
            "kind" => "work_item_observation",
            "operation" => "owner_turn_completed",
-           "sourceAfter" => %{
-             "followThrough" => %{"ownerSessionKey" => owner, "misses" => misses}
-           }
+           "sourceAfter" => %{"followThrough" => %{"ownerSessionKey" => owner, "misses" => misses}}
          },
          %{
            "work_item" => %{"deliveryOwnerSessionKey" => owner},

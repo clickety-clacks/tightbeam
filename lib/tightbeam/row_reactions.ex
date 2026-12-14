@@ -1034,7 +1034,7 @@ defmodule Tightbeam.RowReactions do
 
   defp retryable_recovery_event?(%{"kind" => kind})
        when kind in @captured_kinds,
-       do: true
+    do: true
 
   defp retryable_recovery_event?(_event), do: false
 

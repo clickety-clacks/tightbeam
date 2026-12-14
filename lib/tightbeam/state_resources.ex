@@ -3961,9 +3961,7 @@ defmodule Tightbeam.StateResources do
       expected = item_fields(resource)
 
       expected =
-        if resource in ["wakes", "sessions"],
-          do: conditional_fields!(resource, expected, row),
-          else: expected
+        if resource in ["wakes", "sessions"], do: conditional_fields!(resource, expected, row), else: expected
 
       unless Enum.sort(keys) == Enum.sort(expected) do
         raise ArgumentError, "#{resource} public item has an extra or missing field"
@@ -4144,11 +4142,7 @@ defmodule Tightbeam.StateResources do
   end
 
   defp account_projection_storage?(source) do
-    query(
-      source,
-      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_accounts'",
-      []
-    ) ==
+    query(source, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_accounts'", []) ==
       [[1]]
   end
 
