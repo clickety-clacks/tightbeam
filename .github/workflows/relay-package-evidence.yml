@@ -72,9 +72,6 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then
             test "$(cat _build/npm/source-sha)" = "$EXPECTED_SHA"
             (cd _build/npm && sha256sum --strict --check SHA256SUMS)
-            for archive in _build/npm/tightbeam-*.tgz; do
-              python3 packaging/extract-payload.py "$archive" _build/npm
-            done
           else
             git config user.name "Relay package smoke"
             git config user.email relay-smoke@example.invalid
@@ -82,13 +79,16 @@ jobs:
             sh packaging/assemble.sh
           fi
           platform=$(uname -s | tr 'A-Z' 'a-z')
+          extracted=$(mktemp -d)
+          trap 'rm -rf "$extracted"' EXIT
           for archive in _build/npm/tightbeam-*.tgz; do
             shasum -a 256 "$archive"
             sh packaging/verify-payload.sh "$archive"
             python3 packaging/relay-payload.py verify-archive "$archive" "$platform" \
               --manual priv/guidance/operating-manual.md
+            python3 packaging/extract-payload.py "$archive" "$extracted"
             python3 packaging/smoke/relay-state-owner.py \
-              _build/npm/tightbeam/optional/harklight-people-relay/source/relay.py
+              "$extracted/tightbeam/optional/harklight-people-relay/source/relay.py"
           done | tee "$RUNNER_TEMP/relay-archive.log"
 
       - name: Run the exact Linux package on clean Bookworm
