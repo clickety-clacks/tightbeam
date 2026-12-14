@@ -4,12 +4,12 @@ defmodule Tightbeam.HolderProd.Scheduler do
 
   require Logger
 
-  alias Tightbeam.{DB, HolderProd}
+  alias Tightbeam.{DB, FeatureFlags, HolderProd}
   alias Tightbeam.DB.Txn
   alias Tightbeam.HolderProd.TurnFinishMetrics
 
-  @scan_interval :timer.minutes(1)
   @prune_interval :timer.hours(1)
+  @max_timer_ms 4_294_967_295
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -20,7 +20,13 @@ defmodule Tightbeam.HolderProd.Scheduler do
     TurnFinishMetrics.start()
     Process.send_after(self(), :prune_latency, @prune_interval)
 
-    {:ok, %{db: Keyword.fetch!(opts, :db), timer: nil}, {:continue, :scan}}
+    state = %{
+      db: Keyword.fetch!(opts, :db),
+      timer: nil,
+      interval_seconds: FeatureFlags.read(:holder_prod_scan_interval_seconds)
+    }
+
+    {:ok, state, {:continue, :scan}}
   end
 
   @impl true
@@ -30,10 +36,15 @@ defmodule Tightbeam.HolderProd.Scheduler do
   def handle_cast(:settings_changed, state), do: {:noreply, scan_and_schedule(state)}
 
   @impl true
-  def handle_info({:timeout, timer, :scan}, %{timer: timer} = state),
-    do: {:noreply, scan_and_schedule(%{state | timer: nil})}
+  def handle_info({:timeout, timer, {:scan, due_at}}, %{timer: timer} = state) do
+    if due_at <= System.monotonic_time(:millisecond) do
+      {:noreply, scan_and_schedule(%{state | timer: nil})}
+    else
+      {:noreply, %{state | timer: schedule_at(due_at)}}
+    end
+  end
 
-  def handle_info({:timeout, _stale, :scan}, state), do: {:noreply, state}
+  def handle_info({:timeout, _stale, {:scan, _due_at}}, state), do: {:noreply, state}
 
   def handle_info(:prune_latency, state) do
     TurnFinishMetrics.prune()
@@ -44,29 +55,31 @@ defmodule Tightbeam.HolderProd.Scheduler do
   defp scan_and_schedule(state) do
     if state.timer, do: Process.cancel_timer(state.timer)
 
-    result = DB.background_pass(fn -> HolderProd.sweep(state.db, System.system_time(:millisecond)) end)
-
-    timer =
-      case result do
-        {:ok, {"off", 0}} ->
-          nil
-
-        {:ok, {"report-only", count}} when count > 0 ->
+    case DB.background_pass(fn -> HolderProd.scan(state.db, System.system_time(:millisecond)) end) do
+      {:ok, {%{mode: mode, scan_interval_seconds: seconds}, count}} ->
+        if mode == "report-only" and count > 0 do
           Logger.info("holder_prod_would_send count=#{count}")
-          schedule()
+        end
 
-        {:error, error} ->
-          Logger.warning("holder prod sweep deferred: #{inspect(error)}")
-          schedule()
+        timer = if mode == "off", do: nil, else: schedule(seconds)
+        %{state | timer: timer, interval_seconds: seconds}
 
-        _ ->
-          schedule()
-      end
+      {:error, error} ->
+        Logger.warning("holder prod sweep deferred: #{inspect(error)}")
+        %{state | timer: schedule(state.interval_seconds)}
 
-    %{state | timer: timer}
+      :ok ->
+        %{state | timer: schedule(state.interval_seconds)}
+    end
   end
 
   # Eligibility depends on cross-record activity; reconciling on a slow
   # independent timer avoids running the global query on every turn end.
-  defp schedule, do: :erlang.start_timer(@scan_interval, self(), :scan)
+  defp schedule(seconds), do: schedule_at(System.monotonic_time(:millisecond) + seconds * 1_000)
+
+  # Long configured intervals can outlast a single runtime timer.
+  defp schedule_at(due_at) do
+    delay = min(@max_timer_ms, max(0, due_at - System.monotonic_time(:millisecond)))
+    :erlang.start_timer(delay, self(), {:scan, due_at})
+  end
 end

@@ -228,6 +228,105 @@ defmodule Tightbeam.CliIntegrationTest do
     }
   end
 
+  test "HolderProd CLI settings change the running scheduler and bound pending admissions", ctx do
+    scheduler = Tightbeam.HolderProd.Scheduler
+    scan_interval = "holder-prod-scan-interval-seconds"
+    per_scan_cap = "holder-prod-per-scan-cap"
+
+    run = fn args ->
+      System.cmd(ctx.binary, ["config" | args] ++ ["--as-user", ctx.session.owner_user_id],
+        cd: ctx.outside,
+        env: [
+          {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
+          {"TIGHTBEAM_TOKEN", "tbc_cli_integration"}
+        ],
+        stderr_to_stdout: true
+      )
+    end
+
+    get = fn setting ->
+      assert {output, 0} = run.(["get", setting])
+      JSON.decode!(output)
+    end
+
+    set = fn setting, value ->
+      assert {output, 0} = run.(["set", setting, to_string(value)])
+      assert %{"value" => ^value, "source" => "persisted"} = JSON.decode!(output)
+    end
+
+    assert %{"value" => 60, "source" => "default"} = get.(scan_interval)
+    assert %{"value" => 16, "source" => "default"} = get.(per_scan_cap)
+    assert %{"value" => "off", "source" => "default"} = get.("holder-prod-mode")
+    assert %{"value" => 16, "source" => "default"} = get.("holder-prod-hourly-cap")
+    assert %{"value" => 30, "source" => "default"} = get.("holder-prod-quiet-minutes")
+
+    for setting <- [scan_interval, per_scan_cap] do
+      assert {message, 1} = run.(["set", setting, "0"])
+      assert message =~ "#{setting} must be a positive integer"
+    end
+
+    pending = fn ->
+      assert {:ok, [[count]]} =
+               DB.query(ctx.db, """
+               SELECT COUNT(*) FROM assignment_holder_prod_attempts a
+               JOIN wakes w ON w.wakeId=a.wakeId WHERE w.state='pending'
+               """)
+
+      count
+    end
+
+    pid = start_supervised!({scheduler, db: ctx.db})
+    assert %{timer: nil} = :sys.get_state(pid)
+    set.(per_scan_cap, 1)
+    assert pending.() == 0
+
+    set.("holder-prod-mode", "sending")
+    assert %{timer: initial_timer} = :sys.get_state(pid)
+    assert is_reference(initial_timer)
+
+    opened = System.system_time(:millisecond) - :timer.hours(1)
+
+    for holder <- [ctx.session.session_key, ctx.worker.session_key] do
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 """
+                 INSERT INTO assignments(id,subject,holderKey,openedBySession,openedAt,state)
+                 VALUES (?1,'Fixture work',?2,?3,?4,'open')
+                 """,
+                 ["asg_#{holder}", holder, ctx.session.session_key, opened]
+               )
+    end
+
+    at = System.system_time(:millisecond)
+
+    counts =
+      1..4
+      |> Task.async_stream(fn _ -> Tightbeam.HolderProd.sweep(ctx.db, at) end)
+      |> Enum.map(fn {:ok, {:ok, {"sending", count}}} -> count end)
+
+    assert Enum.sum(counts) == 1
+    assert pending.() == 1
+    assert {:ok, {"sending", 0}} = Tightbeam.HolderProd.sweep(ctx.db, at)
+    assert pending.() == 1
+
+    :erlang.trace(pid, true, [:receive])
+    set.(scan_interval, 1)
+    assert %{timer: short_timer} = :sys.get_state(pid)
+    assert short_timer != initial_timer
+    assert_receive {:trace, ^pid, :receive, {:timeout, ^short_timer, {:scan, _due_at}}}, 5_000
+    :erlang.trace(pid, false, [:receive])
+    assert %{timer: next_timer} = :sys.get_state(pid)
+    assert next_timer != short_timer
+    assert pending.() == 1
+
+    set.(per_scan_cap, 2)
+    :sys.get_state(pid)
+    assert pending.() == 2
+    assert %{"value" => 1, "source" => "persisted"} = get.(scan_interval)
+    assert %{"value" => 2, "source" => "persisted"} = get.(per_scan_cap)
+  end
+
   test "rule set, show, and withdraw reach the gateway as the active role holder", ctx do
     previous = Application.get_env(:tightbeam, :subtree_rules)
 

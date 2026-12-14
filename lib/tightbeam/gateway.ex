@@ -8392,7 +8392,8 @@ defmodule Tightbeam.Gateway do
       code: "invalid",
       message:
         "config supports get/set default-archetype, default-priority, holder-prod-hourly-cap, " <>
-          "holder-prod-mode, or holder-prod-quiet-minutes"
+          "holder-prod-mode, holder-prod-quiet-minutes, holder-prod-scan-interval-seconds, " <>
+          "or holder-prod-per-scan-cap"
     }
   end
 

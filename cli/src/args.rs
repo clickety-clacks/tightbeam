@@ -1819,17 +1819,21 @@ COMMANDS:
   config get default-archetype|default-priority  read an organization default
   config set default-archetype <name>            set the default spawn archetype
   config set default-priority <0..8>              set the default card priority
-  config get holder-prod-hourly-cap|holder-prod-mode|holder-prod-quiet-minutes
-      Read the effective value and its source (persisted, environment, or default).
+  config get <holder-prod setting>
+      Read any holder-prod setting below and its source (persisted, environment, or default).
   config set holder-prod-hourly-cap <positive integer>
   config set holder-prod-mode sending|report-only|off
   config set holder-prod-quiet-minutes <1..525600>
+  config set holder-prod-scan-interval-seconds <positive integer>
+  config set holder-prod-per-scan-cap <positive integer>
       Apply a holder prod setting immediately and persist it across restarts.
       Report-only records what would be sent. Off stops holder prods.
       Stored values override boot defaults from TIGHTBEAM_HOLDER_PROD_HOURLY_CAP,
-      TIGHTBEAM_HOLDER_PROD_MODE, and TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES.
+      TIGHTBEAM_HOLDER_PROD_MODE, TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES,
+      TIGHTBEAM_HOLDER_PROD_SCAN_INTERVAL_SECONDS, and TIGHTBEAM_HOLDER_PROD_PER_SCAN_CAP.
       With MODE unset, legacy TIGHTBEAM_HOLDER_PROD_REPORT_ONLY=true selects
-      report-only. The built-in defaults are 16 per hour, off, and 30 minutes.
+      report-only. Built-in defaults are 16 per rolling hour, mode off,
+      30 quiet minutes, a scan every 60 seconds, and 16 admissions per scan.
       To enable sending without a restart, set holder-prod-mode to sending.
   holder-prod-report [--since <epochMs>] [--until <epochMs>]
       Admin read. Report delivered prods, the next recorded holder action,
@@ -6241,7 +6245,7 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
         parsed.positional.get(3),
         parsed.positional.get(4),
     ) {
-        (Some("get"), Some(setting @ ("default-archetype" | "default-priority" | "holder-prod-hourly-cap" | "holder-prod-mode" | "holder-prod-quiet-minutes")), None, None) => Ok(Command::ConfigGet {
+        (Some("get"), Some(setting @ ("default-archetype" | "default-priority" | "holder-prod-hourly-cap" | "holder-prod-mode" | "holder-prod-quiet-minutes" | "holder-prod-scan-interval-seconds" | "holder-prod-per-scan-cap")), None, None) => Ok(Command::ConfigGet {
             identity: identity(flags)?,
             setting: setting.to_owned(),
             harness: None,
@@ -6275,7 +6279,7 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
                 harness: None,
             })
         }
-        (Some("set"), Some(setting @ ("holder-prod-hourly-cap" | "holder-prod-quiet-minutes")), Some(value), None) => {
+        (Some("set"), Some(setting @ ("holder-prod-hourly-cap" | "holder-prod-quiet-minutes" | "holder-prod-scan-interval-seconds" | "holder-prod-per-scan-cap")), Some(value), None) => {
             let number = value
                 .parse::<u64>()
                 .ok()
@@ -6284,7 +6288,7 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
                     if setting == "holder-prod-quiet-minutes" {
                         "holder-prod-quiet-minutes must be an integer from 1 through 525600".to_owned()
                     } else {
-                        "holder-prod-hourly-cap must be a positive integer".to_owned()
+                        format!("{setting} must be a positive integer")
                     }
                 })?;
             Ok(Command::ConfigSet {

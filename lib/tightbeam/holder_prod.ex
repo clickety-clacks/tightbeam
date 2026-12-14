@@ -5,7 +5,6 @@ defmodule Tightbeam.HolderProd do
   alias Tightbeam.DB.Txn
 
   @hour_ms 60 * 60 * 1_000
-  @sweep_limit 16
   @marker "assignment-holder-prod-v1:"
   @prod_wake "origin='process:tightbeam' AND substr(obligationRef,1,#{byte_size(@marker)})='#{@marker}'"
   @joined_prod_wake "w.origin='process:tightbeam' AND substr(w.obligationRef,1,#{byte_size(@marker)})='#{@marker}'"
@@ -259,19 +258,24 @@ defmodule Tightbeam.HolderProd do
 
   @doc false
   def sweep(db, at) do
+    with {:ok, {%{mode: mode}, count}} <- scan(db, at), do: {:ok, {mode, count}}
+  end
+
+  @doc false
+  def scan(db, at) do
     {reader_us, result} = :timer.tc(fn -> DB.read_transaction(db, &plan(&1, at)) end)
 
     case result do
-      {:ok, {%{mode: "off"}, []}} ->
-        {:ok, {"off", 0}}
+      {:ok, {%{mode: "off"} = settings, []}} ->
+        {:ok, {settings, 0}}
 
       {:ok, {settings, selected}} ->
         DB.transaction(db, fn txn ->
-          {writer_us, {mode, count}} =
+          {writer_us, {settings, count}} =
             :timer.tc(fn -> commit(txn, at, settings, selected) end)
 
-          record_scan(txn, at, mode, reader_us, writer_us, length(selected), count)
-          {mode, count}
+          record_scan(txn, at, settings.mode, reader_us, writer_us, length(selected), count)
+          {settings, count}
         end)
 
       {:error, _error} = error ->
@@ -321,14 +325,12 @@ defmodule Tightbeam.HolderProd do
     {settings, selected}
   end
 
-  defp commit(_txn, _at, settings, []), do: {settings.mode, 0}
-
   defp commit(txn, at, planned_settings, selected) do
     settings = HolderProdConfig.scheduler_settings(txn)
     report_only = settings.mode == "report-only"
 
     count =
-      if settings == planned_settings do
+      if selected != [] and settings == planned_settings do
         selected
         |> Enum.take(slots(txn, at, settings))
         |> Enum.count(fn %{id: id, holder: holder, episode: episode} ->
@@ -346,9 +348,7 @@ defmodule Tightbeam.HolderProd do
         0
       end
 
-    # Keep the timer decision with the read pass. A concurrently committed
-    # settings change independently queues another pass after commit.
-    {settings.mode, count}
+    {settings, count}
   end
 
   defp due?(candidate, settings, at) do
@@ -391,7 +391,7 @@ defmodule Tightbeam.HolderProd do
   defp slots(_txn, _at, %{mode: "off"}), do: 0
 
   defp slots(txn, at, settings) do
-    used =
+    {used, reserved} =
       if settings.mode == "report-only" do
         [[n]] =
           Txn.q(
@@ -403,7 +403,7 @@ defmodule Tightbeam.HolderProd do
             [at - @hour_ms]
           )
 
-        n
+        {n, 0}
       else
         # A prod waiting behind its holder's queued or running turn cannot be
         # delivered yet and is judged again when it can, so it holds no slot.
@@ -416,10 +416,10 @@ defmodule Tightbeam.HolderProd do
           )
           """)
 
-        reserved + delivered_in_hour(txn, at)
+        {reserved + delivered_in_hour(txn, at), reserved}
       end
 
-    max(0, min(settings.cap - used, @sweep_limit))
+    max(0, min(settings.cap - used, settings.per_scan_cap - reserved))
   end
 
   # The rolling hour uses actual delivery time, so delayed reservations
