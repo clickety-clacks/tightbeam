@@ -98,6 +98,10 @@ if phase == "prepare" do
     printf '%s\n' '{"messages":[]}'
     exit 0
   fi
+  if [ "$1" = focus ]; then
+    printf '%s\n' '{"kind":"focus","data":{"focus":{"clients":[]}}}'
+    exec sleep 300
+  fi
   printf '%s\n' "$*" >> '#{calls_path}'
   if [ '#{scenario}' = 'crash-limit-partial-catch-up' ] && [ ! -f '#{root}/resume' ]; then
     printf '%s\n' '#{partial}'
