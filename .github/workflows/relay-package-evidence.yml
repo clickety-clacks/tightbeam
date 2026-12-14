@@ -5,6 +5,8 @@ on:
     paths:
       - ".github/workflows/relay-package-evidence.yml"
       - "packaging/assemble.sh"
+      - "packaging/linux-package-bookworm.*"
+      - "config/config.exs"
       # setup.mjs installs and reloads the Chat service the boundary smoke exercises.
       - "cli/src/setup.mjs"
       - "packaging/relay-*/**"
@@ -48,10 +50,17 @@ jobs:
           elixir-version: "1.19.5"
 
       - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'macOS'
 
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+
+      - name: Build the complete Linux package on Bookworm
+        if: runner.os == 'Linux'
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: sh packaging/linux-package-bookworm.sh build "$EXPECTED_SHA" _build/npm
 
       - name: Assemble and verify the standard package
         env:
@@ -59,19 +68,35 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          git config user.name "Relay package smoke"
-          git config user.email relay-smoke@example.invalid
-          mix deps.get
-          sh packaging/assemble.sh
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            test "$(cat _build/npm/source-sha)" = "$EXPECTED_SHA"
+            (cd _build/npm && sha256sum --strict --check SHA256SUMS)
+          else
+            git config user.name "Relay package smoke"
+            git config user.email relay-smoke@example.invalid
+            mix deps.get
+            sh packaging/assemble.sh
+          fi
           platform=$(uname -s | tr 'A-Z' 'a-z')
+          extracted=$(mktemp -d)
+          trap 'rm -rf "$extracted"' EXIT
           for archive in _build/npm/tightbeam-*.tgz; do
             shasum -a 256 "$archive"
             sh packaging/verify-payload.sh "$archive"
             python3 packaging/relay-payload.py verify-archive "$archive" "$platform" \
               --manual priv/guidance/operating-manual.md
+            python3 packaging/extract-payload.py "$archive" "$extracted"
             python3 packaging/smoke/relay-state-owner.py \
-              _build/npm/tightbeam/optional/harklight-people-relay/source/relay.py
+              "$extracted/tightbeam/optional/harklight-people-relay/source/relay.py"
           done | tee "$RUNNER_TEMP/relay-archive.log"
+
+      - name: Run the exact Linux package on clean Bookworm
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          for archive in _build/npm/tightbeam-*.tgz; do
+            sh packaging/linux-package-bookworm.sh verify-archive "$archive"
+          done | tee "$RUNNER_TEMP/linux-package-bookworm.log"
 
       - name: Verify the explicit lifecycle and ordinary setup boundary
         run: |
@@ -155,7 +180,10 @@ jobs:
         with:
           name: relay-package-evidence-${{ matrix.runner }}
           path: |
+            _build/npm/toolchain.txt
+            _build/npm/SHA256SUMS
             ${{ runner.temp }}/relay-archive.log
+            ${{ runner.temp }}/linux-package-bookworm.log
             ${{ runner.temp }}/relay-boundary.log
             ${{ runner.temp }}/bundled-agent.log
             ${{ runner.temp }}/relay-pair.log

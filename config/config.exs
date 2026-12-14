@@ -1,5 +1,9 @@
 import Config
 
+if System.get_env("TIGHTBEAM_BOOKWORM_BUILD") == "1" do
+  config :exqlite, :force_build, true
+end
+
 config :tightbeam, :escalation_decision_deadline_ms, 86_400_000
 
 config :tightbeam, :ledger_callbacks,
