@@ -1144,7 +1144,7 @@ defmodule Tightbeam.CompletionHandoffLightRailTest do
     assert root.session_key == "deliv-owner"
 
     assert :ok = Wakes.fire_due(ctx.scheduler)
-    [pending] = pending_reminders(ctx.db, root.wake_id)
+    [pending] = await_pending_reminders(ctx.db, root.wake_id)
     assert pending.session_key == "deliv-owner"
 
     unrelated_assignment =
