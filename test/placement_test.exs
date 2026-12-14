@@ -1032,6 +1032,7 @@ defmodule Tightbeam.PlacementTest do
   # path passed the whole suite — the exact regression the ticket is about.
   test "every harness resolves its local adapter under base_dir, never a sibling checkout",
        %{base_dir: base_dir, db: db} do
+    place_pi_adapter!(base_dir)
     execution_home = Path.join(base_dir, "cursor-execution-test-home")
     File.mkdir_p!(execution_home)
 
@@ -1451,6 +1452,7 @@ defmodule Tightbeam.PlacementTest do
   } do
     :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
     host = Placement.local_host_name()
+
     config = %{
       base_dir: base_dir,
       db: db,
@@ -2407,6 +2409,7 @@ defmodule Tightbeam.PlacementTest do
     base_dir: base_dir,
     db: db
   } do
+    place_pi_adapter!(base_dir)
     host = Placement.local_host_name()
 
     config = %{
@@ -2812,5 +2815,24 @@ defmodule Tightbeam.PlacementTest do
     Identity.edit!(base_dir, "default", {:skill, name, false}, body, "test")
     Archetypes.load!(base_dir)
     Path.join([base_dir, "identity", "skills", name, "SKILL.md"])
+  end
+
+  defp place_pi_adapter!(base) do
+    package = Path.join([base, "adapters", "node_modules", "pi-acp"])
+    adapter = Path.join([base, "adapters", "node_modules", ".bin", "pi-acp"])
+
+    source =
+      Path.join(__DIR__, "fixtures/pi_acp/pi-acp-0.0.35-dist-index.js.gz.b64")
+      |> File.read!()
+      |> String.replace(~r/\s+/u, "")
+      |> Base.decode64!()
+      |> :zlib.gunzip()
+
+    File.mkdir_p!(Path.join(package, "dist"))
+    File.mkdir_p!(Path.dirname(adapter))
+    File.write!(Path.join(package, "package.json"), JSON.encode!(%{"version" => "0.0.35"}))
+    File.write!(Path.join(package, "dist/index.js"), source)
+    File.write!(adapter, "#!/bin/sh\nexit 0\n")
+    File.chmod!(adapter, 0o755)
   end
 end

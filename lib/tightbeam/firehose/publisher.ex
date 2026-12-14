@@ -95,9 +95,7 @@ defmodule Tightbeam.Firehose.Publisher do
   def accepted_in_txn(%Txn{} = txn, call, result) do
     signal_current_state_from_acceptance(txn, call, result)
     call =
-      if Tightbeam.WaitLinks.enabled?(),
-        do: with_source_work_item_ref(txn, call, result),
-        else: call
+      with_source_work_item_ref(txn, call, result)
 
     Txn.handoff(
       txn,
@@ -311,10 +309,9 @@ defmodule Tightbeam.Firehose.Publisher do
     end
 
     refs =
-      if Tightbeam.WaitLinks.enabled?() and
-           String.starts_with?(class, ["wake.", "decision_request."]),
-         do: Map.merge(refs, source_work_item_ref(txn, payload)),
-         else: refs
+      if String.starts_with?(class, ["wake.", "decision_request."]),
+        do: Map.merge(refs, source_work_item_ref(txn, payload)),
+        else: refs
 
     if class == "kungfu.updated" do
       Txn.handoff(txn, Hub.destination(hub), {:publish, committed_notice(class, payload, refs)})
@@ -715,10 +712,7 @@ defmodule Tightbeam.Firehose.Publisher do
 
         build(
           class,
-          if(Tightbeam.WaitLinks.enabled?(),
-            do: with_source_work_item_ref(db, call, result),
-            else: call
-          ),
+          with_source_work_item_ref(db, call, result),
           result,
           serializer
         )

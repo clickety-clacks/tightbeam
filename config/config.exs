@@ -26,8 +26,6 @@ config :tightbeam, :account_fence_probe_callbacks,
 # must be offered in the exact host/harness catalog and cheaper than the source.
 config :tightbeam, :harness_switch_context_enabled, true
 config :tightbeam, :harklight_pending_open_enabled, false
-config :tightbeam, :harklight_focus_optin, true
-config :tightbeam, :harklight_postclose_chat_clause, true
 config :tightbeam, :harklight_shared_feed, false
 
 # GET /api/work-item-indicators; off means the route answers as if it did not exist.

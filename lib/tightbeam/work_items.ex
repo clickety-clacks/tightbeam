@@ -1252,18 +1252,14 @@ defmodule Tightbeam.WorkItems do
             at: event["at"],
             before: event["before"],
             after:
-              if(Tightbeam.RowReactions.work_item_followthrough_enabled?(),
-                do:
-                  Map.put(
-                    event["after"],
-                    "followThrough",
-                    Tightbeam.RowReactions.work_item_delivery_context(
-                      txn,
-                      wake_id,
-                      item_id
-                    )
-                  ),
-                else: event["after"]
+              Map.put(
+                event["after"],
+                "followThrough",
+                Tightbeam.RowReactions.work_item_delivery_context(
+                  txn,
+                  wake_id,
+                  item_id
+                )
               ),
             receiver: get_in(event, ["delivery", "sessionKey"])
           },
@@ -1434,9 +1430,7 @@ defmodule Tightbeam.WorkItems do
             assignments: Tightbeam.Assignments.__for_work_item__(db, item.id)
           }
           |> then(fn result ->
-            if Tightbeam.WorkItemWaits.enabled?(),
-              do: Map.put(result, :wait, Tightbeam.WorkItemWaits.get(db, item.id)),
-              else: result
+            Map.put(result, :wait, Tightbeam.WorkItemWaits.get(db, item.id))
           end)
       end
     end

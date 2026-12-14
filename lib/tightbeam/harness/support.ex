@@ -456,6 +456,7 @@ defmodule Tightbeam.Harness.Support do
       home = Path.join(base, "home")
       local? = locality == :local
       adapter = adapter_path(base, profile.adapter_bin, locality)
+      if profile.wire_name == "pi", do: install_fake_adapter!(adapter, profile)
       token_path = Path.join(home, profile.credential_file)
       File.mkdir_p!(Path.dirname(token_path))
       File.write!(token_path, "vector-token\n")
@@ -506,9 +507,20 @@ defmodule Tightbeam.Harness.Support do
     end)
   end
 
-  defp launch_probe_shell(%{launch_catalog: %{url: url, body: body}}) do
+  defp launch_probe_shell(%{launch_catalog: %{url: url, body: body}} = profile) do
     fn command ->
-      if String.contains?(Enum.join(command, " "), url), do: {body <> "\n200", 0}, else: {"", 0}
+      script = Enum.join(command, " ")
+
+      cond do
+        String.contains?(script, url) ->
+          {body <> "\n200", 0}
+
+        String.contains?(script, "cat ") ->
+          {JSON.encode!(%{"version" => profile.adapter_version}), 0}
+
+        true ->
+          {"", 0}
+      end
     end
   end
 

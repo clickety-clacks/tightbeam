@@ -216,7 +216,7 @@ defmodule Tightbeam.CronWake do
         creator_session_key: creator
       }
       |> then(fn row ->
-        if Tightbeam.WaitLinks.enabled?(), do: Map.put(row, :wait_reason, reason), else: row
+        Map.put(row, :wait_reason, reason)
       end)
     end)
   end

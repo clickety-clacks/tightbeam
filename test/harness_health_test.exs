@@ -3068,8 +3068,6 @@ defmodule Tightbeam.HarnessHealthTest do
   end
 
   test "Pi typed turn failures keep incident evidence but are never redelivered", ctx do
-    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
-
     [first, second, healthy] = pi_sessions!(ctx.db)
 
     sources =
@@ -3139,8 +3137,6 @@ defmodule Tightbeam.HarnessHealthTest do
   end
 
   test "only a Pi session's typed failure skips its redelivery source", ctx do
-    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
-
     [claude | _] = ctx.sessions
     [pi | _] = pi_sessions!(ctx.db)
     typed = pi_typed_turn_failure("pi_retry_exhausted", 4, "Request timed out.")

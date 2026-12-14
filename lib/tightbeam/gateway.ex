@@ -1542,7 +1542,11 @@ defmodule Tightbeam.Gateway do
         }
       end,
       {"sentinel-activity", []} => fn call ->
-        Tightbeam.SentinelActivity.read(db, call.params, principal_caller(db, call)[:owner_user_id])
+        Tightbeam.SentinelActivity.read(
+          db,
+          call.params,
+          principal_caller(db, call)[:owner_user_id]
+        )
       end,
       {"sentinel-demand", []} => fn call ->
         prefixes = call.params[:kind_prefixes] || []
@@ -3163,7 +3167,7 @@ defmodule Tightbeam.Gateway do
                     "current model is unknown"
 
                   is_nil(efforts) and
-                      (Tightbeam.FeatureFlags.known_models?() or retired_subscription?) ->
+                      true ->
                     "current model effort tiers are unknown"
 
                   true ->
@@ -8966,7 +8970,7 @@ defmodule Tightbeam.Gateway do
       is_binary(p[:cron]) or is_binary(p[:condition_kind]) or is_map(p[:predicate]) or
         p[:after_turn] == true or due_at > System.system_time(:millisecond)
 
-    if Tightbeam.WaitLinks.enabled?() and waiting? and is_nil(wake[:wait_reason]) do
+    if waiting? and is_nil(wake[:wait_reason]) do
       warning = %{
         code: "missing_wait_reason",
         message: "Wait scheduled without a reason. Add --wait-reason with a short explanation."
@@ -9308,7 +9312,7 @@ defmodule Tightbeam.Gateway do
     omitted? = is_nil(reason) or (is_binary(reason) and String.trim(reason) == "")
 
     with :ok <-
-           if(wait? or (Tightbeam.WaitLinks.enabled?() and not omitted?),
+           if(wait? or not omitted?,
              do: Tightbeam.WaitReason.validate(reason, "--wait-reason"),
              else: :ok
            ) do
@@ -9329,8 +9333,7 @@ defmodule Tightbeam.Gateway do
         due_at: due_at,
         condition_kind: condition_kind,
         condition_scope: condition_scope,
-        wait_reason:
-          if(not omitted? and (wait? or Tightbeam.WaitLinks.enabled?()), do: reason, else: nil),
+        wait_reason: if(not omitted?, do: reason, else: nil),
         creator_session_key: creator_session_key(call[:principal]),
         # A class is the sender's election. An explicit time is also the
         # sender's election and inhibits batching without discarding the class.
@@ -9615,7 +9618,6 @@ defmodule Tightbeam.Gateway do
 
   defp create_available_spawn(config, db, call, caller, archetype) do
     p = call.params
-    defaults = defaults(config, db)
 
     override_result =
       if Map.has_key?(p, :overrides) do
@@ -9626,27 +9628,7 @@ defmodule Tightbeam.Gateway do
 
     case override_result do
       {:ok, overrides} ->
-        if FeatureFlags.registry_routes?() do
-          create_routed_spawn(config, db, call, caller, archetype, overrides)
-        else
-          harness = p[:harness] || archetype.defaults[:harness] || defaults.harness
-
-          case spawn_harness_module(harness) do
-            {:error, denial} ->
-              denial
-
-            {:ok, module} ->
-              default_model = archetype.defaults[:model] || defaults.model
-
-              with {:ok, placement} <-
-                     resolve_spawn_host(config, db, archetype, p, module, default_model) do
-                create_spawn(config, db, call, caller, archetype, placement, overrides)
-              else
-                {:error, denial} ->
-                  classified_spawn_denial(denial, "config_denied", "placement_denied")
-              end
-          end
-        end
+        create_routed_spawn(config, db, call, caller, archetype, overrides)
 
       {:error, denial} ->
         classified_spawn_denial(denial, "config_denied", "placement_denied")
@@ -9709,17 +9691,6 @@ defmodule Tightbeam.Gateway do
         {:ok, module}
     end
   end
-
-  defp spawn_harness_module(harness) when is_atom(harness), do: {:ok, Harness.module!(harness)}
-
-  defp spawn_harness_module(harness) when is_binary(harness) do
-    case Enum.find(Harness.all(), &(&1.wire_name() == harness)) do
-      nil -> {:error, %{code: "unknown_harness", message: "unknown harness: #{harness}"}}
-      module -> {:ok, module}
-    end
-  end
-
-  defp spawn_harness_module(harness), do: {:ok, Harness.parse!(harness)}
 
   defp resolve_spawn_host(config, db, archetype, %{host: host} = p, module, default_model)
        when is_binary(host) do
@@ -9864,34 +9835,16 @@ defmodule Tightbeam.Gateway do
   end
 
   defp spawn_candidate_route(config, db, host, harness, module, model, p) do
-    if FeatureFlags.registry_routes?() do
-      with {:ok, routed} <-
-             validate_catalog_model(config, host, harness, model, from_default?(p)),
-           :ok <- validate_credential(config, routed, host),
-           :ok <-
-             Spinup.ensure_ready(config, module.id(), host, spinup_opts(config, db, routed)),
-           do: {:ok, routed}
-    else
-      with :ok <- validate_credential(config, harness, host, model),
-           {:ok, routed} <- route_spawn_candidate(host, harness, model),
-           :ok <-
-             Spinup.ensure_ready(
-               config,
-               module.id(),
-               host,
-               spinup_opts(config, db, harness, host, model)
-             ),
-           do: {:ok, routed}
-    end
+    with {:ok, routed} <-
+           validate_catalog_model(config, host, harness, model, from_default?(p)),
+         :ok <- validate_credential(config, routed, host),
+         :ok <-
+           Spinup.ensure_ready(config, module.id(), host, spinup_opts(config, db, routed)),
+         do: {:ok, routed}
   end
 
   defp resolve_spawn_preference_for_host(config, db, archetype, host, module) do
-    if FeatureFlags.registry_routes?() do
-      resolve_routed_spawn_preference(config, db, archetype, host, module)
-    else
-      [model | _] = archetype.model_preferences
-      resolve_spawn_preference_candidate(config, db, archetype, host, model)
-    end
+    resolve_routed_spawn_preference(config, db, archetype, host, module)
   end
 
   defp resolve_routed_spawn_preference(config, db, archetype, host, module) do
@@ -9923,81 +9876,13 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp resolve_spawn_preference_candidate(config, db, archetype, host, %Model{} = model) do
-    first_entry = archetype |> Map.get(:model_preference_entries, []) |> List.first()
-
-    named_harness =
-      (first_entry && first_entry.harness) || archetype.defaults[:harness] ||
-        defaults(config, db).harness
-
-    module =
-      if is_atom(named_harness),
-        do: Harness.module!(named_harness),
-        else: Harness.parse!(named_harness)
-
-    harness = module.wire_name()
-
-    {:ok, routed} = route_requested_model(host, harness, model)
-
-    route_harness = routed.harness
-    route_module = Harness.parse!(route_harness)
-
-    with nil <- TerminalCredentialFailure.get_open(db, host, route_harness),
-         :ok <- validate_credential(config, route_harness, host, model),
-         :ok <-
-           Spinup.ensure_ready(
-             config,
-             route_module.id(),
-             host,
-             spinup_opts(config, db, route_harness, host, model)
-           ) do
-      {:ok,
-       %{
-         host: host,
-         harness: route_harness,
-         provider: routed.provider,
-         model: model,
-         routed: routed
-       }}
-    else
-      %{} = open_incident ->
-        {:error,
-         %{
-           code: "terminal_credential_failure",
-           message: "catalog suppressed by incident #{open_incident.id}",
-           incident: open_incident
-         }}
-
-      {:error, denial} ->
-        {:error, denial}
-    end
-  end
-
-  defp route_spawn_candidate(host, harness, %Model{} = model),
-    do: route_requested_model(host, harness, model)
-
-  defp route_spawn_candidate(_host, _harness, _model),
-    do: {:error, %{code: "model_unavailable", message: "model must be specified"}}
-
   defp create_spawn(config, db, call, caller, archetype, placement, overrides) do
     p = call.params
     max_live_sessions = Map.get(config, :max_live_sessions_per_user)
     host = placement.host
     defaults = defaults(config, db)
 
-    module =
-      case placement do
-        # A registry-routed spawn selected its module before placement.
-        %{module: module} ->
-          module
-
-        _legacy ->
-          harness =
-            placement[:harness] || p[:harness] || archetype.defaults[:harness] ||
-              defaults.harness
-
-          if is_atom(harness), do: Harness.module!(harness), else: Harness.parse!(harness)
-      end
+    module = placement.module
 
     harness_string = module.wire_name()
     harness_atom = module.id()
@@ -11027,7 +10912,6 @@ defmodule Tightbeam.Gateway do
 
         harness = request["harness"]
         # Registry routes validate the queued harness and provider at apply time.
-        module = unless FeatureFlags.registry_routes?(), do: Harness.parse!(harness)
 
         call = %{
           session_key: session_key,
@@ -11050,7 +10934,6 @@ defmodule Tightbeam.Gateway do
                        db,
                        session,
                        harness,
-                       module,
                        model,
                        request["provider"]
                      ) do
@@ -11083,7 +10966,7 @@ defmodule Tightbeam.Gateway do
     :ok
   end
 
-  defp queued_harness_ready(config, db, session, harness, nil, model, provider) do
+  defp queued_harness_ready(config, db, session, harness, model, provider) do
     with {:ok, route} <-
            Route.validate(
              harness,
@@ -11100,17 +10983,6 @@ defmodule Tightbeam.Gateway do
              spinup_opts(config, db, route)
            ),
          do: {:ok, route.harness_id, route.provider}
-  end
-
-  defp queued_harness_ready(config, db, session, harness, module, model, provider) do
-    with :ok <-
-           Spinup.ensure_ready(
-             config,
-             module.id(),
-             session.host,
-             spinup_opts(config, db, harness, session.host, model)
-           ),
-         do: {:ok, module.id(), provider}
   end
 
   defp apply_harness_change(
@@ -11878,21 +11750,16 @@ defmodule Tightbeam.Gateway do
 
   defp project_verified_mismatch(config, db, session, actual, provider) do
     try do
-      if FeatureFlags.registry_routes?() do
-        # The runtime's actual model owns the recorded provider.
-        with {:ok, route} <-
-               Route.resolve(
-                 session.harness,
-                 session.host,
-                 actual,
-                 route_target(config, session.host),
-                 retained_route_provider(session, actual)
-               ) do
-          _ = Org.set_model(db, session.session_key, actual, route.provider)
-          :ok
-        end
-      else
-        _ = Org.set_model(db, session.session_key, actual, provider)
+      # The runtime's actual model owns the recorded provider.
+      with {:ok, route} <-
+             Route.resolve(
+               session.harness,
+               session.host,
+               actual,
+               route_target(config, session.host),
+               retained_route_provider(session, actual)
+             ) do
+        _ = Org.set_model(db, session.session_key, actual, route.provider)
         :ok
       end
     rescue
@@ -12364,33 +12231,12 @@ defmodule Tightbeam.Gateway do
 
   # The selected harness owns model and effort acceptance. Its provider is
   # known from the harness module; discovery data never gates a named request.
-  defp route_requested_model(_host, harness, %Model{}) do
-    module = Harness.parse!(harness)
-    {:ok, %{harness: harness, provider: Atom.to_string(module.credential_provider())}}
-  end
 
   # Keep the existing result shape for placement callers without consulting
   # the catalog. Missing model remains a syntax error at this boundary.
-  defp validate_catalog_model(host, harness, model, configured_default?) do
-    with %Model{} <- model,
-         {:ok, routed} <- route_requested_model(host, harness, model) do
-      {:ok, routed}
-    else
-      {:error, %{code: _code} = denial} ->
-        {:error, denial}
-
-      {:error, %Unroutable{} = unroutable} ->
-        warn_dead_default(host, harness, model, configured_default?)
-        {:error, routing_error(unroutable)}
-
-      _not_a_model ->
-        warn_dead_default(host, harness, model, configured_default?)
-        {:error, %{code: "model_unavailable", message: "model must be specified"}}
-    end
-  end
 
   # Registry routes: the catalog entry's credential provider must belong to the
-  # selected adapter. Without the flag each write path keeps its original checks.
+  # selected adapter.
   defp retained_route_provider(%{model: %Model{} = current, provider: provider}, %Model{} = model) do
     if ModelCatalog.names_same_model?(current, model), do: provider
   end
@@ -12418,63 +12264,37 @@ defmodule Tightbeam.Gateway do
   defp route_target(config, host), do: fn -> Placement.account_target(config, host) end
 
   defp model_change_route(config, session, new_ref) do
-    if FeatureFlags.registry_routes?() do
-      validate_catalog_model(
-        config,
-        session.host,
-        session.harness,
-        new_ref,
-        false,
-        retained_route_provider(session, new_ref)
-      )
-    else
-      validate_catalog_model(session.host, session.harness, new_ref, false)
-    end
+    validate_catalog_model(
+      config,
+      session.host,
+      session.harness,
+      new_ref,
+      false,
+      retained_route_provider(session, new_ref)
+    )
   end
 
   # Credential, catalog and spinup checks for a new route on `host`.
   defp ready_route(config, db, host, harness, harness_atom, model, configured_default?) do
-    if FeatureFlags.registry_routes?() do
-      with {:ok, routed} <-
-             validate_catalog_model(config, host, harness, model, configured_default?),
-           :ok <- validate_credential(config, routed, host),
-           :ok <-
-             Spinup.ensure_ready(config, harness_atom, host, spinup_opts(config, db, routed)),
-           do: {:ok, routed}
-    else
-      with :ok <- validate_credential(config, harness, host, model),
-           {:ok, routed} <- validate_catalog_model(host, harness, model, configured_default?),
-           :ok <-
-             Spinup.ensure_ready(
-               config,
-               harness_atom,
-               host,
-               spinup_opts(config, db, harness, host, model)
-             ),
-           do: {:ok, routed}
-    end
+    with {:ok, routed} <-
+           validate_catalog_model(config, host, harness, model, configured_default?),
+         :ok <- validate_credential(config, routed, host),
+         :ok <-
+           Spinup.ensure_ready(config, harness_atom, host, spinup_opts(config, db, routed)),
+         do: {:ok, routed}
   end
 
   # The in-lane re-check of a harness switch, after the lane is quiet.
   defp recheck_route_ready(config, db, host, harness, harness_atom, model, routed) do
-    if FeatureFlags.registry_routes?() do
-      with {:ok, current_route} <-
-             Route.validate(harness, host, model, routed.provider, route_target(config, host)),
-           do:
-             Spinup.ensure_ready(
-               config,
-               harness_atom,
-               host,
-               spinup_opts(config, db, current_route)
-             )
-    else
-      Spinup.ensure_ready(
-        config,
-        harness_atom,
-        host,
-        spinup_opts(config, db, harness, host, model)
-      )
-    end
+    with {:ok, current_route} <-
+           Route.validate(harness, host, model, routed.provider, route_target(config, host)),
+         do:
+           Spinup.ensure_ready(
+             config,
+             harness_atom,
+             host,
+             spinup_opts(config, db, current_route)
+           )
   end
 
   defp move_session_workdir(config, %{harness: "antigravity"} = session, host)
@@ -12504,30 +12324,21 @@ defmodule Tightbeam.Gateway do
 
   # A host move checks the destination before the workdir moves.
   defp validate_host_move(config, db, session, host) do
-    if FeatureFlags.registry_routes?() do
-      with {:ok, route} <-
-             Route.validate(
-               session.harness,
-               host,
-               session.model,
-               session.provider,
-               route_target(config, host)
-             ),
-           do:
-             Spinup.ensure_ready(
-               config,
-               route.harness_id,
-               host,
-               spinup_opts(config, db, route)
-             )
-    else
-      Spinup.ensure_ready(
-        config,
-        Harness.parse!(session.harness).id(),
-        host,
-        spinup_opts(config, db, session.harness, host, session.model)
-      )
-    end
+    with {:ok, route} <-
+           Route.validate(
+             session.harness,
+             host,
+             session.model,
+             session.provider,
+             route_target(config, host)
+           ),
+         do:
+           Spinup.ensure_ready(
+             config,
+             route.harness_id,
+             host,
+             spinup_opts(config, db, route)
+           )
   end
 
   defp routing_error(%Unroutable{} = unroutable) do
@@ -12536,9 +12347,6 @@ defmodule Tightbeam.Gateway do
 
   defp validate_credential(config, %{credential_provider: provider}, machine),
     do: check_credential(config, provider, machine)
-
-  defp validate_credential(config, harness, machine, model),
-    do: check_credential(config, selected_credential_provider(harness, machine, model), machine)
 
   defp check_credential(config, :antigravity, machine) do
     with {:ok, target} <- Placement.account_target(config, machine) do
@@ -12605,15 +12413,6 @@ defmodule Tightbeam.Gateway do
 
   # The selected catalog row owns credential preflight. Without a row, the
   # harness's default provider names the credential that can make it bootable.
-  defp selected_credential_provider(harness, machine, %Model{} = model) do
-    case ModelCatalog.entry(machine, harness, model, ModelCatalog) do
-      {%{provider: provider}, _health} when is_atom(provider) -> provider
-      _ -> Harness.parse!(harness).credential_provider()
-    end
-  end
-
-  defp selected_credential_provider(harness, _machine, _model),
-    do: Harness.parse!(harness).credential_provider()
 
   # Single source of truth: a credential-failure `reason` -> the actionable remedy
   # sentence. Every credential-refusal seam (spawn `validate_credential`, the turn
@@ -13010,15 +12809,6 @@ defmodule Tightbeam.Gateway do
   defp put_or_drop(map, key, value), do: Map.put(map, key, value)
   defp empty_override_to_nil(map) when map_size(map) == 0, do: nil
   defp empty_override_to_nil(map), do: map
-
-  defp spinup_opts(config, db, harness, host, model) do
-    provider = selected_credential_provider(harness, host, model)
-
-    [db: db, credential_provider: provider]
-    |> maybe_put_opt(:sh, config[:sh])
-    |> maybe_put_opt(:patch_adapter, config[:patch_adapter])
-    |> maybe_put_opt(:credential_names, Harness.legacy_credential_names(provider, model))
-  end
 
   defp spinup_opts(config, db, route) do
     [
@@ -14031,22 +13821,11 @@ defmodule Tightbeam.Gateway do
   # registry routes the seed resolves its own route; this derived provider is
   # that route's provider, so it adds no separate claim to verify.
   defp default_seed_provider(config, module, ref) do
-    if FeatureFlags.registry_routes?() do
-      defaults = %{harness: module, model: ref, base_dir: config.base_dir}
+    defaults = %{harness: module, model: ref, base_dir: config.base_dir}
 
-      case Route.from_defaults(defaults, Placement.local_host_name()) do
-        {:ok, route} -> route.provider
-        {:error, _denial} -> nil
-      end
-    else
-      default_seed_provider(module, ref)
-    end
-  end
-
-  defp default_seed_provider(module, ref) do
-    case ModelCatalog.entry(Placement.local_host_name(), module.wire_name(), ref) do
-      {%{provider: provider}, _health} -> Atom.to_string(provider)
-      {nil, _health} -> Atom.to_string(module.credential_provider())
+    case Route.from_defaults(defaults, Placement.local_host_name()) do
+      {:ok, route} -> route.provider
+      {:error, _denial} -> nil
     end
   end
 

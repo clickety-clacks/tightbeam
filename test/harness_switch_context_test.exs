@@ -586,16 +586,6 @@ defmodule Tightbeam.HarnessSwitchContextTest do
   end
 
   test "known Claude entries resolve empty-catalog compaction without bypassing credentials" do
-    previous = Application.fetch_env(:tightbeam, :known_models)
-    Application.put_env(:tightbeam, :known_models, true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
-        :error -> Application.delete_env(:tightbeam, :known_models)
-      end
-    end)
-
     start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
     db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
     :ok = Tightbeam.Schema.ensure_all(db)
@@ -624,15 +614,6 @@ defmodule Tightbeam.HarnessSwitchContextTest do
 
   test "retired Claude subscription metadata supports compactor routes and destination sizing" do
     start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
-    previous = Application.fetch_env(:tightbeam, :known_models)
-    Application.put_env(:tightbeam, :known_models, false)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
-        :error -> Application.delete_env(:tightbeam, :known_models)
-      end
-    end)
 
     db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
     :ok = Tightbeam.Schema.ensure_all(db)
@@ -644,14 +625,10 @@ defmodule Tightbeam.HarnessSwitchContextTest do
       inventories = %{"claude" => {[], {:unavailable, reason}}}
       plan = runtime_plan(db, inventories, settings, fn _, :anthropic -> :onboarded end, call)
 
-      if reason == :subscription_catalog_unavailable do
-        assert {:ok, %{context_tokens: 1_000_000}} = plan.resolve.(claude)
+      assert {:ok, %{context_tokens: 1_000_000}} = plan.resolve.(claude)
 
-        assert {:error, :catalog_route_unavailable} =
-                 plan.resolve.(%{claude | model: "arbitrary-unlisted-model"})
-      else
-        assert {:error, :catalog_route_unavailable} = plan.resolve.(claude)
-      end
+      assert {:error, :catalog_route_unavailable} =
+               plan.resolve.(%{claude | model: "arbitrary-unlisted-model"})
 
       :ok = stop_supervised(CatalogFixture)
     end

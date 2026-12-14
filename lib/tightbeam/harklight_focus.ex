@@ -7,8 +7,7 @@ defmodule Tightbeam.HarklightFocus do
   `harklight-focus-subscribe`. Focus is never sent to a session that did not
   subscribe. This process runs one `harklight-agent focus --follow`, keeps the
   latest focus and when it changed in memory, and wakes each unexpired
-  subscriber when the focus changes. The flag `harklight_focus_optin` gates all
-  of it.
+  subscriber when the focus changes.
   """
 
   use GenServer
@@ -31,23 +30,13 @@ defmodule Tightbeam.HarklightFocus do
 
   @expiry_prompt "Your Harklight focus subscription ended after 30 minutes. To keep receiving updates on what the user is looking at, run `tightbeam harklight-focus-subscribe` again."
 
-  def enabled?, do: Tightbeam.FeatureFlags.read(:harklight_focus_optin)
-
   def ensure_schema(db) do
-    if enabled?(), do: DB.execute(db, @ddl), else: :ok
+    DB.execute(db, @ddl)
   end
 
-  @doc "The supervised watcher, present only while the flag is on."
-  def child_spec_if_enabled(opts) do
-    if enabled?(), do: {__MODULE__, opts}
-  end
-
-  defp disabled do
-    %{
-      code: "harklight_focus_disabled",
-      message:
-        "Harklight focus commands are off on this gateway (TIGHTBEAM_HARKLIGHT_FOCUS_OPTIN is not enabled)."
-    }
+  @doc "The supervised focus watcher."
+  def watcher_child_spec(opts) do
+    {__MODULE__, opts}
   end
 
   @doc """
@@ -57,20 +46,18 @@ defmodule Tightbeam.HarklightFocus do
   the follower has reported, `harklight-agent focus` is run once instead.
   """
   def read(_call, opts \\ []) do
-    with true <- enabled?() || disabled() do
-      case latest() do
-        {:ok, focus, changed_at} ->
-          %{focus: focus, changed_at: changed_at}
+    case latest() do
+      {:ok, focus, changed_at} ->
+        %{focus: focus, changed_at: changed_at}
 
-        {:unconfirmed, remembered, changed_at} ->
-          case read_once(opts) do
-            %{focus: ^remembered} = current -> %{current | changed_at: changed_at}
-            other -> other
-          end
+      {:unconfirmed, remembered, changed_at} ->
+        case read_once(opts) do
+          %{focus: ^remembered} = current -> %{current | changed_at: changed_at}
+          other -> other
+        end
 
-        :none ->
-          read_once(opts)
-      end
+      :none ->
+        read_once(opts)
     end
   end
 
@@ -149,9 +136,6 @@ defmodule Tightbeam.HarklightFocus do
     session_key = call[:session_key]
 
     cond do
-      not enabled?() ->
-        disabled()
-
       not is_binary(session_key) ->
         %{
           code: "harklight_focus_session_required",

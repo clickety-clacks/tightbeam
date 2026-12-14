@@ -20,10 +20,6 @@ defmodule Tightbeam.RowReactions do
     ]
   end
 
-  defdelegate work_item_followthrough_enabled?(),
-    to: Tightbeam.RowReactions.WorkItemFollowthrough,
-    as: :enabled?
-
   defdelegate work_item_delivery_context(txn, wake_id, item_id),
     to: Tightbeam.RowReactions.WorkItemFollowthrough,
     as: :delivery_context
@@ -1041,6 +1037,7 @@ defmodule Tightbeam.RowReactions do
   defp recheck_failed?(:failed_all, _action_id, kind)
        when kind in @captured_kinds,
        do: true
+
   defp recheck_failed?(:failed_all, _action_id, _kind), do: false
 
   defp execute_action(
@@ -1131,7 +1128,7 @@ defmodule Tightbeam.RowReactions do
 
   defp retryable_recovery_event?(%{"kind" => kind})
        when kind in @captured_kinds,
-    do: true
+       do: true
 
   defp retryable_recovery_event?(_event), do: false
 

@@ -3,8 +3,6 @@ defmodule Tightbeam.WaitLinks do
   alias Tightbeam.{DB, Escalation, StateResources, StateVisibility, Wakes, WakeTriggers}
   alias Tightbeam.DB.Txn
 
-  def enabled?, do: Tightbeam.FeatureFlags.read(:wait_links_enabled) == true
-
   @doc "The same recorded target references used by wake reads and events."
   def wake_targets(%{wait_link_excluded: true}), do: []
   # Retry wake IDs name transport attempts, not new wait declarations.
@@ -61,7 +59,7 @@ defmodule Tightbeam.WaitLinks do
   def project_wake(_txn, nil, _principal), do: nil
 
   def project_wake(txn, row, principal) do
-    if enabled?(), do: project_wake_enabled(txn, row, principal), else: row
+    project_wake_enabled(txn, row, principal)
   end
 
   defp project_wake_enabled(txn, row, principal) do
@@ -159,9 +157,7 @@ defmodule Tightbeam.WaitLinks do
 
   @doc "Small work-item indicators; reads only records explicitly linked to each item."
   def summaries(db, ids) do
-    if enabled?(),
-      do: Map.new(linked(db, ids), fn {id, row} -> {id, Map.take(row, [:waiting, :running])} end),
-      else: Map.new(ids, &{&1, %{}})
+    Map.new(linked(db, ids), fn {id, row} -> {id, Map.take(row, [:waiting, :running])} end)
   end
 
   # Every record that makes an item waiting or running, for the items named in ?1
@@ -348,16 +344,14 @@ defmodule Tightbeam.WaitLinks do
 
   @doc false
   def publish_wake_change_in_txn(txn, wake) do
-    if enabled?() and wake_targets(wake) != [] and declared_wait?(txn, wake),
+    if wake_targets(wake) != [] and declared_wait?(txn, wake),
       do: publish_source_change_in_txn(txn, wake.work_item_id, wake.assignment_id),
       else: :ok
   end
 
   @doc false
   def publish_source_change_in_txn(txn, work_item_id, assignment_id) do
-    if enabled?(),
-      do: publish_source_change_in_txn_enabled(txn, work_item_id, assignment_id),
-      else: :ok
+    publish_source_change_in_txn_enabled(txn, work_item_id, assignment_id)
   end
 
   defp publish_source_change_in_txn_enabled(txn, work_item_id, assignment_id) do
@@ -389,7 +383,7 @@ defmodule Tightbeam.WaitLinks do
 
   @doc false
   def with_wait_metadata(wake, txn) do
-    if enabled?(), do: with_wait_metadata_enabled(wake, txn), else: wake
+    with_wait_metadata_enabled(wake, txn)
   end
 
   defp with_wait_metadata_enabled(wake, txn) do
@@ -402,11 +396,7 @@ defmodule Tightbeam.WaitLinks do
   end
 
   def request(query, kind, id) do
-    if enabled?(),
-      do: request_enabled(query, kind, id),
-      else:
-        {:error, 409, "feature_disabled",
-         "Wait-link reads are disabled; enable wait_links_enabled to use this endpoint."}
+    request_enabled(query, kind, id)
   end
 
   defp request_enabled(query, kind, id) do
@@ -431,9 +421,7 @@ defmodule Tightbeam.WaitLinks do
   end
 
   def page(db, kind, id, principal, request) do
-    if enabled?(),
-      do: page_enabled(db, kind, id, principal, request),
-      else: {:error, :feature_disabled}
+    page_enabled(db, kind, id, principal, request)
   end
 
   defp page_enabled(db, kind, id, principal, request) do

@@ -81,25 +81,12 @@ defmodule Tightbeam.HarnessFailureEvidenceTest do
     assert Harness.legacy_reset_deadline("claude", "legacy prose", @at) == nil
   end
 
-  test "Pi's existing flag gates adapter retry and health replay separately from wake reporting" do
-    prior = Application.fetch_env(:tightbeam, :pi_typed_turn_failures_enabled)
-
-    on_exit(fn ->
-      case prior do
-        {:ok, value} -> Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, value)
-        :error -> Application.delete_env(:tightbeam, :pi_typed_turn_failures_enabled)
-      end
-    end)
-
+  test "Pi adapter retry suppresses health replay separately from wake reporting" do
     reason = %{
       "message" => "Provider rate limit",
       "data" => %{"errorKind" => "pi_retry_exhausted"}
     }
 
-    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, false)
-    assert %{adapter_retry?: false, replay_class: "rate-limit-dead"} = assess(:pi, reason, :turn)
-
-    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
     assert %{adapter_retry?: true, replay_class: nil} = assess(:pi, reason, :turn)
 
     assert %{adapter_retry?: false, replay_class: "rate-limit-dead"} =
