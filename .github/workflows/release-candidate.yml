@@ -524,32 +524,37 @@ jobs:
             ${{ env.DD36_DARWIN_DIAGNOSTIC_DIR }}/crash.json
             ${{ env.DD36_DARWIN_DIAGNOSTIC_DIR }}/focused.log
 
-  linux-cli-bookworm:
+  linux-package-bookworm:
     needs: metadata
     if: ${{ needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.metadata.outputs.candidate_sha }}
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Build the Linux CLI against Bookworm
+      - name: Build the complete Linux package on Bookworm
         env:
-          SOURCE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
-        run: sh packaging/linux-cli-bookworm.sh build "$SOURCE_SHA" "$RUNNER_TEMP/linux-cli-bookworm"
+          CANDIDATE_BRANCH: ${{ needs.metadata.outputs.candidate_branch }}
+          CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
+          CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
+          CANDIDATE_PROTECTED_BASE_SHA: ${{ needs.metadata.outputs.protected_base_sha }}
+          MANUAL_BRANCH_CANDIDATE: ${{ needs.metadata.outputs.manual_branch }}
+        run: sh packaging/linux-package-bookworm.sh build "$CANDIDATE_SHA" "$RUNNER_TEMP/linux-package-bookworm"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-cli-bookworm-${{ needs.metadata.outputs.candidate_sha }}
-          path: ${{ runner.temp }}/linux-cli-bookworm/
+          name: linux-package-bookworm-${{ needs.metadata.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/linux-package-bookworm/
           retention-days: 1
           if-no-files-found: error
 
   package:
-    needs: [metadata, test, linux-cli-bookworm]
-    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.linux-cli-bookworm.result == 'success' && needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664' && (needs.metadata.outputs.test_mode == 'ci' || needs.test.result == 'success') }}
+    needs: [metadata, test, linux-package-bookworm]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.linux-package-bookworm.result == 'success' && needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664' && (needs.metadata.outputs.test_mode == 'ci' || needs.test.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -569,46 +574,51 @@ jobs:
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
         run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
 
-      - name: Set setup-beam target for the self-hosted Linux runner
-        if: matrix.platform == 'linux-x86_64' && runner.environment == 'self-hosted'
-        run: echo "ImageOS=ubuntu24" >> "$GITHUB_ENV"
-
       - name: Set setup-beam target for the self-hosted macOS runner
         if: matrix.platform == 'darwin-aarch64' && runner.environment == 'self-hosted'
         run: echo "ImageOS=macos26" >> "$GITHUB_ENV"
 
       - uses: erlef/setup-beam@v1
+        if: matrix.platform == 'darwin-aarch64'
         with:
           otp-version: "28"
           elixir-version: "1.19.5"
 
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.platform == 'darwin-aarch64'
 
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
 
       - name: Install Mix dependencies
+        if: matrix.platform == 'darwin-aarch64'
         run: mix deps.get
 
       - uses: actions/download-artifact@v4
         if: matrix.platform == 'linux-x86_64'
         with:
-          name: linux-cli-bookworm-${{ needs.metadata.outputs.candidate_sha }}
-          path: ${{ runner.temp }}/linux-cli-bookworm
+          name: linux-package-bookworm-${{ needs.metadata.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/linux-package-bookworm
 
       - name: Assemble and stage the native package
         env:
           PLATFORM: ${{ matrix.platform }}
-          TIGHTBEAM_LINUX_CLI_DIR: ${{ matrix.platform == 'linux-x86_64' && format('{0}/linux-cli-bookworm', runner.temp) || '' }}
           CANDIDATE_BRANCH: ${{ needs.metadata.outputs.candidate_branch }}
           CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
           CANDIDATE_PROTECTED_BASE_SHA: ${{ needs.metadata.outputs.protected_base_sha }}
           MANUAL_BRANCH_CANDIDATE: ${{ needs.metadata.outputs.manual_branch }}
         run: |
-          sh packaging/assemble.sh
-          package=$(find _build/npm -maxdepth 1 -type f -name 'tightbeam-*.tgz')
+          if [ "$PLATFORM" = linux-x86_64 ]; then
+            assembly="$RUNNER_TEMP/linux-package-bookworm"
+            [ "$(cat "$assembly/source-sha")" = "$CANDIDATE_SHA" ]
+            (cd "$assembly" && diff -u SHA256SUMS <(sha256sum tightbeam-*.tgz source-sha toolchain.txt))
+          else
+            sh packaging/assemble.sh
+            assembly=_build/npm
+          fi
+          package=$(find "$assembly" -maxdepth 1 -type f -name 'tightbeam-*.tgz')
           [ "$(printf '%s\n' "$package" | sed '/^$/d' | wc -l | tr -d ' ')" -eq 1 ]
           if grep -Fq setup-build.json packaging/assemble.sh; then
             sh packaging/verify-setup-build.sh "$package" "$(git rev-parse HEAD)"
@@ -622,10 +632,10 @@ jobs:
           digest=$(shasum -a 256 "stage/packages/$PLATFORM/$(basename "$package")" | awk '{print $1}')
           grep -F "package smoke: OK sha256=$digest " package-smoke.txt > /dev/null
           {
-            elixir --version
             if [ "$PLATFORM" = linux-x86_64 ]; then
-              cat "$TIGHTBEAM_LINUX_CLI_DIR/toolchain.txt" "$TIGHTBEAM_LINUX_CLI_DIR/SHA256SUMS"
+              cat "$assembly/toolchain.txt" "$assembly/SHA256SUMS"
             else
+              elixir --version
               rustc --version
             fi
             cat package-smoke.txt
