@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/relay-package-evidence.yml"
       - "packaging/assemble.sh"
+      - "packaging/linux-cli-bookworm.sh"
       # setup.mjs installs and reloads the Chat service the boundary smoke exercises.
       - "cli/src/setup.mjs"
       - "packaging/relay-*/**"
@@ -53,9 +54,16 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Build the Linux CLI against Bookworm
+        if: runner.os == 'Linux'
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: sh packaging/linux-cli-bookworm.sh build "$EXPECTED_SHA" "$RUNNER_TEMP/linux-cli-bookworm"
+
       - name: Assemble and verify the standard package
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+          TIGHTBEAM_LINUX_CLI_DIR: ${{ runner.os == 'Linux' && format('{0}/linux-cli-bookworm', runner.temp) || '' }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
@@ -72,6 +80,14 @@ jobs:
             python3 packaging/smoke/relay-state-owner.py \
               _build/npm/tightbeam/optional/harklight-people-relay/source/relay.py
           done | tee "$RUNNER_TEMP/relay-archive.log"
+
+      - name: Run the exact archived Linux CLI on Bookworm
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          for archive in _build/npm/tightbeam-*.tgz; do
+            sh packaging/linux-cli-bookworm.sh verify-archive "$archive" "$RUNNER_TEMP/linux-cli-bookworm/tightbeam"
+          done | tee "$RUNNER_TEMP/linux-cli-bookworm.log"
 
       - name: Verify the explicit lifecycle and ordinary setup boundary
         run: |
@@ -156,6 +172,7 @@ jobs:
           name: relay-package-evidence-${{ matrix.runner }}
           path: |
             ${{ runner.temp }}/relay-archive.log
+            ${{ runner.temp }}/linux-cli-bookworm.log
             ${{ runner.temp }}/relay-boundary.log
             ${{ runner.temp }}/bundled-agent.log
             ${{ runner.temp }}/relay-pair.log

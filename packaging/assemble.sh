@@ -41,8 +41,23 @@ MIX_ENV=prod mix clean
 MIX_ENV=prod mix release tightbeam_gateway --overwrite --quiet
 # The marker makes this CLI run only the bundled Harklight Agent, wherever it
 # is copied. A source build has no marker and finds harklight-agent on PATH.
-TIGHTBEAM_BUNDLED_HARKLIGHT_AGENT=1 cargo build --release --manifest-path cli/Cargo.toml
-cp cli/target/release/tightbeam "$OUT/bin/tightbeam"
+if [ "$OS-$ARCH" = linux-x86_64 ] && [ -n "${TIGHTBEAM_LINUX_CLI_DIR:-}" ]; then
+  cli_dir=$TIGHTBEAM_LINUX_CLI_DIR
+  if [ "$(cat "$cli_dir/source-sha")" != "$(git rev-parse --verify HEAD)" ]; then
+    echo "packaging: baseline Linux CLI was built from a different checkout" >&2
+    exit 1
+  fi
+  expected=$(cut -d' ' -f1 "$cli_dir/SHA256SUMS")
+  actual=$(sha256sum "$cli_dir/tightbeam" | cut -d' ' -f1)
+  if [ "$actual" != "$expected" ] || [ -z "$expected" ]; then
+    echo "packaging: baseline Linux CLI digest mismatch" >&2
+    exit 1
+  fi
+  install -m 0755 "$cli_dir/tightbeam" "$OUT/bin/tightbeam"
+else
+  TIGHTBEAM_BUNDLED_HARKLIGHT_AGENT=1 cargo build --release --manifest-path cli/Cargo.toml
+  cp cli/target/release/tightbeam "$OUT/bin/tightbeam"
+fi
 cp packaging/tightbeam-gateway "$OUT/bin/tightbeam-gateway"
 cp packaging/tightbeam-select "$OUT/bin/tightbeam-select"
 cp -R _build/prod/rel/tightbeam_gateway "$OUT/release"

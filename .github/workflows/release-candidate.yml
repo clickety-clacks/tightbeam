@@ -524,9 +524,32 @@ jobs:
             ${{ env.DD36_DARWIN_DIAGNOSTIC_DIR }}/crash.json
             ${{ env.DD36_DARWIN_DIAGNOSTIC_DIR }}/focused.log
 
+  linux-cli-bookworm:
+    needs: metadata
+    if: ${{ needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.metadata.outputs.candidate_sha }}
+          persist-credentials: false
+
+      - name: Build the Linux CLI against Bookworm
+        env:
+          SOURCE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
+        run: sh packaging/linux-cli-bookworm.sh build "$SOURCE_SHA" "$RUNNER_TEMP/linux-cli-bookworm"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-cli-bookworm-${{ needs.metadata.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/linux-cli-bookworm/
+          retention-days: 1
+          if-no-files-found: error
+
   package:
-    needs: [metadata, test]
-    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664' && (needs.metadata.outputs.test_mode == 'ci' || needs.test.result == 'success') }}
+    needs: [metadata, test, linux-cli-bookworm]
+    if: ${{ !cancelled() && needs.metadata.result == 'success' && needs.linux-cli-bookworm.result == 'success' && needs.metadata.outputs.candidate_branch != 'release-candidate/dd36-darwin-diagnostic-8664' && (needs.metadata.outputs.test_mode == 'ci' || needs.test.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -568,9 +591,16 @@ jobs:
       - name: Install Mix dependencies
         run: mix deps.get
 
+      - uses: actions/download-artifact@v4
+        if: matrix.platform == 'linux-x86_64'
+        with:
+          name: linux-cli-bookworm-${{ needs.metadata.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/linux-cli-bookworm
+
       - name: Assemble and stage the native package
         env:
           PLATFORM: ${{ matrix.platform }}
+          TIGHTBEAM_LINUX_CLI_DIR: ${{ matrix.platform == 'linux-x86_64' && format('{0}/linux-cli-bookworm', runner.temp) || '' }}
           CANDIDATE_BRANCH: ${{ needs.metadata.outputs.candidate_branch }}
           CANDIDATE_REF: ${{ needs.metadata.outputs.candidate_ref }}
           CANDIDATE_SHA: ${{ needs.metadata.outputs.candidate_sha }}
