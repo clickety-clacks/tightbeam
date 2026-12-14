@@ -2207,6 +2207,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             archetype,
             manifest,
             operating_manual,
+            guidance,
             skill,
             remove,
             content,
@@ -2218,6 +2219,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             params.push(format!("\"manifest\":{manifest}"));
             if *operating_manual {
                 params.push("\"operatingManual\":true".to_owned());
+            }
+            if let Some(value) = guidance {
+                params.push(string_field("guidance", value));
             }
             params.push(format!("\"remove\":{remove}"));
             if let Some(value) = skill {
@@ -2359,6 +2363,23 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 string_field("event", event),
                 string_field("key", key),
                 string_list_field("detail", details),
+            ],
+        )),
+        Command::SentinelActivity {
+            identity,
+            guild,
+            channels,
+            from,
+            until,
+        } => Ok(request(
+            identity,
+            "sentinel-activity",
+            vec![],
+            vec![
+                string_field("guild", guild),
+                string_list_field("channels", channels),
+                format!("\"from\":{from}"),
+                format!("\"until\":{until}"),
             ],
         )),
         Command::SentinelDemand { identity, prefixes } => Ok(request(
@@ -5157,6 +5178,7 @@ fn command_identity(command: &Command) -> Option<&Identity> {
         | Command::SentinelList { identity }
         | Command::SentinelEvents { identity }
         | Command::SentinelPost { identity, .. }
+        | Command::SentinelActivity { identity, .. }
         | Command::SentinelDemand { identity, .. }
         | Command::SentinelSubscribe { identity, .. }
         | Command::SentinelSubscriptions { identity }
@@ -5990,6 +6012,7 @@ mod tests {
             archetype: Some("coder".to_owned()),
             manifest: false,
             operating_manual: false,
+            guidance: None,
             skill: Some("swift".to_owned()),
             remove: false,
             content: Some("line one\nline two".to_owned()),

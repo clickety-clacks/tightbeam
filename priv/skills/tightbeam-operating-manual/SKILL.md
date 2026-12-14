@@ -77,7 +77,12 @@ is not inferred reparenting. Use actual sessions for commissioned org responsibi
 ## Identity changes
 
 Read `tightbeam identity --help` and `identity status`; use the supported edit,
-manifest, skill and shared-manual seams. `tightbeam identity edit
+manifest, skill and shared-guidance seams.
+Use `tightbeam identity edit --guidance <name> --file <path>` to replace the
+whole `guidance/<name>.md` file read by `#include "<name>.md"`, without
+requiring an archetype of that name. Save the prior text; publishing it with
+the same command reverses the edit. Omit `--file` to read stdin; `--key` sets
+the idempotency key. `tightbeam identity edit
 --operating-manual --file <path>` replaces the whole shared
 `guidance/operating-manual.md` that every archetype includes; keep the
 previous text so the same command can reverse it. Load `tightbeam-skills` for library changes. Authored

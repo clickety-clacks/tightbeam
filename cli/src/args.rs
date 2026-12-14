@@ -796,6 +796,7 @@ pub enum Command {
         archetype: Option<String>,
         manifest: bool,
         operating_manual: bool,
+        guidance: Option<String>,
         skill: Option<String>,
         remove: bool,
         content: Option<String>,
@@ -871,6 +872,13 @@ pub enum Command {
         where_values: Vec<String>,
         mode: String,
         fallback_ms: Option<String>,
+    },
+    SentinelActivity {
+        identity: Identity,
+        guild: String,
+        channels: Vec<String>,
+        from: i64,
+        until: i64,
     },
     SentinelDemand {
         identity: Identity,
@@ -1679,6 +1687,12 @@ COMMANDS:
       event of that name matches.
       Use --mode once for a single event, optionally with --fallback-after <duration>.
       Omitted mode means standing; standing subscriptions do not accept fallback.
+  sentinel activity --guild <id> [--channel <id>...] --from <epoch-ms> --until <epoch-ms>
+      Count first-observed Discord message events in [from,until), by gateway
+      filing time, for one server and optionally selected channels. Returns only
+      scope, window and counts; mentions/replies are excluded. Empty channels
+      selection means all channels in that server. Includes bot messages.
+
   sentinel demand [--kind-prefix <prefix>]...
       List distinct open kind/filter interests without subscriber information.
   sentinel subscriptions
@@ -1709,6 +1723,10 @@ COMMANDS:
   identity edit <archetype> [--manifest | --skill <name> [--rm]] [--key <idempotencyKey>]
                 [--file <path>]
       Edit the served identity. Without --file, content is read from stdin.
+  identity edit --guidance <name> [--file <path>] [--key <idempotencyKey>]
+      Replace the whole guidance/<name>.md file used by #include and publish
+      it through the same mechanism as --operating-manual. Without --file,
+      read stdin. Reverse an edit by publishing the previous text the same way.
   identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]
       Replace the org's shared guidance/operating-manual.md, which every
       archetype includes, flat or kungfu-qualified, and publish it. The file
@@ -2149,6 +2167,7 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bo
                     "memento"
                         | "role"
                         | "value"
+                        | "channel"
                         | "kind-prefix"
                         | "kind"
                         | "supersedes"
@@ -5889,7 +5908,7 @@ fn sentinel_scope(flags: &FlagValues) -> Result<Option<String>, String> {
 }
 
 fn parse_sentinel(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
-    let usage = "usage: tightbeam sentinel enable <sentinel> | disable <sentinel> | list | events | post --event <event> --key <key> --detail <name=value>... | subscribe --event <event> [--where <name=value>...] [--mode once|standing] [--fallback-after <duration>] | demand [--kind-prefix <prefix>] | subscriptions | unsubscribe <id>";
+    let usage = "usage: tightbeam sentinel enable <sentinel> | disable <sentinel> | list | events | post --event <event> --key <key> --detail <name=value>... | subscribe --event <event> [--where <name=value>...] [--mode once|standing] [--fallback-after <duration>] | activity --guild <id> [--channel <id>...] --from <epoch-ms> --until <epoch-ms> | demand [--kind-prefix <prefix>] | subscriptions | unsubscribe <id>";
     match parsed.positional.as_slice() {
         [_, list] if list == "list" => Ok(Command::SentinelList {
             identity: identity(flags)?,
@@ -5908,6 +5927,40 @@ fn parse_sentinel(parsed: &Flags, flags: &FlagValues) -> Result<Command, String>
                 event,
                 key,
                 details: parsed.repeated.get("detail").cloned().unwrap_or_default(),
+            })
+        }
+        [_, activity] if activity == "activity" => {
+            closed_command_flags(
+                "sentinel activity",
+                flags,
+                &["guild", "channel", "from", "until"],
+            )?;
+            for name in ["guild", "from", "until"] {
+                if parsed.duplicates.contains(name) {
+                    return Err(format!("--{name} must be supplied once"));
+                }
+            }
+            let guild = nonempty(flags, "guild").ok_or("activity requires --guild")?;
+            let timestamp = |name: &str| -> Result<i64, String> {
+                nonempty(flags, name)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| format!("--{name} requires epoch milliseconds"))
+            };
+            let from = timestamp("from")?;
+            let until = timestamp("until")?;
+            if from > until {
+                return Err("--from must be <= --until".to_owned());
+            }
+            let channels = parsed.repeated.get("channel").cloned().unwrap_or_default();
+            if channels.iter().any(String::is_empty) {
+                return Err("--channel requires a value".to_owned());
+            }
+            Ok(Command::SentinelActivity {
+                identity: identity(flags)?,
+                guild,
+                channels,
+                from,
+                until,
             })
         }
         [_, demand] if demand == "demand" => {
@@ -6254,17 +6307,22 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
             Ok(Command::IdentityCurrent)
         }
         Some("edit") => {
-            const USAGE: &str = "usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>] | tightbeam identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]";
+            const USAGE: &str = "usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>] | tightbeam identity edit --guidance <name> [--file <path>] [--key <idempotencyKey>] | tightbeam identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]";
             let operating_manual = flags.contains_key("operating-manual");
+            let guidance = nonempty(flags, "guidance");
+            let shared_guidance = operating_manual || guidance.is_some();
             let archetype = parsed.positional.get(2).cloned();
-            if parsed.positional.len() != if operating_manual { 2 } else { 3 } {
+            if parsed.positional.len() != if shared_guidance { 2 } else { 3 } {
                 return Err(USAGE.to_owned());
             }
             let manifest = flags.contains_key("manifest");
             let skill = nonempty(flags, "skill");
             let remove = flags.contains_key("rm");
-            if operating_manual && (manifest || skill.is_some() || remove) {
-                return Err("--operating-manual edits the shared manual; it takes no --manifest, --skill or --rm".to_owned());
+            if operating_manual && guidance.is_some() {
+                return Err("--operating-manual and --guidance are mutually exclusive".to_owned());
+            }
+            if shared_guidance && (manifest || skill.is_some() || remove) {
+                return Err("shared guidance edits take no --manifest, --skill or --rm".to_owned());
             }
             if manifest && skill.is_some() {
                 return Err("--manifest and --skill are mutually exclusive".to_owned());
@@ -6298,6 +6356,7 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
                 archetype,
                 manifest,
                 operating_manual,
+                guidance,
                 skill,
                 remove,
                 content,

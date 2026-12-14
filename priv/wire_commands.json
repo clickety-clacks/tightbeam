@@ -37,6 +37,19 @@
         "limit": {"type": "integer"}
       }
     },
+    "sentinel-activity": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "guild": {"type": "string", "flag": "guild", "required": true},
+        "channels": {"type": "array", "flag": "channels"},
+        "from": {"type": "integer", "flag": "from", "required": true},
+        "until": {"type": "integer", "flag": "until", "required": true}
+      }
+    },
     "harklight-capture": {
       "surface": "cli",
       "callers": ["session", "organization"],

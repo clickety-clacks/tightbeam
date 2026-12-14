@@ -1541,6 +1541,9 @@ defmodule Tightbeam.Gateway do
           setup: Sentinels.setup_all(config.base_dir, db, host)
         }
       end,
+      {"sentinel-activity", []} => fn call ->
+        Tightbeam.SentinelActivity.read(db, call.params, principal_caller(db, call)[:owner_user_id])
+      end,
       {"sentinel-demand", []} => fn call ->
         prefixes = call.params[:kind_prefixes] || []
 
@@ -5888,6 +5891,7 @@ defmodule Tightbeam.Gateway do
 
   defp identity_edit_target(%{manifest: true}), do: :manifest
   defp identity_edit_target(%{operating_manual: true}), do: :operating_manual
+  defp identity_edit_target(%{guidance: name}) when is_binary(name), do: {:guidance, name}
   defp identity_edit_target(_params), do: :guidance
 
   defp identity_relearn_result(config, _db, %{params: %{action: "abort"}}) do
