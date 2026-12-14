@@ -177,7 +177,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
   end
 
   test "successive misses keep one owner notice and expose missing supervision", ctx do
-    enable_followthrough()
     {item, first} = followthrough_item(ctx)
     finish_notice(ctx, first)
     second = slate_wake_id(ctx.db, item.id)
@@ -197,7 +196,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   test "explicit policy elects a unique current exec and ambiguous election stays with owner",
        ctx do
-    enable_followthrough()
     session(ctx.db, "exec-a", "carla")
     session(ctx.db, "exec-b", "carla")
 
@@ -236,7 +234,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   test "disposition, new work, custody change and cancellation before terminal do not count",
        ctx do
-    enable_followthrough()
     session(ctx.db, "next-owner", "carla")
 
     for change <- [:close, :assign, :handoff, :cancel] do
@@ -281,7 +278,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
   end
 
   test "standing item wait suppresses terminal follow-through and resets after resolution", ctx do
-    enable_followthrough()
     {item, first} = followthrough_item(ctx)
     turn = start_notice(ctx, first)
 
@@ -321,7 +317,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
   end
 
   test "terminal rollback emits no follow-up and retry commits one", ctx do
-    enable_followthrough()
     {item, first} = followthrough_item(ctx)
     turn = start_notice(ctx, first)
     pending = slate_wake_id(ctx.db, item.id)
@@ -344,7 +339,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
   end
 
   test "gateway delivery provenance drives follow-through for the actual owner turn", ctx do
-    enable_followthrough()
     {item, first} = followthrough_item(ctx)
     deliver_bracket_wake(ctx.db, Wakes.get(ctx.db, first))
     source = Wakes.get(ctx.db, first)
@@ -359,7 +353,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
   end
 
   test "successor starts a new episode after coverage replaces the pending follow-up", ctx do
-    enable_followthrough()
     session(ctx.db, "successor-owner", "carla")
     {item, first} = followthrough_item(ctx)
     finish_notice(ctx, first)
@@ -388,8 +381,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
   end
 
   test "a disposition after successful terminal withdraws the sole follow-up", ctx do
-    enable_followthrough()
-
     for disposition <- [:close, :assign, :wait] do
       {item, first} = followthrough_item(ctx)
       finish_notice(ctx, first)
@@ -417,7 +408,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
   end
 
   test "one successful batch counts each slate source and ignores its disposed sibling", ctx do
-    enable_followthrough()
     {item, first} = followthrough_item(ctx)
     {sibling, second} = followthrough_item(ctx)
     _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1000)
@@ -433,7 +423,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
   end
 
   test "terminally undeliverable follow-up retries the actual pointer with bounded pacing", ctx do
-    enable_followthrough()
     {item, first} = followthrough_item(ctx)
     finish_notice(ctx, first)
     failed = slate_wake_id(ctx.db, item.id)
@@ -497,7 +486,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
   end
 
   test "a real wait withdraws the paced retry without reviving the failed notice", ctx do
-    enable_followthrough()
     {item, first} = followthrough_item(ctx)
     finish_notice(ctx, first)
     failed = slate_wake_id(ctx.db, item.id)
@@ -530,8 +518,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   test "scalar supervision settings leave ordinary operations and terminal commits available",
        ctx do
-    enable_followthrough()
-
     for scalar <- [~s("invalid"), "true", "7"], enabled <- [true] do
       File.write!(Path.join(ctx.law_base, "identity/rules/followthrough-supervision.toml"), """
       [[reaction]]
@@ -601,7 +587,8 @@ defmodule Tightbeam.WorkItemBracketsTest do
              )
   end
 
-  test "oversized rendered slate becomes one paced compact retry without an owner miss", ctx do
+  test "oversized rendered slate becomes one paced compact retry without counting rejected submission as an owner turn",
+       ctx do
     rules_path = Path.join(ctx.law_base, "identity/rules/row-reaction-work-items.toml")
     oversized = String.duplicate("x", 1_100_000)
     rules = File.read!(rules_path)
@@ -624,6 +611,15 @@ defmodule Tightbeam.WorkItemBracketsTest do
     first = slate_wake_id(ctx.db, item.id)
     assert first != coverage
     assert byte_size(Wakes.get(ctx.db, first).prompt) == 1_100_000
+    # Permanent followthrough counts the successful coverage turn once.
+    # Rejected submission must not add another miss before actual delivery.
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
+               [item.id]
+             )
+
     at = System.system_time(:millisecond)
     _ = NoticeBatcher.recover(ctx.db, Wakes.get(ctx.db, first).due_at + 1000)
     retry = slate_wake_id(ctx.db, item.id)
@@ -638,7 +634,7 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert Wakes.get(ctx.db, retry).prompt == compact.prompt
     assert item_wake_count(ctx.db, item.id) == 1
 
-    assert {:ok, [[0]]} =
+    assert {:ok, [[1]]} =
              DB.query(
                ctx.db,
                "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
@@ -659,7 +655,8 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert :ok = Ledger.finish(ctx.db, turn.seq, "delivered", nil, owner_lease: turn.owner_lease)
     assert :ok = Wakes.reconcile_turn_delivered_sources(ctx.db, turn.seq)
 
-    assert {:ok, [[0]]} =
+    # The successfully delivered compact retry counts as the next owner turn.
+    assert {:ok, [[2]]} =
              DB.query(
                ctx.db,
                "SELECT COUNT(*) FROM row_reaction_events WHERE json_extract(event,'$.operation')='owner_turn_completed' AND json_extract(event,'$.workItemId')=?1",
@@ -671,7 +668,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
   @tag persistent_db: true
   test "database restart retains the episode and single pending follow-up", ctx do
-    enable_followthrough()
     {item, first} = followthrough_item(ctx)
     finish_notice(ctx, first)
     pending = slate_wake_id(ctx.db, item.id)
@@ -692,9 +688,6 @@ defmodule Tightbeam.WorkItemBracketsTest do
 
     assert JSON.decode!(encoded)["sourceAfter"]["followThrough"]["misses"] == 2
     assert item_wake_count(ctx.db, item.id) == 1
-  end
-
-  defp enable_followthrough do
   end
 
   defp followthrough_item(ctx) do

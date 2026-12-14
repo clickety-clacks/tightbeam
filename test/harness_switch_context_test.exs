@@ -625,14 +625,10 @@ defmodule Tightbeam.HarnessSwitchContextTest do
       inventories = %{"claude" => {[], {:unavailable, reason}}}
       plan = runtime_plan(db, inventories, settings, fn _, :anthropic -> :onboarded end, call)
 
-      if reason == :subscription_catalog_unavailable do
-        assert {:ok, %{context_tokens: 1_000_000}} = plan.resolve.(claude)
+      assert {:ok, %{context_tokens: 1_000_000}} = plan.resolve.(claude)
 
-        assert {:error, :catalog_route_unavailable} =
-                 plan.resolve.(%{claude | model: "arbitrary-unlisted-model"})
-      else
-        assert {:error, :catalog_route_unavailable} = plan.resolve.(claude)
-      end
+      assert {:error, :catalog_route_unavailable} =
+               plan.resolve.(%{claude | model: "arbitrary-unlisted-model"})
 
       :ok = stop_supervised(CatalogFixture)
     end
