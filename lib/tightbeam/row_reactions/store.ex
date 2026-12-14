@@ -498,17 +498,9 @@ defmodule Tightbeam.RowReactions.Store do
     for %{"status" => "pending", "id" => action_id, "plan" => stored} <- existing,
         reduce: {%{}, %{}} do
       {plans, errors} ->
-        candidates =
-          for rail <- rails,
-              rail.mode == :event,
-              rail.name == stored["rule"],
-              rail.family == stored["family"],
-              Tightbeam.RowReactions.Plan.matches_event?(rail, event),
-              effect <- rail.effects,
-              effect["slot"] == stored["slot"],
-              do: %{rail | effects: [effect]}
+        owners = Enum.filter(rails, &(&1.name == stored["rule"]))
 
-        case candidates do
+        case captured_candidates(owners, event, stored) do
           [candidate] ->
             try do
               [plan] =
@@ -531,6 +523,52 @@ defmodule Tightbeam.RowReactions.Store do
             {plans, Map.put(errors, action_id, "reaction action owner is ambiguous")}
         end
     end
+  end
+
+  defp captured_candidates(rails, event, stored) do
+    for rail <- rails,
+        rail.mode == :event,
+        rail.family == stored["family"],
+        Tightbeam.RowReactions.Plan.matches_event?(rail, event),
+        effect <- rail.effects,
+        effect["slot"] == stored["slot"],
+        do: %{rail | effects: [effect]}
+  end
+
+  # Prior readers held an unknown current-state event with this exact diagnostic.
+  # Wait for its unambiguous owner before allowing ordinary reconciliation to
+  # recheck eligibility or withdraw the original obligation.
+  @prior_reader_snapshot_error "no function clause matching in Tightbeam.RowReactions.Snapshot.current/3"
+  def resume_prior_reader_current_state_holds(txn) do
+    holds =
+      Txn.q(
+        txn,
+        """
+        SELECT a.id,a.plan,e.event FROM row_reaction_actions a
+        JOIN row_reaction_events e ON e.org=a.org AND e.eventId=a.eventId
+        WHERE a.status='held' AND a.lastError=?1
+        """,
+        [@prior_reader_snapshot_error]
+      )
+
+    unless holds == [] do
+      rails = Rules.reaction_rails(txn)
+
+      for [id, stored_plan, payload] <- holds,
+          event = JSON.decode!(payload),
+          Tightbeam.RowReactions.Plan.current_state_kind?(event["kind"]),
+          stored = JSON.decode!(stored_plan),
+          [%{name: name}] <- [captured_candidates(rails, event, stored)],
+          name == stored["rule"] do
+        Txn.q(
+          txn,
+          "UPDATE row_reaction_actions SET status='pending',lastError=NULL,updatedAt=?2 WHERE id=?1",
+          [id, System.system_time(:millisecond)]
+        )
+      end
+    end
+
+    :ok
   end
 
   # Adopted legacy work-item pointers predate the rails that now own them. While

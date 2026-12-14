@@ -746,6 +746,7 @@ defmodule Tightbeam.RowReactions do
              Cutover.adopt(txn)
              superseded = Store.resume_unloaded_rail_holds(txn)
              for event <- superseded, do: reconcile_safely(txn, event)
+             Store.resume_prior_reader_current_state_holds(txn)
              for {event, _} <- Store.pending_events(txn), do: reconcile_safely(txn, event)
              recover_current_state_in_txn(txn)
              RecoverySchedule.reconcile_open_holds_in_txn(txn, System.system_time(:millisecond))
