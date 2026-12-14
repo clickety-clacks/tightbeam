@@ -4492,6 +4492,110 @@ defmodule Tightbeam.WorkItemBracketsTest do
     assert Wakes.get(ctx.db, "w_captured_good_notice").state == "pending"
   end
 
+  test "capture pruning preserves pending effects and accepted compact wake ownership", ctx do
+    alias Tightbeam.RowReactions.Store
+    enable_insert_capture(ctx)
+    previous = Application.get_env(:tightbeam, :compact_wake_writes)
+    Application.put_env(:tightbeam, :compact_wake_writes, true)
+
+    on_exit(fn ->
+      if is_nil(previous),
+        do: Application.delete_env(:tightbeam, :compact_wake_writes),
+        else: Application.put_env(:tightbeam, :compact_wake_writes, previous)
+    end)
+
+    wake_id = "w_capture_prune_pending_delivery"
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: wake_id,
+      session_key: "holder",
+      owner_user_id: "carla",
+      origin: "process:tightbeam",
+      prompt: "Capture notice",
+      due_at: 4_102_444_800_000,
+      sender_scheduled: true,
+      compact_trigger: true
+    })
+
+    File.write!(Path.join(ctx.law_base, "identity/rules/prune-capture.toml"), """
+    [[reaction]]
+    name = "prune-capture"
+    family = "prune-capture"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_state_created"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "notice"
+    kind = "notice"
+    when = true
+    value = { wake_id = "w_capture_prune_pending_delivery", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "Capture notice", due_at = 4102444800000, on_unavailable = "schedule" }
+
+    [[reaction.effects]]
+    slot = "cancel"
+    kind = "cancel_notice"
+    when = { ref = "event.after.state" }
+    value = { wake_id = "w_capture_prune_missing" }
+    """)
+
+    Rules.load!(ctx.law_base, Map.keys(ctx.handlers))
+    item = create(ctx, {:user, "carla"}, %{title: "Prune capture history"})
+    [event] = insert_events(ctx.db, item.id)
+    assert Wakes.get(ctx.db, wake_id).state == "pending"
+
+    assert {:ok, [[1]]} =
+             DB.query(ctx.db, "SELECT count(*) FROM wake_triggers WHERE wakeId=?1", [wake_id])
+
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               org = event["org"]
+               event_id = event["id"]
+               {^event, facts} = Store.output_event(txn, wake_id)
+               [notice] =
+                 Enum.filter(Store.actions(txn, org, event_id), fn action ->
+                   get_in(action, ["result", "wake_id"]) == wake_id
+                 end)
+
+               # Historical readers can find an accepted receipt before the
+               # wake is delivered. Keep that ownership shape explicit here.
+               Store.record(txn, notice, "accepted", notice["result"], event["at"])
+               actions = Store.actions(txn, org, event_id)
+               assert Enum.sort(Enum.map(actions, & &1["status"])) == ["accepted", "pending"]
+
+               # Legacy empty elections used the same schema and source shape.
+               generation = String.duplicate("0", 32)
+               orphan_id = "work-item:#{item.id}:state_created:row_capture:#{generation}"
+
+               orphan =
+                 event
+                 |> Map.merge(%{"id" => orphan_id, "generation" => generation})
+                 |> put_in(["source", "id"], generation)
+               Store.remember(txn, orphan, facts)
+
+               Txn.q(
+                 txn,
+                 "INSERT INTO pending_recognition(id,version,payload,nextAt) VALUES(?1,2,?2,0)",
+                 ["reaction_fixture_pointer", JSON.encode!(%{"eventId" => orphan_id})]
+               )
+
+               assert :retained = Store.prune_unreferenced_capture_in_txn(txn, org, orphan_id)
+               Txn.q(txn, "DELETE FROM pending_recognition WHERE id=?1", ["reaction_fixture_pointer"])
+
+               assert :retained = Store.prune_unreferenced_capture_in_txn(txn, org, event_id)
+               assert :pruned = Store.prune_unreferenced_capture_in_txn(txn, org, orphan_id)
+               assert :retained = Store.prune_unreferenced_capture_in_txn(txn, org, orphan_id)
+               assert Store.event(txn, org, orphan_id) == nil
+               assert Store.output_event(txn, wake_id) == {event, facts}
+               assert Store.actions(txn, org, event_id) == actions
+               :ok
+             end)
+
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert Wakes.get(ctx.db, wake_id).state == "pending"
+    assert [^event] = insert_events(ctx.db, item.id)
+  end
+
   test "unmanaged state writes leave no staged occurrence for a later managed reversal", ctx do
     item = create(ctx, {:user, "carla"}, %{title: "Managed capture boundary"})
     Application.put_env(:tightbeam, :row_reaction_work_item_state_capture, true)

@@ -669,6 +669,39 @@ defmodule Tightbeam.RowReactions.Store do
     |> Enum.map(fn [event, facts] -> {JSON.decode!(event), JSON.decode!(facts)} end)
   end
 
+  @doc """
+  Remove one explicitly selected generic capture with no retained obligations.
+
+  Accepted actions can still own undelivered wakes or deduplication receipts.
+  Keep every event with an action, regardless of status. Keep the selected
+  event if a Recognition pointer refers to it or cannot be checked.
+  """
+  def prune_unreferenced_capture_in_txn(txn, org, event_id) do
+    case Txn.q(
+           txn,
+           """
+           DELETE FROM row_reaction_events
+           WHERE org=?1 AND eventId=?2
+             AND json_extract(event,'$.source.kind')='row_capture'
+             AND json_extract(event,'$.kind') IN
+               ('work_item_state_created','work_item_state_change','assignment_state_change')
+             AND NOT EXISTS (
+               SELECT 1 FROM row_reaction_actions a WHERE a.org=?1 AND a.eventId=?2
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM pending_recognition p
+               WHERE p.id=?2 OR p.version<>2 OR NOT json_valid(CAST(p.payload AS TEXT))
+                 OR instr(CAST(p.payload AS TEXT),?2)>0
+             )
+           RETURNING eventId
+           """,
+           [org, event_id]
+         ) do
+      [[^event_id]] -> :pruned
+      [] -> :retained
+    end
+  end
+
   def output_event(txn, wake_id) do
     case Txn.q(
            txn,
