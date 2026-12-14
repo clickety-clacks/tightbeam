@@ -600,12 +600,11 @@ defmodule Tightbeam.HarnessPiTest do
       assert JSON.decode!(output) == Enum.map(texts, &ErrorDiagnostic.redact_text/1)
     end
 
-    test "the unpatched release misreports retry exhaustion and the disabled patch matches stock" do
+    test "the unpatched release misreports retry exhaustion" do
       # Negative control: the same scripts against pristine 0.0.35 reproduce the
       # defect. PiAcpAgent.prompt maps a session result of "error" to end_turn.
       source = release_bundle()
-      results = turn_contract(source, "1.4.0", "0")
-      assert turn_contract(Pi.patch_adapter_source(source), "1.4.0", "0") == results
+      results = turn_contract(source, "1.4.0")
 
       assert results["exhausted"]["stopReason"] == "end_turn"
       assert List.last(results["exhausted"]["text"]) == "Retry finished, resuming."
@@ -631,7 +630,7 @@ defmodule Tightbeam.HarnessPiTest do
     bundle
   end
 
-  defp turn_contract(source, pi_version, flag \\ "1") do
+  defp turn_contract(source, pi_version) do
     root = tmp_dir!("pi-turn-contract")
     runner = Path.join(root, "runner.mjs")
     bundle = Path.join(root, "bundle.js")
@@ -652,7 +651,7 @@ defmodule Tightbeam.HarnessPiTest do
     {output, 0} =
       System.cmd("node", [runner],
         cd: root,
-        env: [{"TMPDIR", root}, {"PI_ACP_TIGHTBEAM_TURN_FAILURES", flag}]
+        env: [{"TMPDIR", root}, {"PI_ACP_TIGHTBEAM_TURN_FAILURES", "1"}]
       )
 
     JSON.decode!(output)

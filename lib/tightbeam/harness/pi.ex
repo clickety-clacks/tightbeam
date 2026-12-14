@@ -854,7 +854,7 @@ defmodule Tightbeam.Harness.Pi do
         private_home = Path.join(base, "work/pi-readiness-home")
 
         [
-          {"PI_ACP_TIGHTBEAM_TURN_FAILURES", "0"},
+          {"PI_ACP_TIGHTBEAM_TURN_FAILURES", "1"},
           {"PI_CODING_AGENT_DIR", home},
           {"PI_ACP_PI_COMMAND", Path.join(home, @launcher)},
           {"HOME", private_home},
@@ -863,7 +863,7 @@ defmodule Tightbeam.Harness.Pi do
       end,
       remote_prefix: fn base, home, _kind ->
         [
-          "PI_ACP_TIGHTBEAM_TURN_FAILURES=0",
+          "PI_ACP_TIGHTBEAM_TURN_FAILURES=1",
           "PI_CODING_AGENT_DIR=#{Support.shell_quote(home)}",
           "PI_ACP_PI_COMMAND=#{Support.shell_quote(Path.join(home, @launcher))}",
           "PI_REAL_HOME=\"$HOME\"",
