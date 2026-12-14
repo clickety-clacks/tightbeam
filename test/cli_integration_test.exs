@@ -228,7 +228,7 @@ defmodule Tightbeam.CliIntegrationTest do
     }
   end
 
-  test "HolderProd CLI settings change the running scheduler and bound pending admissions", ctx do
+  test "HolderProd CLI settings change live scan cadence and admission limits", ctx do
     scheduler = Tightbeam.HolderProd.Scheduler
     scan_interval = "holder-prod-scan-interval-seconds"
     per_scan_cap = "holder-prod-per-scan-cap"
@@ -278,6 +278,7 @@ defmodule Tightbeam.CliIntegrationTest do
     pid = start_supervised!({scheduler, db: ctx.db})
     assert %{timer: nil} = :sys.get_state(pid)
     set.(per_scan_cap, 1)
+    set.("holder-prod-hourly-cap", 5)
     assert pending.() == 0
 
     set.("holder-prod-mode", "sending")
@@ -286,7 +287,21 @@ defmodule Tightbeam.CliIntegrationTest do
 
     opened = System.system_time(:millisecond) - :timer.hours(1)
 
-    for holder <- [ctx.session.session_key, ctx.worker.session_key] do
+    for fixture <- 1..8 do
+      holder = "prod-holder-#{fixture}"
+
+      Org.create(ctx.db, %{
+        session_key: holder,
+        display_name: "Prod holder #{fixture}",
+        owner_user_id: ctx.session.owner_user_id,
+        origin: "user:#{ctx.session.owner_user_id}",
+        archetype: "default",
+        host: "testhost",
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
       assert {:ok, []} =
                DB.query(
                  ctx.db,
@@ -300,15 +315,27 @@ defmodule Tightbeam.CliIntegrationTest do
 
     at = System.system_time(:millisecond)
 
+    for offset <- 0..3 do
+      assert {:ok, {"sending", 1}} = Tightbeam.HolderProd.sweep(ctx.db, at + offset)
+      assert pending.() == offset + 1
+    end
+
     counts =
       1..4
-      |> Task.async_stream(fn _ -> Tightbeam.HolderProd.sweep(ctx.db, at) end)
+      |> Task.async_stream(fn _ -> Tightbeam.HolderProd.sweep(ctx.db, at + 4) end)
       |> Enum.map(fn {:ok, {:ok, {"sending", count}}} -> count end)
 
     assert Enum.sum(counts) == 1
-    assert pending.() == 1
-    assert {:ok, {"sending", 0}} = Tightbeam.HolderProd.sweep(ctx.db, at)
-    assert pending.() == 1
+    assert pending.() == 5
+    assert {:ok, {"sending", 0}} = Tightbeam.HolderProd.sweep(ctx.db, at + 5)
+
+    set.(per_scan_cap, 2)
+    :sys.get_state(pid)
+    assert pending.() == 5
+
+    set.("holder-prod-hourly-cap", 8)
+    :sys.get_state(pid)
+    assert pending.() == 7
 
     :erlang.trace(pid, true, [:receive])
     set.(scan_interval, 1)
@@ -318,11 +345,7 @@ defmodule Tightbeam.CliIntegrationTest do
     :erlang.trace(pid, false, [:receive])
     assert %{timer: next_timer} = :sys.get_state(pid)
     assert next_timer != short_timer
-    assert pending.() == 1
-
-    set.(per_scan_cap, 2)
-    :sys.get_state(pid)
-    assert pending.() == 2
+    assert pending.() == 8
     assert %{"value" => 1, "source" => "persisted"} = get.(scan_interval)
     assert %{"value" => 2, "source" => "persisted"} = get.(per_scan_cap)
   end

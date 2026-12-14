@@ -391,7 +391,7 @@ defmodule Tightbeam.HolderProd do
   defp slots(_txn, _at, %{mode: "off"}), do: 0
 
   defp slots(txn, at, settings) do
-    {used, reserved} =
+    used =
       if settings.mode == "report-only" do
         [[n]] =
           Txn.q(
@@ -403,7 +403,7 @@ defmodule Tightbeam.HolderProd do
             [at - @hour_ms]
           )
 
-        {n, 0}
+        n
       else
         # A prod waiting behind its holder's queued or running turn cannot be
         # delivered yet and is judged again when it can, so it holds no slot.
@@ -416,10 +416,10 @@ defmodule Tightbeam.HolderProd do
           )
           """)
 
-        {reserved + delivered_in_hour(txn, at), reserved}
+        reserved + delivered_in_hour(txn, at)
       end
 
-    max(0, min(settings.cap - used, settings.per_scan_cap - reserved))
+    max(0, min(settings.cap - used, settings.per_scan_cap))
   end
 
   # The rolling hour uses actual delivery time, so delayed reservations
