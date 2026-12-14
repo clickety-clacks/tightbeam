@@ -4147,6 +4147,159 @@ defmodule Tightbeam.WorkItemBracketsTest do
              DB.query(ctx.db, "SELECT count(*) FROM row_reaction_actions WHERE family='current-state-item'")
   end
 
+  @tag persistent_db: true
+  test "current-state recovery resumes only the prior-reader hold after the owning rule loads", ctx do
+    legacy_error = "no function clause matching in Tightbeam.RowReactions.Snapshot.current/3"
+    unrelated_error = "reaction identity collision: unresolved owner"
+    rule_path = Path.join(ctx.law_base, "identity/rules/prior-reader.toml")
+    reload = fn -> Rules.load!(ctx.law_base, Map.keys(ctx.handlers)) end
+    item = create(ctx, {:user, "carla"}, %{title: "Owed"})
+
+    Wakes.schedule(ctx.db, %{
+      wake_id: "w_prior_reader_settled",
+      session_key: "holder",
+      owner_user_id: "carla",
+      origin: "process:tightbeam",
+      prompt: "Prior receipt target",
+      due_at: 4_102_444_800_000,
+      sender_scheduled: true
+    })
+
+    notices =
+      for slot <- ~w(notice unrelated withdraw) do
+        eligible =
+          if slot == "withdraw",
+            do: ~s({ op = "eq", args = [{ ref = "facts.work_item.title" }, "Owed"] }),
+            else: "true"
+
+        """
+        [[reaction.effects]]
+        slot = "#{slot}"
+        kind = "notice"
+        when = #{eligible}
+        value = { wake_id = "w_prior_reader_#{slot}", session_key = "holder", owner_user_id = "carla", origin = "process:tightbeam", prompt = "Prior reader fixture", due_at = 4102444800000, on_unavailable = "schedule" }
+        """
+      end
+
+    rule = """
+    [[reaction]]
+    name = "prior-reader"
+    family = "prior-reader"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_current_state"]
+    when = true
+
+    [[reaction.effects]]
+    slot = "prior"
+    kind = "cancel_notice"
+    when = true
+    value = { wake_id = "w_prior_reader_settled" }
+
+    #{Enum.join(notices)}
+    """
+
+    File.write!(rule_path, rule)
+    reload.()
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    actions = fn ->
+      {:ok, rows} =
+        DB.query(ctx.db, """
+        SELECT slot,id,status,plan,result,lastError FROM row_reaction_actions
+        WHERE family='prior-reader' ORDER BY slot
+        """)
+
+      Map.new(rows, fn [slot | action] -> {slot, action} end)
+    end
+
+    %{
+      "notice" => [notice_id, "pending", notice_plan, notice_result, nil],
+      "prior" => [_, "accepted", _, _, nil] = prior,
+      "unrelated" => [unrelated_id, "pending", unrelated_plan, unrelated_result, nil],
+      "withdraw" => [withdraw_id, "pending", _, withdraw_result, nil]
+    } = actions.()
+
+    # Persist the same statuses and diagnostic the old reader wrote on rollback.
+    assert {:ok, :ok} =
+             DB.transaction(ctx.db, fn txn ->
+               for {id, error} <- [
+                     {notice_id, legacy_error},
+                     {withdraw_id, legacy_error},
+                     {unrelated_id, unrelated_error}
+                   ] do
+                 Txn.q(txn, "UPDATE row_reaction_actions SET status='held',lastError=?2 WHERE id=?1", [
+                   id,
+                   error
+                 ])
+               end
+
+               :ok
+             end)
+
+    held = actions.()
+    File.rm!(rule_path)
+    reload.()
+    stop_supervised!(DB)
+    start_supervised!({DB, ctx.db_opts})
+    :ok = Tightbeam.Schema.ensure_all(ctx.db)
+    start_supervised!({Wakes, db: ctx.db, deliver: fn _ -> :ok end})
+    assert actions.() == held
+    wake_id = "w_prior_reader_notice"
+    assert Wakes.get(ctx.db, wake_id).state == "pending"
+    assert {:ok, :held} = DB.transaction(ctx.db, &Tightbeam.RowReactions.prepare_in_txn(&1, wake_id))
+    assert %{title: "No longer owed"} = update(ctx, item.id, %{title: "No longer owed"})
+    stop_supervised!(Wakes)
+    assert actions.() == held
+
+    competing_owner = """
+    [[reaction]]
+    name = "competing-prior-reader"
+    family = "prior-reader"
+    policy_context = "organization"
+    archetypes = ["*"]
+    events = ["work_item_current_state"]
+    when = true
+
+    #{hd(notices)}
+    """
+
+    File.write!(rule_path, rule <> competing_owner)
+    reload.()
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+    assert actions.()["notice"] == held["notice"]
+    assert Wakes.get(ctx.db, wake_id).state == "pending"
+
+    File.write!(rule_path, rule)
+    reload.()
+    assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+
+    assert %{
+             "notice" => [^notice_id, "pending", ^notice_plan, ^notice_result, nil],
+             "prior" => ^prior,
+             "unrelated" => [^unrelated_id, "held", ^unrelated_plan, ^unrelated_result, ^unrelated_error],
+             "withdraw" => [^withdraw_id, "canceled", _, ^withdraw_result, nil]
+           } = recovered = actions.()
+
+    assert Wakes.get(ctx.db, "w_prior_reader_withdraw").state == "canceled"
+    assert {:ok, :ready} = DB.transaction(ctx.db, &Tightbeam.RowReactions.prepare_in_txn(&1, wake_id))
+    assert {:ok, _} = DB.query(ctx.db, "UPDATE wakes SET dueAt=1 WHERE wakeId=?1", [wake_id])
+    _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1_000)
+    assert [%{delivery_wake_id: carrier}] = NoticeBatcher.source_refs(ctx.db, wake_id)
+    assert Wakes.get(ctx.db, wake_id).state == "fired"
+
+    for _ <- 1..2 do
+      assert :ok = Tightbeam.RowReactions.recover(ctx.db)
+      _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1_000)
+    end
+
+    assert %{"notice" => [^notice_id, "accepted", ^notice_plan, receipt, nil]} = settled = actions.()
+    assert JSON.decode!(receipt)["wake_id"] == wake_id
+    assert Map.delete(settled, "notice") == Map.delete(recovered, "notice")
+    assert [%{delivery_wake_id: ^carrier}] = NoticeBatcher.source_refs(ctx.db, wake_id)
+    assert {:ok, [[1]]} = DB.query(ctx.db, "SELECT COUNT(*) FROM turns WHERE wakeId=?1", [carrier])
+  end
+
   test "assignment current state elects once on canonical close across reopens", ctx do
     wake_id = "w_assignment_current_state_target"
 
