@@ -67,7 +67,8 @@
       "effects": [],
       "strict": true,
       "params": {
-        "account": {"type": "string", "required": true}
+        "account": {"type": "string", "required": true},
+        "attemptId": {"type": "string", "required": true}
       }
     },
     "harklight-default": {

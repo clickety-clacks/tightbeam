@@ -223,6 +223,7 @@ edges Tightbeam.HarklightBounces
 edges Tightbeam.HarklightBriefings
 edges Tightbeam.HarklightChild
 edges Tightbeam.HarklightCompatibility
+edges Tightbeam.HarklightEnrollment
 edges Tightbeam.HarklightFailures
 edges Tightbeam.HarklightFeedCustody
 edges Tightbeam.HarklightFocus
@@ -236,6 +237,7 @@ edges Tightbeam.HarklightMessageView
 edges Tightbeam.HarklightReceipts
 edges Tightbeam.HarklightSend
 edges Tightbeam.HarklightSendRecovery
+edges Tightbeam.HarklightUserAccounts
 edges Tightbeam.HarklightWakes
 edges Tightbeam.Harness
 edges Tightbeam.Harness.AdapterPatch

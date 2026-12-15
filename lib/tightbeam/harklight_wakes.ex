@@ -18,6 +18,7 @@ defmodule Tightbeam.HarklightWakes do
     HarklightHoldReason,
     HarklightItemIds,
     HarklightLifecycle,
+    HarklightUserAccounts,
     Org,
     Placement,
     Supervision,
@@ -1179,6 +1180,7 @@ defmodule Tightbeam.HarklightWakes do
     with true <- authenticated_origin?(call),
          true <- is_binary(handle) and Regex.match?(@uuid4, handle),
          %{state: "active"} <- Org.get(db, call.session_key),
+         :ok <- HarklightUserAccounts.authorize_handle(db, call, handle),
          pid when is_pid(pid) <- Process.whereis(__MODULE__) do
       case GenServer.call(pid, {:restore_listener, call.session_key, handle}, :infinity) do
         {:ok, listener_state} ->
@@ -1203,6 +1205,9 @@ defmodule Tightbeam.HarklightWakes do
           %{command: "listener-restore", code: reason, outcome: "refused", handle: handle}
       end
     else
+      {:error, code} ->
+        %{command: "listener-restore", code: code, outcome: "refused", handle: handle}
+
       _ ->
         %{
           command: "listener-restore",
@@ -1218,6 +1223,7 @@ defmodule Tightbeam.HarklightWakes do
 
     with {:ok, selector} <- retry_selector(params),
          {:ok, targets} <- retry_targets(db, selector, params),
+         {:ok, targets} <- authorize_retry_targets(db, call, targets, selector),
          {:ok, targets} <- retry_target_messages(db, targets, selector) do
       results =
         Enum.map(targets, fn target ->
@@ -1371,6 +1377,26 @@ defmodule Tightbeam.HarklightWakes do
 
       _ ->
         :error
+    end
+  end
+
+  defp authorize_retry_targets(db, call, targets, selector) do
+    targets
+    |> Enum.reduce_while({:ok, []}, fn target, {:ok, allowed} ->
+      case HarklightUserAccounts.authorize_handle(db, call, target.handle) do
+        :ok ->
+          {:cont, {:ok, [target | allowed]}}
+
+        {:error, "harklight_account_owner_mismatch"} when selector == :all ->
+          {:cont, {:ok, allowed}}
+
+        {:error, code} ->
+          {:halt, {:error, code, "Tightbeam could not use the selected Harklight connection."}}
+      end
+    end)
+    |> case do
+      {:ok, allowed} -> {:ok, Enum.reverse(allowed)}
+      error -> error
     end
   end
 

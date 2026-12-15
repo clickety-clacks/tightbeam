@@ -1093,6 +1093,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
   @tag :tmp_dir
   test "ordinary users connect and select independent accounts without restarting the gateway", %{
     db: db,
+    call: call,
     main: first_user,
     tmp_dir: tmp
   } do
@@ -1218,6 +1219,15 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
         link = server <> "/fixture-approval"
         assert_receive {^command, {:data, {:eol, ^link}}}, 2_000
 
+        conflict =
+          cli.(user, ["harklight-connect", "first", "--server", "https://different.example"])
+
+        assert_receive {^conflict, {:data, {:eol, error}}}, 2_000
+        assert error =~ "harklight_enrollment_server_mismatch"
+        assert error =~ server
+        refute error =~ "fixture-approval"
+        assert_receive {^conflict, {:exit_status, status}} when status != 0, 2_000
+
         assert [[reference]] =
                  rows(
                    db,
@@ -1233,8 +1243,24 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
         File.touch!(Path.join(identity, "fixture-approved"))
 
         assert_receive {^command, {:data, {:eol, connected}}}, 10_000
-        assert %{"state" => "connected", "account" => "first"} = JSON.decode!(connected)
+
+        assert %{"state" => "connected", "account" => "first", "server" => ^server} =
+                 JSON.decode!(connected)
+
         assert_receive {^command, {:exit_status, 0}}, 2_000
+
+        retry = cli.(user, ["harklight-connect", "first", "--server", server <> "/"])
+        assert_receive {^retry, {:data, {:eol, same_route}}}, 2_000
+        assert %{"state" => "connected", "server" => ^server} = JSON.decode!(same_route)
+        assert_receive {^retry, {:exit_status, 0}}, 2_000
+
+        conflict =
+          cli.(user, ["harklight-connect", "first", "--server", "https://different.example"])
+
+        assert_receive {^conflict, {:data, {:eol, error}}}, 2_000
+        assert error =~ "harklight_enrollment_server_mismatch"
+        assert error =~ server
+        assert_receive {^conflict, {:exit_status, status}} when status != 0, 2_000
 
         command = cli.(user, ["harklight-default", "user:first"])
         assert_receive {^command, {:exit_status, 0}}, 2_000
@@ -1243,6 +1269,27 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
       |> List.to_tuple()
 
     refute first_ref == second_ref
+
+    private = pending(db, call, first_ref)
+    assert %{state: "registered"} = bind(db, call, private)
+
+    owner_show = cli.(first_user, ["harklight-show", "--message", private.op])
+    assert_receive {:show_account, ^first_ref}, 2_000
+    assert_receive {^owner_show, {:exit_status, 0}}, 2_000
+
+    for args <- [
+          ["harklight-show", "--message", private.op],
+          ["harklight-settle", "--op-id", private.op],
+          ["harklight-follow", "--handle", private.handle],
+          ["harklight-retry", "--session", private.handle]
+        ] do
+      foreign = cli.(second_user, args)
+      assert_receive {^foreign, {:data, {:eol, error}}}, 2_000
+      assert error =~ "harklight_account_owner_mismatch"
+      assert_receive {^foreign, {:exit_status, status}} when status != 0, 2_000
+    end
+
+    refute_received {:show_account, ^first_ref}
 
     for {user, reference} <- [{first_user, first_ref}, {second_user, second_ref}] do
       command = cli.(user, ["harklight-show", "--message", "i13"])

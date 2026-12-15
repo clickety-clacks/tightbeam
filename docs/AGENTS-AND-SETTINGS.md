@@ -117,7 +117,10 @@ prints. Approve the connection in Harklight and wait for the command to
 confirm it. To connect to a self-hosted Server, add
 `--server https://harklight.example` and, for its own certificate authority,
 `--ca-file /path/to/ca.pem`. Tightbeam's bundled Agent saves its enrollment
-and operation state for each connection.
+and operation state for each connection. A connection name stays with the
+Server you picked. To connect to another Server, choose another name. An
+existing conversation on a user-owned connection remains available to that
+Tightbeam user.
 
 Run `tightbeam harklight-default personal` to choose that connection for new
 sends without `--account`. A named installation connection can also be your

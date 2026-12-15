@@ -7,20 +7,29 @@ defmodule Tightbeam.HarklightEnrollment do
   @hosted "https://app.harklight.net"
 
   def connect(db, owner, params, base_dir) when is_binary(owner) do
-    account = params.account
+    with {:ok, requested_server} <- server_origin(params[:server]),
+         {:ok, enrolled} <-
+           HarklightUserAccounts.reserve(db, owner, params.account, requested_server, @hosted) do
+      cond do
+        is_binary(requested_server) and requested_server != enrolled.server ->
+          %{
+            code: "harklight_enrollment_server_mismatch",
+            message:
+              "Harklight connection #{params.account} uses #{enrolled.server}. Choose another name to connect to #{requested_server}."
+          }
 
-    case HarklightUserAccounts.reserve(db, owner, account) do
-      {:ok, %{connected?: true}} ->
-        connected(account)
+        enrolled.connected? ->
+          connected(params.account, enrolled.server)
 
-      {:ok, %{reference: reference}} ->
-        spec = {__MODULE__, {db, owner, reference, params, base_dir}}
-
-        case DynamicSupervisor.start_child(Tightbeam.LaneSupervisor, spec) do
-          {:ok, _pid} -> %{state: "starting"}
-          {:error, {:already_started, _pid}} -> %{state: "starting"}
-          {:error, _} -> unavailable()
-        end
+        true ->
+          start_enrollment(db, owner, enrolled, params, base_dir)
+      end
+    else
+      :invalid_origin ->
+        %{
+          code: "harklight_enrollment_invalid_server",
+          message: "--server requires the Harklight Server's HTTPS origin."
+        }
 
       {:error, _} ->
         HarklightUserAccounts.unavailable()
@@ -29,12 +38,32 @@ defmodule Tightbeam.HarklightEnrollment do
 
   def connect(_db, _owner, _params, _base_dir), do: HarklightUserAccounts.owner_required()
 
+  defp start_enrollment(db, owner, enrolled, params, base_dir) do
+    spec =
+      {__MODULE__,
+       {db, owner, enrolled.reference, Map.put(params, :server, enrolled.server), base_dir}}
+
+    case DynamicSupervisor.start_child(Tightbeam.LaneSupervisor, spec) do
+      {:ok, _pid} -> started(enrolled.reference)
+      {:error, {:already_started, _pid}} -> started(enrolled.reference)
+      {:error, _} -> unavailable()
+    end
+  end
+
+  defp started(reference), do: %{state: "starting", attempt_id: reference}
+
   def status(db, owner, params) when is_binary(owner) do
     case HarklightUserAccounts.enrollment(db, owner, params.account) do
-      {:ok, %{connected?: true}} -> connected(params.account)
-      {:ok, %{reference: reference}} -> worker_status(db, owner, reference, params.account)
-      {:ok, nil} -> unavailable()
-      {:error, _} -> HarklightUserAccounts.unavailable()
+      {:ok, %{reference: reference} = enrolled} when reference == params.attempt_id ->
+        if enrolled.connected?,
+          do: connected(params.account, enrolled.server),
+          else: worker_status(db, owner, reference, params.account)
+
+      {:ok, _} ->
+        unavailable()
+
+      {:error, _} ->
+        HarklightUserAccounts.unavailable()
     end
   end
 
@@ -48,13 +77,31 @@ defmodule Tightbeam.HarklightEnrollment do
       [] ->
         # The worker can commit enrollment and exit between the two reads.
         case HarklightUserAccounts.enrollment(db, owner, account) do
-          {:ok, %{connected?: true}} -> connected(account)
-          _ -> unavailable()
+          {:ok, %{reference: ^reference, connected?: true, server: server}} ->
+            connected(account, server)
+
+          _ ->
+            unavailable()
         end
     end
   end
 
-  defp connected(account), do: %{state: "connected", account: account}
+  defp connected(account, server), do: %{state: "connected", account: account, server: server}
+
+  defp server_origin(nil), do: {:ok, nil}
+
+  defp server_origin(server) do
+    case URI.new(String.trim(server)) do
+      {:ok,
+       %URI{scheme: "https", host: host, path: path, userinfo: nil, query: nil, fragment: nil} =
+           origin}
+      when is_binary(host) and host != "" and path in [nil, "", "/"] ->
+        {:ok, URI.to_string(%{origin | host: String.downcase(host), path: nil})}
+
+      _ ->
+        :invalid_origin
+    end
+  end
 
   defp unavailable do
     %{
@@ -96,7 +143,7 @@ defmodule Tightbeam.HarklightEnrollment do
       args = [
         "setup",
         "--server",
-        params[:server] || @hosted,
+        params.server,
         "--browser",
         "link",
         "--json",

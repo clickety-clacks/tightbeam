@@ -1,7 +1,7 @@
 defmodule Tightbeam.HarklightUserAccounts do
   @moduledoc false
 
-  alias Tightbeam.{BaseDir, DB, HarklightAccounts, Id}
+  alias Tightbeam.{BaseDir, DB, HarklightAccounts, Id, Org}
   alias Tightbeam.DB.Txn
 
   @uuid4 ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/
@@ -12,6 +12,7 @@ defmodule Tightbeam.HarklightUserAccounts do
       ownerUserId TEXT NOT NULL REFERENCES users(userId),
       name TEXT NOT NULL,
       connectionRef TEXT NOT NULL UNIQUE,
+      server TEXT NOT NULL,
       connected INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (ownerUserId, name)
     );
@@ -104,25 +105,27 @@ defmodule Tightbeam.HarklightUserAccounts do
       message: "Could not read or save the Harklight connection."
     }
 
-  @doc "Reserve a stable Agent identity for this owner's enrollment, reusing an existing attempt."
-  def reserve(db, owner, name) do
+  @doc "Reserve a stable Agent identity for this owner's enrollment, reusing a same-Server attempt."
+  def reserve(db, owner, name, requested_server, default_server) do
     DB.transaction(db, fn txn ->
       reference = "user:" <> Id.uuid4()
 
       Txn.q(
         txn,
         """
-        INSERT INTO harklight_user_accounts(ownerUserId,name,connectionRef) VALUES (?1,?2,?3)
-        ON CONFLICT(ownerUserId,name) DO UPDATE SET connectionRef=excluded.connectionRef, connected=0
+        INSERT INTO harklight_user_accounts(ownerUserId,name,connectionRef,server)
+        VALUES (?1,?2,?3,COALESCE(?4,?5))
+        ON CONFLICT(ownerUserId,name) DO UPDATE SET
+          connectionRef=excluded.connectionRef,
+          server=COALESCE(?4,harklight_user_accounts.server),
+          connected=0
         WHERE harklight_user_accounts.connected=-1
         """,
-        [owner, name, reference]
+        [owner, name, reference, requested_server, default_server]
       )
 
-      [[reference, connected]] =
-        Txn.q(txn, lookup_sql(), [owner, name])
-
-      %{reference: reference, connected?: connected == 1}
+      [[reference, server, connected]] = Txn.q(txn, lookup_sql(), [owner, name])
+      %{reference: reference, server: server, connected?: connected == 1}
     end)
   end
 
@@ -148,15 +151,59 @@ defmodule Tightbeam.HarklightUserAccounts do
 
   def enrollment(db, owner, name) do
     case DB.query(db, lookup_sql(), [owner, name]) do
-      {:ok, [[reference, state]]} -> {:ok, %{reference: reference, connected?: state == 1}}
-      {:ok, []} -> {:ok, nil}
-      error -> error
+      {:ok, [[reference, server, state]]} ->
+        {:ok, %{reference: reference, server: server, connected?: state == 1}}
+
+      {:ok, []} ->
+        {:ok, nil}
+
+      error ->
+        error
     end
   end
 
   defp lookup_sql,
     do:
-      "SELECT connectionRef,connected FROM harklight_user_accounts WHERE ownerUserId=?1 AND name=?2"
+      "SELECT connectionRef,server,connected FROM harklight_user_accounts WHERE ownerUserId=?1 AND name=?2"
+
+  @doc "Authorize a resolved route before using a user-owned Agent identity."
+  def authorize(db, call, account) do
+    if valid_reference?(account) and not Map.has_key?(HarklightAccounts.configured(), account) do
+      case DB.query(
+             db,
+             "SELECT ownerUserId FROM harklight_user_accounts WHERE connectionRef=?1 AND connected=1",
+             [account]
+           ) do
+        {:ok, [[owner]]} ->
+          if owner == caller_owner(db, call),
+            do: :ok,
+            else: {:error, "harklight_account_owner_mismatch"}
+
+        {:ok, []} ->
+          {:error, "harklight_account_unknown"}
+
+        {:error, _} ->
+          {:error, "harklight_account_unavailable"}
+      end
+    else
+      :ok
+    end
+  end
+
+  def authorize_handle(db, call, handle) do
+    with {:ok, account} <- HarklightAccounts.for_handle(db, handle),
+         do: authorize(db, call, account)
+  end
+
+  defp caller_owner(db, %{principal: {:session, session_key}}) do
+    case Org.get(db, session_key) do
+      %{state: "active", owner_user_id: owner} -> owner
+      _ -> nil
+    end
+  end
+
+  defp caller_owner(_db, %{principal: {:user, owner}}), do: owner
+  defp caller_owner(_db, _call), do: nil
 
   def connected_references(db) do
     with {:ok, rows} <-

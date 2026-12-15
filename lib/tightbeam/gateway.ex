@@ -33,9 +33,8 @@ defmodule Tightbeam.Gateway do
     HarnessHealth,
     HarnessProcess,
     HarnessSwitchContext,
-    HarklightEnrollment,
+    HarklightAgentActions,
     HarklightSend,
-    HarklightUserAccounts,
     HarklightWakes,
     Identity,
     Idempotency,
@@ -944,7 +943,7 @@ defmodule Tightbeam.Gateway do
     item_change = fn work_item_id, kind -> emit_item_change(db, work_item_id, kind) end
 
     route_harklight = fn call, run ->
-      HarklightUserAccounts.route_request(db, principal_caller(db, call)[:owner_user_id], call, run)
+      HarklightAgentActions.route_request(db, principal_caller(db, call)[:owner_user_id], call, run)
     end
 
     people_dispatch = fn call ->
@@ -1292,13 +1291,13 @@ defmodule Tightbeam.Gateway do
         HarklightWakes.receive_agent_event(db, call)
       end,
       {"harklight-connect", []} => fn call ->
-        HarklightEnrollment.connect(db, principal_caller(db, call)[:owner_user_id], call.params, config.base_dir)
+        HarklightAgentActions.connect(db, principal_caller(db, call)[:owner_user_id], call.params, config.base_dir)
       end,
       {"harklight-connect-status", []} => fn call ->
-        HarklightEnrollment.status(db, principal_caller(db, call)[:owner_user_id], call.params)
+        HarklightAgentActions.connection_status(db, principal_caller(db, call)[:owner_user_id], call.params)
       end,
       {"harklight-default", []} => fn call ->
-        HarklightUserAccounts.set_default_command(db, principal_caller(db, call)[:owner_user_id], call.params)
+        HarklightAgentActions.set_default_command(db, principal_caller(db, call)[:owner_user_id], call.params)
       end,
       {"harklight-send", []} => fn call ->
         route_harklight.(call, fn call ->
@@ -1359,20 +1358,20 @@ defmodule Tightbeam.Gateway do
         end)
       end,
       {"harklight-read", []} => fn call ->
-        Tightbeam.HarklightAgentActions.read(db, call)
+        HarklightAgentActions.read(db, call)
       end,
       {"harklight-ack", []} => fn call ->
-        Tightbeam.HarklightAgentActions.acknowledge(db, call,
+        HarklightAgentActions.acknowledge(db, call,
           runner: Map.get(config, :harklight_send_runner)
         )
       end,
       {"harklight-reply", []} => fn call ->
-        Tightbeam.HarklightAgentActions.reply(db, call,
+        HarklightAgentActions.reply(db, call,
           runner: Map.get(config, :harklight_send_runner)
         )
       end,
       {"harklight-result", []} => fn call ->
-        Tightbeam.HarklightAgentActions.result(db, call,
+        HarklightAgentActions.result(db, call,
           runner: Map.get(config, :harklight_send_runner)
         )
       end,

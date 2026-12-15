@@ -4670,13 +4670,21 @@ where
                 verb,
                 params,
             })?;
-            let status = request(
-                &identity,
-                "harklight-connect-status",
-                vec![],
-                vec![string_field("account", &account)],
-            );
             let mut response = send_request(&endpoint, &start, None)?;
+            let status = response
+                .as_ref()
+                .and_then(|result| result["attemptId"].as_str())
+                .map(|attempt_id| {
+                    request(
+                        &identity,
+                        "harklight-connect-status",
+                        vec![],
+                        vec![
+                            string_field("account", &account),
+                            string_field("attemptId", attempt_id),
+                        ],
+                    )
+                });
             let mut shown_url = None;
             loop {
                 let result = response.ok_or("the gateway returned no Harklight enrollment status")?;
@@ -4698,7 +4706,8 @@ where
                     _ => return Err("the gateway returned an unknown Harklight enrollment status".to_owned()),
                 }
                 std::thread::sleep(Duration::from_secs(2));
-                response = send_request(&endpoint, &status, None)?;
+                let status = status.as_ref().ok_or("the gateway returned no enrollment attempt")?;
+                response = send_request(&endpoint, status, None)?;
             }
         }
         Command::Capacity {
