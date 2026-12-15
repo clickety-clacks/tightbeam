@@ -1,0 +1,61 @@
+#!/bin/sh
+set -eu
+
+case "${1:-}" in /*) ;; *) echo 'usage: perf/run /absolute/artifact-directory' >&2; exit 2;; esac
+[ "$#" -eq 1 ] || exit 2
+out=$1
+mkdir -p "$out"
+printf 'journey\tmetric\tunit\tvalue\n' > "$out/samples.tsv"
+: "${PERF_SCRATCH_DIR:?run through the common performance runner}"
+: "${PERF_PACKAGE:?set a packaged gateway source, for example file:/path/to/package.tgz}"
+
+[ "$(uname -s)" = Linux ] || { echo 'The perf adapter needs the Linux scripted network namespace.' >&2; exit 2; }
+if [ -f "$HOME/.config/tightbeam-test/env.sh" ]; then
+  . "$HOME/.config/tightbeam-test/env.sh"
+fi
+for name in $(env | awk -F= '/^(TIGHTBEAM|RELEASE)_[A-Za-z0-9_]*=/ {print $1}'); do
+  unset "$name"
+done
+unset TB_E2E_KEYS
+root=$(mktemp -d "$PERF_SCRATCH_DIR/tb-XXXXXX")
+export PERF_RUN_ROOT="$root"
+export ERL_FLAGS='+S 2:2 +SDcpu 1 +SDio 1'
+child=
+cleanup() {
+  status=$?
+  trap - EXIT
+  trap '' INT TERM HUP
+  if [ -n "$child" ]; then
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  # The packaged launcher and namespace helpers can have independent process
+  # sessions. Match only this run's freshly allocated path, as e2e.sh does.
+  if pkill -TERM -f "$root/" 2>/dev/null; then
+    sleep 2
+    pkill -KILL -f "$root/" 2>/dev/null || true
+  fi
+  for file in "$root/scripted/template-base.log" "$root/scripted/boot/gateway.log"; do
+    [ ! -f "$file" ] || cp "$file" "$out/template-$(basename "$file")"
+  done
+  python3 perf/observations.py "$out" || status=1
+  rm -rf -- "$root"
+  if [ -e "$root" ] || pgrep -f "$root/" >/dev/null; then
+    echo 'owned scratch or process remains' > "$out/cleanup.txt"
+    exit 1
+  fi
+  echo 'owned scratch removed and no process matching its path remains' > "$out/cleanup.txt"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+mix deps.get
+mix run --no-start perf/driver.exs "$out" &
+child=$!
+status=0
+wait "$child" || status=$?
+child=
+exit "$status"
