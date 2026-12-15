@@ -1196,6 +1196,38 @@ defmodule Tightbeam.HarklightWakesTest do
     assert_snapshot_open!(db, agent)
   end
 
+  @tag :shared_feed
+  @tag :pending_open_disabled
+  test "flag-off opens an untouched shared conversation with pending delivery", %{db: db} do
+    assert {:ok, [[0]]} =
+             DB.query(db, "SELECT lastCursor FROM harklight_wake_handles WHERE handle=?1", [
+               @handle
+             ])
+
+    Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+    assert {:ok, {:pending, {nil, nil}, nil}} =
+             Tightbeam.HarklightFeedPosition.start(db, @handle, false)
+
+    # Older versions left the marker absent until the first shared event.
+    assert {:ok, _} =
+             DB.query(db, "DELETE FROM harklight_scoped_resumes WHERE handle=?1", [@handle])
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO harklight_account_feeds(account,rev,owners) VALUES('',1,?1)",
+               [
+                 JSON.encode!(["sender"])
+               ]
+             )
+
+    assert :ok = HarklightWakes.ensure_schema(db)
+
+    assert {:ok, {:pending, {nil, nil}, nil}} =
+             Tightbeam.HarklightFeedPosition.start(db, @handle, false)
+  end
+
   @tag :pending_open_disabled
   test "default first-open hold still requires explicit retry for an older conversation", %{
     db: db
