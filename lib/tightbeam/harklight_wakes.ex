@@ -375,7 +375,8 @@ defmodule Tightbeam.HarklightWakes do
   end
 
   defp ensure_pending_open_schema(db) do
-    pending? = pending_open_enabled?() or Tightbeam.HarklightHub.enabled?()
+    shared? = Tightbeam.HarklightHub.enabled?()
+    pending? = pending_open_enabled?() or shared?
 
     DB.transaction(db, fn txn ->
       tables =
@@ -399,7 +400,7 @@ defmodule Tightbeam.HarklightWakes do
         backfill_scoped_resumes(txn)
       end
 
-      if had_shared_feed?, do: backfill_unopened_scoped_resumes(txn)
+      if shared? and had_shared_feed?, do: backfill_unopened_scoped_resumes(txn)
 
       :ok
     end)
@@ -411,7 +412,8 @@ defmodule Tightbeam.HarklightWakes do
 
   # A conversation can have been followed by the shared reader without having
   # received a row. Its first scoped open still needs pending delivery, not a
-  # message snapshot, which can omit Chat followed by an Answer.
+  # message snapshot, which can omit Chat followed by an Answer. A declaration
+  # left over after flag-off cannot tell which later conversations it followed.
   defp backfill_unopened_scoped_resumes(txn) do
     Txn.q(txn, """
     INSERT OR IGNORE INTO harklight_scoped_resumes(handle)
@@ -426,6 +428,7 @@ defmodule Tightbeam.HarklightWakes do
       AND json_extract(o.payload,'$.request.protocol')=2
       AND EXISTS(SELECT 1 FROM json_each(f.owners) WHERE value=o.senderId)
       AND NOT EXISTS(SELECT 1 FROM harklight_feed_checkpoints c WHERE c.handle=h.handle)
+      AND NOT #{@earlier_unopened_sql}
     """)
   end
 
@@ -1188,14 +1191,24 @@ defmodule Tightbeam.HarklightWakes do
 
         status = if completed and not new_request, do: "complete", else: "registered"
 
-        if status == "registered" and Tightbeam.HarklightHub.enabled?() and
-             Txn.q(txn, "SELECT 1 FROM harklight_feed_checkpoints WHERE handle=?1", [handle]) ==
-               [] do
-          HarklightFeedPosition.want_scoped_resume_in_txn(txn, handle)
-        end
+        if status == "registered" and Tightbeam.HarklightHub.enabled?(),
+          do: remember_unopened_shared_registration(txn, handle)
 
         {:ok, %{handle: handle, session_key: session_key, state: status, rearm: rearm}}
     end
+  end
+
+  defp remember_unopened_shared_registration(txn, handle) do
+    Txn.q(
+      txn,
+      """
+      INSERT OR IGNORE INTO harklight_scoped_resumes(handle)
+      SELECT h.handle FROM harklight_wake_handles h WHERE h.handle=?1
+        AND NOT EXISTS(SELECT 1 FROM harklight_feed_checkpoints c WHERE c.handle=h.handle)
+        AND NOT #{@earlier_unopened_sql}
+      """,
+      [handle]
+    )
   end
 
   def activate(handle, force \\ false) do

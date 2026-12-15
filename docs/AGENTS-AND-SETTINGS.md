@@ -244,6 +244,10 @@ same connection or another, is left waiting for that system's own reader. So:
 When the shared-feed flag is turned off, a conversation started on the shared
 stream opens its scoped listener with a pending read. This delivers Chat queued
 before the restart even if the person also answered while the gateway was down.
+If upgrading an installation whose shared feed is already on, start the updated
+gateway with the flag still on before turning it off. That startup records the
+pending reads for open conversations that the earlier version had followed
+without capturing an event.
 
 To replace a shared default connection with Tightbeam's own connection,
 finish its open conversations first. With the installation owner's approval,

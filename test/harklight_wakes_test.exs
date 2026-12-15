@@ -1209,7 +1209,77 @@ defmodule Tightbeam.HarklightWakesTest do
     assert {:ok, {:pending, {nil, nil}, nil}} =
              Tightbeam.HarklightFeedPosition.start(db, @handle, false)
 
-    # Older versions left the marker absent until the first shared event.
+    restore_older_shared_state!(db)
+
+    Application.put_env(:tightbeam, :harklight_shared_feed, true)
+    assert :ok = HarklightWakes.ensure_schema(db)
+    Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+    assert {:ok, {:pending, {nil, nil}, nil}} =
+             Tightbeam.HarklightFeedPosition.start(db, @handle, false)
+  end
+
+  @tag :shared_feed
+  test "a shared declaration and re-registration preserve a mixed legacy first-open hold", %{
+    db: db,
+    call: call
+  } do
+    restore_older_shared_state!(db)
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO harklight_wake_requests(senderId,messageId,handle) VALUES('sender','older',?1)",
+               [@handle]
+             )
+
+    assert :ok = HarklightWakes.ensure_schema(db)
+    assert %{state: "registered"} = HarklightWakes.register(db, call)
+    Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+    for pending_open? <- [false, true] do
+      Application.put_env(:tightbeam, :harklight_pending_open_enabled, pending_open?)
+
+      assert {:error, "harklight_first_open_pending", _} =
+               HarklightWakes.first_open_pending(db, @handle)
+    end
+  end
+
+  @tag :shared_feed
+  @tag :pending_open_disabled
+  test "a stale shared declaration does not change a later scoped first open", %{
+    db: db,
+    call: call
+  } do
+    restore_older_shared_state!(db)
+    Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+    handle = "2ee5963c-a355-4ec8-9478-38a329684a69"
+    op = "7b376fa4-ecba-41ad-8336-0dc62028f160"
+
+    payload =
+      @payload
+      |> JSON.decode!()
+      |> put_in(["request", "session_handle"], handle)
+      |> put_in(["request", "message", "message_id"], "other")
+      |> JSON.encode!()
+
+    result =
+      @result
+      |> JSON.decode!()
+      |> Map.merge(%{"session" => handle, "request" => "other"})
+      |> JSON.encode!()
+
+    assert %{state: "pending"} = HarklightWakes.prepare_send(db, call, op, payload)
+
+    assert %{state: "registered"} =
+             HarklightWakes.bind_send(db, call, op, payload, result, handle, "sender", "other")
+
+    assert :ok = HarklightWakes.ensure_schema(db)
+    assert {:ok, :snapshot} = Tightbeam.HarklightFeedPosition.start(db, handle, false)
+  end
+
+  defp restore_older_shared_state!(db) do
     assert {:ok, _} =
              DB.query(db, "DELETE FROM harklight_scoped_resumes WHERE handle=?1", [@handle])
 
@@ -1221,11 +1291,6 @@ defmodule Tightbeam.HarklightWakesTest do
                  JSON.encode!(["sender"])
                ]
              )
-
-    assert :ok = HarklightWakes.ensure_schema(db)
-
-    assert {:ok, {:pending, {nil, nil}, nil}} =
-             Tightbeam.HarklightFeedPosition.start(db, @handle, false)
   end
 
   @tag :pending_open_disabled
