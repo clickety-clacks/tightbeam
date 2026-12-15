@@ -16,10 +16,9 @@ jobs:
   measure:
     runs-on: [self-hosted, tb-e2e, Linux]
     timeout-minutes: 120
+    env:
+      PERF_OUTPUT: performance-output-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - name: Set the artifact directory
-        run: |
-          echo "PERF_OUTPUT=$RUNNER_TEMP/tightbeam-perf-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           path: tightbeam-src
@@ -34,14 +33,34 @@ jobs:
         env:
           PERF_PACKAGE: build:${{ github.sha }}
         run: |
-          python3 shared-e2e/perf/runner.py run             --source tightbeam-src             --suite tightbeam             --out "$PERF_OUTPUT/results/tightbeam"             --dependency harklight-e2e shared-e2e
+          mkdir -p "$PERF_OUTPUT"
+          python3 shared-e2e/perf/runner.py run \
+            --source tightbeam-src --suite tightbeam \
+            --out "$PERF_OUTPUT/results/tightbeam" \
+            --dependency harklight-e2e shared-e2e > "$PERF_OUTPUT/runner.log" 2>&1
       - name: Generate the performance report
         if: always()
         run: |
-          python3 shared-e2e/perf/runner.py report             --results "$PERF_OUTPUT/results" --out "$PERF_OUTPUT/report" tightbeam
-          cat "$PERF_OUTPUT/report/summary.md" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+          mkdir -p "$PERF_OUTPUT"
+          python3 shared-e2e/perf/runner.py report \
+            --results "$PERF_OUTPUT/results" --out "$PERF_OUTPUT/report" tightbeam \
+            > "$PERF_OUTPUT/report.log" 2>&1
+      - name: Redact public performance results
+        id: redact
         if: always()
+        run: |
+          if ! python3 tightbeam-src/perf/redact.py "$PWD/$PERF_OUTPUT" >/dev/null 2>&1; then
+            echo "::error::Could not prepare performance results for publication."
+            exit 1
+          fi
+      - name: Publish the performance summary
+        if: always() && steps.redact.outcome == 'success'
+        run: |
+          if [ -f "$PERF_OUTPUT/report/summary.md" ]; then
+            cat "$PERF_OUTPUT/report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.redact.outcome == 'success'
         with:
           name: tightbeam-performance-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.PERF_OUTPUT }}/
