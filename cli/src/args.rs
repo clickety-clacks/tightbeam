@@ -1186,6 +1186,13 @@ COMMANDS:
       Pin a file's bytes. At capacity, --allow-unpinned explicitly records a pointer instead.
   artifacts [--work-item <workItemId>] [--session <key>]
       List artifact rows matching every supplied exact filter.
+  harklight-connect <name> [--server <https-origin>] [--ca-file <pem-file>]
+      Connect your Tightbeam user to Harklight. Open the displayed link to approve it.
+      With no --server, connects to Harklight Hosted. No gateway restart is needed.
+  harklight-default (<name> | --clear | --ambient)
+      Choose a named connection, use --ambient for the gateway’s original connection,
+      or use --clear to go back to the installation default.
+      Existing conversations and operations keep their connection.
   harklight-agent <args>...
       Run the Harklight Agent bundled with this Tightbeam, for example to connect
       an account. A source build runs the harklight-agent on PATH.

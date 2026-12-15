@@ -366,6 +366,7 @@ defmodule Tightbeam.HarklightWakes do
          :ok <- HarklightFailures.ensure_schema(db),
          :ok <- HarklightLifecycle.ensure_schema(db),
          :ok <- Tightbeam.HarklightIdentity.ensure_schema(db),
+         :ok <- Tightbeam.HarklightUserAccounts.ensure_schema(db),
          :ok <- Tightbeam.HarklightReceipts.ensure_schema(db),
          :ok <- Tightbeam.HarklightBriefings.ensure_schema(db),
          :ok <- Tightbeam.HarklightBounces.ensure_schema(db),

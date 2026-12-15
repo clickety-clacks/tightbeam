@@ -33,7 +33,9 @@ defmodule Tightbeam.Gateway do
     HarnessHealth,
     HarnessProcess,
     HarnessSwitchContext,
+    HarklightEnrollment,
     HarklightSend,
+    HarklightUserAccounts,
     HarklightWakes,
     Identity,
     Idempotency,
@@ -941,6 +943,10 @@ defmodule Tightbeam.Gateway do
 
     item_change = fn work_item_id, kind -> emit_item_change(db, work_item_id, kind) end
 
+    route_harklight = fn call, run ->
+      HarklightUserAccounts.route_request(db, principal_caller(db, call)[:owner_user_id], call, run)
+    end
+
     people_dispatch = fn call ->
       relay = FeatureFlags.read(:people_message_relay_session)
       Tightbeam.PeopleMessages.dispatch(db, call, relay)
@@ -1285,37 +1291,60 @@ defmodule Tightbeam.Gateway do
       {"harklight-capture", []} => fn call ->
         HarklightWakes.receive_agent_event(db, call)
       end,
+      {"harklight-connect", []} => fn call ->
+        HarklightEnrollment.connect(db, principal_caller(db, call)[:owner_user_id], call.params, config.base_dir)
+      end,
+      {"harklight-connect-status", []} => fn call ->
+        HarklightEnrollment.status(db, principal_caller(db, call)[:owner_user_id], call.params)
+      end,
+      {"harklight-default", []} => fn call ->
+        HarklightUserAccounts.set_default_command(db, principal_caller(db, call)[:owner_user_id], call.params)
+      end,
       {"harklight-send", []} => fn call ->
-        HarklightSend.send_request(db, call, runner: Map.get(config, :harklight_send_runner))
+        route_harklight.(call, fn call ->
+          HarklightSend.send_request(db, call, runner: Map.get(config, :harklight_send_runner))
+        end)
       end,
       {"harklight-progress", []} => fn call ->
-        HarklightSend.change_request(db, call, "progress",
-          runner: Map.get(config, :harklight_send_runner)
-        )
+        route_harklight.(call, fn call ->
+          HarklightSend.change_request(db, call, "progress",
+            runner: Map.get(config, :harklight_send_runner)
+          )
+        end)
       end,
       {"harklight-revise", []} => fn call ->
-        HarklightSend.change_request(db, call, "revise",
-          runner: Map.get(config, :harklight_send_runner)
-        )
+        route_harklight.(call, fn call ->
+          HarklightSend.change_request(db, call, "revise",
+            runner: Map.get(config, :harklight_send_runner)
+          )
+        end)
       end,
       {"harklight-retract", []} => fn call ->
-        HarklightSend.change_request(db, call, "retract",
-          runner: Map.get(config, :harklight_send_runner)
-        )
+        route_harklight.(call, fn call ->
+          HarklightSend.change_request(db, call, "retract",
+            runner: Map.get(config, :harklight_send_runner)
+          )
+        end)
       end,
       {"harklight-show", []} => fn call ->
-        HarklightSend.show(db, call, runner: Map.get(config, :harklight_send_runner))
+        route_harklight.(call, fn call ->
+          HarklightSend.show(db, call, runner: Map.get(config, :harklight_send_runner))
+        end)
       end,
       {"harklight-settle", []} => fn call ->
-        HarklightSend.settle(db, call, runner: Map.get(config, :harklight_send_runner))
+        route_harklight.(call, fn call ->
+          HarklightSend.settle(db, call, runner: Map.get(config, :harklight_send_runner))
+        end)
       end,
       {"harklight-listener-restore", []} => fn call ->
         HarklightWakes.restore_listener(db, call, call.params[:handle])
       end,
       {"harklight-follow", []} => fn call ->
-        Tightbeam.HarklightFollows.follow(db, call,
-          runner: Map.get(config, :harklight_send_runner)
-        )
+        route_harklight.(call, fn call ->
+          Tightbeam.HarklightFollows.follow(db, call,
+            runner: Map.get(config, :harklight_send_runner)
+          )
+        end)
       end,
       {"harklight-focus", []} => fn call ->
         HarklightWakes.focus_read(call, runner: Map.get(config, :harklight_send_runner))
@@ -1325,7 +1354,9 @@ defmodule Tightbeam.Gateway do
         Tightbeam.HarklightBriefings.catchup(db, call, authorized: admin_caller?(db, call))
       end,
       {"harklight-retry", []} => fn call ->
-        Tightbeam.HarklightWakes.retry_command(db, call)
+        route_harklight.(call, fn call ->
+          Tightbeam.HarklightWakes.retry_command(db, call)
+        end)
       end,
       {"harklight-read", []} => fn call ->
         Tightbeam.HarklightAgentActions.read(db, call)

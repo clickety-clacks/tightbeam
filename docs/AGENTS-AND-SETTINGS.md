@@ -110,6 +110,27 @@ connection copied into Tightbeam's directories at its first start; see the
 release notes for what that means and the reconnect steps below to give it a
 separate connection.
 
+### Connect and choose an account as a Tightbeam user
+
+Run `tightbeam harklight-connect personal` and open the link the command
+prints. Approve the connection in Harklight and wait for the command to
+confirm it. To connect to a self-hosted Server, add
+`--server https://harklight.example` and, for its own certificate authority,
+`--ca-file /path/to/ca.pem`. Tightbeam's bundled Agent saves its enrollment
+and operation state for each connection.
+
+Run `tightbeam harklight-default personal` to choose that connection for new
+sends without `--account`. A named installation connection can also be your
+default. Your selection takes effect immediately. Run
+`tightbeam harklight-default --clear` to use the installation's default
+again. Run `tightbeam harklight-default --ambient` to choose the gateway's
+original connection even when the installation selects a named account.
+Existing conversations and pending operations keep their connection.
+
+Use `--account personal` to select an enrolled connection explicitly. If
+the installation has a shared account with that name, it keeps the plain
+name. Use `--account user:personal` for your own connection.
+
 ### Self-hosted browser setup
 
 Self-hosted browser setup requires published Harklight Server 0.2.58 or newer

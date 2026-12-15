@@ -4592,14 +4592,14 @@ pub fn run(command: Command) -> Result<(), String> {
     // A ceremony has its own lease. The resumable identity sweep bounds each
     // step so a large fleet can finish the sweep across multiple requests.
     let budget_each_exchange = matches!(
-        command,
+        &command,
         Command::Onboard { .. }
             | Command::IdentityApply {
                 session_key: None,
                 all: true,
                 ..
             }
-    );
+    ) || matches!(&command, Command::Described { verb, .. } if verb == "harklight-connect");
     run_with(
         command,
         move || {
@@ -4647,6 +4647,60 @@ where
             identity,
             json,
         } => crate::accounts_cli::run_accounts(&discover_endpoint()?, &identity, &action, json),
+        Command::Described {
+            identity,
+            verb,
+            mut params,
+        } if verb == "harklight-connect" => {
+            let endpoint = discover_endpoint()?;
+            if let Some((_, value)) = params.iter_mut().find(|(key, _)| key == "caPem") {
+                let path = value.as_str().ok_or("--ca-file requires a file path")?;
+                let pem = std::fs::read_to_string(path)
+                    .map_err(|error| format!("could not read the Harklight CA file: {error}"))?;
+                *value = Value::String(pem);
+            }
+            let account = params
+                .iter()
+                .find(|(key, _)| key == "account")
+                .and_then(|(_, value)| value.as_str())
+                .ok_or("harklight-connect requires an account name")?
+                .to_owned();
+            let start = build_request(&Command::Described {
+                identity: identity.clone(),
+                verb,
+                params,
+            })?;
+            let status = request(
+                &identity,
+                "harklight-connect-status",
+                vec![],
+                vec![string_field("account", &account)],
+            );
+            let mut response = send_request(&endpoint, &start, None)?;
+            let mut shown_url = None;
+            loop {
+                let result = response.ok_or("the gateway returned no Harklight enrollment status")?;
+                match result["state"].as_str() {
+                    Some("connected") => {
+                        println!("{result}");
+                        return Ok(());
+                    }
+                    Some("starting") => {}
+                    Some("approval_required") => {
+                        let url = result["url"]
+                            .as_str()
+                            .ok_or("the gateway returned no Harklight approval link")?;
+                        if shown_url.as_deref() != Some(url) {
+                            eprintln!("Open this link to approve your Harklight connection:\n{url}");
+                            shown_url = Some(url.to_owned());
+                        }
+                    }
+                    _ => return Err("the gateway returned an unknown Harklight enrollment status".to_owned()),
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                response = send_request(&endpoint, &status, None)?;
+            }
+        }
         Command::Capacity {
             identity,
             action,
