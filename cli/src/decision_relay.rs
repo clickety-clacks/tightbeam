@@ -19,6 +19,12 @@
 // owner-scoped read of a request may cause a send or a closure, and only an
 // exact read of the sent message may cause a ruling; an unreadable request
 // is unknown, never closed.
+//
+// When the installation moves the relay to another Harklight connection, the
+// gateway also runs it for the old one with `--moved-to <state dir>` of the
+// relay on the new one. That run sends nothing. It takes each message down
+// once the new connection has sent the request, records a tap made on the old
+// message before then, and exits when nothing of its own is left.
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
@@ -40,7 +46,14 @@ const READY_TIMEOUT: Duration = Duration::from_secs(120);
 const CATCHUP_PAGES: usize = 100;
 const WATCH_BUFFER: usize = 2048;
 // Phases that end a request's work. Nothing retries from them.
-const SETTLED: &[&str] = &["closed", "refused", "blocked", "retract-refused", "ignored"];
+const SETTLED: &[&str] = &[
+    "closed",
+    "refused",
+    "blocked",
+    "retract-refused",
+    "ignored",
+    "moved",
+];
 const STATUSES: &[&str] = &[
     "open",
     "answered",
@@ -184,6 +197,11 @@ fn phase(record: &Record) -> &str {
     record.get("phase").and_then(Value::as_str).unwrap_or("")
 }
 
+/// How often the request has come back to this connection.
+fn moves(record: &Record) -> i64 {
+    record.get("moves").and_then(Value::as_i64).unwrap_or(0)
+}
+
 fn set_phase(record: &mut Record, phase: &str) {
     record.insert("phase".into(), json!(phase));
 }
@@ -267,18 +285,24 @@ pub struct Relay {
     root: PathBuf,
     path: PathBuf,
     state: Value,
+    // The connection this state belongs to; none for the default one.
+    connection: Option<String>,
+    // The state directory of the relay that carries these requests now.
+    moved_to: Option<PathBuf>,
 }
 
 impl Relay {
-    fn new(owner: String, cli: PathBuf, root: PathBuf) -> Result<Self, String> {
+    fn new(options: Options, cli: PathBuf, root: PathBuf) -> Result<Self, String> {
         std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
         let path = root.join("relay.json");
         let mut relay = Relay {
-            owner,
+            owner: options.owner,
             cli,
             root,
             path,
             state: json!({}),
+            connection: options.connection,
+            moved_to: options.moved_to,
         };
         relay.load()?;
         Ok(relay)
@@ -405,6 +429,44 @@ impl Relay {
         Ok(false)
     }
 
+    /// The stable id of one of a request's Harklight operations or of its
+    /// conversation. It differs for each connection and each time the request
+    /// comes back to one, so a new message is never taken for an old one.
+    fn id(&self, rid: &str, record: &Record, purpose: &str) -> String {
+        let mut purpose = purpose.to_owned();
+        if let Some(connection) = &self.connection {
+            purpose.push_str(&format!("/connection/{connection}"));
+        }
+        let moves = moves(record);
+        if moves > 0 {
+            purpose.push_str(&format!("/move/{moves}"));
+        }
+        stable_id(rid, &purpose)
+    }
+
+    /// Whether the relay on the new connection has sent this request there.
+    fn sent_on_new_connection(&self, rid: &str) -> bool {
+        let Some(root) = &self.moved_to else {
+            return false;
+        };
+        std::fs::read_to_string(root.join("relay.json"))
+            .ok()
+            .and_then(|state| serde_json::from_str::<Value>(&state).ok())
+            .is_some_and(|state| {
+                text(field(field(&state, "requests"), rid), "phase") == Some("sent")
+            })
+    }
+
+    /// Nothing is left to do on a connection the relay has moved from.
+    fn left(&mut self) -> bool {
+        self.moved_to.is_some()
+            && self
+                .requests()
+                .values()
+                .filter_map(Value::as_object)
+                .all(|record| SETTLED.contains(&phase(record)) && !answer_outstanding(record))
+    }
+
     fn op_id(record: &Record) -> String {
         record
             .get("op_id")
@@ -525,7 +587,7 @@ impl Relay {
                 "--op-id".to_owned(),
                 Self::op_id(record),
                 "--session".to_owned(),
-                stable_id(rid, "session"),
+                self.id(rid, record, "session"),
                 "--sender-id".to_owned(),
                 SENDER.to_owned(),
                 "--display-name".to_owned(),
@@ -630,7 +692,7 @@ impl Relay {
         record: &mut Record,
         conflict: bool,
     ) -> Result<Found, String> {
-        let session = stable_id(rid, "session");
+        let session = self.id(rid, record, "session");
         let marker = format!("Tightbeam request ID: {rid}");
         let mut page: Option<String> = None;
         let mut found: Vec<Value> = Vec::new();
@@ -721,18 +783,20 @@ impl Relay {
             self.put(rid, record)?;
             return Ok(());
         }
-        let op = stable_id(rid, "retract");
+        let op = self.id(rid, record, "retract");
         let (code, data) = self.agent_str(&["retract", "--item-id", &item, "--op-id", &op])?;
         let committed = code == 0
             && text(&data, "kind") == Some("committed")
             && text(&data, "op_id") == Some(op.as_str());
-        let already = code == 2
-            && field(&data, "status").as_i64() == Some(409)
-            && matches!(
-                text(&data, "error"),
-                Some("already_closed" | "already_retracted")
-            );
-        if committed || already {
+        let conflict = (code == 2 && field(&data, "status").as_i64() == Some(409))
+            .then(|| text(&data, "error"))
+            .flatten();
+        let already = matches!(conflict, Some("already_closed" | "already_retracted"));
+        if conflict == Some("already_closed") && self.moved_to.is_some() {
+            // Answered since the read above, and the request may still be
+            // open: the retry reads that answer.
+            self.report(rid, "answered-before-retraction");
+        } else if committed || already {
             set_phase(record, "closed");
             self.put(rid, record)?;
         } else if code == 2 {
@@ -750,6 +814,42 @@ impl Relay {
         Ok(())
     }
 
+    /// A request with no message of its own yet on this connection.
+    fn unsent(&self, rid: &str, moves: i64) -> Record {
+        let mut record = Record::new();
+        if moves > 0 {
+            record.insert("moves".into(), json!(moves));
+        }
+        let op = self.id(rid, &record, "send");
+        record.insert("op_id".into(), json!(op));
+        set_phase(&mut record, "recover");
+        record
+    }
+
+    /// Hands an open request over to the new connection: its message here
+    /// comes down once the new one is out. Until then a tap on this one counts.
+    fn hand_over(&mut self, rid: &str, record: &mut Record) -> Result<(), String> {
+        if phase(record) != "sent" {
+            self.recover_closed(rid, record)?;
+        }
+        if phase(record) == "sent" {
+            if self.sent_on_new_connection(rid) {
+                self.retract(rid, record)?;
+            } else {
+                record.insert("answer_check".into(), json!(true));
+                self.put(rid, record)?;
+            }
+        }
+        let answer = record
+            .get("answer")
+            .and_then(|answer| text(answer, "state"));
+        if phase(record) == "closed" && matches!(answer, None | Some("ignored")) {
+            set_phase(record, "moved");
+            self.put(rid, record)?;
+        }
+        Ok(())
+    }
+
     /// Tracks the hint durably before the first fallible exact read; a hint
     /// grants no authority to send or close.
     fn reconcile(&mut self, rid: &str, hinted: Option<i64>, retrying: bool) -> Result<(), String> {
@@ -757,12 +857,12 @@ impl Relay {
             self.report("discovery", "unusable-request-id");
             return Ok(());
         }
-        let mut record = self.record(rid).unwrap_or_else(|| {
-            let mut record = Record::new();
-            record.insert("op_id".into(), json!(stable_id(rid, "send")));
-            set_phase(&mut record, "recover");
-            record
-        });
+        let mut record = match self.record(rid) {
+            Some(record) => record,
+            // New requests go out on the new connection only.
+            None if self.moved_to.is_some() => return Ok(()),
+            None => self.unsent(rid, 0),
+        };
         if let Some(hinted) = hinted {
             let observed = record
                 .get("observedVersion")
@@ -791,6 +891,7 @@ impl Relay {
         };
         let settled = SETTLED.contains(&phase(&record));
         let pending = phase(&record) != "sent"
+            || self.moved_to.is_some()
             || record.get("close_pending").and_then(Value::as_bool) == Some(true);
         if (settled || !pending) && !answer_outstanding(&record) {
             record.remove("retry");
@@ -1032,7 +1133,7 @@ impl Relay {
         if matches!(state.as_str(), "applied" | "refused")
             && answer.get("reported").and_then(Value::as_bool) != Some(true)
         {
-            let op = stable_id(rid, "result");
+            let op = self.id(rid, record, "result");
             let (code, data) = self.agent_str(&[
                 "result",
                 "--item-id",
@@ -1098,14 +1199,28 @@ impl Relay {
             self.report(rid, "detail-version-regressed");
             return Ok(());
         }
+        let open = text(&row, "status") == Some("open");
+        if phase(&record) == "moved" && self.moved_to.is_none() {
+            // The relay is back on this connection, where the earlier message
+            // was taken down.
+            if open {
+                record = self.unsent(rid, moves(&record) + 1);
+            } else {
+                set_phase(&mut record, "closed");
+            }
+            self.put(rid, &record)?;
+        }
         if SETTLED.contains(&phase(&record)) {
             return Ok(());
         }
         let close_pending = record.get("close_pending").and_then(Value::as_bool) == Some(true);
-        if prior == Some(version) && phase(&record) == "sent" && !close_pending {
+        if prior == Some(version)
+            && phase(&record) == "sent"
+            && !close_pending
+            && self.moved_to.is_none()
+        {
             return Ok(());
         }
-        let open = text(&row, "status") == Some("open");
         record.insert("close_pending".into(), json!(!open));
         self.put(rid, &record)?;
         if open {
@@ -1117,7 +1232,9 @@ impl Relay {
             if !retrying && deferred {
                 return Ok(());
             }
-            if !matches!(phase(&record), "sent" | "closed") {
+            if self.moved_to.is_some() {
+                self.hand_over(rid, &mut record)?;
+            } else if !matches!(phase(&record), "sent" | "closed") {
                 self.send(rid, &row, &mut record)?;
             }
         } else {
@@ -1365,7 +1482,7 @@ impl Stream {
 
     /// Follows the Harklight conversation of a sent request. Each feed line
     /// is only a hint to read the message.
-    fn listen(&mut self, relay: &Relay, rid: &str) -> Result<(), String> {
+    fn listen(&mut self, relay: &Relay, rid: &str, session: &str) -> Result<(), String> {
         let mut command = Command::new(&relay.cli);
         // The gateway stops the relay with SIGKILL; on Linux the listener
         // stops with it rather than following the feed with no reader.
@@ -1382,12 +1499,7 @@ impl Stream {
         let mut child = command
             .args(["harklight-agent", "--state-dir"])
             .arg(relay.root.join("agent"))
-            .args([
-                "listen",
-                "--follow",
-                "--session",
-                &stable_id(rid, "session"),
-            ])
+            .args(["listen", "--follow", "--session", session])
             .current_dir(&relay.root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1487,7 +1599,10 @@ fn listeners(relay: &mut Relay, stream: &mut Stream) -> Result<(), String> {
     }
     for rid in waiting {
         if !stream.listeners.contains_key(&rid) {
-            stream.listen(relay, &rid)?;
+            let Some(record) = relay.record(&rid) else {
+                continue;
+            };
+            stream.listen(relay, &rid, &relay.id(&rid, &record, "session"))?;
             relay.answer_hint(&rid)?;
         }
     }
@@ -1523,6 +1638,9 @@ fn session(relay: &mut Relay, stream: &mut Stream) -> Result<(), String> {
     loop {
         // Timers exist only while a durable transient operation is outstanding.
         relay.retry_due()?;
+        if relay.left() {
+            return Ok(());
+        }
         listeners(relay, stream)?;
         let frame = match stream.next(relay.retry_timeout()) {
             Next::RetryDue => continue,
@@ -1568,21 +1686,38 @@ fn session(relay: &mut Relay, stream: &mut Stream) -> Result<(), String> {
     }
 }
 
-fn parse(args: &[String]) -> Result<(String, PathBuf), String> {
-    let usage = "usage: tightbeam decision-relay --as-user <userId> --state-dir <dir>";
+struct Options {
+    owner: String,
+    state: PathBuf,
+    connection: Option<String>,
+    moved_to: Option<PathBuf>,
+}
+
+fn parse(args: &[String]) -> Result<Options, String> {
+    let usage = "usage: tightbeam decision-relay --as-user <userId> --state-dir <dir> \
+                 [--connection <key>] [--moved-to <dir>]";
     let mut owner = None;
     let mut state = None;
+    let mut connection = None;
+    let mut moved_to = None;
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().ok_or(usage)?;
         match flag.as_str() {
             "--as-user" if owner.is_none() => owner = Some(value.clone()),
             "--state-dir" if state.is_none() => state = Some(PathBuf::from(value)),
+            "--connection" if connection.is_none() => connection = Some(value.clone()),
+            "--moved-to" if moved_to.is_none() => moved_to = Some(PathBuf::from(value)),
             _ => return Err(usage.into()),
         }
     }
     match (owner, state) {
-        (Some(owner), Some(state)) if !owner.is_empty() => Ok((owner, state)),
+        (Some(owner), Some(state)) if !owner.is_empty() => Ok(Options {
+            owner,
+            state,
+            connection,
+            moved_to,
+        }),
         _ => Err(usage.into()),
     }
 }
@@ -1607,15 +1742,15 @@ fn close_inherited_on_exec() -> Result<(), String> {
 /// Subscribes again, with a fresh catch-up, each time a live watch ends.
 /// Returns only when a subscription fails; the gateway then starts it again.
 pub fn run_relay(args: &[String]) -> Result<i32, String> {
-    let (owner, state) = parse(args)?;
+    let options = parse(args)?;
     unsafe { libc::umask(0o077) };
     // The gateway's lifetime lock is inherited as an open descriptor. Keep it
     // in this process only, so a command the relay started cannot hold it
     // after the relay is gone.
     close_inherited_on_exec()?;
     let cli = std::env::current_exe().map_err(|error| error.to_string())?;
-    let root = std::path::absolute(&state).map_err(|error| error.to_string())?;
-    let mut relay = Relay::new(owner, cli, root)?;
+    let root = std::path::absolute(&options.state).map_err(|error| error.to_string())?;
+    let mut relay = Relay::new(options, cli, root)?;
     let lock = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1626,11 +1761,17 @@ pub fn run_relay(args: &[String]) -> Result<i32, String> {
     }
     // Read state after taking the lock (another run may just have finished).
     relay.load()?;
+    if relay.left() {
+        return Ok(0);
+    }
     loop {
         let mut stream = Stream::open(&relay)?;
         let result = session(&mut relay, &mut stream);
         stream.close();
         result?;
+        if relay.left() {
+            return Ok(0);
+        }
         eprintln!("decision watch ended; subscribing again");
     }
 }
