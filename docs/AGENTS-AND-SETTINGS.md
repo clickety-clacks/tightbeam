@@ -100,7 +100,9 @@ new conversations if set, or the gateway's own connection otherwise. Setting
 it uses an existing named account without moving the gateway's own connection,
 changing older conversations, or changing either relay's account. Bare item
 IDs use that same selection. Use an older conversation's handle or original
-operation ID to keep using its saved route.
+operation ID to keep using its saved route. For a bare item ID on the
+gateway's original connection, pass `--ambient` to show, progress, revise,
+retract, settle, follow or retry.
 
 A gateway that already sets `HARKLIGHT_IDENTITY_DIR` keeps using that
 directory. One that used the Agent's default directories before this has its

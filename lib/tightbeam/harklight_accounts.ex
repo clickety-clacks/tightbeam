@@ -29,6 +29,9 @@ defmodule Tightbeam.HarklightAccounts do
   def names, do: configured() |> Map.keys() |> Enum.sort()
 
   @doc "The explicit account or the installation preference for a new send or bare item."
+  def selected(%{ambient_account: true}), do: nil
+  def selected(%{account: ""}), do: nil
+
   def selected(params),
     do: params[:account] || Application.get_env(:tightbeam, :harklight_default_account)
 

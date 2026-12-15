@@ -112,6 +112,12 @@ defmodule Tightbeam.HarklightLifecycle do
   defp scope_values({:handle, handle}), do: {"handle", handle}
 
   def lookup_change(db, message_id, record \\ nil, account \\ nil) do
+    change(db, message_id, record, account, false)
+  end
+
+  def lookup_change_by_operation(db, op_id), do: change(db, op_id, nil, nil, true)
+
+  defp change(db, message_id, record, account, operation_only?) do
     case DB.query(
            db,
            """
@@ -119,6 +125,7 @@ defmodule Tightbeam.HarklightLifecycle do
            FROM harklight_send_operations s
            LEFT JOIN harklight_command_results r ON r.opId=s.opId
            WHERE json_extract(s.payload,'$.operation_kind')='change'
+             AND (?5=0 OR s.opId=?1)
              AND (s.opId=?1 OR json_extract(s.payload,'$.message_id')=?1
                   OR (?2 IS NOT NULL AND json_extract(s.payload,'$.item_id')=?2))
              AND ((?3 IS NOT NULL AND json_extract(s.payload,'$.handle')=?3)
@@ -126,7 +133,13 @@ defmodule Tightbeam.HarklightLifecycle do
            ORDER BY CASE WHEN r.opId IS NULL THEN 0 ELSE 1 END,s.createdAt DESC,s.opId DESC
            LIMIT 1
            """,
-           [message_id, record && record.message_id, record && record.handle, account || ""]
+           [
+             message_id,
+             record && record.message_id,
+             record && record.handle,
+             account || "",
+             if(operation_only?, do: 1, else: 0)
+           ]
          ) do
       {:ok, [[op_id, session_key, payload, outcome]]} ->
         prepared = JSON.decode!(payload)

@@ -939,8 +939,30 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
       assert unknown =~ "outcome_unknown"
       assert_receive {:item_command, "progress", ^account, op}
 
-      assert %{"outcome" => "committed"} =
-               ok.(["harklight-settle", "--message", "i13"] ++ selection)
+      if is_nil(account) do
+        Application.put_env(:tightbeam, :harklight_default_account, "second")
+
+        assert %{"outcome" => "committed"} = ok.(["harklight-show", "--message", "i13"])
+        assert_receive {:item_command, "show", "second", _}
+
+        assert %{"outcome" => "committed"} =
+                 ok.(["harklight-show", "--message", "i13", "--ambient"])
+
+        assert_receive {:item_command, "show", nil, _}
+
+        {mismatch, status} = run.(["harklight-settle", "--message", "i404", "--op-id", op])
+        assert status != 0, mismatch
+        assert mismatch =~ "harklight_op_id_mismatch"
+        refute_receive {:item_command, "retry", _, ^op}
+
+        assert %{"outcome" => "committed"} =
+                 ok.(["harklight-settle", "--message", "i13", "--op-id", op])
+
+        Application.delete_env(:tightbeam, :harklight_default_account)
+      else
+        assert %{"outcome" => "committed"} =
+                 ok.(["harklight-settle", "--message", "i13"] ++ selection)
+      end
 
       assert_receive {:item_command, "retry", ^account, ^op}
 
