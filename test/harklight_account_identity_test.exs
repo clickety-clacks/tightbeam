@@ -984,6 +984,13 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     assert %{"outcome" => "committed"} = ok.(["harklight-show", "--message", default.op])
     assert_receive {:item_command, "show", nil, _}
 
+    # The stand-in listener does not consume an Agent feed, so seed the
+    # checkpoint an already-open conversation would have kept.
+    assert [] =
+             rows(db, "INSERT INTO harklight_feed_checkpoints(handle,rev) VALUES(?1,1)", [
+               default.handle
+             ])
+
     for {handle, title, options, account, item} <- [
           {"new", "New default", [], "second", "i21"},
           {default.handle, "Existing handle", [], nil, "i22"},
