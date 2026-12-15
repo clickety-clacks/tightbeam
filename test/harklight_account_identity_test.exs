@@ -784,6 +784,15 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     default = pending(db, call, nil)
     named = pending(db, call, "second")
     for record <- [default, named], do: assert(%{state: "registered"} = bind(db, call, record))
+    previous_default = Application.fetch_env(:tightbeam, :harklight_default_account)
+
+    on_exit(fn ->
+      case previous_default do
+        {:ok, value} -> Application.put_env(:tightbeam, :harklight_default_account, value)
+        :error -> Application.delete_env(:tightbeam, :harklight_default_account)
+      end
+    end)
+
     parent = self()
 
     runner = fn args, account ->
@@ -798,6 +807,32 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
       case command do
         "journal-id" ->
           {JSON.encode!(%{kind: "journal", journal_id: "item-account-journal"}), 0}
+
+        "send" ->
+          send(parent, {:item_command, command, account, op})
+          value = fn flag -> Enum.at(args, Enum.find_index(args, &(&1 == flag)) + 1) end
+          requested = value.("--session")
+          handle = if requested == "new", do: Id.uuid4(), else: requested
+          title = value.("--title")
+
+          item =
+            %{"New default" => "i21", "Existing handle" => "i22", "Explicit account" => "i23"}[
+              title
+            ]
+
+          committed(%{
+            op: op,
+            handle: handle,
+            item: item,
+            prepared: %{
+              sender: value.("--sender-id"),
+              session: handle,
+              message: %{title: title, message_type: "fyi"},
+              files: [],
+              supersedes: [],
+              supersedes_local: []
+            }
+          })
 
         "progress" ->
           send(parent, {:item_command, command, account, op})
@@ -943,6 +978,57 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
                ])
     end
 
+    Application.put_env(:tightbeam, :harklight_default_account, "second")
+    assert %{"outcome" => "committed"} = ok.(["harklight-show", "--message", "i13"])
+    assert_receive {:item_command, "show", "second", _}
+    assert %{"outcome" => "committed"} = ok.(["harklight-show", "--message", default.op])
+    assert_receive {:item_command, "show", nil, _}
+
+    for {handle, title, options, account, item} <- [
+          {"new", "New default", [], "second", "i21"},
+          {default.handle, "Existing handle", [], nil, "i22"},
+          {"new", "Explicit account", ["--account", "first"], "first", "i23"}
+        ] do
+      arguments = [
+        "harklight-send",
+        "--session",
+        handle,
+        "--sender-id",
+        "app:example",
+        "--title",
+        title,
+        "--type",
+        "fyi"
+      ]
+
+      assert %{"outcome" => "committed"} = ok.(arguments ++ options)
+      assert_receive {:item_command, "send", ^account, operation}
+      assert %{account: ^account, message_id: ^item} = HarklightLifecycle.lookup(db, operation)
+    end
+
+    {mismatch, status} =
+      run.([
+        "harklight-send",
+        "--session",
+        default.handle,
+        "--account",
+        "second",
+        "--sender-id",
+        "app:example",
+        "--title",
+        "Wrong route",
+        "--type",
+        "fyi"
+      ])
+
+    assert status != 0, mismatch
+    assert mismatch =~ "harklight_route_mismatch"
+    refute_receive {:item_command, "send", _, _}
+
+    Application.delete_env(:tightbeam, :harklight_default_account)
+    assert %{"outcome" => "committed"} = ok.(["harklight-show", "--message", "i13"])
+    assert_receive {:item_command, "show", nil, _}
+
     # Qualified operation/handle routes keep their saved account.
     ok.(["harklight-show", "--message", named.op, "--account", "first"])
     assert_receive {:item_command, "show", "second", _}
@@ -1015,16 +1101,19 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
   end
 
   defp committed(record) do
+    item = Map.get(record, :item, "i13")
+
     {JSON.encode!(%{
        kind: "committed",
        operation: "send",
        op_id: record.op,
        request_id: record.op,
-       item_id: "i13",
+       item_id: item,
+       session_handle: record.handle,
        prepared: record.prepared,
        response: %{
          rev: 1,
-         message: %{item_id: "i13", sender: "app:example", session: record.handle, revision: 1}
+         message: %{item_id: item, sender: "app:example", session: record.handle, revision: 1}
        }
      }), 0}
   end

@@ -1,6 +1,6 @@
 defmodule Tightbeam.HarklightLifecycle do
   @moduledoc false
-  alias Tightbeam.{DB, HarklightWakes, NoticeBatcher}
+  alias Tightbeam.{DB, HarklightAccounts, HarklightWakes, NoticeBatcher}
   alias Tightbeam.DB.Txn
 
   # Additive storage: the original send provenance and captured wake identities
@@ -55,10 +55,10 @@ defmodule Tightbeam.HarklightLifecycle do
     result
   end
 
-  # An original operation is already qualified. An explicit account chooses
-  # only item IDs; absent selection keeps the existing default-connection rule.
+  # An original operation is already qualified. Use the account selection
+  # only for item IDs, never for recovery or follow-up by operation UUID.
   def lookup_selected(db, message_id, params) do
-    case params[:account] do
+    case HarklightAccounts.selected(params) do
       account when is_binary(account) ->
         lookup(db, message_id, :operation) || lookup(db, message_id, {:account, account})
 

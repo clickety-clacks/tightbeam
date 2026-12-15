@@ -45,6 +45,9 @@ defmodule Tightbeam.HarklightSend do
         {:error, code, reason} ->
           failure("send", code, reason, "failed")
 
+        {:error, {:refused, code}} ->
+          failure("send", code, early_reason(code), "refused")
+
         {:error, reason} ->
           failure("send", reason, early_reason(reason), "failed")
       end
@@ -59,15 +62,18 @@ defmodule Tightbeam.HarklightSend do
     |> unchanged_targets(call.params[:supersedes])
   end
 
-  # A send uses the account it names. Without one, a send into an existing
-  # conversation stays on that conversation's account and a new one uses the
-  # default connection.
-  defp send_account(_db, %{account: account}) when not is_nil(account), do: {:ok, account}
+  defp send_account(db, %{harklight_session: handle} = params)
+       when is_binary(handle) and handle != "new" do
+    requested = params[:account]
 
-  defp send_account(db, %{harklight_session: handle}) when is_binary(handle) and handle != "new",
-    do: HarklightAccounts.for_handle(db, handle)
+    with {:ok, saved} <- HarklightAccounts.for_handle(db, handle, requested) do
+      if is_nil(requested) or requested == saved,
+        do: {:ok, saved},
+        else: {:error, {:refused, "harklight_route_mismatch"}}
+    end
+  end
 
-  defp send_account(_db, _params), do: {:ok, nil}
+  defp send_account(_db, params), do: {:ok, HarklightAccounts.selected(params)}
 
   # When neither the refusal nor the Agent names the connection's granted
   # senders, the sender IDs this connection has had accepted are the best
@@ -453,13 +459,14 @@ defmodule Tightbeam.HarklightSend do
   def settle(db, call, opts \\ []) do
     op_id = call.params[:op_id]
     message = call.params[:message_id] || op_id
+    account = HarklightAccounts.selected(call.params)
 
     with :ok <- origin!(db, call),
          :ok <- generic_settlement_allowed(db, op_id) do
       send_record = HarklightLifecycle.lookup_selected(db, message, call.params)
 
       change_record =
-        HarklightLifecycle.lookup_change(db, message, send_record, call.params[:account])
+        HarklightLifecycle.lookup_change(db, message, send_record, account)
 
       cond do
         is_nil(call.params[:message_id]) and
@@ -471,7 +478,7 @@ defmodule Tightbeam.HarklightSend do
             call,
             message,
             op_id,
-            HarklightAccounts.put(opts, call.params[:account])
+            HarklightAccounts.put(opts, account)
           )
 
         op_id_contradicts?(op_id, send_record, change_record) ->
@@ -486,7 +493,7 @@ defmodule Tightbeam.HarklightSend do
         true ->
           # Continue through the original operation path after item selection.
           selected = send_record || change_record
-          reference = if call.params[:account], do: selected.op_id, else: message
+          reference = if account, do: selected.op_id, else: message
           recover_one(db, reference, opts, :explicit)
       end
     else
@@ -816,7 +823,7 @@ defmodule Tightbeam.HarklightSend do
                    db,
                    message,
                    change_scope,
-                   call.params[:account]
+                   HarklightAccounts.selected(call.params)
                  ) do
               nil -> change_request_locked(db, call, command, opts)
               change -> unresolved_change_result(command, message, record, change)
@@ -843,7 +850,7 @@ defmodule Tightbeam.HarklightSend do
            runner(
              HarklightAccounts.put(
                opts,
-               if(record, do: record.account, else: call.params[:account])
+               if(record, do: record.account, else: HarklightAccounts.selected(call.params))
              )
            ),
          {:ok, item_id} <- show_item_id(db, runner, record, message),
@@ -1499,6 +1506,9 @@ defmodule Tightbeam.HarklightSend do
   defp early_reason("harklight_session_invalid"),
     do: "--session must be a Harklight session handle (a UUID)."
 
+  defp early_reason("harklight_route_mismatch"),
+    do: "This conversation uses a different Harklight account. Leave out --account to use its saved route."
+
   defp early_reason("harklight_session_mismatch"),
     do:
       "--session does not match the Harklight session Tightbeam recorded for this message; no operation was run. Remove --session or use the recorded one."
@@ -1519,7 +1529,7 @@ defmodule Tightbeam.HarklightSend do
 
   defp early_reason("harklight_account_unknown"),
     do:
-      "No Harklight account by that name is configured for this gateway (TIGHTBEAM_HARKLIGHT_ACCOUNTS), so nothing was run. Leave out --account to use the default connection."
+      "That Harklight account is missing from TIGHTBEAM_HARKLIGHT_ACCOUNTS. Choose a configured name with --account or check TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT."
 
   defp early_reason("harklight_account_unavailable"),
     do:

@@ -23,7 +23,8 @@ Configure model, effort, and context window as separate fields. The model and an
 | `TIGHTBEAM_DEFAULT_MODEL` | The default model for new sessions. Use a model available in the default harness. |
 | `TIGHTBEAM_DEFAULT_EFFORT` | The default reasoning effort for models with effort tiers. |
 | `TIGHTBEAM_DEFAULT_CONTEXT` | The default context-window variant where the model offers a choice. |
-| `TIGHTBEAM_HARKLIGHT_ACCOUNTS` | Named Harklight connections for `tightbeam harklight-send --account <name>`, as a JSON object of name to the Harklight Agent environment for that connection, for example `{"hosted":{"HARKLIGHT_IDENTITY_DIR":"/path","HARKLIGHT_CA_FILE":"/path/ca.pem","HARKLIGHT_DEVICE_PORT":"18443","HARKLIGHT_AGENT_STATE_DIR":"/path/state"}}`. Each setting applies over the gateway's own environment, which stays the default connection; `null` removes an inherited variable. Give each connection its own identity and state directories; see [Connecting Harklight](#connecting-harklight). When neither the gateway nor the account configures `HARKLIGHT_IDENTITY_DIR`, Agent calls and `tightbeam harklight-agent` use `<base-dir>/harklight/identity` and `<base-dir>/harklight/state`, never the Agent's default directories. |
+| `TIGHTBEAM_HARKLIGHT_ACCOUNTS` | Named Harklight connections for `tightbeam harklight-send --account <name>`, as a JSON object of name to the Harklight Agent environment for that connection, for example `{"hosted":{"HARKLIGHT_IDENTITY_DIR":"/path","HARKLIGHT_CA_FILE":"/path/ca.pem","HARKLIGHT_DEVICE_PORT":"18443","HARKLIGHT_AGENT_STATE_DIR":"/path/state"}}`. Each setting applies over the gateway's own environment; `null` removes an inherited variable. Give each connection its own identity and state directories; see [Connecting Harklight](#connecting-harklight). When neither the gateway nor the account configures `HARKLIGHT_IDENTITY_DIR`, Agent calls and `tightbeam harklight-agent` use `<base-dir>/harklight/identity` and `<base-dir>/harklight/state`, never the Agent's default directories. |
+| `TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT` | The name of an existing entry in `TIGHTBEAM_HARKLIGHT_ACCOUNTS`. It selects the account for new Harklight conversations and bare item IDs when no account is named. Unset, they use the gateway's own connection. Existing conversation handles and original operations keep their saved connection. |
 | `TIGHTBEAM_COORDINATOR_HOLD_DECISIONS` | Set to `false` to suppress decision requests when usage limits or harness holds stop all active coordinators. |
 
 Use a separate base directory and port for each gateway on the same machine. See [Satellite hosts](SATELLITE.md) to add a machine to an existing gateway and [Feature flags](feature-flags.md) for controls on shipped features.
@@ -94,7 +95,12 @@ to connect a named Hosted account.
 Apply service-environment changes and any gateway restart only with the
 installation owner's approval, through its service manager. Then use
 `tightbeam harklight-send --account hosted` for the new connection. Omitting
-`--account` continues to use the gateway's default connection.
+`--account` uses the installation's `TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT` for
+new conversations if set, or the gateway's own connection otherwise. Setting
+it uses an existing named account without moving the gateway's own connection,
+changing older conversations, or changing either relay's account. Bare item
+IDs use that same selection. Use an older conversation's handle or original
+operation ID to keep using its saved route.
 
 A gateway that already sets `HARKLIGHT_IDENTITY_DIR` keeps using that
 directory. One that used the Agent's default directories before this has its

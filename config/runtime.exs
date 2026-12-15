@@ -84,6 +84,11 @@ if config_env() != :test do
     config :tightbeam, :harklight_accounts, JSON.decode!(value)
   end
 
+  # Select only new Harklight sends and unqualified item lookups.
+  if value = System.get_env("TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT") do
+    config :tightbeam, :harklight_default_account, value
+  end
+
   # Hosts are registered in the database by `tightbeam assimilate`.
 
   if value = System.get_env("TIGHTBEAM_DRAIN_TIMEOUT_MS") do

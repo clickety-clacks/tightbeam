@@ -1194,7 +1194,7 @@ COMMANDS:
       still sets the state directory. Run `tightbeam harklight-agent --help` for its commands.
   harklight-revise --message <id> [--memento <value>]... [--clear-mementos] [--account <name>] --base-revision <n> [--title <text>]
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
-      Bare item IDs use the default connection; --account <name> selects a named one.
+      Bare item IDs use the installation default. Use --account <name> to select a different account.
       Original send-operation UUIDs and explicit handles use their saved account.
       For a message with no Tightbeam send record, --session <handle> names
       its Harklight session. Harklight decides whether the revision is allowed.
@@ -1202,14 +1202,14 @@ COMMANDS:
       Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
       A memento-only edit may omit --title; other visible edits still require it.
   harklight-retract --message <id> [--account <name>] [--session <handle>] [--in-reply-to <entry-id>]
-      Bare item IDs use the default connection; --account <name> selects a named one.
+      Bare item IDs use the installation default. Use --account <name> to select a different account.
       Original send-operation UUIDs and explicit handles use their saved account.
       For a message Tightbeam has no send record for, --session <handle> names its
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
   harklight-progress --message <id> [--memento <value>]... [--clear-mementos] [--account <name>] [--percent <0..100> --stage <label> [--note <text>]]
       [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
-      Bare item IDs use the default connection; --account <name> selects a named one.
+      Bare item IDs use the installation default. Use --account <name> to select a different account.
       Original send-operation UUIDs and explicit handles use their saved account.
       Update a Progress message in place, preserving its reply thread.
       Omit --percent and --stage to edit only the plan with --progress-plan-json.
@@ -1224,7 +1224,7 @@ COMMANDS:
       Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
       A memento-only edit may omit --percent and --stage and keeps the current report.
   harklight-settle (--message <id> [--account <name>] [--op-id <key>] | --op-id <key>)
-      Bare item IDs use the default connection; --account <name> selects a named one.
+      Bare item IDs use the installation default. Use --account <name> to select a different account.
       Original send-operation UUIDs and explicit handles use their saved account.
       Settle one unresolved Harklight operation using its saved request and original operation ID.
       For an unresolved send without a server item ID, use its returned opId.
@@ -1235,16 +1235,16 @@ COMMANDS:
   harklight-listener-restore --handle <handle>
       Restore this session's Gateway-managed listener on its existing delivery route.
   harklight-follow (--message <id> [--account <name>] | --handle <handle>)
-      Bare item IDs use the default connection; --account <name> selects a named one.
+      Bare item IDs use the installation default. Use --account <name> to select a different account.
       Original send-operation UUIDs and explicit handles use their saved account.
       Follow a message or conversation sent through Tightbeam.
   harklight-retry (--all | --message <id> [--account <name>] | --session <handle>)
-      Bare item IDs use the default connection; --account <name> selects a named one.
+      Bare item IDs use the installation default. Use --account <name> to select a different account.
       Original send-operation UUIDs and explicit handles use their saved account.
       Retry the bounded listener start for unavailable unanswered conversations.
       Use --session to resume a paused feed from its last saved checkpoint.
   harklight-show --message <id> [--account <name>] [--chat]
-      Bare item IDs use the default connection; --account <name> selects a named one.
+      Bare item IDs use the installation default. Use --account <name> to select a different account.
       Original send-operation UUIDs and explicit handles use their saved account.
       Open a message you sent, or with --chat its chat, on the user's Harklight app.
       The result names the device and says whether it was sent or is held for it.
@@ -1297,6 +1297,9 @@ COMMANDS:
       [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
       [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
+      A new conversation without --account uses TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT
+      when configured, or the gateway's own connection otherwise.
+      An existing conversation uses its saved account.
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
       --blocked marks Progress as blocked and shows the reason. It can be used

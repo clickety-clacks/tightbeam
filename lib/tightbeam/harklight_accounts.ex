@@ -28,6 +28,10 @@ defmodule Tightbeam.HarklightAccounts do
 
   def names, do: configured() |> Map.keys() |> Enum.sort()
 
+  @doc "The explicit account or the installation preference for a new send or bare item."
+  def selected(params),
+    do: params[:account] || Application.get_env(:tightbeam, :harklight_default_account)
+
   @doc "The Agent environment for an account; `nil` is the default connection."
   def env(nil), do: {:ok, []}
 
@@ -94,16 +98,18 @@ defmodule Tightbeam.HarklightAccounts do
   defp env_value(value) when is_binary(value), do: value
   defp env_value(value), do: to_string(value)
 
-  @doc "The account a conversation's sends went out on."
-  def for_handle(_db, handle) when not is_binary(handle), do: {:ok, nil}
+  @doc "The account a conversation's sends went out on, or a fallback for an unbound handle."
+  def for_handle(db, handle, fallback \\ nil)
 
-  def for_handle(db, handle) do
+  def for_handle(_db, handle, fallback) when not is_binary(handle), do: {:ok, fallback}
+
+  def for_handle(db, handle, fallback) do
     case DB.query(db, @handle_account_sql, [handle]) do
       {:ok, [[account]]} ->
         {:ok, account}
 
       {:ok, []} ->
-        {:ok, nil}
+        {:ok, fallback}
 
       {:error, reason} ->
         HarklightFailures.log_db_failure("account lookup", reason)
