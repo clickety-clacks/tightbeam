@@ -46,14 +46,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(120);
 const CATCHUP_PAGES: usize = 100;
 const WATCH_BUFFER: usize = 2048;
 // Phases that end a request's work. Nothing retries from them.
-const SETTLED: &[&str] = &[
-    "closed",
-    "refused",
-    "blocked",
-    "retract-refused",
-    "ignored",
-    "moved",
-];
+const SETTLED: &[&str] = &["closed", "refused", "blocked", "retract-refused", "ignored"];
 const STATUSES: &[&str] = &[
     "open",
     "answered",
@@ -195,6 +188,14 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 fn phase(record: &Record) -> &str {
     record.get("phase").and_then(Value::as_str).unwrap_or("")
+}
+
+/// The message here may have been taken down while the request stayed open, so
+/// only reading it says whether the request still has one on this connection.
+/// Saved before a handover touches the message: a relay stopped at any point
+/// of one finds out where it got to.
+fn unsure(record: &Record) -> bool {
+    record.get("unsure").and_then(Value::as_bool) == Some(true)
 }
 
 /// How often the request has come back to this connection.
@@ -444,7 +445,7 @@ impl Relay {
         stable_id(rid, &purpose)
     }
 
-    /// Whether the relay on the new connection has sent this request there.
+    /// Whether the new connection has a live message for this request.
     fn sent_on_new_connection(&self, rid: &str) -> bool {
         let Some(root) = &self.moved_to else {
             return false;
@@ -452,9 +453,8 @@ impl Relay {
         std::fs::read_to_string(root.join("relay.json"))
             .ok()
             .and_then(|state| serde_json::from_str::<Value>(&state).ok())
-            .is_some_and(|state| {
-                text(field(field(&state, "requests"), rid), "phase") == Some("sent")
-            })
+            .and_then(|state| field(field(&state, "requests"), rid).as_object().cloned())
+            .is_some_and(|record| phase(&record) == "sent" && !unsure(&record))
     }
 
     /// Nothing is left to do on a connection the relay has moved from.
@@ -739,6 +739,7 @@ impl Relay {
             set_phase(record, "sent");
             record.insert("item_id".into(), field(&found[0], "item_id").clone());
             record.insert("session".into(), field(&found[0], "session").clone());
+            record.insert("unsure".into(), json!(true));
             self.put(rid, record)?;
             return Ok(Found::Sent);
         }
@@ -799,6 +800,9 @@ impl Relay {
         } else if committed || already {
             set_phase(record, "closed");
             self.put(rid, record)?;
+        } else if code == 2 && self.moved_to.is_some() {
+            // The request is still asked here as well: keep trying.
+            self.report(rid, "retraction-refused; the earlier message still asks");
         } else if code == 2 {
             set_phase(record, "retract-refused");
             let refusal: Map<String, Value> = ["kind", "status", "error", "op_id"]
@@ -829,6 +833,8 @@ impl Relay {
     /// Hands an open request over to the new connection: its message here
     /// comes down once the new one is out. Until then a tap on this one counts.
     fn hand_over(&mut self, rid: &str, record: &mut Record) -> Result<(), String> {
+        record.insert("unsure".into(), json!(true));
+        self.put(rid, record)?;
         if phase(record) != "sent" {
             self.recover_closed(rid, record)?;
         }
@@ -840,14 +846,43 @@ impl Relay {
                 self.put(rid, record)?;
             }
         }
-        let answer = record
-            .get("answer")
-            .and_then(|answer| text(answer, "state"));
-        if phase(record) == "closed" && matches!(answer, None | Some("ignored")) {
-            set_phase(record, "moved");
-            self.put(rid, record)?;
-        }
         Ok(())
+    }
+
+    /// Finds out whether an open request still has its message on this
+    /// connection, and starts over with a new one if it was taken down.
+    fn resume(&mut self, rid: &str, record: &mut Record) -> Result<(), String> {
+        let taken_down = match phase(record) {
+            "closed" => !answer_outstanding(record),
+            "sent" => {
+                let item = record
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let (code, data) = self.agent_str(&["message-get", "--item-id", &item])?;
+                let message = field(&data, "message");
+                if code != 0 || text(message, "item_id") != Some(item.as_str()) {
+                    self.report(rid, "message-read-failed");
+                    return Ok(());
+                }
+                let taken_down = text(field(message, "terminal"), "state") == Some("retracted");
+                if !taken_down {
+                    record.remove("unsure");
+                    self.take_answer(rid, record, message)?;
+                }
+                taken_down
+            }
+            _ => {
+                // Never sent, so there is no message to be unsure of.
+                record.remove("unsure");
+                false
+            }
+        };
+        if taken_down {
+            *record = self.unsent(rid, moves(record) + 1);
+        }
+        self.put(rid, record)
     }
 
     /// Tracks the hint durably before the first fallible exact read; a hint
@@ -892,6 +927,7 @@ impl Relay {
         let settled = SETTLED.contains(&phase(&record));
         let pending = phase(&record) != "sent"
             || self.moved_to.is_some()
+            || unsure(&record)
             || record.get("close_pending").and_then(Value::as_bool) == Some(true);
         if (settled || !pending) && !answer_outstanding(&record) {
             record.remove("retry");
@@ -1200,15 +1236,11 @@ impl Relay {
             return Ok(());
         }
         let open = text(&row, "status") == Some("open");
-        if phase(&record) == "moved" && self.moved_to.is_none() {
-            // The relay is back on this connection, where the earlier message
-            // was taken down.
-            if open {
-                record = self.unsent(rid, moves(&record) + 1);
-            } else {
-                set_phase(&mut record, "closed");
+        if open && unsure(&record) && self.moved_to.is_none() {
+            self.resume(rid, &mut record)?;
+            if unsure(&record) {
+                return Ok(());
             }
-            self.put(rid, &record)?;
         }
         if SETTLED.contains(&phase(&record)) {
             return Ok(());
@@ -1236,6 +1268,17 @@ impl Relay {
                 self.hand_over(rid, &mut record)?;
             } else if !matches!(phase(&record), "sent" | "closed") {
                 self.send(rid, &row, &mut record)?;
+                // A message found rather than sent may be one taken down
+                // before this state was lost; a later one may exist.
+                while phase(&record) == "sent" && unsure(&record) {
+                    self.resume(rid, &mut record)?;
+                    if unsure(&record) {
+                        break;
+                    }
+                    if phase(&record) != "sent" {
+                        self.send(rid, &row, &mut record)?;
+                    }
+                }
             }
         } else {
             if !matches!(phase(&record), "sent" | "closed" | "refused") {

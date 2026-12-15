@@ -15,7 +15,8 @@ fail-execute-once in the Server directory fails the next submit once. While
 a file named hold-prepare exists, a prepare writes prepare-waiting and waits
 for hold-prepare to be removed, so a test can change Tightbeam in between. A
 file named tap-before-retract has the person tap the first choice just before
-the next retract arrives.
+the next retract arrives. While a file named refuse-retract exists, a retract
+is refused 403.
 
 Answers take the shapes a released Server 0.2.56 and Agent 0.2.28 returned:
 a request's --choices-json entries {id, label} become value actions whose
@@ -179,6 +180,8 @@ elif command == "retract":
     found = [m for m in db["messages"] if m["item_id"] == option("--item-id")]
     if not found:
         out({"kind": "refused", "status": 404, "error": "not_found"}, 2)
+    if os.path.exists(os.path.join(server, "refuse-retract")):
+        out({"kind": "refused", "status": 403, "error": "forbidden", "op_id": option("--op-id")}, 2)
     tap_first = os.path.join(server, "tap-before-retract")
     if os.path.exists(tap_first) and not found[0]["terminal"]:
         os.remove(tap_first)

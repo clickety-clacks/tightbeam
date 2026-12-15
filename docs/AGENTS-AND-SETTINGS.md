@@ -209,8 +209,8 @@ discovery, follows each sent request's Harklight conversation, and keeps its
 state and its own Harklight Agent journal in `<base directory>/decision-relay/`.
 The only change it makes in Tightbeam is that ruling, so its failure never
 changes a decision request; the gateway logs it and starts it again after ten
-seconds. The gateway decides at start: it runs the relay when the default
-connection's identity directory (`HARKLIGHT_IDENTITY_DIR`, or
+seconds. The gateway decides at start: unless another account is named, it runs
+the relay when the default connection's identity directory (`HARKLIGHT_IDENTITY_DIR`, or
 `<base directory>/harklight/identity`) holds an enrollment, and not
 otherwise.
 
@@ -238,6 +238,8 @@ recorded as the ruling. Keep the old connection in
 enrolled) until its messages are down: the gateway log then says the relay on
 the earlier connection has nothing left to take down. Without it, the relay
 cannot reach the old message, which stays in Harklight and records nothing.
+Change the account with this setting rather than by pointing the default
+connection at another identity directory, which the relay does not follow.
 
 ### One stream per connection
 
