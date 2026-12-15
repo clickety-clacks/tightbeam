@@ -84,6 +84,11 @@ if config_env() != :test do
     config :tightbeam, :harklight_accounts, JSON.decode!(value)
   end
 
+  # The named connection the decision-request relay uses, instead of the default.
+  if value = System.get_env("TIGHTBEAM_DECISION_RELAY_HARKLIGHT_ACCOUNT") do
+    config :tightbeam, :decision_relay_harklight_account, value
+  end
+
   # Hosts are registered in the database by `tightbeam assimilate`.
 
   if value = System.get_env("TIGHTBEAM_DRAIN_TIMEOUT_MS") do

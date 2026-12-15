@@ -5,14 +5,18 @@ It stands in for the Harklight side only. The behaviors it reproduces were
 recorded against a released Harklight Server and Agent: a repeated operation id
 from a fresh state directory is refused 409 idempotency_conflict (exit 2)
 without a second message; retry of an operation the journal does not hold is
-operation_absent (exit 1); a second retract is 409 already_retracted; messages
+operation_absent (exit 1); a second retract is 409 already_retracted, and a
+retract after an answer is 409 already_closed; messages
 and message-get read without changing anything. The Server is the directory
 named by HARKLIGHT_STAND_IN_SERVER; each --state-dir is one Agent journal.
 HARKLIGHT_DEVICE_PORT=1 means the Server cannot be reached. A call without
 Tightbeam's HARKLIGHT_API_VERSION is refused. A file named
 fail-execute-once in the Server directory fails the next submit once. While
 a file named hold-prepare exists, a prepare writes prepare-waiting and waits
-for hold-prepare to be removed, so a test can change Tightbeam in between.
+for hold-prepare to be removed, so a test can change Tightbeam in between. A
+file named tap-before-retract has the person tap the first choice just before
+the next retract arrives. While a file named refuse-retract exists, a retract
+is refused 403.
 
 Answers take the shapes a released Server 0.2.56 and Agent 0.2.28 returned:
 a request's --choices-json entries {id, label} become value actions whose
@@ -176,8 +180,22 @@ elif command == "retract":
     found = [m for m in db["messages"] if m["item_id"] == option("--item-id")]
     if not found:
         out({"kind": "refused", "status": 404, "error": "not_found"}, 2)
+    if os.path.exists(os.path.join(server, "refuse-retract")):
+        out({"kind": "refused", "status": 403, "error": "forbidden", "op_id": option("--op-id")}, 2)
+    tap_first = os.path.join(server, "tap-before-retract")
+    if os.path.exists(tap_first) and not found[0]["terminal"]:
+        os.remove(tap_first)
+        action = found[0]["message"]["answer_ui"]["actions"][0]
+        found[0]["terminal"] = {
+            "state": "answered", "at_ms": int(time.time() * 1000),
+            "answer_author": "person", "answer_input": "selection",
+            "outcome": {"kind": "choice", "id": action["id"], "label": action["label"]},
+        }
+        store(db_path, db)
     if found[0]["terminal"]:
-        out({"kind": "refused", "status": 409, "error": "already_retracted", "op_id": option("--op-id")}, 2)
+        answered = found[0]["terminal"]["state"] == "answered"
+        error = "already_closed" if answered else "already_retracted"
+        out({"kind": "refused", "status": 409, "error": error, "op_id": option("--op-id")}, 2)
     found[0]["terminal"] = {"state": "retracted"}
     store(db_path, db)
     out({"kind": "committed", "op_id": option("--op-id")})
