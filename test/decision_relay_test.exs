@@ -640,6 +640,26 @@ defmodule Tightbeam.DecisionRelayTest do
     assert sent(second, tapped) == []
   end
 
+  test "a tap that beats the old message's removal is still the ruling", ctx do
+    if ctx.harklight.stand_in do
+      second = second_account(ctx)
+      start_relay(ctx)
+      id = file(ctx, @owner, "tap-beats-removal")
+      [%{"item_id" => item}] = await(fn -> sent(ctx, id) end)
+      stop_supervised!(DecisionRelay)
+      File.write!(Path.join(ctx.harklight.server, "tap-before-retract"), "")
+
+      use_account("second")
+      start_relay(ctx)
+      await(fn -> status(ctx, id) == "ruled" end)
+      assert detail(ctx, id)["decision"] == "Wait"
+      refute File.exists?(Path.join(ctx.harklight.server, "tap-before-retract"))
+      await(fn -> get_in(read_message(ctx, item), ["result", "status"]) == "applied" end)
+      # The new account had the request too; its message comes down.
+      await(fn -> retracted?(second, id) end)
+    end
+  end
+
   test "an open request follows the relay back to an account it left", ctx do
     second = second_account(ctx)
     start_relay(ctx)
