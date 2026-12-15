@@ -2,16 +2,16 @@
 
 The gateway's `provider_accounts_enabled` feature flag defaults to off. Users
 opt in through gateway configuration.
-The commands remain listed in CLI help. With the feature off, administrative
+The commands remain listed in CLI help. With the feature off, authenticated
 capacity reads return HTTP 503 with `CAPACITY_DISABLED`. Firehose can acknowledge
 the subscription with the feature off. Watch then displays the gateway's
 message from its initial cache snapshot and exits.
 
-Capacity reads require an administrator's device credential or an organization
-credential with an administrator as the read principal. With an organization
-credential, use `--as-user <userId>` to select the read principal, or
-`--as-process <name>` to use the default read principal. Run capacity commands
-outside a session worktree so discovery selects your administrator credential.
+Authenticated sessions can read provider accounts and capacity using the
+`.tightbeam-session` discovered from their worktree. Device and organization
+credentials can also read these resources. With an organization credential,
+use `--as-user <userId>` to select the read principal, or `--as-process <name>`
+to use the default read principal.
 
 ## Read capacity
 

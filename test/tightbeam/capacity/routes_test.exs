@@ -62,8 +62,12 @@ defmodule Tightbeam.Capacity.RoutesTest do
     end
   end
 
-  test "capacity preserves the existing authorization boundary", %{options: options} do
-    assert {404, _} = get("/api/capacity?refresh=cache&asUser=reader", options)
+  test "capacity accepts authenticated non-admin readers and rejects invalid credentials", %{
+    options: options
+  } do
+    assert {200, %{"results" => []}} =
+             get("/api/capacity?refresh=cache&asUser=reader", options)
+
     assert {401, _} = get("/api/capacity?refresh=cache", options, "wrong")
   end
 
