@@ -8,8 +8,7 @@ import sys
 import tempfile
 
 
-def replacements():
-    account = pwd.getpwuid(os.getuid())
+def path_replacements(account):
     paths = {
         account.pw_dir: "<home>",
         str(Path.home()): "<home>",
@@ -26,16 +25,27 @@ def replacements():
             yield re.compile(re.escape(original)), label
     yield re.compile(r"/(?:home|Users)/[^/\s\"'\\]+"), "<home>"
 
-    for name in {socket.gethostname(), socket.gethostname().split(".")[0]} - {""}:
-        yield re.compile(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", re.IGNORECASE), "<host>"
-    for user in {account.pw_name, Path(account.pw_dir).name} - {""}:
-        yield re.compile(rf"(?<![\w.-]){re.escape(user)}(?![\w.-])"), "<account>"
+
+def identities(account):
+    hostname = socket.gethostname()
+    for name in {hostname, hostname.split(".")[0]} - {""}:
+        yield name, re.IGNORECASE, "<host>"
+    for name in {account.pw_name, Path(account.pw_dir).name} - {""}:
+        yield name, 0, "<account>"
 
 
 def redact(root):
-    rules = tuple(replacements())
+    account = pwd.getpwuid(os.getuid())
+    rules = list(path_replacements(account))
+    filename_patterns = []
+    for name, flags, label in identities(account):
+        escaped = re.escape(name)
+        rules.append((re.compile(rf"(?<![\w.-]){escaped}(?![\w.-])", flags), label))
+        # Extensions and filename separators delimit names, including in directory entries.
+        filename_patterns.append(re.compile(rf"(?<![^\W_]){escaped}(?![^\W_])", flags))
+
     for path in root.rglob("*"):
-        if any(pattern.search(str(path.relative_to(root))) for pattern, _ in rules):
+        if any(pattern.search(path.name) for pattern in filename_patterns):
             raise ValueError("private name in artifact path")
         if path.is_symlink():
             raise ValueError("symlink in artifact tree")

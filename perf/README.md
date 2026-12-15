@@ -30,7 +30,9 @@ The adapter allows 90 minutes for dependency setup, package assembly and
 measurement. It bounds driver and diagnostic-capture shutdown separately.
 Publish the report and artifact only after `python3 perf/redact.py <output>`
 succeeds on the entire result tree. Detailed adapter output is kept in
-`adapter-detail.log` so it can be filtered with the other diagnostics.
+`adapter-detail.log` so it can be filtered with the other diagnostics. A file
+or directory name containing the runner account or hostname as a filename
+component blocks publication.
 
 ## Workload
 
