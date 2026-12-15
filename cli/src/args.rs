@@ -873,13 +873,6 @@ pub enum Command {
         mode: String,
         fallback_ms: Option<String>,
     },
-    SentinelActivity {
-        identity: Identity,
-        guild: String,
-        channels: Vec<String>,
-        from: i64,
-        until: i64,
-    },
     SentinelDemand {
         identity: Identity,
         prefixes: Vec<String>,
@@ -1687,12 +1680,6 @@ COMMANDS:
       event of that name matches.
       Use --mode once for a single event, optionally with --fallback-after <duration>.
       Omitted mode means standing; standing subscriptions do not accept fallback.
-  sentinel activity --guild <id> [--channel <id>...] --from <epoch-ms> --until <epoch-ms>
-      Count first-observed Discord message events in [from,until), by gateway
-      filing time, for one server and optionally selected channels. Returns only
-      scope, window and counts; mentions/replies are excluded. Empty channels
-      selection means all channels in that server. Includes bot messages.
-
   sentinel demand [--kind-prefix <prefix>]...
       List distinct open kind/filter interests without subscriber information.
   sentinel subscriptions
@@ -2171,7 +2158,6 @@ fn split_args_with(args: Vec<String>, presence: &dyn Fn(&str, &str) -> Option<bo
                     "memento"
                         | "role"
                         | "value"
-                        | "channel"
                         | "kind-prefix"
                         | "kind"
                         | "supersedes"
@@ -5912,7 +5898,7 @@ fn sentinel_scope(flags: &FlagValues) -> Result<Option<String>, String> {
 }
 
 fn parse_sentinel(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
-    let usage = "usage: tightbeam sentinel enable <sentinel> | disable <sentinel> | list | events | post --event <event> --key <key> --detail <name=value>... | subscribe --event <event> [--where <name=value>...] [--mode once|standing] [--fallback-after <duration>] | activity --guild <id> [--channel <id>...] --from <epoch-ms> --until <epoch-ms> | demand [--kind-prefix <prefix>] | subscriptions | unsubscribe <id>";
+    let usage = "usage: tightbeam sentinel enable <sentinel> | disable <sentinel> | list | events | post --event <event> --key <key> --detail <name=value>... | subscribe --event <event> [--where <name=value>...] [--mode once|standing] [--fallback-after <duration>] | demand [--kind-prefix <prefix>] | subscriptions | unsubscribe <id>";
     match parsed.positional.as_slice() {
         [_, list] if list == "list" => Ok(Command::SentinelList {
             identity: identity(flags)?,
@@ -5931,40 +5917,6 @@ fn parse_sentinel(parsed: &Flags, flags: &FlagValues) -> Result<Command, String>
                 event,
                 key,
                 details: parsed.repeated.get("detail").cloned().unwrap_or_default(),
-            })
-        }
-        [_, activity] if activity == "activity" => {
-            closed_command_flags(
-                "sentinel activity",
-                flags,
-                &["guild", "channel", "from", "until"],
-            )?;
-            for name in ["guild", "from", "until"] {
-                if parsed.duplicates.contains(name) {
-                    return Err(format!("--{name} must be supplied once"));
-                }
-            }
-            let guild = nonempty(flags, "guild").ok_or("activity requires --guild")?;
-            let timestamp = |name: &str| -> Result<i64, String> {
-                nonempty(flags, name)
-                    .and_then(|v| v.parse().ok())
-                    .ok_or_else(|| format!("--{name} requires epoch milliseconds"))
-            };
-            let from = timestamp("from")?;
-            let until = timestamp("until")?;
-            if from > until {
-                return Err("--from must be <= --until".to_owned());
-            }
-            let channels = parsed.repeated.get("channel").cloned().unwrap_or_default();
-            if channels.iter().any(String::is_empty) {
-                return Err("--channel requires a value".to_owned());
-            }
-            Ok(Command::SentinelActivity {
-                identity: identity(flags)?,
-                guild,
-                channels,
-                from,
-                until,
             })
         }
         [_, demand] if demand == "demand" => {

@@ -58,7 +58,7 @@ defmodule Tightbeam.GatewayTest do
 
     expected =
       expected ++
-        ~w(kungfu-setup sentinel-demand sentinel-activity sentinel-enable sentinel-disable sentinel-list sentinel-events sentinel-post sentinel-subscribe sentinel-subscriptions sentinel-unsubscribe)
+        ~w(kungfu-setup sentinel-demand sentinel-enable sentinel-disable sentinel-list sentinel-events sentinel-post sentinel-subscribe sentinel-subscriptions sentinel-unsubscribe)
 
     expected = expected ++ ~w(memento-set mementos)
     expected = expected ++ ~w(rule-set rule-show rule-withdraw)

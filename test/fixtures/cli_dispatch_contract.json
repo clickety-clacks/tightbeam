@@ -99,7 +99,6 @@
   "rule-set": ["rule", "set", "--role", "fixture", "--file", "Cargo.toml"],
   "rule-show": ["rule", "show", "--role", "fixture"],
   "rule-withdraw": ["rule", "withdraw", "--role", "fixture", "--name", "fixture"],
-  "sentinel-activity": ["sentinel", "activity", "--guild", "fixture", "--channel", "fixture", "--from", "100", "--until", "200"],
   "sentinel-demand": ["sentinel", "demand", "--kind-prefix", "fixture"],
   "sentinel-disable": ["sentinel", "disable", "fixture"],
   "sentinel-enable": ["sentinel", "enable", "fixture"],

@@ -1541,13 +1541,6 @@ defmodule Tightbeam.Gateway do
           setup: Sentinels.setup_all(config.base_dir, db, host)
         }
       end,
-      {"sentinel-activity", []} => fn call ->
-        Tightbeam.SentinelActivity.read(
-          db,
-          call.params,
-          principal_caller(db, call)[:owner_user_id]
-        )
-      end,
       {"sentinel-demand", []} => fn call ->
         prefixes = call.params[:kind_prefixes] || []
 

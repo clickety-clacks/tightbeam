@@ -183,7 +183,6 @@ impl CommandContext {
             SentinelEnable { .. } => ("cli.sentinel_enable", DispatchPath),
             SentinelDisable { .. } => ("cli.sentinel_disable", DispatchPath),
             SentinelList { .. } => ("cli.sentinel_list", DispatchPath),
-            SentinelActivity { .. } => ("cli.sentinel_activity", DispatchPath),
             SentinelDemand { .. } => ("cli.sentinel_demand", DispatchPath),
             SentinelEvents { .. } => ("cli.sentinel_events", DispatchPath),
             SentinelPost { .. } => ("cli.sentinel_post", DispatchPath),
@@ -414,7 +413,6 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         | KungfuSetup { .. }
         | SentinelList { .. }
         | SentinelEvents { .. }
-        | SentinelActivity { .. }
         | SentinelDemand { .. }
         | SentinelSubscriptions { .. }
         | SentinelEnvList { .. }
