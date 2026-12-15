@@ -866,7 +866,21 @@ impl Relay {
                     self.report(rid, "message-read-failed");
                     return Ok(());
                 }
-                let taken_down = text(field(message, "terminal"), "state") == Some("retracted");
+                let terminal = text(field(message, "terminal"), "state");
+                let taken_down = terminal == Some("retracted");
+                if terminal == Some("answered") {
+                    // An answer that was not recorded left the request open.
+                    // If it moved away and back since, a later message asks.
+                    let mut later = self.unsent(rid, moves(record) + 1);
+                    match self.find_sent(rid, &mut later, false)? {
+                        Found::Sent => {
+                            *record = later;
+                            return Ok(());
+                        }
+                        Found::Unknown => return Ok(()),
+                        Found::Absent => {}
+                    }
+                }
                 if !taken_down {
                     record.remove("unsure");
                     self.take_answer(rid, record, message)?;
@@ -880,7 +894,9 @@ impl Relay {
             }
         };
         if taken_down {
-            *record = self.unsent(rid, moves(record) + 1);
+            // Ids move on only past a message that was really sent.
+            let sent = record.get("item_id").is_some_and(Value::is_string);
+            *record = self.unsent(rid, moves(record) + i64::from(sent));
         }
         self.put(rid, record)
     }
@@ -924,7 +940,10 @@ impl Relay {
         let Some(mut record) = self.record(rid) else {
             return Ok(());
         };
-        let settled = SETTLED.contains(&phase(&record));
+        // Back on this connection, only an exact read says whether a request
+        // handed over from it still needs a message here.
+        let settled =
+            SETTLED.contains(&phase(&record)) && (self.moved_to.is_some() || !unsure(&record));
         let pending = phase(&record) != "sent"
             || self.moved_to.is_some()
             || unsure(&record)
@@ -1236,10 +1255,15 @@ impl Relay {
             return Ok(());
         }
         let open = text(&row, "status") == Some("open");
-        if open && unsure(&record) && self.moved_to.is_none() {
-            self.resume(rid, &mut record)?;
-            if unsure(&record) {
-                return Ok(());
+        if unsure(&record) && self.moved_to.is_none() {
+            if open {
+                self.resume(rid, &mut record)?;
+                if unsure(&record) {
+                    return Ok(());
+                }
+            } else {
+                record.remove("unsure");
+                self.put(rid, &record)?;
             }
         }
         if SETTLED.contains(&phase(&record)) {

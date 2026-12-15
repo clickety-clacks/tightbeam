@@ -741,6 +741,88 @@ defmodule Tightbeam.DecisionRelayTest do
     end
   end
 
+  test "a request whose only reply was typed still follows the relay back", ctx do
+    second = second_account(ctx)
+    start_relay(ctx)
+    id = file(ctx, @owner, "typed-then-moved")
+    [%{"item_id" => first}] = await(fn -> sent(ctx, id) end)
+    type_answer(ctx, first, "Not now")
+    await(fn -> match?(%{"answer" => %{"state" => "ignored"}}, tracked(ctx, id)) end)
+    move_to_second(ctx, second, id)
+
+    use_account(nil)
+    start_relay(ctx)
+    again = fn -> Enum.reject(sent(ctx, id), &(&1["item_id"] == first)) end
+    [%{"item_id" => item}] = await(again)
+    stop_relay_and_lose_state(ctx)
+    start_relay(ctx)
+    await(fn -> match?(%{"item_id" => ^item, "phase" => "sent"}, tracked(ctx, id)) end)
+    tap(ctx, item, "Wait")
+    await(fn -> status(ctx, id) == "ruled" end)
+    assert [_] = again.()
+  end
+
+  test "a request never sent on an account is sent there once after coming back", ctx do
+    if ctx.harklight.stand_in do
+      second = second_account(ctx)
+      File.mkdir_p!(ctx.harklight.server)
+      failing = Path.join(ctx.harklight.server, "fail-execute-once")
+      File.write!(failing, "")
+      start_relay(ctx)
+      id = file(ctx, @owner, "unsent-then-moved")
+      await(fn -> not File.exists?(failing) end)
+      stop_supervised!(DecisionRelay)
+      assert sent(ctx, id) == []
+      move_to_second(ctx, second, id)
+
+      use_account(nil)
+      start_relay(ctx)
+      await(fn -> sent(ctx, id) end)
+      await(fn -> retracted?(second, id) end)
+      stop_relay_and_lose_state(ctx)
+      start_relay(ctx)
+      await(fn -> tracked_as_sent(ctx, [id]) end)
+      later = file(ctx, @owner, "unsent-then-moved-later")
+      await(fn -> sent(ctx, later) end)
+      assert [_] = sent(ctx, id)
+    end
+  end
+
+  test "a request comes back even when it cannot be read at first", ctx do
+    second = second_account(ctx)
+    start_relay(ctx)
+    id = file(ctx, @owner, "unreadable-on-return")
+    [%{"item_id" => first}] = await(fn -> sent(ctx, id) end)
+    move_to_second(ctx, second, id)
+
+    # An incomplete read, as in the test of an incomplete read after preparing.
+    {:ok, [[options]]} =
+      DB.query(ctx.db, "SELECT options FROM decision_requests WHERE id=?1", [id])
+
+    {:ok, _} = DB.query(ctx.db, "UPDATE decision_requests SET options='{}' WHERE id=?1", [id])
+    use_account(nil)
+    start_relay(ctx)
+    await(fn -> match?(%{"retry" => %{"attempts" => 1}}, tracked(ctx, id)) end)
+
+    {:ok, _} =
+      DB.query(ctx.db, "UPDATE decision_requests SET options=?2 WHERE id=?1", [id, options])
+
+    await(fn -> Enum.any?(sent(ctx, id), &(&1["item_id"] != first)) end)
+    await(fn -> retracted?(second, id) end)
+  end
+
+  # Moves the relay to the second account and waits until the first has
+  # nothing left to do, then stops it.
+  defp move_to_second(ctx, second, id) do
+    if Process.whereis(DecisionRelay), do: stop_supervised!(DecisionRelay)
+    use_account("second")
+    start_relay(ctx)
+    await(fn -> sent(second, id) end)
+    await(fn -> Map.keys(:sys.get_state(DecisionRelay).relays) == [second.relay_dir] end)
+    stop_supervised!(DecisionRelay)
+    assert tracked(ctx, id)["phase"] == "closed"
+  end
+
   test "naming the connection already in use changes nothing for an open request", ctx do
     start_relay(ctx)
     id = file(ctx, @owner, "same-connection")
