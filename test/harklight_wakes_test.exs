@@ -1208,15 +1208,71 @@ defmodule Tightbeam.HarklightWakesTest do
 
     assert {:ok, {:pending, {nil, nil}, nil}} =
              Tightbeam.HarklightFeedPosition.start(db, @handle, false)
+  end
 
-    restore_older_shared_state!(db)
+  for declaration <- [:missing, :other_sender] do
+    @previous_declaration declaration
+    @tag :shared_feed
+    @tag :pending_open_disabled
+    test "an empty shared read adopts an older named conversation with #{declaration} declaration",
+         %{db: db} do
+      with_hosted_account!()
 
-    Application.put_env(:tightbeam, :harklight_shared_feed, true)
-    assert :ok = HarklightWakes.ensure_schema(db)
-    Application.put_env(:tightbeam, :harklight_shared_feed, false)
+      assert {:ok, _} =
+               DB.query(db, "DELETE FROM harklight_scoped_resumes WHERE handle=?1", [@handle])
 
-    assert {:ok, {:pending, {nil, nil}, nil}} =
-             Tightbeam.HarklightFeedPosition.start(db, @handle, false)
+      assert {:ok, _} =
+               DB.query(
+                 db,
+                 "UPDATE harklight_send_operations SET payload=json_set(payload,'$.account','hosted') WHERE handle=?1",
+                 [@handle]
+               )
+
+      if @previous_declaration == :other_sender do
+        assert {:ok, _} =
+                 DB.query(
+                   db,
+                   "INSERT INTO harklight_account_feeds(account,rev,owners) VALUES('hosted',8,?1)",
+                   [JSON.encode!(["other"])]
+                 )
+      end
+
+      assert :ok = HarklightWakes.ensure_schema(db)
+      assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_scoped_resumes")
+
+      fake_harklight_agent!(
+        """
+        case "$*" in
+          'read --all-sessions --pending --prepare --owner sender')
+            printf '%s\\n' '{"kind":"baseline_prepared","answers":"all","rev":8,"token":"page"}'
+            exit 0 ;;
+          'read --all-sessions --pending --resume page --owner sender')
+            printf '%s\\n' '{"kind":"baseline","rev":8}' '{"kind":"baseline_complete","rev":8}'
+            exit 0 ;;
+          'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+            printf '%s\\n' '{"kind":"caught_up","rev":8}' ;;
+          *) exit 2 ;;
+        esac
+        exec sleep 30
+        """,
+        "0.2.34"
+      )
+
+      start_supervised!({HarklightWakes, db: db})
+
+      assert eventually(fn ->
+               DB.query(db, "SELECT account,owners,recoveryToken FROM harklight_account_feeds") ==
+                 {:ok, [["hosted", JSON.encode!(["sender"]), nil]]} and
+                 DB.query(db, "SELECT handle FROM harklight_scoped_resumes") == {:ok, [[@handle]]}
+             end)
+
+      assert {:ok, []} = DB.query(db, "SELECT eventId FROM harklight_wake_entries")
+      :ok = stop_supervised(HarklightWakes)
+      Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+      assert {:ok, {:pending, {nil, nil}, nil}} =
+               Tightbeam.HarklightFeedPosition.start(db, @handle, false)
+    end
   end
 
   @tag :shared_feed
@@ -1233,7 +1289,11 @@ defmodule Tightbeam.HarklightWakesTest do
                [@handle]
              )
 
-    assert :ok = HarklightWakes.ensure_schema(db)
+    assert {:ok, _} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.HarklightFeedPosition.adopt_shared_owners_in_txn(txn, "", ["sender"])
+             end)
+
     assert %{state: "registered"} = HarklightWakes.register(db, call)
     Application.put_env(:tightbeam, :harklight_shared_feed, false)
 
