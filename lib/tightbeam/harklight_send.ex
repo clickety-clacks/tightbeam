@@ -462,7 +462,7 @@ defmodule Tightbeam.HarklightSend do
 
     with :ok <- origin!(db, call),
          :ok <- generic_settlement_allowed(db, op_id) do
-      case saved_settlement(db, op_id) do
+      case saved_settlement(db, op_id, message) do
         nil ->
           settle_by_item(db, call, opts, message, op_id)
 
@@ -484,15 +484,23 @@ defmodule Tightbeam.HarklightSend do
     end
   end
 
-  defp saved_settlement(_db, nil), do: nil
+  defp saved_settlement(_db, nil, _message), do: nil
 
-  defp saved_settlement(db, op_id) do
+  defp saved_settlement(db, op_id, message) do
     id = String.downcase(op_id)
 
-    cond do
-      send_record = HarklightLifecycle.lookup(db, id, :operation) -> {:send, send_record}
-      change = HarklightLifecycle.lookup_change_by_operation(db, id) -> {:change, change}
-      true -> nil
+    case HarklightLifecycle.lookup(db, id, :operation) do
+      nil when is_binary(message) ->
+        case HarklightLifecycle.lookup_change_by_operation(db, id) do
+          nil -> nil
+          change -> {:change, change}
+        end
+
+      nil ->
+        nil
+
+      send_record ->
+        {:send, send_record}
     end
   end
 

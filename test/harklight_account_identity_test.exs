@@ -950,6 +950,11 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
 
         assert_receive {:item_command, "show", nil, _}
 
+        {op_only, status} = run.(["harklight-settle", "--op-id", op])
+        assert status != 0, op_only
+        assert op_only =~ "harklight_operation_unknown"
+        refute_receive {:item_command, "retry", _, ^op}
+
         {mismatch, status} = run.(["harklight-settle", "--message", "i404", "--op-id", op])
         assert status != 0, mismatch
         assert mismatch =~ "harklight_op_id_mismatch"
