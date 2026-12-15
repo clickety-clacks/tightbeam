@@ -509,25 +509,41 @@ defmodule Tightbeam.HarklightSend do
     end
   end
 
-  defp settle_saved(db, opts, kind, operation, message) do
-    if is_nil(message) or message in [operation.message_id, operation[:item_id], operation.op_id] do
-      case {kind, operation.state} do
-        {:send, "pending"} ->
-          recover_send(db, operation.op_id, opts, operation, :explicit)
+  defp settle_saved(db, opts, :send, operation, message) do
+    original_id = get_in(operation.request, ["message", "message_id"])
 
-        {:send, _} ->
-          already_settled(operation, message)
+    cond do
+      not is_nil(message) and message not in [operation.message_id, original_id, operation.op_id] ->
+        settlement_mismatch(operation, message)
 
-        {:change, state} ->
-          send_record =
-            HarklightLifecycle.lookup(db, operation.message_id, {:handle, operation.handle})
+      operation.state == "pending" ->
+        recover_send(db, operation.op_id, opts, operation, :explicit)
 
-          if state == "pending",
-            do: recover_change(db, operation.message_id, opts, send_record, operation, :explicit),
-            else: already_settled_change(send_record, operation)
-      end
-    else
-      settlement_mismatch(operation, message)
+      true ->
+        already_settled(operation, message)
+    end
+  end
+
+  defp settle_saved(db, opts, :change, change, message) do
+    scope = {:handle, change.handle}
+    send_record = HarklightLifecycle.lookup(db, change.message_id, scope)
+    original_id = send_record && get_in(send_record.request, ["message", "message_id"])
+
+    cond do
+      message not in [
+        change.message_id,
+        change.item_id,
+        change.op_id,
+        send_record && send_record.op_id,
+        original_id
+      ] ->
+        settlement_mismatch(change, message)
+
+      change.state == "pending" ->
+        recover_change(db, change.message_id, opts, send_record, change, :explicit)
+
+      true ->
+        already_settled_change(send_record, change)
     end
   end
 

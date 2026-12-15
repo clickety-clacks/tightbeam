@@ -11,7 +11,8 @@ defmodule Tightbeam.DecisionRelayTest do
   # client; "restart" is a shell command that restarts the Server;
   # "reports_answer_author" says whether the Server reports who entered an
   # answer (0.2.54 and later), and "reports_answer_input" whether it reports
-  # a tapped choice apart from written text (0.2.56 and later).
+  # a tapped choice apart from written text (0.2.56 and later). "second"
+  # holds the same keys for another Server and person, the named account.
   use Tightbeam.TestCase, async: false
   @moduletag :tmp_dir
 
@@ -46,7 +47,20 @@ defmodule Tightbeam.DecisionRelayTest do
 
     ctx =
       %{db: db, base: base, tmp: tmp, handlers: handlers, credential: "tbc_synthetic_relay"}
+      |> Map.put(:relay_dir, owner_dir(base))
       |> listen(:listener)
+
+    for key <- [:harklight_accounts, :decision_relay_harklight_account] do
+      previous = Application.fetch_env(:tightbeam, key)
+      Application.delete_env(:tightbeam, key)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, key, value)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+    end
 
     previous_enabled = Application.fetch_env(:tightbeam, :decision_request_relay_enabled)
     Application.delete_env(:tightbeam, :decision_request_relay_enabled)
@@ -526,7 +540,336 @@ defmodule Tightbeam.DecisionRelayTest do
     assert status(ctx, id) == "withdrawn"
   end
 
-  defp relay_port, do: :sys.get_state(DecisionRelay).relays[@owner]
+  test "a named account carries every Harklight call of the relay", ctx do
+    second = second_account(ctx)
+    use_account("second")
+    start_relay(ctx)
+
+    tapped = file(ctx, @owner, "named-tapped")
+    [%{"item_id" => item}] = await(fn -> sent(second, tapped) end)
+    tap(second, item, "Wait")
+    await(fn -> status(ctx, tapped) == "ruled" end)
+    await(fn -> get_in(read_message(second, item), ["result", "status"]) == "applied" end)
+
+    withdrawn = file(ctx, @owner, "named-withdrawn")
+    await(fn -> sent(second, withdrawn) end)
+    withdraw(ctx, withdrawn)
+    await(fn -> retracted?(second, withdrawn) end)
+
+    if ctx.harklight.stand_in do
+      used = second |> calls() |> Enum.map(&hd/1) |> MapSet.new()
+
+      for command <- ~w(journal-id messages send listen message-get result retract),
+          do: assert(command in used)
+
+      # Nothing at all reached the default connection, which is also connected.
+      assert calls(ctx) == []
+    end
+
+    assert sent(ctx, tapped) == []
+    assert sent(ctx, withdrawn) == []
+    assert [_only] = Map.keys(:sys.get_state(DecisionRelay).relays)
+  end
+
+  test "off when the named account is not connected, and the default is not used instead", ctx do
+    assert DecisionRelay.configured?(ctx.base)
+    identity = Path.join(ctx.tmp, "not-connected")
+    File.mkdir_p!(identity)
+
+    Application.put_env(:tightbeam, :harklight_accounts, %{
+      "new" => %{"HARKLIGHT_IDENTITY_DIR" => identity}
+    })
+
+    for name <- ["new", "absent"] do
+      use_account(name)
+      refute DecisionRelay.configured?(ctx.base)
+
+      log = capture_log(fn -> assert DecisionRelay.start_link(relay_opts(ctx)) == :ignore end)
+      assert log =~ "Decision-request relay is off"
+      assert log =~ inspect(name)
+    end
+
+    refute Tightbeam.DecisionRelayAllowlist.allowed?("decision-request-relay")
+  end
+
+  test "an open request moves to the new account once and its old message comes down", ctx do
+    start_relay(ctx)
+    open = file(ctx, @owner, "open-during-move")
+    tapped = file(ctx, @owner, "tapped-before-move")
+    await(fn -> sent(ctx, open) end)
+    [%{"item_id" => tapped_item}] = await(fn -> sent(ctx, tapped) end)
+    stop_supervised!(DecisionRelay)
+    tap(ctx, tapped_item, @retry)
+
+    # The new account cannot be reached yet: the old message keeps asking, and
+    # a tap already made on an old message is still the ruling.
+    second = second_account(ctx, %{"HARKLIGHT_DEVICE_PORT" => "1"})
+    use_account("second")
+    start_relay(ctx)
+    await(fn -> status(ctx, tapped) == "ruled" end)
+    assert detail(ctx, tapped)["decision"] == @retry
+    await(fn -> get_in(read_message(ctx, tapped_item), ["result", "status"]) == "applied" end)
+    # A request filed meanwhile waits for the new account.
+    filed = file(ctx, @owner, "filed-during-move")
+    Process.sleep(8_000)
+    refute retracted?(ctx, open)
+    assert sent(ctx, filed) == []
+    stop_supervised!(DecisionRelay)
+
+    second_account(ctx)
+    start_relay(ctx)
+    [%{"item_id" => item}] = await(fn -> sent(second, open) end)
+    await(fn -> sent(second, filed) end)
+    await(fn -> retracted?(ctx, open) end)
+
+    # The relay on the old connection ends, and is not started again.
+    await(fn -> Map.keys(:sys.get_state(DecisionRelay).relays) == [second.relay_dir] end)
+    Process.sleep(1_000)
+    assert Map.keys(:sys.get_state(DecisionRelay).relays) == [second.relay_dir]
+
+    stop_supervised!(DecisionRelay)
+    start_relay(ctx)
+    tap(second, item, "Wait")
+    await(fn -> status(ctx, open) == "ruled" end)
+    await(fn -> get_in(read_message(second, item), ["result", "status"]) == "applied" end)
+
+    assert [_] = sent(ctx, open)
+    assert [_] = sent(second, open)
+    assert [_] = sent(second, filed)
+    assert sent(ctx, filed) == []
+    assert sent(second, tapped) == []
+  end
+
+  test "a tap that beats the old message's removal is still the ruling", ctx do
+    if ctx.harklight.stand_in do
+      second = second_account(ctx)
+      start_relay(ctx)
+      id = file(ctx, @owner, "tap-beats-removal")
+      [%{"item_id" => item}] = await(fn -> sent(ctx, id) end)
+      stop_supervised!(DecisionRelay)
+      File.write!(Path.join(ctx.harklight.server, "tap-before-retract"), "")
+
+      use_account("second")
+      start_relay(ctx)
+      await(fn -> status(ctx, id) == "ruled" end)
+      assert detail(ctx, id)["decision"] == "Wait"
+      refute File.exists?(Path.join(ctx.harklight.server, "tap-before-retract"))
+      await(fn -> get_in(read_message(ctx, item), ["result", "status"]) == "applied" end)
+      # The new account had the request too; its message comes down.
+      await(fn -> retracted?(second, id) end)
+    end
+  end
+
+  test "the old relay keeps trying while Harklight refuses to remove its message", ctx do
+    if ctx.harklight.stand_in do
+      second = second_account(ctx)
+      start_relay(ctx)
+      id = file(ctx, @owner, "removal-refused")
+      await(fn -> sent(ctx, id) end)
+      stop_supervised!(DecisionRelay)
+      refuse = Path.join(ctx.harklight.server, "refuse-retract")
+      File.write!(refuse, "")
+
+      use_account("second")
+
+      log =
+        capture_log(fn ->
+          start_relay(ctx)
+          await(fn -> sent(second, id) end)
+          await(fn -> Enum.any?(calls(ctx), &(hd(&1) == "retract")) end)
+          Process.sleep(1_000)
+        end)
+
+      refute log =~ "nothing left to take down"
+      refute retracted?(ctx, id)
+      assert Map.has_key?(:sys.get_state(DecisionRelay).relays, ctx.relay_dir)
+
+      File.rm!(refuse)
+      await(fn -> retracted?(ctx, id) end)
+      await(fn -> Map.keys(:sys.get_state(DecisionRelay).relays) == [second.relay_dir] end)
+      refute retracted?(second, id)
+    end
+  end
+
+  test "an open request follows the relay back to an account it left", ctx do
+    second = second_account(ctx)
+    start_relay(ctx)
+    whole = file(ctx, @owner, "there-and-back")
+    cut = file(ctx, @owner, "there-and-back-cut-short")
+    ids = [whole, cut]
+    first = for id <- ids, do: hd(await(fn -> sent(ctx, id) end))["item_id"]
+    stop_supervised!(DecisionRelay)
+
+    use_account("second")
+    start_relay(ctx)
+    for id <- ids, do: await(fn -> sent(second, id) end)
+    for id <- ids, do: await(fn -> retracted?(ctx, id) end)
+    await(fn -> Map.keys(:sys.get_state(DecisionRelay).relays) == [second.relay_dir] end)
+    stop_supervised!(DecisionRelay)
+
+    # What is on disk when the relay stops after Harklight took the message
+    # down and before the relay saved that.
+    path = Path.join(relay_dir(ctx), "relay.json")
+    state = path |> File.read!() |> JSON.decode!()
+    assert %{"phase" => "closed", "unsure" => true} = state["requests"][cut]
+    File.write!(path, JSON.encode!(put_in(state, ["requests", cut, "phase"], "sent")))
+
+    use_account(nil)
+    start_relay(ctx)
+    for id <- ids, do: await(fn -> retracted?(second, id) end)
+    again = fn id -> Enum.reject(sent(ctx, id), &(&1["item_id"] in first)) end
+    [%{"item_id" => whole_item}] = await(fn -> again.(whole) end)
+    [%{"item_id" => cut_item}] = await(fn -> again.(cut) end)
+
+    # Restarted, and then with all its state lost, the relay still follows
+    # the live message and not the one taken down.
+    stop_supervised!(DecisionRelay)
+    start_relay(ctx)
+    tap(ctx, whole_item, "Wait")
+    await(fn -> status(ctx, whole) == "ruled" end)
+    await(fn -> get_in(read_message(ctx, whole_item), ["result", "status"]) == "applied" end)
+    stop_relay_and_lose_state(ctx)
+    start_relay(ctx)
+    await(fn -> match?(%{"item_id" => ^cut_item, "phase" => "sent"}, tracked(ctx, cut)) end)
+    tap(ctx, cut_item, "Wait")
+    await(fn -> status(ctx, cut) == "ruled" end)
+    await(fn -> get_in(read_message(ctx, cut_item), ["result", "status"]) == "applied" end)
+
+    for id <- ids do
+      assert [_] = again.(id)
+      assert [_] = sent(second, id)
+    end
+  end
+
+  test "a request whose only reply was typed still follows the relay back", ctx do
+    second = second_account(ctx)
+    start_relay(ctx)
+    id = file(ctx, @owner, "typed-then-moved")
+    [%{"item_id" => first}] = await(fn -> sent(ctx, id) end)
+    type_answer(ctx, first, "Not now")
+    await(fn -> match?(%{"answer" => %{"state" => "ignored"}}, tracked(ctx, id)) end)
+    move_to_second(ctx, second, id)
+
+    use_account(nil)
+    start_relay(ctx)
+    again = fn -> Enum.reject(sent(ctx, id), &(&1["item_id"] == first)) end
+    [%{"item_id" => item}] = await(again)
+    stop_relay_and_lose_state(ctx)
+    start_relay(ctx)
+    await(fn -> match?(%{"item_id" => ^item, "phase" => "sent"}, tracked(ctx, id)) end)
+    tap(ctx, item, "Wait")
+    await(fn -> status(ctx, id) == "ruled" end)
+    assert [_] = again.()
+  end
+
+  test "a request never sent on an account is sent there once after coming back", ctx do
+    if ctx.harklight.stand_in do
+      second = second_account(ctx)
+      File.mkdir_p!(ctx.harklight.server)
+      failing = Path.join(ctx.harklight.server, "fail-execute-once")
+      File.write!(failing, "")
+      start_relay(ctx)
+      id = file(ctx, @owner, "unsent-then-moved")
+      await(fn -> not File.exists?(failing) end)
+      stop_supervised!(DecisionRelay)
+      assert sent(ctx, id) == []
+      move_to_second(ctx, second, id)
+
+      use_account(nil)
+      start_relay(ctx)
+      await(fn -> sent(ctx, id) end)
+      await(fn -> retracted?(second, id) end)
+      stop_relay_and_lose_state(ctx)
+      start_relay(ctx)
+      await(fn -> tracked_as_sent(ctx, [id]) end)
+      later = file(ctx, @owner, "unsent-then-moved-later")
+      await(fn -> sent(ctx, later) end)
+      assert [_] = sent(ctx, id)
+    end
+  end
+
+  test "a request comes back even when it cannot be read at first", ctx do
+    second = second_account(ctx)
+    start_relay(ctx)
+    id = file(ctx, @owner, "unreadable-on-return")
+    [%{"item_id" => first}] = await(fn -> sent(ctx, id) end)
+    move_to_second(ctx, second, id)
+
+    # An incomplete read, as in the test of an incomplete read after preparing.
+    {:ok, [[options]]} =
+      DB.query(ctx.db, "SELECT options FROM decision_requests WHERE id=?1", [id])
+
+    {:ok, _} = DB.query(ctx.db, "UPDATE decision_requests SET options='{}' WHERE id=?1", [id])
+    use_account(nil)
+    start_relay(ctx)
+    await(fn -> match?(%{"retry" => %{"attempts" => 1}}, tracked(ctx, id)) end)
+
+    {:ok, _} =
+      DB.query(ctx.db, "UPDATE decision_requests SET options=?2 WHERE id=?1", [id, options])
+
+    await(fn -> Enum.any?(sent(ctx, id), &(&1["item_id"] != first)) end)
+    await(fn -> retracted?(second, id) end)
+  end
+
+  # Moves the relay to the second account and waits until the first has
+  # nothing left to do, then stops it.
+  defp move_to_second(ctx, second, id) do
+    if Process.whereis(DecisionRelay), do: stop_supervised!(DecisionRelay)
+    use_account("second")
+    start_relay(ctx)
+    await(fn -> sent(second, id) end)
+    await(fn -> Map.keys(:sys.get_state(DecisionRelay).relays) == [second.relay_dir] end)
+    stop_supervised!(DecisionRelay)
+    assert tracked(ctx, id)["phase"] == "closed"
+  end
+
+  test "naming the connection already in use changes nothing for an open request", ctx do
+    start_relay(ctx)
+    id = file(ctx, @owner, "same-connection")
+    await(fn -> sent(ctx, id) end)
+    stop_supervised!(DecisionRelay)
+
+    identity =
+      System.get_env("HARKLIGHT_IDENTITY_DIR") || Path.join(ctx.base, "harklight/identity")
+
+    Application.put_env(:tightbeam, :harklight_accounts, %{
+      "same" => %{"HARKLIGHT_IDENTITY_DIR" => identity}
+    })
+
+    use_account("same")
+    start_relay(ctx)
+    later = file(ctx, @owner, "same-connection-later")
+    await(fn -> sent(ctx, later) end)
+    assert [_] = sent(ctx, id)
+    refute retracted?(ctx, id)
+  end
+
+  defp use_account(name),
+    do: Application.put_env(:tightbeam, :decision_relay_harklight_account, name)
+
+  # Configures the named account "second", on a Harklight Server of its own,
+  # and returns the context that reads and answers there.
+  defp second_account(ctx, changes \\ %{}) do
+    harklight = ctx.harklight.second
+    env = Map.new(harklight.env)
+    identity = env["HARKLIGHT_IDENTITY_DIR"]
+
+    Application.put_env(:tightbeam, :harklight_accounts, %{"second" => Map.merge(env, changes)})
+
+    key = :crypto.hash(:sha256, Path.expand(identity)) |> Base.encode16(case: :lower)
+    dir = Path.join([owner_dir(ctx.base), "connections", key])
+    %{ctx | harklight: harklight, relay_dir: dir}
+  end
+
+  defp withdraw(ctx, id) do
+    {:ok, _} =
+      DB.transaction(ctx.db, fn txn -> Escalation.withdraw_coordinator_hold_in_txn(txn, id) end)
+  end
+
+  defp relay_port do
+    [{_relay, port}] = Map.values(:sys.get_state(DecisionRelay).relays)
+    port
+  end
 
   # Stopping the relay kills it, but an Agent command it started can still be
   # writing under its directory for a moment, which makes a removal fail.
@@ -650,7 +993,11 @@ defmodule Tightbeam.DecisionRelayTest do
           {"HARKLIGHT_STAND_IN_ANSWER_AUTHOR", author},
           {"HARKLIGHT_STAND_IN_ANSWER_INPUT", input} | ctx.harklight.env
         ],
-        else: [{"HARKLIGHT_IDENTITY_DIR", ctx.harklight.person_identity}]
+        else:
+          ctx.harklight.env
+          |> Map.new()
+          |> Map.put("HARKLIGHT_IDENTITY_DIR", ctx.harklight.person_identity)
+          |> Map.to_list()
 
     {output, 0} =
       System.cmd(ctx.harklight.agent, ["--state-dir", Path.join(ctx.tmp, "person") | args],
@@ -726,7 +1073,7 @@ defmodule Tightbeam.DecisionRelayTest do
         File.write!(Path.join(identity, "enrollment.json"), "{}")
         server = Path.join(tmp, "harklight-server")
 
-        %{
+        stand_in = %{
           agent: Path.join(@stand_in, "harklight-agent"),
           path: @stand_in,
           env: [{"HARKLIGHT_STAND_IN_SERVER", server}],
@@ -735,17 +1082,27 @@ defmodule Tightbeam.DecisionRelayTest do
           server: server
         }
 
+        second_identity = Path.join(tmp, "second-identity")
+        File.mkdir_p!(second_identity)
+        File.write!(Path.join(second_identity, "enrollment.json"), "{}")
+        second_server = Path.join(tmp, "second-harklight-server")
+
+        Map.put(stand_in, :second, %{
+          stand_in
+          | server: second_server,
+            env: [
+              {"HARKLIGHT_STAND_IN_SERVER", second_server},
+              {"HARKLIGHT_IDENTITY_DIR", second_identity}
+            ]
+        })
+
       file ->
         real = file |> File.read!() |> JSON.decode!()
         bin = Path.join(tmp, "harklight-bin")
         File.mkdir_p!(bin)
         File.ln_s!(real["agent"], Path.join(bin, "harklight-agent"))
 
-        for {key, value} <- [
-              {"HARKLIGHT_IDENTITY_DIR", real["identity_dir"]},
-              {"HARKLIGHT_CA_FILE", real["ca_file"]},
-              {"HARKLIGHT_DEVICE_PORT", to_string(real["device_port"])}
-            ] do
+        for {key, value} <- real_env(real) do
           previous = System.get_env(key)
           System.put_env(key, value)
 
@@ -754,17 +1111,33 @@ defmodule Tightbeam.DecisionRelayTest do
           end)
         end
 
-        %{
-          agent: real["agent"],
-          path: bin,
-          env: [],
-          restart: real["restart"],
-          stand_in: false,
-          person_identity: real["person_identity_dir"],
-          reports_author: real["reports_answer_author"] == true,
-          reports_input: real["reports_answer_input"] == true
-        }
+        second = real["second"]
+
+        real
+        |> real_harklight(bin, [])
+        |> Map.put(:second, real_harklight(second, bin, real_env(second)))
     end
+  end
+
+  defp real_env(real) do
+    [
+      {"HARKLIGHT_IDENTITY_DIR", real["identity_dir"]},
+      {"HARKLIGHT_CA_FILE", real["ca_file"]},
+      {"HARKLIGHT_DEVICE_PORT", to_string(real["device_port"])}
+    ]
+  end
+
+  defp real_harklight(real, bin, env) do
+    %{
+      agent: real["agent"],
+      path: bin,
+      env: env,
+      restart: real["restart"],
+      stand_in: false,
+      person_identity: real["person_identity_dir"],
+      reports_author: real["reports_answer_author"] == true,
+      reports_input: real["reports_answer_input"] == true
+    }
   end
 
   defp relay_opts(ctx, env \\ []) do
@@ -806,9 +1179,11 @@ defmodule Tightbeam.DecisionRelayTest do
     status
   end
 
-  defp relay_dir(ctx) do
+  defp relay_dir(ctx), do: ctx.relay_dir
+
+  defp owner_dir(base) do
     owner = :crypto.hash(:sha256, @owner) |> Base.encode16(case: :lower)
-    Path.join([ctx.base, "decision-relay", owner])
+    Path.join([base, "decision-relay", owner])
   end
 
   defp tracked_as_sent(ctx, ids) do

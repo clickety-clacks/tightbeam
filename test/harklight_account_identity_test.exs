@@ -966,7 +966,7 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
         Application.delete_env(:tightbeam, :harklight_default_account)
       else
         assert %{"outcome" => "committed"} =
-                 ok.(["harklight-settle", "--message", "i13"] ++ selection)
+                 ok.(["harklight-settle", "--message", record.op, "--op-id", op])
       end
 
       assert_receive {:item_command, "retry", ^account, ^op}

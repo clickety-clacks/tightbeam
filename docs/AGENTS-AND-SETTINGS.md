@@ -25,6 +25,7 @@ Configure model, effort, and context window as separate fields. The model and an
 | `TIGHTBEAM_DEFAULT_CONTEXT` | The default context-window variant where the model offers a choice. |
 | `TIGHTBEAM_HARKLIGHT_ACCOUNTS` | Named Harklight connections for `tightbeam harklight-send --account <name>`, as a JSON object of name to the Harklight Agent environment for that connection, for example `{"hosted":{"HARKLIGHT_IDENTITY_DIR":"/path","HARKLIGHT_CA_FILE":"/path/ca.pem","HARKLIGHT_DEVICE_PORT":"18443","HARKLIGHT_AGENT_STATE_DIR":"/path/state"}}`. Each setting applies over the gateway's own environment; `null` removes an inherited variable. Give each connection its own identity and state directories; see [Connecting Harklight](#connecting-harklight). When neither the gateway nor the account configures `HARKLIGHT_IDENTITY_DIR`, Agent calls and `tightbeam harklight-agent` use `<base-dir>/harklight/identity` and `<base-dir>/harklight/state`, never the Agent's default directories. |
 | `TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT` | The name of an existing entry in `TIGHTBEAM_HARKLIGHT_ACCOUNTS`. It selects the account for new Harklight conversations and bare item IDs when no account is named. Unset, they use the gateway's own connection. Existing conversation handles and original operations keep their saved connection. |
+| `TIGHTBEAM_DECISION_RELAY_HARKLIGHT_ACCOUNT` | The name of the `TIGHTBEAM_HARKLIGHT_ACCOUNTS` connection the [decision-request relay](#decision-requests-while-every-agent-is-stopped) uses. Unset, the relay uses the gateway's own connection. |
 | `TIGHTBEAM_COORDINATOR_HOLD_DECISIONS` | Set to `false` to suppress decision requests when usage limits or harness holds stop all active coordinators. |
 
 Use a separate base directory and port for each gateway on the same machine. See [Satellite hosts](SATELLITE.md) to add a machine to an existing gateway and [Feature flags](feature-flags.md) for controls on shipped features.
@@ -205,7 +206,8 @@ or start the Tightbeam gateway.
 When usage limits or harness holds stop every active coordinator, Tightbeam
 files its own decision request for each admin user. With Harklight connected
 as above, the gateway also starts a relay for each admin user that sends that
-request to Harklight on the default connection, with no agent or model. The
+request to Harklight, with no agent or model. It uses the default connection
+unless the installation [names another](#choosing-the-relays-harklight-account). The
 message is a Harklight request whose choices are the decision request's exact
 options. It says what it is and also gives the exact command to answer with,
 for example:
@@ -239,10 +241,37 @@ discovery, follows each sent request's Harklight conversation, and keeps its
 state and its own Harklight Agent journal in `<base directory>/decision-relay/`.
 The only change it makes in Tightbeam is that ruling, so its failure never
 changes a decision request; the gateway logs it and starts it again after ten
-seconds. The gateway decides at start: it runs the relay when the default
-connection's identity directory (`HARKLIGHT_IDENTITY_DIR`, or
+seconds. The gateway decides at start: unless another account is named, it runs
+the relay when the default connection's identity directory (`HARKLIGHT_IDENTITY_DIR`, or
 `<base directory>/harklight/identity`) holds an enrollment, and not
 otherwise.
+
+#### Choosing the relay's Harklight account
+
+To send these requests on a named connection instead of the default one, set
+its name from `TIGHTBEAM_HARKLIGHT_ACCOUNTS` in the gateway's environment:
+
+```sh
+TIGHTBEAM_DECISION_RELAY_HARKLIGHT_ACCOUNT=hosted
+```
+
+Every Harklight call of the relay then runs on that connection, and the relay
+is on when that connection's identity directory holds an enrollment. If the
+name is not in `TIGHTBEAM_HARKLIGHT_ACCOUNTS`, or that connection is not set
+up, the relay is off and the gateway log says so; it does not fall back to the
+default connection. The setting affects only this relay. It is read when the
+gateway starts.
+
+You can change the account while a request is open. The relay sends the request
+once on the new connection and then takes the old message down. Until the new
+message is out the old one stays up, and a choice tapped on it is still
+recorded as the ruling. Keep the old connection in
+`TIGHTBEAM_HARKLIGHT_ACCOUNTS` (or, for the default connection, keep it
+enrolled) until its messages are down: the gateway log then says the relay on
+the earlier connection has nothing left to take down. Without it, the relay
+cannot reach the old message, which stays in Harklight and records nothing.
+Change the account with this setting rather than by pointing the default
+connection at another identity directory, which the relay does not follow.
 
 ### One stream per connection
 
