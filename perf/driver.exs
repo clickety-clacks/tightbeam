@@ -105,6 +105,9 @@ defmodule Tightbeam.Perf do
 
       File.rm_rf!(Path.join(base, "diagnostics"))
       File.rm(Path.join(base, "gateway.log"))
+      File.mkdir_p!(Path.join(base, "diagnostics"))
+      File.touch!(Path.join(root, "capture-start"))
+      await_capture!(root, now() + 10_000)
       start = now()
 
       with_gateway(base, port, opts, out, "populated", fn gateway ->
@@ -129,6 +132,20 @@ defmodule Tightbeam.Perf do
         model_posts: Enum.count(requests, &(&1["method"] == "POST")),
         blocked_attempts: length(Scripted.attempts(handle))
       })
+    end
+  end
+
+  defp await_capture!(root, deadline) do
+    cond do
+      File.exists?(Path.join(root, "capture-ready")) ->
+        :ok
+
+      now() >= deadline ->
+        raise "diagnostic capture did not arm before populated startup"
+
+      true ->
+        Process.sleep(20)
+        await_capture!(root, deadline)
     end
   end
 

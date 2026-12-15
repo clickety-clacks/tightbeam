@@ -21,6 +21,7 @@ root=$(mktemp -d "$PERF_SCRATCH_DIR/tb-XXXXXX")
 export PERF_RUN_ROOT="$root"
 export ERL_FLAGS='+S 2:2 +SDcpu 1 +SDio 1'
 child=
+capture=
 cleanup() {
   status=$?
   trap - EXIT
@@ -38,6 +39,10 @@ cleanup() {
   for file in "$root/scripted/template-base.log" "$root/scripted/boot/gateway.log"; do
     [ ! -f "$file" ] || cp "$file" "$out/template-$(basename "$file")"
   done
+  if [ -n "$capture" ]; then
+    touch "$root/capture-stop"
+    wait "$capture" || status=1
+  fi
   python3 perf/observations.py "$out" || status=1
   rm -rf -- "$root"
   if [ -e "$root" ] || pgrep -f "$root/" >/dev/null; then
@@ -53,6 +58,8 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 mix deps.get
+python3 perf/capture.py "$out" &
+capture=$!
 mix run --no-start perf/driver.exs "$out" &
 child=$!
 status=0

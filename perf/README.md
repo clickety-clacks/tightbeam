@@ -66,22 +66,25 @@ SQL counts and timeout counts have no performance pass thresholds.
   transaction COMMIT. The span reports duration for attempts, including a
   possible SQLite error. It excludes callbacks and unrelated statements.
 - `observed_slow_write_sql` uses the gateway's default 2,000 ms slow statement
-  definition on retained write SQL spans. `observed_server_write_deadline`
-  counts retained write completions classified `deadline_exceeded`.
-  `observed_write_caller_abandon` counts the separate caller-side events.
-  The deadline API maps a caller timeout exit to `DB.DeadlineExceeded`;
-  ordinary calls map their timeout exit to `DB.Timeout`. The abandoned
-  event has no mode discriminator, and one call can produce both an abandoned
-  event and a later server completion. The two counts cannot be added.
-  Operations whose diagnostics omit a write classification are outside
-  these distributions.
-- The main diagnostics sink rotates across four files, each bounded at
-  4,096 records or 16 MiB. The slow and pressure side archives overlap with
-  the main stream and are retained as evidence without feeding samples.
-  Drops, failed writes, torn records, full rotation capacity and missing
-  spans are recorded in `observation-coverage.json`. Node health is sampled
-  while the gateway is up. Counts can be partial and a retained zero does
-  not establish zero activity when coverage is incomplete.
+  definition on captured write SQL spans. `observed_write_deadline_exceeded`
+  counts distinct write call IDs with a deadline-class result in the window.
+  The existing `result_class` field is now set to `deadline_exceeded` on a
+  `db_call_abandoned` observation only when its caller uses deadline mode.
+  Ordinary abandon retains its prior shape and counts separately. If an
+  ordinary caller abandoned before the owner later refused the expired
+  request, the ordinary caller record takes precedence for that ID. Calls
+  that expire before entering DBObservation have no diagnostic ID and are
+  outside these counts. Read and unclassified operations are excluded.
+- The gateway's primary diagnostic sink still rotates through four files
+  bounded at 4,096 records or 16 MiB each. The Linux adapter arms an inotify
+  watcher before the measured gateway starts. It keeps a scratch hard link
+  for each observed primary inode, then copies the pinned segments after
+  teardown. Multiple names for one inode never create duplicate samples.
+  Slow and pressure side archives are retained as evidence only. The
+  `diagnostic-capture.json` generation count and
+  `observation-coverage.json` timestamp bounds, sink health and gap list
+  document coverage. Missing segments, event loss and sink failures leave
+  the leg failed with partial samples preserved.
 - `holder-prod-report.json` retains the packaged TurnFinishMetrics report,
   for the exact half-open burst window, with its collection start and
   aggregate count, p50, p95 and maximum. The driver verifies that the report
