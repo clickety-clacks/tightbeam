@@ -379,6 +379,7 @@ defmodule Tightbeam.DBObservationTest do
                         db_call_id: id,
                         result_class: "deadline_exceeded"
                       }}
+
       :sys.resume(db)
 
       assert_receive {:diagnostic, %{event: "db_server_completed", db_call_id: ^id} = terminal},
