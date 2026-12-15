@@ -31,6 +31,8 @@ jobs:
           path: shared-e2e
           persist-credentials: false
       - name: Measure Tightbeam E2E performance
+        env:
+          PERF_PACKAGE: build:${{ github.sha }}
         run: |
           python3 shared-e2e/perf/runner.py run             --source tightbeam-src             --suite tightbeam             --out "$PERF_OUTPUT/results/tightbeam"             --dependency harklight-e2e shared-e2e
       - name: Generate the performance report
