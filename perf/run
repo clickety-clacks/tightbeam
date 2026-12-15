@@ -5,6 +5,9 @@ case "${1:-}" in /*) ;; *) echo 'usage: perf/run /absolute/artifact-directory' >
 [ "$#" -eq 1 ] || exit 2
 out=$1
 mkdir -p "$out"
+# The shared runner captures stdout in its own log. Keep detailed output in
+# the artifact tree, where the workflow can redact it before publishing.
+exec > "$out/adapter-detail.log" 2>&1
 printf 'journey\tmetric\tunit\tvalue\n' > "$out/samples.tsv"
 : "${PERF_SCRATCH_DIR:?run through the common performance runner}"
 : "${PERF_PACKAGE:?set a packaged gateway source, for example file:/path/to/package.tgz}"
@@ -21,14 +24,44 @@ root=$(mktemp -d "$PERF_SCRATCH_DIR/tb-XXXXXX")
 export PERF_RUN_ROOT="$root"
 export ERL_FLAGS='+S 2:2 +SDcpu 1 +SDio 1'
 child=
+group=
 capture=
+
+# Wait only while the child still exists. The parent shell reaps exited
+# background children, so wait is safe after the process has gone away.
+wait_bounded() {
+  pid=$1
+  remaining=$2
+  while kill -0 "$pid" 2>/dev/null; do
+    [ "$remaining" -gt 0 ] || return 124
+    sleep 1
+    remaining=$((remaining - 1))
+  done
+  wait "$pid"
+}
+
 cleanup() {
   status=$?
   trap - EXIT
   trap '' INT TERM HUP
+  cleanup_issue=
   if [ -n "$child" ]; then
     kill -TERM "$child" 2>/dev/null || true
-    wait "$child" 2>/dev/null || true
+    wait_bounded "$child" 10 || true
+    if [ -n "$group" ]; then
+      kill -KILL "-$group" 2>/dev/null || true
+    fi
+    if kill -0 "$child" 2>/dev/null; then
+      kill -KILL "$child" 2>/dev/null || true
+      if ! wait_bounded "$child" 3 && kill -0 "$child" 2>/dev/null; then
+        cleanup_issue='driver survived bounded teardown'
+      fi
+    fi
+  fi
+  # GNU timeout can exit when its immediate shell dies, leaving a dependency
+  # that ignored TERM in the original process group.
+  if [ -n "$group" ]; then
+    kill -KILL "-$group" 2>/dev/null || true
   fi
   # The packaged launcher and namespace helpers can have independent process
   # sessions. Match only this run's freshly allocated path, as e2e.sh does.
@@ -39,12 +72,27 @@ cleanup() {
   for file in "$root/scripted/template-base.log" "$root/scripted/boot/gateway.log"; do
     [ ! -f "$file" ] || cp "$file" "$out/template-$(basename "$file")"
   done
+  if [ ! -f "$out/populated-gateway.log" ] && [ -f "$root/workload/base/gateway.log" ]; then
+    cp "$root/workload/base/gateway.log" "$out/interrupted-gateway.log" || status=1
+  fi
   if [ -n "$capture" ]; then
     touch "$root/capture-stop"
-    wait "$capture" || status=1
+    if ! wait_bounded "$capture" 10; then
+      status=1
+      if kill -0 "$capture" 2>/dev/null; then
+        kill -KILL "$capture" 2>/dev/null || true
+        if ! wait_bounded "$capture" 3 && kill -0 "$capture" 2>/dev/null; then
+          cleanup_issue='diagnostic capture survived bounded teardown'
+        fi
+      fi
+    fi
   fi
-  python3 perf/observations.py "$out" || status=1
+  timeout --kill-after=5s 30s python3 perf/observations.py "$out" || status=1
   rm -rf -- "$root"
+  if [ -n "$cleanup_issue" ]; then
+    printf '%s\n' "$cleanup_issue" > "$out/cleanup.txt"
+    exit 1
+  fi
   if [ -e "$root" ] || pgrep -f "$root/" >/dev/null; then
     echo 'owned scratch or process remains' > "$out/cleanup.txt"
     exit 1
@@ -57,11 +105,13 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-mix deps.get
 python3 perf/capture.py "$out" &
 capture=$!
-mix run --no-start perf/driver.exs "$out" &
+# Keep assembly, dependency setup and measurement below the workflow's outer
+# timeout so failed runs still have time for teardown and artifact publication.
+timeout --kill-after=15s 90m sh -c 'mix deps.get && exec mix run --no-start perf/driver.exs "$1"' sh "$out" &
 child=$!
+group=$child
 status=0
 wait "$child" || status=$?
 child=

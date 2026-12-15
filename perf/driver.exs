@@ -243,12 +243,17 @@ defmodule Tightbeam.Perf do
       end)
       |> List.flatten()
 
-    {rows, expected} = await_deliveries(gateway, frames)
+    {rows, delivery} = await_deliveries(gateway, frames)
 
     until = System.system_time(:millisecond) + 1
     write(out, "burst-window.json", %{since_ms: since, until_ms: until})
 
     write(out, "delivery.json", rows)
+    write(out, "delivery-coverage.json", delivery)
+
+    unless delivery.missing == [] and delivery.duplicates == [],
+      do: raise("drain has missing or duplicate source deliveries; see delivery-coverage.json")
+
     report = call!(actor, "holder-prod-report", %{"since" => since, "until" => until})
     write(out, "holder-prod-report.json", report)
     {client, _, _} = actor
@@ -296,9 +301,6 @@ defmodule Tightbeam.Perf do
       "count",
       rows |> Enum.uniq_by(& &1["turnSeq"]) |> length()
     )
-
-    if length(rows) != expected,
-      do: raise("drain saw #{length(rows)} of #{expected} terminal source deliveries")
 
     if Enum.any?(rows, &(&1["status"] != "delivered")), do: raise("some turns failed")
 
@@ -365,6 +367,7 @@ defmodule Tightbeam.Perf do
       do: raise("stimulus had no recorded identifier")
 
     by_id = Map.new(events, fn {kind, _column, id} -> {id, kind} end)
+    if map_size(by_id) != length(events), do: raise("stimuli reused a source identifier")
     {wake_ids, assignment_ids} = Enum.split_with(events, &(elem(&1, 1) == "w.wakeId"))
     wakes = sql_ids(wake_ids)
     assignments = sql_ids(assignment_ids)
@@ -384,15 +387,15 @@ defmodule Tightbeam.Perf do
     WHERE a.id IN (#{assignments}) AND t.wakeId IS NULL AND t.endedAt IS NOT NULL
     """
 
-    rows =
+    {rows, delivery} =
       collect(
         gateway.base_dir,
         sql,
-        map_size(by_id),
+        Map.keys(by_id),
         now() + 180_000
       )
 
-    {Enum.map(rows, &Map.put(&1, "stimulus", Map.fetch!(by_id, &1["source"]))), map_size(by_id)}
+    {Enum.map(rows, &Map.put(&1, "stimulus", Map.fetch!(by_id, &1["source"]))), delivery}
   end
 
   defp sql_ids(events) do
@@ -401,19 +404,23 @@ defmodule Tightbeam.Perf do
     end)
   end
 
-  defp collect(base, sql, count, deadline) do
+  defp collect(base, sql, expected, deadline) do
     rows = Substrate.query(base, sql)
+    frequencies = Enum.frequencies_by(rows, & &1["source"])
+    missing = Enum.reject(expected, &Map.has_key?(frequencies, &1))
+    duplicates = for {id, count} <- frequencies, count > 1, do: id
 
-    cond do
-      length(rows) == count ->
-        rows
+    coverage = %{
+      expected: length(expected),
+      missing: Enum.sort(missing),
+      duplicates: Enum.sort(duplicates)
+    }
 
-      now() >= deadline ->
-        rows
-
-      true ->
-        Process.sleep(1_000)
-        collect(base, sql, count, deadline)
+    if missing == [] or duplicates != [] or now() >= deadline do
+      {rows, coverage}
+    else
+      Process.sleep(1_000)
+      collect(base, sql, expected, deadline)
     end
   end
 

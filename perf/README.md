@@ -26,6 +26,11 @@ synthetic credentials and the existing local fake model. The adapter never
 reads the real E2E credential directory. The package has its own base, home,
 database, logs and temporary files. Process cleanup and scratch removal are
 recorded in `cleanup.txt`. The runner removes its enclosing scratch path.
+The adapter allows 90 minutes for dependency setup, package assembly and
+measurement. It bounds driver and diagnostic-capture shutdown separately.
+Publish the report and artifact only after `python3 perf/redact.py <output>`
+succeeds on the entire result tree. Detailed adapter output is kept in
+`adapter-detail.log` so it can be filtered with the other diagnostics.
 
 ## Workload
 
@@ -38,7 +43,8 @@ concurrent streams with a one-second target interval and no catch-up concurrency
 across rounds. Each stream rotates through immediate wake, conditional wake
 followed by a scoped fact, and assignment dispatch. The fake model returns a
 fixed reply. Allow the gateway to batch notices and drain to persisted terminal
-turns. A stimulus refusal or unfinished drain fails the leg. Latency, memory,
+turns. A stimulus refusal, missing source, or duplicate delivery fails the
+leg. Distinct sources can share one delivering notice turn. Latency, memory,
 SQL counts and timeout counts have no performance pass thresholds.
 
 ## Samples and limits
