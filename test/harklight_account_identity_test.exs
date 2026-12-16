@@ -1090,6 +1090,242 @@ defmodule Tightbeam.HarklightAccountIdentityTest do
     refute_receive {:item_command, _, _, _}
   end
 
+  @tag :tmp_dir
+  test "ordinary users connect and select independent accounts without restarting the gateway", %{
+    db: db,
+    call: call,
+    main: first_user,
+    tmp_dir: tmp
+  } do
+    binary = Path.expand("../cli/target/release/tightbeam", __DIR__)
+    assert File.exists?(binary), "build the release CLI before running this integration test"
+
+    rows(
+      db,
+      "INSERT INTO users(userId,isAdmin,creationKind,createdAt) VALUES('reader',0,'admin_add',1)"
+    )
+
+    second_user =
+      Org.create(db, %{
+        session_key: Org.personal_session_key("reader"),
+        display_name: "Reader",
+        kind: "main",
+        owner_user_id: "reader",
+        origin: "user:reader",
+        archetype: "default",
+        host: Placement.local_host_name(),
+        harness: "codex",
+        provider: "openai",
+        model: Model.new("fable")
+      })
+
+    fixture = """
+    #!/bin/sh
+    set -eu
+    test "$1" = setup
+    test "$2" = --server
+    origin=$3
+    mkdir -p "$HARKLIGHT_IDENTITY_DIR" "$HARKLIGHT_AGENT_STATE_DIR"
+    printf '%s' "$origin" > "$HARKLIGHT_IDENTITY_DIR/fixture-origin"
+    printf '{"event":"approval_required","url":"%s/fixture-approval"}\n' "$origin"
+    while [ ! -f "$HARKLIGHT_IDENTITY_DIR/fixture-approved" ]; do sleep 0.2; done
+    printf '{"event":"enrollment","state":"approved"}\n'
+    """
+
+    bin = Path.join(tmp, "bin")
+    File.mkdir_p!(bin)
+    File.ln_s!(binary, Path.join(bin, "tightbeam"))
+    agent = Path.join(bin, "harklight-agent")
+    File.write!(agent, fixture)
+    File.chmod!(agent, 0o755)
+
+    path = System.get_env("PATH")
+    System.put_env("PATH", bin <> ":" <> path)
+    on_exit(fn -> System.put_env("PATH", path) end)
+
+    start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
+    start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: Tightbeam.LaneSupervisor})
+
+    self = self()
+
+    runner = fn ["show" | args], account ->
+      send(self, {:show_account, account})
+      op_id = List.last(args)
+      {JSON.encode!(%{kind: "committed", operation: "show", op_id: op_id, response: %{}}), 0}
+    end
+
+    Tightbeam.Archetypes.load!(tmp)
+    handlers = Tightbeam.Gateway.handlers(%{db: db, base_dir: tmp, harklight_send_runner: runner})
+    Tightbeam.Rules.load!(tmp, Map.keys(handlers))
+
+    opts =
+      Tightbeam.Wire.Router.init(
+        db: db,
+        base_dir: tmp,
+        handlers: handlers,
+        cli_token: "tbc_enrollment_test",
+        session_status: fn _ -> nil end
+      )
+
+    server =
+      start_supervised!(
+        {Bandit,
+         plug: {Tightbeam.Wire.Router, opts}, port: 0, ip: {127, 0, 0, 1}, startup_log: false}
+      )
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(server)
+
+    cli = fn user, arguments ->
+      session_dir = Path.join(tmp, "session-" <> user.owner_user_id)
+      File.mkdir_p!(session_dir)
+
+      File.write!(
+        Path.join(session_dir, ".tightbeam-session"),
+        JSON.encode!(%{
+          url: "http://127.0.0.1:#{port}",
+          token: user.cli_token,
+          sessionKey: user.session_key
+        })
+      )
+
+      Port.open({:spawn_executable, binary}, [
+        :binary,
+        :exit_status,
+        :stderr_to_stdout,
+        {:line, 4096},
+        {:args, arguments},
+        {:cd, session_dir},
+        {:env,
+         [
+           {~c"TIGHTBEAM_URL", false},
+           {~c"TIGHTBEAM_TOKEN", false},
+           {~c"TIGHTBEAM_BASE_DIR", String.to_charlist(tmp)},
+           {~c"TIGHTBEAM_SESSION_DISCOVERY_ROOT", String.to_charlist(session_dir)}
+         ]}
+      ])
+    end
+
+    {first_ref, second_ref} =
+      for {user, server, options} <- [
+            {first_user, "https://app.harklight.net", []},
+            {second_user, "https://fixture.example", ["--server", "https://fixture.example"]}
+          ] do
+        command = cli.(user, ["harklight-connect", "first"] ++ options)
+
+        assert_receive {^command,
+                        {:data, {:eol, "Open this link to approve your Harklight connection:"}}},
+                       10_000
+
+        link = server <> "/fixture-approval"
+        assert_receive {^command, {:data, {:eol, ^link}}}, 2_000
+
+        conflict =
+          cli.(user, ["harklight-connect", "first", "--server", "https://different.example"])
+
+        assert_receive {^conflict, {:data, {:eol, error}}}, 2_000
+        assert error =~ "harklight_enrollment_server_mismatch"
+        assert error =~ server
+        refute error =~ "fixture-approval"
+        assert_receive {^conflict, {:exit_status, status}} when status != 0, 2_000
+
+        assert [[reference]] =
+                 rows(
+                   db,
+                   "SELECT connectionRef FROM harklight_user_accounts WHERE ownerUserId=?1",
+                   [
+                     user.owner_user_id
+                   ]
+                 )
+
+        {:ok, env} = Tightbeam.HarklightUserAccounts.agent_env(reference, tmp)
+        {"HARKLIGHT_IDENTITY_DIR", identity} = List.keyfind(env, "HARKLIGHT_IDENTITY_DIR", 0)
+        assert File.read!(Path.join(identity, "fixture-origin")) == server
+        File.touch!(Path.join(identity, "fixture-approved"))
+
+        assert_receive {^command, {:data, {:eol, connected}}}, 10_000
+
+        assert %{"state" => "connected", "account" => "first", "server" => ^server} =
+                 JSON.decode!(connected)
+
+        assert_receive {^command, {:exit_status, 0}}, 2_000
+
+        retry = cli.(user, ["harklight-connect", "first", "--server", server <> "/"])
+        assert_receive {^retry, {:data, {:eol, same_route}}}, 2_000
+        assert %{"state" => "connected", "server" => ^server} = JSON.decode!(same_route)
+        assert_receive {^retry, {:exit_status, 0}}, 2_000
+
+        conflict =
+          cli.(user, ["harklight-connect", "first", "--server", "https://different.example"])
+
+        assert_receive {^conflict, {:data, {:eol, error}}}, 2_000
+        assert error =~ "harklight_enrollment_server_mismatch"
+        assert error =~ server
+        assert_receive {^conflict, {:exit_status, status}} when status != 0, 2_000
+
+        command = cli.(user, ["harklight-default", "user:first"])
+        assert_receive {^command, {:exit_status, 0}}, 2_000
+        reference
+      end
+      |> List.to_tuple()
+
+    refute first_ref == second_ref
+
+    private = pending(db, call, first_ref)
+    assert %{state: "registered"} = bind(db, call, private)
+
+    owner_show = cli.(first_user, ["harklight-show", "--message", private.op])
+    assert_receive {:show_account, ^first_ref}, 2_000
+    assert_receive {^owner_show, {:exit_status, 0}}, 2_000
+
+    for args <- [
+          ["harklight-show", "--message", private.op],
+          ["harklight-settle", "--op-id", private.op],
+          ["harklight-follow", "--handle", private.handle],
+          ["harklight-retry", "--session", private.handle]
+        ] do
+      foreign = cli.(second_user, args)
+      assert_receive {^foreign, {:data, {:eol, error}}}, 2_000
+      assert error =~ "harklight_account_owner_mismatch"
+      assert_receive {^foreign, {:exit_status, status}} when status != 0, 2_000
+    end
+
+    refute_received {:show_account, ^first_ref}
+
+    for {user, reference} <- [{first_user, first_ref}, {second_user, second_ref}] do
+      command = cli.(user, ["harklight-show", "--message", "i13"])
+      assert_receive {:show_account, ^reference}, 2_000
+      assert_receive {^command, {:exit_status, 0}}, 2_000
+    end
+
+    command = cli.(first_user, ["harklight-show", "--message", "i13", "--account", "first"])
+    assert_receive {:show_account, "first"}, 2_000
+    assert_receive {^command, {:exit_status, 0}}, 2_000
+
+    prior_default = Application.fetch_env(:tightbeam, :harklight_default_account)
+    Application.put_env(:tightbeam, :harklight_default_account, "second")
+
+    on_exit(fn ->
+      case prior_default do
+        {:ok, value} -> Application.put_env(:tightbeam, :harklight_default_account, value)
+        :error -> Application.delete_env(:tightbeam, :harklight_default_account)
+      end
+    end)
+
+    command = cli.(first_user, ["harklight-default", "--clear"])
+    assert_receive {^command, {:exit_status, 0}}, 2_000
+
+    command = cli.(first_user, ["harklight-show", "--message", "i13"])
+    assert_receive {:show_account, "second"}, 2_000
+    assert_receive {^command, {:exit_status, 0}}, 2_000
+
+    command = cli.(first_user, ["harklight-default", "--ambient"])
+    assert_receive {^command, {:exit_status, 0}}, 2_000
+
+    command = cli.(first_user, ["harklight-show", "--message", "i13"])
+    assert_receive {:show_account, nil}, 2_000
+    assert_receive {^command, {:exit_status, 0}}, 2_000
+  end
+
   defp pending(db, call, account) do
     op = Id.uuid4()
     handle = Id.uuid4()

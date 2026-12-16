@@ -44,7 +44,10 @@ defmodule Tightbeam.HarklightAccounts do
         {:ok, Enum.map(settings, fn {key, value} -> {key, env_value(value)} end)}
 
       _ ->
-        {:error, "harklight_account_unknown"}
+        case Tightbeam.HarklightUserAccounts.agent_env(name) do
+          {:ok, settings} -> {:ok, settings}
+          :unrecognized -> {:error, "harklight_account_unknown"}
+        end
     end
   end
 
