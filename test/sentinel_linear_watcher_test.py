@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Synthetic webhook acceptance. Public examples do not include label delta deliveries."""
+import copy
+import hashlib
+import hmac
+import importlib.machinery
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+import urllib.request
+
+WATCHER = Path(__file__).resolve().parents[1] / 'priv/kungfu/sentinels/sentinels/linear'
+linear = importlib.machinery.SourceFileLoader('linear', str(WATCHER)).load_module()
+
+
+def issue(action='create', **changes):
+    data = dict(id='issue-uuid', identifier='ENG-42', title='A bug', teamId='team-uuid',
+                team={'key': 'ENG'}, stateId='triage', state={'name': 'Triage', 'type': 'triage'},
+                assigneeId='person', priority=2, labelIds=['a', 'b'], updatedAt='v1',
+                url='https://linear.app/acme/issue/ENG-42')
+    data.update(changes)
+    return dict(type='Issue', action=action, organizationId='workspace', createdAt='change-time',
+                actor={'id': 'writer'}, data=data)
+
+
+class Acceptance(unittest.TestCase):
+    def test_routes_and_silence(self):
+        rows = linear.normalize(issue(), set())
+        self.assertEqual([r[1].split('/')[-1] for r in rows], ['issue.created', 'issue.label', 'issue.label'])
+        self.assertEqual(rows[0][2]['assignee_id'], 'person')
+        for old, new in zip(['triage', 'todo', 'progress', 'review', 'done', 'progress'],
+                            ['todo', 'progress', 'review', 'done', 'progress', 'canceled']):
+            p = issue('update', stateId=new)
+            p['updatedFrom'] = {'stateId': old}
+            row, = linear.normalize(p, set())
+            self.assertEqual(row[2]['prev_state_id'], old)
+        p = issue('update', assigneeId=None, priority=0, labelIds=['b', 'c'])
+        p['updatedFrom'] = {'assigneeId': 'person', 'priority': 2, 'labelIds': ['a', 'b']}
+        rows = linear.normalize(p, set())
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0][2]['assignee_id'], '')
+        self.assertEqual(rows[1][2]['priority'], '0')
+        self.assertEqual([(r[2]['label_id'], r[2]['action']) for r in rows[2:]], [('c', 'added'), ('a', 'removed')])
+        p['updatedFrom'] = {'labelIds': ['c', 'b']}
+        self.assertEqual(linear.normalize(p, set()), [])
+        p['updatedFrom'] = {'title': 'old'}
+        self.assertEqual(linear.normalize(p, set()), [])
+        p['updatedFrom'] = {'assigneeId': None}
+        p['data']['assigneeId'] = 'person'
+        self.assertEqual(linear.normalize(p, set())[0][2]['prev_assignee_id'], '')
+        self.assertEqual(linear.normalize(issue(), {'writer'}), [])
+        p = issue(); p['actor'] = None
+        self.assertEqual(linear.normalize(p, set())[0][2]['actor_id'], '')
+
+    def test_comments(self):
+        url = 'https://linear.app/acme/profiles/Alex'
+        p = dict(type='Comment', action='create', organizationId='workspace', createdAt='now',
+                 data=dict(id='comment', issueId='issue-uuid', userId='author', parentId='parent',
+                           body=f'[Alex]({url}?x=1) {url}/#anchor {url} https://linear.app/acme/profiles/Other\n'
+                                f'`{url}/Inline`\n```\n{url}/Fenced\n```\n~~~python\n{url}/Tilde\n~~~\n@alex'))
+        rows = linear.normalize(p, set())
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0][2]['scope'], 'issue-uuid')
+        self.assertNotIn('state', rows[0][2])
+        self.assertEqual(rows[0][2]['parent_id'], 'parent')
+        self.assertEqual(rows[1][2]['profile_url'], url)
+        self.assertEqual(linear.normalize(p, {'author'}), [])
+        del p['data']['issueId']
+        self.assertEqual(linear.normalize(p, set()), [])
+
+    def test_signed_http_durable_replay_and_failures(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root/'tightbeam').write_text('''#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+root = Path(os.environ['TEST_ROOT'])
+if sys.argv[2] == 'demand':
+    if (root/'fail').exists(): sys.exit(1)
+    time.sleep(float((root/'slow').read_text()) if (root/'slow').exists() else 0)
+    print((root/'demand').read_text())
+else:
+    with (root/'posts').open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')
+''')
+            (root/'tightbeam').chmod(0o755)
+            (root/'fail').touch()
+            demand = {'demand': [{'kind': linear.PREFIX+'issue.created', 'filter': {'team': ['ENG'], 'scope': ['issue-uuid']}}]}
+            (root/'demand').write_text(json.dumps(demand))
+            with socket.socket() as s:
+                s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
+            env = dict(os.environ, PATH=str(root)+':'+os.environ['PATH'], TEST_ROOT=str(root),
+                       LINEAR_WEBHOOK_PORT=str(port), LINEAR_WEBHOOK_SECRET='fixture-secret')
+            processes = []
+            def start():
+                p = subprocess.Popen([str(WATCHER)], cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                processes.append(p)
+                for _ in range(100):
+                    try:
+                        with socket.create_connection(('127.0.0.1', port), timeout=.1): return p
+                    except OSError: time.sleep(.02)
+                self.fail('listener did not start')
+            def send(payload):
+                raw = json.dumps(payload).encode()
+                req = urllib.request.Request(f'http://127.0.0.1:{port}/linear', data=raw,
+                    headers={'Linear-Signature': hmac.new(b'fixture-secret', raw, hashlib.sha256).hexdigest(), 'Linear-Delivery':'diagnostic'})
+                before = time.monotonic()
+                with urllib.request.urlopen(req, timeout=4) as r: self.assertEqual(r.status, 200)
+                self.assertLess(time.monotonic()-before, 1)
+            def wait_for(check):
+                for _ in range(200):
+                    if check(): return
+                    time.sleep(.025)
+                self.fail('queue did not converge')
+            def pending():
+                with sqlite3.connect(root/'linear.sqlite3') as db:
+                    return db.execute('SELECT count(*) FROM occurrences WHERE terminal=0').fetchone()[0]
+            try:
+                p = start(); send(issue())
+                self.assertEqual(pending(), 3)
+                p.kill(); p.wait()  # interrupt after committed receipt, failed demand
+                (root/'fail').unlink(); (root/'slow').write_text('1.5')
+                p = start(); send(issue())  # slow CLI cannot delay acknowledgement
+                wait_for(lambda: pending() == 0)
+                posts = (root/'posts').read_text().splitlines()
+                self.assertEqual(len(posts), 1)
+                # Stage the post/local-ack crash window: the accepted key is pending again.
+                with sqlite3.connect(root/'linear.sqlite3') as db:
+                    db.execute("UPDATE occurrences SET terminal=0 WHERE event=?", (linear.PREFIX+'issue.created',))
+                p.kill(); p.wait(); p = start()
+                wait_for(lambda: pending() == 0)
+                replay = (root/'posts').read_text().splitlines()
+                self.assertEqual(replay[0], replay[1])
+                # Terminal no-demand label keys must not reach later subscribers.
+                demand['demand'].append({'kind':linear.PREFIX+'issue.label', 'filter':{}})
+                (root/'demand').write_text(json.dumps(demand))
+                changed = issue(); changed['createdAt'] = 'retry-time'; changed['data']['title'] = 'retry title'
+                send(changed); time.sleep(.1)
+                self.assertEqual((root/'posts').read_text().splitlines(), replay)
+                with sqlite3.connect(root/'linear.sqlite3') as db:
+                    stored = json.loads(db.execute('SELECT details FROM occurrences WHERE event=?', (linear.PREFIX+'issue.created',)).fetchone()[0])
+                self.assertEqual(stored['title'], 'A bug')
+            finally:
+                for p in processes:
+                    if p.poll() is None: p.kill()
+                    p.wait()
+
+
+if __name__ == '__main__':
+    unittest.main()
