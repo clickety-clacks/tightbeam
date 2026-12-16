@@ -139,9 +139,11 @@ refreshes the skill its `setup` installed the first time it runs a command;
 
 When the gateway has more than one Harklight connection, add
 `--account <name>` to send on a named one; without it, a new conversation
-uses the default connection. Bare item IDs also select the default connection
-for show, progress, revise, retract, settle, follow and retry. Add
-`--account <name>` to those item commands to select a named connection.
+uses the installation's selected account, or the gateway's own connection if
+unset. Bare item IDs use the same selection for show, progress, revise,
+retract, settle, follow and retry. Add
+`--account <name>` to those item commands to select a named connection, or
+`--ambient` to select the gateway's original connection.
 Original operation IDs, conversation handles and wakes retain their saved
 connection.
 

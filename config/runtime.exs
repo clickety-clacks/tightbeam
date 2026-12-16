@@ -84,7 +84,12 @@ if config_env() != :test do
     config :tightbeam, :harklight_accounts, JSON.decode!(value)
   end
 
-  # The named connection the decision-request relay uses, instead of the default.
+  # Select only new Harklight sends and unqualified item lookups.
+  if value = System.get_env("TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT") do
+    config :tightbeam, :harklight_default_account, value
+  end
+
+  # The decision-request relay has its own account selection.
   if value = System.get_env("TIGHTBEAM_DECISION_RELAY_HARKLIGHT_ACCOUNT") do
     config :tightbeam, :decision_relay_harklight_account, value
   end
