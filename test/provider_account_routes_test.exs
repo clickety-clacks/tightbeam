@@ -19,7 +19,7 @@ defmodule Tightbeam.ProviderAccountRoutesTest do
     %{db: db, options: [db: db, cli_token: "synthetic-capacity-auth", provider_accounts_enabled: true]}
   end
 
-  test "account GET routes use closed rows, serving state and scoped visibility",
+  test "account GET routes use closed rows, serving state and authenticated reads",
        %{db: db, options: options} do
     assert {200, %{"accounts" => []}} = get("/api/accounts", options)
 
@@ -34,11 +34,11 @@ defmodule Tightbeam.ProviderAccountRoutesTest do
                 }
               }} = get(path, off)
 
-      assert {404, _} = get(path <> "?asUser=reader", off)
+      assert {503, _} = get(path <> "?asUser=reader", off)
       assert {401, _} = get(path, off, "wrong")
     end
 
-    assert {404, _} = get("/api/accounts?asUser=reader", options)
+    assert {200, %{"accounts" => []}} = get("/api/accounts?asUser=reader", options)
     assert {401, _} = get("/api/accounts", options, "wrong")
 
     assert {404, %{"error" => %{"code" => "ACCOUNT_NOT_FOUND"}}} =

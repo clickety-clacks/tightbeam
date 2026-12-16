@@ -176,6 +176,20 @@ defmodule Tightbeam.CliIntegrationTest do
            end}
       end)
 
+    capacity_server =
+      if test[:provider_accounts_enabled] do
+        :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+        :ok = Tightbeam.Capacity.Store.ensure_schema(db)
+        tasks = start_supervised!({Task.Supervisor, []})
+
+        start_supervised!(
+          {Tightbeam.Capacity.Refresh,
+           entry: &Tightbeam.Capacity.Store.entry(db, &1),
+           task_supervisor: tasks,
+           collect: fn _, _ -> raise "fresh fixture must not probe a provider" end}
+        )
+      end
+
     router_opts =
       Router.init(
         db: db,
@@ -183,6 +197,8 @@ defmodule Tightbeam.CliIntegrationTest do
         handlers: handlers,
         artifact_blob_store: gateway_config[:artifact_blob_store],
         cli_token: "tbc_cli_integration",
+        provider_accounts_enabled: test[:provider_accounts_enabled] || false,
+        capacity_server: capacity_server,
         session_status: fn _ -> nil end
       )
 
@@ -213,6 +229,84 @@ defmodule Tightbeam.CliIntegrationTest do
       workdir: workdir,
       outside: outside
     }
+  end
+
+  @tag provider_accounts_enabled: true
+  test "session discovery reads existing accounts and capacity through the real CLI", ctx do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(ctx.db)
+    :ok = Tightbeam.Capacity.Store.ensure_schema(ctx.db)
+
+    assert {:ok, :ok} =
+             Tightbeam.ProviderAccounts.record_existing_shared(
+               ctx.db,
+               "testhost",
+               "openai",
+               "codex",
+               "subscription",
+               "signed_in",
+               "ok",
+               System.system_time(:millisecond)
+             )
+
+    id = Tightbeam.ProviderAccounts.shared_id(ctx.db, "codex", "testhost")
+
+    now = System.system_time(:millisecond)
+
+    sample = %{
+      observed_at: now,
+      plan: "pro",
+      diagnostics: [],
+      subscription: %{},
+      windows: [
+        %{
+          id: "primary",
+          name: "Primary",
+          used_percent: 42,
+          window_seconds: 18000,
+          scope: "account",
+          model: nil,
+          resets_at: now + 60_000
+        }
+      ]
+    }
+
+    account = Tightbeam.ProviderAccounts.get(ctx.db, id)
+
+    assert {:ok, _, _} =
+             Tightbeam.Capacity.Collector.record(ctx.db, account, {:ok, sample}, now, now)
+
+    # The nested working directory discovers only the fixture session credential.
+    run = fn args ->
+      System.cmd(ctx.binary, args ++ ["--json"], cd: ctx.workdir, stderr_to_stdout: true)
+    end
+
+    assert {output, 0} = run.(["accounts", "list"])
+    assert %{"accounts" => [%{"id" => ^id}]} = JSON.decode!(output)
+    assert {output, 0} = run.(["accounts", "show", id])
+    assert %{"id" => ^id, "harness" => "codex"} = JSON.decode!(output)
+    assert {output, 0} = run.(["capacity"])
+
+    assert %{
+             "results" => [
+               %{"accountId" => ^id, "sample" => %{"windows" => [%{"usedPercent" => 42}]}}
+             ]
+           } = JSON.decode!(output)
+
+    assert {output, 1} = run.(["accounts", "show", "missing"])
+    assert output =~ "HTTP 404 ACCOUNT_NOT_FOUND"
+  end
+
+  test "session discovery preserves disabled account and capacity 503 responses", ctx do
+    for {args, code} <- [
+          {["accounts", "list"], "PROVIDER_ACCOUNTS_DISABLED"},
+          {["accounts", "show", "fixture-account"], "PROVIDER_ACCOUNTS_DISABLED"},
+          {["capacity"], "CAPACITY_DISABLED"}
+        ] do
+      assert {output, 1} =
+               System.cmd(ctx.binary, args ++ ["--json"], cd: ctx.workdir, stderr_to_stdout: true)
+
+      assert output =~ "HTTP 503 #{code}"
+    end
   end
 
   test "HolderProd CLI settings change live scan cadence and admission limits", ctx do
