@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[test]
@@ -146,16 +147,19 @@ fn check_onboarding_catalog(
     catalog_body: &'static str,
     expected_error: Option<&str>,
 ) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "tightbeam-onboard-registry-{}-{unique}",
-        std::process::id()
+        "tightbeam-onboard-registry-{}-{unique}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
+    fs::create_dir(&root).unwrap();
     let staging = root.join("staging");
-    fs::create_dir_all(&staging).unwrap();
+    fs::create_dir(&staging).unwrap();
     let marker = root.join("vendor-started");
     let cached_binary = root.join("cached-codex");
     fs::write(&cached_binary, "#!/bin/sh\nprintf started > \"$TIGHTBEAM_TEST_VENDOR_MARKER\"\nprintf '{}' > \"$CODEX_HOME/auth.json\"\n").unwrap();
