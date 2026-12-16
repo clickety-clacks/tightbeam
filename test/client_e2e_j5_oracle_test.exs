@@ -1,0 +1,128 @@
+defmodule Tightbeam.ClientE2E.J5OracleTest do
+  use ExUnit.Case, async: true
+
+  alias Tightbeam.ClientE2E.Journeys
+
+  describe "the J5 reply oracle" do
+    test "same-token warning and answer are distinct, including a null-token carrier answer" do
+      {expected, [b, warning, slow, done] = frames} = j5_replies()
+
+      assert Journeys.j5_reply_error(frames, expected) == nil
+      assert Journeys.j5_reply_error([b, slow, warning, done], expected) == nil
+
+      for missing <- [warning, slow, done] do
+        assert Journeys.j5_reply_error(List.delete(frames, missing), expected) =~ "never received"
+      end
+
+      assert Journeys.j5_reply_error(frames ++ [warning], expected) =~ "duplicate"
+      assert Journeys.j5_reply_error([b, warning, done, slow], expected) =~ "out of order"
+
+      for {index, bad} <- [
+            {1, Map.delete(warning, "id")},
+            {1, %{warning | "id" => "unknown"}},
+            {1, %{warning | "sessionKey" => "other"}},
+            {1, %{warning | "seq" => slow["seq"]}},
+            {3, %{done | "replyToMessageId" => "wrong-carrier"}},
+            {3, %{done | "replyToClientMessageId" => "wrong-token"}}
+          ] do
+        assert Journeys.j5_reply_error(List.replace_at(frames, index, bad), expected) =~
+                 "does not match the store"
+      end
+    end
+
+    test "a warning cannot witness ordinary answer timing or cross-lane arrival" do
+      {expected, [b, warning, slow, done]} = j5_replies()
+
+      terminal = fn key, token ->
+        %{
+          "type" => "event",
+          "event" => "prompt_turn_state",
+          "payload" => %{"sessionKey" => key, "messageId" => token, "terminalState" => true}
+        }
+      end
+
+      tb = terminal.("other", "b")
+      ts = terminal.("main", "slow")
+      td = terminal.("main", "carrier")
+
+      assert Journeys.concurrency_delivery_error([b, tb, warning, slow, ts, done, td], expected) ==
+               nil
+
+      assert Journeys.concurrency_delivery_error([b, tb, warning, ts, slow, done, td], expected) =~
+               "before its own turn"
+
+      assert Journeys.concurrency_delivery_error(
+               [b, tb, warning, slow, ts, done, terminal.("other", "carrier")],
+               expected
+             ) =~ "before its own turn"
+
+      late_done = %{done | "receivedAt" => 1_250}
+
+      assert Journeys.concurrency_delivery_error(
+               [b, tb, warning, slow, ts, late_done, td],
+               expected
+             ) =~ "more than 1000ms"
+
+      delayed_b = %{b | "receivedAt" => 230}
+      early_warning = %{warning | "receivedAt" => 120}
+
+      assert Journeys.concurrency_delivery_error(
+               [early_warning, delayed_b, tb, slow, ts, done, td],
+               expected
+             ) =~ "no reply arrived while another"
+    end
+  end
+
+  defp j5_replies do
+    posts = [
+      %{id: "slow", session_key: "main"},
+      %{id: "b", session_key: "other"},
+      %{id: "done", session_key: "main"}
+    ]
+
+    turns = [
+      %{"messageId" => "slow-post", "startedAt" => 100, "endedAt" => 200},
+      %{"messageId" => "b-post", "startedAt" => 110, "endedAt" => 125},
+      %{"messageId" => "carrier", "startedAt" => 240, "endedAt" => 250}
+    ]
+
+    row = fn id, stream, token, target, seq, timestamp, content ->
+      %{
+        "role" => "assistant",
+        "sender" => "tightbeam",
+        "id" => id,
+        "sessionKey" => stream,
+        "replyToClientMessageId" => token,
+        "replyToMessageId" => target,
+        "seq" => seq,
+        "timestamp" => timestamp,
+        "content" => content
+      }
+    end
+
+    stored = [
+      row.("answer-b", "other", "b", "b-post", 4, 120, "4"),
+      row.(
+        "warning",
+        "main",
+        "slow",
+        "slow-post",
+        5,
+        198,
+        "Config warning: `--dangerously-bypass-hook-trust` is enabled. " <>
+          "Enabled hooks may run without review for this invocation.\n\n"
+      ),
+      row.("answer-slow", "main", "slow", "slow-post", 6, 199, "a slow answer"),
+      row.("answer-done", "main", nil, "carrier", 8, 249, "DONE")
+    ]
+
+    frames =
+      Enum.map(stored, fn row ->
+        row
+        |> Map.take(~w(role id sessionKey replyToClientMessageId replyToMessageId seq))
+        |> Map.merge(%{"type" => "message", "receivedAt" => row["timestamp"] + 1})
+      end)
+
+    {Journeys.j5_expected_deliveries(posts, turns, stored, %{"carrier" => "done"}), frames}
+  end
+end

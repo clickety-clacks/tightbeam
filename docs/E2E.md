@@ -97,6 +97,10 @@ the map.
 - **converse, streams, cancel, queueing, concurrency, slash-commands,
   restart-recovery, wakes**: the client journeys J1–J8 of
   [SMOKE.md](SMOKE.md).
+  J5 matches observed assistant messages to stored rows by stream and server
+  message ID, including replies to a queued post's batch carrier. A stored
+  hook-trust warning must arrive once with its own sequence number. J5 uses
+  the ordinary answers for Main's order and the live-delivery checks.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked
