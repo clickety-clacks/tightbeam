@@ -1033,14 +1033,14 @@ defmodule Tightbeam.Wire.RouterTest do
       |> Map.keys()
       |> MapSet.new()
 
-    # Chat and attachment clients use the first four verbs. The rest are
-    # gateway operations outside the CLI surface, which the CLI parser tests pin.
+    # These gateway verbs predate the wire description and have no CLI command.
     http_only_verbs =
       MapSet.new(~w(
         post read-marker-set read-marker-clear assess_attachments
         approve-device artifact-get critical deny-device kungfu-scaffold promote-user
         revoke-device revoke-waiver role-create role-list role-rm rule waive withdraw work-item-list
       ))
+      |> MapSet.union(described_server_only_verbs())
 
     cli_verbs =
       Path.expand("fixtures/cli_dispatch_contract.json", __DIR__)
@@ -1374,7 +1374,15 @@ defmodule Tightbeam.Wire.RouterTest do
     # The CLI parses and sends described commands straight from the description.
     described = for {verb, %{surface: :cli}} <- CommandContract.commands(), do: verb
 
+    # A public CLI command can send internal requests as part of its implementation.
     MapSet.new(literal_requests ++ forwarded_groups ++ forwarded_literals ++ described)
+    |> MapSet.difference(described_server_only_verbs())
+  end
+
+  defp described_server_only_verbs do
+    for {verb, %{surface: :server_only}} <- CommandContract.commands(), into: MapSet.new() do
+      verb
+    end
   end
 
   defp cli_source(file) do
