@@ -1165,8 +1165,25 @@ defmodule Tightbeam.HarklightWakes do
         end
 
         status = if completed and not new_request, do: "complete", else: "registered"
+
+        if status == "registered" and Tightbeam.HarklightHub.enabled?(),
+          do: remember_unopened_shared_registration(txn, handle)
+
         {:ok, %{handle: handle, session_key: session_key, state: status, rearm: rearm}}
     end
+  end
+
+  defp remember_unopened_shared_registration(txn, handle) do
+    Txn.q(
+      txn,
+      """
+      INSERT OR IGNORE INTO harklight_scoped_resumes(handle)
+      SELECT h.handle FROM harklight_wake_handles h WHERE h.handle=?1
+        AND NOT EXISTS(SELECT 1 FROM harklight_feed_checkpoints c WHERE c.handle=h.handle)
+        AND NOT #{@earlier_unopened_sql}
+      """,
+      [handle]
+    )
   end
 
   def activate(handle, force \\ false) do
