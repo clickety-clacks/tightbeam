@@ -2048,8 +2048,8 @@ def scenario_mementos(w, updates=("revise", "progress")):
 
     # Agent-classified enrollment cannot observe the person feed.
     class PersonBrowser(OwnerBrowser):
-        def request(self, path):
-            status, data = self.exchange(path)
+        def request(self, path, body=None):
+            status, data = self.exchange(path, body)
             assert status in (200, 204), f"person browser HTTP {status}"
             return json.loads(data) if data else {}
 
