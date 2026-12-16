@@ -24,7 +24,7 @@ def profile_links(body):
     # Split block containers and paragraphs before looking for inline spans.
     # Code spans may cross soft line breaks, but never a paragraph or fence.
     paragraphs, lines = [], []
-    fence, list_indent, previous_container = None, 0, None
+    fence, containers, previous_container = None, [], None
 
     def flush():
         if lines:
@@ -32,45 +32,49 @@ def profile_links(body):
             lines.clear()
 
     for line in body.expandtabs(4).splitlines():
-        depth = 0
-        while True:
-            quote = re.match(r"^ {0,3}> ?", line)
-            if not quote:
+        # Continue existing containers in their original order. Quotes and lists
+        # compose both ways, so do not assume all quote markers precede lists.
+        continued = []
+        for kind, width in containers:
+            if kind == "quote":
+                marker = re.match(r"^ {0,3}> ?", line)
+                if not marker:
+                    break
+                line = line[marker.end():]
+            elif line.startswith(" " * width):
+                line = line[width:]
+            elif line.strip():
                 break
-            depth += 1
-            line = line[quote.end():]
-        if previous_container is not None and depth != previous_container[0]:
-            list_indent = 0
-        indentation = len(line) - len(line.lstrip(" "))
-        if list_indent and indentation >= list_indent:
-            line = line[list_indent:]
-        elif line.strip():
-            list_indent = 0
-        if fence and (depth < fence[1] or list_indent < fence[2]):
-            fence = None  # The containing quote/list ended.
+            continued.append((kind, width))
+        containers = continued
+        if fence and tuple(containers) != fence[1]:
+            fence = None
         if fence:
-            run, quote_depth, item_indent = fence
-            if depth == quote_depth and re.fullmatch(
-                    r" {0,3}" + re.escape(run[0]) + "{" + str(len(run)) + r",} *", line):
+            run, _container = fence
+            if re.fullmatch(r" {0,3}" + re.escape(run[0]) + "{" + str(len(run)) + r",} *", line):
                 fence = None
             continue
-        # Strip list item markers and remember their continuation indentation.
         item = False
         while True:
+            quote = re.match(r"^ {0,3}> ?", line)
             marker = re.match(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4}(?=\S)", line)
-            if not marker:
+            if quote:
+                containers.append(("quote", 0))
+                line = line[quote.end():]
+            elif marker:
+                containers.append(("list", marker.end()))
+                line = line[marker.end():]
+                item = True
+            else:
                 break
-            list_indent += marker.end()
-            line = line[marker.end():]
-            item = True
-        container = (depth, list_indent)
+        container = tuple(containers)
         if item or container != previous_container:
             flush()
         previous_container = container
         opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
         if opening and not (opening[1][0] == "`" and "`" in opening[2]):
             flush()
-            fence = (opening[1], depth, list_indent)
+            fence = (opening[1], container)
         elif re.match(r"^ {0,3}(?:#{1,6}(?: +|$)|(?:[-*_] *){3,}$|(?:=+|-+) *$)", line):
             flush()
             paragraphs.append(line)  # Headings and block separators stand alone.

@@ -78,6 +78,8 @@ class Acceptance(unittest.TestCase):
         url = 'https://linear.app/acme/profiles/Alex'
         cases = [
             (f'- ~~~\n  {url}\n  ~~~', []),
+            (f'- > ~~~\n  > {url}\n  > ~~~', []),
+            (f'# `\n{url}\n`', [url]),
             (f'- item\n  ~~~\n  {url}\n  ~~~', []),
             (f'`\n# Heading\n{url}\n`', [url]),
             (f'`\n---\n{url}\n`', [url]),
