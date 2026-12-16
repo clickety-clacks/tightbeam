@@ -71,6 +71,7 @@
       "effects": [],
       "strict": true,
       "params": {
+        "ambientAccount": {"type": "boolean", "flag": "ambient"},
         "account": {"type": "string", "flag": "account"},
         "messageId": {"type": "string", "flag": "message", "required": true},
         "chat": {"type": "boolean", "flag": "chat"}

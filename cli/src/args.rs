@@ -1192,24 +1192,24 @@ COMMANDS:
       Without HARKLIGHT_IDENTITY_DIR or --identity-dir it uses the identity and state
       directories under <base-dir>/harklight, as the gateway does; HARKLIGHT_AGENT_STATE_DIR
       still sets the state directory. Run `tightbeam harklight-agent --help` for its commands.
-  harklight-revise --message <id> [--memento <value>]... [--clear-mementos] [--account <name>] --base-revision <n> [--title <text>]
+  harklight-revise --message <id> [--memento <value>]... [--clear-mementos] [--account <name> | --ambient] --base-revision <n> [--title <text>]
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
-      Bare item IDs use the default connection; --account <name> selects a named one.
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
       Original send-operation UUIDs and explicit handles use their saved account.
       For a message with no Tightbeam send record, --session <handle> names
       its Harklight session. Harklight decides whether the revision is allowed.
       {{HARKLIGHT_MEMENTOS}}
       Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
       A memento-only edit may omit --title; other visible edits still require it.
-  harklight-retract --message <id> [--account <name>] [--session <handle>] [--in-reply-to <entry-id>]
-      Bare item IDs use the default connection; --account <name> selects a named one.
+  harklight-retract --message <id> [--account <name> | --ambient] [--session <handle>] [--in-reply-to <entry-id>]
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
       Original send-operation UUIDs and explicit handles use their saved account.
       For a message Tightbeam has no send record for, --session <handle> names its
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
-  harklight-progress --message <id> [--memento <value>]... [--clear-mementos] [--account <name>] [--percent <0..100> --stage <label> [--note <text>]]
+  harklight-progress --message <id> [--memento <value>]... [--clear-mementos] [--account <name> | --ambient] [--percent <0..100> --stage <label> [--note <text>]]
       [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
-      Bare item IDs use the default connection; --account <name> selects a named one.
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
       Original send-operation UUIDs and explicit handles use their saved account.
       Update a Progress message in place, preserving its reply thread.
       Omit --percent and --stage to edit only the plan with --progress-plan-json.
@@ -1223,8 +1223,8 @@ COMMANDS:
       {{HARKLIGHT_MEMENTOS}}
       Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
       A memento-only edit may omit --percent and --stage and keeps the current report.
-  harklight-settle (--message <id> [--account <name>] [--op-id <key>] | --op-id <key>)
-      Bare item IDs use the default connection; --account <name> selects a named one.
+  harklight-settle (--message <id> [--account <name> | --ambient] [--op-id <key>] | --op-id <key>)
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
       Original send-operation UUIDs and explicit handles use their saved account.
       Settle one unresolved Harklight operation using its saved request and original operation ID.
       For an unresolved send without a server item ID, use its returned opId.
@@ -1234,17 +1234,17 @@ COMMANDS:
       For a native reply or result, retry the original native command with its returned opId.
   harklight-listener-restore --handle <handle>
       Restore this session's Gateway-managed listener on its existing delivery route.
-  harklight-follow (--message <id> [--account <name>] | --handle <handle>)
-      Bare item IDs use the default connection; --account <name> selects a named one.
+  harklight-follow (--message <id> [--account <name> | --ambient] | --handle <handle>)
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
       Original send-operation UUIDs and explicit handles use their saved account.
       Follow a message or conversation sent through Tightbeam.
-  harklight-retry (--all | --message <id> [--account <name>] | --session <handle>)
-      Bare item IDs use the default connection; --account <name> selects a named one.
+  harklight-retry (--all | --message <id> [--account <name> | --ambient] | --session <handle>)
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
       Original send-operation UUIDs and explicit handles use their saved account.
       Retry the bounded listener start for unavailable unanswered conversations.
       Use --session to resume a paused feed from its last saved checkpoint.
-  harklight-show --message <id> [--account <name>] [--chat]
-      Bare item IDs use the default connection; --account <name> selects a named one.
+  harklight-show --message <id> [--account <name> | --ambient] [--chat]
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
       Original send-operation UUIDs and explicit handles use their saved account.
       Open a message you sent, or with --chat its chat, on the user's Harklight app.
       The result names the device and says whether it was sent or is held for it.
@@ -1297,6 +1297,9 @@ COMMANDS:
       [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
       [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
+      A new conversation without --account uses TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT
+      when configured, or the gateway's own connection otherwise.
+      An existing conversation uses its saved account.
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
       --blocked marks Progress as blocked and shows the reason. It can be used
@@ -2006,6 +2009,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "abort",
     "admin",
     "all",
+    "ambient",
     "acknowledge-loss",
     "allow-unpinned",
     "after-turn",
@@ -2321,6 +2325,18 @@ fn nonempty(flags: &FlagValues, name: &str) -> Option<String> {
     flags.get(name).filter(|value| !value.is_empty()).cloned()
 }
 
+fn harklight_item_account(flags: &FlagValues) -> Result<Option<String>, String> {
+    if flags.contains_key("ambient") {
+        if flags.contains_key("account") {
+            return Err("use --account or --ambient, not both".to_owned());
+        }
+        // An empty account on the wire selects the gateway's original connection.
+        return Ok(Some(String::new()));
+    }
+
+    Ok(nonempty(flags, "account"))
+}
+
 fn complete_decision_request_id(value: &str) -> bool {
     let Some(uuid) = value.strip_prefix("dr_") else {
         return false;
@@ -2445,6 +2461,9 @@ fn described_usage(command: &CommandSpec) -> String {
 fn parse_described(command: &CommandSpec, parsed: &Flags) -> Result<Command, String> {
     let flags = &parsed.flags;
     let usage = described_usage(command);
+    if command.verb == "harklight-show" {
+        harklight_item_account(flags)?;
+    }
     let callable: Vec<&ParamSpec> = command
         .params
         .values()
@@ -3854,6 +3873,7 @@ fn parse_flags(
                         "as" | "as-user"
                             | "as-process"
                             | "account"
+                            | "ambient"
                             | "message"
                             | "memento"
                             | "clear-mementos"
@@ -3908,7 +3928,7 @@ fn parse_flags(
                 progress_plan_json: flags.get("progress-plan-json").cloned(),
                 blocked: flags.get("blocked").cloned(),
                 next_update_due: flags.get("next-update-due").cloned(),
-                account: nonempty(flags, "account"),
+                account: harklight_item_account(flags)?,
                 mementos,
                 clear_mementos: flags.contains_key("clear-mementos"),
             })
@@ -3920,7 +3940,7 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "message" | "account"
+                        "as" | "as-user" | "as-process" | "message" | "account" | "ambient"
                     ) && !(command != "harklight-settle"
                         && matches!(flag.as_str(), "session" | "in-reply-to"))
                         && !(command == "harklight-settle" && flag == "op-id")
@@ -3951,7 +3971,7 @@ fn parse_flags(
                     message: message.ok_or("--message is required")?,
                     session: nonempty(flags, "session"),
                     in_reply_to,
-                    account: nonempty(flags, "account"),
+                    account: harklight_item_account(flags)?,
                 }),
                 "harklight-settle" => {
                     let op_id = nonempty(flags, "op-id");
@@ -3962,7 +3982,7 @@ fn parse_flags(
                         identity,
                         message,
                         op_id,
-                        account: nonempty(flags, "account"),
+                        account: harklight_item_account(flags)?,
                     })
                 }
                 _ => {
@@ -4002,7 +4022,7 @@ fn parse_flags(
                         clear_choices,
                         session: nonempty(flags, "session"),
                         in_reply_to,
-                        account: nonempty(flags, "account"),
+                        account: harklight_item_account(flags)?,
                         mementos,
                         clear_mementos: flags.contains_key("clear-mementos"),
                     })
@@ -4120,7 +4140,12 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "account" | "message" | "handle"
+                        "as" | "as-user"
+                            | "as-process"
+                            | "account"
+                            | "ambient"
+                            | "message"
+                            | "handle"
                     )
                 })
             {
@@ -4144,7 +4169,7 @@ fn parse_flags(
                 identity: identity(flags)?,
                 message,
                 handle,
-                account: nonempty(flags, "account"),
+                account: harklight_item_account(flags)?,
             })
         }
         "harklight-retry" => {
@@ -4152,7 +4177,13 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "account" | "all" | "message" | "session"
+                        "as" | "as-user"
+                            | "as-process"
+                            | "account"
+                            | "ambient"
+                            | "all"
+                            | "message"
+                            | "session"
                     )
                 })
             {
@@ -4183,7 +4214,7 @@ fn parse_flags(
                 all,
                 message,
                 handle,
-                account: nonempty(flags, "account"),
+                account: harklight_item_account(flags)?,
             })
         }
         "spawn" => {
