@@ -71,6 +71,9 @@ def profile_links(body):
         if opening and not (opening[1][0] == "`" and "`" in opening[2]):
             flush()
             fence = (opening[1], depth, list_indent)
+        elif re.match(r"^ {0,3}(?:#{1,6}(?: +|$)|(?:[-*_] *){3,}$|(?:=+|-+) *$)", line):
+            flush()
+            paragraphs.append(line)  # Headings and block separators stand alone.
         elif not line.strip():
             flush()
         else:
