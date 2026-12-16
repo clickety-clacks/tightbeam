@@ -77,6 +77,15 @@ class Acceptance(unittest.TestCase):
     def test_profile_markdown_boundaries(self):
         url = 'https://linear.app/acme/profiles/Alex'
         cases = [
+            (f'- ~~~\n  {url}\n  ~~~', []),
+            (f'1. ```\n   {url}\n   ```', []),
+            (f'> - ~~~\n>   {url}\n>   ~~~', []),
+            (f'- - ~~~\n    {url}\n    ~~~', []),
+            (f'- ~~~\n  hidden\n\n{url}', [url]),
+            (f'`\n\n{url}\n\n`', [url]),
+            (f'`\n{url}\n`', []),
+            (f'\\`{url}\\`', [url]),
+            (f'\\\\`{url}\\\\`', []),
             (f'Please ask {url}.', [url]),
             (f'({url}), {url}! {url}; {url}:', [url]),
             (f'[Alex]({url}/?tab=1#bio)', [url]),
@@ -207,6 +216,14 @@ def live_cli():
             deliver(dict(type='Comment', action='create', organizationId='workspace', createdAt='now',
                          data=dict(id='comment-live', issueId='issue-uuid', userId='author',
                                    body=f'Ask {url}. {url}/extra\n> ~~~\n> {url}Hidden\n> ~~~\n\n`` {url} `')))
+            for comment_id, body in [
+                ('list-code', f'- ~~~\n  {url}\n  ~~~'),
+                ('paragraphs', f'`\n\n{url}\n\n`'),
+                ('escaped', f'\\`{url}\\`'),
+                ('multiline-code', f'`\n{url}\n`'),
+            ]:
+                deliver(dict(type='Comment', action='create', organizationId='workspace', createdAt='now',
+                             data=dict(id=comment_id, issueId='issue-uuid', userId='author', body=body)))
             for _ in range(200):
                 with sqlite3.connect(Path(root)/'linear.sqlite3') as db:
                     if db.execute('SELECT count(*) FROM occurrences WHERE terminal=0').fetchone()[0] == 0: break

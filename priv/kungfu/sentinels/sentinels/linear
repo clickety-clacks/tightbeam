@@ -21,50 +21,85 @@ def scalar(value):
 
 
 def profile_links(body):
-    # Recognize fenced blocks after quote markers. A closer has only whitespace
-    # after a run of the same character at least as long as its opener.
-    lines, fence = [], None
-    for line in body.splitlines():
+    # Split block containers and paragraphs before looking for inline spans.
+    # Code spans may cross soft line breaks, but never a paragraph or fence.
+    paragraphs, lines = [], []
+    fence, list_indent, previous_container = None, 0, None
+
+    def flush():
+        if lines:
+            paragraphs.append("\n".join(lines))
+            lines.clear()
+
+    for line in body.expandtabs(4).splitlines():
         depth = 0
         while True:
-            quote = re.match(r"^ {0,3}>[ \t]?", line)
+            quote = re.match(r"^ {0,3}> ?", line)
             if not quote:
                 break
             depth += 1
             line = line[quote.end():]
-        if fence and depth < fence[1]:
-            fence = None  # The containing block quote ended.
+        if previous_container is not None and depth != previous_container[0]:
+            list_indent = 0
+        indentation = len(line) - len(line.lstrip(" "))
+        if list_indent and indentation >= list_indent:
+            line = line[list_indent:]
+        elif line.strip():
+            list_indent = 0
+        if fence and (depth < fence[1] or list_indent < fence[2]):
+            fence = None  # The containing quote/list ended.
         if fence:
-            run, quote_depth = fence
+            run, quote_depth, item_indent = fence
             if depth == quote_depth and re.fullmatch(
-                    r" {0,3}" + re.escape(run[0]) + "{" + str(len(run)) + r",}[ \t]*", line):
+                    r" {0,3}" + re.escape(run[0]) + "{" + str(len(run)) + r",} *", line):
                 fence = None
             continue
+        # Strip list item markers and remember their continuation indentation.
+        item = False
+        while True:
+            marker = re.match(r"^ {0,3}(?:[-+*]|[0-9]{1,9}[.)]) {1,4}(?=\S)", line)
+            if not marker:
+                break
+            list_indent += marker.end()
+            line = line[marker.end():]
+            item = True
+        container = (depth, list_indent)
+        if item or container != previous_container:
+            flush()
+        previous_container = container
         opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
         if opening and not (opening[1][0] == "`" and "`" in opening[2]):
-            fence = (opening[1], depth)
-            lines.append("")
+            flush()
+            fence = (opening[1], depth, list_indent)
+        elif not line.strip():
+            flush()
         else:
             lines.append(line)
-    text = "\n".join(lines)
-    # Maximal backtick runs are indivisible. An unmatched run is literal text,
-    # and cannot borrow a shorter run to form a code span.
-    runs = list(re.finditer(r"`+", text))
-    visible, cursor, index = [], 0, 0
-    while index < len(runs):
-        opener = runs[index]
-        closer = next((j for j in range(index + 1, len(runs))
-                       if len(runs[j][0]) == len(opener[0])), None)
-        if closer is None:
-            index += 1
-            continue
-        visible.append(text[cursor:opener.start()])
-        visible.append(" ")
-        cursor = runs[closer].end()
-        index = closer + 1
-    visible.append(text[cursor:])
+    flush()
+    visible = []
+    for text in paragraphs:
+        # Maximal runs are indivisible inside spans. Outside spans, a backslash
+        # escapes the first backtick of a run; an unmatched opener stays literal.
+        runs = list(re.finditer(r"`+", text))
+        cursor, index = 0, 0
+        while index < len(runs):
+            opener = runs[index]
+            prefix = text[:opener.start()]
+            escaped = (len(prefix) - len(prefix.rstrip("\\"))) % 2
+            length = len(opener[0]) - escaped
+            closer = next((j for j in range(index + 1, len(runs))
+                           if len(runs[j][0]) == length), None) if length else None
+            if closer is None:
+                index += 1
+                continue
+            visible.append(text[cursor:opener.start() + escaped])
+            visible.append(" ")
+            cursor = runs[closer].end()
+            index = closer + 1
+        visible.append(text[cursor:])
+        visible.append("\n")
     urls = set()
-    for candidate in re.findall(r"https://linear\.app/[^\s<>`\[\]()\"']+", "".join(visible)):
+    for candidate in re.findall(r"https://linear\.app/[^\s<>`\[\]()\\\"']+", "".join(visible)):
         # Consume the whole URL before validating its path so a longer path
         # cannot become a profile URL by truncation. Trim ordinary prose endings.
         parsed = urlsplit(candidate.rstrip(".,;:!?"))

@@ -182,7 +182,7 @@ defmodule Tightbeam.SentinelLinearWatcherTest do
         "SELECT kind,payload FROM condition_facts WHERE kind LIKE 'sentinels/linear/%'"
       )
 
-    assert length(facts) == 3
+    assert length(facts) == 5
 
     assert Enum.any?(facts, fn [kind, payload] ->
              kind == "sentinels/linear/issue.state_changed" and
@@ -190,7 +190,7 @@ defmodule Tightbeam.SentinelLinearWatcherTest do
            end)
 
     {:ok, wakes} = DB.query(ctx.db, "SELECT prompt FROM wakes WHERE sessionKey='answerer'")
-    assert length(wakes) == 3
+    assert length(wakes) == 5
     demand = cli.(["sentinel", "demand"])
     refute JSON.encode!(demand) =~ "issue.state_changed"
   end

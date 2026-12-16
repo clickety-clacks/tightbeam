@@ -46,7 +46,9 @@ subscribe to both creation and assignment changes with the same assignee_id.
 `https://linear.app/<workspace>/profiles/<slug>`, outside inline and fenced code.
 It strips query, fragment and trailing slash, preserving path case. Sentence
 punctuation is excluded; longer profile subpaths are not profile links. Fenced
-code inside block quotes is also excluded. Plain @names
+code inside block quotes and list items is also excluded. Inline code spans may
+cross lines within one paragraph; paragraph breaks and escaped delimiters remain
+ordinary text. Plain @names
 do not match. A pasted link can match; mentions without profile links can be
 missed. This is not a verified recipient list.
 
