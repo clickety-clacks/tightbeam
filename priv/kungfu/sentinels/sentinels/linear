@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlsplit
 
 PREFIX = "sentinels/linear/"
 
@@ -20,21 +21,57 @@ def scalar(value):
 
 
 def profile_links(body):
-    # Fenced code (including an unclosed fence), then inline code spans.
+    # Recognize fenced blocks after quote markers. A closer has only whitespace
+    # after a run of the same character at least as long as its opener.
     lines, fence = [], None
     for line in body.splitlines():
-        match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        depth = 0
+        while True:
+            quote = re.match(r"^ {0,3}>[ \t]?", line)
+            if not quote:
+                break
+            depth += 1
+            line = line[quote.end():]
+        if fence and depth < fence[1]:
+            fence = None  # The containing block quote ended.
         if fence:
-            if match and match[1][0] == fence[0] and len(match[1]) >= len(fence):
+            run, quote_depth = fence
+            if depth == quote_depth and re.fullmatch(
+                    r" {0,3}" + re.escape(run[0]) + "{" + str(len(run)) + r",}[ \t]*", line):
                 fence = None
-        elif match:
-            fence = match[1]
+            continue
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if opening and not (opening[1][0] == "`" and "`" in opening[2]):
+            fence = (opening[1], depth)
+            lines.append("")
         else:
             lines.append(line)
-    text = re.sub(r"(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)", "", "\n".join(lines))
-    return sorted(set(re.findall(
-        r"https://linear\.app/[^\s/<>()[\]`?#]+/profiles/[^\s/<>()[\]`?#]+",
-        text)))
+    text = "\n".join(lines)
+    # Maximal backtick runs are indivisible. An unmatched run is literal text,
+    # and cannot borrow a shorter run to form a code span.
+    runs = list(re.finditer(r"`+", text))
+    visible, cursor, index = [], 0, 0
+    while index < len(runs):
+        opener = runs[index]
+        closer = next((j for j in range(index + 1, len(runs))
+                       if len(runs[j][0]) == len(opener[0])), None)
+        if closer is None:
+            index += 1
+            continue
+        visible.append(text[cursor:opener.start()])
+        visible.append(" ")
+        cursor = runs[closer].end()
+        index = closer + 1
+    visible.append(text[cursor:])
+    urls = set()
+    for candidate in re.findall(r"https://linear\.app/[^\s<>`\[\]()\"']+", "".join(visible)):
+        # Consume the whole URL before validating its path so a longer path
+        # cannot become a profile URL by truncation. Trim ordinary prose endings.
+        parsed = urlsplit(candidate.rstrip(".,;:!?"))
+        path = parsed.path.rstrip("/")
+        if re.fullmatch(r"/[^/]+/profiles/[^/]+", path):
+            urls.add("https://linear.app" + path)
+    return sorted(urls)
 
 
 def normalize(payload, ignored):

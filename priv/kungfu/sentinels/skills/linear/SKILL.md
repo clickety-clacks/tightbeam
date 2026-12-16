@@ -44,7 +44,9 @@ subscribe to both creation and assignment changes with the same assignee_id.
 
 `comment.profile_link` finds distinct bare or Markdown target URLs of the form
 `https://linear.app/<workspace>/profiles/<slug>`, outside inline and fenced code.
-It strips query, fragment and trailing slash, preserving path case. Plain @names
+It strips query, fragment and trailing slash, preserving path case. Sentence
+punctuation is excluded; longer profile subpaths are not profile links. Fenced
+code inside block quotes is also excluded. Plain @names
 do not match. A pasted link can match; mentions without profile links can be
 missed. This is not a verified recipient list.
 

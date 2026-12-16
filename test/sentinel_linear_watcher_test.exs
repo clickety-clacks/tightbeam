@@ -145,6 +145,15 @@ defmodule Tightbeam.SentinelLinearWatcherTest do
         "SELECT count(*) FROM condition_facts WHERE kind LIKE 'sentinels/linear/%'"
       )
 
+    cli.([
+      "sentinel",
+      "subscribe",
+      "--event",
+      "sentinels/linear/comment.profile_link",
+      "--where",
+      "profile_url=https://linear.app/acme/profiles/Alex"
+    ])
+
     bin = Path.join(ctx.root, "bin")
     File.mkdir_p!(bin)
     File.ln_s!(@cli, Path.join(bin, "tightbeam"))
@@ -173,7 +182,7 @@ defmodule Tightbeam.SentinelLinearWatcherTest do
         "SELECT kind,payload FROM condition_facts WHERE kind LIKE 'sentinels/linear/%'"
       )
 
-    assert length(facts) == 2
+    assert length(facts) == 3
 
     assert Enum.any?(facts, fn [kind, payload] ->
              kind == "sentinels/linear/issue.state_changed" and
@@ -181,7 +190,7 @@ defmodule Tightbeam.SentinelLinearWatcherTest do
            end)
 
     {:ok, wakes} = DB.query(ctx.db, "SELECT prompt FROM wakes WHERE sessionKey='answerer'")
-    assert length(wakes) == 2
+    assert length(wakes) == 3
     demand = cli.(["sentinel", "demand"])
     refute JSON.encode!(demand) =~ "issue.state_changed"
   end

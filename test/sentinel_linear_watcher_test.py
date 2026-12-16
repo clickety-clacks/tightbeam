@@ -74,6 +74,28 @@ class Acceptance(unittest.TestCase):
         del p['data']['issueId']
         self.assertEqual(linear.normalize(p, set()), [])
 
+    def test_profile_markdown_boundaries(self):
+        url = 'https://linear.app/acme/profiles/Alex'
+        cases = [
+            (f'Please ask {url}.', [url]),
+            (f'({url}), {url}! {url}; {url}:', [url]),
+            (f'[Alex]({url}/?tab=1#bio)', [url]),
+            (f'{url}/extra {url}/extra?tab=1', []),
+            (f'~~~\n~~~ not a closer\n{url}\n~~~', []),
+            (f'> ~~~\n> {url}\n> ~~~', []),
+            (f'> > ```python\n> > {url}\n> > ```', []),
+            (f'> ~~~\n> hidden\n\n{url}', [url]),
+            (f'`` {url} `', [url]),
+            (f'` {url} ``', [url]),
+            (f'`` {url} ``', []),
+            (f'`` ` {url} ` ``', []),
+            (f'```python\n``\n{url}\n```', []),
+            (f'~~~\n{url}\n~~~~   \n{url}Visible', [url + 'Visible']),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(linear.profile_links(body), expected)
+
     def test_signed_http_durable_replay_and_failures(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
@@ -181,6 +203,10 @@ def live_cli():
             p = issue('update', stateId='done', state={'name':'Done', 'type':'completed'})
             p['updatedFrom'] = {'stateId':'review'}
             deliver(p)
+            url = 'https://linear.app/acme/profiles/Alex'
+            deliver(dict(type='Comment', action='create', organizationId='workspace', createdAt='now',
+                         data=dict(id='comment-live', issueId='issue-uuid', userId='author',
+                                   body=f'Ask {url}. {url}/extra\n> ~~~\n> {url}Hidden\n> ~~~\n\n`` {url} `')))
             for _ in range(200):
                 with sqlite3.connect(Path(root)/'linear.sqlite3') as db:
                     if db.execute('SELECT count(*) FROM occurrences WHERE terminal=0').fetchone()[0] == 0: break
