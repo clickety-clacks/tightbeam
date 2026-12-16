@@ -15484,7 +15484,7 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{
              purpose:
-               "Share generic event subscription tools, a read-only Matrix event watcher and a Discord bot watcher that can post replies.",
+               "Share generic event subscription tools, a read-only Matrix event watcher a Discord bot watcher that can post replies, and a read-only Linear webhook watcher.",
              phrases: [],
              root_archetype: "default"
            } = Enum.find(bundles, &(&1.name == "sentinels"))
