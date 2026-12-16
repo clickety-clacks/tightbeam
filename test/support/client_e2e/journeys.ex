@@ -145,7 +145,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       label: "concurrency",
       action: "slow prompt in Main, immediate post in Smoke B, then a second post in Main",
       client:
-        "every assistant bubble carries the store seq of its own reply row (delivery is a hint and may arrive out of commit order; the seq is what the client settles order with, so a missing or wrong seq fails), each before its own turn's terminal state and in the stream it was posted to (no cross-talk), each within a second of the store stamping it; and one of them ARRIVES, by the driver's clock, strictly inside another of these turns by the substrate's; Main's two turns complete in post order. A missing reply, cross-talk, a non-delivered turn row and Main's own two turns out of order fail the row whatever the lanes did. Past those, when the substrate never ran the lanes together the delivery legs are not asked at all: FAIL if Smoke B was enqueued while Main was still running yet never ran beside it (the lanes are not parallel), otherwise INCOMPLETE, because there was no overlap to observe",
+        "each expected stored assistant message, including a hook-trust warning, arrives exactly once with its own server ID, stream and store seq. Each ordinary answer arrives before its own turn's terminal state and within a second of the store stamping it; and one of them ARRIVES, by the driver's clock, strictly inside another of these turns by the substrate's; Main's ordinary answers arrive in post order. A missing reply, cross-talk, a non-delivered turn row and Main's own two turns out of order fail the row whatever the lanes did. Past those, when the substrate never ran the lanes together the delivery legs are not asked at all: FAIL if Smoke B was enqueued while Main was still running yet never ran beside it (the lanes are not parallel), otherwise INCOMPLETE, because there was no overlap to observe",
       substrate:
         "at peak, two `running` rows with DIFFERENT sessionKeys (sampled DURING the run); all turns `delivered`"
     },
@@ -1220,35 +1220,9 @@ defmodule Tightbeam.ClientE2E.Journeys do
         %{id: done_id, session_key: ctx.main_key}
       ]
 
-      # A post made to Main while its slow turn runs is queued and delivered in
-      # a notice batch: its reply and turn state name the carrier's message,
-      # not the post. Map each carrier back to the post it delivered, through
-      # the post's own source wake, so every check below reads it by identity.
+      # A queued post's source wake links it to the turn that delivered it.
       carriers = carrier_aliases(ctx.base_dir, posts)
-
-      frames =
-        ctx.client
-        |> SimClient.frames_since(watermark)
-        |> Enum.map(&alias_carrier_frame(&1, carriers))
-
-      reply_order =
-        for f <- frames,
-            f["type"] == "message",
-            f["role"] == "assistant",
-            do: f["replyToClientMessageId"]
-
-      b_reply =
-        Enum.find(
-          frames,
-          &(&1["type"] == "message" and &1["role"] == "assistant" and
-              &1["replyToClientMessageId"] == b_id)
-        )
-
-      # EVERY reply, not just Smoke B's, and BEFORE the concurrency gate: a
-      # bubble in the wrong stream is a defect whatever the lanes did, and the
-      # delivery oracle that also checks it is only reached once the substrate
-      # has been shown to have run them together.
-      cross_talk = wrong_stream_replies(frames, posts)
+      frames = SimClient.frames_since(ctx.client, watermark)
 
       turns =
         Enum.map(
@@ -1257,6 +1231,14 @@ defmodule Tightbeam.ClientE2E.Journeys do
         )
 
       [slow_turn, b_turn, done_turn] = turns
+
+      stored =
+        for key <- Enum.uniq(Enum.map(posts, & &1.session_key)),
+            row <- Substrate.messages(ctx.base_dir, key),
+            do: Map.put(row, "sessionKey", key)
+
+      expected = j5_expected_deliveries(posts, turns, stored, carriers)
+      reply_error = j5_reply_error(frames, expected)
 
       # SIMULTANEITY, two independent witnesses, both of which are about ONE
       # instant rather than a maximum merged across samples:
@@ -1287,39 +1269,16 @@ defmodule Tightbeam.ClientE2E.Journeys do
       witness =
         "sampled_together=#{sampled_together?} intervals_overlapped=#{intervals_overlapped?} widest_sample=#{Substrate.widest_sample(samples)}"
 
-      # The three posts, each with the stream it went to, the `messages.seq` the
-      # store gave its reply — the per-store COMMIT order — and its turn's own
-      # interval. Publication does NOT ride commit order and this row no longer
-      # pretends it does: delivery is a hint, and what the row asserts is that
-      # every frame carries the store seq that lets the client settle order.
-      expected = expected_deliveries(ctx.base_dir, posts, carriers)
-
       row =
         cond do
-          is_nil(b_reply) ->
-            Scorecard.fail("10", "concurrency", "Smoke B never replied", journey: "J5")
-
-          cross_talk != [] ->
-            Scorecard.fail(
-              "10",
-              "concurrency",
-              "cross-talk: #{inspect(cross_talk)} landed in a stream it was not posted to",
-              journey: "J5"
-            )
+          reply_error != nil ->
+            Scorecard.fail("10", "concurrency", reply_error, journey: "J5")
 
           Enum.any?(turns, &(is_nil(&1) or &1["status"] != "delivered")) ->
             Scorecard.fail(
               "10",
               "concurrency",
               "turn rows: #{inspect(Enum.map(turns, &(&1 && &1["status"])))}",
-              journey: "J5"
-            )
-
-          Enum.filter(reply_order, &(&1 in [slow_id, done_id])) != [slow_id, done_id] ->
-            Scorecard.fail(
-              "10",
-              "concurrency",
-              "Main's turns completed out of order: #{inspect(reply_order)}",
               journey: "J5"
             )
 
@@ -1415,161 +1374,51 @@ defmodule Tightbeam.ClientE2E.Journeys do
   @delivery_budget_ms 1_000
 
   @doc """
-  J5's client-side oracle: what a client must show while two lanes run at once.
+  J5 live-delivery checks, after the wire/store identity and ordinary Main
+  order checks pass and the substrate has demonstrated concurrency.
 
-  `expected` is one entry per post this journey made — `%{id: clientMessageId,
-  session_key: the stream it was posted to, committed_seq: and committed_at:
-  its reply's `messages.seq` and store stamp (nil when the store holds no
-  reply), started_at: and ended_at: its turn row's own interval}` — so every
-  leg is scoped to THIS journey's three turns and a frame belonging to any
-  other turn can neither satisfy a leg nor break one.
-
-  No leg asks which model answered first. A trivial prompt in a fresh stream
-  routinely outlives a deliberately slow one in a warm stream — it pays a new
-  harness session and whatever preamble the agent elects — and a model's speed
-  is not evidence about delivery. The legs, in order:
-
-  1. the store holds a reply for every post. Its silence must not read as the
-     client's success: the later legs would compare lists that agree on what
-     they both omit;
-  2. every one of those replies reached the client;
-  3. every reply frame carries the store seq of its own row — seq fidelity.
-     Arrival order is NOT asserted: delivery is a hint (ruled 2026-08-04),
-     frames may legally arrive out of commit order, and the seq on each frame
-     is what the client settles them with. A frame with a missing or wrong seq
-     is unplaceable, and that is the defect. This replaced an arrival-order
-     leg that the old registry filter enforced by deletion.
-
-     WHAT THIS LEG DOES NOT REACH, since the row should not claim it: J5's
-     three posts cannot produce two CONCURRENT writers to one stream. Main's
-     two turns are serialized by its own lane and Smoke B is a second stream
-     with its own cursor, so the drop this leg is shaped to catch — a publish
-     out of commit order inside ONE session, which the cursor then suppresses
-     forever — is not reachable from this journey. Reaching it needs two
-     writers to one session at once (a client post's echo against a marker
-     appended by something else), which is a different construction than three
-     posts from one client;
-  4. each reply carried the sessionKey of the stream it answers, and so did the
-     terminal turn-state frame it is judged against. Correlating that frame by
-     `messageId` alone would let one labelled with the wrong stream stand in for
-     a frame the client was never shown;
-  5. each reply arrived BEFORE its own turn's terminal `prompt_turn_state`.
-     The substrate publishes those back to back at the end of the turn, so
-     their order is the edge that catches a reply held behind the close of the
-     very turn that produced it — the case the order leg cannot see when the
-     held reply was committed last anyway. A turn whose terminal state never
-     reached the client fails here too: an indicator left spinning is not a
-     delivered turn;
-  6. EVERY reply reached the client within `budget_ms` of its own store stamp
-     (`committed_at`, `messages.timestamp`, taken as the row is inserted; a
-     reply with no stamp fails here rather than skipping the check). The
-     interval it measures is stamp -> commit -> publish -> frame, so a slow
-     COMMIT counts against it as well as a slow publication; that is honest
-     about what a client waited for, and the commit itself is microseconds of a
-     one-second budget.
-
-     Against the stamp and NOT against `turns.endedAt`, which is the timestamp
-     this leg used to trust: the lane writes `endedAt` after the runner returns
-     and the runner publishes before returning, so a stalled publication drags
-     `endedAt` along with it and the bound measured the delay against itself.
-
-     This is the one leg with a number in it. A frame that arrives eventually,
-     in the right order, behind its own already-closed turn has no edge to be
-     caught at — it is the last thing that happens in the run, so nothing else
-     moves while it waits, and no successor event can bound it. Where no edge
-     exists, the number: `@delivery_budget_ms`, three orders of magnitude above
-     the 0-1ms this path measures and an order below anything a person would
-     call waiting. What it names is a frame that WAITED for something, never a
-     slow one. THE RESIDUAL, recorded rather than papered over: a delay shorter
-     than the budget is invisible to this row, and no threshold can be chosen
-     that both catches every delay and never fires on a healthy run;
-  7. and some reply ARRIVED, by the driver's own clock, STRICTLY inside another
-     of these turns (`started_at`..`ended_at` by the substrate's). This is the
-     cross-lane liveness the journey exists to prove, and it holds whichever
-     lane finishes first. It is deliberately a clock question rather than a
-     frame-order one: a gateway that withheld every frame and flushed them in
-     perfect order at the end satisfies every order leg and fails this. Strict
-     bounds, because both clocks are millisecond truncations of one source: an
-     arrival landing exactly on a turn's boundary is ambiguous, and an oracle
-     must not accept ambiguity as proof. A flush timed to the millisecond of the
-     last close would otherwise pass as live delivery.
-
-  Returns nil when every leg holds, else the text of the first that did not.
+  Each ordinary answer must arrive before its own stream's terminal state and
+  within the delivery budget of its stored message timestamp. At least one
+  ordinary answer must arrive strictly inside another lane's recorded turn.
+  Hook-trust warnings remain wire observations but cannot witness liveness.
   """
   @spec concurrency_delivery_error([map()], [map()], pos_integer()) :: String.t() | nil
   def concurrency_delivery_error(frames, expected, budget_ms \\ @delivery_budget_ms) do
     replies = reply_indexes(frames, expected)
     terminals = turn_state_indexes(frames, expected, &terminal_turn_state?/1)
 
-    uncommitted = for %{id: id, committed_seq: nil} <- expected, do: id
     missing = for %{id: id} <- expected, not is_map_key(replies, id), do: id
 
-    cond do
-      uncommitted != [] ->
-        "the store holds no reply row for #{inspect(uncommitted)} — the substrate never " <>
-          "produced what the client is being asked to have shown"
+    if missing != [] do
+      "the store committed replies the client never received: #{inspect(missing)}"
+    else
+      held =
+        for %{id: id} <- expected,
+            is_nil(terminals[id]) or replies[id].index > terminals[id],
+            do: id
 
-      missing != [] ->
-        "the store committed replies the client never received: #{inspect(missing)}"
+      undated = for %{id: id} <- expected, not is_integer(replies[id].received_at), do: id
 
-      true ->
-        # ARRIVAL order is deliberately not asserted. The wire contract (ruled
-        # 2026-08-04, "delivery is a hint, the store is truth") permits frames
-        # to arrive out of commit order; what it PROMISES is that every frame
-        # carries the store seq that lets the client settle order. So the leg
-        # asserts seq fidelity — frame seq present and equal to the store's —
-        # which is exactly the capability the settled view stands on. A frame
-        # with a missing or wrong seq is unplaceable, and THAT is the defect.
-        # EVERY reply frame for a post, not only the first: a truthful first
-        # frame must not launder a later duplicate whose seq is missing or
-        # wrong — a client that placed the duplicate would corrupt its view.
-        by_id = Map.new(expected, &{&1.id, &1.committed_seq})
+      cond do
+        held != [] ->
+          "#{inspect(held)} did not reach the client before its own turn's terminal state — " <>
+            "the reply was held behind the close of the very turn that produced it"
 
-        unplaceable =
-          for frame <- frames,
-              assistant_reply?(frame),
-              committed = Map.get(by_id, frame["replyToClientMessageId"]),
-              committed != nil,
-              frame["seq"] != committed,
-              do: {frame["replyToClientMessageId"], frame["seq"], committed}
+        undated != [] ->
+          "the driver recorded no arrival time for #{inspect(undated)}, so live delivery " <>
+            "cannot be judged for this run"
 
-        cross_talk = wrong_stream_replies(frames, expected)
+        (late = late_arrivals(expected, replies, budget_ms)) != [] ->
+          "#{inspect(late)} reached the client more than #{budget_ms}ms after the store " <>
+            "stamped it — delivered, but not delivered live"
 
-        held =
-          for %{id: id} <- expected,
-              is_nil(terminals[id]) or replies[id].index > terminals[id],
-              do: id
+        not cross_lane_live?(expected, replies) ->
+          "no reply arrived while another of these streams' turns was still open — " <>
+            "the frames were delivered, but not while the other lane was running"
 
-        undated = for %{id: id} <- expected, not is_integer(replies[id].received_at), do: id
-
-        cond do
-          unplaceable != [] ->
-            "frames whose seq does not match the store row they carry — the client " <>
-              "cannot settle these into commit order: " <>
-              "#{inspect(Enum.map(unplaceable, fn {id, got, want} -> "#{id} seq=#{inspect(got)} store=#{want}" end))}"
-
-          cross_talk != [] ->
-            "cross-talk: #{inspect(cross_talk)} answered in a stream it was not posted to"
-
-          held != [] ->
-            "#{inspect(held)} did not reach the client before its own turn's terminal state — " <>
-              "the reply was held behind the close of the very turn that produced it"
-
-          undated != [] ->
-            "the driver recorded no arrival time for #{inspect(undated)}, so live delivery " <>
-              "cannot be judged for this run"
-
-          (late = late_arrivals(expected, replies, budget_ms)) != [] ->
-            "#{inspect(late)} reached the client more than #{budget_ms}ms after the store " <>
-              "stamped it — delivered, but not delivered live"
-
-          not cross_lane_live?(expected, replies) ->
-            "no reply arrived while another of these streams' turns was still open — " <>
-              "the frames were delivered, but not while the other lane was running"
-
-          true ->
-            nil
-        end
+        true ->
+          nil
+      end
     end
   end
 
@@ -1658,23 +1507,6 @@ defmodule Tightbeam.ClientE2E.Journeys do
         do: {turn["messageId"], id}
   end
 
-  # A carrier's reply and turn-state frames name the carrier's message; give
-  # them the client id of the post that carrier delivered.
-  defp alias_carrier_frame(frame, carriers) do
-    cond do
-      assistant_reply?(frame) and frame["replyToClientMessageId"] in [nil, ""] and
-          is_map_key(carriers, frame["replyToMessageId"]) ->
-        Map.put(frame, "replyToClientMessageId", carriers[frame["replyToMessageId"]])
-
-      frame["type"] == "event" and frame["event"] == "prompt_turn_state" and
-          is_map_key(carriers, get_in(frame, ["payload", "messageId"])) ->
-        put_in(frame, ["payload", "messageId"], carriers[get_in(frame, ["payload", "messageId"])])
-
-      true ->
-        frame
-    end
-  end
-
   # Only a reply that names no post (a carrier's) is looked up, so the
   # driver keeps reading at socket speed while the other replies stream in.
   defp carrier_reply_for?(base_dir, session_key, id, frame) do
@@ -1697,53 +1529,41 @@ defmodule Tightbeam.ClientE2E.Journeys do
       )
   end
 
-  # Every post with ANY assistant frame answering it in a stream it was not
-  # posted to. All of its frames and not just the first: a second bubble for the
-  # same post, rendered in the wrong session, is the same defect and a check
-  # that stopped at the first correctly-labelled one could not see it.
-  defp wrong_stream_replies(frames, posts) do
-    for %{id: id, session_key: key} <- posts,
-        frame <- frames,
-        assistant_reply?(frame),
-        frame["replyToClientMessageId"] == id,
-        frame["sessionKey"] != key,
-        uniq: true,
-        do: id
-  end
-
-  # %{clientMessageId => %{frame, index, received_at}} for the replies to THESE
-  # posts, in the stream each was posted to. The FIRST frame answering a post is
-  # the one it was answered by; a later duplicate cannot move its place in the
-  # arrival order.
+  # Called after identity and multiplicity have been checked. Only ordinary answers
+  # can witness arrival time, cross-lane delivery and reply-before-terminal.
   defp reply_indexes(frames, expected) do
-    ids = MapSet.new(expected, & &1.id)
+    ids = Map.new(expected, &{reply_key(&1.answer), &1.id})
 
-    frames
-    |> Enum.with_index()
-    |> Enum.reduce(%{}, fn {frame, index}, acc ->
-      id = frame["replyToClientMessageId"]
-
-      if assistant_reply?(frame) and MapSet.member?(ids, id) and not is_map_key(acc, id),
-        do: Map.put(acc, id, %{frame: frame, index: index, received_at: frame["receivedAt"]}),
-        else: acc
-    end)
+    for {frame, index} <- Enum.with_index(frames),
+        assistant_reply?(frame),
+        id = ids[reply_key(frame)],
+        into: %{},
+        do: {id, %{index: index, received_at: frame["receivedAt"]}}
   end
 
   # %{clientMessageId => index} of the FIRST matching turn-state frame for each
   # post — matched on the post's stream as well as its id, so a frame carrying
   # the wrong sessionKey cannot stand in for one the client never saw.
   defp turn_state_indexes(frames, expected, match?) do
-    posts = Map.new(expected, &{&1.id, &1.session_key})
+    posts =
+      Map.new(expected, fn post ->
+        wire_id = if post.carrier?, do: post.message_id, else: post.id
+        {{post.session_key, wire_id}, post.id}
+      end)
 
     frames
     |> Enum.with_index()
     |> Enum.reduce(%{}, fn {frame, index}, acc ->
-      id = get_in(frame, ["payload", "messageId"])
+      payload = frame["payload"] || %{}
 
-      if match?.(frame) and Map.get(posts, id) == get_in(frame, ["payload", "sessionKey"]) and
-           not is_map_key(acc, id),
-         do: Map.put(acc, id, index),
-         else: acc
+      if match?.(frame) do
+        case Map.fetch(posts, {payload["sessionKey"], payload["messageId"]}) do
+          {:ok, id} -> Map.put_new(acc, id, index)
+          :error -> acc
+        end
+      else
+        acc
+      end
     end)
   end
 
@@ -1755,38 +1575,101 @@ defmodule Tightbeam.ClientE2E.Journeys do
       get_in(frame, ["payload", "terminalState"]) == true
   end
 
-  # Each post paired with the stream it went to, the `messages.seq` of the reply
-  # the store holds for it, and its turn row's own interval.
-  defp expected_deliveries(base_dir, posts, carriers \\ %{}) do
-    session_keys = posts |> Enum.map(& &1.session_key) |> Enum.uniq()
+  @hook_trust_warning "Config warning: `--dangerously-bypass-hook-trust` is enabled. " <>
+                        "Enabled hooks may run without review for this invocation."
 
-    committed =
-      session_keys
-      |> Enum.flat_map(&Substrate.messages(base_dir, &1))
-      |> Enum.map(fn row ->
-        id = Map.get(carriers, row["replyToMessageId"])
+  @doc false
+  def j5_expected_deliveries(posts, turns, stored, carriers) do
+    posts
+    |> Enum.zip(turns)
+    |> Enum.map(fn {post, turn} ->
+      message_id = (turn || %{})["messageId"]
 
-        if id && row["replyToClientMessageId"] in [nil, ""],
-          do: Map.put(row, "replyToClientMessageId", id),
-          else: row
-      end)
-      |> Enum.filter(&is_binary(&1["replyToClientMessageId"]))
-      |> Map.new(&{&1["replyToClientMessageId"], {&1["seq"], &1["timestamp"]}})
+      rows =
+        for row <- stored,
+            row["role"] == "assistant",
+            row["sessionKey"] == post.session_key,
+            is_binary(message_id) and row["replyToMessageId"] == message_id,
+            do: row
 
-    Enum.map(posts, fn post ->
-      turn =
-        Substrate.delivery_turn_for_client_message(base_dir, post.session_key, post.id) || %{}
-
-      {seq, committed_at} = Map.get(committed, post.id, {nil, nil})
+      answers =
+        Enum.reject(rows, fn row ->
+          row["sender"] == "tightbeam" and
+            String.trim_trailing(row["content"] || "") ==
+              @hook_trust_warning
+        end)
 
       Map.merge(post, %{
-        committed_seq: seq,
-        committed_at: committed_at,
-        started_at: turn["startedAt"],
-        ended_at: turn["endedAt"]
+        carrier?: carriers[message_id] == post.id,
+        message_id: message_id,
+        rows: rows,
+        answers: answers,
+        answer: List.first(answers),
+        committed_at: (List.first(answers) || %{})["timestamp"],
+        started_at: (turn || %{})["startedAt"],
+        ended_at: (turn || %{})["endedAt"]
       })
     end)
   end
+
+  @doc false
+  def j5_reply_error(frames, [slow, _smoke_b, done] = expected) do
+    # The store supplies the expected set, even when the socket missed a row.
+    # Include observations that name a post, a carrier, OR an expected server ID:
+    # a corrupt frame can still be diagnosed when one of its other fields is wrong.
+    stored = Map.new(for post <- expected, row <- post.rows, do: {reply_key(row), {post, row}})
+    post_ids = MapSet.new(expected, & &1.id)
+    turn_ids = MapSet.new(for post <- expected, is_binary(post.message_id), do: post.message_id)
+    server_ids = MapSet.new(Map.keys(stored), &elem(&1, 1))
+
+    observed =
+      for frame <- frames,
+          assistant_reply?(frame),
+          frame["replyToClientMessageId"] in post_ids or
+            frame["replyToMessageId"] in turn_ids or frame["id"] in server_ids,
+          do: frame
+
+    keys = Enum.map(observed, &reply_key/1)
+    main_answers = Enum.map([slow, done], &reply_key(&1.answer || %{}))
+
+    cond do
+      invalid = Enum.find(expected, &(length(&1.answers) != 1)) ->
+        "expected one stored ordinary answer for #{invalid.id}, got #{length(invalid.answers)}"
+
+      frame = Enum.find(observed, &invalid_reply_frame?(&1, stored)) ->
+        "reply identity, stream, correlation or seq does not match the store: " <>
+          "#{inspect(reply_key(frame))} seq=#{inspect(frame["seq"])}"
+
+      length(keys) != MapSet.size(MapSet.new(keys)) ->
+        "duplicate assistant message observation"
+
+      map_size(stored) != length(keys) ->
+        "the store committed assistant messages the client never received: " <>
+          inspect(Map.keys(stored) -- keys)
+
+      Enum.filter(keys, &(&1 in main_answers)) != main_answers ->
+        "Main's ordinary answers arrived out of order"
+
+      true ->
+        nil
+    end
+  end
+
+  defp invalid_reply_frame?(frame, stored) do
+    case stored[reply_key(frame)] do
+      {post, row} ->
+        token = row["replyToClientMessageId"]
+        valid_token? = token == post.id or (post.carrier? and token in [nil, ""])
+
+        frame["seq"] != row["seq"] or frame["replyToMessageId"] != row["replyToMessageId"] or
+          (frame["replyToClientMessageId"] || "") != (token || "") or not valid_token?
+
+      nil ->
+        true
+    end
+  end
+
+  defp reply_key(row), do: {row["sessionKey"], row["id"]}
 
   defp j6_model_change(ctx) do
     {_status, before} = SimClient.get(ctx.client, "/api/session-status", sessionKey: ctx.main_key)
