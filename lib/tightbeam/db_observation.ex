@@ -213,7 +213,7 @@ defmodule Tightbeam.DBObservation do
         elapsed = elapsed(started)
         if envelope.effect_kind != "read", do: RequestContext.db_effect_possible()
 
-        emit(envelope, %{
+        abandoned = %{
           event: "db_call_abandoned",
           elapsed_ms: elapsed,
           cause: "db_caller_timeout",
@@ -223,7 +223,14 @@ defmodule Tightbeam.DBObservation do
           callback_sql_ms: nil,
           callback_outside_sql_ms: nil,
           total_ms: nil
-        })
+        }
+
+        abandoned =
+          if mode == :deadline,
+            do: Map.put(abandoned, :result_class, "deadline_exceeded"),
+            else: abandoned
+
+        emit(envelope, abandoned)
 
         if mode == :deadline do
           # The existing deadline APIs catch this tag and return DeadlineExceeded.

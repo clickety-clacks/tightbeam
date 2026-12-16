@@ -52,6 +52,7 @@ defmodule Tightbeam.HarklightHub do
     HarklightChild,
     HarklightCompatibility,
     HarklightFailures,
+    HarklightFeedPosition,
     HarklightHoldReason,
     HarklightListenerOutage,
     HarklightWakes
@@ -389,9 +390,18 @@ defmodule Tightbeam.HarklightHub do
         # The stream continues. With a sender added, what the Server served of
         # its conversations before it was declared is read once first, and the
         # position stays.
-        if JSON.decode!(declared) == owners,
-          do: {:ok, rev, owners},
-          else: with({:ok, rev} <- recover(state, owners), do: {:ok, rev, owners})
+        if JSON.decode!(declared) == owners do
+          account = key(state.account)
+
+          case DB.transaction(state.db, fn txn ->
+                 HarklightFeedPosition.adopt_shared_owners_in_txn(txn, account, owners)
+               end) do
+            {:ok, _} -> {:ok, rev, owners}
+            {:error, reason} -> db_error("shared feed owner adoption", reason)
+          end
+        else
+          with {:ok, rev} <- recover(state, owners), do: {:ok, rev, owners}
+        end
 
       # Its saved position expired.
       {:ok, [[nil, nil, nil, _]]} ->
@@ -486,16 +496,24 @@ defmodule Tightbeam.HarklightHub do
              :ok <- apply_rows(state, rows) do
           # A position the stream still has is kept: the read was for a sender
           # that was added, and nothing after the position may be skipped.
-          case DB.query(
-                 state.db,
-                 """
-                 UPDATE harklight_account_feeds
-                 SET rev=COALESCE(rev,?2),recoveryRev=NULL,recoveryToken=NULL
-                 WHERE account=?1 RETURNING rev
-                 """,
-                 [key(state.account), rev]
-               ) do
-            {:ok, [[rev]]} -> {:ok, rev}
+          account = key(state.account)
+
+          case DB.transaction(state.db, fn txn ->
+                 [[position]] =
+                   Txn.q(
+                     txn,
+                     """
+                     UPDATE harklight_account_feeds
+                     SET rev=COALESCE(rev,?2),recoveryRev=NULL,recoveryToken=NULL
+                     WHERE account=?1 RETURNING rev
+                     """,
+                     [account, rev]
+                   )
+
+                 HarklightFeedPosition.adopt_shared_owners_in_txn(txn, account, owners)
+                 position
+               end) do
+            {:ok, position} -> {:ok, position}
             {:error, reason} -> db_error("shared feed position write", reason)
           end
         end
