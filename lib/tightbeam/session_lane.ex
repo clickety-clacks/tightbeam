@@ -978,6 +978,11 @@ defmodule Tightbeam.SessionLane do
       :busy ->
         state
 
+      :claim_head_changed ->
+        # Re-enter through the regular lane checks with a fresh candidate.
+        send(self(), :nudge)
+        state
+
       result when result in [:none, :held] ->
         state
 

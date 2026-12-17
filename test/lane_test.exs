@@ -17,6 +17,33 @@ defmodule Tightbeam.LaneTest do
     SessionLane
   }
 
+  defmodule PauseClaimOnceDB do
+    use GenServer
+
+    def start_link({db, test}), do: GenServer.start_link(__MODULE__, {db, test})
+    def init(state), do: {:ok, state}
+
+    def handle_call(
+          {:transaction_then, _prepare, _after_commit, [rollback_receipt: true]} = request,
+          _from,
+          {db, test}
+        )
+        when is_pid(test) do
+      # The candidate read has committed. Let a separate caller change the
+      # queue on the real writer before forwarding the claim transaction.
+      send(test, {:claim_paused, self()})
+
+      receive do
+        :continue_claim -> {:reply, GenServer.call(db, request, :infinity), {db, nil}}
+      after
+        5_000 -> raise "test did not release the claim transaction"
+      end
+    end
+
+    def handle_call(request, _from, {db, _test} = state),
+      do: {:reply, GenServer.call(db, request, :infinity), state}
+  end
+
   defmodule BusyClaimOnceDB do
     use GenServer
     def start_link({db, parent}), do: GenServer.start_link(__MODULE__, {db, parent})
@@ -491,6 +518,61 @@ defmodule Tightbeam.LaneTest do
     SessionLane.nudge("k1")
     assert_receive {:claimed_after_contention, ^seq}, 1_000
     assert Process.alive?(lane)
+  end
+
+  test "a head queued after the candidate read is different from an empty queue", %{db: db} do
+    assert :none = Ledger.claim_next(db, "k1", "test")
+
+    proxy = start_supervised!({PauseClaimOnceDB, {db, self()}})
+    claim = Task.async(fn -> Ledger.claim_next(proxy, "k1", "test") end)
+
+    assert_receive {:claim_paused, ^proxy}, 1_000
+    seq = enqueue!(db, "k1", "new head")
+    send(proxy, :continue_claim)
+
+    assert :claim_head_changed = Task.await(claim)
+    assert {:ok, %{seq: ^seq}} = Ledger.claim_next(db, "k1", "test")
+  end
+
+  test "the lane drains the original successors when the expected head is canceled", ctx do
+    head = enqueue!(ctx.db, "k1", "head to cancel")
+    first = enqueue!(ctx.db, "k1", "first successor")
+    second = enqueue!(ctx.db, "k1", "second successor")
+    parent = self()
+    proxy = start_supervised!({PauseClaimOnceDB, {ctx.db, parent}})
+
+    start_supervised!(
+      {SessionLane,
+       session_key: "k1",
+       db: proxy,
+       task_sup: ctx.task_sup,
+       runner: fn turn ->
+         send(parent, {:ran_turn, turn.seq})
+         {:ok, %{text: "done"}}
+       end,
+       on_terminal: fn _session, seq -> send(parent, {:ended_turn, seq}) end}
+    )
+
+    assert_receive {:claim_paused, ^proxy}, 1_000
+
+    assert {:ok, true} =
+             DB.transaction(
+               ctx.db,
+               &Ledger.cancel_queued_in_txn(&1, head, "fixture cancellation")
+             )
+
+    send(proxy, :continue_claim)
+
+    # The isolated lane gets its initial nudge and the normal runner results.
+    # There is no lane manager, second nudge or new turn to restart the drain.
+    assert_receive {:ran_turn, seq}, 1_000
+    assert seq == first
+    assert_receive {:ended_turn, ^first}, 1_000
+    assert_receive {:ran_turn, seq}, 1_000
+    assert seq == second
+    assert_receive {:ended_turn, ^second}, 1_000
+    refute_received {:ran_turn, _}
+    assert :none = Ledger.claim_next(ctx.db, "k1", "test")
   end
 
   test "an unavailable lane supervisor refuses ensure without taking down the manager", ctx do
