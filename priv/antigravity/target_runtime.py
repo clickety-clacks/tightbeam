@@ -238,6 +238,22 @@ def discard_identity_hook(request):
         hooks_path.unlink()
 
 
+def read_usage(request):
+    try:
+        result = subprocess.run(
+            [request["binary"], "usage", "--json"],
+            env=resolve_environment(request["environment"]),
+            cwd=request["home"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        )
+    except subprocess.TimeoutExpired:
+        return {"timeout": True}
+    return {"exit": result.returncode, "output": result.stdout.decode("utf-8", "replace")}
+
+
 def main(action, request):
     if action == "provision":
         provision(request)
@@ -271,6 +287,8 @@ def main(action, request):
         if action == "prepare_login":
             verified_settings(config, request["settings"])
             return {}
+        if action == "usage":
+            return read_usage(request)
         if action == "launch":
             verified_settings(config, request["settings"])
             os.execve(request["binary"],

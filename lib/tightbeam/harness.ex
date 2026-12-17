@@ -172,6 +172,103 @@ defmodule Tightbeam.Harness do
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
   @callback running_model_tuning_supported?() :: boolean()
 
+  @typedoc """
+  What capacity tracking hands an adapter to read one account's usage.
+
+  `account` is the provider account row, `home` the account's credential home on
+  the target, and `probe_executable` the Tightbeam CLI on the target for adapters
+  that read usage through it.
+  """
+  @type capacity_request :: %{
+          required(:account) => map(),
+          required(:home) => String.t(),
+          required(:probe_executable) => String.t()
+        }
+  @type capacity_error :: %{
+          required(:code) => String.t(),
+          optional(:retry_after_seconds) => pos_integer()
+        }
+  @typedoc """
+  A usage reading is `{:ok, sample}` with `observed_at`, `plan`, `windows`,
+  `diagnostics` and `subscription`, each window carrying `id`, `name`,
+  `used_percent`, `resets_at` or `reset_after_seconds`, `window_seconds`, `scope`
+  (`"account"` or `"model"`) and `model`. A harness with nothing to report
+  answers `{:unsupported, reason}`.
+  """
+  @type capacity_result ::
+          {:ok, map()} | {:error, capacity_error()} | {:unsupported, String.t()}
+
+  @doc "Whether this harness reports quota usage. A harness that cannot says so here and in `capacity_usage/2`."
+  @callback capacity_reporting?() :: boolean()
+  @doc "Read one account's quota usage, or explicitly report that the harness has none."
+  @callback capacity_usage(target(), capacity_request()) :: capacity_result()
+  @doc "Whether the harness's own command is present on this gateway's host."
+  @callback capacity_cli_available?() :: boolean()
+  @doc "The command that renews an expired credential after a usage read, when the harness has one."
+  @callback capacity_credential_renewal(String.t(), String.t()) :: [String.t()]
+  @doc "The exact renewal output lines that may be logged; nothing else a renewal prints is."
+  @callback capacity_renewal_diagnostics() :: [String.t()]
+  @doc "The shared login a harness already holds on a host, for registration as a provider account."
+  @callback capacity_shared_account(target()) ::
+              {:ok,
+               %{
+                 required(:kind) => :subscription | :api_key,
+                 required(:login_state) => String.t(),
+                 required(:login_reason) => String.t(),
+                 required(:signed_in_at) => integer() | nil
+               }}
+              | :none
+
+  @doc "The registered harnesses that report quota usage."
+  @spec capacity_modules() :: [module()]
+  def capacity_modules, do: Enum.filter(all(), & &1.capacity_reporting?())
+
+  @doc "Read one account's usage through its harness."
+  @spec capacity_usage(module(), target(), capacity_request()) :: capacity_result()
+  def capacity_usage(module, target, request), do: module.capacity_usage(target, request)
+
+  @doc "Whether the harness's command is present; adapters that install it themselves say so."
+  @spec capacity_cli_available?(module()) :: boolean()
+  def capacity_cli_available?(module) do
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :capacity_cli_available?, 0),
+      do: module.capacity_cli_available?(),
+      else: System.find_executable(module.cli_binary()) != nil
+  end
+
+  @doc "Whether a harness supplies a credential-renewal command for capacity reads."
+  @spec capacity_credential_renewal?(module()) :: boolean()
+  def capacity_credential_renewal?(module) do
+    Code.ensure_loaded!(module)
+    function_exported?(module, :capacity_credential_renewal, 2)
+  end
+
+  @doc "The credential-renewal command a harness supplies for capacity reads, if any."
+  @spec capacity_credential_renewal(module(), String.t(), String.t()) :: [String.t()]
+  def capacity_credential_renewal(module, executable, home),
+    do: module.capacity_credential_renewal(executable, home)
+
+  @doc "The renewal output lines a harness allows to be logged."
+  @spec capacity_renewal_diagnostics(module()) :: [String.t()]
+  def capacity_renewal_diagnostics(module) do
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :capacity_renewal_diagnostics, 0),
+      do: module.capacity_renewal_diagnostics(),
+      else: []
+  end
+
+  @doc "The shared account a harness already holds on a host, if it registers one by itself."
+  @spec capacity_shared_account(module(), target()) :: {:ok, map()} | :none
+  def capacity_shared_account(module, target) do
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :capacity_shared_account, 1),
+      do: module.capacity_shared_account(target),
+      else: :none
+  end
+
   @optional_callbacks legacy_credential_names: 2,
                       runtime_credential_providers: 0,
                       persisted_credential_provider: 1,
@@ -190,6 +287,10 @@ defmodule Tightbeam.Harness do
                       materialize_legacy_credential_link: 2,
                       records_tool_calls?: 0,
                       running_model_tuning_supported?: 0,
+                      capacity_cli_available?: 0,
+                      capacity_credential_renewal: 2,
+                      capacity_renewal_diagnostics: 0,
+                      capacity_shared_account: 1,
                       submission_text_limit: 0,
                       session_load_meta: 2,
                       project_session_identity: 3,

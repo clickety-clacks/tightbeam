@@ -43,6 +43,36 @@ are Unix epoch milliseconds. An unavailable reading may retain a stale sample
 with a reason. A missing usage percent or reset remains unknown. A forecast
 failure leaves usage readable.
 
+## Which harnesses report usage
+
+Each harness adapter supplies its own usage reading through the
+`Tightbeam.Harness` behaviour, so capacity tracking never lists harnesses or
+providers itself. A harness implements:
+
+- `capacity_reporting?/0`: whether it reports quota usage. `capacity health`
+  lists the harnesses that do.
+- `capacity_usage/2`: read one account's usage, as the normalized sample every
+  harness shares, or return `{:unsupported, reason}`. An account whose harness
+  has no usage reports the error `CAPACITY_UNSUPPORTED` (HTTP 501 on a single
+  account read) instead of being left out.
+
+Optional callbacks cover a command that renews an expired credential after a
+read (`capacity_credential_renewal/2`, `capacity_renewal_diagnostics/0`),
+whether the harness command is present (`capacity_cli_available?/0`) and a
+shared login the harness already holds on a host (`capacity_shared_account/1`).
+
+- **Claude and Codex** read their OAuth usage windows.
+- **Antigravity** reads `agy usage --json` on each host whose native profile is
+  provisioned. The gateway registers that host's shared login as the account
+  labelled `default`, so it appears in `tightbeam accounts list` and
+  `tightbeam capacity`. Each quota bucket becomes a window scoped to its model
+  group, with percent used, window length and reset time. Registration adds an
+  account for capacity only; it does not change where turns run. The login
+  state starts as `unknown` and the read reports `CREDENTIAL_MISSING` while
+  the profile still needs `agy` sign-in. Registration runs when the gateway
+  starts.
+- **Pi and Cursor** have no subscription quota to report.
+
 ## Connect an API client
 
 Use the gateway's bearer authentication and normal resource visibility rules.

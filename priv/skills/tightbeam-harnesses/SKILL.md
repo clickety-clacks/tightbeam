@@ -92,6 +92,12 @@ The full proof table lives in `harness-support.md`.
   `:unknown` is always INCOMPLETE.
   Cursor has no captured live/dead fixture pair and returns unknown under
   `DIV-CREDENTIAL-LIVE-CURSOR-NO-FIXTURES`; unknown is INCOMPLETE.
+- CAP-019 quota usage: every harness implements `capacity_reporting?/0` and
+  `capacity_usage/2`, so `tightbeam capacity` discovers usage probing from the
+  registered adapters alone. Claude and Codex read their OAuth usage windows.
+  Antigravity reads `agy usage --json` for each host that holds its shared
+  login. Pi and Cursor answer `{:unsupported, reason}` and report
+  `CAPACITY_UNSUPPORTED`.
 Pi also has `DIV-PI-ACP-NO-SUBAGENT-EVENT`: pi-acp does not emit the ACP
 subagent start/stop envelopes Tightbeam's lineage recognizer consumes.
 

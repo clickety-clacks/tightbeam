@@ -208,6 +208,68 @@ defmodule Tightbeam.Harness.Antigravity do
   @doc false
   def native_account_kind, do: :subscription
 
+  @usage_timeout_ms 30_000
+
+  @impl true
+  def capacity_reporting?, do: true
+
+  @impl true
+  def capacity_cli_available?,
+    do: File.regular?(binary_path(Tightbeam.BaseDir.configured()))
+
+  # A host whose native profile is provisioned holds the shared Antigravity
+  # login. Tightbeam cannot tell a signed-in profile from a fresh one without
+  # reading usage, so the account is registered unverified and the usage read
+  # reports whether it needs sign-in.
+  @impl true
+  def capacity_shared_account(target) do
+    case native_ready(target) do
+      :ok ->
+        {:ok,
+         %{
+           kind: native_account_kind(),
+           login_state: "unknown",
+           login_reason: "never_verified",
+           signed_in_at: nil
+         }}
+
+      {:error, _refusal} ->
+        :none
+    end
+  end
+
+  @impl true
+  def capacity_usage(target, _request) do
+    config = target_configuration(target)
+
+    request =
+      config
+      |> target_request()
+      |> Map.put(
+        :environment,
+        Map.new(launch_environment(config.home, config.cli_bin, launch_env_opts(config)))
+      )
+
+    case Target.run(
+           config.destination,
+           "usage",
+           request,
+           Map.get(target, :sh, &Support.system_cmd_out/1),
+           @usage_timeout_ms
+         ) do
+      {:ok, report} ->
+        Tightbeam.Harness.Antigravity.Usage.decode(report, System.system_time(:millisecond))
+
+      {:error, {_code, detail}} ->
+        {:error, %{code: usage_error_code(detail)}}
+    end
+  end
+
+  defp usage_error_code("target helper exited with status 255"), do: "HOST_UNREACHABLE"
+  defp usage_error_code("target helper timed out" <> _), do: "UPSTREAM_TIMEOUT"
+  defp usage_error_code("could not stat binary" <> _), do: "CLI_MISSING"
+  defp usage_error_code(_detail), do: "UPSTREAM_UNAVAILABLE"
+
   @impl true
   def owned_home_entries, do: []
 
@@ -250,6 +312,86 @@ defmodule Tightbeam.Harness.Antigravity do
       skills_path: ".agents/skills",
       rails: %{},
       credential_file: "synthetic-only.json",
+      capacity: %{
+        output:
+          JSON.encode!(%{
+            "exit" => 0,
+            "output" =>
+              JSON.encode!(%{
+                "status" => "SUCCESS",
+                "command" => %{
+                  "name" => "usage",
+                  "data" => %{
+                    "groups" => [
+                      %{
+                        "name" => "Gemini Models",
+                        "buckets" => [
+                          %{
+                            "id" => "gemini-weekly",
+                            "window" => "weekly",
+                            "remaining_fraction" => 0.125,
+                            "reset_time" => "2026-12-21T03:47:07Z"
+                          },
+                          %{
+                            "id" => "gemini-5h",
+                            "window" => "5h",
+                            "remaining_fraction" => 0.73,
+                            "reset_time" => "2026-12-18T01:18:39Z"
+                          }
+                        ]
+                      },
+                      %{
+                        "name" => "Claude and GPT models",
+                        "buckets" => [
+                          %{"id" => "3p-5h", "window" => "5h", "remaining_fraction" => 0.5}
+                        ]
+                      }
+                    ]
+                  }
+                }
+              })
+          }),
+        expected:
+          {:ok,
+           %{
+             observed_at: 0,
+             plan: nil,
+             windows: [
+               %{
+                 id: "gemini-weekly",
+                 name: "Gemini Models weekly",
+                 used_percent: 87.5,
+                 resets_at: 1_797_824_827_000,
+                 reset_after_seconds: nil,
+                 window_seconds: 604_800,
+                 scope: "model",
+                 model: "Gemini Models"
+               },
+               %{
+                 id: "gemini-5h",
+                 name: "Gemini Models 5h",
+                 used_percent: 27.0,
+                 resets_at: 1_797_556_719_000,
+                 reset_after_seconds: nil,
+                 window_seconds: 18_000,
+                 scope: "model",
+                 model: "Gemini Models"
+               },
+               %{
+                 id: "3p-5h",
+                 name: "Claude and GPT models 5h",
+                 used_percent: 50.0,
+                 resets_at: nil,
+                 reset_after_seconds: nil,
+                 window_seconds: 18_000,
+                 scope: "model",
+                 model: "Claude and GPT models"
+               }
+             ],
+             diagnostics: [],
+             subscription: %{}
+           }}
+      },
       credential_live: :unsupported,
       credential_live_unknown_reason: :native_antigravity_sign_in,
       credential_live_divergence: "DIV-ANTIGRAVITY-NATIVE-SIGN-IN",
