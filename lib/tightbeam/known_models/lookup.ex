@@ -17,6 +17,20 @@ defmodule Tightbeam.KnownModels.Lookup do
     get_in(refreshed, [harness, model_id]) || get_in(read(:shipped), [harness, model_id])
   end
 
+  @doc """
+  Advisory rows for a harness as `{id, metadata}` pairs sorted by id. A
+  refreshed row replaces the shipped row with the same id. Used to show a model
+  list where the host's live catalog has none; it never gates a request.
+  """
+  def entries(harness) when is_binary(harness) do
+    refreshed = if refresh_enabled?(), do: read(:refreshed), else: %{}
+
+    read(:shipped)
+    |> Map.get(harness, %{})
+    |> Map.merge(Map.get(refreshed, harness, %{}))
+    |> Enum.sort_by(&elem(&1, 0))
+  end
+
   def bundled(harness, %Model{} = model) do
     catalog =
       case :persistent_term.get({__MODULE__, :shipped}, :not_loaded) do
