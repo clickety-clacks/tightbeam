@@ -71,9 +71,12 @@ The compatibility cells never run these.
   close time: it keeps its ten-minute window and the two close checks fail. A Server older than 0.2.49
   does not take the stream's declaration, so the stream does not start.
 - `setup-naming` (a few minutes, needs Agent 0.2.28 or newer and the released Server's
-  `--stack-fixture`): two setups run through `tightbeam harklight-agent`. The Server reports
+  `--stack-fixture`): two setups run through `tightbeam harklight-agent setup --server`. A fixture owner signs in over verified HTTPS, checks the exact name on the consent page, and chooses Connect. The Server reports
   `Tightbeam on <short hostname>` for the default and the chosen name for `--label`.
   Both connections keep the same local account key and separate identity and state directories.
+  Browser setup is complete when Connect is confirmed, the Agent reports approved enrollment,
+  and the native identity can read its connection from `/v2/me`. If setup emits a test
+  question, the scenario verifies it in the person inbox and answers it.
   This scenario uses the actual bundled Agent, which must match `--agent-binary`; it does not
   replace it with the compatibility recording shim.
 - `agent-stderr` (a few minutes): the Agent under test runs behind a wrapper that writes, on stderr
