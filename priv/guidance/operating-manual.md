@@ -139,9 +139,13 @@ refreshes the skill its `setup` installed the first time it runs a command;
 
 When the gateway has more than one Harklight connection, add
 `--account <name>` to send on a named one; without it, a new conversation
-uses the default connection. Bare item IDs also select the default connection
-for show, progress, revise, retract, settle, follow and retry. Add
-`--account <name>` to those item commands to select a named connection.
+uses the user's selection set by `tightbeam harklight-default <name>`, then the
+installation's selection, then the gateway's own connection. Connect a
+user-owned account with `tightbeam harklight-connect <name>` and approve the
+displayed link. For a self-hosted Server, add `--server <https-origin>`. Bare item IDs use the same selection for show, progress, revise,
+retract, settle, follow and retry. Add
+`--account <name>` to those item commands to select a named connection, or
+`--ambient` to select the gateway's original connection.
 Original operation IDs, conversation handles and wakes retain their saved
 connection.
 

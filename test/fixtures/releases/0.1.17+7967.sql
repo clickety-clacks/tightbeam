@@ -173,8 +173,8 @@ CREATE TABLE admin_projection_versions (
   PRIMARY KEY (resource, primaryKey)
 );
 INSERT INTO admin_projection_versions VALUES('config','first-run-tour',1,1735689600000,NULL,NULL);
-INSERT INTO admin_projection_versions VALUES('identity','served',1,1735689600000,'5f1a081a44e72f8c3668b81aba8489fbcc141a236bd72171cba503268beb7991','{"conflicts":[],"liveRevision":"4801f6f1d7987ffd7cd90b5de78b7ccc1c9fe98a","name":"served","sessionRevisions":{},"staleness":[],"state":"ready"}');
-INSERT INTO admin_projection_versions VALUES('kungfu','sentinels',1,1735689600000,'3fb6c11897e5c5d0ee3761a7dbdc67cd3cbb61144ae25dd2485fd1d21d3f1dda','{"documents":[],"installedRevision":null,"name":"sentinels","phrases":[],"purpose":"Share generic event subscription tools and a read-only Matrix event watcher.","rootArchetype":"default","status":"available"}');
+INSERT INTO admin_projection_versions VALUES('identity','served',1,1735689600000,'6aa932dcff784e135136fb84e85e45f3d51ecc220e09eca181a499a3c9c9ac48','{"conflicts":[],"liveRevision":"4ceedc3de1b61ef76394d18e6cabfe7a6540b206","name":"served","sessionRevisions":{},"staleness":[],"state":"ready"}');
+INSERT INTO admin_projection_versions VALUES('kungfu','sentinels',1,1735689600000,'1ae587b89bd67ecc73f423e7d90f2b27ad31f156dbcb48c45f34609c4cbb4005','{"documents":[],"installedRevision":null,"name":"sentinels","phrases":[],"purpose":"Share generic event subscription tools, a read-only Matrix event watcher and a Discord bot watcher that can post replies.","rootArchetype":"default","status":"available"}');
 INSERT INTO admin_projection_versions VALUES('kungfu','uncle-enzo',1,1735689600000,'616361252b118498dd19d835169704ad24166788a00af882d2a48ef8652c6e78','{"documents":[{"content":"# Uncle Enzo capabilities\n\nExec holds the operator''s intent and deliverators own assigned outcomes. For work that uses GitHub, deliverators and generics can use the elected GitHub skills directly. The deliverator retains feature ownership and can give a generic a bounded independent review. They provide change, observation, integration and release procedures. Repository policy supplies the branches, review rules and release method.\n","path":"capabilities.md","sha256":"b456f4160ac4fe9a4a3ba23ffecdd37e343e13fe86cf1012ab92b0d8e815ba05"}],"installedRevision":null,"name":"uncle-enzo","phrases":["I want each feature to have one owner who sees it through.","I want my agents to coordinate with each other directly.","I want one agent to talk to, and I don''t want it buried in status traffic.","My coordinators spend more time messaging each other than shipping."],"purpose":"Run your organization with executives who hold your intent and talk to you, and deliverators who own getting each feature or concern delivered.","rootArchetype":"uncle-enzo.exec","status":"available"}');
 INSERT INTO admin_projection_versions VALUES('users','fixture',1,1735689600000,NULL,NULL);
 CREATE TABLE identity_publication_markers (
@@ -1343,12 +1343,6 @@ CREATE TABLE harklight_feed_pauses (
   handle TEXT PRIMARY KEY REFERENCES harklight_wake_handles(handle),
   diagnostic TEXT NOT NULL
 );
-CREATE TABLE harklight_wake_requests (
-  senderId TEXT NOT NULL,
-  messageId TEXT NOT NULL,
-  handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
-  PRIMARY KEY(senderId,messageId)
-);
 CREATE TABLE harklight_wake_follows (
   followId TEXT PRIMARY KEY,
   sessionKey TEXT NOT NULL REFERENCES sessions(sessionKey),
@@ -1361,6 +1355,13 @@ CREATE TABLE harklight_wake_follows (
   endedAt INTEGER,
   CHECK ((kind='conversation' AND senderId IS NULL AND messageId='') OR
          (kind='message' AND senderId IS NOT NULL AND messageId<>''))
+);
+CREATE TABLE harklight_agent_captures (
+  connectionId TEXT NOT NULL,
+  eventId TEXT NOT NULL,
+  opId TEXT NOT NULL REFERENCES harklight_send_operations(opId),
+  envelope TEXT NOT NULL,
+  PRIMARY KEY(connectionId,eventId)
 );
 CREATE TABLE harklight_wake_entries (
   handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
@@ -1399,6 +1400,9 @@ CREATE TABLE harklight_wake_suppressed_entries (
   PRIMARY KEY(handle,eventId),
   UNIQUE(handle,feedCursor)
 );
+CREATE TABLE harklight_scoped_resumes (
+  handle TEXT PRIMARY KEY REFERENCES harklight_wake_handles(handle)
+);
 CREATE TABLE harklight_listener_outages (
   handle TEXT PRIMARY KEY REFERENCES harklight_wake_handles(handle),
   episode TEXT NOT NULL,
@@ -1408,6 +1412,16 @@ CREATE TABLE harklight_listener_outages (
   operation TEXT,
   diagnostic TEXT,
   checkpoint INTEGER NOT NULL DEFAULT -1
+);
+CREATE TABLE harklight_outage_recoveries (
+  handle TEXT PRIMARY KEY REFERENCES harklight_wake_handles(handle),
+  episode TEXT NOT NULL
+);
+CREATE TABLE harklight_focus_subscriptions (
+  sessionKey TEXT PRIMARY KEY REFERENCES sessions(sessionKey),
+  subscribedAt INTEGER NOT NULL,
+  expiresAt INTEGER NOT NULL,
+  expiryWakeId TEXT NOT NULL
 );
 CREATE TABLE harklight_operation_pauses (
   opId TEXT PRIMARY KEY,
@@ -1421,28 +1435,6 @@ CREATE TABLE harklight_command_results (
   outcome TEXT NOT NULL,
   effects TEXT NOT NULL
 );
-CREATE TABLE harklight_subscription_ends (
-  senderId TEXT NOT NULL,
-  messageId TEXT NOT NULL,
-  handle TEXT NOT NULL,
-  opId TEXT NOT NULL,
-  replacementId TEXT,
-  state TEXT NOT NULL CHECK(state IN ('ended','open')),
-  acknowledgment TEXT NOT NULL CHECK(acknowledgment IN ('not_needed','pending','acknowledged','failed')),
-  ackEventId TEXT,
-  reason TEXT,
-  PRIMARY KEY(senderId,messageId)
-);
-CREATE TABLE harklight_follow_message_ends (
-  senderId TEXT NOT NULL,
-  messageId TEXT NOT NULL,
-  handle TEXT NOT NULL,
-  opId TEXT NOT NULL,
-  replacementId TEXT,
-  endedBySessionKey TEXT,
-  endKind TEXT NOT NULL CHECK(endKind IN ('retracted','superseded','terminal')),
-  PRIMARY KEY(senderId,messageId)
-);
 CREATE TABLE harklight_held_terminals (
   handle TEXT NOT NULL,
   eventId TEXT NOT NULL,
@@ -1454,6 +1446,38 @@ CREATE TABLE harklight_held_terminals (
 CREATE TABLE harklight_entry_context (
   wakeId TEXT PRIMARY KEY REFERENCES wakes(wakeId),
   statement TEXT NOT NULL
+);
+CREATE TABLE harklight_account_keys_v2 (
+  id INTEGER PRIMARY KEY CHECK(id=0)
+);
+INSERT INTO harklight_account_keys_v2 VALUES(0);
+CREATE TABLE IF NOT EXISTS "harklight_wake_requests" (
+  senderId TEXT NOT NULL,
+  messageId TEXT NOT NULL,
+  handle TEXT NOT NULL REFERENCES harklight_wake_handles(handle),
+  PRIMARY KEY(handle,senderId,messageId)
+);
+CREATE TABLE IF NOT EXISTS "harklight_subscription_ends" (
+  senderId TEXT NOT NULL,
+  messageId TEXT NOT NULL,
+  handle TEXT NOT NULL,
+  opId TEXT NOT NULL,
+  replacementId TEXT,
+  state TEXT NOT NULL CHECK(state IN ('ended','open')),
+  acknowledgment TEXT NOT NULL CHECK(acknowledgment IN ('not_needed','pending','acknowledged','failed')),
+  ackEventId TEXT,
+  reason TEXT,
+  PRIMARY KEY(handle,senderId,messageId)
+);
+CREATE TABLE IF NOT EXISTS "harklight_follow_message_ends" (
+  senderId TEXT NOT NULL,
+  messageId TEXT NOT NULL,
+  handle TEXT NOT NULL,
+  opId TEXT NOT NULL,
+  replacementId TEXT,
+  endedBySessionKey TEXT,
+  endKind TEXT NOT NULL CHECK(endKind IN ('retracted','superseded','terminal')),
+  PRIMARY KEY(handle,senderId,messageId)
 );
 CREATE TABLE harklight_handoff_receipts (
   wakeId TEXT PRIMARY KEY REFERENCES wakes(wakeId),
@@ -1505,7 +1529,7 @@ CREATE TABLE rail_scope_migrations (
   reportJson  TEXT NOT NULL,
   completedAt INTEGER NOT NULL
 );
-INSERT INTO rail_scope_migrations VALUES('rail-scope-v1','{"flagged_conditions":[],"removed_entries":[],"result_revision":"4801f6f1d7987ffd7cd90b5de78b7ccc1c9fe98a","rewritten_names":[],"schema":"tightbeam-rail-scope-migration/v1","source_revision":"623b20abf38927c39cf10bf8111dbdd047594944","status":"complete","stops":[]}',1735689600000);
+INSERT INTO rail_scope_migrations VALUES('rail-scope-v1','{"flagged_conditions":[],"removed_entries":[],"result_revision":"4ceedc3de1b61ef76394d18e6cabfe7a6540b206","rewritten_names":[],"schema":"tightbeam-rail-scope-migration/v1","source_revision":"7a703d39a32842a3d56cc3ee40494a7d5f0fa40d","status":"complete","stops":[]}',1735689600000);
 CREATE TABLE harness_switch_contexts (
   contextId TEXT PRIMARY KEY,
   sessionKey TEXT NOT NULL REFERENCES sessions(sessionKey),
@@ -1877,7 +1901,7 @@ CREATE TABLE harness_health_schema_stamp (
   predecessorObjectSetSha256 TEXT NOT NULL,
   appliedAt INTEGER NOT NULL
 );
-INSERT INTO harness_health_schema_stamp VALUES('harness-health-other-v1-019','fresh','c811a7a0584197a7111e317f128b1bd9c08b21450511654b84f691ecc325a150',1735689600000);
+INSERT INTO harness_health_schema_stamp VALUES('harness-health-other-v2-019','fresh','94d6782d13c02369cfa3ad0c519b1596ccb04294768693e54023a76b583bb2e5',1735689600000);
 CREATE TABLE turn_lifecycle_events (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   turnSeq      INTEGER NOT NULL REFERENCES turns(seq),
@@ -2319,8 +2343,8 @@ CREATE TABLE row_reaction_actions (
   UNIQUE(org,family,eventId,slot),
   FOREIGN KEY(org,eventId) REFERENCES row_reaction_events(org,eventId)
 );
-INSERT INTO row_reaction_actions VALUES('reaction_0000000000000000000000000000000000000000000000000000000000000002','fixture','work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003','r04-work-item','notice','{"value":{"arguments":{"title":"Fixture work","work_item_id":"wi_00000000-0000-4000-8000-000000000003"},"due_at":1735776000000,"on_unavailable":"schedule","origin":"process:tightbeam","owner_user_id":"fixture","reference":{"expected":null,"field":"routingWakeId","id":"wi_00000000-0000-4000-8000-000000000003","resource":"work_item"},"sender_scheduled":true,"session_key":"agent:main:clawline:fixture:main","template":"work-item-routing","wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","work_item_id":"wi_00000000-0000-4000-8000-000000000003"},"slot":"notice","family":"r04-work-item","selected":true,"kind":"notice","identity":["fixture","r04-work-item","work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003","notice"],"withdraw":null,"rule":"r04-work-item-notice","provenance":{"bundle":"substrate","content_sha256":"0000000000000000000000000000000000000000000000000000000000000004","revision":"4801f6f1d7987ffd7cd90b5de78b7ccc1c9fe98a","source":"rules/row-reaction-work-items.toml"},"source_event_id":"work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003"}','0000000000000000000000000000000000000000000000000000000000000005','pending','{"compact_slate":false,"delivery":"queued","emitted":{"due_at":1735776000000,"origin":"process:tightbeam","owner_user_id":"fixture","prompt":"route it or icebox it — work item wi_00000000-0000-4000-8000-000000000003: Fixture work","sender_scheduled":true,"session_key":"agent:main:clawline:fixture:main","wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","work_item_id":"wi_00000000-0000-4000-8000-000000000003"},"intent_wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","requested_due_at":1735776000000,"wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003"}',1,NULL,1735689600000);
-INSERT INTO row_reaction_actions VALUES('reaction_0000000000000000000000000000000000000000000000000000000000000006','fixture','work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002','r04-work-item-withdraw','withdraw','{"value":{"reference":{"expected":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","field":"routingWakeId","id":"wi_00000000-0000-4000-8000-000000000003","resource":"work_item"},"session_key":"agent:main:clawline:fixture:main","wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","withdraw":{"outcome":{"disposition_id":"asg_00000000-0000-4000-8000-000000000002","disposition_kind":"assignment_transition","kind":"disposition","liveness_trigger":{"id":"wi_00000000-0000-4000-8000-000000000003","kind":"routing_bracket"}},"reason_kind":"routing_bracket_satisfied","requester_id":"tightbeam:work-items","source_id":"asg_00000000-0000-4000-8000-000000000002","source_kind":"assignment_transition"}},"slot":"withdraw","family":"r04-work-item-withdraw","selected":true,"kind":"cancel_notice","identity":["fixture","r04-work-item-withdraw","work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002","withdraw"],"withdraw":null,"rule":"r04-work-item-withdraw","provenance":{"bundle":"substrate","content_sha256":"0000000000000000000000000000000000000000000000000000000000000004","revision":"4801f6f1d7987ffd7cd90b5de78b7ccc1c9fe98a","source":"rules/row-reaction-work-items.toml"},"source_event_id":"work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002"}','0000000000000000000000000000000000000000000000000000000000000007','accepted','{"canceled_wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003"}',1,NULL,1735689600000);
+INSERT INTO row_reaction_actions VALUES('reaction_0000000000000000000000000000000000000000000000000000000000000002','fixture','work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003','r04-work-item','notice','{"value":{"arguments":{"title":"Fixture work","work_item_id":"wi_00000000-0000-4000-8000-000000000003"},"due_at":1735776000000,"on_unavailable":"schedule","origin":"process:tightbeam","owner_user_id":"fixture","reference":{"expected":null,"field":"routingWakeId","id":"wi_00000000-0000-4000-8000-000000000003","resource":"work_item"},"sender_scheduled":true,"session_key":"agent:main:clawline:fixture:main","template":"work-item-routing","wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","work_item_id":"wi_00000000-0000-4000-8000-000000000003"},"slot":"notice","family":"r04-work-item","selected":true,"kind":"notice","identity":["fixture","r04-work-item","work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003","notice"],"withdraw":null,"rule":"r04-work-item-notice","provenance":{"bundle":"substrate","content_sha256":"0000000000000000000000000000000000000000000000000000000000000004","revision":"4ceedc3de1b61ef76394d18e6cabfe7a6540b206","source":"rules/row-reaction-work-items.toml"},"source_event_id":"work-item:wi_00000000-0000-4000-8000-000000000003:created:work_item:wi_00000000-0000-4000-8000-000000000003"}','0000000000000000000000000000000000000000000000000000000000000005','pending','{"compact_slate":false,"delivery":"queued","emitted":{"due_at":1735776000000,"origin":"process:tightbeam","owner_user_id":"fixture","prompt":"route it or icebox it — work item wi_00000000-0000-4000-8000-000000000003: Fixture work","sender_scheduled":true,"session_key":"agent:main:clawline:fixture:main","wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","work_item_id":"wi_00000000-0000-4000-8000-000000000003"},"intent_wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","requested_due_at":1735776000000,"wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003"}',1,NULL,1735689600000);
+INSERT INTO row_reaction_actions VALUES('reaction_0000000000000000000000000000000000000000000000000000000000000006','fixture','work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002','r04-work-item-withdraw','withdraw','{"value":{"reference":{"expected":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","field":"routingWakeId","id":"wi_00000000-0000-4000-8000-000000000003","resource":"work_item"},"session_key":"agent:main:clawline:fixture:main","wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003","withdraw":{"outcome":{"disposition_id":"asg_00000000-0000-4000-8000-000000000002","disposition_kind":"assignment_transition","kind":"disposition","liveness_trigger":{"id":"wi_00000000-0000-4000-8000-000000000003","kind":"routing_bracket"}},"reason_kind":"routing_bracket_satisfied","requester_id":"tightbeam:work-items","source_id":"asg_00000000-0000-4000-8000-000000000002","source_kind":"assignment_transition"}},"slot":"withdraw","family":"r04-work-item-withdraw","selected":true,"kind":"cancel_notice","identity":["fixture","r04-work-item-withdraw","work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002","withdraw"],"withdraw":null,"rule":"r04-work-item-withdraw","provenance":{"bundle":"substrate","content_sha256":"0000000000000000000000000000000000000000000000000000000000000004","revision":"4ceedc3de1b61ef76394d18e6cabfe7a6540b206","source":"rules/row-reaction-work-items.toml"},"source_event_id":"work-item:wi_00000000-0000-4000-8000-000000000003:transition:assignment_transition:asg_00000000-0000-4000-8000-000000000002"}','0000000000000000000000000000000000000000000000000000000000000007','accepted','{"canceled_wake_id":"w_reaction_0000000000000000000000000000000000000000000000000000000000000003"}',1,NULL,1735689600000);
 CREATE TABLE row_reaction_cutovers (
   source TEXT PRIMARY KEY, watermark TEXT NOT NULL, adoptedAt INTEGER NOT NULL,
   heldCount INTEGER NOT NULL
@@ -3252,18 +3276,19 @@ CREATE INDEX runtime_changes_pending
 CREATE INDEX health_redelivery_pending ON health_redelivery_attempts(sourceHarness,sourceHost,sourceTurnSeq) WHERE redeliveryTurnSeq IS NULL AND cycleReleaseTurnSeq IS NULL;
 CREATE UNIQUE INDEX health_redelivery_cycle_release_turn ON health_redelivery_attempts(cycleReleaseTurnSeq) WHERE cycleReleaseTurnSeq IS NOT NULL;
 CREATE INDEX health_redelivery_cycle_release_pending ON health_redelivery_attempts(cycleReleaseCorrelation,sourceHarness,sourceHost) WHERE cycleReleaseCorrelation IS NOT NULL AND cycleReleaseTurnSeq IS NULL;
-CREATE UNIQUE INDEX harklight_send_bound_request
-  ON harklight_send_operations(senderId,messageId);
 CREATE INDEX harklight_pending_supersedes_target
   ON harklight_pending_supersedes(senderId,messageId,opId);
 CREATE UNIQUE INDEX harklight_wake_follows_open
   ON harklight_wake_follows(sessionKey,kind,handle,messageId) WHERE state='open';
-CREATE INDEX harklight_wake_requests_handle
-  ON harklight_wake_requests(handle);
 CREATE INDEX harklight_wake_follows_handle
   ON harklight_wake_follows(handle,state,kind,messageId);
 CREATE INDEX harklight_wake_deliveries_session
   ON harklight_wake_deliveries(sessionKey,handle,eventId);
+CREATE UNIQUE INDEX harklight_send_bound_request
+  ON harklight_send_operations(
+    CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload,'$.account'),'') END,
+    senderId,messageId);
+CREATE INDEX harklight_wake_requests_handle ON harklight_wake_requests(handle);
 CREATE INDEX harklight_handoff_receipts_pending
   ON harklight_handoff_receipts(turnSeq,wakeId) WHERE completedAt IS NULL;
 CREATE INDEX harklight_bounces_owed
@@ -3414,7 +3439,7 @@ WHEN NOT (
    NEW.state = 'resolved' AND NEW.resolvedAt IS NOT NULL AND
      NEW.resolutionObservationId IS NOT NULL AND
      (NEW.resolvedFactId IS NOT NULL OR
-      (OLD.failureClass = 'other' AND NOT EXISTS (
+      (OLD.failureClass = 'other' AND EXISTS (
         SELECT 1 FROM harness_health_incidents remaining
         WHERE remaining.id != OLD.id AND remaining.harness = OLD.harness AND
               remaining.host = OLD.host AND remaining.failureClass = 'other' AND
@@ -3429,7 +3454,7 @@ WHEN NOT (
   OR
   (OLD.state = 'open' AND NEW.state = 'expired' AND NEW.expiredAt IS NOT NULL AND
    (NEW.expiryFactId IS NOT NULL OR
-    (OLD.failureClass = 'other' AND NOT EXISTS (
+    (OLD.failureClass = 'other' AND EXISTS (
       SELECT 1 FROM harness_health_incidents remaining
       WHERE remaining.id != OLD.id AND remaining.harness = OLD.harness AND
             remaining.host = OLD.host AND remaining.failureClass = 'other' AND

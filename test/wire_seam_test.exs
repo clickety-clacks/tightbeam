@@ -884,16 +884,6 @@ defmodule Tightbeam.Wire.SeamTest do
   end
 
   test "focus subscribe crosses the router with the calling session as subscriber", ctx do
-    previous = Application.fetch_env(:tightbeam, :harklight_focus_optin)
-    Application.put_env(:tightbeam, :harklight_focus_optin, true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :harklight_focus_optin, value)
-        :error -> Application.delete_env(:tightbeam, :harklight_focus_optin)
-      end
-    end)
-
     :ok = Tightbeam.HarklightFocus.ensure_schema(ctx.db)
     session = create_session(ctx.db, "wire-harklight-focus", "carla")
 

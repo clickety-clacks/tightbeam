@@ -48,6 +48,42 @@
         "envelope": {"type": "object", "stdin": true, "required": true}
       }
     },
+    "harklight-connect": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "account": {"type": "string", "positional": 1, "required": true},
+        "server": {"type": "string", "flag": "server"},
+        "caPem": {"type": "string", "flag": "ca-file"}
+      }
+    },
+    "harklight-connect-status": {
+      "surface": "server-only",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "account": {"type": "string", "required": true},
+        "attemptId": {"type": "string", "required": true}
+      }
+    },
+    "harklight-default": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "account": {"type": "string", "positional": 1},
+        "clear": {"type": "boolean", "flag": "clear"},
+        "ambient": {"type": "boolean", "flag": "ambient"}
+      },
+      "exactlyOne": [["account", "clear", "ambient"]]
+    },
     "harklight-focus": {
       "surface": "cli",
       "callers": ["session", "organization"],
@@ -71,6 +107,7 @@
       "effects": [],
       "strict": true,
       "params": {
+        "ambientAccount": {"type": "boolean", "flag": "ambient"},
         "account": {"type": "string", "flag": "account"},
         "messageId": {"type": "string", "flag": "message", "required": true},
         "chat": {"type": "boolean", "flag": "chat"}

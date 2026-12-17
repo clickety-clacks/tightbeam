@@ -245,17 +245,6 @@ defmodule Tightbeam.HarklightWakesTest do
       end)
     end
 
-    flag = :harklight_focus_optin
-    previous = Application.fetch_env(:tightbeam, flag)
-    Application.put_env(:tightbeam, flag, tags[:focus_optin] == true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
-        :error -> Application.delete_env(:tightbeam, flag)
-      end
-    end)
-
     db = :"harklight_wakes_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = ensure_all_schemas(db)
@@ -1207,6 +1196,163 @@ defmodule Tightbeam.HarklightWakesTest do
     assert_snapshot_open!(db, agent)
   end
 
+  @tag :shared_feed
+  @tag :pending_open_disabled
+  test "flag-off opens an untouched shared conversation with pending delivery", %{db: db} do
+    assert {:ok, [[0]]} =
+             DB.query(db, "SELECT lastCursor FROM harklight_wake_handles WHERE handle=?1", [
+               @handle
+             ])
+
+    Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+    assert {:ok, {:pending, {nil, nil}, nil}} =
+             Tightbeam.HarklightFeedPosition.start(db, @handle, false)
+  end
+
+  for declaration <- [:missing, :other_sender] do
+    @previous_declaration declaration
+    @tag :shared_feed
+    @tag :pending_open_disabled
+    test "an empty shared read adopts an older named conversation with #{declaration} declaration",
+         %{db: db} do
+      with_hosted_account!()
+
+      assert {:ok, _} =
+               DB.query(db, "DELETE FROM harklight_scoped_resumes WHERE handle=?1", [@handle])
+
+      assert {:ok, _} =
+               DB.query(
+                 db,
+                 "UPDATE harklight_send_operations SET payload=json_set(payload,'$.account','hosted') WHERE handle=?1",
+                 [@handle]
+               )
+
+      if @previous_declaration == :other_sender do
+        assert {:ok, _} =
+                 DB.query(
+                   db,
+                   "INSERT INTO harklight_account_feeds(account,rev,owners) VALUES('hosted',8,?1)",
+                   [JSON.encode!(["other"])]
+                 )
+      end
+
+      assert :ok = HarklightWakes.ensure_schema(db)
+      assert {:ok, []} = DB.query(db, "SELECT handle FROM harklight_scoped_resumes")
+
+      fake_harklight_agent!(
+        """
+        case "$*" in
+          'read --all-sessions --pending --prepare --owner sender')
+            printf '%s\\n' '{"kind":"baseline_prepared","answers":"all","rev":8,"token":"page"}'
+            exit 0 ;;
+          'read --all-sessions --pending --resume page --owner sender')
+            printf '%s\\n' '{"kind":"baseline","rev":8}' '{"kind":"baseline_complete","rev":8}'
+            exit 0 ;;
+          'listen --follow --all-sessions --after 8 --on-expired exit --owner sender')
+            printf '%s\\n' '{"kind":"caught_up","rev":8}' ;;
+          *) exit 2 ;;
+        esac
+        exec sleep 30
+        """,
+        "0.2.34"
+      )
+
+      start_supervised!({HarklightWakes, db: db})
+
+      assert eventually(fn ->
+               DB.query(db, "SELECT account,owners,recoveryToken FROM harklight_account_feeds") ==
+                 {:ok, [["hosted", JSON.encode!(["sender"]), nil]]} and
+                 DB.query(db, "SELECT handle FROM harklight_scoped_resumes") == {:ok, [[@handle]]}
+             end)
+
+      assert {:ok, []} = DB.query(db, "SELECT eventId FROM harklight_wake_entries")
+      :ok = stop_supervised(HarklightWakes)
+      Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+      assert {:ok, {:pending, {nil, nil}, nil}} =
+               Tightbeam.HarklightFeedPosition.start(db, @handle, false)
+    end
+  end
+
+  @tag :shared_feed
+  test "a shared declaration and re-registration preserve a mixed legacy first-open hold", %{
+    db: db,
+    call: call
+  } do
+    restore_older_shared_state!(db)
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO harklight_wake_requests(senderId,messageId,handle) VALUES('sender','older',?1)",
+               [@handle]
+             )
+
+    assert {:ok, _} =
+             DB.transaction(db, fn txn ->
+               Tightbeam.HarklightFeedPosition.adopt_shared_owners_in_txn(txn, "", ["sender"])
+             end)
+
+    assert %{state: "registered"} = HarklightWakes.register(db, call)
+    Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+    for pending_open? <- [false, true] do
+      Application.put_env(:tightbeam, :harklight_pending_open_enabled, pending_open?)
+
+      assert {:error, "harklight_first_open_pending", _} =
+               HarklightWakes.first_open_pending(db, @handle)
+    end
+  end
+
+  @tag :shared_feed
+  @tag :pending_open_disabled
+  test "a stale shared declaration does not change a later scoped first open", %{
+    db: db,
+    call: call
+  } do
+    restore_older_shared_state!(db)
+    Application.put_env(:tightbeam, :harklight_shared_feed, false)
+
+    handle = "2ee5963c-a355-4ec8-9478-38a329684a69"
+    op = "7b376fa4-ecba-41ad-8336-0dc62028f160"
+
+    payload =
+      @payload
+      |> JSON.decode!()
+      |> put_in(["request", "session_handle"], handle)
+      |> put_in(["request", "message", "message_id"], "other")
+      |> JSON.encode!()
+
+    result =
+      @result
+      |> JSON.decode!()
+      |> Map.merge(%{"session" => handle, "request" => "other"})
+      |> JSON.encode!()
+
+    assert %{state: "pending"} = HarklightWakes.prepare_send(db, call, op, payload)
+
+    assert %{state: "registered"} =
+             HarklightWakes.bind_send(db, call, op, payload, result, handle, "sender", "other")
+
+    assert :ok = HarklightWakes.ensure_schema(db)
+    assert {:ok, :snapshot} = Tightbeam.HarklightFeedPosition.start(db, handle, false)
+  end
+
+  defp restore_older_shared_state!(db) do
+    assert {:ok, _} =
+             DB.query(db, "DELETE FROM harklight_scoped_resumes WHERE handle=?1", [@handle])
+
+    assert {:ok, _} =
+             DB.query(
+               db,
+               "INSERT INTO harklight_account_feeds(account,rev,owners) VALUES('',1,?1)",
+               [
+                 JSON.encode!(["sender"])
+               ]
+             )
+  end
+
   @tag :pending_open_disabled
   test "default first-open hold still requires explicit retry for an older conversation", %{
     db: db
@@ -2146,19 +2292,6 @@ defmodule Tightbeam.HarklightWakesTest do
     }
   end
 
-  defp with_postclose_chat_clause(value) do
-    flag = :harklight_postclose_chat_clause
-    previous = Application.fetch_env(:tightbeam, flag)
-    Application.put_env(:tightbeam, flag, value)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, flag, value)
-        :error -> Application.delete_env(:tightbeam, flag)
-      end
-    end)
-  end
-
   defp claimed_prompt(db, wake_id, prompt) do
     {:ok, decorated} =
       DB.transaction(db, &HarklightLifecycle.decorate_turn_in_txn(&1, wake_id, prompt))
@@ -2186,7 +2319,6 @@ defmodule Tightbeam.HarklightWakesTest do
   test "a chat after the message closes carries the minutes left when the agent receives it", %{
     db: db
   } do
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 6 * 60_000 + 30_000)
     prompt = claimed_prompt(db, entry_wake(db, "discussion"), "base")
 
@@ -2200,7 +2332,6 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "a chat received after its window reports no minutes left", %{db: db} do
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) - 5 * 60_000)
 
     assert claimed_prompt(db, entry_wake(db, "discussion"), "base") =~
@@ -2208,7 +2339,6 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "one minute left reads in the singular", %{db: db} do
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 30_000)
 
     assert claimed_prompt(db, entry_wake(db, "discussion"), "base") =~
@@ -2222,7 +2352,6 @@ defmodule Tightbeam.HarklightWakesTest do
     alias Tightbeam.NoticeBatcher
     start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 6 * 60_000 + 30_000)
     root = entry_wake(db, "discussion")
 
@@ -2258,7 +2387,6 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "a reused prompt's earlier clause is replaced with a fresh one", %{db: db} do
-    with_postclose_chat_clause(true)
     capture_late_chat(db, System.system_time(:millisecond) + 60_000)
 
     stale =
@@ -2274,7 +2402,6 @@ defmodule Tightbeam.HarklightWakesTest do
     db: db,
     main: main
   } do
-    with_postclose_chat_clause(true)
     follower = follower_session(db, main, "agent:postclose-follower")
 
     {:ok, _} =
@@ -2299,17 +2426,8 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   test "a chat without a chat window carries no post-close clause", %{db: db} do
-    with_postclose_chat_clause(true)
-
     assert :ok =
              HarklightWakes.capture_feed(db, @handle, 1, [feed_chat(1, "request", "open")], :live)
-
-    assert claimed_prompt(db, entry_wake(db, "discussion"), "base") == "base"
-  end
-
-  test "the post-close clause stays off while its flag is off", %{db: db} do
-    with_postclose_chat_clause(false)
-    capture_late_chat(db, System.system_time(:millisecond) + 60_000)
 
     assert claimed_prompt(db, entry_wake(db, "discussion"), "base") == "base"
   end
@@ -10640,54 +10758,6 @@ defmodule Tightbeam.HarklightWakesTest do
     Process.whereis(HarklightWakes)
   end
 
-  test "a live focus frame proves recovery after an empty catch-up", %{db: db} do
-    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
-    now = System.system_time(:millisecond)
-
-    assert {:ok, [@handle, episode, ^now, nil]} =
-             DB.transaction(db, fn txn ->
-               Tightbeam.HarklightListenerOutage.start_in_txn(
-                 txn,
-                 @handle,
-                 {"listener_terminated", nil, nil},
-                 now
-               )
-             end)
-
-    assert {:ok, :notified} =
-             Tightbeam.HarklightListenerOutage.notify(db, @handle, episode, now, 0)
-
-    gate = Path.join(System.tmp_dir!(), "live-focus-#{System.unique_integer([:positive])}")
-    on_exit(fn -> File.rm(gate) end)
-
-    fake_harklight_agent!("""
-    printf '%s\n' '{"kind":"caught_up","rev":5}' '{"kind":"focus","data":{}}'
-    while [ ! -f '#{gate}' ]; do sleep 0.05; done
-    printf '%s\n' '{"kind":"focus","data":{"focus":{}}}'
-    while :; do sleep 1; done
-    """)
-
-    manager = start_supervised!({HarklightWakes, db: db})
-
-    assert eventually(fn ->
-             state = :sys.get_state(manager)
-             map_size(state.workers) == 1 and MapSet.size(state.starts_in_flight) == 0
-           end)
-
-    assert {:ok, [[@handle, ^episode, ^now, _]]} = Tightbeam.HarklightListenerOutage.pending(db)
-    File.write!(gate, "")
-    assert eventually(fn -> Tightbeam.HarklightListenerOutage.pending(db) == {:ok, []} end)
-
-    assert eventually(fn ->
-             DB.query(db, "SELECT count(*) FROM wakes WHERE wakeId=?1", [
-               "w_harklight_listening_" <> episode
-             ]) == {:ok, [[1]]}
-           end)
-
-    assert {:ok, [[5]]} = DB.query(db, "SELECT rev FROM harklight_feed_checkpoints")
-  end
-
-  @tag :focus_optin
   test "with opt-in focus a live focus frame is ignored without a database write", %{db: db} do
     :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
     now = System.system_time(:millisecond)
@@ -10749,7 +10819,6 @@ defmodule Tightbeam.HarklightWakesTest do
              ])
   end
 
-  @tag :focus_optin
   test "with opt-in focus the steady timer still finishes a recovered outage", %{db: db} do
     :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
     now = System.system_time(:millisecond)
@@ -10781,63 +10850,6 @@ defmodule Tightbeam.HarklightWakesTest do
                "w_harklight_listening_" <> episode
              ]) == {:ok, [[1]]}
            end)
-  end
-
-  test "an overloaded focus outage completion keeps the live feed and completes later", %{
-    db: db
-  } do
-    :ok = HarklightWakes.capture_feed(db, @handle, 5, [], :live)
-    now = System.system_time(:millisecond)
-
-    assert {:ok, [@handle, _episode, ^now, nil]} =
-             DB.transaction(db, fn txn ->
-               Tightbeam.HarklightListenerOutage.start_in_txn(
-                 txn,
-                 @handle,
-                 {"listener_terminated", nil, nil},
-                 now
-               )
-             end)
-
-    gate = Path.join(System.tmp_dir!(), "focus-overload-#{System.unique_integer([:positive])}")
-    on_exit(fn -> File.rm(gate) end)
-
-    fake_harklight_agent!("""
-    printf '%s\n' '{"kind":"caught_up","rev":5}'
-    while [ ! -f '#{gate}' ]; do sleep 0.05; done
-    printf '%s\n' '{"kind":"focus","data":{"focus":{}}}'
-    while :; do sleep 1; done
-    """)
-
-    proxy = start_supervised!({OverloadedWritesDB, {db, self()}})
-    manager = start_supervised!({HarklightWakes, db: proxy})
-
-    assert eventually(fn ->
-             state = :sys.get_state(manager)
-             map_size(state.workers) == 1 and MapSet.size(state.starts_in_flight) == 0
-           end)
-
-    [worker] = Map.values(:sys.get_state(manager).workers)
-
-    log =
-      capture_log(fn ->
-        :ok = GenServer.call(proxy, {:refusing, true})
-        File.write!(gate, "")
-        assert_receive {:write_refused, _}, 5_000
-        assert_receive {:write_refused, _}, 5_000
-
-        # The refusals neither end the feed nor stop its retries.
-        assert Process.alive?(worker)
-        assert {:ok, [[@handle, _, ^now, _]]} = Tightbeam.HarklightListenerOutage.pending(db)
-
-        :ok = GenServer.call(proxy, {:refusing, false})
-        assert eventually(fn -> Tightbeam.HarklightListenerOutage.pending(db) == {:ok, []} end)
-      end)
-
-    assert Process.alive?(worker)
-    assert :sys.get_state(manager).workers |> Map.values() == [worker]
-    refute log =~ "capture_unavailable"
-    refute log =~ "feed outage completion failed"
   end
 
   test "empty catch-up keeps counting consecutive failures", %{db: db} do

@@ -23,7 +23,9 @@ Configure model, effort, and context window as separate fields. The model and an
 | `TIGHTBEAM_DEFAULT_MODEL` | The default model for new sessions. Use a model available in the default harness. |
 | `TIGHTBEAM_DEFAULT_EFFORT` | The default reasoning effort for models with effort tiers. |
 | `TIGHTBEAM_DEFAULT_CONTEXT` | The default context-window variant where the model offers a choice. |
-| `TIGHTBEAM_HARKLIGHT_ACCOUNTS` | Named Harklight connections for `tightbeam harklight-send --account <name>`, as a JSON object of name to the Harklight Agent environment for that connection, for example `{"hosted":{"HARKLIGHT_IDENTITY_DIR":"/path","HARKLIGHT_CA_FILE":"/path/ca.pem","HARKLIGHT_DEVICE_PORT":"18443","HARKLIGHT_AGENT_STATE_DIR":"/path/state"}}`. Each setting applies over the gateway's own environment, which stays the default connection; `null` removes an inherited variable. Give each connection its own identity and state directories; see [Connecting Harklight](#connecting-harklight). When neither the gateway nor the account configures `HARKLIGHT_IDENTITY_DIR`, Agent calls and `tightbeam harklight-agent` use `<base-dir>/harklight/identity` and `<base-dir>/harklight/state`, never the Agent's default directories. |
+| `TIGHTBEAM_HARKLIGHT_ACCOUNTS` | Named Harklight connections for `tightbeam harklight-send --account <name>`, as a JSON object of name to the Harklight Agent environment for that connection, for example `{"hosted":{"HARKLIGHT_IDENTITY_DIR":"/path","HARKLIGHT_CA_FILE":"/path/ca.pem","HARKLIGHT_DEVICE_PORT":"18443","HARKLIGHT_AGENT_STATE_DIR":"/path/state"}}`. Each setting applies over the gateway's own environment; `null` removes an inherited variable. Give each connection its own identity and state directories; see [Connecting Harklight](#connecting-harklight). When neither the gateway nor the account configures `HARKLIGHT_IDENTITY_DIR`, Agent calls and `tightbeam harklight-agent` use `<base-dir>/harklight/identity` and `<base-dir>/harklight/state`, never the Agent's default directories. |
+| `TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT` | The name of an existing entry in `TIGHTBEAM_HARKLIGHT_ACCOUNTS`. It selects the account for new Harklight conversations and bare item IDs when no account is named. Unset, they use the gateway's own connection. Existing conversation handles and original operations keep their saved connection. |
+| `TIGHTBEAM_DECISION_RELAY_HARKLIGHT_ACCOUNT` | The name of the `TIGHTBEAM_HARKLIGHT_ACCOUNTS` connection the [decision-request relay](#decision-requests-while-every-agent-is-stopped) uses. Unset, the relay uses the gateway's own connection. |
 | `TIGHTBEAM_COORDINATOR_HOLD_DECISIONS` | Set to `false` to suppress decision requests when usage limits or harness holds stop all active coordinators. |
 
 Use a separate base directory and port for each gateway on the same machine. See [Satellite hosts](SATELLITE.md) to add a machine to an existing gateway and [Feature flags](feature-flags.md) for controls on shipped features.
@@ -94,13 +96,44 @@ to connect a named Hosted account.
 Apply service-environment changes and any gateway restart only with the
 installation owner's approval, through its service manager. Then use
 `tightbeam harklight-send --account hosted` for the new connection. Omitting
-`--account` continues to use the gateway's default connection.
+`--account` uses the installation's `TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT` for
+new conversations if set, or the gateway's own connection otherwise. Setting
+it uses an existing named account without moving the gateway's own connection,
+changing older conversations, or changing either relay's account. Bare item
+IDs use that same selection. Use an older conversation's handle or original
+operation ID to keep using its saved route. For a bare item ID on the
+gateway's original connection, pass `--ambient` to show, progress, revise,
+retract, settle, follow or retry.
 
 A gateway that already sets `HARKLIGHT_IDENTITY_DIR` keeps using that
 directory. One that used the Agent's default directories before this has its
 connection copied into Tightbeam's directories at its first start; see the
 release notes for what that means and the reconnect steps below to give it a
 separate connection.
+
+### Connect and choose an account as a Tightbeam user
+
+Run `tightbeam harklight-connect personal` and open the link the command
+prints. Approve the connection in Harklight and wait for the command to
+confirm it. To connect to a self-hosted Server, add
+`--server https://harklight.example` and, for its own certificate authority,
+`--ca-file /path/to/ca.pem`. Tightbeam's bundled Agent saves its enrollment
+and operation state for each connection. A connection name stays with the
+Server you picked. To connect to another Server, choose another name. An
+existing conversation on a user-owned connection remains available to that
+Tightbeam user.
+
+Run `tightbeam harklight-default personal` to choose that connection for new
+sends without `--account`. A named installation connection can also be your
+default. Your selection takes effect immediately. Run
+`tightbeam harklight-default --clear` to use the installation's default
+again. Run `tightbeam harklight-default --ambient` to choose the gateway's
+original connection even when the installation selects a named account.
+Existing conversations and pending operations keep their connection.
+
+Use `--account personal` to select an enrolled connection explicitly. If
+the installation has a shared account with that name, it keeps the plain
+name. Use `--account user:personal` for your own connection.
 
 ### Self-hosted browser setup
 
@@ -173,7 +206,8 @@ or start the Tightbeam gateway.
 When usage limits or harness holds stop every active coordinator, Tightbeam
 files its own decision request for each admin user. With Harklight connected
 as above, the gateway also starts a relay for each admin user that sends that
-request to Harklight on the default connection, with no agent or model. The
+request to Harklight, with no agent or model. It uses the default connection
+unless the installation [names another](#choosing-the-relays-harklight-account). The
 message is a Harklight request whose choices are the decision request's exact
 options. It says what it is and also gives the exact command to answer with,
 for example:
@@ -207,10 +241,37 @@ discovery, follows each sent request's Harklight conversation, and keeps its
 state and its own Harklight Agent journal in `<base directory>/decision-relay/`.
 The only change it makes in Tightbeam is that ruling, so its failure never
 changes a decision request; the gateway logs it and starts it again after ten
-seconds. The gateway decides at start: it runs the relay when the default
-connection's identity directory (`HARKLIGHT_IDENTITY_DIR`, or
+seconds. The gateway decides at start: unless another account is named, it runs
+the relay when the default connection's identity directory (`HARKLIGHT_IDENTITY_DIR`, or
 `<base directory>/harklight/identity`) holds an enrollment, and not
 otherwise.
+
+#### Choosing the relay's Harklight account
+
+To send these requests on a named connection instead of the default one, set
+its name from `TIGHTBEAM_HARKLIGHT_ACCOUNTS` in the gateway's environment:
+
+```sh
+TIGHTBEAM_DECISION_RELAY_HARKLIGHT_ACCOUNT=hosted
+```
+
+Every Harklight call of the relay then runs on that connection, and the relay
+is on when that connection's identity directory holds an enrollment. If the
+name is not in `TIGHTBEAM_HARKLIGHT_ACCOUNTS`, or that connection is not set
+up, the relay is off and the gateway log says so; it does not fall back to the
+default connection. The setting affects only this relay. It is read when the
+gateway starts.
+
+You can change the account while a request is open. The relay sends the request
+once on the new connection and then takes the old message down. Until the new
+message is out the old one stays up, and a choice tapped on it is still
+recorded as the ruling. Keep the old connection in
+`TIGHTBEAM_HARKLIGHT_ACCOUNTS` (or, for the default connection, keep it
+enrolled) until its messages are down: the gateway log then says the relay on
+the earlier connection has nothing left to take down. Without it, the relay
+cannot reach the old message, which stays in Harklight and records nothing.
+Change the account with this setting rather than by pointing the default
+connection at another identity directory, which the relay does not follow.
 
 ### One stream per connection
 
@@ -240,6 +301,17 @@ same connection or another, is left waiting for that system's own reader. So:
   IDs (`harklight-agent read` or `listen` without `--owner`): such a reader
   marks delivered what it reads, Tightbeam's conversations included, and what
   it read can be missing when the stream next reads what is waiting.
+
+When the shared-feed flag is turned off, a conversation started on the shared
+stream opens its scoped listener with a pending read. This delivers Chat queued
+before the restart even if the person also answered while the gateway was down.
+If upgrading an installation whose shared feed is already on, start the updated
+gateway with the flag still on before turning it off. That startup records the
+pending reads for open conversations that the earlier version had followed
+without capturing an event. Wait for the shared reader to finish catching up.
+Turning the flag off in the upgrade itself can miss queued Chat on a
+conversation whose earlier version recorded neither a scoped position nor a
+shared event.
 
 To replace a shared default connection with Tightbeam's own connection,
 finish its open conversations first. With the installation owner's approval,

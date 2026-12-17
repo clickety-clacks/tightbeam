@@ -18,6 +18,7 @@ defmodule Tightbeam.HarklightWakes do
     HarklightHoldReason,
     HarklightItemIds,
     HarklightLifecycle,
+    HarklightUserAccounts,
     Org,
     Placement,
     Supervision,
@@ -366,6 +367,7 @@ defmodule Tightbeam.HarklightWakes do
          :ok <- HarklightFailures.ensure_schema(db),
          :ok <- HarklightLifecycle.ensure_schema(db),
          :ok <- Tightbeam.HarklightIdentity.ensure_schema(db),
+         :ok <- Tightbeam.HarklightUserAccounts.ensure_schema(db),
          :ok <- Tightbeam.HarklightReceipts.ensure_schema(db),
          :ok <- Tightbeam.HarklightBriefings.ensure_schema(db),
          :ok <- Tightbeam.HarklightBounces.ensure_schema(db),
@@ -433,7 +435,7 @@ defmodule Tightbeam.HarklightWakes do
   # Opt-in focus commands and their watcher (Tightbeam.HarklightFocus).
   defdelegate focus_read(call, opts), to: Tightbeam.HarklightFocus, as: :read
   defdelegate focus_subscribe(db, call), to: Tightbeam.HarklightFocus, as: :subscribe
-  defdelegate focus_watcher(opts), to: Tightbeam.HarklightFocus, as: :child_spec_if_enabled
+  defdelegate focus_watcher(opts), to: Tightbeam.HarklightFocus, as: :watcher_child_spec
 
   # The decision-request relay (Tightbeam.DecisionRelay), off without a Harklight connection.
   defdelegate decision_relay(opts), to: Tightbeam.DecisionRelay, as: :child_spec
@@ -1165,8 +1167,25 @@ defmodule Tightbeam.HarklightWakes do
         end
 
         status = if completed and not new_request, do: "complete", else: "registered"
+
+        if status == "registered" and Tightbeam.HarklightHub.enabled?(),
+          do: remember_unopened_shared_registration(txn, handle)
+
         {:ok, %{handle: handle, session_key: session_key, state: status, rearm: rearm}}
     end
+  end
+
+  defp remember_unopened_shared_registration(txn, handle) do
+    Txn.q(
+      txn,
+      """
+      INSERT OR IGNORE INTO harklight_scoped_resumes(handle)
+      SELECT h.handle FROM harklight_wake_handles h WHERE h.handle=?1
+        AND NOT EXISTS(SELECT 1 FROM harklight_feed_checkpoints c WHERE c.handle=h.handle)
+        AND NOT #{@earlier_unopened_sql}
+      """,
+      [handle]
+    )
   end
 
   def activate(handle, force \\ false) do
@@ -1178,6 +1197,7 @@ defmodule Tightbeam.HarklightWakes do
     with true <- authenticated_origin?(call),
          true <- is_binary(handle) and Regex.match?(@uuid4, handle),
          %{state: "active"} <- Org.get(db, call.session_key),
+         :ok <- HarklightUserAccounts.authorize_handle(db, call, handle),
          pid when is_pid(pid) <- Process.whereis(__MODULE__) do
       case GenServer.call(pid, {:restore_listener, call.session_key, handle}, :infinity) do
         {:ok, listener_state} ->
@@ -1202,6 +1222,9 @@ defmodule Tightbeam.HarklightWakes do
           %{command: "listener-restore", code: reason, outcome: "refused", handle: handle}
       end
     else
+      {:error, code} ->
+        %{command: "listener-restore", code: code, outcome: "refused", handle: handle}
+
       _ ->
         %{
           command: "listener-restore",
@@ -1217,6 +1240,7 @@ defmodule Tightbeam.HarklightWakes do
 
     with {:ok, selector} <- retry_selector(params),
          {:ok, targets} <- retry_targets(db, selector, params),
+         {:ok, targets} <- authorize_retry_targets(db, call, targets, selector),
          {:ok, targets} <- retry_target_messages(db, targets, selector) do
       results =
         Enum.map(targets, fn target ->
@@ -1370,6 +1394,26 @@ defmodule Tightbeam.HarklightWakes do
 
       _ ->
         :error
+    end
+  end
+
+  defp authorize_retry_targets(db, call, targets, selector) do
+    targets
+    |> Enum.reduce_while({:ok, []}, fn target, {:ok, allowed} ->
+      case HarklightUserAccounts.authorize_handle(db, call, target.handle) do
+        :ok ->
+          {:cont, {:ok, [target | allowed]}}
+
+        {:error, "harklight_account_owner_mismatch"} when selector == :all ->
+          {:cont, {:ok, allowed}}
+
+        {:error, code} ->
+          {:halt, {:error, code, "Tightbeam could not use the selected Harklight connection."}}
+      end
+    end)
+    |> case do
+      {:ok, allowed} -> {:ok, Enum.reverse(allowed)}
+      error -> error
     end
   end
 
@@ -5874,9 +5918,7 @@ defmodule Tightbeam.HarklightWakes do
          %{baseline: nil} = feed
        )
        when is_map(focus) do
-    if Tightbeam.HarklightFocus.enabled?(),
-      do: {:ok, feed},
-      else: {:ok, schedule_worker_outage_finish(feed)}
+    {:ok, feed}
   end
 
   defp apply_listener_frame(_manager, _handle, %{"kind" => "focus"}, feed), do: {:ok, feed}

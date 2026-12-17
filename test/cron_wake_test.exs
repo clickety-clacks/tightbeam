@@ -3,24 +3,6 @@ defmodule Tightbeam.CronWakeTest do
 
   import ExUnit.CaptureLog
 
-  setup do
-    previous_wait_links = Application.get_env(:tightbeam, :wait_links_enabled)
-    previous_compact = Application.get_env(:tightbeam, :compact_wake_writes)
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
-
-    on_exit(fn ->
-      if is_nil(previous_wait_links),
-        do: Application.delete_env(:tightbeam, :wait_links_enabled),
-        else: Application.put_env(:tightbeam, :wait_links_enabled, previous_wait_links)
-
-      if is_nil(previous_compact),
-        do: Application.delete_env(:tightbeam, :compact_wake_writes),
-        else: Application.put_env(:tightbeam, :compact_wake_writes, previous_compact)
-    end)
-
-    :ok
-  end
-
   alias Tightbeam.{
     Breathing,
     CronWake,
@@ -380,10 +362,6 @@ defmodule Tightbeam.CronWakeTest do
 
     assert second_row.wake_id == second.wake_id
     assert second_row.wait_reason == nil
-
-    Application.put_env(:tightbeam, :wait_links_enabled, false)
-    assert [without_reason, _] = CronWake.list_active(db)
-    assert without_reason == Map.delete(first_row, :wait_reason)
   end
 
   test "a fired cron occurrence publishes the ordinary wake payload", %{

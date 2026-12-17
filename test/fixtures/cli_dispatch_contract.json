@@ -34,6 +34,8 @@
   "facts-read": ["fact-get", "--kind", "fixture.event"],
   "harklight-ack": ["harklight-ack", "--handle", "fixture", "--event", "fixture"],
   "harklight-briefings-catchup": ["harklight-briefings-catchup"],
+  "harklight-connect": ["harklight-connect", "fixture"],
+  "harklight-default": ["harklight-default", "fixture"],
   "harklight-focus": ["harklight-focus"],
   "harklight-capture": ["harklight-capture", "--session", "fixture"],
   "harklight-focus-subscribe": ["harklight-focus-subscribe"],

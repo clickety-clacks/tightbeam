@@ -1,19 +1,6 @@
 defmodule Tightbeam.CliIntegrationTest do
   use Tightbeam.TestCase, async: false
 
-  setup do
-    previous = Application.get_env(:tightbeam, :wait_links_enabled)
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
-
-    on_exit(fn ->
-      if is_nil(previous),
-        do: Application.delete_env(:tightbeam, :wait_links_enabled),
-        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
-    end)
-
-    :ok
-  end
-
   alias Tightbeam.Model
 
   @moduletag :cli_integration
@@ -189,6 +176,20 @@ defmodule Tightbeam.CliIntegrationTest do
            end}
       end)
 
+    capacity_server =
+      if test[:provider_accounts_enabled] do
+        :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+        :ok = Tightbeam.Capacity.Store.ensure_schema(db)
+        tasks = start_supervised!({Task.Supervisor, []})
+
+        start_supervised!(
+          {Tightbeam.Capacity.Refresh,
+           entry: &Tightbeam.Capacity.Store.entry(db, &1),
+           task_supervisor: tasks,
+           collect: fn _, _ -> raise "fresh fixture must not probe a provider" end}
+        )
+      end
+
     router_opts =
       Router.init(
         db: db,
@@ -196,6 +197,8 @@ defmodule Tightbeam.CliIntegrationTest do
         handlers: handlers,
         artifact_blob_store: gateway_config[:artifact_blob_store],
         cli_token: "tbc_cli_integration",
+        provider_accounts_enabled: test[:provider_accounts_enabled] || false,
+        capacity_server: capacity_server,
         session_status: fn _ -> nil end
       )
 
@@ -226,6 +229,229 @@ defmodule Tightbeam.CliIntegrationTest do
       workdir: workdir,
       outside: outside
     }
+  end
+
+  @tag provider_accounts_enabled: true
+  test "session discovery reads existing accounts and capacity through the real CLI", ctx do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(ctx.db)
+    :ok = Tightbeam.Capacity.Store.ensure_schema(ctx.db)
+
+    assert {:ok, :ok} =
+             Tightbeam.ProviderAccounts.record_existing_shared(
+               ctx.db,
+               "testhost",
+               "openai",
+               "codex",
+               "subscription",
+               "signed_in",
+               "ok",
+               System.system_time(:millisecond)
+             )
+
+    id = Tightbeam.ProviderAccounts.shared_id(ctx.db, "codex", "testhost")
+
+    now = System.system_time(:millisecond)
+
+    sample = %{
+      observed_at: now,
+      plan: "pro",
+      diagnostics: [],
+      subscription: %{},
+      windows: [
+        %{
+          id: "primary",
+          name: "Primary",
+          used_percent: 42,
+          window_seconds: 18000,
+          scope: "account",
+          model: nil,
+          resets_at: now + 60_000
+        }
+      ]
+    }
+
+    account = Tightbeam.ProviderAccounts.get(ctx.db, id)
+
+    assert {:ok, _, _} =
+             Tightbeam.Capacity.Collector.record(ctx.db, account, {:ok, sample}, now, now)
+
+    # The nested working directory discovers only the fixture session credential.
+    run = fn args ->
+      System.cmd(ctx.binary, args ++ ["--json"], cd: ctx.workdir, stderr_to_stdout: true)
+    end
+
+    assert {output, 0} = run.(["accounts", "list"])
+    assert %{"accounts" => [%{"id" => ^id}]} = JSON.decode!(output)
+    assert {output, 0} = run.(["accounts", "show", id])
+    assert %{"id" => ^id, "harness" => "codex"} = JSON.decode!(output)
+    assert {output, 0} = run.(["capacity"])
+
+    assert %{
+             "results" => [
+               %{"accountId" => ^id, "sample" => %{"windows" => [%{"usedPercent" => 42}]}}
+             ]
+           } = JSON.decode!(output)
+
+    assert {output, 1} = run.(["accounts", "show", "missing"])
+    assert output =~ "HTTP 404 ACCOUNT_NOT_FOUND"
+  end
+
+  test "session discovery preserves disabled account and capacity 503 responses", ctx do
+    for {args, code} <- [
+          {["accounts", "list"], "PROVIDER_ACCOUNTS_DISABLED"},
+          {["accounts", "show", "fixture-account"], "PROVIDER_ACCOUNTS_DISABLED"},
+          {["capacity"], "CAPACITY_DISABLED"}
+        ] do
+      assert {output, 1} =
+               System.cmd(ctx.binary, args ++ ["--json"], cd: ctx.workdir, stderr_to_stdout: true)
+
+      assert output =~ "HTTP 503 #{code}"
+    end
+  end
+
+  test "HolderProd CLI settings change live scan cadence and admission limits", ctx do
+    scheduler = Tightbeam.HolderProd.Scheduler
+    scan_interval = "holder-prod-scan-interval-seconds"
+    per_scan_cap = "holder-prod-per-scan-cap"
+
+    run = fn args ->
+      System.cmd(ctx.binary, ["config" | args] ++ ["--as-user", ctx.session.owner_user_id],
+        cd: ctx.outside,
+        env: [
+          {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
+          {"TIGHTBEAM_TOKEN", "tbc_cli_integration"}
+        ],
+        stderr_to_stdout: true
+      )
+    end
+
+    get = fn setting ->
+      assert {output, 0} = run.(["get", setting])
+      JSON.decode!(output)
+    end
+
+    set = fn setting, value ->
+      assert {output, 0} = run.(["set", setting, to_string(value)])
+      assert %{"value" => ^value, "source" => "persisted"} = JSON.decode!(output)
+    end
+
+    assert %{"value" => 60, "source" => "default"} = get.(scan_interval)
+    assert %{"value" => 16, "source" => "default"} = get.(per_scan_cap)
+    assert %{"value" => "off", "source" => "default"} = get.("holder-prod-mode")
+    assert %{"value" => 16, "source" => "default"} = get.("holder-prod-hourly-cap")
+    assert %{"value" => 30, "source" => "default"} = get.("holder-prod-quiet-minutes")
+
+    for setting <- [scan_interval, per_scan_cap] do
+      assert {message, 1} = run.(["set", setting, "0"])
+      assert message =~ "#{setting} must be a positive integer"
+    end
+
+    pending = fn ->
+      assert {:ok, [[count]]} =
+               DB.query(ctx.db, """
+               SELECT COUNT(*) FROM assignment_holder_prod_attempts a
+               JOIN wakes w ON w.wakeId=a.wakeId WHERE w.state='pending'
+               """)
+
+      count
+    end
+
+    pid = start_supervised!({scheduler, db: ctx.db})
+    assert %{timer: nil} = :sys.get_state(pid)
+    set.(scan_interval, 86_400)
+    set.(per_scan_cap, 1)
+    set.("holder-prod-hourly-cap", 5)
+    assert pending.() == 0
+
+    set.("holder-prod-mode", "sending")
+    assert %{timer: initial_timer} = :sys.get_state(pid)
+    assert is_reference(initial_timer)
+
+    opened = System.system_time(:millisecond) - :timer.hours(1)
+
+    for fixture <- 1..8 do
+      holder = "prod-holder-#{fixture}"
+
+      Org.create(ctx.db, %{
+        session_key: holder,
+        display_name: "Prod holder #{fixture}",
+        owner_user_id: ctx.session.owner_user_id,
+        origin: "user:#{ctx.session.owner_user_id}",
+        archetype: "default",
+        host: "testhost",
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 """
+                 INSERT INTO assignments(id,subject,holderKey,openedBySession,openedAt,state)
+                 VALUES (?1,'Fixture work',?2,?3,?4,'open')
+                 """,
+                 ["asg_#{holder}", holder, ctx.session.session_key, opened]
+               )
+    end
+
+    at = System.system_time(:millisecond)
+
+    for offset <- 0..3 do
+      assert {:ok, {"sending", 1}} = Tightbeam.HolderProd.sweep(ctx.db, at + offset)
+      assert pending.() == offset + 1
+    end
+
+    counts =
+      1..4
+      |> Task.async_stream(fn _ -> Tightbeam.HolderProd.sweep(ctx.db, at + 4) end)
+      |> Enum.map(fn {:ok, {:ok, {"sending", count}}} -> count end)
+
+    assert Enum.sum(counts) == 1
+    assert pending.() == 5
+    assert {:ok, {"sending", 0}} = Tightbeam.HolderProd.sweep(ctx.db, at + 5)
+
+    set.(per_scan_cap, 2)
+    :sys.get_state(pid)
+    assert pending.() == 5
+
+    set.("holder-prod-hourly-cap", 8)
+    :sys.get_state(pid)
+    assert pending.() == 7
+
+    :erlang.trace(pid, true, [:receive])
+    :ok = :sys.suspend(pid)
+
+    short_timer =
+      try do
+        set.(scan_interval, 1)
+        db = Process.whereis(ctx.db)
+        :ok = :sys.suspend(db)
+
+        try do
+          # The CLI write has committed. Defer the scheduler's first read at the real DB boundary.
+          for _ <- 1..128,
+              do: send(db, {:"$gen_call", {self(), make_ref()}, {:query, "SELECT 1", []}})
+
+          assert DB.overloaded?(db)
+          :ok = :sys.resume(pid)
+          assert %{timer: timer} = :sys.get_state(pid)
+          timer
+        after
+          :sys.resume(db)
+        end
+      after
+        :sys.resume(pid)
+      end
+
+    assert short_timer != initial_timer
+    assert_receive {:trace, ^pid, :receive, {:timeout, ^short_timer, {:scan, _due_at}}}, 5_000
+    :erlang.trace(pid, false, [:receive])
+    assert %{timer: next_timer} = :sys.get_state(pid)
+    assert next_timer != short_timer
+    assert pending.() == 8
+    assert %{"value" => 1, "source" => "persisted"} = get.(scan_interval)
+    assert %{"value" => 2, "source" => "persisted"} = get.(per_scan_cap)
   end
 
   test "rule set, show, and withdraw reach the gateway as the active role holder", ctx do

@@ -338,9 +338,7 @@ defmodule Tightbeam.Harness do
   end
 
   defp configuration_providers(module) do
-    if Tightbeam.FeatureFlags.registry_routes?(),
-      do: credential_providers(module),
-      else: runtime_credential_providers(module)
+    credential_providers(module)
   end
 
   @doc "Providers whose credentials control the placement runtime, in lookup order."

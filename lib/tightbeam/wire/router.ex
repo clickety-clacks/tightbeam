@@ -3528,14 +3528,12 @@ defmodule Tightbeam.Wire.Router do
   defp account_read(conn, id) do
     with {:ok, auth} <- d1_bearer_auth(conn),
          {:ok, query} <- d1_query(conn.query_string),
-         {:ok, principal} <- d1_principal(auth, query, conn),
-         true <- principal.is_admin and not match?({:session, _}, auth),
+         {:ok, _principal} <- d1_principal(auth, query, conn),
          :ok <- provider_accounts_available(conn),
          :ok <- d1_detail_request(query),
          {:ok, body} <- account_body(conn, id) do
       d1_send(conn, 200, JSON.encode!(body))
     else
-      false -> d1_error(conn, "accounts", 404, "not_found", nil)
       {:error, status, code, message} -> d1_error(conn, "accounts", status, code, message)
     end
   end
@@ -3562,14 +3560,12 @@ defmodule Tightbeam.Wire.Router do
   defp capacity_read(conn, operation, id \\ nil) do
     with {:ok, auth} <- d1_bearer_auth(conn),
          {:ok, query} <- d1_query(conn.query_string),
-         {:ok, principal} <- d1_principal(auth, query, conn),
-         true <- principal.is_admin and not match?({:session, _}, auth),
+         {:ok, _principal} <- d1_principal(auth, query, conn),
          :ok <- capacity_availability(conn),
          {:ok, mode} <- capacity_mode(operation, Map.delete(query, "asUser")),
          {:ok, body} <- capacity_body(conn, operation, id, mode) do
       d1_send(conn, 200, JSON.encode!(StateResources.observation(body)))
     else
-      false -> d1_error(conn, "capacity", 404, "not_found", nil)
       {:error, status, code, message} -> d1_error(conn, "capacity", status, code, message)
       {:error, error} -> capacity_error(conn, error)
     end
@@ -5387,7 +5383,7 @@ defmodule Tightbeam.Wire.Router do
     "host-toolchain-set" => ~w(dirs host)a,
     "identity-apply" => ~w(all cursor limit session_key)a,
     "identity-edit" =>
-      ~w(archetype content expected_revision idempotency_key manifest name operating_manual path remove skill)a,
+      ~w(archetype content expected_revision guidance idempotency_key manifest name operating_manual path remove skill)a,
     "identity-relearn" => ~w(action idempotency_key)a,
     "identity-repoint" => ~w(archetype name path session_key)a,
     "identity-status" => ~w(archetype)a,

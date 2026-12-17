@@ -153,11 +153,20 @@ defmodule Tightbeam.RowReactions.Plan do
 
   defp terminal_handoff?(_rail), do: false
 
+  @current_state_kinds ~w(work_item_current_state assignment_current_state)
+
+  def current_state_kind?(kind), do: kind in @current_state_kinds
+
   @filed_or_modified "work_item_filed_or_modified"
 
   def matches_event?(%{mode: :event, events: events}, event) do
-    event["kind"] in events or
-      (@filed_or_modified in events and filed_or_modified?(event))
+    kind = event["kind"]
+
+    if Enum.any?(events, &current_state_kind?/1) do
+      current_state_kind?(kind) and kind in events
+    else
+      kind in events or (@filed_or_modified in events and filed_or_modified?(event))
+    end
   end
 
   def matches_event?(_rail, _event), do: false
@@ -556,10 +565,11 @@ defmodule Tightbeam.RowReactions.Plan do
          %{
            "kind" => "work_item_observation",
            "operation" => "owner_turn_completed",
-           "sourceAfter" => %{"followThrough" => %{"ownerSessionKey" => owner, "misses" => misses}}
+           "sourceAfter" => %{
+             "followThrough" => %{"ownerSessionKey" => owner, "misses" => misses}
+           }
          },
          %{
-           "work_item_followthrough_enabled" => true,
            "work_item" => %{"deliveryOwnerSessionKey" => owner},
            "work_item_supervision" => %{"status" => "available", "recipient" => recipient}
          }

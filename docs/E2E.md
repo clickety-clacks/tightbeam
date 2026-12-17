@@ -97,6 +97,10 @@ the map.
 - **converse, streams, cancel, queueing, concurrency, slash-commands,
   restart-recovery, wakes**: the client journeys J1–J8 of
   [SMOKE.md](SMOKE.md).
+  J5 matches observed assistant messages to stored rows by stream and server
+  message ID, including replies to a queued post's batch carrier. A stored
+  hook-trust warning must arrive once with its own sequence number. J5 uses
+  the ordinary answers for Main's order and the live-delivery checks.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked
@@ -257,3 +261,16 @@ For a release candidate, the dispatcher records the Tightbeam fact
 candidate's Linux tgz sha256 (`package.candidate_linux_sha256`), with the run
 ID, commit and summary link. The harness itself records nothing outside
 `OUT`.
+
+## Performance measurements
+
+The separate [E2E performance workflow](../.github/workflows/performance.yml)
+runs nightly from `main` on a Linux E2E runner. Start it on demand with
+`gh workflow run performance.yml --ref main`. It uses the scripted model
+server and a disposable populated SQLite database.
+
+The run summary and uploaded artifact include measurements, collection
+errors, and the source and shared runner revisions. Use the samples and
+report to track trends across comparable runs. The workflow applies no
+performance thresholds and is separate from PR checks and release E2E.
+See [the adapter notes](../perf/README.md) for workloads and metric definitions.

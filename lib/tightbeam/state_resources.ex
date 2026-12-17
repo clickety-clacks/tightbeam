@@ -301,7 +301,6 @@ defmodule Tightbeam.StateResources do
     """
   end
 
-
   @read_marker_select """
   SELECT userId, scopeKey, marker, updatedAt
   FROM read_markers
@@ -2201,10 +2200,7 @@ defmodule Tightbeam.StateResources do
     row
     |> public()
     |> then(fn item ->
-      if Tightbeam.WaitLinks.enabled?(),
-        do:
-          Map.put(item, "waitOn", Map.get(row, "waitOn") || Tightbeam.WaitLinks.wake_targets(row)),
-        else: item
+      Map.put(item, "waitOn", Map.get(row, "waitOn") || Tightbeam.WaitLinks.wake_targets(row))
     end)
     |> closed_projection("wakes")
   end
@@ -2750,9 +2746,7 @@ defmodule Tightbeam.StateResources do
   defp item_fields(resource) do
     fields = Map.fetch!(@item_field_order, resource)
 
-    if resource == "work items" and not Tightbeam.WaitLinks.enabled?(),
-      do: fields -- ["waiting", "running"],
-      else: fields
+    fields
   end
 
   defp conditional_fields!("decision requests", fields, %{"kind" => "agent"}) do
@@ -2832,10 +2826,10 @@ defmodule Tightbeam.StateResources do
   end
 
   defp conditional_fields!("wakes", fields, %{"waitReason" => reason}) when is_binary(reason),
-    do: fields ++ ["waitReason"] ++ if(Tightbeam.WaitLinks.enabled?(), do: ["waitOn"], else: [])
+    do: fields ++ ["waitReason"] ++ ["waitOn"]
 
   defp conditional_fields!("wakes", fields, _item),
-    do: fields ++ if(Tightbeam.WaitLinks.enabled?(), do: ["waitOn"], else: [])
+    do: fields ++ ["waitOn"]
 
   defp conditional_fields!("work items", fields, %{"activeTurnSeqs" => _}),
     do: fields ++ ["activeTurnSeqs"]
@@ -3967,7 +3961,9 @@ defmodule Tightbeam.StateResources do
       expected = item_fields(resource)
 
       expected =
-        if resource in ["wakes", "sessions"], do: conditional_fields!(resource, expected, row), else: expected
+        if resource in ["wakes", "sessions"],
+          do: conditional_fields!(resource, expected, row),
+          else: expected
 
       unless Enum.sort(keys) == Enum.sort(expected) do
         raise ArgumentError, "#{resource} public item has an extra or missing field"
@@ -4148,7 +4144,11 @@ defmodule Tightbeam.StateResources do
   end
 
   defp account_projection_storage?(source) do
-    query(source, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_accounts'", []) ==
+    query(
+      source,
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_accounts'",
+      []
+    ) ==
       [[1]]
   end
 

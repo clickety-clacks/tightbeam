@@ -578,16 +578,18 @@ defmodule Tightbeam.Ledger do
   @doc """
   Claim the next queued turn for a session — refuses if one is running
   (one-turn-per-session in SQL). Returns {:ok, %{seq:, prompt:, ...}}, :busy,
-  :none, {:unclaimable, reason}, or {:claim_refused, durable_hold}.
+  :none, :claim_head_changed, {:unclaimable, reason}, or {:claim_refused, durable_hold}.
 
-  `:none` is the EMPTY answer only. "Queued work that no claim can ever reach"
-  is a different fact and gets its own answer: while the two shared `:none`, six
-  orphaned turns were indistinguishable from an idle queue for hours.
+  `:claim_head_changed` means the writer found a different queued head for an
+  active session, including a head queued after an empty candidate read. A
+  fresh claim must check the new head for prior claim effects before it can run.
   """
   @spec claim_next(db(), String.t(), String.t()) ::
           {:ok, turn()}
           | :busy
           | :none
+          | :held
+          | :claim_head_changed
           | {:unclaimable, unclaimable()}
           | {:claim_refused, map()}
           | {:claim_stale, map()}
@@ -896,7 +898,7 @@ defmodule Tightbeam.Ledger do
                      }
                      |> put_claim_account(route)}
                   else
-                    if route == :held, do: :held, else: no_claim(txn, session_key)
+                    no_claim(txn, session_key, expected_seq, route)
                   end
               end
           end
@@ -1258,48 +1260,44 @@ defmodule Tightbeam.Ledger do
     won
   end
 
-  # Nothing moved. Either the queue is empty, or it holds work whose session
-  # cannot host a turn — the same read the claim UPDATE's EXISTS clause makes,
-  # asked as a question instead of collapsed into a nil result.
-  defp no_claim(%Txn{} = txn, session_key) do
-    queued? =
-      Txn.q(
-        txn,
-        "SELECT 1 FROM turns WHERE sessionKey = ?1 AND status = 'queued' " <>
-          "AND status IN ('queued','running') LIMIT 1",
-        [session_key]
-      ) != []
+  defp no_claim(%Txn{} = txn, session_key, expected_seq, route) do
+    case Txn.q(
+           txn,
+           """
+           SELECT t.seq, s.state FROM turns AS t
+           LEFT JOIN sessions AS s ON s.sessionKey = t.sessionKey
+           WHERE t.sessionKey = ?1 AND t.status = 'queued'
+             AND t.status IN ('queued','running')
+           ORDER BY t.seq LIMIT 1
+           """,
+           [session_key]
+         ) do
+      [[seq, "active"]] when seq != expected_seq ->
+        # The candidate and its account replay check belong to the old head.
+        :claim_head_changed
 
-    if queued? do
-      case Txn.q(txn, "SELECT state FROM sessions WHERE sessionKey = ?1", [session_key]) do
-        [] ->
-          {:unclaimable, :no_session}
+      _ when route == :held ->
+        :held
 
-        [["retired"]] ->
-          {:unclaimable, :session_retired}
+      [] ->
+        :none
 
-        # UNREACHABLE BY CONSTRUCTION since adjudication was deleted. The claim
-        # UPDATE's only session predicate is `state = 'active'`, so an active
-        # session with queued work and no running row must have matched it in
-        # this same transaction. The hold used to make this arm ordinary
-        # ("designed waiting, healed by the ruling"); nothing does now.
-        #
-        # It stays `:none` rather than raising because a lane must not crash on
-        # a queue read, but it must not be SILENT either: reaching here means
-        # the claim UPDATE and this read disagree inside one transaction, and
-        # reporting that as a plain empty queue is the same collapse the
-        # `:unclaimable` split above exists to prevent.
-        [[state]] ->
-          Logger.error(
-            "claim_next: #{session_key} is #{state} with queued work that the claim " <>
-              "UPDATE did not match, in one transaction — reporting :none, but this " <>
-              "is an invariant violation, not an idle queue"
-          )
+      [[_seq, nil]] ->
+        {:unclaimable, :no_session}
 
-          :none
-      end
-    else
-      :none
+      [[_seq, "retired"]] ->
+        {:unclaimable, :session_retired}
+
+      [[_seq, state]] ->
+        # An eligible, unchanged head should have matched the UPDATE in this
+        # transaction. Keep the diagnostic for a genuine invariant violation.
+        Logger.error(
+          "claim_next: #{session_key} is #{state} with queued work that the claim " <>
+            "UPDATE did not match, in one transaction — reporting :none, but this " <>
+            "is an invariant violation, not an idle queue"
+        )
+
+        :none
     end
   end
 
@@ -1419,6 +1417,28 @@ defmodule Tightbeam.Ledger do
     |> Keyword.fetch!(name)
   end
 
+  @doc false
+  @spec measure_finish(db(), (-> {boolean(), result})) :: result when result: var
+  def measure_finish(db \\ Tightbeam.DB, finish) when is_function(finish, 0) do
+    {measurer, measure} = ledger_callback!(:measure_finish)
+    ref = make_ref()
+
+    try do
+      apply(measurer, measure, [
+        db,
+        fn ->
+          {won, result} = finish.()
+          Process.put(ref, result)
+          won == true
+        end
+      ])
+
+      Process.get(ref)
+    after
+      Process.delete(ref)
+    end
+  end
+
   @doc """
   Exactly-one durable terminal transition (CAS). Returns :ok if this caller
   won the transition, :already_terminal otherwise.
@@ -1426,26 +1446,21 @@ defmodule Tightbeam.Ledger do
   @spec finish(db(), integer(), terminal(), String.t() | nil) :: :ok | :already_terminal
   def finish(db \\ Tightbeam.DB, seq, terminal, error \\ nil, opts \\ [])
       when terminal in ~w(delivered canceled failed failed_unknown) do
-    {measurer, measure} = ledger_callback!(:measure_finish)
-
     won =
-      apply(measurer, measure, [
-        db,
-        fn ->
-          {:ok, won} =
-            DB.transaction_then(
-              db,
-              fn txn -> finish_in_txn(txn, seq, terminal, error, opts) end,
-              fn txn, won ->
-                Tightbeam.Wakes.row_commit_in_txn(txn, [])
-                won
-              end,
-              data_kind: "row-commit-effects"
-            )
+      measure_finish(db, fn ->
+        {:ok, won} =
+          DB.transaction_then(
+            db,
+            fn txn -> finish_in_txn(txn, seq, terminal, error, opts) end,
+            fn txn, won ->
+              Tightbeam.Wakes.row_commit_in_txn(txn, [])
+              won
+            end,
+            data_kind: "row-commit-effects"
+          )
 
-          won
-        end
-      ])
+        {won, won}
+      end)
 
     if won, do: :ok, else: :already_terminal
   end

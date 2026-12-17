@@ -35,6 +35,26 @@ credentials, sessions, and work records. It defaults to `~/.tightbeam`.
 Check your configured base directory before removing any program files so
 you can preserve your data.
 
+## Edit an included guidance file
+
+To replace a whole organization guidance file that archetypes include, use
+`--guidance <name>`. The name omits the `.md` suffix: `--guidance org-policy`
+publishes `guidance/org-policy.md`, which archetypes read with
+`#include "org-policy.md"`. It does not require an archetype of that name.
+Save the previous text before editing:
+
+```sh
+cp <base_dir>/identity/guidance/org-policy.md policy-before.md
+tightbeam identity edit --guidance org-policy --file policy.md
+tightbeam identity status <archetype>
+# To reverse:
+tightbeam identity edit --guidance org-policy --file policy-before.md
+```
+
+Without `--file`, the command reads the whole file from stdin. `--key`
+supplies an idempotency key. This uses the same candidate validation,
+publication and served-identity update as the shared manual command below.
+
 ## Edit the shared operating manual
 
 Every archetype's guidance includes `guidance/operating-manual.md`, whether

@@ -43,9 +43,7 @@ defmodule Tightbeam.WorkItemSummary do
         landings: summary.landings
       })
       |> then(fn item ->
-        if Tightbeam.WaitLinks.enabled?(),
-          do: Map.merge(item, %{waiting: summary.waiting, running: summary.running}),
-          else: item
+        Map.merge(item, %{waiting: summary.waiting, running: summary.running})
       end)
     end)
   end

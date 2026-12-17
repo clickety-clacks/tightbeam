@@ -3334,7 +3334,7 @@ defmodule Tightbeam.Assignments do
   end
 
   defp close_assignment_row_in_txn(txn, assignment_id, item_id, close) do
-    position = CaptureStage.position_in_txn(txn)
+    position = CaptureStage.position_in_txn(txn, "assignment.state", "update")
 
     Txn.q(
       txn,
@@ -4609,7 +4609,7 @@ defmodule Tightbeam.Assignments do
       ]
     )
 
-    position = CaptureStage.position_in_txn(txn)
+    position = CaptureStage.position_in_txn(txn, "assignment.state", "update")
 
     Txn.q(
       txn,

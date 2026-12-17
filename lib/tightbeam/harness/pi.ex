@@ -392,11 +392,7 @@ defmodule Tightbeam.Harness.Pi do
 
   @impl true
   def preflight_launch(target, _home, opts) do
-    if typed_turn_failures_enabled?() do
-      with {:ok, _detail} <- ensure_adapter(target), do: {:ok, opts}
-    else
-      {:ok, opts}
-    end
+    with {:ok, _detail} <- ensure_adapter(target), do: {:ok, opts}
   end
 
   @impl true
@@ -410,7 +406,7 @@ defmodule Tightbeam.Harness.Pi do
         Path.join(target.host_config.base_dir, "work/pi-readiness-home")
       )
 
-    failure_flag = if typed_turn_failures_enabled?(), do: "1", else: "0"
+    failure_flag = "1"
 
     controlled = [
       "HOME",
@@ -546,20 +542,12 @@ defmodule Tightbeam.Harness.Pi do
   defp gate_default?(%{family: family}) when family == @probe_model.family, do: true
   defp gate_default?(_entry), do: false
 
-  @doc false
-  def typed_turn_failures_enabled?,
-    do: Tightbeam.FeatureFlags.read(:pi_typed_turn_failures_enabled)
-
   @impl true
   def ensure_adapter(target) do
     target =
-      if typed_turn_failures_enabled?() do
-        target
-        |> Map.put_new(:patch_adapter, &patch_local/1)
-        |> Map.put_new(:remote_patch, &patch_remote(target, &1, &2))
-      else
-        target
-      end
+      target
+      |> Map.put_new(:patch_adapter, &patch_local/1)
+      |> Map.put_new(:remote_patch, &patch_remote(target, &1, &2))
 
     Tightbeam.Spinup.ensure_adapter(target, __MODULE__, adapter_binary(target),
       verify_version: @adapter_version
@@ -819,7 +807,8 @@ defmodule Tightbeam.Harness.Pi do
 
   @impl true
   def conformance_vectors do
-    adapter_source = "stock pi-acp 0.0.35 fixture bytes\n"
+    adapter_source =
+      Enum.map_join(@adapter_replacements, "\n", fn {source, _patched} -> source end)
 
     valid_model = %{
       "id" => "pi-vector",
@@ -865,7 +854,7 @@ defmodule Tightbeam.Harness.Pi do
         private_home = Path.join(base, "work/pi-readiness-home")
 
         [
-          {"PI_ACP_TIGHTBEAM_TURN_FAILURES", "0"},
+          {"PI_ACP_TIGHTBEAM_TURN_FAILURES", "1"},
           {"PI_CODING_AGENT_DIR", home},
           {"PI_ACP_PI_COMMAND", Path.join(home, @launcher)},
           {"HOME", private_home},
@@ -874,7 +863,7 @@ defmodule Tightbeam.Harness.Pi do
       end,
       remote_prefix: fn base, home, _kind ->
         [
-          "PI_ACP_TIGHTBEAM_TURN_FAILURES=0",
+          "PI_ACP_TIGHTBEAM_TURN_FAILURES=1",
           "PI_CODING_AGENT_DIR=#{Support.shell_quote(home)}",
           "PI_ACP_PI_COMMAND=#{Support.shell_quote(Path.join(home, @launcher))}",
           "PI_REAL_HOME=\"$HOME\"",
@@ -906,10 +895,10 @@ defmodule Tightbeam.Harness.Pi do
       adapter_scope: :unscoped,
       adapter_bundle: @adapter_bundle,
       adapter_version: @adapter_version,
-      stock_adapter: true,
       source: adapter_source,
-      patched: adapter_source,
-      remote_patch_detail: "",
+      patched: patch_adapter_source(adapter_source),
+      local_patch_detail: "; pi adapter patch applied",
+      remote_patch_detail: "; pi adapter patch applied",
       session_meta: %{},
       cli_name: cli_binary(),
       cli_version: "0.84.1",
@@ -1146,7 +1135,7 @@ defmodule Tightbeam.Harness.Pi do
   @impl true
   def failure_evidence(%{"data" => %{"errorKind" => kind}}, %{origin: :turn})
       when kind in ["pi_retry_exhausted", "pi_turn_failed"],
-      do: %{adapter_retry?: typed_turn_failures_enabled?()}
+      do: %{adapter_retry?: true}
 
   def failure_evidence(_reason, _context), do: %{}
 end

@@ -875,16 +875,6 @@ defmodule Tightbeam.ModelCatalogTest do
   end
 
   test "shipped Claude metadata agrees with the captured catalog and public Haiku specs", ctx do
-    previous = Application.fetch_env(:tightbeam, :known_models)
-    Application.put_env(:tightbeam, :known_models, true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
-        :error -> Application.delete_env(:tightbeam, :known_models)
-      end
-    end)
-
     start_supervised!({Tightbeam.KnownModels, base_dir: ctx.base_dir})
     # The retained capture predates Haiku 5.5. Add a synthetic row using the
     # documented context window and efforts, without claiming account evidence.

@@ -30,6 +30,29 @@ defmodule Tightbeam.HarklightFeedPosition do
     )
   end
 
+  # Even an empty first read adopts open conversations under this declaration.
+  # With no scoped checkpoint, their next scoped reader needs pending delivery.
+  def adopt_shared_owners_in_txn(txn, account, owners) do
+    Txn.q(
+      txn,
+      """
+      INSERT OR IGNORE INTO harklight_scoped_resumes(handle)
+      SELECT h.handle FROM harklight_wake_handles h
+      JOIN harklight_send_operations o ON o.opId=(
+        SELECT first.opId FROM harklight_send_operations first
+        WHERE first.handle=h.handle AND first.state='bound' ORDER BY first.createdAt,first.opId LIMIT 1
+      )
+      WHERE h.state IN ('active','unavailable') AND h.lastCursor=0
+        AND COALESCE(json_extract(o.payload,'$.account'),'')=?1
+        AND json_extract(o.payload,'$.request.protocol')=2
+        AND EXISTS(SELECT 1 FROM json_each(?2) WHERE value=o.senderId)
+        AND NOT EXISTS(SELECT 1 FROM harklight_feed_checkpoints c WHERE c.handle=h.handle)
+        AND NOT #{@earlier_unopened_sql}
+      """,
+      [account, JSON.encode!(owners)]
+    )
+  end
+
   # An expired position is recorded with the wish, so that a position which has
   # moved since is followed instead.
   def want_pending_open_in_txn(txn, handle),

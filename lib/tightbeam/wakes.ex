@@ -1945,11 +1945,7 @@ defmodule Tightbeam.Wakes do
 
   @doc false
   def register_work_item_wait_in_txn(txn, input, declaration) do
-    if Tightbeam.WorkItemWaits.enabled?() do
-      register_enabled_work_item_wait_in_txn(txn, input, declaration)
-    else
-      {:error, Tightbeam.WorkItemWaits.disabled_error()}
-    end
+    register_enabled_work_item_wait_in_txn(txn, input, declaration)
   end
 
   defp register_enabled_work_item_wait_in_txn(txn, input, declaration) do
@@ -6003,7 +5999,7 @@ defmodule Tightbeam.Wakes do
       ", (SELECT startedAt FROM turns WHERE turns.wakeId=wakes.wakeId)" <>
       ", (SELECT endedAt FROM turns WHERE turns.wakeId=wakes.wakeId)" <>
       ", " <>
-      if(Tightbeam.WaitLinks.enabled?(), do: Tightbeam.WaitLinks.excluded_sql("wakes"), else: "0")
+      Tightbeam.WaitLinks.excluded_sql("wakes")
   end
 
   defp wake_with_delivery_projection(row) do
@@ -7101,6 +7097,21 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
+  def rails_assignment_changed_in_txn(txn, assignment_id, work_item_id) do
+    signal_rails_subject_in_txn(txn, "assignment_current_state", assignment_id)
+    rails_work_item_changed_in_txn(txn, work_item_id)
+  end
+
+  @doc false
+  def rails_work_item_changed_in_txn(txn, work_item_id),
+    do: signal_rails_subject_in_txn(txn, "work_item_current_state", work_item_id)
+
+  defp signal_rails_subject_in_txn(txn, kind, id) when is_binary(id),
+    do: schedule_changed_in_txn(txn, {:rails_subject_changed, kind, id})
+
+  defp signal_rails_subject_in_txn(_txn, _kind, _id), do: :ok
+
+  @doc false
   def recipient_ready(server \\ Tightbeam.WakeScheduler, session_key) do
     GenServer.cast(server, {:recipient_ready, session_key})
   end
@@ -7263,6 +7274,18 @@ defmodule Tightbeam.Wakes do
     end)
 
     {:noreply, arm_due_timer(state)}
+  end
+
+  def handle_cast({:rails_subject_changed, kind, id}, state) do
+    DB.background_pass(fn ->
+      case Tightbeam.RowReactions.recheck_current_state(state.db, kind, id) do
+        {:ok, :ok} -> :ok
+        {:error, error} ->
+          Logger.warning("Rails current-state recheck failed: #{ErrorDiagnostic.safe_log_summary(error)}")
+      end
+    end)
+
+    {:noreply, state}
   end
 
   def handle_cast({:source_records_changed, recipient_session_key, wake_id}, state) do
