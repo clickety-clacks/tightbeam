@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,10 @@ import sys
 import urllib.request
 
 WATCHER = Path(__file__).resolve().parents[1] / 'priv/kungfu/sentinels/sentinels/linear'
-linear = importlib.machinery.SourceFileLoader('linear', str(WATCHER)).load_module()
+loader = importlib.machinery.SourceFileLoader('linear', str(WATCHER))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+linear = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(linear)
 
 
 def issue(action='create', **changes):
