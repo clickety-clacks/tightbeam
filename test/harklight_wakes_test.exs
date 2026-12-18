@@ -11466,7 +11466,7 @@ defmodule Tightbeam.HarklightWakesTest do
     manager =
       start_supervised!({HarklightWakes, db: proxy, feed_state_retry_delays: [10, 20]})
 
-    for _ <- 1..3, do: assert_receive(:feed_state_refused, 2_000)
+    for _ <- 1..3, do: assert_receive(:feed_state_refused, @manager_event_bound_ms)
 
     assert eventually(fn ->
              DB.query(db, "SELECT COUNT(*) FROM harklight_wake_deliveries") == {:ok, [[1]]}
