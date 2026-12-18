@@ -547,13 +547,12 @@ defmodule Tightbeam.DeployCliTest do
   # The gateway's own notice delivery: owner wakes go through the notice
   # batcher into the owner's session.
   defp deliver_notices(ctx) do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     start_supervised!(
       {Wakes,
        db: ctx.db,
-       delivery_opts: [conn_registry: Tightbeam.ConnRegistry, lane_manager: Tightbeam.LaneManager],
+       delivery_opts: [lane_manager: Tightbeam.LaneManager],
        deliver: fn _wake -> flunk("owner notices use the gateway's delivery path") end,
        tick_ms: 60_000,
        name: Tightbeam.WakeScheduler}
