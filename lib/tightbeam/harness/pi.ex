@@ -298,6 +298,11 @@ defmodule Tightbeam.Harness.Pi do
     Path.join([base_dir, "work", "pi-readiness-home"])
   end
 
+  # Each provider account runs in its own adapter with its own private HOME.
+  def private_home(%{base_dir: base_dir}, "acct_" <> _ = account_id) do
+    Path.join([base_dir, "work", "pi-account-homes", account_id])
+  end
+
   def private_home(%{base_dir: _base_dir} = host, @session_identity_prefix <> session_key) do
     Path.join([Tightbeam.Placement.host_workdir_path(host, session_key), ".tightbeam", "pi-home"])
   end
@@ -793,6 +798,33 @@ defmodule Tightbeam.Harness.Pi do
   def credential_ready?(target, home) do
     Tightbeam.Homes.credential_ready?(target, home, [@credential_file])
   end
+
+  @impl true
+  def account_shared_entries(target, machine),
+    do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["sessions"])
+
+  # Pi signs in to OpenCode Go with the plan's API key, stored in Pi's own
+  # auth.json record shape in the login's PI_CODING_AGENT_DIR.
+  @impl true
+  def account_sign_in(_target, home, _opts) do
+    {:ok,
+     %{
+       "method" => "secret",
+       "prompt" => "OpenCode Go API key",
+       "path" => Path.join(home, @credential_file),
+       "template" => %{"opencode-go" => %{"type" => "api_key", "key" => "{{secret}}"}}
+     }}
+  end
+
+  @impl true
+  def account_complete_sign_in(target, home, _opts) do
+    if credential_ready?(target, home),
+      do: {:ok, %{"identityReason" => "not_exposed_by_provider"}},
+      else: {:error, :account_sign_in_not_ready}
+  end
+
+  @impl true
+  def account_credential_entries, do: [@credential_file]
 
   @impl true
   def credential_live?(target, home, opts) do

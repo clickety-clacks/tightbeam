@@ -226,14 +226,30 @@ defmodule Tightbeam.Homes do
   @doc false
   def account_writer_lock(home), do: Path.join([home, ".tightbeam", "account-writer.lock"])
 
-  @doc false
-  def claude_epoch_root(slot_home), do: Path.join([slot_home, ".tightbeam", "login-homes"])
+  @doc "The directory holding one slot's sign-in homes."
+  def login_home_root(slot_home), do: Path.join([slot_home, ".tightbeam", "login-homes"])
 
-  @doc false
-  def claude_epoch_home(slot_home, epoch),
-    do: Path.expand(Path.join(claude_epoch_root(slot_home), epoch))
+  @doc "The home one sign-in writes to: a fresh directory per sign-in epoch."
+  def login_home(slot_home, epoch),
+    do: Path.expand(Path.join(login_home_root(slot_home), epoch))
 
-  @doc "Project an account home and link its conversation directory to the shared home."
+  @doc "Whether a path is a sign-in home made through the provider account API."
+  def login_home?(path) when is_binary(path) do
+    case path |> Path.expand() |> Path.split() |> Enum.reverse() do
+      [_epoch, "login-homes", ".tightbeam" | _] -> true
+      _ -> false
+    end
+  end
+
+  def login_home?(_path), do: false
+
+  @doc "Shared entries under the harness's shared home on a host."
+  def shared_entries(target, machine, harness, entries) do
+    shared_home = home_path(target.host_config.base_dir, machine, harness.id())
+    Enum.map(entries, &{&1, Path.join(shared_home, &1)})
+  end
+
+  @doc "Project an account home and link its shared entries."
   def project_account(target, desired, slot) do
     home = home_path(target.host_config.base_dir, desired.machine, desired.harness, slot)
     project_account(target, desired, slot, home)
@@ -248,11 +264,9 @@ defmodule Tightbeam.Homes do
 
   @doc false
   def link_account_conversations(target, machine, harness, home) do
-    shared_home = home_path(target.host_config.base_dir, machine, harness.id())
-
-    if home != shared_home do
-      directory = harness.conversation_directory()
-      link_conversations(target, home, directory, Path.join(shared_home, directory))
+    for {entry, shared} <- harness.account_shared_entries(target, machine),
+        Path.join(home, entry) != shared do
+      link_conversations(target, home, entry, shared)
     end
 
     :ok
@@ -262,8 +276,8 @@ defmodule Tightbeam.Homes do
     link = Path.join(home, directory)
 
     if Support.local?(target) do
-      File.mkdir_p!(shared)
-      File.mkdir_p!(home)
+      mkdir_private!(shared)
+      mkdir_private!(Path.dirname(link))
 
       case File.ln_s(shared, link) do
         :ok ->
@@ -284,7 +298,8 @@ defmodule Tightbeam.Homes do
 
       script = """
       set -eu
-      mkdir -p #{shared_arg} #{home_arg}
+      umask 077
+      mkdir -p #{shared_arg} #{home_arg} "$(dirname #{link_arg})"
       if [ -L #{link_arg} ]; then
         [ "$(readlink #{link_arg})" = #{shared_arg} ]
       else
@@ -298,6 +313,18 @@ defmodule Tightbeam.Homes do
           [target.host_config.ssh, "sh", "-c", Support.shell_quote(script)]
       )
     end
+  end
+
+  # Directories created for a login home are private to the owner; existing
+  # directories keep their mode.
+  defp mkdir_private!(path) do
+    unless File.dir?(path) do
+      mkdir_private!(Path.dirname(path))
+      File.mkdir!(path)
+      File.chmod!(path, 0o700)
+    end
+
+    :ok
   end
 
   @doc false

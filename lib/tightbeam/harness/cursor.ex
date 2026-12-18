@@ -447,6 +447,26 @@ defmodule Tightbeam.Harness.Cursor do
 
   def harvest_credential(_target, _home), do: nil
 
+  # Cursor reads one machine-wide API key from the credential store, not from
+  # a home, so it has no separate login homes to sign in.
+  @impl true
+  def account_shared_entries(_target, _machine), do: []
+
+  @impl true
+  def account_sign_in(_target, _home, _opts) do
+    {:error,
+     %{
+       code: "account_sign_in_unsupported",
+       message: "Cursor uses one API key per machine; add it with tightbeam onboard cursor."
+     }}
+  end
+
+  @impl true
+  def account_complete_sign_in(_target, _home, _opts), do: {:error, :account_sign_in_unsupported}
+
+  @impl true
+  def account_credential_entries, do: []
+
   @impl true
   def credential_live?(_target, _home, _opts),
     do: {:unknown, :no_captured_cursor_liveness_fixtures}
@@ -731,6 +751,12 @@ defmodule Tightbeam.Harness.Cursor do
         "process_markers" => ["cursor-agent acp"]
       }
     }
+
+    profile =
+      Map.put(profile, :account, %{
+        expected: {:refused, "account_sign_in_unsupported"},
+        support: {:unsupported, "DIV-CURSOR-MACHINE-WIDE-API-KEY"}
+      })
 
     vectors = Support.conformance_vectors(__MODULE__, profile)
 

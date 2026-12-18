@@ -86,6 +86,20 @@ defmodule Tightbeam.Harness.Support do
   def catalog_probe_argv(dest, script),
     do: ["ssh" | @ssh_opts] ++ [dest, "sh", "-c", shell_quote(script)]
 
+  @doc """
+  Run one account command on a login's host, bounded, returning
+  `{:ok, {stdout, status}}` or `{:error, reason}`.
+  """
+  def run_account_command(target, script, opts \\ []) do
+    run = opts[:sh_out] || Map.get(target, :sh_out) || Map.get(target, :sh) || (&system_cmd_out/1)
+    bounded_run(run, catalog_probe_argv(target.host_config.ssh, script), 5_000)
+  end
+
+  @doc "The host's `tightbeam` executable for account helpers."
+  def account_helper(target) do
+    Path.join(target.host_config[:cli_bin] || target[:cli_bin] || "", "tightbeam")
+  end
+
   @doc false
   def catalog_probe_argv(nil, script, %{sh: sh}), do: [sh, "-c", script]
 
@@ -348,6 +362,8 @@ defmodule Tightbeam.Harness.Support do
 
   defp run_failure_text(reason), do: JSON.encode!(ErrorDiagnostic.encode_term(reason))
 
+  @account_contract "account_shared_entries/account_sign_in/account_complete_sign_in/account_credential_entries"
+
   @doc false
   def conformance_vectors(module, profile) do
     %{
@@ -366,7 +382,8 @@ defmodule Tightbeam.Harness.Support do
         classification_vectors(module, profile.subagent_events, :subagent),
       "fetch_catalog" => catalog_vectors(module, profile),
       "capacity_usage" => capacity_vectors(profile),
-      "wire_projection" => wire_projection_vectors(module, profile)
+      "wire_projection" => wire_projection_vectors(module, profile),
+      @account_contract => account_vectors(profile)
     }
   end
 
@@ -417,6 +434,8 @@ defmodule Tightbeam.Harness.Support do
 
   def observe_vector(module, "capacity_usage", %{input: input}),
     do: observe_capacity(module, input.profile)
+
+  def observe_vector(module, @account_contract, %{input: %{}}), do: observe_account(module)
 
   def observe_vector(module, "wire_projection", %{input: %{}}) do
     {:ok, decoded} = module.wire_projection() |> JSON.decode()
@@ -1325,6 +1344,55 @@ defmodule Tightbeam.Harness.Support do
        message: "Antigravity cannot launch on this placement."
      }}
   end
+
+  defp account_vectors(profile) do
+    account = Map.get(profile, :account, %{expected: :targets_login_home, support: :supported})
+    [vector("login_home", account.expected, %{}, account.support)]
+  end
+
+  # The sign-in step must write only the fresh login home it was given.
+  defp observe_account(module) do
+    with_tmp("account", fn base ->
+      target = %{
+        base_dir: base,
+        host_name: "vector",
+        host_config: %{base_dir: base, ssh: nil},
+        sh: &system_cmd/1,
+        sh_out: &system_cmd_out/1
+      }
+
+      slot_home = Tightbeam.Homes.home_path(base, "vector", module.id(), "acct_vector")
+      home = Tightbeam.Homes.login_home(slot_home, "vector-epoch")
+      File.mkdir_p!(home)
+      inside? = &(Path.type(&1) == :relative and ".." not in Path.split(&1))
+      shared = module.account_shared_entries(target, "vector")
+      entries = module.account_credential_entries()
+
+      cond do
+        not Enum.all?(shared, fn {entry, path} ->
+          inside?.(entry) and Path.type(path) == :absolute
+        end) ->
+          {:invalid_shared_entries, shared}
+
+        not Enum.all?(entries, inside?) ->
+          {:invalid_credential_entries, entries}
+
+        true ->
+          observe_sign_in(module.account_sign_in(target, home, []), home)
+      end
+    end)
+  end
+
+  defp observe_sign_in({:ok, %{"method" => "program", "argv" => [_ | _] = argv} = step}, home) do
+    named = argv ++ Map.values(Map.get(step, "env", %{}))
+    if Enum.any?(named, &String.contains?(&1, home)), do: :targets_login_home, else: :misses_home
+  end
+
+  defp observe_sign_in({:ok, %{"method" => "secret", "path" => path, "template" => _}}, home),
+    do: if(String.starts_with?(path, home <> "/"), do: :targets_login_home, else: :misses_home)
+
+  defp observe_sign_in({:error, %{code: code}}, _home), do: {:refused, code}
+  defp observe_sign_in(other, _home), do: {:invalid_sign_in, other}
 
   defp vector(case_name, expected, input, support \\ :supported),
     do: %{case: case_name, expected: expected, input: input, support: support}

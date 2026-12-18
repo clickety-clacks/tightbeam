@@ -4815,6 +4815,7 @@ where
                 &provider,
                 api_key,
                 daemon_credential,
+                account.is_some(),
                 local_endpoint.as_deref(),
                 local_provider_name.as_deref(),
                 &endpoint,

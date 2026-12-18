@@ -119,6 +119,12 @@ struct StageFailure {
     interrupted: bool,
 }
 
+impl From<&str> for StageFailure {
+    fn from(reason: &str) -> Self {
+        reason.to_owned().into()
+    }
+}
+
 impl From<String> for StageFailure {
     fn from(reason: String) -> Self {
         Self {
@@ -137,11 +143,13 @@ impl From<RunError> for StageFailure {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn onboard<S, H>(
     identity: &Identity,
     provider: &str,
     api_key: bool,
     daemon_credential: bool,
+    account: bool,
     local_endpoint: Option<&str>,
     provider_name: Option<&str>,
     endpoint: &Endpoint,
@@ -157,6 +165,7 @@ where
         provider,
         api_key,
         daemon_credential,
+        account,
         local_endpoint,
         provider_name,
         endpoint,
@@ -173,6 +182,7 @@ fn onboard_with_cursor_prerequisite_and_provisioning<S, H, P>(
     provider: &str,
     api_key: bool,
     daemon_credential: bool,
+    account: bool,
     local_endpoint: Option<&str>,
     provider_name: Option<&str>,
     endpoint: &Endpoint,
@@ -190,7 +200,7 @@ where
         optional_setting("TIGHTBEAM_MACHINE").filter(|name| !name.is_empty()),
         provisioned,
     )?;
-    if onboarding(provider) == Some(Onboarding::CursorApiKey) {
+    if onboarding(provider) == Some(Onboarding::CursorApiKey) && !account {
         let cursor_machine = machine.clone().unwrap_or_else(this_host);
         cursor_prerequisite(&cursor_machine)?;
     }
@@ -199,6 +209,7 @@ where
         provider,
         api_key,
         daemon_credential,
+        account,
         local_endpoint,
         provider_name,
         endpoint,
@@ -214,6 +225,7 @@ fn onboard_for_machine<S, H>(
     provider: &str,
     api_key: bool,
     daemon_credential: bool,
+    account: bool,
     local_endpoint: Option<&str>,
     provider_name: Option<&str>,
     endpoint: &Endpoint,
@@ -227,7 +239,7 @@ where
 {
     let implementation = onboarding(provider)
         .ok_or_else(|| format!("no supported onboarding ceremony for {provider}"))?;
-    if implementation == Onboarding::AntigravityNativeLogin {
+    if implementation == Onboarding::AntigravityNativeLogin && !account {
         if api_key || daemon_credential {
             return Err("Antigravity uses its native terminal sign-in.".to_owned());
         }
@@ -246,7 +258,15 @@ where
     } else {
         "subscription"
     };
-    let native_source = native_onboard_source(provider, kind);
+    // An account sign-in runs whatever step the harness adapter names in the
+    // gateway's reply, so it needs no provider-specific source.
+    let native_source = if account {
+        None
+    } else {
+        native_onboard_source(provider, kind)
+    };
+    // The gateway prepared the sign-in home and removes it on cancel.
+    let gateway_owns_staging = account || native_source.is_some();
     let begin = dispatch::build_onboard_phase_request(
         identity,
         provider,
@@ -375,6 +395,8 @@ where
             &ceremony,
         )
         .map_err(StageFailure::from)
+    } else if account {
+        run_account_sign_in(&ready["signIn"], &ceremony)
     } else if api_key {
         run_api_key_onboarding(provider, staging, machine, &ceremony).map_err(StageFailure::from)
     } else if native_source.is_some() {
@@ -386,7 +408,7 @@ where
     };
 
     if let Err(failure) = staged {
-        if native_source.is_none() {
+        if !gateway_owns_staging {
             report_cleanup(
                 fs::remove_dir_all(staging),
                 "remove onboarding staging",
@@ -454,7 +476,7 @@ where
             );
         }
         Err(reason) => {
-            if native_source.is_none() {
+            if !gateway_owns_staging {
                 report_cleanup(
                     fs::remove_dir_all(staging),
                     "remove onboarding staging",
@@ -1105,6 +1127,109 @@ fn bank_local_openai_credential(
             path.display()
         )
     })
+}
+
+/// Carry out the sign-in step a harness adapter named for one account's login
+/// home. A program is the vendor's own sign-in, run interactively. A secret is
+/// read from stdin and written into the login home in the adapter's format.
+fn run_account_sign_in(
+    step: &serde_json::Value,
+    ceremony: &Ceremony<'_>,
+) -> Result<(), StageFailure> {
+    match step["method"].as_str() {
+        Some("program") => {
+            let argv = step["argv"]
+                .as_array()
+                .and_then(|argv| {
+                    argv.iter()
+                        .map(|arg| arg.as_str())
+                        .collect::<Option<Vec<_>>>()
+                })
+                .filter(|argv| !argv.is_empty())
+                .ok_or("the gateway returned a sign-in program without a command")?;
+            let mut command = ProcessCommand::new(argv[0]);
+            command
+                .args(&argv[1..])
+                .stdin(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            if let Some(env) = step["env"].as_object() {
+                for (name, value) in env {
+                    let value = value
+                        .as_str()
+                        .ok_or("the gateway returned a non-text sign-in environment value")?;
+                    command.env(name, value);
+                }
+            }
+            if let Some(unset) = step["unset"].as_array() {
+                for name in unset.iter().filter_map(|name| name.as_str()) {
+                    command.env_remove(name);
+                }
+            }
+            let mut emitted = false;
+            let mut buffer = Vec::new();
+            let status = supervise_teed(command, ceremony, &mut emitted, &mut buffer)
+                .map_err(StageFailure::from)?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("sign-in exited with {status}").into())
+            }
+        }
+        Some("secret") => {
+            let path = step["path"]
+                .as_str()
+                .filter(|path| Path::new(path).is_absolute())
+                .ok_or("the gateway returned a sign-in secret without an absolute path")?;
+            if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
+                let prompt = step["prompt"].as_str().unwrap_or("the secret");
+                return Err(format!(
+                    "pipe {prompt} on stdin, for example: printf '%s' \"$KEY\" | tightbeam onboard {} --account ...",
+                    ceremony.provider
+                )
+                .into());
+            }
+            let secret = read_api_key_from(&mut io::stdin()).map_err(StageFailure::from)?;
+            let bytes = account_secret_bytes(&step["template"], &secret)?;
+            write_private_file(Path::new(path), &bytes).map_err(StageFailure::from)
+        }
+        _ => Err("the gateway returned an unsupported sign-in step"
+            .to_owned()
+            .into()),
+    }
+}
+
+/// Render a sign-in secret into the adapter's template: every string equal to
+/// `{{secret}}` becomes the secret.
+fn account_secret_bytes(template: &serde_json::Value, secret: &str) -> Result<Vec<u8>, String> {
+    fn fill(value: &mut serde_json::Value, secret: &str) {
+        match value {
+            serde_json::Value::String(text) if text == "{{secret}}" => *text = secret.to_owned(),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|item| fill(item, secret)),
+            serde_json::Value::Object(map) => map.values_mut().for_each(|item| fill(item, secret)),
+            _ => {}
+        }
+    }
+    if template.is_null() {
+        return Err("the gateway returned a sign-in secret without a template".to_owned());
+    }
+    let mut value = template.clone();
+    fill(&mut value, secret);
+    match value {
+        serde_json::Value::String(text) => Ok(text.into_bytes()),
+        other => Ok(serde_json::to_vec(&other).expect("JSON value serializes")),
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| format!("could not write the sign-in to {}: {error}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|error| format!("could not write the sign-in to {}: {error}", path.display()))
 }
 
 fn native_onboard_source(provider: &str, kind: &str) -> Option<&'static str> {
@@ -4218,6 +4343,7 @@ mod tests {
             "cursor",
             true,
             false,
+            false,
             None,
             None,
             &endpoint,
@@ -4822,6 +4948,7 @@ mod tests {
             let result = onboard(
                 &Identity::User("signal-fixture".to_owned()),
                 "openai",
+                false,
                 false,
                 false,
                 None,
@@ -7543,5 +7670,4 @@ mod tests {
 
         std::fs::remove_dir_all(&root).unwrap();
     }
-
 }

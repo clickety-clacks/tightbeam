@@ -253,7 +253,81 @@ defmodule Tightbeam.Harness.Claude do
     do: Support.owned_home_entries("settings.json")
 
   @impl true
-  def conversation_directory, do: "projects"
+  def account_shared_entries(target, machine),
+    do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["projects"])
+
+  @sign_in_unset ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+
+  # Claude Code's own subscription sign-in, writing one config directory.
+  # The sign-in runs the same Claude Code executable the adapter selects.
+  @impl true
+  def account_sign_in(target, home, opts) do
+    with {:ok, executable} <- sign_in_executable(target, opts) do
+      {:ok,
+       %{
+         "method" => "program",
+         "argv" => [executable, "auth", "login", "--claudeai"],
+         "env" => %{"CLAUDE_CONFIG_DIR" => home},
+         "unset" => @sign_in_unset
+       }}
+    end
+  end
+
+  defp sign_in_executable(target, opts) do
+    cond do
+      is_binary(opts[:executable]) ->
+        {:ok, opts[:executable]}
+
+      is_map(opts[:config]) ->
+        case Tightbeam.Credentials.native_claude_executable(opts[:config], target.host_name) do
+          {:ok, executable} -> {:ok, executable}
+          {:error, {code, message}} -> {:error, %{code: to_string(code), message: message}}
+          {:error, reason} -> {:error, reason}
+        end
+
+      true ->
+        {:ok, cli_binary()}
+    end
+  end
+
+  # Claude's status can name an organization or email without exposing a stable
+  # user account identifier. Do not turn either into a verified account match.
+  # Status can refresh, so it runs only against the new login home, which no
+  # adapter serves yet.
+  @impl true
+  def account_complete_sign_in(target, home, opts) do
+    unset = Enum.flat_map(@sign_in_unset, &["-u", &1])
+
+    with {:ok, executable} <- sign_in_executable(target, opts) do
+      status(target, home, opts, ["env" | unset] ++ ["CLAUDE_CONFIG_DIR=#{home}", executable])
+    else
+      _ -> {:error, :native_claude_login_not_ready}
+    end
+  end
+
+  defp status(target, home, opts, command) do
+    argv = command ++ ["auth", "status", "--json"]
+
+    script =
+      Keyword.get(opts, :path_prefix, "") <>
+        "exec " <> Enum.map_join(argv, " ", &Support.shell_quote/1)
+
+    with {:ok, {output, 0}} <- Support.run_account_command(target, script, opts),
+         {:ok,
+          %{
+            "loggedIn" => true,
+            "authMethod" => "claude.ai",
+            "apiProvider" => "firstParty",
+            "configDirectory" => ^home
+          }} <- JSON.decode(output) do
+      {:ok, %{"identityReason" => "not_exposed_by_provider"}}
+    else
+      _ -> {:error, :native_claude_login_not_ready}
+    end
+  end
+
+  @impl true
+  def account_credential_entries, do: [@credential_file]
 
   @impl true
   def reconcile_home(target, home, desired) do

@@ -5,10 +5,9 @@ defmodule Tightbeam.AccountSelectionReads do
   alias Tightbeam.DB.Txn
 
   @fresh_ms 30 * 60 * 1_000
-  @automatic_switching_harnesses ~w(claude codex)
 
   def setting_key(harness), do: "account-switching:" <> harness
-  def automatic_switching_harnesses, do: @automatic_switching_harnesses
+  def automatic_switching_harnesses, do: Enum.map(Tightbeam.Harness.known(), & &1.wire_name())
 
   def subscription_in_txn?(txn, id) do
     Txn.q(txn, "SELECT 1 FROM provider_accounts WHERE id=?1 AND kind='subscription'", [id]) == [
@@ -17,7 +16,7 @@ defmodule Tightbeam.AccountSelectionReads do
   end
 
   def switching_enabled_in_txn?(txn, harness) do
-    harness in @automatic_switching_harnesses and
+    harness in automatic_switching_harnesses() and
       Txn.q(txn, "SELECT value FROM org_settings WHERE key = ?1", [setting_key(harness)]) == [
         ["on"]
       ]
@@ -77,7 +76,7 @@ defmodule Tightbeam.AccountSelectionReads do
       identities =
         for [_, _, _, _, "signed_in", identity, _] <- accounts, uniq: true, do: identity
 
-      if harness in @automatic_switching_harnesses and length(identities) >= 2 and
+      if harness in automatic_switching_harnesses() and length(identities) >= 2 and
            Enum.all?(hosts, &(ranked_accounts(txn, harness, &1, nil, now) == [])) do
         details =
           Enum.map(accounts, fn [_, host, id, label, state, _identity, reset] ->

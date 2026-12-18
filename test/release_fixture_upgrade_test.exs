@@ -252,7 +252,7 @@ defmodule Tightbeam.ReleaseFixtureUpgradeTest do
     {status, ready?, output} = await_exit(boot(runtime, db, false, false))
     refute status == 0
     refute ready?
-    assert output =~ "cannot disable provider accounts while a managed Claude home is committed"
+    assert output =~ "cannot disable provider accounts while a managed login home is committed"
     assert sqlite(db, "SELECT epoch FROM account_home_epochs") == "committed\n"
     assert File.read!(metadata) == legacy
     assert intact?(db)

@@ -99,6 +99,13 @@ The full proof table lives in `harness-support.md`.
   login; a host registered or provisioned later shows up on the next capacity
   refresh cycle, without a restart. Pi and Cursor answer
   `{:unsupported, reason}` and report `CAPACITY_UNSUPPORTED`.
+- CAP-020 provider accounts: every harness adapter implements the account
+  callbacks in `Tightbeam.Harness`, so Claude, Codex, Pi and Antigravity each
+  sign in, serve and remove more than one account, each in its own login home
+  (`tightbeam onboard <provider> --account new --label <label>`). Claude, Codex
+  and Antigravity run their vendor's own sign-in; Pi banks an OpenCode Go key
+  read from stdin. Cursor keeps one API key per machine under
+  `DIV-CURSOR-MACHINE-WIDE-API-KEY`. See `docs/provider-accounts.md`.
 Pi also has `DIV-PI-ACP-NO-SUBAGENT-EVENT`: pi-acp does not emit the ACP
 subagent start/stop envelopes Tightbeam's lineage recognizer consumes.
 
