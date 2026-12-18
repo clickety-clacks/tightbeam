@@ -12,11 +12,30 @@ defmodule Tightbeam.Harness.Fixture do
   @impl true
   def id, do: :fixture
 
+  @capacity_reading "fixture-capacity.json"
+
+  @impl true
+  def capacity_reporting?, do: true
+
+  # The fixture harness reports whatever reading a test leaves in the account's
+  # home, in the same normalized form the OAuth probe emits, and otherwise says
+  # it has none.
+  @impl true
+  def capacity_usage(target, %{home: home}) do
+    case target.sh.(["cat", Path.join(home, @capacity_reading)]) do
+      {output, 0} -> Tightbeam.Harness.CapacityProbe.decode(output)
+      _ -> {:unsupported, "The fixture harness has no usage reading in this home."}
+    end
+  end
+
   @impl true
   def wire_name, do: "fixture"
 
   @impl true
   def credential_provider, do: :fixture_provider
+
+  @impl true
+  def credential_file, do: "fixture.json"
 
   @doc false
   def onboarding_provider("fixture-provider"), do: {credential_provider(), nil}
@@ -205,6 +224,7 @@ defmodule Tightbeam.Harness.Fixture do
       home_scope: wire_name(),
       home_env: "FIXTURE_HOME",
       credential_file: "fixture.json",
+      capacity: Support.oauth_capacity_vector(),
       credential_live: :unsupported,
       rails_file: "fixture.rails",
       rails: %{"fixture" => true},
