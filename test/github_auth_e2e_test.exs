@@ -521,7 +521,7 @@ defmodule Tightbeam.GithubAuthE2ETest do
 
     # A truly invalid token: gh prints the same "is invalid" text, but
     # GitHub answers the repeated request with 401, so the existing path
-    # stands.
+    # stands even though that 401 carries x-ratelimit-remaining: 0.
     {invalid, 1} =
       run_cli(ctx, ctx.local, "auth_invalid", "local-fixture", ["github-auth-check"],
         input: tool_call("gh pr list --repo example/project")
@@ -828,6 +828,11 @@ defmodule Tightbeam.GithubAuthE2ETest do
         exit 0
         ;;
       api:--hostname)
+        if [ "$4" = "rate_limit" ]; then
+          # The probes must not judge a rate limit from this endpoint.
+          printf 'unexpected gh fixture invocation: %s\n' "$*" >&2
+          exit 98
+        fi
         if [ "${5:-}" = "-i" ]; then
           # How real gh -i prints a refused request: status line and headers
           # on stdout, the error on stderr. A rate limit is a 403 with
@@ -846,7 +851,7 @@ defmodule Tightbeam.GithubAuthE2ETest do
               exit 1
               ;;
             auth_invalid)
-              printf 'HTTP/2.0 401 Unauthorized\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Reset: 1796759732\r\n\r\n{"message":"Bad credentials"}'
+              printf 'HTTP/2.0 401 Unauthorized\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: 1796759732\r\n\r\n{"message":"Bad credentials"}'
               printf 'gh: Bad credentials (HTTP 401)\n' >&2
               exit 1
               ;;
