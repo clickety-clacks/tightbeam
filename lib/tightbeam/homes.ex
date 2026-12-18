@@ -276,8 +276,8 @@ defmodule Tightbeam.Homes do
     link = Path.join(home, directory)
 
     if Support.local?(target) do
-      mkdir_private!(shared)
-      mkdir_private!(Path.dirname(link))
+      File.mkdir_p!(shared)
+      File.mkdir_p!(Path.dirname(link))
 
       case File.ln_s(shared, link) do
         :ok ->
@@ -298,7 +298,6 @@ defmodule Tightbeam.Homes do
 
       script = """
       set -eu
-      umask 077
       mkdir -p #{shared_arg} #{home_arg} "$(dirname #{link_arg})"
       if [ -L #{link_arg} ]; then
         [ "$(readlink #{link_arg})" = #{shared_arg} ]
@@ -313,18 +312,6 @@ defmodule Tightbeam.Homes do
           [target.host_config.ssh, "sh", "-c", Support.shell_quote(script)]
       )
     end
-  end
-
-  # Directories created for a login home are private to the owner; existing
-  # directories keep their mode.
-  defp mkdir_private!(path) do
-    unless File.dir?(path) do
-      mkdir_private!(Path.dirname(path))
-      File.mkdir!(path)
-      File.chmod!(path, 0o700)
-    end
-
-    :ok
   end
 
   @doc false

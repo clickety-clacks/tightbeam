@@ -7605,10 +7605,8 @@ defmodule Tightbeam.Gateway do
              params[:account],
              params[:label]
            ),
-         {:ok, path, lease_id} <-
-           Tightbeam.Credentials.begin_account_onboard(provider_atom, account, server, :login_home),
-         {:ok, sign_in} <-
-           account_sign_in(config, server, machine, provider_atom, account, path, lease_id) do
+         {:ok, path, lease_id, sign_in} <-
+           begin_account_sign_in(config, db, server, machine, provider_atom, account, params) do
       %{staging_path: path, lease_id: lease_id, sign_in: sign_in}
       |> Map.merge(%{
         provider: provider_atom,
@@ -7619,6 +7617,21 @@ defmodule Tightbeam.Gateway do
       })
     else
       {:error, reason} -> onboard_failed(inspect(reason), reason, provider_atom, machine, "begin")
+    end
+  end
+
+  # A new account's row is reserved before its sign-in can start. If the
+  # sign-in cannot start, the reservation is released so the label is free.
+  defp begin_account_sign_in(config, db, server, machine, provider, account, params) do
+    with {:ok, path, lease_id} <-
+           Tightbeam.Credentials.begin_account_onboard(provider, account, server, :login_home),
+         {:ok, sign_in} <-
+           account_sign_in(config, server, machine, provider, account, path, lease_id) do
+      {:ok, path, lease_id, sign_in}
+    else
+      error ->
+        if params[:account] == "new", do: Tightbeam.ProviderAccounts.remove(db, account["id"])
+        error
     end
   end
 
@@ -7686,6 +7699,15 @@ defmodule Tightbeam.Gateway do
 
     case result do
       {:ok, sign_in} when is_map(sign_in) ->
+        :ok =
+          Tightbeam.Credentials.keep_account_sign_in(
+            provider,
+            account["id"],
+            lease_id,
+            sign_in,
+            server
+          )
+
         {:ok, sign_in}
 
       error ->

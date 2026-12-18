@@ -176,6 +176,7 @@ defmodule Tightbeam.Credentials do
          module when not is_nil(module) <- Harness.known_module(harness),
          {:ok, %{slot_home: slot_home}} <- account_target(config, account),
          home = verified_login_home(ProviderAccounts.login_home_of(db, id), slot_home),
+         :ok <- credential_removal_supported(module, home, slot_home),
          {:ok, :ok} <-
            if(account["loginState"] == "removed",
              do: {:ok, :ok},
@@ -200,6 +201,17 @@ defmodule Tightbeam.Credentials do
   end
 
   def remove_account(_config, _id, _delete), do: {:error, :invalid_delete_credential}
+
+  # A login kept in the slot home is deleted as files, as before accounts had
+  # their own login homes. A sign-in home is deleted the way its adapter says.
+  defp credential_removal_supported(_module, home, home), do: :ok
+
+  defp credential_removal_supported(module, _home, _slot_home) do
+    case Harness.account_credential_removal(module) do
+      :files -> :ok
+      {:refuse, reason} -> {:error, reason}
+    end
+  end
 
   @doc "Read the provider's current account response without refreshing the credential."
   def verify_account(
@@ -542,6 +554,14 @@ defmodule Tightbeam.Credentials do
   @doc false
   def account_onboarding_stage(provider, account_id, lease_id, server),
     do: GenServer.call(server, {:account_onboarding_stage, provider, account_id, lease_id})
+
+  @doc """
+  Keep the sign-in step the adapter named at begin on the account's lease, so
+  finishing the sign-in confirms the login with the same step instead of
+  working it out again.
+  """
+  def keep_account_sign_in(provider, account_id, lease_id, sign_in, server),
+    do: GenServer.call(server, {:keep_account_sign_in, provider, account_id, lease_id, sign_in})
 
   @doc false
   def cancel_account_onboard(provider, account_id, lease_id, server, mode \\ :staged_file),
@@ -1247,6 +1267,16 @@ defmodule Tightbeam.Credentials do
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
       _ -> {:reply, {:error, :account_not_available_for_sign_in}, state}
+    end
+  end
+
+  def handle_call({:keep_account_sign_in, provider, account_id, lease_id, sign_in}, _from, state) do
+    case state.account_pending[account_id] do
+      %{id: ^lease_id, provider: ^provider} = lease ->
+        {:reply, :ok, put_in(state.account_pending[account_id], Map.put(lease, :sign_in, sign_in))}
+
+      _ ->
+        {:reply, {:error, :onboarding_lease_superseded}, state}
     end
   end
 
@@ -2412,7 +2442,7 @@ defmodule Tightbeam.Credentials do
            ProviderAccounts.get(db, id),
          {:ok, target} <- Tightbeam.Placement.account_target(config, state.machine),
          {:ok, signed_in} <-
-           complete_sign_in(module, target, lease.path, sign_in_opts(config, state)),
+           complete_sign_in(module, target, lease.path, account_sign_in_opts(config, state, lease)),
          {:ok, identity} <- ProviderAccounts.check_sign_in_identity(db, account, signed_in),
          :ok <-
            commit_managed_home(config, state, module, slot, fn ->
@@ -2437,6 +2467,13 @@ defmodule Tightbeam.Credentials do
       {:ok, identity} when is_map(identity) -> {:ok, identity}
       {:error, _} = error -> error
       _ -> {:error, :account_sign_in_not_ready}
+    end
+  end
+
+  defp account_sign_in_opts(config, state, lease) do
+    case lease do
+      %{sign_in: sign_in} when is_map(sign_in) -> sign_in_opts(config, state) ++ [sign_in: sign_in]
+      _ -> sign_in_opts(config, state)
     end
   end
 

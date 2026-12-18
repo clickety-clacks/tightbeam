@@ -169,11 +169,22 @@ defmodule Tightbeam.Harness do
   Confirm that a login home now holds a completed sign-in and report its
   identity: `%{"identityKey" => key}` when the provider exposes a stable
   account identifier, otherwise `%{"identityReason" => reason}`.
+  `opts[:sign_in]` is the step `account_sign_in/3` returned when this sign-in
+  began, when the gateway still holds it.
   """
   @callback account_complete_sign_in(target(), String.t(), keyword()) ::
               {:ok, account_identity()} | {:error, term()}
   @doc "Login-home entries that hold the login's credential, removed with the login."
   @callback account_credential_entries() :: [String.t()]
+  @doc """
+  How a sign-in's login is deleted when its account is removed with its
+  credential. `:files` deletes `account_credential_entries/0` from the login
+  home; this is the answer when the callback is not implemented. `{:refuse,
+  reason}` means the vendor may keep the login outside the login home (for
+  example in an OS keychain), so deleting files would not remove it: removal
+  with credential deletion is refused with `reason` and the account is kept.
+  """
+  @callback account_credential_removal() :: :files | {:refuse, atom()}
   @callback materialize_skills(target(), String.t(), map()) :: map()
   @callback credential_ready?(target(), String.t()) :: boolean()
   @callback credential_live?(target(), String.t(), keyword()) :: credential_liveness()
@@ -263,6 +274,15 @@ defmodule Tightbeam.Harness do
 
   @doc "The credential file a harness keeps in its home."
   @spec credential_file(module()) :: String.t()
+  @doc "How `module` deletes a login with its account; see `c:account_credential_removal/0`."
+  def account_credential_removal(module) do
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :account_credential_removal, 0),
+      do: module.account_credential_removal(),
+      else: :files
+  end
+
   def credential_file(module) do
     Code.ensure_loaded!(module)
 
@@ -322,6 +342,7 @@ defmodule Tightbeam.Harness do
   end
 
   @optional_callbacks legacy_credential_names: 2,
+                      account_credential_removal: 0,
                       runtime_credential_providers: 0,
                       persisted_credential_provider: 1,
                       session_adapter_key: 2,

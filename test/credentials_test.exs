@@ -327,12 +327,16 @@ defmodule Tightbeam.CredentialsTest do
     assert File.dir?(home)
     File.write!(Path.join(home, ".credentials.json"), "fixture")
 
-    # Removing the login deletes its credential from the committed login home.
+    # Claude may keep this login in a Keychain entry, so removal with its
+    # credential deleted is refused and the account and file are kept.
     credential = Path.join(home, ".credentials.json")
-    assert {:ok, :ok} = Credentials.remove_account(config, id, true)
-    assert_receive {:deleted, [^credential]}
-    assert %{"loginState" => "removed"} = ProviderAccounts.get(db, id)
-    refute File.exists?(credential)
+
+    assert {:error, :native_claude_logout_required} =
+             Credentials.remove_account(config, id, true)
+
+    refute_received {:deleted, _}
+    assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, id)
+    assert File.exists?(credential)
     assert {:ok, [[0]]} = DB.query(db, "SELECT COUNT(*) FROM account_writer_leases")
   end
 

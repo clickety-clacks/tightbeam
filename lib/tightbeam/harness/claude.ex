@@ -273,10 +273,15 @@ defmodule Tightbeam.Harness.Claude do
     end
   end
 
+  # Finishing a sign-in reuses the executable its begin step named
+  # (`opts[:sign_in]`), so the probe is not run a second time.
   defp sign_in_executable(target, opts) do
     cond do
       is_binary(opts[:executable]) ->
         {:ok, opts[:executable]}
+
+      match?(%{"argv" => [executable | _]} when is_binary(executable), opts[:sign_in]) ->
+        {:ok, hd(opts[:sign_in]["argv"])}
 
       is_map(opts[:config]) ->
         case Tightbeam.Credentials.native_claude_executable(opts[:config], target.host_name) do
@@ -328,6 +333,11 @@ defmodule Tightbeam.Harness.Claude do
 
   @impl true
   def account_credential_entries, do: [@credential_file]
+
+  # On macOS Claude Code may keep a sign-in in a Keychain entry scoped to its
+  # config directory, which deleting files does not remove.
+  @impl true
+  def account_credential_removal, do: {:refuse, :native_claude_logout_required}
 
   @impl true
   def reconcile_home(target, home, desired) do

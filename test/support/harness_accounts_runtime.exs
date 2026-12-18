@@ -75,6 +75,8 @@ defmodule HarnessAccountsRuntime do
       cli = cli_runner(base, bin, machine, port)
       ctx = %{cli: cli, port: port, db: db, config: config, machine: machine}
 
+      refused_sign_in_keeps_no_account!(ctx)
+
       signed_in =
         for {provider, harness} <- @harnesses do
           [first, second] =
@@ -373,20 +375,67 @@ defmodule HarnessAccountsRuntime do
 
       assert File.regular?(credential)
 
-      assert {200, %{"result" => %{"account" => %{"id" => ^first}}}} =
-               request(
-                 port,
-                 %{action: "remove", accountId: first, deleteCredential: true},
-                 "synthetic-admin",
-                 "accounts"
-               )
+      case Tightbeam.Harness.account_credential_removal(Tightbeam.Harness.parse!(harness)) do
+        :files ->
+          assert {200, %{"result" => %{"account" => %{"id" => ^first}}}} =
+                   request(
+                     port,
+                     %{action: "remove", accountId: first, deleteCredential: true},
+                     "synthetic-admin",
+                     "accounts"
+                   )
+
+          refute File.exists?(credential)
+
+        {:refuse, reason} ->
+          # The vendor may keep this login outside the login home, so the
+          # gateway refuses to claim it deleted it and keeps the account.
+          code = Atom.to_string(reason)
+
+          assert {_status, %{"error" => %{"code" => ^code}}} =
+                   request(
+                     port,
+                     %{action: "remove", accountId: first, deleteCredential: true},
+                     "synthetic-admin",
+                     "accounts"
+                   )
+
+          assert %{"loginState" => "signed_in"} = ProviderAccounts.get(db, first)
+          assert File.regular?(credential)
+
+          assert {200, %{"result" => %{"account" => %{"id" => ^first}}}} =
+                   request(port, %{action: "remove", accountId: first}, "synthetic-admin", "accounts")
+      end
 
       assert %{"loginState" => "removed"} = ProviderAccounts.get(db, first)
-      refute File.exists?(credential)
       assert %{"accountId" => ^second} = ProviderAccounts.serving(db, harness, machine)
     end
 
     assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM account_writer_leases")
+  end
+
+  # A harness that cannot start a sign-in (Cursor has no subscription
+  # accounts) refuses before any account exists, so the label stays free and
+  # the same command gives the same answer again.
+  defp refused_sign_in_keeps_no_account!(%{port: port, db: db}) do
+    params = %{
+      provider: "cursor",
+      kind: "subscription",
+      phase: "begin",
+      account: "new",
+      label: "Work"
+    }
+
+    for _attempt <- 1..2 do
+      assert {_status, %{"error" => %{"code" => code}}} = request(port, params)
+      refute code == "account_label_taken"
+    end
+
+    assert {:ok, [[0]]} =
+             DB.query(
+               db,
+               "SELECT count(*) FROM provider_accounts WHERE harness = 'cursor' AND loginState != 'removed'"
+             )
   end
 
   defp resign!(cli, port, "antigravity" = provider, id) do

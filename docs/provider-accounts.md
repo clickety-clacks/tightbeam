@@ -21,7 +21,7 @@ The sign-in step comes from the harness adapter: the gateway asks the adapter ho
 
 - `tightbeam accounts list` and `tightbeam accounts show <accountId>` read account status from the gateway API. Add `--json` for the response as JSON.
 - `tightbeam accounts use <accountId>` selects the serving account for its harness and host. `rename`, `enable`, `disable`, `remove` and `verify` manage an individual login. Enabling an account makes it eligible for selection.
-- Removing an account with its credential deleted removes the login files its harness names from that account's login home.
+- Removing an account with its credential deleted removes the login files its harness names from that account's login home. When the vendor may keep the login outside the login home, the adapter refuses that instead of reporting a deletion it did not make: Claude Code on macOS can keep its sign-in in a Keychain entry, so removing a Claude account with its credential deleted answers `native_claude_logout_required` and keeps the account. Sign out with `claude /logout` using that login home, then remove the account without deleting its credential.
 - A login whose plan does not offer a session's model refuses that model before any work starts. The message is kept, is not retried while that login is selected, and runs as soon as a different login is selected for that harness and host.
 
 ## Capacity
