@@ -295,10 +295,13 @@ jobs:
           cmp "$darwin_source" "$release_dir/$darwin"
           cmp "$linux_source" "$release_dir/$linux"
           cp candidate-stage/release-candidate-manifest.json "$release_dir/release-candidate-manifest.json"
+          # The release ships the candidate's bundled known-model list so that
+          # releases/latest/download/known-models-v1.json serves the latest release's list.
+          git show "$CANDIDATE_SHA:priv/known-models-v1.json" > "$release_dir/known-models-v1.json"
 
           (
             cd "$release_dir"
-            sha256sum "$darwin" "$linux" release-candidate-manifest.json > SHA256SUMS
+            sha256sum "$darwin" "$linux" release-candidate-manifest.json known-models-v1.json > SHA256SUMS
             manifest_sha=$(sha256sum release-candidate-manifest.json | awk '{print $1}')
             candidate_workflow=$(jq -er '.candidate.workflow' "$GITHUB_WORKSPACE/candidate-stage/release-provenance.json")
             candidate_workflow_sha=$(jq -er '.candidate.workflow_sha' "$GITHUB_WORKSPACE/candidate-stage/release-provenance.json")
@@ -320,7 +323,7 @@ jobs:
                 install_approval: {approved_source_sha: $install_approval_sha},
                 soak: {outcome: $soak_outcome, source_sha: $soak_sha},
                 publication: {run_id: $publication_run, workflow: $publication_workflow},
-                assets: [$darwin, $linux, "release-candidate-manifest.json"],
+                assets: [$darwin, $linux, "release-candidate-manifest.json", "known-models-v1.json"],
                 checksums: "SHA256SUMS"
               } + (if $harklight_agent == null then {} else {harklight_agent: $harklight_agent} end)
             ' > release-provenance.json
@@ -513,6 +516,7 @@ jobs:
           files: |
             release/tightbeam-*.tgz
             release/release-candidate-manifest.json
+            release/known-models-v1.json
             release/SHA256SUMS
             release/release-provenance.json
             release/compatibility.json
@@ -977,7 +981,7 @@ jobs:
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
             jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and (.draft or .prerelease | not)'
-          gh release download "$RELEASE_TAG" --dir published             --pattern SHA256SUMS --pattern release-provenance.json --pattern 'tightbeam-*.tgz'             --pattern release-candidate-manifest.json
+          gh release download "$RELEASE_TAG" --dir published             --pattern SHA256SUMS --pattern release-provenance.json --pattern 'tightbeam-*.tgz'             --pattern release-candidate-manifest.json --pattern known-models-v1.json
           (
             cd published
             sha256sum --check SHA256SUMS
@@ -1097,3 +1101,32 @@ jobs:
             exit 1
           fi
           gh workflow run install-channels-smoke.yml --repo "$GITHUB_REPOSITORY" --ref main             -f release_tag="$RELEASE_TAG" -f previous_tag="$previous"
+
+  # Runs after the release is published as latest. It publishes nothing and nothing
+  # waits on it: a failure only turns this job red. The web server pulls the latest
+  # release's known-models-v1.json (packaging/known-models-site-pull).
+  known-models-site-check:
+    needs: [publish, promote]
+    if: always() && (needs.publish.result == 'success' || needs.promote.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Wait for the hosted known-model list to match the release
+        shell: bash
+        run: |
+          set -euo pipefail
+          released=$(curl -fsSL --retry 4 "https://github.com/$GITHUB_REPOSITORY/releases/download/${RELEASE_TAG/+/%2B}/known-models-v1.json" | sha256sum | awk '{print $1}')
+          hosted=
+          for _ in $(seq 1 30); do
+            hosted=$(curl -fsSL "https://tightbeam.ing/known-models/v1.json" | sha256sum | awk '{print $1}') || hosted=
+            if [ "$hosted" = "$released" ]; then
+              echo "Hosted known-model list matches the release ($released)." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::Hosted known-model list never matched the release after 15 minutes: released sha256=$released hosted sha256=${hosted:-unreachable}"
+          exit 1
