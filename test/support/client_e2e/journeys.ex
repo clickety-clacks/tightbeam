@@ -664,8 +664,12 @@ defmodule Tightbeam.ClientE2E.Journeys do
 
     indicator_error =
       cond do
-        is_nil(last_assistant_at) -> nil
-        is_nil(indicator_on_at(frames, ctx.main_key, 0)) -> "no turn ever started"
+        is_nil(last_assistant_at) ->
+          nil
+
+        is_nil(indicator_on_at(frames, ctx.main_key, 0)) ->
+          "no turn ever started"
+
         true ->
           indicator_settled_error(
             frames,
