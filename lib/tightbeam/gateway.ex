@@ -3598,11 +3598,19 @@ defmodule Tightbeam.Gateway do
   defp credential_kind(session),
     do: credential_kind(session.host, session_credential_provider(session))
 
-  # This is the native profile's account kind. Authentication state is separate.
-  defp credential_kind(_host, :antigravity),
-    do: wire_credential_kind(Tightbeam.Harness.Antigravity.native_account_kind())
-
   defp credential_kind(host, provider) do
+    case Harness.account_module(provider) do
+      nil -> nil
+      module -> Harness.fixed_credential_kind(module)
+    end
+    |> case do
+      nil -> stored_credential_kind(host, provider)
+      # The adapter's fixed kind; authentication state is separate.
+      kind -> wire_credential_kind(kind)
+    end
+  end
+
+  defp stored_credential_kind(host, provider) do
     server = Tightbeam.Credentials.server(host)
 
     case GenServer.whereis(server) do
@@ -7320,9 +7328,6 @@ defmodule Tightbeam.Gateway do
 
   defp onboard_result(config, %{params: %{provider: command} = params} = call) do
     case Harness.onboarding_provider(command) do
-      {_provider, "antigravity-native-login"} ->
-        onboard_antigravity_result(config, params)
-
       {provider, ceremony} ->
         recheck? = Tightbeam.Credentials.recheck_supported?(provider)
 
@@ -7406,27 +7411,6 @@ defmodule Tightbeam.Gateway do
           code: "invalid_message",
           message: "unknown credential source #{inspect(params[:source])}"
         }
-    end
-  end
-
-  defp onboard_antigravity_result(config, params) do
-    machine = params[:machine] || Placement.local_host_name()
-
-    with true <-
-           params[:phase] == "begin" and params[:kind] == "subscription" and
-             is_nil(params[:source]),
-         {:ok, target} <- Placement.account_target(config, machine),
-         {:ok, result} <- Tightbeam.Harness.Antigravity.native_onboarding(target) do
-      Map.put(result, :machine, machine)
-    else
-      false ->
-        %{code: "invalid_message", message: "Antigravity uses its native terminal sign-in."}
-
-      {:error, :unknown_host} ->
-        %{code: "unknown_host", message: "unknown onboarding machine"}
-
-      {:error, denial} ->
-        denial
     end
   end
 
@@ -7688,7 +7672,8 @@ defmodule Tightbeam.Gateway do
              {:ok, sign_in} <-
                sign_in_step(config, machine, provider, path, fn ->
                  Tightbeam.Credentials.cancel_onboard(provider, lease_id, nil, server, :login_home)
-               end) do
+               end),
+             :ok <- Tightbeam.Credentials.keep_sign_in(provider, lease_id, sign_in, server) do
           {:ok, path, lease_id, sign_in}
         end
       else

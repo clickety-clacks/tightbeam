@@ -10,4 +10,3 @@ cli/src/probe.rs
 cli/src/provider_endpoints.rs
 lib/tightbeam/credentials.ex
 lib/tightbeam/provider_endpoints.ex
-lib/tightbeam/terminal_credential_failure.ex

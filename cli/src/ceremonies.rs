@@ -1,7 +1,7 @@
 //! Interactive `setup` and `assimilate` ceremonies.
 
 use std::fs;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -230,19 +230,6 @@ where
 {
     let implementation = onboarding(provider)
         .ok_or_else(|| format!("no supported onboarding ceremony for {provider}"))?;
-    if implementation == Onboarding::AntigravityNativeLogin && !account {
-        if api_key || daemon_credential {
-            return Err("Antigravity uses its native terminal sign-in.".to_owned());
-        }
-        return onboard_antigravity(
-            identity,
-            endpoint,
-            machine,
-            io::stdin().is_terminal(),
-            send_request,
-            |mut command| command.status(),
-        );
-    }
     let named_endpoint = implementation == Onboarding::NamedOpenAiEndpoint;
     let kind = if named_endpoint || api_key || daemon_credential {
         "apiKey"
@@ -481,104 +468,6 @@ where
         }
     }
     Ok(())
-}
-
-fn onboard_antigravity<S, R>(
-    identity: &Identity,
-    endpoint: &Endpoint,
-    machine: Option<&str>,
-    terminal: bool,
-    send: S,
-    run: R,
-) -> Result<(), String>
-where
-    S: FnOnce(
-        &Endpoint,
-        &RequestSpec,
-        Option<Instant>,
-    ) -> Result<Option<serde_json::Value>, String>,
-    R: FnOnce(ProcessCommand) -> io::Result<ExitStatus>,
-{
-    if !terminal {
-        return Err(
-            "Run tightbeam onboard antigravity in a terminal on the execution host.".into(),
-        );
-    }
-    let begin = dispatch::build_onboard_phase_request(
-        identity,
-        "antigravity",
-        "begin",
-        "subscription",
-        machine,
-        None,
-        None,
-        None,
-    );
-    let plan = send(
-        endpoint,
-        &begin,
-        Some(Instant::now() + Duration::from_secs(130)),
-    )?
-    .ok_or("The gateway did not return a native Antigravity login plan.")?;
-    let path = |field| {
-        plan[field]
-            .as_str()
-            .filter(|value| Path::new(value).is_absolute())
-    };
-    let (Some(binary), Some(home)) = (path("binary"), path("home")) else {
-        return Err("The gateway did not return verified Antigravity paths.".into());
-    };
-    if plan["status"] != "native_login"
-        || machine.is_some_and(|expected| plan["machine"].as_str() != Some(expected))
-    {
-        return Err("The gateway did not confirm the selected Antigravity execution host.".into());
-    }
-
-    // Render only a fixed vendor ceremony. The gateway supplies paths, never a
-    // command or credential. Verify the local binary again before the exec.
-    let releases: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("../../priv/antigravity/releases.json"))
-            .expect("invalid packaged Antigravity releases");
-    let pins: serde_json::Map<String, serde_json::Value> = releases
-        .into_iter()
-        .map(|pin| {
-            (
-                pin["sha256"]
-                    .as_str()
-                    .expect("missing packaged Antigravity digest")
-                    .to_owned(),
-                pin,
-            )
-        })
-        .collect();
-    let request = serde_json::json!({"binary": binary, "home": home, "pins": pins});
-    let mut command = ProcessCommand::new("/usr/bin/python3");
-    command.args([
-        "-I",
-        "-c",
-        include_str!("../../priv/antigravity/target_runtime.py"),
-        "login",
-        &request.to_string(),
-    ]);
-    command
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    match run(command) {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => match status.code() {
-            Some(code) => Err(format!(
-                "Antigravity sign-in did not complete (exit {code}). Retry on the execution host."
-            )),
-            None => Err(
-                "Antigravity sign-in did not complete (terminated by signal). Retry on the execution host."
-                    .into(),
-            ),
-        },
-        Err(error) => Err(format!(
-            "Could not start Antigravity sign-in on the execution host: {error}"
-        )),
-    }
 }
 
 /// The gateway has to SAY it onboarded. A 2xx only says the request arrived.
@@ -928,7 +817,7 @@ fn run_local_openai_onboarding(
     let provider_name = normalize_local_openai_name(provider_name)?;
     let endpoint = normalize_local_openai_endpoint(endpoint)?;
     let optional_key = if api_key {
-        Some(read_api_key("local-openai")?)
+        Some(read_api_key("local-openai", Some("LOCAL_OPENAI_API_KEY"))?)
     } else {
         None
     };
@@ -1346,20 +1235,8 @@ fn run_api_key_onboarding(
     step: &serde_json::Value,
     ceremony: &Ceremony<'_>,
 ) -> Result<(), String> {
-    let key = read_api_key(provider)?;
-    let implementation = onboarding(provider);
-    let configured_model = if implementation == Some(Onboarding::OpenCodeGoKey) {
-        optional_setting("TIGHTBEAM_DEFAULT_MODEL")
-    } else {
-        None
-    };
-    validate_api_key(
-        provider,
-        &key,
-        machine,
-        configured_model.as_deref(),
-        ceremony.deadline,
-    )?;
+    let key = read_api_key(provider, step["keyVariable"].as_str())?;
+    validate_api_key(&step["validate"], &key, machine, ceremony.deadline)?;
     run_api_key_step(step, &key, ceremony)
 }
 
@@ -1441,9 +1318,9 @@ fn run_api_key_step(
 /// path is non-interactive by design anyway. So the terminal case is refused
 /// with the exact command that works, which is also the form codex's own
 /// `login --with-api-key` documents.
-fn read_api_key(provider: &str) -> Result<String, String> {
+fn read_api_key(provider: &str, variable: Option<&str>) -> Result<String, String> {
     if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
-        return Err(api_key_needs_a_pipe(provider));
+        return Err(api_key_needs_a_pipe(provider, variable));
     }
     read_api_key_from(&mut io::stdin())
 }
@@ -1462,30 +1339,26 @@ fn read_api_key_from(reader: &mut impl io::Read) -> Result<String, String> {
 /// Split out so the sentence can be pinned by a test: `read_api_key` calls
 /// `isatty` directly and a unit test cannot stub that, but the remedy it prints
 /// is the whole value of the refusal. Same shape, and same reason, as
-/// `unnamed_machine`.
-fn api_key_needs_a_pipe(provider: &str) -> String {
-    let kind = onboarding(provider);
-    let variable = match kind {
-        Some(Onboarding::CursorApiKey) => "CURSOR_API_KEY",
-        Some(Onboarding::OpenAiLogin) => "OPENAI_API_KEY",
-        Some(Onboarding::OpenCodeGoKey) => "OPENCODE_API_KEY",
-        Some(Onboarding::NamedOpenAiEndpoint) => "LOCAL_OPENAI_API_KEY",
-        _ => "ANTHROPIC_API_KEY",
-    };
-    let options = if kind == Some(Onboarding::NamedOpenAiEndpoint) {
+/// `unnamed_machine`. The variable is the one the harness adapter names.
+fn api_key_needs_a_pipe(provider: &str, variable: Option<&str>) -> String {
+    let options = if onboarding(provider) == Some(Onboarding::NamedOpenAiEndpoint) {
         " --name NAME --endpoint URL"
     } else {
         ""
     };
     let command = format!("tightbeam onboard {provider}{options} --api-key");
+    let source = match variable {
+        Some(variable) => format!("printenv {variable}"),
+        None => "cat <file holding the key>".to_owned(),
+    };
     format!(
         "--api-key reads the key from stdin and will not read from a terminal, because a key \
          typed at a prompt ends up in your shell scrollback. Pipe it in instead, e.g.\n  \
-         printenv {variable} | {command}"
+         {source} | {command}"
     )
 }
 
-fn opencode_go_validation_request_id() -> String {
+fn validation_request_id() -> String {
     let minted = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1493,121 +1366,140 @@ fn opencode_go_validation_request_id() -> String {
     format!("tightbeam-onboard-{}-{minted}", std::process::id())
 }
 
-fn opencode_go_validation_model(configured: Option<&str>) -> Result<&str, String> {
+/// The vendor's name for messages, from the adapter's check.
+fn validation_name(check: &serde_json::Value) -> &str {
+    check["name"].as_str().unwrap_or("the provider")
+}
+
+/// The model the check names: the operator's setting with the adapter's prefix
+/// removed. A setting outside that prefix is not this vendor's model, so the
+/// check is not made.
+fn validation_model(
+    check: &serde_json::Value,
+    configured: Option<&str>,
+) -> Result<Option<String>, String> {
+    let rule = &check["model"];
+    if rule.is_null() {
+        return Ok(None);
+    }
+    let setting = rule["setting"].as_str().unwrap_or("the model setting");
+    let prefix = rule["prefix"].as_str().unwrap_or("");
+    let name = validation_name(check);
+    let remedy = format!(
+        "No authenticated request was made and nothing was banked. Set {setting} to a \
+         {prefix}<model> selection and retry."
+    );
     match configured {
         Some(configured) => configured
-            .strip_prefix("opencode-go/")
+            .strip_prefix(prefix)
             .filter(|model| !model.is_empty())
+            .map(|model| Some(model.to_owned()))
             .ok_or_else(|| {
                 format!(
-                    "OpenCode Go API-key validation is unverified because the configured model \
-                 selection {configured:?} is not an OpenCode Go model. No authenticated request \
-                 was made and nothing was banked. Set TIGHTBEAM_DEFAULT_MODEL to an \
-                 opencode-go/<model> selection and retry."
+                    "{name} API-key validation is unverified because the configured model \
+                     selection {configured:?} is not a {name} model. {remedy}"
                 )
             }),
-        None => Err(
-            "OpenCode Go API-key validation is unverified because no configured model selection \
-             is available. No authenticated request was made and nothing was banked. Set \
-             TIGHTBEAM_DEFAULT_MODEL to an opencode-go/<model> selection and retry."
-                .to_owned(),
-        ),
+        None => Err(format!(
+            "{name} API-key validation is unverified because no configured model selection \
+             is available. {remedy}"
+        )),
     }
 }
 
-fn opencode_go_validation_body(model: &str) -> serde_json::Value {
-    serde_json::json!({
-        "model": model,
-        "input": [{
-            "role": "user",
-            "content": [{"type": "input_text", "text": "Reply with OK."}]
-        }],
-        "max_output_tokens": 16,
-        "stream": false,
-        "store": false
-    })
+/// Fill the check's placeholders in one text value.
+fn validation_text(text: &str, key: &str, request_id: &str, model: Option<&str>) -> String {
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{key}:"));
+    text.replace("{{secretBasic}}", &basic)
+        .replace("{{secret}}", key)
+        .replace("{{requestId}}", request_id)
+        .replace("{{model}}", model.unwrap_or(""))
 }
 
-/// One authenticated models call, made from THIS host, before anything is banked.
+fn validation_body(
+    value: &serde_json::Value,
+    key: &str,
+    request_id: &str,
+    model: Option<&str>,
+) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => {
+            serde_json::Value::String(validation_text(text, key, request_id, model))
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| validation_body(item, key, request_id, model))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(name, item)| (name.clone(), validation_body(item, key, request_id, model)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// One authenticated call, made from THIS host, before anything is banked.
+/// The harness adapter names the request (`validate` on its API-key step).
 ///
 /// Made in-process with the HTTP client the CLI already carries, so the key never
 /// reaches a command line -- not even a `curl` invocation this process would
 /// spawn, which would put a billing credential in the process table.
-///
-/// Recorded 2026-07-28 against both original routes with deliberately invalid keys:
-/// anthropic answers `x-api-key` with 401 "API key is invalid.", and openai
-/// answers a bearer key with 401 `invalid_api_key`. The openai result is the
-/// load-bearing one: a ChatGPT subscription token is refused from that same route
-/// with 403 naming the missing scope `api.model.read`, so the route does
-/// distinguish the two kinds. Recorded 2026-08-23 against OpenCode Go with a
-/// valid key: a Pi-shaped Responses request for `gpt-5.6-luna` returned 200 and
-/// Pi reported `stop_reason=stop`. The request floor of 16 output tokens is the
-/// provider minimum that Pi applies itself.
 fn validate_api_key(
-    provider: &str,
+    check: &serde_json::Value,
     key: &str,
     machine: Option<&str>,
-    configured_model: Option<&str>,
     deadline: Instant,
 ) -> Result<(), String> {
+    if !check.is_object() {
+        return Err(
+            "the gateway named no API-key check; update the gateway to this CLI's version"
+                .to_owned(),
+        );
+    }
     let host = machine.map(str::to_owned).unwrap_or_else(this_host);
-    let provider = provider.to_owned();
+    let configured_model = check["model"]["setting"]
+        .as_str()
+        .and_then(optional_setting);
+    let check = check.clone();
     let key = key.to_owned();
-    let configured_model = configured_model.map(str::to_owned);
     validation_before_deadline(deadline, "API-key validation", move |remaining| {
-        validate_api_key_with_timeout(
-            &provider,
-            &key,
-            &host,
-            configured_model.as_deref(),
-            remaining,
-        )
+        validate_api_key_with_timeout(&check, &key, &host, configured_model.as_deref(), remaining)
     })
 }
 
 fn validate_api_key_with_timeout(
-    provider: &str,
+    check: &serde_json::Value,
     key: &str,
     host: &str,
     configured_model: Option<&str>,
     timeout: Duration,
 ) -> Result<(), String> {
+    let name = validation_name(check);
+    let model = validation_model(check, configured_model)?;
+    let request_id = validation_request_id();
+    let url = check["url"]
+        .as_str()
+        .ok_or("the gateway returned an API-key check without a URL")?;
     let agent = validation_agent(timeout);
-    let response = match onboarding(provider) {
-        Some(Onboarding::AnthropicOAuth) => agent
-            .get(&crate::provider_endpoints::url(
-                "https://api.anthropic.com/v1/models?limit=1",
-            )?)
-            .set("x-api-key", key)
-            .set("anthropic-version", "2023-06-01")
-            .call(),
-        Some(Onboarding::OpenAiLogin) => agent
-            .get(&crate::provider_endpoints::url(
-                "https://api.openai.com/v1/models",
-            )?)
-            .set("authorization", &format!("Bearer {key}"))
-            .call(),
-        // Cursor documents /v0/me with HTTP Basic authentication: the API key
-        // is the username and the password is empty. A rejected key still comes
-        // back HTTP 401, handled by the shared Status(..) arm below exactly as
-        // anthropic/openai are.
-        Some(Onboarding::CursorApiKey) => {
-            let (url, (name, value)) = cursor_api_key_probe(key);
-            agent.get(url).set(name, &value).call()
-        }
-        Some(Onboarding::OpenCodeGoKey) => {
-            let model = opencode_go_validation_model(configured_model)?;
-            let request_id = opencode_go_validation_request_id();
-            agent
-                .post("https://opencode.ai/zen/go/v1/responses")
-                .set("authorization", &format!("Bearer {key}"))
-                .set("x-opencode-client", "pi")
-                .set("x-opencode-session", &request_id)
-                .set("x-client-request-id", &request_id)
-                .set("content-type", "application/json")
-                .send_string(&opencode_go_validation_body(model).to_string())
-        }
-        _ => return Err(format!("unsupported provider: {provider}")),
+    let method = check["method"].as_str().unwrap_or("GET");
+    let mut request = agent.request(method, &crate::provider_endpoints::url(url)?);
+    for (header, value) in check["headers"].as_object().into_iter().flatten() {
+        let value = value
+            .as_str()
+            .ok_or("the gateway returned a non-text API-key check header")?;
+        request = request.set(
+            header,
+            &validation_text(value, key, &request_id, model.as_deref()),
+        );
+    }
+    let response = if check["body"].is_null() {
+        request.call()
+    } else {
+        let body = validation_body(&check["body"], key, &request_id, model.as_deref());
+        request.send_string(&body.to_string())
     };
 
     match response {
@@ -1615,12 +1507,12 @@ fn validate_api_key_with_timeout(
         Err(ureq::Error::Status(status, response)) => {
             let body = match response.into_string() {
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                    return Err(unvalidated_api_key(provider, &error.to_string(), host));
+                    return Err(unvalidated_api_key(name, &error.to_string(), host));
                 }
                 read => rejected_body_text(read, key),
             };
             Err(api_key_status_error(
-                provider,
+                check,
                 configured_model,
                 status,
                 body.trim(),
@@ -1628,39 +1520,40 @@ fn validate_api_key_with_timeout(
             ))
         }
         Err(ureq::Error::Transport(error)) => {
-            Err(unvalidated_api_key(provider, &error.to_string(), host))
+            Err(unvalidated_api_key(name, &error.to_string(), host))
         }
     }
 }
 
+/// Only the statuses the adapter names as a bad key blame the key; any other
+/// refusal may be about the model or access.
 fn api_key_status_error(
-    provider: &str,
+    check: &serde_json::Value,
     configured_model: Option<&str>,
     status: u16,
     body: &str,
     host: &str,
 ) -> String {
-    if onboarding(provider) == Some(Onboarding::OpenCodeGoKey) && status != 401 {
+    let name = validation_name(check);
+    let rejects_key = match check["rejectedStatuses"].as_array() {
+        Some(statuses) => statuses
+            .iter()
+            .any(|code| code.as_u64() == Some(status.into())),
+        None => true,
+    };
+    if !rejects_key {
         let selection = configured_model.unwrap_or("<missing>");
         return format!(
-            "OpenCode Go validation did not establish that the API key is invalid on {host}: \
+            "{name} validation did not establish that the API key is invalid on {host}: \
              configured selection {selection:?} returned HTTP {status} {body}. This may be a \
-             model or access rejection. Nothing was banked and the opencode-go credential on \
+             model or access rejection. Nothing was banked and the {name} credential on \
              {host} is unchanged."
         );
     }
 
     format!(
-        "the {provider} API key was rejected on {host}: HTTP {status} {body}. Nothing was \
-         banked -- the {provider} credential on {host} is unchanged."
-    )
-}
-
-fn cursor_api_key_probe(key: &str) -> (&'static str, (&'static str, String)) {
-    let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{key}:"));
-    (
-        "https://api.cursor.com/v0/me",
-        ("authorization", format!("Basic {credentials}")),
+        "the {name} API key was rejected on {host}: HTTP {status} {body}. Nothing was \
+         banked -- the {name} credential on {host} is unchanged."
     )
 }
 
@@ -4259,117 +4152,6 @@ mod tests {
     static DELIVERY_CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
-    fn antigravity_native_login_uses_only_the_owning_hosts_verified_plan() {
-        let endpoint = Endpoint {
-            base: "http://fixture.invalid".into(),
-            token: "fixture-token".into(),
-            origin: crate::dispatch::Origin::Provisioned,
-        };
-        let identity = Identity::User("fixture-user".into());
-        let plan = serde_json::json!({
-            "status": "native_login", "machine": "fixture-target",
-            "binary": "/fixture/antigravity/agy", "home": "/fixture/antigravity/home"
-        });
-        for code in [0, 130] {
-            let result = onboard_antigravity(
-                &identity,
-                &endpoint,
-                Some("fixture-target"),
-                true,
-                |_, request, _| {
-                    let body: serde_json::Value = serde_json::from_str(&request.body_json).unwrap();
-                    assert_eq!(body["params"]["phase"], "begin");
-                    assert_eq!(body["params"]["machine"], "fixture-target");
-                    assert!(body["params"].get("leaseId").is_none());
-                    Ok(Some(plan.clone()))
-                },
-                |command| {
-                    assert_eq!(command.get_program(), "/usr/bin/python3");
-                    let args: Vec<_> = command.get_args().collect();
-                    assert_eq!(args[3], "login");
-                    let request: serde_json::Value =
-                        serde_json::from_str(args[4].to_str().unwrap()).unwrap();
-                    assert_eq!(request["home"], plan["home"]);
-                    assert_eq!(request["binary"], plan["binary"]);
-                    assert!(request["pins"].as_object().unwrap().len() >= 3);
-                    ProcessCommand::new("/bin/sh")
-                        .args(["-c", &format!("exit {code}")])
-                        .status()
-                },
-            );
-            assert_eq!(result.is_ok(), code == 0);
-        }
-        let refusal = onboard_antigravity(
-            &identity,
-            &endpoint,
-            Some("wrong-target"),
-            true,
-            |_, _, _| Ok(Some(plan)),
-            |_| panic!("wrong host must not launch"),
-        );
-        assert!(refusal.unwrap_err().contains("execution host"));
-        let refusal = onboard_antigravity(
-            &identity,
-            &endpoint,
-            None,
-            false,
-            |_, _, _| panic!("no terminal must not provision"),
-            |_| panic!("no terminal must not launch"),
-        );
-        assert!(refusal.unwrap_err().contains("in a terminal"));
-        let refusal = onboard_antigravity(
-            &identity,
-            &endpoint,
-            None,
-            true,
-            |_, _, _| Err("Antigravity is disabled".into()),
-            |_| panic!("server refusal must not launch"),
-        );
-        assert_eq!(refusal.unwrap_err(), "Antigravity is disabled");
-
-        let spawn_err = onboard_antigravity(
-            &identity,
-            &endpoint,
-            Some("fixture-target"),
-            true,
-            |_, _, _| {
-                Ok(Some(serde_json::json!({
-                    "status": "native_login", "machine": "fixture-target",
-                    "binary": "/fixture/antigravity/agy", "home": "/fixture/antigravity/home"
-                })))
-            },
-            |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "python3 missing",
-                ))
-            },
-        );
-        let spawn_err = spawn_err.unwrap_err();
-        assert!(spawn_err.contains("python3 missing"), "got: {spawn_err}");
-
-        let exit_err = onboard_antigravity(
-            &identity,
-            &endpoint,
-            Some("fixture-target"),
-            true,
-            |_, _, _| {
-                Ok(Some(serde_json::json!({
-                    "status": "native_login", "machine": "fixture-target",
-                    "binary": "/fixture/antigravity/agy", "home": "/fixture/antigravity/home"
-                })))
-            },
-            |_| {
-                ProcessCommand::new("/bin/sh")
-                    .args(["-c", "exit 42"])
-                    .status()
-            },
-        );
-        let exit_err = exit_err.unwrap_err();
-        assert!(exit_err.contains("exit 42"), "got: {exit_err}");
-    }
-
-    #[test]
     fn embedded_antigravity_target_runtime_tolerates_omitted_defaults_and_reports_concrete_errors()
     {
         use std::os::unix::fs::PermissionsExt;
@@ -4487,20 +4269,14 @@ mod tests {
     /// guessing at an invocation that does not exist anywhere else.
     #[test]
     fn refusing_a_terminal_names_the_pipe_form() {
-        let anthropic = api_key_needs_a_pipe("anthropic");
+        let anthropic = api_key_needs_a_pipe("anthropic", Some("ANTHROPIC_API_KEY"));
         assert!(anthropic.contains("printenv ANTHROPIC_API_KEY"));
         assert!(anthropic.contains("tightbeam onboard anthropic --api-key"));
         assert!(anthropic.contains("scrollback"));
 
-        let cursor = api_key_needs_a_pipe("cursor");
-        assert!(cursor.contains("printenv CURSOR_API_KEY"));
-        assert!(cursor.contains("tightbeam onboard cursor --api-key"));
-        assert!(!cursor.contains("anthropic"));
-
-        let openai = api_key_needs_a_pipe("openai");
-        assert!(openai.contains("printenv OPENAI_API_KEY"));
-        assert!(openai.contains("tightbeam onboard openai --api-key"));
-        assert!(!openai.contains("anthropic"));
+        let unnamed = api_key_needs_a_pipe("cursor", None);
+        assert!(unnamed.contains("tightbeam onboard cursor --api-key"));
+        assert!(!unnamed.contains("printenv"));
     }
 
     #[test]
@@ -4554,62 +4330,78 @@ mod tests {
         );
     }
 
-    #[test]
-    fn opencode_go_validation_follows_provider_applicable_configuration() {
-        assert_eq!(
-            opencode_go_validation_model(Some("opencode-go/synthetic-alpha")),
-            Ok("synthetic-alpha")
-        );
-        assert_eq!(
-            opencode_go_validation_model(Some("opencode-go/synthetic-beta")),
-            Ok("synthetic-beta")
-        );
+    fn model_check() -> serde_json::Value {
+        serde_json::json!({
+            "name": "Fixture Vendor",
+            "model": {"setting": "TIGHTBEAM_DEFAULT_MODEL", "prefix": "fixture/"},
+            "rejectedStatuses": [401]
+        })
+    }
 
-        for configured in [
-            None,
-            Some("local-lab/synthetic-alpha"),
-            Some("opencode-go/"),
-        ] {
-            let error = opencode_go_validation_model(configured).unwrap_err();
+    #[test]
+    fn a_check_naming_a_model_follows_the_configured_selection() {
+        let check = model_check();
+        assert_eq!(
+            validation_model(&check, Some("fixture/synthetic-alpha")),
+            Ok(Some("synthetic-alpha".to_owned()))
+        );
+        assert_eq!(validation_model(&serde_json::json!({}), None), Ok(None));
+
+        for configured in [None, Some("local-lab/synthetic-alpha"), Some("fixture/")] {
+            let error = validation_model(&check, configured).unwrap_err();
             assert!(error.contains("unverified"), "{error}");
             assert!(
                 error.contains("No authenticated request was made"),
                 "{error}"
             );
             assert!(error.contains("nothing was banked"), "{error}");
-            assert!(!error.contains("API key is invalid"), "{error}");
+            assert!(error.contains("fixture/<model>"), "{error}");
         }
     }
 
     #[test]
-    fn opencode_go_model_rejection_does_not_blame_the_credential() {
+    fn only_the_statuses_the_adapter_names_blame_the_key() {
+        let check = model_check();
         for status in [400, 403, 404, 422] {
             let error = api_key_status_error(
-                "opencode-go",
-                Some("opencode-go/synthetic-alpha"),
+                &check,
+                Some("fixture/a"),
                 status,
-                "model unavailable",
+                "no model",
                 "fixture-host",
             );
             assert!(
                 error.contains("may be a model or access rejection"),
                 "{error}"
             );
-            assert!(
-                error.contains("did not establish that the API key is invalid"),
-                "{error}"
-            );
             assert!(!error.contains("API key was rejected"), "{error}");
         }
-
-        let invalid = api_key_status_error(
-            "opencode-go",
-            Some("opencode-go/synthetic-alpha"),
-            401,
-            "invalid token",
-            "fixture-host",
-        );
+        let invalid = api_key_status_error(&check, Some("fixture/a"), 401, "bad", "fixture-host");
         assert!(invalid.contains("API key was rejected"), "{invalid}");
+
+        // Without a list, any refusal is the key's.
+        let any = api_key_status_error(&serde_json::json!({"name": "v"}), None, 403, "", "h");
+        assert!(any.contains("API key was rejected"), "{any}");
+    }
+
+    /// `{{secretBasic}}` is HTTP Basic credentials with the key as the username
+    /// and an empty password, as Cursor's /v0/me documents.
+    #[test]
+    fn check_placeholders_fill_from_the_key_request_and_model() {
+        assert_eq!(
+            validation_text("Basic {{secretBasic}}", "cur-test-key", "r", None),
+            "Basic Y3VyLXRlc3Qta2V5Og=="
+        );
+        let body = validation_body(
+            &serde_json::json!({"model": "{{model}}", "n": 16, "ids": ["{{requestId}}"]}),
+            "k",
+            "req-1",
+            Some("alpha"),
+        );
+        assert_eq!(
+            body,
+            serde_json::json!({"model": "alpha", "n": 16, "ids": ["req-1"]})
+        );
     }
 
     #[test]
@@ -4620,20 +4412,6 @@ mod tests {
         );
         let missing = sign_in_program("no-such-vendor-cli", "/nonexistent").unwrap_err();
         assert!(missing.contains("no-such-vendor-cli"), "{missing}");
-    }
-
-    /// Cursor's documented user-key probe is GET /v0/me with the key as the
-    /// Basic-auth username and an empty password. The old /v1/me Bearer probe
-    /// returned the same 401 body for several invalid shapes, so a generic 401
-    /// fixture could not detect this request-shape regression.
-    #[test]
-    fn a_cursor_api_key_uses_the_documented_basic_auth_probe() {
-        let (url, (name, value)) = cursor_api_key_probe("cur-test-key");
-
-        assert_eq!(url, "https://api.cursor.com/v0/me");
-        assert_eq!(name, "authorization");
-        assert_eq!(value, "Basic Y3VyLXRlc3Qta2V5Og==");
-        assert!(!value.contains("Bearer"));
     }
 
     #[test]
