@@ -15,7 +15,7 @@ end
 defmodule GuardFailureNotice do
   import ExUnit.Assertions
 
-  alias Tightbeam.{ConnRegistry, DB, Gateway, HarnessProcess, Ledger, Model, Org}
+  alias Tightbeam.{DB, Gateway, HarnessProcess, Ledger, Model, Org}
   alias Tightbeam.GatewayTurnFixture.{AdapterStub, CoordinatorStub}
   alias Tightbeam.HarnessHealth.ModelRateLimit
   alias Tightbeam.Productions.Bubble
@@ -93,7 +93,6 @@ defmodule GuardFailureNotice do
                      "user:carla",
                      "fail with " <> JSON.encode!(@reason),
                      db: db,
-                     conn_registry: ConnRegistry,
                      lane_manager: lane,
                      client_message_id: "c_first_turn_#{index}"
                    )

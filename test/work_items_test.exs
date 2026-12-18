@@ -171,7 +171,6 @@ defmodule Tightbeam.WorkItemsTest do
     parent = self()
     registry = :"registry_#{System.unique_integer([:positive])}"
     lane = :"lane_#{System.unique_integer([:positive])}"
-    start_supervised!({Tightbeam.ConnRegistry, name: registry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
     scheduler =
@@ -180,7 +179,7 @@ defmodule Tightbeam.WorkItemsTest do
          name: nil,
          db: ctx.db,
          tick_ms: 60_000,
-         delivery_opts: [conn_registry: registry, lane_manager: lane],
+         delivery_opts: [lane_manager: lane],
          deliver: fn wake -> send(parent, {:timer_delivered, wake.wake_id}) end}
       )
 

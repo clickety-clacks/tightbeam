@@ -85,7 +85,6 @@ defmodule Tightbeam.FeatureSmokeRailPathTest do
       )
 
     :ok = Schema.ensure_all(db)
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     # Real readiness admission publishes and rings a lane after committing;
     # this fixture has no provider lane, but must own that local doorbell.
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})

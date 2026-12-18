@@ -685,12 +685,6 @@ defmodule Tightbeam.Acp.AdapterTest do
             send({ id: m.id, result: { stopReason: "end_turn" } });
           }, 75);
         }
-        if (gateMode === "progress-turn") {
-          send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk" } } });
-          send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", title: "Read config/runtime.exs" } } });
-          send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "progressed" } } } });
-          return setTimeout(() => send({ id: m.id, result: { stopReason: "end_turn" } }), 75);
-        }
         if (sid === "probe-sess") {
           if (gateMode === "pass-message") {
             send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Command blocked [gate: tightbeam-probe]" } } } });
@@ -3098,58 +3092,6 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert Adapter.knows_session?(adapter, "sess-1")
   end
 
-  test "a progress consumer timeout does not block or crash the adapter" do
-    {adapter, _} = start_adapter(gate_mode: "progress-turn", probe: false)
-    owner = self()
-
-    consumer =
-      spawn(fn ->
-        receive do
-          :stop -> :ok
-        end
-      end)
-
-    caller =
-      Task.async(fn ->
-        Adapter.prompt(adapter, "progress", "hello",
-          progress: fn _, _ ->
-            send(owner, :progress_started)
-
-            try do
-              GenServer.call(consumer, :unanswered, 50)
-            after
-              send(owner, :progress_finished)
-            end
-          end
-        )
-      end)
-
-    assert_receive :progress_started, 2_000
-    assert {:ok, %{text: "progressed"}} = Task.await(caller)
-    assert_receive :progress_finished, 2_000
-    send(consumer, :stop)
-    assert Process.alive?(adapter)
-    assert {:ok, "probe-sess"} = Adapter.new_session(adapter, nil, "/tmp", [], "guidance")
-  end
-
-  test "thought and tool progress stay routed within the prompt budget" do
-    {adapter, _capture_path} = start_adapter(gate_mode: "progress-turn", probe: false)
-    assert {:ok, sid} = Adapter.new_session(adapter, Model.new("haiku"), "/tmp", [], "guidance")
-    owner = self()
-
-    caller =
-      Task.async(fn ->
-        Adapter.prompt(adapter, sid, "report progress",
-          progress: fn status, seq -> send(owner, {:progress, status, seq}) end
-        )
-      end)
-
-    assert {:ok, %{stop_reason: "end_turn", text: "progressed"}} = Task.await(caller)
-
-    assert_receive {:progress, "Thinking…", 1}
-    assert_receive {:progress, "Read config/runtime.exs", 2}
-  end
-
   test "close_session sends ACP session/close with the harness session id" do
     {adapter, capture_path} = start_adapter()
 
@@ -4324,9 +4266,6 @@ defmodule Tightbeam.Acp.AdapterTest do
       "sessionUpdate" => "session_info_update",
       "_meta" => %{"codex" => %{"contextCompaction" => %{}}}
     }
-
-    assert Adapter.progress_status(claude_boundary) == :skip
-    assert Adapter.progress_status(codex_boundary) == :skip
 
     for {harness, boundary} <- [
           {Tightbeam.Harness.Claude, claude_boundary},

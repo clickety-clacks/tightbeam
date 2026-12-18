@@ -24,7 +24,6 @@ features can add runtime children.
     - `Tightbeam.Retention`
     - `Tightbeam.WorkspaceCleanup`
     - `Tightbeam.ArtifactBlobStore`
-    - `Tightbeam.ConnRegistry`
     - `Task`
     - `Tightbeam.Firehose.Hub`
     - `Tightbeam.RailEpisodes`
@@ -62,8 +61,6 @@ features can add runtime children.
     projection.ex    messages projection (one-way cache); dedupe tri-state
     org.ex           session registry: wire identity + provenance + pointer
                      chains (owner-only for wire callers)
-    conn_registry.ex socket registry: generation takeover, lifetime seq filter,
-                     owner-scoped fan-out (publish in commit order!)
     session_lane.ex  per-session turn runner; Ledger is the queue; monitors,
                      never links; quarantine on failed_unknown
     lane_manager.ex  the Reconciler: boot+periodic scan IS the liveness
@@ -78,7 +75,7 @@ features can add runtime children.
     post/wake → ONE transaction: Projection message + Ledger turn (seq =
     execution order) → LaneManager.ensure_lane/nudge → SessionLane claims
     (one-per-session in SQL) → TurnTask → Acp.Adapter.prompt → persist reply →
-    ConnRegistry.publish (commit order) → Ledger CAS terminal → publishedAt.
+    Ledger CAS terminal → publishedAt.
     Crash anywhere: Reconciler recovers; running turns become failed_unknown,
     never auto-retried. Every accepted prompt reaches exactly one terminal
     state (the conservation law).

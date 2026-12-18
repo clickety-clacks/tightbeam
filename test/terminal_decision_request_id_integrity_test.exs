@@ -1,7 +1,7 @@
 defmodule Tightbeam.TerminalDecisionRequestIdIntegrityTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{ConnRegistry, DB, Escalation, Model, Org, Wakes}
+  alias Tightbeam.{DB, Escalation, Model, Org, Wakes}
 
   defmodule LaneDoorbell do
     use GenServer
@@ -24,7 +24,6 @@ defmodule Tightbeam.TerminalDecisionRequestIdIntegrityTest do
     :ok = ensure_all_schemas(db)
     ensure_main_session(db, "carla")
     raiser = session(db, "raiser", "carla")
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
     start_supervised!(

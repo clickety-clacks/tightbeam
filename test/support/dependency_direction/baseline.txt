@@ -64,12 +64,10 @@ Tightbeam.Ephemeral -> Tightbeam.Org
 Tightbeam.Escalation -> Tightbeam.Firehose.Hub
 Tightbeam.Escalation -> Tightbeam.Firehose.Publisher
 Tightbeam.Escalation -> Tightbeam.StateResources
-Tightbeam.EventLog -> Tightbeam.ConnRegistry
 Tightbeam.EventLog -> Tightbeam.Firehose.Publisher
 Tightbeam.EventLog -> Tightbeam.Org
 Tightbeam.EventLog -> Tightbeam.Projection
 Tightbeam.EventLog -> Tightbeam.StateResources
-Tightbeam.EventLog -> Tightbeam.Wire.Payloads
 Tightbeam.ExecutionMap -> Tightbeam.Assignments
 Tightbeam.ExecutionMap -> Tightbeam.StateResources
 Tightbeam.ExecutionMap -> Tightbeam.StateVisibility
@@ -100,7 +98,6 @@ Tightbeam.Gateway -> Tightbeam.AssignmentOpenerAcceptance
 Tightbeam.Gateway -> Tightbeam.Assignments
 Tightbeam.Gateway -> Tightbeam.AttestFileCheck
 Tightbeam.Gateway -> Tightbeam.Breathing
-Tightbeam.Gateway -> Tightbeam.ConnRegistry
 Tightbeam.Gateway -> Tightbeam.CoordinatorHoldDecisions
 Tightbeam.Gateway -> Tightbeam.Credentials
 Tightbeam.Gateway -> Tightbeam.CriticalLeases
@@ -177,12 +174,10 @@ Tightbeam.Gateway -> Tightbeam.WorkItems
 Tightbeam.Gateway -> Tightbeam.WorkState
 Tightbeam.Gateway -> Tightbeam.WorkspaceCleanup
 Tightbeam.HarklightWakes -> Tightbeam.Application
-Tightbeam.HarnessHealth -> Tightbeam.ConnRegistry
 Tightbeam.HarnessHealth -> Tightbeam.Harness
 Tightbeam.HarnessHealth -> Tightbeam.Harness.FailureEvidence
 Tightbeam.HarnessHealth -> Tightbeam.HarnessProcess
 Tightbeam.HarnessHealth -> Tightbeam.Projection
-Tightbeam.HarnessHealth -> Tightbeam.Wire.Payloads
 Tightbeam.HarnessHealth.Hold -> Tightbeam.Harness
 Tightbeam.HarnessHealth.RecoveryCheck -> Tightbeam.AdapterCoordinator
 Tightbeam.HarnessHealth.RecoveryCheck -> Tightbeam.Harness
@@ -210,7 +205,6 @@ Tightbeam.JobTrace -> Tightbeam.Mementos
 Tightbeam.LaneManager -> Tightbeam.HarnessHealth
 Tightbeam.LaneManager -> Tightbeam.HarnessProcess
 Tightbeam.LaneManager -> Tightbeam.HarnessRecoveryNotice
-Tightbeam.Ledger -> Tightbeam.FeatureFlags
 Tightbeam.Ledger -> Tightbeam.Firehose.Publisher
 Tightbeam.Ledger -> Tightbeam.HarnessHealth
 Tightbeam.Ledger -> Tightbeam.HarnessRecoveryNotice
@@ -256,9 +250,7 @@ Tightbeam.Placement -> Tightbeam.Harness.Support
 Tightbeam.Placement -> Tightbeam.Homes
 Tightbeam.Placement -> Tightbeam.ProductionIdentityEnv
 Tightbeam.Placement -> Tightbeam.StateResources
-Tightbeam.Productions.Bubble -> Tightbeam.ConnRegistry
 Tightbeam.Productions.Bubble -> Tightbeam.Projection
-Tightbeam.Productions.Bubble -> Tightbeam.Wire.Payloads
 Tightbeam.Productions.CatalogRederive -> Tightbeam.ModelCatalog
 Tightbeam.RateLimitReset -> Tightbeam.Harness
 Tightbeam.RateLimitReset -> Tightbeam.Harness.Claude
@@ -413,7 +405,6 @@ Tightbeam.WaitLinks -> Tightbeam.Escalation
 Tightbeam.WaitLinks -> Tightbeam.StateResources
 Tightbeam.WaitLinks -> Tightbeam.StateVisibility
 Tightbeam.Wakes -> Tightbeam.Assignments
-Tightbeam.Wakes -> Tightbeam.ConnRegistry
 Tightbeam.Wakes -> Tightbeam.CronWake
 Tightbeam.Wakes -> Tightbeam.Escalation
 Tightbeam.Wakes -> Tightbeam.FeatureFlags
@@ -437,7 +428,6 @@ Tightbeam.Wakes -> Tightbeam.Supervision
 Tightbeam.Wakes -> Tightbeam.TurnFailureNotice
 Tightbeam.Wakes -> Tightbeam.WaitLinks
 Tightbeam.Wakes -> Tightbeam.WaitReason
-Tightbeam.Wakes -> Tightbeam.Wire.Payloads
 Tightbeam.Wakes -> Tightbeam.WorkItemWaits
 Tightbeam.Wakes -> Tightbeam.WorkItems
 Tightbeam.WorkItemIndicators -> Tightbeam.StateResources

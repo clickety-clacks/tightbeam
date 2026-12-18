@@ -784,9 +784,7 @@ defmodule Tightbeam.HarnessHealthTest do
   end
 
   test "a busy other-route recipient keeps the recovery notice as a source until ready", ctx do
-    registry = :"health_batch_registry_#{System.unique_integer([:positive])}"
     lane = :"health_batch_lane_#{System.unique_integer([:positive])}"
-    start_supervised!({Tightbeam.ConnRegistry, name: registry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
     [child, parent | _] = ctx.sessions
@@ -862,10 +860,7 @@ defmodule Tightbeam.HarnessHealthTest do
     original_prompt = Wakes.get(ctx.db, expected_wake_id).prompt
 
     [carrier_id] =
-      Tightbeam.NoticeBatcher.recover(ctx.db, at + 1_000,
-        conn_registry: registry,
-        lane_manager: lane
-      )
+      Tightbeam.NoticeBatcher.recover(ctx.db, at + 1_000, lane_manager: lane)
 
     carrier = Wakes.get(ctx.db, carrier_id)
 
@@ -933,9 +928,7 @@ defmodule Tightbeam.HarnessHealthTest do
 
   for clearing <- [:resolved, :expired] do
     test "a #{clearing} incident retracts its undelivered review notice", ctx do
-      registry = :"health_clear_registry_#{System.unique_integer([:positive])}"
       lane = :"health_clear_lane_#{System.unique_integer([:positive])}"
-      start_supervised!({Tightbeam.ConnRegistry, name: registry})
       start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
       [child, parent | _] = ctx.sessions
@@ -1045,10 +1038,7 @@ defmodule Tightbeam.HarnessHealthTest do
 
       assert :ok = Ledger.finish(ctx.db, current_seq, "delivered", nil, owner_lease: lease)
 
-      Tightbeam.NoticeBatcher.recover(ctx.db, at + 2_000,
-        conn_registry: registry,
-        lane_manager: lane
-      )
+      Tightbeam.NoticeBatcher.recover(ctx.db, at + 2_000, lane_manager: lane)
 
       refute Enum.any?(
                Tightbeam.NoticeBatcher.source_refs(ctx.db, wake_id),
@@ -2058,8 +2048,7 @@ defmodule Tightbeam.HarnessHealthTest do
                ctx.db,
                "claude",
                "testhost",
-               %{"authMode" => nil, "planType" => nil},
-               conn_registry: :missing_harness_health_registry
+               %{"authMode" => nil, "planType" => nil}
              )
 
     assert {:attached, attached} =
@@ -2067,8 +2056,7 @@ defmodule Tightbeam.HarnessHealthTest do
                ctx.db,
                "claude",
                "testhost",
-               %{"authMode" => nil, "planType" => nil},
-               conn_registry: :missing_harness_health_registry
+               %{"authMode" => nil, "planType" => nil}
              )
 
     assert attached.id == auth.id
@@ -2112,8 +2100,7 @@ defmodule Tightbeam.HarnessHealthTest do
                ctx.db,
                "claude",
                quiet_host,
-               %{"authMode" => nil, "planType" => nil},
-               conn_registry: :missing_harness_health_registry
+               %{"authMode" => nil, "planType" => nil}
              )
 
     assert [marker] = Projection.list_after(ctx.db, ctx.main_session, nil, 10)

@@ -19,7 +19,6 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
 
   alias Tightbeam.{
     Archetypes,
-    ConnRegistry,
     DB,
     Devices,
     Gateway,
@@ -283,7 +282,6 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
         {harness, %{shared: shared, second: row["id"]}}
       end
 
-    start_supervised!({ConnRegistry, name: ConnRegistry})
     start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
     start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
 

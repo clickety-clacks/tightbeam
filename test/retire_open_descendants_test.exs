@@ -624,7 +624,6 @@ defmodule Tightbeam.RetireOpenDescendantsTest do
     registry = String.to_atom("retirement_registry_#{suffix}")
     lane = String.to_atom("retirement_lane_#{suffix}")
     name = String.to_atom("retirement_scheduler_#{suffix}")
-    start_supervised!({Tightbeam.ConnRegistry, name: registry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
     start_supervised!(
@@ -632,7 +631,7 @@ defmodule Tightbeam.RetireOpenDescendantsTest do
        db: db,
        name: name,
        tick_ms: 60_000,
-       delivery_opts: [conn_registry: registry, lane_manager: lane],
+       delivery_opts: [lane_manager: lane],
        deliver: fn _ -> :ok end}
     )
 

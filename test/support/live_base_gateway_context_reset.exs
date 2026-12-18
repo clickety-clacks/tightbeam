@@ -10,7 +10,7 @@ end
 
 defmodule GuardContextReset do
   import ExUnit.Assertions
-  alias Tightbeam.{ConnRegistry, EventLog, Gateway, Ledger, Model, Org}
+  alias Tightbeam.{EventLog, Gateway, Ledger, Model, Org, Projection}
   alias Tightbeam.GatewayTurnFixture.{AdapterStub, CoordinatorStub}
 
   def run do
@@ -30,16 +30,6 @@ defmodule GuardContextReset do
       {:ok, lane} = GenServer.start_link(GuardContextDoorbell, self())
       {:ok, adapter} = AdapterStub.start_link(self())
       {:ok, coordinator} = CoordinatorStub.start_link({adapter, self()})
-      exact_registry = Tightbeam.ConnRegistry
-
-      {:ok, _ref, nil} =
-        ConnRegistry.register(exact_registry, %{
-          pid: self(),
-          user_id: "carla",
-          device_id: "marker",
-          is_admin: false,
-          subscriptions: MapSet.new(["chat"])
-        })
 
       try do
         {Tightbeam.LaneManager, lane_opts} =
@@ -54,7 +44,6 @@ defmodule GuardContextReset do
         assert :appended =
                  Gateway.deliver_prompt("k1", "user:carla", "ping",
                    db: db,
-                   conn_registry: exact_registry,
                    lane_manager: lane,
                    device_id: "marker",
                    client_message_id: "c_marker"
@@ -74,29 +63,17 @@ defmodule GuardContextReset do
 
           publish.("delivered")
 
-          frames = collect_pushes(10, [])
+          messages = Projection.list_after(db, "k1", nil, 100)
 
-          assert Enum.map(frames, &frame_name/1) == [
-                   "message:user",
-                   "turn:accepted",
-                   "turn:running",
-                   "typing:true",
-                   "activity:true",
-                   "message:assistant",
-                   "message:assistant",
-                   "turn:delivered",
-                   "typing:false",
-                   "activity:false"
-                 ]
+          assert Enum.map(messages, & &1.role) == ["user", "assistant", "assistant"]
 
-          marker =
-            Enum.find(frames, &(&1["type"] == "message" and &1["sender"] == "process:tightbeam"))
+          marker = Enum.find(messages, &(&1.sender == "process:tightbeam"))
 
-          assert String.starts_with?(marker["content"], "[context reset]\n")
-          assert marker["messageType"] == "marker"
-          assert marker["marker"]["kind"] == "session-restart"
-          assert marker["marker"]["from"] == "stale-harness-sid"
-          assert is_binary(marker["marker"]["to"])
+          assert String.starts_with?(marker.content, "[context reset]\n")
+          assert marker.message_type == "marker"
+          assert marker.marker.kind == "session-restart"
+          assert marker.marker.from == "stale-harness-sid"
+          assert is_binary(marker.marker.to)
 
           assert Enum.map(Org.pointer_chain(db, "k1"), & &1.reason) == ["created", "fallback"]
 
@@ -114,38 +91,6 @@ defmodule GuardContextReset do
       end
     end)
   end
-
-  defp collect_pushes(0, acc), do: Enum.reverse(acc)
-
-  defp collect_pushes(n, acc) do
-    receive do
-      {:push, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:push_message, _key, _seq, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:ensure_lane, _key} -> collect_pushes(n, acc)
-    after
-      1_000 -> flunk("timed out collecting golden frames")
-    end
-  end
-
-  defp frame_name(%{"type" => "message", "role" => role}), do: "message:#{role}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "prompt_turn_state",
-         "payload" => %{"state" => state}
-       }),
-       do: "turn:#{state}"
-
-  defp frame_name(%{"type" => "typing", "active" => active}), do: "typing:#{active}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "activity",
-         "payload" => %{"isActive" => active}
-       }),
-       do: "activity:#{active}"
-
-  defp frame_name(%{"type" => "ack"}), do: "ack"
 end
 
 GuardContextReset.run()
