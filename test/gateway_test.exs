@@ -4760,7 +4760,7 @@ defmodule Tightbeam.GatewayTest do
   end
 
   @tag cold_gateway: true, gateway_fresh_auth: true, tmp_dir: true
-  test "fresh auth seeds Main while the model catalog is genuinely empty", %{tmp_dir: tmp} do
+  test "the setup route seeds Main while the model catalog is genuinely empty", %{tmp_dir: tmp} do
     Tightbeam.GuardRuntimeFixture.run!(
       tmp,
       "live_base_gateway_fresh_auth.exs",

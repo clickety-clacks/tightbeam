@@ -457,32 +457,28 @@ function provisionAntigravity() {
   })]);
 }
 
-function gatewayFrame(origin, request, type) {
-  return new Promise((resolve, reject) => {
-    const socket = new WebSocket(`${origin.replace(/^http/, 'ws')}/ws`);
-    const timeout = setTimeout(() => finish(new Error('Tightbeam did not answer the local Chat setup request.')), 15000);
-    function finish(error, result) {
-      clearTimeout(timeout);
-      socket.close();
-      if (error) reject(error);
-      else resolve(result);
-    }
-    socket.onopen = () => socket.send(JSON.stringify({ protocolVersion: 1, ...request }));
-    socket.onerror = () => finish(new Error('Chat setup could not connect to the local gateway.'));
-    socket.onmessage = ({ data }) => {
-      const frame = JSON.parse(data);
-      if (frame.type === type) finish(undefined, frame);
-      if (frame.type === 'error') finish(new Error('The gateway refused the local Chat setup request.'));
-    };
-  });
+async function postSetup(origin, route, body, token) {
+  let response;
+  try {
+    response = await fetch(`${origin}${route}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch {
+    throw new Error('Chat setup could not connect to the local gateway.');
+  }
+  const result = await response.json().catch(() => ({}));
+  return { ok: response.ok, code: result?.error?.code, result };
 }
 
 async function pairFirstUser(localOrigin, deviceId, claimedName) {
-  const result = await gatewayFrame(localOrigin, { type: 'pair_request', deviceId, claimedName }, 'pair_result');
-  if (result.reason === 'pair_pending') {
+  const { ok, code, result } = await postSetup(localOrigin, '/api/setup/device', { deviceId, claimedName });
+  if (code === 'pair_pending') {
     throw new Error('An administrator already exists. Approve the local Chat device and rerun setup.');
   }
-  if (!result.success || !result.token || !result.userId) throw new Error('Could not pair the local Chat client.');
+  if (!ok || !result.token || !result.userId) throw new Error('Could not pair the local Chat client.');
   return result;
 }
 
@@ -854,15 +850,14 @@ async function setup() {
       }
       if (installChatPackage) installChat(scratch);
       if (needsMain || needsFirstRun) {
-        const auth = await gatewayFrame(localOrigin, {
-          type: 'auth', deviceId: state.deviceId, token: fs.readFileSync(credentials, 'utf8'), subscriptions: ['chat'],
-        }, 'auth_result').catch((error) => {
+        const auth = await postSetup(localOrigin, '/api/setup/main-session', {},
+          fs.readFileSync(credentials, 'utf8')).catch((error) => {
           if (needsMain) throw error;
           console.error(`Could not retry Tour Guide initialization: ${error.message}`);
-          return { success: false };
+          return { ok: false };
         });
         if (needsMain) {
-          if (!auth.success) throw new Error('Could not set up the main Tightbeam session.');
+          if (!auth.ok) throw new Error('Could not set up the main Tightbeam session.');
           const streams = await getJson(`${localOrigin}/api/streams`, fs.readFileSync(credentials, 'utf8'), undefined,
             (reason) => console.error(`Could not read Tightbeam sessions: ${reason}`));
           state.main = streams?.streams?.find((stream) => stream.kind === 'main')?.sessionKey;
