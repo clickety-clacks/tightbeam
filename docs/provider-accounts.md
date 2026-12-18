@@ -15,7 +15,18 @@ Every harness supports more than one account: Claude, Codex, Pi and Antigravity.
 | Pi | `opencode-go` | An OpenCode Go API key, read from stdin: `printenv OPENCODE_API_KEY \| tightbeam onboard opencode-go --account new --label Work`. |
 | Antigravity | `antigravity` | Antigravity's own Google sign-in, run in a private profile at the account's login home through the verified Antigravity runtime. |
 
-The sign-in step comes from the harness adapter: the gateway asks the adapter how to sign in, the CLI carries that step out, and the adapter confirms the sign-in before the account is marked signed in. Cursor keeps one API key per machine (`tightbeam onboard cursor --api-key`) and has no separate accounts.
+The sign-in step comes from the harness adapter: the gateway asks the adapter how to sign in, the CLI carries that step out, and the adapter confirms the sign-in before the account is marked signed in. A machine's default subscription (`tightbeam onboard <provider>` without `--account`) uses the same step. Cursor keeps one API key per machine (`tightbeam onboard cursor --api-key`) and has no separate accounts.
+
+### The sign-in step, for harness adapters
+
+`account_sign_in/3` in `Tightbeam.Harness` returns one of two steps. The CLI knows nothing else about the harness.
+
+- `"program"` runs the vendor's own sign-in: `argv` with `env` set and every name in `unset` removed. A bare program name is looked up on the signing host's search path. Optional fields:
+  - `"label"`: what the operator is told is running.
+  - `"deliverable"`: `"browserUrl"` or `"deviceCode"`, what the program prints that the operator needs while it runs. The CLI delivers it to the operator as soon as it appears. Output that does not parse is delivered as its last lines instead.
+  - `"deliverableTimeoutSeconds"`: how long that deliverable stays good.
+  - `"expect"`: absolute paths the program must leave non-empty. Use it for a vendor sign-in that exits zero when it is cancelled.
+- `"secret"` reads a value from stdin and writes `template` to `path`, with every `{{secret}}` string replaced by the value.
 
 ## Managing accounts
 
