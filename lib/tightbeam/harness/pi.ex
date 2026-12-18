@@ -12,7 +12,10 @@ defmodule Tightbeam.Harness.Pi do
   alias Tightbeam.PiProvider.OpenCodeGo
 
   @models_json "models.json"
-  @launcher "tightbeam-launch-pi"
+  # The .cjs extension makes Node load the launcher as CommonJS whatever
+  # package.json encloses the base directory; an extensionless file under a
+  # "type": "module" package is loaded as an ES module and cannot `require`.
+  @launcher "tightbeam-launch-pi.cjs"
   @external_resource Path.expand("../../../priv/pi-launcher.cjs", __DIR__)
   @launcher_template File.read!(@external_resource)
 

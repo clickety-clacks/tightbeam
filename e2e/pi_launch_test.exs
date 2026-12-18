@@ -208,7 +208,9 @@ defmodule Tightbeam.E2E.PiLaunchTest do
       file
       |> File.read!()
       |> String.split("\n")
-      |> Enum.filter(&(&1 =~ ~r/ES module|require is not defined|ERR_[A-Z_]+|isolated launch failed/))
+      |> Enum.filter(
+        &(&1 =~ ~r/ES module|require is not defined|ERR_[A-Z_]+|isolated launch failed/)
+      )
     end)
     |> Enum.uniq()
     |> Enum.take(10)
@@ -263,7 +265,8 @@ defmodule Tightbeam.E2E.PiLaunchTest do
           )
 
         if code != 0,
-          do: raise("could not install #{package} (exit #{code}): #{String.slice(out, -800, 800)}")
+          do:
+            raise("could not install #{package} (exit #{code}): #{String.slice(out, -800, 800)}")
 
         {out, code} = System.cmd(pi, ["--version"], env: [{"HOME", home}], stderr_to_stdout: true)
         if code != 0, do: raise("the installed pi CLI did not run (exit #{code}): #{out}")
@@ -282,7 +285,11 @@ defmodule Tightbeam.E2E.PiLaunchTest do
       JSON.encode!(%{
         "models" => [@model],
         "rules" => [
-          %{"id" => "pi-launch", "when" => %{"text" => "PI-LAUNCH-CHECK"}, "reply" => %{"text" => @reply}}
+          %{
+            "id" => "pi-launch",
+            "when" => %{"text" => "PI-LAUNCH-CHECK"},
+            "reply" => %{"text" => @reply}
+          }
         ],
         "default" => %{"text" => "OK"}
       })
