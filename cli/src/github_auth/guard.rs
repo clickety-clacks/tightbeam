@@ -1,14 +1,17 @@
+use std::path::Path;
+
 use super::bank::Gh;
 use super::probe::check_github_ready_with_template;
 
 pub(super) fn check_tool_call_with(raw: &str, gh: &impl Gh) -> Result<(), String> {
-    check_tool_call_with_template(raw, gh, None)
+    check_tool_call_with_template(raw, gh, None, None)
 }
 
 pub(super) fn check_tool_call_with_template(
     raw: &str,
     gh: &impl Gh,
     text_template: Option<&str>,
+    saved_in: Option<&Path>,
 ) -> Result<(), String> {
     let mut remotes = Vec::new();
     let mut gh_repo = false;
@@ -62,12 +65,12 @@ pub(super) fn check_tool_call_with_template(
     }
 
     if remotes.is_empty() {
-        return check_github_ready_with_template("github.com", None, gh, text_template);
+        return check_github_ready_with_template("github.com", None, gh, text_template, saved_in);
     }
 
     for remote in remotes {
         let hostname = github_hostname_from_remote(&remote).unwrap_or_else(|| "github.com".into());
-        check_github_ready_with_template(&hostname, Some(&remote), gh, text_template)?;
+        check_github_ready_with_template(&hostname, Some(&remote), gh, text_template, saved_in)?;
     }
     Ok(())
 }
