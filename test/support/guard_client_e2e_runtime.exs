@@ -100,6 +100,8 @@ defmodule GuardClientWire do
 
     :ok = Tightbeam.Schema.ensure_all(db)
 
+    start_supervised!({Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub})
+
     start_supervised!(%{
       id: :client_e2e_conn_registry,
       start: {ConnRegistry, :start_link, [[name: Tightbeam.ConnRegistry]]}
