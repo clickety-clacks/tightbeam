@@ -808,6 +808,70 @@ defmodule Tightbeam.CliIntegrationTest do
     assert JSON.decode!(state)["currentConsequence"] == payload
   end
 
+  # Regression: a cannot-proceed release tuple names its principal as
+  # `session:<key>`, while that session's `condition` records origin
+  # `agent:<key>`. The matcher compared the two strings, so the named principal's
+  # release fact never settled the block and completion stayed refused.
+  test "real CLI release fact from the named session principal settles cannot-proceed", ctx do
+    holder = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir, stderr_to_stdout: true) end
+    worker_dir = session_workdir!(ctx, ctx.worker)
+    worker = fn args -> System.cmd(ctx.binary, args, cd: worker_dir, stderr_to_stdout: true) end
+
+    assert {assigned, 0} =
+             holder.([
+               "assign",
+               "--session",
+               ctx.worker.session_key,
+               "--subject",
+               "release fact principal",
+               "--effect-kind",
+               "coordination"
+             ])
+
+    assignment = JSON.decode!(assigned)["id"]
+
+    assert {_filed, 0} =
+             worker.([
+               "attest",
+               assignment,
+               "--kind",
+               "cannot-proceed",
+               "--note",
+               "waiting for sign-in",
+               "--release-fact-kind",
+               "signin-ready",
+               "--release-fact-scope",
+               assignment,
+               "--release-fact-principal-ref",
+               "session:" <> ctx.session.session_key
+             ])
+
+    assert {refused, 1} =
+             worker.(["attest", assignment, "--kind", "completion", "--note", "done"])
+
+    assert refused =~ "cannot_proceed_standing"
+
+    assert {fact, 0} =
+             holder.(["condition", "--kind", "signin-ready", "--scope", assignment])
+
+    fact_id = JSON.decode!(fact)["factId"]
+
+    assert {:ok, [["settled", "release-fact", ^fact_id]]} =
+             DB.query(
+               ctx.db,
+               "SELECT state, settlementKind, settlementFactId FROM assignment_cannot_proceed WHERE assignmentId=?1",
+               [assignment]
+             )
+
+    assert {checked, 0} =
+             holder.(["assignment-get", assignment, "--fact-id", Integer.to_string(fact_id)])
+
+    assert %{"matcherPredicate" => true} = JSON.decode!(checked)["releaseFactCheck"]
+
+    assert {_completed, 0} =
+             worker.(["attest", assignment, "--kind", "completion", "--note", "done"])
+  end
+
   test "real CLI scheduled wakes retain their assignment link", ctx do
     {assignment_output, 0} =
       System.cmd(
