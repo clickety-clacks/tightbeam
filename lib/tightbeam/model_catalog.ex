@@ -478,6 +478,9 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
+  def handle_info({:sign_in_renewal_asked, _key, _retry_at} = message, state),
+    do: {:noreply, enqueue_background({:info, message}, state)}
+
   def handle_info(message, state) when message in [:refresh_due, :resume_terminal_recoveries],
     do: {:noreply, enqueue_background({:info, message}, state)}
 
@@ -575,6 +578,9 @@ defmodule Tightbeam.ModelCatalog do
   end
 
   defp background_info(:refresh_due, state), do: {:noreply, refresh_due(state)}
+
+  defp background_info({:sign_in_renewal_asked, key, retry_at}, state),
+    do: {:noreply, put_in(state, [:sign_in_renewal_retry_at, key], retry_at)}
 
   defp background_info(:resume_terminal_recoveries, state) do
     state =
@@ -834,16 +840,12 @@ defmodule Tightbeam.ModelCatalog do
   end
 
   # Proactive sign-in renewal (`TIGHTBEAM_SIGN_IN_RENEWAL`). Whether this pass
-  # may ask for one on `key`; asking reserves the next hour, so a renewal that
-  # keeps failing is asked for hourly rather than on every pass.
+  # may ask the adapter about `key`. Once the adapter has been asked, the next
+  # hour is reserved (`sign_in_renewal_asked`), so a renewal that keeps failing
+  # is asked for hourly rather than on every pass.
   defp take_sign_in_renewal(%{sign_in_renewal_enabled?: true} = state, key) do
     now = wall_ms()
-
-    if Map.get(state.sign_in_renewal_retry_at, key, now) <= now do
-      {true, put_in(state, [:sign_in_renewal_retry_at, key], now + @sign_in_renewal_retry_ms)}
-    else
-      {false, state}
-    end
+    {Map.get(state.sign_in_renewal_retry_at, key, now) <= now, state}
   end
 
   defp take_sign_in_renewal(state, _key), do: {false, state}
@@ -852,7 +854,9 @@ defmodule Tightbeam.ModelCatalog do
   # due, before the model list reads it. What the renewal did only shapes the
   # log line: the model-list check that follows judges the sign-in as it
   # always has.
-  defp renew_sign_in(module, probe, host, harness) do
+  defp renew_sign_in(module, probe, host, harness, owner) do
+    send(owner, {:sign_in_renewal_asked, {host, harness}, wall_ms() + @sign_in_renewal_retry_ms})
+
     case SignInRenewal.renew_if_due(module, probe, wall_ms()) do
       :renewed ->
         Logger.info("sign-in for #{harness} on #{host} renewed before it expired")
@@ -865,6 +869,10 @@ defmodule Tightbeam.ModelCatalog do
         )
 
         :not_renewed
+
+      {:no_renewal, reason} = outcome ->
+        Logger.info("sign-in renewal for #{harness} on #{host}: nothing to renew: #{reason}")
+        outcome
 
       other ->
         other
@@ -880,6 +888,14 @@ defmodule Tightbeam.ModelCatalog do
   defp renew_rejected_sign_in(state, {host, harness} = key, host_config) do
     case take_sign_in_renewal(state, key) do
       {true, state} ->
+        # Catalog reads re-run this pass often; reserve now so only one ask runs.
+        state =
+          put_in(
+            state,
+            [:sign_in_renewal_retry_at, key],
+            wall_ms() + @sign_in_renewal_retry_ms
+          )
+
         probe = probe_state(state, key, host_config)
         snapshot = state
 
@@ -889,7 +905,13 @@ defmodule Tightbeam.ModelCatalog do
 
             with kind when is_atom(kind) <- catalog_credential_kind(module, probe, snapshot, host),
                  :renewed <-
-                   renew_sign_in(module, Map.put(probe, :credential_kind, kind), host, harness) do
+                   renew_sign_in(
+                     module,
+                     Map.put(probe, :credential_kind, kind),
+                     host,
+                     harness,
+                     snapshot.owner
+                   ) do
               snapshot.on_sign_in_renewed.(snapshot, host, module, :rejected)
             end
           end)
@@ -1038,7 +1060,7 @@ defmodule Tightbeam.ModelCatalog do
         probe = Map.put(probe, :credential_kind, kind)
 
         if Map.get(probe, :renew_sign_in?, false) and
-             renew_sign_in(module, probe, host, harness) == :renewed,
+             renew_sign_in(module, probe, host, harness, state.owner) == :renewed,
            do: state.on_sign_in_renewed.(state, host, module, :working)
 
         module.fetch_catalog(probe)
