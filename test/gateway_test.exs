@@ -10654,6 +10654,11 @@ defmodule Tightbeam.GatewayTest do
     assert %{"efforts" => ["low", "medium", "high", "xhigh", "max"], "context" => nil} =
              Enum.find(listed, &(&1["id"] == "claude-haiku-5-5"))
 
+    for id <- ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"] do
+      assert %{"efforts" => ["low", "medium", "high", "xhigh", "max"], "context" => nil} =
+               Enum.find(listed, &(&1["id"] == id))
+    end
+
     assert %{"context" => "1m", "model" => "claude-fable-5"} =
              Enum.find(listed, &(&1["id"] == "claude-fable-5[1m]"))
 
