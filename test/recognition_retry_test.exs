@@ -73,7 +73,7 @@ defmodule Tightbeam.RecognitionRetryTest do
     {:ok, db} =
       DB.start_link(path: path, name: nil, guard_inputs: [], payload_root: prepared.payload)
 
-    on_exit(fn -> if Process.alive?(db), do: GenServer.stop(db) end)
+    on_exit(fn -> await_owner_stop(db) end)
     retry = :sys.get_state(db).retry
 
     :ok = Tightbeam.Schema.ensure_all(db)
@@ -547,5 +547,13 @@ defmodule Tightbeam.RecognitionRetryTest do
     :ok = DB.execute(db, "UPDATE pending_recognition SET nextAt=0 WHERE flagged=0")
     send(retry, :retry)
     :sys.get_state(retry)
+  end
+
+  # The owner is linked to the test process, so the test's exit stops it in
+  # order (checkpoint and close). Wait for that stop instead of starting a
+  # second one that would race it.
+  defp await_owner_stop(owner) do
+    ref = Process.monitor(owner)
+    assert_receive {:DOWN, ^ref, :process, ^owner, _reason}, 30_000
   end
 end
