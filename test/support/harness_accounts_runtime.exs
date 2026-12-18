@@ -117,6 +117,8 @@ defmodule HarnessAccountsRuntime do
       turns_on_second_accounts(config, machine, signed_in)
       manage(ctx, signed_in)
       antigravity_machine_default_signs_in_to_a_login_home!(ctx)
+      antigravity_refuses_an_api_key!(ctx)
+      cursor_key_is_checked_with_basic_auth!(ctx)
       api_keys_staged_by_adapter_steps!(ctx, base)
     after
       Supervisor.stop(listener)
@@ -468,6 +470,30 @@ defmodule HarnessAccountsRuntime do
 
     assert %{"loginState" => "signed_in"} =
              ProviderAccounts.for_slot(db, machine, :antigravity, "shared")
+  end
+
+  defp antigravity_refuses_an_api_key!(%{cli: cli}) do
+    output =
+      cli.(["onboard", "antigravity", "--api-key"], stdin: "synthetic-key", expect_failure: true)
+
+    assert output =~ "antigravity takes no API key"
+  end
+
+  # Cursor's own URL is not redirected in tests, so the request it is asked to
+  # make is read from the gateway's begin.
+  defp cursor_key_is_checked_with_basic_auth!(%{port: port}) do
+    params = %{provider: "cursor", kind: "apiKey", phase: "begin"}
+
+    assert {200, %{"result" => %{"signIn" => %{"validate" => check}, "leaseId" => lease}}} =
+             request(port, params)
+
+    assert %{
+             "method" => "GET",
+             "url" => "https://api.cursor.com/v0/me",
+             "headers" => %{"authorization" => "Basic {{secretBasic}}"}
+           } = check
+
+    assert {200, _} = request(port, %{params | phase: "cancel"} |> Map.put(:leaseId, lease))
   end
 
   # A machine's API key is staged by the step its adapter names: Claude's is

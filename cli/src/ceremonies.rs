@@ -817,7 +817,11 @@ fn run_local_openai_onboarding(
     let provider_name = normalize_local_openai_name(provider_name)?;
     let endpoint = normalize_local_openai_endpoint(endpoint)?;
     let optional_key = if api_key {
-        Some(read_api_key("local-openai", Some("LOCAL_OPENAI_API_KEY"))?)
+        Some(read_api_key(
+            "local-openai",
+            harnesses::packaged_provider("local-openai")
+                .and_then(|(_, provider)| provider.key_variable.as_deref()),
+        )?)
     } else {
         None
     };
@@ -4273,6 +4277,12 @@ mod tests {
         assert!(anthropic.contains("printenv ANTHROPIC_API_KEY"));
         assert!(anthropic.contains("tightbeam onboard anthropic --api-key"));
         assert!(anthropic.contains("scrollback"));
+
+        let (_, named_endpoint) = harnesses::packaged_provider("local-openai").unwrap();
+        assert_eq!(
+            named_endpoint.key_variable.as_deref(),
+            Some("LOCAL_OPENAI_API_KEY")
+        );
 
         let unnamed = api_key_needs_a_pipe("cursor", None);
         assert!(unnamed.contains("tightbeam onboard cursor --api-key"));

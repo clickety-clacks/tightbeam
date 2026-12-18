@@ -856,7 +856,9 @@ defmodule Tightbeam.Harness do
   # The wire still names the login-home source `nativeCli`, as released CLIs send it.
   def onboarding_source(ceremony, phase, :subscription, nil)
       when ceremony in @login_home_ceremonies and phase in ["begin", "finish"],
-      do: {:error, {:credential_source, "this subscription onboarding requires nativeCli"}}
+      do: {:error,
+         {:credential_source,
+          "the tightbeam CLI on this host is older than the gateway; refresh it, then sign in again"}}
 
   def onboarding_source(_ceremony, _phase, _kind, nil), do: {:ok, :interactive}
 

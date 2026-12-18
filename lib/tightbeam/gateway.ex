@@ -7373,6 +7373,7 @@ defmodule Tightbeam.Gateway do
 
     with true <- Map.has_key?(Placement.hosts(config.base_dir, gateway_db(config)), machine),
          {:ok, kind} <- Harness.onboarding_kind(ceremony, params[:kind]),
+         :ok <- api_key_supported(provider, phase, kind),
          {:ok, source} <- Harness.onboarding_source(ceremony, phase, kind, params[:source]) do
       config
       |> onboard_phase(
@@ -7401,6 +7402,13 @@ defmodule Tightbeam.Gateway do
           code: "invalid_message",
           message:
             "unknown credential kind #{inspect(params[:kind])}; expected apiKey or subscription"
+        }
+
+      {:error, :api_key_unsupported} ->
+        %{
+          code: "invalid_message",
+          message:
+            "#{command} takes no API key; run #{Tightbeam.Credentials.onboard_command(provider)} to sign in"
         }
 
       {:error, {:credential_source, message}} ->
@@ -7559,6 +7567,17 @@ defmodule Tightbeam.Gateway do
         end
     end
   end
+
+  # A harness without an API-key step takes no API key.
+  defp api_key_supported(provider, "begin", :api_key) do
+    module = Harness.account_module(provider)
+
+    if is_nil(module) or Harness.api_key_sign_in?(module),
+      do: :ok,
+      else: {:error, :api_key_unsupported}
+  end
+
+  defp api_key_supported(_provider, _phase, _kind), do: :ok
 
   # A subscription staged into the gateway's own directory signs in through the
   # adapter's sign-in step too; an API key is banked by the CLI's key ceremony.
