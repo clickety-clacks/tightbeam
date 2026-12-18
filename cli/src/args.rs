@@ -6264,10 +6264,9 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     if account_switching
         && (parsed.missing_values.contains("harness")
             || parsed.duplicates.contains("harness")
-            || flags.contains_key("harness")
-                && !matches!(harness.as_deref(), Some("claude" | "codex")))
+            || flags.contains_key("harness") && harness.is_none())
     {
-        return Err("--harness takes one of claude or codex".to_owned());
+        return Err("--harness takes one harness name".to_owned());
     }
 
     match (
