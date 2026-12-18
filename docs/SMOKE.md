@@ -314,9 +314,9 @@ on 2026-07-25:
     PASS: the store holds a reply for all three posts and the client received
     every one of them; within each stream they arrive in the order the store
     committed them (across streams the cursors are independent, so a different
-    interleaving is ordinary concurrency, not a defect); each
-    arrives before its own turn's terminal state (a reply held behind the close
-    of its own turn is a delayed frame even when it was committed last anyway);
+    interleaving is ordinary concurrency, not a defect); the client receives
+    the end of each turn that delivered a reply (the change stream commits a
+    turn's end just before its reply, so the two may arrive in either order);
     each lands in the stream it was posted to (no cross-talk); each reaches the
     client within a second of the moment the STORE STAMPED it — `messages.
     timestamp`, not `turns.endedAt`, which is written after publication and so

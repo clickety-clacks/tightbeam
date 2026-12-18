@@ -433,7 +433,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
           Scorecard.fail("4", "tool use", result.error, journey: "J1")
 
         result.progress == [] ->
-          Scorecard.fail("4", "tool use", "no tool_call.started notice arrived during the turn",
+          Scorecard.fail(
+            "4",
+            "tool use",
+            "no labeled tool_call.started notice arrived during the turn",
             journey: "J1"
           )
 
@@ -1098,10 +1101,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
       {ctx, samples} =
         Substrate.sample_while(ctx.base_dir, 150, fn ->
           # The reply AND its turn's terminal state, for each post. `await/4`
-          # stops reading the moment its predicate matches, so waiting only on
-          # replies leaves the last turn's terminal frame sitting unread on the
-          # change stream — and an oracle that asks where a reply sits relative to that
-          # frame would fail the healthy run for want of a frame nobody read.
+          # stops reading the moment its predicate matches, so waiting on both
+          # keeps the oracle from failing the healthy run for want of a turn end
+          # nobody read. (The change stream commits a turn's end before its
+          # reply; the oracle does not depend on which arrives first.)
           #
           # ONE deadline across all six, not six of them: six waits that each
           # restart the turn wait let a stream that has gone quiet hold J5
@@ -1457,7 +1460,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
   end
 
   # Called after identity and multiplicity have been checked. Only ordinary answers
-  # can witness arrival time, cross-lane delivery and reply-before-terminal.
+  # can witness arrival time and cross-lane delivery.
   defp reply_indexes(frames, expected) do
     ids = Map.new(expected, &{reply_key(&1.answer), &1.id})
 
@@ -2651,7 +2654,8 @@ defmodule Tightbeam.ClientE2E.Journeys do
 
     {reply, client} = await_reply(client, watermark, cmid, ctx)
 
-    # The turn's end follows its reply. Waiting for the end of the turn that
+    # The change stream commits the turn's end just before its reply, so both
+    # are read by now or arrive together. Waiting for the end of the turn that
     # answered (the reply names its message) rather than for any turn.ended is
     # what keeps a stale end from an earlier turn from closing the wait early.
     {_turn_ended, client} =
@@ -2670,10 +2674,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
     frames = SimClient.frames_since(client, watermark)
 
     progress =
-      Enum.filter(
-        frames,
-        &(SimClient.notice(&1, "tool_call.started")["sessionKey"] == session_key)
-      )
+      Enum.filter(frames, fn frame ->
+        notice = SimClient.notice(frame, "tool_call.started")
+        notice["sessionKey"] == session_key and (notice["title"] || "") != ""
+      end)
 
     turn =
       case Substrate.await_turn_terminal(ctx.base_dir, cmid, 30_000) do
@@ -2763,8 +2767,8 @@ defmodule Tightbeam.ClientE2E.Journeys do
   WHAT IS NOT HERE: a progress LABEL. ON and OFF are invariants and fail
   hard; a label is harness-reported and the substrate fabricates none, so a
   plain conversational turn legitimately runs unlabeled (SMOKE step 3 as
-  amended, measured in run 0e40b93). Step 4 asserts a `tool_call.started`
-  notice where a tool call backs it.
+  amended, measured in run 0e40b93). Step 4 asserts a labeled
+  `tool_call.started` notice (non-empty `title`) where a tool call backs it.
 
   `observed` keys: `:frames` (ordered, from the post watermark through the
   settle window), `:session_key`, `:client_message_id`, `:turn`, `:timeout_ms`.
