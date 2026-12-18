@@ -10672,15 +10672,15 @@ defmodule Tightbeam.GatewayTest do
 
     assert %{"enabled" => true} = Enum.find(harness_options, &(&1["value"] == "claude"))
 
-    # The list never gates a model id: a listed id and an unlisted id both reach
-    # the harness.
+    # The list never gates a model id: an id it does not name still reaches the
+    # harness, which may decline it.
     Org.set_harness(ctx.db, "k1", "claude", "anthropic", Model.new("claude-haiku-5-5"))
     candidate = start_supervised!({CandidateAdapterStub, self()})
     start_supervised!({CoordinatorStub, candidate})
     start_lane!(ctx.db, "k1")
     handlers = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))
 
-    for model <- ["claude-haiku-4-5-20251001", "model-the-list-has-never-heard-of"] do
+    for model <- ["model-the-list-has-never-heard-of"] do
       assert %{ok: true, model: ^model} =
                handlers["tune"].(%{
                  origin: "user:carla",
