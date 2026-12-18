@@ -903,7 +903,8 @@ defmodule Tightbeam.ModelCatalog do
           Task.start(fn ->
             module = Harness.parse!(harness)
 
-            with kind when is_atom(kind) <- catalog_credential_kind(module, probe, snapshot, host),
+            with kind when kind in [:subscription, :api_key] <-
+                   catalog_credential_kind(module, probe, snapshot, host),
                  :renewed <-
                    renew_sign_in(
                      module,
@@ -1054,14 +1055,25 @@ defmodule Tightbeam.ModelCatalog do
           credential_status(state, provider, machine)
         end)
 
+      # Renewal is asked before the onboarding check: a sign-in recorded as
+      # rejected fails that check, and renewing it is how it is seen working.
+      if Map.get(probe, :renew_sign_in?, false) do
+        case catalog_credential_kind(module, catalog_state, state, host) do
+          kind when kind in [:subscription, :api_key] ->
+            context = Map.put(probe, :credential_kind, kind)
+
+            if renew_sign_in(module, context, host, harness, state.owner) == :renewed,
+              do: state.on_sign_in_renewed.(state, host, module, :working)
+
+          _ ->
+            :ok
+        end
+      end
+
       with :onboarded <- catalog_onboarding_status(module, catalog_state, state, host),
            kind when kind in [:api_key, :subscription] <-
              catalog_credential_kind(module, catalog_state, state, host) do
         probe = Map.put(probe, :credential_kind, kind)
-
-        if Map.get(probe, :renew_sign_in?, false) and
-             renew_sign_in(module, probe, host, harness, state.owner) == :renewed,
-           do: state.on_sign_in_renewed.(state, host, module, :working)
 
         module.fetch_catalog(probe)
       else
