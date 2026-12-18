@@ -36,11 +36,22 @@ defmodule Tightbeam.Harness.Cursor do
   @impl true
   def id, do: :cursor
 
+  @capacity_unsupported "Cursor does not report subscription quota to Tightbeam."
+
+  @impl true
+  def capacity_reporting?, do: false
+
+  @impl true
+  def capacity_usage(_target, _request), do: {:unsupported, @capacity_unsupported}
+
   @impl true
   def wire_name, do: "cursor"
 
   @impl true
   def credential_provider, do: :cursor
+
+  @impl true
+  def credential_file, do: @api_key_file
 
   @impl true
   def credential_env_vars, do: ["CURSOR_API_KEY"]
@@ -636,6 +647,7 @@ defmodule Tightbeam.Harness.Cursor do
       home_scope: wire_name(),
       home_env: "CURSOR_CONFIG_DIR",
       credential_file: @api_key_file,
+      capacity: Support.unsupported_capacity_vector(@capacity_unsupported),
       credential_live: :unsupported,
       credential_live_unknown_reason: :no_captured_cursor_liveness_fixtures,
       credential_live_divergence: "DIV-CREDENTIAL-LIVE-CURSOR-NO-FIXTURES",

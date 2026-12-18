@@ -3635,6 +3635,7 @@ defmodule Tightbeam.Wire.Router do
       case code do
         "UPSTREAM_RATE_LIMITED" -> 429
         "UPSTREAM_CONTRACT_CHANGED" -> 502
+        "CAPACITY_UNSUPPORTED" -> 501
         "HISTORY_PERSISTENCE_ERROR" -> 500
         "NO_ACCOUNTS_ONBOARDED" -> 409
         "TOKEN_SCOPE_INSUFFICIENT" -> 409

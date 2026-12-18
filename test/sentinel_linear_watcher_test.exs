@@ -7,6 +7,11 @@ defmodule Tightbeam.SentinelLinearWatcherTest do
   @fixture Path.expand("sentinel_linear_watcher_test.py", __DIR__)
   @cli Path.expand("../cli/target/release/tightbeam", __DIR__)
 
+  # Each watcher start can spend about 35 seconds binding its listener on hosted
+  # macOS runners, and the Python fixture starts it up to three times. Its own
+  # waits report a listener that never starts; this only has to outlast them.
+  @moduletag timeout: 600_000
+
   setup do
     root =
       Path.join(System.tmp_dir!(), "tb-linear-watcher-#{System.unique_integer([:positive])}")

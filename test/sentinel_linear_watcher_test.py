@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,27 @@ import sys
 import urllib.request
 
 WATCHER = Path(__file__).resolve().parents[1] / 'priv/kungfu/sentinels/sentinels/linear'
-linear = importlib.machinery.SourceFileLoader('linear', str(WATCHER)).load_module()
+loader = importlib.machinery.SourceFileLoader('linear', str(WATCHER))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+linear = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(linear)
+
+
+def wait_for_listener(port, proc=None, timeout=90):
+    """Wait for the watcher's loopback listener.
+
+    Python's HTTPServer resolves its own address while binding. Where that
+    reverse lookup is slow (about 35 seconds on hosted macOS runners), the port
+    is bound but drops connections until the lookup returns.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise AssertionError('watcher exited before listening')
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=5): return
+        except OSError: time.sleep(.05)
+    raise AssertionError('listener did not start')
 
 
 def issue(action='create', **changes):
@@ -137,17 +158,14 @@ else:
             def start():
                 p = subprocess.Popen([str(WATCHER)], cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 processes.append(p)
-                for _ in range(100):
-                    try:
-                        with socket.create_connection(('127.0.0.1', port), timeout=.1): return p
-                    except OSError: time.sleep(.02)
-                self.fail('listener did not start')
+                wait_for_listener(port, p)
+                return p
             def send(payload):
                 raw = json.dumps(payload).encode()
                 req = urllib.request.Request(f'http://127.0.0.1:{port}/linear', data=raw,
                     headers={'Linear-Signature': hmac.new(b'fixture-secret', raw, hashlib.sha256).hexdigest(), 'Linear-Delivery':'diagnostic'})
                 before = time.monotonic()
-                with urllib.request.urlopen(req, timeout=4) as r: self.assertEqual(r.status, 200)
+                with urllib.request.urlopen(req, timeout=30) as r: self.assertEqual(r.status, 200)
                 self.assertLess(time.monotonic()-before, 1)
             def wait_for(check):
                 for _ in range(200):
@@ -161,7 +179,7 @@ else:
                 p = start(); send(issue())
                 bad = urllib.request.Request(f'http://127.0.0.1:{port}/linear', data=b'{}', headers={'Linear-Signature':'wrong'})
                 with self.assertRaises(urllib.error.HTTPError) as refused:
-                    urllib.request.urlopen(bad)
+                    urllib.request.urlopen(bad, timeout=30)
                 self.assertEqual(refused.exception.code, 401)
                 self.assertEqual(pending(), 3)
                 p.kill(); p.wait()  # interrupt after committed receipt, failed demand
@@ -204,15 +222,12 @@ def live_cli():
         env = dict(os.environ, LINEAR_WEBHOOK_PORT=str(port), LINEAR_WEBHOOK_SECRET='fixture-secret')
         proc = subprocess.Popen([str(WATCHER)], cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
-            for _ in range(100):
-                try:
-                    with socket.create_connection(('127.0.0.1', port), timeout=.1): break
-                except OSError: time.sleep(.02)
+            wait_for_listener(port, proc)
             def deliver(p):
                 raw = json.dumps(p).encode()
                 req = urllib.request.Request(f'http://127.0.0.1:{port}/linear', data=raw,
                     headers={'Linear-Signature': hmac.new(b'fixture-secret', raw, hashlib.sha256).hexdigest()})
-                with urllib.request.urlopen(req) as response: assert response.status == 200
+                with urllib.request.urlopen(req, timeout=30) as response: assert response.status == 200
             deliver(issue()); deliver(issue())
             p = issue('update', stateId='done', state={'name':'Done', 'type':'completed'})
             p['updatedFrom'] = {'stateId':'review'}
@@ -239,6 +254,7 @@ def live_cli():
             with sqlite3.connect(Path(root)/'linear.sqlite3') as db:
                 db.execute("UPDATE occurrences SET terminal=0 WHERE event=?", (linear.PREFIX+'issue.created',))
             proc = subprocess.Popen([str(WATCHER)], cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            wait_for_listener(port, proc)  # the replay worker starts once the listener is bound
             for _ in range(200):
                 with sqlite3.connect(Path(root)/'linear.sqlite3') as db:
                     if db.execute('SELECT count(*) FROM occurrences WHERE terminal=0').fetchone()[0] == 0: break

@@ -5,7 +5,7 @@
     {
       "id": "HB-01-BEHAVIOUR-CONFORMANCE",
       "title": "Behaviour module and conformance vectors",
-      "description": "Implement every Tightbeam.Harness callback and supply every standardized conformance vector or an explicit named-divergence unsupported vector."
+      "description": "Implement every Tightbeam.Harness callback, including capacity_reporting? and capacity_usage (real quota usage, or an explicit {:unsupported, reason}), and supply every standardized conformance vector or an explicit named-divergence unsupported vector."
     },
     {
       "id": "HB-02-REGISTRY",
@@ -49,6 +49,7 @@
     }
   ],
   "constant_accessor_callbacks": [
+    "capacity_reporting?",
     "cli_binary",
     "conformance_vectors",
     "credential_env_vars",
@@ -162,6 +163,12 @@
         "unavailable"
       ],
       "oracle": "provider-stamped entries or the exact source error equal the vector's expected result"
+    },
+    "capacity_usage": {
+      "required_cases": [
+        "usage_report"
+      ],
+      "oracle": "the normalized usage result for the recorded provider response equals the vector's expected result, or the harness explicitly returns {:unsupported, reason}; a harness never omits the report"
     },
     "wire_projection": {
       "required_cases": [
