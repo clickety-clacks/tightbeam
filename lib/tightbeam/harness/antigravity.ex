@@ -735,15 +735,6 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   @runtimes %{
-    cli:
-      Enum.map(@releases, fn row ->
-        %{
-          platform: String.to_atom(row["platform"]),
-          version: row["version"],
-          sha256: row["sha256"],
-          args: row["args"]
-        }
-      end),
     registry: [
       %{
         platform: :linux_x86_64,
@@ -755,7 +746,7 @@ defmodule Tightbeam.Harness.Antigravity do
   }
 
   def runtime(distribution, path) when is_binary(path) do
-    with [_ | _] = candidates <- Map.get(@runtimes, distribution),
+    with [_ | _] = candidates <- runtime_candidates(distribution),
          :absolute <- Path.type(path),
          {:ok, %File.Stat{type: :regular, mode: mode}} <- File.lstat(path),
          true <- Bitwise.band(mode, 0o111) != 0,
@@ -778,6 +769,20 @@ defmodule Tightbeam.Harness.Antigravity do
       Logger.warning("Antigravity runtime verification could not read the file (#{error.reason})")
       {:error, :unverified_antigravity_runtime}
   end
+
+  # The CLI launch accepts the same pinned releases as sign-in.
+  defp runtime_candidates(:cli) do
+    Enum.map(cli_pins(), fn {sha256, row} ->
+      %{
+        platform: String.to_atom(row["platform"]),
+        version: row["version"],
+        sha256: sha256,
+        args: row["args"]
+      }
+    end)
+  end
+
+  defp runtime_candidates(distribution), do: Map.get(@runtimes, distribution)
 
   # Only the reason's class: an atom, or the tag of a tagged tuple.
   defp error_class(reason) when is_atom(reason), do: reason
