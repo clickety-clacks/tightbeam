@@ -18,12 +18,12 @@ defmodule Tightbeam.ClientE2E.J5OracleTest do
       assert Journeys.j5_reply_error([b, warning, done, slow], expected) =~ "out of order"
 
       for {index, bad} <- [
-            {1, Map.delete(warning, "id")},
-            {1, %{warning | "id" => "unknown"}},
-            {1, %{warning | "sessionKey" => "other"}},
-            {1, %{warning | "seq" => slow["seq"]}},
-            {3, %{done | "replyToMessageId" => "wrong-carrier"}},
-            {3, %{done | "replyToClientMessageId" => "wrong-token"}}
+            {1, update_in(warning, ["payload"], &Map.delete(&1, "id"))},
+            {1, put_in(warning, ["payload", "id"], "unknown")},
+            {1, put_in(warning, ["payload", "sessionKey"], "other")},
+            {1, put_in(warning, ["payload", "seq"], slow["payload"]["seq"])},
+            {3, put_in(done, ["payload", "replyToMessageId"], "wrong-carrier")},
+            {3, put_in(done, ["payload", "replyToClientMessageId"], "wrong-token")}
           ] do
         assert Journeys.j5_reply_error(List.replace_at(frames, index, bad), expected) =~
                  "does not match the store"
@@ -33,28 +33,34 @@ defmodule Tightbeam.ClientE2E.J5OracleTest do
     test "a warning cannot witness ordinary answer timing or cross-lane arrival" do
       {expected, [b, warning, slow, done]} = j5_replies()
 
-      terminal = fn key, token ->
+      # A turn's end names the message of the turn that delivered the post:
+      # the post's own echo for a direct turn, the carrier's for a batch.
+      terminal = fn key, message_id ->
         %{
-          "type" => "event",
-          "event" => "prompt_turn_state",
-          "payload" => %{"sessionKey" => key, "messageId" => token, "terminalState" => true}
+          "type" => "change",
+          "class" => "turn.ended",
+          "payload" => %{"sessionKey" => key, "messageId" => message_id, "status" => "delivered"}
         }
       end
 
-      tb = terminal.("other", "b")
-      ts = terminal.("main", "slow")
+      tb = terminal.("other", "b-post")
+      ts = terminal.("main", "slow-post")
       td = terminal.("main", "carrier")
 
       assert Journeys.concurrency_delivery_error([b, tb, warning, slow, ts, done, td], expected) ==
                nil
 
-      assert Journeys.concurrency_delivery_error([b, tb, warning, ts, slow, done, td], expected) =~
-               "before its own turn"
+      # The change stream commits a turn's end before the reply it produced.
+      assert Journeys.concurrency_delivery_error([tb, b, warning, ts, slow, td, done], expected) ==
+               nil
 
       assert Journeys.concurrency_delivery_error(
                [b, tb, warning, slow, ts, done, terminal.("other", "carrier")],
                expected
-             ) =~ "before its own turn"
+             ) =~ "never received the end of the turn"
+
+      assert Journeys.concurrency_delivery_error([b, tb, warning, slow, done, td], expected) =~
+               "never received the end of the turn"
 
       late_done = %{done | "receivedAt" => 1_250}
 
@@ -118,9 +124,13 @@ defmodule Tightbeam.ClientE2E.J5OracleTest do
 
     frames =
       Enum.map(stored, fn row ->
-        row
-        |> Map.take(~w(role id sessionKey replyToClientMessageId replyToMessageId seq))
-        |> Map.merge(%{"type" => "message", "receivedAt" => row["timestamp"] + 1})
+        %{
+          "type" => "change",
+          "class" => "message.created",
+          "payload" =>
+            Map.take(row, ~w(role id sessionKey replyToClientMessageId replyToMessageId seq)),
+          "receivedAt" => row["timestamp"] + 1
+        }
       end)
 
     {Journeys.j5_expected_deliveries(posts, turns, stored, %{"carrier" => "done"}), frames}

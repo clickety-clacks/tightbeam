@@ -686,11 +686,7 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
     client = SimClient.disconnect(ctx.client)
     {:ok, sandbox} = Sandbox.restart(ctx.sandbox, while_stopped, env)
 
-    {:ok, client} =
-      SimClient.connect(ctx.host, ctx.port, client.token,
-        device_id: client.device_id,
-        timeout: 30_000
-      )
+    {:ok, client} = SimClient.reconnect(client)
 
     %{ctx | client: client, gateway: sandbox.gateway, sandbox: sandbox}
   end

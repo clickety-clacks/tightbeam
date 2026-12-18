@@ -1,7 +1,7 @@
 defmodule Tightbeam.ClientE2E.WS do
   @moduledoc """
   A minimal RFC 6455 client over `:gen_tcp` — the byte-level half of the
-  sim client (`Tightbeam.ClientE2E.SimClient`).
+  sim client's Firehose change stream (`Tightbeam.ClientE2E.SimClient`).
 
   It exists because the driver must speak the gateway's REAL wire: the same
   HTTP upgrade, the same masked text frames, the same control-frame
@@ -20,7 +20,8 @@ defmodule Tightbeam.ClientE2E.WS do
     not optional politeness: the gateway arms a pong deadline (90s default)
     and closes a silent socket, which would surface as a spurious journey
     failure on any leg that idles longer than that (J3's long task, J5's
-    parallel streams).
+    parallel streams). The change stream also sends its own PINGs beside its
+    heartbeat frames.
 
   Sockets are passive (`active: false`): the driver reads on its own schedule
   with real deadlines, so a journey that hangs fails at its own timeout rather
@@ -38,11 +39,11 @@ defmodule Tightbeam.ClientE2E.WS do
   @doc """
   Opens a TCP connection and completes the WebSocket upgrade handshake.
 
-  `path` is either "/" or "/ws" — the router upgrades on both, and the path is
-  not part of the WS contract (see `Tightbeam.Wire.Router`).
+  `path` is the upgrade path, such as `/ws/changes?protocolVersion=2` for the
+  Firehose change stream (see `Tightbeam.Wire.Router`).
   """
   @spec connect(String.t(), :inet.port_number(), String.t()) :: {:ok, t()} | {:error, term()}
-  def connect(host, port, path \\ "/ws") do
+  def connect(host, port, path) do
     opts = [:binary, active: false, packet: :raw, nodelay: true]
 
     case :gen_tcp.connect(to_charlist(host), port, opts, @connect_timeout_ms) do

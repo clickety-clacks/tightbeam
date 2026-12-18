@@ -2,7 +2,8 @@
 
 `scripts/e2e.sh` installs one Tightbeam package build into throwaway
 sandboxes on a test host and drives it the way users and agents do: the
-packaged gateway and CLI, the WebSocket and HTTP wire a client uses, and the
+packaged gateway and CLI, the wire Tightbeam Chat uses (REST over HTTP and the
+Firehose change stream over a WebSocket), and the
 real `claude` and `codex` CLIs with the real ACP adapters the gateway installs.
 No test fakes the thing it checks. A test may stand in for an outside party
 only for a property wholly on Tightbeam's side, and is then tagged

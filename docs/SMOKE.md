@@ -227,45 +227,50 @@ on 2026-07-25:
 
 1. [auto: J0] Boot the gateway (fresh base_dir; auth seeded for the claude harness).
    PASS: `GET /version` returns `{"protocolVersion":1,...}`.
-2. [auto: J0] In the client: set the server URL, pair with a claimed name.
-   PASS: pair succeeds instantly (first user bootstrap), catalog shows one
-   "Main" stream, `sync_complete` arrives (app leaves the connecting state).
+2. [auto: J0] In the client: set the server URL, pair with a claimed name
+   (`POST /api/setup/device`, then `POST /api/setup/main-session`).
+   PASS: pairing succeeds instantly (first user bootstrap); the Firehose
+   change stream answers `auth_result` success and `subscription_ready` (app
+   leaves the connecting state); the catalog (`GET /api/streams`) shows one
+   "Main" stream.
    DB: one `allowlisted` device; one `users` row with `isAdmin=1`.
 
 ## 1. Converse (the fundamental loop)
 
 3. [auto: J1] Post "hello, who are you?" in Main.
-   PASS: echo bubble immediately; typing indicator ON; assistant bubble
+   PASS: echo bubble immediately; working indicator ON; assistant bubble
    arrives; indicator clears WITHOUT lingering. DB: turn row `delivered`.
+   On the wire the client reads all of this from the Firehose change stream:
+   the echo and the reply are `message.created`, and the indicator is the
+   session's turn lifecycle (`turn.started` on, `turn.ended` off).
    The indicator's ON/OFF is the INVARIANT — its absence, or a lingering
    indicator, is a failure. Its LABEL is not: the substrate relays labels the
-   harness reports (`agent_thought_chunk` → "Thinking…", `tool_call*` → its
-   title) and fabricates none, so a plain conversational turn can legitimately
-   run with an unlabeled indicator. A label is REQUIRED only where an event
-   backs it — step 4, which is also the proof CAP-012 cites. Measured on the
-   claude leg at `claude-sonnet-5[medium]` (client-e2e run 0e40b93): a plain
-   turn and an explicitly reasoning-provoking turn each produced the full
-   frame sequence with ZERO `agent_progress` frames, claude-agent-acp having
-   sent no thought chunk. The user-visible consequence — an unlabeled
+   harness reports (`tool_call*` → its title) and fabricates none, so a plain
+   conversational turn can legitimately run with an unlabeled indicator. A
+   label is REQUIRED only where an event backs it — step 4, which is also the
+   proof CAP-012 cites. Measured on the claude leg at
+   `claude-sonnet-5[medium]` (client-e2e run 0e40b93): a plain turn and an
+   explicitly reasoning-provoking turn each produced the full sequence with
+   no progress label, claude-agent-acp having sent no thought chunk. The user-visible consequence — an unlabeled
    indicator during ordinary conversation — is a CLIENT presentation concern
    (clawline `docs/notes/typing-label-local-fallback.md`), not a substrate
    defect and not a driver assertion.
 4. [auto: J1] Post a message that provokes tool use ("run `uname -a` and tell me what
    it says").
-   PASS: progress label shows a tool title during the turn; assistant bubble
-   reports the output; indicator clears.
+   PASS: a tool call shows during the turn (`tool_call.started` on the change
+   stream); assistant bubble reports the output; indicator clears.
 
 ## 2. Session lifecycle
 
 5. [auto: J2] Create a second session (client stream UI; ⌥ `tb spawn --display
    "Smoke" --as-user <admin>`).
-   PASS: `stream_created` lands live — the new stream appears in the catalog
+   PASS: `session.spawned` lands live — the new stream appears in the catalog
    WITHOUT reconnecting. Post in it; assistant replies. DB: sessions row,
    `origin` = the creator.
 6. [auto: J2] Rename it (client stream UI; ⌥ `tb`/PATCH via session sheet).
-   PASS: `stream_updated` — name changes in the catalog live.
+   PASS: `session.updated` — name changes in the catalog live.
 7. [auto: J2] Delete it (client stream UI; ⌥ `tb retire <key> --as-user <admin>`).
-   PASS: `stream_deleted` — gone from the catalog live. DB: sessions row
+   PASS: `session.retired` — gone from the catalog live. DB: sessions row
    `state='retired'` (soft — the row and its messages REMAIN).
 
 ## 3. Cancel
@@ -273,8 +278,8 @@ on 2026-07-25:
 8. [auto: J3] Post a long task in Main ("count to 200 slowly, one line per number").
    While the indicator is live, hit the client's stop control (⌥ `tb`
    /api/session-control `cancel_current_run`).
-   PASS: turn-state `canceled` arrives (terminalState true); indicator and
-   progress label clear; NO assistant bubble for that turn afterward.
+   PASS: `turn.ended` with status `canceled` arrives; the indicator clears;
+   NO assistant bubble for that turn afterward.
    DB: turn row `canceled`. Post again — next turn runs normally (lane
    drained on).
 
@@ -308,9 +313,9 @@ on 2026-07-25:
     PASS: the store holds a reply for all three posts and the client received
     every one of them; within each stream they arrive in the order the store
     committed them (across streams the cursors are independent, so a different
-    interleaving is ordinary concurrency, not a defect); each
-    arrives before its own turn's terminal state (a reply held behind the close
-    of its own turn is a delayed frame even when it was committed last anyway);
+    interleaving is ordinary concurrency, not a defect); the client receives
+    the end of each turn that delivered a reply (the change stream commits a
+    turn's end just before its reply, so the two may arrive in either order);
     each lands in the stream it was posted to (no cross-talk); each reaches the
     client within a second of the moment the STORE STAMPED it — `messages.
     timestamp`, not `turns.endedAt`, which is written after publication and so
@@ -357,12 +362,13 @@ once: a `/new` that died pre-model with `Session not found`).
     (assistant bubble, then restart is invisible beyond a reconnect blip)
     or, past the drain deadline, the client shows the turn FAILED with
     "interrupted: outcome unknown" after restart — never a silent stuck
-    indicator. Client reconnects by itself; replay shows full history; a
+    indicator. Client reconnects by itself; its history read
+    (`GET /api/sessions/<key>/messages`) shows the full transcript; a
     fresh post works and the model still has its context (same harness
     session re-adopted — pointer chain shows `loaded`, not `fallback`).
 15. [auto: J7] Queue two messages, SIGTERM before the first completes, restart.
     PASS: the second post's identified history row survives the restart and is
-    replayed after reconnect without re-sending. It has no own turn or
+    in the history read after reconnect without re-sending. It has no own turn or
     post-specific reply; its persisted batch membership is included in one
     ready-time carrier turn that is created and delivered after the restarted
     gateway is up. DB: the source row retains its `deviceId` and

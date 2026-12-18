@@ -6,7 +6,7 @@ defmodule Tightbeam.RulesTransportTest do
   import Plug.Test
 
   alias Tightbeam.{ConnRegistry, DB, Devices, EventLog, Org, Roles, Rules}
-  alias Tightbeam.Wire.{Router, Socket}
+  alias Tightbeam.Wire.Router
 
   setup do
     db = :"rules_transport_db_#{System.unique_integer([:positive])}"
@@ -27,10 +27,10 @@ defmodule Tightbeam.RulesTransportTest do
 
     File.write!(Path.join(rules_dir, "denials.toml"), """
     [[rule]]
-    name = "ws-denial"
+    name = "post-denial"
     verb = "post"
     archetypes = ["*"]
-    text = "websocket denied"
+    text = "post denied"
     deny_when = [{ fact = "caller.origin_class", op = "eq", value = "user" }]
 
     [[rule]]
@@ -108,52 +108,39 @@ defmodule Tightbeam.RulesTransportTest do
       session_status: fn _ -> nil end
     ]
 
-    socket_deps = %{
-      db: db,
-      conn_registry: registry,
-      handlers: handlers,
-      defaults: %{
-        archetype: "default",
-        host: "testhost",
-        harness: :claude,
-        provider: :anthropic,
-        model: Model.new("fable")
-      },
-      ping_interval_ms: 60_000,
-      pong_timeout_ms: 60_000
-    }
-
     %{
       db: db,
       device: device,
       main: main,
-      router_opts: router_opts,
-      socket_deps: socket_deps
+      router_opts: router_opts
     }
   end
 
-  test "WS post, REST, and agent dispatch each deny before handlers with one audit row", ctx do
-    {:ok, socket} = Socket.init(ctx.socket_deps)
-    auth = %{"type" => "auth", "token" => ctx.device.token, "deviceId" => ctx.device.device_id}
-    {:push, _frames, replaying} = Socket.handle_in({JSON.encode!(auth), opcode: :text}, socket)
-    {:push, _frames, live} = Socket.handle_info(:finish_replay, replaying)
+  test "a human post, REST, and agent dispatch each deny before handlers with one audit row",
+       ctx do
+    post_request =
+      conn(
+        :post,
+        "/agent/dispatch",
+        JSON.encode!(%{
+          verb: "post",
+          sessionKey: ctx.main.session_key,
+          asUser: ctx.device.user_id,
+          params: %{
+            clientMessageId: "c_denied",
+            deviceId: ctx.device.device_id,
+            content: "no mutation"
+          }
+        })
+      )
+      |> put_req_header("authorization", "Bearer tbc_test")
+      |> put_req_header("x-tightbeam-cli-version", Tightbeam.CliCompatibility.required_version())
 
-    message = %{
-      "type" => "message",
-      "id" => "c_denied",
-      "content" => "no mutation",
-      "sessionKey" => ctx.main.session_key
-    }
+    post_response = Router.call(post_request, Router.init(ctx.router_opts))
+    assert post_response.status == 400
 
-    {:push, {:text, ws_frame}, _live} =
-      Socket.handle_in({JSON.encode!(message), opcode: :text}, live)
-
-    assert %{
-             "type" => "error",
-             "code" => "rule_denied",
-             "message" => "ws-denial: websocket denied"
-           } =
-             JSON.decode!(ws_frame)
+    assert %{"code" => "rule_denied", "message" => "post-denial: post denied"} =
+             JSON.decode!(post_response.resp_body)["error"]
 
     rest_request =
       conn(
