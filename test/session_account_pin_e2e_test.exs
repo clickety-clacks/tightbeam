@@ -896,6 +896,41 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert prompts(ctx, "LIMITED") |> Enum.map(& &1["login"]) == ["codex-shared", "codex-shared"]
   end
 
+  for {harness, stated_ms} <- [{"claude", nil}, {"pi", 3 * 86_400_000}, {"antigravity", 1_672_000}] do
+    test "at the reset #{harness}'s provider stated, the held message runs on the account again", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      login = login_of(ctx, harness, shared)
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      {:ok, _} = ProviderAccounts.set_enabled(ctx.db, second, false)
+      run_out!(ctx, login, @account_out[harness])
+
+      limited = send_message(ctx, one, "LIMITED")
+      assert_receive {:turn_terminal, ^one, ^limited}, 10_000
+      assert ["failed", _error, ^shared] = turn(ctx.db, limited)
+      assert fenced?(ctx, harness)
+
+      assert [%{"resetSource" => "provider_stated", "resetAt" => reset_at} = limit] =
+               Enum.filter(ProviderAccounts.limits(ctx.db, shared), &is_nil(&1["clearedAt"]))
+
+      if stated = unquote(stated_ms) do
+        assert_in_delta reset_at, System.system_time(:millisecond) + stated, 60_000
+      end
+
+      held = send_message(ctx, two, "HELD")
+      refute_receive {:turn_terminal, ^two, _}, 500
+      assert prompted_by(ctx, "HELD") == []
+
+      File.rm!(Path.join(ctx.quota_dir, URI.encode_www_form(login)))
+      reach_reset!(ctx, limit)
+
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, shared]
+      refute fenced?(ctx, harness)
+    end
+  end
+
   for switching <- ["off", "on"] do
     test "a pinned account running out holds only its own session (automatic switching #{switching})",
          ctx do
@@ -1067,6 +1102,29 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert HarnessHealth.active(ctx.db) == []
     {:ok, rows} = DB.query(ctx.db, "SELECT adapterKey FROM harness_park_fences", [])
     refute Enum.any?(rows, fn [key] -> String.starts_with?(key, harness) end)
+  end
+
+  defp fenced?(ctx, harness),
+    do: HarnessProcess.fenced?(ctx.db, {@harnesses[harness].atom, "shared", @host})
+
+  # Brings the limit's stated reset to now and fires its wake, as the scheduler does.
+  defp reach_reset!(ctx, %{"id" => id, "resetAt" => reset_at}) do
+    due_at = System.system_time(:millisecond) - 1
+
+    {:ok, [[wake_id]]} =
+      DB.query(
+        ctx.db,
+        "SELECT wakeId FROM wakes WHERE consumer='rate_limit_reset' AND state='pending' AND prompt=?1 AND dueAt=?2",
+        [id, reset_at]
+      )
+
+    due_wake_id = String.replace(wake_id, ":#{reset_at}:", ":#{due_at}:")
+
+    {:ok, []} =
+      DB.query(ctx.db, "UPDATE wakes SET wakeId=?2,dueAt=?3 WHERE wakeId=?1", [wake_id, due_wake_id, due_at])
+
+    {:ok, []} = DB.query(ctx.db, "UPDATE account_limits SET resetAt=?2 WHERE id=?1", [id, due_at])
+    assert {:ok, :ok} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: due_wake_id})
   end
 
   defp wait_until(ready?, left \\ 500) do

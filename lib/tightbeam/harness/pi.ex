@@ -225,6 +225,9 @@ defmodule Tightbeam.Harness.Pi do
   # error is the status followed by that body or by the message alone.
   @plan_limit ~r/\bGoUsageLimitError\b|\b(?:5-hour|weekly|monthly) usage limit reached\. Resets in /i
 
+  # The reset that message states: "3 days", "2hr 5min" or "12min".
+  @plan_reset ~r/\bResets in (?:(?<days>\d+) days?|(?:(?<hours>\d+)hr )?(?<minutes>\d+)min)\b/i
+
   @credential_file "auth.json"
   @probe_model %Model{family: "opencode-go/gpt-5.6-luna", effort: "medium", context: nil}
   @identity_skill "served-identity"
@@ -1269,7 +1272,10 @@ defmodule Tightbeam.Harness.Pi do
   end
 
   @impl true
-  def failure_evidence(%{"data" => %{"errorKind" => kind} = data}, %{origin: :turn})
+  def failure_evidence(
+        %{"data" => %{"errorKind" => kind} = data} = reason,
+        %{origin: :turn} = context
+      )
       when kind in ["pi_retry_exhausted", "pi_turn_failed"] do
     error = data["finalError"]
 
@@ -1278,7 +1284,12 @@ defmodule Tightbeam.Harness.Pi do
         %{adapter_retry?: true}
 
       Regex.match?(@plan_limit, error) ->
-        %{class: "rate-limit-dead", account_quota?: true, adapter_retry?: true}
+        %{
+          class: "rate-limit-dead",
+          account_quota?: true,
+          adapter_retry?: true,
+          reset_at: reset_deadline(reason, context.observed_at)
+        }
 
       true ->
         %{adapter_retry?: true, account_wide?: String.contains?(error, "insufficient_quota")}
@@ -1286,6 +1297,22 @@ defmodule Tightbeam.Harness.Pi do
   end
 
   def failure_evidence(_reason, _context), do: %{}
+
+  @impl true
+  def reset_deadline(%{"data" => %{"finalError" => error}}, observed_at)
+      when is_binary(error) and is_integer(observed_at) do
+    with true <- Regex.match?(@plan_limit, error),
+         %{} = stated <- Regex.named_captures(@plan_reset, error) do
+      [days, hours, minutes] =
+        for unit <- ~w(days hours minutes), do: String.to_integer("0" <> stated[unit])
+
+      observed_at + ((days * 24 + hours) * 60 + minutes) * 60_000
+    else
+      _ -> nil
+    end
+  end
+
+  def reset_deadline(_reason, _observed_at), do: nil
 
   # An OpenCode Go key belongs to a Go plan, with the plan's usage limits.
   @impl true

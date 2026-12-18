@@ -59,6 +59,8 @@ When the serving account runs out, sessions that are not pinned move to another 
 
 Each harness adapter recognises its own provider's error for a used-up account in `failure_evidence/2`: Claude's plan-limit message, Codex's `usageLimitExceeded`, OpenCode Go's `GoUsageLimitError` as Pi reports it, and Antigravity's individual-quota notice. Every adapter must implement it, and the conformance suite checks it against the provider's error. Cursor has one login per machine, so it has no account to move to.
 
+When no account has room and the provider's message stated a reset, the next waiting message runs as a trial at that time, on any harness. If it succeeds, the rest follow.
+
 Switching moves between plan logins. A metered Claude or Codex API key takes no part. An OpenCode Go key is the login of a Go plan (`api_key_is_plan?/0`), so a machine's default Pi login takes part like any added account.
 
 ## Pin a session to an account

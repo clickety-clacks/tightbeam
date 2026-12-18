@@ -204,8 +204,8 @@ defmodule Tightbeam.RateLimitReset do
         if wake_id == account_wake_id(limit_id, due_at, evidence_turn_seq) do
           cause = if reset_source == "assumed", do: "assumed_expiry", else: "reset_passed"
 
-          if reset_source == "provider_stated" and harness == Claude.wire_name() and
-               admit_claude_trial_in_txn(txn, account_id, host, at) do
+          if reset_source == "provider_stated" and
+               admit_trial_in_txn(txn, account_id, harness, host, at) do
             AccountSelection.clear_limit_in_txn(txn, limit_id, at, cause)
           else
             AccountSelection.settle_limit_in_txn(txn, limit_id, at, cause)
@@ -219,8 +219,7 @@ defmodule Tightbeam.RateLimitReset do
     :ok
   end
 
-  defp admit_claude_trial_in_txn(txn, account_id, host, at) do
-    harness = Claude.wire_name()
+  defp admit_trial_in_txn(txn, account_id, harness, host, at) do
     key = {Tightbeam.Harness.parse!(harness).id(), "shared", host}
 
     if HarnessProcess.parked_in_txn?(txn, key) and
