@@ -15,7 +15,7 @@ Every harness supports more than one account: Claude, Codex, Pi and Antigravity.
 | Pi | `opencode-go` | An OpenCode Go API key, read from stdin: `printenv OPENCODE_API_KEY \| tightbeam onboard opencode-go --account new --label Work`. |
 | Antigravity | `antigravity` | Antigravity's own Google sign-in, run in a private profile at the account's login home through the verified Antigravity runtime. |
 
-The sign-in step comes from the harness adapter: the gateway asks the adapter how to sign in, the CLI carries that step out, and the adapter confirms the sign-in before the account is marked signed in. A machine's default subscription (`tightbeam onboard <provider>` without `--account`) uses the same step. Cursor keeps one API key per machine (`tightbeam onboard cursor --api-key`) and has no separate accounts.
+The sign-in step comes from the harness adapter: the gateway asks the adapter how to sign in, the CLI carries that step out, and the adapter confirms the sign-in before the account is marked signed in. A machine's default Claude or Codex subscription (`tightbeam onboard anthropic` or `tightbeam onboard openai` without `--account`) uses the same step. Antigravity's machine default keeps its own native sign-in (`tightbeam onboard antigravity` without `--account`), and Pi has no default subscription: its accounts sign in with an OpenCode Go key. Cursor keeps one API key per machine (`tightbeam onboard cursor --api-key`) and has no separate accounts.
 
 ### The sign-in step, for harness adapters
 

@@ -102,6 +102,7 @@ defmodule HarnessAccountsRuntime do
         assert %{"accountId" => ^second} = ProviderAccounts.serving(db, harness, machine)
       end
 
+      launch_options_on_second_accounts(config, machine, signed_in)
       turns_on_second_accounts(config, machine, signed_in)
       manage(ctx, signed_in)
     after
@@ -113,6 +114,7 @@ defmodule HarnessAccountsRuntime do
   # One sign-in through the harness's own step, into a fresh login home.
   defp sign_in!(%{port: port} = ctx, "antigravity" = provider, harness, label) do
     params = %{provider: provider, kind: "subscription"}
+    cli_runs_antigravity_sign_in_step!(ctx, label)
 
     assert {200,
             %{
@@ -202,6 +204,38 @@ defmodule HarnessAccountsRuntime do
     end
 
     id
+  end
+
+  # Placement builds the real launch options for Claude's and Codex's second
+  # accounts: the adapter runs in that account's login home. Pi's launch
+  # needs its ACP adapter package installed and Antigravity's a pinned vendor
+  # binary, neither of which this sandbox has, so their launches are not
+  # covered here.
+  @launch_home_env %{"claude" => "CLAUDE_CONFIG_DIR", "codex" => "CODEX_HOME"}
+
+  defp launch_options_on_second_accounts(config, machine, signed_in) do
+    for {_provider, harness, _first, second} <- signed_in,
+        Map.has_key?(@launch_home_env, harness) do
+      harness_id = Tightbeam.Harness.parse!(harness).id()
+      %{path: home} = ProviderAccounts.committed_home(config.db, machine, harness_id, second)
+
+      # Claude's adapter lookup is answered by the stand-in; every other host
+      # command the launch needs runs for real.
+      sh_out = fn argv ->
+        if Enum.any?(argv, &String.contains?(&1, "claude-agent-acp")),
+          do: config.sh_out.(argv),
+          else: System.cmd(hd(argv), tl(argv), stderr_to_stdout: true)
+      end
+
+      assert {:ok, opts} =
+               Placement.adapter_opts(
+                 Map.put(config, :sh_out, sh_out),
+                 {harness_id, second, machine}
+               )
+
+      assert opts[:home] == home
+      assert {@launch_home_env[harness], home} in opts[:env]
+    end
   end
 
   # A turn on each harness runs on the account the harness serves.
@@ -414,6 +448,19 @@ defmodule HarnessAccountsRuntime do
     assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM account_writer_leases")
   end
 
+  # The CLI runs the step the Antigravity adapter names, unchanged: the
+  # pinned-runtime verifier receives its request and checks the binary. The
+  # stand-in `agy` is not a pinned release, so the verifier refuses it before
+  # Google's sign-in would open; a real sign-in needs the pinned binary.
+  defp cli_runs_antigravity_sign_in_step!(%{cli: cli}, label) do
+    output =
+      cli.(["onboard", "antigravity", "--account", "new", "--label", "step-#{label}"],
+        expect_failure: true
+      )
+
+    assert output =~ "checksum does not match any pinned release"
+  end
+
   # A harness that cannot start a sign-in (Cursor has no subscription
   # accounts) refuses before any account exists, so the label stays free and
   # the same command gives the same answer again.
@@ -561,7 +608,10 @@ defmodule HarnessAccountsRuntime do
           stderr_to_stdout: true
         )
 
-      assert status == 0, "tightbeam #{Enum.join(args, " ")}: #{output}"
+      if Keyword.get(opts, :expect_failure, false),
+        do: refute(status == 0, "tightbeam #{Enum.join(args, " ")} succeeded: #{output}"),
+        else: assert(status == 0, "tightbeam #{Enum.join(args, " ")}: #{output}")
+
       output
     end
   end
