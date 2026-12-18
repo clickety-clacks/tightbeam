@@ -74,6 +74,21 @@ Tightbeam assignment, review custody or independent staffed office. You retain
 responsibility for adopted output and its evidence; a subsequent accepted handoff
 is not inferred reparenting. Use actual sessions for commissioned org responsibilities.
 
+## Provider accounts and rebalancing
+
+With provider accounts enabled, `tightbeam list` shows each session's `account`:
+the account its turns run on (`id`, `label`) and `pinned`, true when a pin chose it.
+Read `tightbeam capacity` (or `capacity forecast`) for each account's headroom, then
+move a session onto an account with room:
+
+    tightbeam tune --session <key> --account <accountId>
+
+The account must serve the session's harness on its host. The next turn runs there
+with the same conversation. A pinned session stays on its account: automatic
+switching and `accounts use` move only unpinned sessions. `--account none` returns a
+session to the serving account. `tightbeam spawn --account <accountId>` hires a
+session already pinned; the account supplies its harness and host.
+
 ## Identity changes
 
 Read `tightbeam identity --help` and `identity status`; use the supported edit,

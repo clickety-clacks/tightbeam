@@ -47,7 +47,9 @@ defmodule Tightbeam.Wire.Router do
   - GET  /api/session-status?sessionKey= — sessionStatus projection
     (owner or admin; picker surface).
   - POST /api/session-control  — body {sessionKey, action}; actions map to
-    verbs (cancel_current_run → cancel, set_* → tune); unknown action → 400.
+    verbs (cancel_current_run → cancel, set_* → tune, including set_account
+    with {account} to pin a provider account or "none" to unpin); unknown
+    action → 400.
   - POST /upload, GET /download/:id — owner-scoped Assets; admins may download
     any asset.
 
@@ -945,7 +947,8 @@ defmodule Tightbeam.Wire.Router do
             for {k, atom} <- [
                   {"harness", :harness},
                   {"host", :host},
-                  {"archetype", :archetype}
+                  {"archetype", :archetype},
+                  {"account", :account}
                 ],
                 is_binary(body[k]) and body[k] != "",
                 into: %{},
@@ -5065,6 +5068,9 @@ defmodule Tightbeam.Wire.Router do
        |> Map.put(:setting, "set_harness")
        |> Map.put(:harness, harness)}
 
+  defp control_call(%{"action" => "set_account", "account" => account}) when is_binary(account),
+    do: {:ok, "tune", %{setting: "set_account", account: account}}
+
   defp control_call(%{"action" => action} = body)
        when action in ~w(set_thinking set_reasoning set_fast_mode set_mode set_verbosity) do
     key =
@@ -5490,7 +5496,7 @@ defmodule Tightbeam.Wire.Router do
     "resume-claim" => ~w(session_key turn_seq)a,
     "settle-turn" => ~w(idempotency_key outcome reason session_key turn_seq)a,
     "spawn" =>
-      ~w(archetype context display_name effort handle harness host idempotency_key model overrides work_item_id owner_user_id)a,
+      ~w(account archetype context display_name effort handle harness host idempotency_key model overrides work_item_id owner_user_id)a,
     "subtree-guidance-set" => ~w(name archetypes text)a,
     "subtree-guidance-show" => ~w(session_key)a,
     "subtree-guidance-withdraw" => ~w(name)a,
@@ -5498,7 +5504,7 @@ defmodule Tightbeam.Wire.Router do
     "toplines" => ~w(origin owner quiet_over session spec spec_sha state)a,
     "transcript" => ~w(after before limit name session_key roles no_notices since)a,
     "tune" =>
-      ~w(adopted context display_name effort fast_mode harness host idempotency_key mode model reasoning_level session_key setting skill guidance thinking_level verbosity)a,
+      ~w(account adopted context display_name effort fast_mode harness host idempotency_key mode model reasoning_level session_key setting skill guidance thinking_level verbosity)a,
     "unlearn" => ~w(idempotency_key name)a,
     "wake" =>
       ~w(prompt after_ms after_turn assignment_id at cancel_wake_id class cron condition_kind condition_scope idempotency_key predicate prod_id replace_queued reresolve reresolve_rung reresolve_seed nudge wait_reason)a,
