@@ -558,7 +558,8 @@ defmodule Tightbeam.CoordinatorHoldDecisions do
         {
           "LEFT JOIN account_serving serving ON serving.harness=s.harness AND serving.host=s.host",
           "LEFT JOIN harness_model_rate_limit_accounts scope ON scope.limitId=held.id",
-          "AND (scope.accountId IS NULL OR scope.accountId=serving.accountId)"
+          "AND (scope.accountId IS NULL OR scope.accountId=" <>
+            Tightbeam.SessionAccountPins.effective_sql("s", "serving.accountId") <> ")"
         }
       else
         {"", "", ""}

@@ -3473,6 +3473,7 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.RateLimitReset.ensure_schema(db)
     :ok = Tightbeam.Wakes.ensure_terminal_retry_schema(db)
     :ok = run_storage_steps(db, @wake_storage_upgrade_phase, __MODULE__)
+    :ok = Tightbeam.SessionAccountPins.ensure_schema(db)
 
     if provider_accounts_enabled do
       :ok = Tightbeam.ProviderAccounts.ensure_schema(db)

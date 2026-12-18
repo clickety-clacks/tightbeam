@@ -1047,6 +1047,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             handle,
             host,
             work_item_id,
+            account,
         } => {
             let mut params = vec![
                 string_field("displayName", display_name),
@@ -1066,6 +1067,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 ("handle", handle.clone().map(Some)),
                 ("host", host.clone().map(Some)),
                 ("workItemId", work_item_id.clone().map(Some)),
+                ("account", account.clone().map(Some)),
             ] {
                 match value {
                     Some(Some(value)) => params.push(string_field(name, &value)),
@@ -1228,6 +1230,10 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
                 TuneControl::Host(host) => vec![
                     string_field("setting", "set_host"),
                     string_field("host", host),
+                ],
+                TuneControl::Account(account) => vec![
+                    string_field("setting", "set_account"),
+                    string_field("account", account),
                 ],
             };
             Ok(request(

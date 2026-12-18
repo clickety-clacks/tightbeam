@@ -45,6 +45,7 @@ pub enum TuneControl {
     Effort(String),
     Fast(String),
     Host(String),
+    Account(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,6 +409,9 @@ pub enum Command {
         handle: Option<String>,
         host: Option<String>,
         work_item_id: Option<String>,
+        /// A provider account to pin the session to; it supplies the harness
+        /// and host when those are not named.
+        account: Option<String>,
     },
     List {
         identity: Identity,
@@ -1364,7 +1368,7 @@ COMMANDS:
   spawn --display "<name>" [--name <role>] [--archetype <a>] [--owner <userId>]
         [--harness {{HARNESSES_PIPE}}] [--model <model>] [--effort <level>]
         [--context <variant>] [--host <host>] [--work-item <workItemId>]
-        [--key <idempotencyKey>]
+        [--account <accountId>] [--key <idempotencyKey>]
       Hire a new session (a worker). --display is its human label; --name
       registers a role bound to the new session — do NOT confuse it with --as,
       which is YOUR identity. --key makes the spawn idempotent
@@ -1379,6 +1383,9 @@ COMMANDS:
       model itself, --effort its reasoning level, --context the vendor's
       context-window variant when it offers more than one. All must come from
       list's model catalog — never invent one.
+      --account pins the session to one provider account (see `accounts list`
+      and `capacity`); the account supplies the harness and host when they are
+      not named. Needs provider accounts enabled on the gateway.
 
   list
       Show the sessions you can address (with handles + provenance), the
@@ -1386,6 +1393,8 @@ COMMANDS:
       valid model catalog per harness — and, for admins, pending devices.
       Active cron schedules appear in recurringWakes with their schedule and
       root wakeId for cancel-wake. Ordinary pending prompts appear in wakes.
+      With provider accounts, each session's account shows the account its
+      turns run on: id, label, and pinned (true when a pin chose it).
         tightbeam list --as orchestrator:news
 
   session-reparent --session <key> --parent <key> [--assignment <id>] --key <key>
@@ -1450,7 +1459,8 @@ COMMANDS:
   tune --session <key>
        (--harness <harness> [--model <model>] [--effort <level>] [--context <variant>] |
         --model <model> [--effort <level>] [--context <variant>] |
-        --effort <level> | --fast on|off | --host <host>)
+        --effort <level> | --fast on|off | --host <host> |
+        --account <accountId>|none)
       Change one runtime control on an existing session. Model identity remains
       separate fields. Same-harness model, effort, and Fast changes preserve the
       engine conversation. A harness change keeps the Tightbeam session, role,
@@ -1464,6 +1474,11 @@ COMMANDS:
       unsupported sessions refuse it. Naming the resident harness again is a
       refusal: omit --harness for a same-harness model change. --host moves the
       session workdir to an allowed host and keeps the Tightbeam session.
+      --account pins the session to a provider account on its harness and host;
+      its next turn runs there with the same conversation. A pinned session is
+      never switched away automatically. --account none returns it to the
+      account serving its harness on its host. Read `capacity` to find an
+      account with room, then pin to rebalance.
 
   work-item-create --title "<title>" [--spec-ref <name> --spec-sha256 <hex>]
                    [--priority <0..8>] [--key <idempotencyKey>] [--owner <userId>]
@@ -4241,6 +4256,7 @@ fn parse_flags(
                 handle: nonempty(flags, "name"),
                 host: nonempty(flags, "host"),
                 work_item_id: nonempty(flags, "work-item"),
+                account: nonempty(flags, "account"),
             })
         }
         "list" => Ok(Command::List {
@@ -6038,9 +6054,10 @@ fn parse_host_toolchain_set(parsed: &Flags, flags: &FlagValues) -> Result<Comman
 }
 
 fn parse_tune(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
-    const USAGE: &str = "usage: tightbeam tune --session <key> (--harness <harness> [--model <model>] [--effort <level>] [--context <variant>] | --model <model> [--effort <level>] [--context <variant>] | --effort <level> | --fast on|off | --host <host>)";
+    const USAGE: &str = "usage: tightbeam tune --session <key> (--harness <harness> [--model <model>] [--effort <level>] [--context <variant>] | --model <model> [--effort <level>] [--context <variant>] | --effort <level> | --fast on|off | --host <host> | --account <accountId>|none)";
     const ALLOWED: &[&str] = &[
         "session",
+        "account",
         "harness",
         "model",
         "effort",
@@ -6060,6 +6077,21 @@ fn parse_tune(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
         nonempty(flags, name).ok_or_else(|| format!("--{name} requires a non-empty value"))
     };
     let session_key = required("session")?;
+
+    if flags.contains_key("account") {
+        let account = required("account")?;
+        if flags
+            .keys()
+            .any(|name| !["session", "account", "as", "as-user", "as-process"].contains(&name.as_str()))
+        {
+            return Err("--account is mutually exclusive with the other tune settings".to_owned());
+        }
+        return Ok(Command::Tune {
+            identity: identity(flags)?,
+            session_key,
+            control: TuneControl::Account(account),
+        });
+    }
 
     for name in ["harness", "model", "effort", "context", "fast", "host"] {
         if flags.contains_key(name) && nonempty(flags, name).is_none() {

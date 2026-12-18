@@ -3634,9 +3634,9 @@ defmodule Tightbeam.Wakes do
   AND NOT EXISTS (
     SELECT 1 FROM turns refused
     JOIN sessions holder ON holder.sessionKey=a.sessionKey
-    JOIN account_serving serving ON serving.harness=holder.harness AND serving.host=holder.host
+    LEFT JOIN account_serving serving ON serving.harness=holder.harness AND serving.host=holder.host
     WHERE a.failureClass='model_unavailable' AND refused.seq=a.sourceTurnSeq
-      AND refused.accountId=serving.accountId
+      AND refused.accountId=#{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")}
   )
   """
 
@@ -3656,10 +3656,11 @@ defmodule Tightbeam.Wakes do
       FROM health_redelivery_attempts a
       JOIN turns refused ON refused.seq=a.sourceTurnSeq
       JOIN sessions holder ON holder.sessionKey=a.sessionKey
-      JOIN account_serving serving ON serving.harness=holder.harness AND serving.host=holder.host
+      LEFT JOIN account_serving serving ON serving.harness=holder.harness AND serving.host=holder.host
       WHERE holder.harness=?1 AND holder.host=?2 AND a.failureClass='model_unavailable'
-        AND refused.accountId IS NOT NULL AND serving.accountId IS NOT NULL
-        AND refused.accountId!=serving.accountId
+        AND refused.accountId IS NOT NULL
+        AND #{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")} IS NOT NULL
+        AND refused.accountId!=#{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")}
         AND a.redeliveryTurnSeq IS NULL AND a.parentSessionKey IS NULL
         AND a.cycleReleaseCorrelation IS NULL AND a.cycleReleaseTurnSeq IS NULL
         AND NOT EXISTS (
@@ -3683,14 +3684,17 @@ defmodule Tightbeam.Wakes do
            SELECT source.idempotencyKey,source.sessionKey,source.sourceMessageId,
                   source.sourceTurnSeq,source.sourceWakeId,source.origin,source.prompt,
                   source.roleRef,source.roleFallback,source.assignmentId,source.jobRef,
-                  source.requestRef,source.cycleReleaseCorrelation,serving.accountId
+                  source.requestRef,source.cycleReleaseCorrelation,
+                  #{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")}
            FROM health_redelivery_attempts source
            JOIN account_turn_limit_attempts attempt ON attempt.failedTurnSeq=source.sourceTurnSeq
-           JOIN account_serving serving
+           JOIN sessions holder ON holder.sessionKey=source.sessionKey
+           LEFT JOIN account_serving serving
              ON serving.harness=source.sourceHarness AND serving.host=source.sourceHost
            WHERE source.sourceTurnSeq=?1 AND source.redeliveryTurnSeq IS NULL
              AND source.parentSessionKey IS NULL AND source.cycleReleaseCorrelation IS NULL
-             AND source.cycleReleaseTurnSeq IS NULL AND serving.accountId IS NOT NULL
+             AND source.cycleReleaseTurnSeq IS NULL
+             AND #{Tightbeam.SessionAccountPins.effective_sql("holder", "serving.accountId")} IS NOT NULL
              AND NOT EXISTS (
                SELECT 1 FROM wake_retry_attempts retry
                WHERE retry.sourceTurnSeq=?1 AND retry.retryWakeId IS NOT NULL
@@ -3742,7 +3746,7 @@ defmodule Tightbeam.Wakes do
               AND (
                 (scope.accountId IS NULL AND a.sessionKey!=?3)
                 OR (
-                  scope.accountId=serving.accountId
+                  scope.accountId=#{Tightbeam.SessionAccountPins.effective_sql("target", "serving.accountId")}
                   AND (a.sessionKey!=?3 OR target.model=held.model)
                 )
               )
