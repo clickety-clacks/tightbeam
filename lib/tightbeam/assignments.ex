@@ -29,7 +29,7 @@ defmodule Tightbeam.Assignments do
   @completion_blocking_verdict_kinds ~w(blocked waiting)
   @completion_state_verdict_kinds @completion_blocking_verdict_kinds ++ ["cleared"]
   @review_conclusion_verdict_kinds ~w(reviewed-clean changes-requested)
-  @release_fact_match_predicate "releaseFactKind=?1 AND releaseFactScope=?2 AND releaseFactPrincipalRef=?3"
+  @release_fact_match_predicate "releaseFactKind=?1 AND releaseFactScope=?2 AND releaseFactPrincipalRef IN (?3, ?4)"
 
   defmodule TransitionRace do
     @moduledoc false
@@ -775,7 +775,7 @@ defmodule Tightbeam.Assignments do
         WHERE state='standing' AND #{@release_fact_match_predicate}
         ORDER BY createdAt, id
         """,
-        [fact.kind, fact.scope, fact.origin]
+        [fact.kind, fact.scope, fact.origin, release_principal_session_ref(txn, fact.origin)]
       )
 
     Enum.each(rows, fn [condition_id, assignment_id, request_id, wake_id] ->
@@ -2329,14 +2329,33 @@ defmodule Tightbeam.Assignments do
         """
         SELECT EXISTS(
           SELECT 1 FROM assignment_cannot_proceed
-          WHERE id=?4 AND #{@release_fact_match_predicate}
+          WHERE id=?5 AND #{@release_fact_match_predicate}
         )
         """,
-        [fact.kind, fact.scope, fact.origin, condition_id]
+        [
+          fact.kind,
+          fact.scope,
+          fact.origin,
+          release_principal_session_ref(db, fact.origin),
+          condition_id
+        ]
       )
 
     matches == 1
   end
+
+  # A release tuple names its principal as a principal ref, and a session's ref
+  # is `session:<key>`, the form this row also uses for its opener and disposer.
+  # A session's condition fact records its origin as `agent:<handle>`. Both name
+  # the same principal, so the matcher accepts either spelling.
+  defp release_principal_session_ref(db, "agent:" <> handle = origin) do
+    case Tightbeam.Origin.resolve_agent(db, handle) do
+      {:ok, session_key, false} when is_binary(session_key) -> "session:" <> session_key
+      _ -> origin
+    end
+  end
+
+  defp release_principal_session_ref(_db, origin), do: origin
 
   defp valid_condition_fact_id(nil), do: :ok
 

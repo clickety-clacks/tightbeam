@@ -211,6 +211,8 @@ defmodule WorkItemBodySmoke do
 
     cleared ++ [
       {"TIGHTBEAM_BASE_DIR", gateway.base_dir},
+      # Bounds the CLI's .tightbeam-session walk to this run's scratch base.
+      {"TIGHTBEAM_SESSION_DISCOVERY_ROOT", gateway.base_dir},
       {"TIGHTBEAM_PORT", Integer.to_string(gateway.port)}
     ]
   end

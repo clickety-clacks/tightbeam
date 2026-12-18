@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 use super::bank::{BankLayout, Gh, ProbeError};
 use super::redact::Scrubbed;
 use super::{GithubState, GithubStatus, gh_config_dir};
@@ -155,19 +157,15 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
         if !output.status.success() {
             let detail = stderr_or_stdout(&output);
             // gh reports a rate-limited 403 exactly like a bad token ("The
-            // token ... is invalid"), so ask the rate-limit endpoint, which
-            // still answers while the limit is exhausted, before calling the
-            // token invalid.
-            let reset = if detail.to_ascii_lowercase().contains("invalid") {
-                exhausted_rate_limit_reset(hostname, gh)
+            // token ... is invalid"), so ask GitHub how it answers this
+            // account before calling the token invalid.
+            let limit = if detail.to_ascii_lowercase().contains("invalid") {
+                rate_limit_refusal(hostname, gh)
             } else {
                 None
             };
-            let (state, detail) = match reset {
-                Some(reset) => (
-                    GithubState::RateLimited,
-                    rate_limited_detail(hostname, reset),
-                ),
+            let (state, detail) = match limit {
+                Some(limit) => (GithubState::RateLimited, rate_limited_detail(limit)),
                 None => (GithubState::NeedsOnboarding, detail),
             };
             return GithubStatus {
@@ -214,8 +212,8 @@ pub(super) fn probe_with(hostname: &str, gh: &impl Gh) -> GithubStatus {
             let mut detail = stderr_or_stdout(&output);
             let state = classify_api_failure(&detail);
             if state == GithubState::RateLimited {
-                if let Some(reset) = exhausted_rate_limit_reset(hostname, gh) {
-                    detail = format!("{detail}; {}", rate_limited_detail(hostname, reset));
+                if let Some(limit) = rate_limit_refusal(hostname, gh) {
+                    detail = rate_limited_detail(limit);
                 }
             }
             GithubStatus {
@@ -278,16 +276,34 @@ pub(super) fn check_github_ready(
     remote: Option<&str>,
     gh: &impl Gh,
 ) -> Result<(), String> {
-    check_github_ready_with_template(hostname, remote, gh, None)
+    check_github_ready_with_template(hostname, remote, gh, None, None)
 }
 
+/// How long the hook reuses a good result before asking GitHub again. A
+/// sign-in that has gone bad is caught by the first check after this.
+const GOOD_RESULT_REUSE_SECS: u64 = 5 * 60;
+
+/// `saved_in` is the base dir whose saved good results the check may reuse
+/// and refresh; only the hook passes one. Doctor and onboarding probe live.
 pub(super) fn check_github_ready_with_template(
     hostname: &str,
     remote: Option<&str>,
     gh: &impl Gh,
     text_template: Option<&str>,
+    saved_in: Option<&Path>,
 ) -> Result<(), String> {
+    if saved_in.is_some_and(|base_dir| saved_good_is_fresh(base_dir, hostname, remote)) {
+        return Ok(());
+    }
+
     let status = probe_with(hostname, gh);
+    // The check guards the sign-in, not GitHub's quota: a valid sign-in whose
+    // API rate limit is used up is reported and let through, so git keeps
+    // working and API calls get GitHub's own rate-limit error.
+    if status.state == GithubState::RateLimited {
+        eprintln!("{}", rate_limited_notice(hostname, &status));
+        return Ok(());
+    }
     if status.state != GithubState::Live {
         return Err(github_refusal(hostname, remote, &status, text_template));
     }
@@ -303,7 +319,73 @@ pub(super) fn check_github_ready_with_template(
             ));
         }
     }
+    if let Some(base_dir) = saved_in {
+        save_good(base_dir, hostname, remote);
+    }
     Ok(())
+}
+
+/// The saved good result for one hostname and remote. The file name is a
+/// hash of the two, so neither the remote URL nor any account name is
+/// stored; the file holds only when the result was proven.
+fn saved_good_path(base_dir: &Path, hostname: &str, remote: Option<&str>) -> PathBuf {
+    let digest = Sha256::digest(format!("{hostname}\n{}", remote.unwrap_or_default()));
+    let name = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    base_dir
+        .join("auth")
+        .join("github")
+        .join(hostname)
+        .join(".tightbeam")
+        .join("good-results")
+        .join(format!("{name}.json"))
+}
+
+/// A saved good result younger than the reuse window. One that is missing,
+/// unreadable, unparsable or from the future counts as absent.
+fn saved_good_is_fresh(base_dir: &Path, hostname: &str, remote: Option<&str>) -> bool {
+    let Ok(bytes) = fs::read(saved_good_path(base_dir, hostname, remote)) else {
+        return false;
+    };
+    let Some(checked_at) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|saved| saved.get("checked_at_unix")?.as_u64())
+    else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    checked_at <= now && now - checked_at < GOOD_RESULT_REUSE_SECS
+}
+
+/// Saves a good result for the hostname and remote. It is written to a
+/// temporary file and renamed into place, so a reader never sees half a file.
+/// Saving is best effort: a failure only means the next check probes again.
+fn save_good(base_dir: &Path, hostname: &str, remote: Option<&str>) {
+    let path = saved_good_path(base_dir, hostname, remote);
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let checked_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let temporary = dir.join(format!(".{}.tmp", std::process::id()));
+    let saved = fs::create_dir_all(dir)
+        .and_then(|()| {
+            fs::write(
+                &temporary,
+                format!("{{\"checked_at_unix\":{checked_at}}}\n"),
+            )
+        })
+        .and_then(|()| fs::rename(&temporary, &path));
+    if saved.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
 }
 
 fn github_refusal(
@@ -323,18 +405,11 @@ fn github_refusal_for(
     status: &GithubStatus,
     text_template: Option<&str>,
 ) -> String {
-    let repair = if status.state == GithubState::RateLimited {
-        "nothing; wait for the GitHub API rate limit to reset, then retry. \
-         Signing in again will not help"
-            .to_owned()
-    } else {
-        let mut repair = format!("tightbeam onboard github --hostname {hostname}");
-        if let Some(remote) = remote {
-            repair.push_str(" --remote ");
-            repair.push_str(Scrubbed::new(remote).as_str());
-        }
-        repair
-    };
+    let mut repair = format!("tightbeam onboard github --hostname {hostname}");
+    if let Some(remote) = remote {
+        repair.push_str(" --remote ");
+        repair.push_str(Scrubbed::new(remote).as_str());
+    }
 
     let values = [
         ("host", host),
@@ -349,6 +424,16 @@ fn github_refusal_for(
         "Tightbeam cannot use GitHub from {host} for {hostname}: failed phase {phase}; {state}: {detail}. Run: {repair}. Do not paste a PAT into an agent.",
     );
     render_refusal_template(template, &values)
+}
+
+fn rate_limited_notice(hostname: &str, status: &GithubStatus) -> String {
+    format!(
+        "Tightbeam GitHub check from {host} for {hostname}: rate_limited: {detail}. \
+         The command is allowed; GitHub API calls fail until the limit resets. \
+         Signing in again will not help.",
+        host = projected_host_label(),
+        detail = status.detail.as_str()
+    )
 }
 
 fn render_refusal_template(template: &str, values: &[(&str, &str)]) -> String {
@@ -411,55 +496,85 @@ fn classify_api_failure(detail: &str) -> GithubState {
     }
 }
 
-/// The reset time (Unix seconds) of the hostname's core API rate limit when
-/// it is exhausted. GitHub's rate_limit endpoint does not count against the
-/// limit and answers while it is exhausted; a bad token gets 401 there.
-/// Anything other than an exhausted limit means "not rate limited", and an
-/// unexpected failure prints its cause.
-fn exhausted_rate_limit_reset(hostname: &str, gh: &impl Gh) -> Option<i64> {
-    let output = match gh.output(&[
-        "api",
-        "--hostname",
-        hostname,
-        "rate_limit",
-        "--jq",
-        r#".resources.core | "\(.remaining) \(.reset)""#,
-    ]) {
+/// GitHub is refusing this account's API requests because its rate limit is
+/// used up; `reset` is when the limit resets (Unix seconds), if GitHub said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RateLimit {
+    reset: Option<i64>,
+}
+
+/// Whether GitHub refuses this account's API requests because its rate limit
+/// is used up. Repeats an authenticated request with `-i` and reads the
+/// answer's own status line, headers and body: a 403 or 429 carrying
+/// `x-ratelimit-remaining: 0` or GitHub's "API rate limit exceeded" message
+/// is a rate limit; a bad token gets 401. The
+/// rate_limit endpoint cannot decide this: it has been seen to report quota
+/// left in its core bucket while GitHub refused the account's requests as
+/// over the limit. Anything else means "not rate limited", and a probe that
+/// could not run prints its cause. Mirrors Tightbeam.GithubAuth.
+fn rate_limit_refusal(hostname: &str, gh: &impl Gh) -> Option<RateLimit> {
+    let output = match gh.output(&["api", "--hostname", hostname, "user", "-i"]) {
         Ok(output) => output,
         Err(cause) => {
             eprintln!("GitHub rate-limit probe failed: {}", cause.safe_summary());
             return None;
         }
     };
-    // A nonzero exit is the expected answer for a bad token (401).
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let fields = text.split_whitespace().collect::<Vec<_>>();
-    let [remaining, reset] = fields[..] else {
-        eprintln!("GitHub rate-limit probe returned an unexpected answer");
-        return None;
-    };
-    if remaining != "0" {
-        return None;
-    }
-    match reset.parse::<i64>() {
-        Ok(reset) => Some(reset),
-        Err(cause) => {
-            eprintln!("GitHub rate-limit probe returned an unreadable reset time: {cause}");
-            None
-        }
-    }
+    parse_rate_limit_refusal(&String::from_utf8_lossy(&output.stdout))
 }
 
-fn rate_limited_detail(hostname: &str, reset: i64) -> String {
-    match chrono::DateTime::from_timestamp(reset, 0) {
-        Some(at) => format!(
-            "GitHub API rate limit exceeded for {hostname}; resets at {}",
-            at.format("%Y-%m-%dT%H:%M:%SZ")
-        ),
-        None => format!("GitHub API rate limit exceeded for {hostname}"),
+fn parse_rate_limit_refusal(response: &str) -> Option<RateLimit> {
+    let mut lines = response.lines();
+    let status = lines.next()?.split_whitespace().nth(1)?;
+    if status != "403" && status != "429" {
+        return None;
+    }
+    let mut remaining = None;
+    let mut reset = None;
+    for line in lines.take_while(|line| !line.trim().is_empty()) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        match name.trim().to_ascii_lowercase().as_str() {
+            "x-ratelimit-remaining" => remaining = Some(value.trim().to_owned()),
+            "x-ratelimit-reset" => reset = value.trim().parse::<i64>().ok(),
+            _ => {}
+        }
+    }
+    let says_rate_limited = response
+        .to_ascii_lowercase()
+        .contains("api rate limit exceeded");
+    (remaining.as_deref() == Some("0") || says_rate_limited).then_some(RateLimit { reset })
+}
+
+fn rate_limited_detail(limit: RateLimit) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or_default();
+    let when = limit
+        .reset
+        .and_then(|reset| chrono::DateTime::from_timestamp(reset, 0).map(|at| (reset, at)))
+        .map(|(reset, at)| {
+            format!(
+                "It resets at {} UTC, {}",
+                at.format("%H:%M"),
+                minutes_from_now(reset - now)
+            )
+        })
+        .unwrap_or_else(|| "GitHub did not say when it resets".to_owned());
+    format!(
+        "GitHub's API rate limit for this account is used up. {when}. \
+         The sign-in is fine"
+    )
+}
+
+fn minutes_from_now(seconds: i64) -> String {
+    let minutes = (seconds + 59) / 60;
+    if minutes <= 1 {
+        "in about a minute".to_owned()
+    } else {
+        format!("in about {minutes} minutes")
     }
 }
 
