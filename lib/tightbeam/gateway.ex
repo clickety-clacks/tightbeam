@@ -7460,26 +7460,18 @@ defmodule Tightbeam.Gateway do
     db = gateway_db(config)
     machine = params[:machine] || Placement.local_host_name()
 
+    # Every harness signs its accounts in through its adapter. An older CLI may
+    # still name Claude's native source; the sign-in is the same login home.
     with true <- Map.get(config, :provider_accounts_enabled, false),
-         {provider, ceremony} when provider in [:openai, :anthropic] <-
-           Harness.onboarding_provider(params[:provider]),
-         {:ok, :subscription} <- Harness.onboarding_kind(ceremony, params[:kind]),
-         {:ok, source} <-
-           Harness.onboarding_source(ceremony, params[:phase], :subscription, params[:source]),
-         true <- source in [:interactive, :native_cli],
+         {provider, _ceremony} <- Harness.onboarding_provider(params[:provider]),
+         module when not is_nil(module) <- Harness.account_module(provider),
+         true <- params[:kind] in [nil, "subscription"],
+         true <- params[:source] in [nil, "nativeCli"],
          true <- Map.has_key?(Placement.hosts(config.base_dir, db), machine) do
       phase = params[:phase]
       server = Tightbeam.Credentials.server(machine)
 
-      account_onboard_phase(
-        config,
-        db,
-        server,
-        machine,
-        provider,
-        phase,
-        Map.put(params, :onboarding_mode, onboarding_mode(source))
-      )
+      account_onboard_phase(config, db, server, machine, provider, phase, params)
       |> with_owner_user_id(phase, db, call)
     else
       _ ->
@@ -7604,8 +7596,7 @@ defmodule Tightbeam.Gateway do
     provider_atom = provider
     harness = Tightbeam.Credentials.account_harness(provider_atom)
 
-    with {:ok, mode} <- begin_onboarding_mode(config, machine, params.onboarding_mode),
-         {:ok, account} <-
+    with {:ok, account} <-
            Tightbeam.ProviderAccounts.onboarding_target(
              db,
              machine,
@@ -7614,11 +7605,10 @@ defmodule Tightbeam.Gateway do
              params[:account],
              params[:label]
            ),
-         {:ok, stage} <-
-           onboarding_stage(
-             Tightbeam.Credentials.begin_account_onboard(provider_atom, account, server, mode)
-           ) do
-      Map.merge(stage, %{
+         {:ok, path, lease_id, sign_in} <-
+           begin_account_sign_in(config, db, server, machine, provider_atom, account, params) do
+      %{staging_path: path, lease_id: lease_id, sign_in: sign_in}
+      |> Map.merge(%{
         provider: provider_atom,
         kind: "subscription",
         status: "ready",
@@ -7627,6 +7617,21 @@ defmodule Tightbeam.Gateway do
       })
     else
       {:error, reason} -> onboard_failed(inspect(reason), reason, provider_atom, machine, "begin")
+    end
+  end
+
+  # A new account's row is reserved before its sign-in can start. If the
+  # sign-in cannot start, the reservation is released so the label is free.
+  defp begin_account_sign_in(config, db, server, machine, provider, account, params) do
+    with {:ok, path, lease_id} <-
+           Tightbeam.Credentials.begin_account_onboard(provider, account, server, :login_home),
+         {:ok, sign_in} <-
+           account_sign_in(config, server, machine, provider, account, path, lease_id) do
+      {:ok, path, lease_id, sign_in}
+    else
+      error ->
+        if params[:account] == "new", do: Tightbeam.ProviderAccounts.remove(db, account["id"])
+        error
     end
   end
 
@@ -7644,7 +7649,7 @@ defmodule Tightbeam.Gateway do
               lease_id,
               config,
               server,
-              params.onboarding_mode
+              :login_home
             )
           else
             Tightbeam.Credentials.cancel_account_onboard(
@@ -7652,7 +7657,7 @@ defmodule Tightbeam.Gateway do
               id,
               lease_id,
               server,
-              params.onboarding_mode
+              :login_home
             )
           end
 
@@ -7682,6 +7687,47 @@ defmodule Tightbeam.Gateway do
       message: "account-specific onboarding needs begin, finish or cancel"
     }
 
+  # The adapter names its vendor's own sign-in for the fresh login home. A
+  # harness that cannot sign this home in releases the lease it was given.
+  defp account_sign_in(config, server, machine, provider, account, path, lease_id) do
+    module = Harness.account_module(provider)
+
+    result =
+      with {:ok, target} <- Placement.account_target(config, machine) do
+        module.account_sign_in(target, path, config: config)
+      end
+
+    case result do
+      {:ok, sign_in} when is_map(sign_in) ->
+        :ok =
+          Tightbeam.Credentials.keep_account_sign_in(
+            provider,
+            account["id"],
+            lease_id,
+            sign_in,
+            server
+          )
+
+        {:ok, sign_in}
+
+      error ->
+        _ =
+          Tightbeam.Credentials.cancel_account_onboard(
+            provider,
+            account["id"],
+            lease_id,
+            server,
+            :login_home
+          )
+
+        case error do
+          {:error, %{code: _} = refusal} -> {:error, refusal}
+          {:error, reason} -> {:error, reason}
+          _ -> {:error, :account_sign_in_unavailable}
+        end
+    end
+  end
+
   defp recheck_rate_limit_after_onboard(
          %{status: "onboarded"} = result,
          config,
@@ -7701,9 +7747,9 @@ defmodule Tightbeam.Gateway do
 
   defp recheck_rate_limit_after_onboard(result, _config, _provider, _machine), do: result
 
-  defp managed_shared_login?(config, db, provider, machine, kind)
-       when provider in [:openai, :anthropic] do
+  defp managed_shared_login?(config, db, provider, machine, kind) do
     Map.get(config, :provider_accounts_enabled, false) and
+      is_binary(Tightbeam.Credentials.account_harness(provider)) and
       match?(
         %{"kind" => ^kind, "loginState" => "signed_in"},
         Tightbeam.ProviderAccounts.for_slot(
@@ -7714,8 +7760,6 @@ defmodule Tightbeam.Gateway do
         )
       )
   end
-
-  defp managed_shared_login?(_config, _db, _provider, _machine, _kind), do: false
 
   defp recheck_legacy_rate_limit(db, provider, machine) do
     case Tightbeam.HarnessHealth.RecoverySchedule.credential_changed(db, provider, machine) do
@@ -7979,14 +8023,6 @@ defmodule Tightbeam.Gateway do
 
   defp onboarding_stage({:error, _} = error), do: error
 
-  defp begin_onboarding_mode(config, machine, :native_cli) do
-    with {:ok, executable} <- Tightbeam.Credentials.native_claude_executable(config, machine) do
-      {:ok, {:native_cli, executable}}
-    end
-  end
-
-  defp begin_onboarding_mode(_config, _machine, :staged_file), do: {:ok, :staged_file}
-
   defp onboarding_mode(:native_cli), do: :native_cli
   defp onboarding_mode(_), do: :staged_file
 
@@ -8210,8 +8246,7 @@ defmodule Tightbeam.Gateway do
          params: %{setting: "account-switching", action: action} = params
        })
        when action in ["get", "set"] do
-    supported =
-      Enum.map([:anthropic, :openai], &Tightbeam.Credentials.account_harness/1)
+    supported = Enum.map(Harness.all(), & &1.wire_name())
 
     selected = if params[:harness], do: [params.harness], else: supported
 
@@ -8220,7 +8255,7 @@ defmodule Tightbeam.Gateway do
         %{code: "provider_accounts_disabled", message: "provider account operations are disabled"}
 
       Enum.any?(selected, &(&1 not in supported)) ->
-        %{code: "invalid_harness", message: "account switching is supported on Claude and Codex"}
+        %{code: "invalid_harness", message: "unknown harness for account switching"}
 
       action == "set" and params[:value] not in ["on", "off"] ->
         %{code: "invalid_value", message: "account switching takes on or off"}

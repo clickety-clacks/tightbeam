@@ -1644,8 +1644,7 @@ defmodule Tightbeam.HarnessSwitchContext do
   # A session pinned to an account on the compactor's harness compacts there;
   # otherwise compaction uses the account serving that harness on the host.
   defp compactor_account(config, db, session, harness) do
-    if Map.get(config, :provider_accounts_enabled, false) and
-         function_exported?(harness, :conversation_directory, 0) do
+    if Map.get(config, :provider_accounts_enabled, false) do
       case DB.query(
              db,
              """

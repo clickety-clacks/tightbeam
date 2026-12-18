@@ -300,7 +300,7 @@ defmodule OnboardWireRuntime do
       assert %{"nativeHome" => %{"epoch" => epoch, "path" => home}} =
                metadata |> File.read!() |> JSON.decode!()
 
-      assert home == Homes.claude_epoch_home(canonical, epoch)
+      assert home == Homes.login_home(canonical, epoch)
       assert File.read!(Path.join(home, "native-fixture-marker")) == home <> "\n"
       refute File.exists?(Path.join(home, ".credentials.json"))
       assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM turns")
@@ -508,9 +508,9 @@ defmodule OnboardWireRuntime do
               if harness == "claude" do
                 canonical = Homes.home_path(base, machine, :claude, id)
                 assert %{epoch: epoch, path: ^home} =
-                         ProviderAccounts.committed_claude_home(db, machine, id)
+                         ProviderAccounts.committed_home(db, machine, :claude, id)
 
-                assert home == Homes.claude_epoch_home(canonical, epoch)
+                assert home == Homes.login_home(canonical, epoch)
                 assert File.read!(Path.join(home, "native-fixture-marker")) == home <> "\n"
               end
 

@@ -46,6 +46,11 @@
       "id": "HB-09-HOME-OWNERSHIP",
       "title": "Projected-home ownership",
       "description": "Declare the harness-owned leaf entries of a projected home and prove they exactly match the write-set produced by fresh home reconciliation."
+    },
+    {
+      "id": "HB-10-PROVIDER-ACCOUNTS",
+      "title": "Provider accounts",
+      "description": "Implement the account callbacks so every login of the harness signs in to its own home with the vendor's own sign-in, shares conversation entries with the harness's other logins, is confirmed and identified after sign-in, can be removed, and reports capacity or an explicit CAPACITY_UNSUPPORTED."
     }
   ],
   "constant_accessor_callbacks": [
@@ -175,6 +180,12 @@
         "round_trip"
       ],
       "oracle": "decoded fields round-trip the manifest field list exactly"
+    },
+    "account_shared_entries/account_sign_in/account_complete_sign_in/account_credential_entries": {
+      "required_cases": [
+        "login_home"
+      ],
+      "oracle": "the vendor sign-in step targets a fresh login home (its program environment or argv names the home, or its secret is written inside it), credential and shared entries are relative paths inside a login home, and a harness that cannot sign a login home in refuses with a named divergence"
     }
   },
   "wire_projection_fields": [

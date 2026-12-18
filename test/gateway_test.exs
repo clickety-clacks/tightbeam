@@ -7299,39 +7299,37 @@ defmodule Tightbeam.GatewayTest do
                params: %{action: "set", setting: "account-switching", value: "on"}
              })
 
-    assert Org.get_setting(ctx.db, "account-switching:claude") == nil
-    assert Org.get_setting(ctx.db, "account-switching:codex") == nil
+    harnesses = Enum.map(Tightbeam.Harness.all(), & &1.wire_name())
+    assert "claude" in harnesses and "codex" in harnesses and "pi" in harnesses
 
-    assert %{value: %{"claude" => "off", "codex" => "off"}} = call.("get", %{})
+    for harness <- harnesses do
+      assert Org.get_setting(ctx.db, "account-switching:" <> harness) == nil
+    end
 
-    assert %{
-             value: %{"claude" => "on", "codex" => "on"},
-             warnings: [
-               %{code: "provider_agreement", message: claude},
-               %{code: "provider_agreement", message: codex}
-             ]
-           } = call.("set", %{value: "on"})
+    off = Map.new(harnesses, &{&1, "off"})
+    on = Map.new(harnesses, &{&1, "on"})
+    assert %{value: ^off} = call.("get", %{})
 
-    assert_receive {:firehose_notice,
-                    %{
-                      "class" => "config.updated",
-                      "payload" => %{"key" => "account-switching:claude", "value" => "on"}
-                    }}
+    assert %{value: ^on, warnings: warnings} = call.("set", %{value: "on"})
+    assert length(warnings) == length(harnesses)
 
-    :ok = hub.delivered(hub, self())
+    for harness <- harnesses do
+      key = "account-switching:" <> harness
 
-    assert_receive {:firehose_notice,
-                    %{
-                      "class" => "config.updated",
-                      "payload" => %{"key" => "account-switching:codex", "value" => "on"}
-                    }}
+      assert_receive {:firehose_notice,
+                      %{
+                        "class" => "config.updated",
+                        "payload" => %{"key" => ^key, "value" => "on"}
+                      }}
 
-    :ok = hub.delivered(hub, self())
+      :ok = hub.delivered(hub, self())
 
-    assert claude =~ "agreement with the Claude provider"
-    assert codex =~ "agreement with the Codex provider"
-    assert claude =~ "switching between accounts"
-    assert codex =~ "switching between accounts"
+      assert Enum.any?(warnings, fn %{code: "provider_agreement", message: message} ->
+               message =~ "agreement with the #{String.capitalize(harness)} provider" and
+                 message =~ "switching between accounts"
+             end)
+    end
+
     refute Map.has_key?(call.("set", %{value: "on"}), :warnings)
 
     assert %{value: %{"claude" => "off"}} =
@@ -7339,7 +7337,7 @@ defmodule Tightbeam.GatewayTest do
              call.("set", %{value: "off", harness: "claude"})
 
     refute Map.has_key?(disabled, :warnings)
-    assert %{value: %{"claude" => "off", "codex" => "on"}} = call.("get", %{})
+    assert %{value: %{"claude" => "off", "codex" => "on", "pi" => "on"}} = call.("get", %{})
   end
 
   test "spawn readiness denial creates no session, role, or idempotency row", ctx do

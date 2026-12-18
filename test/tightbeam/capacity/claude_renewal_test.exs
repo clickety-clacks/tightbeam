@@ -42,13 +42,10 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
       )
 
     slot_home = Homes.home_path(base_dir, host, :claude, "shared")
-    home = Homes.claude_epoch_home(slot_home, "fixture-epoch")
+    home = Homes.login_home(slot_home, "fixture-epoch")
 
     {:ok, :ok} =
-      ProviderAccounts.publish_claude_home(
-        db,
-        host,
-        "shared",
+      ProviderAccounts.publish_home(db, host, :claude, "shared",
         %{epoch: "fixture-epoch", path: home},
         nil
       )
@@ -211,13 +208,10 @@ defmodule Tightbeam.Capacity.ClaudeRenewalTest do
   end
 
   defp replace_home(ctx) do
-    home = Homes.claude_epoch_home(ctx.slot_home, "replacement-epoch")
+    home = Homes.login_home(ctx.slot_home, "replacement-epoch")
 
     assert {:ok, :ok} =
-             ProviderAccounts.publish_claude_home(
-               ctx.db,
-               ctx.host,
-               "shared",
+             ProviderAccounts.publish_home(ctx.db, ctx.host, :claude, "shared",
                %{epoch: "replacement-epoch", path: home},
                nil
              )

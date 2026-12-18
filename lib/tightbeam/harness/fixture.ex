@@ -157,6 +157,31 @@ defmodule Tightbeam.Harness.Fixture do
   end
 
   @impl true
+  def account_shared_entries(target, machine),
+    do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["conversations"])
+
+  @impl true
+  def account_sign_in(_target, home, _opts) do
+    {:ok,
+     %{
+       "method" => "secret",
+       "prompt" => "Fixture key",
+       "path" => Path.join(home, "fixture.json"),
+       "template" => %{"key" => "{{secret}}"}
+     }}
+  end
+
+  @impl true
+  def account_complete_sign_in(target, home, _opts) do
+    if credential_ready?(target, home),
+      do: {:ok, %{"identityReason" => "not_exposed_by_provider"}},
+      else: {:error, :account_sign_in_not_ready}
+  end
+
+  @impl true
+  def account_credential_entries, do: ["fixture.json"]
+
+  @impl true
   def credential_live?(_target, _home, _opts),
     do: {:unknown, :no_cheap_authenticated_probe}
 

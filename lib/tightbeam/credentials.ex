@@ -49,8 +49,13 @@ defmodule Tightbeam.Credentials do
     GenServer.start_link(__MODULE__, opts, name: Keyword.get(opts, :name, __MODULE__))
   end
 
-  @doc false
-  def account_harness(provider), do: Atom.to_string(harness_id(provider))
+  @doc "The harness wire name whose adapter signs in accounts for a credential provider."
+  def account_harness(provider) do
+    case Harness.account_module(provider) do
+      nil -> nil
+      module -> module.wire_name()
+    end
+  end
 
   @doc "Resolve an account's credential home on its owning host."
   def account_target(config, %{"host" => host, "harness" => harness, "slot" => slot}) do
@@ -66,34 +71,38 @@ defmodule Tightbeam.Credentials do
   def resolved_home(config, target, harness, slot) do
     slot_home = Homes.home_path(target.host_config.base_dir, target.host_name, harness, slot)
 
-    if harness == :claude do
-      pointer =
-        if Map.get(config, :provider_accounts_enabled, false) do
-          Tightbeam.ProviderAccounts.committed_claude_home(
-            Map.get(config, :db, Tightbeam.DB),
-            target.host_name,
-            slot
-          )
-        end
+    pointer =
+      if Map.get(config, :provider_accounts_enabled, false) do
+        Tightbeam.ProviderAccounts.committed_home(
+          Map.get(config, :db, Tightbeam.DB),
+          target.host_name,
+          harness,
+          slot
+        )
+      end
 
-      pointer = pointer || legacy_claude_home_pointer(target, slot)
-      verified_claude_home(pointer, slot_home)
-    else
-      slot_home
-    end
+    pointer = pointer || legacy_shared_home_pointer(target, harness, slot)
+    verified_login_home(pointer, slot_home)
   end
 
-  defp verified_claude_home(%{epoch: epoch, path: path}, slot_home)
+  defp verified_login_home(%{epoch: epoch, path: path}, slot_home)
        when is_binary(epoch) and is_binary(path) do
     if Path.basename(epoch) == epoch and epoch not in ["", ".", ".."] and
-         Homes.claude_epoch_home(slot_home, epoch) == path,
+         Homes.login_home(slot_home, epoch) == path,
        do: path,
        else: slot_home
   end
 
-  defp verified_claude_home(_pointer, slot_home), do: slot_home
+  defp verified_login_home(_pointer, slot_home), do: slot_home
 
-  defp legacy_claude_home_pointer(target, "shared") do
+  # Before provider accounts, only Claude's native sign-in recorded its login
+  # home in the provider's credential metadata.
+  defp legacy_shared_home_pointer(target, :claude, "shared"),
+    do: legacy_claude_home_pointer(target)
+
+  defp legacy_shared_home_pointer(_target, _harness, _slot), do: nil
+
+  defp legacy_claude_home_pointer(target) do
     state = %{
       base_dir: target.host_config.base_dir,
       machine: target.host_name,
@@ -112,8 +121,6 @@ defmodule Tightbeam.Credentials do
       _ -> nil
     end
   end
-
-  defp legacy_claude_home_pointer(_target, _slot), do: nil
 
   defp metadata_claude_home(%{"nativeHome" => %{"epoch" => epoch, "path" => path}}),
     do: %{epoch: epoch, path: path}
@@ -164,20 +171,20 @@ defmodule Tightbeam.Credentials do
 
     db = Map.get(config, :db, Tightbeam.DB)
 
-    with %{"provider" => provider, "host" => host, "slot" => slot} = account <-
-           ProviderAccounts.get(db, id),
-         true <- provider in ["openai", "anthropic"],
-         :ok <- supports_credential_file_removal(config, account),
+    # A removed account is no longer served, so find its login home by its ID.
+    with %{"harness" => harness} = account <- ProviderAccounts.get(db, id),
+         module when not is_nil(module) <- Harness.known_module(harness),
+         {:ok, %{slot_home: slot_home}} <- account_target(config, account),
+         home = verified_login_home(ProviderAccounts.login_home_of(db, id), slot_home),
+         :ok <- credential_removal_supported(module, home, slot_home),
          {:ok, :ok} <-
            if(account["loginState"] == "removed",
              do: {:ok, :ok},
              else: ProviderAccounts.remove(db, id)
            ) do
-      provider = String.to_existing_atom(provider)
-
-      case with_idle_account_writer(config, account, fn %{target: target} ->
-             path = credential_path(target.host_config.base_dir, host, provider, slot)
-             ["/bin/rm", "-f", "--", path]
+      case with_idle_account_writer(config, account, fn _context ->
+             paths = Enum.map(module.account_credential_entries(), &Path.join(home, &1))
+             ["/bin/rm", "-rf", "--" | paths]
            end) do
         {:ok, {_output, status}} ->
           notify_account_capacity(config, id, :removed)
@@ -195,13 +202,16 @@ defmodule Tightbeam.Credentials do
 
   def remove_account(_config, _id, _delete), do: {:error, :invalid_delete_credential}
 
-  defp supports_credential_file_removal(config, %{"provider" => "anthropic"} = account) do
-    with {:ok, %{home: home, slot_home: slot_home}} <- account_target(config, account) do
-      if home == slot_home, do: :ok, else: {:error, :native_claude_logout_required}
+  # A login kept in the slot home is deleted as files, as before accounts had
+  # their own login homes. A sign-in home is deleted the way its adapter says.
+  defp credential_removal_supported(_module, home, home), do: :ok
+
+  defp credential_removal_supported(module, _home, _slot_home) do
+    case Harness.account_credential_removal(module) do
+      :files -> :ok
+      {:refuse, reason} -> {:error, reason}
     end
   end
-
-  defp supports_credential_file_removal(_config, _account), do: :ok
 
   @doc "Read the provider's current account response without refreshing the credential."
   def verify_account(
@@ -260,7 +270,13 @@ defmodule Tightbeam.Credentials do
     with {:ok, %{target: target, home: home}} <- account_target(config, account) do
       module = Harness.parse!(harness)
       credential_kind = decode_kind(kind)
-      transport = Map.get(config, :account_credential_transport, &Support.credential_transport/2)
+
+      transport =
+        Map.get(
+          config,
+          :account_credential_transport,
+          &Tightbeam.Harness.Support.credential_transport/2
+        )
 
       if module.credential_ready?(target, home) do
         module.credential_live?(target, home,
@@ -538,6 +554,14 @@ defmodule Tightbeam.Credentials do
   @doc false
   def account_onboarding_stage(provider, account_id, lease_id, server),
     do: GenServer.call(server, {:account_onboarding_stage, provider, account_id, lease_id})
+
+  @doc """
+  Keep the sign-in step the adapter named at begin on the account's lease, so
+  finishing the sign-in confirms the login with the same step instead of
+  working it out again.
+  """
+  def keep_account_sign_in(provider, account_id, lease_id, sign_in, server),
+    do: GenServer.call(server, {:keep_account_sign_in, provider, account_id, lease_id, sign_in})
 
   @doc false
   def cancel_account_onboard(provider, account_id, lease_id, server, mode \\ :staged_file),
@@ -840,7 +864,15 @@ defmodule Tightbeam.Credentials do
                       []
                   end
 
-                Enum.flat_map([shared | additional], &credential_paths_in_slot(&1, provider))
+                # The adapter names its login files; older homes may hold
+                # the provider's original credential file.
+                names =
+                  Enum.uniq(
+                    List.wrap(home_credential_filename(provider)) ++
+                      module.account_credential_entries()
+                  )
+
+                Enum.flat_map([shared | additional], &credential_paths_in_slot(&1, names))
               end)
 
             {:ok, %File.Stat{}} ->
@@ -862,33 +894,33 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  defp credential_paths_in_slot(home, :anthropic) do
-    root = Homes.claude_epoch_root(home)
+  defp credential_paths_in_slot(home, names) do
+    root = Homes.login_home_root(home)
 
     epochs =
       case directory_entries(root) do
         {:ok, entries} ->
-          Enum.flat_map(entries, &credential_in_directory(Path.join(root, &1), :anthropic))
+          Enum.flat_map(entries, &credential_in_directory(Path.join(root, &1), names))
 
         _ ->
           []
       end
 
-    credential_in_directory(home, :anthropic) ++ epochs
+    credential_in_directory(home, names) ++ epochs
   end
 
-  defp credential_paths_in_slot(home, provider), do: credential_in_directory(home, provider)
-
-  defp credential_in_directory(directory, provider) do
+  defp credential_in_directory(directory, names) do
     case File.lstat(directory) do
       {:ok, %File.Stat{type: :directory}} ->
-        path = Path.join(directory, credential_filename(provider))
+        Enum.flat_map(names, fn name ->
+          path = Path.join(directory, name)
 
-        case File.lstat(path) do
-          {:ok, _stat} -> [path]
-          {:error, :enoent} -> []
-          {:error, reason} -> raise_lookup_error(path, reason)
-        end
+          case File.lstat(path) do
+            {:ok, _stat} -> [path]
+            {:error, :enoent} -> []
+            {:error, reason} -> raise_lookup_error(path, reason)
+          end
+        end)
 
       {:ok, %File.Stat{}} ->
         []
@@ -1202,19 +1234,22 @@ defmodule Tightbeam.Credentials do
     defer_credential_call(:anthropic, request, from, state)
   end
 
-  def handle_call({:begin_account_onboard, provider, account, mode}, _from, state)
-      when (provider in [:openai, :anthropic] and mode == :staged_file) or
-             (provider == :anthropic and is_tuple(mode) and elem(mode, 0) == :native_cli) do
+  def handle_call({:begin_account_onboard, provider, account, :login_home}, _from, state) do
     account_id = account["id"]
+    module = Harness.account_module(provider)
 
-    with %{
+    with true <- not is_nil(module),
+         %{
            "host" => host,
            "provider" => provider_name,
+           "harness" => harness,
            "id" => "acct_" <> _,
            "slot" => slot,
            "kind" => "subscription"
          } <- account,
-         true <- host == state.machine and provider_name == Atom.to_string(provider),
+         true <-
+           host == state.machine and provider_name == Atom.to_string(provider) and
+             harness == module.wire_name(),
          true <- slot == "shared" or slot == account_id,
          :ok <- state.gate.(provider) do
       state = expire_account_stage(state, account_id)
@@ -1224,7 +1259,7 @@ defmodule Tightbeam.Credentials do
       else
         lease =
           state
-          |> prepare_onboarding_lease(provider, slot, mode)
+          |> prepare_onboarding_lease(provider, slot, {:login_home, module})
           |> Map.merge(%{provider: provider, slot: slot})
 
         {:reply, onboarding_lease_reply(lease), put_in(state.account_pending[account_id], lease)}
@@ -1232,6 +1267,16 @@ defmodule Tightbeam.Credentials do
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
       _ -> {:reply, {:error, :account_not_available_for_sign_in}, state}
+    end
+  end
+
+  def handle_call({:keep_account_sign_in, provider, account_id, lease_id, sign_in}, _from, state) do
+    case state.account_pending[account_id] do
+      %{id: ^lease_id, provider: ^provider} = lease ->
+        {:reply, :ok, put_in(state.account_pending[account_id], Map.put(lease, :sign_in, sign_in))}
+
+      _ ->
+        {:reply, {:error, :onboarding_lease_superseded}, state}
     end
   end
 
@@ -1272,9 +1317,9 @@ defmodule Tightbeam.Credentials do
     state = expire_account_stage(state, account_id)
 
     case state.account_pending[account_id] do
-      %{id: ^lease_id, provider: :anthropic, mode: :native_cli} = lease
-      when provider == :anthropic and mode == :native_cli ->
-        result = commit_native_account(config, state, account_id, lease)
+      %{id: ^lease_id, provider: ^provider, mode: :login_home} = lease
+      when mode == :login_home ->
+        result = commit_login_home(config, state, account_id, lease)
 
         case result do
           {:ok, _} ->
@@ -1282,34 +1327,6 @@ defmodule Tightbeam.Credentials do
 
           error ->
             {:reply, error, state}
-        end
-
-      %{id: ^lease_id, provider: ^provider, mode: :staged_file, path: path, slot: slot}
-      when mode == :staged_file ->
-        db = state.provider_accounts_db
-
-        result =
-          with {:ok, %{"slot" => ^slot} = account} <-
-                 Tightbeam.ProviderAccounts.onboarding_target(
-                   db,
-                   state.machine,
-                   Atom.to_string(provider),
-                   Atom.to_string(harness_id(provider)),
-                   account_id,
-                   nil
-                 ),
-               {:ok, identity} <-
-                 install_account_stage(config, state, provider, account, path, :subscription) do
-            {:ok, %{identity_unverified: identity["identityUnverified"] == true}}
-          end
-
-        case result do
-          {:ok, _} ->
-            :ok = cleanup_staging!(state, path)
-            {:reply, result, update_in(state.account_pending, &Map.delete(&1, account_id))}
-
-          _ ->
-            {:reply, result, state}
         end
 
       _ ->
@@ -2178,9 +2195,9 @@ defmodule Tightbeam.Credentials do
     alias Tightbeam.ProviderAccounts
 
     slot = Homes.home_path(state.base_dir, state.machine, :claude)
-    pointer = ProviderAccounts.committed_claude_home(db, state.machine, "shared")
+    pointer = ProviderAccounts.committed_home(db, state.machine, :claude, "shared")
 
-    if verified_claude_home(pointer, slot) == slot do
+    if verified_login_home(pointer, slot) == slot do
       read_metadata(state, :anthropic)
     else
       account = ProviderAccounts.get(db, ProviderAccounts.shared_id(db, :claude, state.machine))
@@ -2218,7 +2235,7 @@ defmodule Tightbeam.Credentials do
 
   defp native_claude_login?(base_dir, machine, :anthropic, %{"kind" => "subscription"} = metadata) do
     slot = Homes.home_path(base_dir, machine, :claude)
-    verified_claude_home(metadata_claude_home(metadata), slot) != slot
+    verified_login_home(metadata_claude_home(metadata), slot) != slot
   end
 
   defp native_claude_login?(_base_dir, _machine, _provider, _metadata), do: false
@@ -2413,23 +2430,31 @@ defmodule Tightbeam.Credentials do
     |> Enum.group_by(& &1.credential_provider(), &{&1.id(), "shared", machine})
   end
 
-  defp commit_native_account(config, state, id, %{slot: slot} = lease) do
+  defp commit_login_home(config, state, id, %{slot: slot, module: module} = lease) do
     alias Tightbeam.ProviderAccounts
 
     db = state.provider_accounts_db
+    harness = module.wire_name()
 
-    with %{"host" => host, "slot" => ^slot, "harness" => "claude", "loginState" => login_state} =
+    with %{"host" => host, "slot" => ^slot, "harness" => ^harness, "loginState" => login_state} =
            account
          when host == state.machine and login_state != "removed" <-
            ProviderAccounts.get(db, id),
-         :ok <- native_claude_ready(config, state, lease),
-         {:ok, identity} <-
-           ProviderAccounts.check_sign_in_identity(db, account, native_identity()),
+         {:ok, target} <- Tightbeam.Placement.account_target(config, state.machine),
+         {:ok, signed_in} <-
+           complete_sign_in(module, target, lease.path, account_sign_in_opts(config, state, lease)),
+         {:ok, identity} <- ProviderAccounts.check_sign_in_identity(db, account, signed_in),
          :ok <-
-           commit_managed_claude_home(config, state, slot, fn ->
-             mark_native_claude_signed_in(db, id, identity, lease)
+           commit_managed_home(config, state, module, slot, fn ->
+             mark_login_home_signed_in(db, id, identity, lease)
            end) do
-      notify_account_capacity(config, id, :signed_in)
+      event =
+        if is_binary(account["identityKey"]) and
+             account["identityKey"] == signed_in["identityKey"],
+           do: :resigned_same_identity,
+           else: :signed_in
+
+      notify_account_capacity(config, id, event)
       {:ok, %{identity_unverified: identity["identityUnverified"] == true}}
     else
       {:error, _} = error -> error
@@ -2437,16 +2462,39 @@ defmodule Tightbeam.Credentials do
     end
   end
 
+  defp complete_sign_in(module, target, home, opts) do
+    case module.account_complete_sign_in(target, home, opts) do
+      {:ok, identity} when is_map(identity) -> {:ok, identity}
+      {:error, _} = error -> error
+      _ -> {:error, :account_sign_in_not_ready}
+    end
+  end
+
+  defp account_sign_in_opts(config, state, lease) do
+    case lease do
+      %{sign_in: sign_in} when is_map(sign_in) -> sign_in_opts(config, state) ++ [sign_in: sign_in]
+      _ -> sign_in_opts(config, state)
+    end
+  end
+
+  defp sign_in_opts(config, state) do
+    [
+      path_prefix: native_claude_path_prefix(config, state.machine),
+      sh_out: state.sh_out,
+      config: config
+    ]
+  end
+
   defp commit_native_shared(config, state, lease) do
-    with :ok <- native_claude_ready(config, state, lease) do
+    with {:ok, signed_in} <- native_claude_ready(config, state, lease) do
       if Map.get(config, :provider_accounts_enabled, false) do
         db = Map.get(config, :db, Tightbeam.DB)
 
-        commit_managed_claude_home(config, state, "shared", fn ->
+        commit_managed_home(config, state, Harness.Claude, "shared", fn ->
           with {:ok, account} <- native_shared_account(db, state),
                {:ok, identity} <-
-                 Tightbeam.ProviderAccounts.check_sign_in_identity(db, account, native_identity()) do
-            mark_native_claude_signed_in(db, account["id"], identity, lease)
+                 Tightbeam.ProviderAccounts.check_sign_in_identity(db, account, signed_in) do
+            mark_login_home_signed_in(db, account["id"], identity, lease)
           end
         end)
       else
@@ -2505,14 +2553,15 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  defp commit_managed_claude_home(config, state, slot, commit) do
+  defp commit_managed_home(config, state, module, slot, commit) do
     alias Tightbeam.{AccountWriter, AdapterCoordinator}
 
     db = state.provider_accounts_db
-    adapter_key = {:claude, slot, state.machine}
-    key = "claude:#{slot}@#{state.machine}"
+    harness = module.id()
+    adapter_key = {harness, slot, state.machine}
+    key = "#{harness}:#{slot}@#{state.machine}"
     coordinator = Map.get(config, :adapter_coordinator, AdapterCoordinator)
-    slot_home = Homes.home_path(state.base_dir, state.machine, :claude, slot)
+    slot_home = Homes.home_path(state.base_dir, state.machine, harness, slot)
 
     with {:ok, target} <- Tightbeam.Placement.account_target(config, state.machine),
          {:ok, lease} <- AccountWriter.reserve_replacement(db, key, target, slot_home) do
@@ -2528,7 +2577,7 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  defp mark_native_claude_signed_in(db, id, identity, lease) do
+  defp mark_login_home_signed_in(db, id, identity, lease) do
     home = %{epoch: lease.id, path: lease.path}
 
     case Tightbeam.ProviderAccounts.mark_signed_in(db, id, identity, :subscription, home) do
@@ -2538,48 +2587,14 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  # Claude's status can name an organization or email without exposing a stable
-  # user account identifier. Do not turn either into a verified account match.
-  defp native_identity, do: %{"identityReason" => "not_exposed_by_provider"}
-
   defp native_claude_ready(config, state, %{path: home, executable: executable}) do
-    alias Tightbeam.Harness.Support
+    target = credential_target(state)
 
-    argv = [
-      "env",
-      "-u",
-      "ANTHROPIC_API_KEY",
-      "-u",
-      "ANTHROPIC_AUTH_TOKEN",
-      "-u",
-      "CLAUDE_CODE_OAUTH_TOKEN",
-      "CLAUDE_CONFIG_DIR=#{home}",
-      executable,
-      "auth",
-      "status",
-      "--json"
-    ]
-
-    # The CLI has exited before finish is sent, and no adapter can resolve this
-    # pending home. Status can refresh, so never run it against the serving home.
-    script =
-      native_claude_path_prefix(config, state.machine) <>
-        "exec " <> Enum.map_join(argv, " ", &Support.shell_quote/1)
-
-    command = Support.catalog_probe_argv(state.ssh, script)
-
-    with {:ok, {output, 0}} <- Support.bounded_run(state.sh_out, command, @status_budget_ms),
-         {:ok,
-          %{
-            "loggedIn" => true,
-            "authMethod" => "claude.ai",
-            "apiProvider" => "firstParty",
-            "configDirectory" => ^home
-          }} <- JSON.decode(output) do
-      :ok
-    else
-      _ -> {:error, :native_claude_login_not_ready}
-    end
+    Harness.Claude.account_complete_sign_in(
+      target,
+      home,
+      sign_in_opts(config, state) ++ [executable: executable]
+    )
   end
 
   defp native_claude_path_prefix(%{base_dir: _} = config, host) do
@@ -2890,31 +2905,38 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  defp stop_for_staged_activation(%{provider_accounts_db: db} = state, :anthropic)
+  # A staged credential is installed into the slot home itself, so a login
+  # home committed for the shared slot by an account sign-in is retired.
+  defp stop_for_staged_activation(%{provider_accounts_db: db} = state, provider)
        when not is_nil(db) do
     alias Tightbeam.ProviderAccounts
 
-    if ProviderAccounts.committed_claude_home(db, state.machine, "shared") do
+    module = Harness.account_module(provider)
+
+    if module && ProviderAccounts.committed_home(db, state.machine, module.id(), "shared") do
       commit = fn ->
-        case ProviderAccounts.retire_shared_claude_home(db, state.machine) do
+        case ProviderAccounts.retire_shared_home(db, state.machine, module.id()) do
           {:ok, :ok} -> :ok
           {:ok, {:error, _} = error} -> error
           {:error, _} = error -> error
         end
       end
 
-      commit_shared_home_under_custody(state, commit)
+      commit_shared_home_under_custody(state, provider, module, commit)
     else
-      stop_for_finish(state, :anthropic)
+      stop_for_finish(state, provider)
     end
   end
 
   defp stop_for_staged_activation(state, provider), do: stop_for_finish(state, provider)
 
-  defp commit_shared_home_under_custody(state, commit) do
+  defp commit_shared_home_under_custody(state, provider, module, commit) do
     case state.commit_shared_claude_home do
-      nil -> with :ok <- stop_for_finish(state, :anthropic), do: commit.()
-      commit_under_custody -> commit_under_custody.({:claude, "shared", state.machine}, commit)
+      nil ->
+        with :ok <- stop_for_finish(state, provider), do: commit.()
+
+      commit_under_custody ->
+        commit_under_custody.({module.id(), "shared", state.machine}, commit)
     end
   end
 
@@ -3257,6 +3279,19 @@ defmodule Tightbeam.Credentials do
     end
   end
 
+  # A harness without a provider credential file names its files only through
+  # its adapter's account entries.
+  defp home_credential_filename(provider) do
+    case Enum.find(Harness.known(), &(&1.credential_provider() == provider)) do
+      nil ->
+        nil
+
+      module ->
+        Code.ensure_loaded!(module)
+        if function_exported?(module, :credential_file, 0), do: module.credential_file()
+    end
+  end
+
   defp credential_present_at?(base_dir, _machine, :local_openai) do
     Enum.any?(Providers.list(base_dir), &match?({:ok, _}, Providers.read(base_dir, &1)))
   end
@@ -3580,22 +3615,26 @@ defmodule Tightbeam.Credentials do
           %{path: path, mode: :staged_file}
 
         {:native_cli, executable} ->
-          slot_home = Homes.home_path(state.base_dir, state.machine, :claude, slot)
-          path = Homes.claude_epoch_home(slot_home, id)
-          :ok = prepare_native_home!(state, path)
-
-          :ok =
-            Homes.link_account_conversations(
-              credential_target(state),
-              state.machine,
-              Tightbeam.Harness.Claude,
-              path
-            )
-
+          module = Harness.Claude
+          path = prepare_login_home!(state, module, slot, id)
           %{path: path, mode: :native_cli, executable: executable}
+
+        {:login_home, module} ->
+          path = prepare_login_home!(state, module, slot, id)
+          %{path: path, mode: :login_home, module: module}
       end
 
     Map.merge(lease, %{id: id, expires_at: state.now.() + div(state.onboarding_lease_ms, 1000)})
+  end
+
+  # Every sign-in writes a fresh login home. The serving home moves to it only
+  # when the sign-in completes, so a running login is never written under.
+  defp prepare_login_home!(state, module, slot, id) do
+    slot_home = Homes.home_path(state.base_dir, state.machine, module.id(), slot)
+    path = Homes.login_home(slot_home, id)
+    :ok = prepare_native_home!(state, path)
+    :ok = Homes.link_account_conversations(credential_target(state), state.machine, module, path)
+    path
   end
 
   defp onboarding_lease_reply(%{mode: :native_cli, path: path, id: id, executable: executable}),

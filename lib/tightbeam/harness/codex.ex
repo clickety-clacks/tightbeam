@@ -310,7 +310,44 @@ defmodule Tightbeam.Harness.Codex do
     do: Support.owned_home_entries("hooks.json")
 
   @impl true
-  def conversation_directory, do: "sessions"
+  def account_shared_entries(target, machine),
+    do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["sessions"])
+
+  # Codex's own device sign-in, writing one CODEX_HOME.
+  @impl true
+  def account_sign_in(_target, home, _opts) do
+    {:ok,
+     %{
+       "method" => "program",
+       "argv" => [cli_binary(), "login", "--device-auth"],
+       "env" => %{"CODEX_HOME" => home},
+       "unset" => []
+     }}
+  end
+
+  # The account identifier comes from the signed-in auth.json's own token
+  # claims, read on the login's host by the CLI's identity helper.
+  @impl true
+  def account_complete_sign_in(target, home, opts) do
+    argv = [
+      Support.account_helper(target),
+      "account-identity",
+      Atom.to_string(credential_provider()),
+      Path.join(home, "auth.json")
+    ]
+
+    script = "exec " <> Enum.map_join(argv, " ", &Support.shell_quote/1)
+
+    with {:ok, {output, 0}} <- Support.run_account_command(target, script, opts),
+         {:ok, %{} = staged} <- JSON.decode(output) do
+      {:ok, Map.take(staged, ["identityKey", "identityReason"])}
+    else
+      _ -> {:error, :staged_credential_identity_unavailable}
+    end
+  end
+
+  @impl true
+  def account_credential_entries, do: ["auth.json"]
 
   @impl true
   def reconcile_home(target, home, desired) do
