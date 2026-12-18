@@ -10614,6 +10614,84 @@ defmodule Tightbeam.GatewayTest do
     refute encoded =~ "family"
   end
 
+  test "a subscription login with no live catalog lists known models and accepts any model id",
+       ctx do
+    start_supervised!({DB, path: ":memory:", name: DB}, id: :org_picker_db)
+    :ok = Placement.ensure_schema(DB)
+    start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
+    base_dir = role_test_base("known-models-picker")
+    Archetypes.load!(base_dir)
+    host = Placement.local_host_name()
+    Org.set_host(ctx.db, "k1", host)
+    degrade_host_catalog(host, "claude", :subscription_catalog_unavailable)
+
+    opts =
+      Tightbeam.Wire.Router.init(
+        db: ctx.db,
+        session_status: fn key -> Gateway.session_status(key, ctx.db) end
+      )
+
+    conn =
+      Plug.Test.conn(:get, "/api/org-options")
+      |> Plug.Conn.put_req_header("authorization", "Bearer #{ctx.device.token}")
+      |> Tightbeam.Wire.Router.call(opts)
+
+    assert conn.status == 200
+    org = JSON.decode!(conn.resp_body)
+
+    known =
+      "priv/known-models-v1.json"
+      |> File.read!()
+      |> JSON.decode!()
+      |> get_in(["harnesses", "claude"])
+      |> Map.keys()
+      |> Enum.sort()
+
+    listed = org["models"][host]["claude"]
+    assert Enum.sort(Enum.map(listed, & &1["id"])) == known
+    assert Enum.all?(listed, &(&1["provider"] == "anthropic"))
+
+    assert %{"efforts" => ["low", "medium", "high", "xhigh", "max"], "context" => nil} =
+             Enum.find(listed, &(&1["id"] == "claude-haiku-5-5"))
+
+    assert %{"context" => "1m", "model" => "claude-fable-5"} =
+             Enum.find(listed, &(&1["id"] == "claude-fable-5[1m]"))
+
+    # A harness whose own catalog has entries keeps them; the known list only
+    # fills a list that would otherwise be empty.
+    put_host_catalog(host, "claude", ["first-model"])
+    live = Gateway.org_options().models[host]["claude"]
+    assert Enum.map(live, & &1.model) == ["first-model"]
+    degrade_host_catalog(host, "claude", :subscription_catalog_unavailable)
+
+    # Claude stays a selectable harness for a session on another harness.
+    Org.set_harness(ctx.db, "k1", "codex", "openai", Model.new("gpt-5.6-sol"))
+
+    assert %{"supported" => true, "options" => harness_options} =
+             Gateway.session_status("k1", ctx.db).capabilities.setHarness
+
+    assert %{"enabled" => true} = Enum.find(harness_options, &(&1["value"] == "claude"))
+
+    # The list never gates a model id: an id it does not name still reaches the
+    # harness, which may decline it.
+    Org.set_harness(ctx.db, "k1", "claude", "anthropic", Model.new("claude-haiku-5-5"))
+    candidate = start_supervised!({CandidateAdapterStub, self()})
+    start_supervised!({CoordinatorStub, candidate})
+    start_lane!(ctx.db, "k1")
+    handlers = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))
+
+    for model <- ["model-the-list-has-never-heard-of"] do
+      assert %{ok: true, model: ^model} =
+               handlers["tune"].(%{
+                 origin: "user:carla",
+                 session_key: "k1",
+                 params: %{setting: "set_model", model: model}
+               })
+
+      assert_receive {:candidate_created, _sid, %Model{family: ^model}}
+    end
+  end
+
   test "both model pickers expose a partial catalog without changing its rows", ctx do
     start_supervised!({DB, path: ":memory:", name: DB}, id: :org_picker_db)
     :ok = Placement.ensure_schema(DB)

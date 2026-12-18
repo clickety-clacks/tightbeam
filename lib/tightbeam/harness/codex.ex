@@ -72,10 +72,20 @@ defmodule Tightbeam.Harness.Codex do
   def running_model_tuning_supported?, do: true
 
   @impl true
+  def capacity_reporting?, do: true
+
+  @impl true
+  def capacity_usage(target, request),
+    do: Tightbeam.Harness.CapacityProbe.oauth_usage(target, request, credential_provider())
+
+  @impl true
   def wire_name, do: "codex"
 
   @impl true
   def credential_provider, do: :openai
+
+  @impl true
+  def credential_file, do: "auth.json"
 
   @impl true
   def credential_env_vars, do: []
@@ -1200,6 +1210,7 @@ defmodule Tightbeam.Harness.Codex do
       home_scope: wire_name(),
       home_env: "CODEX_HOME",
       credential_file: "auth.json",
+      capacity: Support.oauth_capacity_vector(),
       credential_live: %{
         live_fixture: Application.app_dir(:tightbeam, "priv/credential_live/codex-live.json"),
         dead_fixture: Application.app_dir(:tightbeam, "priv/credential_live/codex-dead.json")

@@ -61,7 +61,12 @@ pub fn check_tool_call_stdin(text_template: Option<&str>) -> Result<(), String> 
         .read_to_string(&mut raw)
         .map_err(|error| format!("could not read tool-call JSON from stdin: {error}"))?;
     let base_dir = crate::base_dir::resolve();
-    guard::check_tool_call_with_template(&raw, &RealGh::using_banked(&base_dir), text_template)
+    guard::check_tool_call_with_template(
+        &raw,
+        &RealGh::using_banked(&base_dir),
+        text_template,
+        Some(&base_dir),
+    )
 }
 
 /// The Tightbeam-owned gh config dir. One shared dir, not per-hostname:

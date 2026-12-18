@@ -76,6 +76,9 @@ tightbeam artifacts --work-item <workItemId> --as-user <userId>
 ```
 
 `list` shows the sessions you can address, archetypes, hosts, and the model catalog.
+Where a host's provider listing is unavailable, such as a subscription login, its
+models come from the known models list. Either list is advisory: a model id
+outside it is passed to the harness, which may decline it.
 `execution-map` shows every visible work item with who holds it, whether anything is
 running, and how long it has been quiet; add `--tree` for the causal forest.
 

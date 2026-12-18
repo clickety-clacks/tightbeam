@@ -81,7 +81,7 @@ defmodule Tightbeam.HarnessPiTest do
     File.mkdir_p!(Path.join(home, "skills"))
     File.ln_s!(Path.dirname(baseline), Path.join(home, "skills/" <> name))
     write.(Path.join(home, "skills/unowned/SKILL.md"))
-    launcher = Path.join(home, "tightbeam-launch-pi")
+    launcher = Path.join(home, "tightbeam-launch-pi.cjs")
     File.write!(launcher, Pi.launcher_source())
     # This records argv only. No Pi engine or adapter is executed.
     fake = Path.join(bin, "pi")

@@ -61,7 +61,7 @@ defmodule Tightbeam.Capacity.Pools do
           |> add_diagnostic(
             length(providers) > 1,
             "SEPARATE_PROVIDERS",
-            "Codex and Claude quotas are shown in separate pools and are never added together."
+            "Quotas from different providers are shown in separate pools and are never added together."
           )
           |> add_diagnostic(
             not comparable?,

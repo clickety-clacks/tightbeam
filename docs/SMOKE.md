@@ -110,11 +110,10 @@ harness CLIs is `docs/SATELLITE.md`.
 
 Verify it cheaply, then get on with the run. Per `{host, harness}` in scope:
 
-P2. **Credential live — AUTHORITATIVE.** Read it off the gateway's boot summary,
-    or `tightbeam list` and check that host's catalog for that harness is
-    non-empty. A live credential yields models; a dead one yields none. A
-    non-empty catalog is also proof the binary was reachable by whoever needed
-    to reach it.
+P2. **Credential live — AUTHORITATIVE.** Read it off the gateway's boot summary.
+    `tightbeam list` shows a model list for every harness on every host: the
+    host's own catalog where it has one, otherwise the known-model list, so a
+    non-empty list does not prove a live credential.
 P1. **Binary present — EXPLANATORY, never a verdict on its own.** Its job is to
     explain a P2 failure. The PATH depends on the role: a **satellite** is judged
     on the non-interactive ssh PATH (`ssh <host> <binary> --version`); the

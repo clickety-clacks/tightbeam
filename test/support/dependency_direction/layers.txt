@@ -206,6 +206,7 @@ edges Tightbeam.AdapterCoordinator
 edges Tightbeam.AdapterHealthSnapshot
 edges Tightbeam.Assets
 edges Tightbeam.Capacity.Collector
+edges Tightbeam.Capacity.Discovery
 edges Tightbeam.Capacity.Service
 edges Tightbeam.Credentials
 edges Tightbeam.DecisionRelay
