@@ -52,8 +52,7 @@ defmodule Tightbeam.Placement do
      exact session cwd and writes the reserved git exclusion only when that
      cwd is itself a repository checkout.
      Shell execution goes through an injectable runner (`:sh` opt, default
-     System.cmd) so tests capture command lines instead of running ssh —
-     same pattern as ConnRegistry's injected deliver.
+     System.cmd) so tests capture command lines instead of running ssh.
 
   4. `move_workdir/4` — carry a session's durable scratch when placement
      changes. Local copies use File.cp_r!; remote legs use gateway-originated

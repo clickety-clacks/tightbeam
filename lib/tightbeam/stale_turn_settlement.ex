@@ -276,8 +276,7 @@ defmodule Tightbeam.StaleTurnSettlement do
            data_kind: "row-commit-effects"
          ) do
       {:ok, {:ok, result}} ->
-        {publication, result} = Map.pop(result, :route_publication)
-        if publication, do: Tightbeam.EventLog.publish(publication.plan)
+        {_publication, result} = Map.pop(result, :route_publication)
         {:ok, result}
 
       {:ok, result} ->

@@ -18,13 +18,11 @@ defmodule Tightbeam.EventLog do
 
   require Logger
 
-  alias Tightbeam.ConnRegistry
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
   alias Tightbeam.Org
   alias Tightbeam.Projection
   alias Tightbeam.StateResources
-  alias Tightbeam.Wire.Payloads
 
   @type db :: GenServer.server()
 
@@ -551,8 +549,7 @@ defmodule Tightbeam.EventLog do
           | :record_only
 
   @opaque publication_plan :: [
-            {session_key :: String.t(), owner_user_id :: String.t(), seq :: pos_integer(),
-             payload :: map()}
+            {session_key :: String.t(), owner_user_id :: String.t(), seq :: pos_integer()}
           ]
 
   @doc """
@@ -574,13 +571,12 @@ defmodule Tightbeam.EventLog do
   - `:attention` (required unless `:record_only`) — `:low` for ambient info a
     client hides by default, `:normal` for a fault that affected this session,
     `:high` for something that needs a human now.
-  - `:conn_registry` — injected in tests; defaults to `Tightbeam.ConnRegistry`.
   """
   @spec notice(db(), String.t(), String.t(), String.t() | nil, keyword()) :: :ok
   def notice(db \\ Tightbeam.DB, kind, subject, detail, opts) do
     {audience, message, attention} = notice_options(opts)
 
-    {:ok, {plan, undeliverable}} =
+    {:ok, {_plan, undeliverable}} =
       DB.transaction(db, fn txn ->
         notice_in_txn_with_undeliverable(
           txn,
@@ -600,16 +596,15 @@ defmodule Tightbeam.EventLog do
       )
     end)
 
-    publish(plan, opts)
+    :ok
   end
 
   @doc """
   Record a lifecycle event and its process marker inside the caller's transaction.
 
-  The returned plan is immutable data captured from the committed marker. The caller
-  must publish it only after the surrounding transaction returns successfully. A
+  The returned plan names the active recipients whose marker was written. A
   record-only audience returns an empty plan. An existing inactive session keeps
-  its durable marker but also returns an empty plan, because it has no live client.
+  its durable marker but also returns an empty plan.
   """
   @spec notice_in_txn(Txn.t(), String.t(), String.t(), String.t() | nil, keyword()) ::
           publication_plan()
@@ -630,13 +625,6 @@ defmodule Tightbeam.EventLog do
       )
 
     plan
-  end
-
-  @doc "Publish a committed notice plan to connected clients."
-  @spec publish(publication_plan(), keyword()) :: :ok
-  def publish(plan, opts \\ []) when is_list(plan) do
-    registry = Keyword.get(opts, :conn_registry, ConnRegistry)
-    Enum.each(plan, &publish_marker(registry, &1))
   end
 
   defp notice_options(opts) do
@@ -695,8 +683,7 @@ defmodule Tightbeam.EventLog do
             {:appended, marker} =
               Projection.append_substrate_in_txn(txn, session_key, message, attention)
 
-            publication =
-              {session_key, owner, marker.seq, Payloads.server_message(marker)}
+            publication = {session_key, owner, marker.seq}
 
             {[publication | plan], undeliverable}
         end
@@ -728,30 +715,6 @@ defmodule Tightbeam.EventLog do
       [[owner, _state]] -> {:inactive, owner}
       [] -> :missing
     end
-  end
-
-  # The durable half is already committed by the time we get here, so a fan-out
-  # that cannot run is a DELIVERY delay, not a lost event: the marker replays to
-  # the next socket that drains this session. Letting the exit through would
-  # take out the caller — a dying adapter's own coordinator, in the case that
-  # found this — over a process whose absence means the wire is down anyway.
-  defp publish_marker(registry, {session_key, owner, seq, payload}) do
-    ConnRegistry.publish_message(
-      registry,
-      session_key,
-      owner,
-      seq,
-      payload,
-      fn pid, payload -> send(pid, {:push_message, session_key, seq, payload}) end
-    )
-  catch
-    :exit, reason ->
-      Logger.warning(
-        "live push of #{session_key} seq #{seq} failed (#{inspect(reason)}); " <>
-          "the message is stored and replays on the next connect"
-      )
-
-      :ok
   end
 
   @doc "All lifecycle events, oldest first."

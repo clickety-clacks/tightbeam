@@ -2,7 +2,7 @@
 # handler yields the loud, CLASSIFIED denial (model_unavailable) against the LIVE
 # derived catalog. The dead ref denies at validate_catalog_model, BEFORE spinup
 # and before any DB.transaction — so no SSH, no session, no disk mutation.
-alias Tightbeam.{DB, Devices, EventLog, Idempotency, Ledger, Org, Projection, Roles, Wakes, Assignments, ConnRegistry, ModelCatalog, Archetypes, Gateway}
+alias Tightbeam.{DB, Devices, EventLog, Idempotency, Ledger, Org, Projection, Roles, Wakes, Assignments, ModelCatalog, Archetypes, Gateway}
 
 real = Path.expand("~/.tightbeam-beam")
 scratch = Path.join(System.tmp_dir!(), "l0-spawn-smoke-#{System.unique_integer([:positive])}")
@@ -16,7 +16,6 @@ db = :l0_spawn_db
 {:ok, _} = DB.start_link(path: ":memory:", name: db)
 for m <- [Devices, EventLog, Idempotency, Ledger, Org, Projection, Roles, Wakes, Assignments],
     do: :ok = m.ensure_schema(db)
-{:ok, _} = ConnRegistry.start_link(name: Tightbeam.ConnRegistry)
 {:ok, _} = ModelCatalog.start_link(base_dir: scratch, name: ModelCatalog)
 Archetypes.load!(scratch)
 
@@ -27,11 +26,6 @@ Enum.reduce_while(1..80, nil, fn _, _ ->
     _ -> Process.sleep(50); {:cont, nil}
   end
 end)
-
-{:ok, _ref, nil} =
-  ConnRegistry.register(Tightbeam.ConnRegistry, %{
-    pid: self(), user_id: "carla", device_id: "d1", is_admin: true, subscriptions: MapSet.new(["chat"])
-  })
 
 config = %{
   base_dir: scratch, cwd: "/tmp", port: 0,

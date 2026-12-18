@@ -1396,11 +1396,7 @@ defmodule Tightbeam.Ledger do
         data_kind: "row-commit-effects"
       )
 
-    {seqs, route_publications} = result
-
-    Enum.each(route_publications, fn publication ->
-      Tightbeam.EventLog.publish(publication.plan)
-    end)
+    {seqs, _route_publications} = result
 
     seqs
   end
@@ -1762,7 +1758,6 @@ defmodule Tightbeam.Ledger do
     Enum.each(publications, fn publication ->
       cond do
         is_function(publication, 0) -> publication.()
-        is_map(publication) -> Tightbeam.EventLog.publish(publication.plan)
         true -> :ok
       end
     end)
@@ -1836,7 +1831,6 @@ defmodule Tightbeam.Ledger do
         Enum.each(publications, fn publication ->
           cond do
             is_function(publication, 0) -> publication.()
-            is_map(publication) -> Tightbeam.EventLog.publish(publication.plan)
             true -> :ok
           end
         end)
