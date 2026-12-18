@@ -10,6 +10,7 @@ defmodule Tightbeam.DiagnosticExpiryTest do
     db = :"diagnostic_expiry_db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db}, id: :db)
     :ok = schema(db)
+    warm(db)
     %{db: db}
   end
 
@@ -74,18 +75,19 @@ defmodule Tightbeam.DiagnosticExpiryTest do
     assert {:ok, {:done, 0}} = DiagnosticExpiry.expire_batch(db, 100)
   end
 
-  test "a restarted gateway resumes the walk from its saved position" do
-    dir = Path.join(System.tmp_dir!(), "diagnostic-expiry-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
-    on_exit(fn -> File.rm_rf!(dir) end)
-    path = Path.join(dir, "state.db")
+  @tag :tmp_dir
+  test "a restarted gateway resumes the walk from its saved position", %{tmp_dir: tmp} do
+    prepared = Tightbeam.GuardRuntimeFixture.prepare!(tmp, "schema_shape_runtime.exs")
+    path = Path.join(prepared.base, "state.db")
     db = :"diagnostic_expiry_file_db_#{System.unique_integer([:positive])}"
+    db_spec = {DB, path: path, name: db, guard_inputs: [], payload_root: prepared.payload}
 
     now = System.system_time(:millisecond)
     old = now - 31 * 86_400_000
 
-    start_supervised!({DB, path: path, name: db}, id: :file_db)
-    :ok = schema(db)
+    start_supervised!(db_spec, id: :file_db)
+    :ok = ensure_all_schemas(db)
+    warm(db)
     for i <- 1..120, do: insert(db, Enum.at(@kinds, rem(i, 3)), old)
     insert(db, "rule_notice_failed", now)
 
@@ -93,7 +95,8 @@ defmodule Tightbeam.DiagnosticExpiryTest do
     assert {:ok, {:more, 50}} = DiagnosticExpiry.expire_batch(db, now - 30 * 86_400_000)
     assert :ok = stop_supervised(:file_db)
 
-    start_supervised!({DB, path: path, name: db}, id: :file_db)
+    start_supervised!(db_spec, id: :file_db)
+    warm(db)
     assert cursor(db) == 50
 
     # An eligible row behind the saved position is not walked again.
@@ -120,6 +123,13 @@ defmodule Tightbeam.DiagnosticExpiryTest do
     BubbleSweeper.ensure_schema(db)
   end
 
+  # A batch has a 50 ms deadline; the first transaction in a fresh VM can
+  # spend that loading code, so run one before the batches under test.
+  defp warm(db) do
+    {:ok, :ok} =
+      DB.transaction_until(db, fn _ -> :ok end, System.monotonic_time(:millisecond) + 5_000)
+  end
+
   defp cursor(db) do
     case DB.query(db, "SELECT seq FROM production_cursors WHERE name = 'diagnostic_expiry'") do
       {:ok, [[seq]]} -> seq
@@ -134,8 +144,12 @@ defmodule Tightbeam.DiagnosticExpiryTest do
 
   defp wait_until(fun, tries \\ 100) do
     cond do
-      fun.() -> true
-      tries == 0 -> false
+      fun.() ->
+        true
+
+      tries == 0 ->
+        false
+
       true ->
         Process.sleep(50)
         wait_until(fun, tries - 1)
