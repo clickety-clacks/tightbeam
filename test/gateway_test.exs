@@ -10734,7 +10734,11 @@ defmodule Tightbeam.GatewayTest do
     # A host with a live list keeps it on the session too.
     put_host_catalog(host, "claude", ["first-model", "second-model"])
     live = get.("/api/session-status?sessionKey=k1")
-    assert Enum.map(live["modelCatalog"]["models"], & &1["model"]) == ["first-model", "second-model"]
+
+    assert Enum.map(live["modelCatalog"]["models"], & &1["model"]) == [
+             "first-model",
+             "second-model"
+           ]
 
     assert Enum.map(live["capabilities"]["setModel"]["options"], & &1["value"]) ==
              ["first-model", "second-model"]
