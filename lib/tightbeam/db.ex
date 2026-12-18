@@ -1114,10 +1114,10 @@ defmodule Tightbeam.DB do
   end
 
   @impl true
-  def terminate(_reason, %{conn: conn, readers: readers, retry: retry, audits: audits}) do
+  def terminate(reason, %{conn: conn, readers: readers, retry: retry, audits: audits}) do
     for child <- [retry, audits], is_pid(child) do
       Process.unlink(child)
-      Process.exit(child, :shutdown)
+      Process.exit(child, worker_exit_reason(reason))
     end
 
     Enum.each(owner_adapter!(:owner_registrations), &:persistent_term.erase({&1, self()}))
@@ -1131,6 +1131,12 @@ defmodule Tightbeam.DB do
     close_connection(conn, "database owner close")
     :ok
   end
+
+  # A failed owner stops its workers with its own reason, as their link did
+  # before the owner trapped exits; any other stop shuts them down.
+  defp worker_exit_reason(reason) when reason in [:normal, :shutdown], do: :shutdown
+  defp worker_exit_reason({:shutdown, _}), do: :shutdown
+  defp worker_exit_reason(reason), do: reason
 
   # The readers are closed by now, so the checkpoint can fold the whole
   # write-ahead log into the database file and empty it. A connection outside
