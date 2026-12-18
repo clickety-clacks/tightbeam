@@ -44,7 +44,13 @@ defmodule Tightbeam.Spinup do
               :error -> target
             end
 
-          ensure_host(target, module, credential_provider, credential_names)
+          ensure_host(
+            Map.put(config, :db, db),
+            target,
+            module,
+            credential_provider,
+            credential_names
+          )
       end
 
     :ok = EventLog.lifecycle(db, "spinup", "#{harness}@#{host_name}", detail)
@@ -243,14 +249,14 @@ defmodule Tightbeam.Spinup do
       " (reinstall the ACP adapters on #{target.host_name}, then verify the ACP adapter installation on #{target.host_name} produced an executable at #{path})"
   end
 
-  defp ensure_host(target, Tightbeam.Harness.Antigravity, _provider, _names) do
+  defp ensure_host(_config, target, Tightbeam.Harness.Antigravity, _provider, _names) do
     case Tightbeam.Harness.Antigravity.native_ready(target) do
       :ok -> {:ok, "verified Antigravity executable and dedicated profile on the execution host"}
       {:error, denial} -> {{:error, denial}, "DENIED: #{denial.message}"}
     end
   end
 
-  defp ensure_host(target, module, credential_provider, credential_names) do
+  defp ensure_host(config, target, module, credential_provider, credential_names) do
     host = target.host_config
 
     reachability =
@@ -315,10 +321,12 @@ defmodule Tightbeam.Spinup do
               {:ok, adapter_detail} ->
                 case Harness.materialize_legacy_credential_link(module, target, home) do
                   :ok ->
+                    # A sign-in made through Tightbeam may live in its own
+                    # login home; check the home turns will run in.
                     if credential_ready?(
                          target,
                          module,
-                         home,
+                         Credentials.resolved_home(config, target, module.id(), "shared"),
                          credential_provider,
                          credential_names
                        ) do
