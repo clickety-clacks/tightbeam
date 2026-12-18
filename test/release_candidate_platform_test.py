@@ -940,6 +940,7 @@ else:
         for path in self.stage.glob('*.tgz'):
             shutil.copyfile(path, release_dir / path.name)
         shutil.copyfile(self.proof, release_dir / self.proof.name)
+        (release_dir / 'known-models-v1.json').write_text('{"version": 1}\n')
         env.update(release_dir=str(release_dir), INSTALL_APPROVED_SHA=self.sha,
                    SOAK_OUTCOME='healthy', SOAKED_SHA=self.sha,
                    darwin=next(release_dir.glob('*darwin*')).name,
