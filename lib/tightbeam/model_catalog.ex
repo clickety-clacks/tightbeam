@@ -29,6 +29,7 @@ defmodule Tightbeam.ModelCatalog do
     Id,
     Model,
     Placement,
+    ProviderAccountRows,
     TerminalCredentialFailure,
     Unroutable
   }
@@ -357,7 +358,7 @@ defmodule Tightbeam.ModelCatalog do
       sign_in_renewal_retry_at: %{},
       sign_in_renewal_enabled?:
         Keyword.get_lazy(opts, :sign_in_renewal_enabled?, &SignInRenewal.enabled?/0),
-      on_sign_in_renewed: Keyword.get(opts, :on_sign_in_renewed, &default_sign_in_renewed/4),
+      on_sign_in_renewed: Keyword.get(opts, :on_sign_in_renewed, &default_sign_in_renewed/5),
       owner: self(),
       background: nil,
       pending: :queue.new()
@@ -902,6 +903,7 @@ defmodule Tightbeam.ModelCatalog do
         {:ok, _pid} =
           Task.start(fn ->
             module = Harness.parse!(harness)
+            account = renewing_account(snapshot, host, module)
 
             with kind when kind in [:subscription, :api_key] <-
                    catalog_credential_kind(module, probe, snapshot, host),
@@ -913,7 +915,7 @@ defmodule Tightbeam.ModelCatalog do
                      harness,
                      snapshot.owner
                    ) do
-              snapshot.on_sign_in_renewed.(snapshot, host, module, :rejected)
+              snapshot.on_sign_in_renewed.(snapshot, host, module, account, :rejected)
             end
           end)
 
@@ -924,13 +926,21 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
+  # The account row as it stood before the renewal was asked, so its mark is
+  # cleared only for the sign-in that was renewed.
+  defp renewing_account(%{db: db, options: options}, host, module) when not is_nil(db) do
+    if options[:account_writer_config],
+      do: ProviderAccountRows.for_slot(db, host, module.wire_name(), "shared")
+  end
+
+  defp renewing_account(_state, _host, _module), do: nil
+
   # A renewed sign-in works. Its provider account loses a rejected mark
   # recorded against it, and a {host, harness} under a terminal credential
   # incident gets the `credential-present` fact a completed sign-in files, so
   # the incident's own recovery reruns the model list.
-  defp default_sign_in_renewed(%{db: db} = state, host, module, catalog) when not is_nil(db) do
-    if state.options[:account_writer_config],
-      do: AccountLogin.clear_rejected_login(db, host, module.wire_name(), "shared")
+  defp default_sign_in_renewed(%{db: db}, host, module, account, catalog) when not is_nil(db) do
+    if account, do: AccountLogin.clear_rejected_login(db, account)
 
     if catalog == :rejected,
       do: Tightbeam.Gateway.credential_present_hook(db, host).(module.credential_provider())
@@ -938,7 +948,7 @@ defmodule Tightbeam.ModelCatalog do
     :ok
   end
 
-  defp default_sign_in_renewed(_state, _host, _module, _catalog), do: :ok
+  defp default_sign_in_renewed(_state, _host, _module, _account, _catalog), do: :ok
 
   defp wall_ms, do: System.system_time(:millisecond)
 
@@ -1061,9 +1071,10 @@ defmodule Tightbeam.ModelCatalog do
         case catalog_credential_kind(module, catalog_state, state, host) do
           kind when kind in [:subscription, :api_key] ->
             context = Map.put(probe, :credential_kind, kind)
+            account = renewing_account(state, host, module)
 
             if renew_sign_in(module, context, host, harness, state.owner) == :renewed,
-              do: state.on_sign_in_renewed.(state, host, module, :working)
+              do: state.on_sign_in_renewed.(state, host, module, account, :working)
 
           _ ->
             :ok

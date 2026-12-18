@@ -42,13 +42,13 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
   end
 
   @doc """
-  Clear the rejected mark on the account a harness login holds on `host` in
-  `slot`, once its sign-in is seen working again without a new sign-in: the
-  harness renewed it or the provider answered a read with it. Only a mark
-  recorded against the same sign-in (`signedInAt`) is cleared, so a later
-  sign-in's state is never touched.
+  Clear the rejected mark on `account` once its sign-in is seen working again
+  without a new sign-in: the harness renewed it or the provider answered a read
+  with it. `account` is the row read before that renewal or read started; the
+  mark is cleared only while the row still holds the same sign-in
+  (`signedInAt`), so a later sign-in's state is never touched.
   """
-  def clear_rejected_login(db, host, harness, slot) do
+  def clear_rejected_login(db, %{"id" => id, "signedInAt" => signed_in_at}) do
     DB.transaction(db, fn txn ->
       now = System.system_time(:millisecond)
 
@@ -56,15 +56,15 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
         txn,
         """
         UPDATE provider_accounts SET loginState = 'signed_in', loginReason = 'ok',
-          updatedAt = ?4, rowVersion = MAX(rowVersion + 1, ?4)
-        WHERE host = ?1 AND harness = ?2 AND slot = ?3 AND kind = 'subscription'
+          updatedAt = ?3, rowVersion = MAX(rowVersion + 1, ?3)
+        WHERE id = ?1 AND signedInAt IS ?2 AND kind = 'subscription'
           AND loginState = 'needs_sign_in' AND loginReason = 'rejected_by_provider'
-        RETURNING id, signedInAt
+        RETURNING id
         """,
-        [host, to_string(harness), slot, now]
+        [id, signed_in_at, now]
       )
       |> case do
-        [[id, signed_in_at]] ->
+        [[_id]] ->
           Tightbeam.EventLog.lifecycle_in_txn(
             txn,
             "account_login_working",

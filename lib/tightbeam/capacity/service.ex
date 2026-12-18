@@ -207,13 +207,13 @@ defmodule Tightbeam.Capacity.Service do
   # files is filed, so the incident's own recovery reruns the model list.
   defp maybe_report_working_sign_in(
          config,
-         %{"host" => host, "harness" => harness, "slot" => slot},
+         %{"host" => host, "harness" => harness, "slot" => slot} = account,
          {:ok, _sample}
        ) do
     module = Harness.enabled_module(harness)
 
     if module && SignInRenewal.enabled?() do
-      AccountLogin.clear_rejected_login(config.db, host, harness, slot)
+      AccountLogin.clear_rejected_login(config.db, account)
 
       if slot == "shared" and TerminalCredentialFailure.open?(config.db, host, harness),
         do:
