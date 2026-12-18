@@ -184,6 +184,16 @@ paths = [
   "e2e/pi_launch_test.exs",
 ]
 
+[area.select-cjs]
+# The packaged selector runs when its install root is under a package.json
+# that says "type": "module" (e2e/select_cjs_test.exs). It needs no harness leg
+# or credential.
+paths = [
+  "packaging/tightbeam-select",
+  "packaging/assemble.sh",
+  "e2e/select_cjs_test.exs",
+]
+
 [area."manual:pi"]
 manual = true
 # The banner fires only when a change touches Pi's own adapter code, pins,

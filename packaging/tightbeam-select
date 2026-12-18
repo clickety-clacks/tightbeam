@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 'use strict';
 
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+// Node loads this extensionless file as CommonJS or as an ES module depending
+// on the nearest package.json above it, and `require` exists only in the
+// first. A dynamic import() works in both and on every supported Node (20 and
+// later), so the builtins are loaded that way and the work starts once they
+// are in.
+let crypto;
+let fs;
+let os;
+let path;
+let spawnSync;
 
 const USAGE =
   'usage: tightbeam-select stage --root ROOT --package FILE --checksums SHA256SUMS --provenance release-provenance.json\n' +
@@ -577,9 +582,23 @@ function main() {
   refuse(USAGE);
 }
 
-try {
-  main();
-} catch (error) {
-  process.stderr.write(`tightbeam-select: ${error.message}\n`);
-  process.exitCode = 1;
-}
+Promise.all([
+  import('node:crypto'),
+  import('node:fs'),
+  import('node:os'),
+  import('node:path'),
+  import('node:child_process'),
+]).then(([cryptoModule, fsModule, osModule, pathModule, childProcessModule]) => {
+  crypto = cryptoModule;
+  fs = fsModule;
+  os = osModule;
+  path = pathModule;
+  spawnSync = childProcessModule.spawnSync;
+
+  try {
+    main();
+  } catch (error) {
+    process.stderr.write(`tightbeam-select: ${error.message}\n`);
+    process.exitCode = 1;
+  }
+});

@@ -149,6 +149,10 @@ the map.
   agent spawned there answers a turn. Its model is the e2e fake model on
   Tightbeam's local-model provider and its pi CLI is the one the Harklight
   compatibility harness pins, so it needs no credential.
+- **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
+  both directly and as `node tightbeam-select`, from an install root under a
+  package.json that says `"type": "module"` and from one with no package.json
+  above it.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to
