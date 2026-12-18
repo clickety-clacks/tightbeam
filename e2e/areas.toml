@@ -173,6 +173,17 @@ guidance = [
   "priv/kungfu/**",
 ]
 
+[area.pi-launch]
+# A Pi agent starts and answers a turn when the gateway's base directory is
+# under a package.json that says "type": "module" (e2e/pi_launch_test.exs).
+# It brings its own fake model on the local-model provider, so it runs
+# without a harness leg or credential.
+paths = [
+  "lib/tightbeam/harness/pi.ex",
+  "priv/pi-launcher.cjs",
+  "e2e/pi_launch_test.exs",
+]
+
 [area."manual:pi"]
 manual = true
 # The banner fires only when a change touches Pi's own adapter code, pins,
