@@ -28,10 +28,10 @@ defmodule Tightbeam.Harness do
                          end)
   # Providers whose machine-default subscription signs in to a fresh login home
   # through the adapter's own sign-in.
-  @login_home_ceremonies (for row <- @registry_rows,
-                              %{"ceremony" => ceremony, "subscription_sign_in" => "login-home"} <-
-                                Map.get(row, "providers", []),
-                              do: ceremony)
+  @login_home_ceremonies for row <- @registry_rows,
+                             %{"ceremony" => ceremony, "subscription_sign_in" => "login-home"} <-
+                               Map.get(row, "providers", []),
+                             do: ceremony
   @provider_modules (for row <- @registry_rows,
                          %{"id" => provider} <- Map.get(row, "providers", []),
                          into: %{} do
@@ -267,6 +267,34 @@ defmodule Tightbeam.Harness do
   parses, such as `" --api-key"`. Optional; defaults to none.
   """
   @callback onboard_command_flags() :: String.t()
+
+  @typedoc """
+  What core hands an adapter to renew its sign-in on one host: the model
+  catalog's probe context (`host_name`, `base_dir`, `host_config`, `options`
+  with `:sh`, `:db` and `:account_writer_config`) plus the `credential_kind`
+  the host's sign-in holds.
+  """
+  @type sign_in_context :: map()
+
+  @doc """
+  When this harness's sign-in on the host in `context` is next due for a
+  renewal, as wall-clock milliseconds, or `{:no_renewal, reason}` when it has
+  nothing to renew there, saying why in plain words. Every adapter answers.
+  The adapter judges from what it can see without reading token bytes, such as
+  the modification time of the sign-in file its harness rewrites on renewal.
+  """
+  @callback sign_in_renewal_due(sign_in_context()) ::
+              {:due_at, integer()} | {:no_renewal, String.t()}
+
+  @doc """
+  Ask the harness to renew its sign-in on the host in `context`, through the
+  vendor's own supported mechanism. `:renewed` means the harness renewed it;
+  `{:not_renewed, reason}` means the attempt was made or refused and did not
+  renew it; `{:no_renewal, reason}` as for `c:sign_in_renewal_due/1`.
+  """
+  @callback renew_sign_in(sign_in_context()) ::
+              :renewed | {:not_renewed, term()} | {:no_renewal, String.t()}
+
   @callback materialize_skills(target(), String.t(), map()) :: map()
   @callback credential_ready?(target(), String.t()) :: boolean()
   @callback credential_live?(target(), String.t(), keyword()) :: credential_liveness()
@@ -353,33 +381,6 @@ defmodule Tightbeam.Harness do
                  required(:signed_in_at) => integer() | nil
                }}
               | :none
-
-  @typedoc """
-  What core hands an adapter to renew its sign-in on one host: the model
-  catalog's probe context (`host_name`, `base_dir`, `host_config`, `options`
-  with `:sh`, `:db` and `:account_writer_config`) plus the `credential_kind`
-  the host's sign-in holds.
-  """
-  @type sign_in_context :: map()
-
-  @doc """
-  When this harness's sign-in on the host in `context` is next due for a
-  renewal, as wall-clock milliseconds, or `{:no_renewal, reason}` when it has
-  nothing to renew there, saying why in plain words. Every adapter answers.
-  The adapter judges from what it can see without reading token bytes, such as
-  the modification time of the sign-in file its harness rewrites on renewal.
-  """
-  @callback sign_in_renewal_due(sign_in_context()) ::
-              {:due_at, integer()} | {:no_renewal, String.t()}
-
-  @doc """
-  Ask the harness to renew its sign-in on the host in `context`, through the
-  vendor's own supported mechanism. `:renewed` means the harness renewed it;
-  `{:not_renewed, reason}` means the attempt was made or refused and did not
-  renew it; `{:no_renewal, reason}` as for `c:sign_in_renewal_due/1`.
-  """
-  @callback renew_sign_in(sign_in_context()) ::
-              :renewed | {:not_renewed, term()} | {:no_renewal, String.t()}
 
   @doc "The credential file a harness keeps in its home."
   @spec credential_file(module()) :: String.t()
