@@ -106,7 +106,13 @@ the map.
   `tightbeam onboard anthropic` (a Claude subscription) and requires its first
   Claude `spawn` to be placed, both when the sign-in leaves a login file and
   when it leaves none (as a macOS Keychain sign-in can); claude.ai's browser
-  sign-in is stood in for by a wrapper around the real `claude` CLI. A test module limits itself to some
+  sign-in is stood in for by a wrapper around the real `claude` CLI.
+  On the Codex leg only, converse also starts the gateway on a Codex
+  subscription login whose access token the account model list answers with
+  401, and requires the real `codex` CLI to renew the login, the leg to be
+  ready and a Codex `spawn` to be placed; a login whose renewal is refused must
+  still be reported as rejected. OpenAI's account model list and sign-in token
+  renewal are stood in for by the scripted model server. A test module limits itself to some
   harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
@@ -149,6 +155,10 @@ the map.
   agent spawned there answers a turn. Its model is the e2e fake model on
   Tightbeam's local-model provider and its pi CLI is the one the Harklight
   compatibility harness pins, so it needs no credential.
+- **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
+  both directly and as `node tightbeam-select`, from an install root under a
+  package.json that says `"type": "module"` and from one with no package.json
+  above it.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to

@@ -103,7 +103,9 @@ paths = [
   "lib/tightbeam/harness_process*.ex",
   "lib/tightbeam/schema.ex",
   "lib/tightbeam/schema/**",
+  "lib/tightbeam/db.ex",
   "lib/tightbeam/db/**",
+  "lib/tightbeam/db_reader.ex",
   "lib/tightbeam/live_base_*.ex",
   "packaging/tightbeam-gateway",
 ]
@@ -182,6 +184,16 @@ paths = [
   "lib/tightbeam/harness/pi.ex",
   "priv/pi-launcher.cjs",
   "e2e/pi_launch_test.exs",
+]
+
+[area.select-cjs]
+# The packaged selector runs when its install root is under a package.json
+# that says "type": "module" (e2e/select_cjs_test.exs). It needs no harness leg
+# or credential.
+paths = [
+  "packaging/tightbeam-select",
+  "packaging/assemble.sh",
+  "e2e/select_cjs_test.exs",
 ]
 
 [area."manual:pi"]

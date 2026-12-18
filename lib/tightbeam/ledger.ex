@@ -1167,6 +1167,9 @@ defmodule Tightbeam.Ledger do
   defp claim_account_route(_txn, _session_key, false), do: :legacy
 
   defp claim_account_route(txn, session_key, true) do
+    # A pinned session runs on its pinned account; others on the serving one.
+    account_column = Tightbeam.SessionAccountPins.effective_sql("sessions", "serving.accountId")
+
     {trial_seq, trial_join} =
       case Txn.q(
              txn,
@@ -1183,15 +1186,16 @@ defmodule Tightbeam.Ledger do
     case Txn.q(
            txn,
            """
-           SELECT serving.accountId, account.slot, account.signedInAt, account.loginState,
+           SELECT #{account_column}, account.slot, account.signedInAt, account.loginState,
                   account.enabled, #{trial_seq}, fence.adapterKey
-           FROM sessions INNER JOIN account_serving AS serving
+           FROM sessions LEFT JOIN account_serving AS serving
              ON sessions.harness = serving.harness AND sessions.host = serving.host
-           LEFT JOIN provider_accounts AS account ON account.id = serving.accountId
+           LEFT JOIN provider_accounts AS account ON account.id = #{account_column}
            #{trial_join}
            LEFT JOIN harness_park_fences AS fence
-             ON fence.adapterKey = serving.harness || ':shared@' || serving.host
+             ON fence.adapterKey = sessions.harness || ':shared@' || sessions.host
            WHERE sessions.sessionKey = ?1
+             AND (serving.harness IS NOT NULL OR #{account_column} IS NOT NULL)
            """,
            [session_key]
          ) do

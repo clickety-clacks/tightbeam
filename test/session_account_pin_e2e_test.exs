@@ -1,0 +1,598 @@
+defmodule Tightbeam.SessionAccountPinE2ETest do
+  @moduledoc """
+  A session pinned to a provider account runs on that account, and moving the
+  pin moves the session's next turn to the new account with the same
+  conversation. When a pinned account runs out, only the sessions pinned to it
+  wait.
+
+  Codex and Claude each have two logins on one host. Every login runs in its own
+  adapter, keyed by its slot as in production; each adapter is a scripted ACP
+  process that records which login saw which call. The gateway runs its real
+  lane manager, turn runner and verb handlers: pins are set through the `tune`
+  verb and the `spawn` verb, and read back through `inspect` (what
+  `tightbeam list` prints) and the session status read.
+  """
+  use Tightbeam.TestCase, async: false
+
+  alias Tightbeam.{
+    Archetypes,
+    DB,
+    Devices,
+    Gateway,
+    Identity,
+    LaneManager,
+    Ledger,
+    Model,
+    Org,
+    Projection,
+    ProviderAccounts,
+    Schema
+  }
+
+  alias Tightbeam.Acp.Adapter
+  alias Tightbeam.GatewayTurnFixture.CoordinatorStub
+
+  @host "testhost"
+  @user "tester"
+
+  @fake_acp ~S"""
+  const fs = require("node:fs");
+  const rl = require("node:readline").createInterface({ input: process.stdin });
+  const capturePath = process.env.CAPTURE_PATH;
+  const login = process.env.LOGIN;
+  const models = JSON.parse(process.env.MODELS);
+  let nextSession = 1;
+  const current = {};
+
+  const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\n");
+  const record = (entry) => fs.appendFileSync(capturePath, JSON.stringify({ login, ...entry }) + "\n");
+  const options = (sid) => [
+    {
+      id: "model",
+      currentValue: current[sid] || models[0],
+      options: models.map((value) => ({ value, name: value }))
+    }
+  ];
+
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.id === undefined) return;
+
+    if (msg.method === "initialize") {
+      send({
+        id: msg.id,
+        result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } } }
+      });
+      return;
+    }
+
+    if (msg.method === "session/new") {
+      const sid = login + "-sess-" + nextSession++;
+      record({ method: "session/new", sessionId: sid });
+      send({ id: msg.id, result: { sessionId: sid, configOptions: options(sid) } });
+      return;
+    }
+
+    if (msg.method === "session/load") {
+      record({ method: "session/load", sessionId: msg.params.sessionId });
+      send({ id: msg.id, result: { configOptions: options(msg.params.sessionId) } });
+      return;
+    }
+
+    if (msg.method === "session/set_config_option") {
+      if (msg.params.configId === "model") current[msg.params.sessionId] = msg.params.value;
+      send({ id: msg.id, result: { configOptions: options(msg.params.sessionId) } });
+      return;
+    }
+
+    if (msg.method === "session/prompt") {
+      const sid = msg.params.sessionId;
+      const text = (msg.params.prompt || []).map((part) => part.text || "").join("\n");
+      record({ method: "session/prompt", sessionId: sid, prompt: text });
+      if (fs.existsSync(process.env.QUOTA_DIR + "/" + login)) {
+        // This login has run out: the provider's usage-limit error.
+        send({
+          id: msg.id,
+          error: { code: -32603, message: "usage limit reached", data: { codexErrorInfo: "usageLimitExceeded" } }
+        });
+        return;
+      }
+      send({
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done on " + login } }
+        }
+      });
+      send({ id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    send({ id: msg.id, result: {} });
+  });
+  """
+
+  defmodule CatalogStub do
+    use GenServer
+
+    def start_link(entries), do: GenServer.start_link(__MODULE__, entries)
+    def init(entries), do: {:ok, entries}
+
+    def handle_call({:models, host, harness}, _from, entries),
+      do: {:reply, {:ok, Map.get(entries, {host, harness}, [])}, entries}
+
+    def handle_call(_msg, _from, entries), do: {:reply, :ok, entries}
+  end
+
+  @harnesses %{
+    "codex" => %{provider: "openai", model: "gpt-test-large", atom: :codex},
+    "claude" => %{provider: "anthropic", model: "claude-test-large", atom: :claude},
+    # The repository's test harness: no provider-account code of its own.
+    "fixture" => %{provider: "fixture_provider", model: "fixture-model", atom: :fixture}
+  }
+
+  setup do
+    saved_env =
+      for key <- [:base_dir, :autostart, :local_host_name, :provider_accounts_enabled],
+          into: %{} do
+        {key, Application.fetch_env(:tightbeam, key)}
+      end
+
+    nonce = System.unique_integer([:positive])
+    scratch = Path.join(System.tmp_dir!(), "session-account-pin-e2e-#{nonce}")
+    runtime = Tightbeam.GuardRuntimeFixture.prepare!(scratch, "session_account_pin_unused.exs")
+    base = runtime.base
+
+    on_exit(fn ->
+      Enum.each(saved_env, fn
+        {key, {:ok, value}} -> Application.put_env(:tightbeam, key, value)
+        {key, :error} -> Application.delete_env(:tightbeam, key)
+      end)
+
+      File.rm_rf!(scratch)
+    end)
+
+    Application.put_env(:tightbeam, :provider_accounts_enabled, true)
+
+    db_name = :"session_account_pin_db_#{nonce}"
+
+    db =
+      start_supervised!(
+        {DB,
+         path: Path.join(base, "state.db"),
+         payload_root: runtime.payload,
+         name: db_name,
+         guard_inputs: []},
+        id: db_name
+      )
+
+    :ok = DB.assert_base_admitted!(db, base)
+    :initialized = Identity.init!(base)
+    :ok = Schema.ensure_all(db, provider_accounts_enabled: true)
+    _ = Archetypes.load!(base)
+    Devices.add_user(db, @user, true)
+
+    bin_dir = Path.join(base, "bin")
+    File.mkdir_p!(bin_dir)
+
+    for name <- ["claude", "codex", "cursor", "pi", "fixture"] do
+      path = Path.join(bin_dir, name)
+      File.write!(path, "#!/bin/sh\necho fixture-only\n")
+      File.chmod!(path, 0o755)
+    end
+
+    # The installed adapter binary that host readiness checks before a spawn.
+    installed_adapter = Path.join([base, "adapters", "node_modules", ".bin", "fixture-acp"])
+    File.mkdir_p!(Path.dirname(installed_adapter))
+    File.write!(installed_adapter, "#!/bin/sh\n")
+    File.chmod!(installed_adapter, 0o755)
+    fixture_home = Tightbeam.Homes.home_path(base, @host, :fixture)
+    File.mkdir_p!(fixture_home)
+    File.write!(Path.join(fixture_home, "fixture.json"), "fixture-token")
+
+    fake_script = Path.join(base, "fake_acp.js")
+    capture_path = Path.join(base, "captured.jsonl")
+    quota_dir = Path.join(base, "quota")
+    File.mkdir_p!(quota_dir)
+    File.write!(fake_script, @fake_acp)
+
+    Application.put_env(:tightbeam, :base_dir, base)
+    Application.put_env(:tightbeam, :autostart, false)
+    Application.put_env(:tightbeam, :local_host_name, @host)
+
+    now = System.system_time(:millisecond)
+
+    # Two logins per harness: the shared one (serving) and a second one.
+    accounts =
+      for {harness, spec} <- @harnesses, into: %{} do
+        {:ok, :ok} =
+          ProviderAccounts.record_existing_shared(
+            db,
+            @host,
+            spec.provider,
+            harness,
+            "subscription",
+            "signed_in",
+            "ok",
+            now
+          )
+
+        shared = ProviderAccounts.shared_id(db, harness, @host)
+
+        {:ok, row} =
+          ProviderAccounts.onboarding_target(db, @host, spec.provider, harness, "new", "Second")
+
+        {:ok, :ok} =
+          ProviderAccounts.mark_signed_in(db, row["id"], %{"identityReason" => "not_checked"})
+
+        {harness, %{shared: shared, second: row["id"]}}
+      end
+
+    start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
+    start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
+
+    lane_sup = :"session_account_pin_lane_sup_#{nonce}"
+    start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: lane_sup})
+
+    adapter = fn harness, login ->
+      spec = @harnesses[harness]
+
+      start_supervised!(
+        {Adapter,
+         harness: spec.atom,
+         cmd: [System.find_executable("node"), fake_script],
+         env: [
+           {"CAPTURE_PATH", capture_path},
+           {"QUOTA_DIR", quota_dir},
+           {"LOGIN", "#{harness}-#{login}"},
+           {"MODELS", JSON.encode!([spec.model])}
+         ],
+         cwd: base,
+         db: db},
+        id: :"#{harness}_#{login}_adapter"
+      )
+    end
+
+    adapters =
+      for harness <- Map.keys(@harnesses), login <- [:shared, :second], into: %{} do
+        {{harness, login}, adapter.(harness, login)}
+      end
+
+    routes =
+      for {harness, ids} <- accounts,
+          {slot, login} <- [{"shared", :shared}, {ids.second, :second}],
+          into: %{} do
+        {{@harnesses[harness].atom, slot, @host}, adapters[{harness, login}]}
+      end
+
+    start_supervised!({CoordinatorStub, fn key -> {:ok, Map.fetch!(routes, key), 1} end})
+
+    entry = fn family, provider ->
+      %{
+        family: family,
+        context: nil,
+        display_name: family,
+        name: family,
+        efforts: [],
+        max_input_tokens: 200_000,
+        capabilities: %{},
+        provider: provider
+      }
+    end
+
+    catalog =
+      start_supervised!(
+        {CatalogStub,
+         %{
+           {@host, "codex"} => [entry.("gpt-test-large", :openai)],
+           {@host, "claude"} => [entry.("claude-test-large", :anthropic)],
+           {@host, "fixture"} => [entry.("fixture-model", :fixture_provider)]
+         }}
+      )
+
+    config = %{
+      base_dir: base,
+      cwd: base,
+      db: db,
+      port: 0,
+      default_harness: :codex,
+      default_model: Model.new("gpt-test-large"),
+      max_live_sessions_per_user: 50,
+      wake_tick_ms: 1_000,
+      onboarding_lease_ms: 1_800_000,
+      model_catalog: catalog,
+      provider_accounts_enabled: true,
+      credential_status: fn _provider, _machine -> :onboarded end,
+      patch_adapter: fn _harness, _path -> :ok end
+    }
+
+    {LaneManager, gateway_lane_opts} =
+      config
+      |> Gateway.children()
+      |> Enum.find(&match?({LaneManager, _}, &1))
+
+    owner = self()
+    on_terminal = Keyword.fetch!(gateway_lane_opts, :on_terminal)
+
+    lane_manager =
+      start_supervised!(
+        {LaneManager,
+         db: db,
+         lane_sup: lane_sup,
+         task_sup: Tightbeam.TurnTaskSupervisor,
+         wake_scheduler: Tightbeam.WakeScheduler,
+         runner: Keyword.fetch!(gateway_lane_opts, :runner),
+         on_terminal: fn session_key, seq ->
+           on_terminal.(session_key, seq)
+           send(owner, {:turn_terminal, session_key, seq})
+         end,
+         provider_accounts_enabled: true,
+         interval: 60_000,
+         name: LaneManager}
+      )
+
+    for {key, harness} <- [
+          {"cx-pinned", "codex"},
+          {"cx-free", "codex"},
+          {"cl-pinned", "claude"}
+        ] do
+      spec = @harnesses[harness]
+
+      Org.create(db, %{
+        session_key: key,
+        display_name: key,
+        owner_user_id: @user,
+        origin: "user:#{@user}",
+        archetype: "default",
+        host: @host,
+        harness: harness,
+        provider: spec.provider,
+        model: Model.new(spec.model)
+      })
+    end
+
+    %{
+      db: db,
+      capture_path: capture_path,
+      quota_dir: quota_dir,
+      lane_manager: lane_manager,
+      accounts: accounts,
+      handlers: Gateway.handlers(Map.put(config, :lane_manager, lane_manager))
+    }
+  end
+
+  for {session, harness} <- [{"cx-pinned", "codex"}, {"cl-pinned", "claude"}] do
+    test "a #{harness} session pinned to an account runs there and moves with its conversation",
+         ctx do
+      session = unquote(session)
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+
+      # Unpinned, the session follows the serving (shared) login.
+      assert %{id: ^shared, pinned: false} = listed_account(ctx, session)
+      first = send_message(ctx, session, "BEFORE_PIN")
+      assert_receive {:turn_terminal, ^session, ^first}, 10_000
+      assert turn(ctx.db, first) == ["delivered", nil, shared]
+      assert [%{"sessionId" => conversation}] = calls(ctx, "session/new", "#{harness}-shared")
+
+      # An agent pins it to the second login.
+      assert %{ok: true, account: %{id: ^second, label: "Second", pinned: true}} =
+               tune_account(ctx, session, second)
+
+      assert %{id: ^second, pinned: true} = listed_account(ctx, session)
+      assert %{id: ^second, pinned: true} = Gateway.session_status(session, ctx.db).display.account
+
+      on_second = send_message(ctx, session, "ON_SECOND")
+      assert_receive {:turn_terminal, ^session, ^on_second}, 10_000
+      assert turn(ctx.db, on_second) == ["delivered", nil, second]
+      assert prompted_by(ctx, "ON_SECOND") == ["#{harness}-second"]
+
+      # The second login loaded the same conversation rather than starting one.
+      assert [%{"sessionId" => ^conversation}] = calls(ctx, "session/load", "#{harness}-second")
+      assert calls(ctx, "session/new", "#{harness}-second") == []
+
+      # Moving the pin back moves the next turn, still the same conversation.
+      assert %{ok: true, account: %{id: ^shared, pinned: true}} =
+               tune_account(ctx, session, shared)
+
+      back = send_message(ctx, session, "BACK_ON_SHARED")
+      assert_receive {:turn_terminal, ^session, ^back}, 10_000
+      assert turn(ctx.db, back) == ["delivered", nil, shared]
+      assert [%{"sessionId" => ^conversation}] = prompts(ctx, "BACK_ON_SHARED")
+
+      # "none" returns it to following the serving login.
+      assert %{ok: true, account: %{id: ^shared, pinned: false}} =
+               tune_account(ctx, session, "none")
+    end
+  end
+
+  test "a serving change does not move a pinned session", ctx do
+    %{shared: shared, second: second} = ctx.accounts["codex"]
+
+    assert %{ok: true} = tune_account(ctx, "cx-pinned", shared)
+    use_account(ctx.db, "codex", second)
+
+    pinned = send_message(ctx, "cx-pinned", "PINNED_AFTER_SWITCH")
+    assert_receive {:turn_terminal, "cx-pinned", ^pinned}, 10_000
+    assert turn(ctx.db, pinned) == ["delivered", nil, shared]
+
+    free = send_message(ctx, "cx-free", "FREE_AFTER_SWITCH")
+    assert_receive {:turn_terminal, "cx-free", ^free}, 10_000
+    assert turn(ctx.db, free) == ["delivered", nil, second]
+
+    assert %{id: ^shared, pinned: true} = listed_account(ctx, "cx-pinned")
+    assert %{id: ^second, pinned: false} = listed_account(ctx, "cx-free")
+  end
+
+  test "spawn --account places and pins the new session on the account", ctx do
+    # The repository's fixture harness offers no per-account homes, so its
+    # pinned login is its shared one; serving moves to the other login so that
+    # only the pin can put the turn on the shared login.
+    %{shared: shared, second: second} = ctx.accounts["fixture"]
+    use_account(ctx.db, "fixture", second)
+
+    assert %{session_key: key} =
+             ctx.handlers["spawn"].(%{
+               origin: "user:#{@user}",
+               session_key: nil,
+               params: %{
+                 display_name: "Pinned at spawn",
+                 idempotency_key: "pinned-at-spawn",
+                 account: shared
+               }
+             })
+
+    assert %{harness: "fixture", host: @host} = Org.get(ctx.db, key)
+    assert %{id: ^shared, pinned: true} = listed_account(ctx, key)
+
+    seq = send_message(ctx, key, "SPAWNED_PINNED")
+    assert_receive {:turn_terminal, ^key, ^seq}, 10_000
+    assert turn(ctx.db, seq) == ["delivered", nil, shared]
+    assert prompted_by(ctx, "SPAWNED_PINNED") == ["fixture-shared"]
+
+    # A harness or host that is not the account's is refused before anything is created.
+    assert %{code: "account_route_mismatch"} =
+             ctx.handlers["spawn"].(%{
+               origin: "user:#{@user}",
+               session_key: nil,
+               params: %{
+                 display_name: "Mismatched",
+                 idempotency_key: "pinned-mismatch",
+                 harness: "codex",
+                 account: shared
+               }
+             })
+  end
+
+  for switching <- ["off", "on"] do
+    test "a pinned account running out holds only its own session (automatic switching #{switching})",
+         ctx do
+      %{shared: shared, second: second} = ctx.accounts["codex"]
+
+      if unquote(switching) == "on" do
+        {:ok, _} =
+          DB.transaction(ctx.db, fn txn ->
+            Tightbeam.AccountSelection.set_switching_in_txn(txn, "codex", "on", false)
+          end)
+      end
+
+      assert %{ok: true} = tune_account(ctx, "cx-pinned", second)
+      File.write!(Path.join(ctx.quota_dir, "codex-second"), "")
+
+      limited = send_message(ctx, "cx-pinned", "PINNED_LIMITED")
+      assert_receive {:turn_terminal, "cx-pinned", ^limited}, 10_000
+      assert ["failed", error, ^second] = turn(ctx.db, limited)
+      assert error =~ "usageLimitExceeded"
+
+      # Sessions on the serving account keep running, and their turns do not
+      # put the held message back on the account that ran out.
+      for text <- ["FREE_AFTER_LIMIT_1", "FREE_AFTER_LIMIT_2"] do
+        free = send_message(ctx, "cx-free", text)
+        assert_receive {:turn_terminal, "cx-free", ^free}, 10_000
+        assert turn(ctx.db, free) == ["delivered", nil, shared]
+      end
+
+      refute_receive {:turn_terminal, "cx-pinned", _}, 1_000
+      assert prompted_by(ctx, "PINNED_LIMITED") == ["codex-second"]
+      assert %{id: ^second, pinned: true} = listed_account(ctx, "cx-pinned")
+
+      if unquote(switching) == "off" do
+        # Pinning the session elsewhere runs the held message there.
+        assert %{ok: true} = tune_account(ctx, "cx-pinned", shared)
+      else
+        # The account's limit clearing runs the held message on it again.
+        File.rm!(Path.join(ctx.quota_dir, "codex-second"))
+        [limit] = Enum.filter(ProviderAccounts.limits(ctx.db, second), &is_nil(&1["clearedAt"]))
+
+        {:ok, :ok} =
+          DB.transaction(
+            ctx.db,
+            &Tightbeam.AccountSelection.clear_limit_in_txn(&1, limit["id"], System.system_time(:millisecond), "reset_passed")
+          )
+
+        :ok = LaneManager.ensure_lane(ctx.lane_manager, "cx-pinned")
+      end
+
+      assert_receive {:turn_terminal, "cx-pinned", redelivered}, 10_000
+      assert redelivered != limited
+      expected = if unquote(switching) == "off", do: shared, else: second
+      assert turn(ctx.db, redelivered) == ["delivered", nil, expected]
+      assert List.last(prompted_by(ctx, "PINNED_LIMITED")) == if(unquote(switching) == "off", do: "codex-shared", else: "codex-second")
+    end
+  end
+
+  test "an account on another harness cannot be pinned", ctx do
+    %{second: claude_second} = ctx.accounts["claude"]
+
+    assert %{code: "account_route_mismatch"} = tune_account(ctx, "cx-pinned", claude_second)
+    assert %{code: "unknown_account"} = tune_account(ctx, "cx-pinned", "acct_missing")
+    assert %{pinned: false} = listed_account(ctx, "cx-pinned")
+  end
+
+  defp tune_account(ctx, session_key, account) do
+    ctx.handlers["tune"].(%{
+      origin: "user:#{@user}",
+      session_key: session_key,
+      params: %{setting: "set_account", account: account}
+    })
+  end
+
+  defp listed_account(ctx, session_key) do
+    %{sessions: sessions} =
+      ctx.handlers["inspect"].(%{origin: "user:#{@user}", session_key: nil, params: %{}})
+
+    sessions |> Enum.find(&(&1.session_key == session_key)) |> Map.fetch!(:account)
+  end
+
+  defp use_account(db, harness, account_id) do
+    %{"revision" => revision} = ProviderAccounts.serving(db, harness, @host)
+    assert {:ok, {:ok, _}} = ProviderAccounts.use_account(db, account_id, revision)
+  end
+
+  defp send_message(ctx, session_key, content) do
+    {:appended, message} =
+      Projection.append(ctx.db, %{
+        session_key: session_key,
+        role: "user",
+        sender: "user:#{@user}",
+        content: content,
+        attachments: []
+      })
+
+    {:ok, seq} =
+      Ledger.enqueue(ctx.db, %{
+        session_key: session_key,
+        message_id: message.id,
+        origin: "user:#{@user}",
+        prompt: content
+      })
+
+    :ok = LaneManager.ensure_lane(ctx.lane_manager, session_key)
+    seq
+  end
+
+  defp turn(db, seq) do
+    {:ok, [row]} = DB.query(db, "SELECT status, error, accountId FROM turns WHERE seq=?1", [seq])
+    row
+  end
+
+  defp captured(ctx) do
+    case File.read(ctx.capture_path) do
+      {:ok, body} -> body |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+      {:error, :enoent} -> []
+    end
+  end
+
+  defp calls(ctx, method, login),
+    do: Enum.filter(captured(ctx), &(&1["method"] == method and &1["login"] == login))
+
+  defp prompts(ctx, text),
+    do:
+      Enum.filter(
+        captured(ctx),
+        &(&1["method"] == "session/prompt" and String.contains?(&1["prompt"], text))
+      )
+
+  defp prompted_by(ctx, text), do: Enum.map(prompts(ctx, text), & &1["login"])
+end

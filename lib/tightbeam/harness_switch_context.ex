@@ -1600,7 +1600,7 @@ defmodule Tightbeam.HarnessSwitchContext do
     credential_status = get(config, :harness_switch_credential_status, &compactor_credential/2)
 
     with :ok <- compactor_placement(config, db, host, harness),
-         {:ok, account} <- compactor_account(config, db, host, harness),
+         {:ok, account} <- compactor_account(config, db, session, harness),
          :ok <- compactor_model_available(db, host, harness, model, account),
          {:ok, selection} <- compactor_selection(host, harness, model, catalog),
          :onboarded <-
@@ -1641,7 +1641,9 @@ defmodule Tightbeam.HarnessSwitchContext do
     end
   end
 
-  defp compactor_account(config, db, host, harness) do
+  # A session pinned to an account on the compactor's harness compacts there;
+  # otherwise compaction uses the account serving that harness on the host.
+  defp compactor_account(config, db, session, harness) do
     if Map.get(config, :provider_accounts_enabled, false) and
          function_exported?(harness, :conversation_directory, 0) do
       case DB.query(
@@ -1649,10 +1651,16 @@ defmodule Tightbeam.HarnessSwitchContext do
              """
              SELECT account.id,account.slot,account.loginState,account.enabled
              FROM account_serving serving
-             LEFT JOIN provider_accounts account ON account.id=serving.accountId
+             LEFT JOIN provider_accounts account ON account.id=COALESCE(
+               (SELECT pin.accountId FROM session_account_pins pin
+                JOIN provider_accounts pinned ON pinned.id=pin.accountId
+                  AND pinned.harness=serving.harness AND pinned.host=serving.host
+                  AND pinned.loginState!='removed'
+                WHERE pin.sessionKey=?3),
+               serving.accountId)
              WHERE serving.harness=?1 AND serving.host=?2
              """,
-             [harness.wire_name(), host]
+             [harness.wire_name(), session.host, Map.get(session, :session_key)]
            ) do
         {:ok, []} -> {:ok, nil}
         {:ok, [[id, slot, "signed_in", 1]]} -> {:ok, %{account_id: id, account_slot: slot}}

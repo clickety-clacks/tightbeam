@@ -3089,6 +3089,7 @@ defmodule Tightbeam.Gateway do
       %{
         family: model.family,
         context: model.context,
+        name: id,
         display_name: id,
         efforts: metadata["efforts"] || [],
         max_input_tokens: metadata["max_input_tokens"],
@@ -3155,6 +3156,13 @@ defmodule Tightbeam.Gateway do
 
         unsupported = fn reason -> %{supported: false, reason: reason} end
         runtime_model = runtime_projection.model
+
+        # The session's own model list falls back to the known models exactly
+        # as the org-options picker does; it stays advisory.
+        listed =
+          if enabled,
+            do: known_models_when_empty(catalog, Harness.enabled_module(session.harness)),
+            else: catalog
 
         retired_subscription? =
           Harness.retired_subscription_catalog?(session.harness, catalog_health)
@@ -3236,6 +3244,7 @@ defmodule Tightbeam.Gateway do
             harness: session.harness,
             host: session.host,
             credentialKind: credential_kind,
+            account: Map.get(Tightbeam.SessionAccountPins.accounts(db, [session_key]), session_key),
             authMode: nil,
             reasoningLevel: runtime_model && runtime_model.effort,
             thinkingLevel: nil,
@@ -3260,7 +3269,7 @@ defmodule Tightbeam.Gateway do
                   supported: true,
                   options:
                     Enum.map(
-                      catalog,
+                      listed,
                       &Map.merge(
                         %{title: &1.name, value: wire_identity(&1), enabled: true},
                         wire_model(&1)
@@ -3293,7 +3302,7 @@ defmodule Tightbeam.Gateway do
               # `model`/`context`/`efforts` are the row's named fields.
               models:
                 Enum.map(
-                  catalog,
+                  listed,
                   &Map.merge(
                     %{name: &1.name, provider: Atom.to_string(&1.provider)},
                     wire_model(&1)
@@ -3540,7 +3549,7 @@ defmodule Tightbeam.Gateway do
 
   # An agent reading `inspect` sees the identity as FIELDS, the same way it
   # supplies them back on spawn.
-  defp inspect_session(session, associations, fyis) do
+  defp inspect_session(session, associations, fyis, accounts) do
     item =
       session
       |> Map.take([
@@ -3560,7 +3569,10 @@ defmodule Tightbeam.Gateway do
       |> Map.merge(published_identity(session.model))
       |> Map.put(:capabilities, StateResources.session(session)["capabilities"])
 
-    item = Map.put(item, :po_association, Map.get(associations, session.session_key))
+    item =
+      item
+      |> Map.put(:po_association, Map.get(associations, session.session_key))
+      |> Map.put(:account, Map.get(accounts, session.session_key))
 
     case Map.get(fyis, session.session_key) do
       nil -> item
@@ -8477,6 +8489,7 @@ defmodule Tightbeam.Gateway do
         keys = MapSet.new(session_keys)
         associations = SessionPoAssociations.get_many(db, session_keys)
         fyis = Tightbeam.RecordFyis.list_many(db, "session", session_keys)
+        accounts = Tightbeam.SessionAccountPins.accounts(db, session_keys)
 
         wakes =
           Wakes.list_pending(db)
@@ -8507,7 +8520,7 @@ defmodule Tightbeam.Gateway do
 
         result =
           %{
-            sessions: Enum.map(sessions, &inspect_session(&1, associations, fyis)),
+            sessions: Enum.map(sessions, &inspect_session(&1, associations, fyis, accounts)),
             wakes: wakes,
             recurring_wakes:
               db
@@ -9438,7 +9451,10 @@ defmodule Tightbeam.Gateway do
                        max_live_sessions do
                   spawn_cap_exceeded(max_live_sessions, caller.owner_user_id)
                 else
-                  create_spawn(config, db, call, caller)
+                  case spawn_account_call(config, db, call) do
+                    {:ok, call} -> create_spawn(config, db, call, caller)
+                    {:error, denial} -> denial
+                  end
                 end
 
               refusal ->
@@ -9447,6 +9463,34 @@ defmodule Tightbeam.Gateway do
         end
     end
   end
+
+  # `spawn --account` places the session on the account's harness and host.
+  defp spawn_account_call(config, db, %{params: %{account: account} = p} = call)
+       when is_binary(account) do
+    with true <- Map.get(config, :provider_accounts_enabled, false),
+         {:ok, [[harness, host]]} <-
+           DB.query(
+             db,
+             "SELECT harness, host FROM provider_accounts WHERE id=?1 AND loginState!='removed'",
+             [account]
+           ) do
+      if (is_nil(p[:harness]) or p.harness == harness) and (is_nil(p[:host]) or p.host == host) do
+        {:ok, %{call | params: Map.merge(p, %{harness: harness, host: host})}}
+      else
+        {:error,
+         account_pin_error(
+           {:account_route_mismatch, %{harness: p[:harness] || harness, host: p[:host] || host},
+            %{harness: harness, host: host}},
+           account
+         )}
+      end
+    else
+      false -> {:error, provider_accounts_disabled_error()}
+      {:ok, []} -> {:error, account_pin_error(:unknown_account, account)}
+    end
+  end
+
+  defp spawn_account_call(_config, _db, call), do: {:ok, call}
 
   defp spawn_caller(_db, %{principal: {:remedy, %{action: "spawn", owner: owner}}})
        when is_binary(owner),
@@ -9858,6 +9902,16 @@ defmodule Tightbeam.Gateway do
 
                     staffing ->
                       session = Org.create_in_txn(txn, input)
+
+                      if is_binary(p[:account]) do
+                        {:ok, _} =
+                          Tightbeam.SessionAccountPins.pin_in_txn(
+                            txn,
+                            session.session_key,
+                            p.account,
+                            call.origin
+                          )
+                      end
 
                       # Staffing-owner facts are stated as FYIs on the spawned session.
                       :ok =
@@ -10331,6 +10385,12 @@ defmodule Tightbeam.Gateway do
       p[:setting] == "remove_override" ->
         remove_override_result(config, db, call)
 
+      p[:setting] == "set_account" and is_binary(p[:account]) ->
+        case runtime_tune_session(db, call) do
+          {:error, denial} -> denial
+          {:ok, session} -> set_account_result(config, db, call, session, p.account)
+        end
+
       p[:setting] == "set_model" and is_binary(p[:model]) ->
         case runtime_tune_session(db, call) do
           {:error, denial} ->
@@ -10400,6 +10460,50 @@ defmodule Tightbeam.Gateway do
     :exit, reason ->
       best_effort_failed("reap_old_pi_session_worker", :exit, reason, __STACKTRACE__)
   end
+
+  # Pin a session to a provider account, or with "none" return it to the
+  # account serving its harness on its host. The next turn runs on the account;
+  # the conversation is loaded there, as for a serving change.
+  defp set_account_result(config, db, call, session, account) do
+    if Map.get(config, :provider_accounts_enabled, false) do
+      account_id = if account == "none", do: nil, else: account
+
+      case Tightbeam.SessionAccountPins.pin(db, session.session_key, account_id, call[:origin]) do
+        {:ok, current} ->
+          # A turn or decision held on the previous account can run now.
+          Tightbeam.CoordinatorHoldDecisions.changed()
+          lane_manager = config[:lane_manager] || LaneManager
+          if GenServer.whereis(lane_manager), do: LaneManager.ensure_lane(lane_manager, session.session_key)
+          %{ok: true, sessionKey: session.session_key, account: current}
+
+        {:error, reason} ->
+          account_pin_error(reason, account)
+      end
+    else
+      provider_accounts_disabled_error()
+    end
+  end
+
+  defp provider_accounts_disabled_error,
+    do:
+      tune_error(
+        "provider_accounts_disabled",
+        "provider accounts are not enabled on this gateway"
+      )
+
+  defp account_pin_error(:unknown_account, account),
+    do: tune_error("unknown_account", "no provider account #{account}; see `tightbeam accounts list`")
+
+  defp account_pin_error({:account_route_mismatch, session, account}, id),
+    do:
+      tune_error(
+        "account_route_mismatch",
+        "account #{id} serves #{account.harness} on host #{account.host}; " <>
+          "this session runs #{session.harness} on host #{session.host}"
+      )
+
+  defp account_pin_error(reason, _account),
+    do: tune_error("not_found", "session not found: #{inspect(reason)}")
 
   defp runtime_tune_session(db, call) do
     session = Org.get(db, call.session_key)

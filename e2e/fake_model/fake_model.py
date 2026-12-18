@@ -16,6 +16,16 @@ Endpoints:
   GET  /v1/models            Model list (see "models" below), in a shape
                              both the Anthropic and OpenAI clients accept.
   GET  /v1/models/<id>       One model from that list.
+  GET  /backend-api/codex/models
+                             The ChatGPT account's model list, which Tightbeam
+                             reads for a Codex subscription login. Answers 200
+                             only to the access token /oauth/token issues; any
+                             other token gets the 401 an aged-out or rejected
+                             login gets.
+  POST /oauth/token          Codex's login renewal (codex is pointed here with
+                             CODEX_REFRESH_TOKEN_URL_OVERRIDE). Issues new
+                             tokens, or refuses the refresh token
+                             "e2e-rejected-refresh" as expired.
 
 Usage: fake_model.py --port PORT --script RULES.json --log REQUESTS.jsonl
 
@@ -63,12 +73,33 @@ Each request is logged as one JSON line: method, path, API, header names (never
 values), model, stream flag, tool names, the rule applied and the reply kind.
 """
 import argparse
+import base64
 import json
 import os
 import sys
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+
+def unsigned_jwt(claims):
+    part = lambda value: base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
+    return "%s.%s.e2e" % (part({"alg": "none", "typ": "JWT"}), part(claims))
+
+
+# What /oauth/token issues. Codex reads the plan and account out of the id
+# token and the expiry out of the access token; neither is checked by anyone.
+RENEWED_ACCESS_TOKEN = unsigned_jwt({"exp": 4102444800, "sub": "e2e-renewed"})
+RENEWED_ID_TOKEN = unsigned_jwt({
+    "email": "e2e@example.invalid",
+    "https://api.openai.com/auth": {
+        "chatgpt_plan_type": "pro",
+        "chatgpt_account_id": "e2e-account",
+        "chatgpt_user_id": "e2e-user",
+    },
+})
+REJECTED_REFRESH_TOKEN = "e2e-rejected-refresh"
 
 GATE_RULE = {
     "id": "builtin:gate-probe",
@@ -298,6 +329,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path == "/backend-api/codex/models":
+            return self._account_models()
         self._record("models")
         # One entry shape that both Anthropic and OpenAI clients accept. Tightbeam
         # keeps an Anthropic entry only with max_input_tokens and
@@ -325,6 +358,28 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, m)
         return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "unknown path"}})
 
+    def _account_models(self):
+        renewed = self.headers.get("authorization") == "Bearer " + RENEWED_ACCESS_TOKEN
+        self._record("account-models", rule="renewed" if renewed else "stale", reply_kind="models" if renewed else "401")
+        if not renewed:
+            return self._json(401, {"detail": "Could not parse your authentication token. Please try signing in again."})
+        levels = [{"effort": e, "description": e} for e in ("low", "medium", "high")]
+        return self._json(200, {"models": [
+            {"slug": m, "display_name": m, "supported_reasoning_levels": levels, "max_input_tokens": 200000}
+            for m in self.models_for_client()
+        ]})
+
+    def _oauth_token(self):
+        rejected = self._body().get("refresh_token") == REJECTED_REFRESH_TOKEN
+        self._record("oauth-token", rule="rejected" if rejected else "renewed", reply_kind="401" if rejected else "tokens")
+        if rejected:
+            return self._json(401, {"error": {"code": "refresh_token_expired", "message": "Refresh token expired."}})
+        return self._json(200, {
+            "id_token": RENEWED_ID_TOKEN,
+            "access_token": RENEWED_ACCESS_TOKEN,
+            "refresh_token": "e2e-renewed-refresh",
+        })
+
     def do_POST(self):
         try:
             self._post()
@@ -334,6 +389,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self):
         path = self.path.split("?")[0]
+        if path == "/oauth/token":
+            return self._oauth_token()
         if path == "/v1/messages":
             return self._anthropic(Request("anthropic", self._body()))
         if path == "/v1/responses":

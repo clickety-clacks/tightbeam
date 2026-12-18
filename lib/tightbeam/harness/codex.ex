@@ -892,14 +892,119 @@ defmodule Tightbeam.Harness.Codex do
         credential_provider()
       )
 
-    sh
-    |> Support.catalog_probe(
-      Support.catalog_probe_argv(
-        Map.get(state, :host_config, %{ssh: nil}).ssh,
-        probe_script(kind, auth, executable)
+    run = fn ->
+      sh
+      |> Support.catalog_probe(
+        Support.catalog_probe_argv(
+          Map.get(state, :host_config, %{ssh: nil}).ssh,
+          probe_script(kind, auth, executable)
+        )
       )
-    )
-    |> classify_extraction(kind, auth, executable)
+      |> classify_extraction(kind, auth, executable)
+    end
+
+    case {kind, run.()} do
+      # The access token in `auth.json` ages out on a host where no Codex ran to
+      # rotate it, and the account route answers that with the same 401 it gives
+      # a login that is gone. Codex renews its own login, so it is asked to, and
+      # the probe runs once more: only that second 401 says the login was
+      # rejected. A renewal that could not run says nothing about the login.
+      {:subscription, {:error, {:http_status, 401, _body}}} ->
+        with :ok <- renew_login(state, sh, executable), do: run.()
+
+      {_kind, result} ->
+        result
+    end
+  end
+
+  # `account/read` with `refreshToken` is Codex's own request for a renewal: it
+  # reloads `auth.json` under Codex's cross-process auth lock, renews through
+  # the login's issuer and rewrites the file in place. Codex answers the
+  # request once that attempt has finished, whether or not the account read
+  # that follows succeeds, so any answer means the attempt was made.
+  @login_renewal_js ~S"""
+  const {spawn} = require("node:child_process");
+  const binary = process.argv[1];
+  const home = process.argv[2];
+  const child = spawn(binary, ["app-server"], {
+    env: {...process.env, CODEX_HOME: home},
+    stdio: ["pipe", "pipe", "ignore"]
+  });
+  let done = false, buffer = "";
+  const timer = setTimeout(() => finish(1), 30000);
+  function finish(code) {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    child.kill();
+    process.exit(code);
+  }
+  function send(message) { child.stdin.write(JSON.stringify(message) + "\n"); }
+  child.on("error", () => finish(1));
+  child.on("exit", () => finish(1));
+  child.stdout.on("data", chunk => {
+    buffer += chunk;
+    if (buffer.length > 2000000) return finish(1);
+    let end;
+    while ((end = buffer.indexOf("\n")) >= 0 && !done) {
+      const line = buffer.slice(0, end);
+      buffer = buffer.slice(end + 1);
+      let reply;
+      try { reply = JSON.parse(line); }
+      catch { return finish(1); }
+      if (reply.id === 1) {
+        if (!reply.result) return finish(1);
+        send({method: "initialized"});
+        send({id: 2, method: "account/read", params: {refreshToken: true}});
+      } else if (reply.id === 2) {
+        finish(0);
+      }
+    }
+  });
+  send({id: 1, method: "initialize", params: {
+    clientInfo: {name: "tightbeam-catalog", title: "Tightbeam Catalog", version: "1"}
+  }});
+  """
+
+  # With provider accounts on, the login's home has a writer custodian, so the
+  # renewal runs as its idle writer and waits its turn behind a running adapter
+  # (which renews the login itself the next time it uses it).
+  defp renew_login(state, sh, executable) do
+    host = Map.get(state, :host_name, Placement.local_host_name())
+    binary = if match?({:bound, _}, executable), do: elem(executable, 1), else: "codex"
+
+    script = fn home ->
+      "exec node -e #{Support.shell_quote(@login_renewal_js)} " <>
+        "#{Support.shell_quote(binary)} #{Support.shell_quote(home)}"
+    end
+
+    result =
+      case Map.get(state.options, :account_writer_config) do
+        nil ->
+          home = Tightbeam.Homes.home_path(state.base_dir, host, :codex)
+          ssh = Map.get(state, :host_config, %{ssh: nil}).ssh
+          {:ok, sh.(Support.catalog_probe_argv(ssh, script.(home)))}
+
+        config ->
+          Tightbeam.Credentials.with_idle_account_writer(
+            config,
+            %{"host" => host, "harness" => wire_name(), "slot" => "shared"},
+            fn %{home: home} -> ["/bin/sh", "-c", script.(home)] end
+          )
+      end
+
+    case result do
+      {:ok, {_output, 0}} ->
+        :ok
+
+      {:ok, {output, exit}} ->
+        {:error,
+         {:codex_login_renewal_failed,
+          {:exit, exit, ErrorDiagnostic.encode_term(String.trim(output))}}}
+
+      {:error, reason} ->
+        {:error, {:codex_login_renewal_failed, reason}}
+    end
   end
 
   # codex-acp receives this same host/harness CODEX_PATH overlay when it

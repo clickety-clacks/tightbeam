@@ -268,7 +268,7 @@ defmodule Tightbeam.RecognitionDataFormatTest do
       :ok = GenServer.stop(first)
 
       {:ok, second} = boot.()
-      on_exit(fn -> if Process.alive?(second), do: GenServer.stop(second) end)
+      on_exit(fn -> await_owner_stop(second) end)
       :ok = Tightbeam.Schema.ensure_all(second)
       assert marker_count(second) == 1
 
@@ -286,6 +286,7 @@ defmodule Tightbeam.RecognitionDataFormatTest do
         send(retry, :retry)
         :sys.get_state(retry, 30_000)
       end
+
       assert {:ok, [["boot"]]} = DB.query(second, "SELECT mark FROM recognized_marks")
       assert {:ok, []} = DB.query(second, "SELECT id FROM pending_recognition")
     end
@@ -360,7 +361,7 @@ defmodule Tightbeam.RecognitionDataFormatTest do
       :ok = GenServer.stop(first)
 
       {:ok, second} = boot.()
-      on_exit(fn -> if Process.alive?(second), do: GenServer.stop(second) end)
+      on_exit(fn -> await_owner_stop(second) end)
 
       assert_raise Tightbeam.Schema.ShapeError,
                    ~r/incompatible pending_recognition predecessor/,
@@ -789,5 +790,13 @@ defmodule Tightbeam.RecognitionDataFormatTest do
     :ok = DB.execute(db, "UPDATE pending_recognition SET nextAt=0 WHERE flagged=0")
     send(retry, :retry)
     :sys.get_state(retry)
+  end
+
+  # The owner is linked to the test process, so the test's exit stops it in
+  # order (checkpoint and close). Wait for that stop instead of starting a
+  # second one that would race it.
+  defp await_owner_stop(owner) do
+    ref = Process.monitor(owner)
+    assert_receive {:DOWN, ^ref, :process, ^owner, _reason}, 30_000
   end
 end
