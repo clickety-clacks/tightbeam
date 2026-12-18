@@ -26,7 +26,7 @@ The sign-in step comes from the harness adapter: the gateway asks the adapter ho
 
 ## Capacity
 
-Each harness adapter reads its own capacity. Claude and Codex report their plan usage. Pi and Antigravity do not report usage to Tightbeam, so capacity for their accounts reads `CAPACITY_UNSUPPORTED`.
+Each harness adapter reads its own capacity through `capacity_usage/2`, for each account's own login home. Claude and Codex report their plan usage, and Antigravity reports its usage for the shared login and for each account. Pi does not report usage to Tightbeam, so capacity for its accounts reads `CAPACITY_UNSUPPORTED`.
 
 ## Automatic switching
 
