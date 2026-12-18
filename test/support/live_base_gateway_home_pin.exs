@@ -10,7 +10,7 @@ end
 
 defmodule GuardHomePin do
   import ExUnit.Assertions
-  alias Tightbeam.{ConnRegistry, Gateway, Identity, Ledger, Model, Org}
+  alias Tightbeam.{Gateway, Identity, Ledger, Model, Org}
   alias Tightbeam.GatewayTurnFixture.{AdapterStub, CoordinatorStub}
 
   def run do
@@ -30,16 +30,6 @@ defmodule GuardHomePin do
       {:ok, lane} = GenServer.start_link(GuardHomePinDoorbell, self())
       {:ok, adapter} = AdapterStub.start_link(self())
       {:ok, coordinator} = CoordinatorStub.start_link(adapter)
-      exact_registry = Tightbeam.ConnRegistry
-
-      {:ok, _ref, nil} =
-        ConnRegistry.register(exact_registry, %{
-          pid: self(),
-          user_id: "carla",
-          device_id: "home-pin",
-          is_admin: false,
-          subscriptions: MapSet.new(["chat"])
-        })
 
       try do
         manifest_path = Path.join([base, "identity", "archetypes", "default.toml"])
@@ -75,7 +65,6 @@ defmodule GuardHomePin do
         assert :appended =
                  Gateway.deliver_prompt("k1", "user:carla", "ping",
                    db: db,
-                   conn_registry: exact_registry,
                    lane_manager: lane,
                    device_id: "home-pin",
                    client_message_id: "c_home_pin"

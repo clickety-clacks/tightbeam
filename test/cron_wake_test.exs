@@ -56,10 +56,9 @@ defmodule Tightbeam.CronWakeTest do
         'anthropic','fable','testhost','active',1,1);
       """)
 
-    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
     lane = :"cron_lane_#{System.unique_integer([:positive])}"
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
-    %{db: db, delivery_opts: [conn_registry: registry, lane_manager: lane]}
+    %{db: db, delivery_opts: [lane_manager: lane]}
   end
 
   defp schedule(db, extra \\ %{}) do

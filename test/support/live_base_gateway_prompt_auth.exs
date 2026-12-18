@@ -12,7 +12,6 @@ defmodule GuardPromptAuth do
   import ExUnit.Assertions
 
   alias Tightbeam.{
-    ConnRegistry,
     DB,
     EventLog,
     Gateway,
@@ -87,19 +86,6 @@ defmodule GuardPromptAuth do
           }
         end)
 
-        exact_registry = Tightbeam.ConnRegistry
-
-        for device <- ["o6-prompt401"] do
-          {:ok, _ref, nil} =
-            ConnRegistry.register(exact_registry, %{
-              pid: self(),
-              user_id: "carla",
-              device_id: device,
-              is_admin: false,
-              subscriptions: MapSet.new(["chat"])
-            })
-        end
-
         config = %{
           config
           | default_harness: :claude,
@@ -111,7 +97,7 @@ defmodule GuardPromptAuth do
           Gateway.children(config) |> Enum.find(&match?({Tightbeam.LaneManager, _}, &1))
 
         runner = Keyword.fetch!(lane_opts, :runner)
-        prove(db, lane, exact_registry, runner)
+        prove(db, lane, runner)
       after
         GenServer.stop(catalog)
         GenServer.stop(coordinator)
@@ -121,7 +107,7 @@ defmodule GuardPromptAuth do
     end)
   end
 
-  defp prove(db, lane, exact_registry, runner) do
+  defp prove(db, lane, runner) do
     # Incident-faithful: catalog LEFT FRESH — real expiry is storage-blind, so health gives
     # NO signal. The only signal is the :prompt auth-fault shape.
     assert {_entries, :fresh} = ModelCatalog.get("testhost", "claude", ModelCatalog)
@@ -129,7 +115,6 @@ defmodule GuardPromptAuth do
     assert :appended =
              Gateway.deliver_prompt("k1", "user:carla", "fail this turn",
                db: db,
-               conn_registry: exact_registry,
                lane_manager: lane,
                device_id: "o6-prompt401",
                client_message_id: "c_o6_prompt401"

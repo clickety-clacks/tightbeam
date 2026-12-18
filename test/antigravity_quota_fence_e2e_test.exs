@@ -3,7 +3,6 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
 
   alias Tightbeam.{
     Archetypes,
-    ConnRegistry,
     DB,
     Devices,
     Gateway,
@@ -320,7 +319,6 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     Application.put_env(:tightbeam, :antigravity_cli, "/fixture/agy")
     Application.put_env(:tightbeam, :antigravity_native_home, "/fixture/antigravity/home")
 
-    start_supervised!({ConnRegistry, name: ConnRegistry})
     start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
     start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
 

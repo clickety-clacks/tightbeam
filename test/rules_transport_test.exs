@@ -5,14 +5,12 @@ defmodule Tightbeam.RulesTransportTest do
   import Plug.Conn
   import Plug.Test
 
-  alias Tightbeam.{ConnRegistry, DB, Devices, EventLog, Org, Roles, Rules}
+  alias Tightbeam.{DB, Devices, EventLog, Org, Roles, Rules}
   alias Tightbeam.Wire.Router
 
   setup do
     db = :"rules_transport_db_#{System.unique_integer([:positive])}"
-    registry = :"rules_transport_registry_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
-    start_supervised!({ConnRegistry, name: registry})
     :ok = Tightbeam.Schema.ensure_all(db)
     {:ok, _} = DB.query(db, "CREATE TABLE domain_mutations (transport TEXT NOT NULL)")
 

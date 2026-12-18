@@ -1,6 +1,6 @@
 defmodule GuardClientWire do
   import ExUnit.Assertions
-  alias Tightbeam.{Model, ConnRegistry, DB, Gateway, Org, Rules}
+  alias Tightbeam.{Model, DB, Gateway, Org, Rules}
   alias Tightbeam.ClientE2E.{Journeys, SimClient}
   alias Tightbeam.Wire.Router
 
@@ -102,11 +102,6 @@ defmodule GuardClientWire do
 
     start_supervised!({Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub})
 
-    start_supervised!(%{
-      id: :client_e2e_conn_registry,
-      start: {ConnRegistry, :start_link, [[name: Tightbeam.ConnRegistry]]}
-    })
-
     handlers = Gateway.handlers(%{db: db, base_dir: base_dir, port: 0})
     Rules.load!(Path.join(base_dir, "no-rules"), Map.keys(handlers))
 
@@ -115,7 +110,6 @@ defmodule GuardClientWire do
         db: db,
         base_dir: base_dir,
         handlers: handlers,
-        conn_registry: Tightbeam.ConnRegistry,
         cli_token: @cli_token,
         session_status: fn _key -> nil end,
         defaults: %{

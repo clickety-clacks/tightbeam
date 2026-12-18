@@ -16,7 +16,6 @@ defmodule Tightbeam.TranscriptTest do
   import Plug.Conn
 
   alias Tightbeam.{
-    ConnRegistry,
     DB,
     Dispatch,
     Gateway,
@@ -494,7 +493,6 @@ defmodule Tightbeam.TranscriptTest do
   ## Proof 8 — schema and attribution
 
   test "proof 8: entries match the pinned key set and carry their turn's attribution", ctx do
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
     # A REAL production write: one transaction commits the echo and its turn.

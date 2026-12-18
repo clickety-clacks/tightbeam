@@ -38,7 +38,6 @@ defmodule GatewayHarnessRefusal do
           db: db,
           base_dir: base,
           handlers: handlers,
-          conn_registry: Tightbeam.ConnRegistry,
           cli_token: token,
           adapter_coordinator: Tightbeam.AdapterCoordinator,
           session_status: fn _key -> nil end,

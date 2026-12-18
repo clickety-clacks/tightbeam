@@ -509,7 +509,6 @@ defmodule Tightbeam.CliIntegrationTest do
   test "session-connect composes explicit organization identity with automatic session identity",
        ctx do
     start_supervised!({Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub})
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
 
     env = [
       {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
@@ -774,7 +773,6 @@ defmodule Tightbeam.CliIntegrationTest do
   end
 
   test "session rename uses stable keys and preserves history, assignment, and ownership", ctx do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     run = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir, stderr_to_stdout: true) end
     owner_id = ctx.session.owner_user_id
 
@@ -1400,7 +1398,6 @@ defmodule Tightbeam.CliIntegrationTest do
     assert help =~ "--after-turn"
     assert help =~ "--predicate"
     assert help =~ "--fallback-after"
-    registry = start_supervised!({Tightbeam.ConnRegistry, name: :d3_cli_registry})
     # Stop at the durable notification boundary; do not start an agent/provider lane.
     lane =
       spawn_link(fn ->
@@ -1429,11 +1426,10 @@ defmodule Tightbeam.CliIntegrationTest do
            sender: wake.origin,
            target_gate: if(wake.target_gate == 0, do: nil, else: wake),
            fire_wake_in_txn: wake.origin == "process:tightbeam",
-           conn_registry: registry,
            lane_manager: lane
          )
        end,
-       delivery_opts: [conn_registry: registry, lane_manager: lane]}
+       delivery_opts: [lane_manager: lane]}
     )
 
     ids =
@@ -2360,7 +2356,6 @@ defmodule Tightbeam.CliIntegrationTest do
     end
 
     start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
 
     {:ok, _seq} =
@@ -3217,13 +3212,12 @@ defmodule Tightbeam.CliIntegrationTest do
     end
 
     Rules.load!(ctx.base_dir, Map.keys(ctx.handlers))
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     start_supervised!(
       {Wakes,
        db: ctx.db,
-       delivery_opts: [conn_registry: Tightbeam.ConnRegistry, lane_manager: Tightbeam.LaneManager],
+       delivery_opts: [lane_manager: Tightbeam.LaneManager],
        deliver: fn _wake -> flunk("normal papertrail used the legacy delivery callback") end,
        tick_ms: 60_000,
        name: Tightbeam.WakeScheduler}

@@ -2350,7 +2350,6 @@ defmodule Tightbeam.HarklightWakesTest do
     session: session
   } do
     alias Tightbeam.NoticeBatcher
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     capture_late_chat(db, System.system_time(:millisecond) + 6 * 60_000 + 30_000)
     root = entry_wake(db, "discussion")
@@ -4089,7 +4088,6 @@ defmodule Tightbeam.HarklightWakesTest do
   test "a failed mixed carrier retries only its discussion without losing other health custody",
        %{db: db, session: session} do
     alias Tightbeam.{Gateway, Ledger, NoticeBatcher, Wakes}
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     assert :ok =
@@ -13270,7 +13268,6 @@ defmodule Tightbeam.HarklightWakesTest do
     call: call
   } do
     migrated_from_01!(db)
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     assert :ok = HarklightWakes.capture_line(db, @handle, event(1, "discussion", "sealed reply"))
     [carrier] = Tightbeam.NoticeBatcher.recover(db, System.system_time(:millisecond) + 1000)
@@ -13306,7 +13303,6 @@ defmodule Tightbeam.HarklightWakesTest do
     db: db,
     call: call
   } do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     bind_extra(db, call, "second")
 
@@ -14622,7 +14618,6 @@ defmodule Tightbeam.HarklightWakesTest do
   end
 
   defp health_receipt_redelivery!(db, receiver, lineage, original_dispatched \\ false) do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     assert :ok =

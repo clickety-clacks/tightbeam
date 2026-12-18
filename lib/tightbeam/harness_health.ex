@@ -28,7 +28,6 @@ defmodule Tightbeam.HarnessHealth do
     Id,
     Ledger,
     Org,
-    Wire.Payloads,
     Projection,
     RecordFyis,
     Wakes
@@ -1539,8 +1538,7 @@ defmodule Tightbeam.HarnessHealth do
       assignment_id: nil,
       observed_at: System.system_time(:millisecond),
       cause: Tightbeam.Harness.FailureEvidence.evidence_text(event),
-      principal: Keyword.get(opts, :principal, "process:tightbeam/provider"),
-      conn_registry: Keyword.get(opts, :conn_registry, Tightbeam.ConnRegistry)
+      principal: Keyword.get(opts, :principal, "process:tightbeam/provider")
     })
   end
 
@@ -1643,7 +1641,7 @@ defmodule Tightbeam.HarnessHealth do
     result = transaction!(db, &observe_in_txn(&1, input))
     Tightbeam.HarnessHealth.RecoveryScheduler.refresh()
 
-    case post_commit(result, Map.get(input, :conn_registry, Tightbeam.ConnRegistry)) do
+    case post_commit(result) do
       nil -> :ok
       publish -> publish.()
     end
@@ -1862,7 +1860,7 @@ defmodule Tightbeam.HarnessHealth do
       result = transaction!(db, &observe_other_in_txn(&1, input))
       Tightbeam.HarnessHealth.RecoveryScheduler.refresh()
 
-      case post_commit(result, Map.get(input, :conn_registry, Tightbeam.ConnRegistry), db) do
+      case post_commit(result, db) do
         nil -> :ok
         publish -> publish.()
       end
@@ -3586,8 +3584,7 @@ defmodule Tightbeam.HarnessHealth do
       valid_until: valid_until,
       world_status: world_status,
       redaction_confirmed: true,
-      idempotency_key: idempotency_key,
-      conn_registry: Map.get(input, :conn_registry, Tightbeam.ConnRegistry)
+      idempotency_key: idempotency_key
     }
   end
 
@@ -4390,11 +4387,7 @@ defmodule Tightbeam.HarnessHealth do
                 [target_ref, delivered_message.id, wake_id]
               )
 
-            {wake_id, delivery_turn_seq,
-             [
-               {target_ref, owner, delivered_message.seq,
-                Payloads.server_message(delivered_message)}
-             ], false}
+            {wake_id, delivery_turn_seq, [{target_ref, owner, delivered_message.seq}], false}
 
           {:staged, %{wake_id: source_wake_id}} ->
             {source_wake_id, nil, [], true}
@@ -4931,7 +4924,7 @@ defmodule Tightbeam.HarnessHealth do
   @doc false
   @spec resume_other_routes(DB.server()) :: :ok
   def resume_other_routes(db \\ DB) do
-    publications =
+    _publications =
       transaction_with_row_commits!(db, fn txn ->
         # Recover a source-owned turn link after a crash between prompt delivery
         # and the harness-route consumer's post-commit read. Delivery itself
@@ -4999,10 +4992,6 @@ defmodule Tightbeam.HarnessHealth do
         marked ++ fresh
       end)
 
-    Enum.each(publications, fn publication ->
-      EventLog.publish(publication.plan)
-    end)
-
     :ok
   end
 
@@ -5011,7 +5000,7 @@ defmodule Tightbeam.HarnessHealth do
   def reconcile_delivered_turn(db \\ DB, turn_seq)
 
   def reconcile_delivered_turn(db, turn_seq) when is_integer(turn_seq) and turn_seq > 0 do
-    publications =
+    _publications =
       transaction_with_row_commits!(db, fn txn ->
         Txn.q(
           txn,
@@ -5052,10 +5041,6 @@ defmodule Tightbeam.HarnessHealth do
         end)
       end)
 
-    Enum.each(publications, fn publication ->
-      EventLog.publish(publication.plan)
-    end)
-
     :ok
   end
 
@@ -5083,49 +5068,36 @@ defmodule Tightbeam.HarnessHealth do
        ),
        do: nil
 
-  defp post_commit(result, registry \\ Tightbeam.ConnRegistry, db \\ DB)
+  defp post_commit(result, db \\ DB)
 
-  defp post_commit({_status, %{notice_publication: nil}}, _registry, _db), do: nil
+  defp post_commit({_status, %{notice_publication: nil}}, _db), do: nil
 
   defp post_commit(
          {_status, %{notice_publication: %{kind: :other_route} = publication}},
-         registry,
          db
        ) do
     fn ->
-      EventLog.publish(publication.plan, conn_registry: registry)
-
-      # A non-empty publication is only an enqueue into the connection
-      # registry. Keep the route pending until the delivery/terminal callback
-      # settles it; treating publication as delivery loses the retry rung.
+      # A non-empty plan is a delivered prompt. Keep the route pending until the
+      # delivery/terminal callback settles it; treating delivery as settlement
+      # loses the retry rung.
       if publication.plan == [] and not Map.get(publication, :tokenless, false) and
            not Map.get(publication, :staged?, false) do
-        case DB.transaction(db, fn txn ->
-               settle_other_route_notice_in_txn(
-                 txn,
-                 publication.incident_id,
-                 publication.ordinal,
-                 publication.plan,
-                 publication.settled_at
-               )
-             end) do
-          {:ok, %{kind: :other_route, plan: next_plan}} when is_list(next_plan) ->
-            EventLog.publish(next_plan, conn_registry: registry)
-
-          _ ->
-            :ok
-        end
+        DB.transaction(db, fn txn ->
+          settle_other_route_notice_in_txn(
+            txn,
+            publication.incident_id,
+            publication.ordinal,
+            publication.plan,
+            publication.settled_at
+          )
+        end)
       end
 
       :ok
     end
   end
 
-  defp post_commit({_status, %{notice_publication: publication}}, registry, _db) do
-    fn -> EventLog.publish(publication, conn_registry: registry) end
-  end
-
-  defp post_commit(_result, _registry, _db), do: nil
+  defp post_commit(_result, _db), do: nil
 
   defp after_harness_health_commit({status, _detail} = result)
        when status in [:opened, :attached] do

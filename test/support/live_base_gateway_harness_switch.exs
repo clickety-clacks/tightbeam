@@ -61,7 +61,6 @@ defmodule GuardHarnessSwitch do
 
   alias Tightbeam.{
     Assets,
-    ConnRegistry,
     DB,
     EventLog,
     Gateway,
@@ -150,19 +149,6 @@ defmodule GuardHarnessSwitch do
           }
         end)
 
-        exact_registry = Tightbeam.ConnRegistry
-
-        for device <- ["d1"] do
-          {:ok, _ref, nil} =
-            ConnRegistry.register(exact_registry, %{
-              pid: self(),
-              user_id: "carla",
-              device_id: device,
-              is_admin: false,
-              subscriptions: MapSet.new(["chat"])
-            })
-        end
-
         config = %{
           config
           | default_harness: :claude,
@@ -172,7 +158,6 @@ defmodule GuardHarnessSwitch do
 
         config =
           Map.merge(config, %{
-            conn_registry: exact_registry,
             lane_manager: lane,
             credential_status: fn _ -> :onboarded end,
             credential_kind: fn _ -> :subscription end,
@@ -195,7 +180,7 @@ defmodule GuardHarnessSwitch do
           )
 
         try do
-          prove(base, db, lane, exact_registry, runner, config, adapter)
+          prove(base, db, lane, runner, config, adapter)
         after
           GenServer.stop(session_lane)
         end
@@ -214,7 +199,7 @@ defmodule GuardHarnessSwitch do
     end)
   end
 
-  defp prove(base, db, lane, exact_registry, runner, config, adapter) do
+  defp prove(base, db, lane, runner, config, adapter) do
     local_host = Tightbeam.Placement.local_host_name()
 
     assert %{
@@ -247,7 +232,6 @@ defmodule GuardHarnessSwitch do
     assert :appended =
              Gateway.deliver_prompt("k1", "user:carla", "next turn",
                db: db,
-               conn_registry: exact_registry,
                lane_manager: lane,
                device_id: "d1",
                client_message_id: "after-harness-switch"
