@@ -67,14 +67,16 @@ jobs:
             exit 2
           fi
           echo "e2e harness at $commit"
-      # A decoy Tightbeam session workdir around the run: the scratch directory
-      # carries a .tightbeam-session naming a listener that only counts
-      # connections. A run bound to its scratch orgs never reaches it.
+      # A decoy Tightbeam session workdir around the run: the runner's temp
+      # directory, where the run's scratch directory goes, carries a
+      # .tightbeam-session naming a listener that only counts connections. A
+      # run bound to its scratch orgs never reaches it. The decoy sits at the
+      # temp directory itself so sandbox paths keep their usual length.
       - name: Plant a decoy session above the run
         run: |
           decoy="$RUNNER_TEMP/e2e-decoy"
-          mkdir -p "$decoy/session"
-          nohup python3 -I -c '
+          mkdir -p "$decoy"
+          python3 -I -c '
           import os, socket, sys
           s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(64)
           open(sys.argv[1] + ".tmp", "w").write(str(s.getsockname()[1]))
@@ -83,14 +85,18 @@ jobs:
               c, _ = s.accept()
               open(sys.argv[2], "a").write("connection\n")
               c.close()
-          ' "$decoy/port" "$decoy/hits" > /dev/null 2>&1 &
+          ' "$decoy/port" "$decoy/hits" > "$decoy/listener.log" 2>&1 &
           echo $! > "$decoy/pid"
-          for _ in $(seq 50); do [ -f "$decoy/port" ] && break; sleep 0.1; done
+          for _ in $(seq 300); do [ -s "$decoy/port" ] && break; sleep 0.1; done
+          if [ ! -s "$decoy/port" ]; then
+            echo "::error::the decoy listener did not start, so the check could not run"
+            cat "$decoy/listener.log" >&2
+            exit 1
+          fi
           printf '{"url":"http://127.0.0.1:%s","token":"decoy-token","sessionKey":"decoy-session"}\n' \
-            "$(cat "$decoy/port")" > "$decoy/session/.tightbeam-session"
+            "$(cat "$decoy/port")" > "$RUNNER_TEMP/.tightbeam-session"
       - name: Run the e2e harness
         env:
-          TB_E2E_SCRATCH: ${{ runner.temp }}/e2e-decoy/session
           GH_TOKEN: ${{ github.token }}
           E2E_PACKAGE: ${{ inputs.package }}
           E2E_SELECT: ${{ inputs.select }}
@@ -116,6 +122,10 @@ jobs:
         run: |
           decoy="$RUNNER_TEMP/e2e-decoy"
           [ -f "$decoy/pid" ] && kill "$(cat "$decoy/pid")" 2>/dev/null || true
+          if [ ! -s "$RUNNER_TEMP/.tightbeam-session" ] || [ ! -s "$decoy/port" ]; then
+            echo "::error::no decoy session was planted, so this run was not checked"
+            exit 1
+          fi
           hits=$(cat "$decoy/hits" 2>/dev/null | wc -l | tr -d ' ')
           if [ "$hits" != 0 ]; then
             echo "::error::$hits connection(s) reached the decoy session gateway planted above the e2e run directory"
