@@ -4,6 +4,9 @@ import Plug.Test
 alias Tightbeam.{Devices, Gateway, Harness, Model, ModelCatalog, Org}
 
 Tightbeam.GuardGatewayFixture.run!(fn %{base: base, db: db, config: config} ->
+  # Plug.Test reads :plug's environment; this VM starts no applications.
+  _ = Application.load(:plug)
+
   {:paired, _} =
     Devices.pair(db, %{
       device_id: "first-fixture",
