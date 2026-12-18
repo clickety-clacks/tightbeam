@@ -1219,7 +1219,7 @@ defmodule Tightbeam.HarnessHealth do
           Wakes.record_health_redelivery_source_in_txn(txn, turn.seq, replay_class)
 
           if account_model_hold? or
-               decision in [:switched, :late_failure, :no_replay, :all_exhausted] do
+               decision in [:switched, :late_failure, :no_replay, :all_exhausted, :pinned_held] do
             Wakes.rearm_account_redelivery_in_txn(txn, turn.seq, replay_class)
           end
 
@@ -1228,7 +1228,7 @@ defmodule Tightbeam.HarnessHealth do
           end
         end
 
-        if decision in [:switched, :late_failure, :no_replay, :all_exhausted] do
+        if decision in [:switched, :late_failure, :no_replay, :all_exhausted, :pinned_held] do
           Tightbeam.RateLimitReset.schedule_account_in_txn(
             txn,
             session,
@@ -1280,20 +1280,39 @@ defmodule Tightbeam.HarnessHealth do
          opts
        )
        when is_binary(account_id) do
-    if Keyword.get(opts, :provider_accounts_enabled, false) and
-         (assessment.authoritative? or Map.get(assessment, :account_quota?, false)) do
-      Tightbeam.AccountSelection.exhausted_in_txn(
-        txn,
-        observation.harness,
-        session.host,
-        account_id,
-        observation.observed_at,
-        "authoritative-provider",
-        turn.seq,
-        assessment.reset_at
-      )
-    else
-      :legacy
+    accounts? =
+      Keyword.get(opts, :provider_accounts_enabled, false) and
+        (assessment.authoritative? or Map.get(assessment, :account_quota?, false))
+
+    cond do
+      accounts? and
+          Tightbeam.SessionAccountPins.pinned_account_in_txn(txn, turn.session_key) == account_id ->
+        # A pinned account running out holds its own sessions, not the route.
+        Tightbeam.AccountSelection.pinned_exhausted_in_txn(
+          txn,
+          observation.harness,
+          session.host,
+          account_id,
+          observation.observed_at,
+          "authoritative-provider",
+          turn.seq,
+          assessment.reset_at
+        )
+
+      accounts? ->
+        Tightbeam.AccountSelection.exhausted_in_txn(
+          txn,
+          observation.harness,
+          session.host,
+          account_id,
+          observation.observed_at,
+          "authoritative-provider",
+          turn.seq,
+          assessment.reset_at
+        )
+
+      true ->
+        :legacy
     end
   end
 

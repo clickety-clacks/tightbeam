@@ -2,7 +2,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   @moduledoc """
   A session pinned to a provider account runs on that account, and moving the
   pin moves the session's next turn to the new account with the same
-  conversation.
+  conversation. When a pinned account runs out, only the sessions pinned to it
+  wait.
 
   Codex and Claude each have two logins on one host. Every login runs in its own
   adapter, keyed by its slot as in production; each adapter is a scripted ACP
@@ -90,6 +91,14 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       const sid = msg.params.sessionId;
       const text = (msg.params.prompt || []).map((part) => part.text || "").join("\n");
       record({ method: "session/prompt", sessionId: sid, prompt: text });
+      if (fs.existsSync(process.env.QUOTA_DIR + "/" + login)) {
+        // This login has run out: the provider's usage-limit error.
+        send({
+          id: msg.id,
+          error: { code: -32603, message: "usage limit reached", data: { codexErrorInfo: "usageLimitExceeded" } }
+        });
+        return;
+      }
       send({
         method: "session/update",
         params: {
@@ -185,6 +194,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
 
     fake_script = Path.join(base, "fake_acp.js")
     capture_path = Path.join(base, "captured.jsonl")
+    quota_dir = Path.join(base, "quota")
+    File.mkdir_p!(quota_dir)
     File.write!(fake_script, @fake_acp)
 
     Application.put_env(:tightbeam, :base_dir, base)
@@ -235,6 +246,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
          cmd: [System.find_executable("node"), fake_script],
          env: [
            {"CAPTURE_PATH", capture_path},
+           {"QUOTA_DIR", quota_dir},
            {"LOGIN", "#{harness}-#{login}"},
            {"MODELS", JSON.encode!([spec.model])}
          ],
@@ -345,6 +357,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     %{
       db: db,
       capture_path: capture_path,
+      quota_dir: quota_dir,
       lane_manager: lane_manager,
       accounts: accounts,
       handlers: Gateway.handlers(Map.put(config, :lane_manager, lane_manager))
@@ -452,6 +465,63 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
                  account: shared
                }
              })
+  end
+
+  for switching <- ["off", "on"] do
+    test "a pinned account running out holds only its own session (automatic switching #{switching})",
+         ctx do
+      %{shared: shared, second: second} = ctx.accounts["codex"]
+
+      if unquote(switching) == "on" do
+        {:ok, _} =
+          DB.transaction(ctx.db, fn txn ->
+            Tightbeam.AccountSelection.set_switching_in_txn(txn, "codex", "on", false)
+          end)
+      end
+
+      assert %{ok: true} = tune_account(ctx, "cx-pinned", second)
+      File.write!(Path.join(ctx.quota_dir, "codex-second"), "")
+
+      limited = send_message(ctx, "cx-pinned", "PINNED_LIMITED")
+      assert_receive {:turn_terminal, "cx-pinned", ^limited}, 10_000
+      assert ["failed", error, ^second] = turn(ctx.db, limited)
+      assert error =~ "usageLimitExceeded"
+
+      # Sessions on the serving account keep running, and their turns do not
+      # put the held message back on the account that ran out.
+      for text <- ["FREE_AFTER_LIMIT_1", "FREE_AFTER_LIMIT_2"] do
+        free = send_message(ctx, "cx-free", text)
+        assert_receive {:turn_terminal, "cx-free", ^free}, 10_000
+        assert turn(ctx.db, free) == ["delivered", nil, shared]
+      end
+
+      refute_receive {:turn_terminal, "cx-pinned", _}, 1_000
+      assert prompted_by(ctx, "PINNED_LIMITED") == ["codex-second"]
+      assert %{id: ^second, pinned: true} = listed_account(ctx, "cx-pinned")
+
+      if unquote(switching) == "off" do
+        # Pinning the session elsewhere runs the held message there.
+        assert %{ok: true} = tune_account(ctx, "cx-pinned", shared)
+      else
+        # The account's limit clearing runs the held message on it again.
+        File.rm!(Path.join(ctx.quota_dir, "codex-second"))
+        [limit] = Enum.filter(ProviderAccounts.limits(ctx.db, second), &is_nil(&1["clearedAt"]))
+
+        {:ok, :ok} =
+          DB.transaction(
+            ctx.db,
+            &Tightbeam.AccountSelection.clear_limit_in_txn(&1, limit["id"], System.system_time(:millisecond), "reset_passed")
+          )
+
+        :ok = LaneManager.ensure_lane(ctx.lane_manager, "cx-pinned")
+      end
+
+      assert_receive {:turn_terminal, "cx-pinned", redelivered}, 10_000
+      assert redelivered != limited
+      expected = if unquote(switching) == "off", do: shared, else: second
+      assert turn(ctx.db, redelivered) == ["delivered", nil, expected]
+      assert List.last(prompted_by(ctx, "PINNED_LIMITED")) == if(unquote(switching) == "off", do: "codex-shared", else: "codex-second")
+    end
   end
 
   test "an account on another harness cannot be pinned", ctx do

@@ -27,9 +27,12 @@ accounts that have capacity.
 
 A pinned session is never switched to another account automatically. Selecting
 a different serving account with `accounts use`, or automatic switching after a
-limit, moves unpinned sessions only. A message held because the pinned account
-refused its model or ran out stays held until that account is usable again or
-the session is pinned elsewhere. A pin applies while the session runs on the
+limit, moves unpinned sessions only. When a pinned account runs out, only the
+sessions pinned to it wait: the message that hit the limit is held, and other
+sessions on the harness and host keep running. The held message runs when the
+account's limit clears, or on its new account as soon as the session is pinned
+elsewhere. A message the pinned account refused for its model is held the same
+way until the session's account changes. A pin applies while the session runs on the
 account's harness and host and the account has not been removed; otherwise the
 session follows the serving account.
 

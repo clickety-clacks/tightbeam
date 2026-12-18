@@ -134,6 +134,16 @@ defmodule Tightbeam.SessionAccountPins do
     ) == [[2]]
   end
 
+  @doc """
+  The account `session_key`'s pin selects, or nil when it has no pin in effect.
+  """
+  def pinned_account_in_txn(txn, session_key) do
+    case Txn.q(txn, "SELECT #{pinned_sql("s")} FROM sessions s WHERE s.sessionKey=?1", [session_key]) do
+      [[account_id]] -> account_id
+      [] -> nil
+    end
+  end
+
   @doc false
   def account_in_txn(txn, session_key) do
     txn

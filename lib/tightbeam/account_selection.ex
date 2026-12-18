@@ -77,6 +77,29 @@ defmodule Tightbeam.AccountSelection do
     end
   end
 
+  @doc """
+  A session's pinned account ran out. Its limit is recorded so the session's
+  held message waits for that account, and the account serving the route moves
+  on as `exhausted_in_txn/8` would move it. Other sessions on the route keep
+  running.
+  """
+  def pinned_exhausted_in_txn(txn, harness, host, account_id, observed_at, evidence, turn_seq, reset_at) do
+    :ok = record_exhaustion_in_txn(txn, account_id, observed_at, evidence, turn_seq, reset_at)
+
+    if AccountSelectionReads.switching_enabled_in_txn?(txn, harness) and AccountSelectionReads.subscription_in_txn?(txn, account_id) do
+      case Txn.q(txn, "SELECT revision FROM account_serving WHERE harness=?1 AND host=?2 AND accountId=?3", [
+             harness,
+             host,
+             account_id
+           ]) do
+        [[revision]] -> switch_from_exhausted(txn, harness, host, account_id, revision, observed_at, turn_seq)
+        [] -> :ok
+      end
+    end
+
+    :pinned_held
+  end
+
   defp switch_from_exhausted(txn, harness, host, account_id, revision, now, turn_seq) do
     candidates = AccountSelectionReads.ranked_accounts(txn, harness, host, account_id, now)
 
@@ -300,7 +323,11 @@ defmodule Tightbeam.AccountSelection do
       [limit_id, now, cause]
     )
 
-    if Txn.changes(txn) == 1, do: CoordinatorHoldDecisions.changed_in_txn(txn)
+    if Txn.changes(txn) == 1 do
+      CoordinatorHoldDecisions.changed_in_txn(txn)
+      Tightbeam.Wakes.redeliver_pinned_account_holds_in_txn(txn, limit_id)
+    end
+
     :ok
   end
 

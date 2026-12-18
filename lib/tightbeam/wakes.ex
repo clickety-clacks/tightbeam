@@ -3628,6 +3628,20 @@ defmodule Tightbeam.Wakes do
     :ok
   end
 
+  # A message whose turn failed on the account its session is pinned to stays
+  # held while that account's limit stands.
+  @pinned_account_limit_filter """
+  AND NOT EXISTS (
+    SELECT 1 FROM turns limited
+    JOIN sessions pinned_holder ON pinned_holder.sessionKey=a.sessionKey
+    JOIN account_limits standing
+      ON standing.accountId=limited.accountId AND standing.scope='account'
+        AND standing.clearedAt IS NULL
+    WHERE limited.seq=a.sourceTurnSeq
+      AND limited.accountId=#{Tightbeam.SessionAccountPins.pinned_sql("pinned_holder")}
+  )
+  """
+
   # A message whose model was refused by a provider login stays held while
   # that login serves the session's harness on its host.
   @account_model_hold_filter """
@@ -3673,6 +3687,40 @@ defmodule Tightbeam.Wakes do
     )
     |> Enum.reduce(0, fn [_, _, _, source_turn_seq | _] = source, count ->
       # The refused turn is the causal turn recorded for this redelivery.
+      count + redeliver_health_source_in_txn(txn, source, source_turn_seq)
+    end)
+  end
+
+  @doc """
+  Redeliver messages held because the account their session is pinned to ran
+  out, once that account's limit `limit_id` clears.
+  """
+  def redeliver_pinned_account_holds_in_txn(%Txn{} = txn, limit_id) do
+    Txn.q(
+      txn,
+      """
+      SELECT a.idempotencyKey,a.sessionKey,a.sourceMessageId,a.sourceTurnSeq,
+             a.sourceWakeId,a.origin,a.prompt,a.roleRef,a.roleFallback,a.assignmentId,
+             a.jobRef,a.requestRef,a.cycleReleaseCorrelation
+      FROM account_limits cleared
+      JOIN turns failed ON failed.accountId=cleared.accountId
+      JOIN health_redelivery_attempts a ON a.sourceTurnSeq=failed.seq
+      JOIN sessions holder ON holder.sessionKey=a.sessionKey
+      WHERE cleared.id=?1
+        AND #{Tightbeam.SessionAccountPins.pinned_sql("holder")}=failed.accountId
+        AND a.redeliveryTurnSeq IS NULL AND a.parentSessionKey IS NULL
+        AND a.cycleReleaseCorrelation IS NULL AND a.cycleReleaseTurnSeq IS NULL
+        #{@pinned_account_limit_filter}
+        AND NOT EXISTS (
+          SELECT 1 FROM wake_retry_attempts retry
+          WHERE retry.sourceTurnSeq=a.sourceTurnSeq AND retry.retryWakeId IS NOT NULL
+        )
+      ORDER BY a.sourceTurnSeq
+      """,
+      [limit_id]
+    )
+    |> Enum.reduce(0, fn [_, _, _, source_turn_seq | _] = source, count ->
+      # The failed turn is the causal turn recorded for this redelivery.
       count + redeliver_health_source_in_txn(txn, source, source_turn_seq)
     end)
   end
@@ -3734,6 +3782,11 @@ defmodule Tightbeam.Wakes do
       # A session that has moved to another route can still consume its own
       # pending prompt on its next normal turn. Keep other sessions gated on
       # recovery of the source route; this does not resolve that shared incident.
+      pinned_limit_filter =
+        if Txn.q(txn, "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_limits'") == [[1]],
+          do: @pinned_account_limit_filter,
+          else: ""
+
       model_hold_filter =
         if Tightbeam.ModelLimitReads.account_schema?(txn) do
           """
@@ -3791,6 +3844,7 @@ defmodule Tightbeam.Wakes do
             )
           )
           #{model_hold_filter}
+          #{pinned_limit_filter}
           AND NOT EXISTS (
             SELECT 1 FROM wake_retry_attempts retry
             WHERE retry.sourceTurnSeq=a.sourceTurnSeq AND retry.retryWakeId IS NOT NULL
