@@ -7756,6 +7756,33 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  # An API key is staged the way the harness adapter names.
+  defp staged_sign_in(config, machine, provider, :api_key, path, lease_id, server) do
+    module = Harness.account_module(provider)
+
+    if module && Harness.api_key_sign_in?(module) do
+      result =
+        with {:ok, target} <- Placement.account_target(config, machine) do
+          module.api_key_sign_in(target, path, config: config)
+        end
+
+      case result do
+        {:ok, step} when is_map(step) ->
+          {:ok, path, lease_id, step}
+
+        error ->
+          _ = Tightbeam.Credentials.cancel_onboard(provider, lease_id, nil, server)
+
+          case error do
+            {:error, reason} -> {:error, reason}
+            _ -> {:error, :api_key_sign_in_unavailable}
+          end
+      end
+    else
+      {:ok, path, lease_id}
+    end
+  end
+
   defp staged_sign_in(_config, _machine, _provider, _kind, path, lease_id, _server),
     do: {:ok, path, lease_id}
 

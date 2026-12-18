@@ -806,6 +806,9 @@ defmodule Tightbeam.Harness.Pi do
   # Pi signs in to OpenCode Go with the plan's API key, stored in Pi's own
   # auth.json record shape in the login's PI_CODING_AGENT_DIR.
   @impl true
+  def api_key_sign_in(target, path, opts), do: account_sign_in(target, path, opts)
+
+  @impl true
   def account_sign_in(_target, home, _opts) do
     {:ok,
      %{

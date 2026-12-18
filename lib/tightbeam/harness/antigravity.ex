@@ -61,6 +61,10 @@ defmodule Tightbeam.Harness.Antigravity do
       end
   end
 
+  # The pinned releases the runtime verifier accepts. Tests that stand in for
+  # the vendor binary pin it here, as they set its path with `:antigravity_cli`.
+  defp cli_pins, do: Application.get_env(:tightbeam, :antigravity_cli_pins, @cli_pins)
+
   defp explicit_paths do
     {explicit_path(:antigravity_cli), explicit_path(:antigravity_native_home)}
   end
@@ -1005,7 +1009,7 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   defp target_request(config) do
-    %{binary: config.binary, home: config.home, pins: @cli_pins, settings: @cli_settings}
+    %{binary: config.binary, home: config.home, pins: cli_pins(), settings: @cli_settings}
   end
 
   defp ensure_managed(target) do

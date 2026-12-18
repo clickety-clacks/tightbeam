@@ -315,6 +315,20 @@ defmodule Tightbeam.Harness.Codex do
 
   # Codex's own device sign-in, writing one CODEX_HOME.
   @impl true
+  def api_key_sign_in(_target, path, _opts) do
+    {:ok,
+     %{
+       "method" => "program",
+       "argv" => [cli_binary(), "login", "--with-api-key"],
+       "env" => %{"CODEX_HOME" => path},
+       "unset" => [],
+       "stdin" => "secret",
+       "label" => "`codex login --with-api-key`",
+       "expect" => [Path.join(path, "auth.json")]
+     }}
+  end
+
+  @impl true
   def account_sign_in(_target, home, _opts) do
     {:ok,
      %{

@@ -453,6 +453,19 @@ defmodule Tightbeam.Harness.Cursor do
   def account_shared_entries(_target, _machine), do: []
 
   @impl true
+  def api_key_sign_in(_target, path, _opts) do
+    # cursor-agent takes its key only from CURSOR_API_KEY; the bare key is
+    # banked outside every home and injected at spawn.
+    {:ok,
+     %{
+       "method" => "secret",
+       "prompt" => "Cursor API key",
+       "path" => Path.join(path, @api_key_file),
+       "template" => "{{secret}}"
+     }}
+  end
+
+  @impl true
   def account_sign_in(_target, _home, _opts) do
     {:error,
      %{

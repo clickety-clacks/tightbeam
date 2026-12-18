@@ -28,6 +28,16 @@ The sign-in step comes from the harness adapter: the gateway asks the adapter ho
   - `"expect"`: absolute paths the program must leave non-empty. Use it for a vendor sign-in that exits zero when it is cancelled.
 - `"secret"` reads a value from stdin and writes `template` to `path`, with every `{{secret}}` string replaced by the value.
 
+A machine's API key (`tightbeam onboard <provider> --api-key`) is staged the same way. The adapter's `api_key_sign_in/3` returns a step for the staging directory. The CLI reads the key from stdin and checks it with the provider first, then runs the step. A `"secret"` step writes the key through its template. A `"program"` step with `"stdin": "secret"` runs the program with the key on stdin (Codex's `codex login --with-api-key`), so the key never appears in an argument or the environment. A harness without `api_key_sign_in/3` takes no API key.
+
+Other credential rules are also the adapter's:
+- `credential_auth_dir/2` names a store outside every harness home (Cursor's API key). Tightbeam banks the credential there in an owner-only directory.
+- `credential_banked/1` writes anything kept beside a banked credential.
+- `daemon_credential/1` reads a credential from the daemon's credentials directory (Pi's OpenCode Go key).
+- `onboard_command_flags/0` gives the flags a recovery hint adds to `tightbeam onboard`.
+- `auth_event_needs_confirmation?/1` marks authentication evidence that stays ambiguous until it is confirmed.
+- `account_credential_removal/0` says whether a login can be deleted as files.
+
 ## Managing accounts
 
 - `tightbeam accounts list` and `tightbeam accounts show <accountId>` read account status from the gateway API. Add `--json` for the response as JSON.

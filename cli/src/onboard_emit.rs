@@ -203,7 +203,7 @@ pub(crate) fn strip_ansi(raw: &str) -> String {
 }
 
 /// Claude 2.1.280 prints the manual browser URL on one complete stdout line.
-pub(crate) fn extract_claude_sign_in(raw: &str) -> Option<Deliverable> {
+pub(crate) fn extract_browser_url(raw: &str) -> Option<Deliverable> {
     let text = strip_ansi(raw);
     let (complete, _) = text.rsplit_once('\n')?;
     complete
@@ -225,7 +225,7 @@ pub(crate) fn extract_claude_sign_in(raw: &str) -> Option<Deliverable> {
 ///
 /// Returns `None` when either piece is absent -- the caller then records the raw tail rather
 /// than emitting a half deliverable.
-pub(crate) fn extract_codex_device(raw: &str) -> Option<Deliverable> {
+pub(crate) fn extract_device_code(raw: &str) -> Option<Deliverable> {
     let text = strip_ansi(raw);
     let url = first_https(&text)?;
     let code = first_code_after(&text, "one-time code")?;
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn extracts_url_and_code_from_the_real_codex_stream() {
-        let deliverable = extract_codex_device(CODEX_REAL).expect("extracts from real output");
+        let deliverable = extract_device_code(CODEX_REAL).expect("extracts from real output");
         assert_eq!(
             deliverable,
             Deliverable::DeviceCode {
@@ -323,9 +323,9 @@ mod tests {
     fn claude_delivery_waits_for_a_complete_url() {
         let prompt = "Opening browser to sign in…\nIf the browser didn't open, visit: ";
         let url = "https://provider.example/authorize?state=fixture";
-        assert!(extract_claude_sign_in(&format!("{prompt}{url}")).is_none());
+        assert!(extract_browser_url(&format!("{prompt}{url}")).is_none());
         assert_eq!(
-            extract_claude_sign_in(&format!("{prompt}{url}\nPaste code here if prompted > ")),
+            extract_browser_url(&format!("{prompt}{url}\nPaste code here if prompted > ")),
             Some(Deliverable::SignInUrl {
                 url: url.to_owned(),
             })
@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn missing_code_yields_none_so_the_caller_records_the_tail() {
         let only_url = "Open this link\n   https://auth.openai.com/codex/device\n";
-        assert!(extract_codex_device(only_url).is_none());
+        assert!(extract_device_code(only_url).is_none());
     }
 
     #[test]

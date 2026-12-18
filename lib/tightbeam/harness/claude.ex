@@ -338,6 +338,19 @@ defmodule Tightbeam.Harness.Claude do
     do: "could not find a native Claude Code executable on #{host}"
 
   @impl true
+  def api_key_sign_in(_target, path, _opts) do
+    # Claude takes an API key from its environment; the key is staged as-is
+    # under the credential name the subscription sign-in also uses.
+    {:ok,
+     %{
+       "method" => "secret",
+       "prompt" => "Anthropic API key",
+       "path" => Path.join(path, @credential_file),
+       "template" => "{{secret}}"
+     }}
+  end
+
+  @impl true
   def account_sign_in(target, home, opts) do
     with {:ok, executable} <- sign_in_executable(target, opts) do
       {:ok,

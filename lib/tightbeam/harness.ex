@@ -176,6 +176,16 @@ defmodule Tightbeam.Harness do
   conversations continuous when a session moves between logins.
   """
   @callback account_shared_entries(target(), String.t()) :: [{String.t(), String.t()}]
+  @doc """
+  Describe how an operator's API key is staged for this harness, in the same
+  step shape as `account_sign_in/3`, for the staging directory `path`. The CLI
+  reads the key from stdin and validates it first. A `"secret"` step writes
+  the key through `"template"` to `"path"`; a `"program"` step with
+  `"stdin" => "secret"` runs the program with the key on stdin. Optional: a
+  harness without it takes no API key.
+  """
+  @callback api_key_sign_in(target(), String.t(), keyword()) ::
+              {:ok, account_sign_in()} | {:error, launch_refusal()}
   @doc "Describe the vendor's own sign-in for one login home. See `t:account_sign_in/0`."
   @callback account_sign_in(target(), String.t(), keyword()) ::
               {:ok, account_sign_in()} | {:error, launch_refusal()}
@@ -353,6 +363,12 @@ defmodule Tightbeam.Harness do
     :ok
   end
 
+  @doc "Whether `module` stages API keys; see `c:api_key_sign_in/3`."
+  def api_key_sign_in?(module) do
+    Code.ensure_loaded!(module)
+    function_exported?(module, :api_key_sign_in, 3)
+  end
+
   @doc "Whether `module` can take its credential from the daemon credentials directory."
   def daemon_credential?(nil), do: false
 
@@ -446,6 +462,7 @@ defmodule Tightbeam.Harness do
   end
 
   @optional_callbacks legacy_credential_names: 2,
+                      api_key_sign_in: 3,
                       credential_banked: 1,
                       daemon_credential: 1,
                       onboard_command_flags: 0,
