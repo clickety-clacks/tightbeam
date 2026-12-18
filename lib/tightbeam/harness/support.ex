@@ -437,6 +437,7 @@ defmodule Tightbeam.Harness.Support do
 
   @account_contract "account_shared_entries/account_sign_in/account_complete_sign_in/account_credential_entries"
   @credential_contract "credential_hollow_reason/banked_credential/onboarded_metadata/recheck_credential/confirm_terminal_auth/credential_auth_dir"
+  @renewal_contract "sign_in_renewal_due/renew_sign_in"
 
   @doc false
   def conformance_vectors(module, profile) do
@@ -458,7 +459,10 @@ defmodule Tightbeam.Harness.Support do
       "capacity_usage" => capacity_vectors(profile),
       "wire_projection" => wire_projection_vectors(module, profile),
       @account_contract => account_vectors(profile),
-      @credential_contract => [vector("banked_credential", :credential_lifecycle_holds, %{}, :supported)]
+      @credential_contract => [
+        vector("banked_credential", :credential_lifecycle_holds, %{}, :supported)
+      ],
+      @renewal_contract => [vector("no_sign_in", :sign_in_renewal_holds, %{}, :supported)]
     }
   end
 
@@ -514,6 +518,9 @@ defmodule Tightbeam.Harness.Support do
 
   def observe_vector(module, @credential_contract, %{input: %{}}),
     do: observe_credential_lifecycle(module)
+
+  def observe_vector(module, @renewal_contract, %{input: %{}}),
+    do: observe_sign_in_renewal(module)
 
   def observe_vector(module, "wire_projection", %{input: %{}}) do
     {:ok, decoded} = module.wire_projection() |> JSON.decode()
@@ -1455,6 +1462,37 @@ defmodule Tightbeam.Harness.Support do
         (is_nil(auth_dir) or Path.type(auth_dir) == :absolute)
 
     if holds?, do: :credential_lifecycle_holds, else: {:credential_lifecycle_violated, module}
+  end
+
+  # On a host with no sign-in file, and a vendor command that always fails,
+  # every adapter says plainly that nothing is due and never claims a renewal.
+  defp observe_sign_in_renewal(module) do
+    with_tmp("renewal", fn base ->
+      answers =
+        for kind <- [:subscription, :api_key] do
+          context = %{
+            base_dir: base,
+            host_name: "vector",
+            host_config: %{base_dir: base, cli_bin: Path.join(base, "bin"), ssh: nil},
+            credential_kind: kind,
+            options: %{sh: fn _argv -> {"", 127} end}
+          }
+
+          {module.sign_in_renewal_due(context), module.renew_sign_in(context)}
+        end
+
+      holds? =
+        Enum.all?(answers, fn {due, renewal} ->
+          match?({:no_renewal, reason} when is_binary(reason) and reason != "", due) and
+            case renewal do
+              {:no_renewal, reason} -> is_binary(reason) and reason != ""
+              {:not_renewed, _result} -> true
+              _ -> false
+            end
+        end)
+
+      if holds?, do: :sign_in_renewal_holds, else: {:sign_in_renewal_violated, module, answers}
+    end)
   end
 
   defp reason?(reason), do: is_nil(reason) or (is_binary(reason) and reason != "")

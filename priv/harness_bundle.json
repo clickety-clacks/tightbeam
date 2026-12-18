@@ -205,6 +205,12 @@
         "banked_credential"
       ],
       "oracle": "the harness names its banked credential file (or none) and banks a credential without dropping its secret, explains a hollow credential with a reason or reports none, returns metadata maps for both kinds, answers a recheck only when it says it rechecks, treats unknown authentication evidence as non-terminal, and names its credential directory as an absolute path or none"
+    },
+    "sign_in_renewal_due/renew_sign_in": {
+      "required_cases": [
+        "no_sign_in"
+      ],
+      "oracle": "on a host with no sign-in and a vendor command that fails, the harness says plainly that nothing is due for renewal, and asking it to renew is refused with a reason or reported as not renewed, never as renewed"
     }
   },
   "wire_projection_fields": [
