@@ -98,7 +98,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       const text = (msg.params.prompt || []).map((part) => part.text || "").join("\n");
       record({ method: "session/prompt", sessionId: sid, prompt: text });
       const quota = process.env.QUOTA_DIR + "/" + encodeURIComponent(login);
-      if (fs.existsSync(quota)) {
+      // A request small enough for what is left of the limit still runs.
+      if (fs.existsSync(quota) && !text.includes("SMALL")) {
         // This login has run out: the file holds the error it answers with.
         const error = JSON.parse(fs.readFileSync(quota, "utf8"));
         const refuse = () => send({ id: msg.id, error });
@@ -158,6 +159,13 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
               |> File.read!()
               |> JSON.decode!()
               |> Map.fetch!("reason")
+
+  # Another of Claude's, captured the same way.
+  @claude_spend_out %{
+    @claude_out
+    | "message" =>
+        "Internal error: You've hit your monthly spend limit · raise it at clau.de/usage-credits · your weekly limit resets Dec 22, 6am (UTC)"
+  }
 
   # A limit no adapter recognises as its provider's "this account is out".
   @unrecognised_out %{
@@ -669,6 +677,56 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
 
     assert_moved(ctx, "claude", key, "LIMITED", conversation, second)
     assert_unfenced(ctx, "claude")
+  end
+
+  test "Claude's monthly spend limit moves the session on its first failure and keeps its reset",
+       ctx do
+    %{shared: shared, second: second} = ctx.accounts["claude"]
+    [key] = sessions!(ctx, "claude", 1)
+    conversation = start_conversation(ctx, key, shared, "claude-shared")
+    assert %{value: %{"claude" => "on"}} = set_switching(ctx, "claude", "on")
+
+    run_out!(ctx, "claude-shared", @claude_spend_out)
+    limited = send_message(ctx, key, "LIMITED")
+    assert_receive {:turn_terminal, ^key, ^limited}, 10_000
+    assert ["failed", error, ^shared] = turn(ctx.db, limited)
+    assert error =~ "monthly spend limit"
+
+    assert_moved(ctx, "claude", key, "LIMITED", conversation, second)
+    assert_unfenced(ctx, "claude")
+
+    assert [%{"resetSource" => "provider_stated", "resetAt" => reset_at}] =
+             ProviderAccounts.limits(ctx.db, shared)
+
+    assert %{month: 12, day: 22, hour: 6, minute: 0} = DateTime.from_unix!(reset_at, :millisecond)
+  end
+
+  test "a message whose own redelivery hit the limit moves with the rest", ctx do
+    %{shared: shared, second: second} = ctx.accounts["codex"]
+    [one, two, three] = sessions!(ctx, "codex", 3)
+    conversation = start_conversation(ctx, one, shared, "codex-shared")
+    assert %{value: %{"codex" => "on"}} = set_switching(ctx, "codex", "on")
+    run_out!(ctx, "codex-shared", @unrecognised_out)
+
+    first = send_message(ctx, one, "LIMITED_ONE")
+    assert_receive {:turn_terminal, ^one, ^first}, 10_000
+
+    # Another session's success sends the message again, and it fails again.
+    small = send_message(ctx, three, "SMALL")
+    assert_receive {:turn_terminal, ^three, ^small}, 10_000
+    assert turn(ctx.db, small) == ["delivered", nil, shared]
+    assert_receive {:turn_terminal, ^one, again}, 10_000
+    assert ["failed", _error, ^shared] = turn(ctx.db, again)
+
+    limited = send_message(ctx, two, "LIMITED_TWO")
+    assert_receive {:turn_terminal, ^two, ^limited}, 10_000
+    assert_delivered(ctx, one, second)
+    assert_delivered(ctx, two, second)
+
+    assert prompted_by(ctx, "LIMITED_ONE") == ["codex-shared", "codex-shared", "codex-second"]
+    assert %{"sessionId" => ^conversation} = List.last(prompts(ctx, "LIMITED_ONE"))
+    refute_receive {:turn_terminal, _, _}, 1_000
+    assert_unfenced(ctx, "codex")
   end
 
   for harness <- Map.keys(@harnesses) do

@@ -1331,6 +1331,7 @@ defmodule Tightbeam.HarnessHealth do
           for [seq, session_key] <- earlier do
             decision = exhausted.(session_key, seq)
             Wakes.record_health_redelivery_source_in_txn(txn, seq, "rate-limit-dead")
+            Wakes.rearm_account_redelivery_in_txn(txn, seq, "rate-limit-dead")
 
             if decision in [:switched, :late_failure],
               do: Wakes.redeliver_account_switch_in_txn(txn, seq)
