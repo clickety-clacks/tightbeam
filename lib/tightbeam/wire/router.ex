@@ -7,7 +7,8 @@ defmodule Tightbeam.Wire.Router do
   WebSockAdapter; everything else is JSON.
 
   Conventions (identical to TS — imitate, don't improve):
-  - Bearer auth on everything except /version. Two credential classes here:
+  - Bearer auth on everything except /version and POST /api/setup/device.
+    Two credential classes here:
     device tokens (Devices.by_token) for client routes; the gateway-owned
     cliToken for POST /agent/dispatch (the tightbeam CLI facade).
   - Errors: `{"error": {"code", "message"?}}` + matching HTTP status.
@@ -18,6 +19,8 @@ defmodule Tightbeam.Wire.Router do
     rather than being dressed as a failure the caller could have avoided.
   - Anything that CHANGES state goes through Dispatch as a verb — handlers
     here NEVER write to Org/Projection/Devices directly. Reads query directly.
+    The two setup routes are the exception: they enroll the first device and
+    seed Main before any session exists to dispatch through.
 
   Routes — the PATHS ARE THE WIRE CONTRACT, verbatim from http.ts as-built
   (the real client and the black-box drivers speak these; never rename):
@@ -30,6 +33,10 @@ defmodule Tightbeam.Wire.Router do
     substrate-reserved PreToolUse hook reporting that this session is about to
     run `tightbeam artifact-record`. Not a verb: it writes no domain state, only
     the in-memory observation window Artifacts reads for its evidence class.
+  - POST /api/setup/device     — no auth; `tightbeam setup` enrolls its local
+    Chat device (Devices.pair) and receives {token, userId}.
+  - POST /api/setup/main-session — device auth; seeds the device user's Main
+    session and retries the Tour Guide first run.
   - GET  /api/streams          — device auth; owner-only catalog (even admins).
   - POST /api/streams          — spawn verb (displayName + idempotencyKey).
   - GET  /api/session-message-sequences — roster visibility; all session keys and
@@ -572,6 +579,48 @@ defmodule Tightbeam.Wire.Router do
       {:ok, _} -> error(conn, 403, "admin_required", nil)
       nil -> error(conn, 404, "not_found", nil)
       {:error, status, code, message} -> error(conn, status, code, message)
+    end
+  end
+
+  # `tightbeam setup` enrolls its local Chat device here. No bearer token: this
+  # mints the first token. Devices.pair decides the outcome: the first device
+  # of a fresh installation becomes the admin's, a known allowlisted device
+  # gets a fresh token, and any other device waits for approval.
+  post "/api/setup/device", operation: "http.api_setup.device" do
+    with_json(conn, fn body, conn ->
+      info = if is_map(body["deviceInfo"]), do: body["deviceInfo"], else: %{}
+
+      result =
+        Devices.pair(db(conn), %{
+          device_id: setup_string(body["deviceId"]),
+          claimed_name: setup_string(body["claimedName"] || "device"),
+          platform: info["platform"],
+          model: info["model"]
+        })
+
+      case result do
+        {:paired, device} ->
+          json(conn, 200, %{"token" => device.token, "userId" => device.user_id})
+
+        {:pending, _device} ->
+          error(conn, 403, "pair_pending", nil)
+
+        :denied ->
+          error(conn, 403, "pair_denied", nil)
+      end
+    end)
+  end
+
+  # `tightbeam setup` creates the device user's Main session here, and retries
+  # the Tour Guide first run.
+  post "/api/setup/main-session", operation: "http.api_setup.main_session" do
+    with {:ok, device} <- device_auth(conn),
+         :ok <- Tightbeam.MainSession.ensure(db(conn), device.user_id, deps(conn).defaults) do
+      json(conn, 200, %{"sessionKey" => Org.personal_session_key(device.user_id)})
+    else
+      {:error, status, code, message} -> error(conn, status, code, message)
+      {:error, "server_error", message} -> error(conn, 500, "server_error", message)
+      {:error, code, message} -> error(conn, 409, code, message)
     end
   end
 
@@ -3638,6 +3687,7 @@ defmodule Tightbeam.Wire.Router do
       case code do
         "UPSTREAM_RATE_LIMITED" -> 429
         "UPSTREAM_CONTRACT_CHANGED" -> 502
+        "CAPACITY_UNSUPPORTED" -> 501
         "HISTORY_PERSISTENCE_ERROR" -> 500
         "NO_ACCOUNTS_ONBOARDED" -> 409
         "TOKEN_SCOPE_INSUFFICIENT" -> 409
@@ -4074,6 +4124,12 @@ defmodule Tightbeam.Wire.Router do
       )
 
   defp deps(conn), do: conn.private.tightbeam_deps
+
+  # POST /api/setup/device reads its fields as text, as the socket pair frame did.
+  defp setup_string(nil), do: ""
+  defp setup_string(value) when is_binary(value), do: value
+  defp setup_string(value), do: to_string(value)
+
   defp db(conn), do: deps(conn)[:db] || Tightbeam.DB
   defp handlers(conn), do: Map.fetch!(deps(conn), :handlers)
 

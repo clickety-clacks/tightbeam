@@ -32,11 +32,40 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def running_model_tuning_supported?, do: true
 
+  @claude_renewal_diagnostics [
+    "Claude renewal: invalid writer descriptor",
+    "Claude renewal: invalid writer descriptor encoding",
+    "Claude renewal: spawn executable missing",
+    "Claude renewal: spawn permission denied",
+    "Claude renewal: spawn failed",
+    "Claude renewal: interrupted",
+    "Claude renewal: timed out",
+    "Claude renewal: supervision failed",
+    "Claude renewal: child terminated by signal"
+  ]
+
+  @impl true
+  def capacity_reporting?, do: true
+
+  @impl true
+  def capacity_usage(target, request),
+    do: Tightbeam.Harness.CapacityProbe.oauth_usage(target, request, credential_provider())
+
+  @impl true
+  def capacity_credential_renewal(executable, home),
+    do: [executable, "capacity-probe", "--renew-claude", home, cli_binary()]
+
+  @impl true
+  def capacity_renewal_diagnostics, do: @claude_renewal_diagnostics
+
   @impl true
   def wire_name, do: "claude"
 
   @impl true
   def credential_provider, do: :anthropic
+
+  @impl true
+  def credential_file, do: @credential_file
 
   @impl true
   def credential_env_vars, do: @credential_env_vars |> Map.values() |> Enum.sort()
@@ -553,6 +582,7 @@ defmodule Tightbeam.Harness.Claude do
       home_env: "CLAUDE_CONFIG_DIR",
       credential_file: @credential_file,
       credential_live_kind: :api_key,
+      capacity: Support.oauth_capacity_vector(),
       credential_live: %{
         live_fixture: Application.app_dir(:tightbeam, "priv/credential_live/claude-live.json"),
         dead_fixture: Application.app_dir(:tightbeam, "priv/credential_live/claude-dead.json")

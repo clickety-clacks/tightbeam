@@ -9,6 +9,11 @@ defmodule Tightbeam.E2E.Case do
   source is `scripted` (the default) or, with `source: "real"`, once per real
   signed-in leg (`full` only). It tags every test with its area, and gives each test `journey_ctx/1` and `assert_rows/2`.
 
+      use Tightbeam.E2E.Case, area: "converse", harnesses: ["claude"]
+
+  runs the module only on the named harnesses' legs, for a test of one
+  harness's own behaviour.
+
       use Tightbeam.E2E.Case, area: "harklight", legs: :none
 
   runs the module once, without a harness leg, for an area whose tests
@@ -27,6 +32,7 @@ defmodule Tightbeam.E2E.Case do
     area = Keyword.fetch!(opts, :area)
     source = Keyword.get(opts, :source, "scripted")
     async = Keyword.get(opts, :async, true)
+    harnesses = Keyword.get(opts, :harnesses)
 
     case Keyword.get(opts, :legs) do
       :none ->
@@ -39,7 +45,7 @@ defmodule Tightbeam.E2E.Case do
         quote do
           use ExUnit.Case,
             async: true,
-            parameterize: Tightbeam.E2E.leg_parameters(unquote(source))
+            parameterize: Tightbeam.E2E.leg_parameters(unquote(source), unquote(harnesses))
 
           import Tightbeam.E2E.Case
           @moduletag area: unquote(area)

@@ -23,6 +23,8 @@ impl Root {
         command
             .env_clear()
             .env("TIGHTBEAM_BASE_DIR", &self.0)
+            // Bounds the .tightbeam-session walk to this test's own directory.
+            .env("TIGHTBEAM_SESSION_DISCOVERY_ROOT", self.0.canonicalize().unwrap())
             .current_dir(&self.0);
         command
     }

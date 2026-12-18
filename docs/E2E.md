@@ -101,6 +101,12 @@ the map.
   message ID, including replies to a queued post's batch carrier. A stored
   hook-trust warning must arrive once with its own sequence number. J5 uses
   the ordinary answers for Main's order and the live-delivery checks.
+  On the Claude leg only, converse also signs a fresh install in through
+  `tightbeam onboard anthropic` (a Claude subscription) and requires its first
+  Claude `spawn` to be placed, both when the sign-in leaves a login file and
+  when it leaves none (as a macOS Keychain sign-in can); claude.ai's browser
+  sign-in is stood in for by a wrapper around the real `claude` CLI. A test module limits itself to some
+  harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked
@@ -137,6 +143,11 @@ the map.
   are brought forward on upgrade. An archive record from before the archive
   directory was configured is settled once, and `workspace-cleanup status`
   and `doctor` answer promptly over thousands of cleanup rows.
+- **pi-launch**: needs no harness leg. The packaged gateway boots with its
+  base directory under a package.json that says `"type": "module"`, and a Pi
+  agent spawned there answers a turn. Its model is the e2e fake model on
+  Tightbeam's local-model provider and its pi CLI is the one the Harklight
+  compatibility harness pins, so it needs no credential.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to
@@ -158,8 +169,9 @@ only the changed and named areas.
 
 ### Pi and Cursor
 
-Pi and Cursor are not tested by this harness; their currently shipped
-versions are already cleared. Their adapter code, version pins, patches and
+Pi and Cursor have no harness legs; their currently shipped versions are
+already cleared. The **pi-launch** area above runs a Pi agent on a fake
+model to check that it starts; it is not a signed-in Pi test. Their adapter code, version pins, patches and
 launchers map to `manual:pi` and `manual:cursor` (the shared harness registry
 counts only when the Pi or Cursor entry itself changes). When the change range
 modifies one of those (for `full`, the changes since the previous published
@@ -178,6 +190,11 @@ and `RELEASE_*` variables are removed before anything starts. The gateway is
 started from the extracted package with `bin/tightbeam-gateway` and stopped
 with the packaged `tightbeam-gateway stop` against the sandbox base. The
 gateway installs its ACP adapters with npm at boot, as it does for a user.
+The CLI looks for `.tightbeam-session` only inside the run directory
+(`TIGHTBEAM_SESSION_DISCOVERY_ROOT`), so a run started from, or with
+`TB_E2E_SCRATCH` inside, an agent's session workdir never reaches that agent's
+gateway. The workflow checks this on every run: it starts the run under a
+decoy `.tightbeam-session` and fails if the decoy's listener is contacted.
 A failed test's logs and a copy of its `state.db` are kept under
 `OUT/evidence/`; credential homes are never copied out. The `e2e.yml`
 artifact carries that directory as `evidence.tar.gz`, because some kept file

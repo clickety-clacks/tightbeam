@@ -876,21 +876,24 @@ defmodule Tightbeam.ModelCatalogTest do
 
   test "shipped Claude metadata agrees with the captured catalog and public Haiku specs", ctx do
     start_supervised!({Tightbeam.KnownModels, base_dir: ctx.base_dir})
-    # The retained capture predates Haiku 5.5. Add a synthetic row using the
+    # The retained capture predates these models. Add synthetic rows using the
     # documented context window and efforts, without claiming account evidence.
-    haiku = %{
-      "id" => "claude-haiku-5-5",
-      "display_name" => "Claude Haiku 5.5",
-      "max_input_tokens" => 1_000_000,
-      "capabilities" => %{
-        "effort" =>
-          Map.new(~w(low medium high xhigh max), &{&1, %{"supported" => true}})
-          |> Map.put("supported", true)
-      }
-    }
+    documented =
+      for id <- ~w(claude-haiku-5-5 claude-fable-5-2 claude-opus-5-5 claude-sonnet-5-5) do
+        %{
+          "id" => id,
+          "display_name" => id,
+          "max_input_tokens" => 1_000_000,
+          "capabilities" => %{
+            "effort" =>
+              Map.new(~w(low medium high xhigh max), &{&1, %{"supported" => true}})
+              |> Map.put("supported", true)
+          }
+        }
+      end
 
     capture = fixture_json("claude_models.jsonc")
-    body = JSON.encode!(Map.update!(capture, "data", &[haiku | &1]))
+    body = JSON.encode!(Map.update!(capture, "data", &(documented ++ &1)))
     catalog = start_catalog(ctx, claude_fetch: fn _, _ -> {:ok, body} end)
     await_fresh(catalog, "claude")
 
@@ -1717,7 +1720,12 @@ defmodule Tightbeam.ModelCatalogTest do
     # budget that a healthy machine can miss reports load as a defect.
     assert reader_us < 1_000_000
     assert list_us < 1_000_000
-    assert options.models[@host]["claude"] == []
+    # No catalog has been derived yet, so the list offers the known models.
+    known_ids =
+      Enum.map(Tightbeam.KnownModels.Lookup.entries("claude"), fn {id, _row} -> id end)
+
+    assert known_ids != []
+    assert Enum.map(options.models[@host]["claude"], & &1.id) == known_ids
     send(fetch_pid, :release)
   end
 

@@ -3081,6 +3081,7 @@ defmodule Tightbeam.Gateway do
          {wire,
           catalog
           |> Map.get({host, wire}, [])
+          |> known_models_when_empty(module)
           |> Enum.map(fn entry ->
             # PROJECTED, not spread: the catalog entry's internal shape (its
             # `family` key) stays inside. What crosses is the identity's named
@@ -3096,6 +3097,27 @@ defmodule Tightbeam.Gateway do
        end)}
     end)
   end
+
+  # A host whose live catalog has no entries (a subscription login, a failed
+  # refresh) still shows the advisory known-model list. It is a list to pick
+  # from, never a gate: the harness accepts or declines any id it is sent.
+  defp known_models_when_empty([], module) do
+    for {id, metadata} <- Tightbeam.KnownModels.Lookup.entries(module.wire_name()) do
+      model = Model.parse_ref(id)
+
+      %{
+        family: model.family,
+        context: model.context,
+        display_name: id,
+        efforts: metadata["efforts"] || [],
+        max_input_tokens: metadata["max_input_tokens"],
+        capabilities: %{},
+        provider: module.credential_provider()
+      }
+    end
+  end
+
+  defp known_models_when_empty(entries, _module), do: entries
 
   @doc """
   SessionStatusPayload projection for the status route (gateway.ts

@@ -189,7 +189,9 @@ def run_acceptance(args, cli, gateway, watcher, source, gh_env, scratch):
     watcher_log = open(scratch / "watcher.log", "w")
     gateway_env = {"PATH": str(cli.parent) + os.pathsep + os.environ["PATH"],
                    "HOME": str(scratch), "TIGHTBEAM_BASE_DIR": str(base),
-                   "TIGHTBEAM_PORT": str(args.port)}
+                   "TIGHTBEAM_PORT": str(args.port),
+                   # Bounds the CLI's .tightbeam-session walk to this run's scratch directory.
+                   "TIGHTBEAM_SESSION_DISCOVERY_ROOT": str(scratch)}
     watcher_env = {**gateway_env, "GH_CONFIG_DIR": str(Path(args.gh_config_dir).resolve()),
                    "LANDING_WATCH_AS_PROCESS": "package-pr-acceptance",
                    "GH_AUDIT_LOG": str(scratch / "gh-reads.jsonl"),
