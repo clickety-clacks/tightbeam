@@ -101,6 +101,12 @@ the map.
   message ID, including replies to a queued post's batch carrier. A stored
   hook-trust warning must arrive once with its own sequence number. J5 uses
   the ordinary answers for Main's order and the live-delivery checks.
+  On the Claude leg only, converse also signs a fresh install in through
+  `tightbeam onboard anthropic` (a Claude subscription) and requires its first
+  Claude `spawn` to be placed, both when the sign-in leaves a login file and
+  when it leaves none (as a macOS Keychain sign-in can); claude.ai's browser
+  sign-in is stood in for by a wrapper around the real `claude` CLI. A test module limits itself to some
+  harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked
@@ -178,6 +184,11 @@ and `RELEASE_*` variables are removed before anything starts. The gateway is
 started from the extracted package with `bin/tightbeam-gateway` and stopped
 with the packaged `tightbeam-gateway stop` against the sandbox base. The
 gateway installs its ACP adapters with npm at boot, as it does for a user.
+The CLI looks for `.tightbeam-session` only inside the run directory
+(`TIGHTBEAM_SESSION_DISCOVERY_ROOT`), so a run started from, or with
+`TB_E2E_SCRATCH` inside, an agent's session workdir never reaches that agent's
+gateway. The workflow checks this on every run: it starts the run under a
+decoy `.tightbeam-session` and fails if the decoy's listener is contacted.
 A failed test's logs and a copy of its `state.db` are kept under
 `OUT/evidence/`; credential homes are never copied out. The `e2e.yml`
 artifact carries that directory as `evidence.tar.gz`, because some kept file

@@ -365,6 +365,7 @@ defmodule Tightbeam.Harness.Support do
       "classify_subagent_event" =>
         classification_vectors(module, profile.subagent_events, :subagent),
       "fetch_catalog" => catalog_vectors(module, profile),
+      "capacity_usage" => capacity_vectors(profile),
       "wire_projection" => wire_projection_vectors(module, profile)
     }
   end
@@ -413,6 +414,9 @@ defmodule Tightbeam.Harness.Support do
 
   def observe_vector(module, "fetch_catalog", %{input: input}),
     do: observe_catalog(module, input.profile, input.case)
+
+  def observe_vector(module, "capacity_usage", %{input: input}),
+    do: observe_capacity(module, input.profile)
 
   def observe_vector(module, "wire_projection", %{input: %{}}) do
     {:ok, decoded} = module.wire_projection() |> JSON.decode()
@@ -1223,6 +1227,72 @@ defmodule Tightbeam.Harness.Support do
 
       vector(event.case, event.expected, %{envelope: event.envelope}, support)
     end)
+  end
+
+  defp capacity_vectors(profile),
+    do: [vector("usage_report", profile.capacity.expected, %{profile: profile})]
+
+  # What the OAuth usage probe prints for a reading, and what a harness that
+  # reads it normalizes that to.
+  @doc false
+  def oauth_capacity_vector do
+    %{
+      output:
+        ~s({"sample":{"observedAt":1000,"plan":"max","windows":[{"id":"five_hour","name":"Five hour","scope":"account","usedPercent":25,"windowSeconds":18000}],"diagnostics":[]}}),
+      expected:
+        {:ok,
+         %{
+           observed_at: 0,
+           plan: "max",
+           windows: [
+             %{
+               id: "five_hour",
+               name: "Five hour",
+               used_percent: 25,
+               resets_at: nil,
+               reset_after_seconds: nil,
+               window_seconds: 18_000,
+               scope: "account",
+               model: nil
+             }
+           ],
+           diagnostics: [],
+           subscription: %{}
+         }}
+    }
+  end
+
+  # A harness with nothing to report answers the same way whatever the host says.
+  @doc false
+  def unsupported_capacity_vector(reason), do: %{output: nil, expected: {:unsupported, reason}}
+
+  defp observe_capacity(module, profile) do
+    {output, status} =
+      case profile.capacity.output do
+        nil -> {"", 1}
+        output -> {output, 0}
+      end
+
+    base = "/capacity-vector"
+
+    target = %{
+      base_dir: base,
+      cli_bin: Path.join(base, "bin"),
+      host_name: "vector-host",
+      host_config: %{base_dir: base, ssh: nil},
+      sh: fn _argv -> {output, status} end
+    }
+
+    request = %{
+      account: %{"id" => "acct_vector", "harness" => profile.wire_name},
+      home: Path.join(base, "home"),
+      probe_executable: Path.join(base, "bin/tightbeam")
+    }
+
+    case Tightbeam.Harness.capacity_usage(module, target, request) do
+      {:ok, sample} -> {:ok, %{sample | observed_at: 0}}
+      other -> other
+    end
   end
 
   defp catalog_vectors(_module, profile) do

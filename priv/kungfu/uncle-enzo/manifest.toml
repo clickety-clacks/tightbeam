@@ -118,3 +118,12 @@ many = true
 [[mementos]]
 name = "no-docs-needed"
 records = ["attest"]
+
+[[mementos]]
+name = "e2e-updated"
+records = ["attest"]
+many = true
+
+[[mementos]]
+name = "no-e2e-needed"
+records = ["attest"]
