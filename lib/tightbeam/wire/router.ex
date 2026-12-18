@@ -4095,7 +4095,7 @@ defmodule Tightbeam.Wire.Router do
 
   defp deps(conn), do: conn.private.tightbeam_deps
 
-  # POST /api/setup/device reads its fields as text, as the socket pair frame did.
+  # POST /api/setup/device reads its fields as text.
   defp setup_string(nil), do: ""
   defp setup_string(value) when is_binary(value), do: value
   defp setup_string(value), do: to_string(value)

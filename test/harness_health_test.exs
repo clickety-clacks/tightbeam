@@ -784,7 +784,6 @@ defmodule Tightbeam.HarnessHealthTest do
   end
 
   test "a busy other-route recipient keeps the recovery notice as a source until ready", ctx do
-    registry = :"health_batch_registry_#{System.unique_integer([:positive])}"
     lane = :"health_batch_lane_#{System.unique_integer([:positive])}"
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
@@ -929,7 +928,6 @@ defmodule Tightbeam.HarnessHealthTest do
 
   for clearing <- [:resolved, :expired] do
     test "a #{clearing} incident retracts its undelivered review notice", ctx do
-      registry = :"health_clear_registry_#{System.unique_integer([:positive])}"
       lane = :"health_clear_lane_#{System.unique_integer([:positive])}"
       start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 

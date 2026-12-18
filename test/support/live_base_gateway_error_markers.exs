@@ -172,7 +172,10 @@ defmodule GuardErrorMarkers do
                  end)
 
           refute "delivered" in turn_states
-          assert Enum.count(turn_states, &(&1 == "failed")) == 1
+
+          assert Enum.count(messages, fn message ->
+                   String.starts_with?(message.content || "", "[turn failed]")
+                 end) == 1
         end
       after
         GenServer.stop(coordinator)

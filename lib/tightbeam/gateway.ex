@@ -1000,8 +1000,6 @@ defmodule Tightbeam.Gateway do
                   attachments: attachments,
                   submitter: submitter,
                   human_post: true,
-                  direct_device_post:
-                    call[:post_principal] == :paired_device and call[:direct_device_post] == true,
                   creator_session_key: call.session_key,
                   queue_when_busy: true,
                   lane_manager: config[:lane_manager] || Tightbeam.LaneManager
@@ -4954,8 +4952,8 @@ defmodule Tightbeam.Gateway do
   # Adapter checkout with a HUMAN-readable failure: :degraded is an atom
   # for machines; the chat bubble names the host.
   # Real cancel (gateway.ts cancelCurrent parity, upgraded): the lane owns
-  # the CAS-then-kill; here we broadcast the terminal frames and best-effort
-  # tell the harness to stop generating (ACP session/cancel notification —
+  # the CAS-then-kill; here we best-effort tell the harness to stop
+  # generating (ACP session/cancel notification —
   # fire-and-forget; the substrate's truth is the ledger row either way).
   defp clear_stranded_result(config, _db, call) do
     p = call.params
@@ -13770,8 +13768,8 @@ defmodule Tightbeam.Gateway do
 
   defp unknown_outcome_warning(_reason), do: ""
 
-  # Substrate notices ride replay and live push as ordinary records. They
-  # are not structural markers; only Projection.append_marker stamps one of
+  # Substrate notices are ordinary transcript records. They are not
+  # structural markers; only Projection.append_marker stamps one of
   # the four structured boundary kinds.
   defp append_substrate(db, session_key, content) do
     case Projection.append_substrate(db, session_key, content) do

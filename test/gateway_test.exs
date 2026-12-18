@@ -12138,7 +12138,6 @@ defmodule Tightbeam.GatewayTest do
     direct = %{
       origin: "user:carla",
       trigger_source: "human",
-      direct_device_post: true,
       wake_id: nil,
       assignment_id: nil,
       job_ref: nil,
@@ -12146,7 +12145,6 @@ defmodule Tightbeam.GatewayTest do
     }
 
     background = [
-      %{direct | direct_device_post: false},
       %{direct | wake_id: "fixture-wake"},
       %{direct | assignment_id: "fixture-assignment"}
     ]

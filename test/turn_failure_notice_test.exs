@@ -181,7 +181,6 @@ defmodule Tightbeam.TurnFailureNoticeTest do
              })
 
     assert {:ok, original} = Ledger.claim_next(ctx.db, ctx.reviewer.session_key, "notice-test")
-    refute original.direct_device_post
 
     assert :ok =
              Ledger.finish(ctx.db, original.seq, "failed", @limit_429,
@@ -199,7 +198,6 @@ defmodule Tightbeam.TurnFailureNoticeTest do
     assert {:ok, retried} = Ledger.claim_next(ctx.db, ctx.reviewer.session_key, "notice-test")
     assert retried.origin == origin
     assert retried.trigger_source == "human"
-    refute retried.direct_device_post
   end
 
   test "health redelivery of a failed batch carrier retains its notice identity", ctx do

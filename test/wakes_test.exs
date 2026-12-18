@@ -602,7 +602,6 @@ defmodule Tightbeam.WakesTest do
   test "a delivery tick prepares each free recipient's source once and leaves a busy recipient's sources unprepared",
        %{db: db} do
     active_sessions!(db, ["free-a", "free-b", "busy-c"])
-    registry = :"registry_#{System.unique_integer([:positive])}"
     lane = :"lane_#{System.unique_integer([:positive])}"
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
@@ -744,7 +743,6 @@ defmodule Tightbeam.WakesTest do
   } do
     active_sessions!(db, ["k1"])
     test_pid = self()
-    registry = :"registry_#{System.unique_integer([:positive])}"
     lane = :"lane_#{System.unique_integer([:positive])}"
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
@@ -811,7 +809,6 @@ defmodule Tightbeam.WakesTest do
     active_sessions!(db, ["k1"])
     test_pid = self()
     fail_first = :counters.new(1, [])
-    registry = :"registry_#{System.unique_integer([:positive])}"
     lane = :"lane_#{System.unique_integer([:positive])}"
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 
@@ -1317,7 +1314,6 @@ defmodule Tightbeam.WakesTest do
   } do
     active_sessions!(db, ["k1", "k2"])
     test_pid = self()
-    registry = :"registry_#{System.unique_integer([:positive])}"
     lane = :"lane_#{System.unique_integer([:positive])}"
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
 

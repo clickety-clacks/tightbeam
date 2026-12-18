@@ -75,10 +75,14 @@ defmodule GuardMissingHost do
 
   defp await_terminal(db, session_key, remaining \\ 500) do
     {:ok, rows} =
-      DB.query(db, "SELECT status, error FROM turns WHERE sessionKey = ?1", [session_key])
+      DB.query(db, "SELECT status, error, publishedAt FROM turns WHERE sessionKey = ?1", [
+        session_key
+      ])
 
+    # publishedAt is stamped after the lane writes the terminal marker.
     case rows do
-      [[status, error]] when status in ["delivered", "failed", "canceled"] ->
+      [[status, error, published_at]]
+      when status in ["delivered", "failed", "canceled"] and not is_nil(published_at) ->
         {status, error}
 
       _ when remaining > 0 ->
@@ -86,7 +90,7 @@ defmodule GuardMissingHost do
         await_terminal(db, session_key, remaining - 1)
 
       _ ->
-        flunk("turn never reached a terminal state: #{inspect(rows)}")
+        flunk("turn never reached a published terminal state: #{inspect(rows)}")
     end
   end
 end

@@ -526,8 +526,6 @@ defmodule Tightbeam.Delivery do
         turn_attrs
       end
 
-    turn_attrs = Map.put(turn_attrs, :direct_device_post, opts[:direct_device_post] == true)
-
     enqueued = Ledger.enqueue_in_txn(txn, turn_attrs)
 
     case enqueued do

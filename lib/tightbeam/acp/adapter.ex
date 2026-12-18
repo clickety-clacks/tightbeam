@@ -74,7 +74,6 @@ defmodule Tightbeam.Acp.Adapter do
     preserve_native_policy: false,
     stderr_offset: 0,
     chunks: %{},
-    progress: %{},
     prompts: %{},
     queued_prompts: [],
     subagent_tasks: %{},
@@ -404,32 +403,6 @@ defmodule Tightbeam.Acp.Adapter do
       {:error, :invalid_prompt_timeout}
     end
   end
-
-  @doc """
-  Map one ACP session/update to a typing-indicator status line, or :skip.
-  Pure — the substrate relays what the harness reports; it never interprets.
-
-      iex> Tightbeam.Acp.Adapter.progress_status(%{"sessionUpdate" => "agent_thought_chunk"})
-      {:ok, "Thinking…"}
-
-      iex> Tightbeam.Acp.Adapter.progress_status(%{"sessionUpdate" => "tool_call", "title" => "Read config/runtime.exs"})
-      {:ok, "Read config/runtime.exs"}
-
-      iex> Tightbeam.Acp.Adapter.progress_status(%{"sessionUpdate" => "agent_message_chunk"})
-      :skip
-  """
-  @spec progress_status(map()) :: {:ok, String.t()} | :skip
-  def progress_status(%{"sessionUpdate" => "agent_thought_chunk"}), do: {:ok, "Thinking…"}
-
-  def progress_status(%{"sessionUpdate" => kind} = update)
-      when kind in ["tool_call", "tool_call_update"] do
-    case update["title"] || update["kind"] do
-      title when is_binary(title) and title != "" -> {:ok, title}
-      _ -> if kind == "tool_call", do: {:ok, "Using a tool"}, else: :skip
-    end
-  end
-
-  def progress_status(_update), do: :skip
 
   @doc """
   Whether THIS adapter process has created or loaded the harness session —
@@ -864,7 +837,7 @@ defmodule Tightbeam.Acp.Adapter do
     fields =
       case {kind, reply} do
         {:close_session, :ok} ->
-          residency ++ [:chunks, :progress]
+          residency ++ [:chunks]
 
         {:close_session, _} ->
           []
@@ -1044,7 +1017,6 @@ defmodule Tightbeam.Acp.Adapter do
             switchable_models: Map.delete(state.switchable_models, sid),
             config_options: Map.delete(state.config_options, sid),
             chunks: Map.delete(state.chunks, sid),
-            progress: Map.delete(state.progress, sid),
             subagent_roots: drop_subagent_root(state.subagent_roots, sid)
         }
 
@@ -1589,14 +1561,6 @@ defmodule Tightbeam.Acp.Adapter do
   defp dispatch_prompt(state, sid, text, opts, from) do
     state = put_in(state.chunks[sid], [])
     state = remember_tool_turn(state, sid, opts)
-    # Per-turn progress channel: {fun, last_status, seq}. Deduped on text so
-    # per-token thought chunks emit ONE "Thinking…" until something changes.
-    state =
-      case Keyword.get(opts, :progress) do
-        fun when is_function(fun, 2) -> put_in(state.progress[sid], {fun, nil, 0})
-        _ -> state
-      end
-
     # Fire the ACP prompt asynchronously so this GenServer keeps routing
     # session/update chunks while the turn runs.
     parent = self()
@@ -1794,7 +1758,6 @@ defmodule Tightbeam.Acp.Adapter do
     update = params["update"] || %{}
     maybe_emit_account_update(state, update)
     state = maybe_emit_subagent_event(state, sid, update)
-    state = emit_progress(state, sid, update)
     state = remember_config_model(state, sid, update)
     state = remember_context_usage(state, sid, update)
     state = record_tool_call(state, sid, update)
@@ -1872,8 +1835,7 @@ defmodule Tightbeam.Acp.Adapter do
   def handle_info({:acp_prompt_cancelling, request_id, sid, reason}, state) do
     case state.prompts[sid] do
       %{request_id: ^request_id} ->
-        state = put_in(state.prompts[sid][:cancel_reason], reason)
-        {:noreply, %{state | progress: Map.delete(state.progress, sid)}}
+        {:noreply, put_in(state.prompts[sid][:cancel_reason], reason)}
 
       _ ->
         {:noreply, state}
@@ -1947,7 +1909,6 @@ defmodule Tightbeam.Acp.Adapter do
       end
 
     GenServer.reply(from, reply)
-    state = %{state | progress: Map.delete(state.progress, sid)}
 
     state = %{
       state
@@ -2023,7 +1984,7 @@ defmodule Tightbeam.Acp.Adapter do
     end
 
     {:stop, {:prompt_cancel_unacknowledged, cause_sid},
-     %{state | prompts: %{}, queued_prompts: [], progress: %{}, chunks: %{}}}
+     %{state | prompts: %{}, queued_prompts: [], chunks: %{}}}
   end
 
   def handle_info({:subagent_event_ingested, event_ref, {:ok, _result}}, state) do
@@ -2052,8 +2013,7 @@ defmodule Tightbeam.Acp.Adapter do
         {:noreply,
          %{
            state
-           | prompts: Map.put(state.prompts, sid, prompt),
-             progress: Map.delete(state.progress, sid)
+           | prompts: Map.put(state.prompts, sid, prompt)
          }}
 
       nil ->
@@ -2376,7 +2336,6 @@ defmodule Tightbeam.Acp.Adapter do
       sessions: MapSet.to_list(state.known),
       unprompted: MapSet.to_list(state.unprompted),
       models: state.models,
-      prompts_in_flight: map_size(state.progress),
       redacted: [:chunks, :preset, :config_options, :switchable_models, :callbacks]
     }
   end
@@ -2475,28 +2434,6 @@ defmodule Tightbeam.Acp.Adapter do
       {%{monitor: monitor, context: context}, tasks} ->
         Process.demonitor(monitor, [:flush])
         {context, %{state | subagent_tasks: tasks}}
-    end
-  end
-
-  # A slow or unavailable progress consumer must not hold the adapter loop.
-  defp emit_progress(state, sid, update) do
-    with {fun, last, seq} <- Map.get(state.progress, sid),
-         {:ok, text} when text != last <- progress_status(update) do
-      Task.start(fn ->
-        try do
-          fun.(text, seq + 1)
-        rescue
-          error -> Logger.warning("adapter progress callback failed: #{inspect(error)}")
-        catch
-          :exit, reason -> Logger.warning("adapter progress callback exited: #{inspect(reason)}")
-        end
-      end)
-
-      state
-      |> put_in([Access.key(:progress), sid], {fun, text, seq + 1})
-      |> record_notification_fields(sid, [:progress])
-    else
-      _ -> state
     end
   end
 

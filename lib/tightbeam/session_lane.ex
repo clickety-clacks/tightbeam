@@ -1290,9 +1290,9 @@ defmodule Tightbeam.SessionLane do
     end
   end
 
-  # At-least-once publication: the runner already broadcast the
-  # assistant message + turn-state during the turn; here we ensure the terminal
-  # row is marked published. The publisher hook is injected by the composition
+  # At-least-once publication: the runner already recorded the assistant
+  # message during the turn; here we ensure the terminal row is marked
+  # published. The publisher hook is injected by the composition
   # root; in E1 the ledger's publishedAt marking is the observable seam.
   defp publish_terminal(state, seq), do: Ledger.mark_published(state.db, seq)
 
