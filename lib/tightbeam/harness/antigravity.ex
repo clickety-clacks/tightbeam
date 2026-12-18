@@ -316,6 +316,7 @@ defmodule Tightbeam.Harness.Antigravity do
         output:
           JSON.encode!(%{
             "exit" => 0,
+            "error" => "",
             "output" =>
               JSON.encode!(%{
                 "status" => "SUCCESS",

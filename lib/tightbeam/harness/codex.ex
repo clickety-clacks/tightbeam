@@ -85,6 +85,9 @@ defmodule Tightbeam.Harness.Codex do
   def credential_provider, do: :openai
 
   @impl true
+  def credential_file, do: "auth.json"
+
+  @impl true
   def credential_env_vars, do: []
 
   @impl true

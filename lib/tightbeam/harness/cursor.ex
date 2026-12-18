@@ -51,6 +51,9 @@ defmodule Tightbeam.Harness.Cursor do
   def credential_provider, do: :cursor
 
   @impl true
+  def credential_file, do: @api_key_file
+
+  @impl true
   def credential_env_vars, do: ["CURSOR_API_KEY"]
 
   @impl true

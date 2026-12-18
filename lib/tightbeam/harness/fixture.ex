@@ -34,6 +34,9 @@ defmodule Tightbeam.Harness.Fixture do
   @impl true
   def credential_provider, do: :fixture_provider
 
+  @impl true
+  def credential_file, do: "fixture.json"
+
   @doc false
   def onboarding_provider("fixture-provider"), do: {credential_provider(), nil}
   def onboarding_provider(_command), do: nil

@@ -129,7 +129,11 @@ returns `{:unsupported, reason}`; the shared conformance suite checks the
 `capacity_usage` vector for every registered harness. Capacity tracking finds
 probing through `Tightbeam.Harness.all/0` and keeps no harness or provider list
 of its own. Optional `capacity_shared_account/1` lets a harness register the
-shared login it already holds on a host.
+shared login it already holds on a host; capacity runs that registration at
+start and on each refresh cycle. `Tightbeam.Credentials` finds the harness for a
+credential provider from `credential_provider/0` and
+`runtime_credential_providers/0`, and the credential file from the optional
+`credential_file/0`, so registering a harness needs no edit there.
 
 ## Findings
 

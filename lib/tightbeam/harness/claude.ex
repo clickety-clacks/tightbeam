@@ -65,6 +65,9 @@ defmodule Tightbeam.Harness.Claude do
   def credential_provider, do: :anthropic
 
   @impl true
+  def credential_file, do: @credential_file
+
+  @impl true
   def credential_env_vars, do: @credential_env_vars |> Map.values() |> Enum.sort()
 
   @impl true

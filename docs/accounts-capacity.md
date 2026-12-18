@@ -66,11 +66,14 @@ shared login the harness already holds on a host (`capacity_shared_account/1`).
   provisioned. The gateway registers that host's shared login as the account
   labelled `default`, so it appears in `tightbeam accounts list` and
   `tightbeam capacity`. Each quota bucket becomes a window scoped to its model
-  group, with percent used, window length and reset time. Registration adds an
-  account for capacity only; it does not change where turns run. The login
-  state starts as `unknown` and the read reports `CREDENTIAL_MISSING` while
-  the profile still needs `agy` sign-in. Registration runs when the gateway
-  starts.
+  group, with percent used, window length and reset time. A bucket that does
+  not decode, or repeats a bucket already read, is left out with an
+  `ANTIGRAVITY_USAGE_WINDOW_OMITTED` diagnostic and the other windows are
+  kept. Registration adds an account for capacity only; it does not change
+  where turns run. The login state starts as `unknown` and the read reports
+  `CREDENTIAL_MISSING` while the profile still needs `agy` sign-in.
+  Registration runs when the gateway starts and again on each capacity refresh
+  cycle, so a host registered or provisioned later appears without a restart.
 - **Pi and Cursor** have no subscription quota to report.
 
 ## Connect an API client

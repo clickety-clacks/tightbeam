@@ -13,7 +13,8 @@ defmodule Tightbeam.Capacity.Service do
            task_supervisor: Tightbeam.TurnTaskSupervisor,
            entry: &Store.entry(db, &1),
            eligible?: &eligible?(ProviderAccounts.get(db, &1)),
-           collect: &collect(config, &1, &2)
+           collect: &collect(config, &1, &2),
+           on_cycle: fn -> discover(config) end
          ) do
       {:ok, server} ->
         track(db, server)
@@ -35,8 +36,10 @@ defmodule Tightbeam.Capacity.Service do
 
   @doc """
   Register the shared logins registered harnesses already hold on each host,
-  then track whatever that added. Runs off the caller's process because a
-  harness may reach a remote host to find its login.
+  then track whatever that added. Runs when capacity starts and on each refresh
+  cycle, so a host registered or provisioned later appears without a restart.
+  Runs off the caller's process because a harness may reach a remote host to
+  find its login.
   """
   def discover(config, server \\ __MODULE__) do
     Task.Supervisor.start_child(Tightbeam.TurnTaskSupervisor, fn ->

@@ -246,6 +246,9 @@ defmodule Tightbeam.Harness.Pi do
   def credential_provider, do: :opencode_go
 
   @impl true
+  def credential_file, do: @credential_file
+
+  @impl true
   def legacy_credential_names(:local_openai, %Model{family: family}) do
     case String.split(family, "/", parts: 2) do
       [name, _model] -> ["#{name}.json"]

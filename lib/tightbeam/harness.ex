@@ -90,6 +90,11 @@ defmodule Tightbeam.Harness do
               :catalog | (-> {:ok, target()} | {:error, term()})
             ) :: {:ok, [String.t()]} | :error
   @callback credential_env_vars() :: [String.t()]
+  @doc """
+  The file in a harness home that holds the `credential_provider/0` credential.
+  A harness whose credential is not a file in its home leaves this out.
+  """
+  @callback credential_file() :: String.t()
 
   @doc """
   The model a fresh org runs on this harness when nobody has chosen one.
@@ -219,6 +224,16 @@ defmodule Tightbeam.Harness do
                }}
               | :none
 
+  @doc "The credential file a harness keeps in its home."
+  @spec credential_file(module()) :: String.t()
+  def credential_file(module) do
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :credential_file, 0),
+      do: module.credential_file(),
+      else: raise(ArgumentError, "#{inspect(module)} keeps no credential file in its home")
+  end
+
   @doc "The registered harnesses that report quota usage."
   @spec capacity_modules() :: [module()]
   def capacity_modules, do: Enum.filter(all(), & &1.capacity_reporting?())
@@ -291,6 +306,7 @@ defmodule Tightbeam.Harness do
                       capacity_credential_renewal: 2,
                       capacity_renewal_diagnostics: 0,
                       capacity_shared_account: 1,
+                      credential_file: 0,
                       submission_text_limit: 0,
                       session_load_meta: 2,
                       project_session_identity: 3,

@@ -246,12 +246,18 @@ def read_usage(request):
             cwd=request["home"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=20,
         )
     except subprocess.TimeoutExpired:
         return {"timeout": True}
-    return {"exit": result.returncode, "output": result.stdout.decode("utf-8", "replace")}
+    # A signed-out profile exits 1 with its sign-in message on stderr and
+    # nothing on stdout, so both streams go back to be classified.
+    return {
+        "exit": result.returncode,
+        "output": result.stdout.decode("utf-8", "replace"),
+        "error": result.stderr.decode("utf-8", "replace"),
+    }
 
 
 def main(action, request):
