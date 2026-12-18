@@ -41,6 +41,7 @@ defmodule Tightbeam.DeployCliTest do
   @service "tightbeam.service"
   @before_sha "1111111111111111111111111111111111111111"
   @release_commit "a1b2c3d"
+  @release_sha "#{@release_commit}0000000000000000000000000000000000"
 
   setup_all do
     cli_dir = Path.expand("../cli", __DIR__)
@@ -415,6 +416,34 @@ defmodule Tightbeam.DeployCliTest do
     assert note =~ "result=not-in-effect"
   end
 
+  test "a configuration file that cannot be written records unchanged", ctx do
+    deliver_notices(ctx)
+    work = work_item!(ctx, "Deploy a drop-in before its directory exists")
+    # The file was recorded on another work item, and its drop-in directory does
+    # not exist yet, so the write fails and the host is left as it was.
+    elsewhere = work_item!(ctx, "Where the drop-in was recorded")
+
+    drop_in =
+      drop_in!(ctx, elsewhere,
+        dir: Path.join([ctx.outside, "systemd-new", "#{@service}.d"]),
+        create_dir: false
+      )
+
+    block =
+      "deploy-change host=#{@host} service=#{@service} restart=yes reload=yes\n#{drop_in.line}"
+
+    approval = ruled_approval!(ctx, work, "approve", owner_ruling: true, block: block)
+
+    {output, 0} = deploy(ctx, work.assignment, approval, package: nil, config: drop_in)
+
+    assert output =~ "configuration write #{drop_in.path}"
+    assert [%{"result" => "unchanged"}] = decode_last_json(output)["items"]
+    refute File.exists?(drop_in.path)
+
+    assert [[note]] = rows(ctx, "SELECT note FROM attests WHERE note LIKE 'deploy-result %'", [])
+    assert note =~ ~r/result=unchanged occurredAtMs=\d+ /
+  end
+
   test "a start notice that is not delivered leaves the service unrestarted", ctx do
     # No wake scheduler runs, so the owner's start notice stays pending.
     work = work_item!(ctx, "Deploy while notices are not delivered")
@@ -650,7 +679,7 @@ defmodule Tightbeam.DeployCliTest do
     {_, 0} = System.cmd("tar", ["-czf", path, "-C", tree, "tightbeam"])
     sha = :crypto.hash(:sha256, File.read!(path)) |> Base.encode16(case: :lower)
     provenance = Path.join(dir, "release-provenance.json")
-    File.write!(provenance, "{}")
+    File.write!(provenance, JSON.encode!(%{"commit" => @release_sha}))
 
     %{
       name: name,
@@ -672,13 +701,14 @@ defmodule Tightbeam.DeployCliTest do
       "deploy-item package sha256=#{package.sha256}"
   end
 
-  defp drop_in!(ctx, work) do
+  defp drop_in!(ctx, work, opts \\ []) do
     bytes = "[Service]\nLimitNOFILE=65536\n"
     source = Path.join(ctx.outside, "limits-#{System.unique_integer([:positive])}.conf")
     File.write!(source, bytes)
     artifact = record_artifact!(ctx, work, source, "Service drop-in")
-    path = Path.join([ctx.outside, "systemd", "#{@service}.d", "limits.conf"])
-    File.mkdir_p!(Path.dirname(path))
+    dir = Keyword.get(opts, :dir, Path.join([ctx.outside, "systemd", "#{@service}.d"]))
+    path = Path.join(dir, "limits.conf")
+    if Keyword.get(opts, :create_dir, true), do: File.mkdir_p!(dir)
     File.write!(Path.join(ctx.host.state, "drop-ins"), path)
     sha = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
 

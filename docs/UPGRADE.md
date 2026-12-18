@@ -661,7 +661,8 @@ separate operation. If the process exits before that restart, the service still
 starts the currently selected complete build.
 
 On a production systemd host, the install-and-restart step is
-`tightbeam deploy`, described next. The other steps (backup, relearn, the
+`tightbeam deploy`, described next, in place of the separate select and restart
+above. The other steps (backup, relearn, the
 checks after starting) stay as written.
 
 ## Production hosts: install and restart with `tightbeam deploy`

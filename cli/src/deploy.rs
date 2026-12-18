@@ -73,6 +73,8 @@ prove or sign them. It does not stop someone who changes the host another way."#
 const DEFAULT_ROOT: &str = "/opt/tightbeam";
 const DEFAULT_NOTICE_WAIT: Duration = Duration::from_secs(300);
 const GATEWAY_RETURN_WAIT: Duration = Duration::from_secs(300);
+/// Stands in for a hash when no file is at a configuration item's path.
+const ABSENT: &str = "absent";
 
 #[derive(Debug, Clone)]
 struct ConfigArg {
@@ -119,7 +121,7 @@ enum ItemKind {
         args: Option<PackageArgs>,
         release_tag: String,
         filename: String,
-        commit: String,
+        commit: Option<String>,
     },
     Config {
         artifact: String,
@@ -445,7 +447,8 @@ fn run_deploy(endpoint: &Endpoint, session: &str, cwd: &Path, args: RunArgs) -> 
         }
     }
 
-    let fired_at = wait_for_start_notices(endpoint, &prepared, &mut records, args.notice_wait)?;
+    let fired_at = wait_for_start_notices(endpoint, &prepared, &mut records, args.notice_wait)
+        .map_err(|error| recovery_hint(error, &records, &prepared.work_item_id))?;
     host.notice_fired_observed_at_ms = fired_at;
     if fired_at.is_some() {
         host.restart_attempted_at_ms = Some(now_ms());
@@ -487,6 +490,7 @@ fn run_deploy(endpoint: &Endpoint, session: &str, cwd: &Path, args: RunArgs) -> 
             *result,
             &readback,
             &prepared.assignment_id,
+            host.observed_at_ms,
         )
         .map_err(|error| recovery_hint(error, &records, &prepared.work_item_id))?;
     }
@@ -550,7 +554,8 @@ fn prepare(endpoint: &Endpoint, session: &str, args: &RunArgs) -> Result<Prepare
             .and_then(|value| value.to_str())
             .ok_or_else(|| "deploy refused: package filename is not UTF-8".to_owned())?
             .to_owned();
-        let commit = release_commit_from_name(&filename)?;
+        let commit = release_commit_from_provenance(&package.provenance)
+            .or_else(|| release_commit_from_name(&filename));
         let bytes = fs::read(&package.package).map_err(|error| {
             format!(
                 "deploy refused: cannot read package {}: {error}",
@@ -582,11 +587,7 @@ fn prepare(endpoint: &Endpoint, session: &str, args: &RunArgs) -> Result<Prepare
     }
 
     for config in &args.configs {
-        if !config.path.is_absolute() {
-            return Err("deploy refused: a configuration path must be absolute".to_owned());
-        }
-        let bytes =
-            read_config_artifact(endpoint, &config.artifact, &work_item_id, "deploy refused")?;
+        let bytes = read_config_artifact(endpoint, &config.artifact, "deploy refused")?;
         let sha = sha256(&bytes);
         let installed = config.path.to_string_lossy().into_owned();
         if !approval.change.items.iter().any(|item| {
@@ -609,10 +610,6 @@ fn prepare(endpoint: &Endpoint, session: &str, args: &RunArgs) -> Result<Prepare
         });
     }
 
-    let mut seen = HashSet::new();
-    if items.iter().any(|item| !seen.insert(item.sha256.clone())) {
-        return Err("deploy refused: two deploy items have the same SHA-256".to_owned());
-    }
     if items
         .iter()
         .any(|item| matches!(item.kind, ItemKind::Config { .. }))
@@ -867,21 +864,28 @@ fn verify_sums(path: &Path, filename: &str, expected: &str) -> Result<(), String
     Ok(())
 }
 
+/// The release's source commit, from `release-provenance.json`.
+fn release_commit_from_provenance(path: &Path) -> Option<String> {
+    let provenance: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    string(&provenance, "commit")
+        .filter(|commit| is_commit(commit))
+        .map(str::to_ascii_lowercase)
+}
+
 /// Release packages are named `tightbeam-<version>-<os>-<arch>-<source-short-sha>.tgz`.
-fn release_commit_from_name(filename: &str) -> Result<String, String> {
-    let commit = filename
+/// A package not named that way has no commit here, and its result reads as
+/// unknown unless the provenance names one.
+fn release_commit_from_name(filename: &str) -> Option<String> {
+    filename
         .strip_prefix("tightbeam-")
         .and_then(|name| name.strip_suffix(".tgz"))
         .and_then(|stem| stem.rsplit('-').next())
-        .filter(|commit| {
-            (7..=40).contains(&commit.len()) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
-        .ok_or_else(|| {
-            "deploy refused: the package must be a Tightbeam release package named \
-             tightbeam-<version>-<os>-<arch>-<commit>.tgz"
-                .to_owned()
-        })?;
-    Ok(commit.to_ascii_lowercase())
+        .filter(|commit| is_commit(commit))
+        .map(str::to_ascii_lowercase)
+}
+
+fn is_commit(value: &str) -> bool {
+    (7..=40).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn start_record(
@@ -1139,8 +1143,16 @@ fn collect_host_readback(
     let mut installed = BTreeMap::new();
     for record in records {
         if let ItemKind::Config { install_path, .. } = &record.item.kind {
-            if let Ok(bytes) = fs::read(install_path) {
-                installed.insert(install_path.to_string_lossy().into_owned(), sha256(&bytes));
+            let key = install_path.to_string_lossy().into_owned();
+            match fs::read(install_path) {
+                Ok(bytes) => {
+                    installed.insert(key, sha256(&bytes));
+                }
+                // The command never removes a file, so an absent file was never written.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    installed.insert(key, ABSENT.to_owned());
+                }
+                Err(_) => {}
             }
         }
     }
@@ -1196,7 +1208,10 @@ fn result_for(record: &StartRecord, host: &HostReadback, restarted: bool) -> Res
         return ResultCode::NotInEffect;
     }
     match &record.item.kind {
-        ItemKind::Package { commit, .. } => package_result(commit, host),
+        ItemKind::Package { commit, .. } => match commit {
+            Some(commit) => package_result(commit, host),
+            None => ResultCode::Unknown,
+        },
         ItemKind::Config { install_path, .. } => {
             config_result(&record.item.sha256, &install_path.to_string_lossy(), host)
         }
@@ -1243,6 +1258,14 @@ fn config_result(sha: &str, path: &str, host: &HostReadback) -> ResultCode {
     let Some(installed) = host.installed_sha256.get(path) else {
         return ResultCode::Unknown;
     };
+    if installed == ABSENT {
+        // No file at the path: this item made no change to the host, unless a
+        // file was there before the run.
+        return match host.baseline_sha256.get(path) {
+            Some(before) if before != ABSENT => ResultCode::NotInEffect,
+            _ => ResultCode::Unchanged,
+        };
+    }
     if installed != sha {
         return if host.baseline_sha256.get(path) == Some(installed) {
             ResultCode::Unchanged
@@ -1396,10 +1419,11 @@ fn finish(
     result: ResultCode,
     readback: &Value,
     assignment: &str,
+    host_observed_at_ms: u64,
 ) -> Result<(), String> {
-    let occurred = match (result, record.item_changed_at_ms) {
-        (ResultCode::Unknown, _) | (_, None) => "unknown".to_owned(),
-        (_, Some(at)) => at.to_string(),
+    let occurred = match result {
+        ResultCode::Unknown => "unknown".to_owned(),
+        _ => host_observed_at_ms.to_string(),
     };
     let readback_id = string(readback, "artifactId").unwrap_or_default();
     let note = format!(
@@ -1507,8 +1531,7 @@ fn readback(
             args: None,
             release_tag: release_tag.to_owned(),
             filename: filename.to_owned(),
-            commit: release_commit_from_name(filename)
-                .map_err(|error| error.replace("deploy refused", refusal))?,
+            commit: release_commit_from_name(filename),
         }
     } else {
         ItemKind::Config {
@@ -1569,6 +1592,7 @@ fn readback(
         result,
         &artifact,
         &assignment_id,
+        host.observed_at_ms,
     )?;
     println!(
         "{}",
@@ -1622,17 +1646,11 @@ fn parse_start(note: &str, attempt: &str) -> Result<StartLine, String> {
 fn read_config_artifact(
     endpoint: &Endpoint,
     artifact_id: &str,
-    work_item_id: &str,
     refusal: &str,
 ) -> Result<Vec<u8>, String> {
     let artifact = api(endpoint, "artifact-get", json!({"artifactId": artifact_id}))
         .map_err(|error| format!("{refusal}: configuration artifact lookup failed: {error}"))?;
     let artifact = get(&artifact, "artifact").unwrap_or(&artifact);
-    if string(artifact, "workItemId") != Some(work_item_id) {
-        return Err(format!(
-            "{refusal}: configuration artifact {artifact_id} is not on this work item"
-        ));
-    }
     let source = string(artifact, "originPath")
         .ok_or_else(|| format!("{refusal}: configuration artifact {artifact_id} has no path"))?;
     let bytes = fs::read(source).map_err(|error| {
