@@ -142,7 +142,6 @@ defmodule Tightbeam.E2E.PiLaunchTest do
         the Pi agent did not answer (turn failed, or no answer within #{div(@turn_wait_ms, 1000)}s)
         turns: #{inspect(Substrate.turns_for_session(sandbox.base, session) |> Enum.map(&Map.take(&1, ["seq", "status"])))}
         messages: #{inspect(Enum.map(messages, &Map.take(&1, ["role", "content"])))}
-        launcher errors in the base's logs: #{launcher_errors(sandbox.base)}
         """)
     end
   end
@@ -201,25 +200,6 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
   defp contains?(content, text) when is_binary(content), do: String.contains?(content, text)
   defp contains?(_, _), do: false
-
-  # Node's own error lines from the base's logs, for the failure message.
-  defp launcher_errors(base) do
-    Path.wildcard(Path.join(base, "**/*.log"))
-    |> Enum.flat_map(fn file ->
-      file
-      |> File.read!()
-      |> String.split("\n")
-      |> Enum.filter(
-        &(&1 =~ ~r/ES module|require is not defined|ERR_[A-Z_]+|isolated launch failed/)
-      )
-    end)
-    |> Enum.uniq()
-    |> Enum.take(10)
-    |> case do
-      [] -> "none found"
-      lines -> Enum.join(lines, " | ")
-    end
-  end
 
   defp cli(sandbox, path, args) do
     System.cmd(Path.join(sandbox.package, "bin/tightbeam"), args,
