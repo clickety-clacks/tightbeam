@@ -212,6 +212,65 @@ defmodule Tightbeam.HarnessLaunchRecoveryTest do
     assert {:ok, %{proof: :launcher_exited_without_start}} = settle(ctx, row, receipt)
   end
 
+  test "scheduled reconcile settles a kill_failed launch that never started", ctx do
+    {row, _} = prepare(ctx)
+
+    {:ok, _} =
+      DB.query(ctx.db, "UPDATE harness_processes SET state='kill_failed' WHERE launchId=?1", [
+        row.launch_id
+      ])
+
+    assert HarnessProcess.fenced?(ctx.db, @key)
+    assert {:ok, _} = HarnessProcess.reconcile_failed_parks(ctx.db)
+    assert [%{resolved_at: at}] = HarnessProcess.list(ctx.db)
+    assert is_integer(at)
+    refute HarnessProcess.fenced?(ctx.db, @key)
+  end
+
+  test "scheduled reconcile settles a never-started satellite launch and keeps a started one",
+       ctx do
+    {row, _} = prepare(ctx)
+
+    {:ok, _} =
+      DB.query(
+        ctx.db,
+        "UPDATE harness_processes SET state='kill_failed', ssh='fixture' WHERE launchId=?1",
+        [row.launch_id]
+      )
+
+    original_path = System.fetch_env!("PATH")
+    on_exit(fn -> System.put_env("PATH", original_path) end)
+    fake_ssh = Path.join(ctx.tmp, "ssh")
+
+    File.write!(
+      fake_ssh,
+      "#!/bin/sh\necho 'cat: no such: No such file or directory'\nexit 1\n"
+    )
+
+    File.chmod!(fake_ssh, 0o755)
+    System.put_env("PATH", ctx.tmp <> ":" <> original_path)
+
+    assert {:ok, _} = HarnessProcess.reconcile_failed_parks(ctx.db)
+    assert [%{resolved_at: at}] = HarnessProcess.list(ctx.db)
+    assert is_integer(at)
+    refute HarnessProcess.fenced?(ctx.db, @key)
+  end
+
+  test "scheduled reconcile does not settle a kill_failed launch whose identity file exists",
+       ctx do
+    {row, _} = prepare(ctx)
+    File.write!(row.identity_path, "")
+
+    {:ok, _} =
+      DB.query(ctx.db, "UPDATE harness_processes SET state='kill_failed' WHERE launchId=?1", [
+        row.launch_id
+      ])
+
+    assert {:ok, _} = HarnessProcess.reconcile_failed_parks(ctx.db)
+    assert [%{resolved_at: nil}] = HarnessProcess.list(ctx.db)
+    assert HarnessProcess.fenced?(ctx.db, @key)
+  end
+
   test "boot identity is inserted before spawn and failure refuses before a row or fence", ctx do
     assert_raise RuntimeError, ~r/preparation failed.*fixture-host.*boot_identity/, fn ->
       prepare(ctx, process_helper: System.find_executable("false"))

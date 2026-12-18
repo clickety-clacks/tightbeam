@@ -52,6 +52,9 @@ defmodule Tightbeam.Harness do
 
   @type target :: map()
   @type launch_plan :: keyword()
+  @type launch_probe_command ::
+          [String.t()]
+          | {:harness_launch_probe, [String.t()], [{String.t(), String.t() | nil}]}
   @type launch_refusal :: %{
           required(:code) => String.t(),
           required(:message) => String.t(),
@@ -110,8 +113,11 @@ defmodule Tightbeam.Harness do
   @callback wire_projection() :: binary()
   @callback preflight_launch(target(), String.t(), keyword()) :: preflight_result()
   @callback prepare_launch(target(), String.t(), keyword()) :: launch_plan() | launch_result()
-  @callback check_launch(launch_plan(), String.t(), ([String.t()] -> {String.t(), integer()})) ::
-              launch_result()
+  @callback check_launch(
+              launch_plan(),
+              String.t(),
+              (launch_probe_command() -> {String.t(), integer()})
+            ) :: launch_result()
   @callback ensure_adapter(target()) :: ensure_result()
   @callback session_config(map(), binary()) :: map()
   @doc "Optional harness-owned metadata for loading an existing ACP session."
@@ -145,10 +151,13 @@ defmodule Tightbeam.Harness do
   @type provider_failure_evidence :: %{
           optional(:class) => String.t(),
           optional(:authoritative?) => boolean(),
+          optional(:account_quota?) => boolean(),
           optional(:adapter_retry?) => boolean(),
           optional(:reset_at) => integer() | nil
         }
 
+  @doc "Inspect an otherwise-ok ACP prompt reply for a harness-emitted terminal error notice."
+  @callback prompt_result_error(map()) :: {:error, term()} | nil
   @doc "Interpret the registered provider's terminal error, without changing durable state."
   @callback failure_evidence(term(), failure_context()) :: provider_failure_evidence()
   @callback reset_deadline(term(), integer()) :: integer() | nil
@@ -172,6 +181,7 @@ defmodule Tightbeam.Harness do
                       route_credential_providers: 1,
                       historical_credential_provider: 1,
                       route_credential_names: 3,
+                      prompt_result_error: 1,
                       failure_evidence: 2,
                       reset_deadline: 2,
                       conversation_directory: 0,
@@ -328,9 +338,7 @@ defmodule Tightbeam.Harness do
   end
 
   defp configuration_providers(module) do
-    if Tightbeam.FeatureFlags.registry_routes?(),
-      do: credential_providers(module),
-      else: runtime_credential_providers(module)
+    credential_providers(module)
   end
 
   @doc "Providers whose credentials control the placement runtime, in lookup order."
@@ -520,21 +528,6 @@ defmodule Tightbeam.Harness do
 
   @doc "Whether packaged metadata can fill a missing model entry for compaction."
   def compactor_metadata_fallback?(module), do: module == Tightbeam.Harness.Claude
-
-  @doc "Whether the registered harness accepts inline image attachments in turn prompts."
-  @spec inline_attachments?(atom() | binary()) :: boolean()
-  def inline_attachments?(harness) do
-    original_file_attachments?(harness)
-  end
-
-  @doc "Whether the existing original-file workspace route is covered for this harness."
-  @spec original_file_attachments?(atom() | binary()) :: boolean()
-  def original_file_attachments?(harness) do
-    Enum.any?(known(), fn module ->
-      module in [Tightbeam.Harness.Claude, Tightbeam.Harness.Codex] and
-        harness in [module, module.id(), module.wire_name()]
-    end)
-  end
 
   @doc "The configured default harness module, or the first registry entry."
   @spec default() :: module()

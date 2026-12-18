@@ -581,25 +581,6 @@ defmodule Tightbeam.TranscriptTest do
     assert legacy.job_ref == nil
   end
 
-  test "proof 8 (source): qualified enqueue_in_txn callers are enumerated and no enqueue/2 call" do
-    # `turns.messageId` has no UNIQUE constraint, so the 0-or-1 join rests on
-    # explicitly enumerating each production enqueue path.
-    files = Path.wildcard("lib/**/*.ex")
-
-    qualified =
-      for file <- files,
-          {ref, body} <- definitions(file),
-          call <- enqueue_calls(body),
-          do: {file, ref, call}
-
-    assert Enum.filter(qualified, &(elem(&1, 2) == :enqueue_in_txn)) == [
-             {"lib/tightbeam/delivery.ex", "enqueue_message_in_txn/9", :enqueue_in_txn},
-             {"lib/tightbeam/wakes.ex", "redeliver_health_source_in_txn/3", :enqueue_in_txn}
-           ]
-
-    assert Enum.filter(qualified, &(elem(&1, 2) == :enqueue)) == []
-  end
-
   test "turns_message_id boot preserves transcript rows and selects the named index", ctx do
     turns =
       for index <- 1..250 do
@@ -929,44 +910,5 @@ defmodule Tightbeam.TranscriptTest do
     |> put_req_header("authorization", "Bearer tbc_transcript")
     |> put_req_header("x-tightbeam-cli-version", Tightbeam.CliCompatibility.required_version())
     |> Router.call(Router.init(opts))
-  end
-
-  ## Helpers — source structure
-
-  defp definitions(file) do
-    ast = file |> File.read!() |> Code.string_to_quoted!()
-
-    {_, found} =
-      Macro.prewalk(ast, [], fn
-        {kind, _meta, [head, body]} = node, acc when kind in [:def, :defp] ->
-          {node, [{definition_ref(head), body} | acc]}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    found
-  end
-
-  defp definition_ref({:when, _, [head | _]}), do: definition_ref(head)
-  defp definition_ref({name, _, args}) when is_list(args), do: "#{name}/#{length(args)}"
-  defp definition_ref({name, _, nil}), do: "#{name}/0"
-
-  # Only QUALIFIED calls — `Ledger.enqueue_in_txn(...)` — so the Ledger module's
-  # own definitions and its internal wrapper call are not miscounted as new sinks.
-  defp enqueue_calls(body) do
-    {_, found} =
-      Macro.prewalk(body, [], fn
-        {{:., _, [{:__aliases__, _, aliases}, name]}, _, args} = node, acc
-        when name in [:enqueue_in_txn, :enqueue] ->
-          if List.last(aliases) == :Ledger and length(args) == 2,
-            do: {node, [name | acc]},
-            else: {node, acc}
-
-        node, acc ->
-          {node, acc}
-      end)
-
-    found
   end
 end

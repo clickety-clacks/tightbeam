@@ -525,7 +525,7 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
   end
 
   test "both candidate watchers traverse the real CLI and gateway subscription routes", ctx do
-    for {bundle, watcher} <- [{"sentinels", "matrix"}, {"agentic-engineering", "landing-watch"}] do
+    for bundle <- ["sentinels", "agentic-engineering"] do
       shipped = Path.expand("support/fixtures/kungfu/#{bundle}", __DIR__)
       destination = Path.join(ctx.bundles, bundle)
       File.mkdir_p!(Path.join(destination, "sentinels"))
@@ -539,9 +539,9 @@ defmodule Tightbeam.SentinelSubscriptionsTest do
 
       File.write!(Path.join(destination, "manifest.toml"), manifest)
 
-      File.cp!(
-        Path.join(shipped, "sentinels/#{watcher}"),
-        Path.join(destination, "sentinels/#{watcher}")
+      File.cp_r!(
+        Path.join(shipped, "sentinels"),
+        Path.join(destination, "sentinels")
       )
 
       learn!(ctx.base, bundle)

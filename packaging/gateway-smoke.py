@@ -239,17 +239,17 @@ def prepare_provider(root, fixture):
     provider = root / "base/adapters/node_modules"
     adapter = provider / "@agentclientprotocol/claude-agent-acp"
     home = root / "base/homes/packaged-smoke/claude"
-    for path in (adapter / "dist", provider / ".bin", home / ".tightbeam"):
+    for path in (adapter / "dist/v1", provider / ".bin", home / ".tightbeam"):
         path.mkdir(parents=True, exist_ok=True)
     (adapter / "package.json").write_text(
-        '{"name":"@agentclientprotocol/claude-agent-acp","version":"0.102.0"}'
+        '{"name":"@agentclientprotocol/claude-agent-acp","version":"0.115.1"}'
     )
-    (adapter / "dist/acp-agent.js").write_text(
+    (adapter / "dist/v1/acp-agent.js").write_text(
         'content: { type: "text", text: lastRefusalExplanation },\n'
         'const findUnsettledTurn = (uuid) => (session.turnQueue ?? []).find((t) => '
         't.promptUuid === uuid && !t.settled);\n'
         'const isAutonomousResult = startedByClaudeCode && '
-        '!answersPendingPrompt(message);\n'
+        '!answersPrompt;\n'
         '// Turn-over is when a title may have landed or become\n'
     )
     # Executable selection resolves the shim and checks its enclosing package.

@@ -1,19 +1,6 @@
 defmodule Tightbeam.CliIntegrationTest do
   use Tightbeam.TestCase, async: false
 
-  setup do
-    previous = Application.get_env(:tightbeam, :wait_links_enabled)
-    Application.put_env(:tightbeam, :wait_links_enabled, true)
-
-    on_exit(fn ->
-      if is_nil(previous),
-        do: Application.delete_env(:tightbeam, :wait_links_enabled),
-        else: Application.put_env(:tightbeam, :wait_links_enabled, previous)
-    end)
-
-    :ok
-  end
-
   alias Tightbeam.Model
 
   @moduletag :cli_integration
@@ -189,6 +176,20 @@ defmodule Tightbeam.CliIntegrationTest do
            end}
       end)
 
+    capacity_server =
+      if test[:provider_accounts_enabled] do
+        :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+        :ok = Tightbeam.Capacity.Store.ensure_schema(db)
+        tasks = start_supervised!({Task.Supervisor, []})
+
+        start_supervised!(
+          {Tightbeam.Capacity.Refresh,
+           entry: &Tightbeam.Capacity.Store.entry(db, &1),
+           task_supervisor: tasks,
+           collect: fn _, _ -> raise "fresh fixture must not probe a provider" end}
+        )
+      end
+
     router_opts =
       Router.init(
         db: db,
@@ -196,6 +197,8 @@ defmodule Tightbeam.CliIntegrationTest do
         handlers: handlers,
         artifact_blob_store: gateway_config[:artifact_blob_store],
         cli_token: "tbc_cli_integration",
+        provider_accounts_enabled: test[:provider_accounts_enabled] || false,
+        capacity_server: capacity_server,
         session_status: fn _ -> nil end
       )
 
@@ -226,6 +229,229 @@ defmodule Tightbeam.CliIntegrationTest do
       workdir: workdir,
       outside: outside
     }
+  end
+
+  @tag provider_accounts_enabled: true
+  test "session discovery reads existing accounts and capacity through the real CLI", ctx do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(ctx.db)
+    :ok = Tightbeam.Capacity.Store.ensure_schema(ctx.db)
+
+    assert {:ok, :ok} =
+             Tightbeam.ProviderAccounts.record_existing_shared(
+               ctx.db,
+               "testhost",
+               "openai",
+               "codex",
+               "subscription",
+               "signed_in",
+               "ok",
+               System.system_time(:millisecond)
+             )
+
+    id = Tightbeam.ProviderAccounts.shared_id(ctx.db, "codex", "testhost")
+
+    now = System.system_time(:millisecond)
+
+    sample = %{
+      observed_at: now,
+      plan: "pro",
+      diagnostics: [],
+      subscription: %{},
+      windows: [
+        %{
+          id: "primary",
+          name: "Primary",
+          used_percent: 42,
+          window_seconds: 18000,
+          scope: "account",
+          model: nil,
+          resets_at: now + 60_000
+        }
+      ]
+    }
+
+    account = Tightbeam.ProviderAccounts.get(ctx.db, id)
+
+    assert {:ok, _, _} =
+             Tightbeam.Capacity.Collector.record(ctx.db, account, {:ok, sample}, now, now)
+
+    # The nested working directory discovers only the fixture session credential.
+    run = fn args ->
+      System.cmd(ctx.binary, args ++ ["--json"], cd: ctx.workdir, stderr_to_stdout: true)
+    end
+
+    assert {output, 0} = run.(["accounts", "list"])
+    assert %{"accounts" => [%{"id" => ^id}]} = JSON.decode!(output)
+    assert {output, 0} = run.(["accounts", "show", id])
+    assert %{"id" => ^id, "harness" => "codex"} = JSON.decode!(output)
+    assert {output, 0} = run.(["capacity"])
+
+    assert %{
+             "results" => [
+               %{"accountId" => ^id, "sample" => %{"windows" => [%{"usedPercent" => 42}]}}
+             ]
+           } = JSON.decode!(output)
+
+    assert {output, 1} = run.(["accounts", "show", "missing"])
+    assert output =~ "HTTP 404 ACCOUNT_NOT_FOUND"
+  end
+
+  test "session discovery preserves disabled account and capacity 503 responses", ctx do
+    for {args, code} <- [
+          {["accounts", "list"], "PROVIDER_ACCOUNTS_DISABLED"},
+          {["accounts", "show", "fixture-account"], "PROVIDER_ACCOUNTS_DISABLED"},
+          {["capacity"], "CAPACITY_DISABLED"}
+        ] do
+      assert {output, 1} =
+               System.cmd(ctx.binary, args ++ ["--json"], cd: ctx.workdir, stderr_to_stdout: true)
+
+      assert output =~ "HTTP 503 #{code}"
+    end
+  end
+
+  test "HolderProd CLI settings change live scan cadence and admission limits", ctx do
+    scheduler = Tightbeam.HolderProd.Scheduler
+    scan_interval = "holder-prod-scan-interval-seconds"
+    per_scan_cap = "holder-prod-per-scan-cap"
+
+    run = fn args ->
+      System.cmd(ctx.binary, ["config" | args] ++ ["--as-user", ctx.session.owner_user_id],
+        cd: ctx.outside,
+        env: [
+          {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
+          {"TIGHTBEAM_TOKEN", "tbc_cli_integration"}
+        ],
+        stderr_to_stdout: true
+      )
+    end
+
+    get = fn setting ->
+      assert {output, 0} = run.(["get", setting])
+      JSON.decode!(output)
+    end
+
+    set = fn setting, value ->
+      assert {output, 0} = run.(["set", setting, to_string(value)])
+      assert %{"value" => ^value, "source" => "persisted"} = JSON.decode!(output)
+    end
+
+    assert %{"value" => 60, "source" => "default"} = get.(scan_interval)
+    assert %{"value" => 16, "source" => "default"} = get.(per_scan_cap)
+    assert %{"value" => "off", "source" => "default"} = get.("holder-prod-mode")
+    assert %{"value" => 16, "source" => "default"} = get.("holder-prod-hourly-cap")
+    assert %{"value" => 30, "source" => "default"} = get.("holder-prod-quiet-minutes")
+
+    for setting <- [scan_interval, per_scan_cap] do
+      assert {message, 1} = run.(["set", setting, "0"])
+      assert message =~ "#{setting} must be a positive integer"
+    end
+
+    pending = fn ->
+      assert {:ok, [[count]]} =
+               DB.query(ctx.db, """
+               SELECT COUNT(*) FROM assignment_holder_prod_attempts a
+               JOIN wakes w ON w.wakeId=a.wakeId WHERE w.state='pending'
+               """)
+
+      count
+    end
+
+    pid = start_supervised!({scheduler, db: ctx.db})
+    assert %{timer: nil} = :sys.get_state(pid)
+    set.(scan_interval, 86_400)
+    set.(per_scan_cap, 1)
+    set.("holder-prod-hourly-cap", 5)
+    assert pending.() == 0
+
+    set.("holder-prod-mode", "sending")
+    assert %{timer: initial_timer} = :sys.get_state(pid)
+    assert is_reference(initial_timer)
+
+    opened = System.system_time(:millisecond) - :timer.hours(1)
+
+    for fixture <- 1..8 do
+      holder = "prod-holder-#{fixture}"
+
+      Org.create(ctx.db, %{
+        session_key: holder,
+        display_name: "Prod holder #{fixture}",
+        owner_user_id: ctx.session.owner_user_id,
+        origin: "user:#{ctx.session.owner_user_id}",
+        archetype: "default",
+        host: "testhost",
+        harness: "claude",
+        provider: "anthropic",
+        model: Model.new("fable")
+      })
+
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 """
+                 INSERT INTO assignments(id,subject,holderKey,openedBySession,openedAt,state)
+                 VALUES (?1,'Fixture work',?2,?3,?4,'open')
+                 """,
+                 ["asg_#{holder}", holder, ctx.session.session_key, opened]
+               )
+    end
+
+    at = System.system_time(:millisecond)
+
+    for offset <- 0..3 do
+      assert {:ok, {"sending", 1}} = Tightbeam.HolderProd.sweep(ctx.db, at + offset)
+      assert pending.() == offset + 1
+    end
+
+    counts =
+      1..4
+      |> Task.async_stream(fn _ -> Tightbeam.HolderProd.sweep(ctx.db, at + 4) end)
+      |> Enum.map(fn {:ok, {:ok, {"sending", count}}} -> count end)
+
+    assert Enum.sum(counts) == 1
+    assert pending.() == 5
+    assert {:ok, {"sending", 0}} = Tightbeam.HolderProd.sweep(ctx.db, at + 5)
+
+    set.(per_scan_cap, 2)
+    :sys.get_state(pid)
+    assert pending.() == 5
+
+    set.("holder-prod-hourly-cap", 8)
+    :sys.get_state(pid)
+    assert pending.() == 7
+
+    :erlang.trace(pid, true, [:receive])
+    :ok = :sys.suspend(pid)
+
+    short_timer =
+      try do
+        set.(scan_interval, 1)
+        db = Process.whereis(ctx.db)
+        :ok = :sys.suspend(db)
+
+        try do
+          # The CLI write has committed. Defer the scheduler's first read at the real DB boundary.
+          for _ <- 1..128,
+              do: send(db, {:"$gen_call", {self(), make_ref()}, {:query, "SELECT 1", []}})
+
+          assert DB.overloaded?(db)
+          :ok = :sys.resume(pid)
+          assert %{timer: timer} = :sys.get_state(pid)
+          timer
+        after
+          :sys.resume(db)
+        end
+      after
+        :sys.resume(pid)
+      end
+
+    assert short_timer != initial_timer
+    assert_receive {:trace, ^pid, :receive, {:timeout, ^short_timer, {:scan, _due_at}}}, 5_000
+    :erlang.trace(pid, false, [:receive])
+    assert %{timer: next_timer} = :sys.get_state(pid)
+    assert next_timer != short_timer
+    assert pending.() == 8
+    assert %{"value" => 1, "source" => "persisted"} = get.(scan_interval)
+    assert %{"value" => 2, "source" => "persisted"} = get.(per_scan_cap)
   end
 
   test "rule set, show, and withdraw reach the gateway as the active role holder", ctx do
@@ -692,6 +918,90 @@ defmodule Tightbeam.CliIntegrationTest do
     assert Org.get(ctx.db, "cli-worker").display_name == "  New Worker  "
   end
 
+  test "real CLI fact-get reads without recording and condition says that it records", ctx do
+    test_pid = self()
+
+    start_supervised!(
+      {Wakes,
+       db: ctx.db,
+       name: Tightbeam.WakeScheduler,
+       tick_ms: 60_000,
+       deliver: fn delivery -> send(test_pid, {:fact_wake_delivery, delivery}) end}
+    )
+
+    # Stdout only: the CLI may add wait advice on stderr.
+    run = fn args -> System.cmd(ctx.binary, args, cd: ctx.workdir) end
+
+    facts = fn ->
+      {:ok, [[count]]} =
+        DB.query(ctx.db, "SELECT count(*) FROM condition_facts WHERE kind='build.ready'")
+
+      count
+    end
+
+    read = fn args ->
+      assert {output, 0} = run.(["fact-get", "--kind", "build.ready"] ++ args)
+      JSON.decode!(output)
+    end
+
+    assert {waiting, 0} =
+             run.([
+               "wake",
+               "--session",
+               "cli-holder",
+               "--when-fact",
+               "build.ready",
+               "--when-scope",
+               "app",
+               "--fallback-after",
+               "2h",
+               "--wait-reason",
+               "Waiting for the build",
+               "--prompt",
+               "read the build"
+             ])
+
+    wake_id = JSON.decode!(waiting)["wakeId"]
+
+    assert read.(["--scope", "app"]) == %{"exists" => false, "fact" => nil}
+    assert read.([]) == %{"exists" => false, "fact" => nil}
+    assert facts.() == 0
+    assert Wakes.get(ctx.db, wake_id).state == "pending"
+
+    assert {filed, 0} = run.(["condition", "--kind", "build.ready", "--scope", "app"])
+    assert %{"factId" => fact_id, "ts" => ts, "message" => message} = JSON.decode!(filed)
+
+    assert message ==
+             "recorded fact #{fact_id} (kind build.ready, scope app); " <>
+               "waiters on this kind/scope will wake"
+
+    assert Wakes.get(ctx.db, wake_id).state == "fired"
+
+    recorded = %{
+      "exists" => true,
+      "fact" => %{
+        "id" => fact_id,
+        "ts" => ts,
+        "kind" => "build.ready",
+        "scope" => "app",
+        "origin" => "agent:cli-holder",
+        "payload" => nil
+      }
+    }
+
+    assert read.(["--scope", "app"]) == recorded
+    assert read.([]) == recorded
+    assert read.(["--scope", "other"]) == %{"exists" => false, "fact" => nil}
+    assert facts.() == 1
+
+    assert {help, 0} = run.(["help", "condition"])
+    assert help =~ "RECORDS a fact"
+    assert help =~ "use fact-get"
+    assert {read_help, 0} = run.(["fact-get", "--help"])
+    assert read_help =~ "Read-only: it records nothing."
+    assert facts.() == 1
+  end
+
   test "typed consequence crosses the real CLI wire with authenticated assignment custody", ctx do
     start_supervised!(
       {Wakes,
@@ -806,6 +1116,18 @@ defmodule Tightbeam.CliIntegrationTest do
              DB.query(ctx.db, "SELECT reminderState FROM assignments WHERE id=?1", [assignment])
 
     assert JSON.decode!(state)["currentConsequence"] == payload
+
+    assert {read, 0} =
+             run.([
+               "fact-get",
+               "--kind",
+               "obligation-consequence-changed",
+               "--scope",
+               assignment
+             ])
+
+    assert %{"exists" => true, "fact" => %{"id" => ^fact_id, "payload" => ^payload}} =
+             JSON.decode!(read)
   end
 
   # Regression: a cannot-proceed release tuple names its principal as
@@ -3821,6 +4143,162 @@ defmodule Tightbeam.CliIntegrationTest do
 
     assert {bytes, 0} = run.(["--cursor", JSON.encode!(cursor)])
     assert %{"decisionRequests" => [%{"id" => ^last}], "nextCursor" => nil} = JSON.decode!(bytes)
+  end
+
+  test "an allowlisted relay program passes on an exact coordinator-hold choice through the real CLI",
+       ctx do
+    for key <- [:decision_request_relay_enabled, :decision_relay_processes] do
+      previous = Application.fetch_env(:tightbeam, key)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:tightbeam, key, value)
+          :error -> Application.delete_env(:tightbeam, key)
+        end
+      end)
+
+      Application.delete_env(:tightbeam, key)
+    end
+
+    hold = fn key ->
+      assert {:ok, request} =
+               DB.transaction(ctx.db, fn txn ->
+                 Escalation.file_coordinator_hold_in_txn(
+                   txn,
+                   "carla",
+                   key,
+                   "Retain the hold?",
+                   ["Wait", "Capacity is restored, retry now"],
+                   100
+                 )
+               end)
+
+      request.id
+    end
+
+    cli = fn args ->
+      System.cmd(ctx.binary, args,
+        cd: ctx.outside,
+        stderr_to_stdout: true,
+        env: [
+          {"TIGHTBEAM_URL", "http://127.0.0.1:#{ctx.port}"},
+          {"TIGHTBEAM_TOKEN", "tbc_cli_integration"}
+        ]
+      )
+    end
+
+    relay_rule = fn id, process, choice ->
+      cli.([
+        "operator-rule",
+        id,
+        "--decision",
+        choice,
+        "--as-process",
+        process,
+        "--harklight-message",
+        "item_relay_1",
+        "--harklight-revision",
+        "3",
+        "--harklight-answered-at",
+        "2026-12-09T04:00:00Z"
+      ])
+    end
+
+    read = fn id ->
+      {bytes, 0} = cli.(["decision-request", "--request", id, "--as-user", "carla"])
+      JSON.decode!(bytes)["decisionRequest"]
+    end
+
+    refused! = fn {output, status}, code ->
+      assert status != 0
+      assert %{"ok" => false, "error" => %{"code" => ^code}} = machine_line!(output)
+    end
+
+    id = hold.("relay")
+
+    # Empty by default: the bundled program is refused until the relay is enabled.
+    refused!.(relay_rule.(id, "decision-request-relay", "Wait"), "not_owner")
+    assert %{"status" => "open"} = read.(id)
+
+    Application.put_env(:tightbeam, :decision_request_relay_enabled, true)
+
+    # Enabling the bundled relay allows only the bundled program.
+    refused!.(relay_rule.(id, "other-relay", "Wait"), "not_owner")
+
+    # Only an exact choice label is recorded; typed text is not interpreted.
+    for choice <- ["wait", " Wait", "Wait please"] do
+      refused!.(relay_rule.(id, "decision-request-relay", choice), "invalid_decision")
+    end
+
+    refused!.(
+      cli.([
+        "operator-rule",
+        id,
+        "--response",
+        "Wait",
+        "--as-process",
+        "decision-request-relay",
+        "--harklight-message",
+        "item_relay_1",
+        "--harklight-revision",
+        "3",
+        "--harklight-answered-at",
+        "2026-12-09T04:00:00Z"
+      ]),
+      "invalid_decision"
+    )
+
+    assert %{"status" => "open"} = open_hold = read.(id)
+    assert open_hold["decision"] == nil
+
+    # Only the coordinator-hold kind: an ordinary operator request is refused.
+    ordinary =
+      Escalation.operator_ask(ctx.db, %{
+        origin: "agent:cli-holder",
+        principal: {:session, ctx.session.session_key},
+        params:
+          Tightbeam.TestSupport.OperatorAskFixture.link(ctx.db, ctx.session.session_key, %{
+            question: "ship it?",
+            options: [%{label: "ship"}, %{label: "hold"}]
+          })
+      })
+
+    refused!.(relay_rule.(ordinary.id, "decision-request-relay", "ship"), "invalid")
+    assert %{"status" => "open"} = read.(ordinary.id)
+
+    assert {_output, 0} = relay_rule.(id, "decision-request-relay", "Wait")
+
+    expected_rationale =
+      "Passed on by the program decision-request-relay, with no agent, from a Harklight answer. " <>
+        "Harklight recorded the exact choice \"Wait\" from the owner, on message item_relay_1 " <>
+        "revision 3, at 2026-12-09T04:00:00Z. The relay did not interpret typed text."
+
+    assert %{
+             "status" => "ruled",
+             "decision" => "Wait",
+             "rationale" => ^expected_rationale,
+             "rulingAttribution" => %{
+               "onBehalfOf" => "user:carla",
+               "performer" => %{
+                 "principal" => %{"state" => "known", "value" => "process:decision-request-relay"},
+                 "session" => %{"state" => "none"}
+               }
+             }
+           } = read.(id)
+
+    # Any other program needs explicit allowlisting.
+    other = hold.("explicit")
+    refused!.(relay_rule.(other, "other-relay", "Wait"), "not_owner")
+    Application.put_env(:tightbeam, :decision_relay_processes, "other-relay")
+    assert {_output, 0} = relay_rule.(other, "other-relay", "Wait")
+
+    assert %{
+             "status" => "ruled",
+             "decision" => "Wait",
+             "rulingAttribution" => %{
+               "performer" => %{"principal" => %{"value" => "process:other-relay"}}
+             }
+           } = read.(other)
   end
 
   test "real gateway dispatch preserves ruled list and exact response equality",

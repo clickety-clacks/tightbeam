@@ -447,6 +447,146 @@ defmodule Tightbeam.GithubAuthE2ETest do
   end
 
   @tag timeout: 90_000
+  test "a rate-limited account is reported as rate limited, not as an invalid token", ctx do
+    {_stdout, 0} =
+      run_cli(ctx, ctx.local, "live", "local-fixture", ["onboard", "github"],
+        stderr_to_stdout: false
+      )
+
+    reset_text = "resets at 2026-12-08T19:55:32Z"
+
+    for {mode, phase} <- [
+          {"auth_rate_limited", "gh auth status"},
+          {"api_rate_limited", "gh api"}
+        ] do
+      {refusal, 1} =
+        run_cli(ctx, ctx.local, mode, "local-fixture", ["github-auth-check"],
+          input: tool_call("gh pr list --repo example/project")
+        )
+
+      assert refusal =~ "failed phase #{phase}; rate_limited:"
+      assert refusal =~ "GitHub API rate limit exceeded for github.com; #{reset_text}"
+      assert refusal =~ "Signing in again will not help"
+      refute refusal =~ "needs_onboarding"
+      refute refusal =~ "tightbeam onboard github"
+      refute refusal =~ @secret
+
+      assert {:error, :rate_limited, elixir_detail} =
+               with_fixture_env(ctx, ctx.local, mode, "local-fixture", fn ->
+                 GithubAuth.probe(ctx.local, "github.com", @remote)
+               end)
+
+      assert elixir_detail =~ reset_text
+      refute elixir_detail =~ @secret
+    end
+
+    assert GithubAuth.classify_api_failure("gh: API rate limit exceeded (HTTP 403)") ==
+             :rate_limited
+
+    {1, report} =
+      with_fixture_env(ctx, ctx.local, "auth_rate_limited", "local-fixture", fn ->
+        Doctor.evaluate(doctor_catalog(),
+          base_dir: ctx.local,
+          default_model: Model.new("claude-live", effort: "medium"),
+          default_harness: :claude,
+          advertised_url: "https://tightbeam.example",
+          hosts: %{"local-fixture" => %{ssh: nil, base_dir: ctx.local, cli_bin: nil}},
+          local_host_name: "local-fixture",
+          cli_bin: Path.join(ctx.local, "bin"),
+          credential_state: fn _provider -> :live end,
+          harness_binary_probe: fn harness, _cli_bin ->
+            {:ok, %{bin: "/fixture/#{harness}", version: "#{harness} 1.0"}}
+          end,
+          github_remote_url: @remote
+        )
+      end)
+
+    assert report.github.state == "rate_limited"
+    assert report.github.repair == nil
+
+    for rendered <- [Doctor.format(report, :human), Doctor.format(report, :json)] do
+      assert rendered =~ reset_text
+      refute rendered =~ "tightbeam onboard github"
+    end
+
+    # A truly invalid token: gh prints the same "is invalid" text, but the
+    # rate-limit endpoint refuses the token, so the existing path stands.
+    {invalid, 1} =
+      run_cli(ctx, ctx.local, "auth_invalid", "local-fixture", ["github-auth-check"],
+        input: tool_call("gh pr list --repo example/project")
+      )
+
+    assert invalid =~ "failed phase gh auth status; needs_onboarding:"
+    assert invalid =~ "is invalid"
+    assert invalid =~ "Run: tightbeam onboard github --hostname github.com"
+    refute invalid =~ "rate_limited"
+
+    assert {:error, :needs_onboarding, _detail} =
+             with_fixture_env(ctx, ctx.local, "auth_invalid", "local-fixture", fn ->
+               GithubAuth.probe(ctx.local, "github.com", @remote)
+             end)
+  end
+
+  @tag timeout: 90_000
+  test "a gh without the --active flag still reports the true auth state", ctx do
+    # Older packaged gh releases reject `gh auth status --active` as an
+    # unknown flag. The probes must not read that as "not signed in".
+    install_gh_without_active_flag!(ctx)
+
+    {_stdout, 0} =
+      run_cli(ctx, ctx.local, "live", "local-fixture", ["onboard", "github"],
+        stderr_to_stdout: false
+      )
+
+    {guard_output, 0} =
+      run_cli(ctx, ctx.local, "live", "local-fixture", ["github-auth-check"],
+        input: tool_call("gh pr list --repo example/project")
+      )
+
+    assert guard_output == ""
+
+    assert {:ok, %{account: "fixture-user"}} =
+             with_fixture_env(ctx, ctx.local, "live", "local-fixture", fn ->
+               GithubAuth.probe(ctx.local, "github.com", @remote)
+             end)
+
+    {rate_limited, 1} =
+      run_cli(ctx, ctx.local, "auth_rate_limited", "local-fixture", ["github-auth-check"],
+        input: tool_call("gh pr list --repo example/project")
+      )
+
+    assert rate_limited =~ "failed phase gh auth status; rate_limited:"
+    assert rate_limited =~ "resets at 2026-12-08T19:55:32Z"
+    refute rate_limited =~ "unknown flag"
+
+    assert {:error, :rate_limited, _detail} =
+             with_fixture_env(ctx, ctx.local, "auth_rate_limited", "local-fixture", fn ->
+               GithubAuth.probe(ctx.local, "github.com", @remote)
+             end)
+
+    {not_signed_in, 1} =
+      run_cli(ctx, ctx.satellite, "live", "satellite-fixture", ["github-auth-check"],
+        input: tool_call("gh pr list --repo example/project")
+      )
+
+    assert not_signed_in =~ "failed phase gh auth status; needs_onboarding:"
+    assert not_signed_in =~ "not logged into any accounts"
+    refute not_signed_in =~ "unknown flag"
+    refute not_signed_in =~ @secret
+
+    assert {:error, :needs_onboarding, detail} =
+             with_fixture_env(ctx, ctx.satellite, "live", "satellite-fixture", fn ->
+               GithubAuth.probe(ctx.satellite, "github.com", @remote)
+             end)
+
+    assert detail =~ "not logged into any accounts"
+    refute detail =~ "unknown flag"
+
+    refute Enum.any?(fixture_calls(ctx), fn {_program, _dir, args} ->
+             args =~ "--active"
+           end)
+  end
+
   test "timeout is unknown in both probes and never authorizes work", ctx do
     {_stdout, 0} =
       run_cli(ctx, ctx.local, "live", "local-fixture", ["onboard", "github"],
@@ -617,6 +757,13 @@ defmodule Tightbeam.GithubAuthE2ETest do
         if [ "$mode" = "timeout" ]; then
           sleep 16
         fi
+        case "$mode" in
+          auth_rate_limited|auth_invalid)
+            # gh prints the same text for a bad token and a rate-limited 403.
+            printf 'github.com\n  X Failed to log in to github.com account fixture-user (%s/hosts.yml)\n  - Active account: true\n  - The token in %s/hosts.yml is invalid.\n' "$GH_CONFIG_DIR" "$GH_CONFIG_DIR"
+            exit 1
+            ;;
+        esac
         if [ -f "$GH_CONFIG_DIR/hosts.yml" ]; then
           exit 0
         fi
@@ -639,7 +786,23 @@ defmodule Tightbeam.GithubAuthE2ETest do
         exit 0
         ;;
       api:--hostname)
+        if [ "$4" = "rate_limit" ]; then
+          case "$mode" in
+            auth_rate_limited|api_rate_limited)
+              printf '0 1796759732\n'
+              exit 0
+              ;;
+            *)
+              printf 'HTTP 401: Bad credentials (https://api.github.com/rate_limit)\n' >&2
+              exit 1
+              ;;
+          esac
+        fi
         case "$mode" in
+          api_rate_limited)
+            printf 'gh: API rate limit exceeded for user ID 1. %s (HTTP 403)\n' "$secret" >&2
+            exit 1
+            ;;
           api_auth)
             printf 'invalid oauth token %s\n' "$secret" >&2
             exit 1
@@ -666,6 +829,25 @@ defmodule Tightbeam.GithubAuthE2ETest do
         ;;
     esac
     """
+  end
+
+  # An older gh, which rejects `auth status --active` as an unknown flag, in
+  # front of the current fixture for every other call.
+  defp install_gh_without_active_flag!(ctx) do
+    current = Path.join(ctx.root, "gh-current")
+    File.rename!(Path.join(ctx.bin, "gh"), current)
+
+    write_executable!(Path.join(ctx.bin, "gh"), """
+    #!/bin/sh
+    case " $* " in
+      *" --active "*)
+        printf 'gh|%s|%s\n' "$GH_CONFIG_DIR" "$*" >> "$GH_FIXTURE_LOG"
+        printf 'unknown flag: --active\n\nUsage:  gh auth status [flags]\n' >&2
+        exit 1
+        ;;
+    esac
+    exec '#{current}' "$@"
+    """)
   end
 
   defp git_fixture do

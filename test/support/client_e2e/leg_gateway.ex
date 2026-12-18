@@ -136,13 +136,16 @@ defmodule Tightbeam.ClientE2E.LegGateway do
         {~c"TIGHTBEAM_PORT", to_charlist(Integer.to_string(port))}
       ] ++ extra_env(opts)
 
-    command = "exec \"$1\" >> \"$2\" 2>&1"
+    # `:wrap` is an argv prefix the launcher runs under (for example a
+    # network sandbox); without it the launcher is exec'd directly.
+    command = "log=$1; shift; exec \"$@\" >> \"$log\" 2>&1"
+    wrap = Keyword.get(opts, :wrap, [])
 
     port_ref =
       Port.open({:spawn_executable, System.find_executable("sh")}, [
         :binary,
         :exit_status,
-        args: ["-c", command, "packaged-leg", launcher, Path.expand(log_path)],
+        args: ["-c", command, "packaged-leg", Path.expand(log_path)] ++ wrap ++ [launcher],
         cd: repo_root,
         env: env
       ])

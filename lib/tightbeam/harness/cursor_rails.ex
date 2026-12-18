@@ -40,7 +40,7 @@ defmodule Tightbeam.Harness.CursorRails do
      base64-encoded so its own quoting survives the wrap untouched, and it stays
      the exact byte-for-byte gate logic — no pattern or message is re-derived.
 
-  Contract captured from the real `cursor-agent` binary (v2026.08.11-e8db854); the
+  Contract captured from the real `cursor-agent` binary (v2026.12.04-3564be9); the
   deny/allow behaviour is exercised against real command execution in the tests,
   not asserted against a hand-written fixture.
 

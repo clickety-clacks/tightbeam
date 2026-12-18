@@ -13,7 +13,7 @@ defmodule Tightbeam.NoticeTransition do
   # controller charge and carrier history are never reset or moved.
   @source_columns ~w(sessionKey targetRole origin prompt consumer createdAt firedAt
     reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy
-    creatorSessionKey rumination work_item_id assignmentId targetGate class classElection
+    creatorSessionKey work_item_id assignmentId targetGate class classElection
     deliveryRule digest summon ownerUserId obligationRef waitMode predicate resolverKind resolverId
     resolverHolder resolverAddressee necessity verificationAssignmentId verificationHolderKey
     selectedPolicyName verificationState verificationAttestId verificationNoticeWakeId
@@ -77,6 +77,11 @@ defmodule Tightbeam.NoticeTransition do
   @reschedulable "wakeId=?1 AND state='pending' AND deliveredTurnSeq IS NULL"
   @unfired "wakeId=?1 AND state='pending' AND firedAt IS NULL"
 
+  def apply_in_txn(%Txn{} = txn, :advance_compact_cron, [wake_id, next, at]) do
+    Txn.q(txn, "UPDATE cron_wake_jobs SET nextDueAt=?2 WHERE wakeId=?1", [wake_id, next])
+    Txn.q(txn, "UPDATE wakes SET firedAt=?2 WHERE wakeId=?1", [wake_id, at])
+  end
+
   def apply_in_txn(%Txn{} = txn, :reschedule_source, [wake_id, _, _, due_at] = params) do
     # A revised source writes its new prompt inline. Keep the linked payload
     # intact when the existing compare-and-set would refuse the revision.
@@ -101,7 +106,11 @@ defmodule Tightbeam.NoticeTransition do
     Txn.q(txn, statement(:reschedule_source), params)
   end
 
-  def apply_in_txn(%Txn{} = txn, {:recognize_condition, _} = action, [wake_id, _, _, evidence] = params) do
+  def apply_in_txn(
+        %Txn{} = txn,
+        {:recognize_condition, _} = action,
+        [wake_id, _, _, evidence] = params
+      ) do
     Txn.q(
       txn,
       """
@@ -187,7 +196,7 @@ defmodule Tightbeam.NoticeTransition do
     INSERT INTO wakes
       (wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state, createdAt, firedAt,
        reresolve, reresolveSeed, reresolveRung, conditionKind, conditionScope,
-       conditionAfterId, firedBy, creatorSessionKey, rumination, work_item_id, assignmentId,
+       conditionAfterId, firedBy, creatorSessionKey, work_item_id, assignmentId,
        targetGate, class, classElection, deliveryRule, digest, summon,
        ownerUserId, obligationRef, waitMode, predicate, resolverKind, resolverId,
        resolverHolder, resolverAddressee, necessity, verificationAssignmentId,
@@ -195,9 +204,9 @@ defmodule Tightbeam.NoticeTransition do
        verificationNoticeWakeId, originatingTurnSeq, recognitionAt, recognitionPath,
        recognitionReason, recognitionEvidence, recognitionDisposition, recognitionTransition)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, NULL, ?9, ?10, ?11,
-            ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-            ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37,
-            ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)
+            ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+            ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36,
+            ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45)
     """
   end
 
@@ -211,17 +220,20 @@ defmodule Tightbeam.NoticeTransition do
     "INSERT INTO wake_triggers(#{columns}) VALUES (#{parameters})"
   end
 
+  defp statement(:create_cron_job),
+    do: "INSERT INTO cron_wake_jobs(wakeId,schedule,nextDueAt) VALUES(?1,?2,?3)"
+
   defp statement(:create_retry) do
     """
     INSERT INTO wakes
       (wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state,
        createdAt, firedAt, reresolve, reresolveSeed, reresolveRung,
        conditionKind, conditionScope, conditionAfterId, firedBy,
-       creatorSessionKey, rumination, work_item_id, assignmentId, canceledAt,
+       creatorSessionKey, work_item_id, assignmentId, canceledAt,
        targetGate, class, classElection, deliveryRule, digest, summon)
     VALUES (?1, ?2, ?3, ?4, ?5, 'prompt', ?6, 'pending', ?7, NULL,
-            ?8, ?9, ?10, NULL, NULL, NULL, NULL, ?11, ?12, ?13, ?14, NULL,
-            ?15, ?16, ?17, ?18, 0, ?19)
+            ?8, ?9, ?10, NULL, NULL, NULL, NULL, ?11, ?12, ?13, NULL,
+            ?14, ?15, ?16, ?17, 0, ?18)
     """
   end
 
@@ -231,10 +243,10 @@ defmodule Tightbeam.NoticeTransition do
       (wakeId, sessionKey, targetRole, origin, prompt, consumer, dueAt, state,
        createdAt, firedAt, reresolve, reresolveSeed, reresolveRung,
        conditionKind, conditionScope, conditionAfterId, firedBy,
-       creatorSessionKey, rumination, work_item_id, assignmentId,
+       creatorSessionKey, work_item_id, assignmentId,
        targetGate, class, classElection, deliveryRule, digest, summon)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, NULL, ?9, ?10, ?11,
-            ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+            ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
     """
   end
 
@@ -367,11 +379,14 @@ defmodule Tightbeam.NoticeTransition do
 
     source_values =
       Enum.map_join(@source_columns, ",", fn
-        "prompt" -> WakeMessages.prompt_sql()
+        "prompt" ->
+          WakeMessages.prompt_sql()
+
         column when column in @trigger_columns ->
           WakeTriggers.field_sql("wakes", "trigger_row", column)
 
-        column -> column
+        column ->
+          column
       end)
 
     """

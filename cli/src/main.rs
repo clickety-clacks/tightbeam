@@ -16,9 +16,11 @@ mod command_execution;
 mod contain;
 mod cursor_execution_identity;
 mod cursor_rails;
+mod decision_relay;
 mod dispatch;
 mod first_run;
 mod github_auth;
+mod harklight_agent;
 mod harklight_child;
 mod harness_process;
 mod harnesses;
@@ -28,6 +30,7 @@ mod onboard_emit;
 mod preflight;
 mod probe;
 mod process_tree;
+mod provider_endpoints;
 mod rail_action;
 mod session_connect;
 mod session_rail_scope;
@@ -61,11 +64,26 @@ fn main() {
         return;
     }
 
+    if args.first().is_some_and(|arg| arg == "harklight-agent") {
+        eprintln!("{}", harklight_agent::run(&args[1..]));
+        std::process::exit(1);
+    }
+
     if args.first().is_some_and(|arg| arg == "harklight-child") {
         match harklight_child::run(&args[1..]) {
             Ok(status) => std::process::exit(status),
             Err(error) => {
                 eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.first().is_some_and(|arg| arg == "decision-relay") {
+        match decision_relay::run_relay(&args[1..]) {
+            Ok(status) => std::process::exit(status),
+            Err(error) => {
+                eprintln!("decision-request relay stopped: {error}");
                 std::process::exit(1);
             }
         }

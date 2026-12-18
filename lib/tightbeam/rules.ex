@@ -1526,7 +1526,8 @@ defmodule Tightbeam.Rules do
   # receipt-owned reaction has a qualified name and keeps its own scope.
   # Add a default here by naming the reaction and its seed file.
   @builtin_default_reactions [
-    {"assignment-terminal-handoff", "rules/row-reaction-handoff.toml"}
+    {"assignment-terminal-handoff", "rules/row-reaction-handoff.toml"},
+    {"harness-health-recovery", "rules/harness-health-recovery.toml"}
   ]
 
   defp add_builtin_defaults(entries, false, _law_base, _sha), do: entries
@@ -1538,6 +1539,12 @@ defmodule Tightbeam.Rules do
       # valid live one. Existing law is never disturbed for the default.
       cond do
         Enum.any?(acc, &match?({:reaction, %{name: ^name}}, &1)) ->
+          acc
+
+        # A settings policy is found by its family and must be the only one in
+        # it. A settings default is named for its family, so a live policy of
+        # that family under another name already fills the place.
+        Enum.any?(acc, &match?({:reaction, %{mode: :settings, family: ^name}}, &1)) ->
           acc
 
         Enum.any?(acc, &match?({kind, %{name: ^name}} when kind in [:rule, :policy], &1)) ->

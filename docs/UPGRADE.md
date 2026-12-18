@@ -167,7 +167,8 @@ new yes before acting; read-only inventory can proceed while waiting.
       release's version, say which org lines look deliberate, and offer to
       apply the release's version while keeping them, or to delete an
       override that is only an old copy. Publish only what the user chooses,
-      through `tightbeam identity edit`. Relearn itself is expected to merge
+      through `tightbeam identity edit` (for the shared manual,
+      `tightbeam identity edit --operating-manual --file <path>`). Relearn itself is expected to merge
       these files in 0.1.10.
    5. **Roll out to existing agents.** Publishing does not reach agents that
       are already running. `tightbeam identity apply --all` rewrites their
@@ -181,6 +182,19 @@ new yes before acting; read-only inventory can proceed while waiting.
       `tightbeam kungfu setup <bundle>`. Complete every pending item it reports,
       or tell the user what remains and why. The command reports setup
       requirements; it does not perform setup for you.
+   8. **Refresh external agents' Harklight skill.** The steps above update
+      Tightbeam's own guidance, including its Harklight skills. They do not
+      update the `harklight` skill that `harklight-agent setup` installed for
+      Claude Code or Codex outside Tightbeam
+      (`~/.claude/skills/harklight/SKILL.md`,
+      `~/.agents/skills/harklight/SKILL.md`). Harklight Agent releases after
+      0.2.18, run with their default directories, refresh that skill
+      automatically the first time a new version runs any command, under the
+      HOME it runs with. They leave skills that setup did not install
+      unchanged. The Agent that Tightbeam bundles and runs does not refresh
+      it. Where the person has no such Agent of their own, or to refresh by
+      hand, run `harklight-agent setup` with no arguments on each computer
+      whose agents use the skill.
 
 ## 0.1.8 to 0.1.9 database rehearsal
 

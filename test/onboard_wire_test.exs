@@ -9,4 +9,13 @@ defmodule Tightbeam.OnboardWireTest do
       "onboard-wire-supported-unsupported-actor: ok"
     )
   end
+
+  test "two named accounts switch and recover through gateway lanes", %{tmp_dir: tmp} do
+    Tightbeam.GuardRuntimeFixture.run!(
+      tmp,
+      "onboard_wire_runtime.exs",
+      "onboard-wire-managed-accounts: ok",
+      args: ["managed"]
+    )
+  end
 end

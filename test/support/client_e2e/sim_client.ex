@@ -187,6 +187,59 @@ defmodule Tightbeam.ClientE2E.SimClient do
 
   defp drop_client({:error, reason, _client}), do: {:error, reason}
 
+  @doc """
+  Opens the device's Firehose change stream (`/ws/changes`, protocol 2) with
+  the same device token and one subscription with `filters`. Chat builds its
+  timeline, its own posts included, from these notices plus REST history.
+
+  Returns a separate client whose frame log holds the stream's frames; read it
+  with `await/4`, `settle/2` and `frames/1`, and close it with `disconnect/1`.
+  """
+  @spec changes(t(), map(), keyword()) :: {:ok, t()} | {:error, term()}
+  def changes(%__MODULE__{} = client, filters, opts \\ []) do
+    timeout_ms = Keyword.get(opts, :timeout, 15_000)
+
+    case WS.connect(client.host, client.port, "/ws/changes?protocolVersion=2") do
+      {:error, reason} ->
+        {:error, reason}
+
+      {:ok, ws} ->
+        stream = %__MODULE__{
+          host: client.host,
+          port: client.port,
+          ws: ws,
+          token: client.token,
+          device_id: client.device_id
+        }
+
+        subscribe = %{
+          "type" => "subscribe",
+          "subscriptionId" => "client-e2e",
+          "protocolVersion" => 2,
+          "filters" => filters
+        }
+
+        with :ok <- WS.send_text(ws, JSON.encode!(%{"type" => "auth", "token" => client.token})),
+             {:ok, %{"success" => true}, stream} <-
+               await(stream, 0, &(&1["type"] == "auth_result"), timeout_ms),
+             :ok <- WS.send_text(ws, JSON.encode!(subscribe)) do
+          {:ok, stream}
+        else
+          {:ok, refused, stream} ->
+            disconnect(stream)
+            {:error, {:changes_auth_refused, refused}}
+
+          {:error, reason, stream} ->
+            disconnect(stream)
+            {:error, reason}
+
+          {:error, reason} ->
+            disconnect(stream)
+            {:error, reason}
+        end
+    end
+  end
+
   @doc "Closes the socket. Safe to call on an already-closed client."
   @spec disconnect(t()) :: t()
   def disconnect(%__MODULE__{ws: nil} = client), do: client

@@ -508,45 +508,39 @@ defmodule Tightbeam.RecognitionRetryTest do
     :erlang.trace(db, false, [:receive])
   end
 
-  test "the consistency check repairs and counts a suppressed retry signal", %{
+  test "a restarted worker replays a pending row at its due time without a nudge", %{
     db: db,
     retry: retry
   } do
     parent = self()
-    assert :sys.get_state(retry).timer == nil
+    due_at = System.system_time(:millisecond) + 300
+    # Fence the old worker before the commit, so it can neither take the
+    # commit's due time nor run a timer for it, then stop it.
+    :ok = :sys.suspend(retry)
 
-    {:ok, pending} =
+    {:ok, _} =
       DB.transaction(db, fn txn ->
-        pending =
-          Tightbeam.Recognition.record(
-            txn,
-            fn _ -> send(parent, :miss_recognized) end,
-            :value,
-            [],
-            []
-          )
-
-        Txn.q(txn, "UPDATE pending_recognition SET nextAt=0 WHERE id=?1", [pending.id])
-        pending
+        Tightbeam.Recognition.record(
+          txn,
+          fn _ -> send(parent, :restart_recognized) end,
+          :value,
+          [],
+          next_at: due_at
+        )
       end)
 
-    before = Tightbeam.SchedulerMisses.count()
+    :ok = GenServer.stop(retry)
+    refute Process.alive?(retry)
 
-    log =
-      capture_log(fn ->
-        send(retry, :check_misses)
-        :sys.get_state(retry)
-      end)
+    # The old worker is gone, so only the replacement's own start-up read can
+    # run the row: no nudge, no activation, no retry message from the test.
+    {:ok, replacement} = Tightbeam.Recognition.start_link(db)
+    on_exit(fn -> if Process.alive?(replacement), do: GenServer.stop(replacement) end)
 
-    assert_receive :miss_recognized
-    assert Tightbeam.SchedulerMisses.count() >= before + 1
-    # The overdue row is named by an opaque reference to its id.
-    reference =
-      "ref:" <>
-        binary_part(Base.encode16(:crypto.hash(:sha256, pending.id), case: :lower), 0, 16)
-
-    assert log =~ "loop=recognition record=#{reference}"
+    assert_receive :restart_recognized, 5_000
+    :sys.get_state(replacement)
     assert {:ok, []} = DB.query(db, "SELECT id FROM pending_recognition")
+    refute_receive :restart_recognized, 500
   end
 
   defp retry_now(db, retry) do

@@ -475,10 +475,9 @@ impl Attempt {
             elapsed_ms,
             diagnostic.as_ref(),
         );
-        let receipt = if crate::transport_receipt::append(base, &record) {
-            ReceiptAvailability::Recorded
-        } else {
-            ReceiptAvailability::Unavailable
+        let receipt = match crate::transport_receipt::append(base, &record) {
+            Ok(()) => ReceiptAvailability::Recorded,
+            Err(failure) => ReceiptAvailability::Unavailable(Some(failure)),
         };
         CompletedAttempt {
             request_id: self.request_id.clone(),

@@ -3,10 +3,11 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
 
   require Logger
 
+  alias Tightbeam.Harness.Antigravity
   alias Tightbeam.Harness.Antigravity.Target
   alias Tightbeam.Harness.Support
 
-  def allow?(call, cwd, home, cli_bin, destination \\ nil) do
+  def allow?(call, cwd, home, cli_bin, destination \\ nil, env_opts \\ []) do
     tools = rail_tools(call)
 
     entries =
@@ -26,7 +27,7 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
         end
       end)
 
-    entries == [] or allowed_by_rails?(entries, call, cwd, home, cli_bin, destination)
+    entries == [] or allowed_by_rails?(entries, call, cwd, home, cli_bin, destination, env_opts)
   end
 
   defp matcher_error_class(~c"missing closing parenthesis"), do: :unclosed_group
@@ -59,7 +60,7 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
   defp rail_tool("grep_search", :name), do: "Grep"
   defp rail_tool(_value, _field), do: nil
 
-  defp allowed_by_rails?(entries, call, cwd, home, cli_bin, destination) do
+  defp allowed_by_rails?(entries, call, cwd, home, cli_bin, destination, env_opts) do
     with {:ok, tool, input} <- rail_input(call, cwd),
          true <- Enum.all?(rail_tools(call), &(&1 == tool)),
          true <- is_binary(cli_bin) and Path.type(cli_bin) == :absolute,
@@ -67,7 +68,7 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
       request = JSON.encode!(%{"tool_name" => tool, "tool_input" => input, "cwd" => cwd})
 
       Enum.all?(entries, fn {valid?, %{"hooks" => [%{"command" => command}]}} ->
-        valid? and run_gate(command, request, cwd, home, cli_bin, destination)
+        valid? and run_gate(command, request, cwd, home, cli_bin, destination, env_opts)
       end)
     else
       _ -> false
@@ -133,36 +134,39 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
     end
   end
 
-  defp run_gate(command, request, cwd, home, cli_bin, destination)
+  defp run_gate(command, request, cwd, home, cli_bin, destination, env_opts)
        when is_binary(destination) do
     request = %{
       command: command,
       input: request,
       cwd: cwd,
       home: home,
-      environment: %{"PATH" => "#{cli_bin}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME" => home}
+      environment: Map.new(rail_environment(home, cli_bin, env_opts))
     }
 
     match?({:ok, %{"allowed" => true}}, Target.stream(destination, "rail", request))
   end
 
-  defp run_gate(command, request, cwd, home, cli_bin, nil) do
+  defp run_gate(command, request, cwd, home, cli_bin, nil, env_opts) do
     path = Path.join(home, ".rail-request-#{System.unique_integer([:positive])}")
 
     case File.write(path, request, [:exclusive]) do
       :ok ->
         try do
-          argv = [
-            "/usr/bin/env",
-            "-i",
-            "PATH=#{cli_bin}:/usr/bin:/bin:/usr/sbin:/sbin",
-            "HOME=#{home}",
-            "/bin/sh",
-            "-c",
-            command <> ~s( < "$1"),
-            "tightbeam-rail",
-            path
-          ]
+          env_args =
+            rail_environment(home, cli_bin, env_opts)
+            |> Enum.map(fn {key, value} -> "#{key}=#{value}" end)
+
+          argv =
+            ["/usr/bin/env", "-i"] ++
+              env_args ++
+              [
+                "/bin/sh",
+                "-c",
+                command <> ~s( < "$1"),
+                "tightbeam-rail",
+                path
+              ]
 
           run = fn [binary | args] ->
             System.cmd(binary, args, cd: cwd, stderr_to_stdout: true)
@@ -184,4 +188,26 @@ defmodule Tightbeam.Harness.Antigravity.Rails do
         false
     end
   end
+
+  defp rail_environment(home, cli_bin, env_opts) do
+    path = Antigravity.resolve_launch_path(cli_bin, env_opts[:path])
+    base_dir = non_empty_binary(env_opts[:base_dir])
+
+    gh_config_dir =
+      non_empty_binary(env_opts[:gh_config_dir]) ||
+        if(base_dir, do: Tightbeam.GithubAuth.config_dir(base_dir))
+
+    [
+      {"PATH", path},
+      {"HOME", home}
+    ] ++
+      if(base_dir,
+        do: [{"TIGHTBEAM_BASE_DIR", base_dir}, {"TIGHTBEAM_HOME", base_dir}],
+        else: []
+      ) ++
+      if(gh_config_dir, do: [{"GH_CONFIG_DIR", gh_config_dir}], else: [])
+  end
+
+  defp non_empty_binary(value) when is_binary(value) and byte_size(value) > 0, do: value
+  defp non_empty_binary(_value), do: nil
 end

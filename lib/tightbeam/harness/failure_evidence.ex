@@ -37,7 +37,16 @@ defmodule Tightbeam.Harness.FailureEvidence do
       adapter_retry?: adapter_retry?,
       reset_at: Map.get(provider, :reset_at),
       scope: failure_scope(context, class, authoritative?, detail, reason),
-      replay_class: replay_class(context, class, adapter_retry?, reason, original)
+      replay_class: replay_class(context, class, adapter_retry?, reason, original),
+      # Not replayed on its own: the configured model was refused before any
+      # request. A provider-account caller can still hold it for another login.
+      model_selection_refusal?:
+        context.origin != :compactor and
+          pre_request_model_selection_refusal?(
+            context.stage,
+            reason,
+            ErrorDiagnostic.of(original)
+          )
     }
 
     if Map.get(provider, :account_quota?, false),
@@ -148,6 +157,7 @@ defmodule Tightbeam.Harness.FailureEvidence do
         "ratelimit",
         "too many requests",
         "quota exceeded",
+        "quota reached",
         "usage limit",
         "weekly limit",
         "http 429",
@@ -387,13 +397,15 @@ defmodule Tightbeam.Harness.FailureEvidence do
     "monthly limit",
     "quota exceeded",
     "quota_exceeded",
+    "quota reached",
     "insufficient_quota",
     "extra usage",
     "limit reached"
   ]
 
-  # A stated reset time ("resets 6:30pm (UTC)") belongs to a plan window.
-  @plan_reset ~r/\bresets\s+(?:[a-z]{3}\s+\d|\d)/
+  # A stated reset time ("resets 6:30pm (UTC)") or relative reset countdown
+  # ("resets in 27m52s") belongs to a plan window.
+  @plan_reset ~r/\bresets(?:\s+(?:[a-z]{3}\s+\d|\d)|[ \t]+in[ \t]+(?:\d+(?:\.\d+)?(?:ms|[dhms])(?![a-z])(?:[ \t]+(?=\d))?)+(?![a-z0-9]|[ \t]+\d|\.\d))/
 
   @doc """
   The scope of a `rate-limit-dead` failure on a turn that ran on `model`.

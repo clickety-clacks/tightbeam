@@ -2,7 +2,7 @@
 set -euo pipefail
 sandbox=$(pwd -P)
 server="$sandbox/harklight-server-0.2.34-linux-x86_64"
-agent_dir="$sandbox/harklight-agent-0.2.11-x86_64-unknown-linux-gnu"
+agent_dir="$sandbox/bundle/tightbeam/libexec"
 state="$sandbox/server-state"
 export E2E_ROOT="$sandbox" E2E_IDENTITY="$sandbox/relay-identity"
 export E2E_PERSON="$(cat "$state/person-id")"

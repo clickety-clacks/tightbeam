@@ -38,6 +38,16 @@ defmodule Tightbeam.HarnessHealthTest do
     def start_link(args), do: GenServer.start_link(__MODULE__, args, name: Tightbeam.LaneManager)
     def init(args), do: {:ok, args}
 
+    # A lane released with its route arrives as a paced resume.
+    def handle_cast({:resume_lane, key}, state), do: handle_cast({:ensure_lane, key}, state)
+
+    def handle_cast({:resume_route, adapter_key}, {db, _parent} = state) do
+      {:ok, sessions} = Tightbeam.HarnessProcess.queued_route_sessions(db, adapter_key)
+      Enum.each(sessions, &handle_cast({:ensure_lane, &1}, state))
+
+      {:noreply, state}
+    end
+
     def handle_cast({:ensure_lane, key}, {db, parent} = state) do
       {:ok, rows} =
         DB.query(db, "SELECT seq FROM turns WHERE sessionKey=?1 AND status='queued'", [key])
@@ -325,6 +335,222 @@ defmodule Tightbeam.HarnessHealthTest do
     assert event["after"]["resolutionCorrelation"] == resolution_correlation
 
     refute ConditionFacts.harness_failure_standing?(ctx.db, "claude", "testhost", "other")
+  end
+
+  for installed <- [false, true] do
+    test "overlapping other expiry retains the shared hold (installed=#{installed})", ctx do
+      at = System.system_time(:millisecond)
+      first = open_overlapping_other(ctx, "first expiry", at, at + 500)
+      last = open_overlapping_other(ctx, "last expiry", at, at + 1_500)
+      if unquote(installed), do: install_old_resolution_trigger(ctx.db)
+
+      assert {:ok, {:unavailable, _}} =
+               DB.transaction(ctx.db, fn txn ->
+                 HarnessHealth.prod_shape_gate_in_txn(txn, "claude", "testhost", at + 1_000)
+               end)
+
+      assert {:ok, [["expired", nil]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT state,expiryFactId FROM harness_health_incidents WHERE id=?1",
+                 [first.id]
+               )
+
+      assert HarnessHealth.get(ctx.db, last.id).state == "open"
+      assert ConditionFacts.harness_failure_standing?(ctx.db, "claude", "testhost", "other")
+      assert_other_retractions(ctx.db, 0)
+
+      assert {:ok, :available} =
+               DB.transaction(ctx.db, fn txn ->
+                 HarnessHealth.prod_shape_gate_in_txn(txn, "claude", "testhost", at + 2_000)
+               end)
+
+      assert {:ok, [["expired", fact]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT state,expiryFactId FROM harness_health_incidents WHERE id=?1",
+                 [last.id]
+               )
+
+      assert is_integer(fact)
+      refute ConditionFacts.harness_failure_standing?(ctx.db, "claude", "testhost", "other")
+      assert_other_retractions(ctx.db, 1)
+      assert :available = HarnessHealth.prod_shape_gate(ctx.db, "claude", "testhost")
+      assert_other_retractions(ctx.db, 1)
+    end
+
+    test "non-last other resolution retains evidence and hold (installed=#{installed})", ctx do
+      at = System.system_time(:millisecond)
+      first = open_overlapping_other(ctx, "first resolution", at, at + 10_000)
+      last = open_overlapping_other(ctx, "remaining resolution", at, at + 20_000)
+      if unquote(installed), do: install_old_resolution_trigger(ctx.db)
+      [member | _] = ctx.sessions
+      probe = "normal fixture turn delivered"
+
+      assert {:resolved, resolved} =
+               HarnessHealth.resolve_other(ctx.db, %{
+                 harness: "claude",
+                 host: "testhost",
+                 incident_id: first.id,
+                 session_key: member.session,
+                 principal: {:session, member.session},
+                 observed_state: probe,
+                 exact_probe: probe,
+                 output_digest: :crypto.hash(:sha256, probe) |> Base.encode16(case: :lower),
+                 recovery_condition_digest:
+                   :crypto.hash(:sha256, "a normal provider turn completes")
+                   |> Base.encode16(case: :lower),
+                 recovery_satisfied: true,
+                 world_status: "PROVEN",
+                 redaction_confirmed: true,
+                 cause: probe,
+                 observed_at: at + 1,
+                 accepted_at: at + 1,
+                 idempotency_key: "overlapping-recovery"
+               })
+
+      assert resolved.state == "resolved"
+      assert is_binary(resolved.resolutionObservationId)
+      assert is_nil(resolved.resolvedFactId)
+
+      assert {:ok, [["normal-turn-success", id]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT evidenceKind,incidentId FROM harness_health_observations WHERE id=?1",
+                 [resolved.resolutionObservationId]
+               )
+
+      assert id == first.id
+      assert HarnessHealth.get(ctx.db, last.id).state == "open"
+      assert ConditionFacts.harness_failure_standing?(ctx.db, "claude", "testhost", "other")
+      assert_other_retractions(ctx.db, 0)
+    end
+  end
+
+  defp open_overlapping_other(ctx, description, at, expires_at) do
+    [member | _] = ctx.sessions
+
+    assert {:opened, opened} =
+             HarnessHealth.observe_other(ctx.db, %{
+               harness: "claude",
+               host: "testhost",
+               source_session_key: member.session,
+               principal: {:session, member.session},
+               description: description,
+               evidence_mode: "exact_error",
+               observed_state: "fixture transport failed",
+               exact_observed_error: "fixture transport reset",
+               exact_probe: "fixture health readback",
+               recovery_condition: "a normal provider turn completes",
+               not_known_class_reason: "not one of the named failure classes",
+               observed_at: at,
+               accepted_at: at,
+               valid_until: expires_at,
+               world_status: "UNKNOWN",
+               redaction_confirmed: true,
+               idempotency_key: description
+             })
+
+    opened
+  end
+
+  defp assert_other_retractions(db, count) do
+    assert {:ok, [[^count]]} =
+             DB.query(
+               db,
+               "SELECT COUNT(*) FROM condition_facts WHERE kind='harness-other-restored'"
+             )
+  end
+
+  for corruption <- [:attached_trigger, :fresh_digest, :misplaced_due_index, :fresh_legacy_digest] do
+    test "installed v1 refuses #{corruption} without replacing its trigger or stamp", ctx do
+      at = System.system_time(:millisecond)
+      open_overlapping_other(ctx, "retained during refusal", at, at + 10_000)
+      install_old_resolution_trigger(ctx.db, false)
+
+      case unquote(corruption) do
+        :attached_trigger ->
+          assert :ok =
+                   DB.execute(ctx.db, """
+                   CREATE TRIGGER harness_health_unexpected_closure
+                   BEFORE UPDATE OF state ON harness_health_incidents
+                   BEGIN
+                     SELECT RAISE(ABORT, 'unexpected owned trigger');
+                   END;
+                   """)
+
+        :misplaced_due_index ->
+          assert :ok = DB.execute(ctx.db, "DROP INDEX harness_health_recovery_schedule_due")
+
+          assert :ok =
+                   DB.execute(ctx.db, """
+                   CREATE INDEX harness_health_recovery_schedule_due
+                   ON harness_health_recovery_warnings(holdId)
+                   """)
+
+        :fresh_legacy_digest ->
+          assert {:ok, []} =
+                   DB.query(ctx.db, """
+                   UPDATE harness_health_schema_stamp
+                   SET predecessorObjectSetSha256='be16933e4a429970358325fe941e258e6838e0e0b789a5d0b470bdb1269dcc3e'
+                   WHERE shape='harness-health-other-v1-019' AND predecessorStamp='fresh'
+                   """)
+
+        :fresh_digest ->
+          assert {:ok, []} =
+                   DB.query(ctx.db, """
+                   UPDATE harness_health_schema_stamp
+                   SET predecessorObjectSetSha256='94d6782d13c02369cfa3ad0c519b1596ccb04294768693e54023a76b583bb2e5'
+                   WHERE shape='harness-health-other-v1-019' AND predecessorStamp='fresh'
+                   """)
+      end
+
+      schema_sql =
+        "SELECT type,name,sql FROM sqlite_schema WHERE name GLOB 'harness_health_*' ORDER BY type,name"
+
+      assert {:ok, before_objects} = DB.query(ctx.db, schema_sql)
+      assert {:ok, before_stamp} = DB.query(ctx.db, "SELECT * FROM harness_health_schema_stamp")
+      assert {:ok, before_incidents} = DB.query(ctx.db, "SELECT * FROM harness_health_incidents")
+
+      assert_raise ArgumentError, ~r/harness_health_other_schema_conflict/, fn ->
+        Tightbeam.Schema.ensure_all(ctx.db)
+      end
+
+      assert {:ok, ^before_objects} = DB.query(ctx.db, schema_sql)
+      assert {:ok, ^before_stamp} = DB.query(ctx.db, "SELECT * FROM harness_health_schema_stamp")
+      assert {:ok, ^before_incidents} = DB.query(ctx.db, "SELECT * FROM harness_health_incidents")
+    end
+  end
+
+  defp install_old_resolution_trigger(db, migrate \\ true) do
+    # Published fixture bytes retain the exact trigger installed by the previous release.
+    fixture = File.read!(Path.join(__DIR__, "fixtures/releases/0.1.17+7618.sql"))
+
+    [old_trigger] =
+      Regex.run(~r/CREATE TRIGGER harness_health_incident_resolution_once.*?END;/s, fixture)
+
+    assert String.contains?(old_trigger, "OLD.failureClass = 'other' AND NOT EXISTS")
+    assert {:ok, before_rows} = DB.query(db, "SELECT * FROM harness_health_incidents ORDER BY id")
+    assert :ok = DB.execute(db, "DROP TRIGGER harness_health_incident_resolution_once")
+    assert :ok = DB.execute(db, old_trigger)
+
+    assert {:ok, []} =
+             DB.query(
+               db,
+               "UPDATE harness_health_schema_stamp SET shape='harness-health-other-v1-019',predecessorObjectSetSha256='c811a7a0584197a7111e317f128b1bd9c08b21450511654b84f691ecc325a150'"
+             )
+
+    if migrate do
+      assert :ok = Tightbeam.Schema.ensure_all(db)
+
+      assert {:ok, ^before_rows} =
+               DB.query(db, "SELECT * FROM harness_health_incidents ORDER BY id")
+
+      assert {:ok, [["harness-health-other-v2-019"]]} =
+               DB.query(db, "SELECT shape FROM harness_health_schema_stamp")
+
+      assert :ok = Tightbeam.Schema.ensure_all(db)
+    end
   end
 
   test "other evidence validity can exceed fifteen minutes",
@@ -2842,8 +3068,6 @@ defmodule Tightbeam.HarnessHealthTest do
   end
 
   test "Pi typed turn failures keep incident evidence but are never redelivered", ctx do
-    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
-
     [first, second, healthy] = pi_sessions!(ctx.db)
 
     sources =
@@ -2913,8 +3137,6 @@ defmodule Tightbeam.HarnessHealthTest do
   end
 
   test "only a Pi session's typed failure skips its redelivery source", ctx do
-    Application.put_env(:tightbeam, :pi_typed_turn_failures_enabled, true)
-
     [claude | _] = ctx.sessions
     [pi | _] = pi_sessions!(ctx.db)
     typed = pi_typed_turn_failure("pi_retry_exhausted", 4, "Request timed out.")
@@ -4698,6 +4920,182 @@ defmodule Tightbeam.HarnessHealthTest do
     refute Tightbeam.HarnessProcess.parked?(ctx.db, {:codex, "shared", "testhost"})
   end
 
+  # Captured from `codex exec --json` (codex-cli 0.162.1) signed into a ChatGPT
+  # account whose catalog lacks the model; only the model name is replaced.
+  @codex_catalog_missing_stdout ~S"""
+  {"type":"thread.started","thread_id":"01a25f21-6e2c-7403-a2a2-b42647d385b4"}
+  {"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for `gpt-catalog-missing` not found. Defaulting to fallback metadata; this can degrade performance and cause issues."}}
+  {"type":"turn.started"}
+  {"type":"error","message":"{\"type\":\"error\",\"status\":400,\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The 'gpt-catalog-missing' model is not supported when using Codex with a ChatGPT account.\",\"code\":\"model_not_found\",\"subreason\":\"model_not_in_accessible_catalog\"}}"}
+  {"type":"turn.failed","error":{"message":"{\"type\":\"error\",\"status\":400,\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The 'gpt-catalog-missing' model is not supported when using Codex with a ChatGPT account.\",\"code\":\"model_not_found\",\"subreason\":\"model_not_in_accessible_catalog\"}}"}}
+  """
+
+  @codex_usage_limit_stdout ~S"""
+  {"type":"thread.started","thread_id":"01a25f21-6e2c-7403-a2a2-b42647d385b5"}
+  {"type":"turn.started"}
+  {"type":"turn.failed","error":{"message":"You've hit your usage limit. Try again later."}}
+  """
+
+  for {second_answer, released?} <- [catalog_missing: true, usage_limit: false] do
+    @tag :tmp_dir
+    @tag second_answer: second_answer
+    @tag released?: released?
+    test "a recovery cycle whose second Codex model answers #{second_answer} " <>
+           if(released?, do: "releases the hold", else: "keeps the fence"),
+         ctx do
+      base_dir = ctx.tmp_dir
+      register_hosts(ctx.db, [{"testhost", %{ssh: nil, base_dir: base_dir}}])
+
+      second_stdout =
+        if ctx.second_answer == :catalog_missing,
+          do: @codex_catalog_missing_stdout,
+          else: @codex_usage_limit_stdout
+
+      second_session = "agent:harness-health:codex-second-model"
+
+      Org.create(ctx.db, %{
+        session_key: second_session,
+        display_name: "Second Codex model",
+        owner_user_id: "carla",
+        origin: "user:carla",
+        archetype: "coder",
+        host: "testhost",
+        harness: "codex",
+        provider: "openai",
+        model: Model.new("gpt-catalog-missing")
+      })
+
+      fake = write_recovery_codex!(base_dir, "gpt-catalog-missing", second_stdout)
+
+      assert {:ok, _} =
+               Tightbeam.Placement.set_env_overlay(
+                 ctx.db,
+                 "testhost",
+                 "codex",
+                 "CODEX_PATH",
+                 fake,
+                 "test"
+               )
+
+      failure_turn =
+        fail_health_turn!(
+          ctx.db,
+          ctx.main_session,
+          "codex-catalog-route-one",
+          "Codex usage limit",
+          @captured_codex_rate_limit
+        )
+
+      fail_health_turn!(
+        ctx.db,
+        second_session,
+        "codex-catalog-route-two",
+        "Codex usage limit",
+        @captured_codex_rate_limit
+      )
+
+      assert {:ok, [[incident_id]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT incidentId FROM harness_health_observations WHERE correlationId=?1",
+                 ["harness-turn:#{failure_turn.seq}:rate-limit-dead"]
+               )
+
+      assert {:ok, %{"routesComplete" => true, "routes" => routes}} =
+               DB.transaction(ctx.db, fn txn ->
+                 Tightbeam.RowReactions.Snapshot.harness_health_hold(txn, incident_id)
+               end)
+
+      assert routes |> Enum.map(& &1["model"]) |> Enum.sort() == ["gpt-5", "gpt-catalog-missing"]
+      assert Tightbeam.HarnessProcess.parked?(ctx.db, {:codex, "shared", "testhost"})
+
+      assert {:ok, cycle_id} =
+               Tightbeam.HarnessHealth.RecoverySchedule.retry_now(ctx.db, incident_id)
+
+      assert [%{"cycle_id" => ^cycle_id}] =
+               Tightbeam.HarnessHealth.RecoverySchedule.fire_due(
+                 ctx.db,
+                 System.system_time(:millisecond)
+               )
+
+      task_sup = start_supervised!(Task.Supervisor)
+      assert :ok = RecoveryCheck.start_cycle(ctx.db, base_dir, task_sup, incident_id, cycle_id)
+
+      for check <- Task.Supervisor.children(task_sup) do
+        ref = Process.monitor(check)
+        assert_receive {:DOWN, ^ref, :process, ^check, _reason}, 50_000
+      end
+
+      assert {:ok, [["gpt-5", "succeeded", nil], ["gpt-catalog-missing", outcome, excerpt]]} =
+               DB.query(
+                 ctx.db,
+                 "SELECT model,outcome,errorExcerpt FROM harness_health_recovery_checks WHERE holdId=?1 AND cycleId=?2 ORDER BY model",
+                 [incident_id, cycle_id]
+               )
+
+      # The excerpt is the provider's error, not Codex's stderr progress note.
+      refute excerpt =~ "Reading additional input from stdin"
+
+      if ctx.released? do
+        assert outcome == "uncheckable"
+
+        assert %{"status" => 400, "error" => %{"code" => "model_not_found"}} =
+                 JSON.decode!(excerpt)
+
+        assert HarnessHealth.get(ctx.db, incident_id).state == "resolved"
+        refute Tightbeam.HarnessProcess.parked?(ctx.db, {:codex, "shared", "testhost"})
+      else
+        assert outcome == "failed"
+        assert excerpt == "You've hit your usage limit. Try again later."
+        assert HarnessHealth.get(ctx.db, incident_id).state == "open"
+        assert Tightbeam.HarnessProcess.parked?(ctx.db, {:codex, "shared", "testhost"})
+      end
+    end
+  end
+
+  # A Codex CLI that reads stdin to end of file like `codex exec`, succeeds for
+  # every model but `failing_model`, and answers that one as Codex does: JSON
+  # events on stdout, a progress note on stderr, exit status 1.
+  defp write_recovery_codex!(dir, failing_model, failing_stdout) do
+    help =
+      "--ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -C -m -s -c " <>
+        "--disable --output-schema --json"
+
+    features =
+      ~w(shell_tool unified_exec code_mode_host multi_agent apps plugins hooks browser_use
+         browser_use_external computer_use in_app_browser image_generation view_image sleep_tool
+         goals tool_suggest skill_search memories workspace_dependencies
+         skill_mcp_dependency_install)
+      |> Enum.join(" ")
+
+    stdout_file = Path.join(dir, "failing-model-stdout.jsonl")
+    File.write!(stdout_file, failing_stdout)
+    fake = Path.join(dir, "codex")
+
+    File.write!(fake, """
+    #!/bin/sh
+    cat >/dev/null
+    case "$1 $2" in
+      "exec --help") echo "#{help}"; exit 0 ;;
+      "features list") echo "#{features}"; exit 0 ;;
+    esac
+    model=
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-m" ]; then model=$2; fi
+      shift
+    done
+    if [ "$model" = "#{failing_model}" ]; then
+      echo "Reading additional input from stdin..." >&2
+      cat #{Tightbeam.Harness.Support.shell_quote(stdout_file)}
+      exit 1
+    fi
+    echo '{"type":"turn.completed"}'
+    """)
+
+    File.chmod!(fake, 0o755)
+    fake
+  end
+
   test "operator retry reports provider limit and credential refusal without releasing the fence",
        ctx do
     failure_turn =
@@ -5614,7 +6012,7 @@ defmodule Tightbeam.HarnessHealthTest do
     end
   end
 
-  # The JSON-RPC error the patched pi-acp 0.0.34 sends (Tightbeam.Harness.Pi).
+  # The JSON-RPC error the patched pi-acp 0.0.35 sends (Tightbeam.Harness.Pi).
   defp pi_typed_turn_failure(kind, attempts, final_error) do
     message =
       if kind == "pi_retry_exhausted",

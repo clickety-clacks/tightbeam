@@ -46,10 +46,50 @@ def entry_mode(path):
         return 0
 
 
-def checkout(path):
-    marker = entry_mode(os.path.join(path, ".git"))
-    if stat.S_ISREG(marker) or stat.S_ISDIR(marker):
+def git_directory(path):
+    """The test git applies before it treats a directory as a repository."""
+    common = stat.S_ISREG(entry_mode(os.path.join(path, "commondir")))
+    head = entry_mode(os.path.join(path, "HEAD"))
+    return (
+        (stat.S_ISREG(head) or stat.S_ISLNK(head))
+        and (common or os.path.isdir(os.path.join(path, "objects")))
+        and (common or os.path.isdir(os.path.join(path, "refs")))
+    )
+
+
+def linked_repository(path, root):
+    """Whether a .git file names a repository that still exists, where it was
+    or, for a workspace that moved, at the same place under the root."""
+    try:
+        with open(os.path.join(path, ".git"), "rb") as file:
+            first = file.readline().rstrip(b"\r\n")
+    except OSError:
         return True
+    if not first.startswith(b"gitdir: "):
+        return True
+    gitdir = os.path.join(path, os.fsdecode(first[len(b"gitdir: "):]))
+    if os.path.isdir(gitdir):
+        return True
+    parts = gitdir.strip("/").split("/")
+    for start in range(1, len(parts)):
+        candidate = os.path.join(root, *parts[start:])
+        if os.path.isfile(os.path.join(candidate, "HEAD")) and (
+            os.path.isfile(os.path.join(candidate, "commondir"))
+            or os.path.isdir(os.path.join(candidate, "objects"))
+        ):
+            return True
+    return False
+
+
+def checkout(path, root):
+    marker = entry_mode(os.path.join(path, ".git"))
+    if stat.S_ISREG(marker):
+        # A linked worktree whose repository is gone holds only files.
+        return linked_repository(path, root)
+    if stat.S_ISDIR(marker):
+        # A .git directory git cannot open is not a repository: its files
+        # are inventoried like any others.
+        return git_directory(os.path.join(path, ".git"))
     if not (
         stat.S_ISREG(entry_mode(os.path.join(path, "HEAD")))
         and os.path.isdir(os.path.join(path, "objects"))
@@ -80,7 +120,7 @@ def inventory(root, protected):
         if regenerable(path, rel, mode):
             return
         if stat.S_ISDIR(mode):
-            if checkout(path):
+            if checkout(path, root):
                 return
             names = sorted(os.listdir(path))
             yield rel, b"d", 0
@@ -93,7 +133,7 @@ def inventory(root, protected):
         else:
             raise ValueError("unrecorded_file_type_unsupported", rel)
 
-    if "." not in protected and not checkout(root):
+    if "." not in protected and not checkout(root, root):
         # Keep individual scopes readable and their acknowledgement keys
         # small enough to pass back to the host. The root scope covers overflow.
         overflow = []

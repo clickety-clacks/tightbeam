@@ -1,6 +1,6 @@
 defmodule Tightbeam.HarklightLifecycle do
   @moduledoc false
-  alias Tightbeam.{DB, HarklightWakes, NoticeBatcher}
+  alias Tightbeam.{DB, HarklightAccounts, HarklightWakes, NoticeBatcher}
   alias Tightbeam.DB.Txn
 
   # Additive storage: the original send provenance and captured wake identities
@@ -50,22 +50,40 @@ defmodule Tightbeam.HarklightLifecycle do
     """)
   end
 
-  def lookup(db, message_id) do
-    {:ok, result} = DB.transaction(db, &lookup_in_txn(&1, message_id))
+  def lookup(db, message_id, scope \\ :selector) do
+    {:ok, result} = DB.transaction(db, &lookup_in_txn(&1, message_id, scope))
     result
   end
 
-  def lookup_in_txn(txn, message_id) do
+  # An original operation is already qualified. Use the account selection
+  # only for item IDs, never for recovery or follow-up by operation UUID.
+  def lookup_selected(db, message_id, params) do
+    case HarklightAccounts.selected(params) do
+      account when is_binary(account) ->
+        lookup(db, message_id, :operation) || lookup(db, message_id, {:account, account})
+
+      _ ->
+        lookup(db, message_id)
+    end
+  end
+
+  def lookup_in_txn(txn, message_id, scope \\ :selector) do
+    {scope_kind, scope_value} = scope_values(scope)
+
     case Txn.q(
            txn,
            """
            SELECT s.opId,s.sessionKey,s.payload,s.state,s.handle,s.senderId,s.messageId,r.outcome
            FROM harklight_send_operations s LEFT JOIN harklight_command_results r ON r.opId=s.opId
            WHERE COALESCE(json_extract(s.payload,'$.operation_kind'),'send')<>'change'
-             AND (s.messageId=?1 OR json_extract(s.payload,'$.request.message.message_id')=?1)
-           ORDER BY s.createdAt LIMIT 1
+             AND (s.opId=?1 OR s.messageId=?1 OR json_extract(s.payload,'$.request.message.message_id')=?1)
+             AND ((?2='selector' AND (s.opId=?1 OR COALESCE(json_extract(s.payload,'$.account'),'')=''))
+                  OR (?2='operation' AND s.opId=?1)
+                  OR (?2='account' AND COALESCE(json_extract(s.payload,'$.account'),'')=?3)
+                  OR (?2='handle' AND COALESCE(s.handle,json_extract(s.payload,'$.request.session_handle'))=?3))
+           ORDER BY CASE WHEN s.opId=?1 THEN 0 ELSE 1 END,s.createdAt LIMIT 1
            """,
-           [message_id]
+           [message_id, scope_kind, scope_value]
          ) do
       [[op, session, payload, state, handle, sender, message, outcome]] ->
         prepared = JSON.decode!(payload)
@@ -79,7 +97,8 @@ defmodule Tightbeam.HarklightLifecycle do
           handle: handle || request["session_handle"],
           sender_id: sender || get_in(request, ["message", "sender_id"]),
           message_id: message || get_in(request, ["message", "message_id"]),
-          state: outcome || if(state == "bound", do: "committed", else: "pending")
+          state: outcome || if(state == "bound", do: "committed", else: "pending"),
+          account: prepared["account"]
         }
 
       [] ->
@@ -87,7 +106,18 @@ defmodule Tightbeam.HarklightLifecycle do
     end
   end
 
-  def lookup_change(db, message_id) do
+  defp scope_values(:selector), do: {"selector", ""}
+  defp scope_values(:operation), do: {"operation", ""}
+  defp scope_values({:account, account}), do: {"account", account || ""}
+  defp scope_values({:handle, handle}), do: {"handle", handle}
+
+  def lookup_change(db, message_id, record \\ nil, account \\ nil) do
+    change(db, message_id, record, account, false)
+  end
+
+  def lookup_change_by_operation(db, op_id), do: change(db, op_id, nil, nil, true)
+
+  defp change(db, message_id, record, account, operation_only?) do
     case DB.query(
            db,
            """
@@ -95,11 +125,21 @@ defmodule Tightbeam.HarklightLifecycle do
            FROM harklight_send_operations s
            LEFT JOIN harklight_command_results r ON r.opId=s.opId
            WHERE json_extract(s.payload,'$.operation_kind')='change'
-             AND json_extract(s.payload,'$.message_id')=?1
+             AND (?5=0 OR s.opId=?1)
+             AND (s.opId=?1 OR json_extract(s.payload,'$.message_id')=?1
+                  OR (?2 IS NOT NULL AND json_extract(s.payload,'$.item_id')=?2))
+             AND ((?3 IS NOT NULL AND json_extract(s.payload,'$.handle')=?3)
+                  OR (?3 IS NULL AND (s.opId=?1 OR COALESCE(json_extract(s.payload,'$.account'),'')=?4)))
            ORDER BY CASE WHEN r.opId IS NULL THEN 0 ELSE 1 END,s.createdAt DESC,s.opId DESC
            LIMIT 1
            """,
-           [message_id]
+           [
+             message_id,
+             record && record.message_id,
+             record && record.handle,
+             account || "",
+             if(operation_only?, do: 1, else: 0)
+           ]
          ) do
       {:ok, [[op_id, session_key, payload, outcome]]} ->
         prepared = JSON.decode!(payload)
@@ -115,7 +155,8 @@ defmodule Tightbeam.HarklightLifecycle do
           in_reply_to: prepared["in_reply_to"],
           handle: prepared["handle"],
           message_id: prepared["message_id"],
-          state: outcome || "pending"
+          state: outcome || "pending",
+          account: prepared["account"]
         }
 
       {:ok, []} ->
@@ -123,8 +164,8 @@ defmodule Tightbeam.HarklightLifecycle do
     end
   end
 
-  def unresolved_change(db, message_id) do
-    case lookup_change(db, message_id) do
+  def unresolved_change(db, message_id, record \\ nil, account \\ nil) do
+    case lookup_change(db, message_id, record, account) do
       %{state: "pending"} = operation -> operation
       _ -> nil
     end
@@ -245,7 +286,7 @@ defmodule Tightbeam.HarklightLifecycle do
       Enum.map_reduce(ids, [], fn id, pending ->
         item_id = Map.get(targets, id, id)
         warning = Enum.find(warnings, &((&1["item_id"] || &1["message_id"]) == item_id))
-        old = lookup_in_txn(txn, id)
+        old = lookup_in_txn(txn, id, {:account, prepared["account"]})
 
         cond do
           is_nil(item_id) ->
@@ -304,10 +345,15 @@ defmodule Tightbeam.HarklightLifecycle do
 
   defp end_in_txn(txn, record, op_id, replacement, acknowledgment) do
     existing =
-      Txn.q(txn, "SELECT 1 FROM harklight_subscription_ends WHERE senderId=?1 AND messageId=?2", [
-        record.sender_id,
-        record.message_id
-      ])
+      Txn.q(
+        txn,
+        "SELECT 1 FROM harklight_subscription_ends WHERE senderId=?1 AND messageId=?2 AND handle=?3",
+        [
+          record.sender_id,
+          record.message_id,
+          record.handle
+        ]
+      )
 
     if existing == [] do
       Txn.q(
@@ -326,6 +372,9 @@ defmodule Tightbeam.HarklightLifecycle do
           acknowledgment
         ]
       )
+
+      # The conversation may now have nothing open.
+      Txn.handoff(txn, HarklightWakes, {:conversation_ended, record.handle})
     end
 
     end_follows_in_txn(
@@ -346,9 +395,9 @@ defmodule Tightbeam.HarklightLifecycle do
       """
       UPDATE harklight_wake_follows SET state='ended',endedAt=?3
       WHERE senderId=?1 AND messageId=?2 AND kind='message' AND state='open'
-        AND (?4<>'superseded' OR sessionKey=?5)
+        AND (?4<>'superseded' OR sessionKey=?5) AND handle=?6
       """,
-      [record.sender_id, record.message_id, now, end_kind, ended_by]
+      [record.sender_id, record.message_id, now, end_kind, ended_by, record.handle]
     )
 
     Txn.q(
@@ -356,7 +405,7 @@ defmodule Tightbeam.HarklightLifecycle do
       """
       INSERT INTO harklight_follow_message_ends(senderId,messageId,handle,opId,replacementId,endedBySessionKey,endKind)
       VALUES(?1,?2,?3,?4,?5,?6,?7)
-      ON CONFLICT(senderId,messageId) DO UPDATE SET
+      ON CONFLICT(handle,senderId,messageId) DO UPDATE SET
         handle=excluded.handle,opId=excluded.opId,replacementId=excluded.replacementId,
         endedBySessionKey=excluded.endedBySessionKey,endKind=excluded.endKind
       """,
@@ -369,8 +418,8 @@ defmodule Tightbeam.HarklightLifecycle do
   def end_message_follows_in_txn(txn, sender_id, message_id, handle, event_id) do
     Txn.q(
       txn,
-      "UPDATE harklight_wake_follows SET state='ended',endedAt=?3 WHERE senderId=?1 AND messageId=?2 AND kind='message' AND state='open'",
-      [sender_id, message_id, System.system_time(:millisecond)]
+      "UPDATE harklight_wake_follows SET state='ended',endedAt=?3 WHERE senderId=?1 AND messageId=?2 AND kind='message' AND state='open' AND handle=?4",
+      [sender_id, message_id, System.system_time(:millisecond), handle]
     )
 
     Txn.q(
@@ -378,7 +427,7 @@ defmodule Tightbeam.HarklightLifecycle do
       """
       INSERT INTO harklight_follow_message_ends(senderId,messageId,handle,opId,replacementId,endedBySessionKey,endKind)
       VALUES(?1,?2,?3,?4,NULL,NULL,'terminal')
-      ON CONFLICT(senderId,messageId) DO NOTHING
+      ON CONFLICT(handle,senderId,messageId) DO NOTHING
       """,
       [sender_id, message_id, handle, "terminal:" <> event_id]
     )
@@ -386,22 +435,22 @@ defmodule Tightbeam.HarklightLifecycle do
     :ok
   end
 
-  def supersede_caller_in_txn(txn, sender_id, message_id) do
+  def supersede_caller_in_txn(txn, sender_id, message_id, handle) do
     case Txn.q(
            txn,
-           "SELECT endedBySessionKey FROM harklight_follow_message_ends WHERE senderId=?1 AND messageId=?2 AND endKind='superseded'",
-           [sender_id, message_id]
+           "SELECT endedBySessionKey FROM harklight_follow_message_ends WHERE senderId=?1 AND messageId=?2 AND handle=?3 AND endKind='superseded'",
+           [sender_id, message_id, handle]
          ) do
       [[session_key]] -> session_key
       _ -> nil
     end
   end
 
-  def message_follow_end_kind_in_txn(txn, sender_id, message_id) do
+  def message_follow_end_kind_in_txn(txn, sender_id, message_id, handle) do
     case Txn.q(
            txn,
-           "SELECT endKind FROM harklight_follow_message_ends WHERE senderId=?1 AND messageId=?2",
-           [sender_id, message_id]
+           "SELECT endKind FROM harklight_follow_message_ends WHERE senderId=?1 AND messageId=?2 AND handle=?3",
+           [sender_id, message_id, handle]
          ) do
       [[end_kind]] -> end_kind
       _ -> nil
@@ -424,10 +473,10 @@ defmodule Tightbeam.HarklightLifecycle do
       JOIN harklight_wake_handles h ON h.handle=e.handle
       LEFT JOIN harklight_wake_deliveries d ON d.handle=e.handle AND d.eventId=e.eventId
       LEFT JOIN wakes w ON w.wakeId=e.wakeId
-      WHERE e.senderId=?1 AND e.messageId=?2
+      WHERE e.senderId=?1 AND e.messageId=?2 AND e.handle=?3
       ORDER BY e.feedCursor,COALESCE(d.currentRecipientSessionKey,d.sessionKey,w.sessionKey,h.sessionKey)
       """,
-      [record.sender_id, record.message_id]
+      [record.sender_id, record.message_id, record.handle]
     )
     |> Enum.flat_map(fn [wake, handle, event, session_key] ->
       delivered =
@@ -459,28 +508,91 @@ defmodule Tightbeam.HarklightLifecycle do
   # The claim transaction is the final presentation boundary, shared with
   # command commits. Even an already sealed envelope gets its context before
   # the recipient receives it; no correction wake or second entry is created.
-  def decorate_turn_in_txn(txn, "w_harklight_" <> _ = wake_id, prompt),
+  def decorate_turn_in_txn(txn, "w_nb_" <> _ = wake_id, prompt),
+    do:
+      decorate_sources_in_txn(txn, NoticeBatcher.carrier_source_ids_in_txn(txn, wake_id), prompt)
+
+  def decorate_turn_in_txn(txn, wake_id, prompt) when is_binary(wake_id),
     do: decorate_sources_in_txn(txn, [wake_id], prompt)
-
-  def decorate_turn_in_txn(txn, "w_nb_" <> _ = wake_id, prompt) do
-    ids =
-      NoticeBatcher.carrier_source_ids_in_txn(txn, wake_id)
-      |> Enum.filter(&String.starts_with?(&1, "w_harklight_"))
-
-    decorate_sources_in_txn(txn, ids, prompt)
-  end
 
   def decorate_turn_in_txn(_txn, _wake_id, prompt), do: prompt
 
   defp decorate_sources_in_txn(txn, ids, prompt) do
     statements =
-      Enum.flat_map(ids, fn id ->
+      ids
+      |> Enum.filter(&String.starts_with?(&1, "w_harklight_"))
+      |> Enum.flat_map(fn id ->
         Txn.q(txn, "SELECT statement FROM harklight_entry_context WHERE wakeId=?1", [id])
         |> List.flatten()
       end)
 
+    {prompt, clauses} = postclose_chat_clauses_in_txn(txn, ids, prompt)
+    statements = statements ++ clauses
+
     if statements == [], do: prompt, else: prompt <> "\n\n" <> Enum.join(statements, "\n")
   end
+
+  # Chat stays possible for ten minutes after a message closes; Harklight
+  # refuses it after that. The Server marks each person chat it delivers after
+  # the close with `chat_window`. The minutes left are computed from its
+  # `closes_at_ms` each time a turn carrying the chat is claimed, in the Agent
+  # CLI's words. A retry (`wr_`) resolves to the chat's original wake, and a
+  # clause an earlier claim left in a reused prompt is replaced, not kept.
+  @postclose_chat_clause ~r/\n*^This chat was sent after the message closed\. Chat closes in \d+ minutes?; to continue after that, send a new Harklight\.$/m
+
+  defp postclose_chat_clauses_in_txn(txn, ids, prompt) do
+    ids =
+      Enum.filter(
+        ids,
+        &(String.starts_with?(&1, "w_harklight_") or String.starts_with?(&1, "wr_"))
+      )
+
+    if ids != [] do
+      now = System.system_time(:millisecond)
+
+      clauses =
+        Enum.flat_map(ids, fn id ->
+          case Txn.q(
+                 txn,
+                 """
+                 SELECT json_extract(e.rawLine,'$.entry.chat_window.closes_at_ms')
+                 FROM harklight_wake_entries e
+                 LEFT JOIN harklight_wake_deliveries d ON d.handle=e.handle AND d.eventId=e.eventId
+                 WHERE e.entryKind='discussion' AND e.entryAuthor='person'
+                   AND ?1 IN (e.wakeId,d.wakeId)
+                 LIMIT 1
+                 """,
+                 [original_wake_id_in_txn(txn, id)]
+               ) do
+            [[closes_at]] when is_integer(closes_at) ->
+              minutes = max(0, div(closes_at - now + 59_999, 60_000))
+
+              [
+                "This chat was sent after the message closed. Chat closes in #{minutes} " <>
+                  "#{if minutes == 1, do: "minute", else: "minutes"}; to continue after that, send a new Harklight."
+              ]
+
+            _ ->
+              []
+          end
+        end)
+
+      if clauses == [],
+        do: {prompt, []},
+        else: {Regex.replace(@postclose_chat_clause, prompt, ""), clauses}
+    else
+      {prompt, []}
+    end
+  end
+
+  defp original_wake_id_in_txn(txn, "wr_" <> _ = id) do
+    case Txn.q(txn, "SELECT rootWakeId FROM wake_retry_attempts WHERE wakeId=?1", [id]) do
+      [[root]] -> root
+      [] -> id
+    end
+  end
+
+  defp original_wake_id_in_txn(_txn, id), do: id
 
   # A terminal can precede its send response. Hold only a possible own closing
   # terminal until the stored outcome distinguishes it from another sender's
@@ -492,8 +604,14 @@ defmodule Tightbeam.HarklightLifecycle do
       pending =
         Txn.q(
           txn,
-          "SELECT 1 FROM harklight_pending_supersedes WHERE senderId=?1 AND messageId=?2 LIMIT 1",
-          [sender, message]
+          "SELECT 1 FROM harklight_pending_supersedes p
+          JOIN harklight_send_operations s ON s.opId=p.opId
+          WHERE p.senderId=?1 AND p.messageId=?2
+            AND COALESCE(json_extract(s.payload,'$.account'),'')=
+                COALESCE((SELECT json_extract(o.payload,'$.account') FROM harklight_send_operations o
+                          WHERE o.handle=?3 AND o.state='bound' ORDER BY o.createdAt LIMIT 1),'')
+          LIMIT 1",
+          [sender, message, handle]
         ) != []
 
       if pending do
@@ -546,7 +664,7 @@ defmodule Tightbeam.HarklightLifecycle do
             """
             SELECT 1 FROM harklight_held_terminals t
             WHERE t.handle=?1 AND json_extract(t.rawLine, '$.feed_cursor')<?2
-              AND NOT EXISTS (SELECT 1 FROM harklight_subscription_ends e WHERE e.senderId=t.senderId AND e.messageId=t.messageId)
+              AND NOT EXISTS (SELECT 1 FROM harklight_subscription_ends e WHERE e.senderId=t.senderId AND e.messageId=t.messageId AND e.handle=t.handle)
               AND NOT EXISTS (SELECT 1 FROM harklight_wake_entries e WHERE e.handle=t.handle AND e.eventId=t.eventId)
               AND NOT EXISTS (SELECT 1 FROM harklight_wake_suppressed_entries e WHERE e.handle=t.handle AND e.eventId=t.eventId)
             LIMIT 1
@@ -587,7 +705,7 @@ defmodule Tightbeam.HarklightLifecycle do
         db,
         """
         SELECT t.handle,t.eventId,t.rawLine FROM harklight_held_terminals t
-        LEFT JOIN harklight_subscription_ends e ON e.senderId=t.senderId AND e.messageId=t.messageId
+        LEFT JOIN harklight_subscription_ends e ON e.senderId=t.senderId AND e.messageId=t.messageId AND e.handle=t.handle
         WHERE (e.messageId IS NULL OR e.replacementId IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM harklight_wake_entries w WHERE w.handle=t.handle AND w.eventId=t.eventId)
           AND NOT EXISTS (SELECT 1 FROM harklight_wake_suppressed_entries w WHERE w.handle=t.handle AND w.eventId=t.eventId)
@@ -603,20 +721,29 @@ defmodule Tightbeam.HarklightLifecycle do
   def refresh_acknowledgments_result(effects, db), do: refresh_acknowledgments(db, effects)
 
   def refresh_acknowledgments(db, effects) do
+    source = lookup(db, effects[:op_id])
+
     Map.update(effects, :supersedes, [], fn targets ->
       Enum.map(targets, fn target ->
         if target.effect == "ended" do
+          record =
+            lookup(
+              db,
+              target.message_id,
+              if(source, do: {:account, source.account}, else: :selector)
+            )
+
           case DB.query(
                  db,
-                 "SELECT acknowledgment,state,reason FROM harklight_subscription_ends WHERE messageId=?1",
-                 [target.message_id]
+                 "SELECT acknowledgment,state,reason FROM harklight_subscription_ends WHERE messageId=?1 AND handle=?2",
+                 [record && record.message_id, record && record.handle]
                ) do
             {:ok, [[ack, state, reason]]} ->
               Map.merge(target, %{
                 acknowledgment: ack,
                 subscription_state: state,
                 reason: reason,
-                follows: follows_for_message(db, target.message_id)
+                follows: follows_for_message(db, record.message_id, record.handle)
               })
 
             _ ->
@@ -629,11 +756,11 @@ defmodule Tightbeam.HarklightLifecycle do
     end)
   end
 
-  defp follows_for_message(db, message_id) do
+  defp follows_for_message(db, message_id, selected_handle) do
     case DB.query(
            db,
-           "SELECT handle FROM harklight_wake_requests WHERE messageId=?1 LIMIT 1",
-           [message_id]
+           "SELECT handle FROM harklight_wake_requests WHERE messageId=?1 AND handle=?2 LIMIT 1",
+           [message_id, selected_handle]
          ) do
       {:ok, [[handle]]} ->
         case DB.query(
@@ -660,17 +787,21 @@ defmodule Tightbeam.HarklightLifecycle do
     end
   end
 
-  def complete_in_txn(txn, handle) do
+  # `follows` is :keep where the conversation may be followed again for a row
+  # that arrives after it finished: its followers are then still its followers.
+  def complete_in_txn(txn, handle, follows \\ :end) do
     Txn.q(
       txn,
       "UPDATE harklight_subscription_ends SET state='ended',acknowledgment=CASE WHEN acknowledgment='pending' AND ackEventId IS NULL THEN 'not_needed' ELSE acknowledgment END WHERE handle=?1",
       [handle]
     )
 
-    Txn.q(
-      txn,
-      "UPDATE harklight_wake_follows SET state='ended',endedAt=?2 WHERE handle=?1 AND state='open'",
-      [handle, System.system_time(:millisecond)]
-    )
+    if follows == :end do
+      Txn.q(
+        txn,
+        "UPDATE harklight_wake_follows SET state='ended',endedAt=?2 WHERE handle=?1 AND state='open'",
+        [handle, System.system_time(:millisecond)]
+      )
+    end
   end
 end

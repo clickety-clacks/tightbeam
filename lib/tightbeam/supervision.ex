@@ -17,24 +17,8 @@ defmodule Tightbeam.Supervision do
   @deadline_ref "assignment-inactivity-deadline-v1:"
   @episode_ref "assignment-inactivity-episode-v1:"
 
-  @watermarks_ddl """
-  CREATE TABLE IF NOT EXISTS supervision_watermarks (
-    sessionKey TEXT NOT NULL,
-    assignmentId TEXT NOT NULL DEFAULT '',
-    lastEvaluatedTerminal INTEGER NOT NULL,
-    pendingBranch TEXT CHECK (pendingBranch IN ('prod','escalation','terminus')),
-    pendingAssignment TEXT,
-    pendingK INTEGER NULL,
-    pendingN INTEGER NULL,
-    PRIMARY KEY (sessionKey, assignmentId)
-  )
-  """
-
   @doc false
   def ensure_schema(_db), do: :ok
-
-  @doc false
-  def watermarks_ddl, do: @watermarks_ddl
 
   @doc false
   def assignment_closed_in_txn(%Txn{} = txn, assignment_id)

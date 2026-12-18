@@ -1,7 +1,9 @@
 defmodule Tightbeam.HarnessHealth.FenceProbe do
   @moduledoc false
 
-  alias Tightbeam.{AccountSelection, DB, EventLog, Id, Wakes}
+  require Logger
+
+  alias Tightbeam.{AccountSelection, DB, ErrorDiagnostic, EventLog, Id, Wakes}
   alias Tightbeam.DB.Txn
   alias Tightbeam.HarnessHealth.{RecoverySchedule, RecoveryScheduler}
 
@@ -76,11 +78,22 @@ defmodule Tightbeam.HarnessHealth.FenceProbe do
 
              finish(db, check, outcome)
            end) do
-        {:ok, _pid} -> :ok
-        {:error, _reason} -> finish(db, check, :inconclusive)
+        {:ok, _pid} ->
+          :ok
+
+        {:error, reason} ->
+          Logger.warning(
+            "account fence probe could not start (#{start_failure(reason)}); recorded inconclusive"
+          )
+
+          finish(db, check, :inconclusive)
       end
     end)
   end
+
+  # Task.Supervisor refuses with a bare atom such as :max_children.
+  defp start_failure(reason) when is_atom(reason), do: "error #{reason}"
+  defp start_failure(reason), do: ErrorDiagnostic.log_summary(:error, reason)
 
   def claim_due_in_txn(txn, now) do
     if Tightbeam.AccountSelectionReads.recovery_storage?(txn) do

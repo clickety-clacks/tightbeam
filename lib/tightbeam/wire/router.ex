@@ -337,7 +337,12 @@ defmodule Tightbeam.Wire.Router do
       "version" => Tightbeam.CliCompatibility.required_version(),
       "build" => Tightbeam.BuildStamp.build(),
       "sha" => Tightbeam.BuildStamp.sha(),
-      "features" => ["stale-turn-settlement-v1", "transcript-filters-v1"],
+      "features" => [
+        "stale-turn-settlement-v1",
+        "transcript-filters-v1",
+        "test-provider-base-urls-v1",
+        "userModelSwitch"
+      ],
       "adapters" => snapshot.adapters,
       "adaptersAsOf" => snapshot.as_of,
       "diagnostics" => diagnostic_health(),
@@ -439,6 +444,12 @@ defmodule Tightbeam.Wire.Router do
 
                   _ ->
                     call
+                end
+
+              call =
+                case {auth, verb, principal} do
+                  {:org, "tune", {:user, _}} -> Map.put(call, :user_model_switch, true)
+                  _ -> call
                 end
 
               dispatch_with_artifact_upload(conn, call)
@@ -966,6 +977,7 @@ defmodule Tightbeam.Wire.Router do
           call = %{
             verb: "retire",
             origin: "user:#{device.user_id}",
+            principal: {:user, device.user_id},
             session_key: session_key,
             params: params
           }
@@ -992,8 +1004,7 @@ defmodule Tightbeam.Wire.Router do
     conn = Plug.Conn.fetch_query_params(conn)
     key = conn.query_params["sessionKey"] || ""
 
-    with {:ok, device} <- device_auth(conn),
-         {:ok, _session} <- visible_session(key, device, conn),
+    with {:ok, _session} <- session_status_session(key, conn),
          status when not is_nil(status) <- session_status(conn).(key) do
       json(conn, 200, status)
     else
@@ -1278,6 +1289,10 @@ defmodule Tightbeam.Wire.Router do
   defp core_detail_request(%{"activeTurnSeqs" => ["true"]} = query, "work items"),
     do: state_detail_request(Map.delete(query, "activeTurnSeqs"))
 
+  defp core_detail_request(%{"sessionKey" => [session_key]} = query, "turns")
+       when session_key != "",
+       do: state_detail_request(Map.delete(query, "sessionKey"))
+
   defp core_detail_request(query, _resource), do: state_detail_request(query)
 
   defp core_detail_item(conn, spec, key, principal) do
@@ -1436,12 +1451,38 @@ defmodule Tightbeam.Wire.Router do
 
   defp core_detail_auth(conn, _resource), do: state_bearer_auth(conn)
 
+  defp core_detail_route_principal(auth, %{"sessionKey" => [session_key]} = query, conn, "turns")
+       when session_key != "" do
+    with {:ok, principal} <- state_principal(auth, query, conn) do
+      principal = named_session_read_principal(auth, query, conn, principal)
+      {:ok, Map.put(principal, :turn_session_key, session_key)}
+    end
+  end
+
+  defp core_detail_route_principal(:org, query, conn, resource)
+       when resource in ["sessions", "transcript messages", "tool calls", "turn events"] do
+    with {:ok, principal} <- state_principal(:org, query, conn) do
+      {:ok, named_session_read_principal(:org, query, conn, principal)}
+    end
+  end
+
   defp core_detail_route_principal(auth, query, conn, resource)
        when resource in ["sessions", "transcript messages", "read markers"],
        do: observer_read_route_principal(auth, query, conn)
 
   defp core_detail_route_principal(auth, query, conn, _resource),
     do: state_principal(auth, query, conn)
+
+  # Keep the selected user as the principal. Only these named projections
+  # use the organization bearer to read across session ownership.
+  defp named_session_read_principal(:org, %{"asUser" => [user_id]}, conn, principal) do
+    case Tightbeam.Wire.OperatorSession.resolve_user(db(conn), user_id) do
+      {:ok, _user} -> Map.put(principal, :named_session_read, true)
+      {:error, _} -> principal
+    end
+  end
+
+  defp named_session_read_principal(_auth, _query, _conn, principal), do: principal
 
   defp read_marker_collection_principal(auth, query, conn),
     do: observer_read_route_principal(auth, query, conn)
@@ -2095,6 +2136,18 @@ defmodule Tightbeam.Wire.Router do
           {:ok, user, _session} ->
             Tightbeam.RequestContext.resolve_principal("user", user.user_id)
             principal = %{kind: "user", id: user.user_id, is_admin: user.is_admin}
+
+            principal =
+              if resource in [
+                   "transcript messages",
+                   "record events",
+                   "tool calls",
+                   "turn events",
+                   "turns"
+                 ],
+                 do: Map.put(principal, :named_session_read, true),
+                 else: principal
+
             {:ok, principal, Map.delete(query, "asUser")}
 
           {:error, _} ->
@@ -2112,13 +2165,16 @@ defmodule Tightbeam.Wire.Router do
         {:ok, observer_principal(), Map.delete(query, "asUser")}
 
       user_id ->
-        session_collection_principal(
-          :org,
-          Map.put(query, "asUser", [user_id]),
-          conn,
-          session_key,
-          "transcript messages"
-        )
+        with {:ok, principal, request} <-
+               session_collection_principal(
+                 :org,
+                 Map.put(query, "asUser", [user_id]),
+                 conn,
+                 session_key,
+                 "transcript messages"
+               ) do
+          {:ok, Map.delete(principal, :named_session_read), request}
+        end
     end
   end
 
@@ -2871,6 +2927,15 @@ defmodule Tightbeam.Wire.Router do
           d1_core_state_collection(conn, request, boundary, principal, spec)
 
         :work_items ->
+          principal =
+            case request.filters["createdBySession"] do
+              [session_key] when session_key != "" ->
+                named_session_read_principal(auth, query, conn, principal)
+
+              _ ->
+                principal
+            end
+
           d1_work_item_collection(conn, request, boundary, principal, spec)
 
         :decision_requests ->
@@ -3463,14 +3528,12 @@ defmodule Tightbeam.Wire.Router do
   defp account_read(conn, id) do
     with {:ok, auth} <- d1_bearer_auth(conn),
          {:ok, query} <- d1_query(conn.query_string),
-         {:ok, principal} <- d1_principal(auth, query, conn),
-         true <- principal.is_admin and not match?({:session, _}, auth),
+         {:ok, _principal} <- d1_principal(auth, query, conn),
          :ok <- provider_accounts_available(conn),
          :ok <- d1_detail_request(query),
          {:ok, body} <- account_body(conn, id) do
       d1_send(conn, 200, JSON.encode!(body))
     else
-      false -> d1_error(conn, "accounts", 404, "not_found", nil)
       {:error, status, code, message} -> d1_error(conn, "accounts", status, code, message)
     end
   end
@@ -3497,14 +3560,12 @@ defmodule Tightbeam.Wire.Router do
   defp capacity_read(conn, operation, id \\ nil) do
     with {:ok, auth} <- d1_bearer_auth(conn),
          {:ok, query} <- d1_query(conn.query_string),
-         {:ok, principal} <- d1_principal(auth, query, conn),
-         true <- principal.is_admin and not match?({:session, _}, auth),
+         {:ok, _principal} <- d1_principal(auth, query, conn),
          :ok <- capacity_availability(conn),
          {:ok, mode} <- capacity_mode(operation, Map.delete(query, "asUser")),
          {:ok, body} <- capacity_body(conn, operation, id, mode) do
       d1_send(conn, 200, JSON.encode!(StateResources.observation(body)))
     else
-      false -> d1_error(conn, "capacity", 404, "not_found", nil)
       {:error, status, code, message} -> d1_error(conn, "capacity", status, code, message)
       {:error, error} -> capacity_error(conn, error)
     end
@@ -4022,6 +4083,33 @@ defmodule Tightbeam.Wire.Router do
 
   defp session_status(conn),
     do: deps(conn)[:session_status] || (&Tightbeam.Gateway.session_status/1)
+
+  defp session_status_session(key, conn) do
+    if Tightbeam.Wire.OperatorSession.operator_token?(bearer_token(conn), deps(conn)) do
+      case Tightbeam.Wire.OperatorSession.resolve_user(db(conn), conn.query_params["asUser"]) do
+        {:ok, user} ->
+          Tightbeam.RequestContext.resolve_principal("user", user.user_id)
+
+          case visible_session(key, user, conn) do
+            {:error, 404, "not_found", nil} = error ->
+              if Tightbeam.Gateway.model_choice_participant?(db(conn), key, user.user_id),
+                do: {:ok, :participant},
+                else: error
+
+            visible ->
+              visible
+          end
+
+        {:error, "not_found"} ->
+          {:error, 404, "not_found", nil}
+
+        {:error, "invalid_message"} ->
+          {:error, 400, "invalid_message", "asUser is required"}
+      end
+    else
+      with {:ok, device} <- device_auth(conn), do: visible_session(key, device, conn)
+    end
+  end
 
   defp cli_auth(conn) do
     with {:ok, auth} <- cli_token_auth(conn),
@@ -4707,7 +4795,7 @@ defmodule Tightbeam.Wire.Router do
     do: session_key
 
   defp artifact_caller_session(verb, nil, {:session, session_key})
-       when verb in ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-follow harklight-briefings-catchup),
+       when verb in ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-follow harklight-briefings-catchup harklight-focus harklight-focus-subscribe harklight-show),
        do: session_key
 
   defp artifact_caller_session(_verb, session_key, _principal), do: session_key
@@ -5197,19 +5285,21 @@ defmodule Tightbeam.Wire.Router do
   @param_keys %{
     "harklight-send" => ~w(
         harklight_session sender_id title message_type message_kind importance stake by_when reply
-        body choices files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
+        body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
+        progress_plan_json blocked next_update_due account mementos
       )a,
-    "harklight-progress" => ~w(message_id percent stage note)a,
+    "harklight-progress" =>
+      ~w(message_id account percent stage note progress_plan_json blocked next_update_due mementos clear_mementos)a,
     "harklight-revise" =>
-      ~w(message_id base_revision title body choices clear_choices handle in_reply_to)a,
-    "harklight-retract" => ~w(message_id handle in_reply_to)a,
-    "harklight-settle" => ~w(message_id op_id)a,
+      ~w(message_id account base_revision title body choices clear_choices handle in_reply_to mementos clear_mementos)a,
+    "harklight-retract" => ~w(message_id account handle in_reply_to)a,
+    "harklight-settle" => ~w(message_id account op_id)a,
     "harklight-listener-restore" => ~w(handle)a,
     "harklight-read" => ~w(handle)a,
     "harklight-ack" => ~w(handle event_id)a,
     "harklight-reply" => ~w(handle request_id in_reply_to body op_id)a,
     "harklight-result" => ~w(handle request_id in_reply_to status op_id)a,
-    "harklight-follow" => ~w(message_id handle)a,
+    "harklight-follow" => ~w(message_id account handle)a,
     "harklight-briefings-catchup" => ~w(limit rule)a,
     "work-item-list" =>
       ~w(state status owner_user_id created_by_session created_by_user is_bug spec_ref_name holder_key limit after)a,
@@ -5293,7 +5383,7 @@ defmodule Tightbeam.Wire.Router do
     "host-toolchain-set" => ~w(dirs host)a,
     "identity-apply" => ~w(all cursor limit session_key)a,
     "identity-edit" =>
-      ~w(archetype content expected_revision idempotency_key manifest name path remove skill)a,
+      ~w(archetype content expected_revision guidance idempotency_key manifest name operating_manual path remove skill)a,
     "identity-relearn" => ~w(action idempotency_key)a,
     "identity-repoint" => ~w(archetype name path session_key)a,
     "identity-status" => ~w(archetype)a,
@@ -5306,7 +5396,8 @@ defmodule Tightbeam.Wire.Router do
       ~w(provider phase kind machine lease_id reason source code callback_url owner_user_id account label)a,
     "operator-ask" =>
       ~w(assignment assignment_id choices context deadline idempotency_key note options owner_user_id project question supersedes work_item work_item_id)a,
-    "operator-rule" => ~w(decision idempotency_key rationale reason request request_id response)a,
+    "operator-rule" =>
+      ~w(decision harklight_answered_at harklight_message harklight_revision idempotency_key rationale reason request request_id response)a,
     "operator-withdraw" => ~w(idempotency_key reason request request_id)a,
     "register-host" => ~w(adapter_bin_dir base_dir cli_bin name ssh)a,
     "reopen-assignment" => ~w(assignment_id reason)a,
@@ -5490,7 +5581,7 @@ defmodule Tightbeam.Wire.Router do
   end
 
   defp dispatch_error(conn, %{verb: verb}, status, result)
-       when verb in ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-follow) do
+       when verb in ~w(harklight-send harklight-read harklight-ack harklight-reply harklight-result harklight-progress harklight-revise harklight-retract harklight-settle harklight-listener-restore harklight-retry harklight-follow harklight-show) do
     json(conn, status, %{"error" => wire_value(result)})
   end
 

@@ -128,13 +128,29 @@ defmodule Tightbeam.RowReactions.Store do
   # badly. Keep the event and evaluate each existing effect under its own
   # savepoint, retaining a pending action with failure evidence for recovery.
   def admit_captured(txn, event, facts) do
-    if is_nil(event(txn, event["org"], event["id"])) do
-      put_event(txn, event, Map.delete(facts, Tightbeam.RowReactions.Plan.subtree_facts_key()))
+    saved = event(txn, event["org"], event["id"])
+    current_state? = Tightbeam.RowReactions.Plan.current_state_kind?(event["kind"])
+
+    if is_nil(saved) or current_state? do
+      stored_facts = Map.delete(facts, Tightbeam.RowReactions.Plan.subtree_facts_key())
+      retain = fn ->
+        if is_nil(event(txn, event["org"], event["id"])), do: put_event(txn, event, stored_facts)
+      end
+
+      # Canonical edits keep their existing observation and replay semantics.
+      # A generic capture needs a durable source only if it admits an action.
+      unless current_state? or get_in(event, ["source", "kind"]) == "row_capture", do: retain.()
+
+      admitted =
+        if saved do
+          MapSet.new(actions(txn, event["org"], event["id"]), & &1["id"])
+        else
+          MapSet.new()
+        end
 
       candidates =
         for rail <- Rules.reaction_rails(txn),
-            rail.mode == :event,
-            event["kind"] in rail.events,
+            Tightbeam.RowReactions.Plan.matches_event?(rail, event),
             effect <- rail.effects,
             do: {rail, effect}
 
@@ -142,14 +158,18 @@ defmodule Tightbeam.RowReactions.Store do
             Enum.group_by(candidates, fn {rail, effect} ->
               [event["org"], rail.family, event["id"], effect["slot"]]
             end) do
-        case owners do
-          [{rail, effect}] ->
-            admit_captured_candidate(txn, event, facts, rail, effect)
+        case {MapSet.member?(admitted, id(identity)), owners} do
+          {true, _} ->
+            :ok
+
+          {false, [{rail, effect}]} ->
+            admit_captured_candidate(txn, event, facts, rail, effect, retain)
 
           _ ->
             # No candidate owns this shared key. A held diagnostic action has
             # no receipt or invocation and cannot be mistaken for either rule.
             [_, family, _, slot] = identity
+            retain.()
 
             insert(
               txn,
@@ -187,7 +207,7 @@ defmodule Tightbeam.RowReactions.Store do
     end
   end
 
-  defp admit_captured_candidate(txn, event, facts, rail, effect) do
+  defp admit_captured_candidate(txn, event, facts, rail, effect, retain) do
     checkpoint = Txn.handoff_checkpoint(txn)
     :ok = Txn.exec(txn, "SAVEPOINT capture_candidate")
 
@@ -199,8 +219,10 @@ defmodule Tightbeam.RowReactions.Store do
               Map.put(facts, "original", facts)
             ),
           plan.selected,
-          plan.kind != "assign" or Tightbeam.FeatureFlags.row_reaction_assign_writer?(),
-          do: insert(txn, plan, "pending", nil, event["at"])
+          plan.kind != "assign" or Tightbeam.FeatureFlags.row_reaction_assign_writer?() do
+        retain.()
+        insert(txn, plan, "pending", nil, event["at"])
+      end
 
       :ok = Txn.exec(txn, "RELEASE capture_candidate")
     rescue
@@ -227,6 +249,7 @@ defmodule Tightbeam.RowReactions.Store do
             withdraw: nil
           }
 
+          retain.()
           insert(txn, plan, "pending", nil, event["at"])
 
           record(
@@ -346,7 +369,7 @@ defmodule Tightbeam.RowReactions.Store do
           do: {identity, recipient}
 
     {plans, evaluation_errors} =
-      if event["kind"] in ["work_item_state_change", "work_item_state_created"] do
+      if Tightbeam.RowReactions.captured_kind?(event["kind"]) do
         captured_plan_results(
           txn,
           event,
@@ -475,17 +498,9 @@ defmodule Tightbeam.RowReactions.Store do
     for %{"status" => "pending", "id" => action_id, "plan" => stored} <- existing,
         reduce: {%{}, %{}} do
       {plans, errors} ->
-        candidates =
-          for rail <- rails,
-              rail.mode == :event,
-              rail.name == stored["rule"],
-              rail.family == stored["family"],
-              event["kind"] in rail.events,
-              effect <- rail.effects,
-              effect["slot"] == stored["slot"],
-              do: %{rail | effects: [effect]}
+        owners = Enum.filter(rails, &(&1.name == stored["rule"]))
 
-        case candidates do
+        case captured_candidates(owners, event, stored) do
           [candidate] ->
             try do
               [plan] =
@@ -508,6 +523,52 @@ defmodule Tightbeam.RowReactions.Store do
             {plans, Map.put(errors, action_id, "reaction action owner is ambiguous")}
         end
     end
+  end
+
+  defp captured_candidates(rails, event, stored) do
+    for rail <- rails,
+        rail.mode == :event,
+        rail.family == stored["family"],
+        Tightbeam.RowReactions.Plan.matches_event?(rail, event),
+        effect <- rail.effects,
+        effect["slot"] == stored["slot"],
+        do: %{rail | effects: [effect]}
+  end
+
+  # Prior readers held an unknown current-state event with this exact diagnostic.
+  # Wait for its unambiguous owner before allowing ordinary reconciliation to
+  # recheck eligibility or withdraw the original obligation.
+  @prior_reader_snapshot_error "no function clause matching in Tightbeam.RowReactions.Snapshot.current/3"
+  def resume_prior_reader_current_state_holds(txn) do
+    holds =
+      Txn.q(
+        txn,
+        """
+        SELECT a.id,a.plan,e.event FROM row_reaction_actions a
+        JOIN row_reaction_events e ON e.org=a.org AND e.eventId=a.eventId
+        WHERE a.status='held' AND a.lastError=?1
+        """,
+        [@prior_reader_snapshot_error]
+      )
+
+    unless holds == [] do
+      rails = Rules.reaction_rails(txn)
+
+      for [id, stored_plan, payload] <- holds,
+          event = JSON.decode!(payload),
+          Tightbeam.RowReactions.Plan.current_state_kind?(event["kind"]),
+          stored = JSON.decode!(stored_plan),
+          [%{name: name}] <- [captured_candidates(rails, event, stored)],
+          name == stored["rule"] do
+        Txn.q(
+          txn,
+          "UPDATE row_reaction_actions SET status='pending',lastError=NULL,updatedAt=?2 WHERE id=?1",
+          [id, System.system_time(:millisecond)]
+        )
+      end
+    end
+
+    :ok
   end
 
   # Adopted legacy work-item pointers predate the rails that now own them. While
@@ -646,12 +707,50 @@ defmodule Tightbeam.RowReactions.Store do
   end
 
   def pending_events(txn) do
+    # Assignment captures are inserted in writer order. Within a clock tie,
+    # replay those occurrences in that order while keeping legacy ID ordering.
     Txn.q(txn, """
     SELECT DISTINCT e.event,e.facts FROM row_reaction_actions a INDEXED BY row_reaction_pending
     JOIN row_reaction_events e ON e.org=a.org AND e.eventId=a.eventId
-    WHERE a.status='pending' ORDER BY e.admittedAt,e.eventId
+    WHERE a.status='pending'
+    ORDER BY e.admittedAt,
+      CASE WHEN json_extract(e.event,'$.kind')='assignment_state_change' THEN e.rowid END,
+      e.eventId
     """)
     |> Enum.map(fn [event, facts] -> {JSON.decode!(event), JSON.decode!(facts)} end)
+  end
+
+  @doc """
+  Remove one explicitly selected generic capture with no retained obligations.
+
+  Accepted actions can still own undelivered wakes or deduplication receipts.
+  Keep every event with an action, regardless of status. Keep the selected
+  event if a Recognition pointer refers to it or cannot be checked.
+  """
+  def prune_unreferenced_capture_in_txn(txn, org, event_id) do
+    case Txn.q(
+           txn,
+           """
+           DELETE FROM row_reaction_events
+           WHERE org=?1 AND eventId=?2
+             AND json_extract(event,'$.source.kind')='row_capture'
+             AND json_extract(event,'$.kind') IN
+               ('work_item_state_created','work_item_state_change','assignment_state_change')
+             AND NOT EXISTS (
+               SELECT 1 FROM row_reaction_actions a WHERE a.org=?1 AND a.eventId=?2
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM pending_recognition p
+               WHERE p.id=?2 OR p.version<>2 OR NOT json_valid(CAST(p.payload AS TEXT))
+                 OR instr(CAST(p.payload AS TEXT),?2)>0
+             )
+           RETURNING eventId
+           """,
+           [org, event_id]
+         ) do
+      [[^event_id]] -> :pruned
+      [] -> :retained
+    end
   end
 
   def output_event(txn, wake_id) do

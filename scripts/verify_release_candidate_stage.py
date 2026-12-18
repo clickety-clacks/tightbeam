@@ -14,6 +14,7 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
+
 REPOSITORY = "clickety-clacks/tightbeam"
 PLATFORMS = ("darwin-aarch64", "linux-x86_64")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
@@ -31,6 +32,8 @@ PROOF_KEYS = {
     "toolchains",
     "workflow_sha",
 }
+CI_PROOF_KEYS = {"ci_run_id", "ci_run_attempt", "ci_jobs"}
+TARGETED_PROOF_KEYS = {"test_mode", "targeted_tests"}
 
 
 class Refusal(ValueError):
@@ -84,7 +87,9 @@ def expected_values(args: argparse.Namespace) -> dict[str, Any]:
         and git(args.repository_root, "check-ref-format", args.expected_ref) == ""
     ):
         refuse("selector staging requires main or a release-candidate branch ref")
-    if args.source_sha != args.workflow_sha:
+    if args.ci_run_id and (not args.ci_run_id.isdigit() or args.expected_ref != "refs/heads/main"):
+        refuse("CI reuse requires a decimal CI run ID and a main candidate")
+    if not args.ci_run_id and args.source_sha != args.workflow_sha:
         refuse("main candidate workflow SHA must equal the candidate source SHA")
     if not args.run_id.isdigit():
         refuse("candidate run ID must contain decimal digits only")
@@ -108,6 +113,7 @@ def expected_values(args: argparse.Namespace) -> dict[str, Any]:
         "run_id": args.run_id,
         "source_sha": args.source_sha,
         "workflow_sha": args.workflow_sha,
+        "ci_run_id": args.ci_run_id,
         "release_tag": args.release_tag,
         "version": args.version,
         "workflow_url": f"{server_url}/{args.repository}/actions/runs/{args.run_id}",
@@ -139,12 +145,37 @@ def verify_embedded_provenance(path: Path, expected: dict[str, Any]) -> None:
         ):
             refuse(f"{path.name}: embedded release provenance does not match the exact release")
 
+def bundled_agent_version(path: Path) -> str | None:
+    """The Harklight Agent version a package says it bundles, if it bundles one."""
+    with tarfile.open(path, "r:gz") as archive:
+        for member in archive:
+            if member.name == "tightbeam/libexec/harklight-agent.json" and member.isfile():
+                with archive.extractfile(member) as contents:
+                    return str(json.load(contents)["version"])
+    return None
+
+
 def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[str, Any]) -> dict[str, Path]:
     platforms = expected["platforms"]
     complete = platforms == PLATFORMS
     keys = PROOF_KEYS if complete else PROOF_KEYS | {"platforms"}
+    if expected["ci_run_id"]:
+        keys = keys | CI_PROOF_KEYS
+    if "test_mode" in proof:
+        # The manifest verifier has already bound the targeted selectors.
+        if proof["test_mode"] != "targeted" or expected["ci_run_id"]:
+            refuse("candidate proof has an unexpected test mode")
+        keys = keys | TARGETED_PROOF_KEYS
     if set(proof) != keys:
         refuse("candidate proof has an unexpected schema")
+    if expected["ci_run_id"]:
+        receipt = read_json(evidence_root / "ci-run.json", "CI evidence")
+        if receipt != {
+            "schema": "tightbeam-candidate-ci/v1", "repository": expected["repository"],
+            "source_sha": expected["source_sha"], "ci_run_id": expected["ci_run_id"],
+            "ci_run_attempt": proof["ci_run_attempt"], "jobs": proof["ci_jobs"],
+        }:
+            refuse("candidate proof differs from its archived CI attempt and job identities")
     schema = "tightbeam-release-candidate-proof/v1" if complete else "tightbeam-release-candidate-proof/v2"
     if not complete and proof["platforms"] != list(platforms):
         refuse("candidate proof platform scope mismatch")
@@ -157,7 +188,9 @@ def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[st
     for field in ("source_sha", "workflow_sha", "run_id"):
         if str(proof[field]) != expected[field]:
             refuse(f"candidate proof {field} mismatch")
-    if proof["workflow_sha"] != proof["source_sha"]:
+    if proof.get("ci_run_id", "") != expected["ci_run_id"]:
+        refuse("candidate proof CI run ID mismatch")
+    if not expected["ci_run_id"] and proof["workflow_sha"] != proof["source_sha"]:
         refuse("candidate proof workflow SHA does not match its source SHA")
     rows = proof["packages"]
     if not isinstance(rows, list) or len(rows) != len(platforms):
@@ -182,8 +215,9 @@ def proof_packages(proof: dict[str, Any], evidence_root: Path, expected: dict[st
     return packages
 
 
-def provenance_value(expected: dict[str, Any], proof_sha: str, package_names: list[str]) -> dict[str, Any]:
-    return {
+def provenance_value(expected: dict[str, Any], proof_sha: str, package_names: list[str],
+                     packages: dict[str, Path]) -> dict[str, Any]:
+    value = {
         "format": "tightbeam-release-candidate-provenance/v1",
         "repository": expected["repository"],
         "tag": expected["release_tag"],
@@ -198,6 +232,13 @@ def provenance_value(expected: dict[str, Any], proof_sha: str, package_names: li
         "assets": package_names + ["release-candidate-manifest.json"],
         "checksums": "SHA256SUMS",
     }
+    if expected["ci_run_id"]:
+        value["candidate"]["ci_run_id"] = expected["ci_run_id"]
+    agents = {platform: bundled_agent_version(path) for platform, path in packages.items()}
+    agents = {platform: version for platform, version in agents.items() if version}
+    if agents:
+        value["harklight_agent"] = agents
+    return value
 
 
 def expected_stage_files(stage_root: Path, proof_path: Path, packages: dict[str, Path], expected: dict[str, Any]) -> dict[str, str]:
@@ -208,7 +249,7 @@ def expected_stage_files(stage_root: Path, proof_path: Path, packages: dict[str,
         f"tightbeam-{expected['version']}-{platform}-{expected['source_sha'][:7]}.tgz"
         for platform in expected["platforms"]
     ]
-    provenance = provenance_value(expected, proof_sha, names)
+    provenance = provenance_value(expected, proof_sha, names, packages)
     expected_files: dict[str, str] = {}
     for platform, name in zip(expected["platforms"], names, strict=True):
         package_path = stage_root / name
@@ -250,7 +291,7 @@ def create(args: argparse.Namespace, expected: dict[str, Any], proof_path: Path,
             shutil.copyfile(packages[platform], stage_root / name)
         shutil.copyfile(proof_path, stage_root / "release-candidate-manifest.json")
         proof_sha = digest(proof_path)
-        provenance = provenance_value(expected, proof_sha, names)
+        provenance = provenance_value(expected, proof_sha, names, packages)
         (stage_root / "release-provenance.json").write_text(
             json.dumps(provenance, indent=2, sort_keys=True) + "\n"
         )
@@ -274,6 +315,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repository", required=True)
     parser.add_argument("--server-url", required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--ci-run-id", default="")
     parser.add_argument("--expected-ref", default="refs/heads/main")
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--workflow-sha", required=True)

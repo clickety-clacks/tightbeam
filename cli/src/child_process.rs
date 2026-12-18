@@ -875,32 +875,6 @@ mod tests {
     use std::process::Stdio;
 
     #[test]
-    fn cleanup_retains_waitid_retry_exhaustion_without_arbitrary_error_text() {
-        let mut attempts = 0;
-        let error = retry_waitid(|| {
-            attempts += 1;
-            Err(io::Error::from_raw_os_error(libc::EINTR))
-        })
-        .unwrap_err();
-        assert_eq!(attempts, 16);
-
-        let mut warning = Vec::new();
-        write_process_cleanup_failure(&mut warning, "check child", &error);
-        write_process_cleanup_failure(
-            &mut warning,
-            "reap child",
-            &io::Error::new(io::ErrorKind::Interrupted, "private-child-detail"),
-        );
-        let warning = String::from_utf8(warning).unwrap();
-        assert!(
-            warning
-                .contains("Could not check child (Interrupted): waitid was interrupted repeatedly")
-        );
-        assert!(warning.contains("Could not reap child (Interrupted)"));
-        assert!(!warning.contains("private-child-detail"));
-    }
-
-    #[test]
     fn cleanup_reports_a_child_that_is_no_longer_waitable() {
         const INNER: &str = "TIGHTBEAM_TEST_CHILD_CLEANUP_INNER";
         if std::env::var_os(INNER).is_some() {

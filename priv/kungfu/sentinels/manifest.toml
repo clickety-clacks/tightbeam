@@ -1,4 +1,4 @@
-purpose = "Share generic event subscription tools and a read-only Matrix event watcher."
+purpose = "Share generic event subscription tools, a read-only Matrix event watcher, a Discord bot watcher that can post replies, and a read-only Linear webhook watcher."
 root_archetype = "default"
 
 [[sentinels]]
@@ -23,4 +23,205 @@ details = [
   { name = "sender", description = "User ID of the message author." },
   { name = "mentioned", description = "Exact Matrix user ID mentioned by the message." },
   { name = "text", description = "Full message body reported by Matrix." },
+]
+
+[[sentinels]]
+name = "discord"
+command = "sentinels/discord"
+requires = ["DISCORD_BOT_TOKEN"]
+
+[[sentinels.events]]
+name = "message"
+description = "A default or reply message someone posted in a channel the bot can see, in any server the bot has joined, including the bot's own replies. Joins, pins and other system messages are not posted."
+details = [
+  { name = "guild", description = "ID of the Discord server." },
+  { name = "channel", description = "ID of the channel or thread." },
+  { name = "message", description = "ID of the message; pass it as reply_to to answer it." },
+  { name = "author", description = "User ID of the message author." },
+  { name = "author_name", description = "Display name of the author, or the username when none is set." },
+  { name = "text", description = "Full message text reported by Discord." },
+]
+
+[[sentinels.events]]
+name = "mention"
+description = "A message that @mentions the bot, directly or through the bot's own role. Not posted for the bot's own messages."
+details = [
+  { name = "guild", description = "ID of the Discord server." },
+  { name = "channel", description = "ID of the channel or thread." },
+  { name = "message", description = "ID of the message; pass it as reply_to to answer it." },
+  { name = "author", description = "User ID of the message author." },
+  { name = "author_name", description = "Display name of the author, or the username when none is set." },
+  { name = "text", description = "Full message text reported by Discord." },
+]
+
+[[sentinels.events]]
+name = "reply"
+description = "The outcome of a message the bot was asked to post. To post one, subscribe once: tightbeam sentinel subscribe --event sentinels/discord/reply --mode once --where channel=<channel> --where reply_to=<message> --where text=<reply>. Omit reply_to to post without answering a message. Use --mode once: a standing subscription is posted only once and never fulfilled. The watcher posts the text as the bot and this event wakes the subscriber with the result."
+details = [
+  { name = "channel", description = "ID of the channel the text was posted to." },
+  { name = "reply_to", description = "ID of the message answered, or empty." },
+  { name = "text", description = "The text exactly as requested." },
+  { name = "message", description = "ID of the posted message, or empty when Discord refused it." },
+  { name = "error", description = "Discord's reason for refusing the message, or empty when it was posted." },
+]
+
+[[sentinels]]
+name = "linear"
+command = "sentinels/linear"
+requires = ["LINEAR_WEBHOOK_PORT", "LINEAR_WEBHOOK_SECRET"]
+
+[[sentinels.events]]
+name = "issue.created"
+description = "An issue was created."
+details = [
+  { name = "workspace_id", description = "Linear organization UUID." },
+  { name = "scope", description = "Immutable issue UUID." },
+  { name = "issue", description = "Issue identifier, for example ENG-42." },
+  { name = "team_id", description = "Team UUID." },
+  { name = "team", description = "Exact team key." },
+  { name = "title", description = "Issue title." },
+  { name = "issue_url", description = "Issue URL." },
+  { name = "actor_id", description = "Envelope actor UUID, or empty." },
+  { name = "occurred_at", description = "Envelope change timestamp." },
+  { name = "state_id", description = "Resulting workflow state UUID." },
+  { name = "state", description = "Exact resulting workflow state name." },
+  { name = "state_type", description = "Resulting Linear state category." },
+  { name = "assignee_id", description = "Resulting assignee UUID, or empty." },
+  { name = "priority", description = "Resulting integer priority, 0 unset through 4 low." },
+  { name = "project_id", description = "Resulting project UUID, or empty." },
+  { name = "cycle_id", description = "Resulting cycle UUID, or empty." },
+]
+
+[[sentinels.events]]
+name = "issue.state_changed"
+description = "An issue changed workflow state."
+details = [
+  { name = "workspace_id", description = "Linear organization UUID." },
+  { name = "scope", description = "Immutable issue UUID." },
+  { name = "issue", description = "Issue identifier, for example ENG-42." },
+  { name = "team_id", description = "Team UUID." },
+  { name = "team", description = "Exact team key." },
+  { name = "title", description = "Issue title." },
+  { name = "issue_url", description = "Issue URL." },
+  { name = "actor_id", description = "Envelope actor UUID, or empty." },
+  { name = "occurred_at", description = "Envelope change timestamp." },
+  { name = "state_id", description = "Resulting workflow state UUID." },
+  { name = "state", description = "Exact resulting workflow state name." },
+  { name = "state_type", description = "Resulting Linear state category." },
+  { name = "assignee_id", description = "Resulting assignee UUID, or empty." },
+  { name = "priority", description = "Resulting integer priority, 0 unset through 4 low." },
+  { name = "project_id", description = "Resulting project UUID, or empty." },
+  { name = "cycle_id", description = "Resulting cycle UUID, or empty." },
+  { name = "prev_state_id", description = "Previous workflow state UUID." },
+]
+
+[[sentinels.events]]
+name = "issue.assignee_changed"
+description = "An issue was assigned, reassigned or unassigned."
+details = [
+  { name = "workspace_id", description = "Linear organization UUID." },
+  { name = "scope", description = "Immutable issue UUID." },
+  { name = "issue", description = "Issue identifier, for example ENG-42." },
+  { name = "team_id", description = "Team UUID." },
+  { name = "team", description = "Exact team key." },
+  { name = "title", description = "Issue title." },
+  { name = "issue_url", description = "Issue URL." },
+  { name = "actor_id", description = "Envelope actor UUID, or empty." },
+  { name = "occurred_at", description = "Envelope change timestamp." },
+  { name = "state_id", description = "Resulting workflow state UUID." },
+  { name = "state", description = "Exact resulting workflow state name." },
+  { name = "state_type", description = "Resulting Linear state category." },
+  { name = "assignee_id", description = "Resulting assignee UUID, or empty." },
+  { name = "priority", description = "Resulting integer priority, 0 unset through 4 low." },
+  { name = "project_id", description = "Resulting project UUID, or empty." },
+  { name = "cycle_id", description = "Resulting cycle UUID, or empty." },
+  { name = "prev_assignee_id", description = "Previous assignee UUID, or empty." },
+]
+
+[[sentinels.events]]
+name = "issue.priority_changed"
+description = "An issue priority changed."
+details = [
+  { name = "workspace_id", description = "Linear organization UUID." },
+  { name = "scope", description = "Immutable issue UUID." },
+  { name = "issue", description = "Issue identifier, for example ENG-42." },
+  { name = "team_id", description = "Team UUID." },
+  { name = "team", description = "Exact team key." },
+  { name = "title", description = "Issue title." },
+  { name = "issue_url", description = "Issue URL." },
+  { name = "actor_id", description = "Envelope actor UUID, or empty." },
+  { name = "occurred_at", description = "Envelope change timestamp." },
+  { name = "state_id", description = "Resulting workflow state UUID." },
+  { name = "state", description = "Exact resulting workflow state name." },
+  { name = "state_type", description = "Resulting Linear state category." },
+  { name = "assignee_id", description = "Resulting assignee UUID, or empty." },
+  { name = "priority", description = "Resulting integer priority, 0 unset through 4 low." },
+  { name = "project_id", description = "Resulting project UUID, or empty." },
+  { name = "cycle_id", description = "Resulting cycle UUID, or empty." },
+  { name = "prev_priority", description = "Previous integer priority." },
+]
+
+[[sentinels.events]]
+name = "issue.label"
+description = "One distinct initial, added or removed issue label."
+details = [
+  { name = "workspace_id", description = "Linear organization UUID." },
+  { name = "scope", description = "Immutable issue UUID." },
+  { name = "issue", description = "Issue identifier, for example ENG-42." },
+  { name = "team_id", description = "Team UUID." },
+  { name = "team", description = "Exact team key." },
+  { name = "title", description = "Issue title." },
+  { name = "issue_url", description = "Issue URL." },
+  { name = "actor_id", description = "Envelope actor UUID, or empty." },
+  { name = "occurred_at", description = "Envelope change timestamp." },
+  { name = "state_id", description = "Resulting workflow state UUID." },
+  { name = "state", description = "Exact resulting workflow state name." },
+  { name = "state_type", description = "Resulting Linear state category." },
+  { name = "assignee_id", description = "Resulting assignee UUID, or empty." },
+  { name = "priority", description = "Resulting integer priority, 0 unset through 4 low." },
+  { name = "project_id", description = "Resulting project UUID, or empty." },
+  { name = "cycle_id", description = "Resulting cycle UUID, or empty." },
+  { name = "label_id", description = "Label UUID." },
+  { name = "action", description = "initial on create, added or removed on update." },
+]
+
+[[sentinels.events]]
+name = "comment.created"
+description = "A new issue comment or threaded reply."
+details = [
+  { name = "workspace_id", description = "Linear organization UUID." },
+  { name = "scope", description = "Immutable issue UUID." },
+  { name = "issue", description = "Issue identifier, for example ENG-42." },
+  { name = "team_id", description = "Team UUID." },
+  { name = "team", description = "Exact team key." },
+  { name = "title", description = "Issue title." },
+  { name = "issue_url", description = "Issue URL." },
+  { name = "actor_id", description = "Envelope actor UUID, or empty." },
+  { name = "occurred_at", description = "Envelope change timestamp." },
+  { name = "comment_id", description = "Comment UUID." },
+  { name = "author_id", description = "Comment user UUID." },
+  { name = "parent_id", description = "Parent comment UUID for replies, or empty." },
+  { name = "comment_url", description = "Envelope comment URL, or empty." },
+  { name = "body", description = "Full comment Markdown." },
+]
+
+[[sentinels.events]]
+name = "comment.profile_link"
+description = "One distinct Linear profile URL in a new issue comment; not verified recipients."
+details = [
+  { name = "workspace_id", description = "Linear organization UUID." },
+  { name = "scope", description = "Immutable issue UUID." },
+  { name = "issue", description = "Issue identifier, for example ENG-42." },
+  { name = "team_id", description = "Team UUID." },
+  { name = "team", description = "Exact team key." },
+  { name = "title", description = "Issue title." },
+  { name = "issue_url", description = "Issue URL." },
+  { name = "actor_id", description = "Envelope actor UUID, or empty." },
+  { name = "occurred_at", description = "Envelope change timestamp." },
+  { name = "comment_id", description = "Comment UUID." },
+  { name = "author_id", description = "Comment user UUID." },
+  { name = "parent_id", description = "Parent comment UUID for replies, or empty." },
+  { name = "comment_url", description = "Envelope comment URL, or empty." },
+  { name = "body", description = "Full comment Markdown." },
+  { name = "profile_url", description = "Profile URL without query, fragment or trailing slash; path case preserved." },
 ]

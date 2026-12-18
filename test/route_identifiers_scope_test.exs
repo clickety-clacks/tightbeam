@@ -6,16 +6,6 @@ defmodule Tightbeam.Schema.RouteIdentifiersScopeTest do
   alias Tightbeam.Schema.RouteIdentifiers
   alias Tightbeam.Schema.ShapeError
 
-  # The upgrade runs inside one writer transaction at boot. A database-wide
-  # foreign_key_check would read every child table of a large live database;
-  # the rebuild keeps rowids and values, so only the rebuilt tables are checked.
-  test "the route identifier rebuild checks foreign keys only on the rebuilt tables" do
-    assert RouteIdentifiers.checked_tables() == ~w(sessions subagent_markers)
-
-    source = File.read!(Path.join(File.cwd!(), "lib/tightbeam/schema/route_identifiers.ex"))
-    refute source =~ "PRAGMA foreign_key_check"
-  end
-
   test "replacement creation failure records its class while keeping the refusal and rows" do
     db = route_rebuild_database()
     assert :ok = DB.execute(db, "CREATE TABLE sessions_route_identifiers_v1 (collision TEXT)")

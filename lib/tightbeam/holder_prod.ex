@@ -5,28 +5,10 @@ defmodule Tightbeam.HolderProd do
   alias Tightbeam.DB.Txn
 
   @hour_ms 60 * 60 * 1_000
-  @sweep_limit 16
   @marker "assignment-holder-prod-v1:"
   @prod_wake "origin='process:tightbeam' AND substr(obligationRef,1,#{byte_size(@marker)})='#{@marker}'"
   @joined_prod_wake "w.origin='process:tightbeam' AND substr(w.obligationRef,1,#{byte_size(@marker)})='#{@marker}'"
   @pending_prod "state='pending' AND deliveredTurnSeq IS NULL AND #{@prod_wake}"
-
-  @wake_time "MAX(createdAt, COALESCE(firedAt,0), COALESCE(canceledAt,0))"
-  @work_item_only_wait """
-  (waitMode IS 'dependency' AND assignmentId IS NULL
-    AND work_item_id IS NOT NULL AND obligationRef IS work_item_id)
-  """
-  @pending_prompt "state='pending' AND consumer='prompt' AND digest=0"
-  @quiet_wake """
-  state IN ('fired','canceled') AND consumer='prompt' AND digest=0
-    AND NOT #{@work_item_only_wait}
-    AND NOT (origin='process:tightbeam'
-      AND COALESCE(substr(obligationRef,1,#{byte_size(@marker)})='#{@marker}',0))
-    AND (creatorSessionKey=sessionKey OR (assignmentId IS NOT NULL AND (
-      deliveredTurnSeq IS NOT NULL OR firedAt IS NOT NULL OR
-      (canceledAt>=dueAt AND waitMode IS NULL AND conditionKind IS NULL)
-    )))
-  """
 
   @ordinary_turn """
   (NOT EXISTS (
@@ -76,13 +58,6 @@ defmodule Tightbeam.HolderProd do
             AND #{@prod_wake};
         CREATE INDEX IF NOT EXISTS holder_prod_pending
           ON wakes(sessionKey) WHERE #{@pending_prod};
-        CREATE INDEX IF NOT EXISTS holder_prod_own_wake
-          ON wakes(assignmentId, creatorSessionKey, createdAt DESC, wakeId)
-          WHERE assignmentId IS NOT NULL AND creatorSessionKey IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS holder_prod_quiet_wake
-          ON wakes(sessionKey, assignmentId, #{@wake_time} DESC) WHERE #{@quiet_wake};
-        CREATE INDEX IF NOT EXISTS holder_prod_pending_wake
-          ON wakes(sessionKey, assignmentId) WHERE #{@pending_prompt};
         CREATE TABLE IF NOT EXISTS holder_prod_scan_metrics (
           id INTEGER PRIMARY KEY,
           scannedAt INTEGER NOT NULL,
@@ -129,6 +104,9 @@ defmodule Tightbeam.HolderProd do
       {:error, error} -> {:error, error}
     end
   end
+
+  @doc false
+  def retire_unused_indexes_v1(db), do: Tightbeam.Schema.retire_holder_prod_indexes_v1(db)
 
   def custody_changed_in_txn(txn, assignment_ids, at) do
     Enum.each(assignment_ids, fn id ->
@@ -223,6 +201,8 @@ defmodule Tightbeam.HolderProd do
 
   # Judge the holder once. Every pending wake it created covers the agent,
   # including wakes addressed elsewhere or linked to a different obligation.
+  # Delivery waits for the holder's queued and running turns, so a holder with
+  # either is not prodded. The queued turn carrying its own prod is exempt.
   # Admission history stays in the existing table, with an agent episode key.
   @candidates """
   WITH holders AS MATERIALIZED (
@@ -257,7 +237,8 @@ defmodule Tightbeam.HolderProd do
               WHEN p.deliveredTurnSeq IS NOT NULL THEN p.firedAt END,
          NOT EXISTS (
            SELECT 1 FROM turns t INDEXED BY turns_pending
-           WHERE t.sessionKey=e.holderKey AND t.status IN ('queued','running') AND t.status='running'
+           WHERE t.sessionKey=e.holderKey AND t.status IN ('queued','running')
+             AND (t.status='running' OR t.seq IS NOT p.deliveredTurnSeq)
          ) AND NOT EXISTS (
            SELECT 1 FROM wakes w INDEXED BY holder_prod_agent_pending_creator
            WHERE w.creatorSessionKey=e.holderKey AND w.state='pending'
@@ -277,19 +258,24 @@ defmodule Tightbeam.HolderProd do
 
   @doc false
   def sweep(db, at) do
+    with {:ok, {%{mode: mode}, count}} <- scan(db, at), do: {:ok, {mode, count}}
+  end
+
+  @doc false
+  def scan(db, at) do
     {reader_us, result} = :timer.tc(fn -> DB.read_transaction(db, &plan(&1, at)) end)
 
     case result do
-      {:ok, {%{mode: "off"}, []}} ->
-        {:ok, {"off", 0}}
+      {:ok, {%{mode: "off"} = settings, []}} ->
+        {:ok, {settings, 0}}
 
       {:ok, {settings, selected}} ->
         DB.transaction(db, fn txn ->
-          {writer_us, {mode, count}} =
+          {writer_us, {settings, count}} =
             :timer.tc(fn -> commit(txn, at, settings, selected) end)
 
-          record_scan(txn, at, mode, reader_us, writer_us, length(selected), count)
-          {mode, count}
+          record_scan(txn, at, settings.mode, reader_us, writer_us, length(selected), count)
+          {settings, count}
         end)
 
       {:error, _error} = error ->
@@ -339,14 +325,12 @@ defmodule Tightbeam.HolderProd do
     {settings, selected}
   end
 
-  defp commit(_txn, _at, settings, []), do: {settings.mode, 0}
-
   defp commit(txn, at, planned_settings, selected) do
     settings = HolderProdConfig.scheduler_settings(txn)
     report_only = settings.mode == "report-only"
 
     count =
-      if settings == planned_settings do
+      if selected != [] and settings == planned_settings do
         selected
         |> Enum.take(slots(txn, at, settings))
         |> Enum.count(fn %{id: id, holder: holder, episode: episode} ->
@@ -364,9 +348,7 @@ defmodule Tightbeam.HolderProd do
         0
       end
 
-    # Keep the timer decision with the read pass. A concurrently committed
-    # settings change independently queues another pass after commit.
-    {settings.mode, count}
+    {settings, count}
   end
 
   defp due?(candidate, settings, at) do
@@ -423,15 +405,21 @@ defmodule Tightbeam.HolderProd do
 
         n
       else
+        # A prod waiting behind its holder's queued or running turn cannot be
+        # delivered yet and is judged again when it can, so it holds no slot.
         [[reserved]] =
           Txn.q(txn, """
-          SELECT COUNT(*) FROM wakes INDEXED BY holder_prod_pending WHERE #{@pending_prod}
+          SELECT COUNT(*) FROM wakes INDEXED BY holder_prod_pending
+          WHERE #{@pending_prod} AND NOT EXISTS (
+            SELECT 1 FROM turns t INDEXED BY turns_pending
+            WHERE t.sessionKey=wakes.sessionKey AND t.status IN ('queued','running')
+          )
           """)
 
         reserved + delivered_in_hour(txn, at)
       end
 
-    max(0, min(settings.cap - used, @sweep_limit))
+    max(0, min(settings.cap - used, settings.per_scan_cap))
   end
 
   # The rolling hour uses actual delivery time, so delayed reservations

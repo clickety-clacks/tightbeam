@@ -165,7 +165,9 @@ defmodule Tightbeam.FirstRunTourTest do
     assert :ok = FirstRunTour.ensure(db, @defaults)
     tour = Org.get_setting(db, @setting)
     assert {:ok, ^tour, false} = Roles.resolve(db, "tour-guide")
-    assert [%{session_key: ^tour, handle: nil}] = Org.active_all_by_identity_name(db, "tour-guide")
+
+    assert [%{session_key: ^tour, handle: nil}] =
+             Org.active_all_by_identity_name(db, "tour-guide")
   end
 
   test "pre-owner-publication interruptions still require admission recovery", %{
@@ -237,7 +239,6 @@ defmodule Tightbeam.FirstRunTourTest do
       path: path,
       payload: payload
     } do
-      Application.put_env(:tightbeam, :registry_routes, true)
       db = seedable_install!(path, payload)
 
       assert :ok = FirstRunTour.ensure(db, %{@defaults | provider: "anthropic"})
@@ -247,20 +248,6 @@ defmodule Tightbeam.FirstRunTourTest do
       assert :ok = FirstRunTour.ensure(db, @defaults)
       tour = Org.get_setting(db, @setting)
       assert %{archetype: "tour-guide", harness: "codex", provider: "openai"} = Org.get(db, tour)
-    end
-
-    test "without registry routes the tour seeds with the configured provider", %{
-      path: path,
-      payload: payload
-    } do
-      db = seedable_install!(path, payload)
-
-      assert :ok = FirstRunTour.ensure(db, %{@defaults | provider: "anthropic"})
-      tour = Org.get_setting(db, @setting)
-      assert tour != "pending"
-
-      assert %{archetype: "tour-guide", harness: "codex", provider: "anthropic"} =
-               Org.get(db, tour)
     end
   end
 

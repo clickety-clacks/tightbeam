@@ -244,6 +244,13 @@
       "source": "compute",
       "audience": "call",
       "provenance": "computed",
+      "capture": {
+        "table": "assignments",
+        "keyParts": ["id"],
+        "before": {"column": "state", "type": "string"},
+        "after": {"column": "state", "type": "string"},
+        "privateValue": "plain"
+      },
       "transition": {
         "kind": "row",
         "domains": [

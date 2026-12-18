@@ -85,7 +85,7 @@ defmodule Tightbeam.SpecDispatchRequiresSpiritTest do
     item = work_item(ctx)
 
     assert {:ok, assignment} =
-             dispatch_after_rumination(
+             dispatch_opened(
                ctx,
                dispatch_call(
                  ctx.pdo.session_key,
@@ -98,7 +98,7 @@ defmodule Tightbeam.SpecDispatchRequiresSpiritTest do
     assert assignment.subject == "prepare the bounded implementation"
   end
 
-  test "policy dispatch to an existing spec author opens each assignment with a rumination warning",
+  test "policy dispatch to an existing spec author opens each assignment",
        ctx do
     item = work_item(ctx)
     spec_author = session(ctx.db, "spec-author", "agentic-engineering.spec-writer")
@@ -115,22 +115,23 @@ defmodule Tightbeam.SpecDispatchRequiresSpiritTest do
     assert {:ok,
             %{
               id: first_assignment_id,
-              rumination_required: true,
-              rumination_status: :scheduled,
               workItemId: work_item_id
-            }} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
+            } = first} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
 
     assert work_item_id == item.id
 
     assert {:ok,
             %{
               id: second_assignment_id,
-              rumination_required: true,
-              rumination_status: :pending,
               workItemId: ^work_item_id
-            }} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
+            } = second} = Dispatch.dispatch(ctx.db, ctx.handlers, call)
 
     refute second_assignment_id == first_assignment_id
+
+    for result <- [first, second] do
+      refute Map.has_key?(result, :rumination_required)
+      refute Map.has_key?(result, :warning)
+    end
 
     for assignment_id <- [first_assignment_id, second_assignment_id] do
       assert {:ok, [["open", "spec-author", "policy"]]} =
@@ -146,15 +147,14 @@ defmodule Tightbeam.SpecDispatchRequiresSpiritTest do
                )
     end
 
-    assert {:ok, [[1]]} =
+    # No digest turn was scheduled for the dispatcher.
+    assert {:ok, [[0]]} =
              DB.query(
                ctx.db,
                """
                SELECT count(*) FROM wakes
-               WHERE rumination=1 AND work_item_id=?1 AND creatorSessionKey=?2
-                 AND state IN ('pending','staged')
-               """,
-               [item.id, ctx.pdo.session_key]
+               WHERE prompt LIKE 'digest:%' OR rumination <> 0
+               """
              )
   end
 
@@ -214,7 +214,7 @@ defmodule Tightbeam.SpecDispatchRequiresSpiritTest do
       )
 
     call = put_in(call, [:params, :effect_kind], "evidence")
-    assert {:ok, subject} = dispatch_after_rumination(ctx, call)
+    assert {:ok, subject} = dispatch_opened(ctx, call)
 
     for round <- 1..3 do
       call =
@@ -350,19 +350,8 @@ defmodule Tightbeam.SpecDispatchRequiresSpiritTest do
     }
   end
 
-  defp dispatch_after_rumination(ctx, call) do
-    assert {:ok, %{id: assignment_id, rumination_required: true}} =
-             result = Dispatch.dispatch(ctx.db, ctx.handlers, call)
-
-    assert {:ok, []} =
-             DB.query(
-               ctx.db,
-               """
-               UPDATE wakes SET state = 'fired'
-               WHERE rumination = 1 AND work_item_id = ?1 AND creatorSessionKey = ?2
-               """,
-               [call.params.work_item_id, elem(call.principal, 1)]
-             )
+  defp dispatch_opened(ctx, call) do
+    assert {:ok, %{id: assignment_id}} = result = Dispatch.dispatch(ctx.db, ctx.handlers, call)
 
     assert {:ok, [[1]]} =
              DB.query(ctx.db, "SELECT count(*) FROM assignments WHERE id=?1", [assignment_id])

@@ -1,0 +1,139 @@
+# Tightbeam x harklight-agent compatibility check
+
+Runs a Tightbeam package against a `harklight-agent` binary and a published Harklight Server, with
+throwaway accounts and scratch directories, and reports pass/fail per operation. No login is used:
+the scratch session runs on Tightbeam's local-model provider, answered by a fake model.
+
+    d=$(mktemp -d)
+    ./fetch.sh --tightbeam latest "$d/tb"
+    ./fetch.sh --agent latest "$d/agent" && tar -xzf "$d"/agent/*.tar.gz -C "$d/agent"
+    ./fetch.sh --server latest "$d/server"
+    ./fetch.sh --legacy "$d/legacy"
+    ./run.sh --tightbeam-package "$d"/tb/*.tgz \
+             --agent-binary "$d"/agent/*/harklight-agent \
+             --server-tarball "$d"/server/*.tar.gz \
+             --legacy-dir "$d/legacy" --out "$d/out"
+
+`--server-version X.Y.Z` can replace `--server-tarball`.
+
+Optional: `--baseline-agent-binary` adds the in-place upgrade from that Agent and back;
+`--person-binary` names the Agent that acts as the person (needed when the one under test lacks the
+person commands, 0.2.16 and older); `--pi-prefix` reuses an installed pi CLI; `--sender-prefix P` makes the run send as `Pcompat` and
+`Plegacy` instead of `compat` and `app:compat` (for example `app:tightbeam-e2e/<run-id>/`).
+
+`--stack-fixture PATH` brings the Server up with Harklight's shared e2e stack fixture
+(`fixtures/e2e-stack/stack` in a Harklight Server release) instead of this harness's own bring-up:
+`stack up`, `enroll`, `start`/`stop`, and `upgrade --via` for the protocol-0.1 messages. With a
+sender prefix, the legacy Agent identity is granted `Plegacy`. `result.json` versions then add
+`server_bring_up` and `server_package_sha256`, and `logs/` gets the fixture's `server.log` and
+`fixture.log`. Without it nothing changes.
+
+Needs: Linux x86_64 with glibc 2.39, bash, python3 3.12+, node 22+, npm, openssl, curl, ps, pgrep.
+Network: the npm registry (the pi CLI, and the harness adapters the gateway installs on boot).
+
+Output: `OUT/result.json`, one `COMPAT <operation> PASS|FAIL <detail>` line per check, `OUT/logs/`.
+Exit 0 only if every operation passed; an operation that did not run counts against the result.
+Without `--legacy-dir` the two pre-0.2 message rows are `not_run`.
+
+## Opt-in scenarios
+
+`--scenario NAME` runs one long scenario instead of the compatibility set, with its own operations.
+The compatibility cells never run these.
+
+- `quiet-conversations` (about thirty-five minutes): several conversations are opened and answered.
+  Chat right after an answer and nine minutes after it reaches the sending session; fifteen minutes
+  after the last answer every listener process is gone and the conversations are finished; a gateway
+  start starts no listener for them; conversations an earlier gateway left marked active are each
+  started once, read and finished by a gateway start; a new request in a finished conversation
+  listens again and its answer is delivered; and Chat sent inside the Server's window while the
+  gateway is down for the whole fifteen minutes arrives after the start, before that conversation
+  is finished. Listener processes are counted with `ps`.
+- `pending-answer` (about five minutes): the gateway runs with `TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED=true`,
+  its focus follower on as by default. For three conversations whose position is set back while the gateway is
+  stopped (never opened, an unservable saved position, and an earlier conversation that opens only by
+  `harklight-retry`), the person sends Chat and answers before the gateway starts. Each waiting Chat and each
+  waiting answer reaches the sending session exactly once, the earlier conversation shows nothing before its
+  retry, and a further restart replays neither. Agent 0.2.21, whose `focus --follow` marks answers delivered,
+  fails this scenario; 0.2.22 and newer pass.
+- `shared-feed` (about seven minutes, needs Agent 0.2.22 and Server 0.2.49 or newer): the gateway runs with
+  `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`, its focus follower on as by default. Three sessions open eighteen conversations; there is one
+  listener process for them throughout and the gateway's open file handles do not grow with them.
+  The stream declares the sender its conversations were started under: Chat on one of them is marked
+  delivered, Chat on a conversation another system started on the same connection is not, until that
+  system reads it itself; and a conversation started under a second sender makes the stream declare both.
+  A conversation on a second account gets a second stream, one per account. Answers and Chat reach
+  the session that sent the request, Chat sent while the gateway was down arrives once, what waits
+  in two sessions after an unservable position is recovered in one all-sessions read per account,
+  and after the Server's Chat window it refuses further Chat. Each answer reaches the gateway with
+  the Server's Chat close time, and the gateway finishes the conversations past it and no other.
+  The scenario starts the Server with a three-minute Chat window
+  (`ATTENTION_SERVER_CHAT_WINDOW_MS`). A Server older than 0.2.47 has neither the setting nor the
+  close time: it keeps its ten-minute window and the two close checks fail. A Server older than 0.2.49
+  does not take the stream's declaration, so the stream does not start.
+- `setup-naming` (a few minutes, needs Agent 0.2.28 or newer and the released Server's
+  `--stack-fixture`): two setups run through `tightbeam harklight-agent setup --server`. A fixture owner signs in over verified HTTPS, checks the exact name on the consent page, and chooses Connect. The Server reports
+  `Tightbeam on <short hostname>` for the default and the chosen name for `--label`.
+  Both connections keep the same local account key and separate identity and state directories.
+  Browser setup is complete when Connect is confirmed, the Agent reports approved enrollment,
+  and the native identity can read its connection from `/v2/me`. If setup emits a test
+  question, the scenario verifies it in the person inbox and answers it.
+  This scenario uses the actual bundled Agent, which must match `--agent-binary`; it does not
+  replace it with the compatibility recording shim.
+- `agent-stderr` (a few minutes): the Agent under test runs behind a wrapper that writes, on stderr
+  before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
+  A request sent through Tightbeam and a revision of it must still commit and reach the Server:
+  Tightbeam decodes an Agent command's stdout alone.
+
+
+### Mementos released-package qualification
+
+`run.sh --scenario mementos` exercises the actual Tightbeam package, its bundled
+Agent and the supplied released capable Server. It verifies exact ordered and
+duplicate strings on FYI and ordinary Progress sends, keep/replace/clear for
+revise and Progress updates, legacy omission, saved named-account routing,
+Agent readback and absence from person item/entry reads. Metadata-only revise
+omits title and metadata-only Progress omits percent/stage; ordered, empty-string
+and clear updates must advance only the agent revision while preserving Seen,
+person request revision, title/report and conversation entries. Tightbeam message
+writes use the bundled Agent; the test observer uses the person browser API.
+No search path is added. Use the normal package, Agent and Server arguments
+above and retain their exact package provenance and hashes.
+
+This scenario is opt-in. Use the pinned published Agent and a compatible
+published Server, retaining the exact archive hashes. The actual bundled Agent
+is preserved and must match the supplied released binary; it is not replaced
+by the compatibility recording shim. Controlled test frames do not establish
+released-package support.
+
+The scenario requires the released Server's `--stack-fixture`. It passes the
+documented `up --env ATTENTION_SERVER_SIGN_IN_S1=1` startup option to its fresh
+scratch Server before enrollment. It does not change any production authentication. The observer trusts the
+fixture CA and verifies its hostname using the fixture's X.509 profile.
+Its person observer signs in as a genuine browser through the published owner CLI and
+`/sign-in/code`, using the documented person API version. One-time code and
+session bytes remain private and are never included in trace/results. All
+Tightbeam message mutations still use the bundled Agent. The browser consumes
+an inbox snapshot and starts its feed at the first page's revision, then sets
+Seen through the viewed endpoint with the current person request revision.
+It compares complete person item and entries
+responses and the person change feed after each metadata-only mutation. Person
+request revision, Seen, title/report, conversation entries and feed head must
+stay unchanged while the Agent revision advances. Before checking feed silence,
+the same person feed must advance for the test item's viewed event as a positive
+control. The observer uses a person
+browser session; it does not claim native-device enrollment. Legacy device
+enrollment and Agent read/listen cannot establish person-feed omission.
+
+A prepared browser fixture does not establish package support; retain the
+actual run result and exact input hashes. Notification/push queue preservation is upstream
+Server-owner evidence unless a separate push fixture actually exercises it;
+this scenario does not register a push device or prove notification delivery.
+Retain the exact released Server evidence with package qualification and do not
+report it as a result of the controlled Agent test.
+
+To requalify a corrected Server's Progress behavior, use
+`--scenario mementos-progress` with the same package arguments. It runs the
+same fixture and strict assertions for Progress send, ordinary updates and
+metadata-only replace/empty/clear on both accounts. It does not rerun FYI/revise
+or legacy omission and does not credit those operations as part of that scoped
+result; retain the full journey's evidence separately.

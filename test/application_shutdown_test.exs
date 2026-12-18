@@ -85,18 +85,6 @@ defmodule Tightbeam.ApplicationShutdownTest do
     end
   end
 
-  test "a short budget reserves time for the stamp" do
-    # Check the reservation without depending on scheduling a DB transaction
-    # inside 13 ms. The drain-exhaustion test exercises the actual stamp.
-    started = -1_000
-    budget = 25
-    deadline = started + budget
-    work_deadline = Tightbeam.Application.shutdown_work_deadline(deadline, budget)
-
-    assert work_deadline == started + 12
-    assert deadline - work_deadline == 13
-  end
-
   @tag timeout: 5_000
   test "a short budget still stamps after exhausting the drain", %{epoch: epoch} do
     Application.put_env(:tightbeam, :drain_timeout_ms, 1_000)

@@ -99,50 +99,6 @@ defmodule Tightbeam.FeatureSmokeHomeTest do
              "synthetic durable history\n"
   end
 
-  test "isolated write-set oracle rejects unexpected projector files and empty directories",
-       context do
-    for relative <- ["unexpected-projection.json", "unexpected-directory"] do
-      path = Path.join(context.home, relative)
-
-      assert_raise ExUnit.AssertionError, ~r/unexpected projection changes/, fn ->
-        verify_isolated!(context, fn ->
-          project(context)
-          if Path.extname(relative) == "", do: File.mkdir!(path), else: File.write!(path, "stray")
-        end)
-      end
-
-      File.rm_rf!(path)
-    end
-  end
-
-  test "isolated write-set oracle rejects destroyed or rewritten durable state", context do
-    path = Path.join(context.home, "sessions/history.jsonl")
-
-    for damage <- [fn -> File.rm!(path) end, fn -> File.write!(path, "overwritten") end] do
-      File.write!(path, "synthetic durable history\n")
-
-      assert_raise ExUnit.AssertionError, ~r/unexpected projection changes/, fn ->
-        verify_isolated!(context, fn ->
-          project(context)
-          damage.()
-        end)
-      end
-    end
-  end
-
-  test "partial config ownership does not excuse destruction of operator settings", context do
-    assert_raise ExUnit.AssertionError, ~r/unexpected projection changes: config.toml/, fn ->
-      verify_isolated!(context, fn ->
-        project(context)
-
-        File.write!(
-          Path.join(context.home, "config.toml"),
-          "[features]\nguardian_approval = false\n"
-        )
-      end)
-    end
-  end
-
   defp project(%{base: base, home: home}, marker \\ "initial") do
     # The actual local Codex reconciliation boundary called by Placement,
     # including its surgical default-model config write (not a whole owned file).

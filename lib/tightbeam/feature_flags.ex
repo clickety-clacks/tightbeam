@@ -11,7 +11,8 @@ defmodule Tightbeam.FeatureFlags do
   # {documented name, application key, environment key, default, storage effect, parser}
   # Keep startup order so invalid input is refused in the same order as before.
   @early_startup [
-    {"TIGHTBEAM_KNOWN_MODELS", :known_models, "TIGHTBEAM_KNOWN_MODELS", false, :none, :boolean},
+    {"TIGHTBEAM_HARNESS_VERSION_SEEN", :harness_version_seen, "TIGHTBEAM_HARNESS_VERSION_SEEN",
+     false, :data, :boolean},
     {"TIGHTBEAM_KNOWN_MODELS_REFRESH", :known_models_refresh, "TIGHTBEAM_KNOWN_MODELS_REFRESH",
      false, :data, :boolean},
     {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", :antigravity_interactive,
@@ -20,8 +21,6 @@ defmodule Tightbeam.FeatureFlags do
      "TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE", false, :schema, :enable_only},
     {"TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING", :harklight_item_id_matching,
      "TIGHTBEAM_HARKLIGHT_ITEM_ID_MATCHING", false, :schema, :enable_only},
-    {"TIGHTBEAM_PI_TYPED_TURN_FAILURES", :pi_typed_turn_failures_enabled,
-     "TIGHTBEAM_PI_TYPED_TURN_FAILURES", false, :data, :one_only},
     {"TIGHTBEAM_COORDINATOR_HOLD_DECISIONS", :coordinator_hold_decisions_enabled,
      "TIGHTBEAM_COORDINATOR_HOLD_DECISIONS", true, :data, :boolean},
     {"TIGHTBEAM_DIAGNOSTIC_EXPIRY", :diagnostic_expiry, "TIGHTBEAM_DIAGNOSTIC_EXPIRY", false,
@@ -31,32 +30,28 @@ defmodule Tightbeam.FeatureFlags do
      "TIGHTBEAM_ROW_REACTION_ASSIGN_WRITER", false, :data, :boolean},
     {"TIGHTBEAM_WORK_ITEM_STATE_CAPTURE", :row_reaction_work_item_state_capture,
      "TIGHTBEAM_WORK_ITEM_STATE_CAPTURE", false, :data, :boolean},
-    {"TIGHTBEAM_REGISTRY_ROUTES", :registry_routes, "TIGHTBEAM_REGISTRY_ROUTES", false, :data,
-     :boolean},
     {"harness_switch_context_enabled", :harness_switch_context_enabled,
      "TIGHTBEAM_HARNESS_SWITCH_CONTEXT_ENABLED", true, :data, :boolean},
     {"TIGHTBEAM_PEOPLE_MESSAGING", :people_messaging_enabled, "TIGHTBEAM_PEOPLE_MESSAGING", false,
      :schema, :boolean},
     {"TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", :people_message_relay_session,
      "TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION", nil, :data, :raw},
+    {"TIGHTBEAM_DECISION_RELAY_PROCESSES", :decision_relay_processes,
+     "TIGHTBEAM_DECISION_RELAY_PROCESSES", nil, :data, :raw},
     {"harklight_multi_binding", :harklight_multi_binding, "TIGHTBEAM_HARKLIGHT_MULTI_BINDING",
      false, :data, :boolean},
     {"harklight_pending_open_enabled", :harklight_pending_open_enabled,
      "TIGHTBEAM_HARKLIGHT_PENDING_OPEN_ENABLED", false, :schema, :boolean},
-    {"harklight_grouped_outage_notices_enabled", :harklight_grouped_outage_notices_enabled,
-     "TIGHTBEAM_HARKLIGHT_GROUPED_OUTAGE_NOTICES_ENABLED", false, :schema, :boolean},
+    {"harklight_shared_feed", :harklight_shared_feed, "TIGHTBEAM_HARKLIGHT_SHARED_FEED", false,
+     :schema, :boolean},
     {"provider_accounts_enabled", :provider_accounts_enabled,
-     "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", false, :schema, :numeric_boolean}
+     "TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", false, :schema, :numeric_boolean},
+    {"TIGHTBEAM_TEST_PROVIDER_BASE_URLS", :test_provider_base_urls,
+     "TIGHTBEAM_TEST_PROVIDER_BASE_URLS", nil, :none, :provider_base_urls}
   ]
   @late_startup [
-    {"TIGHTBEAM_WORK_ITEM_FOLLOWTHROUGH_ENABLED", :work_item_followthrough_enabled,
-     "TIGHTBEAM_WORK_ITEM_FOLLOWTHROUGH_ENABLED", false, :data, :enable_only},
     {"TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED", :work_item_indicators_enabled,
      "TIGHTBEAM_WORK_ITEM_INDICATORS_ENABLED", false, :none, :boolean},
-    {"TIGHTBEAM_WAIT_LINKS_ENABLED", :wait_links_enabled, "TIGHTBEAM_WAIT_LINKS_ENABLED", false,
-     :data, :enable_only},
-    {"TIGHTBEAM_WORK_ITEM_WAITS_ENABLED", :work_item_waits_enabled,
-     "TIGHTBEAM_WORK_ITEM_WAITS_ENABLED", false, :data, :enable_only},
     {"holder-prod-hourly-cap", :holder_prod_hourly_cap, "TIGHTBEAM_HOLDER_PROD_HOURLY_CAP", 16,
      :data, :cap},
     {nil, :holder_prod_report_only, "TIGHTBEAM_HOLDER_PROD_REPORT_ONLY", false, :data,
@@ -64,6 +59,10 @@ defmodule Tightbeam.FeatureFlags do
     {"holder-prod-mode", :holder_prod_mode, "TIGHTBEAM_HOLDER_PROD_MODE", "off", :data, :mode},
     {"holder-prod-quiet-minutes", :holder_prod_quiet_minutes,
      "TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES", 30, :data, :quiet_minutes},
+    {"holder-prod-scan-interval-seconds", :holder_prod_scan_interval_seconds,
+     "TIGHTBEAM_HOLDER_PROD_SCAN_INTERVAL_SECONDS", 60, :data, :cap},
+    {"holder-prod-per-scan-cap", :holder_prod_per_scan_cap, "TIGHTBEAM_HOLDER_PROD_PER_SCAN_CAP",
+     16, :data, :cap},
     {"TIGHTBEAM_FOLLOW_UP_DATA_ROWS", :follow_up_data_rows, "TIGHTBEAM_FOLLOW_UP_DATA_ROWS",
      false, :data, :boolean},
     {"TIGHTBEAM_COMPACT_WAKE_WRITES", :compact_wake_writes, "TIGHTBEAM_COMPACT_WAKE_WRITES",
@@ -73,14 +72,15 @@ defmodule Tightbeam.FeatureFlags do
               @late_startup ++
               [{"rail_sweep_cleanup", :rail_sweep_cleanup, nil, false, :data, nil}]
 
-  @entries Map.new(@settings, fn {name, key, env, default, storage, _parser} ->
+  @entries Map.new(@settings, fn {name, key, env, default, storage, parser} ->
              {key,
               %{
                 name: name,
                 config_key: key,
                 environment_key: env,
                 default: default,
-                storage: storage
+                storage: storage,
+                parser: parser
               }}
            end)
 
@@ -97,6 +97,10 @@ defmodule Tightbeam.FeatureFlags do
         [entry]
     end)
   end
+
+  @doc "Whether successful engine launches publish first-seen version facts."
+  @spec harness_version_seen?() :: boolean()
+  def harness_version_seen?, do: read(:harness_version_seen) == true
 
   @doc "Reads a setting from application config with its shipped default."
   def read(key), do: Application.get_env(:tightbeam, key, default(key))
@@ -119,9 +123,11 @@ defmodule Tightbeam.FeatureFlags do
     end
   end
 
-  defp parse("1", :one_only, _env), do: {:ok, true}
-  defp parse(_value, :one_only, _env), do: :ignore
   defp parse(value, :raw, _env), do: {:ok, value}
+
+  defp parse(value, :provider_base_urls, env),
+    do: {:ok, Tightbeam.ProviderEndpoints.parse!(value, env)}
+
   defp parse("false", :enable_only, _env), do: :ignore
 
   defp parse("true", type, _env) when type in [:boolean, :enable_only, :numeric_boolean],
@@ -174,20 +180,6 @@ defmodule Tightbeam.FeatureFlags do
   def row_reaction_assign_writer?, do: read(:row_reaction_assign_writer) == true
 
   @doc """
-  Whether new routes are validated against the harness registry: the selected
-  adapter must own the catalog entry's credential provider, explicit `--harness`
-  wins over the archetype preference at spawn, and Main and Tour Guide seeding,
-  host moves and queued harness changes resolve their provider through
-  `Tightbeam.Harness.Route`.
-
-  Configured as `config :tightbeam, :registry_routes, true`, or with
-  `TIGHTBEAM_REGISTRY_ROUTES=true` for a packaged gateway. Disabled by default.
-  When disabled, write paths record and check providers as before.
-  """
-  @spec registry_routes?() :: boolean()
-  def registry_routes?, do: read(:registry_routes) == true
-
-  @doc """
   Whether converted post-commit follow-ups are written as data rows (format 2)
   instead of closure rows (format 1).
 
@@ -205,10 +197,7 @@ defmodule Tightbeam.FeatureFlags do
   @spec compact_wake_writes?() :: boolean()
   def compact_wake_writes?, do: read(:compact_wake_writes) == true
 
-  @doc "Whether consumers may use the shipped advisory model metadata."
-  def known_models?, do: Tightbeam.KnownModels.Lookup.enabled?()
-
-  @doc "Whether launching the interactive Antigravity CLI is opted in."
+  @doc "Whether the Antigravity harness is opted in."
   @spec antigravity_interactive?() :: boolean()
   def antigravity_interactive?, do: read(:antigravity_interactive) == true
 end

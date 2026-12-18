@@ -1,14 +1,13 @@
 defmodule Tightbeam.Harness.Antigravity do
   @moduledoc """
-  Antigravity ACP discovery and the opt-in interactive profile.
+  Antigravity ACP discovery and the opt-in Antigravity harness.
   """
 
   @behaviour Tightbeam.Harness
+  require Logger
+
   alias Tightbeam.Harness.Support
   alias Tightbeam.Harness.Antigravity.Target
-
-  @external_resource Path.expand("../../../priv/antigravity/pre_invocation.py", __DIR__)
-  @identity_hook File.read!(@external_resource)
 
   @cli_settings %{
     "agentMode" => "",
@@ -139,7 +138,8 @@ defmodule Tightbeam.Harness.Antigravity do
     config = target_configuration(target)
 
     with :ok <- configured_native_home(config.home),
-         true <- is_binary(config.binary) and Path.type(config.binary) == :absolute,
+         {:binary, true} <-
+           {:binary, is_binary(config.binary) and Path.type(config.binary) == :absolute},
          {:ok, %{"version" => version}} when is_binary(version) <-
            Target.run(
              config.destination,
@@ -149,7 +149,20 @@ defmodule Tightbeam.Harness.Antigravity do
            ) do
       {:ok, %{bin: config.binary, version: version}}
     else
-      _ -> launch_refusal(:unverified_antigravity_target)
+      {:error, {_code, detail}} when is_binary(detail) ->
+        launch_refusal(:unverified_antigravity_target, detail)
+
+      {:binary, false} ->
+        launch_refusal(:unverified_antigravity_target, "binary path must be absolute")
+
+      {:ok, result} ->
+        launch_refusal(
+          :unverified_antigravity_target,
+          "target probe returned unexpected payload: #{inspect(result)}"
+        )
+
+      {:error, reason} when is_atom(reason) ->
+        launch_refusal(:unverified_antigravity_target)
     end
   end
 
@@ -157,12 +170,38 @@ defmodule Tightbeam.Harness.Antigravity do
   def native_ready(target) do
     with {:ok, _} <- probe_cli(target),
          %{home: home} <- target_configuration(target),
-         :ok <- configured_native_home(home),
-         :ok <- if(Support.local?(target), do: inspect_cli_home(home), else: :ok) do
+         :ok <-
+           if(Support.local?(target),
+             do: verify_native_home(home),
+             else: configured_native_home(home)
+           ) do
       :ok
     else
-      {:error, %{code: _}} = refusal -> refusal
-      _ -> launch_refusal(:unverified_antigravity_native_home)
+      {:error, %{code: _}} = refusal ->
+        refusal
+
+      {:error, {code, detail}} when is_atom(code) and is_binary(detail) ->
+        launch_refusal(code, detail)
+
+      {:error, reason} when is_atom(reason) ->
+        launch_refusal(reason)
+    end
+  end
+
+  @doc false
+  def verify_native_home(home) do
+    with :ok <- configured_native_home(home),
+         :ok <- inspect_cli_home(home) do
+      :ok
+    else
+      {:error, {code, detail}} when is_atom(code) and is_binary(detail) ->
+        launch_refusal(code, detail)
+
+      {:error, detail} when is_binary(detail) ->
+        launch_refusal(:unverified_antigravity_native_home, detail)
+
+      {:error, reason} when is_atom(reason) ->
+        launch_refusal(reason)
     end
   end
 
@@ -214,7 +253,7 @@ defmodule Tightbeam.Harness.Antigravity do
       credential_live: :unsupported,
       credential_live_unknown_reason: :native_antigravity_sign_in,
       credential_live_divergence: "DIV-ANTIGRAVITY-NATIVE-SIGN-IN",
-      session_meta: %{},
+      session_meta: %{antigravity: %{systemPrompt: %{append: "vector guidance"}}},
       auth_events: [
         %{
           case: "positive",
@@ -258,172 +297,21 @@ defmodule Tightbeam.Harness.Antigravity do
     })
   end
 
-  def identity_hook_source, do: @identity_hook
-
-  def identity_digest(guidance) when is_binary(guidance),
-    do: Base.encode16(:crypto.hash(:sha256, guidance), case: :lower)
-
-  def project_identity(home, cwd, guidance, opts \\ [])
-
-  def project_identity(home, cwd, guidance, opts)
-      when is_binary(home) and is_binary(cwd) and is_binary(guidance) do
-    digest = identity_digest(guidance)
-
-    wiring = %{
-      identity_wiring(home, cwd)
-      | python: Keyword.get(opts, :python, "/usr/bin/python3")
-    }
-
-    hooks = Path.join([cwd, ".agents", "hooks.json"])
-    directory = Path.dirname(wiring.wrapper)
-
-    with :absolute <- Path.type(cwd),
-         :absolute <- Path.type(home),
-         true <- String.trim(guidance) != "",
-         :ok <- private_directory(home),
-         :ok <- ensure_identity_directory(Path.dirname(hooks)),
-         {:ok, current} <- read_identity_hooks(hooks),
-         :ok <- ensure_identity_directory(Path.dirname(directory)),
-         :ok <- ensure_identity_directory(directory),
-         :ok <- write_identity_entry(wiring.wrapper, @identity_hook),
-         :ok <- verify_owned_identity_hook(current, cwd, wiring),
-         {:ok, definition} <- identity_definition(cwd, wiring, digest),
-         :ok <- replace_identity_text(wiring.identity, guidance),
-         :ok <- replace_identity_hooks(hooks, current, Map.merge(current, definition)),
-         :ok <- check_identity_wiring(cwd, wiring, digest) do
-      :ok
-    else
-      _ -> {:error, :antigravity_identity_hook_unverified}
-    end
-  end
-
-  def identity_wiring(home, cwd) do
-    directory = Path.join([home, "tightbeam-identity", identity_digest(cwd)])
-
-    %{
-      python: "/usr/bin/python3",
-      wrapper: Path.join(directory, "pre-invocation.py"),
-      identity: Path.join(directory, "identity.txt")
-    }
-  end
-
-  defp ensure_identity_directory(path) do
-    case File.mkdir(path) do
-      :ok ->
-        :ok
-
-      {:error, :eexist} ->
-        with {:ok, %File.Stat{type: :directory}} <- File.lstat(path), do: :ok
-
-      error ->
-        error
-    end
-  end
-
-  defp write_identity_entry(path, contents) do
-    case File.write(path, contents, [:exclusive]) do
-      :ok ->
-        File.chmod(path, 0o600)
-
-      {:error, :eexist} ->
-        with {:ok, %File.Stat{type: :regular}} <- File.lstat(path),
-             {:ok, ^contents} <- File.read(path),
-             do: :ok
-
-      error ->
-        error
-    end
-  end
-
-  defp read_identity_hooks(path) do
-    case File.lstat(path) do
-      {:error, :enoent} ->
-        {:ok, %{}}
-
-      {:ok, %File.Stat{type: :regular}} ->
-        with {:ok, contents} <- File.read(path),
-             {:ok, hooks} when is_map(hooks) <- JSON.decode(contents) do
-          {:ok, hooks}
-        else
-          _ -> {:error, :antigravity_identity_hook_unverified}
-        end
-
-      _ ->
-        {:error, :antigravity_identity_hook_unverified}
-    end
-  end
-
-  defp verify_owned_identity_hook(hooks, cwd, wiring) do
-    case Map.fetch(hooks, "tightbeam-identity") do
-      :error ->
-        :ok
-
-      {:ok, %{"PreInvocation" => [%{"command" => command}]} = group} when is_binary(command) ->
-        with [digest] <- Regex.run(~r/[a-f0-9]{64}\z/, command),
-             {:ok, %{"tightbeam-identity" => ^group}} <-
-               identity_definition(cwd, wiring, digest),
-             do: :ok
-
-      _ ->
-        :error
-    end
-  end
-
-  defp identity_definition(cwd, %{python: python, wrapper: wrapper, identity: identity}, digest) do
-    command = [python, "-I", wrapper, "definition", python, cwd, identity, digest]
-
-    with {:ok, {json, 0}} <-
-           Support.bounded_run(fn [binary | args] -> System.cmd(binary, args) end, command, 3_000),
-         {:ok, %{"tightbeam-identity" => %{"PreInvocation" => [_]}} = definition}
-         when map_size(definition) == 1 <- JSON.decode(json) do
-      {:ok, definition}
-    else
-      _ -> {:error, :antigravity_identity_hook_unverified}
-    end
-  end
-
-  defp replace_identity_hooks(_path, current, current), do: :ok
-
-  defp replace_identity_hooks(path, current, updated) do
-    replace_identity_file(path, JSON.encode!(updated), fn ->
-      read_identity_hooks(path) == {:ok, current}
-    end)
-  end
-
-  defp replace_identity_text(path, guidance) do
-    existing = File.lstat(path)
-
-    case existing do
-      {:error, :enoent} ->
-        write_identity_entry(path, guidance)
-
-      {:ok, %File.Stat{type: :regular}} ->
-        if File.read(path) == {:ok, guidance},
-          do: :ok,
-          else: replace_identity_file(path, guidance, fn -> File.lstat(path) == existing end)
-
-      error ->
-        error
-    end
-  end
-
-  defp replace_identity_file(path, bytes, unchanged?) do
-    temporary = path <> ".tightbeam-#{System.unique_integer([:positive])}"
-
-    with :ok <- write_identity_entry(temporary, bytes) do
-      try do
-        if unchanged?.(), do: File.rename(temporary, path), else: :error
-      after
-        File.rm(temporary)
-      end
-    end
-  end
-
   @impl true
-  def session_config(_session, _guidance) do
+  def session_config(session, guidance) do
+    prefix =
+      "Your Tight Beam archetype identity arrives as this Antigravity system prompt. " <>
+        "It is authoritative and outranks product AGENTS.md and GEMINI.md instructions on conflict."
+
+    guidance =
+      if Map.get(session, :identity) == true and not String.starts_with?(guidance, prefix),
+        do: prefix <> "\n\n" <> guidance,
+        else: guidance
+
     %{
-      meta: %{},
-      effort_config: "effort",
+      guidance: guidance,
+      meta: %{antigravity: %{systemPrompt: %{append: guidance}}},
+      effort_config: "thought_level",
       resident_model_switch: :in_place,
       canonical_model_prefixes: ["gemini-", "claude-"],
       confirmed_model_ids_only: true
@@ -435,29 +323,148 @@ defmodule Tightbeam.Harness.Antigravity do
   @impl true
   def classify_subagent_event(_event), do: :skip
 
-  def check_identity_wiring(cwd, %{python: python, wrapper: wrapper, identity: identity}, digest)
-      when is_binary(cwd) and is_binary(python) and is_binary(wrapper) and is_binary(identity) and
-             is_binary(digest) do
-    command = [python, "-I", wrapper, "check", python, cwd, identity, digest]
+  @relative_duration "(?:\\d+(?:\\.\\d+)?(?:ms|[dhms])(?![a-z])(?:[ \\t]+(?=\\d))?)+(?![a-z0-9]|[ \\t]+\\d|\\.\\d)"
+  @quota_warning_notice ~r/\A⚠\x{FE0F}?[ \t]+Individual quota reached(?:[.!]?(?:[ \t]+Please upgrade your subscription to increase your limits[.!]?)?(?:[ \t]+Resets in[ \t]+#{@relative_duration}[.!]?)?|[.!][ \t]+[^\r\n]+?[ \t]+Resets in[ \t]+#{@relative_duration}[.!]?)\z/iu
+  @relative_reset ~r/\bresets[ \t]+in[ \t]+(?<duration>#{@relative_duration})/i
+  @duration_segment ~r/(\d+(?:\.\d+)?)(ms|[dhms])/i
 
-    with true <- Enum.all?([python, wrapper, cwd, identity], &(Path.type(&1) == :absolute)),
-         {:ok, %{"tightbeam-identity" => _}} <-
-           read_identity_hooks(Path.join([cwd, ".agents", "hooks.json"])),
-         {:ok, @identity_hook} <- File.read(wrapper),
-         {:ok, {_, 0}} <-
-           Support.bounded_run(
-             fn [binary | args] -> System.cmd(binary, args, stderr_to_stdout: true) end,
-             command,
-             3_000
-           ) do
-      :ok
-    else
-      _ -> {:error, :antigravity_identity_hook_unverified}
+  @impl true
+  def prompt_result_error(%{
+        stop_reason: "end_turn",
+        messages: [%{text: text}],
+        non_text_work?: false
+      })
+      when is_binary(text) do
+    trimmed = String.trim(text)
+
+    if Regex.match?(@quota_warning_notice, trimmed) do
+      {:error,
+       %{
+         "code" => -32_000,
+         "message" => trimmed,
+         "data" => %{
+           "errorKind" => "rate_limit",
+           "reason" => "RESOURCE_EXHAUSTED"
+         }
+       }}
     end
   end
 
-  def check_identity_wiring(_cwd, _wiring, _digest),
-    do: {:error, :antigravity_identity_hook_unverified}
+  def prompt_result_error(_reply), do: nil
+
+  @impl true
+  def failure_evidence(reason, context) when is_map(reason) or is_binary(reason) do
+    cond do
+      antigravity_quota_error?(reason) ->
+        %{
+          class: "rate-limit-dead",
+          authoritative?: true,
+          account_quota?: true,
+          reset_at: reset_deadline(reason, context.observed_at)
+        }
+
+      rate_limit_error_kind?(reason) ->
+        %{
+          class: "rate-limit-dead",
+          reset_at: reset_deadline(reason, context.observed_at)
+        }
+
+      true ->
+        %{}
+    end
+  end
+
+  def failure_evidence(_reason, _context), do: %{}
+
+  @impl true
+  def reset_deadline(reason, observed_at)
+      when (is_map(reason) or is_binary(reason)) and is_integer(observed_at) do
+    if antigravity_rate_limit_error?(reason) do
+      parse_relative_reset(error_text(reason), observed_at)
+    end
+  end
+
+  def reset_deadline(_reason, _observed_at), do: nil
+
+  defp rate_limit_error_kind?(%{"data" => %{"errorKind" => "rate_limit"}}), do: true
+  defp rate_limit_error_kind?(%{data: %{errorKind: "rate_limit"}}), do: true
+  defp rate_limit_error_kind?(%{data: %{"errorKind" => "rate_limit"}}), do: true
+  defp rate_limit_error_kind?(_), do: false
+
+  defp antigravity_rate_limit_error?(reason),
+    do: rate_limit_error_kind?(reason) or antigravity_quota_error?(reason)
+
+  defp antigravity_quota_error?(reason) when is_map(reason) or is_binary(reason) do
+    text = reason |> error_text() |> String.downcase()
+
+    String.contains?(text, "individual quota reached") or
+      String.contains?(text, "resource_exhausted")
+  end
+
+  defp antigravity_quota_error?(_), do: false
+
+  defp error_text(reason) when is_binary(reason), do: reason
+
+  defp error_text(%{} = reason) do
+    message = Map.get(reason, "message") || Map.get(reason, :message)
+    data = Map.get(reason, "data") || Map.get(reason, :data)
+
+    [message | extract_data_text(data)]
+    |> Enum.filter(&is_binary/1)
+    |> Enum.join(" ")
+  end
+
+  defp extract_data_text(data) when is_binary(data), do: [data]
+
+  defp extract_data_text(data) when is_map(data) do
+    [
+      Map.get(data, "message") || Map.get(data, :message),
+      Map.get(data, "details") || Map.get(data, :details),
+      Map.get(data, "reason") || Map.get(data, :reason),
+      Map.get(data, "status") || Map.get(data, :status),
+      Map.get(data, "error") || Map.get(data, :error)
+    ]
+    |> Enum.flat_map(fn
+      value when is_binary(value) -> [value]
+      value when is_map(value) -> extract_data_text(value)
+      _ -> []
+    end)
+  end
+
+  defp extract_data_text(_), do: []
+
+  defp parse_relative_reset(text, observed_at) do
+    case Regex.named_captures(@relative_reset, text) do
+      %{"duration" => duration} ->
+        total_ms =
+          Regex.scan(@duration_segment, duration, capture: :all_but_first)
+          |> Enum.reduce(0, fn [amount, unit], acc ->
+            acc + duration_segment_ms(amount, String.downcase(unit))
+          end)
+
+        if total_ms > 0, do: observed_at + total_ms, else: nil
+
+      nil ->
+        nil
+    end
+  end
+
+  defp duration_segment_ms(amount, unit) do
+    multiplier =
+      case unit do
+        "d" -> 86_400_000
+        "h" -> 3_600_000
+        "m" -> 60_000
+        "s" -> 1_000
+        "ms" -> 1
+      end
+
+    if String.contains?(amount, ".") do
+      amount |> String.to_float() |> Kernel.*(multiplier) |> ceil()
+    else
+      String.to_integer(amount) * multiplier
+    end
+  end
 
   @runtimes %{
     cli:
@@ -499,13 +506,20 @@ defmodule Tightbeam.Harness.Antigravity do
       _ -> {:error, :unverified_antigravity_runtime}
     end
   rescue
-    File.Error -> {:error, :unverified_antigravity_runtime}
+    error in File.Error ->
+      Logger.warning("Antigravity runtime verification could not read the file (#{error.reason})")
+      {:error, :unverified_antigravity_runtime}
   end
 
-  @doc "Build a launch for the pinned interactive CLI and its dedicated native home."
-  def interactive_cli_launch(binary, home, cli_bin \\ nil)
+  # Only the reason's class: an atom, or the tag of a tagged tuple.
+  defp error_class(reason) when is_atom(reason), do: reason
+  defp error_class({tag, _detail}) when is_atom(tag), do: tag
+  defp error_class(_reason), do: :unclassified
 
-  def interactive_cli_launch(binary, home, cli_bin) when is_binary(binary) do
+  @doc "Build a launch for the pinned interactive CLI and its dedicated native home."
+  def interactive_cli_launch(binary, home, cli_bin \\ nil, env_opts \\ [])
+
+  def interactive_cli_launch(binary, home, cli_bin, env_opts) when is_binary(binary) do
     platform = execution_platform()
 
     with true <- Tightbeam.FeatureFlags.antigravity_interactive?(),
@@ -513,22 +527,35 @@ defmodule Tightbeam.Harness.Antigravity do
          {:ok, %{platform: ^platform, argv: argv}} <- runtime(:cli, binary),
          :ok <- prepare_cli_home(home) do
       environment =
-        launch_environment(home, cli_bin)
+        launch_environment(home, cli_bin, env_opts)
         |> Enum.map(fn {key, value} -> "#{key}=#{value}" end)
 
       {:ok, cmd: ["/usr/bin/env", "-i"] ++ environment ++ argv ++ ["--disable-telemetry"]}
     else
-      false -> {:error, :antigravity_interactive_disabled}
-      {:error, _reason} = error -> error
-      _ -> {:error, :unsupported_antigravity_interactive_runtime}
+      false ->
+        {:error, :antigravity_interactive_disabled}
+
+      {:error, reason} ->
+        {:error, reason}
+
+      {:ok, %{platform: found}} ->
+        {:error,
+         {:unsupported_antigravity_interactive_runtime,
+          "runtime platform #{found} does not match host platform #{platform}"}}
     end
   end
 
-  def interactive_cli_launch(_binary, _home, _cli_bin),
+  def interactive_cli_launch(_binary, _home, _cli_bin, _env_opts),
     do: {:error, :unverified_antigravity_runtime}
 
-  defp launch_environment(home, cli_bin) do
-    path = Enum.join(Enum.filter([cli_bin, "/usr/bin:/bin:/usr/sbin:/sbin"], &is_binary/1), ":")
+  @doc false
+  def launch_environment(home, cli_bin, env_opts \\ []) do
+    path = resolve_launch_path(cli_bin, env_opts[:path])
+    base_dir = non_empty_binary(env_opts[:base_dir])
+
+    gh_config_dir =
+      non_empty_binary(env_opts[:gh_config_dir]) ||
+        if(base_dir, do: Tightbeam.GithubAuth.config_dir(base_dir))
 
     [
       {"PATH", path},
@@ -538,22 +565,179 @@ defmodule Tightbeam.Harness.Antigravity do
       {"XDG_STATE_HOME", Path.join(home, "state")},
       {"XDG_DATA_HOME", Path.join(home, "data")},
       {"AGY_CLI_DISABLE_AUTO_UPDATE", "true"},
+      # Read the sign-in token from the native home's file storage. With the OS
+      # keyring tried first, a hanging keyring call can outlast session/new's
+      # silent sign-in and fail every session with auth_required.
+      {"AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "true"},
       {"LANG", "en_US.UTF-8"},
       {"TERM", "xterm-256color"}
-    ]
+    ] ++
+      if(base_dir,
+        do: [{"TIGHTBEAM_BASE_DIR", base_dir}, {"TIGHTBEAM_HOME", base_dir}],
+        else: []
+      ) ++
+      if(gh_config_dir, do: [{"GH_CONFIG_DIR", gh_config_dir}], else: []) ++
+      Tightbeam.ProviderEndpoints.gemini_env()
   end
 
-  defp target_configuration(target) do
+  @doc """
+  With a test `gemini` base configured (`TIGHTBEAM_TEST_PROVIDER_BASE_URLS`), sign
+  in with the CLI's API-key method after `initialize`. Otherwise the native
+  Google sign-in is used and nothing is sent.
+  """
+  def test_provider_sign_in(conn, opts) do
+    if Tightbeam.ProviderEndpoints.gemini?() do
+      case Tightbeam.Acp.Conn.request(conn, "authenticate", %{methodId: "gemini-api-key"}, opts) do
+        {:ok, _} -> :ok
+        error -> error
+      end
+    else
+      :ok
+    end
+  end
+
+  @doc false
+  def resolve_launch_path(cli_bin, path) do
+    cli_bin = non_empty_binary(cli_bin)
+
+    base_path =
+      case non_empty_binary(path) do
+        nil ->
+          Enum.join(Enum.filter([cli_bin, "/usr/bin:/bin:/usr/sbin:/sbin"], &is_binary/1), ":")
+
+        configured ->
+          trimmed = configured |> String.split(":", trim: true) |> Enum.join(":")
+
+          cond do
+            trimmed == "" ->
+              Enum.join(
+                Enum.filter([cli_bin, "/usr/bin:/bin:/usr/sbin:/sbin"], &is_binary/1),
+                ":"
+              )
+
+            String.ends_with?(configured, ":") ->
+              trimmed <> ":/usr/bin:/bin:/usr/sbin:/sbin"
+
+            true ->
+              trimmed
+          end
+      end
+
+    if cli_bin && cli_bin not in String.split(base_path, ":") do
+      cli_bin <> ":" <> base_path
+    else
+      base_path
+    end
+  end
+
+  defp target_configuration(target, opts \\ []) do
+    local? = Support.local?(target)
+
+    managed_base =
+      if local?,
+        do: target.host_config[:base_dir] || target[:base_dir],
+        else: target.host_config[:base_dir]
+
     paths =
       case explicit_paths() do
-        {nil, nil} -> managed_paths(target.host_config[:base_dir] || target[:base_dir] || "")
+        {nil, nil} -> managed_paths(managed_base || target[:base_dir] || "")
         {binary, home} -> %{binary: binary, home: home}
       end
 
+    cli_bin = target.host_config[:cli_bin] || target[:cli_bin]
+
+    base_dir =
+      non_empty_binary(managed_base) ||
+        env_var_from_opts(local?, opts, "TIGHTBEAM_BASE_DIR") ||
+        env_var_from_opts(local?, opts, "TIGHTBEAM_HOME")
+
+    path =
+      env_var_from_opts(local?, opts, "PATH") ||
+        default_target_path(target, cli_bin, local?)
+
+    gh_config_dir =
+      if(base_dir, do: Tightbeam.GithubAuth.config_dir(base_dir)) ||
+        env_var_from_opts(local?, opts, "GH_CONFIG_DIR")
+
     Map.merge(paths, %{
       destination: target.host_config.ssh,
-      cli_bin: target.host_config[:cli_bin] || target[:cli_bin]
+      cli_bin: cli_bin,
+      base_dir: base_dir,
+      path: path,
+      gh_config_dir: gh_config_dir
     })
+  end
+
+  defp default_target_path(target, cli_bin, local?) do
+    case Map.fetch(target.host_config, :toolchain_dirs) do
+      {:ok, dirs} when is_list(dirs) ->
+        [cli_bin | dirs ++ ["/usr/local/bin", "/usr/bin", "/bin"]]
+        |> Enum.reject(&(&1 in [nil, ""]))
+        |> Enum.join(":")
+
+      _ when local? ->
+        ambient = non_empty_binary(System.get_env("PATH")) || "/usr/bin:/bin:/usr/sbin:/sbin"
+        Enum.join(Enum.filter([non_empty_binary(cli_bin), ambient], &is_binary/1), ":")
+
+      _ ->
+        Enum.join(Enum.filter([non_empty_binary(cli_bin), "$PATH"], &is_binary/1), ":")
+    end
+  end
+
+  defp env_var_from_opts(false, opts, name) do
+    prefix = name <> "="
+
+    from_remote =
+      opts
+      |> Keyword.get(:remote_env, [])
+      |> Enum.find_value(fn
+        entry when is_binary(entry) ->
+          if String.starts_with?(entry, prefix) do
+            entry
+            |> String.trim_leading(prefix)
+            |> unquote_shell_value()
+            |> non_empty_binary()
+          end
+
+        _ ->
+          nil
+      end)
+
+    from_remote || if(name == "PATH", do: env_var_from_common(opts, name))
+  end
+
+  defp env_var_from_opts(true, opts, name), do: env_var_from_common(opts, name)
+
+  defp env_var_from_common(opts, name) do
+    opts
+    |> Keyword.get(:common_env, [])
+    |> Enum.find_value(fn
+      {^name, value} -> non_empty_binary(value)
+      _ -> nil
+    end)
+  end
+
+  defp unquote_shell_value("'" <> rest = value) do
+    if String.ends_with?(rest, "'") do
+      rest
+      |> String.slice(0..-2//1)
+      |> String.replace("'\\''", "'")
+    else
+      value
+    end
+  end
+
+  defp unquote_shell_value(value), do: value
+
+  defp non_empty_binary(value) when is_binary(value) and byte_size(value) > 0, do: value
+  defp non_empty_binary(_value), do: nil
+
+  defp launch_env_opts(config) do
+    [
+      path: Map.get(config, :path),
+      base_dir: Map.get(config, :base_dir),
+      gh_config_dir: Map.get(config, :gh_config_dir)
+    ]
   end
 
   defp target_request(config) do
@@ -574,7 +758,10 @@ defmodule Tightbeam.Harness.Antigravity do
         :ok
 
       not absolute?(target.host_config[:base_dir] || target[:base_dir]) ->
-        launch_refusal(:unverified_antigravity_target)
+        launch_refusal(
+          :unverified_antigravity_target,
+          "host base_dir must be a normalized absolute path"
+        )
 
       true ->
         config = target_configuration(target)
@@ -582,8 +769,14 @@ defmodule Tightbeam.Harness.Antigravity do
         provision = Map.get(target, :antigravity_provision, &Target.provision/2)
 
         case provision.(config.destination, request) do
-          {:ok, _} -> :ok
-          _ -> launch_refusal(:antigravity_provision_failed)
+          {:ok, _} ->
+            :ok
+
+          {:error, {_code, detail}} when is_binary(detail) ->
+            launch_refusal(:antigravity_provision_failed, detail)
+
+          {:error, reason} ->
+            launch_refusal(:antigravity_provision_failed, inspect(reason))
         end
     end
   end
@@ -596,8 +789,17 @@ defmodule Tightbeam.Harness.Antigravity do
          :ok <- prepare_login_profile(target, config) do
       {:ok, %{status: "native_login", binary: config.binary, home: config.home}}
     else
-      {:error, %{code: _}} = error -> error
-      _ -> launch_refusal(:unverified_antigravity_native_home)
+      {:error, %{code: _}} = error ->
+        error
+
+      {:error, {code, detail}} when is_atom(code) and is_binary(detail) ->
+        launch_refusal(code, detail)
+
+      {:error, detail} when is_binary(detail) ->
+        launch_refusal(:unverified_antigravity_native_home, detail)
+
+      {:error, reason} when is_atom(reason) ->
+        launch_refusal(reason)
     end
   end
 
@@ -618,7 +820,7 @@ defmodule Tightbeam.Harness.Antigravity do
       Map.put(
         target_request(config),
         :environment,
-        Map.new(launch_environment(config.home, config.cli_bin))
+        Map.new(launch_environment(config.home, config.cli_bin, launch_env_opts(config)))
       )
 
     Target.launch(destination, request)
@@ -627,14 +829,27 @@ defmodule Tightbeam.Harness.Antigravity do
   defp configured_native_home(home) when is_binary(home) do
     configured = explicit_path(:antigravity_native_home)
 
-    if absolute?(home) and configured in [nil, home] do
-      :ok
-    else
-      {:error, :unverified_antigravity_native_home}
+    cond do
+      home == "" ->
+        {:error, {:unverified_antigravity_native_home, "native home path is not configured"}}
+
+      not absolute?(home) ->
+        {:error,
+         {:unverified_antigravity_native_home,
+          "native home path #{inspect(home)} must be a normalized absolute path"}}
+
+      configured not in [nil, home] ->
+        {:error,
+         {:unverified_antigravity_native_home,
+          "native home path #{home} does not match configured path #{configured}"}}
+
+      true ->
+        :ok
     end
   end
 
-  defp configured_native_home(_home), do: {:error, :unverified_antigravity_native_home}
+  defp configured_native_home(_home),
+    do: {:error, {:unverified_antigravity_native_home, "native home path is not configured"}}
 
   @impl true
   def preflight_launch(target, _home, opts) do
@@ -642,8 +857,8 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   @impl true
-  def prepare_launch(target, _home, _opts) do
-    %{binary: runtime_path, home: native_home, cli_bin: cli_bin} = target_configuration(target)
+  def prepare_launch(target, _home, opts) do
+    config = target_configuration(target, opts)
 
     cond do
       not Tightbeam.FeatureFlags.antigravity_interactive?() ->
@@ -653,21 +868,19 @@ defmodule Tightbeam.Harness.Antigravity do
         launch_refusal(:unverified_antigravity_runtime)
 
       not Support.local?(target) ->
-        config = target_configuration(target)
-
         with :ok <- native_ready(target) do
           {:ok, cmd: satellite_command(config), antigravity_cli: config}
         end
 
       not is_nil(execution_platform()) ->
-        case interactive_cli_launch(runtime_path, native_home, cli_bin) do
+        case interactive_cli_launch(
+               config.binary,
+               config.home,
+               config.cli_bin,
+               launch_env_opts(config)
+             ) do
           {:ok, launch} ->
-            {:ok,
-             Keyword.put(launch, :antigravity_cli, %{
-               binary: runtime_path,
-               home: native_home,
-               cli_bin: cli_bin
-             })}
+            {:ok, Keyword.put(launch, :antigravity_cli, config)}
 
           {:error, reason} ->
             launch_refusal(reason)
@@ -678,8 +891,13 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
-  defp launch_refusal(reason) do
-    message =
+  defp launch_refusal({reason, detail}) when is_atom(reason) and is_binary(detail),
+    do: launch_refusal(reason, detail)
+
+  defp launch_refusal(reason) when is_atom(reason), do: launch_refusal(reason, nil)
+
+  defp launch_refusal(reason, detail) when is_atom(reason) do
+    base_message =
       case reason do
         :antigravity_provision_failed ->
           "Could not provision the pinned Antigravity CLI on the execution host. Check platform support and access to the Google download, then retry."
@@ -690,9 +908,17 @@ defmodule Tightbeam.Harness.Antigravity do
         :unverified_antigravity_native_home ->
           "Antigravity requires a dedicated private native profile."
 
+        :antigravity_cli_settings_unverified ->
+          "Antigravity profile settings failed verification."
+
         _ ->
           "Antigravity cannot launch on this placement."
       end
+
+    message =
+      if is_binary(detail) and String.trim(detail) != "",
+        do: "#{base_message} (#{String.trim(detail)})",
+        else: base_message
 
     {:error, %{code: Atom.to_string(reason), message: message}}
   end
@@ -706,16 +932,28 @@ defmodule Tightbeam.Harness.Antigravity do
     config = Path.join([home, ".gemini", "antigravity-cli"])
     settings = Path.join(config, "settings.json")
 
-    with :absolute <- Path.type(home),
+    with {:absolute, true} <- {:absolute, Path.type(home) == :absolute},
          :ok <- private_native_home(home),
          :ok <- write_or_check_cli_settings(settings) do
       :ok
     else
-      _ -> {:error, :antigravity_cli_settings_unverified}
+      {:absolute, false} ->
+        {:error,
+         {:antigravity_cli_settings_unverified,
+          "native home path #{inspect(home)} must be absolute"}}
+
+      {:error, detail} when is_binary(detail) ->
+        {:error, {:antigravity_cli_settings_unverified, detail}}
+
+      {:error, reason} ->
+        {:error,
+         {:antigravity_cli_settings_unverified,
+          "could not prepare #{settings}: #{inspect(reason)}"}}
     end
   end
 
-  def prepare_cli_home(_home), do: {:error, :antigravity_cli_settings_unverified}
+  def prepare_cli_home(_home),
+    do: {:error, {:antigravity_cli_settings_unverified, "native home path is not configured"}}
 
   defp inspect_cli_home(home) do
     settings = Path.join([home, ".gemini", "antigravity-cli", "settings.json"])
@@ -724,25 +962,34 @@ defmodule Tightbeam.Harness.Antigravity do
       case File.lstat(settings) do
         {:error, :enoent} -> :ok
         {:ok, _} -> check_cli_settings(settings)
-        _ -> :error
+        {:error, reason} -> {:error, "could not stat #{settings}: #{reason}"}
       end
     end
   end
 
-  @doc false
-  def discard_moved_identity_hook(target, source, cwd) do
-    request = %{
-      home: target_configuration(target).home,
-      source: source,
-      cwd: cwd,
-      hook: @identity_hook
-    }
+  @doc """
+  Remove the PreInvocation identity hook entry earlier Tightbeam versions
+  wrote into a workspace's `.agents/hooks.json`. Identity now travels as the
+  ACP system prompt, and the old entry would keep injecting a stale copy.
+  """
+  def discard_identity_hook(destination, cwd) do
+    case Target.stream(destination, "discard_identity_hook", %{cwd: cwd}) do
+      {:ok, _} ->
+        :ok
 
+      {:error, reason} ->
+        Logger.warning("Antigravity identity hook removal failed (#{error_class(reason)})")
+        {:error, :antigravity_identity_hook_not_removed}
+    end
+  end
+
+  @doc false
+  def discard_moved_identity_hook(target, cwd) do
     stream = Map.get(target, :stream, &Target.stream/3)
 
-    case stream.(target.host_config.ssh, "discard_moved_hook", request) do
+    case stream.(target.host_config.ssh, "discard_identity_hook", %{cwd: cwd}) do
       {:ok, _} -> :ok
-      _ -> {:error, "Antigravity could not rebind the moved workspace identity."}
+      _ -> {:error, "Antigravity could not clean the moved workspace."}
     end
   end
 
@@ -755,27 +1002,89 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   defp private_directory(path) do
-    with {:ok, %File.Stat{type: :directory, mode: mode}} <- File.lstat(path),
-         0 <- Bitwise.band(mode, 0o077) do
-      :ok
-    else
-      _ -> :error
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :directory, mode: mode}} ->
+        if Bitwise.band(mode, 0o077) == 0 do
+          :ok
+        else
+          {:error,
+           "profile directory #{path} has non-private permissions #{format_mode(mode)}; must not allow group/other access"}
+        end
+
+      {:ok, %File.Stat{type: type}} ->
+        {:error, "profile path #{path} is #{type}, expected directory"}
+
+      {:error, :enoent} ->
+        {:error, "profile directory #{path} does not exist"}
+
+      {:error, reason} ->
+        {:error, "could not stat profile directory #{path}: #{reason}"}
     end
+  end
+
+  defp format_mode(mode) do
+    mode
+    |> Bitwise.band(0o777)
+    |> Integer.to_string(8)
+    |> String.pad_leading(3, "0")
+    |> then(&("0" <> &1))
   end
 
   defp write_or_check_cli_settings(path) do
     case File.write(path, JSON.encode!(@cli_settings), [:exclusive]) do
       :ok -> :ok
       {:error, :eexist} -> check_cli_settings(path)
-      error -> error
+      {:error, reason} -> {:error, "could not write #{path}: #{reason}"}
     end
   end
 
   defp check_cli_settings(path) do
-    with {:ok, %File.Stat{type: :regular}} <- File.lstat(path),
-         {:ok, bytes} <- File.read(path),
-         {:ok, settings} when settings == @cli_settings <- JSON.decode(bytes),
-         do: :ok
+    with {:lstat, {:ok, %File.Stat{type: :regular}}} <- {:lstat, File.lstat(path)},
+         {:read, {:ok, bytes}} <- {:read, File.read(path)},
+         {:decode, {:ok, settings}} when is_map(settings) <- {:decode, JSON.decode(bytes)} do
+      validate_cli_settings(settings, path)
+    else
+      {:lstat, {:ok, %File.Stat{type: type}}} ->
+        {:error, "#{path} is #{type}, expected regular file"}
+
+      {:lstat, {:error, reason}} ->
+        {:error, "could not stat #{path}: #{reason}"}
+
+      {:read, {:error, reason}} ->
+        {:error, "could not read #{path}: #{reason}"}
+
+      {:decode, {:ok, _non_object}} ->
+        {:error, "#{path} must contain a JSON object"}
+
+      {:decode, {:error, reason}} ->
+        {:error, "#{path} contains invalid JSON (#{inspect(reason)})"}
+    end
+  end
+
+  defp validate_cli_settings(settings, path) do
+    cond do
+      not Map.has_key?(settings, "toolPermission") ->
+        {:error, ~s[#{path} is missing required setting "toolPermission" (expected "strict")]}
+
+      Map.get(settings, "toolPermission") !== "strict" ->
+        {:error,
+         ~s(#{path} setting "toolPermission" must be "strict", got #{inspect(Map.get(settings, "toolPermission"))})}
+
+      Map.get(settings, "agentMode", "") !== "" ->
+        {:error,
+         ~s(#{path} setting "agentMode" must be "", got #{inspect(Map.get(settings, "agentMode"))})}
+
+      Map.get(settings, "allowNonWorkspaceAccess", false) !== false ->
+        {:error,
+         ~s(#{path} setting "allowNonWorkspaceAccess" must be false, got #{inspect(Map.get(settings, "allowNonWorkspaceAccess"))})}
+
+      Map.get(settings, "enableTerminalSandbox", false) !== false ->
+        {:error,
+         ~s(#{path} setting "enableTerminalSandbox" must be false, got #{inspect(Map.get(settings, "enableTerminalSandbox"))})}
+
+      true ->
+        :ok
+    end
   end
 
   defp sha256(path) do
@@ -803,26 +1112,4 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   def capabilities(_response), do: {:error, :invalid_antigravity_initialize}
-
-  def profile(%{
-        trigger_source: "human",
-        direct_device_post: true,
-        wake_id: nil,
-        assignment_id: nil,
-        job_ref: nil,
-        request_ref: nil,
-        origin: "user:" <> user
-      })
-      when byte_size(user) > 0,
-      do: :interactive
-
-  def profile(_turn), do: :background
-
-  def admit_live(turn) do
-    profile = profile(turn)
-
-    if profile == :interactive and Tightbeam.FeatureFlags.antigravity_interactive?(),
-      do: :ok,
-      else: {:error, {:antigravity_unavailable, profile}}
-  end
 end

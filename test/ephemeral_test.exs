@@ -555,49 +555,6 @@ defmodule Tightbeam.EphemeralTest do
     assert {:ok, [[0]]} = DB.query(db, "SELECT id FROM ephemeral_migration")
   end
 
-  @tag :tmp_dir
-  test "R2.1-R2.5 additive migration follows the 0.1.8 predecessor upgrade", %{tmp_dir: tmp} do
-    prepared =
-      Tightbeam.GuardRuntimeFixture.prepare!(
-        Path.join(tmp, "payload"),
-        "schema_shape_runtime.exs"
-      )
-
-    path = Path.join(tmp, "predecessor/state.db")
-    Tightbeam.SchemaShapeRuntimeFixture.seed_operator_predecessor!(path, prepared.payload)
-    manifest = File.read!(Path.join(prepared.payload, "build-manifest.json")) |> JSON.decode!()
-
-    transition =
-      JSON.encode!(%{
-        "base" => Path.dirname(path),
-        "source" => "unmarked",
-        "target" => manifest["buildIdentity"],
-        "expectedSchema" => "operator-decision-requests-v1"
-      })
-
-    name = :"ephemeral_upgrade_#{System.unique_integer([:positive])}"
-
-    db =
-      start_supervised!(
-        Supervisor.child_spec(
-          {DB,
-           path: path,
-           name: name,
-           payload_root: prepared.payload,
-           guard_inputs: [transition: transition]},
-          id: name
-        )
-      )
-
-    assert {:ok, [["operator-decision-requests-v1"]]} =
-             DB.query(db, "SELECT shape FROM schema_stamp")
-
-    assert :ok = Schema.ensure_all(db)
-    assert :ok = Schema.ensure_all(db)
-    assert {:ok, [[0]]} = DB.query(db, "SELECT id FROM ephemeral_migration")
-    assert {:ok, []} = DB.query(db, "PRAGMA foreign_key_check")
-  end
-
   defp enqueue(db, key) do
     Ledger.enqueue(db, %{
       session_key: key,

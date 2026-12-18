@@ -19,7 +19,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
 
   @owner "briefing-test-owner"
 
-  setup do
+  setup tags do
     db = :"harklight_briefings_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
     :ok = ensure_all_schemas(db)
@@ -28,6 +28,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
     main = create_session(db, Org.personal_session_key(@owner), "Main")
     compiler = create_session(db, "briefing-compiler", "Compiler", main.session_key)
     consumer = create_session(db, "briefing-consumer", "Consumer", main.session_key)
+    if tags[:satellite_origin], do: Org.set_host(db, compiler.session_key, "satellite")
 
     base_dir =
       Path.join(System.tmp_dir!(), "harklight-briefings-#{System.unique_integer([:positive])}")
@@ -60,33 +61,28 @@ defmodule Tightbeam.HarklightBriefingsTest do
     request = open_request(ctx, "Choose one route?")
     request_id = request.id
 
-    assert {:ok, [[table_ddl]]} =
+    # Schema boot ran the registered rebuild, so the ledger is keyed by
+    # request and binding and the multi-binding marker is recorded.
+    assert {:ok, [["requestId", 1], ["bindingKey", 2]]} =
              DB.query(
                ctx.db,
-               "SELECT sql FROM sqlite_schema WHERE name='harklight_decision_briefings'"
+               """
+               SELECT name,pk FROM pragma_table_info('harklight_decision_briefings')
+               WHERE pk>0 ORDER BY pk
+               """
              )
 
-    multi_binding_ddl =
-      table_ddl
-      |> String.replace("requestId TEXT PRIMARY KEY", "requestId TEXT NOT NULL")
-      |> String.replace(
-        "bindingKey TEXT NOT NULL DEFAULT 'legacy'",
-        "bindingKey TEXT NOT NULL DEFAULT 'legacy', PRIMARY KEY(requestId,bindingKey)"
-      )
-
-    assert :ok = DB.execute(ctx.db, "DROP TABLE harklight_decision_briefings")
-    assert :ok = DB.execute(ctx.db, multi_binding_ddl)
-    assert :ok = HarklightBriefings.ensure_schema(ctx.db)
+    assert {:ok, [[1]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT 1 FROM supervision_liveness_migrations
+               WHERE migrationId='harklight-briefing-multi-binding/v1'
+               """
+             )
 
     receiver_b = ctx.compiler.session_key
     receiver_a = if topology == :same_compiler, do: receiver_b, else: ctx.consumer.session_key
-
-    assert :ok =
-             DB.execute(ctx.db, """
-             INSERT INTO supervision_liveness_migrations
-               (migrationId,appliedAt,affectedRows,cause,principal)
-             VALUES ('harklight-briefing-multi-binding/v1',1,0,'release_upgrade','process:tightbeam')
-             """)
 
     set_multi_binding_for_test(true)
 
@@ -146,6 +142,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
     end
 
     payload = JSON.encode!(%{"decision_request_id" => request_id})
+
     assert {:ok, :ok} =
              DB.transaction(ctx.db, fn txn ->
                assert :ok =
@@ -208,13 +205,28 @@ defmodule Tightbeam.HarklightBriefingsTest do
                  )
                end
 
-               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-a", "sender", "item-a") =~
+               assert HarklightBriefings.chat_prompt_context_in_txn(
+                        txn,
+                        "handle-a",
+                        "sender",
+                        "item-a"
+                      ) =~
                         request_id
 
-               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-b", "sender", "item-b") =~
+               assert HarklightBriefings.chat_prompt_context_in_txn(
+                        txn,
+                        "handle-b",
+                        "sender",
+                        "item-b"
+                      ) =~
                         request_id
 
-               assert HarklightBriefings.chat_prompt_context_in_txn(txn, "handle-a", "sender", "item-b") ==
+               assert HarklightBriefings.chat_prompt_context_in_txn(
+                        txn,
+                        "handle-a",
+                        "sender",
+                        "item-b"
+                      ) ==
                         ""
 
                :ok
@@ -242,11 +254,60 @@ defmodule Tightbeam.HarklightBriefingsTest do
                [request.id]
              )
 
-    assert %{ok: true, requests: [%{state: "reuse_staged", wake_id: ^wake, send_op_id: ^operation}]} =
+    assert %{
+             ok: true,
+             requests: [%{state: "reuse_staged", wake_id: ^wake, send_op_id: ^operation}]
+           } =
              catchup(ctx, 0)
 
     assert %{ok: true, requests: [%{state: "reused", wake_id: ^wake, send_op_id: ^operation}]} =
              catchup(ctx, 1)
+  end
+
+  test "the migrated ledger admits a second binding only with the flag on", ctx do
+    set_multi_binding_for_test(false)
+    request = open_request(ctx, "Choose one route?")
+
+    [first, second] =
+      for {rule, session_key} <- [
+            {"rule-a", ctx.consumer.session_key},
+            {"rule-b", ctx.compiler.session_key}
+          ] do
+        load_briefing_rule(ctx, session_key, rule)
+        {_action, wake} = deliver_filing_notice(ctx, request.id, rule, session_key)
+        %{session_call(session_key) | params: %{filing_wake_id: wake}}
+      end
+
+    assert {:ok, %{action: :start, op_id: first_op}} =
+             HarklightBriefings.reserve_send(ctx.db, first, request.id)
+
+    assert {:error, "harklight_briefing_association_unresolved",
+            "this release cannot admit a second binding for the request"} =
+             HarklightBriefings.reserve_send(ctx.db, second, request.id)
+
+    assert {:ok, [["legacy", ^first_op]]} =
+             DB.query(
+               ctx.db,
+               "SELECT bindingKey,sendOpId FROM harklight_decision_briefings WHERE requestId=?1",
+               [request.id]
+             )
+
+    Application.put_env(:tightbeam, :harklight_multi_binding, true)
+
+    assert {:ok, %{action: :start, op_id: second_op}} =
+             HarklightBriefings.reserve_send(ctx.db, second, request.id)
+
+    refute second_op == first_op
+
+    assert {:ok, [[_action_key, ^second_op], ["legacy", ^first_op]]} =
+             DB.query(
+               ctx.db,
+               """
+               SELECT bindingKey,sendOpId FROM harklight_decision_briefings
+               WHERE requestId=?1 ORDER BY bindingKey='legacy'
+               """,
+               [request.id]
+             )
   end
 
   defp set_multi_binding_for_test(enabled) do
@@ -279,7 +340,11 @@ defmodule Tightbeam.HarklightBriefingsTest do
                      prompt: "Investigate #{request_id}",
                      due_at: System.system_time(:millisecond),
                      summon: true,
-                     filing_rule: %{"source" => "identity", "owner" => "substrate", "name" => rule}
+                     filing_rule: %{
+                       "source" => "identity",
+                       "owner" => "substrate",
+                       "name" => rule
+                     }
                    }
                  )
 
@@ -415,6 +480,88 @@ defmodule Tightbeam.HarklightBriefingsTest do
     end
   end
 
+  test "a linked send after a definite Harklight refusal sends with a fresh operation", ctx do
+    load_briefing_rule(ctx, ctx.consumer.session_key)
+    request = open_request(ctx, "Choose one route?")
+    call = briefing_send_call(session_call(ctx.consumer.session_key), request.id)
+    handle = "a1424ed8-763c-4b13-9a0d-55a70cd65b17"
+    parent = self()
+
+    prepared = fn op_id ->
+      %{
+        kind: "prepared",
+        operation: "send",
+        op_id: op_id,
+        request_id: op_id,
+        session_handle: handle,
+        prepared: %{
+          sender: call.params.sender_id,
+          session: handle,
+          files: [],
+          message: %{title: call.params.title, message_type: "request"}
+        }
+      }
+    end
+
+    runner = fn refuse? ->
+      fn
+        ["journal-id"] ->
+          {JSON.encode!(%{kind: "journal", journal_id: "briefing-journal"}), 0}
+
+        ["send", "--prepare", "--op-id", op_id | _] ->
+          send(parent, {:prepared, op_id})
+          {JSON.encode!(prepared.(op_id)), 0}
+
+        ["send", "--execute", "--op-id", op_id] when refuse? ->
+          {JSON.encode!(%{
+             kind: "refused",
+             operation: "send",
+             op_id: op_id,
+             status: 403,
+             error: "forbidden"
+           }), 2}
+
+        ["send", "--execute", "--op-id", op_id] ->
+          {JSON.encode!(%{
+             kind: "committed",
+             operation: "send",
+             op_id: op_id,
+             request_id: op_id,
+             item_id: "resent-item",
+             prepared: prepared.(op_id).prepared,
+             response: %{
+               rev: 2,
+               message: %{
+                 item_id: "resent-item",
+                 sender: call.params.sender_id,
+                 session: handle,
+                 revision: 1
+               }
+             }
+           }), 0}
+      end
+    end
+
+    assert %{outcome: "refused", op_id: refused_op} =
+             HarklightSend.send_request(ctx.db, call, runner: runner.(true))
+
+    assert_received {:prepared, ^refused_op}
+
+    assert %{outcome: "committed", op_id: resent_op, message_id: "resent-item"} =
+             HarklightSend.send_request(ctx.db, call, runner: runner.(false))
+
+    assert resent_op != refused_op
+    assert_received {:prepared, ^resent_op}
+
+    assert {:ok, [["refused"]]} =
+             DB.query(ctx.db, "SELECT outcome FROM harklight_command_results WHERE opId=?1", [
+               refused_op
+             ])
+
+    assert {:ok, %{action: :existing, op_id: ^resent_op, message_id: "resent-item"}} =
+             HarklightBriefings.reserve_send(ctx.db, call, request.id)
+  end
+
   test "an open linked progress send returns the exact Agent prepare refusal", ctx do
     load_briefing_rule(ctx, ctx.consumer.session_key)
     request = open_request(ctx, "Choose one route?")
@@ -446,6 +593,7 @@ defmodule Tightbeam.HarklightBriefingsTest do
              DB.query(ctx.db, "SELECT status FROM decision_requests WHERE id=?1", [request.id])
   end
 
+  @tag satellite_origin: true
   test "a filed request wake is reused and its compiler reserves one durable send identity",
        ctx do
     load_briefing_rule(ctx, ctx.consumer.session_key)

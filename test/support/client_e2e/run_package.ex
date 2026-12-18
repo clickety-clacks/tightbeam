@@ -34,6 +34,41 @@ defmodule Tightbeam.ClientE2E.RunPackage do
     %{path: package, cli: cli, cli_sha256: digest, warnings: warnings, report: report}
   end
 
+  @doc """
+  Uses an already extracted package (for example one the e2e harness
+  downloaded and verified) instead of building one. The checkout's source
+  state says nothing about these bytes, so only the package's own manifest is
+  checked.
+  """
+  def external!(package, repo_root) do
+    package = Path.expand(package)
+    report = Path.join(repo_root, "_build/client-e2e-run.log")
+    File.mkdir_p!(Path.dirname(report))
+
+    unless File.regular?(Path.join(package, "bin/tightbeam-gateway")),
+      do: raise("external package has no bin/tightbeam-gateway at #{package}")
+
+    warnings = manifest_warnings(package)
+    cli = Path.join(package, "bin/tightbeam")
+    digest = :crypto.hash(:sha256, File.read!(cli)) |> Base.encode16(case: :lower)
+
+    summary =
+      Scorecard.warning_report(warnings) <>
+        "\nExternal package #{package}\nPackaged CLI SHA-256: #{digest}\n"
+
+    IO.puts(summary)
+    File.write!(report, summary)
+
+    %{
+      path: package,
+      cli: cli,
+      cli_sha256: digest,
+      warnings: warnings,
+      report: report,
+      provenance: "external package #{package}"
+    }
+  end
+
   def dirty_warnings({:clean, _sha}), do: []
 
   def dirty_warnings({:dirty, _sha, _fingerprint, listing} = stamp) do

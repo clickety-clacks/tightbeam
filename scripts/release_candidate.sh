@@ -114,8 +114,10 @@ candidate=$1
 for feature in "$@"; do candidate=$feature; done
 
 if [ "$branch" = main ] && [ "$candidate" != "$remote_protected" ]; then
-  echo "release candidate: main candidate $candidate is not the fetched main tip $remote_protected." >&2
-  exit 1
+  git merge-base --is-ancestor "$candidate" "$remote_protected" || {
+    echo "release candidate: main candidate $candidate is not in fetched main history $remote_protected." >&2
+    exit 1
+  }
 fi
 
 git merge-base --is-ancestor "$base" "$candidate" || {

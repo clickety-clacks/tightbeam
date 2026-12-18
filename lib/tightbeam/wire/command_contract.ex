@@ -64,7 +64,7 @@ defmodule Tightbeam.Wire.CommandContract do
     }
     @command_fields ~w(surface callers target effects params exactlyOne strict)
     @required_command_fields ~w(surface callers target effects params)
-    @param_fields ~w(type flag positional required handler substrateOnly)
+    @param_fields ~w(type flag positional required handler substrateOnly stdin)
     @max_positional 99
 
     def parse(text) when is_binary(text) do
@@ -191,7 +191,10 @@ defmodule Tightbeam.Wire.CommandContract do
 
     defp param(wire, spec, surface, path) when is_map(spec) do
       substrate_only = Map.get(spec, "substrateOnly", false)
-      cli_spelling? = Map.has_key?(spec, "flag") or Map.has_key?(spec, "positional")
+      from_stdin = Map.get(spec, "stdin")
+
+      cli_spelling? =
+        Map.has_key?(spec, "flag") or Map.has_key?(spec, "positional") or from_stdin == true
 
       with :ok <- wire_name(wire, path),
            :ok <- only_fields(spec, @param_fields, path),
@@ -209,6 +212,12 @@ defmodule Tightbeam.Wire.CommandContract do
            {:ok, required} <- optional(spec, "required", &is_boolean/1, "a boolean", path),
            {:ok, handler} <-
              optional(spec, "handler", &handler_name?/1, "an underscored name", path),
+           true <-
+             (not Map.has_key?(spec, "stdin") or
+                (from_stdin == true and type == :object and required == true and
+                   is_nil(flag) and is_nil(positional))) ||
+               {:error,
+                "#{path}: stdin requires a required JSON object without a flag or position"},
            true <-
              is_boolean(substrate_only) || {:error, "#{path}.substrateOnly: expected a boolean"},
            true <-
@@ -230,7 +239,11 @@ defmodule Tightbeam.Wire.CommandContract do
          %{
            wire: wire,
            type: type,
-           flag: cli_flag(flag, positional, substrate_only, surface, router_key),
+           flag:
+             if(from_stdin,
+               do: nil,
+               else: cli_flag(flag, positional, substrate_only, surface, router_key)
+             ),
            positional: positional,
            required: required == true,
            handler: String.to_atom(handler || router_key),

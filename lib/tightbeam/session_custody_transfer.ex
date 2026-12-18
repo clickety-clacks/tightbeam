@@ -9,7 +9,10 @@ defmodule Tightbeam.SessionCustodyTransfer do
   end
 
   def handle(db, call, transfer_delivery_owner_in_txn) do
-    handle_call(db, Map.put(call, :transfer_delivery_owner_in_txn, transfer_delivery_owner_in_txn))
+    handle_call(
+      db,
+      Map.put(call, :transfer_delivery_owner_in_txn, transfer_delivery_owner_in_txn)
+    )
   end
 
   defp handle_call(db, %{principal: {:user, owner}} = call), do: handle_owner(db, owner, call)
@@ -287,7 +290,7 @@ defmodule Tightbeam.SessionCustodyTransfer do
       [target, source, at]
     )
 
-    if Tightbeam.WaitLinks.enabled?() do
+    (
       Enum.each(selected.raisers ++ selected.expecters, fn id ->
         Tightbeam.Escalation.publish_wait_source_in_txn(
           txn,
@@ -301,7 +304,7 @@ defmodule Tightbeam.SessionCustodyTransfer do
 
         Tightbeam.WaitLinks.publish_source_change_in_txn(txn, nil, assignment_id)
       end)
-    end
+    )
 
     Enum.each(selected.work_items, fn item_id ->
       call.transfer_delivery_owner_in_txn.(txn, item_id, source, target, %{
@@ -352,8 +355,12 @@ defmodule Tightbeam.SessionCustodyTransfer do
     |> Enum.uniq()
     |> Enum.each(fn assignment_id ->
       case Txn.q(txn, "SELECT workItemId FROM assignments WHERE id=?1", [assignment_id]) do
-        [[item]] when is_binary(item) -> Wakes.readdress_accountability_notices_in_txn(txn, item)
-        _ -> :ok
+        [[item]] ->
+          Wakes.rails_assignment_changed_in_txn(txn, assignment_id, item)
+          if is_binary(item), do: Wakes.readdress_accountability_notices_in_txn(txn, item)
+
+        _ ->
+          :ok
       end
     end)
 

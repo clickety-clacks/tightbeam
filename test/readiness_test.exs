@@ -754,7 +754,7 @@ defmodule Tightbeam.ReadinessTest do
         inspect(module.conformance_vectors(), limit: :infinity, printable_limit: :infinity)
 
       if module == Tightbeam.Harness.Cursor do
-        assert String.contains?(published, "/2026.08.11-e8db854/cursor-agent"),
+        assert String.contains?(published, "/2026.12.04-3564be9/cursor-agent"),
                "cursor: Support does not publish the pinned dedicated bundle path"
       else
         assert String.contains?(published, expected),

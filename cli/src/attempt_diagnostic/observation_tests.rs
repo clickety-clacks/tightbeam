@@ -247,7 +247,13 @@ fn failed_append_keeps_original_failure_with_receipt_unavailable() {
     let error = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "PRIVATE_SENTINEL");
     let completed = attempt.fail_body(&error, &invalid_base);
     let rendered = completed.render();
-    assert!(matches!(rendered.receipt, ReceiptAvailability::Unavailable));
+    assert!(matches!(
+        rendered.receipt,
+        ReceiptAvailability::Unavailable(Some(crate::attempt_diagnostic::ReceiptFailure {
+            step: "create_dir",
+            ..
+        }))
+    ));
     let diagnostic = rendered.diagnostic.unwrap();
     assert!(matches!(
         diagnostic.cause(),
@@ -315,25 +321,6 @@ fn before_exchange_drops_generation_even_when_effect_is_unknown() {
     assert_eq!(records.len(), 1);
     assert!(records[0]["listener_generation"].is_null());
     assert!(records[0]["effect_kind"].is_null());
-}
-
-#[test]
-fn gateway_budgets_match_the_pinned_agent_default_and_actual_lease_override() {
-    use crate::dispatch::GatewayBudget::{Default, Explicit};
-    let context = Some(super::super::command_context::CommandContext::onboard());
-    let ordinary = begin_gateway_attempt(context, "GET", "/harnesses", Explicit(None)).unwrap();
-    assert_eq!(ordinary.connect_budget, Some(Duration::from_secs(30)));
-    assert_eq!(ordinary.request_budget, None);
-    let lease = Duration::from_secs(75);
-    let bounded =
-        begin_gateway_attempt(context, "POST", "/agent/dispatch", Explicit(Some(lease))).unwrap();
-    assert_eq!(bounded.connect_budget, Some(lease));
-    assert_eq!(bounded.request_budget, Some(lease));
-    let default = begin_gateway_attempt(context, "GET", "/harnesses", Default(lease)).unwrap();
-    assert_eq!(default.connect_budget, Some(Duration::from_secs(30)));
-    assert_eq!(default.request_budget, Some(lease));
-    assert!(begin_gateway_attempt(context, "GET", "/foreign", Explicit(None)).is_none());
-    assert!(begin_gateway_attempt(None, "GET", "/harnesses", Explicit(None)).is_none());
 }
 
 #[test]

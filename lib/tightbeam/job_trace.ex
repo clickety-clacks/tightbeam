@@ -1,7 +1,7 @@
 defmodule Tightbeam.JobTrace do
   @moduledoc "Pinned, read-only work-item trace artifact."
 
-  alias Tightbeam.{CausalEvents, DB, WakeTriggers}
+  alias Tightbeam.{CausalEvents, DB, WakeStore, WakeTriggers}
 
   defmodule MissingCancellationProvenance do
     @moduledoc false
@@ -244,7 +244,7 @@ defmodule Tightbeam.JobTrace do
   end
 
   defp wake_entries(db, work_item_id, assignment_ids) do
-    due_at = WakeTriggers.field_sql("w", "t", "dueAt")
+    due_at = WakeStore.due_at_sql("w", "t")
     kind = WakeTriggers.field_sql("w", "t", "conditionKind")
     scope = WakeTriggers.field_sql("w", "t", "conditionScope")
     after_id = WakeTriggers.field_sql("w", "t", "conditionAfterId")

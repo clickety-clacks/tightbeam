@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Post declared events for Discord messages and post the replies subscribers ask for.
+
+The watcher holds one Discord Gateway connection as the bot named by
+DISCORD_BOT_TOKEN and posts a message event for every user message in every
+channel the bot can see. A subscriber asks for a reply by holding a once
+subscription to the reply event; the watcher reads those requests from
+`tightbeam sentinel demand`, posts each one with the same token and records the
+outcome as a reply event, which fulfils the subscription. The token never
+leaves this process.
+
+Any lost connection ends the process; the sentinel supervisor starts it again.
+"""
+
+import base64
+import json
+import os
+import random
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+API = "https://discord.com/api/v10"
+USER_AGENT = "DiscordBot (https://github.com/clickety-clacks/tightbeam, 1)"
+EVENT = "sentinels/discord/"
+# GUILDS, GUILD_MESSAGES and the privileged MESSAGE_CONTENT intent.
+INTENTS = (1 << 0) | (1 << 9) | (1 << 15)
+# Default and reply messages; joins, pins and other system messages are not posts.
+USER_MESSAGE_TYPES = {0, 19}
+DEMAND_SECONDS = 5
+
+
+class WatcherError(Exception):
+    pass
+
+
+class WebSocket:
+    """The client side of one RFC 6455 connection, text frames only."""
+
+    def __init__(self, url):
+        parts = urllib.parse.urlsplit(url)
+        secure = parts.scheme == "wss"
+        connection = socket.create_connection(
+            (parts.hostname, parts.port or (443 if secure else 80)), timeout=30
+        )
+        if secure:
+            connection = ssl.create_default_context().wrap_socket(
+                connection, server_hostname=parts.hostname
+            )
+        self.socket = connection
+        self.buffer = b""
+        target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        self.socket.sendall(
+            (
+                f"GET {target} HTTP/1.1\r\n"
+                f"Host: {parts.netloc}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+        )
+        while b"\r\n\r\n" not in self.buffer:
+            self._fill()
+        head, self.buffer = self.buffer.split(b"\r\n\r\n", 1)
+        status = head.split(b"\r\n", 1)[0].split()
+        if len(status) < 2 or status[1] != b"101":
+            raise WatcherError("Discord gateway refused the websocket upgrade")
+
+    def _fill(self):
+        data = self.socket.recv(65536)
+        if not data:
+            raise WatcherError("Discord gateway closed the connection")
+        self.buffer += data
+
+    def _frame(self):
+        if len(self.buffer) < 2:
+            return None
+        first, second = self.buffer[0], self.buffer[1]
+        length, start = second & 0x7F, 2
+        if length == 126:
+            if len(self.buffer) < 4:
+                return None
+            length, start = struct.unpack(">H", self.buffer[2:4])[0], 4
+        elif length == 127:
+            if len(self.buffer) < 10:
+                return None
+            length, start = struct.unpack(">Q", self.buffer[2:10])[0], 10
+        if second & 0x80:
+            raise WatcherError("Discord gateway sent a masked frame")
+        if len(self.buffer) < start + length:
+            return None
+        payload = self.buffer[start : start + length]
+        self.buffer = self.buffer[start + length :]
+        return bool(first & 0x80), first & 0x0F, payload
+
+    def send(self, opcode, payload):
+        mask = os.urandom(4)
+        length = len(payload)
+        if length < 126:
+            header = struct.pack(">BB", 0x80 | opcode, 0x80 | length)
+        elif length < 65536:
+            header = struct.pack(">BBH", 0x80 | opcode, 0x80 | 126, length)
+        else:
+            header = struct.pack(">BBQ", 0x80 | opcode, 0x80 | 127, length)
+        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+        self.socket.settimeout(30)
+        self.socket.sendall(header + mask + masked)
+
+    def send_json(self, value):
+        self.send(0x1, json.dumps(value).encode("utf-8"))
+
+    def receive(self, timeout):
+        """Return the next text message, or None when `timeout` seconds pass first."""
+        deadline = time.monotonic() + timeout
+        parts = []
+        while True:
+            frame = self._frame()
+            if frame is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 and not parts:
+                    return None
+                self.socket.settimeout(max(remaining, 0.001) if not parts else 30)
+                try:
+                    self._fill()
+                except socket.timeout:
+                    if parts:
+                        raise WatcherError("Discord gateway stalled inside a message")
+                    return None
+                continue
+
+            final, opcode, payload = frame
+            if opcode == 0x8:
+                code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else None
+                reason = payload[2:].decode("utf-8", "replace")
+                raise WatcherError(f"Discord gateway closed the connection ({code} {reason})")
+            if opcode == 0x9:
+                self.send(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x0, 0x1):
+                parts.append(payload)
+                if final:
+                    return b"".join(parts).decode("utf-8")
+                continue
+            raise WatcherError(f"Discord gateway sent unsupported frame opcode {opcode}")
+
+
+def discord_request(token, method, path, body=None):
+    """Send one REST request; wait out a rate limit as Discord requires."""
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {"User-Agent": USER_AGENT}
+    if token is not None:
+        headers["Authorization"] = "Bot " + token
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    while True:
+        request = urllib.request.Request(API + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            text = error.read().decode("utf-8", "replace")
+            if error.code == 429:
+                try:
+                    wait = float(json.loads(text)["retry_after"])
+                except (ValueError, KeyError, TypeError):
+                    wait = float(error.headers.get("Retry-After", "1"))
+                time.sleep(wait)
+                continue
+            raise DiscordRefusal(error.code, text) from error
+
+
+class DiscordRefusal(Exception):
+    def __init__(self, status, text):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.text = text
+
+    def reason(self):
+        try:
+            message = json.loads(self.text).get("message")
+        except (ValueError, AttributeError):
+            message = None
+        detail = message if isinstance(message, str) and message else self.text.strip()
+        return f"Discord refused the message (HTTP {self.status}): {detail}"
+
+
+def post(event, key, details):
+    command = ["tightbeam", "sentinel", "post", "--event", EVENT + event, "--key", key]
+    for name, value in details:
+        command.extend(["--detail", f"{name}={value}"])
+    if subprocess.run(command, stdout=subprocess.DEVNULL).returncode != 0:
+        raise WatcherError("event post failed")
+
+
+class Watcher:
+    def __init__(self, token):
+        self.token = token
+        self.bot = None
+        self.bot_roles = set()
+        # Requests already posted that are still open. A once subscription leaves
+        # demand when its reply event is recorded; one that stays (a standing
+        # subscription) is posted only once.
+        self.posted = set()
+
+    def dispatch(self, kind, data):
+        if kind == "READY":
+            self.bot = data["user"]["id"]
+        elif kind == "GUILD_CREATE":
+            for role in data.get("roles") or []:
+                tags = role.get("tags") or {}
+                if tags.get("bot_id") == self.bot:
+                    self.bot_roles.add(role["id"])
+        elif kind == "MESSAGE_CREATE":
+            self.message(data)
+
+    def message(self, data):
+        if "guild_id" not in data or data.get("type") not in USER_MESSAGE_TYPES:
+            return
+        author = data.get("author")
+        if not isinstance(author, dict):
+            raise WatcherError("message event has no author object")
+        name = author.get("global_name") or author.get("username")
+        details = [
+            ("guild", data.get("guild_id")),
+            ("channel", data.get("channel_id")),
+            ("message", data.get("id")),
+            ("author", author.get("id")),
+            ("author_name", name),
+            ("text", data.get("content")),
+        ]
+        if not all(isinstance(value, str) for _name, value in details):
+            raise WatcherError("message event is missing a required string field")
+
+        post("message", data["id"], details)
+
+        mentioned = {user.get("id") for user in data.get("mentions") or [] if isinstance(user, dict)}
+        roles = set(data.get("mention_roles") or [])
+        if author["id"] != self.bot and (self.bot in mentioned or roles & self.bot_roles):
+            post("mention", data["id"] + ":mention", details)
+
+    def replies(self):
+        result = subprocess.run(
+            ["tightbeam", "sentinel", "demand", "--kind-prefix", EVENT + "reply"],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise WatcherError("sentinel demand failed")
+        try:
+            demand = json.loads(result.stdout).get("demand")
+        except (ValueError, AttributeError) as error:
+            raise WatcherError("sentinel demand returned malformed JSON") from error
+        if not isinstance(demand, list):
+            raise WatcherError("sentinel demand returned no demand list")
+
+        requests = []
+        for entry in demand:
+            if not isinstance(entry, dict) or entry.get("kind") != EVENT + "reply":
+                continue
+            wanted = entry.get("filter")
+            if not isinstance(wanted, dict):
+                continue
+            channel = only(wanted, "channel")
+            text = only(wanted, "text")
+            reply_to = only(wanted, "reply_to") if "reply_to" in wanted else ""
+            if not channel or text is None or reply_to is None:
+                continue
+            requests.append((channel, reply_to, text))
+
+        self.posted &= set(requests)
+        for request in requests:
+            if request not in self.posted:
+                self.reply(*request)
+                self.posted.add(request)
+
+    def reply(self, channel, reply_to, text):
+        body = {"content": text}
+        if reply_to:
+            body["message_reference"] = {"message_id": reply_to, "fail_if_not_exists": False}
+        details = [("channel", channel), ("reply_to", reply_to), ("text", text)]
+        path = "/channels/" + urllib.parse.quote(channel, safe="") + "/messages"
+        try:
+            posted = discord_request(self.token, "POST", path, body)
+        except DiscordRefusal as refusal:
+            if refusal.status >= 500:
+                raise WatcherError(refusal.reason()) from refusal
+            post("reply", "reply-refused:" + uuid.uuid4().hex,
+                 details + [("message", ""), ("error", refusal.reason())])
+            return
+        # If recording the outcome fails, the request stays open and a restarted
+        # watcher posts it again.
+        message = posted.get("id") if isinstance(posted, dict) else None
+        if not isinstance(message, str):
+            raise WatcherError("Discord accepted a message without returning its ID")
+        post("reply", message + ":reply", details + [("message", message), ("error", "")])
+
+    def run(self):
+        gateway = discord_request(None, "GET", "/gateway")
+        if not isinstance(gateway, dict) or not isinstance(gateway.get("url"), str):
+            raise WatcherError("Discord returned no gateway URL")
+        connection = WebSocket(gateway["url"] + "/?v=10&encoding=json")
+        try:
+            self.listen(connection)
+        finally:
+            connection.socket.close()
+
+    def listen(self, connection):
+        hello = json.loads(connection.receive(60) or "null")
+        if not isinstance(hello, dict) or hello.get("op") != 10:
+            raise WatcherError("Discord gateway sent no hello")
+        interval = hello["d"]["heartbeat_interval"] / 1000
+        connection.send_json({
+            "op": 2,
+            "d": {
+                "token": self.token,
+                "intents": INTENTS,
+                "properties": {"os": sys.platform, "browser": "tightbeam", "device": "tightbeam"},
+            },
+        })
+
+        sequence = None
+        acknowledged = True
+        next_beat = time.monotonic() + interval * random.random()
+        next_demand = time.monotonic()
+        while True:
+            now = time.monotonic()
+            if now >= next_beat:
+                if not acknowledged:
+                    raise WatcherError("Discord gateway stopped acknowledging heartbeats")
+                connection.send_json({"op": 1, "d": sequence})
+                acknowledged = False
+                next_beat = now + interval
+            if self.bot is not None and now >= next_demand:
+                self.replies()
+                next_demand = time.monotonic() + DEMAND_SECONDS
+
+            wait = next_beat if self.bot is None else min(next_beat, next_demand)
+            text = connection.receive(max(wait - time.monotonic(), 0))
+            if text is None:
+                continue
+            payload = json.loads(text)
+            op = payload.get("op")
+            if payload.get("s") is not None:
+                sequence = payload["s"]
+            if op == 0:
+                self.dispatch(payload.get("t"), payload.get("d") or {})
+            elif op == 1:
+                connection.send_json({"op": 1, "d": sequence})
+            elif op == 7:
+                raise WatcherError("Discord gateway asked for a new connection")
+            elif op == 9:
+                raise WatcherError("Discord gateway invalidated the session")
+            elif op == 11:
+                acknowledged = True
+
+
+def only(wanted, name):
+    values = wanted.get(name)
+    if isinstance(values, list) and len(values) == 1 and isinstance(values[0], str):
+        return values[0]
+    return None
+
+
+def main():
+    token = os.environ.get("DISCORD_BOT_TOKEN")
+    if not token:
+        print("required setting DISCORD_BOT_TOKEN is missing", file=sys.stderr)
+        return 1
+    try:
+        Watcher(token).run()
+    except DiscordRefusal as refusal:
+        print(refusal.reason(), file=sys.stderr)
+    except (OSError, ValueError, KeyError, TypeError, WatcherError) as error:
+        print(str(error) or type(error).__name__, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

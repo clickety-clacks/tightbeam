@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Stand-in for the Harklight Agent and Server, for the decision-request relay test.
+
+It stands in for the Harklight side only. The behaviors it reproduces were
+recorded against a released Harklight Server and Agent: a repeated operation id
+from a fresh state directory is refused 409 idempotency_conflict (exit 2)
+without a second message; retry of an operation the journal does not hold is
+operation_absent (exit 1); a second retract is 409 already_retracted, and a
+retract after an answer is 409 already_closed; messages
+and message-get read without changing anything. The Server is the directory
+named by HARKLIGHT_STAND_IN_SERVER; each --state-dir is one Agent journal.
+HARKLIGHT_DEVICE_PORT=1 means the Server cannot be reached. A call without
+Tightbeam's HARKLIGHT_API_VERSION is refused. A file named
+fail-execute-once in the Server directory fails the next submit once. While
+a file named hold-prepare exists, a prepare writes prepare-waiting and waits
+for hold-prepare to be removed, so a test can change Tightbeam in between. A
+file named tap-before-retract has the person tap the first choice just before
+the next retract arrives. While a file named refuse-retract exists, a retract
+is refused 403.
+
+Answers take the shapes a released Server 0.2.56 and Agent 0.2.28 returned:
+a request's --choices-json entries {id, label} become value actions whose
+value is the id; an answer is a terminal {state answered, at_ms,
+answer_author, answer_input, outcome}, where a tapped choice is outcome
+{kind choice, id, label} with answer_input selection, typed text equal to a
+choice's value is that choice with answer_input written, and other typed
+text is {kind reply, text} with answer_input written; a message's revision
+is 1. `answer` acts as the person's client: --choice LABEL or --comment
+TEXT, with the author taken from HARKLIGHT_STAND_IN_ANSWER_AUTHOR (person by
+default; "missing" leaves it out, as a Server before 0.2.54 does).
+HARKLIGHT_STAND_IN_ANSWER_INPUT=missing leaves answer_input out, as a Server
+before 0.2.56 does; "null" sends it as null, a shape no released Server
+sends, to check that only an absent field counts as unreported. `result` with the same operation id repeats;
+a different one after a result is 409 already_closed. `listen --follow`
+prints a line whenever the session's messages change.
+"""
+import fcntl
+import json
+import os
+import sys
+import time
+import uuid
+
+server = os.environ["HARKLIGHT_STAND_IN_SERVER"]
+# `tightbeam harklight-agent` must declare Tightbeam's Harklight API version.
+pin_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../priv/harklight-api-version")
+with open(pin_file) as handle:
+    if os.environ.get("HARKLIGHT_API_VERSION") != handle.read().strip():
+        print(json.dumps({"error": "api_version_not_declared"}))
+        sys.exit(2)
+args = sys.argv[1:]
+state = None
+while args and args[0].startswith("--"):
+    flag, value, args = args[0], args[1], args[2:]
+    if flag == "--state-dir":
+        state = value
+command, args = args[0], args[1:]
+
+
+def option(name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def out(value, code=0):
+    print(json.dumps(value))
+    sys.exit(code)
+
+
+def load(path, empty):
+    try:
+        with open(path) as stream:
+            return json.load(stream)
+    except FileNotFoundError:
+        return empty
+
+
+def store(path, value):
+    with open(path + ".tmp", "w") as stream:
+        json.dump(value, stream)
+    os.replace(path + ".tmp", path)
+
+
+os.makedirs(server, exist_ok=True)
+if command == "send" and "--prepare" in args and os.path.exists(os.path.join(server, "hold-prepare")):
+    open(os.path.join(server, "prepare-waiting"), "w").close()
+    while os.path.exists(os.path.join(server, "hold-prepare")):
+        time.sleep(0.05)
+lock = open(os.path.join(server, "lock"), "a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+with open(os.path.join(server, "calls.log"), "a") as log:
+    log.write(json.dumps([command] + args) + "\n")
+if os.environ.get("HARKLIGHT_DEVICE_PORT") == "1":
+    print("connection refused", file=sys.stderr)
+    sys.exit(1)
+
+db_path = os.path.join(server, "server.json")
+if command == "listen":
+    lock.close()
+    session = option("--session")
+    seen = None
+    while True:
+        current = json.dumps([m for m in load(db_path, {"messages": []})["messages"] if m["session"] == session])
+        if current != seen:
+            seen = current
+            print(json.dumps({"kind": "message", "session": session}), flush=True)
+        time.sleep(0.1)
+
+db = load(db_path, {"messages": [], "ops": {}})
+os.makedirs(state, exist_ok=True)
+journal_path = os.path.join(state, "journal.json")
+journal = load(journal_path, {"journal_id": str(uuid.uuid4()), "ops": {}})
+store(journal_path, journal)
+
+
+def commit(op):
+    entry = journal["ops"][op]
+    if op not in db["ops"]:
+        a = entry["args"]
+        item = "item-" + str(uuid.uuid4())
+        db["messages"].append({
+            "item_id": item,
+            "session": a[a.index("--session") + 1],
+            "sender": a[a.index("--sender-id") + 1],
+            "message": {
+                "title": a[a.index("--title") + 1],
+                "body": a[a.index("--body") + 1],
+                "message_type": a[a.index("--type") + 1],
+                "answer_ui": {"actions": [
+                    {"id": c["id"], "kind": "value", "label": c["label"], "value": c["id"]}
+                    for c in load(a[a.index("--choices-json") + 1], [])
+                ]},
+            },
+            "revision": 1,
+            "terminal": None,
+            "result": None,
+        })
+        db["ops"][op] = item
+        store(db_path, db)
+    entry["state"] = "committed"
+    store(journal_path, journal)
+    session = next(m["session"] for m in db["messages"] if m["item_id"] == db["ops"][op])
+    out({"kind": "committed", "op_id": op, "item_id": db["ops"][op], "session_handle": session})
+
+
+if command == "journal-id":
+    out({"journal_id": journal["journal_id"]})
+elif command == "send" and "--prepare" in args:
+    op = option("--op-id")
+    if op in db["ops"] and op not in journal["ops"]:
+        out({"kind": "refused", "status": 409, "error": "idempotency_conflict", "op_id": op}, 2)
+    journal["ops"].setdefault(op, {"state": "prepared", "args": args})
+    store(journal_path, journal)
+    if journal["ops"][op]["state"] == "committed":
+        commit(op)
+    out({"kind": "prepared", "op_id": op})
+elif command == "send" and "--execute" in args:
+    op = option("--op-id")
+    # One transient submit failure, as when the Server drops the request.
+    if os.path.exists(os.path.join(server, "fail-execute-once")):
+        os.remove(os.path.join(server, "fail-execute-once"))
+        print("connection reset", file=sys.stderr)
+        sys.exit(1)
+    if op not in journal["ops"]:
+        out({"kind": "operation_absent", "op_id": op}, 1)
+    commit(op)
+elif command == "retry":
+    op = option("--op-id")
+    if option("--journal-id") != journal["journal_id"] or op not in journal["ops"]:
+        out({"kind": "operation_absent", "op_id": op}, 1)
+    commit(op)
+elif command == "messages":
+    session = option("--session")
+    out({"messages": [m for m in db["messages"] if session in (None, m["session"])], "next_page": None})
+elif command == "message-get":
+    found = [m for m in db["messages"] if m["item_id"] == option("--item-id")]
+    if not found:
+        out({"kind": "refused", "status": 404, "error": "not_found"}, 2)
+    out({"message": found[0]})
+elif command == "retract":
+    found = [m for m in db["messages"] if m["item_id"] == option("--item-id")]
+    if not found:
+        out({"kind": "refused", "status": 404, "error": "not_found"}, 2)
+    if os.path.exists(os.path.join(server, "refuse-retract")):
+        out({"kind": "refused", "status": 403, "error": "forbidden", "op_id": option("--op-id")}, 2)
+    tap_first = os.path.join(server, "tap-before-retract")
+    if os.path.exists(tap_first) and not found[0]["terminal"]:
+        os.remove(tap_first)
+        action = found[0]["message"]["answer_ui"]["actions"][0]
+        found[0]["terminal"] = {
+            "state": "answered", "at_ms": int(time.time() * 1000),
+            "answer_author": "person", "answer_input": "selection",
+            "outcome": {"kind": "choice", "id": action["id"], "label": action["label"]},
+        }
+        store(db_path, db)
+    if found[0]["terminal"]:
+        answered = found[0]["terminal"]["state"] == "answered"
+        error = "already_closed" if answered else "already_retracted"
+        out({"kind": "refused", "status": 409, "error": error, "op_id": option("--op-id")}, 2)
+    found[0]["terminal"] = {"state": "retracted"}
+    store(db_path, db)
+    out({"kind": "committed", "op_id": option("--op-id")})
+elif command == "answer":
+    found = [m for m in db["messages"] if m["item_id"] == option("--item-id")]
+    if not found:
+        out({"kind": "refused", "status": 404, "error": "not_found"}, 2)
+    if found[0]["terminal"]:
+        out({"kind": "refused", "status": 409, "error": "already_closed"}, 2)
+    actions = found[0]["message"]["answer_ui"]["actions"]
+    if option("--choice") is not None:
+        action = next(a for a in actions if a["label"] == option("--choice"))
+    else:
+        action = next((a for a in actions if a["value"] == option("--comment")), None)
+    if action:
+        outcome = {"kind": "choice", "id": action["id"], "label": action["label"]}
+    else:
+        outcome = {"kind": "reply", "text": option("--comment")}
+    terminal = {"state": "answered", "at_ms": int(time.time() * 1000), "outcome": outcome}
+    author = os.environ.get("HARKLIGHT_STAND_IN_ANSWER_AUTHOR", "person")
+    if author != "missing":
+        terminal["answer_author"] = author
+    entered = os.environ.get("HARKLIGHT_STAND_IN_ANSWER_INPUT", "recorded")
+    if entered == "recorded":
+        terminal["answer_input"] = "selection" if option("--choice") is not None else "written"
+    elif entered == "null":
+        terminal["answer_input"] = None
+    found[0]["terminal"] = terminal
+    store(db_path, db)
+    out({"kind": "committed"})
+elif command == "result":
+    found = [m for m in db["messages"] if m["item_id"] == option("--item-id")]
+    if not found:
+        out({"kind": "refused", "status": 404, "error": "not_found"}, 2)
+    op = option("--op-id")
+    current = found[0].get("result")
+    if current and current["result_ref"] != op:
+        out({"kind": "refused", "status": 409, "error": "already_closed", "op_id": op}, 2)
+    found[0]["result"] = {"status": option("--status"), "result_ref": op, "revision": 1}
+    store(db_path, db)
+    out({"kind": "committed", "op_id": op})
+else:
+    print("stand-in: unsupported command " + command, file=sys.stderr)
+    sys.exit(64)

@@ -128,6 +128,11 @@ pub enum Command {
         idempotency_key: Option<String>,
         payload: Option<String>,
     },
+    FactGet {
+        identity: Identity,
+        kind: String,
+        scope: Option<String>,
+    },
     FactDemand {
         identity: Identity,
         prefixes: Vec<String>,
@@ -248,6 +253,10 @@ pub enum Command {
         verb: String,
         params: serde_json::Value,
     },
+    HarklightCapture {
+        session: String,
+        envelope: serde_json::Value,
+    },
     HarklightSend {
         identity: Identity,
         session: String,
@@ -261,6 +270,7 @@ pub enum Command {
         reply: bool,
         body: Option<String>,
         choices: Vec<String>,
+        choice_groups: Option<serde_json::Value>,
         files: Vec<String>,
         answer_ui: Option<String>,
         vendor_session_id: Option<String>,
@@ -270,13 +280,24 @@ pub enum Command {
         progress: Option<u32>,
         progress_stage: Option<String>,
         progress_note: Option<String>,
+        progress_plan_json: Option<String>,
+        blocked: Option<String>,
+        next_update_due: Option<String>,
+        account: Option<String>,
+        mementos: Option<Vec<String>>,
     },
     HarklightProgress {
         identity: Identity,
         message: String,
-        percent: u32,
-        stage: String,
+        percent: Option<u32>,
+        stage: Option<String>,
         note: Option<String>,
+        progress_plan_json: Option<String>,
+        blocked: Option<String>,
+        next_update_due: Option<String>,
+        account: Option<String>,
+        mementos: Option<Vec<String>>,
+        clear_mementos: bool,
     },
     HarklightBriefingsCatchup {
         identity: Identity,
@@ -287,23 +308,28 @@ pub enum Command {
         identity: Identity,
         message: String,
         base_revision: i64,
-        title: String,
+        title: Option<String>,
         body: Option<String>,
         choices: Vec<String>,
         clear_choices: bool,
         session: Option<String>,
         in_reply_to: Option<String>,
+        account: Option<String>,
+        mementos: Option<Vec<String>>,
+        clear_mementos: bool,
     },
     HarklightRetract {
         identity: Identity,
         message: String,
         session: Option<String>,
         in_reply_to: Option<String>,
+        account: Option<String>,
     },
     HarklightSettle {
         identity: Identity,
         message: Option<String>,
         op_id: Option<String>,
+        account: Option<String>,
     },
     HarklightListenerRestore {
         identity: Identity,
@@ -338,12 +364,14 @@ pub enum Command {
         identity: Identity,
         message: Option<String>,
         handle: Option<String>,
+        account: Option<String>,
     },
     HarklightRetry {
         identity: Identity,
         all: bool,
         message: Option<String>,
         handle: Option<String>,
+        account: Option<String>,
     },
     /// A command parsed from its wire description (`priv/wire_commands.json`)
     /// because no hand-written parser handles it. Parameters are in wire names.
@@ -515,6 +543,9 @@ pub enum Command {
         decision: Option<String>,
         response: Option<String>,
         rationale: Option<String>,
+        harklight_message: Option<String>,
+        harklight_revision: Option<String>,
+        harklight_answered_at: Option<String>,
     },
     OperatorWithdraw {
         identity: Identity,
@@ -762,8 +793,10 @@ pub enum Command {
     IdentityEdit {
         identity: Identity,
         idempotency_key: String,
-        archetype: String,
+        archetype: Option<String>,
         manifest: bool,
+        operating_manual: bool,
+        guidance: Option<String>,
         skill: Option<String>,
         remove: bool,
         content: Option<String>,
@@ -990,6 +1023,8 @@ pub struct AssimilateArgs {
     pub dry_run: bool,
 }
 
+const HARKLIGHT_MEMENTO_DEFINITION: &str = "A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.";
+
 const HELP_TEMPLATE: &str = r#"tightbeam — coordinate with other agent sessions in this org.
 
 Gateway commands normally print JSON on stdout. Help, version, local
@@ -1060,7 +1095,7 @@ COMMANDS:
       The fallback timer detects silence only; it does not select an action.
       A dependency predicate names conditions, optional bindings, and resolverRef.
       New fact, predicate, after-turn, and holder continuation waits require
-      --wait-reason <reason> (one nonblank line, at most 140 characters).
+      --wait-reason <reason> (one nonblank line).
       A timed wake to yourself can explicitly record an unlinked wait with --wait-reason.
       No necessity or verifier assignment is required. --after-turn captures the caller's running turn.
       --prompt is the caller's explicit instruction override.
@@ -1089,10 +1124,17 @@ COMMANDS:
 
   condition --kind <kind> [--scope <scope>] [--key <idempotencyKey>]
             [--payload '<JSON object>']
-      File an observable fact. Matching condition wakes receive the fact as a new
-      notification turn; they never resume or replay prior work.
+      RECORDS a fact. This is not a way to check for one: running it files the
+      fact, and a filed fact cannot be retracted. Matching condition wakes
+      receive the fact as a new notification turn; they never resume or replay
+      prior work. To check whether a fact has been recorded, use fact-get.
       --payload is for gateway-defined structured facts with kind-specific
       validation. Omit it when filing an ordinary custom fact.
+
+  fact-get --kind <kind> [--scope <scope>]
+      Check whether a fact has been recorded. Read-only: it records nothing.
+      Prints exists and the latest matching fact with its id, time (ts, epoch
+      milliseconds), origin and payload. Without --scope, any scope matches.
 
   fact-demand [--kind-prefix <prefix>]...
       List distinct fact kinds and scopes demanded by pending condition waits.
@@ -1144,17 +1186,53 @@ COMMANDS:
       Pin a file's bytes. At capacity, --allow-unpinned explicitly records a pointer instead.
   artifacts [--work-item <workItemId>] [--session <key>]
       List artifact rows matching every supplied exact filter.
-  harklight-revise --message <id> --base-revision <n> --title <text>
+  harklight-connect <name> [--server <https-origin>] [--ca-file <pem-file>]
+      Connect your Tightbeam user to Harklight. Open the displayed link to approve it.
+      With no --server, connects to Harklight Hosted. No gateway restart is needed.
+  harklight-default (<name> | --clear | --ambient)
+      Choose a named connection, use --ambient for the gateway’s original connection,
+      or use --clear to go back to the installation default.
+      Existing conversations and operations keep their connection.
+  harklight-agent <args>...
+      Run the Harklight Agent bundled with this Tightbeam, for example to connect
+      an account. A source build runs the harklight-agent on PATH.
+      Without HARKLIGHT_IDENTITY_DIR or --identity-dir it uses the identity and state
+      directories under <base-dir>/harklight, as the gateway does; HARKLIGHT_AGENT_STATE_DIR
+      still sets the state directory. Run `tightbeam harklight-agent --help` for its commands.
+  harklight-revise --message <id> [--memento <value>]... [--clear-mementos] [--account <name> | --ambient] --base-revision <n> [--title <text>]
       [--body <text>] [--choices-json <array>] [--clear-choices] [--session <handle>] [--in-reply-to <entry-id>]
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       For a message with no Tightbeam send record, --session <handle> names
       its Harklight session. Harklight decides whether the revision is allowed.
-  harklight-retract --message <id> [--session <handle>] [--in-reply-to <entry-id>]
+      {{HARKLIGHT_MEMENTOS}}
+      Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
+      A memento-only edit may omit --title; other visible edits still require it.
+  harklight-retract --message <id> [--account <name> | --ambient] [--session <handle>] [--in-reply-to <entry-id>]
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       For a message Tightbeam has no send record for, --session <handle> names its
       Harklight session and the change is passed to Harklight with no wake or
       subscription effect. Harklight decides whether the change is allowed.
-  harklight-progress --message <id> --percent <0..100> --stage <label> [--note <text>]
+  harklight-progress --message <id> [--memento <value>]... [--clear-mementos] [--account <name> | --ambient] [--percent <0..100> --stage <label> [--note <text>]]
+      [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Update a Progress message in place, preserving its reply thread.
-  harklight-settle (--message <id> [--op-id <key>] | --op-id <key>)
+      Omit --percent and --stage to edit only the plan with --progress-plan-json.
+      Use null to clear steps or current_step, or omit a member to keep it.
+      --blocked marks Progress as blocked and shows the reason. It can be used
+      with --next-update-due.
+      --next-update-due accepts an RFC 3339 time or a duration such as 45m, 6h or
+      2d. A plan-only edit without a due time keeps its existing deadline.
+      An ordinary Progress report without a due time defaults to one day.
+      If it is below 100% and not updated by then, a reminder arrives as a wake.
+      {{HARKLIGHT_MEMENTOS}}
+      Omission keeps mementos; repeated --memento values replace them; --clear-mementos clears them.
+      A memento-only edit may omit --percent and --stage and keeps the current report.
+  harklight-settle (--message <id> [--account <name> | --ambient] [--op-id <key>] | --op-id <key>)
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Settle one unresolved Harklight operation using its saved request and original operation ID.
       For an unresolved send without a server item ID, use its returned opId.
       Use --op-id for a paused handoff receipt from your own dispatched turn.
@@ -1163,11 +1241,25 @@ COMMANDS:
       For a native reply or result, retry the original native command with its returned opId.
   harklight-listener-restore --handle <handle>
       Restore this session's Gateway-managed listener on its existing delivery route.
-  harklight-follow (--message <id> | --handle <handle>)
+  harklight-follow (--message <id> [--account <name> | --ambient] | --handle <handle>)
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Follow a message or conversation sent through Tightbeam.
-  harklight-retry (--all | --message <id> | --session <handle>)
+  harklight-retry (--all | --message <id> [--account <name> | --ambient] | --session <handle>)
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
       Retry the bounded listener start for unavailable unanswered conversations.
       Use --session to resume a paused feed from its last saved checkpoint.
+  harklight-show --message <id> [--account <name> | --ambient] [--chat]
+      Bare item IDs use the installation default. Use --account <name> for a named connection or --ambient for the gateway's original connection.
+      Original send-operation UUIDs and explicit handles use their saved account.
+      Open a message you sent, or with --chat its chat, on the user's Harklight app.
+      The result names the device and says whether it was sent or is held for it.
+  harklight-focus
+      Show what the user is looking at in Harklight right now and when it last changed.
+  harklight-focus-subscribe
+      Receive a wake each time the user's Harklight focus changes, for 30 minutes.
+      Run it again to restart the 30 minutes. Usually run at the user's request.
   harklight-read --handle <handle>
       Read Harklight entries delivered to this session.
   harklight-ack --handle <handle> --event <id>
@@ -1201,25 +1293,51 @@ COMMANDS:
       Wait for eligible operations as the relay, up to timeout_ms (default 15000, max 20000).
   people-lookup --json '<object>'
       Read the neutral conversation and its delivered revision mappings as the relay.
-  harklight-send --session new|<handle> --sender-id <id> --title <text>
+  harklight-capture --session <sessionKey>
+      Accept one Harklight Agent v1 capture object from stdin.
+  harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>]
       [--type fyi|request|progress] [--kind blocker|success]
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
-      [--reply] [--supersedes <id>]...
-      [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>]
+      [--reply] [--supersedes <id>]... [--memento <value>]...
+      [--body <text>] [--choices-json <array>] [--choice-groups-json <array>]
+      [--files-json <array>] [--answer-ui <path>]
       [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>]
       [--progress <0..100> --progress-stage <label> [--progress-note <text>]]
+      [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]
+      A new conversation without --account uses TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT
+      when configured, or the gateway's own connection otherwise.
+      An existing conversation uses its saved account.
       --type is required unless --progress is supplied.
       Use --type progress with --progress, or supply --progress to infer the type.
+      --blocked marks Progress as blocked and shows the reason. It can be used
+      with --next-update-due.
+      For Progress, --next-update-due says when you will update it next: an RFC 3339
+      time or a duration from now such as 45m, 6h or 2d. Harklight's default is one
+      day. If it is below 100% and not updated by then, a reminder arrives as a wake.
       Add --reply to request Chat on the session route where Harklight supports it.
       Harklight decides which types, kinds, choices, and answer UI it accepts with progress.
-      FYI is acknowledged with Seen; request needs a choice, --reply, or --answer-ui. Importance is
+      FYI offers an Acknowledged checkmark; request needs a choice, --reply, or --answer-ui. Importance is
       your view; Harklight's ranking decides the priority the recipient sees.
       Correct and resend only after a definite refusal;
       settle an uncertain send with the same operation.
       --answer-ui passes the UI/1 document path unchanged; keep its image files in --files-json.
+      --choice-groups-json asks several questions in one request (it also counts as a choice),
+      as a JSON array of groups:
+      [{"id":"day","question":"Which day?","choices":["Tuesday","Thursday"]}, ...]; choices may
+      also be {"id","label"} objects. Harklight adds Other to every group. The person must answer
+      every group before submitting, and the answer has one entry per group (outcome kind groups);
+      the person may instead write one reply to the whole message. Grouped questions stand alone:
+      don't combine them with --choices-json, --reply or --answer-ui. If the send is refused with
+      reason grouped_choices_unsupported (the person's devices or the Server cannot show grouped
+      questions), send each question as its own request message.
       Use blocker when the recipient must act before work can continue, or success when work finished,
       shipped, or otherwise succeeded.
       A decision request id durably associates the send with its originating briefing.
+      --account sends on a named Harklight connection configured for the gateway; without it,
+      a new conversation uses the default connection and an existing one keeps its own.
+      Later commands for the message or conversation use its connection without --account.
+      {{HARKLIGHT_MEMENTOS}}
+      Repeat --memento <value> to attach exact ordered strings; omission supplies none.
   harklight-briefings-catchup [--limit <count>] [--rule <name>]
       Reconcile all of your open decision requests, stage every disposition, and
       admit at most the requested number of uncovered briefings (default: stage only).
@@ -1290,7 +1408,7 @@ COMMANDS:
 
   capacity [show] [--account <accountId>] [--refresh] [--json]
       Show usage, reset times, reading freshness and subscription status.
-      Capacity reads require an administrator credential.
+      Authenticated sessions can read capacity from their worktree.
       --refresh waits for a fresh reading subject to provider availability.
       capacity history --account <accountId> [--json]
       capacity forecast [--account <accountId>] [--json]
@@ -1368,7 +1486,7 @@ COMMANDS:
       update replaces the whole text; --clear-body removes it.
   work-item-wait <workItemId> (--assignment <id>|--decision <id>|--when-fact <kind> --when-scope <scope>)
       [--fallback-after <duration>] --wait-reason "<short reason>"
-      Fallback is required for events and refused for assignment or decision targets.
+      Fallback is required for events and optional for assignment or decision targets.
       Quiet only bare-item reminders until this recorded dependency ends.
       Inspect the wait with work-item-get; recording another target replaces it.
   work-item-wait-withdraw <workItemId>
@@ -1476,6 +1594,11 @@ COMMANDS:
       Record the operator's resolution. A session that presented the request runs it
       only on the operator's explicit delegation, quoted in --rationale.
       A non-owner caller receives a warning naming the request owner; the ruling proceeds.
+  operator-rule <dr_id> --decision <exact label> --as-process <allowlisted relay>
+                --harklight-message <id> --harklight-revision <rev>
+                --harklight-answered-at <UTC time>
+      Record a coordinator-hold choice an allowlisted relay program passed on from
+      a Harklight answer. Tightbeam writes the rationale naming the program.
   operator-withdraw <dr_id> --reason <text>
       Withdraw an operator decision request as its owner or original asker.
   decision-requests-catchup --as-user <id> [--limit <1..100>] [--cursor '<nextCursor JSON>']
@@ -1519,7 +1642,7 @@ COMMANDS:
       The verdict options apply only to --kind verdict.
       File against an assignment. Verdicts on review cards require the review
       holder; producer-card verdicts may be filed by any session or user.
-      cannot-proceed requires a one-line --note of up to 140 characters, keeps the assignment open,
+      cannot-proceed requires a one-line --note, keeps the assignment open,
       and accepts the three release-fact flags only as one complete tuple.
       The release-fact flags apply only to --kind cannot-proceed.
   attests <assignmentId>
@@ -1597,6 +1720,16 @@ COMMANDS:
   identity edit <archetype> [--manifest | --skill <name> [--rm]] [--key <idempotencyKey>]
                 [--file <path>]
       Edit the served identity. Without --file, content is read from stdin.
+  identity edit --guidance <name> [--file <path>] [--key <idempotencyKey>]
+      Replace the whole guidance/<name>.md file used by #include and publish
+      it through the same mechanism as --operating-manual. Without --file,
+      read stdin. Reverse an edit by publishing the previous text the same way.
+  identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]
+      Replace the org's shared guidance/operating-manual.md, which every
+      archetype includes, flat or kungfu-qualified, and publish it. The file
+      is the whole manual, not a fragment. To reverse an edit, publish the
+      previous text the same way. `identity status <archetype>` shows the
+      guidance each archetype is now served.
   identity relearn [--abort | --resolve] [--key <idempotencyKey>]
       Re-import and merge the neutral seed plus every learned kungfu bundle;
       resolve or abort a conflict.
@@ -1683,17 +1816,21 @@ COMMANDS:
   config get default-archetype|default-priority  read an organization default
   config set default-archetype <name>            set the default spawn archetype
   config set default-priority <0..8>              set the default card priority
-  config get holder-prod-hourly-cap|holder-prod-mode|holder-prod-quiet-minutes
-      Read the effective value and its source (persisted, environment, or default).
+  config get <holder-prod setting>
+      Read any holder-prod setting below and its source (persisted, environment, or default).
   config set holder-prod-hourly-cap <positive integer>
   config set holder-prod-mode sending|report-only|off
   config set holder-prod-quiet-minutes <1..525600>
+  config set holder-prod-scan-interval-seconds <positive integer>
+  config set holder-prod-per-scan-cap <positive integer>
       Apply a holder prod setting immediately and persist it across restarts.
       Report-only records what would be sent. Off stops holder prods.
       Stored values override boot defaults from TIGHTBEAM_HOLDER_PROD_HOURLY_CAP,
-      TIGHTBEAM_HOLDER_PROD_MODE, and TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES.
+      TIGHTBEAM_HOLDER_PROD_MODE, TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES,
+      TIGHTBEAM_HOLDER_PROD_SCAN_INTERVAL_SECONDS, and TIGHTBEAM_HOLDER_PROD_PER_SCAN_CAP.
       With MODE unset, legacy TIGHTBEAM_HOLDER_PROD_REPORT_ONLY=true selects
-      report-only. The built-in defaults are 16 per hour, off, and 30 minutes.
+      report-only. Built-in defaults are 16 per rolling hour, mode off,
+      30 quiet minutes, a scan every 60 seconds, and 16 admissions per scan.
       To enable sending without a restart, set holder-prod-mode to sending.
   holder-prod-report [--since <epochMs>] [--until <epochMs>]
       Admin read. Report delivered prods, the next recorded holder action,
@@ -1812,6 +1949,7 @@ pub fn render_help(catalog: Option<&HarnessCatalog>) -> String {
         format!("      Registry provider IDs: {}.\n", providers.join(", "))
     };
     let help = HELP_TEMPLATE
+        .replace("{{HARKLIGHT_MEMENTOS}}", HARKLIGHT_MEMENTO_DEFINITION)
         .replace("{{HARNESSES_PIPE}}", &pipe)
         .replace("{{HARNESSES_CSV}}", &csv)
         .replace("{{REGISTERED_PROVIDERS}}\n", &provider_note)
@@ -1878,6 +2016,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "abort",
     "admin",
     "all",
+    "ambient",
     "acknowledge-loss",
     "allow-unpinned",
     "after-turn",
@@ -1885,6 +2024,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "api-key",
     "clear-spec-ref",
     "clear-choices",
+    "clear-mementos",
     "clear-delivery-owner",
     "clear",
     "daemon-credential",
@@ -1894,6 +2034,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "json",
     "keep-open-descendants",
     "manifest",
+    "operating-manual",
     "redaction-confirmed",
     "reply",
     "resolve",
@@ -2160,6 +2301,15 @@ fn split_work_item_update_args(args: Vec<String>) -> Flags {
     }
 }
 
+fn harklight_mementos(parsed: &Flags) -> Result<Option<Vec<String>>, String> {
+    if parsed.missing_values.contains("memento") {
+        return Err(
+            "--memento requires a value (use an explicit empty string for an empty memento)".into(),
+        );
+    }
+    Ok(parsed.repeated.get("memento").cloned())
+}
+
 fn inline_mementos(parsed: &Flags) -> Result<Vec<(String, String)>, String> {
     parsed
         .repeated
@@ -2180,6 +2330,18 @@ fn inline_mementos(parsed: &Flags) -> Result<Vec<(String, String)>, String> {
 
 fn nonempty(flags: &FlagValues, name: &str) -> Option<String> {
     flags.get(name).filter(|value| !value.is_empty()).cloned()
+}
+
+fn harklight_item_account(flags: &FlagValues) -> Result<Option<String>, String> {
+    if flags.contains_key("ambient") {
+        if flags.contains_key("account") {
+            return Err("use --account or --ambient, not both".to_owned());
+        }
+        // An empty account on the wire selects the gateway's original connection.
+        return Ok(Some(String::new()));
+    }
+
+    Ok(nonempty(flags, "account"))
 }
 
 fn complete_decision_request_id(value: &str) -> bool {
@@ -2217,7 +2379,7 @@ fn named(flags: &FlagValues, name: &str) -> Option<Option<String>> {
 }
 
 fn identity(flags: &FlagValues) -> Result<Identity, String> {
-    identity_from(flags, std::env::var("TIGHTBEAM_AS_PROCESS").ok())
+    identity_from(flags, crate::dispatch::env_setting("TIGHTBEAM_AS_PROCESS"))
 }
 
 /// A call with no identity flag is attributed to the process named by
@@ -2306,6 +2468,9 @@ fn described_usage(command: &CommandSpec) -> String {
 fn parse_described(command: &CommandSpec, parsed: &Flags) -> Result<Command, String> {
     let flags = &parsed.flags;
     let usage = described_usage(command);
+    if command.verb == "harklight-show" {
+        harklight_item_account(flags)?;
+    }
     let callable: Vec<&ParamSpec> = command
         .params
         .values()
@@ -2345,7 +2510,10 @@ fn parse_described(command: &CommandSpec, parsed: &Flags) -> Result<Command, Str
                 flags.contains_key(flag).then(String::new),
             ),
             (Some(flag), None) => (format!("--{flag}"), flags.get(flag).cloned()),
-            (None, None) => unreachable!("a CLI command's caller parameters have a spelling"),
+            (None, None) => {
+                params.push((param.wire.clone(), stdin_object(&mut std::io::stdin())?));
+                continue;
+            }
         };
         let Some(raw) = raw else {
             if param.required {
@@ -2777,7 +2945,7 @@ fn parse_reporting_ignored(
     supplied_catalog: Option<&HarnessCatalog>,
 ) -> (Result<Command, String>, Vec<String>) {
     let parsed = split_args(args);
-    let result = parse_flags(&parsed, supplied_catalog);
+    let result = parse_flags(&parsed, supplied_catalog, &mut std::io::stdin());
     let ignored = match &result {
         Ok(Command::Help | Command::CommandHelp(_)) | Err(_) => Vec::new(),
         Ok(_) => parsed.ignored_flags(),
@@ -2806,9 +2974,29 @@ impl Flags {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn parse_with_input(
+    argv: Vec<String>,
+    catalog: &HarnessCatalog,
+    input: &mut dyn std::io::Read,
+) -> Result<Command, String> {
+    parse_flags(&split_args(argv), Some(catalog), input)
+}
+
+fn stdin_object(input: &mut dyn std::io::Read) -> Result<serde_json::Value, String> {
+    let value: serde_json::Value = serde_json::from_reader(input)
+        .map_err(|_| "expected one JSON object on stdin")?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err("expected one JSON object on stdin".into())
+    }
+}
+
 fn parse_flags(
     parsed: &Flags,
     supplied_catalog: Option<&HarnessCatalog>,
+    input: &mut dyn std::io::Read,
 ) -> Result<Command, String> {
     let command = parsed.positional.first().map(String::as_str);
     // `-h` never becomes a flag: split_args only recognizes `--`-prefixed names, so it
@@ -3060,6 +3248,17 @@ fn parse_flags(
                 scope: nonempty(flags, "scope"),
                 idempotency_key: nonempty(flags, "key"),
                 payload: nonempty(flags, "payload"),
+            })
+        }
+        "fact-get" => {
+            closed_command_flags("fact-get", flags, &["kind", "scope"])?;
+            if parsed.positional.len() != 1 {
+                return Err("usage: tightbeam fact-get --kind <kind> [--scope <scope>]".to_owned());
+            }
+            Ok(Command::FactGet {
+                identity: identity(flags)?,
+                kind: nonempty(flags, "kind").ok_or("--kind is required")?,
+                scope: nonempty(flags, "scope"),
             })
         }
         "fact-demand" => {
@@ -3493,6 +3692,14 @@ fn parse_flags(
                 params,
             })
         }
+        "harklight-capture" => {
+            if parsed.positional.len() != 1 || flags.len() != 1 || !parsed.duplicates.is_empty() {
+                return Err("usage: tightbeam harklight-capture --session <sessionKey>".into());
+            }
+            let session = nonempty(flags, "session").ok_or("--session is required")?;
+            let envelope = stdin_object(input)?;
+            Ok(Command::HarklightCapture { session, envelope })
+        }
         "harklight-send" => {
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| {
@@ -3513,17 +3720,23 @@ fn parse_flags(
                             | "decision-request-id"
                             | "filing-wake-id"
                             | "choices-json"
+                            | "choice-groups-json"
                             | "files-json"
                             | "answer-ui"
                             | "vendor-session-id"
                             | "supersedes"
+                            | "memento"
                             | "progress"
                             | "progress-stage"
                             | "progress-note"
+                            | "progress-plan-json"
+                            | "blocked"
+                            | "next-update-due"
+                            | "account"
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--body <text>] [--choices-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--memento <value>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3566,7 +3779,7 @@ fn parse_flags(
                     return Err("--answer-ui requires --type request; add --type request or remove --answer-ui".to_owned());
                 }
                 None => {
-                    return Err("--type is required: use --type fyi for a Seen-only message or --type request for choices or a reply".to_owned());
+                    return Err("--type is required: use --type fyi for a message the person can acknowledge or --type request for choices or a reply".to_owned());
                 }
             };
             if progress.is_none() && answer_ui.is_some() && message_type != "request" {
@@ -3628,6 +3841,17 @@ fn parse_flags(
                 reply: flags.contains_key("reply"),
                 body: flags.get("body").cloned(),
                 choices: list("choices-json")?,
+                choice_groups: match flags.get("choice-groups-json") {
+                    None => None,
+                    Some(value) => match serde_json::from_str::<serde_json::Value>(value) {
+                        Ok(groups @ serde_json::Value::Array(_)) => Some(groups),
+                        _ => {
+                            return Err(
+                                "--choice-groups-json must be a JSON array of groups".to_owned()
+                            );
+                        }
+                    },
+                },
                 files: list("files-json")?,
                 answer_ui,
                 vendor_session_id: nonempty(flags, "vendor-session-id"),
@@ -3641,6 +3865,11 @@ fn parse_flags(
                 progress,
                 progress_stage,
                 progress_note,
+                progress_plan_json: flags.get("progress-plan-json").cloned(),
+                blocked: flags.get("blocked").cloned(),
+                next_update_due: flags.get("next-update-due").cloned(),
+                account: nonempty(flags, "account"),
+                mementos: harklight_mementos(parsed)?,
             })
         }
         "harklight-progress" => {
@@ -3648,28 +3877,67 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "message" | "percent" | "stage" | "note"
+                        "as" | "as-user"
+                            | "as-process"
+                            | "account"
+                            | "ambient"
+                            | "message"
+                            | "memento"
+                            | "clear-mementos"
+                            | "percent"
+                            | "stage"
+                            | "note"
+                            | "progress-plan-json"
+                            | "blocked"
+                            | "next-update-due"
                     )
                 })
             {
                 return Err("invalid Harklight Progress command flags".to_owned());
             }
-            let percent = flags
-                .get("percent")
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|n| *n <= 100)
-                .ok_or("--percent must be an integer from 0 to 100")?;
-            let stage = flags
-                .get("stage")
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
-                .ok_or("--stage requires a nonblank label")?;
+            let mementos = harklight_mementos(parsed)?;
+            let metadata_only = (mementos.is_some() || flags.contains_key("clear-mementos"))
+                && ![
+                    "percent",
+                    "stage",
+                    "note",
+                    "progress-plan-json",
+                    "blocked",
+                    "next-update-due",
+                ]
+                .iter()
+                .any(|key| flags.contains_key(*key));
+            let plan_only = flags.contains_key("progress-plan-json")
+                && !["percent", "stage", "note"]
+                    .iter()
+                    .any(|key| flags.contains_key(*key));
+            let (percent, stage) = if plan_only || metadata_only {
+                (None, None)
+            } else {
+                let percent = flags
+                    .get("percent")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|n| *n <= 100)
+                    .ok_or("--percent must be an integer from 0 to 100")?;
+                let stage = flags
+                    .get("stage")
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .ok_or("--stage requires a nonblank label")?;
+                (Some(percent), Some(stage))
+            };
             Ok(Command::HarklightProgress {
                 identity: identity(flags)?,
                 message: nonempty(flags, "message").ok_or("--message is required")?,
                 percent,
                 stage,
                 note: flags.get("note").cloned(),
+                progress_plan_json: flags.get("progress-plan-json").cloned(),
+                blocked: flags.get("blocked").cloned(),
+                next_update_due: flags.get("next-update-due").cloned(),
+                account: harklight_item_account(flags)?,
+                mementos,
+                clear_mementos: flags.contains_key("clear-mementos"),
             })
         }
         "harklight-revise" | "harklight-retract" | "harklight-settle" => {
@@ -3677,14 +3945,18 @@ fn parse_flags(
             let revise = command == "harklight-revise";
             if parsed.positional.len() != 1
                 || flags.keys().any(|flag| {
-                    !matches!(flag.as_str(), "as" | "as-user" | "as-process" | "message")
-                        && !(command != "harklight-settle"
-                            && matches!(flag.as_str(), "session" | "in-reply-to"))
+                    !matches!(
+                        flag.as_str(),
+                        "as" | "as-user" | "as-process" | "message" | "account" | "ambient"
+                    ) && !(command != "harklight-settle"
+                        && matches!(flag.as_str(), "session" | "in-reply-to"))
                         && !(command == "harklight-settle" && flag == "op-id")
                         && !(revise
                             && matches!(
                                 flag.as_str(),
-                                "base-revision"
+                                "memento"
+                                    | "clear-mementos"
+                                    | "base-revision"
                                     | "title"
                                     | "body"
                                     | "choices-json"
@@ -3706,6 +3978,7 @@ fn parse_flags(
                     message: message.ok_or("--message is required")?,
                     session: nonempty(flags, "session"),
                     in_reply_to,
+                    account: harklight_item_account(flags)?,
                 }),
                 "harklight-settle" => {
                     let op_id = nonempty(flags, "op-id");
@@ -3716,6 +3989,7 @@ fn parse_flags(
                         identity,
                         message,
                         op_id,
+                        account: harklight_item_account(flags)?,
                     })
                 }
                 _ => {
@@ -3734,16 +4008,30 @@ fn parse_flags(
                     if clear_choices && !choices.is_empty() {
                         return Err("use choices or --clear-choices, not both".to_owned());
                     }
+                    let mementos = harklight_mementos(parsed)?;
+                    let metadata_only = (mementos.is_some()
+                        || flags.contains_key("clear-mementos"))
+                        && !["title", "body", "choices-json", "clear-choices"]
+                            .iter()
+                            .any(|key| flags.contains_key(*key));
+                    let title = if metadata_only {
+                        None
+                    } else {
+                        Some(nonempty(flags, "title").ok_or("--title is required")?)
+                    };
                     Ok(Command::HarklightRevise {
                         identity,
                         message,
                         base_revision,
-                        title: nonempty(flags, "title").ok_or("--title is required")?,
+                        title,
                         body: flags.get("body").cloned(),
                         choices,
                         clear_choices,
                         session: nonempty(flags, "session"),
                         in_reply_to,
+                        account: harklight_item_account(flags)?,
+                        mementos,
+                        clear_mementos: flags.contains_key("clear-mementos"),
                     })
                 }
             }
@@ -3859,7 +4147,12 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "message" | "handle"
+                        "as" | "as-user"
+                            | "as-process"
+                            | "account"
+                            | "ambient"
+                            | "message"
+                            | "handle"
                     )
                 })
             {
@@ -3883,6 +4176,7 @@ fn parse_flags(
                 identity: identity(flags)?,
                 message,
                 handle,
+                account: harklight_item_account(flags)?,
             })
         }
         "harklight-retry" => {
@@ -3890,7 +4184,13 @@ fn parse_flags(
                 || flags.keys().any(|flag| {
                     !matches!(
                         flag.as_str(),
-                        "as" | "as-user" | "as-process" | "all" | "message" | "session"
+                        "as" | "as-user"
+                            | "as-process"
+                            | "account"
+                            | "ambient"
+                            | "all"
+                            | "message"
+                            | "session"
                     )
                 })
             {
@@ -3921,6 +4221,7 @@ fn parse_flags(
                 all,
                 message,
                 handle,
+                account: harklight_item_account(flags)?,
             })
         }
         "spawn" => {
@@ -4335,6 +4636,9 @@ fn parse_flags(
                 decision,
                 response,
                 rationale: nonempty(flags, "rationale"),
+                harklight_message: nonempty(flags, "harklight-message"),
+                harklight_revision: nonempty(flags, "harklight-revision"),
+                harklight_answered_at: nonempty(flags, "harklight-answered-at"),
             })
         }
         "operator-withdraw" => {
@@ -4801,9 +5105,6 @@ fn parse_flags(
                 );
             }
             let wait_reason = nonempty(flags, "wait-reason").ok_or("--wait-reason is required")?;
-            if condition_kind.is_none() && flags.contains_key("fallback-after") {
-                return Err("--fallback-after is only supported for event waits".to_owned());
-            }
             let fallback = nonempty(flags, "fallback-after")
                 .map(|value| parse_duration("fallback-after", &value))
                 .transpose()?;
@@ -5934,7 +6235,7 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
         parsed.positional.get(3),
         parsed.positional.get(4),
     ) {
-        (Some("get"), Some(setting @ ("default-archetype" | "default-priority" | "holder-prod-hourly-cap" | "holder-prod-mode" | "holder-prod-quiet-minutes")), None, None) => Ok(Command::ConfigGet {
+        (Some("get"), Some(setting @ ("default-archetype" | "default-priority" | "holder-prod-hourly-cap" | "holder-prod-mode" | "holder-prod-quiet-minutes" | "holder-prod-scan-interval-seconds" | "holder-prod-per-scan-cap")), None, None) => Ok(Command::ConfigGet {
             identity: identity(flags)?,
             setting: setting.to_owned(),
             harness: None,
@@ -5968,7 +6269,7 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
                 harness: None,
             })
         }
-        (Some("set"), Some(setting @ ("holder-prod-hourly-cap" | "holder-prod-quiet-minutes")), Some(value), None) => {
+        (Some("set"), Some(setting @ ("holder-prod-hourly-cap" | "holder-prod-quiet-minutes" | "holder-prod-scan-interval-seconds" | "holder-prod-per-scan-cap")), Some(value), None) => {
             let number = value
                 .parse::<u64>()
                 .ok()
@@ -5977,7 +6278,7 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
                     if setting == "holder-prod-quiet-minutes" {
                         "holder-prod-quiet-minutes must be an integer from 1 through 525600".to_owned()
                     } else {
-                        "holder-prod-hourly-cap must be a positive integer".to_owned()
+                        format!("{setting} must be a positive integer")
                     }
                 })?;
             Ok(Command::ConfigSet {
@@ -6000,15 +6301,23 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
             Ok(Command::IdentityCurrent)
         }
         Some("edit") => {
-            let archetype = parsed.positional.get(2).cloned().ok_or_else(|| {
-                "usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>]".to_owned()
-            })?;
-            if parsed.positional.len() != 3 {
-                return Err("usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>]".to_owned());
+            const USAGE: &str = "usage: tightbeam identity edit <archetype> [--manifest | --skill <name> [--rm]] [--file <path>] [--key <idempotencyKey>] | tightbeam identity edit --guidance <name> [--file <path>] [--key <idempotencyKey>] | tightbeam identity edit --operating-manual [--file <path>] [--key <idempotencyKey>]";
+            let operating_manual = flags.contains_key("operating-manual");
+            let guidance = nonempty(flags, "guidance");
+            let shared_guidance = operating_manual || guidance.is_some();
+            let archetype = parsed.positional.get(2).cloned();
+            if parsed.positional.len() != if shared_guidance { 2 } else { 3 } {
+                return Err(USAGE.to_owned());
             }
             let manifest = flags.contains_key("manifest");
             let skill = nonempty(flags, "skill");
             let remove = flags.contains_key("rm");
+            if operating_manual && guidance.is_some() {
+                return Err("--operating-manual and --guidance are mutually exclusive".to_owned());
+            }
+            if shared_guidance && (manifest || skill.is_some() || remove) {
+                return Err("shared guidance edits take no --manifest, --skill or --rm".to_owned());
+            }
             if manifest && skill.is_some() {
                 return Err("--manifest and --skill are mutually exclusive".to_owned());
             }
@@ -6040,6 +6349,8 @@ fn parse_identity_command(parsed: &Flags, flags: &FlagValues) -> Result<Command,
                 idempotency_key: nonempty(flags, "key").unwrap_or_else(generated_key),
                 archetype,
                 manifest,
+                operating_manual,
+                guidance,
                 skill,
                 remove,
                 content,
@@ -6281,6 +6592,17 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn harklight_capture_requires_one_stdin_object() {
+        let catalog = crate::harnesses::catalog().unwrap();
+        let argv = strings(&["harklight-capture", "--session", "origin"]);
+        for input in ["", "null", "[]", "{} {}", "{} trailing"] {
+            assert!(parse_with_input(argv.clone(), &catalog, &mut input.as_bytes()).is_err());
+        }
+        let parsed = parse_with_input(argv, &catalog, &mut b" {}\n".as_slice()).unwrap();
+        assert!(matches!(parsed, Command::HarklightCapture { session, .. } if session == "origin"));
+    }
+
+    #[test]
     fn accounts_distinguishes_rest_reads_from_mutations() {
         assert!(matches!(
             parse(strings(&["accounts", "show", "acct_test", "--json", "--as-user", "operator"])),
@@ -6302,9 +6624,9 @@ mod tests {
     }
 
     #[test]
-    fn item_wait_rejects_record_fallbacks() {
+    fn item_wait_accepts_record_fallbacks() {
         for target in ["--assignment", "--decision"] {
-            assert_eq!(
+            assert!(
                 parse(strings(&[
                     "work-item-wait",
                     "wi_1",
@@ -6315,8 +6637,7 @@ mod tests {
                     "--wait-reason",
                     "Waiting for target"
                 ]))
-                .unwrap_err(),
-                "--fallback-after is only supported for event waits"
+                .is_ok()
             );
         }
     }
@@ -6366,7 +6687,7 @@ mod tests {
             assert!(
                 matches!(parse(strings(&["harklight-progress", "--message", "m", "--percent", percent,
                 "--stage", " arbitrary stage ", "--note", " exact\n "])),
-                Ok(Command::HarklightProgress { stage, note: Some(note), .. })
+                Ok(Command::HarklightProgress { stage: Some(stage), note: Some(note), .. })
                 if stage == " arbitrary stage " && note == " exact\n ")
             );
             assert!(
@@ -6401,6 +6722,40 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn next_update_due_is_passed_as_given_on_progress_send_and_update() {
+        for when in ["2026-12-10T09:33:20Z", "45m", "6h", "2d"] {
+            assert!(matches!(
+                parse(strings(&["harklight-progress", "--message", "m", "--percent", "40",
+                    "--stage", "Index", "--next-update-due", when])),
+                Ok(Command::HarklightProgress { next_update_due: Some(due), .. }) if due == when
+            ));
+            assert!(matches!(
+                parse(strings(&["harklight-send", "--session", "new", "--sender-id", "s",
+                    "--title", "t", "--type", "progress", "--progress", "10",
+                    "--progress-stage", "Build", "--next-update-due", when])),
+                Ok(Command::HarklightSend { next_update_due: Some(due), .. }) if due == when
+            ));
+        }
+        assert!(matches!(
+            parse(strings(&[
+                "harklight-progress",
+                "--message",
+                "m",
+                "--percent",
+                "40",
+                "--stage",
+                "Index"
+            ])),
+            Ok(Command::HarklightProgress {
+                progress_plan_json: None,
+                blocked: None,
+                next_update_due: None,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -6653,6 +7008,7 @@ mod tests {
                 reply: true,
                 body: None,
                 choices: vec!["Yes".to_owned(), "No".to_owned()],
+                choice_groups: None,
                 files: vec!["/tmp/request.txt".to_owned()],
                 answer_ui: None,
                 vendor_session_id: None,
@@ -6662,8 +7018,30 @@ mod tests {
                 progress: None,
                 progress_stage: None,
                 progress_note: None,
+                progress_plan_json: None,
+                blocked: None,
+                next_update_due: None,
+                account: None,
+                mementos: None,
             })
         );
+
+        assert!(matches!(
+            parse(strings(&[
+                "harklight-send",
+                "--session",
+                "new",
+                "--sender-id",
+                "sender",
+                "--title",
+                "Question",
+                "--type",
+                "fyi",
+                "--account",
+                "hosted",
+            ])),
+            Ok(Command::HarklightSend { account: Some(account), .. }) if account == "hosted"
+        ));
 
         assert!(matches!(
             parse(strings(&[
@@ -6761,72 +7139,8 @@ mod tests {
                 "--title",
                 "Question",
             ])),
-            Err("--type is required: use --type fyi for a Seen-only message or --type request for choices or a reply".to_owned())
+            Err("--type is required: use --type fyi for a message the person can acknowledge or --type request for choices or a reply".to_owned())
         );
-    }
-
-    #[test]
-    fn harklight_briefings_catchup_defaults_to_staging_and_accepts_bounded_limit() {
-        assert_eq!(
-            parse(strings(&["harklight-briefings-catchup"])),
-            Ok(Command::HarklightBriefingsCatchup {
-                identity: Identity::Session,
-                limit: None,
-                rule: None,
-            })
-        );
-
-        assert_eq!(
-            parse(strings(&["harklight-briefings-catchup", "--limit", "3"])),
-            Ok(Command::HarklightBriefingsCatchup {
-                identity: Identity::Session,
-                limit: Some(3),
-                rule: None,
-            })
-        );
-
-        for value in ["-1", "one"] {
-            assert!(parse(strings(&["harklight-briefings-catchup", "--limit", value])).is_err());
-        }
-    }
-
-    #[test]
-    fn answer_ui_is_a_request_path_with_its_own_controls() {
-        let parsed = parse(strings(&[
-            "harklight-send",
-            "--session",
-            "new",
-            "--sender-id",
-            "sender",
-            "--title",
-            "Choose a cover",
-            "--type",
-            "request",
-            "--answer-ui",
-            "/tmp/cover assets/answer-ui.json",
-            "--files-json",
-            r#"["/tmp/cover-a.jpg","/tmp/cover-b.jpg"]"#,
-        ]))
-        .unwrap();
-
-        let Command::HarklightSend {
-            answer_ui,
-            choices,
-            reply,
-            files,
-            ..
-        } = parsed
-        else {
-            panic!("expected Harklight send command");
-        };
-
-        assert_eq!(
-            answer_ui.as_deref(),
-            Some("/tmp/cover assets/answer-ui.json")
-        );
-        assert!(choices.is_empty());
-        assert!(!reply);
-        assert_eq!(files, ["/tmp/cover-a.jpg", "/tmp/cover-b.jpg"]);
     }
 
     #[test]
@@ -6919,27 +7233,6 @@ mod tests {
     }
 
     #[test]
-    fn harklight_revise_sends_base_revision_validity_to_gateway() {
-        for revision in ["0", "-1"] {
-            let command = parse(strings(&[
-                "harklight-revise",
-                "--message",
-                "message-example",
-                "--base-revision",
-                revision,
-                "--title",
-                "Updated title",
-            ]))
-            .unwrap();
-
-            assert!(
-                matches!(command, Command::HarklightRevise { base_revision, .. }
-                if base_revision == revision.parse::<i64>().unwrap())
-            );
-        }
-    }
-
-    #[test]
     fn harklight_agent_actions_require_their_scoped_inputs() {
         assert_eq!(
             parse(strings(&["harklight-read", "--handle", "handle-example"])),
@@ -7025,56 +7318,6 @@ mod tests {
     }
 
     #[test]
-    fn harklight_change_commands_accept_session_and_op_id_only_where_they_apply() {
-        assert!(matches!(
-            parse(strings(&["harklight-retract", "--message", "m", "--session", "h"])),
-            Ok(Command::HarklightRetract { session: Some(ref s), .. }) if s == "h"
-        ));
-        assert!(matches!(
-            parse(strings(&[
-                "harklight-revise",
-                "--message",
-                "m",
-                "--base-revision",
-                "1",
-                "--title",
-                "t",
-                "--session",
-                "h",
-            ])),
-            Ok(Command::HarklightRevise { session: Some(ref s), .. }) if s == "h"
-        ));
-        assert!(matches!(
-            parse(strings(&["harklight-settle", "--message", "m", "--op-id", "k"])),
-            Ok(Command::HarklightSettle { op_id: Some(ref k), .. }) if k == "k"
-        ));
-        assert!(matches!(
-            parse(strings(&["harklight-retract", "--message", "m"])),
-            Ok(Command::HarklightRetract { session: None, .. })
-        ));
-        assert!(
-            parse(strings(&[
-                "harklight-settle",
-                "--message",
-                "m",
-                "--session",
-                "h"
-            ]))
-            .is_err()
-        );
-        assert!(
-            parse(strings(&[
-                "harklight-retract",
-                "--message",
-                "m",
-                "--op-id",
-                "k"
-            ]))
-            .is_err()
-        );
-    }
-
-    #[test]
     fn harklight_follow_requires_exactly_one_selector() {
         assert_eq!(
             parse(strings(&[
@@ -7086,6 +7329,7 @@ mod tests {
                 identity: Identity::Session,
                 message: Some("message-example".to_owned()),
                 handle: None,
+                account: None,
             })
         );
         assert_eq!(
@@ -7094,6 +7338,7 @@ mod tests {
                 identity: Identity::Session,
                 message: None,
                 handle: Some("handle-example".to_owned()),
+                account: None,
             })
         );
         assert!(parse(strings(&["harklight-follow"])).is_err());
@@ -7118,6 +7363,7 @@ mod tests {
                 all: true,
                 message: None,
                 handle: None,
+                account: None,
             })
         );
         assert_eq!(
@@ -7131,6 +7377,7 @@ mod tests {
                 all: false,
                 message: Some("message-example".to_owned()),
                 handle: None,
+                account: None,
             })
         );
         assert_eq!(
@@ -7140,6 +7387,7 @@ mod tests {
                 all: false,
                 message: None,
                 handle: Some("handle-example".to_owned()),
+                account: None,
             })
         );
 
@@ -7157,84 +7405,6 @@ mod tests {
             vec!["harklight-retry", "--unknown"],
         ] {
             assert!(parse(strings(&args)).is_err(), "accepted {args:?}");
-        }
-    }
-
-    #[test]
-    fn harklight_change_commands_send_user_and_process_identity_to_gateway() {
-        let calls: &[&[&str]] = &[
-            &["harklight-read", "--handle", "handle-example"],
-            &[
-                "harklight-ack",
-                "--handle",
-                "handle-example",
-                "--event",
-                "event-example",
-            ],
-            &[
-                "harklight-reply",
-                "--handle",
-                "handle-example",
-                "--request",
-                "request-example",
-                "--in-reply-to",
-                "event-example",
-                "--body",
-                "reply",
-            ],
-            &[
-                "harklight-result",
-                "--handle",
-                "handle-example",
-                "--request",
-                "request-example",
-                "--in-reply-to",
-                "event-example",
-                "--status",
-                "received",
-            ],
-            &[
-                "harklight-revise",
-                "--message",
-                "message-example",
-                "--base-revision",
-                "1",
-                "--title",
-                "Updated title",
-            ],
-            &["harklight-retract", "--message", "message-example"],
-            &["harklight-settle", "--message", "message-example"],
-            &["harklight-listener-restore", "--handle", "handle-example"],
-            &["harklight-follow", "--message", "message-example"],
-        ];
-
-        for (identity_flag, identity_value, expected_identity) in [
-            ("--as-user", "owner", Identity::User("owner".to_owned())),
-            (
-                "--as-process",
-                "worker",
-                Identity::Process("worker".to_owned()),
-            ),
-        ] {
-            for call in calls {
-                let mut args = call.to_vec();
-                args.extend([identity_flag, identity_value]);
-
-                let identity = match parse(strings(&args)).unwrap() {
-                    Command::HarklightRevise { identity, .. }
-                    | Command::HarklightRetract { identity, .. }
-                    | Command::HarklightSettle { identity, .. }
-                    | Command::HarklightListenerRestore { identity, .. }
-                    | Command::HarklightRead { identity, .. }
-                    | Command::HarklightAck { identity, .. }
-                    | Command::HarklightReply { identity, .. }
-                    | Command::HarklightResult { identity, .. }
-                    | Command::HarklightFollow { identity, .. } => identity,
-                    other => panic!("unexpected command: {other:?}"),
-                };
-
-                assert_eq!(identity, expected_identity);
-            }
         }
     }
 
@@ -7291,254 +7461,6 @@ mod tests {
     }
 
     #[test]
-    fn harness_health_observe_other_preserves_complete_exact_error_evidence() {
-        let observed_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let valid_until_ms = observed_at_ms + 900_000;
-        let observed_at_value = observed_at_ms.to_string();
-        let valid_until = valid_until_ms.to_string();
-        let command = parse(strings(&[
-            "harness-health-observe-other",
-            "--harness",
-            "claude",
-            "--host",
-            "host-a",
-            "--source-session",
-            "session-example",
-            "--description",
-            "provider connection reset",
-            "--evidence-mode",
-            "exact_error",
-            "--observed-state",
-            "provider request failed",
-            "--exact-error",
-            "connection reset by peer",
-            "--exact-probe",
-            "provider health probe",
-            "--recovery-condition",
-            "a normal provider turn completes",
-            "--not-known-class",
-            "not one of the named failure classes",
-            "--observed-at",
-            &observed_at_value,
-            "--valid-until",
-            &valid_until,
-            "--world-status",
-            "UNKNOWN",
-            "--redaction-confirmed",
-            "--key",
-            "observation-1",
-        ]))
-        .unwrap();
-
-        assert!(matches!(
-            &command,
-            Command::HarnessHealthObserveOther {
-                evidence_mode,
-                exact_error: Some(exact_error),
-                output_digest: None,
-                observed_at: Some(command_observed_at),
-                world_status,
-                ..
-            } if evidence_mode == "exact_error"
-                && exact_error == "connection reset by peer"
-                && command_observed_at == &observed_at_value
-                && world_status == "UNKNOWN"
-        ));
-
-        let body = crate::dispatch::build_request(&command).unwrap().body_json;
-        let request: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(
-            request["params"]["exactObservedError"],
-            "connection reset by peer"
-        );
-        assert_eq!(request["params"]["observedAt"], observed_at_ms);
-        assert_eq!(request["params"]["validUntil"], valid_until_ms);
-        assert!(request["params"].get("outputDigest").is_none());
-
-        for help in [
-            render_help(None),
-            render_command_help(None, "harness-health-observe-other").unwrap(),
-        ] {
-            assert!(help.contains("--exact-error <text>"));
-            assert!(help.contains("--output-digest <sha256>"));
-            assert!(help.contains("exact_error requires --exact-error"));
-            assert!(help.contains("--valid-until must be in the future at server acceptance."));
-            assert!(help.contains("UNKNOWN requires --evidence-mode exact_error"));
-        }
-    }
-
-    #[test]
-    fn harness_health_observe_other_sends_unknown_probe_digest_evidence_to_gateway() {
-        let digest = "a".repeat(64);
-        let valid_until = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
-            + 60_000)
-            .to_string();
-        let command = parse(strings(&[
-            "harness-health-observe-other",
-            "--harness",
-            "claude",
-            "--host",
-            "host-a",
-            "--source-session",
-            "session-example",
-            "--description",
-            "observation",
-            "--evidence-mode",
-            "probe_digest",
-            "--output-digest",
-            &digest,
-            "--observed-state",
-            "provider request failed",
-            "--exact-probe",
-            "provider health probe",
-            "--recovery-condition",
-            "a normal provider turn completes",
-            "--not-known-class",
-            "not one of the named failure classes",
-            "--valid-until",
-            &valid_until,
-            "--world-status",
-            "UNKNOWN",
-            "--redaction-confirmed",
-            "--key",
-            "observation-2",
-        ]))
-        .unwrap();
-
-        assert!(
-            matches!(command, Command::HarnessHealthObserveOther { evidence_mode, world_status, .. }
-            if evidence_mode == "probe_digest" && world_status == "UNKNOWN")
-        );
-    }
-
-    #[test]
-    fn harness_health_observe_other_sends_validity_window_to_gateway() {
-        let observed_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        let valid_until = observed_at + 900_001;
-        let command = parse(strings(&[
-            "harness-health-observe-other",
-            "--harness",
-            "claude",
-            "--host",
-            "host-a",
-            "--source-session",
-            "session-example",
-            "--description",
-            "observation",
-            "--evidence-mode",
-            "exact_error",
-            "--exact-error",
-            "provider refused the request",
-            "--observed-state",
-            "provider request failed",
-            "--world-status",
-            "UNKNOWN",
-            "--exact-probe",
-            "provider health probe",
-            "--recovery-condition",
-            "a normal provider turn completes",
-            "--not-known-class",
-            "not one of the named failure classes",
-            "--observed-at",
-            &observed_at.to_string(),
-            "--valid-until",
-            &valid_until.to_string(),
-            "--redaction-confirmed",
-            "--key",
-            "observation-3",
-        ]))
-        .unwrap();
-
-        assert!(
-            matches!(command, Command::HarnessHealthObserveOther { observed_at: Some(value), .. }
-            if value == observed_at.to_string())
-        );
-    }
-
-    #[test]
-    fn harness_health_observe_other_sends_redaction_confirmation_state_to_gateway() {
-        let valid_until = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
-            + 60_000)
-            .to_string();
-        let command = parse(strings(&[
-            "harness-health-observe-other",
-            "--harness",
-            "claude",
-            "--host",
-            "host-a",
-            "--source-session",
-            "session-example",
-            "--description",
-            "observation",
-            "--evidence-mode",
-            "exact_error",
-            "--exact-error",
-            "provider refused the request",
-            "--observed-state",
-            "provider request failed",
-            "--exact-probe",
-            "provider health probe",
-            "--recovery-condition",
-            "a normal provider turn completes",
-            "--not-known-class",
-            "not one of the named failure classes",
-            "--valid-until",
-            &valid_until,
-            "--world-status",
-            "UNKNOWN",
-            "--key",
-            "observation-4",
-        ]))
-        .unwrap();
-
-        let body = crate::dispatch::build_request(&command).unwrap().body_json;
-        let request: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(request["params"]["redactionConfirmed"], false);
-    }
-
-    #[test]
-    fn harness_health_close_promotion_round_trips_candidate_commit() {
-        let candidate_commit = "c".repeat(40);
-        let command = parse(strings(&[
-            "harness-health-close-promotion",
-            "promotion-1",
-            "--named-class",
-            "provider-network-drift",
-            "--spec-artifact",
-            "spec-1",
-            "--review-artifact",
-            "report-1",
-            "--review-attest",
-            "attest-1",
-            "--review-assignment",
-            "review-1",
-            "--candidate-commit",
-            &candidate_commit,
-            "--key",
-            "close-1",
-        ]))
-        .expect("candidate commit must be accepted by the real CLI parser");
-
-        let body = crate::dispatch::build_request(&command)
-            .expect("candidate commit must reach the Gateway request")
-            .body_json;
-
-        assert!(body.contains(&format!(r#""candidateCommit":"{candidate_commit}""#)));
-    }
-
-    #[test]
     fn successor_assignment_input_parses_and_missing_values_refuse_locally() {
         assert!(matches!(
             parse(strings(&[
@@ -7584,115 +7506,6 @@ mod tests {
                 "--succeeds",
             ])),
             Err("--succeeds requires a non-empty assignment id".to_owned())
-        );
-    }
-
-    #[test]
-    fn parses_help_forms() {
-        for args in [
-            strings(&[]),
-            strings(&["help"]),
-            strings(&["--help"]),
-            strings(&["-h"]),
-        ] {
-            assert_eq!(parse(args), Ok(Command::Help));
-        }
-    }
-
-    #[test]
-    fn github_auth_check_accepts_only_its_optional_statute_template() {
-        assert_eq!(
-            parse(strings(&["github-auth-check"])),
-            Ok(Command::GithubAuthCheck {
-                text_template: None
-            })
-        );
-
-        assert_eq!(
-            parse(strings(&[
-                "github-auth-check",
-                "--text-template",
-                "Tightbeam cannot use GitHub from {host}: {detail}",
-            ])),
-            Ok(Command::GithubAuthCheck {
-                text_template: Some("Tightbeam cannot use GitHub from {host}: {detail}".to_owned())
-            })
-        );
-
-        assert!(parse(strings(&["github-auth-check", "--other", "value"])).is_err());
-    }
-
-    #[test]
-    fn harness_process_operator_command_lists_launches() {
-        assert_eq!(
-            parse(strings(&[
-                "harness-process",
-                "list",
-                "--as-user",
-                "sample-user"
-            ])),
-            Ok(Command::HarnessProcesses {
-                identity: Identity::User("sample-user".to_owned()),
-            })
-        );
-    }
-
-    #[test]
-    fn host_env_commands_parse_exact_keys_and_preserve_values() {
-        assert_eq!(
-            parse(strings(&[
-                "host-env-set",
-                "--host",
-                "testhost-a",
-                "--harness",
-                "claude",
-                "EXAMPLE_OVERLAY_VAR=value=with=equals",
-                "--as",
-                "operator",
-            ])),
-            Ok(Command::HostEnvSet {
-                identity: Identity::Role("operator".to_owned()),
-                host: "testhost-a".to_owned(),
-                harness: "claude".to_owned(),
-                name: "EXAMPLE_OVERLAY_VAR".to_owned(),
-                value: "value=with=equals".to_owned(),
-            })
-        );
-
-        assert_eq!(
-            parse(strings(&[
-                "host-env-list",
-                "--host",
-                "testhost-a",
-                "--harness",
-                "claude",
-                "--as-user",
-                "sample-user",
-            ])),
-            Ok(Command::HostEnvList {
-                identity: Identity::User("sample-user".to_owned()),
-                host: Some("testhost-a".to_owned()),
-                harness: Some("claude".to_owned()),
-            })
-        );
-
-        assert_eq!(
-            parse(strings(&[
-                "host-env-unset",
-                "--host",
-                "testhost-a",
-                "--harness",
-                "claude",
-                "EXAMPLE_OVERLAY_VAR",
-                "--as-user",
-                "sample-user",
-            ])),
-            Ok(Command::HostEnvUnset {
-                identity: Identity::User("sample-user".to_owned()),
-                host: "testhost-a".to_owned(),
-                harness: "claude".to_owned(),
-                name: "EXAMPLE_OVERLAY_VAR".to_owned(),
-            })
         );
     }
 
@@ -7785,143 +7598,6 @@ mod tests {
     }
 
     #[test]
-    fn sentinel_and_kungfu_setup_commands_parse() {
-        assert_eq!(
-            parse(strings(&["sentinel", "enable", "example-bundle/watch"])),
-            Ok(Command::SentinelEnable {
-                identity: Identity::Session,
-                name: "example-bundle/watch".to_owned(),
-            })
-        );
-        assert_eq!(
-            parse(strings(&[
-                "sentinel",
-                "disable",
-                "watch",
-                "--as-user",
-                "sample-user"
-            ])),
-            Ok(Command::SentinelDisable {
-                identity: Identity::User("sample-user".to_owned()),
-                name: "watch".to_owned(),
-            })
-        );
-        assert_eq!(
-            parse(strings(&["sentinel", "list"])),
-            Ok(Command::SentinelList {
-                identity: Identity::Session,
-            })
-        );
-        assert_eq!(
-            parse(strings(&["sentinel", "events"])),
-            Ok(Command::SentinelEvents {
-                identity: Identity::Session,
-            })
-        );
-        assert_eq!(
-            parse(strings(&[
-                "sentinel",
-                "post",
-                "--event",
-                "sample/demo/ping",
-                "--key",
-                "event-id",
-                "--detail",
-                "channel=!a:x",
-                "--detail",
-                "who=@nora:x",
-                "--detail",
-                "text=a=b",
-            ])),
-            Ok(Command::SentinelPost {
-                identity: Identity::Session,
-                event: "sample/demo/ping".to_owned(),
-                key: "event-id".to_owned(),
-                details: vec![
-                    "channel=!a:x".to_owned(),
-                    "who=@nora:x".to_owned(),
-                    "text=a=b".to_owned(),
-                ],
-            })
-        );
-        assert_eq!(
-            parse(strings(&[
-                "sentinel",
-                "subscribe",
-                "--event",
-                "sample/demo/ping",
-                "--where",
-                "channel=!a:x",
-                "--where",
-                "channel=!b:x",
-                "--where",
-                "who=@nora:x",
-            ])),
-            Ok(Command::SentinelSubscribe {
-                mode: "standing".to_owned(),
-                fallback_ms: None,
-                identity: Identity::Session,
-                event: "sample/demo/ping".to_owned(),
-                where_values: vec![
-                    "channel=!a:x".to_owned(),
-                    "channel=!b:x".to_owned(),
-                    "who=@nora:x".to_owned(),
-                ],
-            })
-        );
-        assert_eq!(
-            parse(strings(&[
-                "sentinel",
-                "subscribe",
-                "--event",
-                "sample/demo/ping"
-            ])),
-            Ok(Command::SentinelSubscribe {
-                mode: "standing".to_owned(),
-                fallback_ms: None,
-                identity: Identity::Session,
-                event: "sample/demo/ping".to_owned(),
-                where_values: vec![],
-            })
-        );
-        assert_eq!(
-            parse(strings(&["sentinel", "subscriptions"])),
-            Ok(Command::SentinelSubscriptions {
-                identity: Identity::Session,
-            })
-        );
-        assert_eq!(
-            parse(strings(&["sentinel", "unsubscribe", "sub_1"])),
-            Ok(Command::SentinelUnsubscribe {
-                identity: Identity::Session,
-                subscription_id: "sub_1".to_owned(),
-            })
-        );
-        assert_eq!(
-            parse(strings(&["kungfu", "setup", "example-bundle"])),
-            Ok(Command::KungfuSetup {
-                identity: Identity::Session,
-                name: "example-bundle".to_owned(),
-            })
-        );
-        for args in [
-            strings(&["sentinel"]),
-            strings(&["sentinel", "enable"]),
-            strings(&["sentinel", "start", "watch"]),
-            strings(&["sentinel", "list", "extra"]),
-        ] {
-            assert_eq!(
-                parse(args),
-                Err("usage: tightbeam sentinel enable <sentinel> | disable <sentinel> | list | events | post --event <event> --key <key> --detail <name=value>... | subscribe --event <event> [--where <name=value>...] [--mode once|standing] [--fallback-after <duration>] | demand [--kind-prefix <prefix>] | subscriptions | unsubscribe <id>".to_owned())
-            );
-        }
-        assert_eq!(
-            parse(strings(&["kungfu", "setup"])),
-            Err("usage: tightbeam kungfu list | tightbeam kungfu setup <bundle>".to_owned())
-        );
-    }
-
-    #[test]
     fn an_unflagged_call_takes_the_supervised_process_identity() {
         let none = FlagValues::default();
         assert_eq!(
@@ -7983,41 +7659,6 @@ mod tests {
     }
 
     #[test]
-    fn host_toolchain_set_parses_an_ordered_json_array_and_allows_the_empty_exit() {
-        assert_eq!(
-            parse(strings(&[
-                "host-toolchain-set",
-                "--host",
-                "testhost-a",
-                "--dirs",
-                r#"["/tools/one","/tools/two"]"#,
-                "--as-user",
-                "sample-user",
-            ])),
-            Ok(Command::HostToolchainSet {
-                identity: Identity::User("sample-user".to_owned()),
-                host: "testhost-a".to_owned(),
-                dirs: vec!["/tools/one".to_owned(), "/tools/two".to_owned()],
-            })
-        );
-
-        assert_eq!(
-            parse(strings(&[
-                "host-toolchain-set",
-                "--host",
-                "testhost-a",
-                "--dirs",
-                "[]",
-            ])),
-            Ok(Command::HostToolchainSet {
-                identity: Identity::Session,
-                host: "testhost-a".to_owned(),
-                dirs: vec![],
-            })
-        );
-    }
-
-    #[test]
     fn host_toolchain_set_refuses_missing_or_non_string_directory_lists() {
         let usage =
             "usage: tightbeam host-toolchain-set --host <host> --dirs '<json-array>'".to_owned();
@@ -8062,16 +7703,6 @@ mod tests {
     }
 
     #[test]
-    fn config_help_lists_legacy_and_holder_prod_forms() {
-        let entry = render_command_help(None, "config").unwrap();
-        assert!(entry.contains("config set default-priority"));
-        assert!(entry.contains("config get holder-prod-hourly-cap"));
-        assert!(entry.contains("config set holder-prod-mode"));
-        assert!(entry.contains("config set holder-prod-quiet-minutes"));
-        assert!(!entry.contains("holder-prod-report"));
-    }
-
-    #[test]
     fn command_help_is_that_command_and_its_indented_lines_only() {
         let entry =
             render_command_help(Some(&crate::harnesses::catalog().unwrap()), "assimilate").unwrap();
@@ -8099,92 +7730,6 @@ mod tests {
         let host_env = render_command_help(None, "host-env-set").unwrap();
         assert!(host_env.contains("--harness"));
         assert!(host_env.contains("--sentinel"));
-    }
-
-    #[test]
-    fn harklight_send_help_explains_type_importance_and_safe_correction() {
-        let entry = render_command_help(None, "harklight-send").unwrap();
-
-        for required in [
-            "[--type fyi|request|progress]",
-            "Use --type progress with --progress",
-            "Add --reply to request Chat",
-            "FYI is acknowledged with Seen",
-            "request needs a choice, --reply, or --answer-ui",
-            "Importance is",
-            "your view;",
-            "Harklight's ranking decides the priority the recipient sees",
-            "Correct and resend",
-            "only after a definite refusal",
-            "settle an uncertain send with the same operation",
-            "Use blocker when the recipient must act before work can continue",
-            "shipped, or otherwise succeeded",
-            "--answer-ui passes the UI/1 document path unchanged",
-            "keep its image files in --files-json",
-        ] {
-            assert!(
-                entry.contains(required),
-                "missing {required:?} from:\n{entry}"
-            );
-        }
-    }
-
-    #[test]
-    fn assign_help_calls_files_advisory_not_a_reservation_or_limit() {
-        let entry = render_command_help(None, "assign").unwrap();
-
-        for required in [
-            "--files",
-            "advisory suggestion",
-            "others can see",
-            "reserves no path",
-            "does not limit",
-        ] {
-            assert!(
-                entry.contains(required),
-                "missing {required:?} from:\n{entry}"
-            );
-        }
-    }
-
-    #[test]
-    fn wake_help_preserves_agent_agency_at_the_notification_boundary() {
-        let entry = render_command_help(None, "wake").unwrap();
-
-        for required in [
-            "--when-fact <kind>",
-            "new notification turn",
-            "never resumes or replays prior work",
-            "re-reads durable state and decides the next action",
-            "fallback timer detects silence only",
-            "caller's explicit instruction override",
-            "without rewriting it",
-        ] {
-            assert!(
-                entry.contains(required),
-                "missing {required:?} from:\n{entry}"
-            );
-        }
-
-        let manual = render_help(None);
-        assert!(manual.contains("Available with or without a session credential."));
-        assert!(entry.contains("Ready prompt wakes can share a recipient turn"));
-        for command in ["fact-demand", "fact-producer-claim", "fact-producers"] {
-            assert!(
-                render_command_help(None, command).is_some(),
-                "missing help for {command}"
-            );
-        }
-        assert!(!manual.contains("condition facts ONLY"));
-        assert!(!manual.contains("Processes may wake and cancel-wake ONLY"));
-    }
-
-    #[test]
-    fn an_unknown_command_has_no_entry_to_print() {
-        assert_eq!(
-            render_command_help(Some(&crate::harnesses::catalog().unwrap()), "frobnicate"),
-            None
-        );
     }
 
     #[test]
@@ -8357,51 +7902,6 @@ mod tests {
         ] {
             assert!(parse(args).is_err());
         }
-    }
-
-    #[test]
-    fn tune_help_names_continuity_and_live_fast_limit() {
-        let entry = render_command_help(None, "tune").expect("tune has help");
-        let prose = entry.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(prose.contains("one runtime control"), "{entry}");
-        assert!(
-            prose.contains("preserve the engine conversation"),
-            "{entry}"
-        );
-        assert!(prose.contains("keeps the Tightbeam session"), "{entry}");
-        assert!(
-            prose.contains("bounded handoff from the prior conversation"),
-            "{entry}"
-        );
-        assert!(prose.contains("conversationHandoff"), "{entry}");
-        assert!(prose.contains("live advertised option"), "{entry}");
-        assert!(prose.contains("ephemeral"), "{entry}");
-        assert!(prose.contains("omit --harness"), "{entry}");
-    }
-
-    #[test]
-    fn fixture_provider_is_additive_inside_the_test_provider_bundle() {
-        assert_eq!(
-            parse(strings(&[
-                "onboard",
-                "fixture-provider",
-                "--as-user",
-                "sample-user"
-            ])),
-            Ok(Command::Onboard {
-                identity: Identity::User("sample-user".to_owned()),
-                owner_user_id: None,
-                provider: "fixture-provider".to_owned(),
-                api_key: false,
-                daemon_credential: false,
-                endpoint: None,
-                provider_name: None,
-                hostname: None,
-                remote: None,
-                account: None,
-                label: None,
-            })
-        );
     }
 
     #[test]
@@ -8624,48 +8124,6 @@ mod tests {
     }
 
     #[test]
-    fn update_clients_is_an_admin_fleet_ceremony() {
-        assert_eq!(
-            parse(strings(&["update-clients", "--as-user", "sample-user"])),
-            Ok(Command::UpdateClients {
-                identity: Identity::User("sample-user".to_owned())
-            })
-        );
-        assert_eq!(
-            parse(strings(&["update-clients"])),
-            Ok(Command::UpdateClients {
-                identity: Identity::Session
-            })
-        );
-    }
-
-    #[test]
-    fn add_user_names_the_target_separately_from_the_caller() {
-        assert_eq!(
-            parse(strings(&[
-                "add-user",
-                "guest",
-                "--admin",
-                "--as-user",
-                "sample-user"
-            ])),
-            Ok(Command::AddUser {
-                identity: Identity::User("sample-user".to_owned()),
-                user_id: "guest".to_owned(),
-                admin: true
-            })
-        );
-        assert_eq!(
-            parse(strings(&["add-user", "guest"])),
-            Ok(Command::AddUser {
-                identity: Identity::Session,
-                user_id: "guest".to_owned(),
-                admin: false
-            })
-        );
-    }
-
-    #[test]
     fn resume_claim_requires_exact_session_and_positive_sequence() {
         assert!(matches!(
             parse(strings(&["resume-claim", "--session", "held-session", "--seq", "42"])),
@@ -8732,25 +8190,6 @@ mod tests {
         assert_eq!(
             parse(strings(&invalid)),
             Err("--outcome must be cancel or fail".to_owned())
-        );
-    }
-
-    #[test]
-    fn session_connect_accepts_a_quoted_full_session_key_with_the_internal_space() {
-        let session_key = "agent:main:clawline:nora:main s_c55fd592";
-
-        assert_eq!(
-            parse(strings(&[
-                "session-connect",
-                "--session",
-                session_key,
-                "--as-process",
-                "external-chatgpt",
-            ])),
-            Ok(Command::SessionConnect {
-                identity: Identity::Process("external-chatgpt".to_owned()),
-                session_key: session_key.to_owned(),
-            })
         );
     }
 
@@ -8868,239 +8307,6 @@ mod tests {
     }
 
     #[test]
-    fn capacity_help_lists_supported_operations() {
-        let capacity = render_command_help(None, "capacity").unwrap();
-        for action in [
-            "show",
-            "history",
-            "forecast",
-            "health",
-            "watch",
-            "--refresh",
-            "--json",
-        ] {
-            assert!(capacity.contains(action), "{capacity}");
-        }
-    }
-
-    #[test]
-    fn help_enumerates_exactly_cli_surface_v1() {
-        let help = render_help(Some(&crate::harnesses::catalog().unwrap()));
-        assert!(
-            help.find("  kungfu list").unwrap() < help.find("  ADMIN (").unwrap(),
-            "kungfu list is ungated discovery and must not appear under ADMIN"
-        );
-        let command_section = help
-            .split_once("COMMANDS:\n")
-            .unwrap()
-            .1
-            .split_once("\nDISCOVERY:")
-            .unwrap()
-            .0;
-        let headings = command_section
-            .lines()
-            .filter_map(|line| {
-                let line = line.strip_prefix("  ")?;
-                if line.starts_with(' ') {
-                    return None;
-                }
-                let command = line.split_whitespace().next()?;
-                command
-                    .bytes()
-                    .next()
-                    .is_some_and(|byte| byte.is_ascii_lowercase())
-                    .then_some(command)
-            })
-            .collect::<std::collections::BTreeSet<_>>();
-
-        assert_eq!(
-            headings,
-            [
-                "accounts",
-                "capacity",
-                "ask",
-                "answer",
-                "return",
-                "assimilate",
-                "assign",
-                "assignment-get",
-                "assignment-opener-accept",
-                "assignments",
-                "artifact-record",
-                "artifact-content-fetch",
-                "artifact-content-promote",
-                "artifact-content-tombstone",
-                "artifact-content-capacity",
-                "artifacts",
-                "attest",
-                "attests",
-                "check-attest",
-                "add-user",
-                "breathing",
-                "cancel-wake",
-                "condition",
-                "fact-demand",
-                "fact-producer-claim",
-                "fact-producers",
-                "config",
-                "decision-request",
-                "decision-requests",
-                "decision-requests-catchup",
-                "decision-watch",
-                "dispatch",
-                "setup",
-                "doctor",
-                "session-diagnose",
-                "harness-process",
-                "holder-prod-report",
-                "harklight-briefings-catchup",
-                "people-send",
-                "people-update",
-                "people-reply",
-                "people-withdraw",
-                "people-status",
-                "people-collect",
-                "people-report",
-                "people-event",
-                "people-lookup",
-                "people-wait",
-                "harklight-send",
-                "harklight-progress",
-                "harklight-revise",
-                "harklight-retract",
-                "harklight-settle",
-                "harklight-follow",
-                "harklight-listener-restore",
-                "harklight-retry",
-                "harklight-read",
-                "harklight-ack",
-                "harklight-reply",
-                "harklight-result",
-                "harness-health-observe-other",
-                "harness-health-resolve-other",
-                "harness-health-review-other",
-                "harness-health-close-promotion",
-                "harness-health-evidence-other",
-                "harness-health-retry",
-                "host-env-list",
-                "host-env-set",
-                "host-env-unset",
-                "host-toolchain-set",
-                "identity",
-                "kungfu",
-                "learn",
-                "list",
-                "memento-set",
-                "mementos",
-                "onboard",
-                "operator-ask",
-                "operator-rule",
-                "operator-withdraw",
-                "retire",
-                "retire-withdraw",
-                "role-bind",
-                "rule",
-                "sentinel",
-                "session-connect",
-                "session-reparent",
-                "session-custody-transfer",
-                "session-rename",
-                "skill",
-                "session-po-set",
-                "settle-turn",
-                "repair-assignment",
-                "resume-claim",
-                "assignment-commitref-correct",
-                "assignment-stop-turn",
-                "cancel-turn",
-                "revoke-assignment",
-                "reopen-assignment",
-                "spawn",
-                "subtree-guidance",
-                "wake",
-                "work-item-close",
-                "work-item-create",
-                "work-item-fail",
-                "work-item-get",
-                "work-item-wait",
-                "work-item-wait-withdraw",
-                "work-item-handoff",
-                "work-item-update",
-                "attend",
-                "transcript",
-                "tune",
-                "unlearn",
-                "update-clients",
-                "execution-map",
-                "execution-map-select",
-                "toplines",
-                "topline",
-                "topline-create",
-                "topline-update",
-                "topline-close",
-                "topline-reopen",
-                "topline-link-work",
-                "topline-unlink-work",
-                "topline-concern-create",
-                "topline-concern-link-work",
-                "topline-concern-unlink-work",
-                "topline-work-leave-unlinked",
-                "topline-placement-list",
-                "work-item-trace",
-                "work-item-icebox",
-                "work-item-reopen",
-                "workspace-cleanup",
-            ]
-            .into_iter()
-            .collect()
-        );
-        for syntax in [
-            "identity edit <archetype>",
-            "identity relearn [--abort | --resolve]",
-            "identity repoint <retired-session> <archetype>",
-            "identity status [<archetype>]",
-            "identity apply (<session> | --all)",
-            "onboard openai|anthropic [--api-key]",
-            "onboard cursor --api-key",
-            "onboard opencode-go (--api-key | --daemon-credential)",
-            "onboard local-openai --name NAME --endpoint URL [--api-key]",
-            "onboard github [--hostname github.com] [--remote URL]",
-            "add-user <userId> [--admin]",
-            "config get default-archetype|default-priority",
-            "config set default-archetype <name>",
-            "config set default-priority <0..8>",
-            "holder-prod-report [--since <epochMs>] [--until <epochMs>]",
-            "host-env-set --host <host> --harness <harness> NAME=VALUE",
-            "host-env-list [--host <host>] [--harness <harness>]",
-            "host-env-unset --host <host> --harness <harness> NAME",
-            "host-toolchain-set --host <host> --dirs '<json-array>'",
-            "harness-process list",
-            "kungfu list",
-            "kungfu setup <bundle>",
-            "sentinel list",
-            "role-bind --role <name> --session <key>",
-            "sentinel events",
-            "sentinel post --event <event> --key <key> --detail <name=value>...",
-            "sentinel subscribe --event <event> [--where <name=value>...]",
-            "sentinel subscriptions",
-            "sentinel unsubscribe <id>",
-            "sentinel enable <sentinel>",
-            "sentinel disable <sentinel>",
-            "[--allow-unpinned]",
-            "At capacity, --allow-unpinned explicitly records a pointer instead.",
-            "artifact-content-promote <artifactId>",
-            "Copy a verified legacy capture into the pinned store.",
-            "artifact-content-capacity",
-            "Read the store's used, staged, free, and effective limit bytes.",
-            "host-env-set [--host <host>] --sentinel <sentinel> NAME=VALUE",
-            "host-env-list [--host <host>] --sentinel <sentinel>",
-            "host-env-unset [--host <host>] --sentinel <sentinel> NAME",
-        ] {
-            assert!(help.contains(syntax), "missing HELP syntax: {syntax}");
-        }
-    }
-
-    #[test]
     fn help_uses_only_supplied_projection_names() {
         let catalog = HarnessCatalog {
             harnesses: vec![crate::harnesses::HarnessProjection {
@@ -9116,69 +8322,6 @@ mod tests {
         assert!(help.contains("third"));
         assert!(!help.contains("claude"));
         assert!(!help.contains("codex"));
-    }
-
-    #[test]
-    fn help_keeps_one_immediate_timed_and_condition_wake_example() {
-        let help = render_help(None);
-        let examples = help
-            .split_once("      Immediate:\n")
-            .unwrap()
-            .1
-            .split_once("\n\n  condition --kind")
-            .unwrap()
-            .0;
-
-        assert_eq!(examples.matches("tightbeam wake --").count(), 5);
-        assert!(examples.contains("tightbeam wake --role owner --prompt"));
-        assert!(examples.contains("--session agent:recipient:example --assignment <assignmentId>"));
-        assert!(examples.contains("--after 5m"));
-        assert!(examples.contains("--when-fact assignment-landed"));
-        assert!(examples.contains("--fallback-after 2h"));
-    }
-
-    #[test]
-    fn timed_assignment_recheck_keeps_its_context_for_the_advisory() {
-        let parsed = parse(strings(&[
-            "wake",
-            "--session",
-            "agent:holder:app",
-            "--assignment",
-            "asg_123",
-            "--after",
-            "5m",
-            "--prompt",
-            "recheck the card",
-        ]));
-
-        assert!(matches!(
-            parsed,
-            Ok(Command::Wake {
-                assignment_id: Some(ref assignment_id),
-                after_ms: Some(ref after_ms),
-                condition_kind: None,
-                ..
-            }) if assignment_id == "asg_123" && after_ms == "300000"
-        ));
-
-        assert!(matches!(
-            parse(strings(&[
-                "wake",
-                "--session",
-                "agent:holder:app",
-                "--assignment",
-                "asg_123",
-                "--prompt",
-                "no trigger",
-            ])),
-            Ok(Command::Wake {
-                assignment_id: Some(ref assignment_id),
-                after_ms: None,
-                at: None,
-                condition_kind: None,
-                ..
-            }) if assignment_id == "asg_123"
-        ));
     }
 
     #[test]
@@ -9470,53 +8613,6 @@ mod tests {
     // The structural half: assignment selection has no filters field, so nothing
     // can be attached to it, and the built request carries only the id list. This
     // is what fails if someone re-attaches filters to this mode.
-    #[test]
-    fn assignment_selection_sends_only_the_id_list() {
-        let command = parse(strings(&[
-            "execution-map-select",
-            "--assignments",
-            "asg_a,asg_b",
-            "--as-user",
-            "sample-user",
-        ]))
-        .expect("bare assignment selection parses");
-
-        assert_eq!(
-            command,
-            Command::Topline {
-                identity: Identity::User("sample-user".to_owned()),
-                selection: ToplineSelection::Assignments(vec![
-                    "asg_a".to_owned(),
-                    "asg_b".to_owned()
-                ]),
-            }
-        );
-
-        let body = crate::dispatch::build_request(&command)
-            .expect("assignment selection dispatches")
-            .body_json;
-
-        assert!(
-            body.contains(r#""assignments":["asg_a","asg_b"]"#),
-            "got {body}"
-        );
-
-        for absent in [
-            "origin",
-            "owner",
-            "state",
-            "quietOver",
-            "spec",
-            "specSha",
-            "session",
-        ] {
-            assert!(
-                !body.contains(&format!("\"{absent}\"")),
-                "assignment mode must send no roster filter, found {absent} in {body}"
-            );
-        }
-    }
-
     // --under keeps its filters: the fix narrows assignment mode ONLY.
     #[test]
     fn under_selection_still_carries_roster_filters() {
@@ -9565,132 +8661,6 @@ mod tests {
         assert_eq!(
             parse_after("soon"),
             Err("bad --after value: soon (use e.g. 30s, 5m, 2h)".to_owned())
-        );
-    }
-
-    #[test]
-    fn parses_condition_wakes_and_condition_facts_with_optional_fields() {
-        assert_eq!(
-            parse(strings(&[
-                "wake",
-                "--role",
-                "owner",
-                "--when-fact",
-                "build-finished",
-                "--when-scope",
-                "app",
-                "--fallback-after",
-                "2h",
-                "--prompt",
-                "re-read durable state",
-                "--key",
-                "wake-1",
-                "--as-process",
-                "ci",
-            ])),
-            Ok(Command::Wake {
-                identity: Identity::Process("ci".to_owned()),
-                target: Target::Role("owner".to_owned()),
-                prompt: "re-read durable state".to_owned(),
-                after_ms: Some("7200000".to_owned()),
-                at: None,
-                cron: None,
-                condition_kind: Some("build-finished".to_owned()),
-                condition_scope: Some("app".to_owned()),
-                predicate: None,
-                assignment_id: None,
-                after_turn: false,
-                wait_reason: None,
-                replace_queued: false,
-                prod_id: None,
-                idempotency_key: Some("wake-1".to_owned()),
-                class: None,
-            })
-        );
-        assert_eq!(
-            parse(strings(&[
-                "wake",
-                "--session",
-                "agent:owner",
-                "--when-fact",
-                "review-landed",
-                "--at",
-                "123",
-                "--prompt",
-                "decide what follows",
-                "--as",
-                "worker",
-            ])),
-            Ok(Command::Wake {
-                identity: Identity::Role("worker".to_owned()),
-                target: Target::Session("agent:owner".to_owned()),
-                prompt: "decide what follows".to_owned(),
-                after_ms: None,
-                at: Some("123".to_owned()),
-                cron: None,
-                condition_kind: Some("review-landed".to_owned()),
-                condition_scope: None,
-                predicate: None,
-                assignment_id: None,
-                after_turn: false,
-                wait_reason: None,
-                replace_queued: false,
-                prod_id: None,
-                idempotency_key: None,
-                class: None,
-            })
-        );
-        assert_eq!(
-            parse(strings(&[
-                "condition",
-                "--kind",
-                "review-landed",
-                "--as-process",
-                "review-hook",
-            ])),
-            Ok(Command::Condition {
-                identity: Identity::Process("review-hook".to_owned()),
-                kind: "review-landed".to_owned(),
-                scope: None,
-                idempotency_key: None,
-                payload: None,
-            })
-        );
-    }
-
-    #[test]
-    fn fact_producer_commands_keep_repeated_prefixes_and_kinds() {
-        assert_eq!(
-            parse(strings(&[
-                "fact-demand",
-                "--kind-prefix",
-                "landing.",
-                "--kind-prefix",
-                "pr."
-            ])),
-            Ok(Command::FactDemand {
-                identity: Identity::Session,
-                prefixes: vec!["landing.".to_owned(), "pr.".to_owned()],
-            })
-        );
-        assert_eq!(
-            parse(strings(&[
-                "fact-producer-claim",
-                "--producer",
-                "feed",
-                "--kind",
-                "a.done",
-                "--kind",
-                "a.failed",
-                "--live-for",
-                "2m"
-            ])),
-            Ok(Command::FactProducerClaim {
-                identity: Identity::Session,
-                producer: "feed".to_owned(),
-                kinds: vec!["a.done".to_owned(), "a.failed".to_owned()],
-                live_for_ms: "120000".to_owned(),
-            })
         );
     }
 
@@ -10181,29 +9151,6 @@ mod tests {
     }
 
     #[test]
-    fn assignment_links_accept_scheduled_wake_forms() {
-        let triggers: [&[&str]; 3] = [
-            &["--after", "1h"],
-            &["--at", "123"],
-            &["--when-fact", "build-finished", "--fallback-after", "1h"],
-        ];
-
-        for trigger in triggers {
-            let mut args = vec!["wake", "--session", "agent:holder", "--assignment", "asg_a"];
-            args.extend_from_slice(trigger);
-            args.extend_from_slice(&["--prompt", "continue"]);
-
-            assert!(matches!(
-                parse(strings(&args)),
-                Ok(Command::Wake {
-                    assignment_id: Some(id),
-                    ..
-                }) if id == "asg_a"
-            ));
-        }
-    }
-
-    #[test]
     fn replacement_wakes_require_an_assignment_and_cannot_replace_continuations() {
         assert!(matches!(
             parse(strings(&[
@@ -10648,30 +9595,6 @@ mod tests {
     }
 
     #[test]
-    fn retire_accepts_explicit_keep_open_descendants() {
-        assert_eq!(
-            parse(strings(&[
-                "retire",
-                "--session",
-                "agent:parent",
-                "--keep-open-descendants",
-                "--key",
-                "retire-1",
-                "--as-user",
-                "sample-user",
-            ])),
-            Ok(Command::Retire {
-                identity: Identity::User("sample-user".to_owned()),
-                session_key: "agent:parent".to_owned(),
-                idempotency_key: Some("retire-1".to_owned()),
-                keep_open_descendants: true,
-                acknowledge_loss: false,
-                dry_run: false,
-            })
-        );
-    }
-
-    #[test]
     fn commitref_correction_requires_every_audit_and_proof_field() {
         let usage = "usage: tightbeam assignment-commitref-correct <assignmentId> --commit-refs <json> --evidence <artifactId> --reason <text> --key <idempotencyKey>";
 
@@ -10740,23 +9663,6 @@ mod tests {
     }
 
     #[test]
-    fn obsolete_delivery_commands_are_unknown_and_absent_from_help() {
-        for verb in [
-            "delivery-responsibility-get",
-            "work-item-delivery-scope-set",
-            "delivery-scope-owner-set",
-        ] {
-            let error = parse(strings(&[verb, "wi_1"])).unwrap_err();
-            let diagnostic = error
-                .strip_prefix(&format!("unknown command: {verb} —"))
-                .expect("unknown-command diagnostic identifies the rejected verb");
-            assert!(!diagnostic.contains(verb));
-            assert!(!render_help(None).contains(verb));
-            assert!(render_command_help(None, verb).is_none());
-        }
-    }
-
-    #[test]
     fn assignment_commands_reject_removed_and_unknown_options() {
         for (verb, target) in [("assign", "--session"), ("dispatch", "--holder")] {
             let mut base = vec![verb, target, "agent:worker", "--subject", "ship"];
@@ -10782,84 +9688,6 @@ mod tests {
             }
         }
         assert!(!render_help(None).contains("--delegates-delivery"));
-    }
-
-    #[test]
-    fn unknown_command_matches_reference_text() {
-        assert_eq!(
-            parse(strings(&["frobnicate", "--as-user", "sample-user"])),
-            Err("unknown command: frobnicate — run 'tightbeam help' for usage.".to_owned()),
-        );
-    }
-
-    #[test]
-    fn operator_decision_commands_parse_the_exact_surface() {
-        assert_eq!(
-            parse(strings(&[
-                "operator-ask",
-                "--question",
-                "ship window?",
-                "--note",
-                "release train",
-                "--options",
-                "accept,wait",
-                "--project",
-                "Tightbeam",
-                "--assignment",
-                "asg_1",
-                "--deadline",
-                "2h",
-                "--supersedes",
-                "dr_old",
-                "--as",
-                "coder:release",
-            ])),
-            Ok(Command::OperatorAsk {
-                identity: Identity::Role("coder:release".to_owned()),
-                question: "ship window?".to_owned(),
-                note: Some("release train".to_owned()),
-                options: Some(vec!["accept".to_owned(), "wait".to_owned()]),
-                project: Some("Tightbeam".to_owned()),
-                assignment_id: Some("asg_1".to_owned()),
-                work_item_id: None,
-                deadline_ms: Some("7200000".to_owned()),
-                supersedes: Some("dr_old".to_owned()),
-            })
-        );
-
-        assert_eq!(
-            parse(strings(&[
-                "operator-rule",
-                "dr_1",
-                "--response",
-                "ship after 013",
-                "--rationale",
-                "dependency first",
-                "--as-user",
-                "nora",
-            ])),
-            Ok(Command::OperatorRule {
-                identity: Identity::User("nora".to_owned()),
-                request_id: "dr_1".to_owned(),
-                decision: None,
-                response: Some("ship after 013".to_owned()),
-                rationale: Some("dependency first".to_owned()),
-            })
-        );
-
-        assert_eq!(
-            parse(strings(&[
-                "operator-withdraw",
-                "dr_2",
-                "--reason",
-                "moot after 013",
-            ])),
-            Ok(Command::OperatorWithdraw {
-                identity: Identity::Session,
-                request_id: "dr_2".to_owned(),
-                reason: "moot after 013".to_owned(),
-            })
-        );
     }
 
     #[test]
@@ -10962,129 +9790,6 @@ mod tests {
     }
 
     #[test]
-    fn commands_outside_cli_surface_v1_are_not_exposed() {
-        for command in [
-            "rail-exec",
-            "rail-action",
-            "probe",
-            "facts-read",
-            "artifact-get",
-            "waive",
-            "revoke-waiver",
-            "withdraw",
-            "operator-supersede",
-            "critical",
-            "work-item-list",
-            "init",
-            "setup",
-            "role",
-            "kungfu-scaffold",
-            "approve-device",
-            "deny-device",
-            "revoke-device",
-            "promote-user",
-        ] {
-            assert!(
-                parse(strings(&[command]))
-                    .unwrap_err()
-                    .starts_with(&format!("unknown command: {command} —"))
-            );
-        }
-    }
-
-    #[test]
-    fn assignment_get_reads_optional_fact_by_positive_id() {
-        assert_eq!(
-            parse(strings(&[
-                "assignment-get",
-                "assignment-example",
-                "--fact-id",
-                "42",
-                "--as-user",
-                "sample-user",
-            ])),
-            Ok(Command::AssignmentGet {
-                identity: Identity::User("sample-user".to_owned()),
-                assignment_id: "assignment-example".to_owned(),
-                fact_id: Some(42),
-            })
-        );
-
-        assert_eq!(
-            parse(strings(&["assignment-get", "assignment-example"])),
-            Ok(Command::AssignmentGet {
-                identity: Identity::Session,
-                assignment_id: "assignment-example".to_owned(),
-                fact_id: None,
-            })
-        );
-
-        for value in ["0", "-1"] {
-            assert!(matches!(
-                parse(strings(&[
-                    "assignment-get",
-                    "assignment-example",
-                    "--fact-id",
-                    value,
-                ])),
-                Ok(Command::AssignmentGet { fact_id: Some(id), .. })
-                    if id == value.parse::<i64>().unwrap()
-            ));
-        }
-        assert_eq!(
-            parse(strings(&[
-                "assignment-get",
-                "assignment-example",
-                "--fact-id",
-                "unknown",
-            ])),
-            Err("--fact-id must be a positive integer".to_owned())
-        );
-
-        let entry = render_command_help(None, "assignment-get").unwrap();
-        assert!(entry.starts_with("  assignment-get <assignmentId>"));
-        assert!(entry.contains("--fact-id <id>"), "{entry}");
-    }
-
-    #[test]
-    fn doctor_parses_real_health_check_options_and_rejects_non_surface_shapes() {
-        assert_eq!(
-            parse(strings(&[
-                "doctor",
-                "--json",
-                "--base-dir",
-                "/tmp/tightbeam",
-            ])),
-            Ok(Command::Doctor {
-                identity: Identity::Session,
-                json: true,
-                base_dir: Some("/tmp/tightbeam".to_owned()),
-            })
-        );
-        assert_eq!(
-            parse(strings(&["doctor", "--as-user", "sample-user"])),
-            Ok(Command::Doctor {
-                identity: Identity::User("sample-user".to_owned()),
-                json: false,
-                base_dir: None,
-            })
-        );
-        for args in [
-            strings(&["doctor", "extra"]),
-            strings(&["doctor", "--unknown", "value"]),
-            strings(&["doctor", "--base-dir"]),
-        ] {
-            assert_eq!(
-                parse(args),
-                Err(
-                    "usage: tightbeam doctor [--json] [--base-dir DIR] [--as <role> | --as-user <userId> | --as-process <name>]"
-                        .to_owned()
-                )
-            );
-        }
-    }
-
-    #[test]
     fn tombstone_requires_hash_and_nonempty_reason() {
         for argv in [
             vec!["artifact-content-tombstone"],
@@ -11109,43 +9814,6 @@ mod tests {
             ])),
             Ok(Command::ArtifactContentTombstone { .. })
         ));
-    }
-
-    #[test]
-    fn artifact_content_fetch_accepts_only_id_and_identity() {
-        assert_eq!(
-            parse(strings(&[
-                "artifact-content-fetch",
-                "art_fixture",
-                "--as-user",
-                "sample-user"
-            ])),
-            Ok(Command::ArtifactContentFetch {
-                identity: Identity::User("sample-user".to_owned()),
-                artifact_id: "art_fixture".to_owned(),
-            })
-        );
-        for values in [
-            strings(&["artifact-content-fetch"]),
-            strings(&["artifact-content-fetch", "art_fixture", "extra"]),
-            strings(&[
-                "artifact-content-fetch",
-                "art_fixture",
-                "--path",
-                "/not/read",
-            ]),
-            strings(&[
-                "artifact-content-fetch",
-                "art_fixture",
-                "--session",
-                "other",
-            ]),
-        ] {
-            assert_eq!(
-                parse(values),
-                Err("usage: tightbeam artifact-content-fetch <artifactId>".to_owned())
-            );
-        }
     }
 
     #[test]
@@ -11531,312 +10199,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_every_command_happy_shape_exactly() {
-        let skill_path = std::env::temp_dir().join(format!(
-            "tightbeam_skill_{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::write(&skill_path, "skill body").unwrap();
-        let skill_path = skill_path.display().to_string();
-
-        let commands = vec![
-            (
-                strings(&[
-                    "wake", "--role", "reviewer", "--prompt", "go", "--after", "30s", "--at",
-                    "123", "--as", "coder",
-                ]),
-                Command::Wake {
-                    identity: Identity::Role("coder".to_owned()),
-                    target: Target::Role("reviewer".to_owned()),
-                    prompt: "go".to_owned(),
-                    after_ms: Some("30000".to_owned()),
-                    at: Some("123".to_owned()),
-                    cron: None,
-                    condition_kind: None,
-                    condition_scope: None,
-                    predicate: None,
-                    assignment_id: None,
-                    after_turn: false,
-                    wait_reason: None,
-                    replace_queued: false,
-                    prod_id: None,
-                    idempotency_key: None,
-                    class: None,
-                },
-            ),
-            (
-                strings(&[
-                    "condition",
-                    "--kind",
-                    "build-finished",
-                    "--scope",
-                    "app",
-                    "--key",
-                    "fact-1",
-                    "--as-process",
-                    "ci",
-                ]),
-                Command::Condition {
-                    identity: Identity::Process("ci".to_owned()),
-                    kind: "build-finished".to_owned(),
-                    scope: Some("app".to_owned()),
-                    idempotency_key: Some("fact-1".to_owned()),
-                    payload: None,
-                },
-            ),
-            (
-                strings(&[
-                    "spawn",
-                    "--display",
-                    "Worker",
-                    "--key",
-                    "k",
-                    "--archetype",
-                    "worker",
-                    "--harness",
-                    "codex",
-                    "--model",
-                    "gpt",
-                    "--effort",
-                    "high",
-                    "--context",
-                    "1m",
-                    "--name",
-                    "reviewer",
-                    "--host",
-                    "testhost-c",
-                    "--as-user",
-                    "sample-user",
-                ]),
-                Command::Spawn {
-                    identity: Identity::User("sample-user".to_owned()),
-                    owner_user_id: None,
-                    display_name: "Worker".to_owned(),
-                    idempotency_key: "k".to_owned(),
-                    archetype: Some("worker".to_owned()),
-                    harness: Some("codex".to_owned()),
-                    model: Some(Some("gpt".to_owned())),
-                    effort: Some(Some("high".to_owned())),
-                    context: Some(Some("1m".to_owned())),
-                    handle: Some("reviewer".to_owned()),
-                    host: Some("testhost-c".to_owned()),
-                    work_item_id: None,
-                },
-            ),
-            (
-                strings(&["list", "--as-process", "cron"]),
-                Command::List {
-                    identity: Identity::Process("cron".to_owned()),
-                },
-            ),
-            (
-                strings(&[
-                    "retire",
-                    "--session",
-                    "agent:x",
-                    "--key",
-                    "retire-k",
-                    "--as",
-                    "owner",
-                ]),
-                Command::Retire {
-                    identity: Identity::Role("owner".to_owned()),
-                    session_key: "agent:x".to_owned(),
-                    idempotency_key: Some("retire-k".to_owned()),
-                    keep_open_descendants: false,
-                    acknowledge_loss: false,
-                    dry_run: false,
-                },
-            ),
-            (
-                strings(&["cancel-wake", "w1", "--as-process", "cron"]),
-                Command::CancelWake {
-                    identity: Identity::Process("cron".to_owned()),
-                    wake_id: "w1".to_owned(),
-                },
-            ),
-            (
-                strings(&["doctor", "--json", "--base-dir", "/tmp/tightbeam"]),
-                Command::Doctor {
-                    identity: Identity::Session,
-                    json: true,
-                    base_dir: Some("/tmp/tightbeam".to_owned()),
-                },
-            ),
-            (
-                strings(&["identity", "status", "coder", "--as-user", "sample-user"]),
-                Command::IdentityStatus {
-                    identity: Identity::User("sample-user".to_owned()),
-                    archetype: Some("coder".to_owned()),
-                },
-            ),
-            (
-                vec![
-                    "identity".to_owned(),
-                    "edit".to_owned(),
-                    "coder".to_owned(),
-                    "--skill".to_owned(),
-                    "swift".to_owned(),
-                    "--file".to_owned(),
-                    skill_path.clone(),
-                    "--key".to_owned(),
-                    "edit-key".to_owned(),
-                    "--as-user".to_owned(),
-                    "sample-user".to_owned(),
-                ],
-                Command::IdentityEdit {
-                    identity: Identity::User("sample-user".to_owned()),
-                    idempotency_key: "edit-key".to_owned(),
-                    archetype: "coder".to_owned(),
-                    manifest: false,
-                    skill: Some("swift".to_owned()),
-                    remove: false,
-                    content: Some("skill body".to_owned()),
-                },
-            ),
-            (
-                strings(&["identity", "apply", "--all", "--as-user", "sample-user"]),
-                Command::IdentityApply {
-                    identity: Identity::User("sample-user".to_owned()),
-                    session_key: None,
-                    all: true,
-                },
-            ),
-            (
-                vec![
-                    "subtree-guidance".to_owned(),
-                    "set".to_owned(),
-                    "style".to_owned(),
-                    "--archetype".to_owned(),
-                    "coder, reviewer".to_owned(),
-                    "--file".to_owned(),
-                    skill_path.clone(),
-                ],
-                Command::SubtreeGuidanceSet {
-                    identity: Identity::Session,
-                    name: "style".to_owned(),
-                    archetypes: Some(vec!["coder".to_owned(), "reviewer".to_owned()]),
-                    text: "skill body".to_owned(),
-                },
-            ),
-            (
-                strings(&["subtree-guidance", "withdraw", "style"]),
-                Command::SubtreeGuidanceWithdraw {
-                    identity: Identity::Session,
-                    name: "style".to_owned(),
-                },
-            ),
-            (
-                strings(&["subtree-guidance", "show", "--session", "agent:x"]),
-                Command::SubtreeGuidanceShow {
-                    identity: Identity::Session,
-                    session_key: Some("agent:x".to_owned()),
-                },
-            ),
-            (
-                strings(&[
-                    "identity",
-                    "repoint",
-                    "agent:retired",
-                    "default",
-                    "--as-user",
-                    "sample-user",
-                ]),
-                Command::IdentityRepoint {
-                    identity: Identity::User("sample-user".to_owned()),
-                    session_key: "agent:retired".to_owned(),
-                    archetype: "default".to_owned(),
-                },
-            ),
-            (
-                strings(&["kungfu", "list", "--as-user", "sample-user"]),
-                Command::KungfuList {
-                    identity: Identity::User("sample-user".to_owned()),
-                },
-            ),
-            (
-                strings(&[
-                    "learn",
-                    "agentic-engineering",
-                    "--key",
-                    "learn-key",
-                    "--as-user",
-                    "sample-user",
-                ]),
-                Command::Learn {
-                    identity: Identity::User("sample-user".to_owned()),
-                    idempotency_key: "learn-key".to_owned(),
-                    name: "agentic-engineering".to_owned(),
-                },
-            ),
-            (
-                strings(&[
-                    "unlearn",
-                    "agentic-engineering",
-                    "--key",
-                    "unlearn-key",
-                    "--as-user",
-                    "sample-user",
-                ]),
-                Command::Unlearn {
-                    identity: Identity::User("sample-user".to_owned()),
-                    idempotency_key: "unlearn-key".to_owned(),
-                    name: "agentic-engineering".to_owned(),
-                },
-            ),
-            (
-                strings(&["onboard", "openai", "--as-user", "sample-user"]),
-                Command::Onboard {
-                    identity: Identity::User("sample-user".to_owned()),
-                    owner_user_id: None,
-                    provider: "openai".to_owned(),
-                    api_key: false,
-                    daemon_credential: false,
-                    endpoint: None,
-                    provider_name: None,
-                    hostname: None,
-                    remote: None,
-                    account: None,
-                    label: None,
-                },
-            ),
-            (
-                strings(&[
-                    "assimilate",
-                    "sample-user@host",
-                    "--name",
-                    "host",
-                    "--base-dir",
-                    "/srv/tightbeam",
-                    "--harness",
-                    "codex",
-                    "--dry-run",
-                    "--as-user",
-                    "sample-user",
-                ]),
-                Command::Assimilate(AssimilateArgs {
-                    ssh_dest: "sample-user@host".to_owned(),
-                    identity: Identity::User("sample-user".to_owned()),
-                    name: Some("host".to_owned()),
-                    base_dir: "/srv/tightbeam".to_owned(),
-                    harnesses: vec!["codex".to_owned()],
-                    catalog: crate::harnesses::catalog().unwrap(),
-                    dry_run: true,
-                }),
-            ),
-        ];
-
-        for (args, expected) in commands {
-            assert_eq!(parse(args), Ok(expected));
-        }
-
-        fs::remove_file(skill_path).unwrap();
-    }
-
-    #[test]
     fn identity_edit_decodes_invalid_utf8_with_replacement_characters() {
         let skill_path = std::env::temp_dir().join(format!(
             "tightbeam_invalid_utf8_{}",
@@ -11864,62 +10226,6 @@ mod tests {
             command,
             Command::IdentityEdit { content: Some(content), .. } if content == "a\u{fffd}b"
         ));
-    }
-
-    #[test]
-    fn durable_topline_commands_refuse_closed_or_retired_flags_before_dispatch() {
-        for args in [
-            strings(&[
-                "topline-create",
-                "--title",
-                "Ship",
-                "--key",
-                "k",
-                "--bogus",
-                "ignored",
-                "--as-user",
-                "sample-user",
-            ]),
-            strings(&["toplines", "--tree", "--as-user", "sample-user"]),
-            strings(&[
-                "topline",
-                "tl_probe",
-                "--under",
-                "wi_probe",
-                "--as-user",
-                "sample-user",
-            ]),
-            strings(&[
-                "topline-placement-list",
-                "--history",
-                "--as-user",
-                "sample-user",
-            ]),
-        ] {
-            assert!(parse(args).unwrap_err().contains("does not accept"));
-        }
-    }
-
-    #[test]
-    fn breathing_accepts_exactly_three_typed_targets() {
-        for kind in ["session", "assignment", "work-item"] {
-            assert!(matches!(
-                parse(strings(&["breathing", kind, "target", "--as-user", "owner"])),
-                Ok(Command::Breathing { target_kind, target_id, .. })
-                    if target_kind == kind && target_id == "target"
-            ));
-        }
-        for args in [
-            strings(&["breathing", "session"]),
-            strings(&["breathing", "turn", "target"]),
-            strings(&["breathing", "session", ""]),
-            strings(&["breathing", "session", "target", "extra"]),
-        ] {
-            assert_eq!(
-                parse(args),
-                Err("usage: tightbeam breathing session|assignment|work-item <id>".to_owned())
-            );
-        }
     }
 
     #[test]

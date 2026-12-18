@@ -12,8 +12,8 @@ defmodule Tightbeam.LifecycleRuntimeFixture do
     [
       {"gateway.ex", "SELECT seq, role, sender, content, attachments", ["index-session", 3, 100],
        [[1, "user", "user:index-owner", "visible", "[]"]]},
-      {"workspace_cleanup.ex", "SELECT sessionKey,nextAt FROM retired_workspace_cleanup", [],
-       [["index-session", 0]]},
+      {"workspace_cleanup.ex", "SELECT sessionKey,nextAt,kind FROM (", [],
+       [["index-session", 0, "cleanup"]]},
       {"escalation.ex", "SELECT COUNT(*) FROM lifecycle_events WHERE kind", ["index-decision"],
        [[2]]}
     ]
@@ -26,7 +26,7 @@ defmodule Tightbeam.LifecycleRuntimeFixture do
             if String.starts_with?(String.trim(sql), prefix) and
                  (String.contains?(sql, "lifecycle_events") or
                     prefix in [
-                      "SELECT sessionKey,nextAt FROM retired_workspace_cleanup"
+                      "SELECT sessionKey,nextAt,kind FROM ("
                     ]),
                do: {sql, [sql | acc]},
                else: {sql, acc}

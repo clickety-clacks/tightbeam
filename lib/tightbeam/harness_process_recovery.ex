@@ -283,7 +283,26 @@ defmodule Tightbeam.HarnessProcess.Recovery do
       File.lstat(row.identity_path <> ".authority") == {:error, :enoent}
   end
 
+  # A launch whose close already failed with no recorded process (kill_failed,
+  # no osPid) and whose identity, authority and terminal files are all
+  # definitively absent on its own host never produced a process. The exit
+  # receipt only exists while the launcher's connection is alive, so the
+  # scheduled sweep, which runs long after, relies on this file evidence.
+  defp never_started?(%{state: "kill_failed", os_pid: nil} = row, _receipt) do
+    Enum.all?(["", ".authority", ".failed"], fn suffix ->
+      file_absent?(%{row | identity_path: row.identity_path <> suffix})
+    end)
+  end
+
   defp never_started?(_, _), do: false
+
+  defp file_absent?(row) do
+    case HarnessProcess.read_identity_file(row, 1_000) do
+      {:error, {:identity_unavailable, :enoent}} -> true
+      {:error, {:identity_unavailable, 1, message}} -> String.contains?(message, "No such file")
+      _ -> false
+    end
+  end
 
   def terminal_record(row) do
     case HarnessProcess.read_identity_file(

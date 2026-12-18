@@ -7,6 +7,6 @@
     "tightbeam": "bin/tightbeam",
     "tightbeam-gateway": "bin/tightbeam-gateway"
   },
-  "files": ["bin", "release"],
+  "files": ["bin", "libexec", "release"],
   "engines": { "node": ">=20" }
 }

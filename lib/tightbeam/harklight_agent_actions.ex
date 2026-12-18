@@ -3,17 +3,25 @@ defmodule Tightbeam.HarklightAgentActions do
 
   alias Tightbeam.{
     DB,
+    HarklightAccounts,
     HarklightAgent,
+    HarklightEnrollment,
     HarklightFailures,
     HarklightLifecycle,
     HarklightMessageView,
     HarklightReceipts,
     HarklightSend,
+    HarklightUserAccounts,
     HarklightWakes,
     Id,
     Org,
     Placement
   }
+
+  defdelegate connect(db, owner, params, base_dir), to: HarklightEnrollment
+  defdelegate connection_status(db, owner, params), to: HarklightEnrollment, as: :status
+  defdelegate set_default_command(db, owner, params), to: HarklightUserAccounts
+  defdelegate route_request(db, owner, call, run), to: HarklightUserAccounts
 
   @statuses ~w(received applied refused)
 
@@ -77,6 +85,7 @@ defmodule Tightbeam.HarklightAgentActions do
          {:ok, op_id} <- operation_id(call.params[:op_id]),
          {:ok, _wake, _turn, ^request, line} <- delivered_event(db, call, handle, event),
          {:ok, target, argv} <- action(command, JSON.decode!(line), value),
+         {:ok, opts} <- HarklightAccounts.handle_opts(db, opts, handle),
          {:ok, runner} <- HarklightSend.runner(opts) do
       run_operation(db, call, runner, command, target, argv, handle, event, op_id)
     else
@@ -117,9 +126,10 @@ defmodule Tightbeam.HarklightAgentActions do
 
     with true <- is_binary(session) and call[:principal] == {:session, session},
          true <- call[:transport_session_key] == session,
-         %{state: "active", host: ^host} <- Org.get(db, session),
+         %{state: "active"} <- Org.get(db, session),
          :ok <- allowed_params(call.params, allowed),
-         {:ok, handle} <- required_text(call.params[:handle]) do
+         {:ok, handle} <- required_text(call.params[:handle]),
+         :ok <- HarklightUserAccounts.authorize_handle(db, call, handle) do
       case DB.query(
              db,
              """

@@ -31,7 +31,6 @@ Tightbeam.Assignments -> Tightbeam.StateVisibility
 Tightbeam.Assignments -> Tightbeam.Supervision
 Tightbeam.AttachmentDelivery -> Tightbeam.Assets
 Tightbeam.AttachmentDelivery -> Tightbeam.Firehose.Publisher
-Tightbeam.AttachmentDelivery -> Tightbeam.Harness
 Tightbeam.AttestEvidence -> Tightbeam.FileEffectEvidence
 Tightbeam.AttestEvidence -> Tightbeam.OperationalEvidence
 Tightbeam.AttestEvidence -> Tightbeam.Rules
@@ -110,7 +109,6 @@ Tightbeam.Gateway -> Tightbeam.DeliveryResponsibilities
 Tightbeam.Gateway -> Tightbeam.Devices
 Tightbeam.Gateway -> Tightbeam.DiagnosticExpiry
 Tightbeam.Gateway -> Tightbeam.Dispatch
-Tightbeam.Gateway -> Tightbeam.EffortCheckin
 Tightbeam.Gateway -> Tightbeam.Escalation
 Tightbeam.Gateway -> Tightbeam.FactProducers
 Tightbeam.Gateway -> Tightbeam.FeatureFlags
@@ -171,7 +169,6 @@ Tightbeam.Gateway -> Tightbeam.SubtreeGuidance
 Tightbeam.Gateway -> Tightbeam.Supervision
 Tightbeam.Gateway -> Tightbeam.TerminalCredentialFailure
 Tightbeam.Gateway -> Tightbeam.Toplines
-Tightbeam.Gateway -> Tightbeam.WaitLinks
 Tightbeam.Gateway -> Tightbeam.WaitReason
 Tightbeam.Gateway -> Tightbeam.Wire.Payloads
 Tightbeam.Gateway -> Tightbeam.Wire.Router
@@ -213,7 +210,6 @@ Tightbeam.JobTrace -> Tightbeam.Mementos
 Tightbeam.LaneManager -> Tightbeam.HarnessHealth
 Tightbeam.LaneManager -> Tightbeam.HarnessProcess
 Tightbeam.LaneManager -> Tightbeam.HarnessRecoveryNotice
-Tightbeam.LaneManager -> Tightbeam.SchedulerMisses
 Tightbeam.Ledger -> Tightbeam.FeatureFlags
 Tightbeam.Ledger -> Tightbeam.Firehose.Publisher
 Tightbeam.Ledger -> Tightbeam.HarnessHealth
@@ -237,7 +233,6 @@ Tightbeam.NoticeSubmission -> Tightbeam.Productions.Bubble
 Tightbeam.NoticeSubmission -> Tightbeam.ReminderDelivery
 Tightbeam.Org -> Tightbeam.AdminProjection
 Tightbeam.Org -> Tightbeam.Escalation
-Tightbeam.Org -> Tightbeam.FeatureFlags
 Tightbeam.Org -> Tightbeam.Firehose.Publisher
 Tightbeam.Org -> Tightbeam.HarklightWakes
 Tightbeam.Org -> Tightbeam.HarnessRecoveryNotice
@@ -384,7 +379,6 @@ Tightbeam.SessionLane -> Tightbeam.StaleTurnSettlement
 Tightbeam.SessionReparent -> Tightbeam.Assignments
 Tightbeam.SessionReparent -> Tightbeam.Org
 Tightbeam.Spinup -> Tightbeam.Credentials
-Tightbeam.Spinup -> Tightbeam.FeatureFlags
 Tightbeam.Spinup -> Tightbeam.Harness
 Tightbeam.Spinup -> Tightbeam.Harness.Antigravity
 Tightbeam.Spinup -> Tightbeam.Harness.Cursor
@@ -417,7 +411,6 @@ Tightbeam.Unroutable -> Tightbeam.Credentials
 Tightbeam.Unroutable -> Tightbeam.Harness
 Tightbeam.Unroutable -> Tightbeam.ModelCatalog
 Tightbeam.WaitLinks -> Tightbeam.Escalation
-Tightbeam.WaitLinks -> Tightbeam.FeatureFlags
 Tightbeam.WaitLinks -> Tightbeam.StateResources
 Tightbeam.WaitLinks -> Tightbeam.StateVisibility
 Tightbeam.Wakes -> Tightbeam.Assignments
@@ -453,7 +446,6 @@ Tightbeam.WorkItemIndicators -> Tightbeam.StateVisibility
 Tightbeam.WorkItemSummary -> Tightbeam.Firehose.Hub
 Tightbeam.WorkItemSummary -> Tightbeam.Firehose.Publisher
 Tightbeam.WorkItemSummary -> Tightbeam.StateResources
-Tightbeam.WorkItemWaits -> Tightbeam.FeatureFlags
 Tightbeam.WorkItemWaits -> Tightbeam.RowReactions
 Tightbeam.WorkItems -> Tightbeam.Devices
 Tightbeam.WorkItems -> Tightbeam.Firehose.Publisher

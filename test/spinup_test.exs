@@ -116,6 +116,7 @@ defmodule Tightbeam.SpinupTest do
       File.mkdir_p!(Path.dirname(adapter))
       File.write!(adapter, "#!/bin/sh\n")
       File.chmod!(adapter, 0o755)
+      stage_codex_manifest!(ctx.base_dir)
       {"", 0}
     end
 
@@ -158,6 +159,7 @@ defmodule Tightbeam.SpinupTest do
       File.mkdir_p!(Path.dirname(adapter))
       File.write!(adapter, "#!/bin/sh\n")
       File.chmod!(adapter, 0o755)
+      stage_codex_manifest!(ctx.base_dir)
       {"", 0}
     end
 
@@ -313,6 +315,9 @@ defmodule Tightbeam.SpinupTest do
         String.contains?(script, "node -e") ->
           {"tightbeam adapter patch: applied\n", 0}
 
+        String.contains?(script, "cat ") ->
+          {JSON.encode!(%{"version" => Tightbeam.Harness.Codex.adapter_version()}), 0}
+
         true ->
           {"", 0}
       end
@@ -324,7 +329,7 @@ defmodule Tightbeam.SpinupTest do
                sh: sh
              )
 
-    commands = receive_commands(6)
+    commands = receive_commands(7)
     install = Enum.find(commands, &String.contains?(List.last(&1), "npm install"))
     assert List.last(install) =~ "--prefix"
 
@@ -480,6 +485,20 @@ defmodule Tightbeam.SpinupTest do
     path
   end
 
+  defp stage_codex_manifest!(base_dir) do
+    manifest =
+      Path.join([
+        base_dir,
+        "adapters",
+        "node_modules",
+        Tightbeam.Harness.Codex.install_package(),
+        "package.json"
+      ])
+
+    File.mkdir_p!(Path.dirname(manifest))
+    File.write!(manifest, JSON.encode!(%{"version" => Tightbeam.Harness.Codex.adapter_version()}))
+  end
+
   defp stage_pi!(base_dir) do
     path = Path.join([base_dir, "adapters", "node_modules", ".bin", "pi-acp"])
     package_json = Path.join([base_dir, "adapters", "node_modules", "pi-acp", "package.json"])
@@ -487,7 +506,7 @@ defmodule Tightbeam.SpinupTest do
     File.write!(path, "#!/bin/sh\nexit 0\n")
     File.chmod!(path, 0o755)
     File.mkdir_p!(Path.dirname(package_json))
-    File.write!(package_json, JSON.encode!(%{"version" => "0.0.34"}))
+    File.write!(package_json, JSON.encode!(%{"version" => "0.0.35"}))
     path
   end
 

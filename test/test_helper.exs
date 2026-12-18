@@ -267,41 +267,13 @@ end
 # a multi-sender race means reading the target's own books rather than trusting
 # mailbox order between processes that never exchanged a message.
 # test/support/test_case.ex documents the sanctioned ones.
-# The pinned-bundle acceptance test (:cursor_bundle) inspects the LIVE
-# cursor-agent vendor bundle — its shas and its credential-store selector code.
-# That verdict can only be earned on a machine holding the pinned bundle; no
-# committed fixture can stand in for it (the point is the real bytes). Unlike
-# the prerequisites above, cursor-agent is not something every contributor or
-# CI runner installs, so absence here is a DECLARED exclusion — visible in the
-# run's excluded count — rather than a suite refusal or a silent skip. Where
-# the resolved launcher has its vendor bundle, the test always runs.
-cursor_bundle_installed? =
-  case System.find_executable("cursor-agent") do
-    nil ->
-      false
-
-    launcher ->
-      case System.cmd("realpath", [launcher], stderr_to_stdout: true) do
-        {canonical, 0} ->
-          canonical
-          |> String.trim()
-          |> Path.dirname()
-          |> Path.join("index.js")
-          |> File.regular?()
-
-        _ ->
-          false
-      end
-  end
-
-cursor_bundle_exclusions = if cursor_bundle_installed?, do: [], else: [cursor_bundle: true]
 
 # The real-adapter switch suite (test/real_adapter_switch_e2e_test.exs) calls real
 # models through a separately running, signed-in test instance. It is opt-in only:
 # `--only real_adapter_switch` selects it, and it never runs in an ordinary run.
 ExUnit.start(
   assert_receive_timeout: 1_000,
-  exclude: [real_adapter_switch: true] ++ cursor_bundle_exclusions
+  exclude: [real_adapter_switch: true]
 )
 
 suite_tmp = Application.fetch_env!(:tightbeam, :test_suite_tmp)

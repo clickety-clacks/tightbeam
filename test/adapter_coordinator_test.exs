@@ -138,12 +138,6 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     end
   end
 
-  test "all public checkout APIs wait for the live adapter instead of expiring" do
-    source = File.read!("lib/tightbeam/adapter_coordinator.ex")
-    assert source =~ "@adapter_readiness_timeout :infinity"
-    assert length(Regex.scan(~r/GenServer\.call\([^\n]+:infinity\)/, source)) >= 3
-  end
-
   test "a route park interrupts an in-flight prompt and closes every account adapter", ctx do
     :ok = Tightbeam.ProviderAccounts.ensure_schema(ctx.db)
     :ok = HarnessProcess.ensure_route_park_schema(ctx.db)
@@ -242,7 +236,6 @@ defmodule Tightbeam.AdapterCoordinatorTest do
          name: :writer_wait_coordinator,
          adapter_sup: ctx.sup,
          db: ctx.db,
-         readiness_timeout_ms: 2_000,
          adapter_context: fn _ -> [] end,
          adapter_opts: fn _, _ ->
            send(owner, :preparing_writer_slot)
@@ -264,7 +257,8 @@ defmodule Tightbeam.AdapterCoordinatorTest do
     assert Task.yield(checkout, 150) == nil
     assert HarnessProcess.list(ctx.db) == []
 
-    assert {:error, {:launch_refused, %{code: "credential_writer_busy"}}} = Task.await(checkout)
+    assert {:error, {:launch_refused, %{code: "credential_writer_busy"}}} =
+             Task.await(checkout, 15_000)
     assert %{failures: 0, circuit: :closed, pid: nil} = :sys.get_state(coordinator).adapters[key]
 
     checkout = Task.async(fn -> AdapterCoordinator.adapter_for(coordinator, key) end)

@@ -145,7 +145,13 @@ defmodule Tightbeam.RowReactions.Snapshot do
   end
 
   def current(txn, %{"kind" => kind, "workItemId" => id} = event, _recorded)
-      when kind in ["work_item_observation", "work_item_state_change", "work_item_state_created"] do
+      when kind in [
+             "work_item_observation",
+             "work_item_state_change",
+             "work_item_state_created",
+             "work_item_modified",
+             "work_item_current_state"
+           ] do
     item =
       one(
         txn,
@@ -185,8 +191,7 @@ defmodule Tightbeam.RowReactions.Snapshot do
           {source, _} -> source["id"] == event["id"]
           _ -> false
         end,
-      "work_item_followthrough_enabled" =>
-        Tightbeam.RowReactions.WorkItemFollowthrough.enabled?(),
+      "work_item_followthrough_enabled" => true,
       "work_item_supervision" => Tightbeam.RowReactions.WorkItemFollowthrough.route(txn, item),
       "work_item_wait_active" => Tightbeam.WorkItemWaits.active_in_txn?(txn, id),
       "has_assignments" =>
@@ -293,8 +298,18 @@ defmodule Tightbeam.RowReactions.Snapshot do
     }
   end
 
-  def current(txn, %{"kind" => "assignment_start", "after" => after_event}, _recorded) do
-    context = assignment_context(txn, after_event["assignment"]["id"])
+  def current(txn, %{"kind" => kind, "after" => after_event} = event, _recorded)
+      when kind in ["assignment_start", "assignment_state_change", "assignment_current_state"] do
+    caller =
+      case event do
+        %{"kind" => "assignment_state_change", "principal" => %{"kind" => "session", "id" => id}} ->
+          id
+
+        _ ->
+          nil
+      end
+
+    context = assignment_context(txn, after_event["assignment"]["id"], caller)
 
     %{
       "assignment" => context.assignment,
@@ -409,7 +424,7 @@ defmodule Tightbeam.RowReactions.Snapshot do
     end
   end
 
-  def assignment_context(txn, id) do
+  def assignment_context(txn, id, caller \\ nil) do
     assignment = assignment(txn, id)
     work_item = assignment && work_item(txn, assignment["workItemId"])
 
@@ -439,7 +454,8 @@ defmodule Tightbeam.RowReactions.Snapshot do
         assignment && assignment["currentOpenerSessionKey"],
         assignment && assignment["openedBySession"],
         personal,
-        process_recipient && process_recipient["sessionKey"]
+        process_recipient && process_recipient["sessionKey"],
+        caller
       ]
       |> Enum.filter(&is_binary/1)
 
@@ -575,11 +591,17 @@ defmodule Tightbeam.RowReactions.Snapshot do
     do: {terminal["assignment_id"], terminal["work_item_id"]}
 
   defp subtree_subject(%{"kind" => kind, "after" => %{"assignment" => %{"id" => id}}})
-       when kind in ["assignment_attest", "assignment_start"],
+       when kind in ["assignment_attest", "assignment_start", "assignment_state_change", "assignment_current_state"],
        do: {id, nil}
 
   defp subtree_subject(%{"kind" => kind, "workItemId" => id})
-       when kind in ["work_item_observation", "work_item_state_change", "work_item_state_created"],
+       when kind in [
+              "work_item_observation",
+              "work_item_state_change",
+              "work_item_state_created",
+              "work_item_modified",
+             "work_item_current_state"
+            ],
        do: {nil, id}
 
   defp subtree_subject(_event), do: nil

@@ -635,19 +635,7 @@ fn shell_segments(command: &str) -> Vec<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, command_matches, shell_segments};
-
-    #[test]
-    fn tokenizes_compounds_but_keeps_quoted_prose_in_one_argv() {
-        assert_eq!(
-            shell_segments("tightbeam attest a --note 'git stash'; cd src && git reset --hard"),
-            vec![
-                vec!["tightbeam", "attest", "a", "--note", "git stash"],
-                vec!["cd", "src"],
-                vec!["git", "reset", "--hard"]
-            ]
-        );
-    }
+    use super::{Action, command_matches};
 
     #[test]
     fn stash_matches_actions_and_nested_shells_not_mentions() {

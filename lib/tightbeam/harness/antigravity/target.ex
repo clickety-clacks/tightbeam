@@ -1,7 +1,7 @@
 defmodule Tightbeam.Harness.Antigravity.Target do
   @moduledoc false
 
-  alias Tightbeam.Harness.{Antigravity, Support}
+  alias Tightbeam.Harness.Support
 
   @external_resource Path.expand("../../../../priv/antigravity/target_runtime.py", __DIR__)
   @script File.read!(@external_resource)
@@ -25,11 +25,45 @@ defmodule Tightbeam.Harness.Antigravity.Target do
   end
 
   defp checked_run(argv, run, timeout) do
-    with {:ok, {output, 0}} <- Support.bounded_run(run, argv, timeout),
-         {:ok, result} when is_map(result) <- JSON.decode(output) do
-      {:ok, result}
+    case Support.bounded_run(run, argv, timeout) do
+      {:ok, {output, 0}} ->
+        case JSON.decode(output) do
+          {:ok, result} when is_map(result) ->
+            {:ok, result}
+
+          {:ok, other} ->
+            {:error,
+             {:unverified_antigravity_target,
+              "target helper returned non-object JSON (#{inspect(other)})"}}
+
+          {:error, reason} ->
+            {:error,
+             {:unverified_antigravity_target,
+              "target helper returned invalid JSON (#{inspect(reason)})"}}
+        end
+
+      {:ok, {output, status}} ->
+        detail = extract_target_error(output) || "target helper exited with status #{status}"
+        {:error, {:unverified_antigravity_target, detail}}
+
+      {:error, {:timeout, ms}} ->
+        {:error, {:unverified_antigravity_target, "target helper timed out after #{ms}ms"}}
+
+      {:error, reason} ->
+        {:error, {:unverified_antigravity_target, "target helper failed: #{inspect(reason)}"}}
+    end
+  end
+
+  defp extract_target_error(output) when is_binary(output) do
+    trimmed = String.trim(output)
+
+    if trimmed == "" do
+      nil
     else
-      _ -> {:error, :unverified_antigravity_target}
+      case JSON.decode(trimmed) do
+        {:ok, %{"error" => detail}} when is_binary(detail) and detail != "" -> detail
+        _ -> trimmed
+      end
     end
   end
 
@@ -53,12 +87,7 @@ defmodule Tightbeam.Harness.Antigravity.Target do
             ])
           end
 
-          with {:ok, {output, 0}} <- Support.bounded_run(run, argv, 8_000),
-               {:ok, result} when is_map(result) <- JSON.decode(output) do
-            {:ok, result}
-          else
-            _ -> {:error, :unverified_antigravity_target}
-          end
+          checked_run(argv, run, 8_000)
         end
       after
         File.rm(Path.join(directory, "request"))
@@ -72,21 +101,6 @@ defmodule Tightbeam.Harness.Antigravity.Target do
   defp stream_command(destination, action) do
     ["ssh" | Support.ssh_opts()] ++
       [destination, "exec" | Enum.map(stream_command(nil, action), &Support.shell_quote/1)]
-  end
-
-  def identity(destination, home, action, cwd, digest, guidance \\ nil) do
-    request = %{
-      home: home,
-      cwd: cwd,
-      digest: digest,
-      guidance: guidance,
-      hook: Antigravity.identity_hook_source()
-    }
-
-    case stream(destination, action, request) do
-      {:ok, _} -> :ok
-      {:error, _} -> {:error, :antigravity_identity_hook_unverified}
-    end
   end
 
   defp command(action, request) do

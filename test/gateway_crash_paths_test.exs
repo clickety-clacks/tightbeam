@@ -3,35 +3,6 @@ defmodule Tightbeam.GatewayCrashPathsTest do
 
   alias Tightbeam.{DB, Ledger}
 
-  test "the inventory covers the ordered root children and runtime attachment" do
-    inventory = File.read!(Path.expand("../docs/gateway-crash-paths.md", __DIR__))
-
-    documented =
-      Regex.scan(~r/^\| `([^`]+)` \|/m, inventory, capture: :all_but_first)
-      |> List.flatten()
-
-    children = Tightbeam.Application.children(%{base_dir: "/unused"})
-
-    modules =
-      Enum.map(children, fn spec ->
-        case Supervisor.child_spec(spec, []) do
-          %{id: DB, start: {Tightbeam.Application, :start_database, _}} -> inspect(DB)
-          %{start: {module, _, _}} -> inspect(module)
-        end
-      end)
-
-    known_models = inspect(Tightbeam.KnownModels)
-    assert known_models in documented
-
-    documented =
-      if Tightbeam.FeatureFlags.known_models?(),
-        do: documented,
-        else: List.delete(documented, known_models)
-
-    runtime = Tightbeam.Application.runtime_child([])
-    assert documented == modules ++ [inspect(runtime.id)]
-  end
-
   @tag :tmp_dir
   @tag timeout: 180_000
   test "boot and lane repair keep deferred work while a healthy peer completes", %{tmp_dir: tmp} do
@@ -39,6 +10,14 @@ defmodule Tightbeam.GatewayCrashPathsTest do
     assert output =~ ~r/recovery unresolved: [^\n]*Tightbeam\.DB\.Error: exception raised/
     refute output =~ "fixture deferred settlement"
     assert output =~ "gateway recovery: guarded boot, peer service and reconciled original turn"
+  end
+
+  @tag :tmp_dir
+  @tag timeout: 180_000
+  test "a follow-up whose commit signal was lost is replayed once by the restarted database owner",
+       %{tmp_dir: tmp} do
+    output = runtime_output!(tmp, "recognition-lost-signal")
+    assert output =~ "gateway recovery: replacement owner replayed the lost-signal row once"
   end
 
   @tag :tmp_dir

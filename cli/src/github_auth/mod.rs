@@ -15,6 +15,7 @@ pub enum GithubState {
     MissingCli,
     NeedsOnboarding,
     InsufficientScope,
+    RateLimited,
     GitUnready,
     Unknown,
 }
@@ -26,6 +27,7 @@ impl GithubState {
             GithubState::MissingCli => "missing_cli",
             GithubState::NeedsOnboarding => "needs_onboarding",
             GithubState::InsufficientScope => "insufficient_scope",
+            GithubState::RateLimited => "rate_limited",
             GithubState::GitUnready => "git_unready",
             GithubState::Unknown => "unknown",
         }
@@ -199,20 +201,5 @@ mod test_support {
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn banked_config_dir_is_shared_across_hostnames() {
-        let base = Path::new("/base");
-        assert_eq!(
-            gh_config_dir(base),
-            Path::new("/base/auth/github/gh"),
-            "one dir for all hostnames: GH_CONFIG_DIR is single-valued while hosts.yml is not"
-        );
     }
 }

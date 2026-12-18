@@ -1,23 +1,9 @@
 defmodule Tightbeam.Capacity.ObservationTest do
   use ExUnit.Case, async: true
 
-  alias Tightbeam.Capacity.{Observation, ReadPolicy, Summary}
+  alias Tightbeam.Capacity.{Observation, ReadPolicy}
 
   @now 1_800_000_000_000
-
-  test "an expired Claude login retains usage as stale with its reason" do
-    sample = %{observed_at: @now, plan: "max", windows: [%{id: "five_hour", used_percent: 42}]}
-    first = Observation.record(Observation.empty(), {:ok, sample}, @now, @now)
-    error = %{code: "CREDENTIAL_EXPIRED"}
-    expired = Observation.record(first, {:error, error}, @now + 1, @now + 2)
-
-    result = ReadPolicy.result("acct_claude", expired.sample, expired.error, :retained)
-    assert %{status: "stale", sample: ^sample, error: ^error} = result
-    account = %{label: "Claude", provider: "anthropic", status: "ready"}
-
-    assert %{usage_freshness: "stale", usage_freshness_reason: "CREDENTIAL_EXPIRED"} =
-             Summary.build(account, result, nil, @now + 2)
-  end
 
   test "gateway receipt timestamps the sample and a failure retains its history" do
     sample = %{

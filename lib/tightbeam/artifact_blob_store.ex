@@ -3,7 +3,7 @@ defmodule Tightbeam.ArtifactBlobStore do
   use GenServer
   require Logger
 
-  alias Tightbeam.{ArtifactArchive, ArtifactBlobTombstone}
+  alias Tightbeam.{ArtifactArchive, ArtifactBlobTombstone, ErrorDiagnostic}
 
   @gib 1024 * 1024 * 1024
   @default_budget 64 * @gib
@@ -522,20 +522,48 @@ defmodule Tightbeam.ArtifactBlobStore do
         {:ok, _} = result ->
           result
 
-        {:error, _} = error ->
-          Logger.warning("Artifact store full notice persistence failed; will retry on refusal")
+        {:error, cause} = error ->
+          Logger.warning(
+            "Artifact store full notice persistence failed (#{notice_error_summary(cause)}); will retry on refusal"
+          )
+
           error
       end
     rescue
-      _ ->
-        Logger.warning("Artifact store full notice persistence raised; will retry on refusal")
+      cause ->
+        Logger.warning(
+          "Artifact store full notice persistence raised (#{notice_error_summary(cause)}); will retry on refusal"
+        )
+
         {:error, :notice_failed}
     catch
-      kind, _ ->
-        Logger.warning("Artifact store full notice persistence #{kind}; will retry on refusal")
+      kind, cause ->
+        Logger.warning(
+          "Artifact store full notice persistence #{notice_caught_summary(kind, cause)}; will retry on refusal"
+        )
+
         {:error, :notice_failed}
     end
   end
+
+  defp notice_error_summary(%MatchError{} = cause), do: ErrorDiagnostic.safe_log_summary(cause)
+
+  defp notice_error_summary(%Tightbeam.DB.Error{} = cause),
+    do: ErrorDiagnostic.safe_log_summary(cause)
+
+  defp notice_error_summary(cause), do: Tightbeam.DB.audit_failure_summary(cause)
+
+  defp notice_caught_summary(
+         :exit,
+         {{%{__exception__: true} = cause, stack}, {GenServer, :call, _}}
+       )
+       when is_list(stack),
+       do: "exit #{notice_error_summary(cause)}"
+
+  defp notice_caught_summary(:exit, {cause, {GenServer, :call, _}}),
+    do: ErrorDiagnostic.log_summary(:exit, cause)
+
+  defp notice_caught_summary(kind, cause), do: ErrorDiagnostic.log_summary(kind, cause)
 
   defp pin(entry, digest), do: %{custody: "pinned", sha256: digest, size: entry.size}
 

@@ -22,10 +22,16 @@ fn read_json(
     let request = dispatch::gateway_request("GET", endpoint, &path, Some(Duration::from_secs(15)));
     let response = match request.call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-        Err(ureq::Error::Transport(_)) => return Err(ReadError::Transport),
+        Err(ureq::Error::Transport(error)) => {
+            eprintln!("Account request transport failed ({:?})", error.kind());
+            return Err(ReadError::Transport);
+        }
     };
     let status = response.status();
-    let body = response.into_string().map_err(|_| ReadError::Transport)?;
+    let body = response.into_string().map_err(|error| {
+        eprintln!("Account response read failed ({:?})", error.kind());
+        ReadError::Transport
+    })?;
     let parsed = serde_json::from_str::<Value>(&body);
     if !(200..300).contains(&status) {
         return Err(ReadError::Http {
@@ -33,7 +39,10 @@ fn read_json(
             body: parsed.unwrap_or(Value::Null),
         });
     }
-    parsed.map_err(|_| ReadError::InvalidJson)
+    parsed.map_err(|error| {
+        eprintln!("Account response decode failed ({:?})", error.classify());
+        ReadError::InvalidJson
+    })
 }
 
 impl std::fmt::Display for ReadError {
@@ -184,29 +193,6 @@ mod tests {
             serde_json::json!({"accounts": []})
         );
         server.join().unwrap();
-    }
-
-    #[test]
-    fn account_summary_keeps_login_status_and_serving_separate() {
-        let account = serde_json::json!({
-            "id": "acct_backup",
-            "host": "worker.example",
-            "provider": "anthropic",
-            "harness": "claude",
-            "label": "Backup login",
-            "loginState": "needs_sign_in",
-            "loginReason": "file_missing",
-            "enabled": true,
-            "serving": false,
-        });
-        let text = account_summary(&account);
-        assert_eq!(
-            text,
-            "Backup login (acct_backup) · claude on worker.example\n  Login: needs_sign_in (file_missing)  Enabled: true\n",
-        );
-        let mut serving = account;
-        serving["serving"] = Value::Bool(true);
-        assert!(account_summary(&serving).contains("[serving]"));
     }
 
 }

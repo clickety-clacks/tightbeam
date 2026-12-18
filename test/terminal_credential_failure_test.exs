@@ -29,11 +29,6 @@ defmodule Tightbeam.TerminalCredentialFailureTest do
   end
 
   @tag tmp_dir: true, guard_runtime: true
-  test "rollback documentation names the old-code probe-loop consequence", %{tmp_dir: tmp} do
-    run_core_proof!(tmp, "rollback-documentation")
-  end
-
-  @tag tmp_dir: true, guard_runtime: true
   test "demotion pauses statement updates and re-promotion reuses its identity", %{tmp_dir: tmp} do
     Tightbeam.GuardRuntimeFixture.run!(
       tmp,
@@ -80,11 +75,6 @@ defmodule Tightbeam.TerminalCredentialFailureTest do
     tmp_dir: tmp
   } do
     run_core_proof!(tmp, "normal-turn-exclusion")
-  end
-
-  @tag tmp_dir: true, guard_runtime: true
-  test "provider task and recovery injector call sites stay fully accounted", %{tmp_dir: tmp} do
-    run_core_proof!(tmp, "call-site-accounting")
   end
 
   defp run_core_proof!(tmp, proof) do

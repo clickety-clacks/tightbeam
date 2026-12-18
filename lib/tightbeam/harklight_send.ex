@@ -3,29 +3,38 @@ defmodule Tightbeam.HarklightSend do
 
   alias Tightbeam.{
     DB,
+    HarklightAccounts,
     HarklightAgent,
     HarklightFailures,
     HarklightItemIds,
     HarklightLifecycle,
     HarklightMessageView,
     HarklightReceipts,
+    HarklightUserAccounts,
     HarklightWakes,
     Id,
     Org,
     Placement
   }
 
+  @granted_senders "Granted sender IDs for this connection: "
   @uuid4 ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/i
   @decision_request_id ~r/\Adr_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/i
 
   def send_request(db, call, opts \\ []) do
+    account = send_account(db, call.params)
+
     result =
       with :ok <- origin!(db, call),
            {:ok, input} <- inputs(call.params),
+           {:ok, account} <- account,
+           :ok <- HarklightUserAccounts.authorize(db, call, account),
            :ok <- HarklightWakes.first_open_pending(db, input.session),
-           {:ok, input, unresolved} <- split_unresolved(db, input),
-           {:ok, runner} <- runner(opts) do
-        send_with_association(db, call, Map.put(input, :unresolved, unresolved), runner, opts)
+           {:ok, input, unresolved} <- split_unresolved(db, Map.put(input, :account, account)),
+           {:ok, runner} <- runner(HarklightAccounts.put(opts, account)) do
+        input = Map.merge(input, %{unresolved: unresolved, account: account})
+
+        send_with_association(db, call, input, runner, opts)
         |> put_message_type(input.message_type)
       else
         {:unresolved, id} ->
@@ -38,6 +47,9 @@ defmodule Tightbeam.HarklightSend do
         {:error, code, reason} ->
           failure("send", code, reason, "failed")
 
+        {:error, {:refused, code}} ->
+          failure("send", code, early_reason(code), "refused")
+
         {:error, reason} ->
           failure("send", reason, early_reason(reason), "failed")
       end
@@ -47,8 +59,84 @@ defmodule Tightbeam.HarklightSend do
         do: Map.put_new(result, :sender_id, call.params.sender_id),
         else: result
 
-    unchanged_targets(result, call.params[:supersedes])
+    result
+    |> explain_forbidden_sender(db, account)
+    |> unchanged_targets(call.params[:supersedes])
   end
+
+  defp send_account(db, %{harklight_session: handle} = params)
+       when is_binary(handle) and handle != "new" do
+    requested = params[:account]
+
+    with {:ok, saved} <- HarklightAccounts.for_handle(db, handle, requested) do
+      if is_nil(requested) or requested == saved,
+        do: {:ok, saved},
+        else: {:error, {:refused, "harklight_route_mismatch"}}
+    end
+  end
+
+  defp send_account(_db, params), do: {:ok, HarklightAccounts.selected(params)}
+
+  # When neither the refusal nor the Agent names the connection's granted
+  # senders, the sender IDs this connection has had accepted are the best
+  # guide Tightbeam has to what it can send as.
+  defp explain_forbidden_sender(
+         %{outcome: "refused", code: "forbidden", sender_id: sender, reason: reason} = result,
+         db,
+         account
+       )
+       when is_binary(sender) do
+    cond do
+      String.contains?(reason, @granted_senders) and
+          String.contains?(reason, "Sender ID used: ") ->
+        result
+
+      String.contains?(reason, @granted_senders) ->
+        %{
+          result
+          | reason: "Harklight refused this send as forbidden for sender ID #{sender}. " <> reason
+        }
+
+      true ->
+        accepted =
+          case DB.query(
+                 db,
+                 """
+                 SELECT DISTINCT senderId FROM harklight_send_operations
+                 WHERE state='bound' AND host=?1 AND senderId IS NOT NULL AND senderId<>?2
+                   AND json_extract(payload,'$.account') IS ?3
+                 ORDER BY senderId
+                 """,
+                 [Placement.local_host_name(), sender, explained_account(account)]
+               ) do
+            {:ok, rows} -> Enum.map(rows, &hd/1)
+            _ -> []
+          end
+
+        known =
+          case accepted do
+            [] ->
+              "No send from this connection has been accepted yet, so Tightbeam cannot " <>
+                "list the sender IDs it may use."
+
+            ids ->
+              "Sender IDs this connection has sent as successfully: " <>
+                Enum.join(ids, ", ") <> "."
+          end
+
+        %{
+          result
+          | reason:
+              "Harklight refused this send as forbidden for sender ID #{sender}. " <>
+                known <> " " <> reason
+        }
+    end
+  end
+
+  defp explain_forbidden_sender(result, _db, _account), do: result
+
+  defp explained_account({:ok, account}), do: account
+  defp explained_account(_lookup), do: nil
 
   # A superseded target whose own send is unresolved (outcome unknown) cannot be
   # acted on yet. It is dropped from the request and reported per target, like
@@ -58,7 +146,7 @@ defmodule Tightbeam.HarklightSend do
     {pending, usable} =
       Enum.split_with(
         input.supersedes,
-        &match?(%{state: "pending"}, HarklightLifecycle.lookup(db, &1))
+        &match?(%{state: "pending"}, HarklightLifecycle.lookup(db, &1, {:account, input.account}))
       )
 
     cond do
@@ -137,14 +225,16 @@ defmodule Tightbeam.HarklightSend do
          {:ok, journal_id} <- journal_id(runner),
          agent_type = agent_message_type(input, runner),
          {:ok, prepared} <-
-           invoke(
-             runner,
-             HarklightAgent.send_args(
-               {:prepare, input, server_supersedes(targets), op_id, agent_type}
-             ),
-             "prepared",
-             op_id
-           ) do
+           with_choice_groups_file(input, op_id, fn input ->
+             invoke(
+               runner,
+               HarklightAgent.send_args(
+                 {:prepare, input, server_supersedes(targets), op_id, agent_type}
+               ),
+               "prepared",
+               op_id
+             )
+           end) do
       prepare_and_execute(db, call, input, targets, prepared, op_id, journal_id, runner, opts)
     else
       {:internal_error, operation, request_id} ->
@@ -172,12 +262,35 @@ defmodule Tightbeam.HarklightSend do
     end
   end
 
+  # The Agent reads grouped questions from a file. Prepare copies them into its
+  # journal, so the file is needed only while prepare runs.
+  defp with_choice_groups_file(%{choice_groups: nil} = input, _op_id, fun),
+    do: fun.(Map.put(input, :choice_groups_path, nil))
+
+  defp with_choice_groups_file(input, op_id, fun) do
+    path = Path.join(System.tmp_dir!(), "tightbeam-choice-groups-#{op_id}.json")
+    File.write!(path, JSON.encode!(input.choice_groups))
+
+    try do
+      fun.(Map.put(input, :choice_groups_path, path))
+    after
+      File.rm(path)
+    end
+  end
+
   defp prepare_and_execute(db, call, input, targets, prepared, op_id, journal_id, runner, opts) do
     identity = %{op_id: op_id, handle: prepared["session_handle"], sender_id: input.sender}
 
     with {:ok, request, files} <- prepared_request(prepared, input, targets, op_id, journal_id),
          :ok <- handle_available(db, call, input.session, request["session_handle"]),
-         payload = send_payload(request, files, input.decision_request_id, input.unresolved),
+         payload =
+           send_payload(
+             request,
+             files,
+             input.decision_request_id,
+             input.unresolved,
+             input.account
+           ),
          %{state: "pending"} <- HarklightWakes.prepare_send(db, call, op_id, payload) do
       :global.trans({{__MODULE__, db, op_id}, self()}, fn ->
         with :ok <- HarklightWakes.mark_send_attempt(db, call, op_id, payload),
@@ -208,10 +321,11 @@ defmodule Tightbeam.HarklightSend do
     invoke(runner, HarklightAgent.send_args({:execute, op_id}), "committed", op_id, change: true)
   end
 
-  defp send_payload(request, files, decision_request_id, unresolved) do
+  defp send_payload(request, files, decision_request_id, unresolved, account) do
     %{"request" => request, "files" => files}
     |> put_unless_nil("decision_request_id", decision_request_id)
     |> put_unless_nil("unresolved_supersedes", if(unresolved != [], do: unresolved))
+    |> put_unless_nil("account", account)
     |> JSON.encode!()
   end
 
@@ -346,32 +460,19 @@ defmodule Tightbeam.HarklightSend do
 
   def settle(db, call, opts \\ []) do
     op_id = call.params[:op_id]
-    message = call.params[:message_id] || op_id
+    message = call.params[:message_id]
 
     with :ok <- origin!(db, call),
          :ok <- generic_settlement_allowed(db, op_id) do
-      send_record = HarklightLifecycle.lookup(db, message)
-      change_record = HarklightLifecycle.lookup_change(db, message)
+      case saved_settlement(db, op_id, message) do
+        nil ->
+          settle_by_item(db, call, opts, message, op_id)
 
-      cond do
-        is_nil(call.params[:message_id]) and
-            (not is_binary(op_id) or not match?(%{op_id: ^op_id}, send_record)) ->
-          settle_receipt(db, call.session_key, op_id, opts)
-
-        is_nil(send_record) and is_nil(change_record) ->
-          settle_unrecorded(call, message, op_id, opts)
-
-        op_id_contradicts?(op_id, send_record, change_record) ->
-          failure(
-            "settle",
-            "harklight_op_id_mismatch",
-            early_reason("harklight_op_id_mismatch"),
-            "refused",
-            identity(send_record) |> Map.put_new(:message_id, message)
-          )
-
-        true ->
-          recover_one(db, message, opts, :explicit)
+        {kind, operation} ->
+          case HarklightUserAccounts.authorize(db, call, operation.account) do
+            :ok -> settle_saved(db, opts, kind, operation, message)
+            {:error, code} -> failure("settle", code, early_reason(code), "refused")
+          end
       end
     else
       {:error, "harklight_native_action"} ->
@@ -386,6 +487,116 @@ defmodule Tightbeam.HarklightSend do
       {:error, code} ->
         failure("settle", code, early_reason(code), "failed")
     end
+  end
+
+  defp saved_settlement(_db, nil, _message), do: nil
+
+  defp saved_settlement(db, op_id, message) do
+    id = String.downcase(op_id)
+
+    case HarklightLifecycle.lookup(db, id, :operation) do
+      nil when is_binary(message) ->
+        case HarklightLifecycle.lookup_change_by_operation(db, id) do
+          nil -> nil
+          change -> {:change, change}
+        end
+
+      nil ->
+        nil
+
+      send_record ->
+        {:send, send_record}
+    end
+  end
+
+  defp settle_saved(db, opts, :send, operation, message) do
+    original_id = get_in(operation.request, ["message", "message_id"])
+
+    cond do
+      not is_nil(message) and message not in [operation.message_id, original_id, operation.op_id] ->
+        settlement_mismatch(operation, message)
+
+      operation.state == "pending" ->
+        recover_send(db, operation.op_id, opts, operation, :explicit)
+
+      true ->
+        already_settled(operation, message)
+    end
+  end
+
+  defp settle_saved(db, opts, :change, change, message) do
+    scope = {:handle, change.handle}
+    send_record = HarklightLifecycle.lookup(db, change.message_id, scope)
+    original_id = send_record && get_in(send_record.request, ["message", "message_id"])
+
+    cond do
+      message not in [
+        change.message_id,
+        change.item_id,
+        change.op_id,
+        send_record && send_record.op_id,
+        original_id
+      ] ->
+        settlement_mismatch(change, message)
+
+      change.state == "pending" ->
+        recover_change(db, change.message_id, opts, send_record, change, :explicit)
+
+      true ->
+        already_settled_change(send_record, change)
+    end
+  end
+
+  defp settle_by_item(db, call, opts, nil, op_id) do
+    with {:ok, account} <- HarklightAccounts.for_receipt(db, op_id),
+         :ok <- HarklightUserAccounts.authorize(db, call, account) do
+      settle_receipt(db, call.session_key, op_id, opts)
+    else
+      {:error, code} -> failure("settle", code, early_reason(code), "refused")
+    end
+  end
+
+  defp settle_by_item(db, call, opts, message, op_id) do
+    account = HarklightAccounts.selected(call.params)
+    send_record = HarklightLifecycle.lookup_selected(db, message, call.params)
+    change = HarklightLifecycle.lookup_change(db, message, send_record, account)
+
+    route = (send_record || change || %{account: account}).account
+
+    with :ok <- HarklightUserAccounts.authorize(db, call, route),
+         :ok <- HarklightUserAccounts.authorize(db, call, change && change.account) do
+      cond do
+        is_nil(send_record) and is_nil(change) ->
+          settle_unrecorded(call, message, op_id, HarklightAccounts.put(opts, account))
+
+        not is_nil(op_id) ->
+          settlement_mismatch(send_record || change, message)
+
+        match?(%{state: "pending"}, send_record) ->
+          recover_send(db, send_record.op_id, opts, send_record, :explicit)
+
+        match?(%{state: "pending"}, change) ->
+          recover_change(db, message, opts, send_record, change, :explicit)
+
+        change ->
+          already_settled_change(send_record, change)
+
+        true ->
+          already_settled(send_record, message)
+      end
+    else
+      {:error, code} -> failure("settle", code, early_reason(code), "refused")
+    end
+  end
+
+  defp settlement_mismatch(record, message) do
+    failure(
+      "settle",
+      "harklight_op_id_mismatch",
+      early_reason("harklight_op_id_mismatch"),
+      "refused",
+      identity(record) |> Map.put_new(:message_id, message)
+    )
   end
 
   defp generic_settlement_allowed(_db, nil), do: :ok
@@ -433,11 +644,6 @@ defmodule Tightbeam.HarklightSend do
         )
     end
   end
-
-  defp op_id_contradicts?(nil, _send, _change), do: false
-
-  defp op_id_contradicts?(op_id, send, change),
-    do: op_id not in for(%{op_id: id} <- [send, change], do: id)
 
   # Tightbeam has no record of this message, so it cannot find the operation to
   # retry. The caller names it; Harklight alone decides what that retry does.
@@ -498,7 +704,7 @@ defmodule Tightbeam.HarklightSend do
 
   defp recover_one(db, message, opts, mode \\ :automatic) do
     send_record = HarklightLifecycle.lookup(db, message)
-    change_record = HarklightLifecycle.lookup_change(db, message)
+    change_record = HarklightLifecycle.lookup_change(db, message, send_record)
 
     cond do
       match?(%{state: "pending"}, send_record) ->
@@ -527,7 +733,7 @@ defmodule Tightbeam.HarklightSend do
 
           with :ok <- allow_send_recovery(db, op_id, mode),
                :ok <- origin!(db, call),
-               {:ok, runner} <- runner(opts),
+               {:ok, runner} <- runner(HarklightAccounts.put(opts, record.account)),
                %{"protocol" => 2, "journal_id" => journal_id} when is_binary(journal_id) <-
                  record.request,
                {:ok, response} <-
@@ -608,7 +814,7 @@ defmodule Tightbeam.HarklightSend do
     target = change_target_for_settle(send_record, pending)
 
     :global.trans({{__MODULE__, db, "change", message}, self()}, fn ->
-      case HarklightLifecycle.lookup_change(db, message) do
+      case HarklightLifecycle.lookup_change_by_operation(db, op_id) do
         %{state: "pending"} = change ->
           call = %{
             session_key: change.session_key,
@@ -618,7 +824,7 @@ defmodule Tightbeam.HarklightSend do
 
           with :ok <- allow_send_recovery(db, op_id, mode),
                :ok <- origin!(db, call),
-               {:ok, runner} <- runner(opts),
+               {:ok, runner} <- runner(HarklightAccounts.put(opts, change.account)),
                {:ok, response} <-
                  HarklightFailures.guarded_attempt(db, op_id, mode, fn ->
                    retry_change(runner, change)
@@ -687,13 +893,30 @@ defmodule Tightbeam.HarklightSend do
 
     with :ok <- origin!(db, call) do
       :global.trans({{__MODULE__, db, "change", message}, self()}, fn ->
-        case HarklightLifecycle.unresolved_change(db, message) do
-          nil ->
-            change_request_locked(db, call, command, opts)
+        handle = call.params[:handle]
 
-          change ->
-            record = HarklightLifecycle.lookup(db, message)
-            unresolved_change_result(command, message, record, change)
+        with record when not is_tuple(record) <- change_record(db, message, handle, call.params),
+             :ok <- authorize_change(db, call, record, handle) do
+          change_scope = record || if(handle, do: %{handle: handle, message_id: message})
+
+          case HarklightLifecycle.unresolved_change(
+                 db,
+                 message,
+                 change_scope,
+                 HarklightAccounts.selected(call.params)
+               ) do
+            nil ->
+              change_request_locked(db, call, command, opts)
+
+            change ->
+              case HarklightUserAccounts.authorize(db, call, change.account) do
+                :ok -> unresolved_change_result(command, message, record, change)
+                {:error, code} -> failure(command, code, early_reason(code), "refused")
+              end
+          end
+        else
+          {:error, code} ->
+            failure(command, code, early_reason(code), "failed", %{message_id: message})
         end
       end)
     else
@@ -703,12 +926,72 @@ defmodule Tightbeam.HarklightSend do
     |> put_message_type(if(command == "progress", do: "progress"))
   end
 
+  defp authorize_change(db, call, nil, handle) when is_binary(handle),
+    do: HarklightUserAccounts.authorize_handle(db, call, handle)
+
+  defp authorize_change(db, call, record, _handle),
+    do: HarklightUserAccounts.authorize(db, call, record && record.account)
+
+  # Asks the person's Harklight app to open an item, or its chat, on the
+  # connection the item was sent on. An ID with no send record goes to the
+  # default connection as given. Nothing is saved; Harklight decides the rest.
+  def show(db, call, opts \\ []) do
+    message = call.params[:message_id]
+    op_id = Id.uuid4()
+
+    with :ok <- origin!(db, call),
+         record = HarklightLifecycle.lookup_selected(db, message, call.params),
+         account = if(record, do: record.account, else: HarklightAccounts.selected(call.params)),
+         :ok <- HarklightUserAccounts.authorize(db, call, account),
+         {:ok, runner} <- runner(HarklightAccounts.put(opts, account)),
+         {:ok, item_id} <- show_item_id(db, runner, record, message),
+         args = HarklightAgent.show_args(item_id, call.params[:chat] == true),
+         {:ok, frame} <-
+           invoke(runner, HarklightAgent.operation_args(args, op_id), "committed", op_id,
+             change: true
+           ) do
+      %{
+        command: "show",
+        outcome: "committed",
+        message_id: message,
+        op_id: op_id,
+        result: frame["response"]
+      }
+    else
+      {:internal_error, operation, request_id} ->
+        failure(
+          "show",
+          "internal_error",
+          HarklightFailures.log_error(operation, request_id),
+          "outcome_unknown",
+          %{message_id: message}
+        )
+
+      {:error, code, reason, outcome} ->
+        failure("show", code, reason, outcome, %{message_id: message, op_id: op_id})
+
+      {:error, {:refused, code}} ->
+        failure("show", code, early_reason(code), "refused", %{message_id: message})
+
+      {:error, {:unmapped_item_id, id}} ->
+        unmapped_item("show", id)
+
+      {:error, code} ->
+        failure("show", code, early_reason(code), "failed", %{message_id: message})
+    end
+  end
+
+  defp show_item_id(_db, _runner, nil, message), do: {:ok, message}
+  defp show_item_id(db, runner, record, _message), do: change_item_id(db, runner, record)
+
   defp change_request_locked(db, call, command, opts) do
     message = call.params[:message_id]
 
-    with {:ok, record} <- change_target(db, message, call.params[:handle]),
+    with {:ok, record} <- change_target(db, message, call.params[:handle], call.params),
          :ok <- resolved(record),
-         {:ok, runner} <- runner(opts),
+         account = record[:account],
+         :ok <- HarklightUserAccounts.authorize(db, call, account),
+         {:ok, runner} <- runner(HarklightAccounts.put(opts, account)),
          {:ok, item_id} <- change_item_id(db, runner, record),
          {:ok, args} <- change_args(command, call.params, Map.put(record, :item_id, item_id)),
          {:ok, journal_id} <- journal_id(runner) do
@@ -721,7 +1004,8 @@ defmodule Tightbeam.HarklightSend do
         journal_id: journal_id,
         item_id: item_id,
         handle: record.handle,
-        in_reply_to: in_reply_to
+        in_reply_to: in_reply_to,
+        account: account
       }
 
       case HarklightWakes.prepare_change(
@@ -883,15 +1167,42 @@ defmodule Tightbeam.HarklightSend do
   # refused. Without one, the caller's --session handle is passed through to
   # Harklight, which alone decides whether the change is allowed; the change then
   # touches no wake or subscription state.
-  defp change_target(db, message, handle) do
-    case HarklightLifecycle.lookup(db, message) do
+  defp change_record(db, message, nil, params),
+    do: HarklightLifecycle.lookup_selected(db, message, params)
+
+  defp change_record(db, message, handle, _params) do
+    # An original operation is qualified already; the existing handle check
+    # can reject a contradiction. Short item IDs stay within the handle's
+    # saved account even when that account's item is unrecorded locally.
+    case HarklightLifecycle.lookup(db, message, :operation) do
+      nil ->
+        with {:ok, account} <- HarklightAccounts.for_handle(db, handle) do
+          HarklightLifecycle.lookup(db, message, {:handle, handle}) ||
+            HarklightLifecycle.lookup(db, message, {:account, account})
+        end
+
+      operation ->
+        operation
+    end
+  end
+
+  defp change_target(db, message, handle, params) do
+    case change_record(db, message, handle, params) do
+      {:error, _} = error ->
+        error
+
       nil when is_nil(handle) ->
         {:error, {:refused, "harklight_session_required"}}
 
       nil ->
-        if is_binary(handle) and Regex.match?(@uuid4, handle),
-          do: {:ok, %{handle: handle, message_id: message, unrecorded: true}},
-          else: {:error, {:refused, "harklight_session_invalid"}}
+        if is_binary(handle) and Regex.match?(@uuid4, handle) do
+          # A conversation Tightbeam knows keeps its account.
+          with {:ok, account} <- HarklightAccounts.for_handle(db, handle) do
+            {:ok, %{handle: handle, message_id: message, unrecorded: true, account: account}}
+          end
+        else
+          {:error, {:refused, "harklight_session_invalid"}}
+        end
 
       %{handle: recorded} when is_binary(handle) and handle != recorded ->
         {:error, {:refused, "harklight_session_mismatch"}}
@@ -909,18 +1220,68 @@ defmodule Tightbeam.HarklightSend do
       is_binary(stage) and String.trim(stage) != "" and (is_nil(note) or is_binary(note))
   end
 
+  # The due time is passed to the Agent as given; the Agent parses it.
+  defp text_or_nil?(value), do: is_nil(value) or is_binary(value)
+
+  defp valid_mementos?(params) do
+    (not Map.has_key?(params, :mementos) or
+       (is_list(params[:mementos]) and Enum.all?(params.mementos, &is_binary/1))) and
+      (not Map.has_key?(params, :clear_mementos) or is_boolean(params[:clear_mementos]))
+  end
+
+  defp mementos_supplied?(params),
+    do: Map.has_key?(params, :mementos) or params[:clear_mementos] == true
+
+  defp metadata_only_progress?(params) do
+    mementos_supplied?(params) and
+      Enum.all?(
+        [:percent, :stage, :note, :progress_plan_json, :blocked, :next_update_due],
+        &(not Map.has_key?(params, &1))
+      )
+  end
+
+  defp metadata_only_revise?(params, choices) do
+    mementos_supplied?(params) and not Map.has_key?(params, :title) and
+      is_nil(params[:body]) and choices == [] and params[:clear_choices] in [nil, false]
+  end
+
+  defp valid_progress_plan?(params) do
+    not Map.has_key?(params, :progress_plan_json) or is_binary(params[:progress_plan_json])
+  end
+
+  defp valid_blocked_reason?(params) do
+    not Map.has_key?(params, :blocked) or is_binary(params[:blocked])
+  end
+
   defp change_args("progress", p, record) do
-    if Enum.all?(Map.keys(p), &(&1 in ~w(message_id percent stage note)a)) and
-         valid_progress?(p[:percent], p[:stage], p[:note]) do
+    if Enum.all?(
+         Map.keys(p),
+         &(&1 in ~w(message_id account percent stage note progress_plan_json blocked next_update_due mementos clear_mementos)a)
+       ) and
+         (valid_progress?(p[:percent], p[:stage], p[:note]) or metadata_only_progress?(p) or
+            (is_binary(p[:progress_plan_json]) and
+               Enum.all?([:percent, :stage, :note], &is_nil(p[&1])))) and
+         valid_mementos?(p) and valid_progress_plan?(p) and valid_blocked_reason?(p) and
+         text_or_nil?(p[:next_update_due]) do
       {:ok,
-       HarklightAgent.progress_args(record.handle, record.item_id, p.percent, p.stage, p[:note])}
+       HarklightAgent.progress_args(
+         record.handle,
+         record.item_id,
+         p[:percent],
+         p[:stage],
+         p[:note],
+         p[:next_update_due],
+         p[:progress_plan_json],
+         p[:blocked]
+       )
+       |> HarklightAgent.memento_update_args(p)}
     else
       {:error, "invalid_harklight_progress"}
     end
   end
 
   defp change_args("retract", params, record) do
-    if Enum.all?(Map.keys(params), &(&1 in [:message_id, :handle, :in_reply_to])) and
+    if Enum.all?(Map.keys(params), &(&1 in [:message_id, :handle, :in_reply_to, :account])) and
          valid_reply_target?(params[:in_reply_to]),
        do: {:ok, HarklightAgent.retract_args(record.item_id, params[:in_reply_to])},
        else: {:error, "invalid_harklight_retract"}
@@ -931,10 +1292,10 @@ defmodule Tightbeam.HarklightSend do
 
     if Enum.all?(
          Map.keys(p),
-         &(&1 in ~w(message_id base_revision title body choices clear_choices handle in_reply_to)a)
+         &(&1 in ~w(message_id account base_revision title body choices clear_choices handle in_reply_to mementos clear_mementos)a)
        ) and
-         is_integer(p[:base_revision]) and p.base_revision > 0 and is_binary(p[:title]) and
-         p.title != "" and
+         valid_mementos?(p) and is_integer(p[:base_revision]) and p.base_revision > 0 and
+         ((is_binary(p[:title]) and p.title != "") or metadata_only_revise?(p, choices)) and
          (is_nil(p[:body]) or is_binary(p.body)) and is_list(choices) and
          Enum.all?(choices, &is_binary/1) and
          p[:clear_choices] in [nil, false, true] and
@@ -980,15 +1341,27 @@ defmodule Tightbeam.HarklightSend do
          runner,
          %{request: %{"message" => %{"message_id" => legacy_id}}} = record
        ) do
-    with {:ok, message} <-
-           read_change_item(runner, HarklightAgent.message_get_args(record.sender_id, legacy_id)) do
+    with {:ok, found} <-
+           read_change_item(
+             runner,
+             HarklightAgent.message_get_args(record.sender_id, legacy_id),
+             true
+           ),
+         {:ok, message} <- read_sent_item(runner, found) do
       if message["session"] == record.handle and message["sender"] == record.sender_id,
         do: {:ok, message["item_id"]},
         else: {:error, "harklight_result_mismatch"}
     end
   end
 
-  defp read_change_item(runner, args) do
+  # Agent 0.2.7 and later answer a sender-qualified lookup with the account view,
+  # which names the item. Read that item for the sent message and its session.
+  defp read_sent_item(runner, %{"view" => "account", "item_id" => item_id}),
+    do: read_change_item(runner, HarklightAgent.message_get_args(item_id))
+
+  defp read_sent_item(_runner, message), do: {:ok, message}
+
+  defp read_change_item(runner, args, account_view? \\ HarklightItemIds.enabled?()) do
     case runner.(args) do
       {output, 0} ->
         case JSON.decode(output) do
@@ -998,8 +1371,8 @@ defmodule Tightbeam.HarklightSend do
 
           {:ok, %{"view" => "account", "item" => %{"item_id" => item} = message}}
           when is_binary(item) and item != "" ->
-            if HarklightItemIds.enabled?(),
-              do: {:ok, message},
+            if account_view?,
+              do: {:ok, Map.put(message, "view", "account")},
               else: {:error, "harklight_result_mismatch"}
 
           _ ->
@@ -1165,7 +1538,7 @@ defmodule Tightbeam.HarklightSend do
       failure(
         command,
         "harklight_message_unknown",
-        "Tightbeam has no send record and does not know this message's Harklight session. Use raw harklight-agent.",
+        "Tightbeam has no send record and does not know this message's Harklight session. Use `tightbeam harklight-agent`.",
         "refused",
         %{message_id: message}
       )
@@ -1185,22 +1558,23 @@ defmodule Tightbeam.HarklightSend do
       "The send is unresolved and no subscription is open yet. Run tightbeam harklight-settle --op-id #{id} to recover the original send."
 
   defp early_reason("harklight_cli_missing"),
-    do: "Harklight Agent could not be run, so nothing was sent."
+    do:
+      "Harklight Agent could not be run, so nothing was sent. #{HarklightAgent.missing_message()}"
 
   defp early_reason("harklight_type_required"),
     do:
-      "--type is required: use --type fyi for a Seen-only message or --type request for choices or a reply"
+      "--type is required: use --type fyi for a message the person can acknowledge or --type request for choices or a reply"
 
   defp early_reason("harklight_type_invalid"),
     do: "--type must be fyi, request, or progress"
 
   defp early_reason("harklight_fyi_has_answer_controls"),
     do:
-      "--type fyi carries only the Seen acknowledgment; remove --choices-json and --reply, or send as --type request"
+      "--type fyi offers only the Acknowledged checkmark; remove --choices-json and --reply, or send as --type request"
 
   defp early_reason("harklight_request_needs_answer_controls"),
     do:
-      "--type request needs at least one choice or a reply: add --choices-json or --reply, or send as --type fyi"
+      "--type request needs at least one choice or a reply: add --choices-json, --choice-groups-json or --reply, or send as --type fyi"
 
   defp early_reason("harklight_kind_invalid"),
     do: "--kind must be blocker or success, or left out"
@@ -1224,6 +1598,10 @@ defmodule Tightbeam.HarklightSend do
   defp early_reason("harklight_session_invalid"),
     do: "--session must be a Harklight session handle (a UUID)."
 
+  defp early_reason("harklight_route_mismatch"),
+    do:
+      "This conversation uses a different Harklight account. Leave out --account to use its saved route."
+
   defp early_reason("harklight_session_mismatch"),
     do:
       "--session does not match the Harklight session Tightbeam recorded for this message; no operation was run. Remove --session or use the recorded one."
@@ -1242,6 +1620,17 @@ defmodule Tightbeam.HarklightSend do
     do:
       "--op-id does not match any operation Tightbeam recorded for this message; no operation was run. Remove --op-id or use the recorded one."
 
+  defp early_reason("harklight_account_owner_mismatch"),
+    do: "This Harklight connection belongs to a different Tightbeam user."
+
+  defp early_reason("harklight_account_unknown"),
+    do:
+      "That Harklight account is missing from TIGHTBEAM_HARKLIGHT_ACCOUNTS. Choose a configured name with --account or check TIGHTBEAM_HARKLIGHT_DEFAULT_ACCOUNT."
+
+  defp early_reason("harklight_account_unavailable"),
+    do:
+      "Tightbeam could not read which Harklight account this conversation uses, so nothing was run."
+
   defp early_reason(code), do: "The command did not run: #{code}."
 
   defp origin!(db, call) do
@@ -1254,7 +1643,7 @@ defmodule Tightbeam.HarklightSend do
 
   defp origin_ready?(db, session_key) do
     case Org.get(db, session_key) do
-      %{state: "active", host: host} -> host == Placement.local_host_name()
+      %{state: "active"} -> true
       _ -> false
     end
   end
@@ -1263,7 +1652,8 @@ defmodule Tightbeam.HarklightSend do
     allowed =
       ~w(
         harklight_session sender_id title message_type message_kind importance stake by_when reply
-        body choices files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
+        body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
+        progress_plan_json blocked next_update_due account mementos
       )a
 
     session = params[:harklight_session]
@@ -1280,6 +1670,7 @@ defmodule Tightbeam.HarklightSend do
     reply = params[:reply]
     body = params[:body]
     choices = params[:choices] || []
+    choice_groups = params[:choice_groups]
     files = params[:files] || []
     answer_ui = params[:answer_ui]
     vendor = params[:vendor_session_id]
@@ -1293,7 +1684,8 @@ defmodule Tightbeam.HarklightSend do
     # combinations reach prepare with the caller's message fields.
     progress_passthrough =
       progress? and
-        (choices != [] or not is_nil(answer_ui) or supplied_type not in [nil, "fyi", "progress"] or
+        (choices != [] or not is_nil(choice_groups) or not is_nil(answer_ui) or
+           supplied_type not in [nil, "fyi", "progress"] or
            message_kind not in [nil, "blocker", "success"])
 
     message_type =
@@ -1318,6 +1710,9 @@ defmodule Tightbeam.HarklightSend do
       not (is_list(files) and Enum.all?(files, &(is_binary(&1) and &1 != ""))) ->
         {:error, "invalid_harklight_send"}
 
+      not (is_nil(choice_groups) or is_list(choice_groups)) ->
+        {:error, "invalid_harklight_send"}
+
       not (is_nil(answer_ui) or (is_binary(answer_ui) and answer_ui != "")) ->
         {:error, "harklight_answer_ui_invalid",
          "--answer-ui requires a non-empty path; provide a path or remove --answer-ui"}
@@ -1325,10 +1720,16 @@ defmodule Tightbeam.HarklightSend do
       not (is_list(supersedes) and Enum.all?(supersedes, &is_binary/1)) ->
         {:error, "invalid_harklight_send"}
 
+      not valid_mementos?(params) or not valid_progress_plan?(params) or
+        not valid_blocked_reason?(params) or
+          not text_or_nil?(params[:next_update_due]) ->
+        {:error, "invalid_harklight_send"}
+
       not is_nil(params[:filing_wake_id]) and
           (is_nil(decision_request_id) or not is_binary(params[:filing_wake_id]) or
              not String.starts_with?(params[:filing_wake_id], "w_")) ->
-        {:error, "harklight_filing_wake_invalid", "a filing wake requires a linked decision request"}
+        {:error, "harklight_filing_wake_invalid",
+         "a filing wake requires a linked decision request"}
 
       not (is_nil(decision_request_id) or
                (is_binary(decision_request_id) and
@@ -1339,7 +1740,8 @@ defmodule Tightbeam.HarklightSend do
         {:error, "invalid_harklight_progress"}
 
       is_nil(progress) and
-          (message_type == "progress" or not is_nil(stage) or not is_nil(note)) ->
+          (message_type == "progress" or not is_nil(stage) or not is_nil(note) or
+             not is_nil(params[:progress_plan_json]) or not is_nil(params[:blocked])) ->
         {:error, "invalid_harklight_progress"}
 
       is_nil(message_type) ->
@@ -1390,7 +1792,7 @@ defmodule Tightbeam.HarklightSend do
         {:error, "harklight_fyi_has_answer_controls"}
 
       not progress? and message_type == "request" and is_nil(answer_ui) and choices == [] and
-          reply != true ->
+        is_nil(choice_groups) and reply != true ->
         {:error, "harklight_request_needs_answer_controls"}
 
       true ->
@@ -1410,13 +1812,18 @@ defmodule Tightbeam.HarklightSend do
            progress_chat_requested: progress? and not progress_passthrough and reply == true,
            body: body,
            choices: choices,
+           choice_groups: choice_groups,
            files: files,
            answer_ui: answer_ui,
            vendor: vendor,
+           mementos: params[:mementos],
            supersedes: supersedes,
            progress: progress,
            progress_stage: stage,
            progress_note: note,
+           progress_plan_json: params[:progress_plan_json],
+           blocked: params[:blocked],
+           next_update_due: params[:next_update_due],
            decision_request_id: decision_request_id
          }}
     end
@@ -1522,7 +1929,7 @@ defmodule Tightbeam.HarklightSend do
     input.supersedes
     |> Enum.uniq()
     |> Enum.reduce_while({:ok, []}, fn id, {:ok, targets} ->
-      record = HarklightLifecycle.lookup(db, id)
+      record = HarklightLifecycle.lookup(db, id, {:account, input.account})
 
       case if(match?(%{sender_id: sender} when sender == input.sender, record),
              do: change_item_id(db, runner, record),
@@ -1585,6 +1992,14 @@ defmodule Tightbeam.HarklightSend do
           "progress_chat_requested",
           if(input.progress_chat_requested, do: true)
         )
+
+      # A retry executes the Agent's prepared send, which carries the due time;
+      # the value as given is kept with the saved request.
+      request =
+        request
+        |> put_unless_nil("progress_plan_json", input.progress_plan_json)
+        |> put_unless_nil("blocked", input.blocked)
+        |> put_unless_nil("next_update_due", input.next_update_due)
 
       {:ok, request, files}
     else
@@ -1874,8 +2289,8 @@ defmodule Tightbeam.HarklightSend do
 
         if operation_matches and key_matches,
           do:
-            {:error, frame["error"] || "harklight_refused",
-             frame_reason(frame, "Harklight refused the operation."), "refused"},
+            {:error, frame["error"] || "harklight_refused", refused_reason(frame, output),
+             "refused"},
           else:
             {:error, "harklight_result_unconfirmed", "The returned operation did not match.",
              "outcome_unknown"}
@@ -1898,6 +2313,63 @@ defmodule Tightbeam.HarklightSend do
       _ -> reason
     end
   end
+
+  # Current Agent builds describe a refusal in structured fields: the Server's
+  # message, its reason code, the refused sender and the connection's granted
+  # senders. Agent 0.2.13 prints the granted senders on a separate line instead.
+  # Name everything that is present, so the sending agent sees what failed.
+  defp refused_reason(%{"status" => status} = frame, output) when is_integer(status) do
+    message = present(frame["message"]) || "Harklight refused the operation."
+
+    detail =
+      [
+        {"HTTP", status},
+        {"error", frame["error"]},
+        {"reason", frame["reason"]},
+        {"field", frame["field"]}
+      ]
+      |> Enum.filter(fn {_label, value} -> is_integer(value) or present(value) end)
+      |> Enum.map_join(", ", fn {label, value} -> "#{label} #{value}" end)
+
+    text = String.trim_trailing(message, ".") <> " (#{detail})." <> sender_detail(frame, output)
+
+    case frame["request_id"] do
+      id when is_binary(id) and id != "" -> "#{text} Harklight request ID: #{id}."
+      _ -> text
+    end
+  end
+
+  defp refused_reason(frame, _output), do: frame_reason(frame, "Harklight refused the operation.")
+
+  defp sender_detail(frame, output) do
+    sender = present(frame["sender_id"])
+
+    granted =
+      case frame["granted_senders"] do
+        list when is_list(list) -> Enum.filter(list, &is_binary/1)
+        _ -> granted_from_output(output)
+      end
+
+    used = if sender, do: " Sender ID used: #{sender}.", else: ""
+
+    case granted do
+      nil -> used
+      [] -> used <> " " <> @granted_senders <> "(none)."
+      ids -> used <> " " <> @granted_senders <> Enum.join(ids, ", ") <> "."
+    end
+  end
+
+  defp granted_from_output(output) do
+    case Regex.run(~r/Granted sender IDs: ([^\n]+)/, output) do
+      [_, "(none)"] -> []
+      [_, "(unavailable" <> _] -> nil
+      [_, ids] -> ids |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
+      nil -> nil
+    end
+  end
+
+  defp present(value) when is_binary(value) and value != "", do: value
+  defp present(_value), do: nil
 
   defp operation_names(args) do
     case hd(args) do

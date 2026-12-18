@@ -11,7 +11,7 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
 
   require Logger
 
-  alias Tightbeam.{DB, Placement, WorkItemSummary}
+  alias Tightbeam.{DB, ErrorDiagnostic, Placement, WorkItemSummary}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Harness.Support
 
@@ -105,8 +105,17 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
       fn [_, assignment_id | _] -> assignment_id end,
       fn [_, _, commit_refs | _] = row ->
         case JSON.decode(commit_refs) do
-          {:ok, refs} -> {:ok, correction(row, refs)}
-          {:error, _} -> {:error, "commitRefCorrections.commitRefs"}
+          {:ok, refs} ->
+            {:ok, correction(row, refs)}
+
+          {:error, reason} ->
+            diagnostic = ErrorDiagnostic.json_decode(reason)
+
+            Logger.warning(
+              "Commit-ref correction decoding failed (#{Map.get(diagnostic, "error", "invalid_json")})"
+            )
+
+            {:error, "commitRefCorrections.commitRefs"}
         end
       end
     )
@@ -704,14 +713,46 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
   defp remote_ref_commit(db, host, path, remote, ref_name) do
     args = ["ls-remote", "--exit-code", remote, ref_name, "#{ref_name}^{}"]
 
-    with {:ok, output} <- git_output(db, host, path, args),
-         lines when lines != [] <- String.split(output, "\n", trim: true),
-         parsed <- Map.new(lines, &parse_remote_ref_line/1),
-         commit when is_binary(commit) <- parsed["#{ref_name}^{}"] || parsed[ref_name],
-         true <- Regex.match?(~r/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/, commit) do
-      {:ok, commit}
-    else
-      _ -> :error
+    case run_git(db, host, path, args) do
+      {output, 0} ->
+        parse_remote_ref_output(output, ref_name)
+
+      {_output, status} when is_integer(status) ->
+        Logger.warning("Commit-ref remote ref resolution failed (exit_status=#{status})")
+        :error
+
+      {:error, reason} ->
+        Logger.warning("Commit-ref remote ref resolution failed (#{exit_class(reason)})")
+        :error
+
+      _other ->
+        Logger.warning("Commit-ref remote ref resolution failed (unclassified)")
+        :error
+    end
+  end
+
+  defp parse_remote_ref_output(output, ref_name) do
+    case String.split(String.trim(output), "\n", trim: true) do
+      [] ->
+        Logger.warning("Commit-ref remote ref resolution returned empty output")
+        :error
+
+      lines ->
+        parsed = Map.new(lines, &parse_remote_ref_line/1)
+
+        case parsed["#{ref_name}^{}"] || parsed[ref_name] do
+          commit when is_binary(commit) ->
+            if Regex.match?(~r/\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z/, commit) do
+              {:ok, commit}
+            else
+              Logger.warning("Commit-ref remote ref resolution returned malformed commit OID")
+              :error
+            end
+
+          _ ->
+            Logger.warning("Commit-ref remote ref resolution found no matching ref")
+            :error
+        end
     end
   end
 
@@ -770,10 +811,22 @@ defmodule Tightbeam.AssignmentCommitRefCorrections do
         {:error, :unknown_host}
     end
   rescue
-    _ -> {:error, :verification_failed}
+    error ->
+      Logger.warning(
+        "Commit-ref git verification failed with exception (#{inspect(error.__struct__)})"
+      )
+
+      {:error, :verification_failed}
   catch
-    :exit, _ -> {:error, :verification_failed}
+    :exit, reason ->
+      Logger.warning("Commit-ref git verification exited (#{exit_class(reason)})")
+      {:error, :verification_failed}
   end
+
+  defp exit_class({reason, {GenServer, :call, _}}), do: exit_class(reason)
+  defp exit_class(reason) when is_atom(reason), do: reason
+  defp exit_class({tag, _detail}) when is_atom(tag), do: tag
+  defp exit_class(_reason), do: :unclassified
 
   defp command(executable, args) do
     runner = Application.get_env(:tightbeam, :commit_ref_command, &System.cmd/3)

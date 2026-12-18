@@ -22,7 +22,7 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
 
   # Every CLI call reads standard input to end of file before answering, as
   # `codex exec` does. The check call also fails unless that input is empty.
-  defp fake_cli!(dir, name, help, features, version \\ "2.1.322") do
+  defp fake_cli!(dir, name, help, features, version \\ "2.1.337") do
     path = Path.join(dir, name)
 
     File.write!(path, """
@@ -221,7 +221,7 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     assert elapsed < 15_000
   end
 
-  defp fake_claude_adapter!(dir, version \\ "2.1.280") do
+  defp fake_claude_adapter!(dir, version \\ "2.1.337") do
     root = Path.join(dir, "adapters")
     package = Path.join(root, "node_modules/@agentclientprotocol/claude-agent-acp")
     adapter = Claude.installed_adapter(root)

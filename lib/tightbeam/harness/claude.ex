@@ -8,11 +8,11 @@ defmodule Tightbeam.Harness.Claude do
   alias Tightbeam.Harness.{ClaudeCli, Support}
   alias Tightbeam.Model
 
-  # ACP 0.102.0 pins Claude Agent SDK 0.3.321, which bundles Claude Code
-  # 2.1.321 with Fable 5.2 support.
-  @adapter_version "0.102.0"
+  # ACP 0.115.1 pins Claude Agent SDK 0.3.337, which bundles Claude Code
+  # 2.1.337. Its ACP v1 core, which Tightbeam negotiates, is dist/v1/acp-agent.js.
+  @adapter_version "0.115.1"
   @adapter_package "claude-agent-acp"
-  @adapter_bundle "acp-agent.js"
+  @adapter_bundle "v1/acp-agent.js"
   @credential_env_vars %{
     subscription: "CLAUDE_CODE_OAUTH_TOKEN",
     api_key: "ANTHROPIC_API_KEY"
@@ -165,6 +165,12 @@ defmodule Tightbeam.Harness.Claude do
       meta: session_meta(session, guidance),
       permission_mode: "bypassPermissions",
       effort_config: "effort",
+      # From 0.108.1, claude-agent-acp ends a turn at its result for a client
+      # that declares subagents, while background subagents the turn started
+      # still run; their follow-up reply then arrives with no turn open. Tight
+      # Beam reads none of the child-session events that capability buys, so
+      # it is not declared, and the adapter holds the turn until the follow-up.
+      declare_subagents: false,
       resident_model_switch: :fork,
       canonical_model_prefixes: ["claude-"]
     }
@@ -313,7 +319,7 @@ defmodule Tightbeam.Harness.Claude do
     }
     const token = credential.claudeAiOauth && credential.claudeAiOauth.accessToken;
     if (!token) process.exit(1);
-    fetch("https://api.anthropic.com/api/oauth/profile", {
+    fetch(#{JSON.encode!(Tightbeam.ProviderEndpoints.url("https://api.anthropic.com/api/oauth/profile"))}, {
       headers: {Authorization: `Bearer ${token}`}
     }).then(response => {
       process.stdout.write(JSON.stringify({status: response.status}));
@@ -334,7 +340,7 @@ defmodule Tightbeam.Harness.Claude do
     script = """
     const fs = require("node:fs");
     const credential = fs.readFileSync(process.argv[1], "utf8").trim();
-    fetch("https://api.anthropic.com/v1/models?limit=1", {
+    fetch(#{JSON.encode!(Tightbeam.ProviderEndpoints.url("https://api.anthropic.com/v1/models?limit=1"))}, {
       headers: {
         [process.argv[2]]: credential,
         "anthropic-version": "2023-06-01"
@@ -513,7 +519,7 @@ defmodule Tightbeam.Harness.Claude do
       exec 2>&1
       set -eu
       exec #{Support.shell_quote(cli_path(state))} catalog-probe anthropic api_key \
-        #{Support.shell_quote(credential_path)} #{Support.shell_quote("#{@api_base}#{path}")}
+        #{Support.shell_quote(credential_path)} #{Support.shell_quote(Tightbeam.ProviderEndpoints.url(@api_base <> path))}
       """
 
       host = if dest, do: Map.get(state, :host_name) || dest
@@ -866,7 +872,7 @@ defmodule Tightbeam.Harness.Claude do
   end
 
   defp http_get(path, headers) do
-    url = String.to_charlist(@api_base <> path)
+    url = String.to_charlist(Tightbeam.ProviderEndpoints.url(@api_base <> path))
 
     ssl = [
       verify: :verify_peer,

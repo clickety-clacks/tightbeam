@@ -1,12 +1,12 @@
 defmodule Tightbeam.WakeStore do
   @moduledoc false
 
-  alias Tightbeam.{DB, RetiredEffortWakes, WakeMessages, WakeTriggers}
+  alias Tightbeam.{DB, WakeMessages, WakeTriggers}
   alias Tightbeam.DB.Txn
 
   @columns ~w(wakeId sessionKey targetRole origin prompt consumer dueAt state createdAt firedAt
     reresolve reresolveSeed reresolveRung conditionKind conditionScope conditionAfterId firedBy
-    creatorSessionKey rumination work_item_id assignmentId canceledAt targetGate class
+    creatorSessionKey work_item_id assignmentId canceledAt targetGate class
     classElection deliveryRule digest summon ownerUserId obligationRef waitMode predicate
     resolverKind resolverId resolverHolder resolverAddressee necessity verificationAssignmentId
     verificationHolderKey selectedPolicyName verificationState verificationAttestId
@@ -42,6 +42,16 @@ defmodule Tightbeam.WakeStore do
   end
 
   defp project_column("prompt", _trigger), do: WakeMessages.prompt_sql()
+
+  def due_at_sql(wake, trigger) do
+    """
+    CASE WHEN #{wake}.consumer='cron' THEN COALESCE(
+      (SELECT nextDueAt FROM cron_wake_jobs WHERE wakeId=#{wake}.wakeId), #{wake}.dueAt)
+    ELSE #{WakeTriggers.field_sql(wake, trigger, "dueAt")} END
+    """
+  end
+
+  defp project_column("dueAt", trigger), do: "#{due_at_sql("wakes", trigger)} AS dueAt"
 
   # The companion owns the entire trigger, including nullable fields.
   defp project_column(column, trigger) when column in @trigger_columns,
@@ -97,15 +107,25 @@ defmodule Tightbeam.WakeStore do
       AND f.id>w.conditionAfterId
     """
 
+    # Companion rows outlive their wake, so seeking them by kind would walk
+    # every same-kind wait ever filed. Collect the pending companions once
+    # (LIMIT -1 keeps the subquery from being flattened back into that seek)
+    # and join the fact window to them: cost follows the pending count, not
+    # trigger history.
     mixed = """
     AND NOT EXISTS (SELECT 1 FROM wake_triggers t WHERE t.wakeId=w.wakeId)
     UNION ALL
       SELECT #{columns}
     FROM condition_facts f
-    CROSS JOIN wake_triggers t INDEXED BY wake_triggers_condition ON t.conditionKind=f.kind
-    CROSS JOIN wakes w ON w.wakeId=t.wakeId
-    WHERE #{fact_filter} AND w.state='pending' AND w.firedAt IS NULL
-      AND f.id>t.conditionAfterId
+    CROSS JOIN (
+      SELECT w.rowid AS rid, t.conditionKind AS kind, t.conditionAfterId AS afterId
+      FROM wakes w INDEXED BY wakes_due
+      CROSS JOIN wake_triggers t ON t.wakeId=w.wakeId
+      WHERE w.state='pending' AND w.firedAt IS NULL AND t.conditionKind IS NOT NULL
+      LIMIT -1
+    ) pending ON pending.kind=f.kind
+    CROSS JOIN wakes w ON w.rowid=pending.rid
+    WHERE #{fact_filter} AND f.id>pending.afterId
     """
 
     case {layout, result} do
@@ -178,7 +198,6 @@ defmodule Tightbeam.WakeStore do
         condition_after_id,
         fired_by,
         creator_session_key,
-        rumination,
         work_item_id,
         assignment_id,
         canceled_at,
@@ -232,7 +251,6 @@ defmodule Tightbeam.WakeStore do
       condition_after_id: condition_after_id,
       fired_by: fired_by,
       creator_session_key: creator_session_key,
-      rumination: rumination == 1,
       work_item_id: work_item_id,
       assignment_id: assignment_id,
       canceled_at: canceled_at,
@@ -272,7 +290,6 @@ defmodule Tightbeam.WakeStore do
   def prompt_eligibility_sql(wake, trigger \\ nil) do
     """
     #{wake}.digest=0 AND COALESCE(#{wake}.deliveryRule,'')<>'turn-boundary-digest r1'
-    AND #{RetiredEffortWakes.retired_prompt_sql(:exclude, wake)}
     AND (#{WakeTriggers.field_sql(wake, trigger, "conditionKind")} IS NULL OR #{wake}.firedAt IS NOT NULL)
     AND (#{WakeTriggers.field_sql(wake, trigger, "waitMode")} IS NULL OR
          #{WakeTriggers.field_sql(wake, trigger, "recognitionAt")} IS NOT NULL)

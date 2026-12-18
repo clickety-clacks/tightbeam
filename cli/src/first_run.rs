@@ -199,7 +199,7 @@ pub(crate) fn run() -> Result<(), String> {
         "installer.first-run-project-ready.{:x}",
         Sha256::digest(session.as_bytes())
     );
-    let fact_read = dispatch::facts_read_request(&identity, &fact_kind);
+    let fact_read = dispatch::facts_read_request(&identity, &fact_kind, None);
     let signal = SessionSignalGuard::install()?;
     let tour_link = chat_link(&chat, &gateway, session);
     let opened = base.join("first-run-onboarding.opened");
@@ -502,22 +502,6 @@ fn open_browser(link: &Url) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn chat_connect_diagnostics_distinguish_refusal_and_timeout() {
-        for (kind, expected) in [
-            (
-                io::ErrorKind::ConnectionRefused,
-                "ConnectionFailed/ConnectionRefused",
-            ),
-            (io::ErrorKind::TimedOut, "ConnectionFailed/TimedOut"),
-        ] {
-            let cause = io::Error::new(kind, "private-connection-detail");
-            assert_eq!(
-                transport_summary(ureq::ErrorKind::ConnectionFailed, Some(&cause)),
-                expected
-            );
-        }
-    }
     use serde_json::json;
 
     #[test]

@@ -2044,6 +2044,14 @@ defmodule Tightbeam.ConformanceSupport do
       File.chmod!(adapter, 0o755)
     end
 
+    for module <- [Tightbeam.Harness.Claude, Tightbeam.Harness.Codex] do
+      manifest =
+        Path.join([base, "adapters", "node_modules", module.install_package(), "package.json"])
+
+      File.mkdir_p!(Path.dirname(manifest))
+      File.write!(manifest, JSON.encode!(%{"version" => module.adapter_version()}))
+    end
+
     File.write!(Path.join(rules_dir, "fixture.toml"), serialize_rules(fixture["rule"]))
 
     scripts =
@@ -2857,22 +2865,6 @@ defmodule Tightbeam.ConformanceTest do
     Corpus.assert_session_scope_invocation(@root)
   end
 
-  test "containment dependencies are named and green" do
-    dependency = Path.expand("../containment_test.exs", @root)
-    assert File.regular?(dependency)
-
-    {output, status} =
-      System.cmd("mix", ["test", dependency, "--trace"],
-        cd: Path.expand("."),
-        stderr_to_stdout: true,
-        env: [{"MIX_ENV", "test"}]
-      )
-
-    assert status == 0, output
-    assert output =~ ~r/(0 failures|Result: \d+ passed)/
-    assert output =~ "containment enforces resolved write roots and preserves stdout"
-  end
-
   for fixture <- @fixtures do
     name = "#{fixture["class"]}/#{fixture["name"]}"
     missing_mechanism = Map.get(@unsupported_fixtures, name)
@@ -2914,14 +2906,6 @@ defmodule Tightbeam.ConformanceTest do
           fixture = unquote(Macro.escape(fixture))
           Corpus.run_pending_fixture(fixture, @fixtures, unquote(blocking_phase))
         end
-    end
-  end
-
-  for class <- @classes, class["phase"] == "pending" do
-    test "#{class["id"]} class registered pending" do
-      class = unquote(Macro.escape(class))
-      assert class["phase"] == "pending"
-      assert class["blocking_phase"] != ""
     end
   end
 

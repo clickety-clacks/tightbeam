@@ -8,7 +8,7 @@ defmodule Tightbeam.HolderProdUpgradeTest do
   @marker "holder-prod-agent-pending/v1"
 
   @tag :tmp_dir
-  test "shipped schema upgrades without changing the quiet index and repeat boot is inert", %{
+  test "shipped schema upgrades by retiring the unused quiet index and repeat boot is inert", %{
     tmp_dir: tmp
   } do
     db = restore(tmp)
@@ -31,14 +31,13 @@ defmodule Tightbeam.HolderProdUpgradeTest do
                )))
              """)
 
-    index = query!(db, "SELECT sql FROM sqlite_schema WHERE name='holder_prod_quiet_wake'")
+    assert [[_]] = query!(db, "SELECT sql FROM sqlite_schema WHERE name='holder_prod_quiet_wake'")
 
     assert {:ok, plan} = db |> UpgradePlan.snapshot() |> UpgradePlan.plan()
     assert Enum.any?(plan, &(&1.name == :holder_prod_agent_pending))
     assert :ok = Schema.ensure_all(db)
 
-    assert query!(db, "SELECT sql FROM sqlite_schema WHERE name='holder_prod_quiet_wake'") ==
-             index
+    assert [] == query!(db, "SELECT sql FROM sqlite_schema WHERE name='holder_prod_quiet_wake'")
 
     assert_pinned_objects(db)
 

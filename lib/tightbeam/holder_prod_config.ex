@@ -6,7 +6,9 @@ defmodule Tightbeam.HolderProdConfig do
   @settings %{
     "holder-prod-hourly-cap" => :holder_prod_hourly_cap,
     "holder-prod-mode" => :holder_prod_mode,
-    "holder-prod-quiet-minutes" => :holder_prod_quiet_minutes
+    "holder-prod-quiet-minutes" => :holder_prod_quiet_minutes,
+    "holder-prod-scan-interval-seconds" => :holder_prod_scan_interval_seconds,
+    "holder-prod-per-scan-cap" => :holder_prod_per_scan_cap
   }
   @modes ~w(sending report-only off)
   @max_quiet_minutes 525_600
@@ -18,7 +20,8 @@ defmodule Tightbeam.HolderProdConfig do
       txn
       |> Txn.q("""
       SELECT key, value FROM org_settings
-      WHERE key IN ('holder-prod-hourly-cap', 'holder-prod-mode', 'holder-prod-quiet-minutes')
+      WHERE key IN ('holder-prod-hourly-cap', 'holder-prod-mode', 'holder-prod-quiet-minutes',
+                    'holder-prod-scan-interval-seconds', 'holder-prod-per-scan-cap')
       """)
       |> Map.new(fn [key, value] -> {key, value} end)
 
@@ -37,15 +40,24 @@ defmodule Tightbeam.HolderProdConfig do
     %{
       "holder-prod-hourly-cap" => %{value: cap},
       "holder-prod-mode" => %{value: mode},
-      "holder-prod-quiet-minutes" => %{value: quiet_minutes}
+      "holder-prod-quiet-minutes" => %{value: quiet_minutes},
+      "holder-prod-scan-interval-seconds" => %{value: scan_interval_seconds},
+      "holder-prod-per-scan-cap" => %{value: per_scan_cap}
     } = effective(txn)
 
-    %{cap: cap, mode: mode, quiet_minutes: quiet_minutes}
+    %{
+      cap: cap,
+      mode: mode,
+      quiet_minutes: quiet_minutes,
+      scan_interval_seconds: scan_interval_seconds,
+      per_scan_cap: per_scan_cap
+    }
   end
 
   def validate("holder-prod-mode", value) when value in @modes, do: :ok
 
-  def validate("holder-prod-hourly-cap", value) when is_integer(value) and value > 0,
+  @positive_settings ~w(holder-prod-hourly-cap holder-prod-scan-interval-seconds holder-prod-per-scan-cap)
+  def validate(key, value) when key in @positive_settings and is_integer(value) and value > 0,
     do: :ok
 
   def validate("holder-prod-quiet-minutes", value)
@@ -56,7 +68,7 @@ defmodule Tightbeam.HolderProdConfig do
     requirement =
       case key do
         "holder-prod-mode" -> "sending, report-only, or off"
-        "holder-prod-hourly-cap" -> "a positive integer"
+        key when key in @positive_settings -> "a positive integer"
         "holder-prod-quiet-minutes" -> "an integer from 1 through #{@max_quiet_minutes}"
       end
 

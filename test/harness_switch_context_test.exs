@@ -220,6 +220,31 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     assert count(failed.prompt, "WID19B_CURRENT_INPUT=next-request") == 1
   end
 
+  test "a raising compactor request falls back and logs only the exception class" do
+    raising_route =
+      compactor(fn _input, _instructions -> raise "SECRET_COMPACTOR_DETAIL" end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        handoff =
+          HarnessSwitchContext.build_handoff(
+            snapshot(),
+            fixture_entries(String.duplicate("processed source detail ", 180)),
+            "current input marker",
+            [],
+            budget(760),
+            raising_route
+          )
+
+        assert handoff.outcome == "fallback"
+      end)
+
+    assert log =~
+             "harness switch compactor request failed (error RuntimeError: exception raised)"
+
+    refute log =~ "SECRET_COMPACTOR_DETAIL"
+  end
+
   test "bounded fallback keeps the newest intact message and identifies omitted coverage" do
     snapshot =
       snapshot(%{
@@ -561,16 +586,6 @@ defmodule Tightbeam.HarnessSwitchContextTest do
   end
 
   test "known Claude entries resolve empty-catalog compaction without bypassing credentials" do
-    previous = Application.fetch_env(:tightbeam, :known_models)
-    Application.put_env(:tightbeam, :known_models, true)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
-        :error -> Application.delete_env(:tightbeam, :known_models)
-      end
-    end)
-
     start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
     db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
     :ok = Tightbeam.Schema.ensure_all(db)
@@ -580,7 +595,14 @@ defmodule Tightbeam.HarnessSwitchContextTest do
     call = fn _, _, _ -> flunk("resolving a compactor must not invoke it") end
     plan = runtime_plan(db, empty, settings, fn _, :anthropic -> :onboarded end, call)
     assert {:ok, %{context_tokens: 1_000_000}} = plan.resolve.(claude)
-    assert {:error, :catalog_route_unavailable} = plan.resolve.(%{claude | effort: "invalid"})
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, :catalog_route_unavailable} =
+                 plan.resolve.(%{claude | effort: "invalid"})
+      end)
+
+    assert log =~ ~r/compactor route resolution failed \(error unroutable [a-z_]+\)/
 
     assert {:error, :catalog_route_unavailable} =
              plan.resolve.(%{claude | model: "arbitrary-unlisted-model"})
@@ -592,15 +614,6 @@ defmodule Tightbeam.HarnessSwitchContextTest do
 
   test "retired Claude subscription metadata supports compactor routes and destination sizing" do
     start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
-    previous = Application.fetch_env(:tightbeam, :known_models)
-    Application.put_env(:tightbeam, :known_models, false)
-
-    on_exit(fn ->
-      case previous do
-        {:ok, value} -> Application.put_env(:tightbeam, :known_models, value)
-        :error -> Application.delete_env(:tightbeam, :known_models)
-      end
-    end)
 
     db = start_supervised!({Tightbeam.DB, path: ":memory:", name: nil})
     :ok = Tightbeam.Schema.ensure_all(db)
@@ -612,14 +625,10 @@ defmodule Tightbeam.HarnessSwitchContextTest do
       inventories = %{"claude" => {[], {:unavailable, reason}}}
       plan = runtime_plan(db, inventories, settings, fn _, :anthropic -> :onboarded end, call)
 
-      if reason == :subscription_catalog_unavailable do
-        assert {:ok, %{context_tokens: 1_000_000}} = plan.resolve.(claude)
+      assert {:ok, %{context_tokens: 1_000_000}} = plan.resolve.(claude)
 
-        assert {:error, :catalog_route_unavailable} =
-                 plan.resolve.(%{claude | model: "arbitrary-unlisted-model"})
-      else
-        assert {:error, :catalog_route_unavailable} = plan.resolve.(claude)
-      end
+      assert {:error, :catalog_route_unavailable} =
+               plan.resolve.(%{claude | model: "arbitrary-unlisted-model"})
 
       :ok = stop_supervised(CatalogFixture)
     end

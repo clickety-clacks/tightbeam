@@ -3,15 +3,6 @@ defmodule Tightbeam.WorkItemWaits do
   alias Tightbeam.{DB, Wakes, RowReactions, WorkItemCoverage, Gateway}
   alias Tightbeam.DB.Txn
 
-  def enabled?, do: Tightbeam.FeatureFlags.read(:work_item_waits_enabled) == true
-
-  def disabled_error do
-    %{
-      code: "feature_disabled",
-      message: "Work-item waits are disabled; enable work_item_waits_enabled to use this command."
-    }
-  end
-
   def ensure_schema(db) do
     DB.execute(db, """
     CREATE TABLE IF NOT EXISTS work_item_waits (
@@ -34,7 +25,7 @@ defmodule Tightbeam.WorkItemWaits do
   end
 
   def get_in_txn(txn, id) do
-    if enabled?(), do: get_in_txn_enabled(txn, id), else: nil
+    get_in_txn_enabled(txn, id)
   end
 
   defp get_in_txn_enabled(txn, id) do
@@ -56,13 +47,10 @@ defmodule Tightbeam.WorkItemWaits do
           state: wake.state
         }
         |> then(fn item ->
-          if Tightbeam.WaitLinks.enabled?(),
-            do:
-              Map.merge(item, %{
-                waitReason: wake.wait_reason,
-                waitOn: Tightbeam.WaitLinks.wake_targets(wake)
-              }),
-            else: item
+          Map.merge(item, %{
+            waitReason: wake.wait_reason,
+            waitOn: Tightbeam.WaitLinks.wake_targets(wake)
+          })
         end)
 
       [] ->
@@ -71,7 +59,7 @@ defmodule Tightbeam.WorkItemWaits do
   end
 
   def active_in_txn?(txn, id) do
-    if enabled?(), do: active_in_txn_enabled?(txn, id), else: false
+    active_in_txn_enabled?(txn, id)
   end
 
   defp active_in_txn_enabled?(txn, id) do
@@ -92,7 +80,7 @@ defmodule Tightbeam.WorkItemWaits do
   end
 
   def linked_in_txn?(txn, wake_id) do
-    if enabled?(), do: linked_in_txn_enabled?(txn, wake_id), else: false
+    linked_in_txn_enabled?(txn, wake_id)
   end
 
   defp linked_in_txn_enabled?(txn, wake_id) do
@@ -100,7 +88,7 @@ defmodule Tightbeam.WorkItemWaits do
   end
 
   def apply_in_txn(txn, item, call, operation) do
-    if enabled?(), do: apply_enabled_in_txn(txn, item, call, operation), else: disabled_error()
+    apply_enabled_in_txn(txn, item, call, operation)
   end
 
   defp apply_enabled_in_txn(txn, item, call, :record) do
@@ -192,9 +180,11 @@ defmodule Tightbeam.WorkItemWaits do
   end
 
   defp deadline(params, _) do
-    if is_nil(params[:after_ms]),
-      do: {:ok, Wakes.no_deadline()},
-      else: error("invalid_fallback", "--fallback-after is only supported for event waits")
+    case params[:after_ms] do
+      nil -> {:ok, Wakes.no_deadline()}
+      ms when is_integer(ms) and ms > 0 -> {:ok, now() + ms}
+      _ -> error("invalid_fallback", "--fallback-after must be a positive duration")
+    end
   end
 
   defp declaration(_txn, params) do
@@ -247,7 +237,7 @@ defmodule Tightbeam.WorkItemWaits do
   # Called only after the resolver and predicate have validated. Keep replacement,
   # reminder withdrawal and snapshot recognition in the registration transaction.
   def link_in_txn(txn, id, wake) do
-    if enabled?(), do: link_in_txn_enabled(txn, id, wake), else: disabled_error()
+    link_in_txn_enabled(txn, id, wake)
   end
 
   defp link_in_txn_enabled(txn, id, wake) do
@@ -304,7 +294,7 @@ defmodule Tightbeam.WorkItemWaits do
   end
 
   def release_in_txn(txn, wake_id) do
-    if enabled?(), do: release_in_txn_enabled(txn, wake_id), else: :ok
+    release_in_txn_enabled(txn, wake_id)
   end
 
   defp release_in_txn_enabled(txn, wake_id) do
@@ -343,7 +333,7 @@ defmodule Tightbeam.WorkItemWaits do
   end
 
   def dispose_in_txn(txn, id, transition_id) do
-    if enabled?(), do: dispose_in_txn_enabled(txn, id, transition_id), else: :ok
+    dispose_in_txn_enabled(txn, id, transition_id)
   end
 
   defp dispose_in_txn_enabled(txn, id, transition_id) do
@@ -403,24 +393,20 @@ defmodule Tightbeam.WorkItemWaits do
   end
 
   def readdress_item_in_txn(txn, item_id, source) do
-    if enabled?() do
-      case Txn.q(
-             txn,
-             "SELECT wakeId FROM work_item_waits WHERE workItemId=?1 AND releasedAt IS NULL",
-             [
-               item_id
-             ]
-           ) do
-        [[wake_id]] -> readdress_in_txn(txn, wake_id, source)
-        [] -> :ok
-      end
-    else
-      :ok
+    case Txn.q(
+           txn,
+           "SELECT wakeId FROM work_item_waits WHERE workItemId=?1 AND releasedAt IS NULL",
+           [
+             item_id
+           ]
+         ) do
+      [[wake_id]] -> readdress_in_txn(txn, wake_id, source)
+      [] -> :ok
     end
   end
 
   def readdress_in_txn(txn, wake_id, source \\ nil) do
-    if enabled?(), do: readdress_in_txn_enabled(txn, wake_id, source), else: :ok
+    readdress_in_txn_enabled(txn, wake_id, source)
   end
 
   defp readdress_in_txn_enabled(txn, wake_id, source) do

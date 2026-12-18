@@ -125,13 +125,18 @@ defmodule Tightbeam.AssignmentCommitRefCorrectionsTest do
 
     :ok = DB.execute(db, "PRAGMA ignore_check_constraints=OFF")
 
-    assert list_assignments(db) == %{
-             assignments: [healthy],
-             partial: true,
-             omissions: [
-               %{assignment_id: "asg_closed", fields: ["commitRefCorrections.commitRefs"]}
-             ]
-           }
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert list_assignments(db) == %{
+                 assignments: [healthy],
+                 partial: true,
+                 omissions: [
+                   %{assignment_id: "asg_closed", fields: ["commitRefCorrections.commitRefs"]}
+                 ]
+               }
+      end)
+
+    assert log =~ "Commit-ref correction decoding failed (unexpected_end)"
   end
 
   test "assignment and work item lists fail whole on a shared memento query error", %{db: db} do
@@ -967,6 +972,102 @@ defmodule Tightbeam.AssignmentCommitRefCorrectionsTest do
         ('art_unsigned', 'report', 'unsigned proof', 'po-owner', 'wi_history',
          '/proof/unsigned.md', NULL, 'in-workspace', 4, 4);
       """)
+  end
+
+  test "git verification and remote ref resolution log safe causes without repo or output text",
+       ctx do
+    old_runner = Application.get_env(:tightbeam, :commit_ref_command)
+    on_exit(fn -> restore_env(:commit_ref_command, old_runner) end)
+
+    insert_closed_assignment!(ctx.db, "asg_git_raise")
+
+    Application.put_env(:tightbeam, :commit_ref_command, fn _executable, _args, _opts ->
+      raise RuntimeError, "secret-argv-marker"
+    end)
+
+    raise_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{correction: %{verifiedAt: nil}} =
+                 ctx
+                 |> with_param(:assignment_id, "asg_git_raise")
+                 |> with_param(:idempotency_key, "history-git-raise")
+                 |> correct({:session, "po-owner"})
+      end)
+
+    assert raise_log =~ "Commit-ref git verification failed with exception (RuntimeError)"
+    refute raise_log =~ "secret-argv-marker"
+    refute raise_log =~ ctx.repo
+
+    insert_closed_assignment!(ctx.db, "asg_git_exit")
+
+    Application.put_env(:tightbeam, :commit_ref_command, fn _executable, _args, _opts ->
+      exit({:timeout, {GenServer, :call, [:secret_pid]}})
+    end)
+
+    exit_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{correction: %{verifiedAt: nil}} =
+                 ctx
+                 |> with_param(:assignment_id, "asg_git_exit")
+                 |> with_param(:idempotency_key, "history-git-exit")
+                 |> correct({:session, "po-owner"})
+      end)
+
+    assert exit_log =~ "Commit-ref git verification exited (timeout)"
+    refute exit_log =~ "secret_pid"
+    refute exit_log =~ ctx.repo
+
+    insert_closed_assignment!(ctx.db, "asg_remote_status")
+
+    Application.put_env(:tightbeam, :commit_ref_command, fn executable, args, opts ->
+      if "ls-remote" in args do
+        {"fatal: secret-remote-output", 128}
+      else
+        System.cmd(executable, args, opts)
+      end
+    end)
+
+    status_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{
+                 verificationFailure: "declared_remote_ref_resolution",
+                 correction: %{verifiedAt: nil}
+               } =
+                 ctx
+                 |> with_param(:assignment_id, "asg_remote_status")
+                 |> with_param(:idempotency_key, "history-remote-status")
+                 |> correct({:session, "po-owner"})
+      end)
+
+    assert status_log =~ "Commit-ref remote ref resolution failed (exit_status=128)"
+    refute status_log =~ "secret-remote-output"
+    refute status_log =~ ctx.remote
+
+    insert_closed_assignment!(ctx.db, "asg_remote_oid")
+
+    Application.put_env(:tightbeam, :commit_ref_command, fn executable, args, opts ->
+      if "ls-remote" in args do
+        {"not-a-sha\trefs/heads/main\n", 0}
+      else
+        System.cmd(executable, args, opts)
+      end
+    end)
+
+    oid_log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert %{
+                 verificationFailure: "declared_remote_ref_resolution",
+                 correction: %{verifiedAt: nil}
+               } =
+                 ctx
+                 |> with_param(:assignment_id, "asg_remote_oid")
+                 |> with_param(:idempotency_key, "history-remote-oid")
+                 |> correct({:session, "po-owner"})
+      end)
+
+    assert oid_log =~ "Commit-ref remote ref resolution returned malformed commit OID"
+    refute oid_log =~ "not-a-sha"
+    refute oid_log =~ ctx.remote
   end
 
   defp lifecycle(db, id) do

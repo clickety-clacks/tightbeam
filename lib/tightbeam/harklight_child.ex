@@ -27,6 +27,13 @@ defmodule Tightbeam.HarklightChild do
         do: [:stderr_to_stdout | options],
         else: options
 
+    # A named Harklight account's settings apply over the inherited environment.
+    options =
+      case Keyword.get(opts, :env, []) do
+        [] -> options
+        env -> [{:env, Enum.map(env, &port_env/1)} | options]
+      end
+
     port = Port.open({:spawn_executable, helper}, options)
 
     case admit(port, register) do
@@ -44,6 +51,9 @@ defmodule Tightbeam.HarklightChild do
 
       {:error, {:child_launch, Exception.message(error)}}
   end
+
+  defp port_env({key, nil}), do: {String.to_charlist(key), false}
+  defp port_env({key, value}), do: {String.to_charlist(key), String.to_charlist(value)}
 
   def command({manager, handle, executable}, args) do
     case Tightbeam.HarklightAgent.launch_feed(manager, handle, executable, args) do

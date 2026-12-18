@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run only in a reserved sandbox containing the two published archives.
+# Run only in a reserved sandbox containing the published Server archive.
 set -euo pipefail
 umask 077
 sandbox=$(pwd -P)
@@ -10,15 +10,11 @@ export TMPDIR="$sandbox/tmp"
 export ERL_FLAGS='+S 2:2 +SDcpu 1 +SDio 1'
 export RELEASE_DISTRIBUTION=none
 server="$sandbox/harklight-server-0.2.34-linux-x86_64"
-agent="$sandbox/harklight-agent-0.2.11-x86_64-unknown-linux-gnu/harklight-agent"
 state="$sandbox/server-state"
 (cd server && sha256sum --check --ignore-missing SHA256SUMS)
 tar -xzf server/*.tar.gz
-(cd agent && sha256sum --check --ignore-missing SHA256SUMS)
-tar -xzf agent/*.tar.gz
 cat "$server/BUILD_INFO"
-sha256sum "$agent" "$server/bin/attention_server" "$server"/erts-*/bin/beam.smp
-"$agent" --version
+sha256sum "$server/bin/attention_server" "$server"/erts-*/bin/beam.smp
 "$server/bin/harklight-bootstrap" "$state" localhost >"$sandbox/bootstrap.private.log" 2>&1
 . "$state/server.env"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Disposable outside owner' \

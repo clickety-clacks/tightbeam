@@ -1,0 +1,52 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.16s
+     Running unittests src/main.rs (target/debug/deps/tightbeam-f3077964d393e950)
+
+running 1 test
+test tests::unit_failed ... FAILED
+
+failures:
+
+---- tests::unit_failed stdout ----
+
+thread 'tests::unit_failed' (758904455) panicked at src/main.rs:2:53:
+unit failure
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::unit_failed
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--bin tightbeam`
+     Running tests/failing.rs (target/debug/deps/failing-3f415f42b8760c0a)
+
+running 1 test
+test integration_failed ... FAILED
+
+failures:
+
+---- integration_failed stdout ----
+
+thread 'integration_failed' (758904471) panicked at tests/failing.rs:1:35:
+integration failure
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    integration_failed
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test failing`
+     Running tests/passing.rs (target/debug/deps/passing-d9cea793a1e1ce37)
+
+running 1 test
+test integration_passed ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 2 targets failed:
+    `--bin tightbeam`
+    `--test failing`
+##[error]Process completed with exit code 101.

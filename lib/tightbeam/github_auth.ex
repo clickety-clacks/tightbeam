@@ -80,9 +80,10 @@ defmodule Tightbeam.GithubAuth do
     env = env(base_dir)
 
     with {:gh, path} when is_binary(path) <- {:gh, System.find_executable("gh")},
+         # No --active, as in cli/src/github_auth/probe.rs: older gh rejects it.
          {:auth, {:ok, {_out, 0}}} <-
            {:auth,
-            bounded_cmd("gh", ["auth", "status", "--active", "--hostname", hostname],
+            bounded_cmd("gh", ["auth", "status", "--hostname", hostname],
               stderr_to_stdout: true,
               env: env
             )},
@@ -117,10 +118,32 @@ defmodule Tightbeam.GithubAuth do
         {:error, :unknown, "GitHub readiness probe could not run"}
 
       {:auth, {:ok, {detail, _status}}} ->
-        {:error, :needs_onboarding, scrub_detail(detail)}
+        # gh reports a rate-limited 403 exactly like a bad token ("The token
+        # ... is invalid"), so ask the rate-limit endpoint before calling the
+        # token invalid. Mirrors cli/src/github_auth/probe.rs.
+        reset =
+          if String.contains?(String.downcase(detail), "invalid"),
+            do: exhausted_rate_limit_reset(hostname, env)
+
+        case reset do
+          nil -> {:error, :needs_onboarding, scrub_detail(detail)}
+          reset -> {:error, :rate_limited, rate_limited_detail(hostname, reset)}
+        end
 
       {:api, {:ok, {detail, _status}}} ->
-        {:error, classify_api_failure(detail), scrub_detail(detail)}
+        case classify_api_failure(detail) do
+          :rate_limited ->
+            detail =
+              case exhausted_rate_limit_reset(hostname, env) do
+                nil -> scrub_detail(detail)
+                reset -> "#{scrub_detail(detail)}; #{rate_limited_detail(hostname, reset)}"
+              end
+
+            {:error, :rate_limited, detail}
+
+          state ->
+            {:error, state, scrub_detail(detail)}
+        end
 
       {:git, {:ok, {detail, _status}}} ->
         {:error, :git_unready, scrub_detail(detail)}
@@ -204,6 +227,45 @@ defmodule Tightbeam.GithubAuth do
     end
   end
 
+  # The reset time (Unix seconds) of the hostname's core API rate limit when
+  # it is exhausted, else nil. GitHub's rate_limit endpoint does not count
+  # against the limit and answers while it is exhausted; a bad token gets 401
+  # there, so any failure or unparsable answer means "not rate limited".
+  defp exhausted_rate_limit_reset(hostname, env) do
+    args = [
+      "-c",
+      ~s(exec "$@" 2>/dev/null),
+      "gh-rate-limit",
+      "gh",
+      "api",
+      "--hostname",
+      hostname,
+      "rate_limit",
+      "--jq",
+      ~S{.resources.core | "\(.remaining) \(.reset)"}
+    ]
+
+    with {:ok, {output, 0}} <- bounded_cmd("/bin/sh", args, env: env),
+         [remaining, reset | _] <- String.split(output),
+         {0, ""} <- Integer.parse(remaining),
+         {reset, ""} <- Integer.parse(reset) do
+      reset
+    else
+      _ -> nil
+    end
+  end
+
+  defp rate_limited_detail(hostname, reset) do
+    case DateTime.from_unix(reset) do
+      {:ok, at} ->
+        "GitHub API rate limit exceeded for #{hostname}; resets at " <>
+          DateTime.to_iso8601(DateTime.truncate(at, :second))
+
+      _ ->
+        "GitHub API rate limit exceeded for #{hostname}"
+    end
+  end
+
   defp git_protocol(env) do
     args = ["-c", ~s(exec "$@" 2>/dev/null), "gh-config", "gh", "config", "get", "git_protocol"]
 
@@ -238,6 +300,9 @@ defmodule Tightbeam.GithubAuth do
     down = String.downcase(to_string(detail))
 
     cond do
+      String.contains?(down, "rate limit") ->
+        :rate_limited
+
       String.contains?(down, "scope") or String.contains?(down, "forbidden") or
           String.contains?(down, "403") ->
         :insufficient_scope

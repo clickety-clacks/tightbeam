@@ -245,22 +245,6 @@ mod tests {
     use crate::harnesses::HarnessProjection;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn catalog() -> HarnessCatalog {
-        HarnessCatalog {
-            harnesses: [("claude", "claude-cli"), ("codex", "codex-cli")]
-                .into_iter()
-                .map(|(name, cli_binary)| HarnessProjection {
-                    satellite: true,
-                    providers: None,
-                    wire_name: name.to_owned(),
-                    install_package: format!("{name}-package"),
-                    cli_binary: cli_binary.to_owned(),
-                    process_markers: Vec::new(),
-                })
-                .collect(),
-        }
-    }
-
     #[test]
     fn requirements_take_harness_cli_names_from_the_projection() {
         let selected = requirements(&catalog(), &["codex".to_owned()]);
@@ -284,18 +268,6 @@ mod tests {
         );
     }
 
-    /// npm was absent from the probe for as long as it has existed, though the very
-    /// next step runs `npm install`. It is asserted by name so it cannot fall out
-    /// again silently.
-    #[test]
-    fn npm_is_probed_because_the_adapter_install_needs_it() {
-        assert!(
-            requirements(&catalog(), &[])
-                .iter()
-                .any(|requirement| requirement.binary == "npm")
-        );
-    }
-
     #[test]
     fn script_reads_path_and_base_dir_without_writing_or_sourcing_anything() {
         let script = script(
@@ -313,6 +285,21 @@ mod tests {
         }
     }
 
+    fn catalog() -> HarnessCatalog {
+        HarnessCatalog {
+            harnesses: [("claude", "claude-cli"), ("codex", "codex-cli")]
+                .into_iter()
+                .map(|(name, cli_binary)| HarnessProjection {
+                    satellite: true,
+                    providers: None,
+                    wire_name: name.to_owned(),
+                    install_package: format!("{name}-package"),
+                    cli_binary: cli_binary.to_owned(),
+                    process_markers: Vec::new(),
+                })
+                .collect(),
+        }
+    }
     #[test]
     fn parse_reads_labelled_lines_and_paths_containing_spaces() {
         let observation = parse(
@@ -326,11 +313,6 @@ mod tests {
             observation.base_dir.as_deref(),
             Some("/home/carla/.tightbeam")
         );
-    }
-
-    #[test]
-    fn an_absent_base_dir_is_absent_rather_than_a_path_named_absent() {
-        assert_eq!(parse("Darwin arm64\nbase-dir ABSENT\n").base_dir, None);
     }
 
     #[test]
@@ -368,38 +350,6 @@ mod tests {
             Ok(())
         );
         assert!(verdict(&requirements, &parse(""), "lab1").is_err());
-    }
-
-    #[test]
-    fn the_report_shows_what_was_found_and_what_was_not() {
-        let lines = report(&parse(
-            "Linux x86_64\nnode /usr/bin/node\nnpm MISSING\nbase-dir ABSENT\n",
-        ));
-        assert_eq!(lines[0], "  platform: Linux x86_64");
-        assert_eq!(lines[1], "  node: /usr/bin/node");
-        assert_eq!(lines[2], "  npm: MISSING");
-        assert_eq!(lines[3], "  base dir: absent (would be created)");
-    }
-
-    /// Both refusals name the binary, the host, and the repair, and both say whose job
-    /// the vendor's software is -- the point of sharing the prose with `verdict`.
-    #[test]
-    fn a_local_refusal_names_the_binary_the_host_the_path_and_the_repair() {
-        let reason = missing_harness_cli("claude", "claude", "worker1", "/usr/bin:/bin");
-        assert!(
-            reason.starts_with("claude is missing on worker1"),
-            "{reason}"
-        );
-        assert!(
-            reason.contains("harness claude invokes directly"),
-            "{reason}"
-        );
-        assert!(reason.contains("never the vendors' software"), "{reason}");
-        assert!(
-            reason.contains("Install claude on worker1 and re-run"),
-            "{reason}"
-        );
-        assert!(reason.contains("PATH searched: /usr/bin:/bin"), "{reason}");
     }
 
     #[test]

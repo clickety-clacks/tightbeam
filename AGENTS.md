@@ -3,7 +3,9 @@
 ## Branch and release conventions
 
 `main` is the only long-lived development branch. Use short-lived branches and
-reviewed pull requests targeting `main`; tag releases from `main`. Carry open
+reviewed pull requests targeting `main`. Cut each release from a
+`release-candidate/*` branch created at a recent `main` commit; the
+[release train](docs/RELEASE_TRAIN.md) has the steps. Carry open
 version-branch work onto `main` without losing work or delaying the pending
 release. Preserve old branches and history; this transition does not authorize
 deleting branches or rewriting history.
@@ -70,6 +72,16 @@ Every release note must include a **Breaking changes** section listing each
 client-visible change to responses, fields, delivery, or stored data that Chat,
 Tuner, ATC, or the Harklight Tightbeam adapter may depend on, or state
 "None".
+
+## Guidance changes with behavior
+
+When a change alters agent-facing behavior (commands, options, CLI help, the
+wire contract, seeded rails and rules), update the guidance agents read about
+it in the same change: the shipped skills, the operating manual, seeded and
+kungfu guidance. At minimum bump the date in `guidance-last-updated.txt`. The
+e2e `guidance` area (`e2e/guidance_test.exs`) fails a run whose change touches
+agent-facing code without touching guidance. Both path lists are in
+`[area.guidance]` in `e2e/areas.toml`.
 
 ## Keep the substrate neutral
 

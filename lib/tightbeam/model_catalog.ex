@@ -458,10 +458,12 @@ defmodule Tightbeam.ModelCatalog do
   end
 
   def handle_info({:catalog_result, key, version, message}, state) do
-    if Map.get(state.versions, key, 0) == version,
-      do:
-        {:noreply, enqueue_background({:info, {:catalog_result, key, version, message}}, state)},
-      else: {:noreply, state}
+    if Map.get(state.versions, key, 0) == version do
+      {:noreply, enqueue_background({:info, {:catalog_result, key, version, message}}, state)}
+    else
+      log_superseded_refresh_failure(message)
+      {:noreply, state}
+    end
   end
 
   def handle_info(message, state) when message in [:refresh_due, :resume_terminal_recoveries],
@@ -552,9 +554,12 @@ defmodule Tightbeam.ModelCatalog do
   defp catalog_uses_provider?(module, provider), do: module.credential_provider() == provider
 
   defp background_info({:catalog_result, key, version, message}, state) do
-    if Map.get(state.versions, key, 0) == version,
-      do: background_info(message, state),
-      else: {:noreply, state}
+    if Map.get(state.versions, key, 0) == version do
+      background_info(message, state)
+    else
+      log_superseded_refresh_failure(message)
+      {:noreply, state}
+    end
   end
 
   defp background_info(:refresh_due, state), do: {:noreply, refresh_due(state)}
@@ -626,9 +631,10 @@ defmodule Tightbeam.ModelCatalog do
 
             {:noreply, put_in(state, [:entries, key], cache)}
 
-          :error ->
+          {:error, kind, cause} ->
             Logger.error(
-              "model catalog #{harness} on #{host} terminal credential persistence failure"
+              "model catalog #{harness} on #{host} terminal credential persistence failure: " <>
+                ErrorDiagnostic.log_summary(kind, cause)
             )
 
             cache =
@@ -641,6 +647,13 @@ defmodule Tightbeam.ModelCatalog do
       _ ->
         case state.entries[key] do
           nil ->
+            unless optional_harness_absence?(harness, reason) do
+              Logger.warning(
+                "model catalog #{harness} on #{host} refresh failed with absent cache entry: " <>
+                  ErrorDiagnostic.log_summary(:error, reason)
+              )
+            end
+
             {:noreply, state}
 
           cache ->
@@ -1120,9 +1133,9 @@ defmodule Tightbeam.ModelCatalog do
     try do
       {:ok, state.terminal_open.(state.db, input)}
     rescue
-      _error -> :error
+      error -> {:error, :error, error}
     catch
-      _kind, _reason -> :error
+      kind, reason -> {:error, kind, reason}
     end
   end
 
@@ -1166,9 +1179,34 @@ defmodule Tightbeam.ModelCatalog do
     try do
       {:ok, GenServer.call(server, request)}
     catch
-      :exit, _ -> :unavailable
+      :exit, {:noproc, {GenServer, :call, _}} ->
+        :unavailable
+
+      :exit, reason ->
+        summary = ErrorDiagnostic.log_summary(:exit, catalog_call_cause(reason))
+        Logger.warning("model catalog request failed: #{summary}")
+        :unavailable
     end
   end
+
+  defp log_superseded_refresh_failure({:catalog_refresh, {host, harness}, {:error, reason}}) do
+    unless reason == :subscription_catalog_unavailable or
+             optional_harness_absence?(harness, reason) do
+      Logger.warning(
+        "model catalog #{harness} on #{host} superseded refresh failed: " <>
+          ErrorDiagnostic.log_summary(:error, reason)
+      )
+    end
+  end
+
+  defp log_superseded_refresh_failure(_message), do: :ok
+
+  defp catalog_call_cause({{%{__exception__: true} = error, stack}, {GenServer, :call, _}})
+       when is_list(stack),
+       do: error
+
+  defp catalog_call_cause({reason, {GenServer, :call, _}}), do: reason
+  defp catalog_call_cause(reason), do: reason
 
   defp harness_names, do: Enum.map(Harness.all(), & &1.wire_name())
 end

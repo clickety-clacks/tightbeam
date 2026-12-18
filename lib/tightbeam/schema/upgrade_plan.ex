@@ -18,6 +18,8 @@ defmodule Tightbeam.Schema.UpgradePlan do
     terminal_decision_parity: "decision_request_terminal_epoch",
     sentinel_subscriptions: "subscription_schema",
     harklight_pending_supersedes: "harklight_pending_supersedes_migration",
+    harklight_account_identity: "harklight_account_keys_v2",
+    harklight_item_identity: "harklight_item_keys_v2",
     tool_call_transition: "tool_call_transition_migration",
     tool_call_full_output: "tool_call_full_output_migration",
     turn_events: "turn_event_migration",
@@ -30,6 +32,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
   ]
 
   @liveness_markers [
+    holder_prod_unused_indexes_retired: "holder-prod-unused-indexes-retired/v1",
     wake_holder_activity_retired: "wake-holder-activity-retired/v1",
     holder_prod_agent_pending: "holder-prod-agent-pending/v1",
     health_redelivery_cycle: "harness-health-cycle-redelivery/v1",
@@ -42,6 +45,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
     pending_recognition_data_format: "pending-recognition-data-format/v1",
     pending_recognition_failures: "pending-recognition-failures/v1",
     harklight_briefing_binding_key: "harklight-briefing-binding-key/v1",
+    harklight_briefing_multi_binding: "harklight-briefing-multi-binding/v1",
     row_reaction_cancellation: "row-reaction-cancellation/v1",
     retirement_cancellation: "retirement-continuation-cancellation/v1"
   ]
@@ -55,6 +59,12 @@ defmodule Tightbeam.Schema.UpgradePlan do
         Map.new(@marker_tables, fn {step, table} ->
           applied? =
             case step do
+              :harklight_item_identity ->
+                if Application.get_env(:tightbeam, :harklight_item_id_matching, false) or
+                     Application.get_env(:tightbeam, :harklight_item_id_capture, false),
+                   do: table_exists?(txn, table) and Txn.q(txn, "SELECT id FROM #{table}") != [],
+                   else: true
+
               :supervision_receipt_cancellation ->
                 table_exists?(txn, table)
 
@@ -147,6 +157,8 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:stored_shape, :health_redelivery, :cycle},
           {:marker, :health_redelivery_cycle},
           {:stored_shape, :harklight_outage_checkpoint, :current},
+          {:marker, :harklight_item_identity},
+          {:marker, :harklight_account_identity},
           {:marker, :harklight_pending_supersedes},
           {:stored_shape, :assignment_commit_ref_corrections, :current},
           {:stored_shape, :work_item_body, :present}
@@ -164,6 +176,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:marker, :terminal_row_reactions},
           {:marker, :terminal_row_reaction_receipts},
           {:stored_shape, :record_fyis, :current},
+          {:harness_health, :final},
           {:marker, :harness_health_recovery_schedules},
           {:marker, :harness_recovery_notices},
           {:stored_shape, :toplines_titles, "standalone-toplines-v6"},
@@ -184,6 +197,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
           {:marker, :pending_recognition_data_format},
           {:marker, :pending_recognition_failures},
           {:marker, :harklight_briefing_binding_key},
+          {:marker, :harklight_briefing_multi_binding},
           {:marker, :effort_holder_activity_cancellation},
           {:marker, :row_reaction_cancellation}
         ])
@@ -227,6 +241,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
             fn name -> List.wrap(stored_shape_step(snapshot, name, :current)) end
           ) ++
           List.wrap(marker_step(snapshot, current, :holder_prod_agent_pending)) ++
+          List.wrap(marker_step(snapshot, current, :holder_prod_unused_indexes_retired)) ++
           Enum.flat_map(
             [:compactor_model_rate_limit_source, :coordinator_operator],
             fn name -> List.wrap(stored_shape_step(snapshot, name, :current)) end
@@ -240,9 +255,6 @@ defmodule Tightbeam.Schema.UpgradePlan do
       {:error, {:unsupported_schema_stamp, stamp}}
     end
   end
-
-  defp marker_step(%{stamp: "operator-decision-requests-v1"}, _stamp, :terminal_decision_parity),
-    do: nil
 
   defp marker_step(_snapshot, "decision-request-row-schema-v2-019", :terminal_decision_parity),
     do: nil
@@ -337,6 +349,15 @@ defmodule Tightbeam.Schema.UpgradePlan do
     end
   end
 
+  defp harness_health_step(%{harness_health: "harness-health-other-v1-019"}, _stamp, :final) do
+    step(
+      :harness_health,
+      {:marker, "harness_health_schema_stamp"},
+      "harness-health-other-v1-019",
+      "harness-health-other-v2-019"
+    )
+  end
+
   defp harness_health_step(snapshot, "cannot-proceed-v1-019", phase) do
     bootstrap? = snapshot.stamp == "cannot-proceed-v1-019"
 
@@ -346,7 +367,7 @@ defmodule Tightbeam.Schema.UpgradePlan do
         :harness_health,
         {:marker, "harness_health_schema_stamp"},
         snapshot.harness_health,
-        "harness-health-other-v1-019"
+        "harness-health-other-v2-019"
       )
     end
   end

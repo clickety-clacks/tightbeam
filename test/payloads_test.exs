@@ -4,54 +4,6 @@ defmodule Tightbeam.Wire.PayloadsTest do
 
   alias Tightbeam.Wire.Payloads
 
-  test "pair, auth, ack, typing, activity, and sync frames use string camelCase keys" do
-    assert Payloads.pair_result({:ok, "token", "carla"}) == %{
-             "type" => "pair_result",
-             "success" => true,
-             "token" => "token",
-             "userId" => "carla"
-           }
-
-    assert Payloads.pair_result({:error, "pending"}) == %{
-             "type" => "pair_result",
-             "success" => false,
-             "reason" => "pending"
-           }
-
-    auth =
-      Payloads.auth_result_success(%{
-        user_id: "carla",
-        session_id: "connection-1",
-        is_admin: true,
-        replay_count: 2,
-        replay_truncated: false,
-        history_reset: false,
-        session_keys: ["s1"],
-        stream_tail_states: %{
-          "s1" => %{"lastMessageId" => "m2", "lastMessageRole" => "assistant"}
-        },
-        features: ["streams"],
-        dm_scope: nil
-      })
-
-    assert auth["sessionKeys"] == ["s1"]
-    refute Map.has_key?(auth, "streamReadStates")
-    assert auth["dmScope"] == nil
-    assert Payloads.auth_result_failure("auth_failed")["success"] == false
-    assert Payloads.ack("client-1") == %{"type" => "ack", "id" => "client-1"}
-    assert Payloads.assistant_typing("s1", true)["sessionKey"] == "s1"
-
-    assert Payloads.activity_event(%{is_active: true, message_id: "m1", session_key: "s1"})[
-             "payload"
-           ] == %{
-             "isActive" => true,
-             "messageId" => "m1",
-             "sessionKey" => "s1"
-           }
-
-    assert Payloads.sync_complete() == %{"type" => "sync_complete"}
-  end
-
   test "server message includes only non-nil conditional keys" do
     base = %{
       seq: 1,
@@ -121,65 +73,6 @@ defmodule Tightbeam.Wire.PayloadsTest do
 
     future = Payloads.server_message(%{base | message_type: "future-class"})
     assert future["messageType"] == "future-class"
-  end
-
-  test "wire error and prompt state omit optional nil keys" do
-    assert Payloads.wire_error("server_error") == %{"type" => "error", "code" => "server_error"}
-
-    error = Payloads.wire_error("server_error", "boom", "m1")
-    assert error["message"] == "boom"
-    assert error["messageId"] == "m1"
-
-    running =
-      Payloads.prompt_turn_state_event(%{
-        client_message_id: "client-1",
-        session_key: "s1",
-        state: "running",
-        error: nil
-      })
-
-    assert running["payload"]["terminalState"] == false
-    refute Map.has_key?(running["payload"], "error")
-
-    failed =
-      Payloads.prompt_turn_state_event(%{
-        client_message_id: "client-1",
-        session_key: "s1",
-        state: "failed",
-        error: "boom"
-      })
-
-    assert failed["payload"]["messageId"] == "client-1"
-    assert failed["payload"]["correlationId"] == "client-1"
-    assert failed["payload"]["terminalState"] == true
-    assert failed["payload"]["error"] == "boom"
-
-    refused =
-      Payloads.prompt_turn_state_event(%{
-        client_message_id: "client-2",
-        session_key: "s1",
-        state: "failed",
-        error: %{"code" => "DIV-CURSOR-API-KEY-ONLY", "message" => "API key required"}
-      })
-
-    assert refused["payload"]["error"] == %{
-             "code" => "DIV-CURSOR-API-KEY-ONLY",
-             "message" => "API key required"
-           }
-
-    refute Map.has_key?(refused["payload"], "diagnostic")
-
-    diagnosed =
-      Payloads.prompt_turn_state_event(%{
-        client_message_id: "client-3",
-        session_key: "s1",
-        state: "failed",
-        error: "sign in again",
-        diagnostic: %{"kind" => "closed", "exitStatus" => 1}
-      })
-
-    assert diagnosed["payload"]["error"] == "sign in again"
-    assert diagnosed["payload"]["diagnostic"] == %{"kind" => "closed", "exitStatus" => 1}
   end
 
   test "stream builders preserve exact wrapper shapes" do

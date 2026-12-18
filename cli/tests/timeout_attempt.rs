@@ -412,6 +412,25 @@ fn generated_id(request: &str) -> String {
     id.to_owned()
 }
 
+fn help_catalog_failure(output: &std::process::Output) -> serde_json::Value {
+    assert!(
+        output.status.success(),
+        "help keeps its fallback: {output:?}"
+    );
+    let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    let mut lines = stderr.lines();
+    let human = lines.next().expect("help omission line first");
+    assert!(
+        human.starts_with(
+            "tightbeam: harness-specific help is omitted; harness checks unavailable: "
+        ),
+        "help omission wording: {stderr}"
+    );
+    let machine = lines.next().expect("machine reading second");
+    assert!(lines.next().is_none(), "unexpected extra lines: {stderr}");
+    serde_json::from_str(machine).unwrap_or_else(|error| panic!("{error}: {stderr}"))
+}
+
 fn machine_failure(output: &std::process::Output) -> serde_json::Value {
     assert!(
         !output.status.success(),
@@ -452,6 +471,10 @@ fn actual_cli_unreachable_port_keeps_typed_refusal_or_unknown_fallback_for_get_a
         let addr = SocketAddr::from(([127, 0, 0, 1], 0));
         let output = finish_cli(root.spawn(command, addr));
         assert_eq!(output.status.success(), command == "help");
+        if command == "help" {
+            let machine = help_catalog_failure(&output);
+            assert!(machine["error"]["code"].is_string(), "{machine}");
+        }
         let record = one_receipt(&root);
         let diagnostic_code = match record["code"].as_str() {
             Some("gateway_unavailable") => {
@@ -591,6 +614,11 @@ fn actual_cli_get_and_post_body_failure_write_at_most_one_correlated_receipt() {
             command == "help",
             "preserve help fallback: {output:?}"
         );
+        if command == "help" {
+            let machine = help_catalog_failure(&output);
+            assert_eq!(machine["error"]["code"], "response_unreadable");
+            assert_eq!(machine["attempt"]["requestId"], id);
+        }
         if command == "list" {
             let machine = machine_failure(&output);
             assert_eq!(machine["error"]["code"], "response_unreadable");

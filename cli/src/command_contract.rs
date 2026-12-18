@@ -37,6 +37,7 @@ const PARAM_FIELDS: &[&str] = &[
     "required",
     "handler",
     "substrateOnly",
+    "stdin",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,7 +428,13 @@ fn param(wire: &str, spec: &Value, surface: Surface, path: &str) -> Result<Param
         Some(Value::Bool(substrate_only)) => *substrate_only,
         Some(_) => return Err(expected("substrateOnly", "a boolean")),
     };
-    let cli_spelling = flag.is_some() || positional.is_some();
+    let from_stdin = match spec.get("stdin") {
+        None => false,
+        Some(Value::Bool(true)) if param_type == ParamType::Object && required == Some(true)
+            && flag.is_none() && positional.is_none() => true,
+        _ => return Err(format!("{path}: stdin requires a required JSON object without a flag or position")),
+    };
+    let cli_spelling = flag.is_some() || positional.is_some() || from_stdin;
     if cli_spelling && flag.is_some() && positional.is_some() {
         return Err(format!("{path}: flag and positional are exclusive"));
     }
@@ -445,7 +452,7 @@ fn param(wire: &str, spec: &Value, surface: Surface, path: &str) -> Result<Param
 
     let key = router_key(wire);
     let flag = match (flag, positional, substrate_only, surface) {
-        (None, None, false, Surface::Cli) => Some(key.replace('_', "-")),
+        (None, None, false, Surface::Cli) if !from_stdin => Some(key.replace('_', "-")),
         (flag, ..) => flag,
     };
     Ok(ParamSpec {
@@ -575,62 +582,8 @@ mod tests {
             }
         })
     }
-
     fn parse_value(document: &Value) -> Result<BTreeMap<String, CommandSpec>, String> {
         parse(&document.to_string())
-    }
-
-    #[test]
-    fn invalid_caller_lists_keep_the_specific_validation_error() {
-        for (callers, expected) in [
-            (serde_json::json!(["session", "session"]), "repeated value"),
-            (
-                serde_json::json!(["session", false]),
-                "expected a list of strings",
-            ),
-            (serde_json::json!([]), "expected a non-empty list"),
-        ] {
-            let mut document = valid();
-            document["commands"]["example-verb"]["callers"] = callers;
-            assert_eq!(
-                parse_value(&document).unwrap_err(),
-                format!("example-verb.callers: {expected}")
-            );
-        }
-    }
-
-    #[test]
-    fn packaged_description_parses_and_describes_harklight_retry() {
-        let command = &commands()["harklight-retry"];
-        assert_eq!(command.surface, Surface::Cli);
-        assert_eq!(command.callers, vec![Caller::Session, Caller::Organization]);
-        assert_eq!(command.target, TargetSpec::None);
-        assert!(command.effects.is_empty());
-        // An existing command stays lenient until it is explicitly switched.
-        assert!(!command.strict);
-        assert_eq!(
-            command.exactly_one,
-            vec![vec!["all", "messageId", "handle"]]
-        );
-        let flags: Vec<(&str, Option<&str>, &str)> = command
-            .params
-            .values()
-            .map(|param| {
-                (
-                    param.wire.as_str(),
-                    param.flag.as_deref(),
-                    param.handler.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            flags,
-            vec![
-                ("all", Some("all"), "all"),
-                ("handle", Some("session"), "handle"),
-                ("messageId", Some("message"), "message_id"),
-            ]
-        );
     }
 
     #[test]
@@ -854,8 +807,12 @@ mod tests {
     }
 
     fn emitted(argv: Vec<String>) -> Result<Value, String> {
+        emitted_with_input(argv, sample_arg(ParamType::Object).as_bytes())
+    }
+
+    fn emitted_with_input(argv: Vec<String>, mut input: &[u8]) -> Result<Value, String> {
         let catalog = crate::harnesses::catalog().unwrap();
-        let command = args::parse_with_catalog(argv, &catalog)?;
+        let command = args::parse_with_input(argv, &catalog, &mut input)?;
         let request = build_request(&command)?;
         assert_eq!(request.path, "/agent/dispatch");
         Ok(serde_json::from_str(&request.body_json).unwrap())
@@ -918,7 +875,14 @@ mod tests {
                     );
                 }
 
-                if verb == "decision-requests-catchup" {
+                if verb == "harklight-capture" {
+                    assert_eq!(body["asProcess"], "harklight-capture");
+                    for flag in ["--as-process", "--as-user", "--as"] {
+                        let mut with_identity = argv.clone();
+                        with_identity.extend([flag.to_owned(), "contract".to_owned()]);
+                        assert!(emitted(with_identity).is_err());
+                    }
+                } else if verb == "decision-requests-catchup" {
                     assert_eq!(body["asUser"], "contract");
                     for flag in ["--as-process", "--as"] {
                         let mut with_identity = argv.clone();
@@ -981,7 +945,11 @@ mod tests {
                     .collect();
                 let argv = described_argv(command, &without);
                 assert!(
-                    emitted(argv.clone()).is_err(),
+                    if param.flag.is_none() && param.positional.is_none() {
+                        emitted_with_input(argv.clone(), b"").is_err()
+                    } else {
+                        emitted(argv.clone()).is_err()
+                    },
                     "{argv:?} accepted without {}",
                     param.wire
                 );

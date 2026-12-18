@@ -210,6 +210,25 @@ defmodule Tightbeam.ErrorDiagnosticTest do
       assert frame =~ "Map.fetch!/2"
     end
 
+    test "a malformed frame retains its wire fallback and logs the formatter cause" do
+      entry = {Map, :fetch!, ["private-frame-argument"], :invalid_location}
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          diagnostic = ErrorDiagnostic.exception(%RuntimeError{message: "fixture error"}, [entry])
+
+          assert diagnostic["exception"] == %{
+                   "type" => "RuntimeError",
+                   "message" => "fixture error",
+                   "stacktrace" => ["{Map, :fetch!, 1, :invalid_location}"]
+                 }
+        end)
+
+      assert log =~ "Diagnostic stack frame formatting failed (FunctionClauseError)"
+      refute log =~ "private-frame-argument"
+      refute log =~ "invalid_location"
+    end
+
     test "an unknown origin is absent, not guessed" do
       node = ErrorDiagnostic.from_reason(:timeout, phase: "connect", origin: nil)
       assert node == %{"kind" => "timeout", "phase" => "connect"}

@@ -144,7 +144,6 @@ defmodule Tightbeam.NoticeAuthority do
                    AND next.origin IS old.origin AND next.assignmentId IS old.assignmentId
                    AND next.work_item_id IS old.work_item_id AND next.targetGate IS old.targetGate
                    AND next.deliveryRule IS old.deliveryRule AND next.summon IS old.summon
-                   AND next.rumination IS old.rumination
                    AND next.ownerUserId IS old.ownerUserId AND next.creatorSessionKey IS old.creatorSessionKey
                    AND next.reresolve IS old.reresolve AND next.reresolveSeed IS old.reresolveSeed
                    AND next.reresolveRung IS old.reresolveRung AND next.obligationRef IS old.obligationRef

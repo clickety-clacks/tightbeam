@@ -1,7 +1,5 @@
 cli/src/account_identity.rs
-cli/src/accounts_cli.rs
 cli/src/args.rs
-cli/src/capacity_cli.rs
 cli/src/capacity_probe.rs
 cli/src/capacity_probe/native.rs
 cli/src/catalog_probe.rs
@@ -9,7 +7,9 @@ cli/src/ceremonies.rs
 cli/src/dispatch.rs
 cli/src/onboard_emit.rs
 cli/src/probe.rs
+cli/src/provider_endpoints.rs
 lib/tightbeam/credentials.ex
 lib/tightbeam/gateway.ex
 lib/tightbeam/placement.ex
+lib/tightbeam/provider_endpoints.ex
 lib/tightbeam/terminal_credential_failure.ex

@@ -4,7 +4,7 @@ defmodule Tightbeam.Assignments do
   require Logger
 
   alias Tightbeam.DB
-  alias Tightbeam.DB.Txn
+  alias Tightbeam.DB.{CaptureStage, Txn}
 
   alias Tightbeam.{
     AggregateList,
@@ -1564,7 +1564,8 @@ defmodule Tightbeam.Assignments do
 
   @doc false
   def __handle__(db, "assign", call), do: assign_result(db, Map.put(call, :verb, "assign"))
-  def __handle__(db, "dispatch", call), do: dispatch_result(db, Map.put(call, :verb, "dispatch"))
+  def __handle__(db, "dispatch", call),
+    do: dispatch_result(db, Map.put(call, :verb, "dispatch"))
   def __handle__(db, "attest", call), do: attest_result(db, call)
   def __handle__(db, "attests", call), do: attests_result(db, call)
   def __handle__(db, "assignment-get", call), do: assignment_get_result(db, call)
@@ -1586,8 +1587,8 @@ defmodule Tightbeam.Assignments do
   The dispatch-chokepoint precheck (work-item-brackets §Mechanism total order):
   hoisted ABOVE `Rules.decide` so both the terminal guard and the rail see the
   replay outcome first. For a keyed assign/dispatch, an idempotency hit returns
-  the ORIGINAL assignment and bypasses work-item state, statutes, the terminal
-  guard, and rumination. On a miss, a workItemId pointing at a non-open item is
+  the ORIGINAL assignment and bypasses work-item state, statutes and the
+  terminal guard. On a miss, a workItemId pointing at a non-open item is
   refused BEFORE any statute or remedy episode can fire. Assign's pre-lookup
   validations (authority, subject, key-format, files) run verbatim first.
   """
@@ -1709,80 +1710,6 @@ defmodule Tightbeam.Assignments do
   end
 
   defp dispatch_result(db, call) do
-    case {call.params[:work_item_id], call.principal} do
-      {work_item_id, {:session, caller_session}} when not is_nil(work_item_id) ->
-        case transaction(db, fn txn ->
-               case Wakes.rumination_status_in_txn(txn, work_item_id, caller_session) do
-                 :delivered ->
-                   :delivered
-
-                 status when status in [:pending, :staged] ->
-                   {:rumination_warning, work_item_id, status}
-
-                 :none ->
-                   wake =
-                     Wakes.schedule_in_txn(txn, %{
-                       session_key: caller_session,
-                       origin: call.origin,
-                       creator_session_key: caller_session,
-                       prompt:
-                         "digest: Ruminate on work-item #{work_item_id} against the whole spec and its spirit. The assignment has already been dispatched: subject=#{call.params[:subject]} brief=#{call.params[:brief]}. When you've thought it through, review the open assignment and adjust it if needed.",
-                       due_at: now(),
-                       rumination: true,
-                       work_item_id: work_item_id
-                     })
-
-                   Wakes.publish_change_in_txn(txn, "wake.scheduled", wake.wake_id)
-                   {:rumination_warning, work_item_id, :scheduled}
-               end
-             end) do
-          :delivered ->
-            open_dispatch_result(db, call)
-
-          {:rumination_warning, work_item_id, status} ->
-            open_dispatch_result(db, call)
-            |> add_rumination_warning(work_item_id, status)
-
-          result ->
-            result
-        end
-
-      _ ->
-        open_dispatch_result(db, call)
-    end
-  end
-
-  defp add_rumination_warning(
-         {:accepted_in_txn, event_id, %{assignment: assignment}},
-         work_item_id,
-         status
-       )
-       when is_map(assignment) do
-    {:accepted_in_txn, event_id,
-     %{assignment: add_rumination_warning(assignment, work_item_id, status)}}
-  end
-
-  defp add_rumination_warning(%{id: assignment_id} = assignment, work_item_id, status)
-       when is_binary(assignment_id) do
-    message =
-      "Rumination is #{status} for #{work_item_id}; this dispatch opened the assignment anyway."
-
-    Logger.warning(
-      "dispatch_rumination_pending workItemId=#{work_item_id} assignmentId=#{assignment_id} status=#{status}"
-    )
-
-    Map.merge(assignment, %{
-      rumination_required: true,
-      work_item_id: work_item_id,
-      rumination_status: status,
-      warning: message,
-      message: message
-    })
-  end
-
-  defp add_rumination_warning(result, _work_item_id, _status), do: result
-
-  defp open_dispatch_result(db, call) do
     with :ok <- principal_allowed(call.principal, "dispatch"),
          :ok <- valid_subject(call.params[:subject]),
          :ok <- valid_idempotency_key(call.params[:idempotency_key]),
@@ -1923,15 +1850,21 @@ defmodule Tightbeam.Assignments do
   end
 
   defp finalize_created_assignment(call, assignment, delivery) do
-    best_effort(fn -> notify(call, :on_assignment_change, assignment.id, nil) end)
+    best_effort(:on_assignment_change, fn ->
+      notify(call, :on_assignment_change, assignment.id, nil)
+    end)
 
     if assignment.workItemId do
-      best_effort(fn ->
+      best_effort(:on_work_item_change, fn ->
         notify(call, :on_work_item_change, assignment.workItemId, "composition")
       end)
     end
 
-    if delivery, do: best_effort(fn -> notify(call, :on_dispatch_delivery, delivery, nil) end)
+    if delivery,
+      do:
+        best_effort(:on_dispatch_delivery, fn ->
+          notify(call, :on_dispatch_delivery, delivery, nil)
+        end)
 
     assignment
   end
@@ -2036,7 +1969,11 @@ defmodule Tightbeam.Assignments do
          {:ok, call} <- prepare_attest_commit_refs(db, call) do
       assignment_id = call.params[:assignment_id]
       call = Tightbeam.ArtifactEvidence.prepare(db, call)
-      from = best_effort_value(fn -> Tightbeam.WorkState.status(db, assignment_id) end)
+
+      from =
+        best_effort_value(:work_state_status, fn ->
+          Tightbeam.WorkState.status(db, assignment_id)
+        end)
 
       snapshot = Rules.effective_snapshot()
 
@@ -2079,7 +2016,10 @@ defmodule Tightbeam.Assignments do
       if not Map.has_key?(result, :code) and not Map.get(result, :replayed, false) and
            match?({:ok, _}, from) do
         {:ok, from} = from
-        best_effort(fn -> notify(call, :on_assignment_change, assignment_id, from) end)
+
+        best_effort(:on_assignment_change, fn ->
+          notify(call, :on_assignment_change, assignment_id, from)
+        end)
       end
 
       result
@@ -2101,7 +2041,11 @@ defmodule Tightbeam.Assignments do
   defp revoke_result(db, call) do
     with :ok <- principal_allowed(call.principal, "revoke-assignment") do
       assignment_id = call.params[:assignment_id]
-      from = best_effort_value(fn -> Tightbeam.WorkState.status(db, assignment_id) end)
+
+      from =
+        best_effort_value(:work_state_status, fn ->
+          Tightbeam.WorkState.status(db, assignment_id)
+        end)
 
       result =
         transaction_with_row_commits(
@@ -2123,7 +2067,10 @@ defmodule Tightbeam.Assignments do
       if not Map.has_key?(result, :code) and not Map.get(result, :revocation_replayed, false) and
            match?({:ok, _}, from) do
         {:ok, from} = from
-        best_effort(fn -> notify(call, :on_assignment_change, assignment_id, from) end)
+
+        best_effort(:on_assignment_change, fn ->
+          notify(call, :on_assignment_change, assignment_id, from)
+        end)
       end
 
       result |> Map.delete(:revocation_replayed) |> warn_non_owner_assignment(db, call)
@@ -2142,7 +2089,11 @@ defmodule Tightbeam.Assignments do
     with :ok <- principal_allowed(call.principal, "reopen-assignment"),
          :ok <- valid_reopen_reason(call.params[:reason]) do
       assignment_id = call.params[:assignment_id]
-      from = best_effort_value(fn -> Tightbeam.WorkState.status(db, assignment_id) end)
+
+      from =
+        best_effort_value(:work_state_status, fn ->
+          Tightbeam.WorkState.status(db, assignment_id)
+        end)
 
       result =
         transaction_with_row_commits(
@@ -2162,7 +2113,10 @@ defmodule Tightbeam.Assignments do
 
       if not Map.has_key?(result, :code) and match?({:ok, _}, from) do
         {:ok, prior_state} = from
-        best_effort(fn -> notify(call, :on_assignment_change, assignment_id, prior_state) end)
+
+        best_effort(:on_assignment_change, fn ->
+          notify(call, :on_assignment_change, assignment_id, prior_state)
+        end)
       end
 
       warn_non_owner_assignment(result, db, call)
@@ -2197,8 +2151,18 @@ defmodule Tightbeam.Assignments do
               case DB.query(db, "SELECT ownerUserId FROM sessions WHERE sessionKey = ?1", [
                      session
                    ]) do
-                {:ok, [[user]]} -> user
-                _ -> nil
+                {:ok, [[user]]} ->
+                  user
+
+                {:ok, _} ->
+                  nil
+
+                {:error, reason} ->
+                  Logger.warning(
+                    "Assignment non-owner warning caller lookup failed (#{error_class(reason)})"
+                  )
+
+                  nil
               end
 
             _ ->
@@ -2215,7 +2179,11 @@ defmodule Tightbeam.Assignments do
           result
         end
 
-      _ ->
+      {:ok, _} ->
+        result
+
+      {:error, reason} ->
+        Logger.warning("Assignment non-owner warning lookup failed (#{error_class(reason)})")
         result
     end
   end
@@ -3385,6 +3353,8 @@ defmodule Tightbeam.Assignments do
   end
 
   defp close_assignment_row_in_txn(txn, assignment_id, item_id, close) do
+    position = CaptureStage.position_in_txn(txn, "assignment.state", "update")
+
     Txn.q(
       txn,
       """
@@ -3405,6 +3375,9 @@ defmodule Tightbeam.Assignments do
 
     if Txn.changes(txn) != 1, do: raise(TransitionRace)
 
+    stage =
+      CaptureStage.match_update_in_txn(txn, "assignment.state", position, assignment_id, "open", "closed")
+
     source =
       Map.put(
         close.source,
@@ -3413,6 +3386,7 @@ defmodule Tightbeam.Assignments do
       )
 
     Tightbeam.WorkItems.observe_coverage_in_txn(txn, item_id, source)
+    stage
   end
 
   defp close_assignment_in_txn(txn, assignment_id, work_item_id, close, after_row_close) do
@@ -3420,8 +3394,8 @@ defmodule Tightbeam.Assignments do
     close = put_in(close.source[:before], reaction_before)
 
     # Notice admission sees the closed row and coverage, before disposals run.
-    close_assignment_row_in_txn(txn, assignment_id, work_item_id, close)
-    result = after_row_close.(reaction_before)
+    stage = close_assignment_row_in_txn(txn, assignment_id, work_item_id, close)
+    result = after_row_close.(reaction_before, stage)
     liveness_trigger = disposition_liveness_trigger!(txn, work_item_id)
 
     if close.blocker_disposition do
@@ -3459,9 +3433,9 @@ defmodule Tightbeam.Assignments do
     }
 
     closed_assignment =
-      close_assignment_in_txn(txn, assignment.id, assignment.workItemId, close, fn before ->
+      close_assignment_in_txn(txn, assignment.id, assignment.workItemId, close, fn before, stage ->
         closed_assignment = fetch_assignment!(txn, assignment.id)
-        admit_completion_notice!(txn, assignment.id, before)
+        admit_completion_notice!(txn, assignment.id, before, stage)
         closed_assignment
       end)
 
@@ -3470,8 +3444,8 @@ defmodule Tightbeam.Assignments do
     %{assignment: closed_assignment, attest: attest}
   end
 
-  defp admit_completion_notice!(txn, assignment_id, reaction_before) do
-    case Wakes.admit_terminal_notification_in_txn(txn, assignment_id, reaction_before) do
+  defp admit_completion_notice!(txn, assignment_id, reaction_before, stage) do
+    case Wakes.admit_terminal_notification_in_txn(txn, assignment_id, reaction_before, stage) do
       {:ok, _wake} ->
         :ok
 
@@ -4068,7 +4042,12 @@ defmodule Tightbeam.Assignments do
     try do
       Wakes.fire_matching(scheduler, fact_id)
     catch
-      :exit, _unavailable_scheduler -> :ok
+      :exit, reason ->
+        Logger.warning(
+          "Assignment attest condition fact delivery failed to notify scheduler (#{exit_class(reason)})"
+        )
+
+        :ok
     end
 
     Map.delete(result, :condition_fact_deliveries)
@@ -4274,7 +4253,7 @@ defmodule Tightbeam.Assignments do
       source: Map.merge(options.coverage, %{kind: "revocation", id: revocation_id, at: closed_at})
     }
 
-    close_assignment_in_txn(txn, assignment_id, work_item_id, close, fn before ->
+    close_assignment_in_txn(txn, assignment_id, work_item_id, close, fn before, stage ->
       revoked_assignment =
         case options.retirement do
           {session_key, _marker} ->
@@ -4293,7 +4272,7 @@ defmodule Tightbeam.Assignments do
             fetch_assignment!(txn, assignment_id)
         end
 
-      admit_revocation_notice!(txn, assignment_id, revocation_id, before)
+      admit_revocation_notice!(txn, assignment_id, revocation_id, before, stage)
 
       if options.retirement do
         {session_key, marker} = options.retirement
@@ -4497,7 +4476,12 @@ defmodule Tightbeam.Assignments do
             _ -> {:skip, :missing_or_invalid_decision_wake}
           end
         rescue
-          _ -> {:skip, :missing_or_invalid_decision_wake}
+          error ->
+            Logger.warning(
+              "Assignment cannot-proceed disposition wake context lookup failed with exception (#{inspect(error.__struct__)})"
+            )
+
+            {:skip, :missing_or_invalid_decision_wake}
         end
 
       _ ->
@@ -4578,12 +4562,13 @@ defmodule Tightbeam.Assignments do
     end
   end
 
-  defp admit_revocation_notice!(txn, assignment_id, revocation_id, reaction_before) do
+  defp admit_revocation_notice!(txn, assignment_id, revocation_id, reaction_before, stage) do
     case Wakes.admit_terminal_revocation_in_txn(
            txn,
            assignment_id,
            revocation_id,
-           reaction_before
+           reaction_before,
+           stage
          ) do
       {:ok, _wake} ->
         :ok
@@ -4643,6 +4628,8 @@ defmodule Tightbeam.Assignments do
       ]
     )
 
+    position = CaptureStage.position_in_txn(txn, "assignment.state", "update")
+
     Txn.q(
       txn,
       """
@@ -4654,6 +4641,23 @@ defmodule Tightbeam.Assignments do
     )
 
     if Txn.changes(txn) != 1, do: raise(TransitionRace)
+    stage =
+      CaptureStage.match_update_in_txn(txn, "assignment.state", position, assignment_id, "closed", "open")
+
+    # This ledger row represents the closed-to-open transition even without
+    # a work item or a publication subscriber.
+    if stage do
+      reopening = current_reopening_id(txn, assignment_id)
+      true = is_integer(reopening)
+
+      CaptureStage.consume_in_txn(
+        txn,
+        "assignment.state",
+        stage,
+        "#{assignment_id}:reopen:#{reopening}"
+      )
+    end
+
     reopened = fetch_assignment!(txn, assignment_id)
 
     canonical =
@@ -4949,7 +4953,9 @@ defmodule Tightbeam.Assignments do
   end
 
   defp append_substrate(txn, session_key, text) do
-    best_effort(fn -> Projection.append_substrate_in_txn(txn, session_key, text) end)
+    best_effort(:append_substrate, fn ->
+      Projection.append_substrate_in_txn(txn, session_key, text)
+    end)
   end
 
   defp insert_attest(txn, call, assignment_id, allow_closed \\ false) do
@@ -5816,25 +5822,56 @@ defmodule Tightbeam.Assignments do
     Map.get(call, key, fn _, _ -> :ok end).(first, second)
   end
 
-  defp best_effort(fun) do
+  defp best_effort(stage, fun) do
     try do
       fun.()
     rescue
-      _ -> :ok
+      error ->
+        Logger.warning(
+          "Assignment #{stage} callback failed with exception (#{inspect(error.__struct__)})"
+        )
+
+        :ok
     catch
-      _, _ -> :ok
+      kind, reason ->
+        Logger.warning(
+          "Assignment #{stage} callback failed (#{kind}: #{caught_reason_class(kind, reason)})"
+        )
+
+        :ok
     end
   end
 
-  defp best_effort_value(fun) do
+  defp best_effort_value(stage, fun) do
     try do
       {:ok, fun.()}
     rescue
-      _ -> :error
+      error ->
+        Logger.warning(
+          "Assignment #{stage} lookup failed with exception (#{inspect(error.__struct__)})"
+        )
+
+        :error
     catch
-      _, _ -> :error
+      kind, reason ->
+        Logger.warning(
+          "Assignment #{stage} lookup failed (#{kind}: #{caught_reason_class(kind, reason)})"
+        )
+
+        :error
     end
   end
+
+  defp caught_reason_class(:exit, reason), do: exit_class(reason)
+  defp caught_reason_class(_kind, reason), do: error_class(reason)
+
+  defp exit_class({reason, {GenServer, :call, _}}), do: exit_class(reason)
+  defp exit_class(reason), do: error_class(reason)
+
+  defp error_class(%{__exception__: true} = error), do: inspect(error.__struct__)
+  defp error_class(reason) when is_atom(reason), do: reason
+  defp error_class({tag, _detail}) when is_atom(tag), do: tag
+  defp error_class(_reason), do: :unclassified
 
   defp opened_assignment_commits(txn, result, call, verb, owner) do
     assignment =

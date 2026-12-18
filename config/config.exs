@@ -1,5 +1,9 @@
 import Config
 
+if System.get_env("TIGHTBEAM_BOOKWORM_BUILD") == "1" do
+  config :exqlite, :force_build, true
+end
+
 config :tightbeam, :escalation_decision_deadline_ms, 86_400_000
 
 config :tightbeam, :ledger_callbacks,
@@ -18,12 +22,11 @@ config :tightbeam, :account_fence_probe_callbacks,
   complete_park: {Tightbeam.HarnessProcess, :complete_proven_park_in_txn},
   resume_queued: {Tightbeam.HarnessProcess, :resume_queued_in_txn}
 
-
 # Compaction uses the host's existing gateway ACP access. The selected model
 # must be offered in the exact host/harness catalog and cheaper than the source.
 config :tightbeam, :harness_switch_context_enabled, true
 config :tightbeam, :harklight_pending_open_enabled, false
-config :tightbeam, :harklight_grouped_outage_notices_enabled, false
+config :tightbeam, :harklight_shared_feed, false
 
 # GET /api/work-item-indicators; off means the route answers as if it did not exist.
 config :tightbeam, :work_item_indicators_enabled, false

@@ -1,0 +1,194 @@
+name: Harklight compatibility cell
+description: >-
+  Runs one Tightbeam × Harklight Agent × Harklight Server cell with the harness in this directory.
+  Each input is a public release tag ("latest" by default) or a directory already holding the Linux
+  x86_64 file and its SHA256SUMS; every file is checked against its SHA256SUMS. Writes the versions and
+  each operation's result to the job summary, names every failing operation in an error annotation and
+  uploads cell.json as the artifact harklight-compat-<label>. It does not fail the job itself: read
+  the passed output.
+
+inputs:
+  label:
+    description: Names this cell's artifact; unique within the run.
+    required: true
+  tightbeam-release:
+    description: Tightbeam release tag or "latest". Ignored when tightbeam-dir is set.
+    default: latest
+  tightbeam-dir:
+    description: Directory holding tightbeam-*-linux-x86_64*.tgz (the candidate package or a release asset) and its SHA256SUMS.
+    default: ""
+  agent-release:
+    description: >-
+      Harklight Agent release tag, "latest", or "bundled" for the Agent the Tightbeam package ships in
+      libexec/harklight-agent. Ignored when agent-dir is set.
+    default: latest
+  agent-dir:
+    description: Directory holding harklight-agent-*-x86_64-unknown-linux-gnu.tar.gz and its SHA256SUMS.
+    default: ""
+  server-release:
+    description: Harklight Server release tag or "latest". Ignored when server-dir is set.
+    default: latest
+  server-dir:
+    description: Directory holding harklight-server-*-linux-x86_64.tar.gz and its SHA256SUMS.
+    default: ""
+
+outputs:
+  passed:
+    description: '"true" when every operation passed.'
+    value: ${{ steps.cell.outputs.passed || 'false' }}
+  cell:
+    description: Path of this cell's cell.json.
+    value: ${{ steps.cell.outputs.cell }}
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch and verify the three inputs
+      id: inputs
+      shell: bash
+      continue-on-error: true
+      env:
+        WORK: ${{ runner.temp }}/harklight-compat-${{ inputs.label }}
+        TIGHTBEAM_RELEASE: ${{ inputs.tightbeam-release }}
+        TIGHTBEAM_DIR: ${{ inputs.tightbeam-dir }}
+        AGENT_RELEASE: ${{ inputs.agent-release }}
+        AGENT_DIR: ${{ inputs.agent-dir }}
+        SERVER_RELEASE: ${{ inputs.server-release }}
+        SERVER_DIR: ${{ inputs.server-dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$WORK"
+        echo "work=$WORK" >> "$GITHUB_OUTPUT"
+        fetch() {
+          local product=$1 dir=$2 release=$3 prefix=$4
+          if [[ -n "$dir" ]]; then
+            bash "$GITHUB_ACTION_PATH/fetch-input.sh" "$product" "$dir"
+          else
+            bash "$GITHUB_ACTION_PATH/fetch-input.sh" "$product" "$WORK/inputs/$prefix" "${release:-latest}"
+          fi | sed "s/^/${prefix}_/"
+        }
+        {
+          tightbeam=$(fetch tightbeam "$TIGHTBEAM_DIR" "$TIGHTBEAM_RELEASE" tightbeam)
+          echo "$tightbeam"
+          if [[ -z "$AGENT_DIR" && "$AGENT_RELEASE" == bundled ]]; then
+            # The package's own Agent, taken from the verified package.
+            package=$(sed -n 's/^tightbeam_file=//p' <<<"$tightbeam")
+            mkdir -p "$WORK/inputs/bundled"
+            tar -xzf "$package" -C "$WORK/inputs/bundled"
+            binary=$(find "$WORK/inputs/bundled" -path '*/libexec/harklight-agent' -type f | head -n 1)
+            if [[ -z "$binary" ]]; then
+              echo "The Tightbeam package ships no libexec/harklight-agent" >&2
+              exit 1
+            fi
+            echo "agent_file=$binary"
+            echo "agent_binary=$binary"
+            echo "agent_version=$("$binary" --version | awk '{print $2}')"
+            echo "agent_bundled=true"
+          else
+            fetch harklight-agent "$AGENT_DIR" "$AGENT_RELEASE" agent
+          fi
+          fetch harklight-server "$SERVER_DIR" "$SERVER_RELEASE" server
+          # An Agent release older than the current one may lack the commands that act as the person, so
+          # the current release plays the person for it.
+          if [[ -z "$AGENT_DIR" && "${AGENT_RELEASE:-latest}" != latest && "$AGENT_RELEASE" != bundled ]]; then
+            fetch harklight-agent "" latest person
+          fi
+        } | tee -a "$GITHUB_OUTPUT"
+        # The older releases that create pre-0.2 messages for the message_get.sender_message rows.
+        bash "$GITHUB_ACTION_PATH/fetch.sh" --legacy "$WORK/legacy" >&2
+
+    - name: Run the harness
+      id: harness
+      if: steps.inputs.outcome == 'success'
+      shell: bash
+      env:
+        WORK: ${{ steps.inputs.outputs.work }}
+        TIGHTBEAM_PACKAGE: ${{ steps.inputs.outputs.tightbeam_file }}
+        AGENT_BINARY: ${{ steps.inputs.outputs.agent_binary }}
+        SERVER_TARBALL: ${{ steps.inputs.outputs.server_file }}
+        PERSON_BINARY: ${{ steps.inputs.outputs.person_binary }}
+      run: |
+        set +e
+        person=()
+        [[ -n "$PERSON_BINARY" ]] && person=(--person-binary "$PERSON_BINARY")
+        echo "Tightbeam ${{ steps.inputs.outputs.tightbeam_version }} × Harklight Agent ${{ steps.inputs.outputs.agent_version }} × Harklight Server ${{ steps.inputs.outputs.server_version }}"
+        bash "$GITHUB_ACTION_PATH/run.sh" \
+          --tightbeam-package "$TIGHTBEAM_PACKAGE" \
+          --agent-binary "$AGENT_BINARY" \
+          --server-tarball "$SERVER_TARBALL" \
+          --legacy-dir "$WORK/legacy" \
+          "${person[@]}" \
+          --out "$WORK/out"
+        echo "exit=$?" >> "$GITHUB_OUTPUT"
+
+    - name: Record the cell
+      id: cell
+      shell: bash
+      env:
+        LABEL: ${{ inputs.label }}
+        WORK: ${{ runner.temp }}/harklight-compat-${{ inputs.label }}
+        FETCHED: ${{ steps.inputs.outcome }}
+        HARNESS_EXIT: ${{ steps.harness.outputs.exit }}
+        TIGHTBEAM_VERSION: ${{ steps.inputs.outputs.tightbeam_version }}
+        TIGHTBEAM_TAG: ${{ steps.inputs.outputs.tightbeam_tag }}
+        AGENT_VERSION: ${{ steps.inputs.outputs.agent_version }}
+        AGENT_BUNDLED: ${{ steps.inputs.outputs.agent_bundled == 'true' }}
+        SERVER_VERSION: ${{ steps.inputs.outputs.server_version }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+        cell="$WORK/cell"
+        mkdir -p "$cell"
+        result="$WORK/out/result.json"
+        if [[ "$FETCHED" != success ]]; then
+          jq -n '{operations: [{name: "setup", status: "fail", detail: "an input could not be fetched or did not match its SHA256SUMS; see the step log"}], passed: false}' > "$cell/result.json"
+        elif [[ -f "$result" ]] && jq -e . "$result" >/dev/null 2>&1; then
+          cp "$result" "$cell/result.json"
+        else
+          jq -n '{operations: [{name: "setup", status: "fail", detail: "the harness wrote no result.json"}], passed: false}' > "$cell/result.json"
+        fi
+        jq -n --arg label "$LABEL" --arg tb "$TIGHTBEAM_VERSION" --arg tb_tag "$TIGHTBEAM_TAG" \
+          --arg agent "$AGENT_VERSION" --arg server "$SERVER_VERSION" --arg run "$RUN_URL" \
+          --arg exit "${HARNESS_EXIT:-}" --argjson bundled "$AGENT_BUNDLED" --slurpfile result "$cell/result.json" '
+            {label: $label,
+             versions: {tightbeam: $tb, harklightAgent: $agent, harklightServer: $server},
+             bundledAgent: $bundled,
+             tightbeamTag: $tb_tag, run: $run,
+             passed: ($exit == "0" and $result[0].passed == true),
+             operations: $result[0].operations}
+          ' > "$cell/cell.json"
+        passed=$(jq -r '.passed' "$cell/cell.json")
+        {
+          echo "passed=$passed"
+          echo "cell=$cell/cell.json"
+          echo "dir=$cell"
+        } >> "$GITHUB_OUTPUT"
+        pair="Tightbeam ${TIGHTBEAM_VERSION:-?} × Harklight Agent ${AGENT_VERSION:-?} × Harklight Server ${SERVER_VERSION:-?}"
+        {
+          echo "## $pair: $([[ $passed == true ]] && echo passed || echo FAILED)"
+          echo
+          echo "| Operation | Result | Detail |"
+          echo "|---|---|---|"
+          jq -r '.operations[]? | "| \(.name) | \(.status) | \((.detail // "") | tostring | gsub("[|\n]"; " ")) |"' "$cell/cell.json"
+          echo
+        } >> "$GITHUB_STEP_SUMMARY"
+        jq -r --arg pair "$pair" '.operations[]? | select(.status != "pass") |
+          "::error title=Harklight compatibility::\($pair): \(.name) \(.status): \((.detail // "") | tostring | gsub("\n"; " "))"' "$cell/cell.json"
+        if [[ "$passed" != true ]] && ! jq -e '[.operations[]? | select(.status != "pass")] | length > 0' "$cell/cell.json" >/dev/null; then
+          echo "::error title=Harklight compatibility::$pair: the harness exited ${HARNESS_EXIT:-without running} although every operation reported pass"
+        fi
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: harklight-compat-${{ inputs.label }}
+        path: ${{ steps.cell.outputs.dir }}
+        overwrite: true
+        if-no-files-found: error
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: harklight-compat-logs-${{ inputs.label }}-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/harklight-compat-${{ inputs.label }}/out/logs/
+        overwrite: true
+        if-no-files-found: ignore
+        retention-days: 14

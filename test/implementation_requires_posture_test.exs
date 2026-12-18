@@ -167,7 +167,7 @@ defmodule Tightbeam.ImplementationRequiresPostureTest do
     assert implementation.subject == "implement after judgment"
 
     assert {:ok, dispatched} =
-             dispatch_after_rumination(
+             dispatch_opened(
                ctx,
                dispatch_call(
                  ctx.orchestrator.session_key,
@@ -203,7 +203,7 @@ defmodule Tightbeam.ImplementationRequiresPostureTest do
              )
 
     assert {:ok, implementation} =
-             dispatch_after_rumination(
+             dispatch_opened(
                ctx,
                dispatch_call(
                  ctx.orchestrator.session_key,
@@ -369,19 +369,8 @@ defmodule Tightbeam.ImplementationRequiresPostureTest do
     }
   end
 
-  defp dispatch_after_rumination(ctx, call) do
-    assert {:ok, %{id: assignment_id, rumination_required: true}} =
-             result = Dispatch.dispatch(ctx.db, ctx.handlers, call)
-
-    assert {:ok, []} =
-             DB.query(
-               ctx.db,
-               """
-               UPDATE wakes SET state = 'fired'
-               WHERE rumination = 1 AND work_item_id = ?1 AND creatorSessionKey = ?2
-               """,
-               [call.params.work_item_id, elem(call.principal, 1)]
-             )
+  defp dispatch_opened(ctx, call) do
+    assert {:ok, %{id: assignment_id}} = result = Dispatch.dispatch(ctx.db, ctx.handlers, call)
 
     assert {:ok, [[1]]} =
              DB.query(ctx.db, "SELECT count(*) FROM assignments WHERE id=?1", [assignment_id])

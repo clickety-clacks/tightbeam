@@ -1,7 +1,8 @@
 defmodule Tightbeam.AttachmentDelivery do
   @moduledoc false
+  require Logger
 
-  alias Tightbeam.{Assets, DB, Harness}
+  alias Tightbeam.{Assets, DB, ErrorDiagnostic}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.Publisher
 
@@ -69,7 +70,7 @@ defmodule Tightbeam.AttachmentDelivery do
       attachments =
         Enum.zip(asset_ids, assets)
         |> Enum.map(fn {asset_id, asset} ->
-          assess_asset(base_dir, session, asset_id, asset)
+          assess_asset(base_dir, asset_id, asset)
         end)
 
       {:ok,
@@ -81,9 +82,16 @@ defmodule Tightbeam.AttachmentDelivery do
        }}
     end
   rescue
-    _error ->
+    error ->
+      Logger.warning("Attachment delivery assessment failed: #{assessment_error_summary(error)}")
+
       {:error, %{code: "assessment-unavailable", message: @assessment_unavailable_message}}
   end
+
+  defp assessment_error_summary(%MatchError{term: {:error, %MatchError{} = cause}}),
+    do: ErrorDiagnostic.safe_log_summary(cause)
+
+  defp assessment_error_summary(error), do: ErrorDiagnostic.log_summary(:error, error)
 
   @doc false
   def unknown_assessments(asset_ids) do
@@ -215,7 +223,7 @@ defmodule Tightbeam.AttachmentDelivery do
     end
   end
 
-  defp assess_asset(base_dir, session, asset_id, asset) do
+  defp assess_asset(base_dir, asset_id, asset) do
     result = fn assessment, reason ->
       %{assetId: asset_id, assessment: assessment, reason: reason}
     end
@@ -223,18 +231,6 @@ defmodule Tightbeam.AttachmentDelivery do
     cond do
       asset_size(base_dir, asset) > @max_deliverable_bytes ->
         result.("will-not-deliver", reason("over-limit", "This file exceeds the delivery limit."))
-
-      image_inline?(asset.mime_type) and not Harness.inline_attachments?(session.harness) ->
-        result.(
-          "will-not-deliver",
-          reason("unsupported-delivery", "This file will not reach the agent.")
-        )
-
-      not Harness.original_file_attachments?(session.harness) ->
-        result.(
-          "will-not-deliver",
-          reason("unsupported-delivery", "This file will not reach the agent.")
-        )
 
       true ->
         case verified_source(base_dir, asset) do
@@ -253,7 +249,6 @@ defmodule Tightbeam.AttachmentDelivery do
     end
   end
 
-  defp image_inline?(mime_type), do: mime_type in ["image/jpeg", "image/png"]
 
   defp attempt_result(%{outcome: "not-delivered", reason: reason}, _result),
     do: {"not-delivered", reason}
@@ -276,8 +271,15 @@ defmodule Tightbeam.AttachmentDelivery do
 
   defp post_asset_size(base_dir, asset) do
     case File.stat(Assets.file_path(base_dir, asset.asset_id)) do
-      {:ok, %{size: size}} -> size
-      {:error, _} -> asset.size
+      {:ok, %{size: size}} ->
+        size
+
+      {:error, :enoent} ->
+        asset.size
+
+      {:error, reason} ->
+        Logger.warning("Attachment size check failed (#{reason})")
+        asset.size
     end
   end
 
@@ -287,10 +289,18 @@ defmodule Tightbeam.AttachmentDelivery do
     path = Assets.file_path(base_dir, asset.asset_id)
 
     case File.stat(path) do
-      {:ok, %{size: size}} when size == asset.size -> {:ok, path, size}
-      {:ok, _stat} -> :unknown
-      {:error, :enoent} -> {:missing, path}
-      {:error, _reason} -> :unknown
+      {:ok, %{size: size}} when size == asset.size ->
+        {:ok, path, size}
+
+      {:ok, _stat} ->
+        :unknown
+
+      {:error, :enoent} ->
+        {:missing, path}
+
+      {:error, reason} ->
+        Logger.warning("Attachment source verification failed (#{reason})")
+        :unknown
     end
   end
 

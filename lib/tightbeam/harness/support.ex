@@ -46,6 +46,20 @@ defmodule Tightbeam.Harness.Support do
   # succeeds, and a warning spliced into a JSON body is a malformed catalog. The
   # SCRIPT's own stderr is merged inside the script (`exec 2>&1`), so a failure
   # still carries its reason; only ssh's is kept out.
+  # Match Conn's shell lookup/escaping and inherited process cwd, carrying
+  # local environment overlays in process options without dumping their values.
+  def system_cmd_out({:harness_launch_probe, command, env}) do
+    shell_cmd = Enum.map_join(command, " ", &shell_quote/1)
+
+    # Drop shell/Node/SSH diagnostics before exec. Capture even shell startup
+    # errors at the port boundary so they cannot reach gateway stderr; an
+    # unusable captured readback simply leaves the launch unattributed.
+    System.cmd(System.find_executable("sh"), ["-c", "exec 2>/dev/null\nexec " <> shell_cmd],
+      env: env,
+      stderr_to_stdout: true
+    )
+  end
+
   def system_cmd_out([command | args]), do: System.cmd(command, args)
 
   # Generous enough for a slow model-list response, bounded because a probe runs
@@ -442,6 +456,7 @@ defmodule Tightbeam.Harness.Support do
       home = Path.join(base, "home")
       local? = locality == :local
       adapter = adapter_path(base, profile.adapter_bin, locality)
+      if profile.wire_name == "pi", do: install_fake_adapter!(adapter, profile)
       token_path = Path.join(home, profile.credential_file)
       File.mkdir_p!(Path.dirname(token_path))
       File.write!(token_path, "vector-token\n")
@@ -453,7 +468,7 @@ defmodule Tightbeam.Harness.Support do
         adapter_binary: adapter,
         sh: launch_probe_shell(profile),
         find_executable: fn
-          "cursor-agent" -> Path.join([base, "2026.08.11-e8db854", "cursor-agent"])
+          "cursor-agent" -> Path.join([base, "2026.12.04-3564be9", "cursor-agent"])
           executable -> System.find_executable(executable)
         end,
         realpath: fn path -> {:ok, path} end,
@@ -492,9 +507,20 @@ defmodule Tightbeam.Harness.Support do
     end)
   end
 
-  defp launch_probe_shell(%{launch_catalog: %{url: url, body: body}}) do
+  defp launch_probe_shell(%{launch_catalog: %{url: url, body: body}} = profile) do
     fn command ->
-      if String.contains?(Enum.join(command, " "), url), do: {body <> "\n200", 0}, else: {"", 0}
+      script = Enum.join(command, " ")
+
+      cond do
+        String.contains?(script, url) ->
+          {body <> "\n200", 0}
+
+        String.contains?(script, "cat ") ->
+          {JSON.encode!(%{"version" => profile.adapter_version}), 0}
+
+        true ->
+          {"", 0}
+      end
     end
   end
 
@@ -649,7 +675,7 @@ defmodule Tightbeam.Harness.Support do
   defp cursor_vector_sha256(path) do
     if Path.basename(path) == "index.js",
       do: Tightbeam.Harness.Cursor.bundle_sha256_for_host!(),
-      else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+      else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
   end
 
   defp observe_adapter_npm(module, profile, locality, presence) do

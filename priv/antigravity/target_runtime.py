@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import stat
 import subprocess
 import sys
@@ -13,19 +12,41 @@ import tempfile
 from urllib.request import urlopen
 
 
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
-
-
 def private_directory(path):
-    info = path.lstat()
-    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+    try:
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise ValueError(f"profile directory {path} does not exist") from exc
+    except OSError as exc:
+        raise ValueError(f"could not stat profile directory {path}: {exc.strerror or exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"profile path {path} is symlink, expected directory")
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"profile path {path} is not a directory")
+    if info.st_uid != os.getuid():
+        raise ValueError(f"profile directory {path} is not owned by the current user")
+    if info.st_mode & 0o077:
+        mode = f"{stat.S_IMODE(info.st_mode):04o}"
+        raise ValueError(
+            f"profile directory {path} has non-private permissions {mode}; must not allow group/other access"
+        )
 
 
 def regular_bytes(path):
-    if not stat.S_ISREG(path.lstat().st_mode):
-        raise ValueError("not a regular file")
-    return path.read_bytes()
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ValueError(f"could not stat {path}: {exc.strerror or exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"{path} is symlink, expected regular file")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"{path} is not a regular file")
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"could not read {path}: {exc.strerror or exc}") from exc
 
 
 def replace(path, data):
@@ -39,22 +60,34 @@ def replace(path, data):
 
 
 def profile(home):
-    home = Path(home)
-    config = home / ".gemini" / "antigravity-cli"
-    if not home.is_absolute() or not all(map(private_directory, (home, config.parent, config))):
-        raise ValueError("native profile unavailable")
+    if not isinstance(home, str) or not home:
+        raise ValueError("native home path is not configured")
+    home_path = Path(home)
+    if not home_path.is_absolute():
+        raise ValueError(f"native home path {home!r} must be absolute")
+    config = home_path / ".gemini" / "antigravity-cli"
+    for directory in (home_path, config.parent, config):
+        private_directory(directory)
     return config
 
 
 def runtime(request):
     path = Path(request["binary"])
     config = profile(request["home"])
-    info = path.lstat()
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise ValueError(f"could not stat binary {path}: {exc.strerror or exc}") from exc
     if not path.is_absolute() or not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK):
-        raise ValueError("unverified binary")
-    pin = request["pins"][file_digest(path, "sha256")]
+        raise ValueError(f"unverified binary {path}")
+    digest = file_digest(path, "sha256")
+    pin = request["pins"].get(digest)
+    if pin is None:
+        raise ValueError(f"binary {path} checksum does not match any pinned release")
     if pin["platform"] != target_platform():
-        raise ValueError("binary platform mismatch")
+        raise ValueError(
+            f"binary platform {pin['platform']} does not match host platform {target_platform()}"
+        )
     return pin, config
 
 
@@ -81,8 +114,7 @@ def provision(request):
     release = request["releases"][target_platform()]
     for directory in (root, home, home / ".gemini", home / ".gemini" / "antigravity-cli"):
         directory.mkdir(mode=0o700, exist_ok=True)
-        if not private_directory(directory):
-            raise ValueError("invalid managed directory")
+        private_directory(directory)
 
     try:
         pin, _ = runtime(request)
@@ -131,8 +163,52 @@ def login(request):
     os.execve(binary, [binary, *pin["args"], "--login", "--disable-telemetry"], environment)
 
 
-def same_settings(current, expected):
-    return json.dumps(current, sort_keys=True) == json.dumps(expected, sort_keys=True)
+def resolve_environment(environment):
+    resolved = dict(environment)
+    path = resolved.get("PATH")
+    if isinstance(path, str):
+        ambient = os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"
+        parts = []
+        for segment in path.split(":"):
+            if segment == "$PATH":
+                parts.extend(entry for entry in ambient.split(":") if entry)
+            elif segment:
+                parts.append(segment)
+        resolved["PATH"] = ":".join(parts) if parts else ambient
+    return resolved
+
+
+def verify_settings(path):
+    raw = regular_bytes(path)
+    try:
+        current = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path} contains invalid JSON: {exc}") from exc
+    if not isinstance(current, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+
+    if "toolPermission" not in current:
+        raise ValueError(f'{path} is missing required setting "toolPermission" (expected "strict")')
+    tool_permission = current["toolPermission"]
+    if type(tool_permission) is not str or tool_permission != "strict":
+        raise ValueError(
+            f'{path} setting "toolPermission" must be "strict", got {json.dumps(tool_permission)}'
+        )
+
+    if "agentMode" in current:
+        agent_mode = current["agentMode"]
+        if type(agent_mode) is not str or agent_mode != "":
+            raise ValueError(
+                f'{path} setting "agentMode" must be "", got {json.dumps(agent_mode)}'
+            )
+
+    for key in ("allowNonWorkspaceAccess", "enableTerminalSandbox"):
+        if key in current:
+            value = current[key]
+            if type(value) is not bool or value is not False:
+                raise ValueError(
+                    f'{path} setting "{key}" must be false, got {json.dumps(value)}'
+                )
 
 
 def verified_settings(config, expected):
@@ -141,100 +217,25 @@ def verified_settings(config, expected):
         with path.open("x", encoding="utf-8") as stream:
             json.dump(expected, stream)
     except FileExistsError:
-        if not same_settings(json.loads(regular_bytes(path)), expected):
-            raise ValueError("unexpected profile settings")
+        verify_settings(path)
 
 
-def identity(request, project):
-    home = Path(request["home"])
-    profile(home)
+def discard_identity_hook(request):
     cwd = Path(request["cwd"])
     if not cwd.is_absolute():
         raise ValueError("invalid workspace")
-    agents = cwd / ".agents"
-    directory = home / "tightbeam-identity" / digest(os.fsencode(cwd))
-    wrapper = directory / "pre-invocation.py"
-    carrier = directory / "identity.txt"
-    hooks_path = agents / "hooks.json"
-    hook_bytes = request["hook"].encode()
-    wiring = {"__file__": str(wrapper), "__name__": "tightbeam_hook"}
-    exec(compile(hook_bytes, str(wrapper), "exec"), wiring)
-    definition = wiring["definition"]
-    python = "/usr/bin/python3"
-    group = wiring["GROUP"]
-
-    if project:
-        for path in (agents, directory.parent, directory):
-            path.mkdir(mode=0o700, exist_ok=True)
-            if not stat.S_ISDIR(path.lstat().st_mode):
-                raise ValueError("invalid identity directory")
-        try:
-            hooks = json.loads(regular_bytes(hooks_path))
-        except FileNotFoundError:
-            hooks = {}
-        if not isinstance(hooks, dict):
-            raise ValueError("invalid hooks")
-        if group in hooks:
-            old = hooks[group]
-            match = re.search(r"[a-f0-9]{64}$", old["PreInvocation"][0]["command"])
-            if not match or old != definition(python, str(cwd), str(carrier), match[0]):
-                raise ValueError("foreign identity hook")
-        try:
-            if regular_bytes(wrapper) != hook_bytes:
-                raise ValueError("foreign identity wrapper")
-        except FileNotFoundError:
-            with wrapper.open("xb") as stream:
-                stream.write(hook_bytes)
-        try:
-            regular_bytes(carrier)
-        except FileNotFoundError:
-            pass
-        guidance = request["guidance"].encode()
-        if not guidance.strip() or digest(guidance) != request["digest"]:
-            raise ValueError("invalid guidance")
-        replace(carrier, guidance)
-        hooks[group] = definition(python, str(cwd), str(carrier), request["digest"])
-        replace(hooks_path, json.dumps(hooks).encode())
-
-    if (regular_bytes(wrapper) != hook_bytes
-            or not stat.S_ISREG(hooks_path.lstat().st_mode)
-            or not stat.S_ISREG(carrier.lstat().st_mode)
-            or not wiring["launch_ready"](python, str(cwd), str(carrier), request["digest"])):
-        raise ValueError("identity wiring unavailable")
-
-
-def discard_moved_hook(request):
-    profile(request["home"])
-    source = Path(request["source"])
-    destination = Path(request["cwd"])
-    if not source.is_absolute() or not destination.is_absolute():
-        raise ValueError("invalid workspace")
-    agents = destination / ".agents"
-    if agents.is_symlink():
-        raise ValueError("invalid identity directory")
-    hooks_path = agents / "hooks.json"
+    hooks_path = cwd / ".agents" / "hooks.json"
     try:
         hooks = json.loads(regular_bytes(hooks_path))
     except FileNotFoundError:
         return
-    if not isinstance(hooks, dict):
-        raise ValueError("invalid hooks")
-    group = "tightbeam-identity"
-    if group not in hooks:
+    if not isinstance(hooks, dict) or "tightbeam-identity" not in hooks:
         return
-
-    source_identity = Path(request["home"]) / "tightbeam-identity" / digest(os.fsencode(source))
-    wrapper = source_identity / "pre-invocation.py"
-    carrier = source_identity / "identity.txt"
-    wiring = {"__file__": str(wrapper), "__name__": "tightbeam_hook"}
-    exec(compile(request["hook"], str(wrapper), "exec"), wiring)
-    owned = hooks[group]
-    match = re.search(r"[a-f0-9]{64}$", owned["PreInvocation"][0]["command"])
-    if not match or owned != wiring["definition"](
-            "/usr/bin/python3", str(source), str(carrier), match[0]):
-        raise ValueError("foreign identity hook")
-    del hooks[group]
-    replace(hooks_path, json.dumps(hooks).encode())
+    del hooks["tightbeam-identity"]
+    if hooks:
+        replace(hooks_path, json.dumps(hooks).encode())
+    else:
+        hooks_path.unlink()
 
 
 def main(action, request):
@@ -242,17 +243,15 @@ def main(action, request):
         provision(request)
     elif action == "login":
         login(request)
-    elif action in ("project", "check"):
-        identity(request, action == "project")
-    elif action == "discard_moved_hook":
-        discard_moved_hook(request)
+    elif action == "discard_identity_hook":
+        discard_identity_hook(request)
     elif action == "rail":
         profile(request["home"])
         result = subprocess.run(
             ["/bin/sh", "-c", request["command"]],
             input=request["input"].encode(),
             cwd=request["cwd"],
-            env=request["environment"],
+            env=resolve_environment(request["environment"]),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=3,
@@ -276,23 +275,32 @@ def main(action, request):
             verified_settings(config, request["settings"])
             os.execve(request["binary"],
                       [request["binary"], *pin["args"], "--disable-telemetry"],
-                      request["environment"])
+                      resolve_environment(request["environment"]))
         if action != "probe":
             raise ValueError("unsupported operation")
+        settings_path = config / "settings.json"
         try:
-            current = json.loads(regular_bytes(config / "settings.json"))
-            if not same_settings(current, request["settings"]):
-                raise ValueError("unexpected profile settings")
+            settings_path.lstat()
         except FileNotFoundError:
             pass
+        else:
+            verify_settings(settings_path)
         return {"version": pin["version"]}
     return {}
 
 
 if __name__ == "__main__":
+    action = sys.argv[1] if len(sys.argv) >= 2 else ""
     try:
         os.umask(0o077)
         request = json.loads(sys.argv[2]) if len(sys.argv) == 3 else json.load(sys.stdin)
-        print(json.dumps(main(sys.argv[1], request)))
-    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, subprocess.TimeoutExpired, tarfile.TarError):
+        print(json.dumps(main(action, request)))
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, subprocess.TimeoutExpired, tarfile.TarError) as exc:
+        detail = str(exc) or exc.__class__.__name__
+        if action == "login":
+            print(f"Antigravity sign-in failed: {detail}", file=sys.stderr)
+        else:
+            print(json.dumps({"error": detail}))
+            if action == "launch":
+                print(f"Antigravity launch failed: {detail}", file=sys.stderr)
         sys.exit(1)

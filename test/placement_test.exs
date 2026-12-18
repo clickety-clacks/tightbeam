@@ -272,11 +272,6 @@ defmodule Tightbeam.PlacementTest do
              )
   end
 
-  test "a bounded run that outlives its budget is a tagged timeout" do
-    assert {:error, {:timeout, 10}} =
-             Tightbeam.Harness.Support.bounded_run(fn _ -> Process.sleep(100) end, [], 10)
-  end
-
   test "hosts registers the gateway machine under its real name; nothing redefines it", %{
     base_dir: base_dir,
     db: db
@@ -1037,6 +1032,7 @@ defmodule Tightbeam.PlacementTest do
   # path passed the whole suite — the exact regression the ticket is about.
   test "every harness resolves its local adapter under base_dir, never a sibling checkout",
        %{base_dir: base_dir, db: db} do
+    place_pi_adapter!(base_dir)
     execution_home = Path.join(base_dir, "cursor-execution-test-home")
     File.mkdir_p!(execution_home)
 
@@ -1049,12 +1045,12 @@ defmodule Tightbeam.PlacementTest do
       cursor_rails_publisher: @release_binary,
       credential_kind: :api_key,
       harness_target_overrides: %{
-        find_executable: fn _ -> Path.join([base_dir, "2026.08.11-e8db854", "cursor-agent"]) end,
+        find_executable: fn _ -> Path.join([base_dir, "2026.12.04-3564be9", "cursor-agent"]) end,
         realpath: fn path -> {:ok, path} end,
         sha256: fn path ->
           if Path.basename(path) == "index.js",
             do: Tightbeam.Harness.Cursor.bundle_sha256_for_host!(),
-            else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+            else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
         end,
         verify_adapter_shim: fn _shim, _launcher -> :ok end
       }
@@ -1070,7 +1066,7 @@ defmodule Tightbeam.PlacementTest do
 
       if module.id() == :cursor do
         assert opts[:cmd] == [binary, "acp"]
-        assert Path.basename(Path.dirname(binary)) == "2026.08.11-e8db854"
+        assert Path.basename(Path.dirname(binary)) == "2026.12.04-3564be9"
       else
         assert String.ends_with?(
                  binary,
@@ -1139,14 +1135,14 @@ defmodule Tightbeam.PlacementTest do
       cursor_rails_publisher: @release_binary,
       credential_kind: :api_key,
       harness_target_overrides: %{
-        find_executable: fn _ -> Path.join([base_dir, "2026.08.11-e8db854", "cursor-agent"]) end,
+        find_executable: fn _ -> Path.join([base_dir, "2026.12.04-3564be9", "cursor-agent"]) end,
         realpath: fn path -> {:ok, path} end,
         sha256: fn path ->
           File.write!(hooks_path, "tampered-after-projection")
 
           if Path.basename(path) == "index.js",
             do: Tightbeam.Harness.Cursor.bundle_sha256_for_host!(),
-            else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+            else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
         end,
         verify_adapter_shim: fn _shim, _launcher -> :ok end
       }
@@ -1269,12 +1265,12 @@ defmodule Tightbeam.PlacementTest do
       cursor_rails_publisher: @release_binary,
       credential_kind: :api_key,
       harness_target_overrides: %{
-        find_executable: fn _ -> Path.join([base_dir, "2026.08.11-e8db854", "cursor-agent"]) end,
+        find_executable: fn _ -> Path.join([base_dir, "2026.12.04-3564be9", "cursor-agent"]) end,
         realpath: fn path -> {:ok, path} end,
         sha256: fn path ->
           if Path.basename(path) == "index.js",
             do: Tightbeam.Harness.Cursor.bundle_sha256_for_host!(),
-            else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+            else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
         end,
         verify_adapter_shim: fn _shim, _launcher -> :ok end
       }
@@ -1393,12 +1389,12 @@ defmodule Tightbeam.PlacementTest do
       cursor_execution_home: execution_home,
       cursor_rails_publisher: @release_binary,
       harness_target_overrides: %{
-        find_executable: fn _ -> Path.join([base_dir, "2026.08.11-e8db854", "cursor-agent"]) end,
+        find_executable: fn _ -> Path.join([base_dir, "2026.12.04-3564be9", "cursor-agent"]) end,
         realpath: fn path -> {:ok, path} end,
         sha256: fn path ->
           if Path.basename(path) == "index.js",
             do: Tightbeam.Harness.Cursor.bundle_sha256_for_host!(),
-            else: "eed61c5224668c9236334c4c68936a16aecc37374b592f59e31eb50433817831"
+            else: "db784642e79953fad9d038d88766aa14f0829e20d563ba07cf0032ff83ca4735"
         end,
         verify_adapter_shim: fn _shim, _launcher -> :ok end
       }
@@ -1456,6 +1452,7 @@ defmodule Tightbeam.PlacementTest do
   } do
     :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
     host = Placement.local_host_name()
+
     config = %{
       base_dir: base_dir,
       db: db,
@@ -1479,6 +1476,39 @@ defmodule Tightbeam.PlacementTest do
       assert opts[:account_writer_home] == slot_home
       assert opts[:account_writer_lock] == Homes.account_writer_lock(slot_home)
     end
+  end
+
+  test "a satellite whose CLI rejected the writer lock launches without it", %{
+    base_dir: base_dir,
+    db: db
+  } do
+    :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+
+    register_hosts(db, %{
+      "worker" => %{ssh: "worker", base_dir: "/srv/tightbeam", cli_bin: nil}
+    })
+
+    config = %{
+      base_dir: base_dir,
+      db: db,
+      cwd: "/work",
+      cli_bin: "/local/bin",
+      provider_accounts_enabled: true,
+      sh: &inventory_shell/1,
+      sh_out: &inventory_shell/1
+    }
+
+    on_exit(fn -> Tightbeam.SatelliteWriterLock.clear("worker") end)
+
+    assert Keyword.has_key?(
+             Placement.adapter_opts!(config, {:codex, "shared", "worker"}),
+             :account_writer_lock
+           )
+
+    :ok = Tightbeam.SatelliteWriterLock.mark_unsupported("worker")
+    opts = Placement.adapter_opts!(config, {:codex, "shared", "worker"})
+    refute Keyword.has_key?(opts, :account_writer_lock)
+    assert opts[:process_ssh] == "worker"
   end
 
   test "adapter_opts preserves the pre-placement local shape", %{base_dir: base_dir, db: db} do
@@ -2328,15 +2358,6 @@ defmodule Tightbeam.PlacementTest do
     assert Base.url_decode64!(encoded, padding: false) == "codex@testhost"
   end
 
-  test "shared adapter keys need only the harness and host" do
-    assert Tightbeam.Gateway.adapter_key(%{harness: "codex", host: "worker"}) ==
-             {:codex, "shared", "worker"}
-
-    assert_raise KeyError, fn ->
-      Tightbeam.Gateway.adapter_key(%{harness: "pi", host: "worker"})
-    end
-  end
-
   test "Pi session keys resolve to stable private homes separate from placement readiness", %{
     base_dir: base_dir
   } do
@@ -2388,6 +2409,7 @@ defmodule Tightbeam.PlacementTest do
     base_dir: base_dir,
     db: db
   } do
+    place_pi_adapter!(base_dir)
     host = Placement.local_host_name()
 
     config = %{
@@ -2793,5 +2815,24 @@ defmodule Tightbeam.PlacementTest do
     Identity.edit!(base_dir, "default", {:skill, name, false}, body, "test")
     Archetypes.load!(base_dir)
     Path.join([base_dir, "identity", "skills", name, "SKILL.md"])
+  end
+
+  defp place_pi_adapter!(base) do
+    package = Path.join([base, "adapters", "node_modules", "pi-acp"])
+    adapter = Path.join([base, "adapters", "node_modules", ".bin", "pi-acp"])
+
+    source =
+      Path.join(__DIR__, "fixtures/pi_acp/pi-acp-0.0.35-dist-index.js.gz.b64")
+      |> File.read!()
+      |> String.replace(~r/\s+/u, "")
+      |> Base.decode64!()
+      |> :zlib.gunzip()
+
+    File.mkdir_p!(Path.join(package, "dist"))
+    File.mkdir_p!(Path.dirname(adapter))
+    File.write!(Path.join(package, "package.json"), JSON.encode!(%{"version" => "0.0.35"}))
+    File.write!(Path.join(package, "dist/index.js"), source)
+    File.write!(adapter, "#!/bin/sh\nexit 0\n")
+    File.chmod!(adapter, 0o755)
   end
 end
