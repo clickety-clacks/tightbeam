@@ -58,6 +58,55 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def capacity_renewal_diagnostics, do: @claude_renewal_diagnostics
 
+  # Claude rewrites `.credentials.json` each time it renews, and `claude auth
+  # status` (run by `capacity-probe --renew-claude`) renews only an access
+  # token that has expired, which takes hours. Asking once the file is eight
+  # hours old renews as soon as Claude will, and keeps the renewal token in use
+  # on a host where Claude is idle. The command runs only as the home's account
+  # writer, so it is offered only where provider accounts give the home one.
+  @sign_in_renew_after_ms :timer.hours(8)
+
+  @impl true
+  def sign_in_renewal(
+        %{credential_kind: :subscription, options: %{account_writer_config: config}} = probe
+      )
+      when is_map(config) do
+    account = %{"host" => probe.host_name, "harness" => wire_name(), "slot" => "shared"}
+
+    case Tightbeam.Credentials.account_target(config, account) do
+      {:ok, %{home: home}} ->
+        {:ok,
+         %{
+           credential: Tightbeam.Credentials.credential_path(home, credential_provider()),
+           renew_after_ms: @sign_in_renew_after_ms,
+           renew: fn -> renew_shared_sign_in(config, account) end
+         }}
+
+      _ ->
+        :none
+    end
+  end
+
+  def sign_in_renewal(_probe), do: :none
+
+  defp renew_shared_sign_in(config, account) do
+    result =
+      Tightbeam.Credentials.with_idle_account_writer(config, account, fn %{
+                                                                           target: target,
+                                                                           home: home
+                                                                         } ->
+        capacity_credential_renewal(Tightbeam.Harness.CapacityProbe.executable(target), home)
+      end)
+
+    Tightbeam.Harness.CapacityProbe.log_renewal_diagnostics(result, @claude_renewal_diagnostics)
+
+    case result do
+      {:ok, {_output, 0}} -> :ok
+      {:ok, {_output, status}} -> {:error, {:claude_sign_in_renewal_failed, {:exit, status}}}
+      {:error, reason} -> {:error, {:claude_sign_in_renewal_failed, reason}}
+    end
+  end
+
   @impl true
   def wire_name, do: "claude"
 

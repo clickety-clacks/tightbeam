@@ -61,6 +61,42 @@ read (`capacity_credential_renewal/2`, `capacity_renewal_diagnostics/0`),
 whether the harness command is present (`capacity_cli_available?/0`) and a
 shared login the harness already holds on a host (`capacity_shared_account/1`).
 
+## Renewing sign-ins before they expire
+
+Behind `TIGHTBEAM_SIGN_IN_RENEWAL` (off by default; see the
+[feature-flag register](feature-flags.md)). A harness renews its own sign-in
+only while it runs, so a host where it sits idle can outlive its access token
+and be reported as needing a new sign-in. With the flag on, Tightbeam asks the
+harness to renew the sign-in before that happens.
+
+A harness offers this through the optional `sign_in_renewal/1` callback: the
+sign-in file the harness rewrites on each renewal, how old that file may grow,
+and how to ask the harness for a renewal through its own supported path.
+Tightbeam reads only the file's modification time, never its contents. The
+model catalog's regular pass on each host asks for the renewal just before its
+model-list check once the file is old enough. A request that does not renew the
+sign-in is asked for again on the hour.
+
+- **Codex** renews through `codex app-server` (`account/read` with
+  `refreshToken`) once `auth.json` is five days old; its access token lasts
+  about ten.
+- **Claude** renews through `tightbeam capacity-probe --renew-claude`
+  (`claude auth status`) once `.credentials.json` is eight hours old. That
+  command runs only as the home's account writer, so Claude is renewed only
+  with provider accounts on.
+- **Cursor and Pi** sign in with API keys, which do not expire this way.
+  **Antigravity** keeps a native Google sign-in in its own profile, and no
+  supported way to ask its CLI for a renewal is known. None of them offers a
+  plan.
+
+A host under a terminal credential incident (the model list was refused and
+the sign-in recorded as rejected) gets no model-list checks. With the flag on,
+Tightbeam still asks its harness for a renewal. When the harness renews the
+sign-in, and also when a usage read for that host's shared login succeeds,
+Tightbeam files the same `credential-present` fact a completed
+`tightbeam onboard` files. The incident's own recovery then reruns the model
+list and clears the mark if the list is served, so no new sign-in is needed.
+
 - **Claude and Codex** read their OAuth usage windows.
 - **Antigravity** reads `agy usage --json` on each host whose native profile is
   provisioned. The gateway registers that host's shared login as the account

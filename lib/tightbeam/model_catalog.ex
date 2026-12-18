@@ -33,8 +33,15 @@ defmodule Tightbeam.ModelCatalog do
     Unroutable
   }
 
+  alias Tightbeam.Harness.SignInRenewal
+
   @default_ttl_ms :timer.minutes(15)
   @credential_retry_ms :timer.seconds(60)
+  # The earliest a sign-in renewal is asked for again on one {host, harness}
+  # after the last request, whatever it did. A renewal that worked moves the
+  # sign-in file forward and is not due again for days; one that did not is
+  # asked for again on the hour rather than on every catalog pass.
+  @sign_in_renewal_retry_ms :timer.hours(1)
 
   defguardp credential_probe_failure?(reason)
             when is_tuple(reason) and tuple_size(reason) == 2 and
@@ -346,6 +353,10 @@ defmodule Tightbeam.ModelCatalog do
       credential_kind: Keyword.get(opts, :credential_kind, &default_credential_kind/2),
       entries: %{},
       versions: %{},
+      sign_in_renewal_retry_at: %{},
+      sign_in_renewal_enabled?:
+        Keyword.get_lazy(opts, :sign_in_renewal_enabled?, &SignInRenewal.enabled?/0),
+      on_sign_in_renewed: Keyword.get(opts, :on_sign_in_renewed, &default_sign_in_renewed/3),
       owner: self(),
       background: nil,
       pending: :queue.new()
@@ -696,6 +707,13 @@ defmodule Tightbeam.ModelCatalog do
     state =
       case {resolution, entries} do
         {{:resolved, _incident}, [_ | _]} ->
+          {host, harness} = key
+
+          Logger.info(
+            "model catalog #{harness} on #{host} terminal credential failure resolved: " <>
+              "incident=#{incident_id}"
+          )
+
           put_in(state, [:entries, key], successful_cache(entries, omitted, now_ms(state)))
 
         {{:open, incident, successor}, _} ->
@@ -755,8 +773,13 @@ defmodule Tightbeam.ModelCatalog do
 
       true ->
         case terminal_incident(state, key) do
-          nil -> refresh_unsuppressed(state, key, host_config, force?, now, cache)
-          incident -> put_in(state, [:entries, key], terminal_cache(cache, incident.id))
+          nil ->
+            refresh_unsuppressed(state, key, host_config, force?, now, cache)
+
+          incident ->
+            state
+            |> put_in([:entries, key], terminal_cache(cache, incident.id))
+            |> renew_rejected_sign_in(key, host_config)
         end
     end
   end
@@ -788,7 +811,8 @@ defmodule Tightbeam.ModelCatalog do
   defp refresh_unsuppressed(state, key, host_config, force?, now, cache) do
     if not cache.refreshing and (force? or expired?(cache, now, state.ttl_ms)) do
       owner = state.owner
-      probe = probe_state(state, key, host_config)
+      {renew?, state} = take_sign_in_renewal(state, key)
+      probe = Map.put(probe_state(state, key, host_config), :renew_sign_in?, renew?)
       snapshot = state
 
       {:ok, _pid} =
@@ -807,6 +831,81 @@ defmodule Tightbeam.ModelCatalog do
       state
     end
   end
+
+  # Proactive sign-in renewal (`TIGHTBEAM_SIGN_IN_RENEWAL`). Whether this pass
+  # may ask for one on `key`; asking reserves the next hour, so a renewal that
+  # keeps failing is asked for hourly rather than on every pass.
+  defp take_sign_in_renewal(%{sign_in_renewal_enabled?: true} = state, {_host, harness} = key) do
+    now = wall_ms()
+
+    if SignInRenewal.supported?(Harness.parse!(harness)) and
+         Map.get(state.sign_in_renewal_retry_at, key, now) <= now do
+      {true, put_in(state, [:sign_in_renewal_retry_at, key], now + @sign_in_renewal_retry_ms)}
+    else
+      {false, state}
+    end
+  end
+
+  defp take_sign_in_renewal(state, _key), do: {false, state}
+
+  # Ask the harness to renew its sign-in before the model list reads it. What
+  # the renewal did only shapes the log line: the model-list check that follows
+  # judges the sign-in as it always has.
+  defp renew_sign_in(module, probe, host, harness) do
+    case SignInRenewal.renew_if_due(module, probe, wall_ms()) do
+      :renewed ->
+        Logger.info("sign-in for #{harness} on #{host} renewed before it expired")
+        :renewed
+
+      {:not_renewed, result} ->
+        Logger.warning(
+          "sign-in renewal for #{harness} on #{host} did not renew it: " <>
+            ErrorDiagnostic.log_summary(:error, result)
+        )
+
+        :not_renewed
+
+      other ->
+        other
+    end
+  end
+
+  # A {host, harness} under a terminal credential incident gets no catalog
+  # checks, so nothing else would notice that its sign-in works again. Asking
+  # the harness to renew it is the check: when the harness renews it, the
+  # `credential-present` fact a completed sign-in files is filed for it too,
+  # and the incident's own recovery reruns the model list and resolves it only
+  # if the list is served.
+  defp renew_rejected_sign_in(state, {host, harness} = key, host_config) do
+    case take_sign_in_renewal(state, key) do
+      {true, state} ->
+        probe = probe_state(state, key, host_config)
+        snapshot = state
+
+        {:ok, _pid} =
+          Task.start(fn ->
+            module = Harness.parse!(harness)
+
+            with :subscription <- catalog_credential_kind(module, probe, snapshot, host),
+                 probe = Map.put(probe, :credential_kind, :subscription),
+                 :renewed <- renew_sign_in(module, probe, host, harness) do
+              snapshot.on_sign_in_renewed.(snapshot, host, module)
+            end
+          end)
+
+        state
+
+      {false, state} ->
+        state
+    end
+  end
+
+  defp default_sign_in_renewed(%{db: db}, host, module) when not is_nil(db),
+    do: Tightbeam.Gateway.credential_present_hook(db, host).(module.credential_provider())
+
+  defp default_sign_in_renewed(_state, _host, _module), do: :ok
+
+  defp wall_ms, do: System.system_time(:millisecond)
 
   defp start_recovery(
          state,
@@ -925,6 +1024,9 @@ defmodule Tightbeam.ModelCatalog do
            kind when kind in [:api_key, :subscription] <-
              catalog_credential_kind(module, catalog_state, state, host) do
         probe = Map.put(probe, :credential_kind, kind)
+
+        if Map.get(probe, :renew_sign_in?, false),
+          do: renew_sign_in(module, probe, host, harness)
 
         module.fetch_catalog(probe)
       else

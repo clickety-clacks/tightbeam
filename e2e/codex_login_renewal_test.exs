@@ -62,11 +62,92 @@ defmodule Tightbeam.E2E.CodexLoginRenewalTest do
     assert_rows(ctx, rows)
   end
 
+  # With proactive renewal on, Tightbeam asks Codex to renew a login whose
+  # `auth.json` it last rewrote days ago, before the model-list check presents
+  # the old token: the check never sees a 401.
+  @tag stands_in: "OpenAI's account model list and sign-in token renewal"
+  test "an idle Codex login is renewed before it expires", context do
+    {ctx, rows} =
+      restart_with_aged_out_login(context, "e2e-refresh",
+        renewal: true,
+        last_renewed_days_ago: 6
+      )
+
+    assert :ok = await_verdict(ctx)
+
+    assert renewal_steps(ctx) == [
+             {"oauth-token", "renewed"},
+             {"account-models", "renewed"}
+           ]
+
+    log = File.read!(ctx.gateway.log_path)
+    assert log =~ "sign-in for codex on #{E2E.machine()} renewed before it expired"
+    refute log =~ "terminal credential failure"
+
+    assert_rows(ctx, rows)
+  end
+
+  # A login Tightbeam recorded as rejected, which Codex can in fact still
+  # renew, is ready again once the renewal works, with no new sign-in: the
+  # renewal files the same `credential-present` fact a completed sign-in
+  # files, and the incident's own recovery reruns the model list.
+  @tag stands_in: "OpenAI's account model list and sign-in service, refusing then renewing"
+  test "a login marked rejected is ready again once its renewal works", context do
+    {ctx, rows} = restart_with_aged_out_login(context, "e2e-rejected-refresh")
+    assert {:error, {:not_ready, _gap}} = await_verdict(ctx)
+    assert File.read!(ctx.gateway.log_path) =~ "terminal credential failure"
+    seen = length(renewal_requests(ctx))
+
+    # The gateway prints its readiness verdict once, at boot, while the mark
+    # still stands; that the mark clears is read from the log and from
+    # placement accepting a Codex session again.
+    ctx = restart_on_login(ctx, "e2e-refresh", renewal: true, last_renewed_days_ago: 6)
+
+    assert await_log(ctx, "codex on #{E2E.machine()} terminal credential failure resolved"),
+           "the rejected mark was not cleared:\n" <> File.read!(ctx.gateway.log_path)
+
+    assert renewal_requests(ctx) |> Enum.drop(seen) |> collapse() == [
+             {"oauth-token", "renewed"},
+             {"account-models", "renewed"}
+           ]
+
+    assert File.read!(ctx.gateway.log_path) =~
+             "sign-in for codex on #{E2E.machine()} renewed before it expired"
+
+    {out, code} = run_cli(ctx, spawn_args("e2e:after-cleared-mark", ctx.client.user_id))
+    File.write!(Path.join(ctx.sandbox.dir, "spawn-after-cleared-mark.txt"), out)
+    assert code == 0, "a Codex session after the mark cleared was refused (exit #{code}): #{out}"
+
+    assert_rows(ctx, rows)
+  end
+
+  defp await_log(ctx, text, deadline \\ System.monotonic_time(:millisecond) + 180_000) do
+    cond do
+      File.read!(ctx.gateway.log_path) =~ text ->
+        true
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        false
+
+      true ->
+        Process.sleep(500)
+        await_log(ctx, text, deadline)
+    end
+  end
+
   # Replaces the sandbox's placeholder API key with a subscription login while
   # the gateway is stopped, then starts the gateway on it.
-  defp restart_with_aged_out_login(context, refresh_token) do
+  defp restart_with_aged_out_login(context, refresh_token, opts \\ []) do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
+    {restart_on_login(ctx, refresh_token, opts), rows}
+  end
+
+  # Stops the gateway, seeds `refresh_token`'s login, and starts it again.
+  # `last_renewed_days_ago` backdates the login file's modification time, the
+  # only thing Tightbeam reads to tell when Codex last renewed it; `renewal`
+  # turns proactive renewal on for the new boot.
+  defp restart_on_login(ctx, refresh_token, opts) do
     home = Path.join([ctx.base_dir, "homes", E2E.machine(), "codex"])
     log = ctx.gateway.log_path
 
@@ -81,6 +162,9 @@ defmodule Tightbeam.E2E.CodexLoginRenewalTest do
       File.write!(login, JSON.encode!(aged_out_login(refresh_token)))
       File.chmod!(login, 0o600)
 
+      if days = opts[:last_renewed_days_ago],
+        do: File.touch!(login, System.os_time(:second) - days * 86_400)
+
       File.write!(
         Path.join([home, ".tightbeam", "credential.json"]),
         JSON.encode!(%{
@@ -92,17 +176,18 @@ defmodule Tightbeam.E2E.CodexLoginRenewalTest do
         })
       )
 
-      # The readiness verdict is read from the gateway log, so the first boot's
-      # verdict must not be there to be read as this one's.
-      File.rename!(log, log <> ".first-boot")
+      # The readiness verdict is read from the gateway log, so an earlier
+      # boot's verdict must not be there to be read as this one's.
+      File.rename!(log, log <> ".boot-#{System.unique_integer([:positive])}")
     end
 
     {:ok, sandbox} =
       Sandbox.restart(ctx.sandbox, reseed, [
-        {"CODEX_REFRESH_TOKEN_URL_OVERRIDE", "http://127.0.0.1:#{fake_port}/oauth/token"}
+        {"CODEX_REFRESH_TOKEN_URL_OVERRIDE", "http://127.0.0.1:#{fake_port}/oauth/token"},
+        {"TIGHTBEAM_SIGN_IN_RENEWAL", to_string(Keyword.get(opts, :renewal, false))}
       ])
 
-    {%{ctx | gateway: sandbox.gateway, sandbox: sandbox}, rows}
+    %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
   end
 
   # Placeholder bytes in the shape Codex writes for a ChatGPT sign-in.
@@ -142,13 +227,16 @@ defmodule Tightbeam.E2E.CodexLoginRenewalTest do
 
   # What the stand-in saw of the login, in order: each model-list read and
   # each renewal, with repeats of the same step collapsed.
-  defp renewal_steps(ctx) do
+  defp renewal_steps(ctx), do: ctx |> renewal_requests() |> collapse()
+
+  defp renewal_requests(ctx) do
     ctx.sandbox.scripted
     |> Scripted.requests()
     |> Enum.filter(&(&1["api"] in ["account-models", "oauth-token"]))
     |> Enum.map(&{&1["api"], &1["rule"]})
-    |> Enum.dedup()
   end
+
+  defp collapse(steps), do: Enum.dedup(steps)
 
   defp spawn_args(name, user) do
     [

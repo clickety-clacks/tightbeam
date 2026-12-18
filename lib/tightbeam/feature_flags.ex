@@ -15,6 +15,8 @@ defmodule Tightbeam.FeatureFlags do
      false, :data, :boolean},
     {"TIGHTBEAM_KNOWN_MODELS_REFRESH", :known_models_refresh, "TIGHTBEAM_KNOWN_MODELS_REFRESH",
      false, :data, :boolean},
+    {"TIGHTBEAM_SIGN_IN_RENEWAL", :sign_in_renewal, "TIGHTBEAM_SIGN_IN_RENEWAL", false, :data,
+     :boolean},
     {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", :antigravity_interactive,
      "TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", false, :data, :enable_only},
     {"TIGHTBEAM_HARKLIGHT_ITEM_ID_CAPTURE", :harklight_item_id_capture,

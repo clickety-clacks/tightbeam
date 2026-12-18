@@ -354,6 +354,32 @@ defmodule Tightbeam.Harness do
                }}
               | :none
 
+  @typedoc """
+  How a harness renews its own sign-in on one host, for
+  `Tightbeam.Harness.SignInRenewal`.
+
+  `credential` is the sign-in file the harness rewrites each time it renews,
+  so its modification time tells Tightbeam when the last renewal happened
+  without reading the file. `renew_after_ms` is how old that file may grow
+  before Tightbeam asks for a renewal, comfortably inside the life of the
+  harness's access token. `renew` asks the harness, through its own supported
+  path, to renew the sign-in; `:ok` means the request was made, not that it
+  succeeded.
+  """
+  @type sign_in_renewal :: %{
+          required(:credential) => String.t(),
+          required(:renew_after_ms) => pos_integer(),
+          required(:renew) => (-> :ok | {:error, term()})
+        }
+
+  @doc """
+  The renewal plan for this harness's sign-in on the host the catalog probe
+  context names (`host_name`, `base_dir`, `host_config`, `options`), or `:none`
+  when it has no supported way to renew that sign-in there. A harness without a
+  renewable sign-in leaves this callback out.
+  """
+  @callback sign_in_renewal(map()) :: {:ok, sign_in_renewal()} | :none
+
   @doc "The credential file a harness keeps in its home."
   @spec credential_file(module()) :: String.t()
   @doc "Run `module`'s `c:credential_banked/1`, when it has one."
@@ -488,6 +514,7 @@ defmodule Tightbeam.Harness do
                       capacity_credential_renewal: 2,
                       capacity_renewal_diagnostics: 0,
                       capacity_shared_account: 1,
+                      sign_in_renewal: 1,
                       credential_file: 0,
                       submission_text_limit: 0,
                       session_load_meta: 2,

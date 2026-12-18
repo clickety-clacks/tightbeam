@@ -78,6 +78,29 @@ defmodule Tightbeam.Harness.Codex do
   def capacity_usage(target, request),
     do: Tightbeam.Harness.CapacityProbe.oauth_usage(target, request, credential_provider())
 
+  # Codex rewrites `auth.json` on every renewal, and its ChatGPT access token
+  # lasts about ten days; a running Codex renews only within minutes of that
+  # expiry, or after eight days when the token states none. Asking for a
+  # renewal once the file is five days old keeps an idle host's login current
+  # with days to spare for a host that is offline when the renewal falls due.
+  @sign_in_renew_after_ms :timer.hours(24 * 5)
+
+  @impl true
+  def sign_in_renewal(%{credential_kind: :subscription} = probe) do
+    host = Map.get(probe, :host_name, Placement.local_host_name())
+    sh = Map.get(probe.options, :sh, &Support.system_cmd_out/1)
+
+    {:ok,
+     %{
+       credential:
+         Path.join(Tightbeam.Homes.home_path(probe.base_dir, host, :codex), "auth.json"),
+       renew_after_ms: @sign_in_renew_after_ms,
+       renew: fn -> renew_login(probe, sh, catalog_executable(probe, :subscription)) end
+     }}
+  end
+
+  def sign_in_renewal(_probe), do: :none
+
   @impl true
   def wire_name, do: "codex"
 
@@ -1010,10 +1033,14 @@ defmodule Tightbeam.Harness.Codex do
   end
 
   # `account/read` with `refreshToken` is Codex's own request for a renewal: it
-  # reloads `auth.json` under Codex's cross-process auth lock, renews through
-  # the login's issuer and rewrites the file in place. Codex answers the
-  # request once that attempt has finished, whether or not the account read
-  # that follows succeeds, so any answer means the attempt was made.
+  # reloads `auth.json`, renews through the login's issuer and rewrites the
+  # file in place. Codex's cross-process auth lock covers the reload and the
+  # rewrite, not the exchange with the issuer; what keeps two Codex processes
+  # from spending one renewal token twice is Codex's in-process refresh lock and
+  # its reload before renewing, which adopts a file another process already
+  # renewed. Codex answers the request once that attempt has finished, whether
+  # or not the account read that follows succeeds, so any answer means the
+  # attempt was made.
   @login_renewal_js ~S"""
   const {spawn} = require("node:child_process");
   const binary = process.argv[1];
@@ -1059,8 +1086,9 @@ defmodule Tightbeam.Harness.Codex do
   """
 
   # With provider accounts on, the login's home has a writer custodian, so the
-  # renewal runs as its idle writer and waits its turn behind a running adapter
-  # (which renews the login itself the next time it uses it).
+  # renewal runs as its idle writer. While an adapter holds the home the writer
+  # is refused at once rather than queued; that adapter renews the login itself
+  # the next time it uses it, and the next check asks again.
   defp renew_login(state, sh, executable) do
     host = Map.get(state, :host_name, Placement.local_host_name())
     binary = if match?({:bound, _}, executable), do: elem(executable, 1), else: "codex"

@@ -37,6 +37,13 @@ defmodule Tightbeam.Harness.CapacityProbe do
     read(target, executable, provider, Tightbeam.Credentials.credential_path(home, provider))
   end
 
+  @doc "The Tightbeam CLI on `target` that runs usage reads and credential renewals."
+  def executable(%{host_config: %{ssh: nil}, cli_bin: cli_bin}),
+    do: Path.join(cli_bin, "tightbeam")
+
+  def executable(%{host_config: host}),
+    do: Path.join(host[:cli_bin] || Path.join(host.base_dir, "bin"), "tightbeam")
+
   @doc false
   def log_renewal_diagnostics({:ok, {output, status}}, diagnostics)
       when is_binary(output) and status != 0 do
