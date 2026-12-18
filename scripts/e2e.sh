@@ -36,6 +36,11 @@ scratch="${TB_E2E_SCRATCH:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}"
 mkdir -p "$scratch"
 TB_E2E_RUN_ROOT=$(mktemp -d "$scratch/e2e-XXXXXX")
 export TB_E2E_RUN_ROOT
+# Every CLI the run starts looks for .tightbeam-session only inside the run
+# directory, so a scratch directory inside an agent workdir never reaches that
+# agent's gateway. The CLI compares against its physical working directory.
+TIGHTBEAM_SESSION_DISCOVERY_ROOT=$(cd "$TB_E2E_RUN_ROOT" && pwd -P)
+export TIGHTBEAM_SESSION_DISCOVERY_ROOT
 child=
 
 stop_leftovers() {

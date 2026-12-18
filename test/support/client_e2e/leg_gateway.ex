@@ -121,7 +121,7 @@ defmodule Tightbeam.ClientE2E.LegGateway do
     unless File.regular?(launcher), do: raise("no packaged gateway launcher at #{launcher}")
     opts = Keyword.put(opts, :package_dir, package_dir)
 
-    env =
+    explicit_env =
       [
         {~c"RELEASE_NODE", false},
         {~c"TIGHTBEAM_NODE", false},
@@ -135,6 +135,19 @@ defmodule Tightbeam.ClientE2E.LegGateway do
         {~c"TIGHTBEAM_BASE_DIR", to_charlist(base_dir)},
         {~c"TIGHTBEAM_PORT", to_charlist(Integer.to_string(port))}
       ] ++ extra_env(opts)
+
+    # The leg is its own scratch org: no Tightbeam or release variable from the
+    # caller's environment (another install's advertised url, archive dir or
+    # release root) reaches it, the same hygiene scripts/e2e.sh applies.
+    explicit_names = MapSet.new(explicit_env, &elem(&1, 0))
+
+    inherited_unset =
+      for {name, _} <- System.get_env(),
+          String.starts_with?(name, ["TIGHTBEAM_", "RELEASE_"]),
+          not MapSet.member?(explicit_names, to_charlist(name)),
+          do: {to_charlist(name), false}
+
+    env = inherited_unset ++ explicit_env
 
     # `:wrap` is an argv prefix the launcher runs under (for example a
     # network sandbox); without it the launcher is exec'd directly.

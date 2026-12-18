@@ -33,6 +33,10 @@ Network: the npm registry (the pi CLI, and the harness adapters the gateway inst
 
 Output: `OUT/result.json`, one `COMPAT <operation> PASS|FAIL <detail>` line per check, `OUT/logs/`.
 Exit 0 only if every operation passed; an operation that did not run counts against the result.
+Every Tightbeam CLI the harness starts looks for `.tightbeam-session` only inside `OUT`, so `OUT` may sit
+anywhere, including inside an agent's session workdir, without reaching that agent's gateway. The action
+in this directory checks this as the `scratch_only` operation: it runs the harness under a decoy
+`.tightbeam-session` and fails the cell if the decoy's listener is contacted.
 Without `--legacy-dir` the two pre-0.2 message rows are `not_run`.
 
 ## Opt-in scenarios
