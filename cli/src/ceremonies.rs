@@ -1221,6 +1221,8 @@ enum SignInDeliverable {
 struct SignInDrive {
     label: String,
     deliverable: Option<SignInDeliverable>,
+    /// The vendor's own words the deliverable follows, as the adapter names them.
+    deliverable_after: Option<String>,
     deliverable_timeout: Option<Duration>,
 }
 
@@ -1237,6 +1239,10 @@ impl SignInDrive {
                 Some("deviceCode") => Some(SignInDeliverable::DeviceCode),
                 _ => None,
             },
+            deliverable_after: step["deliverableAfter"]
+                .as_str()
+                .filter(|after| !after.is_empty())
+                .map(str::to_owned),
             deliverable_timeout: step["deliverableTimeoutSeconds"]
                 .as_u64()
                 .map(Duration::from_secs),
@@ -1245,8 +1251,12 @@ impl SignInDrive {
 
     fn extract(&self, output: &str) -> Option<Deliverable> {
         match self.deliverable? {
-            SignInDeliverable::BrowserUrl => onboard_emit::extract_browser_url(output),
-            SignInDeliverable::DeviceCode => onboard_emit::extract_device_code(output),
+            SignInDeliverable::BrowserUrl => {
+                onboard_emit::extract_browser_url(output, self.deliverable_after.as_deref())
+            }
+            SignInDeliverable::DeviceCode => {
+                onboard_emit::extract_device_code(output, self.deliverable_after.as_deref())
+            }
         }
     }
 }
@@ -1263,9 +1273,8 @@ fn sign_in_program(program: &str, search_path: &str) -> Result<PathBuf, String> 
     if program.contains('/') {
         return Ok(PathBuf::from(program));
     }
-    preflight::on_path(program, search_path).ok_or_else(|| {
-        preflight::missing_harness_cli(program, program, &this_host(), search_path)
-    })
+    preflight::on_path(program, search_path)
+        .ok_or_else(|| preflight::missing_harness_cli(program, program, &this_host(), search_path))
 }
 
 /// The verdict on a sign-in whose adapter names the file it must leave behind:
@@ -1889,12 +1898,9 @@ fn supervise_teed(
         });
     }
 
-    supervise(
-        command,
-        &drive.label,
-        ceremony.deadline,
-        |supervised| attend_teed(supervised, drive, ceremony, emitted, buffer),
-    )
+    supervise(command, &drive.label, ceremony.deadline, |supervised| {
+        attend_teed(supervised, drive, ceremony, emitted, buffer)
+    })
     .map(|(_, status)| status)
 }
 
@@ -5090,6 +5096,7 @@ mod tests {
             "unset": [],
             "label": "codex device-code login",
             "deliverable": "deviceCode",
+            "deliverableAfter": "one-time code",
             "deliverableTimeoutSeconds": 900,
             "expect": [staging.join("auth.json").to_string_lossy()],
         })
@@ -5099,6 +5106,7 @@ mod tests {
         SignInDrive {
             label: "codex device-code login".to_owned(),
             deliverable: Some(SignInDeliverable::DeviceCode),
+            deliverable_after: Some("one-time code".to_owned()),
             deliverable_timeout: Some(Duration::from_secs(900)),
         }
     }
@@ -5293,7 +5301,14 @@ mod tests {
 
         let mut emitted = false;
         let mut buffer = Vec::<u8>::new();
-        let status = supervise_teed(command, &device_code_drive(), &ceremony, &mut emitted, &mut buffer).unwrap();
+        let status = supervise_teed(
+            command,
+            &device_code_drive(),
+            &ceremony,
+            &mut emitted,
+            &mut buffer,
+        )
+        .unwrap();
 
         // Capture whether the file survived, then clean up before any assertion can unwind.
         let fresh: Vec<PathBuf> = openai_delivery_files(&cwd)
@@ -5383,7 +5398,7 @@ mod tests {
         // a format that does not exist yet -- the drift the fallback is built to survive.
         let drift = "To finish signing in, open https://auth.openai.com/activate and type the pairing key: WXYZ-1234";
         assert!(
-            onboard_emit::extract_device_code(drift).is_none(),
+            onboard_emit::extract_device_code(drift, Some("one-time code")).is_none(),
             "the drifted block must be a genuine parse miss"
         );
         assert!(
@@ -5528,7 +5543,14 @@ mod tests {
         let mut emitted = false;
         let mut buffer = Vec::<u8>::new();
         let started = Instant::now();
-        let error = supervise_teed(command, &device_code_drive(), &ceremony, &mut emitted, &mut buffer).unwrap_err();
+        let error = supervise_teed(
+            command,
+            &device_code_drive(),
+            &ceremony,
+            &mut emitted,
+            &mut buffer,
+        )
+        .unwrap_err();
 
         assert!(
             error.to_string().contains("onboarding lease expired"),

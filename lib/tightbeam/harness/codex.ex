@@ -339,6 +339,8 @@ defmodule Tightbeam.Harness.Codex do
        "label" => "codex device-code login",
        # Codex prints its device code, then polls for fifteen minutes.
        "deliverable" => "deviceCode",
+       # Codex prints its code after these words, below the verification URL.
+       "deliverableAfter" => "one-time code",
        "deliverableTimeoutSeconds" => 900,
        # Codex exits zero when its device-code login is cancelled.
        "expect" => [Path.join(home, "auth.json")]

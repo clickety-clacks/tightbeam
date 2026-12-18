@@ -24,6 +24,7 @@ The sign-in step comes from the harness adapter: the gateway asks the adapter ho
 - `"program"` runs the vendor's own sign-in: `argv` with `env` set and every name in `unset` removed. A bare program name is looked up on the signing host's search path. Optional fields:
   - `"label"`: what the operator is told is running.
   - `"deliverable"`: `"browserUrl"` or `"deviceCode"`, what the program prints that the operator needs while it runs. The CLI delivers it to the operator as soon as it appears. Output that does not parse is delivered as its last lines instead.
+  - `"deliverableAfter"`: the vendor's own words the deliverable follows in its output. The CLI reads the URL or code after them, so no vendor wording lives in the CLI.
   - `"deliverableTimeoutSeconds"`: how long that deliverable stays good.
   - `"expect"`: absolute paths the program must leave non-empty. Use it for a vendor sign-in that exits zero when it is cancelled.
 - `"secret"` reads a value from stdin and writes `template` to `path`, with every `{{secret}}` string replaced by the value.
