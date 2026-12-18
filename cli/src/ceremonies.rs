@@ -4773,10 +4773,11 @@ mod tests {
             "the ceremony must stage exactly one credential"
         );
         let filename = &entries[0];
-        let gateway = include_str!("../../lib/tightbeam/credentials.ex");
+        // The gateway reads the staged file the harness adapter names.
+        let adapter = include_str!("../../lib/tightbeam/harness/claude.ex");
         assert!(
-            gateway.contains(&format!("File.read(Path.join(path, \"{filename}\"))")),
-            "Rust staged {filename}, but the Elixir gateway does not read that filename"
+            adapter.contains(&format!("@credential_file \"{filename}\"")),
+            "Rust staged {filename}, but the Claude adapter does not name that filename"
         );
 
         let staged = staging.join(filename);
@@ -4856,9 +4857,8 @@ mod tests {
         let mode = fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
-        let gateway = include_str!("../../lib/tightbeam/credentials.ex");
-        assert!(gateway.contains("staged_credential(:opencode_go"));
-        assert!(gateway.contains("Path.join(path, \"auth.json\")"));
+        let adapter = include_str!("../../lib/tightbeam/harness/pi.ex");
+        assert!(adapter.contains("@credential_file \"auth.json\""));
 
         let _ = fs::remove_dir_all(&staging);
     }
