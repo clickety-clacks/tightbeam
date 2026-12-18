@@ -1736,8 +1736,18 @@ defmodule Tightbeam.CliIntegrationTest do
 
     put_cache.("testhost", %{complete_cache | entries: []})
 
+    # With no live entries the list offers the known models instead of nothing.
+    known =
+      Application.app_dir(:tightbeam, "priv/known-models-v1.json")
+      |> File.read!()
+      |> JSON.decode!()
+      |> get_in(["harnesses", "claude"])
+      |> Map.keys()
+
     unavailable = list.()
-    assert unavailable["models"]["testhost"]["claude"] == []
+    unavailable_ids = Enum.map(unavailable["models"]["testhost"]["claude"], & &1["id"])
+    assert unavailable_ids != []
+    assert Enum.sort(unavailable_ids) == Enum.sort(known)
     refute Map.has_key?(unavailable, "modelCatalogPartial")
   end
 

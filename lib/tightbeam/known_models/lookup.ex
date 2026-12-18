@@ -25,29 +25,32 @@ defmodule Tightbeam.KnownModels.Lookup do
   def entries(harness) when is_binary(harness) do
     refreshed = if refresh_enabled?(), do: read(:refreshed), else: %{}
 
-    read(:shipped)
+    shipped()
     |> Map.get(harness, %{})
     |> Map.merge(Map.get(refreshed, harness, %{}))
     |> Enum.sort_by(&elem(&1, 0))
   end
 
   def bundled(harness, %Model{} = model) do
-    catalog =
-      case :persistent_term.get({__MODULE__, :shipped}, :not_loaded) do
-        :not_loaded ->
-          with {:ok, bytes} <- File.read(asset_path()),
-               {:ok, rows} <- decode(bytes) do
-            put(:shipped, rows)
-            rows
-          else
-            _ -> %{}
-          end
+    get_in(shipped(), [harness, Model.to_ref(model)])
+  end
 
-        shipped ->
-          shipped
-      end
+  # The shipped asset, read once on first use when the refresh worker has not
+  # loaded it yet.
+  defp shipped do
+    case :persistent_term.get({__MODULE__, :shipped}, :not_loaded) do
+      :not_loaded ->
+        with {:ok, bytes} <- File.read(asset_path()),
+             {:ok, rows} <- decode(bytes) do
+          put(:shipped, rows)
+          rows
+        else
+          _ -> %{}
+        end
 
-    get_in(catalog, [harness, Model.to_ref(model)])
+      shipped ->
+        shipped
+    end
   end
 
   def asset_path, do: Application.app_dir(:tightbeam, "priv/known-models-v1.json")
