@@ -105,7 +105,13 @@ the map.
   `tightbeam onboard anthropic` (a Claude subscription) and requires its first
   Claude `spawn` to be placed, both when the sign-in leaves a login file and
   when it leaves none (as a macOS Keychain sign-in can); claude.ai's browser
-  sign-in is stood in for by a wrapper around the real `claude` CLI. A test module limits itself to some
+  sign-in is stood in for by a wrapper around the real `claude` CLI.
+  On the Codex leg only, converse also starts the gateway on a Codex
+  subscription login whose access token the account model list answers with
+  401, and requires the real `codex` CLI to renew the login, the leg to be
+  ready and a Codex `spawn` to be placed; a login whose renewal is refused must
+  still be reported as rejected. OpenAI's account model list and sign-in token
+  renewal are stood in for by the scripted model server. A test module limits itself to some
   harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
