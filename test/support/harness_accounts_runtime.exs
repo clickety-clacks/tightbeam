@@ -197,23 +197,25 @@ defmodule HarnessAccountsRuntime do
   # covered here.
   @launch_home_env %{"claude" => "CLAUDE_CONFIG_DIR", "codex" => "CODEX_HOME"}
 
+  # Claude's adapter lookup is answered by the stand-in; every other host
+  # command a launch needs runs for real.
+  defp real_sh_out(config) do
+    fn argv ->
+      if Enum.any?(argv, &String.contains?(&1, "claude-agent-acp")),
+        do: config.sh_out.(argv),
+        else: System.cmd(hd(argv), tl(argv), stderr_to_stdout: true)
+    end
+  end
+
   defp launch_options_on_second_accounts(config, machine, signed_in) do
     for {_provider, harness, _first, second} <- signed_in,
         Map.has_key?(@launch_home_env, harness) do
       harness_id = Tightbeam.Harness.parse!(harness).id()
       %{path: home} = ProviderAccounts.committed_home(config.db, machine, harness_id, second)
 
-      # Claude's adapter lookup is answered by the stand-in; every other host
-      # command the launch needs runs for real.
-      sh_out = fn argv ->
-        if Enum.any?(argv, &String.contains?(&1, "claude-agent-acp")),
-          do: config.sh_out.(argv),
-          else: System.cmd(hd(argv), tl(argv), stderr_to_stdout: true)
-      end
-
       assert {:ok, opts} =
                Placement.adapter_opts(
-                 Map.put(config, :sh_out, sh_out),
+                 Map.put(config, :sh_out, real_sh_out(config)),
                  {harness_id, second, machine}
                )
 
@@ -257,24 +259,39 @@ defmodule HarnessAccountsRuntime do
             File.write!(Path.join(home, "fixture.json"), "fixture-provider-credential")
             harness = Tightbeam.Harness.module!(harness_id).wire_name()
 
-            {:ok, adapter} =
-              Adapter.start_link(
-                harness: harness_id,
-                cmd: [
-                  System.find_executable("node"),
-                  Path.expand("test/support/recovery_acp_fixture.js")
-                ],
-                home: home,
-                cwd: base,
-                env: [
-                  {"RECOVERY_FIXTURE_ARENA", base},
-                  {"FIXTURE_HOME", home},
-                  {"RECOVERY_FIXTURE_ACCOUNT_HARNESS", harness},
-                  {"RECOVERY_FIXTURE_MODEL", fixture_model(harness).family},
-                  {"RECOVERY_FIXTURE_EXHAUSTED", "0"}
-                  | effort_option(harness)
-                ]
-              )
+            fixture_cmd = [
+              System.find_executable("node"),
+              Path.expand("test/support/recovery_acp_fixture.js")
+            ]
+
+            fixture_env = [
+              {"RECOVERY_FIXTURE_ARENA", base},
+              {"FIXTURE_HOME", home},
+              {"RECOVERY_FIXTURE_ACCOUNT_HARNESS", harness},
+              {"RECOVERY_FIXTURE_MODEL", fixture_model(harness).family},
+              {"RECOVERY_FIXTURE_EXHAUSTED", "0"}
+              | effort_option(harness)
+            ]
+
+            launch =
+              if harness_id == :codex do
+                # Codex's adapter starts from the launch options Placement
+                # builds for this account (home, CODEX_HOME, environment,
+                # writer lock); only the vendor program is the ACP stand-in,
+                # which does not answer the launch's model wiring check.
+                {:ok, opts} = Placement.adapter_opts(Map.put(config, :sh_out, real_sh_out(config)), key)
+                assert opts[:home] == home
+                assert {"CODEX_HOME", home} in opts[:env]
+
+                opts
+                |> Keyword.put(:cmd, fixture_cmd)
+                |> Keyword.delete(:probe_cwd)
+                |> Keyword.update!(:env, &(&1 ++ fixture_env))
+              else
+                [harness: harness_id, cmd: fixture_cmd, home: home, cwd: base, env: fixture_env]
+              end
+
+            {:ok, adapter} = Adapter.start_link(launch)
 
             {{:ok, adapter, 1}, Map.put(started, key, adapter)}
         end
