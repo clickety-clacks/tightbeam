@@ -5293,7 +5293,7 @@ fn print_current_session_identity() -> Result<(), String> {
     Ok(())
 }
 
-fn current_session_key_from(cwd: &Path) -> Result<String, String> {
+pub(crate) fn current_session_key_from(cwd: &Path) -> Result<String, String> {
     let root = std::env::var_os("TIGHTBEAM_SESSION_DISCOVERY_ROOT").map(PathBuf::from);
     for directory in cwd.ancestors() {
         if root
