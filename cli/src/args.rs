@@ -1895,6 +1895,14 @@ COMMANDS:
       comes from the gateway under the given identity (this session's by
       default); setting values are never shown.
 
+  deploy --host <host> --service <service> --assignment <id> --approval <dr_|art_id>
+         [--release-tag <tag> --package <tgz> --sums SHA256SUMS --provenance <json> [--root <dir>]]
+         [--config <artifactId>:<path> ...] [--notice-wait 5m]
+  deploy --readback <attemptId> --work-item <workItemId> [--assignment <id>]
+      The install-and-restart step for a production systemd host. Records who
+      deployed what, where, when, under whose approval and with what result, and
+      tells the work item's owner. Run `tightbeam deploy --help` for details.
+
   update-clients
       As an admin, check registered satellite CLI versions and copy this CLI
       to compatible satellites whose versions differ.
