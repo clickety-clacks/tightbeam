@@ -49,6 +49,7 @@ TIGHTBEAM_BUNDLED_HARKLIGHT_AGENT=1 cargo build "$@" --release --manifest-path c
 cp cli/target/release/tightbeam "$OUT/bin/tightbeam"
 cp packaging/tightbeam-gateway "$OUT/bin/tightbeam-gateway"
 cp packaging/tightbeam-select "$OUT/bin/tightbeam-select"
+cp packaging/tightbeam-select.cjs "$OUT/bin/tightbeam-select.cjs"
 cp -R _build/prod/rel/tightbeam_gateway "$OUT/release"
 # Metadata chooses the same input for both platforms. Validate and copy only
 # into this staged release, before manifest generation and archive hashing.
