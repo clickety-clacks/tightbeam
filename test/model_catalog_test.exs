@@ -575,7 +575,8 @@ defmodule Tightbeam.ModelCatalogTest do
           )
         end)
 
-        assert :counters.get(attempts, 1) == 1
+        # Two reads: the 401, then the 401 that follows Codex's renewal attempt.
+        assert :counters.get(attempts, 1) == 2
 
         # The catalog has no count threshold: any read, concurrent read or force
         # after the terminal answer that reached the provider would show as a
@@ -605,7 +606,7 @@ defmodule Tightbeam.ModelCatalogTest do
 
         # Check-side barrier for the casts above; see test/support/test_case.ex.
         _state_after_casts = :sys.get_state(catalog, 60_000)
-        assert :counters.get(attempts, 1) == 1
+        assert :counters.get(attempts, 1) == 2
       end)
 
     for forbidden <- [raw_body, fixture_token, fixture_path, fixture_account] do
@@ -652,7 +653,8 @@ defmodule Tightbeam.ModelCatalogTest do
               {[], {:unavailable, :terminal_credential_persistence_failed}}
           end)
 
-          assert :counters.get(attempts, 1) == 1
+          # Two reads: the 401, then the 401 that follows Codex's renewal attempt.
+          assert :counters.get(attempts, 1) == 2
 
           Enum.each(1..1_000, fn _ ->
             assert ModelCatalog.get(@host, "codex", catalog) ==
@@ -662,7 +664,7 @@ defmodule Tightbeam.ModelCatalogTest do
           end)
 
           _state_after_casts = :sys.get_state(catalog, 60_000)
-          assert :counters.get(attempts, 1) == 1
+          assert :counters.get(attempts, 1) == 2
         end)
 
       refute log =~ forbidden
@@ -728,7 +730,8 @@ defmodule Tightbeam.ModelCatalogTest do
       )
     end)
 
-    assert :counters.get(attempts, 1) == 1
+    # Two reads: the 401, then the 401 that follows Codex's renewal attempt.
+    assert :counters.get(attempts, 1) == 2
 
     assert %{id: incident_id} =
              Tightbeam.TerminalCredentialFailure.get_open(ctx.db, @host, "codex")
@@ -741,7 +744,7 @@ defmodule Tightbeam.ModelCatalogTest do
       match?({[_ | _], :fresh}, ModelCatalog.get(@host, "codex", catalog))
     end)
 
-    assert :counters.get(attempts, 1) == 2
+    assert :counters.get(attempts, 1) == 3
     refute Tightbeam.TerminalCredentialFailure.open?(ctx.db, @host, "codex")
     assert Tightbeam.TerminalCredentialFailure.views(ctx.db) == []
 

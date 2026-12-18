@@ -249,6 +249,14 @@ File-backed credentials require a file in the account's home. Claude's native
 sign-in checks its own auth status before a new home becomes current. A provider
 401 remains the evidence that an active login was rejected.
 
+A Codex subscription's access token ages out on a host where no Codex ran to
+renew it, and the account model list answers that with a 401 too. On that 401
+the model-list check asks Codex to renew its own login (`codex app-server`,
+`account/read` with `refreshToken`) in its home on the owning host and reads
+the list once more. Only a 401 after that renewal attempt is the rejection. A
+renewal that could not run leaves the login as it was, and the next model-list
+check tries again.
+
 Pi's backing file is its native provider map:
 `{"opencode-go":{"type":"api_key","key":"…"}}`. Tightbeam refuses any
 other shape before banking it and keeps the file at mode 0600.
