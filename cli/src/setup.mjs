@@ -466,7 +466,8 @@ async function postSetup(origin, route, body, token) {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(15000),
     });
-  } catch {
+  } catch (error) {
+    if (error?.name === 'TimeoutError') throw new Error('Tightbeam did not answer the local Chat setup request.');
     throw new Error('Chat setup could not connect to the local gateway.');
   }
   const result = await response.json().catch(() => ({}));
@@ -856,7 +857,11 @@ async function setup() {
           console.error(`Could not retry Tour Guide initialization: ${error.message}`);
           return { ok: false };
         });
+        // A refused seed reports as the socket's error frame did; a rejected token as its failed sign-in.
+        const refused = !auth.ok && auth.code && auth.code !== 'auth_failed';
+        if (!needsMain && refused) console.error('Could not retry Tour Guide initialization: The gateway refused the local Chat setup request.');
         if (needsMain) {
+          if (refused) throw new Error('The gateway refused the local Chat setup request.');
           if (!auth.ok) throw new Error('Could not set up the main Tightbeam session.');
           const streams = await getJson(`${localOrigin}/api/streams`, fs.readFileSync(credentials, 'utf8'), undefined,
             (reason) => console.error(`Could not read Tightbeam sessions: ${reason}`));
