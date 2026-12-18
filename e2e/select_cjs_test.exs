@@ -1,11 +1,12 @@
-# The select-cjs area: the packaged selector runs when the install root sits
-# under a package.json that says "type": "module".
+# The select-cjs area: the packaged selector runs whichever way Node loads it.
 #
-# Node reads the nearest package.json above a script to decide how to load an
-# extensionless file, so an enclosing package can change how tightbeam-select
-# loads. This test copies the packaged selector into an install root under such
-# a package.json and runs it the two ways callers do: directly through its
-# shebang, and as `node <path>`. It needs no gateway, harness leg or credential.
+# Node reads the nearest package.json above an extensionless script to decide
+# whether to load it as CommonJS or as an ES module. This test copies the
+# packaged selector into an install root and runs it under both: one root sits
+# under a package.json that says "type": "module", the other has no package.json
+# above it (the ordinary case). Each is run the two ways callers do: directly
+# through its shebang, and as `node <path>`. It needs no gateway, harness leg or
+# credential.
 
 defmodule Tightbeam.E2E.SelectCjsTest do
   use Tightbeam.E2E.Case, area: "select-cjs", legs: :none
@@ -13,16 +14,40 @@ defmodule Tightbeam.E2E.SelectCjsTest do
   alias Tightbeam.E2E
 
   test "the packaged selector runs from an install root under a type:module package.json" do
+    dir = scratch(E2E.config().run_root)
+    # The one condition under test.
+    File.write!(Path.join(dir, "package.json"), ~s({"type": "module"}\n))
+    assert_selector_runs(dir)
+  end
+
+  test "the packaged selector runs from an install root with no package.json above it" do
+    dir = scratch(System.tmp_dir!())
+
+    for parent <- ancestors(dir) do
+      refute File.exists?(Path.join(parent, "package.json")),
+             "#{parent} has a package.json, so this is not the ordinary case"
+    end
+
+    assert_selector_runs(dir)
+  end
+
+  defp scratch(parent) do
+    dir = Path.join([parent, "select-cjs-#{System.unique_integer([:positive, :monotonic])}"])
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf(dir) end)
+    dir
+  end
+
+  defp ancestors(dir) do
+    parent = Path.dirname(dir)
+    if parent == dir, do: [], else: [parent | ancestors(parent)]
+  end
+
+  defp assert_selector_runs(dir) do
     config = E2E.config()
-
-    dir =
-      Path.join([config.run_root, "tests", "t#{System.unique_integer([:positive, :monotonic])}"])
-
     root = Path.join(dir, "installation")
     bin = Path.join(root, "builds/sha256-fixture/tightbeam/bin")
     File.mkdir_p!(bin)
-    # The one condition under test.
-    File.write!(Path.join(dir, "package.json"), ~s({"type": "module"}\n))
 
     # Copy what the package ships under the selector's name, whatever files
     # that is, so the check follows the package.
@@ -38,7 +63,6 @@ defmodule Tightbeam.E2E.SelectCjsTest do
     selector = Path.join(bin, "tightbeam-select")
     node = System.find_executable("node") || flunk("Node.js is required")
     args = ["select", "--root", root, "--build", "sha256-absent"]
-
     runs = [{"directly", selector, args}, {"through node", node, [selector | args]}]
 
     for {how, cmd, argv} <- runs do

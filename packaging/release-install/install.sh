@@ -125,7 +125,7 @@ absent "$NEW_TARGET"; absent "$JOB_DIR"; absent "$LOG"; absent "$BACKUP"
 
 TMP=$(/usr/bin/mktemp -d /tmp/tightbeam-release-stage.XXXXXX)
 trap '/usr/bin/rm -rf -- "$TMP"' EXIT
-/usr/bin/tar -xzf "$DIR/$NEW_PACKAGE" -C "$TMP" tightbeam/bin/tightbeam-select tightbeam/bin/tightbeam-select.cjs
+/usr/bin/tar -xzf "$DIR/$NEW_PACKAGE" -C "$TMP" tightbeam/bin/tightbeam-select
 [[ -x "$TMP/tightbeam/bin/tightbeam-select" ]] || fail 'release selector is absent'
 /usr/bin/env PATH="$(/usr/bin/dirname "$NODE"):/usr/local/bin:/usr/bin:/bin" "$TMP/tightbeam/bin/tightbeam-select" stage \
   --root "$ROOT" --package "$DIR/$NEW_PACKAGE" \
