@@ -18,6 +18,18 @@ defmodule Tightbeam.E2E.ClaudeSubscriptionSignInTest do
 
   @tag stands_in: "claude.ai's browser sign-in (the claude CLI's auth login and auth status)"
   test "subscription sign-in, then readiness, then the first session places", context do
+    sign_in_then_place(context, :file)
+  end
+
+  # On macOS a native sign-in may leave only a Keychain entry scoped to the
+  # config directory, with no login file. Sign-in and credential status
+  # accept that committed login; placement readiness must too.
+  @tag stands_in: "claude.ai's browser sign-in leaving only a Keychain login (no file)"
+  test "a sign-in that leaves no login file still places the first session", context do
+    sign_in_then_place(context, :keychain)
+  end
+
+  defp sign_in_then_place(context, login) do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
     user = ctx.client.user_id
@@ -35,7 +47,7 @@ defmodule Tightbeam.E2E.ClaudeSubscriptionSignInTest do
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
 
     real = System.find_executable("claude") || flunk("no claude CLI on PATH")
-    wrapper = write_sign_in_stand_in!(ctx.sandbox.dir, real)
+    wrapper = write_sign_in_stand_in!(ctx.sandbox.dir, real, login)
 
     {:ok, _} =
       cli(ctx, [
@@ -59,12 +71,17 @@ defmodule Tightbeam.E2E.ClaudeSubscriptionSignInTest do
     File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), onboard_out)
     assert onboard_code == 0, "onboard anthropic exited #{onboard_code}: #{onboard_out}"
 
-    # The layout this test exists for: the login sits in the committed
-    # sign-in home, and nothing is projected to the Claude home root.
+    # The layout this test exists for: the sign-in's login sits in the
+    # committed sign-in home (or, for a Keychain login, in no file at all),
+    # and nothing is projected to the Claude home root.
     epochs = Path.wildcard(Path.join([claude_home, ".tightbeam", "login-homes", "*"]))
+    assert epochs != [], "no sign-in home under #{claude_home}/.tightbeam/login-homes"
+    files = Enum.filter(epochs, &File.regular?(Path.join(&1, ".credentials.json")))
 
-    assert Enum.any?(epochs, &File.regular?(Path.join(&1, ".credentials.json"))),
-           "no login under #{claude_home}/.tightbeam/login-homes: #{inspect(epochs)}"
+    case login do
+      :file -> assert files != [], "no login file in #{inspect(epochs)}"
+      :keychain -> assert files == [], "unexpected login file in #{inspect(files)}"
+    end
 
     refute File.exists?(Path.join(claude_home, ".credentials.json"))
 
@@ -99,18 +116,29 @@ defmodule Tightbeam.E2E.ClaudeSubscriptionSignInTest do
     ]
   end
 
-  # Placeholder login bytes only; the sandbox cannot reach a provider.
-  defp write_sign_in_stand_in!(dir, real) do
+  # Placeholder login bytes only; the sandbox cannot reach a provider. A
+  # Keychain login writes no file.
+  defp write_sign_in_stand_in!(dir, real, login) do
     path = Path.join(dir, "claude-sign-in-stand-in")
+
+    write_login =
+      case login do
+        :file ->
+          """
+            printf '%s' '{"claudeAiOauth":{"accessToken":"e2e-placeholder","refreshToken":"e2e-placeholder","expiresAt":4102444800000,"scopes":["user:inference"],"subscriptionType":"max"}}' \\
+              > "$CLAUDE_CONFIG_DIR/.credentials.json"
+          """
+
+        :keychain ->
+          ""
+      end
 
     File.write!(path, """
     #!/bin/sh
     if [ "$1" = auth ] && [ "$2" = login ]; then
       umask 077
       mkdir -p "$CLAUDE_CONFIG_DIR"
-      printf '%s' '{"claudeAiOauth":{"accessToken":"e2e-placeholder","refreshToken":"e2e-placeholder","expiresAt":4102444800000,"scopes":["user:inference"],"subscriptionType":"max"}}' \\
-        > "$CLAUDE_CONFIG_DIR/.credentials.json"
-      echo "Login successful."
+    #{write_login}  echo "Login successful."
       exit 0
     fi
     if [ "$1" = auth ] && [ "$2" = status ]; then
