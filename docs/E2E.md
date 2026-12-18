@@ -150,7 +150,8 @@ the map.
   compatibility harness pins, so it needs no credential.
 - **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
   both directly and as `node tightbeam-select`, from an install root under a
-  package.json that says `"type": "module"`.
+  package.json that says `"type": "module"` and from one with no package.json
+  above it.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to
