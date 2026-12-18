@@ -229,9 +229,10 @@ defmodule Tightbeam.GithubAuth do
 
   # Whether GitHub refuses this account's API requests because its rate
   # limit is used up: `%{reset: unix_seconds | nil}`, else nil. Repeats an
-  # authenticated request with -i and reads the answer's own status line and
-  # headers: a 403 or 429 carrying x-ratelimit-remaining: 0 is a rate limit;
-  # a bad token gets 401. The rate_limit endpoint cannot decide this: it has
+  # authenticated request with -i and reads the answer's own status line,
+  # headers and body: a 403 or 429 carrying x-ratelimit-remaining: 0 or
+  # GitHub's "API rate limit exceeded" message is a rate limit; a bad token
+  # gets 401. The rate_limit endpoint cannot decide this: it has
   # been seen to report quota left in its core bucket while GitHub refused
   # the account's requests as over the limit. Mirrors
   # cli/src/github_auth/probe.rs.
@@ -268,8 +269,12 @@ defmodule Tightbeam.GithubAuth do
       end)
       |> Map.new()
 
+    says_rate_limited =
+      headers["x-ratelimit-remaining"] == "0" or
+        String.contains?(String.downcase(response), "api rate limit exceeded")
+
     with [_protocol, status | _] when status in ["403", "429"] <- String.split(status_line),
-         "0" <- headers["x-ratelimit-remaining"] do
+         true <- says_rate_limited do
       reset =
         case Integer.parse(headers["x-ratelimit-reset"] || "") do
           {reset, ""} -> reset

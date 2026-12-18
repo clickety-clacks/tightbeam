@@ -62,8 +62,9 @@ hostname it is asked to use:
   rate limit is used up. `gh auth status` reports this the same way as an
   invalid token, so before deciding the token is invalid the probe repeats an
   authenticated request (`gh api --hostname <host> user -i`) and reads
-  GitHub's own answer: a 403 or 429 with `x-ratelimit-remaining: 0` is a rate
-  limit, and a bad token gets 401. The probe does not use the `rate_limit`
+  GitHub's own answer: a 403 or 429 with `x-ratelimit-remaining: 0` or
+  GitHub's `API rate limit exceeded` message is a rate limit, and a bad token
+  gets 401. The probe does not use the `rate_limit`
   endpoint for this: it has shown core quota left while GitHub refused the
   account's requests as over the limit. A rate-limited refusal means GitHub
   accepted the credential: a bad token gets 401 before any rate limit

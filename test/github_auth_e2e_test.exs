@@ -537,6 +537,26 @@ defmodule Tightbeam.GithubAuthE2ETest do
              with_fixture_env(ctx, ctx.local, "auth_invalid", "local-fixture", fn ->
                GithubAuth.probe(ctx.local, "github.com", @remote)
              end)
+
+    # A 403 carrying GitHub's rate-limit message but not its rate-limit
+    # headers is still a rate limit, never a bad sign-in.
+    {no_headers, 0} =
+      run_cli(ctx, ctx.local, "auth_rate_limited_body", "local-fixture", ["github-auth-check"],
+        input: tool_call("gh pr list --repo example/project")
+      )
+
+    no_reset =
+      "GitHub's API rate limit for this account is used up. " <>
+        "GitHub did not say when it resets. The sign-in is fine"
+
+    assert no_headers =~ "rate_limited: " <> no_reset
+    refute no_headers =~ "needs_onboarding"
+    refute no_headers =~ "onboard github"
+
+    assert {:error, :rate_limited, ^no_reset} =
+             with_fixture_env(ctx, ctx.local, "auth_rate_limited_body", "local-fixture", fn ->
+               GithubAuth.probe(ctx.local, "github.com", @remote)
+             end)
   end
 
   @tag timeout: 90_000
@@ -780,7 +800,7 @@ defmodule Tightbeam.GithubAuthE2ETest do
           sleep 16
         fi
         case "$mode" in
-          auth_rate_limited|auth_invalid)
+          auth_rate_limited|auth_rate_limited_body|auth_invalid)
             # gh prints the same text for a bad token and a rate-limited 403.
             printf 'github.com\n  X Failed to log in to github.com account fixture-user (%s/hosts.yml)\n  - Active account: true\n  - The token in %s/hosts.yml is invalid.\n' "$GH_CONFIG_DIR" "$GH_CONFIG_DIR"
             exit 1
@@ -816,6 +836,12 @@ defmodule Tightbeam.GithubAuthE2ETest do
             auth_rate_limited|api_rate_limited)
               reset=$(( $(date +%s) + 2700 ))
               printf 'HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: %s\r\nX-Ratelimit-Resource: core\r\n\r\n{"message":"API rate limit exceeded for user ID 1."}' "$reset"
+              printf 'gh: API rate limit exceeded for user ID 1. (HTTP 403)\n' >&2
+              exit 1
+              ;;
+            auth_rate_limited_body)
+              # GitHub's rate-limit message without the rate-limit headers.
+              printf 'HTTP/2.0 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{"message":"API rate limit exceeded for user ID 1."}'
               printf 'gh: API rate limit exceeded for user ID 1. (HTTP 403)\n' >&2
               exit 1
               ;;

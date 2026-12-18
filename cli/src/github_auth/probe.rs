@@ -426,8 +426,9 @@ struct RateLimit {
 
 /// Whether GitHub refuses this account's API requests because its rate limit
 /// is used up. Repeats an authenticated request with `-i` and reads the
-/// answer's own status line and headers: a 403 or 429 carrying
-/// `x-ratelimit-remaining: 0` is a rate limit; a bad token gets 401. The
+/// answer's own status line, headers and body: a 403 or 429 carrying
+/// `x-ratelimit-remaining: 0` or GitHub's "API rate limit exceeded" message
+/// is a rate limit; a bad token gets 401. The
 /// rate_limit endpoint cannot decide this: it has been seen to report quota
 /// left in its core bucket while GitHub refused the account's requests as
 /// over the limit. Anything else means "not rate limited", and a probe that
@@ -461,7 +462,10 @@ fn parse_rate_limit_refusal(response: &str) -> Option<RateLimit> {
             _ => {}
         }
     }
-    (remaining.as_deref() == Some("0")).then_some(RateLimit { reset })
+    let says_rate_limited = response
+        .to_ascii_lowercase()
+        .contains("api rate limit exceeded");
+    (remaining.as_deref() == Some("0") || says_rate_limited).then_some(RateLimit { reset })
 }
 
 fn rate_limited_detail(limit: RateLimit) -> String {
