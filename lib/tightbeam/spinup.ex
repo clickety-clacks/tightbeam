@@ -316,8 +316,10 @@ defmodule Tightbeam.Spinup do
                 case Harness.materialize_legacy_credential_link(module, target, home) do
                   :ok ->
                     # A Claude subscription sign-in banks its login in the
-                    # home the sign-in committed, not the slot root; check
-                    # the credential where a launch will read it.
+                    # home the sign-in committed, not the slot root. As in
+                    # credential status, a verified committed sign-in home is
+                    # the login: on macOS it may be a Keychain entry with no
+                    # file. Otherwise check the file where a launch reads it.
                     credential_home =
                       Credentials.resolved_home(
                         Map.put_new(config, :db, db),
@@ -326,13 +328,14 @@ defmodule Tightbeam.Spinup do
                         "shared"
                       )
 
-                    if credential_ready?(
-                         target,
-                         module,
-                         credential_home,
-                         credential_provider,
-                         credential_names
-                       ) do
+                    if credential_home != home or
+                         credential_ready?(
+                           target,
+                           module,
+                           credential_home,
+                           credential_provider,
+                           credential_names
+                         ) do
                       {:ok,
                        "reached; directories ensured; #{adapter_detail}; credentials present"}
                     else
