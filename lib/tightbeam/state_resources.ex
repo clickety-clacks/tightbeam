@@ -1550,7 +1550,9 @@ defmodule Tightbeam.StateResources do
         %{
           key: row_key,
           value:
-            if(row_key in ~w(default-archetype account-switching:claude account-switching:codex),
+            if(
+              row_key == "default-archetype" or
+                String.starts_with?(row_key, "account-switching:"),
               do: value,
               else: nil
             ),

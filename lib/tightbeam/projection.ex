@@ -515,23 +515,6 @@ defmodule Tightbeam.Projection do
     Enum.map(rows, &to_message/1)
   end
 
-  @doc "Latest message's id + role for a session (catalog preview), or nil if empty."
-  @spec tail(db(), String.t()) ::
-          %{last_message_id: String.t(), last_message_role: String.t()} | nil
-  def tail(db \\ Tightbeam.DB, session_key) do
-    {:ok, rows} =
-      DB.query(
-        db,
-        "SELECT id, role FROM messages WHERE sessionKey = ?1 ORDER BY seq DESC LIMIT 1",
-        [session_key]
-      )
-
-    case rows do
-      [[id, role]] -> %{last_message_id: id, last_message_role: role}
-      [] -> nil
-    end
-  end
-
   defp select_by_id(txn, id) do
     Txn.q(
       txn,

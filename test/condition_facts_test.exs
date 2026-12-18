@@ -5,7 +5,6 @@ defmodule Tightbeam.ConditionFactsTest do
 
   alias Tightbeam.{
     ConditionFacts,
-    ConnRegistry,
     DB,
     EventLog,
     Gateway,
@@ -74,7 +73,6 @@ defmodule Tightbeam.ConditionFactsTest do
         model: Model.new("fable")
       })
 
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
     deliver = fn wake ->
@@ -84,7 +82,6 @@ defmodule Tightbeam.ConditionFactsTest do
         sender: wake.origin,
         target_gate: if(wake.target_gate == 0, do: nil, else: wake),
         fire_wake_in_txn: wake.origin == "process:tightbeam",
-        conn_registry: ConnRegistry,
         lane_manager: Tightbeam.LaneManager,
         wake_scheduler: scheduler
       )
@@ -478,42 +475,9 @@ defmodule Tightbeam.ConditionFactsTest do
     assert Wakes.get(ctx.db, closure_wake.wake_id).state == "pending"
   end
 
-  # A filing whose inline delivery fails exits to its caller before the
-  # scheduler is nudged, under either setting: the caller makes the delivery,
-  # as it always has.
-  test "an inline delivery that fails reaches the caller before its nudge, under either setting",
-       ctx do
-    alias Tightbeam.FollowUpReplay
-
-    refuse_publication!()
-
-    for setting <- [false, true] do
-      scope = "inline-#{setting}"
-      wake = direct_condition_wake(ctx, "deploy-succeeded", scope)
-      FollowUpReplay.data_rows!(setting)
-      spy = start_supervised!({FactNudgeSpy, self()}, id: {:spy, setting})
-
-      assert {_reason, _} =
-               catch_exit(
-                 ConditionFacts.file(ctx.db, spy, %{
-                   kind: "deploy-succeeded",
-                   scope: scope,
-                   origin: "process:ci",
-                   owner_user_id: ctx.session.owner_user_id
-                 })
-               )
-
-      # The durable turn is committed and the row settled; the nudge never ran.
-      assert %{state: "fired"} = Wakes.get(ctx.db, wake.wake_id)
-      assert turn_count(ctx.db, wake.wake_id) == 1
-      assert {:ok, []} = DB.query(ctx.db, "SELECT id FROM pending_recognition")
-      refute_received {:fire_matching, _}
-    end
-  end
-
   # The guarantee: the direct turn, its receipt and the wake's firedAt commit
-  # together, once. Publishing and nudging the lane follow that commit and are
-  # best effort. Interrupted between the two, a replay finds the wake fired,
+  # together, once. Nudging the lane and settling the row follow that commit.
+  # Interrupted before the row settles, a replay finds the wake fired,
   # recognizes nothing and settles the row: one turn, no duplicate.
   test "a delivery interrupted after its turn commits leaves one turn and no duplicate, under either setting",
        ctx do
@@ -540,8 +504,8 @@ defmodule Tightbeam.ConditionFactsTest do
       assert [[_version, _payload, 0, 0]] = FollowUpReplay.pending(ctx.db)
       assert Wakes.get(ctx.db, wake.wake_id).state == "pending"
 
-      # The replay commits the turn; its delivery is then interrupted.
-      registry = refuse_publication!()
+      # The replay commits and delivers the turn; its settlement is then interrupted.
+      interrupt_settlement!(ctx.db)
       drain_lane_nudges()
       replay_pass(ctx.db)
 
@@ -551,12 +515,17 @@ defmodule Tightbeam.ConditionFactsTest do
       fired = Wakes.get(ctx.db, wake.wake_id)
       assert %{state: "fired", delivered_turn_seq: ^seq, fired_at: fired_at} = fired
       assert is_integer(fired_at)
-      assert [[_, _, 1, 0]] = FollowUpReplay.pending(ctx.db)
+      # A data row counts the failed settlement as an attempt; a closure row
+      # leaves its count for the next pass.
+      attempts = if setting, do: 1, else: 0
+      assert [[_, _, ^attempts, 0]] = FollowUpReplay.pending(ctx.db)
+      nudged_key = ctx.session.session_key
+      assert_received {:lane_nudged, ^nudged_key}
       refute_received {:lane_nudged, _}
 
       # Recovered: nothing is recognized again, no delivery is made and the
       # row settles. The wake and its single turn are unchanged.
-      restore_publication!(registry)
+      resume_settlement!(ctx.db)
       replay_pass(ctx.db)
       assert FollowUpReplay.pending(ctx.db) == []
 
@@ -649,11 +618,12 @@ defmodule Tightbeam.ConditionFactsTest do
       assert {:ok, []} = DB.query(ctx.db, query)
       assert [[_, _, 0, 0]] = FollowUpReplay.pending(ctx.db)
 
-      registry = refuse_publication!()
+      interrupt_settlement!(ctx.db)
       replay_pass(ctx.db)
-      assert [[_, _, 1, 0]] = FollowUpReplay.pending(ctx.db)
+      attempts = if @generic_notice_data_rows, do: 1, else: 0
+      assert [[_, _, ^attempts, 0]] = FollowUpReplay.pending(ctx.db)
       assert {:ok, [[_], [_]]} = DB.query(ctx.db, query)
-      restore_publication!(registry)
+      resume_settlement!(ctx.db)
 
       assert {:ok, [[unkeyed_id]]} =
                DB.query(
@@ -705,25 +675,18 @@ defmodule Tightbeam.ConditionFactsTest do
     end)
   end
 
-  defp restore_publication!(registry) do
-    :ok = stop_supervised(registry)
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
+  # The replay's commit and deliveries run; the row's own settlement is then
+  # refused, as a stop between delivery and settlement would leave it.
+  defp interrupt_settlement!(db) do
+    :ok =
+      DB.execute(db, """
+      CREATE TRIGGER interrupt_recognition_settlement BEFORE DELETE ON pending_recognition
+      BEGIN SELECT RAISE(ABORT, 'settlement interrupted'); END
+      """)
   end
 
-  # Publication through the connection registry fails for every call.
-  defmodule RefusingRegistry do
-    use GenServer
-    def start_link(name), do: GenServer.start_link(__MODULE__, :ok, name: name)
-    def init(:ok), do: {:ok, :ok}
-    def handle_call(_request, _from, state), do: {:stop, :publication_refused, state}
-    def handle_cast(_request, state), do: {:noreply, state}
-  end
-
-  defp refuse_publication! do
-    :ok = stop_supervised(ConnRegistry)
-    start_supervised!({RefusingRegistry, Tightbeam.ConnRegistry})
-    RefusingRegistry
-  end
+  defp resume_settlement!(db),
+    do: :ok = DB.execute(db, "DROP TRIGGER interrupt_recognition_settlement")
 
   defp drain_lane_nudges do
     receive do

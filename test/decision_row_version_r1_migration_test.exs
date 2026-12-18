@@ -3,7 +3,6 @@ defmodule Tightbeam.DecisionRowVersionR1MigrationTest do
 
   alias Tightbeam.{
     Assignments,
-    ConnRegistry,
     DB,
     Escalation,
     Model,
@@ -231,7 +230,6 @@ defmodule Tightbeam.DecisionRowVersionR1MigrationTest do
     assert :done = Schema.backfill_wake_delivery(db)
     :ok = DB.execute(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('carla',0,1)")
     ensure_main_session(db, "carla")
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
     register_hosts(db, %{

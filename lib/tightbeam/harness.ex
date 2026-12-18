@@ -26,6 +26,12 @@ defmodule Tightbeam.Harness do
                              into: %{} do
                            {command, {String.to_atom(id), ceremony}}
                          end)
+  # Providers whose machine-default subscription signs in to a fresh login home
+  # through the adapter's own sign-in.
+  @login_home_ceremonies (for row <- @registry_rows,
+                              %{"ceremony" => ceremony, "subscription_sign_in" => "login-home"} <-
+                                Map.get(row, "providers", []),
+                              do: ceremony)
   @provider_modules (for row <- @registry_rows,
                          %{"id" => provider} <- Map.get(row, "providers", []),
                          into: %{} do
@@ -136,7 +142,131 @@ defmodule Tightbeam.Harness do
   @doc "The harness-owned leaf entries of a projected home."
   @callback owned_home_entries() :: [String.t()]
   @callback reconcile_home(target(), String.t(), desired_home()) :: map()
-  @callback conversation_directory() :: String.t()
+
+  @typedoc """
+  How a person signs one login home in, using the vendor's own sign-in.
+
+  `"program"` runs `argv` interactively on the login's host with `env` set
+  and every name in `unset` removed. `"secret"` prompts for `prompt` without
+  echo and writes `template` to `path` with the literal `{{secret}}` replaced
+  by the entered value. The CLI carries out either step and knows nothing else
+  about the harness.
+
+  A program step may also name `"label"` (what the operator is told is
+  running), `"deliverable"` (`"browserUrl"` or `"deviceCode"`: what the
+  program prints that the operator needs while it runs; anything printed that
+  does not parse is delivered as its raw tail), `"deliverableTimeoutSeconds"`
+  (how long that deliverable stays good) and `"expect"` (absolute paths the
+  program must leave non-empty, for a vendor sign-in that exits zero when
+  cancelled).
+  """
+  @type account_sign_in ::
+          %{
+            required(String.t()) => term()
+          }
+  @type account_identity :: %{
+          optional(String.t()) => String.t() | nil
+        }
+
+  @doc """
+  The entries of a login home shared with every other login of this harness
+  on the host, as `{relative_entry, shared_absolute_path}`.
+
+  Each provider account signs in to its own home. Linking these entries keeps
+  conversations continuous when a session moves between logins.
+  """
+  @callback account_shared_entries(target(), String.t()) :: [{String.t(), String.t()}]
+  @doc """
+  Describe how an operator's API key is staged for this harness, in the same
+  step shape as `account_sign_in/3`, for the staging directory `path`. The CLI
+  reads the key from stdin and validates it first. A `"secret"` step writes
+  the key through `"template"` to `"path"`; a `"program"` step with
+  `"stdin" => "secret"` runs the program with the key on stdin. Optional: a
+  harness without it takes no API key.
+  """
+  @callback api_key_sign_in(target(), String.t(), keyword()) ::
+              {:ok, account_sign_in()} | {:error, launch_refusal()}
+  @doc "Describe the vendor's own sign-in for one login home. See `t:account_sign_in/0`."
+  @callback account_sign_in(target(), String.t(), keyword()) ::
+              {:ok, account_sign_in()} | {:error, launch_refusal()}
+  @doc """
+  Confirm that a login home now holds a completed sign-in and report its
+  identity: `%{"identityKey" => key}` when the provider exposes a stable
+  account identifier, otherwise `%{"identityReason" => reason}`.
+  `opts[:sign_in]` is the step `account_sign_in/3` returned when this sign-in
+  began, when the gateway still holds it.
+  """
+  @callback account_complete_sign_in(target(), String.t(), keyword()) ::
+              {:ok, account_identity()} | {:error, term()}
+  @doc "Login-home entries that hold the login's credential, removed with the login."
+  @callback account_credential_entries() :: [String.t()]
+  @doc """
+  How a sign-in's login is deleted when its account is removed with its
+  credential. `:files` deletes `account_credential_entries/0` from the login
+  home; this is the answer when the callback is not implemented. `{:refuse,
+  reason}` means the vendor may keep the login outside the login home (for
+  example in an OS keychain), so deleting files would not remove it: removal
+  with credential deletion is refused with `reason` and the account is kept.
+  """
+  @callback account_credential_removal() :: :files | {:refuse, atom()}
+  @doc """
+  Why a credential's bytes are present but unusable, or nil when nothing in
+  them is known to be hollow. Checked before the credential is banked.
+  """
+  @callback credential_hollow_reason(binary()) :: String.t() | nil
+  @doc "The exact bytes written to the harness home for a banked credential."
+  @callback banked_credential(binary()) :: binary()
+  @doc "Extra credential metadata recorded when a credential of this kind is onboarded."
+  @callback onboarded_metadata(:subscription | :api_key) :: map()
+  @doc """
+  The credential format the host's `tightbeam account-identity` helper reads
+  for this harness's banked credential, or nil when it reads none.
+  """
+  @callback credential_format() :: String.t() | nil
+  @doc "Whether `recheck_credential/4` checks credentials for this harness."
+  @callback rechecks_credential?() :: boolean()
+  @doc """
+  Check a banked credential against its provider, including whether it has
+  expired, or `:unsupported` when the harness has no such check.
+  """
+  @callback recheck_credential(target(), String.t(), :subscription | :api_key, keyword()) ::
+              credential_liveness() | :unsupported
+  @doc """
+  Decide whether authentication evidence from a running harness means its
+  credential is no longer usable: `:terminal`, `:not_terminal`, `:ignored`
+  when the credential was confirmed live, or `{:error, reason}`.
+  `opts[:kind]` is the banked credential kind and `opts[:transport]` the
+  probe transport.
+  """
+  @callback confirm_terminal_auth(target(), String.t(), map(), keyword()) ::
+              :terminal | :not_terminal | :ignored | {:error, term()}
+  @doc """
+  Whether authentication evidence is ambiguous until `confirm_terminal_auth/4`
+  checks it. When the credential owner cannot run that check, ambiguous
+  evidence is not recorded as a dead credential. Defaults to false.
+  """
+  @callback auth_event_needs_confirmation?(map()) :: boolean()
+  @doc """
+  The directory outside the harness home that the harness reads its banked
+  credential from, given the gateway base directory and the home, or nil.
+  """
+  @callback credential_auth_dir(String.t(), String.t()) :: String.t() | nil
+  @doc """
+  Called after a credential is banked, with the directory it was banked in,
+  for any non-secret files the harness keeps beside it. Optional.
+  """
+  @callback credential_banked(String.t()) :: :ok
+  @doc """
+  Read this harness's credential from the daemon's owner-only credentials
+  directory, returning the bytes to bank. Optional: a harness without it
+  cannot be onboarded from that directory.
+  """
+  @callback daemon_credential(String.t()) :: {:ok, binary()} | {:error, term()}
+  @doc """
+  Flags a recovery hint adds to `tightbeam onboard <provider>` so the command
+  parses, such as `" --api-key"`. Optional; defaults to none.
+  """
+  @callback onboard_command_flags() :: String.t()
   @callback materialize_skills(target(), String.t(), map()) :: map()
   @callback credential_ready?(target(), String.t()) :: boolean()
   @callback credential_live?(target(), String.t(), keyword()) :: credential_liveness()
@@ -226,6 +356,53 @@ defmodule Tightbeam.Harness do
 
   @doc "The credential file a harness keeps in its home."
   @spec credential_file(module()) :: String.t()
+  @doc "Run `module`'s `c:credential_banked/1`, when it has one."
+  def credential_banked(module, dir) do
+    Code.ensure_loaded!(module)
+    if function_exported?(module, :credential_banked, 1), do: module.credential_banked(dir)
+    :ok
+  end
+
+  @doc "Whether `module` stages API keys; see `c:api_key_sign_in/3`."
+  def api_key_sign_in?(module) do
+    Code.ensure_loaded!(module)
+    function_exported?(module, :api_key_sign_in, 3)
+  end
+
+  @doc "Whether `module` can take its credential from the daemon credentials directory."
+  def daemon_credential?(nil), do: false
+
+  def daemon_credential?(module) do
+    Code.ensure_loaded!(module)
+    function_exported?(module, :daemon_credential, 1)
+  end
+
+  @doc "`module`'s `c:onboard_command_flags/0`, or none."
+  def onboard_command_flags(module) do
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :onboard_command_flags, 0),
+      do: module.onboard_command_flags(),
+      else: ""
+  end
+
+  @doc "Whether `module` treats `event` as ambiguous; see `c:auth_event_needs_confirmation?/1`."
+  def auth_event_needs_confirmation?(module, event) do
+    Code.ensure_loaded!(module)
+
+    function_exported?(module, :auth_event_needs_confirmation?, 1) and
+      module.auth_event_needs_confirmation?(event)
+  end
+
+  @doc "How `module` deletes a login with its account; see `c:account_credential_removal/0`."
+  def account_credential_removal(module) do
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :account_credential_removal, 0),
+      do: module.account_credential_removal(),
+      else: :files
+  end
+
   def credential_file(module) do
     Code.ensure_loaded!(module)
 
@@ -285,6 +462,12 @@ defmodule Tightbeam.Harness do
   end
 
   @optional_callbacks legacy_credential_names: 2,
+                      api_key_sign_in: 3,
+                      credential_banked: 1,
+                      daemon_credential: 1,
+                      onboard_command_flags: 0,
+                      auth_event_needs_confirmation?: 1,
+                      account_credential_removal: 0,
                       runtime_credential_providers: 0,
                       persisted_credential_provider: 1,
                       session_adapter_key: 2,
@@ -296,7 +479,6 @@ defmodule Tightbeam.Harness do
                       prompt_result_error: 1,
                       failure_evidence: 2,
                       reset_deadline: 2,
-                      conversation_directory: 0,
                       preflight_launch: 3,
                       check_launch: 3,
                       materialize_legacy_credential_link: 2,
@@ -493,6 +675,17 @@ defmodule Tightbeam.Harness do
     end
   end
 
+  @doc """
+  The adapter that signs in provider accounts for a credential provider: the
+  registered harness whose own credential provider it is.
+  """
+  @spec account_module(atom()) :: module() | nil
+  def account_module(provider) when is_atom(provider) do
+    Enum.find(known(), &(&1.credential_provider() == provider))
+  end
+
+  def account_module(_provider), do: nil
+
   @doc "Resolve a credential onboarding command, including registered dormant adapters."
   def onboarding_provider(command) do
     Map.get(@onboarding_providers, command) ||
@@ -510,15 +703,16 @@ defmodule Tightbeam.Harness do
   def onboarding_kind(_ceremony, _unknown), do: :error
 
   @doc false
-  def onboarding_source("anthropic-oauth", phase, :subscription, nil)
-      when phase in ["begin", "finish"],
-      do: {:error, {:credential_source, "Claude subscription onboarding requires nativeCli"}}
+  # The wire still names the login-home source `nativeCli`, as released CLIs send it.
+  def onboarding_source(ceremony, phase, :subscription, nil)
+      when ceremony in @login_home_ceremonies and phase in ["begin", "finish"],
+      do: {:error, {:credential_source, "this subscription onboarding requires nativeCli"}}
 
   def onboarding_source(_ceremony, _phase, _kind, nil), do: {:ok, :interactive}
 
-  def onboarding_source("anthropic-oauth", phase, :subscription, "nativeCli")
-      when phase in ["begin", "finish", "cancel"],
-      do: {:ok, :native_cli}
+  def onboarding_source(ceremony, phase, :subscription, "nativeCli")
+      when ceremony in @login_home_ceremonies and phase in ["begin", "finish", "cancel"],
+      do: {:ok, :login_home}
 
   def onboarding_source("opencode-go-key", "begin", _kind, "daemonCredential"),
     do: {:ok, :daemon_credential}
@@ -632,10 +826,11 @@ defmodule Tightbeam.Harness do
 
   def enabled_module(_value), do: nil
 
-  @doc false
-  def native_claude_onboarding_identity do
-    module = Tightbeam.Harness.Claude
-    {module.credential_provider(), module.wire_name()}
+  @doc "Whether a provider's machine-default subscription signs in to a login home."
+  def login_home_provider?(provider) do
+    Enum.any?(@onboarding_providers, fn {_command, {id, ceremony}} ->
+      id == provider and ceremony in @login_home_ceremonies
+    end)
   end
 
   def retired_subscription_catalog?(wire, health) do

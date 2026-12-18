@@ -72,7 +72,6 @@ defmodule Tightbeam.BootRecordIsolationTest do
   end
 
   test "missing recognition evidence defers only its wake during notice delivery", %{db: db} do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     bad =

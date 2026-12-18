@@ -4,7 +4,7 @@ defmodule Tightbeam.CredentialPresentWaitTest do
   # already committed, so no delivery problem may raise into finish_onboard.
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{ConnRegistry, Credentials, DB, Gateway, Model, Org, Rules, Wakes}
+  alias Tightbeam.{Credentials, DB, Gateway, Model, Org, Rules, Wakes}
 
   @host "lab1"
 
@@ -45,7 +45,6 @@ defmodule Tightbeam.CredentialPresentWaitTest do
         model: Model.new("fable")
       })
 
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
     # The hook nudges the registered scheduler, as production does.
@@ -58,7 +57,6 @@ defmodule Tightbeam.CredentialPresentWaitTest do
         sender: wake.origin,
         target_gate: if(wake.target_gate == 0, do: nil, else: wake),
         fire_wake_in_txn: wake.origin == "process:tightbeam",
-        conn_registry: ConnRegistry,
         lane_manager: Tightbeam.LaneManager,
         wake_scheduler: scheduler
       )

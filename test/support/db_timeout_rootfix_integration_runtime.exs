@@ -53,7 +53,6 @@ catalog_before = GenServer.call(catalog, :get, progress_ms)
 true = is_map(catalog_before)
 
 parent = self()
-{:ok, conn_registry} = Tightbeam.ConnRegistry.start_link(name: :rootfix_conn_registry)
 
 {:ok, delivery_lane} =
   Tightbeam.NoticeBatcherFixture.LaneStub.start_link(:rootfix_delivery_lane)
@@ -63,7 +62,7 @@ parent = self()
     db: db,
     name: :rootfix_wake_scheduler,
     tick_ms: 60_000,
-    delivery_opts: [conn_registry: conn_registry, lane_manager: delivery_lane],
+    delivery_opts: [lane_manager: delivery_lane],
     deliver: fn _wake -> flunk("normal wake must commit its actual recipient turn") end
   )
 
@@ -199,7 +198,6 @@ assert :ok = GenServer.stop(lane)
 assert :ok = GenServer.stop(catalog)
 assert :ok = GenServer.stop(scheduler)
 assert :ok = GenServer.stop(delivery_lane)
-assert :ok = GenServer.stop(conn_registry)
 assert :ok = GenServer.stop(task_sup)
 assert :ok = GenServer.stop(db)
 

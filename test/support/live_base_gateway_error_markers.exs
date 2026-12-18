@@ -10,7 +10,7 @@ end
 
 defmodule GuardErrorMarkers do
   import ExUnit.Assertions
-  alias Tightbeam.{ConnRegistry, DB, ErrorDiagnostic, EventLog, Gateway, Ledger, Model, Org}
+  alias Tightbeam.{DB, ErrorDiagnostic, EventLog, Gateway, Ledger, Model, Org, Projection}
   alias Tightbeam.GatewayTurnFixture.{AdapterStub, CoordinatorStub}
 
   def run do
@@ -59,16 +59,6 @@ defmodule GuardErrorMarkers do
 
       {:ok, adapter} = AdapterStub.start_link(stub_arg)
       {:ok, coordinator} = CoordinatorStub.start_link({adapter, self()})
-      exact_registry = Tightbeam.ConnRegistry
-
-      {:ok, _ref, nil} =
-        ConnRegistry.register(exact_registry, %{
-          pid: self(),
-          user_id: "carla",
-          device_id: "failed",
-          is_admin: false,
-          subscriptions: MapSet.new(["chat"])
-        })
 
       try do
         {Tightbeam.LaneManager, lane_opts} =
@@ -91,7 +81,6 @@ defmodule GuardErrorMarkers do
                    "user:carla",
                    prompt,
                    db: db,
-                   conn_registry: exact_registry,
                    lane_manager: lane,
                    device_id: "failed",
                    client_message_id: "c_fail"
@@ -129,7 +118,12 @@ defmodule GuardErrorMarkers do
         # brief instead of the marker, so deleting the brief (2026-08-05) would have
         # left this class of failure with no channel at all — the "agent progress
         # interrupted, no reason given" observed in two failed turns.
-        frames = collect_pushes(9, [])
+        messages = Projection.list_after(db, "k1", nil, 100)
+
+        {:ok, turn_rows} =
+          DB.query(db, "SELECT status FROM turns WHERE sessionKey = ?1", ["k1"])
+
+        turn_states = Enum.map(turn_rows, fn [status] -> status end)
 
         expected =
           cond do
@@ -138,10 +132,9 @@ defmodule GuardErrorMarkers do
             true -> input["expected"]
           end
 
-        assert Enum.any?(frames, fn frame ->
-                 frame["type"] == "message" and
-                   frame["content"] ==
-                     "[turn failed]\n\nThe agent could not answer the message above: " <> expected
+        assert Enum.any?(messages, fn message ->
+                 message.content ==
+                   "[turn failed]\n\nThe agent could not answer the message above: " <> expected
                end)
 
         lifecycle =
@@ -151,13 +144,7 @@ defmodule GuardErrorMarkers do
 
         assert lifecycle
 
-        assert Enum.any?(
-                 frames,
-                 &match?(
-                   %{"event" => "prompt_turn_state", "payload" => %{"state" => "failed"}},
-                   &1
-                 )
-               )
+        assert "failed" in turn_states
 
         if setup_diagnosed? do
           assert %{
@@ -172,25 +159,6 @@ defmodule GuardErrorMarkers do
                      "offeredOptions" => ^offered_options
                    }
                  } = JSON.decode!(lifecycle.detail)
-
-          # The live turn-state stream carries the same original refusal.
-          assert Enum.any?(frames, fn frame ->
-                   match?(
-                     %{
-                       "event" => "prompt_turn_state",
-                       "payload" => %{
-                         "state" => "failed",
-                         "diagnostic" => %{
-                           "kind" => "jsonrpc_error",
-                           "operation" => "session/set_config_option",
-                           "reason" => ^setup_refusal,
-                           "offeredOptions" => ^offered_options
-                         }
-                       }
-                     },
-                     frame
-                   )
-                 end)
         end
 
         if pre_dispatch? do
@@ -198,23 +166,15 @@ defmodule GuardErrorMarkers do
           assert lifecycle.detail =~ "acp_request_not_dispatched"
           assert lifecycle.detail =~ "closed"
 
-          refute Enum.any?(frames, fn frame ->
-                   frame["type"] == "message" and frame["role"] == "assistant" and
-                     not String.starts_with?(frame["content"] || "", "[turn failed]")
+          refute Enum.any?(messages, fn message ->
+                   message.role == "assistant" and
+                     not String.starts_with?(message.content || "", "[turn failed]")
                  end)
 
-          refute Enum.any?(frames, fn frame ->
-                   match?(
-                     %{"event" => "prompt_turn_state", "payload" => %{"state" => "delivered"}},
-                     frame
-                   )
-                 end)
+          refute "delivered" in turn_states
 
-          assert Enum.count(frames, fn frame ->
-                   match?(
-                     %{"event" => "prompt_turn_state", "payload" => %{"state" => "failed"}},
-                     frame
-                   )
+          assert Enum.count(messages, fn message ->
+                   String.starts_with?(message.content || "", "[turn failed]")
                  end) == 1
         end
       after
@@ -224,38 +184,6 @@ defmodule GuardErrorMarkers do
       end
     end)
   end
-
-  defp collect_pushes(0, acc), do: Enum.reverse(acc)
-
-  defp collect_pushes(n, acc) do
-    receive do
-      {:push, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:push_message, _key, _seq, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:ensure_lane, _key} -> collect_pushes(n, acc)
-    after
-      1_000 -> flunk("timed out collecting golden frames")
-    end
-  end
-
-  defp frame_name(%{"type" => "message", "role" => role}), do: "message:#{role}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "prompt_turn_state",
-         "payload" => %{"state" => state}
-       }),
-       do: "turn:#{state}"
-
-  defp frame_name(%{"type" => "typing", "active" => active}), do: "typing:#{active}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "activity",
-         "payload" => %{"isActive" => active}
-       }),
-       do: "activity:#{active}"
-
-  defp frame_name(%{"type" => "ack"}), do: "ack"
 end
 
 GuardErrorMarkers.run()

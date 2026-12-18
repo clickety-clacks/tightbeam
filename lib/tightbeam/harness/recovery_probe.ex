@@ -25,9 +25,8 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   @codex_disable_args Enum.flat_map(@codex_features, &["--disable", &1])
 
   @doc "Recheck open usage-limit holds after the harness credential changes."
-  def credential_changed(db, provider, host)
-      when provider in [:anthropic, :openai] and is_binary(host) do
-    harness = if provider == :anthropic, do: "claude", else: "codex"
+  def credential_changed(db, provider, host) when is_atom(provider) and is_binary(host) do
+    harness = Tightbeam.Credentials.account_harness(provider)
 
     case DB.query(
            db,

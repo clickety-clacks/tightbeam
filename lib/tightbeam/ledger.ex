@@ -17,7 +17,7 @@ defmodule Tightbeam.Ledger do
   - No automatic retries: `failed_unknown` is terminal; nothing here re-sends.
   """
 
-  alias Tightbeam.{DB, FeatureFlags, HarnessHealth, Org, QueuedMessageSuppression}
+  alias Tightbeam.{DB, HarnessHealth, Org, QueuedMessageSuppression}
   alias Tightbeam.{NoticeTransition, TurnLifecycle}
   alias Tightbeam.DB.Txn
   alias Tightbeam.Firehose.Publisher
@@ -220,16 +220,6 @@ defmodule Tightbeam.Ledger do
       )
 
       [[seq]] = Txn.q(txn, "SELECT last_insert_rowid()")
-
-      if FeatureFlags.antigravity_interactive?() and attrs[:direct_device_post] == true and
-           is_nil(attrs[:wake_id]) and trigger_source == "human" do
-        Tightbeam.EventLog.lifecycle_in_txn(
-          txn,
-          "turn_direct_device_post",
-          Integer.to_string(seq),
-          nil
-        )
-      end
 
       if Tightbeam.Ephemeral.available?(txn),
         do:
@@ -882,14 +872,6 @@ defmodule Tightbeam.Ledger do
                        origin: origin,
                        prompt: prompt,
                        wake_id: wake_id,
-                       direct_device_post:
-                         FeatureFlags.antigravity_interactive?() and is_nil(retry_target) and
-                           elem(selected_mind, 3) == "antigravity" and
-                           Txn.q(
-                             txn,
-                             "SELECT 1 FROM lifecycle_events WHERE kind='turn_direct_device_post' AND subject=?1 LIMIT 1",
-                             [Integer.to_string(seq)]
-                           ) == [[1]],
                        trigger_source: trigger_source,
                        assignment_id: assignment_id,
                        job_ref: job_ref,
@@ -1400,11 +1382,7 @@ defmodule Tightbeam.Ledger do
         data_kind: "row-commit-effects"
       )
 
-    {seqs, route_publications} = result
-
-    Enum.each(route_publications, fn publication ->
-      Tightbeam.EventLog.publish(publication.plan)
-    end)
+    {seqs, _route_publications} = result
 
     seqs
   end
@@ -1766,7 +1744,6 @@ defmodule Tightbeam.Ledger do
     Enum.each(publications, fn publication ->
       cond do
         is_function(publication, 0) -> publication.()
-        is_map(publication) -> Tightbeam.EventLog.publish(publication.plan)
         true -> :ok
       end
     end)
@@ -1840,7 +1817,6 @@ defmodule Tightbeam.Ledger do
         Enum.each(publications, fn publication ->
           cond do
             is_function(publication, 0) -> publication.()
-            is_map(publication) -> Tightbeam.EventLog.publish(publication.plan)
             true -> :ok
           end
         end)

@@ -16,7 +16,6 @@ defmodule Tightbeam.AttentionTierFixture do
   alias Tightbeam.Model
 
   alias Tightbeam.{
-    ConnRegistry,
     DB,
     Dispatch,
     Gateway,
@@ -26,7 +25,7 @@ defmodule Tightbeam.AttentionTierFixture do
     Projection
   }
 
-  alias Tightbeam.Wire.{Payloads, Router}
+  alias Tightbeam.Wire.Router
 
   defmodule LaneDoorbell do
     @moduledoc false
@@ -294,8 +293,9 @@ defmodule Tightbeam.AttentionTierFixture do
   defp scenario(5, ctx) do
     high = run_turn!(ctx, "wire check", elect: %{high: true})
 
-    assert Payloads.server_message(high.reply)["attentionTier"] == 1
-    assert Payloads.server_message(high.echo)["attentionTier"] == 0
+    # The public transcript projection (REST and the change stream) carries it.
+    assert public_message(ctx.db, high.reply)["attentionTier"] == 1
+    assert public_message(ctx.db, high.echo)["attentionTier"] == 0
   end
 
   ## Proof 5 — the verb's own contract
@@ -416,6 +416,9 @@ defmodule Tightbeam.AttentionTierFixture do
 
   # One real turn: the lane's own runner, an adapter that elects mid-turn through
   # the real verb, and the gateway's own reply append.
+  defp public_message(db, message),
+    do: Tightbeam.StateResources.message(Tightbeam.StateResources.query_message(db, message.id))
+
   defp run_turn!(ctx, prompt, opts) do
     handlers = Gateway.handlers(ctx.config)
 

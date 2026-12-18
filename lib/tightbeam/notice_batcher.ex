@@ -775,8 +775,7 @@ defmodule Tightbeam.NoticeBatcher do
 
   def carrier_admission_in_txn(%Txn{}, _wake_id), do: :ready
 
-  defp publish_undeliverable_outcome(db, wake_id, recipient, notice) do
-    Wakes.publish_undeliverable_notice(notice)
+  defp publish_undeliverable_outcome(db, wake_id, recipient, _notice) do
     Wakes.delivery_outcome_committed(db, recipient, wake_id)
   end
 

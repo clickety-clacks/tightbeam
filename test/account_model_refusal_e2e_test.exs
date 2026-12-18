@@ -18,7 +18,6 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
 
   alias Tightbeam.{
     Archetypes,
-    ConnRegistry,
     DB,
     Devices,
     Gateway,
@@ -233,7 +232,6 @@ defmodule Tightbeam.AccountModelRefusalE2ETest do
     {:ok, :ok} =
       ProviderAccounts.mark_signed_in(db, limited, %{"identityReason" => "not_checked"})
 
-    start_supervised!({ConnRegistry, name: ConnRegistry})
     start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
     start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
 
