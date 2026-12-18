@@ -12,7 +12,6 @@ defmodule GuardCheckoutRefusal do
   import ExUnit.Assertions
 
   alias Tightbeam.{
-    ConnRegistry,
     DB,
     ErrorDiagnostic,
     EventLog,
@@ -150,32 +149,6 @@ defmodule GuardCheckoutRefusal do
           }
         end)
 
-        exact_registry = Tightbeam.ConnRegistry
-
-        for device <- [
-              Map.fetch!(
-                %{
-                  "missing" => "o6-refuse",
-                  "fresh" => "o6-pbu",
-                  "transient" => "o6-transient",
-                  "cursor" => "cursor-refusal-wire",
-                  "pi-local" => "o6-pi-local",
-                  "degraded-cause" => "degraded-cause",
-                  "disabled-route" => "disabled-route"
-                },
-                mode
-              )
-            ] do
-          {:ok, _ref, nil} =
-            ConnRegistry.register(exact_registry, %{
-              pid: self(),
-              user_id: "carla",
-              device_id: device,
-              is_admin: false,
-              subscriptions: MapSet.new(["chat"])
-            })
-        end
-
         config = %{
           config
           | default_harness: :claude,
@@ -187,7 +160,7 @@ defmodule GuardCheckoutRefusal do
           Gateway.children(config) |> Enum.find(&match?({Tightbeam.LaneManager, _}, &1))
 
         runner = Keyword.fetch!(lane_opts, :runner)
-        prove(mode, db, lane, exact_registry, runner)
+        prove(mode, db, lane, runner)
         refute_received {:new_session_mcp_servers, _}
         refute_received {:prompt_started, _}
       after
@@ -198,7 +171,7 @@ defmodule GuardCheckoutRefusal do
     end)
   end
 
-  defp prove("disabled-route", db, doorbell, _registry, runner) do
+  defp prove("disabled-route", db, doorbell, runner) do
     opener = "agent:fixture:opener"
 
     Org.create(db, %{
@@ -324,7 +297,7 @@ defmodule GuardCheckoutRefusal do
     assert reason =~ "degraded"
   end
 
-  defp prove("cursor", db, lane, exact_registry, runner) do
+  defp prove("cursor", db, lane, runner) do
     refusal = %{
       code: "DIV-CURSOR-API-KEY-ONLY",
       message: "Cursor requires a banked API key"
@@ -333,7 +306,6 @@ defmodule GuardCheckoutRefusal do
     assert :appended =
              Gateway.deliver_prompt("k1", "user:carla", "cursor refusal",
                db: db,
-               conn_registry: exact_registry,
                lane_manager: lane,
                device_id: "cursor-refusal-wire",
                client_message_id: "c_cursor_refusal"
@@ -347,23 +319,20 @@ defmodule GuardCheckoutRefusal do
 
     publish.("failed")
 
-    assert_receive {:push,
-                    %{
-                      "event" => "prompt_turn_state",
-                      "payload" => %{
-                        "state" => "failed",
-                        "error" => %{
-                          code: "DIV-CURSOR-API-KEY-ONLY",
-                          message: "Cursor requires a banked API key"
-                        }
-                      }
-                    }},
-                   2_000
+    # The refusal's readable text reaches the chat as the durable `[turn failed]`
+    # marker; its stable code is the runner reason asserted above.
+    marker =
+      db
+      |> Projection.list_after("k1", nil, 100)
+      |> Enum.find(&String.starts_with?(&1.content || "", "[turn failed]"))
+
+    assert marker, "a refused turn must speak its reason in chat"
+    assert marker.content =~ "Cursor requires a banked API key"
 
     IO.puts("guarded-gateway-cursor-refusal: ok")
   end
 
-  defp prove("missing", db, lane, exact_registry, runner) do
+  defp prove("missing", db, lane, runner) do
     # testhost/claude has NO credential: the catalog affirmatively answers "missing"
     # (`:missing`, not the `:credential_server_unavailable` transient — see the guard test).
     degrade_host_catalog("testhost", "claude", {:needs_onboarding, :missing})
@@ -371,7 +340,6 @@ defmodule GuardCheckoutRefusal do
     assert :appended =
              Gateway.deliver_prompt("k1", "user:carla", "hi",
                db: db,
-               conn_registry: exact_registry,
                lane_manager: lane,
                device_id: "o6-refuse",
                client_message_id: "c_o6_refuse"
@@ -429,7 +397,7 @@ defmodule GuardCheckoutRefusal do
     refute_received {:prompt_started, _}
   end
 
-  defp prove("fresh", db, lane, exact_registry, runner) do
+  defp prove("fresh", db, lane, runner) do
     # The synthetic catalog reports FRESH; only checkout is broken.
     # No credential bytes are read or created.
     assert {_entries, :fresh} = ModelCatalog.get("testhost", "claude", ModelCatalog)
@@ -437,7 +405,6 @@ defmodule GuardCheckoutRefusal do
     assert :appended =
              Gateway.deliver_prompt("k1", "user:carla", "hi",
                db: db,
-               conn_registry: exact_registry,
                lane_manager: lane,
                device_id: "o6-pbu",
                client_message_id: "c_o6_pbu"
@@ -454,13 +421,12 @@ defmodule GuardCheckoutRefusal do
     refute reason =~ "--as-user"
   end
 
-  defp prove("degraded-cause", db, lane, exact_registry, runner) do
+  defp prove("degraded-cause", db, lane, runner) do
     assert {_entries, :fresh} = ModelCatalog.get("testhost", "claude", ModelCatalog)
 
     assert :appended =
              Gateway.deliver_prompt("k1", "user:carla", "hi",
                db: db,
-               conn_registry: exact_registry,
                lane_manager: lane,
                device_id: "degraded-cause",
                client_message_id: "c_degraded_cause"
@@ -509,7 +475,7 @@ defmodule GuardCheckoutRefusal do
     refute cause =~ "SENTINEL"
   end
 
-  defp prove("transient", db, lane, exact_registry, runner) do
+  defp prove("transient", db, lane, runner) do
     # The transient: "could not ASK" (credential server unreachable), NOT an affirmative
     # "absent". Health becomes {:unavailable, {:needs_onboarding, :credential_server_unavailable}},
     # which is NOT :missing, so unonboarded_refusal returns :not_applicable.
@@ -522,7 +488,6 @@ defmodule GuardCheckoutRefusal do
     assert :appended =
              Gateway.deliver_prompt("k1", "user:carla", "hi",
                db: db,
-               conn_registry: exact_registry,
                lane_manager: lane,
                device_id: "o6-transient",
                client_message_id: "c_o6_transient"
@@ -539,13 +504,12 @@ defmodule GuardCheckoutRefusal do
     refute reason =~ "--as-user"
   end
 
-  defp prove("pi-local", db, lane, exact_registry, runner) do
+  defp prove("pi-local", db, lane, runner) do
     degrade_host_catalog("testhost", "pi", {:needs_onboarding, :missing})
 
     assert :appended =
              Gateway.deliver_prompt("k1", "user:carla", "hi",
                db: db,
-               conn_registry: exact_registry,
                lane_manager: lane,
                device_id: "o6-pi-local",
                client_message_id: "c_o6_pi_local"

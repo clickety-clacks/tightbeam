@@ -237,7 +237,7 @@ defmodule OnboardWireRuntime do
         resume: fn :anthropic -> :ok end,
         sh: run,
         sh_out: run,
-        on_native_claude_present: Gateway.native_claude_present_hook(db, machine)
+        on_login_home_present: Gateway.login_home_present_hook(db, machine)
       )
 
     select_claude = fn argv ->
@@ -287,7 +287,7 @@ defmodule OnboardWireRuntime do
       assert Credentials.status(:anthropic, server) == :onboarded
       refute TerminalCredentialFailure.open?(db, machine, "claude")
 
-      assert {:ok, [["native-claude-login-confirmed", nil]]} =
+      assert {:ok, [["login-home-sign-in-confirmed", nil]]} =
                DB.query(
                  db,
                  "SELECT sourceKind, outcomeClass FROM terminal_credential_observations WHERE incidentId=?1 AND kind='resolution'",
@@ -300,7 +300,7 @@ defmodule OnboardWireRuntime do
       assert %{"nativeHome" => %{"epoch" => epoch, "path" => home}} =
                metadata |> File.read!() |> JSON.decode!()
 
-      assert home == Homes.claude_epoch_home(canonical, epoch)
+      assert home == Homes.login_home(canonical, epoch)
       assert File.read!(Path.join(home, "native-fixture-marker")) == home <> "\n"
       refute File.exists?(Path.join(home, ".credentials.json"))
       assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM turns")
@@ -508,9 +508,9 @@ defmodule OnboardWireRuntime do
               if harness == "claude" do
                 canonical = Homes.home_path(base, machine, :claude, id)
                 assert %{epoch: epoch, path: ^home} =
-                         ProviderAccounts.committed_claude_home(db, machine, id)
+                         ProviderAccounts.committed_home(db, machine, :claude, id)
 
-                assert home == Homes.claude_epoch_home(canonical, epoch)
+                assert home == Homes.login_home(canonical, epoch)
                 assert File.read!(Path.join(home, "native-fixture-marker")) == home <> "\n"
               end
 

@@ -2940,7 +2940,6 @@ defmodule Tightbeam.RulesTest do
   end
 
   defp start_rule_notice_scheduler(db) do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     start_supervised!(
@@ -3885,40 +3884,6 @@ defmodule Tightbeam.RulesTest do
           assignment: bound.id
         })
       )
-
-    assert Enum.any?(1..100, fn _ ->
-             case DB.query(
-                    ctx.db,
-                    "SELECT attempts FROM pending_recognition WHERE id LIKE 'filing-remedy:%' LIMIT 1"
-                  ) do
-               {:ok, [[attempts]]} when attempts >= 1 ->
-                 true
-
-               _ ->
-                 Process.sleep(20)
-                 false
-             end
-           end)
-
-    # The producer was committed before its first completion receipt. Expire the
-    # existing lease and let the ordinary retry reconcile the same operation key.
-    assert {:ok, :ok} =
-             DB.transaction(ctx.db, fn txn ->
-               Tightbeam.DB.Txn.q(
-                 txn,
-                 "UPDATE rail_remedy_episodes SET openedAt=0 WHERE statute='filing-remedy-spawn' AND subject=?1",
-                 [request.id]
-               )
-
-               Tightbeam.DB.Txn.q(
-                 txn,
-                 "UPDATE pending_recognition SET nextAt=?1 WHERE id LIKE 'filing-remedy:%'",
-                 [System.system_time(:millisecond)]
-               )
-
-               Tightbeam.Recognition.nudge_in_txn(txn)
-               :ok
-             end)
 
     assert Enum.any?(1..100, fn _ ->
              case DB.query(

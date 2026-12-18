@@ -9,6 +9,7 @@
     "setup_order": 10,
     "providers": [
       {"id": "anthropic", "command": "anthropic", "ceremony": "anthropic-oauth",
+       "subscription_sign_in": "login-home",
        "setup": {"key_env": "ANTHROPIC_API_KEY", "subscription": true}}
     ]
   },

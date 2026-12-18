@@ -447,6 +447,94 @@ defmodule Tightbeam.Harness.Cursor do
 
   def harvest_credential(_target, _home), do: nil
 
+  # Cursor reads one machine-wide API key from the credential store, not from
+  # a home, so it has no separate login homes to sign in.
+  @impl true
+  def account_shared_entries(_target, _machine), do: []
+
+  @impl true
+  def api_key_sign_in(_target, path, _opts) do
+    # cursor-agent takes its key only from CURSOR_API_KEY; the bare key is
+    # banked outside every home and injected at spawn.
+    {:ok,
+     %{
+       "method" => "secret",
+       "prompt" => "Cursor API key",
+       "path" => Path.join(path, @api_key_file),
+       "template" => "{{secret}}"
+     }}
+  end
+
+  @impl true
+  def account_sign_in(_target, _home, _opts) do
+    {:error,
+     %{
+       code: "account_sign_in_unsupported",
+       message: "Cursor uses one API key per machine; add it with tightbeam onboard cursor."
+     }}
+  end
+
+  @impl true
+  def account_complete_sign_in(_target, _home, _opts), do: {:error, :account_sign_in_unsupported}
+
+  @impl true
+  def account_credential_entries, do: []
+
+  @impl true
+  def rechecks_credential?, do: false
+
+  @impl true
+  def credential_format, do: nil
+
+  @impl true
+  def credential_hollow_reason(_bytes), do: nil
+
+  @impl true
+  def banked_credential(bytes), do: String.trim(bytes) <> "\n"
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  @impl true
+  def recheck_credential(_target, _home, _kind, _opts), do: :unsupported
+
+  # This harness classifies no authentication evidence as terminal.
+  @impl true
+  def confirm_terminal_auth(_target, _home, _evidence, _opts), do: :not_terminal
+
+  @impl true
+  def credential_auth_dir(base_dir, _home), do: Tightbeam.Credentials.store_dir(base_dir, credential_provider())
+
+  # Cursor's pinned loader merges defaults into this version-only seed,
+  # validates the completed document, and replaces the file atomically. Seed
+  # the non-secret canonical document beside the banked key before home
+  # reconciliation. Reconciliation projects a read-only copy; the fresh Cursor
+  # process can then replace it inside the group-writable home with its own
+  # writable runtime copy. An existing canonical preference file is operator
+  # state and remains untouched.
+  @impl true
+  def credential_banked(dir) do
+    path = Path.join(dir, @credential_file)
+
+    case :file.open(path, [:write, :exclusive, :binary]) do
+      {:ok, io} ->
+        :ok = :file.write(io, @initial_cli_config)
+        :ok = :file.close(io)
+        File.chmod!(path, 0o600)
+
+      {:error, :eexist} ->
+        :ok
+
+      {:error, reason} ->
+        raise File.Error, reason: reason, action: "seed Cursor preferences", path: path
+    end
+
+    :ok
+  end
+
+  @impl true
+  def onboard_command_flags, do: " --api-key"
+
   @impl true
   def credential_live?(_target, _home, _opts),
     do: {:unknown, :no_captured_cursor_liveness_fixtures}
@@ -731,6 +819,12 @@ defmodule Tightbeam.Harness.Cursor do
         "process_markers" => ["cursor-agent acp"]
       }
     }
+
+    profile =
+      Map.put(profile, :account, %{
+        expected: {:refused, "account_sign_in_unsupported"},
+        support: {:unsupported, "DIV-CURSOR-MACHINE-WIDE-API-KEY"}
+      })
 
     vectors = Support.conformance_vectors(__MODULE__, profile)
 

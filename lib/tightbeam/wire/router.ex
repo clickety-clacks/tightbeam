@@ -1,10 +1,9 @@
 defmodule Tightbeam.Wire.Router do
   @moduledoc """
-  HTTP control plane + WS upgrade — a Plug router served by Bandit on the ONE
-  gateway port (TS reference: src/wire/http.ts; its test file is the
-  acceptance oracle). The client derives its HTTP base from the ws URL, so WS
-  and HTTP share the port: GET /ws upgrades to `Tightbeam.Wire.Socket` via
-  WebSockAdapter; everything else is JSON.
+  HTTP control plane + change-stream upgrade — a Plug router served by Bandit
+  on the ONE gateway port (TS reference: src/wire/http.ts; its test file is the
+  acceptance oracle). GET /ws/changes upgrades to `Tightbeam.Wire.ChangeSocket`
+  (the Firehose) via WebSockAdapter; everything else is JSON.
 
   Conventions (identical to TS — imitate, don't improve):
   - Bearer auth on everything except /version and POST /api/setup/device.
@@ -64,8 +63,6 @@ defmodule Tightbeam.Wire.Router do
   # Every item name passed to StateResources.encode_item must be declared.
   use Tightbeam.StateResourceContract.ItemNameCheck
 
-  @websocket_read_timeout :infinity
-
   require Logger
 
   alias Tightbeam.{
@@ -85,7 +82,7 @@ defmodule Tightbeam.Wire.Router do
     WorkState
   }
 
-  alias Tightbeam.Wire.{ChangeSocket, CommandContract, Payloads, Socket, UnknownParams}
+  alias Tightbeam.Wire.{ChangeSocket, CommandContract, Payloads, UnknownParams}
   alias Tightbeam.{ModelCatalog, StateResources}
 
   Module.register_attribute(__MODULE__, :agent_verbs, persist: true)
@@ -293,17 +290,6 @@ defmodule Tightbeam.Wire.Router do
 
   defp observe_match(conn, _opts), do: Tightbeam.Wire.RequestObservation.matched(conn)
 
-  # The TS reference upgrades WebSocket on ANY path (bare WebSocketServer);
-  # the client connects at "/". Upgrade wherever the upgrade header appears,
-  # at "/" and "/ws" alike — the path is not part of the WS contract.
-  get "/", operation: "http.root" do
-    upgrade_socket(conn)
-  end
-
-  get "/ws", operation: "http.ws" do
-    upgrade_socket(conn)
-  end
-
   get "/ws/changes", operation: "http.ws_changes" do
     conn = Plug.Conn.fetch_query_params(conn)
 
@@ -317,19 +303,6 @@ defmodule Tightbeam.Wire.Router do
       )
     else
       Plug.Conn.send_resp(conn, 426, "")
-    end
-  end
-
-  defp upgrade_socket(conn) do
-    if Plug.Conn.get_req_header(conn, "upgrade") == ["websocket"] do
-      conn = Tightbeam.Wire.ResponseObservationAdapter.unwrap(conn)
-
-      WebSockAdapter.upgrade(conn, Socket, deps(conn),
-        max_frame_size: 2 * 1024 * 1024,
-        timeout: @websocket_read_timeout
-      )
-    else
-      error(conn, 404, "not_found")
     end
   end
 
@@ -4125,7 +4098,7 @@ defmodule Tightbeam.Wire.Router do
 
   defp deps(conn), do: conn.private.tightbeam_deps
 
-  # POST /api/setup/device reads its fields as text, as the socket pair frame did.
+  # POST /api/setup/device reads its fields as text.
   defp setup_string(nil), do: ""
   defp setup_string(value) when is_binary(value), do: value
   defp setup_string(value), do: to_string(value)

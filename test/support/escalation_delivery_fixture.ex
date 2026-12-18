@@ -29,23 +29,13 @@ defmodule Tightbeam.EscalationDeliveryFixture do
   @origin "process:tightbeam"
 
   defmodule Doorbell do
-    @moduledoc "Records which registry/lane-manager a delivery actually reached."
+    @moduledoc "Records which lane manager a delivery actually reached."
     use GenServer
 
     def start_link({parent, tag, name}),
       do: GenServer.start_link(__MODULE__, {parent, tag}, name: name)
 
     def init(state), do: {:ok, state}
-
-    def handle_call({:publish_message, key, _owner, _seq, _payload, _deliver}, _from, state) do
-      {parent, tag} = state
-      send(parent, {:published, tag, key})
-      {:reply, :ok, state}
-    end
-
-    def handle_call({:broadcast, _owner, _payload, _deliver}, _from, state) do
-      {:reply, :ok, state}
-    end
 
     def handle_call({:ensure_lane, key}, _from, state) do
       {parent, tag} = state
@@ -68,10 +58,7 @@ defmodule Tightbeam.EscalationDeliveryFixture do
       :ok = DB.assert_base_admitted!(db, base)
       marker = File.read!(Path.join(base, "build-owner.json"))
 
-      for {tag, name} <- [
-            {:default_registry, Tightbeam.ConnRegistry},
-            {:default_lanes, Tightbeam.LaneManager}
-          ] do
+      for {tag, name} <- [{:default_lanes, Tightbeam.LaneManager}] do
         start_supervised!(%{id: name, start: {Doorbell, :start_link, [{self(), tag, name}]}})
       end
 
@@ -461,16 +448,15 @@ defmodule Tightbeam.EscalationDeliveryFixture do
 
   defp scenario(9, ctx) do
     parent = self()
-    registry = :"delivery_registry_#{System.unique_integer([:positive])}"
     lanes = :"delivery_lanes_#{System.unique_integer([:positive])}"
 
-    for {tag, name} <- [{:injected_registry, registry}, {:injected_lanes, lanes}] do
-      start_supervised!(%{id: name, start: {Doorbell, :start_link, [{parent, tag, name}]}})
-    end
+    start_supervised!(%{
+      id: lanes,
+      start: {Doorbell, :start_link, [{parent, :injected_lanes, lanes}]}
+    })
 
     config =
       ctx.config
-      |> Map.put(:conn_registry, registry)
       |> Map.put(:lane_manager, lanes)
 
     assert %{kind: "agent"} = addressed_ask(ctx.db)
@@ -482,10 +468,7 @@ defmodule Tightbeam.EscalationDeliveryFixture do
     carrier = delivery_wake(ctx.db, statute_wake)
     assert carrier.state == "fired"
     key = carrier.session_key
-    assert_received {:published, :injected_registry, ^key}
     assert_received {:lane_nudged, :injected_lanes, ^key}
-
-    refute_received {:published, :default_registry, _}
     refute_received {:lane_nudged, :default_lanes, _}
   end
 

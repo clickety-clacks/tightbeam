@@ -52,8 +52,7 @@ defmodule Tightbeam.Placement do
      exact session cwd and writes the reserved git exclusion only when that
      cwd is itself a repository checkout.
      Shell execution goes through an injectable runner (`:sh` opt, default
-     System.cmd) so tests capture command lines instead of running ssh —
-     same pattern as ConnRegistry's injected deliver.
+     System.cmd) so tests capture command lines instead of running ssh.
 
   4. `move_workdir/4` — carry a session's durable scratch when placement
      changes. Local copies use File.cp_r!; remote legs use gateway-originated
@@ -1542,7 +1541,6 @@ defmodule Tightbeam.Placement do
 
     base =
       if Map.get(config, :provider_accounts_enabled, false) and
-           function_exported?(module, :conversation_directory, 0) and
            not (is_binary(host_config.ssh) and Tightbeam.SatelliteWriterLock.unsupported?(host)) do
         slot_home = Homes.home_path(host_config.base_dir, host, harness, slot)
 
@@ -1882,8 +1880,7 @@ defmodule Tightbeam.Placement do
   end
 
   defp managed_account(config, host, module, slot) do
-    if Map.get(config, :provider_accounts_enabled, false) and
-         function_exported?(module, :conversation_directory, 0) do
+    if Map.get(config, :provider_accounts_enabled, false) do
       Tightbeam.ProviderAccountRows.for_slot(Map.get(config, :db, DB), host, module.id(), slot)
     end
   end
@@ -1920,7 +1917,7 @@ defmodule Tightbeam.Placement do
 
   defp persist_terminal_auth_event(db, host, module, event) do
     # Preserve adapter-confirmed terminal evidence when parking cannot be
-    # attempted, except Claude's ambiguous `none` status which needs its probe.
+    # attempted, except evidence its adapter says needs confirming first.
     mark_result =
       try do
         Tightbeam.Credentials.mark_terminal(
@@ -1939,8 +1936,7 @@ defmodule Tightbeam.Placement do
             "credential owner unavailable for #{module.id()} on #{host}: #{inspect(reason)}"
           )
 
-          if module.credential_provider() == :anthropic and
-               match?(%{"authStatus" => %{"kind" => "none"}}, event) do
+          if Harness.auth_event_needs_confirmation?(module, event) do
             owner_exit
           else
             :confirmed_terminal_owner_exit

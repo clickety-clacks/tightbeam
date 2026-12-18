@@ -6,7 +6,7 @@ false = File.exists?(base)
 Application.put_env(:tightbeam, :autostart, false)
 Application.put_env(:tightbeam, :base_dir, base)
 import ExUnit.Assertions
-alias Tightbeam.{ConnRegistry, DB, Model, NoticeBatcher, Org, Schema, Wakes}
+alias Tightbeam.{DB, Model, NoticeBatcher, Org, Schema, Wakes}
 alias Tightbeam.NoticeBatcherFixture.LaneStub
 
 {:ok, db} =
@@ -127,7 +127,6 @@ try do
   :ok = GenServer.stop(db)
   refute Process.alive?(db)
 
-  {:ok, _registry} = ConnRegistry.start_link(name: Tightbeam.ConnRegistry)
   {:ok, _lane} = LaneStub.start_link(Tightbeam.LaneManager)
 
   {:ok, reopened} =

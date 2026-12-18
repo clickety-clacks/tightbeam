@@ -2,12 +2,57 @@
 
 Provider accounts are opt-in. Set `TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED=1` on the gateway to allow multi-account operations.
 
-- `tightbeam onboard openai --account new --label "Second Codex login"` adds a subscription login. Use the account ID in place of `new` to sign in again to that slot.
+Every harness supports more than one account: Claude, Codex, Pi and Antigravity. Each account signs in to its own login home, so its credentials never mix with another account's. All logins of one harness share that harness's conversation history, so a session can resume on whichever account serves it.
+
+## Signing in
+
+`tightbeam onboard <provider> --account new --label "<label>"` adds an account. Use the account ID in place of `new` to sign that account in again; the new login replaces the old one only when it finishes.
+
+| Harness | Provider | Sign-in |
+| --- | --- | --- |
+| Claude | `anthropic` | Claude's own `claude auth login --claudeai`, run in the account's login home. |
+| Codex | `openai` | Codex's own `codex login --device-auth`, run in the account's login home. |
+| Pi | `opencode-go` | An OpenCode Go API key, read from stdin: `printenv OPENCODE_API_KEY \| tightbeam onboard opencode-go --account new --label Work`. |
+| Antigravity | `antigravity` | Antigravity's own Google sign-in, run in a private profile at the account's login home through the verified Antigravity runtime. |
+
+The sign-in step comes from the harness adapter: the gateway asks the adapter how to sign in, the CLI carries that step out, and the adapter confirms the sign-in before the account is marked signed in. A machine's default Claude or Codex subscription (`tightbeam onboard anthropic` or `tightbeam onboard openai` without `--account`) uses the same step. Antigravity's machine default keeps its own native sign-in (`tightbeam onboard antigravity` without `--account`), and Pi has no default subscription: its accounts sign in with an OpenCode Go key. Cursor keeps one API key per machine (`tightbeam onboard cursor --api-key`) and has no separate accounts.
+
+### The sign-in step, for harness adapters
+
+`account_sign_in/3` in `Tightbeam.Harness` returns one of two steps. The CLI knows nothing else about the harness.
+
+- `"program"` runs the vendor's own sign-in: `argv` with `env` set and every name in `unset` removed. A bare program name is looked up on the signing host's search path. Optional fields:
+  - `"label"`: what the operator is told is running.
+  - `"deliverable"`: `"browserUrl"` or `"deviceCode"`, what the program prints that the operator needs while it runs. The CLI delivers it to the operator as soon as it appears. Output that does not parse is delivered as its last lines instead.
+  - `"deliverableAfter"`: the vendor's own words the deliverable follows in its output. The CLI reads the URL or code after them, so no vendor wording lives in the CLI.
+  - `"deliverableTimeoutSeconds"`: how long that deliverable stays good.
+  - `"expect"`: absolute paths the program must leave non-empty. Use it for a vendor sign-in that exits zero when it is cancelled.
+- `"secret"` reads a value from stdin and writes `template` to `path`, with every `{{secret}}` string replaced by the value.
+
+A machine's API key (`tightbeam onboard <provider> --api-key`) is staged the same way. The adapter's `api_key_sign_in/3` returns a step for the staging directory. The CLI reads the key from stdin and checks it with the provider first, then runs the step. A `"secret"` step writes the key through its template. A `"program"` step with `"stdin": "secret"` runs the program with the key on stdin (Codex's `codex login --with-api-key`), so the key never appears in an argument or the environment. A harness without `api_key_sign_in/3` takes no API key.
+
+Other credential rules are also the adapter's:
+- `credential_auth_dir/2` names a store outside every harness home (Cursor's API key). Tightbeam banks the credential there in an owner-only directory.
+- `credential_banked/1` writes anything kept beside a banked credential.
+- `daemon_credential/1` reads a credential from the daemon's credentials directory (Pi's OpenCode Go key).
+- `onboard_command_flags/0` gives the flags a recovery hint adds to `tightbeam onboard`.
+- `auth_event_needs_confirmation?/1` marks authentication evidence that stays ambiguous until it is confirmed.
+- `account_credential_removal/0` says whether a login can be deleted as files.
+
+## Managing accounts
+
 - `tightbeam accounts list` and `tightbeam accounts show <accountId>` read account status from the gateway API. Add `--json` for the response as JSON.
 - `tightbeam accounts use <accountId>` selects the serving account for its harness and host. `rename`, `enable`, `disable`, `remove` and `verify` manage an individual login. Enabling an account makes it eligible for selection.
+- Removing an account with its credential deleted removes the login files its harness names from that account's login home. When the vendor may keep the login outside the login home, the adapter refuses that instead of reporting a deletion it did not make: Claude Code on macOS can keep its sign-in in a Keychain entry, so removing a Claude account with its credential deleted answers `native_claude_logout_required` and keeps the account. Sign out with `claude /logout` using that login home, then remove the account without deleting its credential.
 - A login whose plan does not offer a session's model refuses that model before any work starts. The message is kept, is not retried while that login is selected, and runs as soon as a different login is selected for that harness and host.
 
-Automatic switching is a separate per-harness setting. It starts off. `tightbeam config set account-switching on --harness codex` enables it for Codex when switching support is available. The command emits a warning to check whether your agreement with the harness provider allows switching between accounts. Use `config get account-switching` to see both settings.
+## Capacity
+
+Each harness adapter reads its own capacity through `capacity_usage/2`, for each account's own login home. Claude and Codex report their plan usage, and Antigravity reports its usage for the shared login and for each account. Pi does not report usage to Tightbeam, so capacity for its accounts reads `CAPACITY_UNSUPPORTED`.
+
+## Automatic switching
+
+Automatic switching is a separate per-harness setting, available for every harness. It starts off. `tightbeam config set account-switching on --harness codex` enables it for Codex. The command emits a warning to check whether your agreement with the harness provider allows switching between accounts. Use `config get account-switching` to see each harness's setting.
 
 ## Pin a session to an account
 
@@ -36,8 +81,8 @@ way until the session's account changes. A pin applies while the session runs on
 account's harness and host and the account has not been removed; otherwise the
 session follows the serving account.
 
-Pinning works for any harness whose adapter has provider accounts on the host.
-Today Claude and Codex logins can be added with `tightbeam onboard`.
+Pinning works on every harness: Claude, Codex, Pi and Antigravity accounts can
+all be added with `tightbeam onboard`.
 
 REST and wire: the `spawn` verb and `POST /api/streams` take `account`; the
 `tune` verb takes `setting: "set_account"` with `account` (an account ID or

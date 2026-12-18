@@ -310,7 +310,99 @@ defmodule Tightbeam.Harness.Codex do
     do: Support.owned_home_entries("hooks.json")
 
   @impl true
-  def conversation_directory, do: "sessions"
+  def account_shared_entries(target, machine),
+    do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["sessions"])
+
+  # Codex's own device sign-in, writing one CODEX_HOME.
+  @impl true
+  def api_key_sign_in(_target, path, _opts) do
+    {:ok,
+     %{
+       "method" => "program",
+       "argv" => [cli_binary(), "login", "--with-api-key"],
+       "env" => %{"CODEX_HOME" => path},
+       "unset" => [],
+       "stdin" => "secret",
+       "label" => "`codex login --with-api-key`",
+       "expect" => [Path.join(path, "auth.json")]
+     }}
+  end
+
+  @impl true
+  def account_sign_in(_target, home, _opts) do
+    {:ok,
+     %{
+       "method" => "program",
+       "argv" => [cli_binary(), "login", "--device-auth"],
+       "env" => %{"CODEX_HOME" => home},
+       "unset" => [],
+       "label" => "codex device-code login",
+       # Codex prints its device code, then polls for fifteen minutes.
+       "deliverable" => "deviceCode",
+       # Codex prints its code after these words, below the verification URL.
+       "deliverableAfter" => "one-time code",
+       "deliverableTimeoutSeconds" => 900,
+       # Codex exits zero when its device-code login is cancelled.
+       "expect" => [Path.join(home, "auth.json")]
+     }}
+  end
+
+  # The account identifier comes from the signed-in auth.json's own token
+  # claims, read on the login's host by the CLI's identity helper.
+  @impl true
+  def account_complete_sign_in(target, home, opts) do
+    argv = [
+      Support.account_helper(target),
+      "account-identity",
+      Atom.to_string(credential_provider()),
+      Path.join(home, "auth.json")
+    ]
+
+    script = "exec " <> Enum.map_join(argv, " ", &Support.shell_quote/1)
+
+    with {:ok, {output, 0}} <- Support.run_account_command(target, script, opts),
+         {:ok, %{} = staged} <- JSON.decode(output) do
+      {:ok, Map.take(staged, ["identityKey", "identityReason"])}
+    else
+      _ -> {:error, :staged_credential_identity_unavailable}
+    end
+  end
+
+  @impl true
+  def account_credential_entries, do: ["auth.json"]
+
+  @impl true
+  def rechecks_credential?, do: true
+
+  @impl true
+  def credential_format, do: "codex-auth"
+
+  @impl true
+  def credential_hollow_reason(_bytes), do: nil
+
+  @impl true
+  def banked_credential(bytes), do: bytes
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  # The usage endpoint answers for the token; an expired token is reported
+  # rather than refreshed, since the serving harness is its only writer.
+  @impl true
+  def recheck_credential(target, home, kind, opts) do
+    credential_live?(
+      target,
+      home,
+      opts |> Keyword.put(:credential_kind, kind) |> Keyword.put(:check_expiry, true)
+    )
+  end
+
+  @impl true
+  def confirm_terminal_auth(_target, _home, evidence, _opts),
+    do: if(classify_auth_event(evidence) == :terminal, do: :terminal, else: :not_terminal)
+
+  @impl true
+  def credential_auth_dir(_base_dir, _home), do: nil
 
   @impl true
   def reconcile_home(target, home, desired) do

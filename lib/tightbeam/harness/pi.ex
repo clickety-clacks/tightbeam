@@ -298,6 +298,11 @@ defmodule Tightbeam.Harness.Pi do
     Path.join([base_dir, "work", "pi-readiness-home"])
   end
 
+  # Each provider account runs in its own adapter with its own private HOME.
+  def private_home(%{base_dir: base_dir}, "acct_" <> _ = account_id) do
+    Path.join([base_dir, "work", "pi-account-homes", account_id])
+  end
+
   def private_home(%{base_dir: _base_dir} = host, @session_identity_prefix <> session_key) do
     Path.join([Tightbeam.Placement.host_workdir_path(host, session_key), ".tightbeam", "pi-home"])
   end
@@ -793,6 +798,106 @@ defmodule Tightbeam.Harness.Pi do
   def credential_ready?(target, home) do
     Tightbeam.Homes.credential_ready?(target, home, [@credential_file])
   end
+
+  @impl true
+  def account_shared_entries(target, machine),
+    do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["sessions"])
+
+  # Pi signs in to OpenCode Go with the plan's API key, stored in Pi's own
+  # auth.json record shape in the login's PI_CODING_AGENT_DIR.
+  @impl true
+  def api_key_sign_in(target, path, opts), do: account_sign_in(target, path, opts)
+
+  @impl true
+  def account_sign_in(_target, home, _opts) do
+    {:ok,
+     %{
+       "method" => "secret",
+       "prompt" => "OpenCode Go API key",
+       "path" => Path.join(home, @credential_file),
+       "template" => %{"opencode-go" => %{"type" => "api_key", "key" => "{{secret}}"}}
+     }}
+  end
+
+  @impl true
+  def account_complete_sign_in(target, home, _opts) do
+    if credential_ready?(target, home),
+      do: {:ok, %{"identityReason" => "not_exposed_by_provider"}},
+      else: {:error, :account_sign_in_not_ready}
+  end
+
+  @impl true
+  def account_credential_entries, do: [@credential_file]
+
+  @impl true
+  def rechecks_credential?, do: false
+
+  @impl true
+  def credential_format, do: nil
+
+  # Recorded from Pi 0.84.1 on 2026-08-23. Pi's native file is a provider map,
+  # and `pi auth check --provider opencode-go` accepts this exact API-key shape.
+  # A missing or differently typed key cannot authenticate, so refuse it at the
+  # write seam rather than banking a file that Pi will later report as absent.
+  @impl true
+  def credential_hollow_reason(bytes) do
+    case JSON.decode(bytes) do
+      {:ok, %{"opencode-go" => %{"type" => "api_key", "key" => key}}}
+      when is_binary(key) ->
+        if String.trim(key) == "", do: "opencode-go.key is empty", else: nil
+
+      {:ok, %{"opencode-go" => %{"type" => "api_key"}}} ->
+        "opencode-go.key is missing or is not text"
+
+      {:ok, %{"opencode-go" => %{"type" => type}}} ->
+        "opencode-go.type is #{inspect(type)}; Pi requires api_key"
+
+      {:ok, %{"opencode-go" => _other}} ->
+        "opencode-go is present but is not a Pi API-key record"
+
+      {:ok, _other} ->
+        "the Pi auth.json has no opencode-go API-key record"
+
+      {:error, error} ->
+        "the Pi auth.json is not valid JSON: #{json_error_text(error)}"
+    end
+  end
+
+  # Name the position only; the bytes may hold the key.
+  defp json_error_text({:invalid_byte, offset, _byte}), do: "invalid byte at offset #{offset}"
+  defp json_error_text({:unexpected_end, offset}), do: "unexpected end at offset #{offset}"
+
+  defp json_error_text({:unexpected_sequence, offset, _bytes}),
+    do: "unexpected sequence at offset #{offset}"
+
+  @impl true
+  def banked_credential(bytes), do: bytes
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  @impl true
+  def recheck_credential(_target, _home, _kind, _opts), do: :unsupported
+
+  # This harness classifies no authentication evidence as terminal.
+  @impl true
+  def confirm_terminal_auth(_target, _home, _evidence, _opts), do: :not_terminal
+
+  # Pi reads its auth.json from the agent directory, which is its home.
+  @impl true
+  def credential_auth_dir(_base_dir, home), do: home
+
+  # A daemon seeds OpenCode Go once from an owner-only key file, without the
+  # key passing through an agent or CLI request (docs/ONBOARDING.md).
+  @impl true
+  def daemon_credential(directory) do
+    with {:ok, key} <- Tightbeam.Credentials.read_private_key(directory, "opencode-go-api-key") do
+      {:ok, JSON.encode!(%{"opencode-go" => %{"type" => "api_key", "key" => key}})}
+    end
+  end
+
+  @impl true
+  def onboard_command_flags, do: " --api-key"
 
   @impl true
   def credential_live?(target, home, opts) do

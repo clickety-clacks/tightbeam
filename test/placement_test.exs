@@ -95,7 +95,7 @@ defmodule Tightbeam.PlacementTest do
     host = Placement.local_host_name()
     config = %{base_dir: base_dir, db: db, provider_accounts_enabled: false}
     canonical = Homes.home_path(base_dir, host, :claude)
-    home = Homes.claude_epoch_home(canonical, "fixture")
+    home = Homes.login_home(canonical, "fixture")
     metadata = Path.join([canonical, ".tightbeam", "credential.json"])
     File.mkdir_p!(Path.dirname(metadata))
 
@@ -1451,6 +1451,7 @@ defmodule Tightbeam.PlacementTest do
     db: db
   } do
     :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+    :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
     host = Placement.local_host_name()
 
     config = %{
@@ -1483,6 +1484,7 @@ defmodule Tightbeam.PlacementTest do
     db: db
   } do
     :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
+    :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
 
     register_hosts(db, %{
       "worker" => %{ssh: "worker", base_dir: "/srv/tightbeam", cli_bin: nil}

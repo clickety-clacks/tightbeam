@@ -377,7 +377,6 @@ defmodule Tightbeam.SessionCustodyTransferTest do
                }
              })
 
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     scheduler = :"custody_scheduler_#{System.unique_integer([:positive])}"
@@ -562,7 +561,6 @@ defmodule Tightbeam.SessionCustodyTransferTest do
 
   @tag start_law: true
   test "delivered first-start notice is not re-elected for a successor", ctx do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     first = claim_assignment_turn(ctx.db, "old", "delivered-start")
 

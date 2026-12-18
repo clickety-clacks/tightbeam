@@ -74,7 +74,6 @@ defmodule SettlementGatewayWriter do
         assert :appended =
                  Gateway.deliver_prompt("writer", "user:carla", "RECOVERY_HOLD_A",
                    db: db,
-                   conn_registry: Tightbeam.ConnRegistry,
                    lane_manager: doorbell
                  )
 

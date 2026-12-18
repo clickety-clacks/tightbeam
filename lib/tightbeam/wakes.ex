@@ -6079,7 +6079,7 @@ defmodule Tightbeam.Wakes do
 
   @doc "Record a failed carrier's outcome in its sender's existing transcript, without a turn."
   def report_failed_delivery(db, seq) do
-    result =
+    _result =
       transaction!(db, fn txn ->
         case Txn.q(
                txn,
@@ -6128,23 +6128,6 @@ defmodule Tightbeam.Wakes do
             report_failed_dispatch_brief_in_txn(txn, seq)
         end
       end)
-
-    case result do
-      {:notices, notices} ->
-        Enum.each(notices, fn {recipient, owner, marker} ->
-          Tightbeam.ConnRegistry.publish_message(
-            Tightbeam.ConnRegistry,
-            recipient,
-            owner,
-            marker.seq,
-            Tightbeam.Wire.Payloads.server_message(marker),
-            fn pid, payload -> send(pid, {:push_message, recipient, marker.seq, payload}) end
-          )
-        end)
-
-      _ ->
-        :ok
-    end
 
     :ok
   end
@@ -8046,38 +8029,6 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  @doc false
-  def publish_undeliverable_notice({_wake_id, recipient, owner, marker}) do
-    try do
-      Tightbeam.ConnRegistry.publish_message(
-        Tightbeam.ConnRegistry,
-        recipient,
-        owner,
-        marker.seq,
-        Tightbeam.Wire.Payloads.server_message(marker),
-        fn pid, payload -> send(pid, {:push_message, recipient, marker.seq, payload}) end
-      )
-    rescue
-      error ->
-        Logger.warning(
-          "undeliverable marker push failed: #{ErrorDiagnostic.safe_log_summary(error)}"
-        )
-
-        :ok
-    catch
-      kind, reason ->
-        Logger.warning(
-          "undeliverable marker push failed: #{ErrorDiagnostic.safe_log_summary({kind, reason})}"
-        )
-
-        :ok
-    end
-  end
-
-  def publish_undeliverable_notice(_), do: :ok
-
-  defp publish_undeliverable_notice_safely(effect), do: publish_undeliverable_notice(effect)
-
   # A wake nobody can deliver is still CONSUMED — leaving it pending would spin the
   # sweep forever on what is necessarily a code bug — but it is recorded as
   # `canceled`, NEVER as `fired`. `fired` is this substrate's word for delivered,
@@ -8086,8 +8037,7 @@ defmodule Tightbeam.Wakes do
   # silently eat a decision request while the record showed it delivered.
   #
   # No new state value: `canceled` already means "will not be delivered", and the
-  # named lifecycle row carries WHY. The sender notice is stored with that outcome;
-  # only publishing it to a connected client happens after commit.
+  # named lifecycle row carries WHY. The sender notice is stored with that outcome.
   defp undeliverable(db, wake, reason) do
     Logger.error("wake #{wake.wake_id} undeliverable: #{reason}")
 
@@ -8100,8 +8050,7 @@ defmodule Tightbeam.Wakes do
              "consumer_unavailable"
            )
          end) do
-      {:canceled, {wake_id, sender_notice}} ->
-        publish_undeliverable_notice_safely(sender_notice)
+      {:canceled, {wake_id, _sender_notice}} ->
         delivery_outcome_committed(db, wake.session_key, wake_id)
 
       :unresolved ->
