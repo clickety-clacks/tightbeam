@@ -1,0 +1,237 @@
+defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
+  # Sign-in renewal is part of every harness adapter. Antigravity's `agy` has
+  # no command that only renews: it refreshes its Google sign-in, and saves it
+  # to the file storage Tightbeam forces in the native home, on any
+  # authenticated call. So the adapter renews by running `agy usage` once that
+  # sign-in file is a day old, and counts the renewal done only when the file
+  # moved.
+  #
+  # What CI does NOT exercise: a real Google token renewal for Antigravity, and
+  # the clearing of a rejected mark after one. The sandbox cannot reach Google
+  # and holds no real Google sign-in, so here the renewal can only fail. Mark
+  # clearing after a renewal is harness-neutral core, covered end to end by
+  # the Codex and Claude renewal tests (e2e/codex_login_renewal_test.exs,
+  # e2e/claude_sign_in_renewal_test.exs).
+  #
+  # What this test does exercise, with nothing stood in: the packaged gateway
+  # with Antigravity enabled on the real, sha256-pinned `agy` release
+  # (downloaded from its pinned URL outside the loopback sandbox and checked
+  # against priv/antigravity/releases.json), the model catalog's renewal pass,
+  # the adapter's due check on the sign-in file's age, and the real
+  # `agy usage` through the target helper. The sign-in file holds placeholder
+  # bytes only. `agy` cannot renew it, so the gateway records that the renewal
+  # did not renew it, the file is left as it was, and no rejected mark or
+  # credential incident is cleared or created.
+  use Tightbeam.E2E.Case, area: "converse", harnesses: ["claude"]
+
+  alias Tightbeam.ClientE2E.Substrate
+  alias Tightbeam.E2E
+  alias Tightbeam.E2E.Sandbox
+
+  @placeholder ~s({"access_token":"e2e-placeholder","refresh_token":"e2e-placeholder",) <>
+                 ~s("token_type":"Bearer","expiry":"2000-01-01T00:00:00Z"})
+
+  @tag stands_in:
+         "Nothing: the real pinned agy runs and cannot reach Google. CI does not exercise " <>
+           "a real Google token renewal for Antigravity, nor clearing a rejected mark after one"
+  test "an Antigravity sign-in agy cannot renew is left as it was", context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    machine = E2E.machine()
+
+    agy = install_agy!()
+    native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-home"))
+    profile = Path.join([native, ".gemini", "antigravity-cli"])
+    token = Path.join(profile, "antigravity-oauth-token")
+
+    for dir <- [native, Path.join(native, ".gemini"), profile] do
+      File.mkdir_p!(dir)
+      File.chmod!(dir, 0o700)
+    end
+
+    # Antigravity on the pinned agy and a private native profile, with provider
+    # accounts on so its shared account is registered.
+    env = [
+      {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
+      {"TIGHTBEAM_ANTIGRAVITY_CLI", agy},
+      {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native},
+      {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
+    ]
+
+    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, fn -> :ok end, env)
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+
+    assert await(fn -> account(ctx, machine) != nil end),
+           "Antigravity's shared account was not registered:\n" <>
+             File.read!(ctx.gateway.log_path)
+
+    # While the gateway is stopped: a sign-in file last saved two days ago, and
+    # a rejected mark on the account, as a turn records it.
+    saved_at = System.os_time(:second) - 2 * 86_400
+    parent = self()
+
+    age_and_reject = fn ->
+      File.write!(token, @placeholder)
+      File.chmod!(token, 0o600)
+      File.touch!(token, saved_at)
+
+      sql!(ctx, """
+      UPDATE provider_accounts SET loginState='needs_sign_in', loginReason='rejected_by_provider'
+      WHERE harness='antigravity' AND slot='shared' AND host='#{machine}';
+      """)
+
+      send(parent, {:incidents_before, incidents(ctx, machine)})
+      File.rename!(ctx.gateway.log_path, ctx.gateway.log_path <> ".before-renewal")
+      :ok
+    end
+
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, age_and_reject, [{"TIGHTBEAM_SIGN_IN_RENEWAL", "true"}])
+
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+    assert_received {:incidents_before, incidents_before}
+
+    not_renewed = "sign-in renewal for antigravity on #{machine} did not renew it: "
+
+    assert await(fn -> File.read!(ctx.gateway.log_path) =~ not_renewed end),
+           "the gateway did not record agy's renewal attempt:\n" <>
+             File.read!(ctx.gateway.log_path)
+
+    refute File.read!(ctx.gateway.log_path) =~
+             "sign-in for antigravity on #{machine} renewed before it expired"
+
+    # The real agy ran in the sandbox: it creates its installation id in the
+    # native profile on first run.
+    assert File.regular?(Path.join(profile, "installation_id")),
+           "agy never ran in the native profile"
+
+    assert File.stat!(token, time: :posix).mtime == saved_at,
+           "the sign-in file moved, but agy cannot have renewed it"
+
+    assert File.read!(token) == @placeholder
+
+    assert account(ctx, machine) == ["needs_sign_in", "rejected_by_provider"],
+           "the rejected mark changed: #{inspect(account(ctx, machine))}"
+
+    assert incidents(ctx, machine) == incidents_before,
+           "credential incidents changed: #{inspect(incidents(ctx, machine))}"
+
+    assert_rows(ctx, rows)
+  end
+
+  defp account(ctx, machine) do
+    ctx.base_dir
+    |> Substrate.query(
+      "SELECT loginState, loginReason FROM provider_accounts " <>
+        "WHERE harness='antigravity' AND slot='shared' AND host='#{machine}' " <>
+        "AND loginState != 'removed'"
+    )
+    |> case do
+      [row] -> [row["loginState"], row["loginReason"]]
+      _ -> nil
+    end
+  end
+
+  defp incidents(ctx, machine) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT id, state FROM terminal_credential_incidents " <>
+        "WHERE harness='antigravity' AND host='#{machine}' ORDER BY id"
+    )
+  end
+
+  # The pinned agy release for this platform, fetched once per run from its
+  # pinned URL (outside the sandbox) and checked against the archive's sha512
+  # and the executable's sha256 in priv/antigravity/releases.json, as the
+  # gateway's own provisioning does.
+  defp install_agy! do
+    repo = Path.expand("..", __DIR__)
+
+    releases =
+      repo |> Path.join("priv/antigravity/releases.json") |> File.read!() |> JSON.decode!()
+
+    platform = platform()
+
+    release =
+      Enum.find(releases, &(&1["platform"] == platform and Map.has_key?(&1, "url"))) ||
+        flunk("no pinned agy release with a download for #{platform}")
+
+    dir = Path.join([E2E.config().run_root, "antigravity-cli", release["version"]])
+    agy = Path.join(dir, "agy")
+
+    :global.trans({__MODULE__, :install_agy}, fn ->
+      unless File.regular?(agy) and digest(agy, :sha256) == release["sha256"] do
+        File.mkdir_p!(dir)
+        archive = Path.join(dir, "release.tar.gz")
+        curl = System.find_executable("curl") || flunk("no curl on PATH")
+
+        {out, code} =
+          System.cmd(curl, ["-fsSL", "--max-time", "600", "-o", archive, release["url"]],
+            stderr_to_stdout: true
+          )
+
+        assert code == 0, "downloading agy failed (exit #{code}): #{out}"
+        assert digest(archive, :sha512) == release["sha512"], "agy archive checksum mismatch"
+
+        extracted = Path.join(dir, "antigravity")
+        File.rm(extracted)
+
+        :ok =
+          :erl_tar.extract(String.to_charlist(archive), [
+            :compressed,
+            {:cwd, String.to_charlist(dir)},
+            {:files, [~c"antigravity"]}
+          ])
+
+        assert digest(extracted, :sha256) == release["sha256"], "agy executable checksum mismatch"
+        File.chmod!(extracted, 0o700)
+        File.rename!(extracted, agy)
+        File.rm!(archive)
+      end
+    end)
+
+    agy
+  end
+
+  defp platform do
+    cpu = :erlang.system_info(:system_architecture) |> to_string() |> String.split("-") |> hd()
+
+    case {:os.type(), cpu} do
+      {{:unix, :linux}, cpu} when cpu in ["x86_64", "amd64"] -> "linux_x86_64"
+      {{:unix, :linux}, cpu} when cpu in ["aarch64", "arm64"] -> "linux_arm64"
+      {{:unix, :darwin}, cpu} when cpu in ["aarch64", "arm64"] -> "darwin_arm64"
+      other -> flunk("no pinned agy for #{inspect(other)}")
+    end
+  end
+
+  defp digest(path, algorithm) do
+    path
+    |> File.stream!(65_536)
+    |> Enum.reduce(:crypto.hash_init(algorithm), &:crypto.hash_update(&2, &1))
+    |> :crypto.hash_final()
+    |> Base.encode16(case: :lower)
+  end
+
+  defp await(check, deadline \\ System.monotonic_time(:millisecond) + 180_000) do
+    cond do
+      check.() ->
+        true
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        false
+
+      true ->
+        Process.sleep(1_000)
+        await(check, deadline)
+    end
+  end
+
+  defp sql!(ctx, statements) do
+    case System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), statements],
+           stderr_to_stdout: true
+         ) do
+      {_out, 0} -> :ok
+      {out, code} -> flunk("sqlite3 exited #{code}: #{out}")
+    end
+  end
+end
