@@ -53,8 +53,7 @@ defmodule Tightbeam.Wire.Socket do
 
   @behaviour WebSock
 
-  require Logger
-  alias Tightbeam.{ConnRegistry, DB, Devices, Dispatch, ErrorDiagnostic, Org, Projection}
+  alias Tightbeam.{ConnRegistry, Devices, Dispatch, ErrorDiagnostic, Org, Projection}
   alias Tightbeam.Wire.{OperatorSession, Payloads}
 
   @typedoc "Socket state; `conn_ref` is nil until authed."
@@ -577,114 +576,12 @@ defmodule Tightbeam.Wire.Socket do
     Payloads.wire_error(error[:code] || "server_error", error[:message], id, diagnostic)
   end
 
-  defp seed_main_stream(user_id, state) do
-    key = Org.personal_session_key(user_id)
-
-    if Org.get(db(state), key) do
-      :ok
-    else
-      defaults = Map.fetch!(state.deps, :defaults)
-      host = Tightbeam.Placement.local_host_name()
-
-      case Tightbeam.Harness.Route.seed(defaults, host) do
-        {:ok, route} -> create_main_stream(user_id, key, state, defaults.model, host, route)
-        {:error, denial} -> main_seed_failed("route", denial_code(denial))
-      end
-    end
-  end
-
-  defp create_main_stream(user_id, key, state, model, host, route) do
-    case DB.transaction(db(state), fn txn ->
-           case DB.Txn.q(txn, "SELECT 1 FROM sessions WHERE sessionKey = ?1", [key]) do
-             [[1]] ->
-               :ok
-
-             [] ->
-               archetype =
-                 case DB.Txn.q(
-                        txn,
-                        "SELECT value FROM org_settings WHERE key = 'default-archetype'"
-                      ) do
-                   [[configured]] -> configured
-                   [] -> "default"
-                 end
-
-               Org.create_in_txn(txn, %{
-                 session_key: key,
-                 display_name: Org.initial_display_name_in_txn(txn, "Main"),
-                 kind: "main",
-                 is_built_in: true,
-                 order_index: 0,
-                 owner_user_id: user_id,
-                 origin: "user:#{user_id}",
-                 archetype: archetype,
-                 host: host,
-                 harness: route.harness,
-                 provider: route.provider,
-                 model: model
-               })
-           end
-         end) do
-      {:ok, _session} ->
-        :ok
-
-      {:error, %Tightbeam.Org.DisplayNameError{} = error} ->
-        {:error, error.code, error.message}
-
-      # A concurrent creation of the same session still succeeds; otherwise the
-      # failure's class is logged before the generic refusal.
-      {:error, %Tightbeam.DB.Error{} = error} ->
-        if Org.get(db(state), key) do
-          :ok
-        else
-          main_seed_failed("create", inspect(error.__struct__))
-        end
-
-      {:error, error} ->
-        if Org.get(db(state), key) do
-          :ok
-        else
-          main_seed_failed("create", failure_class(error))
-        end
-    end
-  end
-
   defp seed_main_stream_for_chat(subscriptions, user_id, state) do
     if MapSet.member?(subscriptions, "chat") do
-      with :ok <- seed_main_stream(user_id, state) do
-        Tightbeam.FirstRunTour.ensure(db(state), Map.fetch!(state.deps, :defaults))
-      end
+      Tightbeam.MainSession.ensure(db(state), user_id, Map.fetch!(state.deps, :defaults))
     else
       :ok
     end
-  end
-
-  # Logged server-side only: the fixed phase and a class or refusal code, never
-  # the error's message or the session's settings.
-  defp main_seed_failed(phase, cause) do
-    Logger.warning("personal session seed failed phase=#{phase} cause=#{cause}")
-    main_seed_error()
-  end
-
-  # Route refusals carry a code from a fixed set; the one bare reason the
-  # route resolver returns is named, any other is not.
-  defp denial_code(%{code: code}) when is_binary(code), do: code
-  defp denial_code(:unknown_host), do: "unknown_host"
-  defp denial_code(_denial), do: "other"
-
-  # An exception is named by its module, only when that is a loaded exception
-  # module (a map can claim any __struct__); a transaction's own atom reason is
-  # not named.
-  defp failure_class(%{__exception__: true, __struct__: module}) when is_atom(module) do
-    if Code.ensure_loaded?(module) and function_exported?(module, :exception, 1),
-      do: inspect(module),
-      else: "other"
-  end
-
-  defp failure_class(_reason), do: "other"
-
-  defp main_seed_error do
-    {:error, "server_error", "could not initialize the personal session"}
   end
 
   defp replay_cursors(msg, user_id, state) do

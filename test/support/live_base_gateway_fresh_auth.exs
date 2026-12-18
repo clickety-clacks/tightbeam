@@ -1,7 +1,12 @@
 import ExUnit.Assertions
+import Plug.Conn
+import Plug.Test
 alias Tightbeam.{Devices, Gateway, Harness, Model, ModelCatalog, Org}
 
 Tightbeam.GuardGatewayFixture.run!(fn %{base: base, db: db, config: config} ->
+  # Plug.Test reads :plug's environment; this VM starts no applications.
+  _ = Application.load(:plug)
+
   {:paired, _} =
     Devices.pair(db, %{
       device_id: "first-fixture",
@@ -25,7 +30,7 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, db: db, config: config} ->
       _ -> false
     end)
 
-  {Tightbeam.Wire.Router, socket_deps} = Keyword.fetch!(bandit_opts, :plug)
+  {Tightbeam.Wire.Router, router_opts} = Keyword.fetch!(bandit_opts, :plug)
 
   {:pending, pending} =
     Devices.pair(db, %{
@@ -70,11 +75,12 @@ Tightbeam.GuardGatewayFixture.run!(fn %{base: base, db: db, config: config} ->
     assert {[], {:unavailable, :not_derived}} =
              ModelCatalog.get("testhost", "claude", ModelCatalog)
 
-    {:ok, socket} = Tightbeam.Wire.Socket.init(socket_deps)
-    auth = %{"type" => "auth", "token" => device.token, "deviceId" => device.device_id}
+    seeded =
+      conn(:post, "/api/setup/main-session", "{}")
+      |> put_req_header("authorization", "Bearer " <> device.token)
+      |> Tightbeam.Wire.Router.call(router_opts)
 
-    assert {:push, _frames, _state} =
-             Tightbeam.Wire.Socket.handle_in({JSON.encode!(auth), opcode: :text}, socket)
+    assert seeded.status == 200, seeded.resp_body
 
     assert %{harness: "claude", provider: "anthropic", model: %Model{family: "claude-fable-5"}} =
              Org.get(db, Org.personal_session_key(device.user_id))
