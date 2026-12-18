@@ -185,39 +185,49 @@ defmodule Tightbeam.ProviderAccounts do
 
       if active != [] do
         raise Schema.ShapeError,
-          message: "cannot disable provider accounts while a managed Claude home is committed"
+          message: "cannot disable provider accounts while a managed login home is committed"
       end
     end
 
     :ok
   end
 
-  @doc false
-  def committed_claude_home(db, host, slot) do
+  @doc "The sign-in home last committed for an account, including a removed one."
+  def login_home_of(db, account_id) do
+    {:ok, rows} =
+      DB.query(db, "SELECT epoch, path FROM account_home_epochs WHERE accountId = ?1", [
+        account_id
+      ])
+
+    one(rows, fn [epoch, path] -> %{epoch: epoch, path: path} end)
+  end
+
+  @doc "The committed sign-in home for a harness's login slot on a host, if any."
+  def committed_home(db, host, harness, slot) do
     {:ok, rows} =
       DB.query(
         db,
         """
         SELECT home.epoch, home.path FROM account_home_epochs AS home
         JOIN provider_accounts AS account ON account.id = home.accountId
-        WHERE account.host = ?1 AND account.harness = 'claude' AND account.slot = ?2
+        WHERE account.host = ?1 AND account.harness = ?2 AND account.slot = ?3
           AND account.loginState != 'removed'
         """,
-        [host, slot]
+        [host, to_string(harness), slot]
       )
 
     one(rows, fn [epoch, path] -> %{epoch: epoch, path: path} end)
   end
 
   @doc false
-  def publish_claude_home(db, host, slot, %{epoch: epoch, path: path}, registration) do
+  def publish_home(db, host, harness, slot, %{epoch: epoch, path: path}, registration) do
     alias Tightbeam.AccountWriter
 
     {base_dir, ssh} = registration || {nil, nil}
     now = System.system_time(:millisecond)
 
     DB.transaction(db, fn txn ->
-      with :ok <- AccountWriter.idle_in_txn(txn, "claude:#{slot}@#{host}") do
+      with :ok <- AccountWriter.idle_in_txn(txn, "#{harness}:#{slot}@#{host}") do
         rows =
           Txn.q(
             txn,
@@ -227,13 +237,13 @@ defmodule Tightbeam.ProviderAccounts do
               identityReason=CASE WHEN identityKey IS NULL THEN 'not_exposed_by_provider' END,
               signedInAt=MAX(COALESCE(signedInAt, 0)+1, ?3),
               updatedAt=?3, rowVersion=MAX(rowVersion+1, ?3)
-            WHERE host=?1 AND harness='claude' AND slot=?2 AND loginState!='removed'
+            WHERE host=?1 AND harness=?6 AND slot=?2 AND loginState!='removed'
               AND (?4 IS NULL OR EXISTS (
                 SELECT 1 FROM hosts WHERE name=?1 AND baseDir=?4 AND ssh IS ?5
               ))
             RETURNING id
             """,
-            [host, slot, now, base_dir, ssh]
+            [host, slot, now, base_dir, ssh, to_string(harness)]
           )
 
         case rows do
@@ -257,17 +267,17 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   @doc false
-  def retire_shared_claude_home(db, host) do
+  def retire_shared_home(db, host, harness) do
     DB.transaction(db, fn txn ->
-      with :ok <- Tightbeam.AccountWriter.idle_in_txn(txn, "claude:shared@#{host}") do
+      with :ok <- Tightbeam.AccountWriter.idle_in_txn(txn, "#{harness}:shared@#{host}") do
         Txn.q(
           txn,
           """
           DELETE FROM account_home_epochs WHERE accountId IN (
-            SELECT id FROM provider_accounts WHERE host=?1 AND harness='claude' AND slot='shared'
+            SELECT id FROM provider_accounts WHERE host=?1 AND harness=?2 AND slot='shared'
           )
           """,
-          [host]
+          [host, to_string(harness)]
         )
 
         :ok
@@ -289,22 +299,6 @@ defmodule Tightbeam.ProviderAccounts do
     one(rows, &Map.new(Enum.zip(@serving_fields, &1)))
   end
 
-  @doc false
-  def committed_claude_home(db, host, slot) do
-    {:ok, rows} =
-      DB.query(
-        db,
-        """
-        SELECT home.epoch, home.path FROM account_home_epochs AS home
-        JOIN provider_accounts AS account ON account.id = home.accountId
-        WHERE account.host = ?1 AND account.harness = 'claude' AND account.slot = ?2
-          AND account.loginState != 'removed'
-        """,
-        [host, slot]
-      )
-
-    one(rows, fn [epoch, path] -> %{epoch: epoch, path: path} end)
-  end
 
   @doc false
   def ensure_pointer_schema(db) do
@@ -664,7 +658,7 @@ defmodule Tightbeam.ProviderAccounts do
       )
 
       if Txn.changes(txn) == 1 do
-        publish_claude_home_in_txn(txn, account_id, home)
+        publish_home_in_txn(txn, account_id, home)
         Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
         Tightbeam.AccountSelection.request_probe_if_parked_in_txn(txn, account_id, now)
       else
@@ -673,19 +667,19 @@ defmodule Tightbeam.ProviderAccounts do
     end)
   end
 
-  defp publish_claude_home_in_txn(_txn, _id, nil), do: :ok
+  defp publish_home_in_txn(_txn, _id, nil), do: :ok
 
-  defp publish_claude_home_in_txn(txn, id, :canonical) do
+  defp publish_home_in_txn(txn, id, :canonical) do
     Txn.q(txn, "DELETE FROM account_home_epochs WHERE accountId = ?1", [id])
   end
 
-  defp publish_claude_home_in_txn(txn, id, %{epoch: epoch, path: path}) do
+  defp publish_home_in_txn(txn, id, %{epoch: epoch, path: path}) do
     Txn.q(
       txn,
       """
       INSERT INTO account_home_epochs (accountId, epoch, path)
       SELECT id, ?2, ?3 FROM provider_accounts
-      WHERE id = ?1 AND harness = 'claude' AND kind = 'subscription'
+      WHERE id = ?1
       ON CONFLICT(accountId) DO UPDATE SET epoch = excluded.epoch, path = excluded.path
       """,
       [id, epoch, path]

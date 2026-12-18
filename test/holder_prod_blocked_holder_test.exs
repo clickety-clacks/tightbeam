@@ -1,7 +1,7 @@
 defmodule Tightbeam.HolderProdBlockedHolderTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{ConnRegistry, DB, HolderProd, Ledger, Model, NoticeBatcher, Org, Wakes}
+  alias Tightbeam.{DB, HolderProd, Ledger, Model, NoticeBatcher, Org, Wakes}
 
   @hour 3_600_000
   @step div(@hour, 4)
@@ -23,9 +23,8 @@ defmodule Tightbeam.HolderProdBlockedHolderTest do
     :ok = Org.put_setting(db, "holder-prod-hourly-cap", to_string(@cap))
     query!(db, "INSERT INTO users(userId,isAdmin,createdAt) VALUES ('fixture-owner',0,1)")
 
-    start_supervised!({ConnRegistry, name: :holder_prod_blocked_registry})
     start_supervised!({LaneStub, :holder_prod_blocked_lane})
-    opts = [conn_registry: :holder_prod_blocked_registry, lane_manager: :holder_prod_blocked_lane]
+    opts = [lane_manager: :holder_prod_blocked_lane]
     start = System.system_time(:millisecond) - 20 * @hour
 
     # Prodded while idle; a message then queues a turn before the prod is delivered.

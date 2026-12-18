@@ -36,7 +36,6 @@ defmodule Tightbeam.ReminderTransactionTest do
   test "a mixed actual carrier settles its reminder source once without borrowing carrier assignment",
        %{db: db} do
     registry = :"reminder_carrier_registry_#{System.unique_integer([:positive])}"
-    start_supervised!({Tightbeam.ConnRegistry, name: registry})
     lane = start_supervised!({CarrierDoorbell, self()})
 
     assert {:ok, reminder} =
@@ -73,7 +72,6 @@ defmodule Tightbeam.ReminderTransactionTest do
 
     assert [carrier] =
              Tightbeam.NoticeBatcher.recover(db, System.system_time(:millisecond) + 1_000,
-               conn_registry: registry,
                lane_manager: lane
              )
 

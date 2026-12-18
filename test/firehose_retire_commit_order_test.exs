@@ -2,7 +2,6 @@ defmodule Tightbeam.Firehose.RetireCommitOrderTest do
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{
-    ConnRegistry,
     DB,
     Dispatch,
     Gateway,
@@ -17,7 +16,6 @@ defmodule Tightbeam.Firehose.RetireCommitOrderTest do
 
   setup do
     start_supervised!({Hub, name: Hub})
-    start_supervised!({ConnRegistry, name: ConnRegistry})
     :ok
   end
 

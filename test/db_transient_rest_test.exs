@@ -41,14 +41,12 @@ defmodule Tightbeam.DBTransientRestTest do
         model: Model.new("fable")
       })
 
-    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
-
     opts =
       Router.init(
         db: db,
         base_dir: tmp,
         cli_token: "test-token",
-        handlers: Gateway.handlers(%{db: db, base_dir: tmp, conn_registry: registry})
+        handlers: Gateway.handlers(%{db: db, base_dir: tmp})
       )
 
     %{db: db, path: path, tmp: tmp, device: device, session: session, opts: opts}

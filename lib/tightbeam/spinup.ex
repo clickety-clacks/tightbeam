@@ -339,11 +339,12 @@ defmodule Tightbeam.Spinup do
                       {:ok,
                        "reached; directories ensured; #{adapter_detail}; credentials present"}
                     else
+                      auth_dir = module.credential_auth_dir(host.base_dir, home)
+
                       credential_location =
                         cond do
-                          module == Tightbeam.Harness.Cursor ->
-                            store = Credentials.store_dir(host.base_dir, :cursor)
-                            "Tightbeam keeps its own credential under #{store}."
+                          auth_dir not in [nil, home] ->
+                            "Tightbeam keeps its own credential under #{auth_dir}."
 
                           credential_provider == :local_openai ->
                             auth_dir = Providers.providers_dir(host.base_dir)

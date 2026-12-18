@@ -14,10 +14,9 @@ defmodule Tightbeam.NoticeDrainTest do
       VALUES('recipient','recipient','owner','user:owner','default','claude','anthropic','claude-sonnet-5','local',1,1);
       """)
 
-    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
     lane_name = :"notice_drain_lane_#{System.unique_integer([:positive])}"
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane_name})
-    opts = [conn_registry: registry, lane_manager: lane_name]
+    opts = [lane_manager: lane_name]
     %{db: db, delivery_opts: opts}
   end
 

@@ -115,8 +115,6 @@ defmodule Tightbeam.GuardGatewayFixture do
     for name <- ["claude", "codex", "fixture", "npm", "ssh"],
         do: assert(System.find_executable(name) == Path.join(bin, name))
 
-    {:ok, registry} = Tightbeam.ConnRegistry.start_link(name: Tightbeam.ConnRegistry)
-
     config = %{
       base_dir: base,
       cwd: base,
@@ -135,7 +133,6 @@ defmodule Tightbeam.GuardGatewayFixture do
       assert :ok = DB.assert_base_admitted!(db, base)
       refute File.exists?(tripwire)
     after
-      :ok = GenServer.stop(registry)
       :ok = GenServer.stop(db)
     end
   end

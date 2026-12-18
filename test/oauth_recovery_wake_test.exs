@@ -2,7 +2,6 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{
-    ConnRegistry,
     Credentials,
     DB,
     Devices,
@@ -50,7 +49,6 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
     :ok = Tightbeam.Schema.ensure_all(db)
 
     register_hosts(db, [{@host, %{ssh: nil, base_dir: base, cli_bin: nil}}])
-    start_supervised!({ConnRegistry, name: registry})
     start_supervised!({LaneProbe, {lane, self()}})
 
     assert %{user_id: @owner} = Devices.add_user(db, @owner, true)
@@ -358,7 +356,6 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
         sender: wake.origin,
         target_gate: wake,
         fire_wake_in_txn: true,
-        conn_registry: ctx.registry,
         lane_manager: ctx.lane
       )
     end
@@ -373,7 +370,7 @@ defmodule Tightbeam.OAuthRecoveryWakeTest do
              db: ctx.db,
              deliver: deliver,
              tick_ms: 86_400_000,
-             delivery_opts: [conn_registry: ctx.registry, lane_manager: ctx.lane]
+             delivery_opts: [lane_manager: ctx.lane]
            ]
          ]}
     })

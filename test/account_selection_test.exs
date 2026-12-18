@@ -617,7 +617,7 @@ defmodule Tightbeam.AccountSelectionTest do
 
     assert :ok = ProviderAccounts.ensure_home_schema(db)
     slot_home = Homes.home_path(base, host, :claude, slot)
-    home = Homes.claude_epoch_home(slot_home, "probe-fixture")
+    home = Homes.login_home(slot_home, "probe-fixture")
 
     assert {:ok, :ok} =
              ProviderAccounts.mark_signed_in(

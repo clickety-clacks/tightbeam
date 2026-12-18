@@ -157,6 +157,56 @@ defmodule Tightbeam.Harness.Fixture do
   end
 
   @impl true
+  def account_shared_entries(target, machine),
+    do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["conversations"])
+
+  @impl true
+  def account_sign_in(_target, home, _opts) do
+    {:ok,
+     %{
+       "method" => "secret",
+       "prompt" => "Fixture key",
+       "path" => Path.join(home, "fixture.json"),
+       "template" => %{"key" => "{{secret}}"}
+     }}
+  end
+
+  @impl true
+  def account_complete_sign_in(target, home, _opts) do
+    if credential_ready?(target, home),
+      do: {:ok, %{"identityReason" => "not_exposed_by_provider"}},
+      else: {:error, :account_sign_in_not_ready}
+  end
+
+  @impl true
+  def account_credential_entries, do: ["fixture.json"]
+
+  @impl true
+  def rechecks_credential?, do: false
+
+  @impl true
+  def credential_format, do: nil
+
+  @impl true
+  def credential_hollow_reason(_bytes), do: nil
+
+  @impl true
+  def banked_credential(bytes), do: bytes
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  @impl true
+  def recheck_credential(_target, _home, _kind, _opts), do: :unsupported
+
+  # This harness classifies no authentication evidence as terminal.
+  @impl true
+  def confirm_terminal_auth(_target, _home, _evidence, _opts), do: :not_terminal
+
+  @impl true
+  def credential_auth_dir(_base_dir, _home), do: nil
+
+  @impl true
   def credential_live?(_target, _home, _opts),
     do: {:unknown, :no_cheap_authenticated_probe}
 

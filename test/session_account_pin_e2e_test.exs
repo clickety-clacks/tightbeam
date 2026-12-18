@@ -5,9 +5,12 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   conversation. When a pinned account runs out, only the sessions pinned to it
   wait.
 
-  Codex and Claude each have two logins on one host. Every login runs in its own
-  adapter, keyed by its slot as in production; each adapter is a scripted ACP
-  process that records which login saw which call. The gateway runs its real
+  Codex, Claude, Pi and Antigravity each have two logins on one host. Every
+  login runs in its own adapter, keyed by its slot as in production; each
+  adapter is a scripted ACP process that records which login saw which call.
+  Pi's and Antigravity's logins each have their own committed login home, and
+  their adapters start in the home that Tightbeam resolves for the slot, so a
+  pinned turn is shown to run in the pinned account's home. The gateway runs its real
   lane manager, turn runner and verb handlers: pins are set through the `tune`
   verb and the `spawn` verb, and read back through `inspect` (what
   `tightbeam list` prints) and the session status read.
@@ -16,7 +19,6 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
 
   alias Tightbeam.{
     Archetypes,
-    ConnRegistry,
     DB,
     Devices,
     Gateway,
@@ -129,13 +131,27 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   @harnesses %{
     "codex" => %{provider: "openai", model: "gpt-test-large", atom: :codex},
     "claude" => %{provider: "anthropic", model: "claude-test-large", atom: :claude},
+    "pi" => %{provider: "opencode-go", model: "opencode-go/test-large", atom: :pi},
+    "antigravity" => %{provider: "antigravity", model: "gemini-test-large", atom: :antigravity},
     # The repository's test harness: no provider-account code of its own.
     "fixture" => %{provider: "fixture_provider", model: "fixture-model", atom: :fixture}
   }
 
+  # Harnesses whose logins have their own committed login homes here.
+  @home_harnesses ["pi", "antigravity"]
+
   setup do
     saved_env =
-      for key <- [:base_dir, :autostart, :local_host_name, :provider_accounts_enabled],
+      for key <- [
+            :base_dir,
+            :autostart,
+            :local_host_name,
+            :provider_accounts_enabled,
+            :antigravity_interactive,
+            :antigravity_cli,
+            :antigravity_native_home,
+            :antigravity_cli_pins
+          ],
           into: %{} do
         {key, Application.fetch_env(:tightbeam, key)}
       end
@@ -177,7 +193,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     bin_dir = Path.join(base, "bin")
     File.mkdir_p!(bin_dir)
 
-    for name <- ["claude", "codex", "cursor", "pi", "fixture"] do
+    for name <- ["claude", "codex", "cursor", "pi", "agy", "fixture"] do
       path = Path.join(bin_dir, name)
       File.write!(path, "#!/bin/sh\necho fixture-only\n")
       File.chmod!(path, 0o755)
@@ -188,6 +204,24 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     File.mkdir_p!(Path.dirname(installed_adapter))
     File.write!(installed_adapter, "#!/bin/sh\n")
     File.chmod!(installed_adapter, 0o755)
+    # Pi's installed ACP adapter at the version the harness pins.
+    pi_adapter = Path.join([base, "adapters", "node_modules", ".bin", "pi-acp"])
+    File.write!(pi_adapter, "#!/bin/sh\n")
+    File.chmod!(pi_adapter, 0o755)
+
+    pi_package =
+      Path.join([base, "adapters", "node_modules", Tightbeam.Harness.Pi.install_package()])
+
+    File.mkdir_p!(pi_package)
+
+    File.write!(
+      Path.join(pi_package, "package.json"),
+      JSON.encode!(%{"version" => Tightbeam.Harness.Pi.adapter_version()})
+    )
+
+    # Antigravity's vendor program, pinned by its digest as a verified release.
+    configure_antigravity!(base, Path.join(bin_dir, "agy"))
+
     fixture_home = Tightbeam.Homes.home_path(base, @host, :fixture)
     File.mkdir_p!(fixture_home)
     File.write!(Path.join(fixture_home, "fixture.json"), "fixture-token")
@@ -227,10 +261,27 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
         {:ok, :ok} =
           ProviderAccounts.mark_signed_in(db, row["id"], %{"identityReason" => "not_checked"})
 
+        if harness in @home_harnesses do
+          for {id, slot} <- [{shared, "shared"}, {row["id"], row["id"]}] do
+            slot_home = Tightbeam.Homes.home_path(base, @host, spec.atom, slot)
+            epoch = "epoch-#{slot}"
+            home = Tightbeam.Homes.login_home(slot_home, epoch)
+            File.mkdir_p!(home)
+
+            {:ok, :ok} =
+              ProviderAccounts.mark_signed_in(
+                db,
+                id,
+                %{"identityReason" => "not_checked"},
+                :subscription,
+                %{epoch: epoch, path: home}
+              )
+          end
+        end
+
         {harness, %{shared: shared, second: row["id"]}}
       end
 
-    start_supervised!({ConnRegistry, name: ConnRegistry})
     start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
     start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
 
@@ -257,18 +308,76 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     end
 
     adapters =
-      for harness <- Map.keys(@harnesses), login <- [:shared, :second], into: %{} do
+      for harness <- Map.keys(@harnesses) -- @home_harnesses,
+          login <- [:shared, :second],
+          into: %{} do
         {{harness, login}, adapter.(harness, login)}
       end
 
     routes =
       for {harness, ids} <- accounts,
+          harness not in @home_harnesses,
           {slot, login} <- [{"shared", :shared}, {ids.second, :second}],
           into: %{} do
         {{@harnesses[harness].atom, slot, @host}, adapters[{harness, login}]}
       end
 
-    start_supervised!({CoordinatorStub, fn key -> {:ok, Map.fetch!(routes, key), 1} end})
+    # Pi's and Antigravity's adapters start in the home Tightbeam resolves for
+    # the routed slot, the same resolution Placement launches them with; the
+    # adapter records that home as its login.
+    home_sup = :"session_account_pin_home_sup_#{nonce}"
+    start_supervised!({DynamicSupervisor, strategy: :one_for_one, name: home_sup}, id: home_sup)
+    {:ok, home_adapters} = start_supervised({Agent, fn -> %{} end})
+    home_config = %{base_dir: base, db: db, provider_accounts_enabled: true}
+    {:ok, target} = Tightbeam.Placement.account_target(home_config, @host)
+
+    home_route = fn {harness_id, identity, @host} = key ->
+      # Placement's slot for an adapter identity: an account's own slot, else
+      # the shared login (Pi runs its shared login in a per-session adapter).
+      slot = if String.starts_with?(identity, "acct_"), do: identity, else: "shared"
+
+      Agent.get_and_update(home_adapters, fn started ->
+        case started do
+          %{^key => pid} ->
+            {pid, started}
+
+          _ ->
+            home = Tightbeam.Credentials.resolved_home(home_config, target, harness_id, slot)
+
+            spec =
+              Enum.find_value(@harnesses, fn {_, spec} -> spec.atom == harness_id && spec end)
+
+            {:ok, pid} =
+              DynamicSupervisor.start_child(
+                home_sup,
+                {Adapter,
+                 harness: harness_id,
+                 cmd: [System.find_executable("node"), fake_script],
+                 env: [
+                   {"CAPTURE_PATH", capture_path},
+                   {"QUOTA_DIR", quota_dir},
+                   {"LOGIN", home},
+                   {"MODELS", JSON.encode!([spec.model])}
+                 ],
+                 cwd: home,
+                 db: db}
+              )
+
+            {pid, Map.put(started, key, pid)}
+        end
+      end)
+    end
+
+    start_supervised!(
+      {CoordinatorStub,
+       fn
+         {harness_id, _slot, _host} = key when harness_id in [:pi, :antigravity] ->
+           {:ok, home_route.(key), 1}
+
+         key ->
+           {:ok, Map.fetch!(routes, key), 1}
+       end}
+    )
 
     entry = fn family, provider ->
       %{
@@ -289,6 +398,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
          %{
            {@host, "codex"} => [entry.("gpt-test-large", :openai)],
            {@host, "claude"} => [entry.("claude-test-large", :anthropic)],
+           {@host, "pi"} => [entry.("opencode-go/test-large", :opencode_go)],
+           {@host, "antigravity"} => [entry.("gemini-test-large", :antigravity)],
            {@host, "fixture"} => [entry.("fixture-model", :fixture_provider)]
          }}
       )
@@ -406,6 +517,53 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       # "none" returns it to following the serving login.
       assert %{ok: true, account: %{id: ^shared, pinned: false}} =
                tune_account(ctx, session, "none")
+    end
+  end
+
+  for harness <- ["pi", "antigravity"] do
+    test "a #{harness} session pinned at spawn runs in the account's home and moves with its conversation",
+         ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      shared_home = home_of(ctx, harness, shared)
+      second_home = home_of(ctx, harness, second)
+      refute shared_home == second_home
+
+      # Serving moves to the second login, so only the pin can put the first
+      # turn on the shared one.
+      use_account(ctx.db, harness, second)
+
+      assert %{session_key: key} =
+               ctx.handlers["spawn"].(%{
+                 origin: "user:#{@user}",
+                 session_key: nil,
+                 params: %{
+                   display_name: "#{harness} pinned at spawn",
+                   idempotency_key: "#{harness}-pinned-at-spawn",
+                   account: shared
+                 }
+               })
+
+      assert %{harness: ^harness, host: @host} = Org.get(ctx.db, key)
+      assert %{id: ^shared, pinned: true} = listed_account(ctx, key)
+
+      first = send_message(ctx, key, "#{harness}_SPAWNED_PINNED")
+      assert_receive {:turn_terminal, ^key, ^first}, 10_000
+      assert turn(ctx.db, first) == ["delivered", nil, shared]
+      assert prompted_by(ctx, "#{harness}_SPAWNED_PINNED") == [shared_home]
+      assert [%{"sessionId" => conversation}] = calls(ctx, "session/new", shared_home)
+
+      # Re-pinned to the second login, the next turn runs in its home and
+      # loads the same conversation rather than starting one.
+      assert %{ok: true, account: %{id: ^second, pinned: true}} = tune_account(ctx, key, second)
+
+      moved = send_message(ctx, key, "#{harness}_REPINNED")
+      assert_receive {:turn_terminal, ^key, ^moved}, 10_000
+      assert turn(ctx.db, moved) == ["delivered", nil, second]
+      assert prompted_by(ctx, "#{harness}_REPINNED") == [second_home]
+      assert [%{"sessionId" => ^conversation}] = calls(ctx, "session/load", second_home)
+      assert calls(ctx, "session/new", second_home) == []
+      assert [%{"sessionId" => ^conversation}] = prompts(ctx, "#{harness}_REPINNED")
     end
   end
 
@@ -530,6 +688,42 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert %{code: "account_route_mismatch"} = tune_account(ctx, "cx-pinned", claude_second)
     assert %{code: "unknown_account"} = tune_account(ctx, "cx-pinned", "acct_missing")
     assert %{pinned: false} = listed_account(ctx, "cx-pinned")
+  end
+
+  defp configure_antigravity!(base, agy) do
+    native = Path.join(base, "antigravity-native")
+    File.mkdir_p!(Path.join([native, ".gemini", "antigravity-cli"]))
+
+    for dir <- [
+          native,
+          Path.join(native, ".gemini"),
+          Path.join([native, ".gemini", "antigravity-cli"])
+        ],
+        do: File.chmod!(dir, 0o700)
+
+    Application.put_env(:tightbeam, :antigravity_interactive, true)
+    Application.put_env(:tightbeam, :antigravity_cli, agy)
+    Application.put_env(:tightbeam, :antigravity_native_home, native)
+    digest = :crypto.hash(:sha256, File.read!(agy)) |> Base.encode16(case: :lower)
+
+    {platform, 0} =
+      System.cmd("/usr/bin/python3", [
+        "-I",
+        "-c",
+        "import platform; m = platform.machine().lower(); " <>
+          "c = {'aarch64': 'arm64', 'arm64': 'arm64', 'amd64': 'x86_64'}.get(m, m); " <>
+          "print(platform.system().lower() + '_' + c)"
+      ])
+
+    Application.put_env(:tightbeam, :antigravity_cli_pins, %{
+      digest => %{"platform" => String.trim(platform), "version" => "stand-in", "args" => []}
+    })
+  end
+
+  defp home_of(ctx, harness, account_id) do
+    %{"slot" => slot} = ProviderAccounts.get(ctx.db, account_id)
+    %{path: path} = ProviderAccounts.committed_home(ctx.db, @host, harness, slot)
+    path
   end
 
   defp tune_account(ctx, session_key, account) do

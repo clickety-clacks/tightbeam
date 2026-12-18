@@ -49,7 +49,7 @@ end
 
 defmodule GuardReattach do
   import ExUnit.Assertions
-  alias Tightbeam.{ConnRegistry, EventLog, Gateway, Ledger, Model, Org, Projection}
+  alias Tightbeam.{EventLog, Gateway, Ledger, Model, Org, Projection}
   alias Tightbeam.GatewayTurnFixture.CoordinatorStub
   alias GuardLoadWithoutOwnerReadAdapterStub, as: AdapterStub
 
@@ -70,16 +70,6 @@ defmodule GuardReattach do
       {:ok, lane} = GenServer.start_link(GuardReattachDoorbell, self())
       {:ok, adapter} = AdapterStub.start_link(self())
       {:ok, coordinator} = CoordinatorStub.start_link({adapter, self()})
-      exact_registry = Tightbeam.ConnRegistry
-
-      {:ok, _ref, nil} =
-        ConnRegistry.register(exact_registry, %{
-          pid: self(),
-          user_id: "carla",
-          device_id: "load-apply-failure",
-          is_admin: false,
-          subscriptions: MapSet.new(["chat"])
-        })
 
       try do
         {Tightbeam.LaneManager, lane_opts} =
@@ -92,7 +82,6 @@ defmodule GuardReattach do
         assert :appended =
                  Gateway.deliver_prompt("k1", "user:carla", "ping",
                    db: db,
-                   conn_registry: exact_registry,
                    lane_manager: lane,
                    device_id: "load-apply-failure",
                    client_message_id: "c_load_apply_failure"
@@ -125,38 +114,6 @@ defmodule GuardReattach do
       end
     end)
   end
-
-  defp collect_pushes(0, acc), do: Enum.reverse(acc)
-
-  defp collect_pushes(n, acc) do
-    receive do
-      {:push, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:push_message, _key, _seq, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:ensure_lane, _key} -> collect_pushes(n, acc)
-    after
-      1_000 -> flunk("timed out collecting golden frames")
-    end
-  end
-
-  defp frame_name(%{"type" => "message", "role" => role}), do: "message:#{role}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "prompt_turn_state",
-         "payload" => %{"state" => state}
-       }),
-       do: "turn:#{state}"
-
-  defp frame_name(%{"type" => "typing", "active" => active}), do: "typing:#{active}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "activity",
-         "payload" => %{"isActive" => active}
-       }),
-       do: "activity:#{active}"
-
-  defp frame_name(%{"type" => "ack"}), do: "ack"
 end
 
 GuardReattach.run()

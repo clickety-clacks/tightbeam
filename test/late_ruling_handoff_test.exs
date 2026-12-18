@@ -73,7 +73,6 @@ defmodule Tightbeam.LateRulingHandoffTest do
 
   alias Tightbeam.{
     Assignments,
-    ConnRegistry,
     DB,
     Escalation,
     Ledger,
@@ -106,7 +105,6 @@ defmodule Tightbeam.LateRulingHandoffTest do
     insert_user!(db, "carla")
 
     ensure_main_session(db, "carla")
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
     register_hosts(db, %{

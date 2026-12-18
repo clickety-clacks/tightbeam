@@ -4,7 +4,6 @@ defmodule Tightbeam.Productions.BubbleTest do
   alias Tightbeam.{
     Assignments,
     ConditionFacts,
-    ConnRegistry,
     DB,
     HarnessHealth,
     Ledger,
@@ -142,42 +141,6 @@ defmodule Tightbeam.Productions.BubbleTest do
     def handle_call(request, _from, state), do: {:reply, GenServer.call(state.db, request), state}
   end
 
-  # Exercise the real registry implementation until the first terminal-alert
-  # transaction has committed, then disconnect that local publication handoff.
-  defmodule OwnerAlertDisconnect do
-    use GenServer
-    def start_link(args), do: GenServer.start_link(__MODULE__, args, name: Tightbeam.ConnRegistry)
-
-    def init({db, observer}) do
-      {:ok, registry} = Tightbeam.ConnRegistry.init(:ok)
-      {:ok, %{db: db, observer: observer, registry: registry}}
-    end
-
-    def handle_call({:publish_message, _, _, _, _, _} = request, from, state) do
-      {:ok, [[completed]]} =
-        Tightbeam.DB.query(
-          state.db,
-          "SELECT COUNT(*) FROM lifecycle_events WHERE kind='lineage_exhausted'"
-        )
-
-      if completed > 0 do
-        send(state.observer, {:owner_alert_committed, completed})
-        {:stop, :owner_alert_publication_interrupted, state}
-      else
-        forward(request, from, state)
-      end
-    end
-
-    def handle_call(request, from, state), do: forward(request, from, state)
-
-    defp forward(request, from, state) do
-      {:reply, reply, registry} =
-        Tightbeam.ConnRegistry.handle_call(request, from, state.registry)
-
-      {:reply, reply, %{state | registry: registry}}
-    end
-  end
-
   # Select a real active ancestor, then temporarily remove its row only
   # during the real delivery transaction. Gateway must observe no_session_row;
   # the exact row is restored before commit and FK enforcement is restored.
@@ -254,11 +217,6 @@ defmodule Tightbeam.Productions.BubbleTest do
   #     └─ supervisor
   #          └─ holder
   setup tags do
-    case ConnRegistry.start_link(name: Tightbeam.ConnRegistry) do
-      {:ok, _pid} -> :ok
-      {:error, {:already_started, _pid}} -> :ok
-    end
-
     # The bubble's notice enqueue rings the real LaneManager name; answer the
     # doorbell so delivery completes without a lane runtime in the test.
     start_supervised!({LaneDoorbell, Tightbeam.LaneManager})
@@ -2577,10 +2535,8 @@ defmodule Tightbeam.Productions.BubbleTest do
   for {terminal, boundary} <- [
         {"failed", :complete},
         {"canceled", :complete},
-        {"failed", :publication_interrupted},
         {"failed", :transaction_refused},
-        {"failed", :target_skipped},
-        {"failed", :target_skipped_publication_interrupted}
+        {"failed", :target_skipped}
       ] do
     description =
       "separate failed decisions share a #{terminal} bubble carrier without losing either cause"
@@ -2657,7 +2613,7 @@ defmodule Tightbeam.Productions.BubbleTest do
       assert :ok = Tightbeam.Schema.ensure_all(ctx.db)
 
       terminal_seqs =
-        if unquote(boundary) in [:target_skipped, :target_skipped_publication_interrupted] do
+        if unquote(boundary) == :target_skipped do
           assert :ok = Tightbeam.Productions.BubbleSweeper.ensure_schema(ctx.db)
 
           assert {:ok, _} =
@@ -2668,8 +2624,6 @@ defmodule Tightbeam.Productions.BubbleTest do
                    )
 
           proxy = start_supervised!({MissingTargetDB, {ctx.db, ctx.main.session_key, self()}})
-          interrupted? = unquote(boundary) == :target_skipped_publication_interrupted
-          if interrupted?, do: disconnect_owner_alert!(ctx.db)
 
           sweeper =
             start_supervised!(
@@ -2677,20 +2631,7 @@ defmodule Tightbeam.Productions.BubbleTest do
                db: proxy, name: :"skipped_bubble_sweeper_#{ctx.db}"}
             )
 
-          # The boot tick precedes this call: containment must not advance the
-          # cursor past a group whose original causes have not been completed.
-          if interrupted? do
-            assert {:ok, [[cursor_before_retry]]} =
-                     DB.query(
-                       ctx.db,
-                       "SELECT seq FROM production_cursors WHERE name='bubble'"
-                     )
-
-            assert cursor_before_retry == intermediate.seq - 1
-          end
-
-          expected_recognized = if interrupted?, do: 1, else: 0
-          assert Tightbeam.Productions.BubbleSweeper.sweep_now(sweeper) == expected_recognized
+          assert Tightbeam.Productions.BubbleSweeper.sweep_now(sweeper) == 0
           assert_receive {:real_missing_target_delivery, selected_target}
           assert selected_target == ctx.main.session_key
 
@@ -2712,11 +2653,6 @@ defmodule Tightbeam.Productions.BubbleTest do
                      )
 
             assert detail =~ "reason=no_session_row target=#{ctx.main.session_key}"
-          end
-
-          if interrupted? do
-            assert_receive {:owner_alert_committed, 2}
-            restore_owner_registry!()
           end
 
           assert :ok = stop_supervised(Tightbeam.Productions.BubbleSweeper)
@@ -2766,19 +2702,6 @@ defmodule Tightbeam.Productions.BubbleTest do
                    )
 
           case unquote(boundary) do
-            :publication_interrupted ->
-              disconnect_owner_alert!(ctx.db)
-
-              assert {:owner_alert_publication_interrupted, _call} =
-                       catch_exit(Bubble.recognize_terminal(ctx.db, main_notice.seq))
-
-              assert_receive {:owner_alert_committed, 2}
-              restore_owner_registry!()
-              assert :ok = stop_supervised(DB)
-              start_supervised!({DB, ctx.db_opts})
-              assert :ok = Tightbeam.Schema.ensure_all(ctx.db)
-              assert :ok = Bubble.recognize_terminal(ctx.db, main_notice.seq)
-
             :transaction_refused ->
               {last_cause, _blocked, original_recipient} = List.last(causes)
               detail = "cause_seq=#{last_cause} session=#{original_recipient}"
@@ -2847,22 +2770,6 @@ defmodule Tightbeam.Productions.BubbleTest do
       assert bubble_history(ctx.db) == snapshot
       assert {:ok, []} = DB.query(ctx.db, "PRAGMA foreign_key_check")
     end
-  end
-
-  defp disconnect_owner_alert!(db) do
-    assert :ok = GenServer.stop(Process.whereis(Tightbeam.ConnRegistry))
-    start_supervised!({OwnerAlertDisconnect, {db, self()}}, restart: :temporary)
-
-    on_exit(fn ->
-      if is_nil(Process.whereis(Tightbeam.ConnRegistry)),
-        do: ConnRegistry.start_link(name: Tightbeam.ConnRegistry)
-    end)
-  end
-
-  defp restore_owner_registry!() do
-    _ = stop_supervised(OwnerAlertDisconnect)
-    {:ok, _registry} = ConnRegistry.start_link(name: Tightbeam.ConnRegistry)
-    :ok
   end
 
   defp bubble_history(db) do

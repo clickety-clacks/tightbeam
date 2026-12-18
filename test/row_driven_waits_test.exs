@@ -15,7 +15,6 @@ defmodule Tightbeam.RowDrivenWaitsTest do
     Artifacts,
     Assignments,
     ConditionFacts,
-    ConnRegistry,
     DB,
     Escalation,
     Gateway,
@@ -55,7 +54,6 @@ defmodule Tightbeam.RowDrivenWaitsTest do
 
     start_supervised!({DB, db_opts})
     :ok = ensure_all_schemas(db)
-    start_supervised!({ConnRegistry, name: registry})
     start_supervised!({Tightbeam.RowDrivenWaitsTest.LaneStub, lane})
 
     start_supervised!(
@@ -64,7 +62,7 @@ defmodule Tightbeam.RowDrivenWaitsTest do
        db: db,
        tick_ms: 60_000,
        deliver: delivery_fun(db, registry, lane),
-       delivery_opts: [conn_registry: registry, lane_manager: lane]}
+       delivery_opts: [lane_manager: lane]}
     )
 
     :ok =
@@ -1095,7 +1093,7 @@ defmodule Tightbeam.RowDrivenWaitsTest do
        db: ctx.db,
        tick_ms: 60_000,
        deliver: delivery_fun(ctx.db, ctx.registry, ctx.lane),
-       delivery_opts: [conn_registry: ctx.registry, lane_manager: ctx.lane]}
+       delivery_opts: [lane_manager: ctx.lane]}
     )
 
     assert :ok = Ledger.finish(ctx.db, turn.seq, "failed", nil, owner_lease: turn.owner_lease)
@@ -1117,7 +1115,7 @@ defmodule Tightbeam.RowDrivenWaitsTest do
        db: ctx.db,
        tick_ms: 60_000,
        deliver: delivery_fun(ctx.db, ctx.registry, ctx.lane),
-       delivery_opts: [conn_registry: ctx.registry, lane_manager: ctx.lane]}
+       delivery_opts: [lane_manager: ctx.lane]}
     )
 
     assert :ok = Wakes.fire_due(ctx.scheduler)
@@ -1906,7 +1904,6 @@ defmodule Tightbeam.RowDrivenWaitsTest do
         sender: wake.origin,
         target_gate: if(wake.target_gate == 0, do: nil, else: wake),
         fire_wake_in_txn: wake.origin == "process:tightbeam",
-        conn_registry: registry,
         lane_manager: lane
       )
     end

@@ -1814,6 +1814,15 @@ COMMANDS:
       GH_CONFIG_DIR, because daemon-descended agent environments cannot read
       the OS login keychain. With --remote, also prove git can read that
       repository. This never asks an agent for a PAT.
+  onboard anthropic|openai|opencode-go|antigravity --account new --label LABEL
+  onboard anthropic|openai|opencode-go|antigravity --account <accountId>
+      Sign in one more account for a harness (Claude, Codex, Pi, Antigravity),
+      or sign an existing account in again. Requires provider accounts to be
+      enabled. Each account gets its own login home, and the harness's own
+      sign-in runs into it: the vendor's login program for Claude, Codex and
+      Antigravity. Pi reads its OpenCode Go API key from stdin:
+        printenv OPENCODE_API_KEY | tightbeam onboard opencode-go --account new --label Work
+      Cursor keeps one API key per machine and has no separate accounts.
 
   add-user <userId> [--admin]
       Add a user, optionally as an admin. An existing admin may run this over
@@ -6263,10 +6272,9 @@ fn parse_config(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> {
     if account_switching
         && (parsed.missing_values.contains("harness")
             || parsed.duplicates.contains("harness")
-            || flags.contains_key("harness")
-                && !matches!(harness.as_deref(), Some("claude" | "codex")))
+            || flags.contains_key("harness") && harness.is_none())
     {
-        return Err("--harness takes one of claude or codex".to_owned());
+        return Err("--harness takes one harness name".to_owned());
     }
 
     match (
@@ -6540,9 +6548,13 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
                 .to_owned(),
         );
     }
-    if opencode_key && !flags.contains_key("api-key") && !daemon_credential {
+    if opencode_key
+        && !flags.contains_key("api-key")
+        && !daemon_credential
+        && !flags.contains_key("account")
+    {
         return Err(
-            "tightbeam onboard opencode-go requires --api-key or --daemon-credential; OpenCode Go has no subscription onboarding path"
+            "tightbeam onboard opencode-go requires --api-key, --daemon-credential or --account; OpenCode Go has no subscription onboarding path"
                 .to_owned(),
         );
     }
@@ -6599,8 +6611,12 @@ fn parse_onboard(parsed: &Flags, flags: &FlagValues) -> Result<Command, String> 
         return Err("--account and --label require nonempty values".to_owned());
     }
     if account.is_some() || label.is_some() {
-        if !matches!(provider.as_str(), "openai" | "anthropic") || flags.contains_key("api-key") {
-            return Err("account selection requires a Claude or Codex subscription".to_owned());
+        // Every harness signs accounts in through its own adapter; the gateway
+        // names the sign-in step, so --api-key has no meaning here.
+        if flags.contains_key("api-key") || daemon_credential {
+            return Err(
+                "--account signs in through the harness's own sign-in; omit --api-key".to_owned(),
+            );
         }
         match account.as_deref() {
             Some("new")
@@ -6683,7 +6699,7 @@ mod tests {
     }
 
     #[test]
-    fn onboard_account_options_require_a_subscription_and_an_explicit_selection() {
+    fn onboard_account_options_require_an_explicit_selection() {
         assert!(matches!(
             parse(strings(&["onboard", "openai", "--account", "new", "--label", "Second"])),
             Ok(Command::Onboard { account: Some(account), label: Some(label), .. })
@@ -6718,6 +6734,13 @@ mod tests {
             ],
         ] {
             assert!(parse(strings(command)).is_err(), "{command:?}");
+        }
+        for provider in ["opencode-go", "antigravity"] {
+            assert!(
+                parse(strings(&["onboard", provider, "--account", "new", "--label", "Second"]))
+                    .is_ok(),
+                "{provider}"
+            );
         }
     }
 
@@ -8066,7 +8089,7 @@ mod tests {
         assert_eq!(
             parse(strings(&["onboard", "opencode-go"])),
             Err(
-                "tightbeam onboard opencode-go requires --api-key or --daemon-credential; OpenCode Go has no subscription onboarding path"
+                "tightbeam onboard opencode-go requires --api-key, --daemon-credential or --account; OpenCode Go has no subscription onboarding path"
                     .to_owned()
             )
         );
