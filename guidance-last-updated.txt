@@ -6,4 +6,5 @@
 # 2026-12-18: Checked GitHub auth guidance for good-result reuse in github-auth-check; no shipped guidance describes its probing (docs/GITHUB-AUTH.md does).
 # 2026-12-18: Checked GitHub auth guidance for the rate-limit message; no shipped guidance lists github-auth-check states (docs/GITHUB-AUTH.md does).
 # 2026-12-18: Described the known models list in `tightbeam list` model output.
+# 2026-12-18: Checked guidance for the setup enrollment routes; no agent guidance describes setup's local Chat enrollment.
 # 2026-12-15: Checked account and capacity read guidance for session access.

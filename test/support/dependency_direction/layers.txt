@@ -262,6 +262,7 @@ edges Tightbeam.Homes
 edges Tightbeam.KnownModels
 edges Tightbeam.LocalOpenAi
 edges Tightbeam.LocalOpenAi.Providers
+edges Tightbeam.MainSession
 edges Tightbeam.ModelCatalog
 edges Tightbeam.PeopleMessages
 edges Tightbeam.PiProvider
