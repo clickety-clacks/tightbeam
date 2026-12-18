@@ -25,10 +25,14 @@ defmodule Tightbeam.E2E do
 
   @doc """
   ExUnit `parameterize` value for a module: one run per leg of `source`
-  (`"scripted"` or `"real"`) that this run executes.
+  (`"scripted"` or `"real"`) that this run executes, limited to `harnesses`
+  when it names any.
   """
-  def leg_parameters(source) do
-    for leg <- config().legs, leg.source == source, leg.status == :run do
+  def leg_parameters(source, harnesses \\ nil) do
+    for leg <- config().legs,
+        leg.source == source,
+        leg.status == :run,
+        is_nil(harnesses) or leg.harness in harnesses do
       %{harness: leg.harness, source: leg.source}
     end
   end
