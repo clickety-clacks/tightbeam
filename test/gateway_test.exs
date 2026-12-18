@@ -19807,18 +19807,22 @@ defmodule Tightbeam.GatewayTest do
 
     main_key = Org.personal_session_key(ctx.device.user_id)
     assert Org.get(ctx.db, main_key) == nil
-    {:ok, client} = WS.connect("127.0.0.1", port, "/ws")
-    on_exit(fn -> WS.close(client) end)
-    auth = JSON.encode!(%{type: "auth", token: ctx.device.token, deviceId: ctx.device.device_id})
-    :ok = WS.send_text(client, auth)
-    {:ok, {:text, auth_result}, _client} = WS.recv(client, 5_000)
-    assert JSON.decode!(auth_result)["success"] == true
+    seed_main = fn ->
+      url = ~c"http://127.0.0.1:#{port}/api/setup/main-session"
+      headers = [{~c"authorization", ~c"Bearer #{ctx.device.token}"}]
+
+      assert {:ok, {{_, 200, _}, _, body}} =
+               :httpc.request(:post, {url, headers, ~c"application/json", "{}"}, [],
+                 body_format: :binary
+               )
+
+      assert JSON.decode!(body)["sessionKey"] == main_key
+    end
+
+    seed_main.()
     observer = assert_creation_wire(observer, port, main_key)
-    {:ok, returning} = WS.connect("127.0.0.1", port, "/ws")
-    on_exit(fn -> WS.close(returning) end)
-    :ok = WS.send_text(returning, auth)
-    {:ok, {:text, auth_result}, _returning} = WS.recv(returning, 5_000)
-    assert JSON.decode!(auth_result)["success"] == true
+    # Seeding again for a returning device finds Main and creates nothing.
+    seed_main.()
     :sys.get_state(Hub)
     assert {:error, :timeout, _} = WS.recv(observer, 200)
 

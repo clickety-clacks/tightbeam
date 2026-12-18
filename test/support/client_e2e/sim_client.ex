@@ -1,36 +1,46 @@
 defmodule Tightbeam.ClientE2E.SimClient do
   @moduledoc """
-  The SIM CLIENT — a scripted Clawline client that speaks the gateway's real
-  wire: `Tightbeam.Wire.Socket`'s frames over a real WebSocket and
-  `Tightbeam.Wire.Router`'s routes over real HTTP.
+  The SIM CLIENT — a scripted Tightbeam Chat client that speaks the gateway's
+  real wire: REST routes (`Tightbeam.Wire.Router`) over real HTTP and the
+  Firehose change stream (`Tightbeam.Wire.ChangeSocket`, `/ws/changes`,
+  protocol 2) over a real WebSocket. It is what Chat does: enroll a device,
+  read the stream catalog and history over REST, send over REST, and build
+  its live timeline from Firehose notices.
 
   It is a client, not a fixture. Nothing here reaches into the gateway's
-  processes or database; every observation is a frame that arrived on the
-  socket or a JSON body that came back from a route. That constraint is what
-  makes the journeys' CLIENT column meaningful — the frame log this module
-  accumulates is the driver's analog of the app's accessibility tree, and an
-  assertion over it is an assertion about what a client could show.
+  processes or database; every observation is a Firehose frame that arrived
+  on the change stream or a JSON body that came back from a route. That
+  constraint is what makes the journeys' CLIENT column meaningful — the frame
+  log this module accumulates is the driver's analog of the app's
+  accessibility tree, and an assertion over it is an assertion about what a
+  client could show.
 
   ## The frame log and watermarks
 
-  Every frame the client receives is appended to `frames`, in arrival order,
-  stamped with a `receivedAt` millisecond of the DRIVER's own clock — an
-  observation about this client, not a reach into the gateway, and the only
-  way an oracle can tell live delivery from an order-preserving flush of
-  everything at the end.
+  Every frame the change stream delivers is appended to `frames`, in arrival
+  order, stamped with a `receivedAt` millisecond of the DRIVER's own clock —
+  an observation about this client, not a reach into the gateway, and the
+  only way an oracle can tell live delivery from an order-preserving flush of
+  everything at the end. Notices are `%{"type" => "change", "class" => ...,
+  "payload" => ..., "refs" => ...}`; `message/1`, `turn/1` and `notice/2`
+  read them.
 
   The log is never consumed: oracles re-read history, and a turn's proof usually
-  spans several frames (echo → typing on → progress → reply → typing off).
-  `mark/1` returns a watermark into that log and `await/4` scans forward from
-  one, so an assertion about THIS turn cannot be satisfied by a frame from the
-  previous one — the failure mode that makes a green journey worthless.
+  spans several frames (echo → turn started → reply → turn ended). `mark/1`
+  returns a watermark into that log and `await/4` scans forward from one, so an
+  assertion about THIS turn cannot be satisfied by a frame from the previous
+  one — the failure mode that makes a green journey worthless.
 
   ## Auth shape
 
-  Pairing and authed traffic are two different socket lifecycles (the gateway
-  closes the pairing socket after `pair_result`), so `pair/3` opens and closes
-  its own connection and `connect/4` opens the long-lived one. The device
-  token doubles as the HTTP bearer, exactly as the app uses it.
+  `pair/3` enrolls a device over `POST /api/setup/device` and `seed_main/3`
+  creates the device user's Main over `POST /api/setup/main-session`, the two
+  routes `tightbeam setup` uses. `connect/4` opens the long-lived change
+  stream with the device token and reads the stream catalog. The device token
+  is the HTTP bearer for client routes. Sending a message is
+  `POST /agent/dispatch` verb `post` with the org cliToken naming the device's
+  user, which is the route Chat sends through; pass `cli_token:` to
+  `connect/4` to enable `post/3`.
   """
 
   alias Tightbeam.ClientE2E.WS
@@ -40,9 +50,11 @@ defmodule Tightbeam.ClientE2E.SimClient do
           port: :inet.port_number(),
           ws: WS.t() | nil,
           token: String.t() | nil,
+          cli_token: String.t() | nil,
           user_id: String.t() | nil,
           device_id: String.t() | nil,
           is_admin: boolean(),
+          streams: [map()] | nil,
           frames: [map()],
           closed: boolean(),
           counter: non_neg_integer()
@@ -53,8 +65,10 @@ defmodule Tightbeam.ClientE2E.SimClient do
     :port,
     :ws,
     :token,
+    :cli_token,
     :user_id,
     :device_id,
+    :streams,
     is_admin: false,
     frames: [],
     closed: false,
@@ -62,138 +76,166 @@ defmodule Tightbeam.ClientE2E.SimClient do
   ]
 
   @http_timeout_ms 30_000
+  @subscription_id "client-e2e"
 
   @doc """
-  Pairs a device: opens a pairing socket, sends `pair_request`, reads
-  `pair_result`, closes.
+  Enrolls a device over `POST /api/setup/device`.
 
   Returns the device token and user id on success, or the gateway's own
-  refusal reason (`pair_pending` | `pair_denied` | a wire error code).
+  refusal code (`pair_pending` | `pair_denied` | another wire error code).
   """
   @spec pair(String.t(), :inet.port_number(), keyword()) ::
           {:ok, %{token: String.t(), user_id: String.t()}} | {:error, term()}
   def pair(host, port, opts) do
-    device_id = Keyword.fetch!(opts, :device_id)
-
-    request = %{
-      "type" => "pair_request",
-      "protocolVersion" => 1,
-      "deviceId" => device_id,
+    body = %{
+      "deviceId" => Keyword.fetch!(opts, :device_id),
       "claimedName" => Keyword.get(opts, :claimed_name, "sim-client"),
       "deviceInfo" => %{"platform" => "sim", "model" => "client-e2e"}
     }
 
-    # Every exit from here closes the pairing socket, success or failure. The
-    # gateway closes its end after pair_result, but a driver that only cleans
-    # up on the happy path leaks one descriptor per refusal — and refusals are
-    # exactly what a failing run produces in bulk.
-    case WS.connect(host, port, "/ws") do
-      {:error, reason} ->
-        {:error, reason}
+    case http(host, port, nil, :post, "/api/setup/device", body) do
+      {200, %{"token" => token, "userId" => user_id}} when is_binary(token) ->
+        {:ok, %{token: token, user_id: user_id}}
 
-      {:ok, ws} ->
-        result =
-          with :ok <- WS.send_text(ws, JSON.encode!(request)),
-               {:ok, {:text, body}, _ws} <- WS.recv(ws, 10_000) do
-            decode_pair_result(body)
-          else
-            {:ok, :closed, _ws} -> {:error, :closed_before_pair_result}
-            {:error, reason, _ws} -> {:error, reason}
-            {:error, reason} -> {:error, reason}
-          end
-
-        WS.close(ws)
-        result
-    end
-  end
-
-  defp decode_pair_result(body) do
-    case JSON.decode(body) do
-      {:ok, %{"type" => "pair_result", "success" => true} = frame} ->
-        {:ok, %{token: frame["token"], user_id: frame["userId"]}}
-
-      {:ok, %{"type" => "pair_result", "reason" => reason}} ->
-        {:error, reason}
-
-      {:ok, %{"type" => "error", "code" => code}} ->
+      {_status, %{"error" => %{"code" => code}}} ->
         {:error, code}
 
       other ->
-        {:error, {:unexpected_pair_frame, other}}
+        {:error, {:unexpected_pair_response, other}}
     end
   end
 
   @doc """
-  Authenticates a socket and drains the connect sequence.
+  Creates the device user's Main over `POST /api/setup/main-session` and
+  returns its session key.
+  """
+  @spec seed_main(String.t(), :inet.port_number(), String.t()) ::
+          {:ok, String.t()} | {:error, term()}
+  def seed_main(host, port, token) do
+    case http(host, port, token, :post, "/api/setup/main-session", %{}) do
+      {200, %{"sessionKey" => key}} when is_binary(key) -> {:ok, key}
+      {_status, %{"error" => %{"code" => code}}} -> {:error, code}
+      other -> {:error, {:unexpected_main_session_response, other}}
+    end
+  end
 
-  Returns once `sync_complete` has arrived — the frame the app waits for to
-  leave its connecting state — with `auth_result`, the stream snapshot, and
-  any replayed messages already in the frame log.
+  @doc """
+  Opens the device's Firehose change stream and reads the stream catalog.
+
+  The change stream is authenticated with the device token and carries one
+  unfiltered subscription, so every notice the device's user may see lands in
+  the frame log. Returns once `subscription_ready` has arrived — the point
+  from which nothing committed can be missed — and `GET /api/streams` has
+  answered; the catalog is in `streams`.
+
+  Options: `:device_id` (required), `:cli_token` (enables `post/3`),
+  `:timeout`.
   """
   @spec connect(String.t(), :inet.port_number(), String.t(), keyword()) ::
           {:ok, t()} | {:error, term()}
   def connect(host, port, token, opts \\ []) do
-    device_id = Keyword.fetch!(opts, :device_id)
+    timeout_ms = Keyword.get(opts, :timeout, 15_000)
 
-    auth =
-      %{"type" => "auth", "token" => token, "deviceId" => device_id}
-      |> maybe_put("replayCursorsBySessionKey", Keyword.get(opts, :replay_cursors))
-
-    case WS.connect(host, port, "/ws") do
+    case WS.connect(host, port, "/ws/changes?protocolVersion=2") do
       {:error, reason} ->
         {:error, reason}
 
       {:ok, ws} ->
-        client = %__MODULE__{host: host, port: port, ws: ws, token: token, device_id: device_id}
+        client = %__MODULE__{
+          host: host,
+          port: port,
+          ws: ws,
+          token: token,
+          cli_token: Keyword.get(opts, :cli_token),
+          device_id: Keyword.fetch!(opts, :device_id)
+        }
 
-        # A refused auth leaves a socket behind unless the failure path closes
-        # it; only the SUCCESS path hands the socket to the caller.
-        case authenticate(client, auth, Keyword.get(opts, :timeout, 15_000)) do
-          {:ok, client} -> {:ok, client}
-          {:error, reason, client} -> {:error, reason, disconnect(client)} |> drop_client()
-        end
-    end
-  end
-
-  defp authenticate(client, auth, timeout_ms) do
-    case WS.send_text(client.ws, JSON.encode!(auth)) do
-      {:error, reason} ->
-        {:error, reason, client}
-
-      :ok ->
-        case await(client, 0, &(&1["type"] == "sync_complete"), timeout_ms) do
-          {:ok, _frame, client} ->
-            case find(client, 0, &(&1["type"] == "auth_result")) do
-              %{"success" => true} = result ->
-                {:ok, %{client | user_id: result["userId"], is_admin: result["isAdmin"] == true}}
-
-              %{"reason" => reason} ->
-                {:error, reason, client}
-
-              nil ->
-                {:error, :no_auth_result, client}
-            end
+        # A refused connect leaves a socket behind unless the failure path
+        # closes it; only the SUCCESS path hands the socket to the caller.
+        case open(client, timeout_ms) do
+          {:ok, client} ->
+            {:ok, client}
 
           {:error, reason, client} ->
-            # The gateway's own refusal reason beats the transport symptom it
-            # caused: "device_not_approved" is actionable, ":closed" is not.
-            case find(client, 0, &(&1["type"] == "auth_result" and &1["success"] == false)) do
-              %{"reason" => refusal} -> {:error, refusal, client}
-              _ -> {:error, reason, client}
-            end
+            disconnect(client)
+            {:error, reason}
         end
     end
   end
 
-  defp drop_client({:error, reason, _client}), do: {:error, reason}
+  defp open(client, timeout_ms) do
+    subscribe = %{
+      "type" => "subscribe",
+      "subscriptionId" => @subscription_id,
+      "protocolVersion" => 2,
+      "filters" => %{}
+    }
+
+    with :ok <- send_frame(client, %{"type" => "auth", "token" => client.token}),
+         :ok <- send_frame(client, subscribe),
+         {:ok, client} <- authenticated(client, timeout_ms),
+         {:ok, %{"type" => "subscription_ready"}, client} <-
+           await(client, 0, &(&1["type"] in ["subscription_ready", "error"]), timeout_ms),
+         {:ok, client} <- read_streams(client) do
+      {:ok, client}
+    else
+      {:ok, %{"type" => "error"} = refused, client} -> {:error, {:subscribe_refused, refused}, client}
+      {:error, reason} -> {:error, reason, client}
+      {:error, reason, client} -> {:error, reason, client}
+    end
+  end
+
+  # The change stream answers the auth frame before it handles the subscribe
+  # frame that follows it, but it admits an unrecognized token as an
+  # unauthenticated observer instead of refusing it: then the subscription
+  # becomes ready with no auth_result before it, and that is the refusal.
+  defp authenticated(client, timeout_ms) do
+    case await(client, 0, &(&1["type"] in ["auth_result", "subscription_ready", "error"]), timeout_ms) do
+      {:ok, %{"type" => "auth_result", "success" => true} = result, client} ->
+        {:ok, %{client | user_id: result["userId"], is_admin: result["isAdmin"] == true}}
+
+      {:ok, %{"type" => "auth_result", "reason" => reason}, client} ->
+        {:error, reason, client}
+
+      {:ok, _other, client} ->
+        {:error, "auth_failed", client}
+
+      {:error, reason, client} ->
+        {:error, reason, client}
+    end
+  end
+
+  defp read_streams(client) do
+    case get(client, "/api/streams") do
+      {200, %{"streams" => streams}} when is_list(streams) -> {:ok, %{client | streams: streams}}
+      {_status, %{"error" => %{"code" => code}}} -> {:error, code, client}
+      other -> {:error, {:unexpected_streams_response, other}, client}
+    end
+  end
 
   @doc """
-  Opens the device's Firehose change stream (`/ws/changes`, protocol 2) with
-  the same device token and one subscription with `filters`. Chat builds its
-  timeline, its own posts included, from these notices plus REST history.
+  Closes the client's change stream and connects again with the same device
+  identity, token and send credential: the app reconnecting by itself. The
+  new client's frame log starts empty.
+  """
+  @spec reconnect(t(), keyword()) :: {:ok, t()} | {:error, term()}
+  def reconnect(%__MODULE__{} = client, opts \\ []) do
+    _ = disconnect(client)
 
-  Returns a separate client whose frame log holds the stream's frames; read it
-  with `await/4`, `settle/2` and `frames/1`, and close it with `disconnect/1`.
+    connect(client.host, client.port, client.token,
+      device_id: client.device_id,
+      cli_token: client.cli_token,
+      timeout: Keyword.get(opts, :timeout, 30_000)
+    )
+  end
+
+  @doc """
+  Opens a second Firehose change stream with the client's token and one
+  subscription with `filters`.
+
+  Returns a separate client whose frame log holds that stream's frames; read
+  it with `await/4`, `settle/2` and `frames/1`, and close it with
+  `disconnect/1`.
   """
   @spec changes(t(), map(), keyword()) :: {:ok, t()} | {:error, term()}
   def changes(%__MODULE__{} = client, filters, opts \\ []) do
@@ -214,15 +256,15 @@ defmodule Tightbeam.ClientE2E.SimClient do
 
         subscribe = %{
           "type" => "subscribe",
-          "subscriptionId" => "client-e2e",
+          "subscriptionId" => @subscription_id,
           "protocolVersion" => 2,
           "filters" => filters
         }
 
-        with :ok <- WS.send_text(ws, JSON.encode!(%{"type" => "auth", "token" => client.token})),
+        with :ok <- send_frame(stream, %{"type" => "auth", "token" => client.token}),
              {:ok, %{"success" => true}, stream} <-
                await(stream, 0, &(&1["type"] == "auth_result"), timeout_ms),
-             :ok <- WS.send_text(ws, JSON.encode!(subscribe)) do
+             :ok <- send_frame(stream, subscribe) do
           {:ok, stream}
         else
           {:ok, refused, stream} ->
@@ -240,7 +282,9 @@ defmodule Tightbeam.ClientE2E.SimClient do
     end
   end
 
-  @doc "Closes the socket. Safe to call on an already-closed client."
+  defp send_frame(%__MODULE__{ws: ws}, frame), do: WS.send_text(ws, JSON.encode!(frame))
+
+  @doc "Closes the change stream. Safe to call on an already-closed client."
   @spec disconnect(t()) :: t()
   def disconnect(%__MODULE__{ws: nil} = client), do: client
 
@@ -250,30 +294,100 @@ defmodule Tightbeam.ClientE2E.SimClient do
   end
 
   @doc """
-  Posts a message and returns the generated clientMessageId.
+  Sends a message over REST and returns the generated clientMessageId.
 
   The id shape is the wire contract (`c_` prefix or `invalid_message`), and it
-  is the correlation key for every turn oracle: the echo carries it as
-  `clientMessageId`, `prompt_turn_state` as `messageId`/`correlationId`, and
-  the assistant reply as `replyToClientMessageId`.
+  is the correlation key for every turn oracle: the echo notice carries it as
+  `clientMessageId` and the assistant reply as `replyToClientMessageId`. The
+  turn that answers it names the echo's server id as its `messageId`.
   """
-  @spec post(t(), String.t(), String.t()) :: {:ok, t(), String.t()} | {:error, term()}
+  @spec post(t(), String.t(), String.t()) ::
+          {:ok, t(), String.t()} | {:error, term()}
+  def post(%__MODULE__{cli_token: nil}, _session_key, _content), do: {:error, :no_cli_token}
+
   def post(client, session_key, content) do
     client = %{client | counter: client.counter + 1}
     id = "c_sim_#{System.unique_integer([:positive, :monotonic])}_#{client.counter}"
 
-    frame = %{
-      "type" => "message",
-      "id" => id,
+    body = %{
+      "verb" => "post",
       "sessionKey" => session_key,
-      "content" => content
+      "asUser" => client.user_id,
+      "params" => %{
+        "clientMessageId" => id,
+        "deviceId" => client.device_id,
+        "content" => content
+      }
     }
 
-    case WS.send_text(client.ws, JSON.encode!(frame)) do
-      :ok -> {:ok, client, id}
-      {:error, reason} -> {:error, reason}
+    case post_json_as(client, client.cli_token, "/agent/dispatch", body) do
+      {200, _result} -> {:ok, client, id}
+      other -> {:error, other}
     end
   end
+
+  @doc """
+  The session's whole transcript over `GET /api/sessions/:key/messages`, in
+  seq order: what Chat reads to rebuild a timeline after reconnecting.
+  """
+  @spec history(t(), String.t()) :: {:ok, [map()]} | {:error, term()}
+  def history(client, session_key) do
+    path = "/api/sessions/#{URI.encode(session_key, &URI.char_unreserved?/1)}/messages"
+
+    with {:ok, items, page} <- history_page(client, path, []),
+         {:ok, older} <- history_walk(client, path, page, "before", "oldestCursor", "hasMoreBefore"),
+         {:ok, newer} <- history_walk(client, path, page, "after", "newestCursor", "hasMoreAfter") do
+      {:ok,
+       (older ++ items ++ newer)
+       |> Enum.uniq_by(& &1["id"])
+       |> Enum.sort_by(& &1["seq"])}
+    end
+  end
+
+  defp history_page(client, path, query) do
+    case get(client, path, query) do
+      {200, %{"items" => items, "page" => page}} when is_list(items) -> {:ok, items, page}
+      other -> {:error, {:history, other}}
+    end
+  end
+
+  defp history_walk(client, path, page, direction, cursor_key, more_key) do
+    if page[more_key] == true and is_binary(page[cursor_key]) do
+      with {:ok, items, next} <- history_page(client, path, [{direction, page[cursor_key]}]),
+           {:ok, rest} <- history_walk(client, path, next, direction, cursor_key, more_key) do
+        {:ok, items ++ rest}
+      end
+    else
+      {:ok, []}
+    end
+  end
+
+  # --- reading notices -------------------------------------------------------
+
+  @doc "The notice's payload when `frame` is a change notice of `class`, else nil."
+  @spec notice(map(), String.t()) :: map() | nil
+  def notice(%{"type" => "change", "class" => class, "payload" => payload}, class)
+      when is_map(payload),
+      do: payload
+
+  def notice(_frame, _class), do: nil
+
+  @doc "The message when `frame` is a `message.created` notice, else nil."
+  @spec message(map()) :: map() | nil
+  def message(frame), do: notice(frame, "message.created")
+
+  @doc """
+  The turn when `frame` is a `turn.queued`, `turn.started` or `turn.ended`
+  notice, with the notice's class added as `"class"`; else nil.
+  """
+  @spec turn(map()) :: map() | nil
+  def turn(%{"type" => "change", "class" => "turn." <> _ = class, "payload" => payload})
+      when is_map(payload),
+      do: Map.put(payload, "class", class)
+
+  def turn(_frame), do: nil
+
+  # --- the frame log ---------------------------------------------------------
 
   @doc "A watermark into the frame log; pass it to `await/4` to scope a wait to what follows."
   @spec mark(t()) :: non_neg_integer()
@@ -295,7 +409,7 @@ defmodule Tightbeam.ClientE2E.SimClient do
 
   @doc """
   Waits for a frame at or after `watermark` matching `predicate`, reading from
-  the socket as needed. Frames read along the way stay in the log.
+  the change stream as needed. Frames read along the way stay in the log.
   """
   @spec await(t(), non_neg_integer(), (map() -> boolean()), timeout()) ::
           {:ok, map(), t()} | {:error, :timeout | :closed | term(), t()}
@@ -307,9 +421,9 @@ defmodule Tightbeam.ClientE2E.SimClient do
   @doc """
   Reads frames for `duration_ms` without waiting for anything in particular.
 
-  This is the shape of a negative assertion: "the indicator clears and does
-  NOT come back", "no assistant bubble arrives for the canceled turn". A
-  negative proved by not-looking is not a proof, so the driver looks.
+  This is the shape of a negative assertion: "the turn ends and no new one
+  starts", "no assistant bubble arrives for the canceled turn". A negative
+  proved by not-looking is not a proof, so the driver looks.
   """
   @spec settle(t(), non_neg_integer()) :: t()
   def settle(client, duration_ms) do
@@ -320,7 +434,7 @@ defmodule Tightbeam.ClientE2E.SimClient do
   # --- HTTP control plane -----------------------------------------------------
 
   @doc "GET a JSON route with the device bearer; returns {status, decoded_body}."
-  @spec get(t(), String.t(), keyword()) :: {integer(), term()}
+  @spec get(t(), String.t(), keyword() | [{String.t(), term()}]) :: {integer(), term()}
   def get(client, path, query \\ []) do
     request(client, :get, path <> query_string(query), nil)
   end
@@ -339,23 +453,25 @@ defmodule Tightbeam.ClientE2E.SimClient do
 
   @doc """
   POSTs JSON with a DIFFERENT bearer than the device token — the org cliToken
-  for `/agent/dispatch`, which is the credential the reference CLI uses.
+  for `/agent/dispatch`, which is the credential Chat and the reference CLI use.
   """
   @spec post_json_as(t(), String.t(), String.t(), map()) :: {integer(), term()}
   def post_json_as(client, token, path, body) do
     request(%{client | token: token}, :post, path, body)
   end
 
-  defp request(client, method, path, body) do
+  defp request(client, method, path, body),
+    do: http(client.host, client.port, client.token, method, path, body)
+
+  defp http(host, port, token, method, path, body) do
     _ = Application.ensure_all_started(:inets)
-    url = ~c"http://#{client.host}:#{client.port}#{path}"
+    url = ~c"http://#{host}:#{port}#{path}"
     # The sim client is a CLI client and the wire refuses one that will not say what
     # it is (42f7bd5). Sourced from the gateway's own requirement rather than a
     # literal, so a version bump cannot leave this claiming something untrue.
-    headers = [
-      {~c"authorization", ~c"Bearer #{client.token}"},
-      {~c"x-tightbeam-cli-version", to_charlist(Tightbeam.CliCompatibility.required_version())}
-    ]
+    headers =
+      [{~c"x-tightbeam-cli-version", to_charlist(Tightbeam.CliCompatibility.required_version())}] ++
+        if is_binary(token), do: [{~c"authorization", ~c"Bearer #{token}"}], else: []
 
     request =
       if is_nil(body),
@@ -439,8 +555,13 @@ defmodule Tightbeam.ClientE2E.SimClient do
     end
   end
 
+  # Heartbeats carry no state; keeping them out of the log keeps positions in
+  # it meaningful to the oracles that compare them.
   defp record(client, body) do
     case JSON.decode(body) do
+      {:ok, %{"type" => "heartbeat"}} ->
+        client
+
       {:ok, frame} when is_map(frame) ->
         %{client | frames: client.frames ++ [Map.put(frame, "receivedAt", now_ms())]}
 
@@ -450,7 +571,4 @@ defmodule Tightbeam.ClientE2E.SimClient do
   end
 
   defp now_ms, do: System.system_time(:millisecond)
-
-  defp maybe_put(map, _key, nil), do: map
-  defp maybe_put(map, key, value), do: Map.put(map, key, value)
 end

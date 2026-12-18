@@ -1,6 +1,6 @@
 defmodule Tightbeam.E2E.Case do
   @moduledoc """
-  Shared setup for e2e tests: one sandbox per test, a paired sim client, and
+  Shared setup for e2e tests: one sandbox per test, an enrolled sim client, and
   the client_e2e journeys as the oracles.
 
       use Tightbeam.E2E.Case, area: "wakes"
@@ -51,7 +51,7 @@ defmodule Tightbeam.E2E.Case do
   @default_settle_ms 2_500
 
   @doc """
-  Starts the test's sandbox and pairs a fresh sim client with its gateway,
+  Starts the test's sandbox and enrolls a fresh sim client with its gateway,
   returning the journey context `Tightbeam.ClientE2E.Journeys` walks.
   """
   def journey_ctx(context) do
@@ -62,7 +62,14 @@ defmodule Tightbeam.E2E.Case do
     {:ok, %{token: token}} =
       SimClient.pair("127.0.0.1", sandbox.port, device_id: device_id, claimed_name: "e2e")
 
-    {:ok, client} = SimClient.connect("127.0.0.1", sandbox.port, token, device_id: device_id)
+    {:ok, _main_key} = SimClient.seed_main("127.0.0.1", sandbox.port, token)
+    {:ok, cli_token} = Tightbeam.ClientE2E.Substrate.cli_token(sandbox.base)
+
+    {:ok, client} =
+      SimClient.connect("127.0.0.1", sandbox.port, token,
+        device_id: device_id,
+        cli_token: cli_token
+      )
 
     %{
       base_dir: sandbox.base,
@@ -84,7 +91,7 @@ defmodule Tightbeam.E2E.Case do
   end
 
   @doc """
-  Walks the given journeys in order (J0 first: it pairs and finds Main) and
+  Walks the given journeys in order (J0 first: it checks enrollment and finds Main) and
   returns the context and every row. Keeps the sandbox's gateway handle
   current, because J7 replaces the gateway.
   """

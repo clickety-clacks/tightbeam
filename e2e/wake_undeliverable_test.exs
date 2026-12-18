@@ -40,11 +40,7 @@ defmodule Tightbeam.E2E.UnknownHarnessWakeTest do
 
     {:ok, sandbox} = Sandbox.restart(ctx.sandbox, relabel)
 
-    {:ok, client} =
-      SimClient.connect(ctx.host, ctx.port, client.token,
-        device_id: client.device_id,
-        timeout: 30_000
-      )
+    {:ok, client} = SimClient.reconnect(client)
 
     ctx = %{ctx | client: client, gateway: sandbox.gateway, sandbox: sandbox}
 

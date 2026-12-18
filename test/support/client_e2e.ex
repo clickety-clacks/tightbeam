@@ -1,6 +1,6 @@
 defmodule Tightbeam.ClientE2E do
   @moduledoc """
-  The client-e2e DRIVER: it pairs a fresh sim client against a REAL running
+  The client-e2e DRIVER: it enrolls a fresh sim client against a REAL running
   gateway, walks the journeys in order, and returns a scorecard leg.
 
   One leg is one {harness × host} pass, exactly as SMOKE.md's matrix means it.
@@ -16,7 +16,7 @@ defmodule Tightbeam.ClientE2E do
   a quiet green one.
   """
 
-  alias Tightbeam.ClientE2E.{Journeys, Scorecard, SimClient}
+  alias Tightbeam.ClientE2E.{Journeys, Scorecard, SimClient, Substrate}
   alias Tightbeam.ClientE2E.Scorecard.Leg
 
   @default_turn_wait_ms 180_000
@@ -94,7 +94,7 @@ defmodule Tightbeam.ClientE2E do
 
     device_id = "sim-client-e2e-#{System.unique_integer([:positive])}"
 
-    case connect(host, port, device_id) do
+    case connect(host, port, device_id, base_dir) do
       {:ok, client} ->
         ctx = %{
           base_dir: base_dir,
@@ -317,16 +317,20 @@ defmodule Tightbeam.ClientE2E do
     }
   end
 
-  defp connect(host, port, device_id) do
-    case SimClient.pair(host, port, device_id: device_id, claimed_name: "client-e2e") do
-      {:ok, %{token: token}} ->
-        case SimClient.connect(host, port, token, device_id: device_id) do
-          {:ok, client} -> {:ok, client}
-          {:error, reason} -> {:error, :auth, reason}
-        end
-
-      {:error, reason} ->
-        {:error, :pair, reason}
+  # Chat's own enrollment: the device over the setup route, Main over the
+  # setup route, then the change stream. Chat sends with the org cliToken, so
+  # the driver reads it where Chat does, beside the gateway it serves.
+  defp connect(host, port, device_id, base_dir) do
+    with {:pair, {:ok, %{token: token}}} <-
+           {:pair, SimClient.pair(host, port, device_id: device_id, claimed_name: "client-e2e")},
+         {:main, {:ok, _key}} <- {:main, SimClient.seed_main(host, port, token)},
+         {:cli_token, {:ok, cli_token}} <- {:cli_token, Substrate.cli_token(base_dir)},
+         {:auth, {:ok, client}} <-
+           {:auth,
+            SimClient.connect(host, port, token, device_id: device_id, cli_token: cli_token)} do
+      {:ok, client}
+    else
+      {step, {:error, reason}} -> {:error, step, reason}
     end
   end
 
