@@ -139,7 +139,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
       {:timeout, messages} ->
         flunk("""
-        the Pi agent did not answer within #{div(@turn_wait_ms, 1000)}s
+        the Pi agent did not answer (turn failed, or no answer within #{div(@turn_wait_ms, 1000)}s)
         turns: #{inspect(Substrate.turns_for_session(sandbox.base, session) |> Enum.map(&Map.take(&1, ["seq", "status"])))}
         messages: #{inspect(Enum.map(messages, &Map.take(&1, ["role", "content"])))}
         launcher errors in the base's logs: #{launcher_errors(sandbox.base)}
@@ -187,7 +187,8 @@ defmodule Tightbeam.E2E.PiLaunchTest do
         Enum.any?(messages, &(&1["role"] == "assistant" and contains?(&1["content"], @reply))) ->
           :ok
 
-        System.monotonic_time(:millisecond) > deadline ->
+        System.monotonic_time(:millisecond) > deadline or
+            Enum.any?(Substrate.turns_for_session(base, session), &(&1["status"] == "failed")) ->
           {:timeout, messages}
 
         true ->
