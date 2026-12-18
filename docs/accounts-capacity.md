@@ -69,33 +69,40 @@ only while it runs, so a host where it sits idle can outlive its access token
 and be reported as needing a new sign-in. With the flag on, Tightbeam asks the
 harness to renew the sign-in before that happens.
 
-A harness offers this through the optional `sign_in_renewal/1` callback: the
-sign-in file the harness rewrites on each renewal, how old that file may grow,
-and how to ask the harness for a renewal through its own supported path.
-Tightbeam reads only the file's modification time, never its contents. The
-model catalog's regular pass on each host asks for the renewal just before its
-model-list check once the file is old enough. A request that does not renew the
-sign-in is asked for again on the hour.
+Every harness adapter implements two required callbacks.
+`sign_in_renewal_due/1` says when its sign-in on a host is next due, judged from
+what the adapter can see without reading token bytes, usually the
+modification time of the sign-in file its harness rewrites on each renewal.
+`renew_sign_in/1` renews it through the vendor's own mechanism. An adapter with
+nothing to renew answers both with `{:no_renewal, reason}`, in plain words.
+Core holds no vendor knowledge: the model catalog's regular pass on each host
+asks the adapter, renews just before its model-list check when the adapter
+says it is due, and asks again on the hour after a renewal that did not work.
 
 - **Codex** renews through `codex app-server` (`account/read` with
   `refreshToken`) once `auth.json` is five days old; its access token lasts
-  about ten.
+  about ten. An API key sign-in has nothing to renew.
 - **Claude** renews through `tightbeam capacity-probe --renew-claude`
   (`claude auth status`) once `.credentials.json` is eight hours old. That
-  command runs only as the home's account writer, so Claude is renewed only
-  with provider accounts on.
-- **Cursor and Pi** sign in with API keys, which do not expire this way.
-  **Antigravity** keeps a native Google sign-in in its own profile, and no
-  supported way to ask its CLI for a renewal is known. None of them offers a
-  plan.
+  command runs only as the home's account writer, so with provider accounts
+  off Claude answers that it cannot renew there.
+- **Antigravity** has no renew-only command. Its CLI refreshes and saves its
+  Google sign-in on any authenticated call, so it runs `agy usage` once the
+  sign-in file in its native home is a day old.
+- **Pi and Cursor** sign in with API keys (Pi: OpenCode Go and local
+  providers), which do not expire, and answer `no_renewal`.
 
-A host under a terminal credential incident (the model list was refused and
-the sign-in recorded as rejected) gets no model-list checks. With the flag on,
-Tightbeam still asks its harness for a renewal. When the harness renews the
-sign-in, and also when a usage read for that host's shared login succeeds,
-Tightbeam files the same `credential-present` fact a completed
-`tightbeam onboard` files. The incident's own recovery then reruns the model
-list and clears the mark if the list is served, so no new sign-in is needed.
+A sign-in that the harness renewed, or that a provider answered a usage read
+with, works. With the flag on, Tightbeam then clears the marks that recorded
+it as rejected, without a new sign-in:
+
+- the provider account's `needs_sign_in` / `rejected_by_provider` state, back
+  to `signed_in`, for the same sign-in only;
+- a terminal credential incident on that host and harness. That host gets no
+  model-list checks, so its harness is still asked for a renewal, and
+  Tightbeam files the same `credential-present` fact a completed
+  `tightbeam onboard` files. The incident's own recovery reruns the model list
+  and resolves the incident only if the list is served.
 
 - **Claude and Codex** read their OAuth usage windows.
 - **Antigravity** reads `agy usage --json` on each host whose native profile is

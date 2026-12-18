@@ -245,6 +245,17 @@ defmodule Tightbeam.Harness.Pi do
   @impl true
   def wire_name, do: "pi"
 
+  # Pi's own renewal (`pi auth print-bearer-token --min-expiry`) applies only to
+  # OAuth sign-ins. Tightbeam's Pi signs in to OpenCode Go and named local
+  # providers with API keys, which do not expire.
+  @no_renewal "Pi signs in with API keys (OpenCode Go and local providers), which do not expire"
+
+  @impl true
+  def sign_in_renewal_due(_context), do: {:no_renewal, @no_renewal}
+
+  @impl true
+  def renew_sign_in(_context), do: {:no_renewal, @no_renewal}
+
   @impl true
   def credential_provider, do: :opencode_go
 

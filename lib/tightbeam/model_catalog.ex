@@ -34,6 +34,7 @@ defmodule Tightbeam.ModelCatalog do
   }
 
   alias Tightbeam.Harness.SignInRenewal
+  alias Tightbeam.HarnessHealth.AccountLogin
 
   @default_ttl_ms :timer.minutes(15)
   @credential_retry_ms :timer.seconds(60)
@@ -356,7 +357,7 @@ defmodule Tightbeam.ModelCatalog do
       sign_in_renewal_retry_at: %{},
       sign_in_renewal_enabled?:
         Keyword.get_lazy(opts, :sign_in_renewal_enabled?, &SignInRenewal.enabled?/0),
-      on_sign_in_renewed: Keyword.get(opts, :on_sign_in_renewed, &default_sign_in_renewed/3),
+      on_sign_in_renewed: Keyword.get(opts, :on_sign_in_renewed, &default_sign_in_renewed/4),
       owner: self(),
       background: nil,
       pending: :queue.new()
@@ -835,11 +836,10 @@ defmodule Tightbeam.ModelCatalog do
   # Proactive sign-in renewal (`TIGHTBEAM_SIGN_IN_RENEWAL`). Whether this pass
   # may ask for one on `key`; asking reserves the next hour, so a renewal that
   # keeps failing is asked for hourly rather than on every pass.
-  defp take_sign_in_renewal(%{sign_in_renewal_enabled?: true} = state, {_host, harness} = key) do
+  defp take_sign_in_renewal(%{sign_in_renewal_enabled?: true} = state, key) do
     now = wall_ms()
 
-    if SignInRenewal.supported?(Harness.parse!(harness)) and
-         Map.get(state.sign_in_renewal_retry_at, key, now) <= now do
+    if Map.get(state.sign_in_renewal_retry_at, key, now) <= now do
       {true, put_in(state, [:sign_in_renewal_retry_at, key], now + @sign_in_renewal_retry_ms)}
     else
       {false, state}
@@ -848,9 +848,10 @@ defmodule Tightbeam.ModelCatalog do
 
   defp take_sign_in_renewal(state, _key), do: {false, state}
 
-  # Ask the harness to renew its sign-in before the model list reads it. What
-  # the renewal did only shapes the log line: the model-list check that follows
-  # judges the sign-in as it always has.
+  # Ask the harness adapter to renew its sign-in, when the adapter says it is
+  # due, before the model list reads it. What the renewal did only shapes the
+  # log line: the model-list check that follows judges the sign-in as it
+  # always has.
   defp renew_sign_in(module, probe, host, harness) do
     case SignInRenewal.renew_if_due(module, probe, wall_ms()) do
       :renewed ->
@@ -886,10 +887,10 @@ defmodule Tightbeam.ModelCatalog do
           Task.start(fn ->
             module = Harness.parse!(harness)
 
-            with :subscription <- catalog_credential_kind(module, probe, snapshot, host),
-                 probe = Map.put(probe, :credential_kind, :subscription),
-                 :renewed <- renew_sign_in(module, probe, host, harness) do
-              snapshot.on_sign_in_renewed.(snapshot, host, module)
+            with kind when is_atom(kind) <- catalog_credential_kind(module, probe, snapshot, host),
+                 :renewed <-
+                   renew_sign_in(module, Map.put(probe, :credential_kind, kind), host, harness) do
+              snapshot.on_sign_in_renewed.(snapshot, host, module, :rejected)
             end
           end)
 
@@ -900,10 +901,21 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
-  defp default_sign_in_renewed(%{db: db}, host, module) when not is_nil(db),
-    do: Tightbeam.Gateway.credential_present_hook(db, host).(module.credential_provider())
+  # A renewed sign-in works. Its provider account loses a rejected mark
+  # recorded against it, and a {host, harness} under a terminal credential
+  # incident gets the `credential-present` fact a completed sign-in files, so
+  # the incident's own recovery reruns the model list.
+  defp default_sign_in_renewed(%{db: db} = state, host, module, catalog) when not is_nil(db) do
+    if state.options[:account_writer_config],
+      do: AccountLogin.clear_rejected_login(db, host, module.wire_name(), "shared")
 
-  defp default_sign_in_renewed(_state, _host, _module), do: :ok
+    if catalog == :rejected,
+      do: Tightbeam.Gateway.credential_present_hook(db, host).(module.credential_provider())
+
+    :ok
+  end
+
+  defp default_sign_in_renewed(_state, _host, _module, _catalog), do: :ok
 
   defp wall_ms, do: System.system_time(:millisecond)
 
@@ -1025,8 +1037,9 @@ defmodule Tightbeam.ModelCatalog do
              catalog_credential_kind(module, catalog_state, state, host) do
         probe = Map.put(probe, :credential_kind, kind)
 
-        if Map.get(probe, :renew_sign_in?, false),
-          do: renew_sign_in(module, probe, host, harness)
+        if Map.get(probe, :renew_sign_in?, false) and
+             renew_sign_in(module, probe, host, harness) == :renewed,
+           do: state.on_sign_in_renewed.(state, host, module, :working)
 
         module.fetch_catalog(probe)
       else

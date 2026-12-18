@@ -4,6 +4,7 @@ defmodule Tightbeam.Capacity.Service do
   alias Tightbeam.{Credentials, Harness, ProviderAccounts, TerminalCredentialFailure}
   alias Tightbeam.Capacity.{Collector, Discovery, ReadPolicy, Refresh, Store, View}
   alias Tightbeam.Harness.{CapacityProbe, SignInRenewal, Support}
+  alias Tightbeam.HarnessHealth.AccountLogin
 
   def start_link(config) do
     db = config.db
@@ -199,21 +200,26 @@ defmodule Tightbeam.Capacity.Service do
 
   defp maybe_renew_credential(_, _, _), do: :ok
 
-  # A usage read the provider answered means the sign-in works. If its
-  # {host, harness} still carries a terminal credential incident, file the
-  # `credential-present` fact a completed sign-in files, so the incident's own
-  # recovery reruns the model list and resolves it if the list is served
-  # (`TIGHTBEAM_SIGN_IN_RENEWAL`).
+  # A usage read the provider answered means the sign-in works
+  # (`TIGHTBEAM_SIGN_IN_RENEWAL`). A rejected mark on its account is cleared,
+  # and if the shared login's {host, harness} still carries a terminal
+  # credential incident, the `credential-present` fact a completed sign-in
+  # files is filed, so the incident's own recovery reruns the model list.
   defp maybe_report_working_sign_in(
          config,
-         %{"host" => host, "harness" => harness, "slot" => "shared"},
+         %{"host" => host, "harness" => harness, "slot" => slot},
          {:ok, _sample}
        ) do
     module = Harness.enabled_module(harness)
 
-    if module && SignInRenewal.enabled?() &&
-         TerminalCredentialFailure.open?(config.db, host, harness) do
-      Tightbeam.Gateway.credential_present_hook(config.db, host).(module.credential_provider())
+    if module && SignInRenewal.enabled?() do
+      AccountLogin.clear_rejected_login(config.db, host, harness, slot)
+
+      if slot == "shared" and TerminalCredentialFailure.open?(config.db, host, harness),
+        do:
+          Tightbeam.Gateway.credential_present_hook(config.db, host).(
+            module.credential_provider()
+          )
     end
 
     :ok

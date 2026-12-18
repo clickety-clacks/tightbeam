@@ -32,6 +32,12 @@ defmodule Tightbeam.Harness.Fixture do
   def wire_name, do: "fixture"
 
   @impl true
+  def sign_in_renewal_due(_context), do: {:no_renewal, "the test fixture has no sign-in"}
+
+  @impl true
+  def renew_sign_in(_context), do: {:no_renewal, "the test fixture has no sign-in"}
+
+  @impl true
   def credential_provider, do: :fixture_provider
 
   @impl true

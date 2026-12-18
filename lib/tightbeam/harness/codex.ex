@@ -84,22 +84,29 @@ defmodule Tightbeam.Harness.Codex do
   # renewal once the file is five days old keeps an idle host's login current
   # with days to spare for a host that is offline when the renewal falls due.
   @sign_in_renew_after_ms :timer.hours(24 * 5)
+  @api_key_no_renewal "an OpenAI API key sign-in does not expire"
 
   @impl true
-  def sign_in_renewal(%{credential_kind: :subscription} = probe) do
-    host = Map.get(probe, :host_name, Placement.local_host_name())
-    sh = Map.get(probe.options, :sh, &Support.system_cmd_out/1)
+  def sign_in_renewal_due(%{credential_kind: :subscription} = context),
+    do: Support.renewal_due_by_file(context, login_file(context), @sign_in_renew_after_ms)
 
-    {:ok,
-     %{
-       credential:
-         Path.join(Tightbeam.Homes.home_path(probe.base_dir, host, :codex), "auth.json"),
-       renew_after_ms: @sign_in_renew_after_ms,
-       renew: fn -> renew_login(probe, sh, catalog_executable(probe, :subscription)) end
-     }}
+  def sign_in_renewal_due(_context), do: {:no_renewal, @api_key_no_renewal}
+
+  @impl true
+  def renew_sign_in(%{credential_kind: :subscription} = context) do
+    sh = Map.get(context.options, :sh, &Support.system_cmd_out/1)
+
+    Support.renewal_by_file(context, login_file(context), fn ->
+      renew_login(context, sh, catalog_executable(context, :subscription))
+    end)
   end
 
-  def sign_in_renewal(_probe), do: :none
+  def renew_sign_in(_context), do: {:no_renewal, @api_key_no_renewal}
+
+  defp login_file(context) do
+    host = Map.get(context, :host_name, Placement.local_host_name())
+    Path.join(Tightbeam.Homes.home_path(context.base_dir, host, :codex), "auth.json")
+  end
 
   @impl true
   def wire_name, do: "codex"

@@ -355,30 +355,31 @@ defmodule Tightbeam.Harness do
               | :none
 
   @typedoc """
-  How a harness renews its own sign-in on one host, for
-  `Tightbeam.Harness.SignInRenewal`.
-
-  `credential` is the sign-in file the harness rewrites each time it renews,
-  so its modification time tells Tightbeam when the last renewal happened
-  without reading the file. `renew_after_ms` is how old that file may grow
-  before Tightbeam asks for a renewal, comfortably inside the life of the
-  harness's access token. `renew` asks the harness, through its own supported
-  path, to renew the sign-in; `:ok` means the request was made, not that it
-  succeeded.
+  What core hands an adapter to renew its sign-in on one host: the model
+  catalog's probe context (`host_name`, `base_dir`, `host_config`, `options`
+  with `:sh`, `:db` and `:account_writer_config`) plus the `credential_kind`
+  the host's sign-in holds.
   """
-  @type sign_in_renewal :: %{
-          required(:credential) => String.t(),
-          required(:renew_after_ms) => pos_integer(),
-          required(:renew) => (-> :ok | {:error, term()})
-        }
+  @type sign_in_context :: map()
 
   @doc """
-  The renewal plan for this harness's sign-in on the host the catalog probe
-  context names (`host_name`, `base_dir`, `host_config`, `options`), or `:none`
-  when it has no supported way to renew that sign-in there. A harness without a
-  renewable sign-in leaves this callback out.
+  When this harness's sign-in on the host in `context` is next due for a
+  renewal, as wall-clock milliseconds, or `{:no_renewal, reason}` when it has
+  nothing to renew there, saying why in plain words. Every adapter answers.
+  The adapter judges from what it can see without reading token bytes, such as
+  the modification time of the sign-in file its harness rewrites on renewal.
   """
-  @callback sign_in_renewal(map()) :: {:ok, sign_in_renewal()} | :none
+  @callback sign_in_renewal_due(sign_in_context()) ::
+              {:due_at, integer()} | {:no_renewal, String.t()}
+
+  @doc """
+  Ask the harness to renew its sign-in on the host in `context`, through the
+  vendor's own supported mechanism. `:renewed` means the harness renewed it;
+  `{:not_renewed, reason}` means the attempt was made or refused and did not
+  renew it; `{:no_renewal, reason}` as for `c:sign_in_renewal_due/1`.
+  """
+  @callback renew_sign_in(sign_in_context()) ::
+              :renewed | {:not_renewed, term()} | {:no_renewal, String.t()}
 
   @doc "The credential file a harness keeps in its home."
   @spec credential_file(module()) :: String.t()
@@ -514,7 +515,6 @@ defmodule Tightbeam.Harness do
                       capacity_credential_renewal: 2,
                       capacity_renewal_diagnostics: 0,
                       capacity_shared_account: 1,
-                      sign_in_renewal: 1,
                       credential_file: 0,
                       submission_text_limit: 0,
                       session_load_meta: 2,

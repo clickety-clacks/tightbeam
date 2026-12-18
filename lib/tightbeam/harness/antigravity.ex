@@ -242,6 +242,53 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
+  # agy has no command that only renews; it refreshes its Google sign-in, and
+  # saves it to the file storage Tightbeam forces in the native home, on any
+  # authenticated call. `agy usage` is the lightest one: it reads quota
+  # without a model turn. Google ends a refresh token unused for six months,
+  # and agy refreshes the access token hourly, so one call a day once the file
+  # is a day old keeps an idle host's sign-in alive with wide margin.
+  @sign_in_renew_after_ms :timer.hours(24)
+
+  @impl true
+  def sign_in_renewal_due(context),
+    do:
+      Support.renewal_due_by_file(
+        context,
+        token_file(renewal_target(context)),
+        @sign_in_renew_after_ms
+      )
+
+  @impl true
+  def renew_sign_in(context) do
+    target = renewal_target(context)
+
+    Support.renewal_by_file(context, token_file(target), fn ->
+      case capacity_usage(target, %{}) do
+        {:ok, _sample} -> :ok
+        {:error, error} -> {:error, error}
+      end
+    end)
+  end
+
+  defp renewal_target(context) do
+    %{
+      host_name: context.host_name,
+      host_config: context.host_config,
+      base_dir: context.base_dir,
+      sh: Map.get(context.options, :sh, &Support.system_cmd_out/1)
+    }
+  end
+
+  defp token_file(target),
+    do:
+      Path.join([
+        target_configuration(target).home,
+        ".gemini",
+        "antigravity-cli",
+        "antigravity-oauth-token"
+      ])
+
   # The shared account reads the host's native profile; a provider account
   # reads its own login home.
   @impl true

@@ -71,6 +71,66 @@ defmodule Tightbeam.Harness.Support do
   def catalog_probe_timeout_s, do: @catalog_probe_timeout_s
 
   @doc """
+  The modification time, in wall-clock milliseconds, of the regular file at
+  `path` on the host a sign-in context names, or `:missing`. Reads metadata
+  only, never the file. Adapters use it to tell when their harness last
+  rewrote its sign-in file.
+  """
+  @spec file_modified_at(map(), String.t()) :: {:ok, integer()} | :missing
+  def file_modified_at(%{host_config: %{ssh: ssh}} = context, path) when is_binary(ssh) do
+    sh = Map.get(context.options, :sh, &system_cmd_out/1)
+    quoted = shell_quote(path)
+
+    script =
+      "test -f #{quoted} && test ! -L #{quoted} && " <>
+        "{ stat -c %Y #{quoted} 2>/dev/null || stat -f %m #{quoted}; }"
+
+    with {output, 0} <- sh.(catalog_probe_argv(ssh, script)),
+         {seconds, ""} <- Integer.parse(String.trim(output)) do
+      {:ok, seconds * 1000}
+    else
+      _ -> :missing
+    end
+  end
+
+  def file_modified_at(_context, path) do
+    case File.lstat(path, time: :posix) do
+      {:ok, %File.Stat{type: :regular, mtime: seconds}} -> {:ok, seconds * 1000}
+      _ -> :missing
+    end
+  end
+
+  @doc """
+  Renew through `renew` and report whether the sign-in file at `path` moved
+  forward: the harness rewrites it on every renewal it makes.
+  """
+  @spec renewal_by_file(map(), String.t(), (-> :ok | {:error, term()})) ::
+          :renewed | {:not_renewed, term()}
+  def renewal_by_file(context, path, renew) do
+    before = file_modified_at(context, path)
+    result = renew.()
+
+    case {before, file_modified_at(context, path)} do
+      {{:ok, was}, {:ok, now}} when now > was -> :renewed
+      {:missing, {:ok, _now}} -> :renewed
+      _ -> {:not_renewed, result}
+    end
+  end
+
+  @doc """
+  When a sign-in file last rewritten at its modification time is next due for
+  renewal, `renew_after_ms` later; a missing file has nothing to renew.
+  """
+  @spec renewal_due_by_file(map(), String.t(), pos_integer()) ::
+          {:due_at, integer()} | {:no_renewal, String.t()}
+  def renewal_due_by_file(context, path, renew_after_ms) do
+    case file_modified_at(context, path) do
+      {:ok, modified_at} -> {:due_at, modified_at + renew_after_ms}
+      :missing -> {:no_renewal, "no sign-in file at #{path}"}
+    end
+  end
+
+  @doc """
   The argv for a catalog probe on `dest` (nil = this machine).
 
   A catalog is derived on the host that owns the credential, and for codex it

@@ -1,6 +1,7 @@
 defmodule Tightbeam.HarnessHealth.AccountLogin do
   @moduledoc false
 
+  alias Tightbeam.DB
   alias Tightbeam.DB.Txn
 
   @doc false
@@ -38,6 +39,46 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
       [] ->
         :unchanged
     end
+  end
+
+  @doc """
+  Clear the rejected mark on the account a harness login holds on `host` in
+  `slot`, once its sign-in is seen working again without a new sign-in: the
+  harness renewed it or the provider answered a read with it. Only a mark
+  recorded against the same sign-in (`signedInAt`) is cleared, so a later
+  sign-in's state is never touched.
+  """
+  def clear_rejected_login(db, host, harness, slot) do
+    DB.transaction(db, fn txn ->
+      now = System.system_time(:millisecond)
+
+      Txn.q(
+        txn,
+        """
+        UPDATE provider_accounts SET loginState = 'signed_in', loginReason = 'ok',
+          updatedAt = ?4, rowVersion = MAX(rowVersion + 1, ?4)
+        WHERE host = ?1 AND harness = ?2 AND slot = ?3 AND kind = 'subscription'
+          AND loginState = 'needs_sign_in' AND loginReason = 'rejected_by_provider'
+        RETURNING id, signedInAt
+        """,
+        [host, to_string(harness), slot, now]
+      )
+      |> case do
+        [[id, signed_in_at]] ->
+          Tightbeam.EventLog.lifecycle_in_txn(
+            txn,
+            "account_login_working",
+            id,
+            JSON.encode!(%{signedInAt: signed_in_at, reason: "sign_in_works_again"})
+          )
+
+          Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+          {:cleared, id}
+
+        [] ->
+          :unchanged
+      end
+    end)
   end
 
   def confirmed_login_failure_in_txn(txn, id, signed_in_at) do

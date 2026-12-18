@@ -47,6 +47,14 @@ defmodule Tightbeam.Harness.Cursor do
   @impl true
   def wire_name, do: "cursor"
 
+  @no_renewal "Cursor signs in with an API key, which does not expire"
+
+  @impl true
+  def sign_in_renewal_due(_context), do: {:no_renewal, @no_renewal}
+
+  @impl true
+  def renew_sign_in(_context), do: {:no_renewal, @no_renewal}
+
   @impl true
   def credential_provider, do: :cursor
 

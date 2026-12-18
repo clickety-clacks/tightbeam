@@ -67,27 +67,49 @@ defmodule Tightbeam.Harness.Claude do
   @sign_in_renew_after_ms :timer.hours(8)
 
   @impl true
-  def sign_in_renewal(
-        %{credential_kind: :subscription, options: %{account_writer_config: config}} = probe
+  def sign_in_renewal_due(context) do
+    with {:ok, _config, _account, home} <- renewable_sign_in(context) do
+      Support.renewal_due_by_file(
+        context,
+        Tightbeam.Credentials.credential_path(home, credential_provider()),
+        @sign_in_renew_after_ms
       )
-      when is_map(config) do
-    account = %{"host" => probe.host_name, "harness" => wire_name(), "slot" => "shared"}
-
-    case Tightbeam.Credentials.account_target(config, account) do
-      {:ok, %{home: home}} ->
-        {:ok,
-         %{
-           credential: Tightbeam.Credentials.credential_path(home, credential_provider()),
-           renew_after_ms: @sign_in_renew_after_ms,
-           renew: fn -> renew_shared_sign_in(config, account) end
-         }}
-
-      _ ->
-        :none
     end
   end
 
-  def sign_in_renewal(_probe), do: :none
+  @impl true
+  def renew_sign_in(context) do
+    with {:ok, config, account, home} <- renewable_sign_in(context) do
+      Support.renewal_by_file(
+        context,
+        Tightbeam.Credentials.credential_path(home, credential_provider()),
+        fn -> renew_shared_sign_in(config, account) end
+      )
+    end
+  end
+
+  defp renewable_sign_in(
+         %{credential_kind: :subscription, options: %{account_writer_config: config}} = context
+       )
+       when is_map(config) do
+    account = %{"host" => context.host_name, "harness" => wire_name(), "slot" => "shared"}
+
+    case Tightbeam.Credentials.account_target(config, account) do
+      {:ok, %{home: home}} ->
+        {:ok, config, account, home}
+
+      {:error, reason} ->
+        {:no_renewal, "the host's sign-in home is unavailable: #{inspect(reason)}"}
+    end
+  end
+
+  defp renewable_sign_in(%{credential_kind: :subscription}),
+    do:
+      {:no_renewal,
+       "Claude's renewal runs only as the home's account writer, which needs provider accounts on"}
+
+  defp renewable_sign_in(_context),
+    do: {:no_renewal, "an Anthropic API key sign-in does not expire"}
 
   defp renew_shared_sign_in(config, account) do
     result =
