@@ -2267,13 +2267,10 @@ defmodule Tightbeam.Credentials do
       end
     }
 
-  # No anthropic entry: the subscription ceremony lives in the Rust CLI
-  # (`ceremonies.rs`), which is what an operator actually runs and the only copy
-  # that reads the token off a replayed screen and validates it before banking.
+  # No provider sign-in runs here: each harness names its vendor's sign-in
+  # (`account_sign_in/3`) and the CLI runs it on the operator's terminal.
   defp default_onboarders do
-    onboarders = %{
-      openai: &onboard_openai/1
-    }
+    onboarders = %{}
 
     if @fixture_provider? do
       Map.put(onboarders, :fixture_provider, fn _state ->
@@ -3192,31 +3189,6 @@ defmodule Tightbeam.Credentials do
     File.chmod!(temporary, 0o600)
     File.rename!(temporary, path)
     File.chmod!(path, 0o600)
-  end
-
-  defp onboard_openai(_state) do
-    temporary =
-      Path.join(
-        System.tmp_dir!(),
-        "tightbeam-codex-onboard-#{System.unique_integer([:positive])}"
-      )
-
-    File.mkdir_p!(temporary)
-
-    try do
-      case System.cmd("codex", ["login", "--device-auth"],
-             env: [{"CODEX_HOME", temporary}],
-             stderr_to_stdout: true
-           ) do
-        {_output, 0} ->
-          {:ok, %{bytes: File.read!(Path.join(temporary, "auth.json")), expires_at: nil}}
-
-        {output, _status} ->
-          {:error, {:device_auth_failed, String.trim(output)}}
-      end
-    after
-      File.rm_rf!(temporary)
-    end
   end
 
   # The staged FILENAME is per provider, not per kind: a host holds one active

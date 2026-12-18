@@ -486,6 +486,10 @@ defmodule Tightbeam.Harness.Claude do
     do: if(classify_auth_event(evidence) == :terminal, do: :terminal, else: :not_terminal)
 
   @impl true
+  def auth_event_needs_confirmation?(event),
+    do: match?(%{"authStatus" => %{"kind" => "none"}}, event)
+
+  @impl true
   def credential_auth_dir(_base_dir, _home), do: nil
 
   @impl true

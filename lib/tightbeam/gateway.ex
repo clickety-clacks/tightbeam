@@ -7693,15 +7693,27 @@ defmodule Tightbeam.Gateway do
   # The adapter names its vendor's own sign-in for the fresh login home. A
   # harness that cannot sign this home in releases the lease it was given.
   defp account_sign_in(config, server, machine, provider, account, path, lease_id) do
-    sign_in_step(config, machine, provider, path, fn ->
-      Tightbeam.Credentials.cancel_account_onboard(
-        provider,
-        account["id"],
-        lease_id,
-        server,
-        :login_home
-      )
-    end)
+    with {:ok, sign_in} <-
+           sign_in_step(config, machine, provider, path, fn ->
+             Tightbeam.Credentials.cancel_account_onboard(
+               provider,
+               account["id"],
+               lease_id,
+               server,
+               :login_home
+             )
+           end) do
+      :ok =
+        Tightbeam.Credentials.keep_account_sign_in(
+          provider,
+          account["id"],
+          lease_id,
+          sign_in,
+          server
+        )
+
+      {:ok, sign_in}
+    end
   end
 
   # The adapter names the sign-in step for a login home; a refused step
@@ -7716,15 +7728,6 @@ defmodule Tightbeam.Gateway do
 
     case result do
       {:ok, sign_in} when is_map(sign_in) ->
-        :ok =
-          Tightbeam.Credentials.keep_account_sign_in(
-            provider,
-            account["id"],
-            lease_id,
-            sign_in,
-            server
-          )
-
         {:ok, sign_in}
 
       error ->

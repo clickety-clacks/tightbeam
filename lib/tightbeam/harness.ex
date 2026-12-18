@@ -223,6 +223,12 @@ defmodule Tightbeam.Harness do
   @callback confirm_terminal_auth(target(), String.t(), map(), keyword()) ::
               :terminal | :not_terminal | :ignored | {:error, term()}
   @doc """
+  Whether authentication evidence is ambiguous until `confirm_terminal_auth/4`
+  checks it. When the credential owner cannot run that check, ambiguous
+  evidence is not recorded as a dead credential. Defaults to false.
+  """
+  @callback auth_event_needs_confirmation?(map()) :: boolean()
+  @doc """
   The directory outside the harness home that the harness reads its banked
   credential from, given the gateway base directory and the home, or nil.
   """
@@ -316,6 +322,14 @@ defmodule Tightbeam.Harness do
 
   @doc "The credential file a harness keeps in its home."
   @spec credential_file(module()) :: String.t()
+  @doc "Whether `module` treats `event` as ambiguous; see `c:auth_event_needs_confirmation?/1`."
+  def auth_event_needs_confirmation?(module, event) do
+    Code.ensure_loaded!(module)
+
+    function_exported?(module, :auth_event_needs_confirmation?, 1) and
+      module.auth_event_needs_confirmation?(event)
+  end
+
   @doc "How `module` deletes a login with its account; see `c:account_credential_removal/0`."
   def account_credential_removal(module) do
     Code.ensure_loaded!(module)
@@ -384,6 +398,7 @@ defmodule Tightbeam.Harness do
   end
 
   @optional_callbacks legacy_credential_names: 2,
+                      auth_event_needs_confirmation?: 1,
                       account_credential_removal: 0,
                       runtime_credential_providers: 0,
                       persisted_credential_provider: 1,

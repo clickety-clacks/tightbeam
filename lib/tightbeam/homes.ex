@@ -75,9 +75,10 @@ defmodule Tightbeam.Homes do
     }
 
     desired =
-      if module.id() == :cursor,
-        do: Map.put(desired, :auth_dir, auth_dir(base_dir, module)),
-        else: desired
+      case module.credential_auth_dir(base_dir, home) do
+        auth_dir when auth_dir in [nil, home] -> desired
+        auth_dir -> Map.put(desired, :auth_dir, auth_dir)
+      end
 
     module.reconcile_home(
       %{
@@ -1319,9 +1320,6 @@ defmodule Tightbeam.Homes do
     exit 77
     """
   end
-
-  defp auth_dir(base_dir, module),
-    do: Tightbeam.Credentials.store_dir(base_dir, module.credential_provider())
 
   defp remove_owned_projection(home, rails_filename, preserve_manifest_dir?) do
     unless preserve_manifest_dir?, do: File.rm_rf!(Path.join(home, @manifest_relative))
