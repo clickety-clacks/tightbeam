@@ -884,6 +884,18 @@ defmodule Tightbeam.Harness.Pi do
   @impl true
   def credential_auth_dir(_base_dir, home), do: home
 
+  # A daemon seeds OpenCode Go once from an owner-only key file, without the
+  # key passing through an agent or CLI request (docs/ONBOARDING.md).
+  @impl true
+  def daemon_credential(directory) do
+    with {:ok, key} <- Tightbeam.Credentials.read_private_key(directory, "opencode-go-api-key") do
+      {:ok, JSON.encode!(%{"opencode-go" => %{"type" => "api_key", "key" => key}})}
+    end
+  end
+
+  @impl true
+  def onboard_command_flags, do: " --api-key"
+
   @impl true
   def credential_live?(target, home, opts) do
     PiProvider.for_id(credential_provider()).credential_live?(target, home, opts)

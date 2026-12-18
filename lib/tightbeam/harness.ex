@@ -233,6 +233,22 @@ defmodule Tightbeam.Harness do
   credential from, given the gateway base directory and the home, or nil.
   """
   @callback credential_auth_dir(String.t(), String.t()) :: String.t() | nil
+  @doc """
+  Called after a credential is banked, with the directory it was banked in,
+  for any non-secret files the harness keeps beside it. Optional.
+  """
+  @callback credential_banked(String.t()) :: :ok
+  @doc """
+  Read this harness's credential from the daemon's owner-only credentials
+  directory, returning the bytes to bank. Optional: a harness without it
+  cannot be onboarded from that directory.
+  """
+  @callback daemon_credential(String.t()) :: {:ok, binary()} | {:error, term()}
+  @doc """
+  Flags a recovery hint adds to `tightbeam onboard <provider>` so the command
+  parses, such as `" --api-key"`. Optional; defaults to none.
+  """
+  @callback onboard_command_flags() :: String.t()
   @callback materialize_skills(target(), String.t(), map()) :: map()
   @callback credential_ready?(target(), String.t()) :: boolean()
   @callback credential_live?(target(), String.t(), keyword()) :: credential_liveness()
@@ -322,6 +338,30 @@ defmodule Tightbeam.Harness do
 
   @doc "The credential file a harness keeps in its home."
   @spec credential_file(module()) :: String.t()
+  @doc "Run `module`'s `c:credential_banked/1`, when it has one."
+  def credential_banked(module, dir) do
+    Code.ensure_loaded!(module)
+    if function_exported?(module, :credential_banked, 1), do: module.credential_banked(dir)
+    :ok
+  end
+
+  @doc "Whether `module` can take its credential from the daemon credentials directory."
+  def daemon_credential?(nil), do: false
+
+  def daemon_credential?(module) do
+    Code.ensure_loaded!(module)
+    function_exported?(module, :daemon_credential, 1)
+  end
+
+  @doc "`module`'s `c:onboard_command_flags/0`, or none."
+  def onboard_command_flags(module) do
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :onboard_command_flags, 0),
+      do: module.onboard_command_flags(),
+      else: ""
+  end
+
   @doc "Whether `module` treats `event` as ambiguous; see `c:auth_event_needs_confirmation?/1`."
   def auth_event_needs_confirmation?(module, event) do
     Code.ensure_loaded!(module)
@@ -398,6 +438,9 @@ defmodule Tightbeam.Harness do
   end
 
   @optional_callbacks legacy_credential_names: 2,
+                      credential_banked: 1,
+                      daemon_credential: 1,
+                      onboard_command_flags: 0,
                       auth_event_needs_confirmation?: 1,
                       account_credential_removal: 0,
                       runtime_credential_providers: 0,

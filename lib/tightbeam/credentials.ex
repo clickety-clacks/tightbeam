@@ -669,9 +669,7 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  defp provider_cli_name(:opencode_go), do: "opencode-go"
-  defp provider_cli_name(:local_openai), do: "local-openai"
-  defp provider_cli_name(provider), do: Atom.to_string(provider)
+  defp provider_cli_name(provider), do: provider |> Atom.to_string() |> String.replace("_", "-")
 
   @doc """
   A recovery hint must name a command the CLI actually accepts. Atom interpolation emits the
@@ -683,11 +681,10 @@ defmodule Tightbeam.Credentials do
   @spec onboard_command(provider()) :: String.t()
   def onboard_command(provider) when is_atom(provider) do
     required =
-      case provider do
-        :cursor -> " --api-key"
-        :local_openai -> " --endpoint <endpoint-url> --name <provider-name>"
-        :opencode_go -> " --api-key"
-        _ -> ""
+      case {provider, provider_module(provider)} do
+        {:local_openai, _} -> " --endpoint <endpoint-url> --name <provider-name>"
+        {_, nil} -> ""
+        {_, module} -> Harness.onboard_command_flags(module)
       end
 
     "tightbeam onboard #{provider_cli_name(provider)}#{required}"
@@ -2160,26 +2157,6 @@ defmodule Tightbeam.Credentials do
   # The hollow check returns rather than raises here: both callers thread
   # `with :ok <- write_credential!(...)`, so an error tuple reaches the operator as the
   # refusal it is, while a raise would kill this GenServer and surface as an exit.
-  # Cursor holds ONE kind, an API key, and it never lands in a harness home: the
-  # cursor CLI reads no credential file, only the CURSOR_API_KEY env var, so the
-  # banked key is injected at spawn by the cursor harness rather than linked in.
-  # It is banked as a bare string, trimmed, exactly as an anthropic API key is —
-  # the blank check is all refuse_hollow can say about a bare secret, and the deep
-  # anthropic check does not apply.
-  defp write_credential!(state, :cursor, credential) do
-    with :ok <- refuse_hollow(:cursor, credential.bytes, "the onboarding ceremony") do
-      atomic_write!(
-        credential_store_path(state, :cursor),
-        String.trim(credential.bytes) <> "\n",
-        bank_dir_mode(:cursor)
-      )
-
-      seed_cursor_preferences!(state)
-      reconcile_provider_homes(state, :cursor)
-      :ok
-    end
-  end
-
   defp write_credential!(state, :local_openai, credential) do
     with :ok <- refuse_hollow(:local_openai, credential.bytes, "the onboarding ceremony"),
          {:ok, name} <- provider_name_from_bytes(credential.bytes) do
@@ -2191,38 +2168,16 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  # A harness credential is banked in its shared harness home, in the bytes its
-  # adapter names.
+  # A harness credential is banked in the bytes and place its adapter names:
+  # its shared harness home, or a store outside every home.
   defp write_credential!(state, provider, credential) do
     with :ok <- refuse_hollow(provider, credential.bytes, "the onboarding ceremony") do
-      bytes = provider_module(provider).banked_credential(credential.bytes)
-      atomic_write!(credential_home_path(state, provider), bytes)
+      module = provider_module(provider)
+      {path, dir_mode} = bank_path(state, provider)
+      atomic_write!(path, module.banked_credential(credential.bytes), dir_mode)
+      Harness.credential_banked(module, Path.dirname(path))
       reconcile_provider_homes(state, provider)
       :ok
-    end
-  end
-
-  # Cursor's pinned loader merges defaults into this version-only seed, validates
-  # the completed document, and replaces the file atomically. Seed the non-secret
-  # canonical document before home reconciliation and the planned stop/start
-  # below. Reconciliation projects a read-only copy; the fresh Cursor process can
-  # then replace it inside the group-writable home with its own writable runtime
-  # copy. An existing canonical preference file is operator state and remains
-  # untouched.
-  defp seed_cursor_preferences!(state) do
-    path = Path.join(Path.dirname(credential_store_path(state, :cursor)), "cli-config.json")
-
-    case :file.open(path, [:write, :exclusive, :binary]) do
-      {:ok, io} ->
-        :ok = :file.write(io, Tightbeam.Harness.Cursor.initial_cli_config())
-        :ok = :file.close(io)
-        File.chmod!(path, 0o600)
-
-      {:error, :eexist} ->
-        :ok
-
-      {:error, reason} ->
-        raise File.Error, reason: reason, action: "seed Cursor preferences", path: path
     end
   end
 
@@ -3115,11 +3070,21 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  @doc false
-  def store_dir(base_dir, :cursor), do: Path.join([base_dir, "auth", "cursor"])
+  @doc "Tightbeam's own store for a provider credential kept outside every harness home."
+  def store_dir(base_dir, provider), do: Path.join([base_dir, "auth", Atom.to_string(provider)])
 
-  defp credential_store_path(state, :cursor),
-    do: Path.join([state.base_dir, "auth", "cursor", "api-key"])
+  # Where a provider's banked credential lives, and the mode its directory
+  # gets. A credential kept outside every harness home (the adapter's
+  # `credential_auth_dir/2`) is a bare secret with no home to fall back on, so
+  # its directory is owner-only, as it always was for the one such provider.
+  defp bank_path(state, provider) do
+    home = Homes.home_path(state.base_dir, state.machine, harness_id(provider))
+
+    case provider_module(provider).credential_auth_dir(state.base_dir, home) do
+      dir when dir in [nil, home] -> {credential_home_path(state, provider), nil}
+      dir -> {Path.join(dir, credential_filename(provider)), 0o700}
+    end
+  end
 
   defp credential_filename(provider) do
     case home_credential_filename(provider) do
@@ -3161,25 +3126,9 @@ defmodule Tightbeam.Credentials do
       )
   end
 
-  # The mode a provider's bank directory must carry, or nil to leave whatever
-  # `mkdir` created. Cursor is the one owner-only (0700) provider: its key is a
-  # bare secret with no harness home to fall back on, so a world-traversable
-  # directory around a 0600 file is exposure the credential-park store exists to
-  # close. The others keep the default here; tightening every provider to 0700
-  # is a separate cross-provider change, not a rider on the cursor add. This is
-  # the single source of truth for both the local and remote bank writes.
-  defp bank_dir_mode(:cursor), do: 0o700
-  defp bank_dir_mode(_provider), do: nil
-
   # `dir_mode` is opt-in and defaults to leaving the directory as `mkdir_p`
-  # created it, so every existing caller is byte-for-byte unchanged. Cursor
-  # passes 0o700 because its bank directory holds a bare secret with no harness
-  # home to fall back on: the file is 0600, but a 0755 directory still lets any
-  # same-box process TRAVERSE to it, and the credential-park contract is
-  # owner-only at rest. This is scoped to the cursor write on purpose — widening
-  # 0700 to every provider's bank directory changes openai/anthropic/fixture
-  # behavior and is an adjudication for the dispatcher, not a change to smuggle
-  # in under a cursor provider-add.
+  # created it. Only a store outside every harness home passes one (see
+  # `bank_path/2`).
   defp atomic_write!(path, bytes, dir_mode \\ nil) do
     dir = Path.dirname(path)
     File.mkdir_p!(dir)
@@ -3195,16 +3144,6 @@ defmodule Tightbeam.Credentials do
   # credential per provider and the ceremony stages it under the name its harness
   # adapter gives. What differs by kind is the metadata written beside it. Stored
   # metadata never establishes expiry; only an observed provider 401 does that.
-  # A bare API key staged under the provider's one name. Same basename the store
-  # uses, matching the openai/anthropic staged-then-installed shape; the cursor
-  # harness reads the banked file only to inject CURSOR_API_KEY at spawn.
-  defp staged_credential(:cursor, kind, path) do
-    case File.read(Path.join(path, "api-key")) do
-      {:ok, bytes} -> {:ok, Map.put(installed_metadata(:cursor, kind), :bytes, bytes)}
-      {:error, reason} -> {:error, {:cursor_api_key_failed, reason}}
-    end
-  end
-
   defp staged_credential(:local_openai, kind, path) do
     case staged_local_openai_bytes(path) do
       {:ok, bytes} -> {:ok, Map.put(installed_metadata(:local_openai, kind), :bytes, bytes)}
@@ -3257,18 +3196,9 @@ defmodule Tightbeam.Credentials do
     source = staged_path(provider, path)
 
     {store, dir_chmod} =
-      case provider do
-        :cursor ->
-          store = credential_store_path(state, :cursor)
-
-          # Cursor's bank directory is owner-only, remotely as it is locally:
-          # the key is injected at spawn and never belongs in a harness home.
-          {store, "chmod 700 #{shell_quote(Path.dirname(store))} && "}
-
-        _other ->
-          # The live target keeps all file-backed harness credentials in the
-          # harness home. Preserve that layout for every existing provider.
-          {credential_home_path(state, provider), ""}
+      case bank_path(state, provider) do
+        {store, nil} -> {store, ""}
+        {store, mode} -> {store, "chmod #{Integer.to_string(mode, 8)} #{shell_quote(Path.dirname(store))} && "}
       end
 
     dir = Path.dirname(store)
@@ -3301,10 +3231,13 @@ defmodule Tightbeam.Credentials do
     end
   end
 
-  defp daemon_credential_supported(%{ssh: nil}, :opencode_go), do: :ok
-
-  defp daemon_credential_supported(%{ssh: nil}, _provider),
-    do: {:error, :daemon_credential_provider_unsupported}
+  # A harness that can take its credential from the daemon's credentials
+  # directory says so with `daemon_credential/1`; it runs on the gateway host.
+  defp daemon_credential_supported(%{ssh: nil}, provider) do
+    if Harness.daemon_credential?(provider_module(provider)),
+      do: :ok,
+      else: {:error, :daemon_credential_provider_unsupported}
+  end
 
   defp daemon_credential_supported(_state, _provider),
     do: {:error, :daemon_credential_requires_local_host}
@@ -3312,21 +3245,32 @@ defmodule Tightbeam.Credentials do
   defp read_daemon_credential(nil, _provider),
     do: {:error, :daemon_credentials_directory_unconfigured}
 
-  defp read_daemon_credential(directory, :opencode_go) when is_binary(directory) do
+  defp read_daemon_credential(directory, provider) when is_binary(directory) do
+    case provider_module(provider).daemon_credential(directory) do
+      {:ok, bytes} -> {:ok, bytes}
+      {:error, :relative} -> {:error, :daemon_credentials_directory_not_absolute}
+      {:error, reason} -> {:error, {:daemon_credential_unavailable, reason}}
+    end
+  end
+
+  @doc """
+  Read one owner-only key file from an owner-only directory, refusing a file
+  that changes while it is read. For adapters' `daemon_credential/1`.
+  """
+  def read_private_key(directory, name) do
     with :absolute <- Path.type(directory),
          {:ok, directory_stat} <- File.lstat(directory),
          :ok <- private_directory(directory_stat),
-         path = Path.join(directory, "opencode-go-api-key"),
+         path = Path.join(directory, name),
          {:ok, before} <- File.lstat(path),
          :ok <- private_regular_file(before),
          {:ok, key} <- File.read(path),
          {:ok, after_read} <- File.lstat(path),
-         :ok <- unchanged_file(before, after_read),
-         {:ok, key} <- nonempty_utf8_key(key) do
-      {:ok, JSON.encode!(%{"opencode-go" => %{"type" => "api_key", "key" => key}})}
+         :ok <- unchanged_file(before, after_read) do
+      nonempty_utf8_key(key)
     else
-      :relative -> {:error, :daemon_credentials_directory_not_absolute}
-      {:error, reason} -> {:error, {:daemon_credential_unavailable, reason}}
+      :relative -> {:error, :relative}
+      {:error, reason} -> {:error, reason}
     end
   end
 

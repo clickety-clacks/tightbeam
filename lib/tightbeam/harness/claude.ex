@@ -374,10 +374,10 @@ defmodule Tightbeam.Harness.Claude do
   def account_complete_sign_in(target, home, opts) do
     unset = Enum.flat_map(@sign_in_unset, &["-u", &1])
 
+    # A failed executable probe keeps its own reason, so the operator sees
+    # why the finish could not check the login.
     with {:ok, executable} <- sign_in_executable(target, opts) do
       status(target, home, opts, ["env" | unset] ++ ["CLAUDE_CONFIG_DIR=#{home}", executable])
-    else
-      _ -> {:error, :native_claude_login_not_ready}
     end
   end
 
