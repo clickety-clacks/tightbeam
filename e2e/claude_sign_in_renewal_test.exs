@@ -65,7 +65,8 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
 
     [login] =
       Path.wildcard(
-        Path.join([claude_home, ".tightbeam", "login-homes", "*", ".credentials.json"])
+        Path.join([claude_home, ".tightbeam", "login-homes", "*", ".credentials.json"]),
+        match_dot: true
       )
 
     # While the gateway is stopped: the login was last renewed nine hours ago,
