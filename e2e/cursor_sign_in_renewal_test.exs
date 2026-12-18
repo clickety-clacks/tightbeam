@@ -1,7 +1,10 @@
 defmodule Tightbeam.E2E.CursorSignInRenewalTest do
   # Sign-in renewal is part of every harness adapter. Cursor signs in with an
   # API key, which does not expire, so its adapter answers that it has nothing
-  # to renew. The gateway records that answer and clears nothing.
+  # to renew. The gateway records that answer and clears nothing: an open
+  # credential incident stays open, with no recovery started. (Cursor uses one
+  # key per machine, so it never has a provider account to carry a rejected
+  # mark.)
   #
   # No real Cursor account and no Cursor CLI is used: the key is placeholder
   # bytes, and the adapter is asked before anything would run the CLI. A
@@ -22,8 +25,11 @@ defmodule Tightbeam.E2E.CursorSignInRenewalTest do
     machine = E2E.machine()
     key = Path.join([ctx.base_dir, "auth", "cursor", "api-key"])
 
-    # The files `tightbeam onboard cursor --api-key` leaves behind.
-    bank_key = fn ->
+    parent = self()
+
+    # The files `tightbeam onboard cursor --api-key` leaves behind, and an open
+    # credential incident.
+    prepare = fn ->
       metadata =
         Path.join([ctx.base_dir, "homes", machine, "cursor", ".tightbeam", "credential.json"])
 
@@ -43,6 +49,15 @@ defmodule Tightbeam.E2E.CursorSignInRenewalTest do
         })
       )
 
+      sql!(ctx, """
+      INSERT INTO terminal_credential_incidents
+        (id, class, state, host, harness, provider, openedAt, openingWatermark,
+         openingObservationId, assertionFactId, statementId, recoveryState)
+      VALUES ('tcf_e2e_cursor', 'terminal_credential_failure', 'open', '#{machine}', 'cursor',
+        'cursor', 1, 0, 'tcfo_e2e_cursor', 0, 'terminal-credential:tcf_e2e_cursor', 'idle');
+      """)
+
+      send(parent, {:incident_before, incident(ctx, machine)})
       :ok
     end
 
@@ -50,34 +65,12 @@ defmodule Tightbeam.E2E.CursorSignInRenewalTest do
     # setting; the VM takes it from its own flags.
     env = [
       {"ERL_ZFLAGS", "-tightbeam enabled_dormant_harnesses [cursor]"},
-      {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
+      {"TIGHTBEAM_SIGN_IN_RENEWAL", "true"}
     ]
 
-    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, bank_key, env)
+    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, prepare, env)
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
-
-    assert await(fn -> account(ctx, machine) != nil end),
-           "Cursor's shared account was not registered:\n" <>
-             File.read!(ctx.gateway.log_path)
-
-    parent = self()
-
-    reject = fn ->
-      sql!(ctx, """
-      UPDATE provider_accounts SET loginState='needs_sign_in', loginReason='rejected_by_provider'
-      WHERE harness='cursor' AND slot='shared' AND host='#{machine}';
-      """)
-
-      send(parent, {:incidents_before, incidents(ctx, machine)})
-      File.rename!(ctx.gateway.log_path, ctx.gateway.log_path <> ".before-renewal")
-      :ok
-    end
-
-    {:ok, sandbox} =
-      Sandbox.restart(ctx.sandbox, reject, [{"TIGHTBEAM_SIGN_IN_RENEWAL", "true"}])
-
-    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
-    assert_received {:incidents_before, incidents_before}
+    assert_received {:incident_before, [%{"state" => "open"}] = incident_before}
 
     expected =
       "sign-in renewal for cursor on #{machine}: nothing to renew: " <>
@@ -91,33 +84,17 @@ defmodule Tightbeam.E2E.CursorSignInRenewalTest do
 
     assert File.read!(key) == @placeholder
 
-    assert account(ctx, machine) == ["needs_sign_in", "rejected_by_provider"],
-           "the rejected mark changed: #{inspect(account(ctx, machine))}"
-
-    assert incidents(ctx, machine) == incidents_before,
-           "credential incidents changed: #{inspect(incidents(ctx, machine))}"
+    assert incident(ctx, machine) == incident_before,
+           "the credential incident changed: #{inspect(incident(ctx, machine))}"
 
     assert_rows(ctx, rows)
   end
 
-  defp account(ctx, machine) do
-    ctx.base_dir
-    |> Substrate.query(
-      "SELECT loginState, loginReason FROM provider_accounts " <>
-        "WHERE harness='cursor' AND slot='shared' AND host='#{machine}' " <>
-        "AND loginState != 'removed'"
-    )
-    |> case do
-      [row] -> [row["loginState"], row["loginReason"]]
-      _ -> nil
-    end
-  end
-
-  defp incidents(ctx, machine) do
+  defp incident(ctx, machine) do
     Substrate.query(
       ctx.base_dir,
-      "SELECT id, state FROM terminal_credential_incidents " <>
-        "WHERE harness='cursor' AND host='#{machine}' ORDER BY id"
+      "SELECT id, state, recoveryState, claimedFactId, pendingFactId, consumedFactId " <>
+        "FROM terminal_credential_incidents WHERE harness='cursor' AND host='#{machine}'"
     )
   end
 
