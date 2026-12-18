@@ -24,7 +24,12 @@ spec.loader.exec_module(linear)
 
 
 def wait_for_listener(port, proc=None, timeout=90):
-    """Wait for the watcher's loopback listener; startup is slow on loaded runners."""
+    """Wait for the watcher's loopback listener.
+
+    Python's HTTPServer resolves its own address while binding. Where that
+    reverse lookup is slow (about 35 seconds on hosted macOS runners), the port
+    is bound but drops connections until the lookup returns.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
@@ -249,6 +254,7 @@ def live_cli():
             with sqlite3.connect(Path(root)/'linear.sqlite3') as db:
                 db.execute("UPDATE occurrences SET terminal=0 WHERE event=?", (linear.PREFIX+'issue.created',))
             proc = subprocess.Popen([str(WATCHER)], cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            wait_for_listener(port, proc)  # the replay worker starts once the listener is bound
             for _ in range(200):
                 with sqlite3.connect(Path(root)/'linear.sqlite3') as db:
                     if db.execute('SELECT count(*) FROM occurrences WHERE terminal=0').fetchone()[0] == 0: break
