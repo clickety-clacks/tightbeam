@@ -1,5 +1,5 @@
 defmodule Tightbeam.NoticeProgressTest do
-  use Tightbeam.TestCase, async: true
+  use Tightbeam.TestCase
 
   alias Tightbeam.{DB, NoticeProgress, Schema}
   alias Tightbeam.DB.Txn
