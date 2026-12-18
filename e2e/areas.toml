@@ -190,7 +190,6 @@ paths = [
 # or credential.
 paths = [
   "packaging/tightbeam-select",
-  "packaging/tightbeam-select.cjs",
   "packaging/assemble.sh",
   "e2e/select_cjs_test.exs",
 ]
