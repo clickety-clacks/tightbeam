@@ -58,12 +58,24 @@ hostname it is asked to use:
   usable for the hostname.
 - `insufficient_scope`: auth exists, but a required operation is refused because
   the grant is too narrow.
-- `rate_limited`: the account's GitHub API rate limit is exhausted. `gh auth
-  status` reports this the same way as an invalid token, so the probe asks
-  GitHub's rate-limit endpoint (which still answers while the limit is
-  exhausted) before deciding the token is invalid. The detail names the reset
-  time when GitHub gives one. Onboarding again does not help; wait for the
-  reset.
+- `rate_limited`: GitHub is refusing the account's API requests because its
+  rate limit is used up. `gh auth status` reports this the same way as an
+  invalid token, so before deciding the token is invalid the probe repeats an
+  authenticated request (`gh api --hostname <host> user -i`) and reads
+  GitHub's own answer: a 403 or 429 with `x-ratelimit-remaining: 0` is a rate
+  limit, and a bad token gets 401. The probe does not use the `rate_limit`
+  endpoint for this: it has shown core quota left while GitHub refused the
+  account's requests as over the limit. A rate-limited refusal means GitHub
+  accepted the credential: a bad token gets 401 before any rate limit
+  applies. The detail reads, for example, `GitHub's API rate limit for this
+  account is used up. It resets at 05:40 UTC, in about 31 minutes. The
+  sign-in is fine`. `tightbeam github-auth-check` (and so the hook) lets the
+  command through, because it guards the sign-in and not GitHub's quota: git
+  keeps working, and API calls get GitHub's own rate-limit error. It prints
+  that detail on stderr, followed by `The command is allowed; GitHub API calls
+  fail until the limit resets. Signing in again will not help.` Doctor reports
+  the state with no onboarding repair. Onboarding again does not help; wait
+  for the reset.
 - `git_unready`: `gh` is live, but `git` cannot use the configured protocol or
   credential helper for repository operations.
 - `unknown`: the host could not be asked or the probe timed out. This is never
@@ -237,7 +249,8 @@ operation runs, the hook calls `tightbeam github-auth-check` with the raw tool
 call. Non-GitHub calls pass through. GitHub-dependent calls must prove host
 `gh` auth and, when a remote URL is present, `git ls-remote <remote> HEAD`.
 Failure exits as a tool refusal with the repair command and the instruction not
-to paste a PAT into an agent.
+to paste a PAT into an agent. A `rate_limited` result is not a failure: the call
+runs, and the check prints the rate-limit notice with the reset time.
 
 The guard judges operations, not mentions, from an executable-command
 representation. It reads only `tool_input.command`; prompts, briefs, and
@@ -470,6 +483,7 @@ The 0.1.8 GitHub E2E inventory is:
 | Host isolation | A satellite cannot borrow the local bank or ambient `GH_CONFIG_DIR`. Every fixture call sees only that host's bank. |
 | Environment projection | Local adapter options and satellite SSH commands receive the correct host-local `GH_CONFIG_DIR` and `TIGHTBEAM_MACHINE`. No token bytes are projected. |
 | Refusal and repair | A GitHub operation is refused before `git` runs. The refusal names host, hostname, failed phase, state, exact onboarding command, and the no-PAT rule. Quoted brief text and description prose do not trigger the guard. |
+| Rate limit | With a valid sign-in and a used-up API rate limit, the guard lets the command through and reports `rate_limited` with the reset time and no onboarding text; doctor reports the same state. A token GitHub rejects with 401 is still refused as `needs_onboarding` with the onboarding command. |
 | Probe states | Fixture probes prove `live`, `needs_onboarding`, `insufficient_scope`, `git_unready`, and timeout or provider failure as `unknown`. Unknown never authorizes work. |
 | Redaction and agreement | Rust and Elixir classify the same API failures. All outputs omit fixture secrets. Capability metadata and onboarding success JSON contain only the PATH-only `config_dir` or `configDir`; refusals and doctor output do not disclose bank paths. |
 

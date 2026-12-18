@@ -447,36 +447,46 @@ defmodule Tightbeam.GithubAuthE2ETest do
   end
 
   @tag timeout: 90_000
-  test "a rate-limited account is reported as rate limited, not as an invalid token", ctx do
+  test "a rate-limited account with a valid sign-in is let through and reported as rate limited, not as an invalid token",
+       ctx do
     {_stdout, 0} =
       run_cli(ctx, ctx.local, "live", "local-fixture", ["onboard", "github"],
         stderr_to_stdout: false
       )
 
-    reset_text = "resets at 2026-12-08T19:55:32Z"
+    # The rate_limit endpoint is not asked: during a real incident it showed
+    # core quota left while GitHub refused the account as over its limit.
+    # The fixture gh refuses any call to it.
 
-    for {mode, phase} <- [
-          {"auth_rate_limited", "gh auth status"},
-          {"api_rate_limited", "gh api"}
-        ] do
-      {refusal, 1} =
-        run_cli(ctx, ctx.local, mode, "local-fixture", ["github-auth-check"],
-          input: tool_call("gh pr list --repo example/project")
-        )
+    for mode <- ["auth_rate_limited", "api_rate_limited"] do
+      # The sign-in is fine, so the hook lets the command through (exit 0)
+      # and says why GitHub API calls will fail.
+      for command <- [
+            "gh pr list --repo example/project",
+            "git push origin HEAD"
+          ] do
+        {notice, 0} =
+          run_cli(ctx, ctx.local, mode, "local-fixture", ["github-auth-check"],
+            input: tool_call(command)
+          )
 
-      assert refusal =~ "failed phase #{phase}; rate_limited:"
-      assert refusal =~ "GitHub API rate limit exceeded for github.com; #{reset_text}"
-      assert refusal =~ "Signing in again will not help"
-      refute refusal =~ "needs_onboarding"
-      refute refusal =~ "tightbeam onboard github"
-      refute refusal =~ @secret
+        assert notice =~ "rate_limited: "
+        assert notice =~ rate_limit_text()
+        assert notice =~ "The command is allowed; GitHub API calls fail until the limit resets."
+        assert notice =~ "Signing in again will not help"
+        refute notice =~ "is invalid"
+        refute notice =~ "needs_onboarding"
+        refute notice =~ "onboard github"
+        refute notice =~ "cannot use GitHub"
+        refute notice =~ @secret
+      end
 
       assert {:error, :rate_limited, elixir_detail} =
                with_fixture_env(ctx, ctx.local, mode, "local-fixture", fn ->
                  GithubAuth.probe(ctx.local, "github.com", @remote)
                end)
 
-      assert elixir_detail =~ reset_text
+      assert elixir_detail =~ rate_limit_text()
       refute elixir_detail =~ @secret
     end
 
@@ -505,12 +515,13 @@ defmodule Tightbeam.GithubAuthE2ETest do
     assert report.github.repair == nil
 
     for rendered <- [Doctor.format(report, :human), Doctor.format(report, :json)] do
-      assert rendered =~ reset_text
+      assert rendered =~ rate_limit_text()
       refute rendered =~ "tightbeam onboard github"
     end
 
-    # A truly invalid token: gh prints the same "is invalid" text, but the
-    # rate-limit endpoint refuses the token, so the existing path stands.
+    # A truly invalid token: gh prints the same "is invalid" text, but
+    # GitHub answers the repeated request with 401, so the existing path
+    # stands.
     {invalid, 1} =
       run_cli(ctx, ctx.local, "auth_invalid", "local-fixture", ["github-auth-check"],
         input: tool_call("gh pr list --repo example/project")
@@ -520,6 +531,7 @@ defmodule Tightbeam.GithubAuthE2ETest do
     assert invalid =~ "is invalid"
     assert invalid =~ "Run: tightbeam onboard github --hostname github.com"
     refute invalid =~ "rate_limited"
+    refute invalid =~ "rate limit"
 
     assert {:error, :needs_onboarding, _detail} =
              with_fixture_env(ctx, ctx.local, "auth_invalid", "local-fixture", fn ->
@@ -550,13 +562,13 @@ defmodule Tightbeam.GithubAuthE2ETest do
                GithubAuth.probe(ctx.local, "github.com", @remote)
              end)
 
-    {rate_limited, 1} =
+    {rate_limited, 0} =
       run_cli(ctx, ctx.local, "auth_rate_limited", "local-fixture", ["github-auth-check"],
         input: tool_call("gh pr list --repo example/project")
       )
 
-    assert rate_limited =~ "failed phase gh auth status; rate_limited:"
-    assert rate_limited =~ "resets at 2026-12-08T19:55:32Z"
+    assert rate_limited =~ "rate_limited: "
+    assert rate_limited =~ rate_limit_text()
     refute rate_limited =~ "unknown flag"
 
     assert {:error, :rate_limited, _detail} =
@@ -617,6 +629,16 @@ defmodule Tightbeam.GithubAuthE2ETest do
     # Task shutdown closes the port at 15s; let the 16s fixture child exit
     # before the suite-wide process leak audit runs.
     Process.sleep(1_500)
+  end
+
+  # The fixture gh's rate limit resets 45 minutes after it was asked, less
+  # than a minute before this is called.
+  defp rate_limit_text do
+    clock = fn offset ->
+      DateTime.utc_now() |> DateTime.add(offset, :second) |> Calendar.strftime("%H:%M")
+    end
+
+    ~r/GitHub's API rate limit for this account is used up\. It resets at (#{clock.(2640)}|#{clock.(2700)}) UTC, in about 45 minutes\. The sign-in is fine/
   end
 
   defp run_cli(ctx, base_dir, mode, machine, args, opts) do
@@ -786,14 +808,20 @@ defmodule Tightbeam.GithubAuthE2ETest do
         exit 0
         ;;
       api:--hostname)
-        if [ "$4" = "rate_limit" ]; then
+        if [ "${5:-}" = "-i" ]; then
+          # How real gh -i prints a refused request: status line and headers
+          # on stdout, the error on stderr. A rate limit is a 403 with
+          # x-ratelimit-remaining 0; a bad token is a 401.
           case "$mode" in
             auth_rate_limited|api_rate_limited)
-              printf '0 1796759732\n'
-              exit 0
+              reset=$(( $(date +%s) + 2700 ))
+              printf 'HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: %s\r\nX-Ratelimit-Resource: core\r\n\r\n{"message":"API rate limit exceeded for user ID 1."}' "$reset"
+              printf 'gh: API rate limit exceeded for user ID 1. (HTTP 403)\n' >&2
+              exit 1
               ;;
-            *)
-              printf 'HTTP 401: Bad credentials (https://api.github.com/rate_limit)\n' >&2
+            auth_invalid)
+              printf 'HTTP/2.0 401 Unauthorized\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Reset: 1796759732\r\n\r\n{"message":"Bad credentials"}'
+              printf 'gh: Bad credentials (HTTP 401)\n' >&2
               exit 1
               ;;
           esac
