@@ -1276,15 +1276,17 @@ defmodule Tightbeam.Harness.Claude do
 
   @impl true
   def failure_evidence(%{"data" => %{"errorKind" => "rate_limit"}} = reason, context) do
+    account_quota? = reason |> without_acp_prefix() |> claude_account_quota?()
+
     case context.origin do
       :compactor ->
-        %{class: "rate-limit-dead", authoritative?: claude_account_quota?(reason)}
+        %{class: "rate-limit-dead", authoritative?: account_quota?}
 
       :turn ->
         %{
           class: "rate-limit-dead",
           reset_at: reset_deadline(reason, context.observed_at),
-          account_quota?: claude_account_quota?(reason)
+          account_quota?: account_quota?
         }
     end
   end
@@ -1296,14 +1298,26 @@ defmodule Tightbeam.Harness.Claude do
     to: Tightbeam.Harness.Claude.ResetDeadline,
     as: :from_error
 
+  # The plan's monthly spend limit. The reset it states is the weekly limit's.
+  @spend_limit ~r/\Ayou(?:['’]ve| have) hit your monthly spend limit(?: · raise it at \S+)?(?: · your weekly limit resets (?:[A-Za-z]{3} [0-9]{1,2}(?:,| at)? )?[0-9]{1,2}(?::[0-9]{2})?(?:am|pm) (?:UTC|\([A-Za-z0-9_+\/-]+\)))?\z/iu
+
+  # The ACP library puts its own label before the provider's message.
+  defp without_acp_prefix(%{"message" => "Internal error: " <> message} = reason),
+    do: %{reason | "message" => message}
+
+  defp without_acp_prefix(reason), do: reason
+
   # Match only the provider's model-free account messages and optional reset
   # suffix. Extra wording can carry model scope even after an account-like prefix.
   defp claude_account_quota?(%{"data" => %{"errorKind" => "rate_limit"}, "message" => message})
        when is_binary(message) do
-    Regex.match?(
-      ~r/\Ayou(?:['’]ve| have) hit your (?:weekly|[0-9]+-hour|usage) limit[.!]?(?: · resets (?:[A-Za-z]{3} [0-9]{1,2}(?:,| at)? )?[0-9]{1,2}(?::[0-9]{2})?(?:am|pm) (?:UTC|\([A-Za-z0-9_+\/-]+\)))?\z/iu,
-      String.trim(message)
-    )
+    message = String.trim(message)
+
+    Regex.match?(@spend_limit, message) or
+      Regex.match?(
+        ~r/\Ayou(?:['’]ve| have) hit your (?:weekly|session|[0-9]+-hour|usage) limit[.!]?(?: · resets (?:[A-Za-z]{3} [0-9]{1,2}(?:,| at)? )?[0-9]{1,2}(?::[0-9]{2})?(?:am|pm) (?:UTC|\([A-Za-z0-9_+\/-]+\)))?\z/iu,
+        message
+      )
   end
 
   defp claude_account_quota?(_), do: false

@@ -87,10 +87,9 @@ defmodule Tightbeam.WakeMessageStorageTest do
             ]} =
              DB.query(db, "SELECT wakeId,firedBy FROM wakes ORDER BY rowid")
 
-    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
     lane = __MODULE__.Lane
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
-    opts = [conn_registry: registry, lane_manager: lane]
+    opts = [lane_manager: lane]
 
     assert [carrier] =
              NoticeBatcher.recover(db, System.system_time(:millisecond), opts, "recipient")
@@ -146,10 +145,9 @@ defmodule Tightbeam.WakeMessageStorageTest do
     db = start_supervised!({DB, db_opts})
     :ok = Schema.ensure_all(db)
 
-    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
     lane = __MODULE__.Lane
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
-    opts = [conn_registry: registry, lane_manager: lane]
+    opts = [lane_manager: lane]
 
     assert [carrier] = NoticeBatcher.recover(db, 1, opts, "recipient")
     assert [%{wake_id: "compact-timer"}] = Wakes.digest_members(db, carrier)
@@ -218,10 +216,9 @@ defmodule Tightbeam.WakeMessageStorageTest do
     db = start_supervised!({DB, db_opts})
     :ok = Schema.ensure_all(db)
 
-    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
     lane = __MODULE__.Lane
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
-    opts = [conn_registry: registry, lane_manager: lane]
+    opts = [lane_manager: lane]
 
     assert [carrier] = NoticeBatcher.recover(db, due_at, opts, "recipient")
     assert [%{wake_id: ^successor, prompt: ^stored_prompt}] = Wakes.digest_members(db, carrier)
@@ -409,10 +406,9 @@ defmodule Tightbeam.WakeMessageStorageTest do
     assert %{prompt: ^prompt} = Wakes.get(db, wake.wake_id)
     assert [%{prompt: ^prompt}] = Wakes.list_for_session(db, "recipient")
 
-    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
     lane = __MODULE__.Lane
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane})
-    opts = [conn_registry: registry, lane_manager: lane]
+    opts = [lane_manager: lane]
 
     assert [carrier] = NoticeBatcher.recover(db, 1, opts, "recipient")
     assert [%{prompt: ^prompt}] = Wakes.digest_members(db, carrier)

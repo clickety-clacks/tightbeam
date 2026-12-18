@@ -54,6 +54,8 @@ Each harness adapter reads its own capacity through `capacity_usage/2`, for each
 
 Automatic switching is a separate per-harness setting, available for every harness. It starts off. `tightbeam config set account-switching on --harness codex` enables it for Codex. The command emits a warning to check whether your agreement with the harness provider allows switching between accounts. Use `config get account-switching` to see each harness's setting.
 
+When the serving account runs out, sessions that are not pinned move to another enabled, signed-in account with room on the same harness and host. Each message that hit the limit is delivered there once, in the same conversation. The evidence is the same that would otherwise fence the harness: limit failures in two sessions on that account. When the adapter recognises its provider's own message for a used-up account, the first failure is enough. The harness is fenced only when no account is left. A limit on one model does not move sessions. With the setting off, sessions stay on the account that ran out.
+
 ## Pin a session to an account
 
 A session can be pinned to one account so that its turns run there, whatever

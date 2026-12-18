@@ -17,6 +17,7 @@ mod contain;
 mod cursor_execution_identity;
 mod cursor_rails;
 mod decision_relay;
+mod deploy;
 mod dispatch;
 mod first_run;
 mod github_auth;
@@ -59,6 +60,18 @@ fn main() {
     if args == ["onboard", "--first-run"] {
         if let Err(error) = first_run::run() {
             eprintln!("First-run onboarding: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args.first().is_some_and(|arg| arg == "deploy") {
+        if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
+            println!("{}", deploy::HELP);
+            return;
+        }
+        if let Err(error) = deploy::run(&args[1..]) {
+            eprintln!("{error}");
             std::process::exit(1);
         }
         return;

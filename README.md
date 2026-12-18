@@ -62,7 +62,9 @@ After either install, we recommend learning [Uncle Enzo](docs/AGENTS-AND-SETTING
 
 - [Agents, archetypes, and settings](docs/AGENTS-AND-SETTINGS.md)
 - [Checking and removing an installation](docs/OPERATING.md)
-- [Existing installations and upgrades](docs/UPGRADE.md)
+- [Existing installations and upgrades](docs/UPGRADE.md); on a production
+  systemd host, install and restart with
+  [`tightbeam deploy`](docs/UPGRADE.md#production-hosts-install-and-restart-with-tightbeam-deploy)
 - [Architecture](docs/ARCHITECTURE.md) and [adding a machine](docs/SATELLITE.md)
 - [Developing Tightbeam](docs/DEVELOPMENT.md)
 - [Provider capacity and live updates](docs/accounts-capacity.md)

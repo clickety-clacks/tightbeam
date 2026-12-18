@@ -383,7 +383,7 @@ defmodule Tightbeam.SessionLane do
         do: Map.put(audit, :principal_ref, assignment_stop_principal_ref(audit.principal)),
         else: nil
 
-    {:ok, {result, route_publication}} =
+    {:ok, {result, _route_publication}} =
       Ledger.measure_finish(state.db, fn ->
         tx =
           DB.transaction_then(
@@ -458,7 +458,6 @@ defmodule Tightbeam.SessionLane do
 
     case result do
       {:ok, message_id} ->
-        publish_route_publication(route_publication)
         notify_terminal(state, state.current_seq)
         reply = {:ok, %{seq: state.current_seq, message_id: message_id}}
         # Assignment stops rely on the ACP session/cancel notification sent by
@@ -1266,10 +1265,9 @@ defmodule Tightbeam.SessionLane do
 
     case finish_result do
       :ok ->
-        {recorded, route_publication} = split_terminal_recorded(recorded)
+        {recorded, _route_publication} = split_terminal_recorded(recorded)
 
         if is_function(after_commit, 1), do: after_commit.(recorded)
-        publish_route_publication(route_publication)
 
         if publish do
           publish.(terminal)
@@ -1292,9 +1290,9 @@ defmodule Tightbeam.SessionLane do
     end
   end
 
-  # At-least-once publication: the runner already broadcast the
-  # assistant message + turn-state during the turn; here we ensure the terminal
-  # row is marked published. The publisher hook is injected by the composition
+  # At-least-once publication: the runner already recorded the assistant
+  # message during the turn; here we ensure the terminal row is marked
+  # published. The publisher hook is injected by the composition
   # root; in E1 the ledger's publishedAt marking is the observable seam.
   defp publish_terminal(state, seq), do: Ledger.mark_published(state.db, seq)
 
@@ -1473,9 +1471,4 @@ defmodule Tightbeam.SessionLane do
     do: {recorded, route_publication}
 
   defp split_terminal_recorded(recorded), do: {recorded, nil}
-
-  defp publish_route_publication(nil), do: :ok
-
-  defp publish_route_publication(%{plan: plan}) when is_list(plan),
-    do: Tightbeam.EventLog.publish(plan)
 end

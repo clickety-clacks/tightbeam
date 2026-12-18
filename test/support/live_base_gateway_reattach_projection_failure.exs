@@ -46,7 +46,7 @@ end
 
 defmodule GuardReattachProjectionFailure do
   import ExUnit.Assertions
-  alias Tightbeam.{ConnRegistry, DB, EventLog, Gateway, Ledger, Model, Org, Projection}
+  alias Tightbeam.{DB, EventLog, Gateway, Ledger, Model, Org, Projection}
   alias Tightbeam.GatewayTurnFixture.CoordinatorStub
 
   def run do
@@ -66,16 +66,6 @@ defmodule GuardReattachProjectionFailure do
       {:ok, lane} = GenServer.start_link(GuardProjectionFailureDoorbell, self())
       {:ok, adapter} = GuardProjectionFailureAdapterStub.start_link(self())
       {:ok, coordinator} = CoordinatorStub.start_link({adapter, self()})
-      exact_registry = Tightbeam.ConnRegistry
-
-      {:ok, _ref, nil} =
-        ConnRegistry.register(exact_registry, %{
-          pid: self(),
-          user_id: "carla",
-          device_id: "projection-failure",
-          is_admin: false,
-          subscriptions: MapSet.new(["chat"])
-        })
 
       try do
         {Tightbeam.LaneManager, lane_opts} =
@@ -88,7 +78,6 @@ defmodule GuardReattachProjectionFailure do
         assert :appended =
                  Gateway.deliver_prompt("k1", "user:carla", "ping",
                    db: db,
-                   conn_registry: exact_registry,
                    lane_manager: lane,
                    device_id: "projection-failure",
                    client_message_id: "c_projection_failure"

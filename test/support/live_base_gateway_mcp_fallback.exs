@@ -10,7 +10,7 @@ end
 
 defmodule GuardMcpFallback do
   import ExUnit.Assertions
-  alias Tightbeam.{Archetypes, ConnRegistry, Gateway, Identity, Ledger, Model, Org, Placement}
+  alias Tightbeam.{Archetypes, Gateway, Identity, Ledger, Model, Org, Placement, Projection}
   alias Tightbeam.GatewayTurnFixture.{AdapterStub, CoordinatorStub}
 
   def run do
@@ -30,16 +30,6 @@ defmodule GuardMcpFallback do
       {:ok, lane} = GenServer.start_link(GuardMcpDoorbell, self())
       {:ok, adapter} = AdapterStub.start_link(self())
       {:ok, coordinator} = CoordinatorStub.start_link({adapter, self()})
-      exact_registry = Tightbeam.ConnRegistry
-
-      {:ok, _ref, nil} =
-        ConnRegistry.register(exact_registry, %{
-          pid: self(),
-          user_id: "carla",
-          device_id: "golden",
-          is_admin: false,
-          subscriptions: MapSet.new(["chat"])
-        })
 
       try do
         config = %{config | port: 0}
@@ -84,7 +74,6 @@ defmodule GuardMcpFallback do
         assert :appended =
                  Gateway.deliver_prompt("k1", "user:carla", "ping",
                    db: db,
-                   conn_registry: exact_registry,
                    lane_manager: lane,
                    device_id: "golden",
                    client_message_id: "c_gold"
@@ -117,7 +106,6 @@ defmodule GuardMcpFallback do
                    })
 
           assert Bitwise.band(File.stat!(session_file).mode, 0o777) == 0o600
-          send(self(), {:push, Tightbeam.Wire.Payloads.ack("c_gold")})
           send(adapter, :continue_prompt)
           assert {:ok, %{terminal_publish: publish, record_in_txn: record}} = Task.await(task)
 
@@ -126,20 +114,10 @@ defmodule GuardMcpFallback do
 
           publish.("delivered")
 
-          frames = collect_pushes(10, [])
-
-          assert Enum.map(frames, &frame_name/1) == [
-                   "message:user",
-                   "turn:accepted",
-                   "turn:running",
-                   "typing:true",
-                   "activity:true",
-                   "ack",
-                   "message:assistant",
-                   "turn:delivered",
-                   "typing:false",
-                   "activity:false"
-                 ]
+          assert [
+                   %{role: "user", client_message_id: "c_gold"},
+                   %{role: "assistant", reply_to_client_message_id: "c_gold"}
+                 ] = Projection.list_after(db, "k1", nil, 100)
         after
           Task.shutdown(task, :brutal_kill)
         end
@@ -164,38 +142,6 @@ defmodule GuardMcpFallback do
     assert {:ok, revision} = Identity.publish_live!(base, candidate)
     revision
   end
-
-  defp collect_pushes(0, acc), do: Enum.reverse(acc)
-
-  defp collect_pushes(n, acc) do
-    receive do
-      {:push, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:push_message, _key, _seq, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:ensure_lane, _key} -> collect_pushes(n, acc)
-    after
-      1_000 -> flunk("timed out collecting golden frames")
-    end
-  end
-
-  defp frame_name(%{"type" => "message", "role" => role}), do: "message:#{role}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "prompt_turn_state",
-         "payload" => %{"state" => state}
-       }),
-       do: "turn:#{state}"
-
-  defp frame_name(%{"type" => "typing", "active" => active}), do: "typing:#{active}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "activity",
-         "payload" => %{"isActive" => active}
-       }),
-       do: "activity:#{active}"
-
-  defp frame_name(%{"type" => "ack"}), do: "ack"
 end
 
 GuardMcpFallback.run()

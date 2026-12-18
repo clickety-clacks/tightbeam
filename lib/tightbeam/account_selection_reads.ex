@@ -14,6 +14,19 @@ defmodule Tightbeam.AccountSelectionReads do
     ]
   end
 
+  @doc "Whether automatic switching may move sessions off this account."
+  def switches_from_in_txn?(txn, harness, account_id),
+    do: switching_enabled_in_txn?(txn, harness) and subscription_in_txn?(txn, account_id)
+
+  @doc "Whether a standing limit already says this account is out."
+  def limited_in_txn?(txn, account_id) do
+    Txn.q(
+      txn,
+      "SELECT 1 FROM account_limits WHERE accountId=?1 AND scope='account' AND clearedAt IS NULL",
+      [account_id]
+    ) != []
+  end
+
   def switching_enabled_in_txn?(txn, harness) do
     Txn.q(txn, "SELECT value FROM org_settings WHERE key = ?1", [setting_key(harness)]) == [
       ["on"]

@@ -17,7 +17,6 @@ defmodule Tightbeam.RetireOwnershipTest do
 
   alias Tightbeam.{
     Assignments,
-    ConnRegistry,
     DB,
     Gateway,
     Org,
@@ -27,7 +26,6 @@ defmodule Tightbeam.RetireOwnershipTest do
   setup do
     db = :"retire_db_#{System.unique_integer([:positive])}"
     start_supervised!({DB, path: ":memory:", name: db})
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
 
     :ok = Tightbeam.Schema.ensure_all(db)
 

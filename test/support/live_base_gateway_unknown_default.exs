@@ -56,7 +56,7 @@ end
 
 defmodule GuardUnknownDefault do
   import ExUnit.Assertions
-  alias Tightbeam.{ConnRegistry, DB, Gateway, Ledger, Model, Org}
+  alias Tightbeam.{DB, Gateway, Ledger, Model, Org}
   alias Tightbeam.GatewayTurnFixture.CoordinatorStub
   alias GuardUnknownDefaultAdapterStub, as: AdapterStub
 
@@ -77,16 +77,6 @@ defmodule GuardUnknownDefault do
       {:ok, lane} = GenServer.start_link(GuardUnknownDoorbell, self())
       {:ok, adapter} = AdapterStub.start_link(self())
       {:ok, coordinator} = CoordinatorStub.start_link({adapter, self()})
-      exact_registry = Tightbeam.ConnRegistry
-
-      {:ok, _ref, nil} =
-        ConnRegistry.register(exact_registry, %{
-          pid: self(),
-          user_id: "carla",
-          device_id: "unknown-default",
-          is_admin: false,
-          subscriptions: MapSet.new(["chat"])
-        })
 
       try do
         {Tightbeam.LaneManager, lane_opts} =
@@ -100,7 +90,6 @@ defmodule GuardUnknownDefault do
         assert :appended =
                  Gateway.deliver_prompt("k1", "user:carla", "use the default",
                    db: db,
-                   conn_registry: Tightbeam.ConnRegistry,
                    lane_manager: lane,
                    client_message_id: "c_unknown_default"
                  )
@@ -125,7 +114,6 @@ defmodule GuardUnknownDefault do
         assert :appended =
                  Gateway.deliver_prompt("k1", "user:carla", "fall back to the default",
                    db: db,
-                   conn_registry: Tightbeam.ConnRegistry,
                    lane_manager: lane,
                    client_message_id: "c_unknown_fallback"
                  )
@@ -153,38 +141,6 @@ defmodule GuardUnknownDefault do
       end
     end)
   end
-
-  defp collect_pushes(0, acc), do: Enum.reverse(acc)
-
-  defp collect_pushes(n, acc) do
-    receive do
-      {:push, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:push_message, _key, _seq, payload} -> collect_pushes(n - 1, [payload | acc])
-      {:ensure_lane, _key} -> collect_pushes(n, acc)
-    after
-      1_000 -> flunk("timed out collecting golden frames")
-    end
-  end
-
-  defp frame_name(%{"type" => "message", "role" => role}), do: "message:#{role}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "prompt_turn_state",
-         "payload" => %{"state" => state}
-       }),
-       do: "turn:#{state}"
-
-  defp frame_name(%{"type" => "typing", "active" => active}), do: "typing:#{active}"
-
-  defp frame_name(%{
-         "type" => "event",
-         "event" => "activity",
-         "payload" => %{"isActive" => active}
-       }),
-       do: "activity:#{active}"
-
-  defp frame_name(%{"type" => "ack"}), do: "ack"
 end
 
 GuardUnknownDefault.run()

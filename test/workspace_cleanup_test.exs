@@ -4,7 +4,6 @@ defmodule Tightbeam.WorkspaceCleanupTest do
 
   setup do
     start_supervised!({Task.Supervisor, name: Tightbeam.TurnTaskSupervisor})
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
 
     db =
       start_supervised!(

@@ -296,7 +296,7 @@ function checksumEntries(file) {
     .filter(Boolean);
 }
 
-function installChat(scratch) {
+function fetchChatPackage(scratch) {
   const releases = 'https://github.com/clickety-clacks/tightbeam-chat/releases';
   const sums = path.join(scratch, 'chat-SHA256SUMS');
   download(`${releases}/latest/download/SHA256SUMS`, sums);
@@ -309,6 +309,12 @@ function installChat(scratch) {
   download(`${releases}/download/${tag}/${name}`, file);
   const digest = createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   if (digest !== expected) throw new Error('Tightbeam Chat package checksum mismatch.');
+  return { file, digest, tag };
+}
+
+// macOS keeps this layout: Chat's updater and release watcher are systemd-only.
+function installChat(scratch) {
+  const { file, digest } = fetchChatPackage(scratch);
   const destination = path.join(chatRoot, `sha256-${digest}`);
   if (!fs.existsSync(destination)) {
     fs.mkdirSync(chatRoot, { recursive: true });
@@ -321,6 +327,84 @@ function installChat(scratch) {
     }
   }
   selectLink(chatCurrent, destination);
+}
+
+const chatReleases = path.join(chatRoot, 'releases');
+const chatServerEnv = path.join(home, '.config/tightbeam-chat/server.env');
+const chatWatchTimer = path.join(home, '.config/systemd/user/tightbeam-chat-release-watch.timer');
+
+function envFileContents(variables) {
+  const quote = (value) => `"${String(value).replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
+  return `${Object.entries(variables).map(([key, value]) => `${key}=${quote(value)}`).join('\n')}\n`;
+}
+
+// True when Chat already sits on the updater's layout with its release watcher.
+function chatManaged() {
+  try {
+    const target = path.resolve(chatRoot, fs.readlinkSync(chatCurrent));
+    return target.startsWith(`${chatReleases}${path.sep}`) && fs.existsSync(path.join(chatCurrent, 'server/chat-server.mjs')) &&
+      fs.existsSync(chatWatchTimer) && fs.existsSync(chatServerEnv);
+  } catch {
+    return false;
+  }
+}
+
+// Linux: install Chat the way Chat's own updater does (releases/<tag>, the
+// packaged unit and the hourly release watcher) by running the verified
+// bundle's updater, so a setup-made Chat updates itself. An older setup-made
+// Chat (sha256-<digest> layout, setup's own unit) is moved onto that path and
+// put back if the updater fails.
+function installManagedChat(scratch, variables, service) {
+  const { file, tag } = fetchChatPackage(scratch);
+  const bundle = path.join(scratch, 'chat-bundle');
+  fs.mkdirSync(bundle);
+  run('tar', ['-xzf', file, '-C', bundle]);
+
+  // The packaged units run `node` from PATH and ~/.local/bin/node.
+  const nodeLink = path.join(home, '.local/bin/node');
+  if (!fs.existsSync(nodeLink)) {
+    fs.mkdirSync(path.dirname(nodeLink), { recursive: true });
+    fs.rmSync(nodeLink, { force: true });
+    fs.symlinkSync(process.execPath, nodeLink);
+  }
+
+  const contents = envFileContents({
+    PATH: [path.dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].join(path.delimiter),
+    ...variables,
+  });
+  const envChanged = !fs.existsSync(chatServerEnv) || fs.readFileSync(chatServerEnv, 'utf8') !== contents;
+  fs.mkdirSync(path.dirname(chatServerEnv), { recursive: true });
+  fs.writeFileSync(chatServerEnv, contents, { mode: 0o600 });
+
+  const packagedUnit = fs.readFileSync(path.join(bundle, 'packaging/tightbeam-chat.service'), 'utf8');
+  const oldUnit = fs.existsSync(service.file) ? fs.readFileSync(service.file, 'utf8') : undefined;
+  const oldLink = linkTarget(chatCurrent);
+  const legacyLink = oldLink !== undefined &&
+    !path.resolve(chatRoot, oldLink).startsWith(`${chatReleases}${path.sep}`);
+  const legacyUnit = oldUnit !== undefined && oldUnit !== packagedUnit;
+  const migrate = legacyLink || legacyUnit;
+  const systemctl = (...args) => command('systemctl', ['--user', ...args], { stdio: 'inherit' });
+  if (migrate) {
+    systemctl('disable', '--now', 'tightbeam-chat');
+    if (legacyUnit) fs.rmSync(service.file, { force: true });
+    if (legacyLink) fs.rmSync(chatCurrent, { force: true });
+    systemctl('daemon-reload');
+  }
+  try {
+    run(process.execPath, [path.join(bundle, 'bin/update-chat-release.mjs'), 'install', tag]);
+  } catch (error) {
+    if (migrate) {
+      if (legacyLink) {
+        fs.rmSync(chatCurrent, { force: true });
+        selectLink(chatCurrent, oldLink);
+      }
+      if (legacyUnit) fs.writeFileSync(service.file, oldUnit);
+      systemctl('daemon-reload');
+      systemctl('enable', '--now', 'tightbeam-chat');
+    }
+    throw error;
+  }
+  if (!migrate && envChanged) systemctl('restart', 'tightbeam-chat');
 }
 
 function linkTarget(link) {
@@ -588,16 +672,20 @@ async function setup() {
 
     const gatewayActive = gateway.active();
     const startGateway = !gatewayActive || !gateway.enabled();
-    const installChatPackage = !fs.existsSync(path.join(chatCurrent, 'server/chat-server.mjs'));
+    const installChatPackage = mac
+      ? !fs.existsSync(path.join(chatCurrent, 'server/chat-server.mjs'))
+      : !chatManaged();
     const chatConfigChanged = !receipt?.main || receipt.advertised !== advertised;
     const chatActive = chat.active();
+    const chatVariables = (main, admin) => ({
+      TIGHTBEAM_BASE_DIR: base,
+      CHAT_PUBLIC_ORIGIN: chatUrl, CHAT_DEFAULT_GATEWAY_ORIGIN: chatOrigin, CHAT_DEFAULT_SESSION_KEY: main,
+      CHAT_DEFAULT_PRINCIPAL_KEY: admin,
+      ...(chatMapFile ? { CHAT_GATEWAY_MAP_FILE: chatMapFile } : {}),
+    });
     const chatFile = (main, admin) => serviceContents('chat', 'quick', process.execPath,
-      ['--preserve-symlinks-main', path.join(chatCurrent, 'server/chat-server.mjs')], {
-        HOME: home, PATH: env.PATH, TIGHTBEAM_BASE_DIR: base,
-        CHAT_PUBLIC_ORIGIN: chatUrl, CHAT_DEFAULT_GATEWAY_ORIGIN: chatOrigin, CHAT_DEFAULT_SESSION_KEY: main,
-        CHAT_DEFAULT_PRINCIPAL_KEY: admin, CHAT_READ_MARKER_DEVICE_CREDENTIAL_FILE: credentials,
-        ...(chatMapFile ? { CHAT_GATEWAY_MAP_FILE: chatMapFile } : {}),
-      }, chatCurrent);
+      ['--preserve-symlinks-main', path.join(chatCurrent, 'server/chat-server.mjs')],
+      { HOME: home, PATH: env.PATH, ...chatVariables(main, admin) }, chatCurrent);
     const writeChat = chatConfigChanged || !fs.existsSync(chat.file) || receipt?.chatOrigin !== chatOrigin || writeChatMap;
     const startChat = !chatActive || !chat.enabled();
     const providers = providerActions(host, variables, antigravityChanged ? undefined : receipt);
@@ -693,7 +781,9 @@ async function setup() {
         `Skip ${provider} credential setup until you provide ${key}.`);
     }
     add(needsMain, 'Create your main Tightbeam conversation.');
-    add(installChatPackage, 'Download and verify the published Tightbeam Chat package.');
+    add(installChatPackage, mac
+      ? 'Download and verify the published Tightbeam Chat package. Chat does not update itself on macOS.'
+      : 'Download and verify the published Tightbeam Chat package, and install it with Chat\'s own updater and hourly release check so it keeps itself up to date.');
     add(enableLinger, 'Try to keep your Tightbeam user services running after sign-out with loginctl enable-linger.');
     add(writeChatMap, 'Connect local Chat over loopback and recognize the advertised gateway address as an alias.');
     add(writeChat || startChat, `Start local Tightbeam Chat as a user service.${logoutNote}`);
@@ -849,7 +939,7 @@ async function setup() {
           console.error(`Skipped ${provider} because credential onboarding did not complete: ${error.message}`);
         }
       }
-      if (installChatPackage) installChat(scratch);
+      if (installChatPackage && mac) installChat(scratch);
       if (needsMain || needsFirstRun) {
         const auth = await postSetup(localOrigin, '/api/setup/main-session', {},
           fs.readFileSync(credentials, 'utf8')).catch((error) => {
@@ -875,7 +965,11 @@ async function setup() {
         fs.writeFileSync(file, `${JSON.stringify(chatMap, null, 2)}\n`, { mode: 0o600 });
         fs.copyFileSync(file, chatMapFile);
       }
-      if (writeChat || (mac && startChat)) {
+      if (!mac && (writeChat || installChatPackage)) {
+        installManagedChat(scratch, chatVariables(state.main, state.admin), chat);
+        state.chatOrigin = chatOrigin;
+        save();
+      } else if (writeChat || (mac && startChat)) {
         chat.install(chatFile(state.main, state.admin), scratch, chatActive);
         state.chatOrigin = chatOrigin;
         save();

@@ -426,7 +426,7 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
 
     assert HarnessHealth.classify_turn_failure(capture["reason"]) == "rate-limit-dead"
 
-    %{manager: manager, conn_registry: conn_registry} = start_normal_turn_path!(ctx.db, self())
+    %{manager: manager} = start_normal_turn_path!(ctx.db, self())
 
     assert :appended =
              Gateway.deliver_prompt(
@@ -435,7 +435,6 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
                "Confirm the harness is working again.",
                db: ctx.db,
                lane_manager: manager,
-               conn_registry: conn_registry,
                device_id: "wi3-normal-turn-device",
                client_message_id: "wi3-normal-turn-message",
                sender: "user:owner-b"
@@ -625,7 +624,7 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     capture = captured_fixture!("main-wake-c1-codex.json")
     assert capture["provenance"]["captureArtifactId"] == "art_c67b8748"
 
-    %{manager: manager, conn_registry: conn_registry} = start_normal_turn_path!(ctx.db, self())
+    %{manager: manager} = start_normal_turn_path!(ctx.db, self())
 
     assert :appended =
              Gateway.deliver_prompt(
@@ -634,7 +633,6 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
                "Complete successfully on the alternate model route.",
                db: ctx.db,
                lane_manager: manager,
-               conn_registry: conn_registry,
                device_id: "wi3-multi-hold-device",
                client_message_id: "wi3-multi-hold-message",
                sender: "user:owner-a"
@@ -961,8 +959,6 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
 
     assert %{state: "pending", due_at: 1, session_key: ^healthy_recipient} =
              Wakes.get(ctx.db, "w_ordinary_recovery_sibling")
-
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
 
     _ = NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1000)
 
@@ -1868,7 +1864,6 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
     lane_sup = String.to_atom("wi3_turn_lanes_#{System.unique_integer([:positive])}")
     manager_name = String.to_atom("wi3_turn_manager_#{System.unique_integer([:positive])}")
 
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Registry, keys: :unique, name: Tightbeam.LaneRegistry})
     start_supervised!({Task.Supervisor, name: task_sup})
 
@@ -1921,7 +1916,7 @@ defmodule Tightbeam.HarnessRecoveryMainWakeTest do
          interval: 60_000}
       )
 
-    %{manager: manager, conn_registry: Tightbeam.ConnRegistry}
+    %{manager: manager}
   end
 
   defp captured_fixture!(file) do

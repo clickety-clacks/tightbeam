@@ -1,7 +1,7 @@
 defmodule Tightbeam.OperatorRulingLegacyFixtureTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{ConnRegistry, DB, Escalation, Model, Org, Wakes}
+  alias Tightbeam.{DB, Escalation, Model, Org, Wakes}
 
   # Historical schema rows use synthetic identifiers and a synthetic test principal.
   @fixture_path "test/fixtures/operator_ruling_legacy_synthetic.json"
@@ -131,7 +131,6 @@ defmodule Tightbeam.OperatorRulingLegacyFixtureTest do
       model: Model.new("fable")
     })
 
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
     start_supervised!(

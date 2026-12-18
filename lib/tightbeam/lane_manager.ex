@@ -445,9 +445,8 @@ defmodule Tightbeam.LaneManager do
   end
 
   defp publish_unpublished(state, select) do
-    # Re-publish terminals whose publication may have been lost to a crash —
-    # to the WIRE, not just the ledger: without frames, a client whose turn
-    # died with the gateway keeps a stuck typing indicator forever.
+    # Re-publish terminals whose publication may have been lost to a crash,
+    # so a turn that died with the gateway still gets its failure marker.
     for %{seq: seq} = row <- Ledger.unpublished_terminals(state.db),
         select.(row),
         not lane_publishing?(seq),

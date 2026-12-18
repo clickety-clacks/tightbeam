@@ -63,7 +63,6 @@ defmodule Tightbeam.EventDrivenSchedulerTest do
   setup do
     db = start_supervised!({DB, path: ":memory:", name: nil})
     :ok = ensure_all_schemas(db)
-    registry = start_supervised!({Tightbeam.ConnRegistry, name: nil})
     lane_name = :"event_lane_#{System.unique_integer([:positive])}"
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, lane_name})
 
@@ -79,7 +78,7 @@ defmodule Tightbeam.EventDrivenSchedulerTest do
     %{
       misses_before: Tightbeam.SchedulerMisses.count(),
       db: db,
-      delivery_opts: [conn_registry: registry, lane_manager: lane_name]
+      delivery_opts: [lane_manager: lane_name]
     }
   end
 
