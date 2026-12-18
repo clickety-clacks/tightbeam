@@ -94,6 +94,7 @@ defmodule Tightbeam.E2E.ClaudeSubscriptionSignInTest do
 
     refute out =~ "host_unready"
     assert %{} = spawned = JSON.decode!(out)
+
     assert is_binary(spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])),
            "spawn returned no session: #{out}"
 
