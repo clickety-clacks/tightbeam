@@ -151,7 +151,10 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
              http_post(ctx.port, JSON.encode!(put_in(post, [:params, :content], "changed")))
 
     assert {400, %{"error" => %{"code" => "invalid_message"}}} =
-             http_post(ctx.port, JSON.encode!(put_in(post, [:params, :clientMessageId], "invalid")))
+             http_post(
+               ctx.port,
+               JSON.encode!(put_in(post, [:params, :clientMessageId], "invalid"))
+             )
 
     assert {404, %{"error" => %{"code" => "not_found"}}} =
              http_post(
@@ -447,8 +450,12 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     """)
 
     Rules.load!(ctx.base, Map.keys(ctx.handlers))
+
     assert {202, %{"decisionPending" => %{"code" => "decision_pending"}}} =
-             http_post(ctx.port, JSON.encode!(rest_post("selected", "c_pending", "browser", "no")))
+             http_post(
+               ctx.port,
+               JSON.encode!(rest_post("selected", "c_pending", "browser", "no"))
+             )
 
     assert {:ok, [[0]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM messages WHERE sessionKey='selected'")
@@ -493,7 +500,10 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     :ok = DB.execute(ctx.db, "DELETE FROM sessions WHERE sessionKey='selected'")
 
     assert {404, %{"error" => %{"code" => "not_found"}}} =
-             http_post(ctx.port, JSON.encode!(rest_post("selected", "c_missing", "browser", "no")))
+             http_post(
+               ctx.port,
+               JSON.encode!(rest_post("selected", "c_missing", "browser", "no"))
+             )
 
     assert {:ok, [[0]]} =
              DB.query(ctx.db, "SELECT COUNT(*) FROM messages WHERE sessionKey='selected'")

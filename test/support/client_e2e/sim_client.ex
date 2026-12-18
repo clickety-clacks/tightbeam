@@ -179,9 +179,14 @@ defmodule Tightbeam.ClientE2E.SimClient do
          {:ok, client} <- read_streams(client) do
       {:ok, client}
     else
-      {:ok, %{"type" => "error"} = refused, client} -> {:error, {:subscribe_refused, refused}, client}
-      {:error, reason} -> {:error, reason, client}
-      {:error, reason, client} -> {:error, reason, client}
+      {:ok, %{"type" => "error"} = refused, client} ->
+        {:error, {:subscribe_refused, refused}, client}
+
+      {:error, reason} ->
+        {:error, reason, client}
+
+      {:error, reason, client} ->
+        {:error, reason, client}
     end
   end
 
@@ -190,7 +195,12 @@ defmodule Tightbeam.ClientE2E.SimClient do
   # unauthenticated observer instead of refusing it: then the subscription
   # becomes ready with no auth_result before it, and that is the refusal.
   defp authenticated(client, timeout_ms) do
-    case await(client, 0, &(&1["type"] in ["auth_result", "subscription_ready", "error"]), timeout_ms) do
+    case await(
+           client,
+           0,
+           &(&1["type"] in ["auth_result", "subscription_ready", "error"]),
+           timeout_ms
+         ) do
       {:ok, %{"type" => "auth_result", "success" => true} = result, client} ->
         {:ok, %{client | user_id: result["userId"], is_admin: result["isAdmin"] == true}}
 
@@ -335,7 +345,8 @@ defmodule Tightbeam.ClientE2E.SimClient do
     path = "/api/sessions/#{URI.encode(session_key, &URI.char_unreserved?/1)}/messages"
 
     with {:ok, items, page} <- history_page(client, path, []),
-         {:ok, older} <- history_walk(client, path, page, "before", "oldestCursor", "hasMoreBefore"),
+         {:ok, older} <-
+           history_walk(client, path, page, "before", "oldestCursor", "hasMoreBefore"),
          {:ok, newer} <- history_walk(client, path, page, "after", "newestCursor", "hasMoreAfter") do
       {:ok,
        (older ++ items ++ newer)

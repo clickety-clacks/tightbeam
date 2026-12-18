@@ -564,9 +564,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
               Scorecard.fail("8", "cancel", "session-control cancel → #{status}", journey: "J3")
 
             is_nil(canceled) ->
-              Scorecard.fail("8", "cancel", "no turn.ended for the canceled turn",
-                journey: "J3"
-              )
+              Scorecard.fail("8", "cancel", "no turn.ended for the canceled turn", journey: "J3")
 
             canceled["payload"]["status"] != "canceled" ->
               Scorecard.fail(
@@ -2668,7 +2666,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
     frames = SimClient.frames_since(client, watermark)
 
     progress =
-      Enum.filter(frames, &(SimClient.notice(&1, "tool_call.started")["sessionKey"] == session_key))
+      Enum.filter(
+        frames,
+        &(SimClient.notice(&1, "tool_call.started")["sessionKey"] == session_key)
+      )
 
     turn =
       case Substrate.await_turn_terminal(ctx.base_dir, cmid, 30_000) do
@@ -2881,7 +2882,10 @@ defmodule Tightbeam.ClientE2E.Journeys do
   # The change stream authenticated the device and its subscription is live:
   # the point at which the app leaves its connecting state.
   defp connected?(client) do
-    match?(%{}, SimClient.find(client, 0, &(&1["type"] == "auth_result" and &1["success"] == true))) and
+    match?(
+      %{},
+      SimClient.find(client, 0, &(&1["type"] == "auth_result" and &1["success"] == true))
+    ) and
       match?(%{}, SimClient.find(client, 0, &(&1["type"] == "subscription_ready")))
   end
 

@@ -19807,6 +19807,7 @@ defmodule Tightbeam.GatewayTest do
 
     main_key = Org.personal_session_key(ctx.device.user_id)
     assert Org.get(ctx.db, main_key) == nil
+
     seed_main = fn ->
       url = ~c"http://127.0.0.1:#{port}/api/setup/main-session"
       headers = [{~c"authorization", ~c"Bearer #{ctx.device.token}"}]
