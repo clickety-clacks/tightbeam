@@ -222,7 +222,8 @@ When creating or opening a project whose remote URL is on a GitHub hostname:
 1. Resolve the project host.
 2. Resolve the GitHub hostname from the remote URL, defaulting to `github.com`.
 3. Run the host's GitHub readiness probe unless a fresh live result already
-   exists.
+   exists (the hook reuses a good result for five minutes; see Agent
+   environment).
 4. If the result is not `live`, refuse project GitHub operations with a message
    naming the host, hostname, failed phase, and repair.
 
@@ -252,6 +253,22 @@ call. Non-GitHub calls pass through. GitHub-dependent calls must prove host
 Failure exits as a tool refusal with the repair command and the instruction not
 to paste a PAT into an agent. A `rate_limited` result is not a failure: the call
 runs, and the check prints the rate-limit notice with the reset time.
+
+The hook reuses a recent good result instead of asking GitHub before every
+command. When a check proves the sign-in (and, for a remote, `git ls-remote`),
+it saves the time in
+`<base-dir>/auth/github/<hostname>/.tightbeam/good-results/<hash>.json`, one
+file per hostname and remote, named by a hash of the two. The file holds only
+`checked_at_unix`: no token, account name or remote URL. For five minutes
+after that, the same hostname and remote pass without a probe; the first
+command after that probes GitHub again, which is how a sign-in that has gone
+bad is caught. Only good results are saved. A bad-token, rate-limited,
+unknown or timed-out result is probed again by the next command, so a repaired
+sign-in or a cleared limit is seen at once. A saved file that is missing,
+unreadable or unparsable counts as absent. Files are written whole and renamed
+into place. Saving is best effort: a host where agents cannot write that
+directory probes every time, as before. Doctor and `tightbeam onboard github`
+always probe live and do not read or write these files.
 
 The guard judges operations, not mentions, from an executable-command
 representation. It reads only `tool_input.command`; prompts, briefs, and

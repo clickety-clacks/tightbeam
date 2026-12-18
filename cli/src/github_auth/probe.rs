@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 use super::bank::{BankLayout, Gh, ProbeError};
 use super::redact::Scrubbed;
 use super::{GithubState, GithubStatus, gh_config_dir};
@@ -274,15 +276,26 @@ pub(super) fn check_github_ready(
     remote: Option<&str>,
     gh: &impl Gh,
 ) -> Result<(), String> {
-    check_github_ready_with_template(hostname, remote, gh, None)
+    check_github_ready_with_template(hostname, remote, gh, None, None)
 }
 
+/// How long the hook reuses a good result before asking GitHub again. A
+/// sign-in that has gone bad is caught by the first check after this.
+const GOOD_RESULT_REUSE_SECS: u64 = 5 * 60;
+
+/// `saved_in` is the base dir whose saved good results the check may reuse
+/// and refresh; only the hook passes one. Doctor and onboarding probe live.
 pub(super) fn check_github_ready_with_template(
     hostname: &str,
     remote: Option<&str>,
     gh: &impl Gh,
     text_template: Option<&str>,
+    saved_in: Option<&Path>,
 ) -> Result<(), String> {
+    if saved_in.is_some_and(|base_dir| saved_good_is_fresh(base_dir, hostname, remote)) {
+        return Ok(());
+    }
+
     let status = probe_with(hostname, gh);
     // The check guards the sign-in, not GitHub's quota: a valid sign-in whose
     // API rate limit is used up is reported and let through, so git keeps
@@ -306,7 +319,73 @@ pub(super) fn check_github_ready_with_template(
             ));
         }
     }
+    if let Some(base_dir) = saved_in {
+        save_good(base_dir, hostname, remote);
+    }
     Ok(())
+}
+
+/// The saved good result for one hostname and remote. The file name is a
+/// hash of the two, so neither the remote URL nor any account name is
+/// stored; the file holds only when the result was proven.
+fn saved_good_path(base_dir: &Path, hostname: &str, remote: Option<&str>) -> PathBuf {
+    let digest = Sha256::digest(format!("{hostname}\n{}", remote.unwrap_or_default()));
+    let name = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    base_dir
+        .join("auth")
+        .join("github")
+        .join(hostname)
+        .join(".tightbeam")
+        .join("good-results")
+        .join(format!("{name}.json"))
+}
+
+/// A saved good result younger than the reuse window. One that is missing,
+/// unreadable, unparsable or from the future counts as absent.
+fn saved_good_is_fresh(base_dir: &Path, hostname: &str, remote: Option<&str>) -> bool {
+    let Ok(bytes) = fs::read(saved_good_path(base_dir, hostname, remote)) else {
+        return false;
+    };
+    let Some(checked_at) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|saved| saved.get("checked_at_unix")?.as_u64())
+    else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    checked_at <= now && now - checked_at < GOOD_RESULT_REUSE_SECS
+}
+
+/// Saves a good result for the hostname and remote. It is written to a
+/// temporary file and renamed into place, so a reader never sees half a file.
+/// Saving is best effort: a failure only means the next check probes again.
+fn save_good(base_dir: &Path, hostname: &str, remote: Option<&str>) {
+    let path = saved_good_path(base_dir, hostname, remote);
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let checked_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let temporary = dir.join(format!(".{}.tmp", std::process::id()));
+    let saved = fs::create_dir_all(dir)
+        .and_then(|()| {
+            fs::write(
+                &temporary,
+                format!("{{\"checked_at_unix\":{checked_at}}}\n"),
+            )
+        })
+        .and_then(|()| fs::rename(&temporary, &path));
+    if saved.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
 }
 
 fn github_refusal(

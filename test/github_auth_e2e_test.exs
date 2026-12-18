@@ -560,6 +560,106 @@ defmodule Tightbeam.GithubAuthE2ETest do
   end
 
   @tag timeout: 90_000
+  test "the hook reuses a good result for five minutes, then probes again and catches a bad token",
+       ctx do
+    {_stdout, 0} =
+      run_cli(ctx, ctx.local, "live", "local-fixture", ["onboard", "github"],
+        stderr_to_stdout: false
+      )
+
+    File.write!(ctx.log, "")
+
+    # Several gated commands in a row ask GitHub once per hostname and remote.
+    for command <- [
+          "gh pr list --repo example/project",
+          "gh issue list --repo example/project",
+          "gh pr view 1 --repo example/project",
+          "git push origin HEAD",
+          "git fetch origin"
+        ] do
+      assert {"", 0} =
+               run_cli(ctx, ctx.local, "live", "local-fixture", ["github-auth-check"],
+                 input: tool_call(command)
+               )
+    end
+
+    # One probe for the gh calls, one for the origin remote.
+    assert auth_status_calls(ctx) == 2
+    assert ls_remote_calls(ctx) == 1
+
+    saved = good_result_files(ctx.local)
+    assert length(saved) == 2
+
+    for path <- saved do
+      assert %{"checked_at_unix" => checked_at} = path |> File.read!() |> JSON.decode!()
+      assert map_size(JSON.decode!(File.read!(path))) == 1
+      assert_in_delta checked_at, System.os_time(:second), 60
+      refute File.read!(path) =~ "fixture-user"
+      refute File.read!(path) =~ "example"
+      refute File.read!(path) =~ @secret
+    end
+
+    # The token goes bad. Within the window the good result still stands...
+    assert {"", 0} =
+             run_cli(ctx, ctx.local, "auth_invalid", "local-fixture", ["github-auth-check"],
+               input: tool_call("gh pr list --repo example/project")
+             )
+
+    assert auth_status_calls(ctx) == 2
+
+    # ...and once it has passed, the next command probes and is refused.
+    age_good_results!(ctx.local)
+
+    for _attempt <- 1..2 do
+      {refusal, 1} =
+        run_cli(ctx, ctx.local, "auth_invalid", "local-fixture", ["github-auth-check"],
+          input: tool_call("gh pr list --repo example/project")
+        )
+
+      assert refusal =~ "failed phase gh auth status; needs_onboarding:"
+      assert refusal =~ "Run: tightbeam onboard github --hostname github.com"
+    end
+
+    # A bad result is never reused: each refused command asked GitHub.
+    assert auth_status_calls(ctx) == 4
+
+    # A rate-limited result is not reused either.
+    for _attempt <- 1..2 do
+      {notice, 0} =
+        run_cli(ctx, ctx.local, "auth_rate_limited", "local-fixture", ["github-auth-check"],
+          input: tool_call("gh pr list --repo example/project")
+        )
+
+      assert notice =~ "rate_limited: "
+    end
+
+    assert auth_status_calls(ctx) == 6
+
+    # A repaired sign-in is seen at once and saved again.
+    assert {"", 0} =
+             run_cli(ctx, ctx.local, "live", "local-fixture", ["github-auth-check"],
+               input: tool_call("gh pr list --repo example/project")
+             )
+
+    assert {"", 0} =
+             run_cli(ctx, ctx.local, "live", "local-fixture", ["github-auth-check"],
+               input: tool_call("gh pr list --repo example/project")
+             )
+
+    assert auth_status_calls(ctx) == 7
+
+    # A saved result that cannot be parsed counts as absent.
+    for path <- good_result_files(ctx.local), do: File.write!(path, "{not json")
+
+    assert {"", 0} =
+             run_cli(ctx, ctx.local, "live", "local-fixture", ["github-auth-check"],
+               input: tool_call("gh pr list --repo example/project")
+             )
+
+    assert auth_status_calls(ctx) == 8
+  end
+
+  @tag timeout: 90_000
   test "a gh without the --active flag still reports the true auth state", ctx do
     # Older packaged gh releases reject `gh auth status --active` as an
     # unknown flag. The probes must not read that as "not signed in".
@@ -581,6 +681,9 @@ defmodule Tightbeam.GithubAuthE2ETest do
              with_fixture_env(ctx, ctx.local, "live", "local-fixture", fn ->
                GithubAuth.probe(ctx.local, "github.com", @remote)
              end)
+
+    # Let the good result just saved by the hook pass its reuse window.
+    age_good_results!(ctx.local)
 
     {rate_limited, 0} =
       run_cli(ctx, ctx.local, "auth_rate_limited", "local-fixture", ["github-auth-check"],
@@ -659,6 +762,40 @@ defmodule Tightbeam.GithubAuthE2ETest do
     end
 
     ~r/GitHub's API rate limit for this account is used up\. It resets at (#{clock.(2640)}|#{clock.(2700)}) UTC, in about 45 minutes\. The sign-in is fine/
+  end
+
+  defp good_result_files(base_dir) do
+    Path.wildcard(
+      Path.join([
+        base_dir,
+        "auth",
+        "github",
+        "github.com",
+        ".tightbeam",
+        "good-results",
+        "*.json"
+      ])
+    )
+  end
+
+  # Moves every saved good result past the hook's five-minute reuse window.
+  defp age_good_results!(base_dir) do
+    old = System.os_time(:second) - 301
+
+    for path <- good_result_files(base_dir),
+        do: File.write!(path, JSON.encode!(%{"checked_at_unix" => old}))
+  end
+
+  defp auth_status_calls(ctx) do
+    Enum.count(fixture_calls(ctx), fn {program, _dir, args} ->
+      program == "gh" and String.starts_with?(args, "auth status")
+    end)
+  end
+
+  defp ls_remote_calls(ctx) do
+    Enum.count(fixture_calls(ctx), fn {program, _dir, args} ->
+      program == "git" and String.starts_with?(args, "ls-remote")
+    end)
   end
 
   defp run_cli(ctx, base_dir, mode, machine, args, opts) do
