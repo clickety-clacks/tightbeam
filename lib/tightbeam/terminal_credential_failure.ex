@@ -494,10 +494,12 @@ defmodule Tightbeam.TerminalCredentialFailure do
   end
 
   @doc false
-  def resolve_native_claude_in_txn(%Txn{} = txn, host, harness, fact_id) do
+  def resolve_login_home_in_txn(%Txn{} = txn, host, harness, provider, fact_id) do
+    provider = to_string(provider)
+
     case get_open_in_txn(txn, host, harness) do
-      %{provider: "anthropic", opening_watermark: watermark} = incident when fact_id > watermark ->
-        resolve_recovery_in_txn(txn, incident, fact_id, nil, "native-claude-login-confirmed")
+      %{provider: ^provider, opening_watermark: watermark} = incident when fact_id > watermark ->
+        resolve_recovery_in_txn(txn, incident, fact_id, nil, "login-home-sign-in-confirmed")
 
       _ ->
         :stale

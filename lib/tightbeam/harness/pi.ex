@@ -827,6 +827,64 @@ defmodule Tightbeam.Harness.Pi do
   def account_credential_entries, do: [@credential_file]
 
   @impl true
+  def rechecks_credential?, do: false
+
+  @impl true
+  def credential_format, do: nil
+
+  # Recorded from Pi 0.84.1 on 2026-08-23. Pi's native file is a provider map,
+  # and `pi auth check --provider opencode-go` accepts this exact API-key shape.
+  # A missing or differently typed key cannot authenticate, so refuse it at the
+  # write seam rather than banking a file that Pi will later report as absent.
+  @impl true
+  def credential_hollow_reason(bytes) do
+    case JSON.decode(bytes) do
+      {:ok, %{"opencode-go" => %{"type" => "api_key", "key" => key}}}
+      when is_binary(key) ->
+        if String.trim(key) == "", do: "opencode-go.key is empty", else: nil
+
+      {:ok, %{"opencode-go" => %{"type" => "api_key"}}} ->
+        "opencode-go.key is missing or is not text"
+
+      {:ok, %{"opencode-go" => %{"type" => type}}} ->
+        "opencode-go.type is #{inspect(type)}; Pi requires api_key"
+
+      {:ok, %{"opencode-go" => _other}} ->
+        "opencode-go is present but is not a Pi API-key record"
+
+      {:ok, _other} ->
+        "the Pi auth.json has no opencode-go API-key record"
+
+      {:error, error} ->
+        "the Pi auth.json is not valid JSON: #{json_error_text(error)}"
+    end
+  end
+
+  # Name the position only; the bytes may hold the key.
+  defp json_error_text({:invalid_byte, offset, _byte}), do: "invalid byte at offset #{offset}"
+  defp json_error_text({:unexpected_end, offset}), do: "unexpected end at offset #{offset}"
+
+  defp json_error_text({:unexpected_sequence, offset, _bytes}),
+    do: "unexpected sequence at offset #{offset}"
+
+  @impl true
+  def banked_credential(bytes), do: bytes
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  @impl true
+  def recheck_credential(_target, _home, _kind, _opts), do: :unsupported
+
+  # This harness classifies no authentication evidence as terminal.
+  @impl true
+  def confirm_terminal_auth(_target, _home, _evidence, _opts), do: :not_terminal
+
+  # Pi reads its auth.json from the agent directory, which is its home.
+  @impl true
+  def credential_auth_dir(_base_dir, home), do: home
+
+  @impl true
   def credential_live?(target, home, opts) do
     PiProvider.for_id(credential_provider()).credential_live?(target, home, opts)
   end

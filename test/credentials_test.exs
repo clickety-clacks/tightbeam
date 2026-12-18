@@ -60,8 +60,7 @@ defmodule Tightbeam.CredentialsTest do
          sh: fn _argv -> Agent.get(status, & &1) end}
       )
 
-    assert {:ok, home, lease, "/fixture/claude"} =
-             Credentials.begin_native_claude_onboard(server, "/fixture/claude")
+    assert {:ok, home, lease} = Credentials.begin_login_home_onboard(server, :anthropic)
 
     Agent.update(status, fn _ ->
       {JSON.encode!(%{
@@ -73,8 +72,14 @@ defmodule Tightbeam.CredentialsTest do
     end)
 
     assert :ok =
-             Credentials.finish_native_claude_onboard(
-               %{db: db, base_dir: base, provider_accounts_enabled: true},
+             Credentials.finish_login_home_onboard(
+               %{
+                 db: db,
+                 base_dir: base,
+                 provider_accounts_enabled: true,
+                 sign_in_executable: "/fixture/claude"
+               },
+               :anthropic,
                lease,
                server
              )
@@ -140,8 +145,7 @@ defmodule Tightbeam.CredentialsTest do
     File.mkdir_p!(canonical)
     File.write!(old_path, "prior synthetic login")
 
-    assert {:ok, path, lease, "/fixture/claude"} =
-             Credentials.begin_native_claude_onboard(server, "/fixture/claude")
+    assert {:ok, path, lease} = Credentials.begin_login_home_onboard(server, :anthropic)
 
     assert path == Tightbeam.Homes.login_home(canonical, lease)
     assert File.read_link!(Path.join(path, "projects")) == Path.join(canonical, "projects")
@@ -152,10 +156,10 @@ defmodule Tightbeam.CredentialsTest do
     File.write!(prepared_credential, "pending synthetic login")
     assert prepared_credential in Credentials.credential_secret_paths(base)
 
-    assert {:error, :native_login_finish_required} =
+    assert {:error, :login_home_finish_required} =
              Credentials.finish_onboard(:anthropic, :subscription, lease, server)
 
-    assert :ok = Credentials.cancel_onboard(:anthropic, lease, nil, server, :native_cli)
+    assert :ok = Credentials.cancel_onboard(:anthropic, lease, nil, server, :login_home)
     refute File.exists?(path)
     assert File.read!(old_path) == "prior synthetic login"
     assert File.dir?(Path.join(canonical, "projects"))
@@ -182,11 +186,11 @@ defmodule Tightbeam.CredentialsTest do
     canonical = Homes.home_path(base, host, :claude)
     metadata = Credentials.metadata_path(base, host, :anthropic, "shared")
 
-    assert {:ok, first, lease, "/fixture/claude"} =
-             Credentials.begin_native_claude_onboard(server, "/fixture/claude")
+    assert {:ok, first, lease} = Credentials.begin_login_home_onboard(server, :anthropic)
+    sign_in = %{sign_in_executable: "/fixture/claude"}
 
     assert {:error, :native_claude_login_not_ready} =
-             Credentials.finish_native_claude_onboard(%{}, lease, server)
+             Credentials.finish_login_home_onboard(sign_in, :anthropic, lease, server)
 
     refute File.exists?(metadata)
 
@@ -200,7 +204,7 @@ defmodule Tightbeam.CredentialsTest do
     end
 
     Agent.update(status, fn _ -> ready.(first) end)
-    assert :ok = Credentials.finish_native_claude_onboard(%{}, lease, server)
+    assert :ok = Credentials.finish_login_home_onboard(sign_in, :anthropic, lease, server)
     assert File.dir?(first)
     refute File.exists?(Path.join(first, ".credentials.json"))
     assert Credentials.kind(:anthropic, server) == :subscription
@@ -209,20 +213,19 @@ defmodule Tightbeam.CredentialsTest do
     committed = File.read!(metadata)
     assert %{"nativeHome" => %{"epoch" => ^lease, "path" => ^first}} = JSON.decode!(committed)
 
-    assert {:ok, second, second_lease, "/fixture/claude"} =
-             Credentials.begin_native_claude_onboard(server, "/fixture/claude")
+    assert {:ok, second, second_lease} = Credentials.begin_login_home_onboard(server, :anthropic)
 
     assert second != first
     assert Homes.login_home(canonical, second_lease) == second
 
     assert {:error, :native_claude_login_not_ready} =
-             Credentials.finish_native_claude_onboard(%{}, second_lease, server)
+             Credentials.finish_login_home_onboard(sign_in, :anthropic, second_lease, server)
 
     assert {:error, :onboarding_lease_superseded} =
              Credentials.cancel_onboard(:anthropic, second_lease, server)
 
     assert :ok =
-             Credentials.cancel_onboard(:anthropic, second_lease, nil, server, :native_cli)
+             Credentials.cancel_onboard(:anthropic, second_lease, nil, server, :login_home)
 
     assert File.read!(metadata) == committed
     assert File.dir?(first)
@@ -1831,7 +1834,7 @@ defmodule Tightbeam.CredentialsTest do
     assert Agent.get(prior_runtime, & &1) == :serving
     refute_receive {:forbidden_stop, :openai}
 
-    assert {:error, {:device_auth_failed, :enoent}} =
+    assert {:error, {:staged_credential_unreadable, :enoent}} =
              Credentials.finish_onboard(
                :openai,
                :subscription,

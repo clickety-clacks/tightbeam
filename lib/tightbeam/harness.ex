@@ -26,6 +26,12 @@ defmodule Tightbeam.Harness do
                              into: %{} do
                            {command, {String.to_atom(id), ceremony}}
                          end)
+  # Providers whose machine-default subscription signs in to a fresh login home
+  # through the adapter's own sign-in.
+  @login_home_ceremonies (for row <- @registry_rows,
+                              %{"ceremony" => ceremony, "subscription_sign_in" => "login-home"} <-
+                                Map.get(row, "providers", []),
+                              do: ceremony)
   @provider_modules (for row <- @registry_rows,
                          %{"id" => provider} <- Map.get(row, "providers", []),
                          into: %{} do
@@ -185,6 +191,42 @@ defmodule Tightbeam.Harness do
   with credential deletion is refused with `reason` and the account is kept.
   """
   @callback account_credential_removal() :: :files | {:refuse, atom()}
+  @doc """
+  Why a credential's bytes are present but unusable, or nil when nothing in
+  them is known to be hollow. Checked before the credential is banked.
+  """
+  @callback credential_hollow_reason(binary()) :: String.t() | nil
+  @doc "The exact bytes written to the harness home for a banked credential."
+  @callback banked_credential(binary()) :: binary()
+  @doc "Extra credential metadata recorded when a credential of this kind is onboarded."
+  @callback onboarded_metadata(:subscription | :api_key) :: map()
+  @doc """
+  The credential format the host's `tightbeam account-identity` helper reads
+  for this harness's banked credential, or nil when it reads none.
+  """
+  @callback credential_format() :: String.t() | nil
+  @doc "Whether `recheck_credential/4` checks credentials for this harness."
+  @callback rechecks_credential?() :: boolean()
+  @doc """
+  Check a banked credential against its provider, including whether it has
+  expired, or `:unsupported` when the harness has no such check.
+  """
+  @callback recheck_credential(target(), String.t(), :subscription | :api_key, keyword()) ::
+              credential_liveness() | :unsupported
+  @doc """
+  Decide whether authentication evidence from a running harness means its
+  credential is no longer usable: `:terminal`, `:not_terminal`, `:ignored`
+  when the credential was confirmed live, or `{:error, reason}`.
+  `opts[:kind]` is the banked credential kind and `opts[:transport]` the
+  probe transport.
+  """
+  @callback confirm_terminal_auth(target(), String.t(), map(), keyword()) ::
+              :terminal | :not_terminal | :ignored | {:error, term()}
+  @doc """
+  The directory outside the harness home that the harness reads its banked
+  credential from, given the gateway base directory and the home, or nil.
+  """
+  @callback credential_auth_dir(String.t(), String.t()) :: String.t() | nil
   @callback materialize_skills(target(), String.t(), map()) :: map()
   @callback credential_ready?(target(), String.t()) :: boolean()
   @callback credential_live?(target(), String.t(), keyword()) :: credential_liveness()
@@ -578,15 +620,16 @@ defmodule Tightbeam.Harness do
   def onboarding_kind(_ceremony, _unknown), do: :error
 
   @doc false
-  def onboarding_source("anthropic-oauth", phase, :subscription, nil)
-      when phase in ["begin", "finish"],
-      do: {:error, {:credential_source, "Claude subscription onboarding requires nativeCli"}}
+  # The wire still names the login-home source `nativeCli`, as released CLIs send it.
+  def onboarding_source(ceremony, phase, :subscription, nil)
+      when ceremony in @login_home_ceremonies and phase in ["begin", "finish"],
+      do: {:error, {:credential_source, "this subscription onboarding requires nativeCli"}}
 
   def onboarding_source(_ceremony, _phase, _kind, nil), do: {:ok, :interactive}
 
-  def onboarding_source("anthropic-oauth", phase, :subscription, "nativeCli")
-      when phase in ["begin", "finish", "cancel"],
-      do: {:ok, :native_cli}
+  def onboarding_source(ceremony, phase, :subscription, "nativeCli")
+      when ceremony in @login_home_ceremonies and phase in ["begin", "finish", "cancel"],
+      do: {:ok, :login_home}
 
   def onboarding_source("opencode-go-key", "begin", _kind, "daemonCredential"),
     do: {:ok, :daemon_credential}
@@ -700,10 +743,11 @@ defmodule Tightbeam.Harness do
 
   def enabled_module(_value), do: nil
 
-  @doc false
-  def native_claude_onboarding_identity do
-    module = Tightbeam.Harness.Claude
-    {module.credential_provider(), module.wire_name()}
+  @doc "Whether a provider's machine-default subscription signs in to a login home."
+  def login_home_provider?(provider) do
+    Enum.any?(@onboarding_providers, fn {_command, {id, ceremony}} ->
+      id == provider and ceremony in @login_home_ceremonies
+    end)
   end
 
   def retired_subscription_catalog?(wire, health) do

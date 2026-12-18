@@ -260,6 +260,77 @@ defmodule Tightbeam.Harness.Claude do
 
   # Claude Code's own subscription sign-in, writing one config directory.
   # The sign-in runs the same Claude Code executable the adapter selects.
+  @doc """
+  The native Claude Code executable the host's pinned adapter selects, for its
+  own sign-in. Plain-script installs cannot sign in.
+  """
+  def native_executable(config, host) do
+    alias Tightbeam.Harness.ClaudeCli
+    alias Tightbeam.Placement
+
+    # Quick setup asks for sign-in right after the gateway answers, while the
+    # boot readiness task may still be installing the adapter this probe runs.
+    # Wait out that install before probing.
+    with {:ok, target} <- Placement.account_target(config, host),
+         :ok <- Tightbeam.Spinup.Flight.await(host) do
+      root = Path.join(target.host_config.base_dir, "adapters")
+      adapter = Map.get(target, :adapter_binary) || installed_adapter(root)
+
+      pin =
+        config
+        |> Map.get(:db, Tightbeam.DB)
+        |> Placement.env_overlays(host, wire_name())
+        |> Enum.find_value(fn
+          %{name: "CLAUDE_CODE_EXECUTABLE", value: value} ->
+            "CLAUDE_CODE_EXECUTABLE=" <> Support.shell_quote(value) <> " "
+
+          _ ->
+            nil
+        end)
+
+      script =
+        Support.toolchain_path_prefix(config, host) <>
+          (pin || "") <>
+          "exec " <>
+          Enum.map_join(ClaudeCli.selection_args(adapter, ""), " ", &Support.shell_quote/1)
+
+      command = Support.catalog_probe_argv(target.host_config.ssh, script)
+      # The answer is the probe's stdout. Satellite shells can chatter on stderr
+      # (startup warnings, ssh notices), which must not land inside the JSON.
+      runner = Map.get(config, :sh_out) || Map.get(config, :sh) || (&Support.system_cmd_out/1)
+
+      with {:ok, {output, 0}} <- Support.bounded_run(runner, command, 10_000),
+           {:ok, %{"command" => [executable]}} <- ClaudeCli.selection_result(output, host),
+           true <- Path.type(executable) == :absolute do
+        {:ok, executable}
+      else
+        failure ->
+          {:error,
+           {:native_claude_executable_unavailable, native_executable_explanation(failure, host)}}
+      end
+    end
+  end
+
+  # Say what the selection probe found, so onboarding names the actual problem.
+  defp native_executable_explanation({:error, %{message: message}}, _host), do: message
+
+  defp native_executable_explanation({:ok, %{"command" => [_node, script]}}, host),
+    do:
+      "the Claude Code CLI on #{host} is the script #{script}; sign-in needs a native executable"
+
+  defp native_executable_explanation({:ok, {output, status}}, host) when is_integer(status) do
+    detail = output |> to_string() |> String.trim()
+
+    "could not check the Claude adapter on #{host} (exit #{status})" <>
+      if(detail == "", do: "", else: ": " <> detail)
+  end
+
+  defp native_executable_explanation({:error, {:timeout, ms}}, host),
+    do: "the Claude adapter check on #{host} did not answer within #{div(ms, 1000)} seconds"
+
+  defp native_executable_explanation(_failure, host),
+    do: "could not find a native Claude Code executable on #{host}"
+
   @impl true
   def account_sign_in(target, home, opts) do
     with {:ok, executable} <- sign_in_executable(target, opts) do
@@ -284,7 +355,7 @@ defmodule Tightbeam.Harness.Claude do
         {:ok, hd(opts[:sign_in]["argv"])}
 
       is_map(opts[:config]) ->
-        case Tightbeam.Credentials.native_claude_executable(opts[:config], target.host_name) do
+        case native_executable(opts[:config], target.host_name) do
           {:ok, executable} -> {:ok, executable}
           {:error, {code, message}} -> {:error, %{code: to_string(code), message: message}}
           {:error, reason} -> {:error, reason}
@@ -338,6 +409,84 @@ defmodule Tightbeam.Harness.Claude do
   # config directory, which deleting files does not remove.
   @impl true
   def account_credential_removal, do: {:refuse, :native_claude_logout_required}
+
+  @impl true
+  def rechecks_credential?, do: true
+
+  @impl true
+  def credential_format, do: "claude-oauth"
+
+  # A Claude credential is either a bare API key or Claude Code's own OAuth
+  # record wrapped in `claudeAiOauth`. Only the wrapped record has fields that
+  # can be present yet empty. An unwrapped record is not a shape Claude writes,
+  # so it is not claimed here.
+  @impl true
+  def credential_hollow_reason(bytes) do
+    case JSON.decode(bytes) do
+      {:ok, %{"claudeAiOauth" => oauth}} when is_map(oauth) -> hollow_oauth(oauth)
+      {:ok, %{"claudeAiOauth" => _unusable}} -> "claudeAiOauth is present but is not an OAuth record"
+      _ -> nil
+    end
+  end
+
+  # Each answer names the FIELD, so the operator knows which value went missing.
+  defp hollow_oauth(oauth) do
+    cond do
+      blank_token?(Map.get(oauth, "accessToken")) ->
+        "claudeAiOauth.accessToken is empty"
+
+      # Present-but-empty only. An OMITTED refresh token is a different record (a setup
+      # token has none), and refusing it here would reject credentials that work.
+      Map.has_key?(oauth, "refreshToken") and blank_token?(Map.get(oauth, "refreshToken")) ->
+        "claudeAiOauth.refreshToken is present but empty, so the credential could never renew"
+
+      match?(expiry when is_integer(expiry) and expiry <= 0, Map.get(oauth, "expiresAt")) ->
+        "claudeAiOauth.expiresAt is #{Map.get(oauth, "expiresAt")}, so the credential is born expired"
+
+      true ->
+        nil
+    end
+  end
+
+  defp blank_token?(nil), do: true
+  defp blank_token?(token) when is_binary(token), do: String.trim(token) == ""
+  defp blank_token?(_other), do: true
+
+  # A bare API key and the OAuth record are both banked trimmed, with one newline.
+  @impl true
+  def banked_credential(bytes), do: String.trim(bytes) <> "\n"
+
+  # Non-secret timing evidence lets the credential owner distinguish the first
+  # adapter status from later terminal reports without a provider probe.
+  @impl true
+  def onboarded_metadata(:subscription),
+    do: %{subscription_status: "supported", onboarded_at_ms: System.system_time(:millisecond)}
+
+  def onboarded_metadata(:api_key), do: %{}
+
+  # Claude ACP can report `none` when subscriptionType is absent. A subscription
+  # becomes terminal on authenticated turn evidence. Running auth status here
+  # could refresh the same login while its adapter is still running.
+  @impl true
+  def confirm_terminal_auth(target, home, %{"authStatus" => %{"kind" => "none"}}, opts) do
+    case opts[:kind] do
+      kind when kind in [:subscription, :api_key] ->
+        case credential_live?(target, home, credential_kind: kind, transport: opts[:transport]) do
+          {:dead, _reason} -> :terminal
+          :live -> :ignored
+          {:unknown, reason} -> {:error, {:auth_status_unconfirmed, reason}}
+        end
+
+      reason ->
+        {:error, {:auth_status_unconfirmed, reason}}
+    end
+  end
+
+  def confirm_terminal_auth(_target, _home, evidence, _opts),
+    do: if(classify_auth_event(evidence) == :terminal, do: :terminal, else: :not_terminal)
+
+  @impl true
+  def credential_auth_dir(_base_dir, _home), do: nil
 
   @impl true
   def reconcile_home(target, home, desired) do
@@ -411,6 +560,7 @@ defmodule Tightbeam.Harness.Claude do
   end
 
   @doc "Verify the banked login without starting or refreshing a Claude runtime."
+  @impl true
   def recheck_credential(target, home, :api_key, opts), do: api_key_live?(target, home, opts)
 
   def recheck_credential(target, home, :subscription, opts) do

@@ -468,6 +468,31 @@ defmodule Tightbeam.Harness.Cursor do
   def account_credential_entries, do: []
 
   @impl true
+  def rechecks_credential?, do: false
+
+  @impl true
+  def credential_format, do: nil
+
+  @impl true
+  def credential_hollow_reason(_bytes), do: nil
+
+  @impl true
+  def banked_credential(bytes), do: String.trim(bytes) <> "\n"
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  @impl true
+  def recheck_credential(_target, _home, _kind, _opts), do: :unsupported
+
+  # This harness classifies no authentication evidence as terminal.
+  @impl true
+  def confirm_terminal_auth(_target, _home, _evidence, _opts), do: :not_terminal
+
+  @impl true
+  def credential_auth_dir(base_dir, _home), do: Tightbeam.Credentials.store_dir(base_dir, credential_provider())
+
+  @impl true
   def credential_live?(_target, _home, _opts),
     do: {:unknown, :no_captured_cursor_liveness_fixtures}
 

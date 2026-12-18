@@ -370,6 +370,31 @@ defmodule Tightbeam.Harness.Antigravity do
   def account_credential_entries, do: [@token_file]
 
   @impl true
+  def rechecks_credential?, do: false
+
+  @impl true
+  def credential_format, do: nil
+
+  @impl true
+  def credential_hollow_reason(_bytes), do: nil
+
+  @impl true
+  def banked_credential(bytes), do: bytes
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  @impl true
+  def recheck_credential(_target, _home, _kind, _opts), do: :unsupported
+
+  # This harness classifies no authentication evidence as terminal.
+  @impl true
+  def confirm_terminal_auth(_target, _home, _evidence, _opts), do: :not_terminal
+
+  @impl true
+  def credential_auth_dir(_base_dir, _home), do: nil
+
+  @impl true
   def credential_live?(_target, _home, _opts), do: {:unknown, :native_antigravity_sign_in}
 
   @impl true

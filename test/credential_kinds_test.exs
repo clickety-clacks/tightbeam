@@ -1051,8 +1051,15 @@ defmodule Tightbeam.CredentialKindsTest do
                status: "ready",
                staging_path: first,
                lease_id: lease,
-               claude_executable: "/fixture/bin/claude"
+               claude_executable: "/fixture/bin/claude",
+               sign_in: %{
+                 "method" => "program",
+                 "argv" => ["/fixture/bin/claude", "auth", "login", "--claudeai"],
+                 "env" => %{"CLAUDE_CONFIG_DIR" => sign_in_home}
+               }
              } = onboard.(call)
+
+      assert sign_in_home == first
       assert Path.type(first) == :absolute
 
       Agent.update(status, fn _ ->

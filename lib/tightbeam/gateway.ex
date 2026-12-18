@@ -510,16 +510,16 @@ defmodule Tightbeam.Gateway do
         ssh: host.ssh,
         gate: fn _provider -> :ok end,
         stop: fn provider -> stop_provider_runtime(provider, machine) end,
-        commit_shared_claude_home: fn key, commit ->
+        commit_shared_home: fn key, commit ->
           AdapterCoordinator.commit_credential_home(AdapterCoordinator, key, commit)
         end,
         park_edge: Tightbeam.CommandEdge.request_to(Tightbeam.AdapterCoordinator),
-        start: fn
-          provider, kind when provider in [:anthropic, :openai] ->
-            Tightbeam.Credentials.verify_banked_credential(config, provider, machine, kind)
-
-          provider, kind ->
-            start_provider_runtime(provider, kind, machine)
+        # A harness that rechecks its credential verifies it in place; any
+        # other harness restarts its runtime on the new credential.
+        start: fn provider, kind ->
+          if Tightbeam.Credentials.recheck_supported?(provider),
+            do: Tightbeam.Credentials.verify_banked_credential(config, provider, machine, kind),
+            else: start_provider_runtime(provider, kind, machine)
         end,
         resume: fn _provider -> :ok end,
         capture_sessions: fn provider ->
@@ -529,7 +529,7 @@ defmodule Tightbeam.Gateway do
           publish_credential_sessions(db, captured, transition)
         end,
         on_credential_present: credential_present_hook(db, machine),
-        on_native_claude_present: native_claude_present_hook(db, machine),
+        on_login_home_present: login_home_present_hook(db, machine),
         onboarding_lease_ms: config.onboarding_lease_ms,
         log_event: fn kind, subject, detail ->
           Tightbeam.EventLog.lifecycle(db, kind, subject, detail)
@@ -563,10 +563,10 @@ defmodule Tightbeam.Gateway do
   end
 
   @doc false
-  def native_claude_present_hook(db, machine) do
-    fn ->
-      {provider, wire} = Harness.native_claude_onboarding_identity()
-      file_credential_present(db, machine, provider, ModelCatalog, {:native_claude, wire})
+  def login_home_present_hook(db, machine) do
+    fn provider ->
+      wire = Harness.account_module(provider).wire_name()
+      file_credential_present(db, machine, provider, ModelCatalog, {:login_home, wire})
     end
   end
 
@@ -585,11 +585,12 @@ defmodule Tightbeam.Gateway do
                  })
 
                case source do
-                 {:native_claude, wire} ->
-                   TerminalCredentialFailure.resolve_native_claude_in_txn(
+                 {:login_home, wire} ->
+                   TerminalCredentialFailure.resolve_login_home_in_txn(
                      txn,
                      machine,
                      wire,
+                     provider,
                      fact.fact_id
                    )
 
@@ -7488,8 +7489,10 @@ defmodule Tightbeam.Gateway do
         onboard_antigravity_result(config, params)
 
       {provider, ceremony} ->
+        recheck? = Tightbeam.Credentials.recheck_supported?(provider)
+
         case params[:phase] do
-          "recheck" when provider in [:anthropic, :openai] ->
+          "recheck" when recheck? ->
             machine = params[:machine] || Placement.local_host_name()
 
             if Map.has_key?(Placement.hosts(config.base_dir, gateway_db(config)), machine) do
@@ -7690,6 +7693,20 @@ defmodule Tightbeam.Gateway do
   # The adapter names its vendor's own sign-in for the fresh login home. A
   # harness that cannot sign this home in releases the lease it was given.
   defp account_sign_in(config, server, machine, provider, account, path, lease_id) do
+    sign_in_step(config, machine, provider, path, fn ->
+      Tightbeam.Credentials.cancel_account_onboard(
+        provider,
+        account["id"],
+        lease_id,
+        server,
+        :login_home
+      )
+    end)
+  end
+
+  # The adapter names the sign-in step for a login home; a refused step
+  # releases the lease.
+  defp sign_in_step(config, machine, provider, path, cancel) do
     module = Harness.account_module(provider)
 
     result =
@@ -7711,14 +7728,7 @@ defmodule Tightbeam.Gateway do
         {:ok, sign_in}
 
       error ->
-        _ =
-          Tightbeam.Credentials.cancel_account_onboard(
-            provider,
-            account["id"],
-            lease_id,
-            server,
-            :login_home
-          )
+        _ = cancel.()
 
         case error do
           {:error, %{code: _} = refusal} -> {:error, refusal}
@@ -7785,13 +7795,18 @@ defmodule Tightbeam.Gateway do
          _reason,
          source
        )
-       when source in [:interactive, :native_cli] do
+       when source in [:interactive, :login_home] do
     server = Tightbeam.Credentials.server(machine)
 
     result =
-      if source == :native_cli do
-        with {:ok, executable} <- Tightbeam.Credentials.native_claude_executable(config, machine) do
-          Tightbeam.Credentials.begin_native_claude_onboard(server, executable)
+      if source == :login_home do
+        with {:ok, path, lease_id} <-
+               Tightbeam.Credentials.begin_login_home_onboard(server, provider),
+             {:ok, sign_in} <-
+               sign_in_step(config, machine, provider, path, fn ->
+                 Tightbeam.Credentials.cancel_onboard(provider, lease_id, nil, server, :login_home)
+               end) do
+          {:ok, path, lease_id, sign_in}
         end
       else
         Tightbeam.Credentials.begin_onboard(provider, server)
@@ -7863,8 +7878,8 @@ defmodule Tightbeam.Gateway do
     server = Tightbeam.Credentials.server(machine)
 
     result =
-      if source == :native_cli,
-        do: Tightbeam.Credentials.finish_native_claude_onboard(config, lease_id, server),
+      if source == :login_home,
+        do: Tightbeam.Credentials.finish_login_home_onboard(config, provider, lease_id, server),
         else: Tightbeam.Credentials.finish_onboard(provider, kind, lease_id, server)
 
     case result do
@@ -7965,22 +7980,10 @@ defmodule Tightbeam.Gateway do
     )
   end
 
-  defp onboard_failed(
-         _message,
-         {:native_claude_executable_unavailable, explanation},
-         provider,
-         machine,
-         phase,
-         facts
-       ) do
-    onboard_failed(
-      "native_claude_executable_unavailable: " <> explanation,
-      :native_claude_executable_unavailable,
-      provider,
-      machine,
-      phase,
-      facts
-    )
+  # An adapter refuses a sign-in step with a code and an explanation.
+  defp onboard_failed(_message, %{code: code, message: explanation}, provider, machine, phase, facts)
+       when is_binary(code) and is_binary(explanation) do
+    onboard_failed(code <> ": " <> explanation, code, provider, machine, phase, facts)
   end
 
   defp onboard_failed(message, reason, provider, machine, phase, facts) do
@@ -8015,15 +8018,21 @@ defmodule Tightbeam.Gateway do
   defp onboarding_failure("unsupported_no_subscription"), do: :unsupported_no_subscription
   defp onboarding_failure(_reason), do: nil
 
-  defp onboarding_stage({:ok, path, lease_id, executable}),
-    do: {:ok, %{staging_path: path, lease_id: lease_id, claude_executable: executable}}
+  # Released CLIs read the login-home sign-in program from `claudeExecutable`.
+  defp onboarding_stage({:ok, path, lease_id, %{"argv" => [program | _]} = sign_in}),
+    do:
+      {:ok,
+       %{staging_path: path, lease_id: lease_id, sign_in: sign_in, claude_executable: program}}
+
+  defp onboarding_stage({:ok, path, lease_id, sign_in}),
+    do: {:ok, %{staging_path: path, lease_id: lease_id, sign_in: sign_in}}
 
   defp onboarding_stage({:ok, path, lease_id}),
     do: {:ok, %{staging_path: path, lease_id: lease_id}}
 
   defp onboarding_stage({:error, _} = error), do: error
 
-  defp onboarding_mode(:native_cli), do: :native_cli
+  defp onboarding_mode(:login_home), do: :login_home
   defp onboarding_mode(_), do: :staged_file
 
   defp onboarding_caller(_db, %{principal: {:user, owner}})
