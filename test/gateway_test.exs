@@ -12070,7 +12070,7 @@ defmodule Tightbeam.GatewayTest do
     refute File.exists?(Path.join(destination_fixture, ".tightbeam-session"))
   end
 
-  test "registered Antigravity onboarding provisions only an opted-in native begin", ctx do
+  test "registered Antigravity onboarding provisions only an opted-in login-home begin", ctx do
     base_dir = move_test_base(ctx.db, "antigravity-onboarding")
     on_exit(fn -> File.rm_rf!(base_dir) end)
 
@@ -12102,27 +12102,42 @@ defmodule Tightbeam.GatewayTest do
         {~s({"version":"1.5.22"}), 0}
       end)
 
+    start_supervised!(
+      {Tightbeam.Credentials,
+       name: Tightbeam.Credentials.server("worker"),
+       machine: "worker",
+       ssh: "worker",
+       base_dir: "/remote/tb",
+       sh: fn argv -> {"", if("cat" in argv, do: 1, else: 0)} end}
+    )
+
     onboard = Gateway.handlers(config)["onboard"]
 
     call = %{
       origin: "user:carla",
-      params: %{provider: "antigravity", machine: "worker", phase: "begin", kind: "subscription"}
+      params: %{
+        provider: "antigravity",
+        machine: "worker",
+        phase: "begin",
+        kind: "subscription",
+        source: "nativeCli"
+      }
     }
 
     assert Tightbeam.Harness.onboarding_provider("antigravity") ==
              {:antigravity, "antigravity-native-login"}
 
-    assert %{code: "antigravity_interactive_disabled"} = onboard.(call)
+    assert %{diagnostic: %{"reason" => "antigravity_interactive_disabled"}} = onboard.(call)
     refute_received :antigravity_provisioned
 
     Application.put_env(:tightbeam, :antigravity_interactive, true)
 
-    assert %{code: "invalid_message"} = onboard.(put_in(call.params.phase, "finish"))
-    refute_received :antigravity_provisioned
-
-    assert %{status: "native_login", machine: "worker", binary: ^binary, home: ^home} =
+    # The sign-in runs in a fresh login home, not the machine's native profile.
+    assert %{status: "ready", staging_path: path, sign_in: %{"method" => "program", "argv" => argv}} =
              onboard.(call)
 
+    assert Tightbeam.Homes.login_home?(path)
+    assert List.last(argv) =~ path
     assert_received :antigravity_provisioned
   end
 

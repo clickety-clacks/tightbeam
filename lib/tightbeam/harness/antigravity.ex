@@ -246,14 +246,17 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
-  # The shared account reads the host's native profile; a provider account
-  # reads its own login home.
+  # An account signed in through Tightbeam reads its own login home; a shared
+  # login that was not reads the host's native profile.
   @impl true
   def capacity_usage(target, capacity_request) do
     config =
       case capacity_request do
         %{account: %{"slot" => "acct_" <> _}, home: home} when is_binary(home) ->
           %{target_configuration(target) | home: home}
+
+        %{home: home} when is_binary(home) ->
+          account_config(target_configuration(target), home)
 
         _ ->
           target_configuration(target)

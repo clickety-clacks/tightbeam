@@ -897,7 +897,7 @@ defmodule Tightbeam.TerminalCredentialFailure do
         Credentials.onboard_command(owner)
 
       nil ->
-        "tightbeam onboard #{provider}"
+        raise ArgumentError, "no #{harness} sign-in exists for provider #{inspect(provider)}"
     end
   end
 

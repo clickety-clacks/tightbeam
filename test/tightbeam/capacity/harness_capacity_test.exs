@@ -568,6 +568,10 @@ defmodule Tightbeam.Capacity.HarnessCapacityTest do
 
         "'probe'" in argv ->
           {~s({"version":"1.5.22"}), 0}
+
+        # No machine-default sign-in recorded its login home on this host.
+        "cat" in argv ->
+          {"", 1}
       end
     end
 
