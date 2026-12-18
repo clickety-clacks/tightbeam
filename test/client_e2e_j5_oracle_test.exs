@@ -50,13 +50,17 @@ defmodule Tightbeam.ClientE2E.J5OracleTest do
       assert Journeys.concurrency_delivery_error([b, tb, warning, slow, ts, done, td], expected) ==
                nil
 
-      assert Journeys.concurrency_delivery_error([b, tb, warning, ts, slow, done, td], expected) =~
-               "before its own turn"
+      # The change stream commits a turn's end before the reply it produced.
+      assert Journeys.concurrency_delivery_error([tb, b, warning, ts, slow, td, done], expected) ==
+               nil
 
       assert Journeys.concurrency_delivery_error(
                [b, tb, warning, slow, ts, done, terminal.("other", "carrier")],
                expected
-             ) =~ "before its own turn"
+             ) =~ "never received the end of the turn"
+
+      assert Journeys.concurrency_delivery_error([b, tb, warning, slow, done, td], expected) =~
+               "never received the end of the turn"
 
       late_done = %{done | "receivedAt" => 1_250}
 

@@ -148,7 +148,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       label: "concurrency",
       action: "slow prompt in Main, immediate post in Smoke B, then a second post in Main",
       client:
-        "each expected stored assistant message, including a hook-trust warning, arrives exactly once with its own server ID, stream and store seq. Each ordinary answer arrives before its own turn's terminal state and within a second of the store stamping it; and one of them ARRIVES, by the driver's clock, strictly inside another of these turns by the substrate's; Main's ordinary answers arrive in post order. A missing reply, cross-talk, a non-delivered turn row and Main's own two turns out of order fail the row whatever the lanes did. Past those, when the substrate never ran the lanes together the delivery legs are not asked at all: FAIL if Smoke B was enqueued while Main was still running yet never ran beside it (the lanes are not parallel), otherwise INCOMPLETE, because there was no overlap to observe",
+        "each expected stored assistant message, including a hook-trust warning, arrives exactly once with its own server ID, stream and store seq. The client receives each post's turn.ended, and each ordinary answer arrives within a second of the store stamping it; and one of them ARRIVES, by the driver's clock, strictly inside another of these turns by the substrate's; Main's ordinary answers arrive in post order. A missing reply, cross-talk, a non-delivered turn row and Main's own two turns out of order fail the row whatever the lanes did. Past those, when the substrate never ran the lanes together the delivery legs are not asked at all: FAIL if Smoke B was enqueued while Main was still running yet never ran beside it (the lanes are not parallel), otherwise INCOMPLETE, because there was no overlap to observe",
       substrate:
         "at peak, two `running` rows with DIFFERENT sessionKeys (sampled DURING the run); all turns `delivered`"
     },
@@ -663,7 +663,12 @@ defmodule Tightbeam.ClientE2E.Journeys do
       cond do
         is_nil(last_assistant_at) -> nil
         is_nil(indicator_on_at(frames, ctx.main_key, 0)) -> "no turn ever started"
-        true -> indicator_settled_error(frames, ctx.main_key, last_assistant_at)
+        true ->
+          indicator_settled_error(
+            frames,
+            ctx.main_key,
+            reply_turn_ended_at(frames, ctx.main_key, last_assistant_at)
+          )
       end
 
     # A queued post's row is published again when its batch is released (same
@@ -1289,8 +1294,8 @@ defmodule Tightbeam.ClientE2E.Journeys do
   J5 live-delivery checks, after the wire/store identity and ordinary Main
   order checks pass and the substrate has demonstrated concurrency.
 
-  Each ordinary answer must arrive before its own stream's terminal state and
-  within the delivery budget of its stored message timestamp. At least one
+  The client must receive each post's turn end, and each ordinary answer must
+  arrive within the delivery budget of its stored message timestamp. At least one
   ordinary answer must arrive strictly inside another lane's recorded turn.
   Hook-trust warnings remain wire observations but cannot witness liveness.
   """
@@ -1304,17 +1309,16 @@ defmodule Tightbeam.ClientE2E.Journeys do
     if missing != [] do
       "the store committed replies the client never received: #{inspect(missing)}"
     else
-      held =
-        for %{id: id} <- expected,
-            is_nil(terminals[id]) or replies[id].index > terminals[id],
-            do: id
+      # The change stream commits a turn's end before the reply it produced,
+      # so the reply follows its own turn's end; what must hold is that the
+      # client sees each turn end at all.
+      held = for %{id: id} <- expected, is_nil(terminals[id]), do: id
 
       undated = for %{id: id} <- expected, not is_integer(replies[id].received_at), do: id
 
       cond do
         held != [] ->
-          "#{inspect(held)} did not reach the client before its own turn's terminal state — " <>
-            "the reply was held behind the close of the very turn that produced it"
+          "the client never received the end of the turn that delivered #{inspect(held)}"
 
         undated != [] ->
           "the driver recorded no arrival time for #{inspect(undated)}, so live delivery " <>
@@ -2791,7 +2795,7 @@ defmodule Tightbeam.ClientE2E.Journeys do
       is_nil(reply_at) ->
         "no assistant reply within #{observed.timeout_ms}ms"
 
-      error = indicator_settled_error(frames, key, reply_at) ->
+      error = indicator_settled_error(frames, key, reply_turn_ended_at(frames, key, reply_at)) ->
         error
 
       turn["status"] != "delivered" ->
@@ -2812,7 +2816,11 @@ defmodule Tightbeam.ClientE2E.Journeys do
   out-of-order frames — asking whether a clear exists anywhere lets a stale
   one vouch for a live indicator.
   """
-  @spec indicator_settled_error([map()], String.t(), non_neg_integer()) :: String.t() | nil
+  @spec indicator_settled_error([map()], String.t(), non_neg_integer() | nil) ::
+          String.t() | nil
+  def indicator_settled_error(_frames, _session_key, nil),
+    do: "the indicator never cleared for the turn that replied (no turn.ended for it)"
+
   def indicator_settled_error(frames, session_key, after_at) do
     case last_indicator(frames, session_key) do
       nil ->
@@ -2828,6 +2836,25 @@ defmodule Tightbeam.ClientE2E.Journeys do
       {_at, false} ->
         nil
     end
+  end
+
+  @doc """
+  Position of the `turn.ended` of the turn that produced the reply at
+  `reply_at` (the reply names that turn's message), or nil.
+
+  The change stream commits a turn's end before the reply message it
+  produced, so the two arrive in that order; the reply's own turn is found by
+  correlation, not by position, so an earlier turn's end cannot stand in.
+  """
+  @spec reply_turn_ended_at([map()], String.t(), non_neg_integer()) :: non_neg_integer() | nil
+  def reply_turn_ended_at(frames, session_key, reply_at) do
+    message_id = SimClient.message(Enum.at(frames, reply_at))["replyToMessageId"]
+
+    index_where(
+      frames,
+      &(turn_notice?(&1, "turn.ended", session_key) and is_binary(message_id) and
+          &1["payload"]["messageId"] == message_id)
+    )
   end
 
   @doc "Position of the first turn.started for the session after `after_at`, or nil."
