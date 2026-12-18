@@ -1019,6 +1019,14 @@ defmodule Tightbeam.DB do
     # crashing the first caller that happens to need the DB.
     _ = validate_call_timeout!()
 
+    # An orderly stop reaches the owner as its supervisor's exit signal. A
+    # process that does not trap exits dies on that signal without running
+    # terminate/2, so its connections were only closed later by garbage
+    # collection, in no set order. When a read-only reader closed last, SQLite
+    # could not checkpoint, and the write-ahead log was left behind after every
+    # stop. Trapping exits makes the supervisor's stop run terminate/2.
+    Process.flag(:trap_exit, true)
+
     path = Keyword.fetch!(opts, :path)
     {path, admission} = prepare_persistent_admission!(path, opts)
 
@@ -1106,10 +1114,10 @@ defmodule Tightbeam.DB do
   end
 
   @impl true
-  def terminate(_reason, %{conn: conn, readers: readers, retry: retry, audits: audits}) do
+  def terminate(reason, %{conn: conn, readers: readers, retry: retry, audits: audits}) do
     for child <- [retry, audits], is_pid(child) do
       Process.unlink(child)
-      Process.exit(child, :shutdown)
+      Process.exit(child, worker_exit_reason(reason))
     end
 
     Enum.each(owner_adapter!(:owner_registrations), &:persistent_term.erase({&1, self()}))
@@ -1117,10 +1125,43 @@ defmodule Tightbeam.DB do
     Tightbeam.DBOwnerWatchdog.stop(self())
     Enum.each(readers, &GenServer.stop/1)
     :ok = clear_statement_cache(conn)
+    checkpoint_on_stop(conn)
     # close_v2 may defer destruction until remaining statements finalize.
     # Abnormal process death uses the same Exqlite resource destructor.
     close_connection(conn, "database owner close")
     :ok
+  end
+
+  # A failed owner stops its workers with its own reason, as their link did
+  # before the owner trapped exits; any other stop shuts them down.
+  defp worker_exit_reason(reason) when reason in [:normal, :shutdown], do: :shutdown
+  defp worker_exit_reason({:shutdown, _}), do: :shutdown
+  defp worker_exit_reason(reason), do: reason
+
+  # The readers are closed by now, so the checkpoint can fold the whole
+  # write-ahead log into the database file and empty it. A connection outside
+  # the gateway that is still reading the log keeps the checkpoint from
+  # finishing. The stop does not wait for it: the log is kept, and the next
+  # open replays it, so no committed data is lost.
+  defp checkpoint_on_stop(conn) do
+    with :ok <- Sqlite3.execute(conn, "PRAGMA busy_timeout=0"),
+         {:ok, [[0, _log_frames, _checkpointed]]} <-
+           read_query(conn, "PRAGMA wal_checkpoint(TRUNCATE)", []) do
+      :ok
+    else
+      {:ok, [[_busy, log_frames, checkpointed]]} ->
+        Logger.warning(
+          "database stop checkpoint incomplete: another connection is still reading the " <>
+            "write-ahead log (#{checkpointed} of #{log_frames} frames checkpointed); " <>
+            "the log is kept and replayed on the next start"
+        )
+
+      {:error, _reason} = failure ->
+        Logger.warning(
+          "database stop checkpoint failed: #{sqlite_failure_class(failure)}; " <>
+            "the write-ahead log is kept and replayed on the next start"
+        )
+    end
   end
 
   @impl true
@@ -1460,7 +1501,16 @@ defmodule Tightbeam.DB do
 
   def audit_failure_summary(error), do: ErrorDiagnostic.log_summary(:error, error)
 
+  # The owner traps exits only so an orderly stop runs terminate/2. A linked
+  # reader or worker that fails still stops the owner with its reason, as the
+  # link did before; a normal exit is ignored, as it was before. A failed reader
+  # is dropped first so terminate/2 does not try to stop it again.
   @impl true
+  def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, state}
+
+  def handle_info({:EXIT, pid, reason}, state),
+    do: {:stop, reason, %{state | readers: List.delete(state.readers, pid)}}
+
   def handle_info({:DOWN, monitor, :process, owner, _reason}, %{reference_fences: fences} = state) do
     fences =
       Enum.reduce(fences, fences, fn {token, fence}, acc ->

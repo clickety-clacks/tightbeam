@@ -103,7 +103,9 @@ paths = [
   "lib/tightbeam/harness_process*.ex",
   "lib/tightbeam/schema.ex",
   "lib/tightbeam/schema/**",
+  "lib/tightbeam/db.ex",
   "lib/tightbeam/db/**",
+  "lib/tightbeam/db_reader.ex",
   "lib/tightbeam/live_base_*.ex",
   "packaging/tightbeam-gateway",
 ]
