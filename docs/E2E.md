@@ -101,6 +101,12 @@ the map.
   message ID, including replies to a queued post's batch carrier. A stored
   hook-trust warning must arrive once with its own sequence number. J5 uses
   the ordinary answers for Main's order and the live-delivery checks.
+  On the Claude leg only, converse also signs a fresh install in through
+  `tightbeam onboard anthropic` (a Claude subscription) and requires its first
+  Claude `spawn` to be placed, both when the sign-in leaves a login file and
+  when it leaves none (as a macOS Keychain sign-in can); claude.ai's browser
+  sign-in is stood in for by a wrapper around the real `claude` CLI. A test module limits itself to some
+  harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked
