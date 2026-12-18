@@ -59,7 +59,7 @@ flag owner fills it in; a dash means no area is registered yet.
 | `holder-prod-quiet-minutes` | Default `30` minutes of holder inactivity. Boot override `TIGHTBEAM_HOLDER_PROD_QUIET_MINUTES`. |
 | `holder-prod-scan-interval-seconds` | Default `60` seconds between scans while sending or reporting. Boot override `TIGHTBEAM_HOLDER_PROD_SCAN_INTERVAL_SECONDS`. |
 | `holder-prod-per-scan-cap` | Default `16` admissions per scan. Deliverable pending prods reserve room in the rolling hourly budget. Boot override `TIGHTBEAM_HOLDER_PROD_PER_SCAN_CAP`. |
-| Automatic account switching on/off | Planned operator control for account selection after exhaustion. The account delivery work owns the setting name. |
+| `account-switching` | Per harness, default `off`. With `on`, unpinned sessions move to another account when theirs runs out. Needs `provider_accounts_enabled`. See `docs/provider-accounts.md`. |
 | `TIGHTBEAM_COORDINATOR_HOLD_DECISIONS` | Controls the coordinator hold decision worker. Defaults to on and accepts explicit `false`. |
 | `TIGHTBEAM_PEOPLE_MESSAGE_RELAY_SESSION` | Authorizes one authenticated session to relay people-message operations. Unset until configured. |
 | `TIGHTBEAM_DECISION_RELAY_PROCESSES` | Comma-separated process names allowed to pass on an owner's exact choice for a coordinator-hold decision request with `operator-rule --as-process`. Empty by default. Enabling the bundled decision-request relay allows `decision-request-relay` only. |
