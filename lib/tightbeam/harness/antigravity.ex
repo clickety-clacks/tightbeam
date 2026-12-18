@@ -330,7 +330,8 @@ defmodule Tightbeam.Harness.Antigravity do
            JSON.encode!(target_request(config))
          ],
          "env" => %{},
-         "unset" => []
+         "unset" => [],
+         "label" => "Antigravity sign-in"
        }}
     else
       {:error, %{code: _}} = error -> error

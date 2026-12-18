@@ -256,7 +256,13 @@ defmodule Tightbeam.Harness.Claude do
   def account_shared_entries(target, machine),
     do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["projects"])
 
-  @sign_in_unset ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+  @sign_in_unset [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_SCOPES"
+  ]
 
   # Claude Code's own subscription sign-in, writing one config directory.
   # The sign-in runs the same Claude Code executable the adapter selects.
@@ -339,7 +345,9 @@ defmodule Tightbeam.Harness.Claude do
          "method" => "program",
          "argv" => [executable, "auth", "login", "--claudeai"],
          "env" => %{"CLAUDE_CONFIG_DIR" => home},
-         "unset" => @sign_in_unset
+         "unset" => @sign_in_unset,
+         "label" => "Claude subscription login",
+         "deliverable" => "browserUrl"
        }}
     end
   end

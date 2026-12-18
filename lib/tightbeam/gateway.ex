@@ -7741,6 +7741,24 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  # A subscription staged into the gateway's own directory signs in through the
+  # adapter's sign-in step too; an API key is banked by the CLI's key ceremony.
+  defp staged_sign_in(config, machine, provider, :subscription, path, lease_id, server) do
+    if Harness.account_module(provider) do
+      with {:ok, sign_in} <-
+             sign_in_step(config, machine, provider, path, fn ->
+               Tightbeam.Credentials.cancel_onboard(provider, lease_id, nil, server)
+             end) do
+        {:ok, path, lease_id, sign_in}
+      end
+    else
+      {:ok, path, lease_id}
+    end
+  end
+
+  defp staged_sign_in(_config, _machine, _provider, _kind, path, lease_id, _server),
+    do: {:ok, path, lease_id}
+
   defp recheck_rate_limit_after_onboard(
          %{status: "onboarded"} = result,
          config,
@@ -7812,7 +7830,9 @@ defmodule Tightbeam.Gateway do
           {:ok, path, lease_id, sign_in}
         end
       else
-        Tightbeam.Credentials.begin_onboard(provider, server)
+        with {:ok, path, lease_id} <- Tightbeam.Credentials.begin_onboard(provider, server) do
+          staged_sign_in(config, machine, provider, kind, path, lease_id, server)
+        end
       end
 
     case onboarding_stage(result) do

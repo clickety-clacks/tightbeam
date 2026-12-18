@@ -27,6 +27,9 @@ pub struct ProviderProjection {
     pub id: String,
     pub command: Option<String>,
     pub ceremony: Option<String>,
+    /// `login-home` when the machine-default subscription signs in to a fresh
+    /// login home the gateway prepares.
+    pub subscription_sign_in: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +76,13 @@ pub(crate) fn packaged_provider(
         })
 }
 
+/// Whether the provider's machine-default subscription signs in to a login home
+/// the gateway prepares, rather than a staging directory.
+pub(crate) fn login_home_sign_in(command: &str) -> bool {
+    packaged_provider(command)
+        .is_some_and(|(_, provider)| provider.subscription_sign_in.as_deref() == Some("login-home"))
+}
+
 pub(crate) fn onboarding(command: &str) -> Option<Onboarding> {
     Onboarding::from_descriptor(packaged_provider(command)?.1.ceremony.as_deref()?)
 }
@@ -89,7 +99,13 @@ pub(crate) fn onboarding_harness<'a>(
         .harnesses
         .iter()
         .filter(|harness| match &harness.providers {
-            Some(providers) => providers.contains(provider),
+            // The live catalog names the same provider by its id, command and
+            // ceremony; how its subscription signs in is read from the packaged registry.
+            Some(providers) => providers.iter().any(|live| {
+                live.id == provider.id
+                    && live.command == provider.command
+                    && live.ceremony == provider.ceremony
+            }),
             None => harness.wire_name == packaged.wire_name,
         });
     match (matches.next(), matches.next()) {
@@ -236,6 +252,7 @@ fn parse_providers(value: &Value) -> Result<Vec<ProviderProjection>, String> {
         let id = field("id")?.ok_or("harness provider missing id")?;
         let command = field("command")?;
         let ceremony = field("ceremony")?;
+        let subscription_sign_in = field("subscription_sign_in")?;
         if ceremony.is_some() && command.is_none() {
             return Err("harness provider ceremony missing command".to_owned());
         }
@@ -248,6 +265,7 @@ fn parse_providers(value: &Value) -> Result<Vec<ProviderProjection>, String> {
             id,
             command,
             ceremony,
+            subscription_sign_in,
         });
     }
     Ok(providers)
@@ -704,6 +722,7 @@ mod tests {
                 id: "Third.Provider/1".to_owned(),
                 command: Some("third-provider".to_owned()),
                 ceremony: Some("future-flow".to_owned()),
+                subscription_sign_in: None,
             }
         );
         assert!(onboarding("third-provider").is_none());

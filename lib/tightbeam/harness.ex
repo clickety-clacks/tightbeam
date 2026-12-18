@@ -151,6 +151,14 @@ defmodule Tightbeam.Harness do
   echo and writes `template` to `path` with the literal `{{secret}}` replaced
   by the entered value. The CLI carries out either step and knows nothing else
   about the harness.
+
+  A program step may also name `"label"` (what the operator is told is
+  running), `"deliverable"` (`"browserUrl"` or `"deviceCode"`: what the
+  program prints that the operator needs while it runs; anything printed that
+  does not parse is delivered as its raw tail), `"deliverableTimeoutSeconds"`
+  (how long that deliverable stays good) and `"expect"` (absolute paths the
+  program must leave non-empty, for a vendor sign-in that exits zero when
+  cancelled).
   """
   @type account_sign_in ::
           %{

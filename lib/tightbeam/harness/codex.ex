@@ -321,7 +321,13 @@ defmodule Tightbeam.Harness.Codex do
        "method" => "program",
        "argv" => [cli_binary(), "login", "--device-auth"],
        "env" => %{"CODEX_HOME" => home},
-       "unset" => []
+       "unset" => [],
+       "label" => "codex device-code login",
+       # Codex prints its device code, then polls for fifteen minutes.
+       "deliverable" => "deviceCode",
+       "deliverableTimeoutSeconds" => 900,
+       # Codex exits zero when its device-code login is cancelled.
+       "expect" => [Path.join(home, "auth.json")]
      }}
   end
 
