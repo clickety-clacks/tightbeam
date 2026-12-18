@@ -185,5 +185,4 @@ try do
 after
   GenServer.stop(retried)
   if Process.alive?(healthy_lane), do: GenServer.stop(healthy_lane)
-  if Process.alive?(registry), do: GenServer.stop(registry)
 end
