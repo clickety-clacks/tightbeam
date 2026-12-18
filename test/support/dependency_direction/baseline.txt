@@ -381,7 +381,6 @@ Tightbeam.SessionReparent -> Tightbeam.Org
 Tightbeam.Spinup -> Tightbeam.Credentials
 Tightbeam.Spinup -> Tightbeam.Harness
 Tightbeam.Spinup -> Tightbeam.Harness.Antigravity
-Tightbeam.Spinup -> Tightbeam.Harness.Cursor
 Tightbeam.Spinup -> Tightbeam.Harness.Support
 Tightbeam.Spinup -> Tightbeam.Homes
 Tightbeam.Spinup -> Tightbeam.LocalOpenAi.Providers

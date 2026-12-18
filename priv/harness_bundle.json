@@ -51,6 +51,11 @@
       "id": "HB-10-PROVIDER-ACCOUNTS",
       "title": "Provider accounts",
       "description": "Implement the account callbacks so every login of the harness signs in to its own home with the vendor's own sign-in, shares conversation entries with the harness's other logins, is confirmed and identified after sign-in, can be removed, and reports capacity or an explicit CAPACITY_UNSUPPORTED."
+    },
+    {
+      "id": "HB-11-CREDENTIAL-LIFECYCLE",
+      "title": "Credential lifecycle",
+      "description": "Implement the credential callbacks so the gateway banks, checks, rechecks and retires the harness's shared credential without naming the harness: its credential file and format, hollow-credential reasons, the banked bytes, onboarding metadata, recheck support, terminal-authentication confirmation and its credential directory."
     }
   ],
   "constant_accessor_callbacks": [
@@ -58,10 +63,13 @@
     "cli_binary",
     "conformance_vectors",
     "credential_env_vars",
+    "credential_file",
+    "credential_format",
     "credential_provider",
     "default_model",
     "id",
     "install_package",
+    "rechecks_credential?",
     "wire_name"
   ],
   "vector_contract": {
@@ -186,6 +194,12 @@
         "login_home"
       ],
       "oracle": "the vendor sign-in step targets a fresh login home (its program environment or argv names the home, or its secret is written inside it), credential and shared entries are relative paths inside a login home, and a harness that cannot sign a login home in refuses with a named divergence"
+    },
+    "credential_hollow_reason/banked_credential/onboarded_metadata/recheck_credential/confirm_terminal_auth/credential_auth_dir": {
+      "required_cases": [
+        "banked_credential"
+      ],
+      "oracle": "the harness names its banked credential file (or none) and banks a credential without dropping its secret, explains a hollow credential with a reason or reports none, returns metadata maps for both kinds, answers a recheck only when it says it rechecks, treats unknown authentication evidence as non-terminal, and names its credential directory as an absolute path or none"
     }
   },
   "wire_projection_fields": [

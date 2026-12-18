@@ -87,6 +87,19 @@ defmodule Tightbeam.Harness.Support do
     do: ["ssh" | @ssh_opts] ++ [dest, "sh", "-c", shell_quote(script)]
 
   @doc """
+  The PATH assignment that gives a command run on a host the toolchain its
+  adapters receive, or "" when the gateway configuration is unavailable.
+  """
+  def toolchain_path_prefix(%{base_dir: _} = config, host) do
+    path = Tightbeam.Placement.toolchain_path_preview(config, host)
+    prefix = String.trim_trailing(path, ":$PATH")
+    suffix = if prefix == path, do: "", else: ~s(:"$PATH")
+    "PATH=" <> shell_quote(prefix) <> suffix <> " "
+  end
+
+  def toolchain_path_prefix(_config, _host), do: ""
+
+  @doc """
   Run one account command on a login's host, bounded, returning
   `{:ok, {stdout, status}}` or `{:error, reason}`.
   """
@@ -363,6 +376,7 @@ defmodule Tightbeam.Harness.Support do
   defp run_failure_text(reason), do: JSON.encode!(ErrorDiagnostic.encode_term(reason))
 
   @account_contract "account_shared_entries/account_sign_in/account_complete_sign_in/account_credential_entries"
+  @credential_contract "credential_hollow_reason/banked_credential/onboarded_metadata/recheck_credential/confirm_terminal_auth/credential_auth_dir"
 
   @doc false
   def conformance_vectors(module, profile) do
@@ -383,7 +397,8 @@ defmodule Tightbeam.Harness.Support do
       "fetch_catalog" => catalog_vectors(module, profile),
       "capacity_usage" => capacity_vectors(profile),
       "wire_projection" => wire_projection_vectors(module, profile),
-      @account_contract => account_vectors(profile)
+      @account_contract => account_vectors(profile),
+      @credential_contract => [vector("banked_credential", :credential_lifecycle_holds, %{}, :supported)]
     }
   end
 
@@ -436,6 +451,9 @@ defmodule Tightbeam.Harness.Support do
     do: observe_capacity(module, input.profile)
 
   def observe_vector(module, @account_contract, %{input: %{}}), do: observe_account(module)
+
+  def observe_vector(module, @credential_contract, %{input: %{}}),
+    do: observe_credential_lifecycle(module)
 
   def observe_vector(module, "wire_projection", %{input: %{}}) do
     {:ok, decoded} = module.wire_projection() |> JSON.decode()
@@ -1349,6 +1367,37 @@ defmodule Tightbeam.Harness.Support do
     account = Map.get(profile, :account, %{expected: :targets_login_home, support: :supported})
     [vector("login_home", account.expected, %{}, account.support)]
   end
+
+  # The gateway banks and judges a harness credential only through these.
+  defp observe_credential_lifecycle(module) do
+    secret = "vector-secret-value"
+    file = if function_exported?(module, :credential_file, 0), do: module.credential_file()
+    format = module.credential_format()
+    banked = module.banked_credential(secret)
+    auth_dir = module.credential_auth_dir("/vector/base", "/vector/base/homes/vector/home")
+
+    recheck =
+      if module.rechecks_credential?(),
+        do: :rechecks,
+        else:
+          module.recheck_credential(%{}, "/vector/base/homes/vector/home", :subscription, [])
+
+    holds? =
+      (is_nil(file) or (is_binary(file) and Path.type(file) == :relative)) and
+        (is_nil(format) or is_binary(format)) and
+        is_binary(banked) and String.contains?(banked, secret) and
+        Enum.all?([secret, "{}"], &(module.credential_hollow_reason(&1) |> reason?())) and
+        is_map(module.onboarded_metadata(:subscription)) and
+        is_map(module.onboarded_metadata(:api_key)) and
+        recheck in [:rechecks, :unsupported] and
+        module.confirm_terminal_auth(%{}, "/vector/home", %{"vector" => "unknown"}, []) ==
+          :not_terminal and
+        (is_nil(auth_dir) or Path.type(auth_dir) == :absolute)
+
+    if holds?, do: :credential_lifecycle_holds, else: {:credential_lifecycle_violated, module}
+  end
+
+  defp reason?(reason), do: is_nil(reason) or (is_binary(reason) and reason != "")
 
   # The sign-in step must write only the fresh login home it was given.
   defp observe_account(module) do

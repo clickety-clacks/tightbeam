@@ -350,6 +350,39 @@ defmodule Tightbeam.Harness.Codex do
   def account_credential_entries, do: ["auth.json"]
 
   @impl true
+  def rechecks_credential?, do: true
+
+  @impl true
+  def credential_format, do: "codex-auth"
+
+  @impl true
+  def credential_hollow_reason(_bytes), do: nil
+
+  @impl true
+  def banked_credential(bytes), do: bytes
+
+  @impl true
+  def onboarded_metadata(_kind), do: %{}
+
+  # The usage endpoint answers for the token; an expired token is reported
+  # rather than refreshed, since the serving harness is its only writer.
+  @impl true
+  def recheck_credential(target, home, kind, opts) do
+    credential_live?(
+      target,
+      home,
+      opts |> Keyword.put(:credential_kind, kind) |> Keyword.put(:check_expiry, true)
+    )
+  end
+
+  @impl true
+  def confirm_terminal_auth(_target, _home, evidence, _opts),
+    do: if(classify_auth_event(evidence) == :terminal, do: :terminal, else: :not_terminal)
+
+  @impl true
+  def credential_auth_dir(_base_dir, _home), do: nil
+
+  @impl true
   def reconcile_home(target, home, desired) do
     rails =
       case desired.rails do

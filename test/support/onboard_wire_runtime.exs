@@ -237,7 +237,7 @@ defmodule OnboardWireRuntime do
         resume: fn :anthropic -> :ok end,
         sh: run,
         sh_out: run,
-        on_native_claude_present: Gateway.native_claude_present_hook(db, machine)
+        on_login_home_present: Gateway.login_home_present_hook(db, machine)
       )
 
     select_claude = fn argv ->
@@ -287,7 +287,7 @@ defmodule OnboardWireRuntime do
       assert Credentials.status(:anthropic, server) == :onboarded
       refute TerminalCredentialFailure.open?(db, machine, "claude")
 
-      assert {:ok, [["native-claude-login-confirmed", nil]]} =
+      assert {:ok, [["login-home-sign-in-confirmed", nil]]} =
                DB.query(
                  db,
                  "SELECT sourceKind, outcomeClass FROM terminal_credential_observations WHERE incidentId=?1 AND kind='resolution'",

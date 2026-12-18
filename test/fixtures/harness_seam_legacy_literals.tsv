@@ -31,7 +31,6 @@ lib/tightbeam/harness_process.ex	cursor	if row.harness == "cursor" do
 lib/tightbeam/harness_process.ex	cursor	{{:cursor, _preset, _host}, true},
 lib/tightbeam/harness_process.ex	cursor	{{:cursor, _preset, _host}, true},
 lib/tightbeam/harness_switch_context.ex	cursor	(harness.id() != :cursor or host == Placement.local_host_name()),
-lib/tightbeam/homes.ex	cursor	if module.id() == :cursor,
 lib/tightbeam/ledger.ex	antigravity	elem(selected_mind, 3) == "antigravity" and
 lib/tightbeam/mementos.ex	cursor	cursor = decode_cursor!(Keyword.get(opts, :cursor), kind, id, name)
 lib/tightbeam/mementos.ex	cursor	opts = [name: name, cursor: call.params[:cursor], limit: call.params[:limit] || 100]
@@ -46,7 +45,6 @@ lib/tightbeam/placement.ex	cursor	if harness == :cursor do
 lib/tightbeam/placement.ex	cursor	if harness == :cursor,
 lib/tightbeam/rails.ex	antigravity	|> Enum.filter(&enabled_for_harness?(&1, :antigravity))
 lib/tightbeam/readiness.ex	cursor	defp adapter_line(%{harness: "cursor", adapter: {:missing, path}}) do
-lib/tightbeam/spinup.ex	cursor	store = Credentials.store_dir(host.base_dir, :cursor)
 lib/tightbeam/terminal_credential_failure.ex	cursor	defp onboarding_provider(_harness, "cursor"), do: :cursor
 lib/tightbeam/terminal_credential_failure.ex	cursor	defp onboarding_provider(_harness, "cursor"), do: :cursor
 lib/tightbeam/terminal_credential_failure.ex	pi	defp credential_fact_provider("pi", "opencode_go"), do: "opencode_go"
