@@ -54,7 +54,7 @@ end
 defmodule GuardAntigravitySwitch do
   import ExUnit.Assertions
 
-  alias Tightbeam.{ConnRegistry, Gateway, Identity, Ledger, Model, ModelCatalog, Org, Projection}
+  alias Tightbeam.{Gateway, Identity, Ledger, Model, ModelCatalog, Org, Projection}
   alias Tightbeam.GatewayTurnFixture.CoordinatorStub
 
   @user "agy-fixture-user"
@@ -143,14 +143,6 @@ defmodule GuardAntigravitySwitch do
           }
         end)
 
-        {:ok, _ref, nil} =
-          ConnRegistry.register(Tightbeam.ConnRegistry, %{
-            pid: self(),
-            user_id: @user,
-            device_id: "d1",
-            is_admin: false,
-            subscriptions: MapSet.new(["chat"])
-          })
 
         # Every remote command succeeds; only the Antigravity probe has a reply.
         sh = fn argv ->
@@ -162,7 +154,6 @@ defmodule GuardAntigravitySwitch do
             default_harness: :claude,
             default_model: Model.new("claude-sonnet-5"),
             port: 4_321,
-            conn_registry: Tightbeam.ConnRegistry,
             lane_manager: lane,
             credential_status: fn _ -> :onboarded end,
             credential_kind: fn _ -> :subscription end,

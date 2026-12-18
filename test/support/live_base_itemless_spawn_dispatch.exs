@@ -379,7 +379,6 @@ defmodule ItemlessSpawnDispatchRuntime do
       assert :already_terminal = Ledger.finish(db, seq, "delivered")
 
       NoticeBatcher.recover(db, System.system_time(:millisecond) + 1_000,
-        conn_registry: Tightbeam.ConnRegistry,
         lane_manager: lane
       )
 

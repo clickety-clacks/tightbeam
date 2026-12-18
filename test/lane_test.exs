@@ -2,7 +2,6 @@ defmodule Tightbeam.LaneTest do
   use Tightbeam.TestCase, async: false
 
   alias Tightbeam.{
-    ConnRegistry,
     DB,
     EventLog,
     Gateway,
@@ -768,13 +767,6 @@ defmodule Tightbeam.LaneTest do
     fn turn ->
       Agent.update(agent, &[turn.prompt | &1])
       {:ok, %{text: String.upcase(turn.prompt)}}
-    end
-  end
-
-  defp ensure_global_registry do
-    case ConnRegistry.start_link(name: Tightbeam.ConnRegistry) do
-      {:ok, _pid} -> :ok
-      {:error, {:already_started, _pid}} -> :ok
     end
   end
 
@@ -2085,8 +2077,6 @@ defmodule Tightbeam.LaneTest do
     assert {:ok, []} =
              DB.query(ctx.db, "UPDATE turns SET assignmentId='asg_placement' WHERE seq=?1", [seq])
 
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
-
     expected =
       "host worker1 is not configured for codex; run tightbeam assimilate <ssh-dest> " <>
         "--name worker1 --as-user <adminUserId>"
@@ -2143,6 +2133,20 @@ defmodule Tightbeam.LaneTest do
 
     assert content =~ "Reason: " <> expected
     assert Ledger.pending_count(ctx.db, "k1") == 0
+  end
+
+  defp await_turn_ended!(hub, seq) do
+    receive do
+      {:firehose_notice, notice} ->
+        Tightbeam.Firehose.Hub.delivered(hub, self())
+
+        case notice do
+          %{"class" => "turn.ended", "refs" => %{"turnSeq" => ^seq}} -> notice
+          _other -> await_turn_ended!(hub, seq)
+        end
+    after
+      1_000 -> flunk("turn #{seq} did not reach the change stream as ended")
+    end
   end
 
   defp eventually(fun, tries \\ 60) do
@@ -3469,16 +3473,6 @@ defmodule Tightbeam.LaneTest do
 
   test "operator clear uses the real Gateway terminal publication and acknowledges once", ctx do
     parent = self()
-    ensure_global_registry()
-
-    {:ok, _ref, nil} =
-      ConnRegistry.register(Tightbeam.ConnRegistry, %{
-        pid: self(),
-        user_id: "t",
-        device_id: "lane-clear-#{System.unique_integer([:positive])}",
-        is_admin: false,
-        subscriptions: MapSet.new(["chat"])
-      })
 
     seq = enqueue!(ctx.db, "k1", "gateway clear")
     assert {:ok, %{seq: ^seq}} = Ledger.claim_next(ctx.db, "k1", "dead-owner")
@@ -3500,6 +3494,16 @@ defmodule Tightbeam.LaneTest do
 
     on_exit(fn -> if Process.alive?(lane_pid), do: GenServer.stop(lane_pid) end)
 
+    hub = start_supervised!({Tightbeam.Firehose.Hub, name: Tightbeam.Firehose.Hub})
+
+    :ok =
+      Tightbeam.Firehose.Hub.register(hub, self(), %{
+        mode: :all,
+        db: ctx.db,
+        user_id: "lane-observer",
+        is_admin: true
+      })
+
     assert {:ok, %{seq: ^seq, replayed: false, error: error}} =
              SessionLane.clear_stranded(
                "k1",
@@ -3511,21 +3515,9 @@ defmodule Tightbeam.LaneTest do
 
     assert error == "operator cleared stranded turn: provider outcome unknown"
 
-    assert_receive {:push,
-                    %{
-                      "event" => "prompt_turn_state",
-                      "payload" => %{
-                        "state" => "failed",
-                        "terminalState" => true,
-                        "error" => ^error
-                      }
-                    }}
-
-    assert_receive {:push,
-                    %{
-                      "type" => "agent_progress",
-                      "state" => "failed"
-                    }}
+    # The terminal state reaches the change stream and the stored turn.
+    assert %{"payload" => %{"status" => "failed_unknown", "error" => ^error}} =
+             await_turn_ended!(hub, seq)
 
     assert_receive {:"$gen_cast", {:recipient_ready, "k1"}}
     assert_receive {:clear_terminal, "k1", ^seq}

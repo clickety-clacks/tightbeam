@@ -337,7 +337,6 @@ defmodule Tightbeam.OrgTest do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
     Roles.create!(db, "reviewer", "carla", "retiring")
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     assert {:ok, _} =
@@ -438,7 +437,6 @@ defmodule Tightbeam.OrgTest do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
     Roles.create!(db, "reviewer", "carla", "retiring")
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     original =
@@ -806,7 +804,6 @@ defmodule Tightbeam.OrgTest do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
     Roles.create!(db, "reviewer", "carla", "retiring")
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     original =
@@ -868,7 +865,6 @@ defmodule Tightbeam.OrgTest do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
     Roles.create!(db, "reviewer", "carla", "retiring")
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     original =
@@ -1305,7 +1301,6 @@ defmodule Tightbeam.OrgTest do
     ensure_legacy_main(db)
     Org.create(db, base(%{session_key: "retiring", display_name: "Retiring"}))
     Roles.create!(db, "reviewer", "carla", "retiring")
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     running = running_retirement_turn!(db, "retiring")
     original = retirement_source(db, prompt)

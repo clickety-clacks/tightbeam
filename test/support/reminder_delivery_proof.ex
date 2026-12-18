@@ -5,7 +5,6 @@ defmodule Tightbeam.ReminderDeliveryProof do
   import ExUnit.Assertions
 
   alias Tightbeam.{
-    ConnRegistry,
     DB,
     EventLog,
     Gateway,
@@ -90,7 +89,6 @@ defmodule Tightbeam.ReminderDeliveryProof do
                  sender: reminder.origin,
                  target_gate: reminder,
                  fire_wake_in_txn: true,
-                 conn_registry: ConnRegistry,
                  lane_manager: ctx.doorbell
                )
 
@@ -302,7 +300,6 @@ defmodule Tightbeam.ReminderDeliveryProof do
 
     assert [carrier] =
              NoticeBatcher.recover(ctx.db, System.system_time(:millisecond) + 1_000,
-               conn_registry: ConnRegistry,
                lane_manager: ctx.doorbell
              )
 

@@ -13,7 +13,7 @@ end
 defmodule GuardReceiptTurn do
   import ExUnit.Assertions
 
-  alias Tightbeam.{ConnRegistry, DB, Gateway, HarklightWakes, Ledger, Model, Org, Placement}
+  alias Tightbeam.{DB, Gateway, HarklightWakes, Ledger, Model, Org, Placement}
   alias Tightbeam.GatewayTurnFixture.{AdapterStub, CoordinatorStub}
 
   @handle "7d737f62-bbd7-4c51-978d-f6ff5b4d8146"
@@ -137,14 +137,6 @@ defmodule GuardReceiptTurn do
       {:ok, adapter} = AdapterStub.start_link(self())
       {:ok, coordinator} = CoordinatorStub.start_link({adapter, self()})
 
-      {:ok, _ref, nil} =
-        ConnRegistry.register(ConnRegistry, %{
-          pid: self(),
-          user_id: session.owner_user_id,
-          device_id: "receipt-gateway",
-          is_admin: false,
-          subscriptions: MapSet.new(["chat"])
-        })
 
       Process.put(:receipt_gateway_runner_task, nil)
 
@@ -163,7 +155,6 @@ defmodule GuardReceiptTurn do
         assert :appended =
                  Gateway.deliver_prompt(@session_key, "process:tightbeam", prompt,
                    db: db,
-                   conn_registry: ConnRegistry,
                    lane_manager: lane,
                    wake_id: wake_id,
                    fire_wake_in_txn: true,

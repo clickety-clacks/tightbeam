@@ -1,7 +1,7 @@
 defmodule Tightbeam.Wire.OperatorSessionSocketTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{ConnRegistry, DB, Devices, Gateway, Model, Org, Rules}
+  alias Tightbeam.{DB, Devices, Gateway, Model, Org, Rules}
   alias Tightbeam.ClientE2E.WS
   alias Tightbeam.Firehose.Hub
   alias Tightbeam.Wire.Router
@@ -25,7 +25,6 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
     hub = Hub
     start_supervised!({DB, path: ":memory:", name: db})
     start_supervised!({Hub, name: hub})
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
     :ok = Tightbeam.Schema.ensure_all(db)
     Devices.add_user(db, "reader", false)
@@ -52,7 +51,6 @@ defmodule Tightbeam.Wire.OperatorSessionSocketTest do
         cli_token: "operator-fixture",
         firehose_hub: hub,
         model_catalog: %{},
-        conn_registry: Tightbeam.ConnRegistry,
         ping_interval_ms: 60_000,
         pong_timeout_ms: 60_000
       )

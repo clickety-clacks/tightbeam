@@ -115,7 +115,6 @@ defmodule EphemeralRuntime do
                  )
 
         NoticeBatcher.recover(db, System.system_time(:millisecond) + 1000,
-          conn_registry: Tightbeam.ConnRegistry,
           lane_manager: lane
         )
 

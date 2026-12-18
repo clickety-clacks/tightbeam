@@ -4,7 +4,6 @@ defmodule Tightbeam.SubagentMarkersTest do
 
   alias Tightbeam.{
     ConditionFacts,
-    ConnRegistry,
     DB,
     Gateway,
     Org,
@@ -33,7 +32,6 @@ defmodule Tightbeam.SubagentMarkersTest do
 
     :ok = Tightbeam.Schema.ensure_all(db)
 
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
     start_supervised!(

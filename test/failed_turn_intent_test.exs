@@ -1,7 +1,7 @@
 defmodule Tightbeam.FailedTurnIntentTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{ConnRegistry, DB, Ledger, Model, Org, Wakes}
+  alias Tightbeam.{DB, Ledger, Model, Org, Wakes}
 
   defmodule LaneDoorbell do
     use GenServer
@@ -11,10 +11,6 @@ defmodule Tightbeam.FailedTurnIntentTest do
   end
 
   setup do
-    case ConnRegistry.start_link(name: Tightbeam.ConnRegistry) do
-      {:ok, _pid} -> :ok
-      {:error, {:already_started, _pid}} -> :ok
-    end
 
     case LaneDoorbell.start_link(Tightbeam.LaneManager) do
       {:ok, _pid} -> :ok

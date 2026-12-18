@@ -3,7 +3,6 @@ defmodule Tightbeam.CustodyTerminalIntegrityTest do
   alias Tightbeam.Model
 
   alias Tightbeam.{
-    ConnRegistry,
     DB,
     Devices,
     Escalation,
@@ -52,7 +51,6 @@ defmodule Tightbeam.CustodyTerminalIntegrityTest do
         model: nil
       })
 
-    start_supervised!({ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({LaneDoorbell, self()})
 
     start_supervised!(

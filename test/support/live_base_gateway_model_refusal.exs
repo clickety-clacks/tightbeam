@@ -198,7 +198,6 @@ defmodule GuardModelRefusal do
     assert :appended =
              Gateway.deliver_prompt(key, "user:carla", text,
                db: db,
-               conn_registry: Tightbeam.ConnRegistry,
                lane_manager: lane,
                device_id: "model-refusal",
                client_message_id: client

@@ -1,7 +1,7 @@
 defmodule Tightbeam.TurnFailureNoticeTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{ConnRegistry, DB, Ledger, Model, Org, TurnFailureNotice, Wakes}
+  alias Tightbeam.{DB, Ledger, Model, Org, TurnFailureNotice, Wakes}
 
   alias Tightbeam.Productions.Bubble
 
@@ -19,10 +19,6 @@ defmodule Tightbeam.TurnFailureNoticeTest do
   end
 
   setup do
-    case ConnRegistry.start_link(name: Tightbeam.ConnRegistry) do
-      {:ok, _pid} -> :ok
-      {:error, {:already_started, _pid}} -> :ok
-    end
 
     case LaneDoorbell.start_link(Tightbeam.LaneManager) do
       {:ok, _pid} -> :ok

@@ -3,7 +3,6 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
 
   alias Tightbeam.{
     Assignments,
-    ConnRegistry,
     DB,
     Ledger,
     NoticeBatcher,
@@ -187,7 +186,6 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
 
   @tag prod_id_replacement: true
   test "a sealed notice batch retains its earlier prod", %{db: db} do
-    start_supervised!({ConnRegistry, name: ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     old = prod_wake!(db, "already sealed", "page", "bridge", "k1", 0)
     [carrier] = NoticeBatcher.recover(db)
@@ -933,7 +931,6 @@ defmodule Tightbeam.QueuedMessageSuppressionTest do
   end
 
   defp busy_dispatch_queue!(db) do
-    start_supervised!({ConnRegistry, name: ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
     session!(db, "sender")
     session!(db, "other")

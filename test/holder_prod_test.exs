@@ -3,7 +3,6 @@ defmodule Tightbeam.HolderProdTest do
 
   alias Tightbeam.{
     Assignments,
-    ConnRegistry,
     DB,
     Gateway,
     HolderProd,
@@ -63,11 +62,9 @@ defmodule Tightbeam.HolderProdTest do
 
   test "assignment readback follows each attempt in the same episode until eligibility changes",
        ctx do
-    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
 
     delivery_opts = [
-      conn_registry: :holder_prod_test_registry,
       lane_manager: :holder_prod_test_lane
     ]
 
@@ -249,7 +246,6 @@ defmodule Tightbeam.HolderProdTest do
     assert prompt =~ "one holder-level wait is enough"
     assert prompt =~ "If the work is done, attest completion."
 
-    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
     scheduler = start_scheduler(ctx.db)
     assert :ok = Wakes.fire_due(scheduler)
@@ -387,7 +383,6 @@ defmodule Tightbeam.HolderProdTest do
     sweep(ctx.db, at + @quiet)
     assert [[^wake_id, "holder", "pending"]] = notices(ctx.db)
 
-    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
     scheduler = start_scheduler(ctx.db)
     assert :ok = Wakes.fire_due(scheduler)
@@ -618,7 +613,6 @@ defmodule Tightbeam.HolderProdTest do
     assert %{replayed: true, cannotProceed: %{decisionWakeId: ^decision_wake}} = attest.(reason)
     assert %{session_key: "other", state: "pending"} = Wakes.get(ctx.db, decision_wake)
 
-    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
     assert :ok = ctx.db |> start_scheduler() |> Wakes.fire_due()
 
@@ -697,7 +691,6 @@ defmodule Tightbeam.HolderProdTest do
     assert %{timer: nil} = set.("holder-prod-mode", "off")
     assert {:ok, {"off", 0}} = HolderProd.sweep(ctx.db, ctx.opened + @quiet)
 
-    start_supervised!({ConnRegistry, name: :holder_prod_test_registry})
     start_supervised!({LaneStub, :holder_prod_test_lane})
     assert :ok = ctx.db |> start_scheduler() |> Wakes.fire_due()
     assert [[_, _, "canceled"], [_, _, "canceled"]] = notices(ctx.db)
@@ -1109,7 +1102,6 @@ defmodule Tightbeam.HolderProdTest do
        name: nil,
        deliver: fn _ -> :ok end,
        delivery_opts: [
-         conn_registry: :holder_prod_test_registry,
          lane_manager: :holder_prod_test_lane
        ]}
     )

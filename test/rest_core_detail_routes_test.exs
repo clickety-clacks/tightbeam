@@ -1069,7 +1069,6 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
         "sessionKey" => session.session_key
       })
 
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
 
     post = Gateway.handlers(%{db: ctx.db})["post"]
 

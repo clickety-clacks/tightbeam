@@ -17,7 +17,6 @@ defmodule Tightbeam.ConformanceSupport do
   alias Tightbeam.{
     Archetypes,
     Assignments,
-    ConnRegistry,
     DB,
     Dispatch,
     Escalation,
@@ -1555,7 +1554,7 @@ defmodule Tightbeam.ConformanceSupport do
 
     service_pids =
       [
-        start_named_service(ConnRegistry, fn -> ConnRegistry.start_link(name: ConnRegistry) end),
+
         start_named_service(ModelCatalog, fn ->
           ModelCatalog.start_link(
             base_dir: base,

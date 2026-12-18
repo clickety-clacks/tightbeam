@@ -2940,7 +2940,6 @@ defmodule Tightbeam.RulesTest do
   end
 
   defp start_rule_notice_scheduler(db) do
-    start_supervised!({Tightbeam.ConnRegistry, name: Tightbeam.ConnRegistry})
     start_supervised!({Tightbeam.NoticeBatcherFixture.LaneStub, Tightbeam.LaneManager})
 
     start_supervised!(
