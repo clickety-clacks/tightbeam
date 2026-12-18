@@ -3108,6 +3108,7 @@ defmodule Tightbeam.Gateway do
       %{
         family: model.family,
         context: model.context,
+        name: id,
         display_name: id,
         efforts: metadata["efforts"] || [],
         max_input_tokens: metadata["max_input_tokens"],
@@ -3174,6 +3175,13 @@ defmodule Tightbeam.Gateway do
 
         unsupported = fn reason -> %{supported: false, reason: reason} end
         runtime_model = runtime_projection.model
+
+        # The session's own model list falls back to the known models exactly
+        # as the org-options picker does; it stays advisory.
+        listed =
+          if enabled,
+            do: known_models_when_empty(catalog, Harness.enabled_module(session.harness)),
+            else: catalog
 
         retired_subscription? =
           Harness.retired_subscription_catalog?(session.harness, catalog_health)
@@ -3279,7 +3287,7 @@ defmodule Tightbeam.Gateway do
                   supported: true,
                   options:
                     Enum.map(
-                      catalog,
+                      listed,
                       &Map.merge(
                         %{title: &1.name, value: wire_identity(&1), enabled: true},
                         wire_model(&1)
@@ -3312,7 +3320,7 @@ defmodule Tightbeam.Gateway do
               # `model`/`context`/`efforts` are the row's named fields.
               models:
                 Enum.map(
-                  catalog,
+                  listed,
                   &Map.merge(
                     %{name: &1.name, provider: Atom.to_string(&1.provider)},
                     wire_model(&1)

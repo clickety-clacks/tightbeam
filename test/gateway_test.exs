@@ -4873,7 +4873,11 @@ defmodule Tightbeam.GatewayTest do
 
     status = Gateway.session_status("k1", ctx.db)
     assert status.display.modelFamily == "claude-haiku-5-5"
-    assert status.modelCatalog.models == []
+
+    # With no live entries the session lists the known models.
+    assert Enum.map(status.modelCatalog.models, & &1.id) ==
+             Enum.map(Tightbeam.KnownModels.Lookup.entries("claude"), &elem(&1, 0))
+
     assert %{supported: true, options: options} = status.capabilities.setReasoning
     assert Enum.map(options, & &1.value) == ["low", "medium", "high", "xhigh", "max"]
 
@@ -10680,16 +10684,60 @@ defmodule Tightbeam.GatewayTest do
     start_lane!(ctx.db, "k1")
     handlers = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))
 
-    for model <- ["model-the-list-has-never-heard-of"] do
-      assert %{ok: true, model: ^model} =
-               handlers["tune"].(%{
-                 origin: "user:carla",
-                 session_key: "k1",
-                 params: %{setting: "set_model", model: model}
-               })
+    assert %{ok: true, model: "model-the-list-has-never-heard-of"} =
+             handlers["tune"].(%{
+               origin: "user:carla",
+               session_key: "k1",
+               params: %{setting: "set_model", model: "model-the-list-has-never-heard-of"}
+             })
 
-      assert_receive {:candidate_created, _sid, %Model{family: ^model}}
+    assert_receive {:candidate_created, _sid, %Model{family: "model-the-list-has-never-heard-of"}}
+  end
+
+  test "a session on a subscription login lists the same known models as org-options", ctx do
+    start_supervised!({DB, path: ":memory:", name: DB}, id: :org_picker_db)
+    :ok = Placement.ensure_schema(DB)
+    start_supervised!({Tightbeam.KnownModels, base_dir: System.tmp_dir!()})
+    Archetypes.load!(role_test_base("session-known-models"))
+    host = Placement.local_host_name()
+    Org.set_host(ctx.db, "k1", host)
+    degrade_host_catalog(host, "claude", :subscription_catalog_unavailable)
+
+    opts =
+      Tightbeam.Wire.Router.init(
+        db: ctx.db,
+        session_status: fn key -> Gateway.session_status(key, ctx.db) end
+      )
+
+    get = fn path ->
+      conn =
+        Plug.Test.conn(:get, path)
+        |> Plug.Conn.put_req_header("authorization", "Bearer #{ctx.device.token}")
+        |> Tightbeam.Wire.Router.call(opts)
+
+      assert conn.status == 200
+      JSON.decode!(conn.resp_body)
     end
+
+    org_ids = Enum.map(get.("/api/org-options")["models"][host]["claude"], & &1["id"])
+    assert org_ids != []
+
+    status = get.("/api/session-status?sessionKey=k1")
+    assert status["modelCatalog"]["available"] == true
+    assert Enum.map(status["modelCatalog"]["models"], & &1["id"]) == org_ids
+    assert Enum.all?(status["modelCatalog"]["models"], &(&1["provider"] == "anthropic"))
+
+    assert %{"supported" => true, "options" => options} = status["capabilities"]["setModel"]
+    assert Enum.map(options, & &1["value"]) == org_ids
+    assert Enum.all?(options, &(&1["enabled"] == true))
+
+    # A host with a live list keeps it on the session too.
+    put_host_catalog(host, "claude", ["first-model", "second-model"])
+    live = get.("/api/session-status?sessionKey=k1")
+    assert Enum.map(live["modelCatalog"]["models"], & &1["model"]) == ["first-model", "second-model"]
+
+    assert Enum.map(live["capabilities"]["setModel"]["options"], & &1["value"]) ==
+             ["first-model", "second-model"]
   end
 
   test "both model pickers expose a partial catalog without changing its rows", ctx do
