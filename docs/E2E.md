@@ -178,6 +178,11 @@ and `RELEASE_*` variables are removed before anything starts. The gateway is
 started from the extracted package with `bin/tightbeam-gateway` and stopped
 with the packaged `tightbeam-gateway stop` against the sandbox base. The
 gateway installs its ACP adapters with npm at boot, as it does for a user.
+The CLI looks for `.tightbeam-session` only inside the run directory
+(`TIGHTBEAM_SESSION_DISCOVERY_ROOT`), so a run started from, or with
+`TB_E2E_SCRATCH` inside, an agent's session workdir never reaches that agent's
+gateway. The workflow checks this on every run: it starts the run under a
+decoy `.tightbeam-session` and fails if the decoy's listener is contacted.
 A failed test's logs and a copy of its `state.db` are kept under
 `OUT/evidence/`; credential homes are never copied out. The `e2e.yml`
 artifact carries that directory as `evidence.tar.gz`, because some kept file

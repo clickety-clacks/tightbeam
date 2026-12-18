@@ -286,7 +286,10 @@ class World:
         return p.returncode, p.stdout, p.stderr
 
     def base_env(self, **extra):
-        return dict({"HOME": f"{self.work}/home", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, **extra)
+        # The run's own directory bounds the CLI's .tightbeam-session walk, so a --out inside an agent
+        # workdir never reaches that agent's gateway; the scratch sessions' markers sit below it.
+        return dict({"HOME": f"{self.work}/home", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+                     "TIGHTBEAM_SESSION_DISCOVERY_ROOT": os.path.realpath(self.out)}, **extra)
 
     # ---- setup
     def prepare(self):
