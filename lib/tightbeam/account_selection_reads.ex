@@ -5,18 +5,32 @@ defmodule Tightbeam.AccountSelectionReads do
   alias Tightbeam.DB.Txn
 
   @fresh_ms 30 * 60 * 1_000
+  @plan_key_harnesses Application.compile_env!(:tightbeam, :account_plan_key_harnesses)
 
   def setting_key(harness), do: "account-switching:" <> harness
 
-  def subscription_in_txn?(txn, id) do
-    Txn.q(txn, "SELECT 1 FROM provider_accounts WHERE id=?1 AND kind='subscription'", [id]) == [
-      [1]
-    ]
+  @doc """
+  SQL for "this account's login is a usage plan's", the accounts automatic
+  switching moves between. A subscription is one everywhere; an API key is one
+  only for a harness whose adapter says its key belongs to a plan.
+  """
+  def plan_login_sql(account) do
+    {module, function} = @plan_key_harnesses
+    harnesses = Enum.map_join(apply(module, function, []), ",", &"'#{&1}'")
+    "(#{account}.kind='subscription' OR #{account}.harness IN (#{harnesses}))"
+  end
+
+  def plan_login_in_txn?(txn, id) do
+    Txn.q(
+      txn,
+      "SELECT 1 FROM provider_accounts account WHERE id=?1 AND #{plan_login_sql("account")}",
+      [id]
+    ) == [[1]]
   end
 
   @doc "Whether automatic switching may move sessions off this account."
   def switches_from_in_txn?(txn, harness, account_id),
-    do: switching_enabled_in_txn?(txn, harness) and subscription_in_txn?(txn, account_id)
+    do: switching_enabled_in_txn?(txn, harness) and plan_login_in_txn?(txn, account_id)
 
   @doc "Whether a standing limit already says this account is out."
   def limited_in_txn?(txn, account_id) do
@@ -68,7 +82,7 @@ defmodule Tightbeam.AccountSelectionReads do
       FROM provider_accounts account
       JOIN org_settings setting ON setting.key='account-switching:' || account.harness
         AND setting.value='on'
-      WHERE account.enabled=1 AND account.kind='subscription'
+      WHERE account.enabled=1 AND #{plan_login_sql("account")}
         AND (account.loginState='signed_in' OR (
           account.loginState='needs_sign_in' AND account.loginReason='rejected_by_provider'
         ))
@@ -118,7 +132,7 @@ defmodule Tightbeam.AccountSelectionReads do
       FROM provider_accounts AS candidate
       WHERE candidate.harness = ?1 AND candidate.host = ?2 AND candidate.id IS NOT ?3
         AND candidate.enabled = 1 AND candidate.loginState = 'signed_in'
-        AND candidate.kind = 'subscription'
+        AND #{plan_login_sql("candidate")}
         AND NOT EXISTS (
           SELECT 1 FROM account_limits AS standing
           WHERE standing.scope = 'account' AND standing.clearedAt IS NULL

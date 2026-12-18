@@ -522,6 +522,11 @@ defmodule Tightbeam.Harness.Antigravity do
       credential_live_unknown_reason: :native_antigravity_sign_in,
       credential_live_divergence: "DIV-ANTIGRAVITY-NATIVE-SIGN-IN",
       session_meta: %{antigravity: %{systemPrompt: %{append: "vector guidance"}}},
+      account_out: %{
+        "code" => -32_000,
+        "message" => "⚠ Individual quota reached. Resets in 27m52s.",
+        "data" => %{"errorKind" => "rate_limit", "reason" => "RESOURCE_EXHAUSTED"}
+      },
       auth_events: [
         %{
           case: "positive",

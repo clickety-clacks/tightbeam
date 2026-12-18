@@ -219,6 +219,12 @@ defmodule Tightbeam.Harness.Pi do
     {@pi_agent_settled, @pi_agent_settled_patched}
   ]
 
+  # OpenCode Go answers a request on a used-up plan with HTTP 429 and
+  # `{"type":"error","error":{"type":"GoUsageLimitError","message":"Weekly usage
+  # limit reached. Resets in 3 days. ..."}}`. Pi does not retry it, and its final
+  # error is the status followed by that body or by the message alone.
+  @plan_limit ~r/\bGoUsageLimitError\b|\b(?:5-hour|weekly|monthly) usage limit reached\. Resets in /i
+
   @credential_file "auth.json"
   @probe_model %Model{family: "opencode-go/gpt-5.6-luna", effort: "medium", context: nil}
   @identity_skill "served-identity"
@@ -1023,6 +1029,16 @@ defmodule Tightbeam.Harness.Pi do
       cli_name: cli_binary(),
       cli_version: "0.84.1",
       probe_path: :discovered,
+      account_out: %{
+        "message" =>
+          ~s(pi turn failed: 429: {"type":"GoUsageLimitError","message":"Weekly usage limit reached. Resets in 3 days."}),
+        "data" => %{
+          "errorKind" => "pi_turn_failed",
+          "piAttempts" => 1,
+          "finalError" =>
+            ~s(429: {"type":"GoUsageLimitError","message":"Weekly usage limit reached. Resets in 3 days."})
+        }
+      },
       auth_events: [
         %{
           case: "positive",
@@ -1253,9 +1269,25 @@ defmodule Tightbeam.Harness.Pi do
   end
 
   @impl true
-  def failure_evidence(%{"data" => %{"errorKind" => kind}}, %{origin: :turn})
-      when kind in ["pi_retry_exhausted", "pi_turn_failed"],
-      do: %{adapter_retry?: true}
+  def failure_evidence(%{"data" => %{"errorKind" => kind} = data}, %{origin: :turn})
+      when kind in ["pi_retry_exhausted", "pi_turn_failed"] do
+    error = data["finalError"]
+
+    cond do
+      not is_binary(error) ->
+        %{adapter_retry?: true}
+
+      Regex.match?(@plan_limit, error) ->
+        %{class: "rate-limit-dead", account_quota?: true, adapter_retry?: true}
+
+      true ->
+        %{adapter_retry?: true, account_wide?: String.contains?(error, "insufficient_quota")}
+    end
+  end
 
   def failure_evidence(_reason, _context), do: %{}
+
+  # An OpenCode Go key belongs to a Go plan, with the plan's usage limits.
+  @impl true
+  def api_key_is_plan?, do: true
 end

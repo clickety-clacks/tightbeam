@@ -13,10 +13,7 @@ defmodule Tightbeam.Harness.FailureEvidence do
     reason = ErrorDiagnostic.classified(original)
     reason = if context.origin == :compactor, do: compactor_failure_reason(reason), else: reason
 
-    provider =
-      if module && function_exported?(module, :failure_evidence, 2),
-        do: module.failure_evidence(reason, context),
-        else: %{}
+    provider = if module, do: module.failure_evidence(reason, context), else: %{}
 
     class =
       Map.get_lazy(provider, :class, fn ->
@@ -27,6 +24,7 @@ defmodule Tightbeam.Harness.FailureEvidence do
 
     authoritative? = class == "rate-limit-dead" and Map.get(provider, :authoritative?, false)
     adapter_retry? = Map.get(provider, :adapter_retry?, false)
+    account_quota? = Map.get(provider, :account_quota?, false)
     detail = evidence_text(reason)
 
     assessment = %{
@@ -36,8 +34,17 @@ defmodule Tightbeam.Harness.FailureEvidence do
       authoritative?: authoritative?,
       adapter_retry?: adapter_retry?,
       reset_at: Map.get(provider, :reset_at),
-      scope: failure_scope(context, class, authoritative?, detail, reason),
-      replay_class: replay_class(context, class, adapter_retry?, reason, original),
+      scope:
+        failure_scope(
+          context,
+          class,
+          authoritative? or account_quota?,
+          detail,
+          reason,
+          Map.get(provider, :account_wide?, false)
+        ),
+      replay_class:
+        replay_class(context, class, adapter_retry?, reason, original, Map.has_key?(provider, :class)),
       # Not replayed on its own: the configured model was refused before any
       # request. A provider-account caller can still hold it for another login.
       model_selection_refusal?:
@@ -49,37 +56,42 @@ defmodule Tightbeam.Harness.FailureEvidence do
           )
     }
 
-    if Map.get(provider, :account_quota?, false),
+    if account_quota?,
       do: Map.put(assessment, :account_quota?, true),
       else: assessment
   end
 
-  defp replay_class(%{origin: :compactor}, _, _, _, _), do: nil
-  defp replay_class(_, _, true, _, _), do: nil
+  defp replay_class(%{origin: :compactor}, _, _, _, _, _), do: nil
+  defp replay_class(_, _, true, _, _, _), do: nil
 
-  defp replay_class(context, class, false, reason, original) do
+  defp replay_class(context, class, false, reason, original, adapter_classed?) do
     unless pre_request_model_selection_refusal?(
              context.stage,
              reason,
              ErrorDiagnostic.of(original)
            ) do
-      if class && typed_redelivery_failure_class(reason) == class, do: class, else: "unclassified"
+      # A typed error the adapter classed needs no second reading here.
+      typed? =
+        (adapter_classed? and match?(%{"data" => %{}}, reason)) or
+          typed_redelivery_failure_class(reason) == class
+
+      if class && typed?, do: class, else: "unclassified"
     end
   end
 
-  defp failure_scope(_context, class, _authority, _detail, _reason)
+  defp failure_scope(_context, class, _authority, _detail, _reason, _account_wide?)
        when class != "rate-limit-dead",
        do: :account
 
-  defp failure_scope(_context, _class, true, _detail, _reason), do: :account
+  defp failure_scope(_context, _class, true, _detail, _reason, _account_wide?), do: :account
 
-  defp failure_scope(%{origin: :compactor, model: model}, _class, false, _detail, reason) do
+  defp failure_scope(%{origin: :compactor, model: model}, _class, false, _detail, reason, _wide?) do
     identity = Model.parse_ref(model)
     if model_named?(rate_limit_message(reason), identity), do: {:model, identity}, else: :account
   end
 
-  defp failure_scope(context, _class, false, detail, reason),
-    do: scope(detail, rate_limit_message(reason), context.model)
+  defp failure_scope(context, _class, false, detail, reason, account_wide?),
+    do: scope(detail, rate_limit_message(reason), context.model, account_wide?)
 
   # Wake ownership has always followed the persisted presentation error.
   # It is distinct from incident authority and the typed health replay path.
@@ -93,11 +105,6 @@ defmodule Tightbeam.Harness.FailureEvidence do
 
   @doc "Classify a terminal turn reason without collapsing auth and rate limiting."
   @spec classify_turn_failure(term()) :: String.t() | nil
-  def classify_turn_failure(%{
-        "data" => %{"codexErrorInfo" => "usageLimitExceeded"}
-      }),
-      do: "rate-limit-dead"
-
   def classify_turn_failure(%{"data" => %{"errorKind" => "rate_limit"}}),
     do: "rate-limit-dead"
 
@@ -245,9 +252,6 @@ defmodule Tightbeam.Harness.FailureEvidence do
        when status in [401, 429],
        do: classify_turn_failure(reason)
 
-  defp typed_redelivery_failure_class(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}),
-    do: "rate-limit-dead"
-
   defp typed_redelivery_failure_class(%{"data" => %{"errorKind" => "rate_limit"}}),
     do: "rate-limit-dead"
 
@@ -384,12 +388,9 @@ defmodule Tightbeam.Harness.FailureEvidence do
 
   # Wording of plan, usage and quota limits. These are account-wide even when a
   # typed provider error carries them with the same kind as a request-rate 429.
+  # A provider's own phrases belong to its adapter (`:account_wide?`).
   @account_wide_markers [
-    "you've hit your",
-    "you have hit your",
-    "you’ve hit your",
     "usage limit",
-    "usagelimitexceeded",
     "session limit",
     "hour limit",
     "daily limit",
@@ -398,8 +399,6 @@ defmodule Tightbeam.Harness.FailureEvidence do
     "quota exceeded",
     "quota_exceeded",
     "quota reached",
-    "insufficient_quota",
-    "extra usage",
     "limit reached"
   ]
 
@@ -417,20 +416,25 @@ defmodule Tightbeam.Harness.FailureEvidence do
   def scope(evidence, model), do: scope(evidence, evidence, model)
 
   @doc false
-  def scope(_evidence, _message, model) when not is_binary(model) or model == "", do: :account
+  def scope(evidence, message, model, account_wide? \\ false)
 
-  def scope(evidence, message, model) when is_binary(evidence) and is_binary(message) do
+  def scope(_evidence, _message, model, _account_wide?) when not is_binary(model) or model == "",
+    do: :account
+
+  def scope(evidence, message, model, account_wide?)
+      when is_binary(evidence) and is_binary(message) do
     text = String.downcase(evidence)
 
     cond do
       names_model?(String.downcase(message), model) -> {:model, model}
+      account_wide? -> :account
       Enum.any?(@account_wide_markers, &String.contains?(text, &1)) -> :account
       Regex.match?(@plan_reset, text) -> :account
       true -> {:model, model}
     end
   end
 
-  def scope(_evidence, _message, _model), do: :account
+  def scope(_evidence, _message, _model, _account_wide?), do: :account
 
   defp names_model?(text, model) do
     model = String.downcase(model)
