@@ -981,7 +981,7 @@ jobs:
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
             jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and (.draft or .prerelease | not)'
-          gh release download "$RELEASE_TAG" --dir published             --pattern SHA256SUMS --pattern release-provenance.json --pattern 'tightbeam-*.tgz'             --pattern release-candidate-manifest.json
+          gh release download "$RELEASE_TAG" --dir published             --pattern SHA256SUMS --pattern release-provenance.json --pattern 'tightbeam-*.tgz'             --pattern release-candidate-manifest.json --pattern known-models-v1.json
           (
             cd published
             sha256sum --check SHA256SUMS
