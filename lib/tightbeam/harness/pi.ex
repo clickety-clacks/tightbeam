@@ -231,11 +231,22 @@ defmodule Tightbeam.Harness.Pi do
   @impl true
   def id, do: :pi
 
+  @capacity_unsupported "Pi serves API-key and local endpoints that report no subscription quota."
+
+  @impl true
+  def capacity_reporting?, do: false
+
+  @impl true
+  def capacity_usage(_target, _request), do: {:unsupported, @capacity_unsupported}
+
   @impl true
   def wire_name, do: "pi"
 
   @impl true
   def credential_provider, do: :opencode_go
+
+  @impl true
+  def credential_file, do: @credential_file
 
   @impl true
   def legacy_credential_names(:local_openai, %Model{family: family}) do
@@ -841,6 +852,7 @@ defmodule Tightbeam.Harness.Pi do
       home_scope: wire_name(),
       home_env: "PI_CODING_AGENT_DIR",
       credential_file: @credential_file,
+      capacity: Support.unsupported_capacity_vector(@capacity_unsupported),
       credential_live: %{
         live_fixture: Application.app_dir(:tightbeam, "priv/credential_live/codex-live.json"),
         dead_fixture: Application.app_dir(:tightbeam, "priv/credential_live/codex-dead.json")

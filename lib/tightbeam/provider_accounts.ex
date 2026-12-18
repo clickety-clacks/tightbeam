@@ -740,7 +740,8 @@ defmodule Tightbeam.ProviderAccounts do
         state,
         reason,
         signed_in_at,
-        registration \\ nil
+        registration \\ nil,
+        opts \\ []
       ) do
     account_id = "acct_" <> Id.uuid4()
     now = System.system_time(:millisecond)
@@ -777,7 +778,7 @@ defmodule Tightbeam.ProviderAccounts do
         ]
       )
 
-      if Txn.changes(txn) == 1 do
+      if Txn.changes(txn) == 1 and Keyword.get(opts, :serving, true) do
         Txn.q(
           txn,
           """

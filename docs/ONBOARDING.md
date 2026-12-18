@@ -165,6 +165,8 @@ a wedged host.
 
 Claude subscription readiness uses the configured login and does not need an
 API model catalog. A turn through Claude Code establishes provider acceptance.
+Where no provider listing can be read, `tightbeam list` offers that host the
+known models list; a model id outside it still goes to the harness.
 Claude Code manages authentication and renewal for its own config directory.
 
 Other credentials can use the direct probes below. Choose the route by the

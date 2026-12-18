@@ -1717,7 +1717,12 @@ defmodule Tightbeam.ModelCatalogTest do
     # budget that a healthy machine can miss reports load as a defect.
     assert reader_us < 1_000_000
     assert list_us < 1_000_000
-    assert options.models[@host]["claude"] == []
+    # No catalog has been derived yet, so the list offers the known models.
+    known_ids =
+      Enum.map(Tightbeam.KnownModels.Lookup.entries("claude"), fn {id, _row} -> id end)
+
+    assert known_ids != []
+    assert Enum.map(options.models[@host]["claude"], & &1.id) == known_ids
     send(fetch_pid, :release)
   end
 

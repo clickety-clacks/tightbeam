@@ -50,8 +50,7 @@ defmodule Tightbeam.Credentials do
   end
 
   @doc false
-  def account_harness(provider) when provider in [:openai, :anthropic],
-    do: Atom.to_string(harness_id(provider))
+  def account_harness(provider), do: Atom.to_string(harness_id(provider))
 
   @doc "Resolve an account's credential home on its owning host."
   def account_target(config, %{"host" => host, "harness" => harness, "slot" => slot}) do
@@ -3236,12 +3235,14 @@ defmodule Tightbeam.Credentials do
   defp credential_home_path(state, provider),
     do: credential_path(state.base_dir, state.machine, provider)
 
-  defp harness_id(:openai), do: :codex
-  defp harness_id(:anthropic), do: :claude
-  defp harness_id(:cursor), do: :cursor
-  defp harness_id(:opencode_go), do: :pi
-  defp harness_id(:local_openai), do: :pi
-  defp harness_id(:fixture_provider), do: :fixture
+  # The harness and credential file for a provider come from the registered
+  # adapters' own declarations, so registering a harness needs no edit here.
+  defp harness_id(provider) do
+    case Enum.find(Harness.known(), &(provider in Harness.runtime_credential_providers(&1))) do
+      nil -> raise ArgumentError, "no registered harness uses provider #{inspect(provider)}"
+      module -> module.id()
+    end
+  end
 
   @doc false
   def store_dir(base_dir, :cursor), do: Path.join([base_dir, "auth", "cursor"])
@@ -3249,11 +3250,12 @@ defmodule Tightbeam.Credentials do
   defp credential_store_path(state, :cursor),
     do: Path.join([state.base_dir, "auth", "cursor", "api-key"])
 
-  defp credential_filename(:openai), do: "auth.json"
-  defp credential_filename(:anthropic), do: ".credentials.json"
-  defp credential_filename(:cursor), do: "api-key"
-  defp credential_filename(:opencode_go), do: "auth.json"
-  defp credential_filename(:fixture_provider), do: "fixture.json"
+  defp credential_filename(provider) do
+    case Enum.find(Harness.known(), &(&1.credential_provider() == provider)) do
+      nil -> raise ArgumentError, "no registered harness owns provider #{inspect(provider)}"
+      module -> Harness.credential_file(module)
+    end
+  end
 
   defp credential_present_at?(base_dir, _machine, :local_openai) do
     Enum.any?(Providers.list(base_dir), &match?({:ok, _}, Providers.read(base_dir, &1)))
