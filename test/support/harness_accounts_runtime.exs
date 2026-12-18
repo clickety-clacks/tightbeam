@@ -1,10 +1,21 @@
 ExUnit.start(autorun: false)
 
 # Every harness signs in, serves and manages its accounts through the shared
-# adapter API. Claude, Codex and Pi sign in through the real `tightbeam`
-# CLI against stand-ins for their vendor sign-in; Antigravity's sign-in step is
-# read from the gateway and its vendor login is stood in for, because the real
-# step verifies the pinned Antigravity release before running it.
+# adapter API. Each signs in through the real `tightbeam` CLI, which runs the
+# step its adapter names against a stand-in for the vendor's sign-in.
+# Antigravity's step runs through its pinned-runtime verifier, with the
+# stand-in binary pinned for this test.
+# Stands in for the vendors' model-list endpoints the CLI checks an API key
+# against before it stages the key.
+defmodule HarnessAccountsRuntime.FakeModels do
+  import Plug.Conn
+
+  def init(opts), do: opts
+
+  def call(conn, _opts),
+    do: conn |> put_resp_content_type("application/json") |> send_resp(200, ~s({"data":[]}))
+end
+
 defmodule HarnessAccountsRuntime do
   import ExUnit.Assertions
 
@@ -102,8 +113,10 @@ defmodule HarnessAccountsRuntime do
         assert %{"accountId" => ^second} = ProviderAccounts.serving(db, harness, machine)
       end
 
+      launch_options_on_second_accounts(config, machine, signed_in)
       turns_on_second_accounts(config, machine, signed_in)
       manage(ctx, signed_in)
+      api_keys_staged_by_adapter_steps!(ctx, base)
     after
       Supervisor.stop(listener)
       GenServer.stop(server)
@@ -111,38 +124,6 @@ defmodule HarnessAccountsRuntime do
   end
 
   # One sign-in through the harness's own step, into a fresh login home.
-  defp sign_in!(%{port: port} = ctx, "antigravity" = provider, harness, label) do
-    params = %{provider: provider, kind: "subscription"}
-
-    assert {200,
-            %{
-              "result" => %{
-                "accountId" => id,
-                "leaseId" => lease,
-                "stagingPath" => home,
-                "signIn" => %{"method" => "program", "argv" => argv}
-              }
-            }} =
-             request(port, Map.merge(params, %{phase: "begin", account: "new", label: label}))
-
-    assert Homes.login_home?(home)
-    assert ["/usr/bin/python3", "-I", "-c", _runtime, "login", request] = argv
-    assert %{"home" => ^home} = JSON.decode!(request)
-
-    for dir <- [home, Path.join(home, ".gemini"), Path.join([home, ".gemini", "antigravity-cli"])] do
-      assert File.stat!(dir).mode |> Bitwise.band(0o777) == 0o700
-    end
-
-    # Stand in for Google's sign-in in that profile.
-    token = Path.join([home, ".gemini", "antigravity-cli", "antigravity-oauth-token"])
-    File.write!(token, "synthetic-antigravity-token-#{label}")
-
-    assert {200, %{"result" => %{"status" => "onboarded", "accountId" => ^id}}} =
-             request(port, Map.merge(params, %{phase: "finish", account: id, leaseId: lease}))
-
-    assert_signed_in!(ctx, harness, id, label, home)
-  end
-
   defp sign_in!(%{cli: cli, db: db, machine: machine} = ctx, provider, harness, label) do
     output =
       cli.(["onboard", provider, "--account", "new", "--label", label],
@@ -189,7 +170,12 @@ defmodule HarnessAccountsRuntime do
       "claude" -> assert File.read!(Path.join(home, "native-fixture-marker")) == home <> "\n"
       "codex" -> assert File.read!(credential) =~ "synthetic-#{label}"
       "pi" -> assert File.read!(credential) =~ "synthetic-opencode-go-key-#{label}"
-      "antigravity" -> assert File.read!(credential) == "synthetic-antigravity-token-#{label}"
+      "antigravity" ->
+        assert File.read!(credential) == "synthetic-antigravity-token"
+
+        for dir <- [home, Path.join(home, ".gemini"), Path.join([home, ".gemini", "antigravity-cli"])] do
+          assert File.stat!(dir).mode |> Bitwise.band(0o777) == 0o700
+        end
     end
 
     # Logins of one harness share its conversations.
@@ -202,6 +188,40 @@ defmodule HarnessAccountsRuntime do
     end
 
     id
+  end
+
+  # Placement builds the real launch options for Claude's and Codex's second
+  # accounts: the adapter runs in that account's login home. Pi's launch
+  # needs its ACP adapter package installed and Antigravity's a pinned vendor
+  # binary, neither of which this sandbox has, so their launches are not
+  # covered here.
+  @launch_home_env %{"claude" => "CLAUDE_CONFIG_DIR", "codex" => "CODEX_HOME"}
+
+  # Claude's adapter lookup is answered by the stand-in; every other host
+  # command a launch needs runs for real.
+  defp real_sh_out(config) do
+    fn argv ->
+      if Enum.any?(argv, &String.contains?(&1, "claude-agent-acp")),
+        do: config.sh_out.(argv),
+        else: System.cmd(hd(argv), tl(argv), stderr_to_stdout: true)
+    end
+  end
+
+  defp launch_options_on_second_accounts(config, machine, signed_in) do
+    for {_provider, harness, _first, second} <- signed_in,
+        Map.has_key?(@launch_home_env, harness) do
+      harness_id = Tightbeam.Harness.parse!(harness).id()
+      %{path: home} = ProviderAccounts.committed_home(config.db, machine, harness_id, second)
+
+      assert {:ok, opts} =
+               Placement.adapter_opts(
+                 Map.put(config, :sh_out, real_sh_out(config)),
+                 {harness_id, second, machine}
+               )
+
+      assert opts[:home] == home
+      assert {@launch_home_env[harness], home} in opts[:env]
+    end
   end
 
   # A turn on each harness runs on the account the harness serves.
@@ -239,24 +259,39 @@ defmodule HarnessAccountsRuntime do
             File.write!(Path.join(home, "fixture.json"), "fixture-provider-credential")
             harness = Tightbeam.Harness.module!(harness_id).wire_name()
 
-            {:ok, adapter} =
-              Adapter.start_link(
-                harness: harness_id,
-                cmd: [
-                  System.find_executable("node"),
-                  Path.expand("test/support/recovery_acp_fixture.js")
-                ],
-                home: home,
-                cwd: base,
-                env: [
-                  {"RECOVERY_FIXTURE_ARENA", base},
-                  {"FIXTURE_HOME", home},
-                  {"RECOVERY_FIXTURE_ACCOUNT_HARNESS", harness},
-                  {"RECOVERY_FIXTURE_MODEL", fixture_model(harness).family},
-                  {"RECOVERY_FIXTURE_EXHAUSTED", "0"}
-                  | effort_option(harness)
-                ]
-              )
+            fixture_cmd = [
+              System.find_executable("node"),
+              Path.expand("test/support/recovery_acp_fixture.js")
+            ]
+
+            fixture_env = [
+              {"RECOVERY_FIXTURE_ARENA", base},
+              {"FIXTURE_HOME", home},
+              {"RECOVERY_FIXTURE_ACCOUNT_HARNESS", harness},
+              {"RECOVERY_FIXTURE_MODEL", fixture_model(harness).family},
+              {"RECOVERY_FIXTURE_EXHAUSTED", "0"}
+              | effort_option(harness)
+            ]
+
+            launch =
+              if harness_id == :codex do
+                # Codex's adapter starts from the launch options Placement
+                # builds for this account (home, CODEX_HOME, environment,
+                # writer lock); only the vendor program is the ACP stand-in,
+                # which does not answer the launch's model wiring check.
+                {:ok, opts} = Placement.adapter_opts(Map.put(config, :sh_out, real_sh_out(config)), key)
+                assert opts[:home] == home
+                assert {"CODEX_HOME", home} in opts[:env]
+
+                opts
+                |> Keyword.put(:cmd, fixture_cmd)
+                |> Keyword.delete(:probe_cwd)
+                |> Keyword.update!(:env, &(&1 ++ fixture_env))
+              else
+                [harness: harness_id, cmd: fixture_cmd, home: home, cwd: base, env: fixture_env]
+              end
+
+            {:ok, adapter} = Adapter.start_link(launch)
 
             {{:ok, adapter, 1}, Map.put(started, key, adapter)}
         end
@@ -414,6 +449,44 @@ defmodule HarnessAccountsRuntime do
     assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM account_writer_leases")
   end
 
+  # A machine's API key is staged by the step its adapter names: Claude's is
+  # written through a template, Codex's is handed to `codex login
+  # --with-api-key` on stdin. The CLI checks each key against a stand-in for
+  # the vendor's model list first.
+  defp api_keys_staged_by_adapter_steps!(%{cli: cli}, base) do
+    {:ok, models} =
+      Bandit.start_link(
+        plug: HarnessAccountsRuntime.FakeModels,
+        port: 0,
+        ip: {127, 0, 0, 1},
+        startup_log: false
+      )
+
+    try do
+      {:ok, {_address, port}} = ThousandIsland.listener_info(models)
+      origin = "http://127.0.0.1:#{port}"
+      env = [{"TIGHTBEAM_TEST_PROVIDER_BASE_URLS", "anthropic=#{origin},openai=#{origin}"}]
+
+      for {provider, key, file, bytes} <- [
+            {"anthropic", "sk-ant-synthetic-key", ".credentials.json", "sk-ant-synthetic-key"},
+            {"openai", "sk-synthetic-key", "auth.json", ~s({"OPENAI_API_KEY":"sk-synthetic-key"})}
+          ] do
+        output = cli.(["onboard", provider, "--api-key"], env: env, stdin: key)
+        assert output =~ ~s("status": "onboarded"), output
+        refute output =~ key
+
+        candidates = Path.wildcard(Path.join([base, "**", file]), match_dot: true)
+        staged = Enum.filter(candidates, &(String.trim(File.read!(&1)) == bytes))
+
+        assert staged != [],
+               "#{provider}: no #{file} holds the staged key; found " <>
+                 inspect(Enum.map(candidates, &{Path.relative_to(&1, base), File.read!(&1)}))
+      end
+    after
+      Supervisor.stop(models)
+    end
+  end
+
   # A harness that cannot start a sign-in (Cursor has no subscription
   # accounts) refuses before any account exists, so the label stays free and
   # the same command gives the same answer again.
@@ -436,21 +509,6 @@ defmodule HarnessAccountsRuntime do
                db,
                "SELECT count(*) FROM provider_accounts WHERE harness = 'cursor' AND loginState != 'removed'"
              )
-  end
-
-  defp resign!(cli, port, "antigravity" = provider, id) do
-    params = %{provider: provider, kind: "subscription"}
-
-    assert {200, %{"result" => %{"leaseId" => lease, "stagingPath" => home}}} =
-             request(port, Map.merge(params, %{phase: "begin", account: id}))
-
-    token = Path.join([home, ".gemini", "antigravity-cli", "antigravity-oauth-token"])
-    File.write!(token, "synthetic-antigravity-token-again")
-
-    assert {200, %{"result" => %{"status" => "onboarded", "accountId" => ^id}}} =
-             request(port, Map.merge(params, %{phase: "finish", account: id, leaseId: lease}))
-
-    _ = cli
   end
 
   defp resign!(cli, _port, provider, id) do
@@ -510,11 +568,27 @@ defmodule HarnessAccountsRuntime do
     write_executable!(Path.join(bin, "codex"), ~S"""
     #!/bin/sh
     set -eu
-    test "$*" = "login --device-auth"
-    printf '{"tokens":{"account_id":"synthetic-%s","access_token":"synthetic-access","refresh_token":"synthetic-refresh"}}' "$FAKE_VENDOR_ACCOUNT" > "$CODEX_HOME/auth.json"
+    case "$*" in
+      "login --device-auth")
+        printf '{"tokens":{"account_id":"synthetic-%s","access_token":"synthetic-access","refresh_token":"synthetic-refresh"}}' "$FAKE_VENDOR_ACCOUNT" > "$CODEX_HOME/auth.json"
+        ;;
+      "login --with-api-key")
+        printf '{"OPENAI_API_KEY":"%s"}' "$(cat)" > "$CODEX_HOME/auth.json"
+        ;;
+      *)
+        exit 64
+        ;;
+    esac
     """)
 
-    write_executable!(Path.join(bin, "agy"), "#!/bin/sh\nexit 64\n")
+    # Antigravity's `--login` signs in to Google; the stand-in writes the
+    # token where agy keeps it, under the HOME the runtime verifier sets.
+    write_executable!(Path.join(bin, "agy"), ~S"""
+    #!/bin/sh
+    set -eu
+    test "$*" = "--login --disable-telemetry"
+    printf '%s' synthetic-antigravity-token > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+    """)
     bin
   end
 
@@ -524,6 +598,22 @@ defmodule HarnessAccountsRuntime do
     Application.put_env(:tightbeam, :antigravity_interactive, true)
     Application.put_env(:tightbeam, :antigravity_cli, Path.join(bin, "agy"))
     Application.put_env(:tightbeam, :antigravity_native_home, native)
+
+    agy = Path.join(bin, "agy")
+    digest = :crypto.hash(:sha256, File.read!(agy)) |> Base.encode16(case: :lower)
+
+    {platform, 0} =
+      System.cmd("/usr/bin/python3", [
+        "-I",
+        "-c",
+        "import platform; m = platform.machine().lower(); " <>
+          "c = {'aarch64': 'arm64', 'arm64': 'arm64', 'amd64': 'x86_64'}.get(m, m); " <>
+          "print(platform.system().lower() + '_' + c)"
+      ])
+
+    Application.put_env(:tightbeam, :antigravity_cli_pins, %{
+      digest => %{"platform" => String.trim(platform), "version" => "stand-in", "args" => []}
+    })
   end
 
   defp write_executable!(path, body) do
@@ -561,7 +651,10 @@ defmodule HarnessAccountsRuntime do
           stderr_to_stdout: true
         )
 
-      assert status == 0, "tightbeam #{Enum.join(args, " ")}: #{output}"
+      if Keyword.get(opts, :expect_failure, false),
+        do: refute(status == 0, "tightbeam #{Enum.join(args, " ")} succeeded: #{output}"),
+        else: assert(status == 0, "tightbeam #{Enum.join(args, " ")}: #{output}")
+
       output
     end
   end

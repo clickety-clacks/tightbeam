@@ -7340,6 +7340,12 @@ mod tests {
                 if phase == "begin" {
                     Ok(Some(serde_json::json!({
                         "stagingPath": staging,
+                        "signIn": {
+                            "method": "program",
+                            "argv": ["true"],
+                            "env": {"CODEX_HOME": staging},
+                            "unset": []
+                        },
                         "leaseId": "lease-7",
                         "leaseTtlMs": 60_000
                     })))
@@ -7380,9 +7386,9 @@ mod tests {
 
         result.unwrap();
         assert_eq!(discoveries.get(), 1);
-        let catalog_calls = catalog_calls.into_inner();
-        assert_eq!(catalog_calls.len(), 1);
-        assert_eq!(catalog_calls[0].0, gateway);
+        // The gateway's sign-in step names the program, so a subscription sign-in
+        // needs no harness catalog of its own.
+        assert!(catalog_calls.into_inner().is_empty());
         assert_eq!(
             calls.into_inner(),
             vec![(gateway.clone(), "begin", false), (gateway, "finish", true),]
@@ -7454,6 +7460,12 @@ mod tests {
                 match phase {
                     "begin" => Ok(Some(serde_json::json!({
                         "stagingPath": staging,
+                        "signIn": {
+                            "method": "program",
+                            "argv": ["true"],
+                            "env": {"CODEX_HOME": staging},
+                            "unset": []
+                        },
                         "leaseId": "lease-7",
                         "leaseTtlMs": 60_000
                     }))),

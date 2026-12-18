@@ -315,13 +315,35 @@ defmodule Tightbeam.Harness.Codex do
 
   # Codex's own device sign-in, writing one CODEX_HOME.
   @impl true
+  def api_key_sign_in(_target, path, _opts) do
+    {:ok,
+     %{
+       "method" => "program",
+       "argv" => [cli_binary(), "login", "--with-api-key"],
+       "env" => %{"CODEX_HOME" => path},
+       "unset" => [],
+       "stdin" => "secret",
+       "label" => "`codex login --with-api-key`",
+       "expect" => [Path.join(path, "auth.json")]
+     }}
+  end
+
+  @impl true
   def account_sign_in(_target, home, _opts) do
     {:ok,
      %{
        "method" => "program",
        "argv" => [cli_binary(), "login", "--device-auth"],
        "env" => %{"CODEX_HOME" => home},
-       "unset" => []
+       "unset" => [],
+       "label" => "codex device-code login",
+       # Codex prints its device code, then polls for fifteen minutes.
+       "deliverable" => "deviceCode",
+       # Codex prints its code after these words, below the verification URL.
+       "deliverableAfter" => "one-time code",
+       "deliverableTimeoutSeconds" => 900,
+       # Codex exits zero when its device-code login is cancelled.
+       "expect" => [Path.join(home, "auth.json")]
      }}
   end
 

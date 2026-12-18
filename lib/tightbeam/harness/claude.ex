@@ -256,7 +256,13 @@ defmodule Tightbeam.Harness.Claude do
   def account_shared_entries(target, machine),
     do: Tightbeam.Homes.shared_entries(target, machine, __MODULE__, ["projects"])
 
-  @sign_in_unset ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]
+  @sign_in_unset [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_SCOPES"
+  ]
 
   # Claude Code's own subscription sign-in, writing one config directory.
   # The sign-in runs the same Claude Code executable the adapter selects.
@@ -332,6 +338,19 @@ defmodule Tightbeam.Harness.Claude do
     do: "could not find a native Claude Code executable on #{host}"
 
   @impl true
+  def api_key_sign_in(_target, path, _opts) do
+    # Claude takes an API key from its environment; the key is staged as-is
+    # under the credential name the subscription sign-in also uses.
+    {:ok,
+     %{
+       "method" => "secret",
+       "prompt" => "Anthropic API key",
+       "path" => Path.join(path, @credential_file),
+       "template" => "{{secret}}"
+     }}
+  end
+
+  @impl true
   def account_sign_in(target, home, opts) do
     with {:ok, executable} <- sign_in_executable(target, opts) do
       {:ok,
@@ -339,7 +358,11 @@ defmodule Tightbeam.Harness.Claude do
          "method" => "program",
          "argv" => [executable, "auth", "login", "--claudeai"],
          "env" => %{"CLAUDE_CONFIG_DIR" => home},
-         "unset" => @sign_in_unset
+         "unset" => @sign_in_unset,
+         "label" => "Claude subscription login",
+         "deliverable" => "browserUrl",
+         # Claude Code 2.1.280 prints the manual URL after these words.
+         "deliverableAfter" => "If the browser didn't open, visit: "
        }}
     end
   end

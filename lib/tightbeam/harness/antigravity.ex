@@ -61,6 +61,10 @@ defmodule Tightbeam.Harness.Antigravity do
       end
   end
 
+  # The pinned releases the runtime verifier accepts. Tests that stand in for
+  # the vendor binary pin it here, as they set its path with `:antigravity_cli`.
+  defp cli_pins, do: Application.get_env(:tightbeam, :antigravity_cli_pins, @cli_pins)
+
   defp explicit_paths do
     {explicit_path(:antigravity_cli), explicit_path(:antigravity_native_home)}
   end
@@ -330,7 +334,8 @@ defmodule Tightbeam.Harness.Antigravity do
            JSON.encode!(target_request(config))
          ],
          "env" => %{},
-         "unset" => []
+         "unset" => [],
+         "label" => "Antigravity sign-in"
        }}
     else
       {:error, %{code: _}} = error -> error
@@ -730,15 +735,6 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   @runtimes %{
-    cli:
-      Enum.map(@releases, fn row ->
-        %{
-          platform: String.to_atom(row["platform"]),
-          version: row["version"],
-          sha256: row["sha256"],
-          args: row["args"]
-        }
-      end),
     registry: [
       %{
         platform: :linux_x86_64,
@@ -750,7 +746,7 @@ defmodule Tightbeam.Harness.Antigravity do
   }
 
   def runtime(distribution, path) when is_binary(path) do
-    with [_ | _] = candidates <- Map.get(@runtimes, distribution),
+    with [_ | _] = candidates <- runtime_candidates(distribution),
          :absolute <- Path.type(path),
          {:ok, %File.Stat{type: :regular, mode: mode}} <- File.lstat(path),
          true <- Bitwise.band(mode, 0o111) != 0,
@@ -773,6 +769,20 @@ defmodule Tightbeam.Harness.Antigravity do
       Logger.warning("Antigravity runtime verification could not read the file (#{error.reason})")
       {:error, :unverified_antigravity_runtime}
   end
+
+  # The CLI launch accepts the same pinned releases as sign-in.
+  defp runtime_candidates(:cli) do
+    Enum.map(cli_pins(), fn {sha256, row} ->
+      %{
+        platform: String.to_atom(row["platform"]),
+        version: row["version"],
+        sha256: sha256,
+        args: row["args"]
+      }
+    end)
+  end
+
+  defp runtime_candidates(distribution), do: Map.get(@runtimes, distribution)
 
   # Only the reason's class: an atom, or the tag of a tagged tuple.
   defp error_class(reason) when is_atom(reason), do: reason
@@ -1004,7 +1014,7 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   defp target_request(config) do
-    %{binary: config.binary, home: config.home, pins: @cli_pins, settings: @cli_settings}
+    %{binary: config.binary, home: config.home, pins: cli_pins(), settings: @cli_settings}
   end
 
   defp ensure_managed(target) do
