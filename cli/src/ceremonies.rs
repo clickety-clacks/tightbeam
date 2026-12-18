@@ -4817,10 +4817,11 @@ mod tests {
             "the ceremony must stage exactly one credential"
         );
         let filename = &entries[0];
-        let gateway = include_str!("../../lib/tightbeam/credentials.ex");
+        // The gateway reads the staged file the Cursor adapter names.
+        let adapter = include_str!("../../lib/tightbeam/harness/cursor.ex");
         assert!(
-            gateway.contains(&format!("File.read(Path.join(path, \"{filename}\"))")),
-            "Rust staged {filename}, but the Elixir gateway does not read that filename"
+            adapter.contains(&format!("@api_key_file \"{filename}\"")),
+            "Rust staged {filename}, but the Cursor adapter does not name that filename"
         );
 
         let staged = staging.join(filename);
