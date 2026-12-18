@@ -449,7 +449,11 @@ defmodule Tightbeam.EscalationDeliveryFixture do
   defp scenario(9, ctx) do
     parent = self()
     lanes = :"delivery_lanes_#{System.unique_integer([:positive])}"
-    start_supervised!(%{id: lanes, start: {Doorbell, :start_link, [{parent, :injected_lanes, lanes}]}})
+
+    start_supervised!(%{
+      id: lanes,
+      start: {Doorbell, :start_link, [{parent, :injected_lanes, lanes}]}
+    })
 
     config =
       ctx.config

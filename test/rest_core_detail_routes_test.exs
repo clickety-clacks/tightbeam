@@ -1069,7 +1069,6 @@ defmodule Tightbeam.RestCoreDetailRoutesTest do
         "sessionKey" => session.session_key
       })
 
-
     post = Gateway.handlers(%{db: ctx.db})["post"]
 
     assert %{ack: "direct-human-post"} =

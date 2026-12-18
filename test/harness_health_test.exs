@@ -861,9 +861,7 @@ defmodule Tightbeam.HarnessHealthTest do
     original_prompt = Wakes.get(ctx.db, expected_wake_id).prompt
 
     [carrier_id] =
-      Tightbeam.NoticeBatcher.recover(ctx.db, at + 1_000,
-        lane_manager: lane
-      )
+      Tightbeam.NoticeBatcher.recover(ctx.db, at + 1_000, lane_manager: lane)
 
     carrier = Wakes.get(ctx.db, carrier_id)
 
@@ -1042,9 +1040,7 @@ defmodule Tightbeam.HarnessHealthTest do
 
       assert :ok = Ledger.finish(ctx.db, current_seq, "delivered", nil, owner_lease: lease)
 
-      Tightbeam.NoticeBatcher.recover(ctx.db, at + 2_000,
-        lane_manager: lane
-      )
+      Tightbeam.NoticeBatcher.recover(ctx.db, at + 2_000, lane_manager: lane)
 
       refute Enum.any?(
                Tightbeam.NoticeBatcher.source_refs(ctx.db, wake_id),

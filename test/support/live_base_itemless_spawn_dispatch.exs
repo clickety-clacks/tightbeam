@@ -378,9 +378,7 @@ defmodule ItemlessSpawnDispatchRuntime do
 
       assert :already_terminal = Ledger.finish(db, seq, "delivered")
 
-      NoticeBatcher.recover(db, System.system_time(:millisecond) + 1_000,
-        lane_manager: lane
-      )
+      NoticeBatcher.recover(db, System.system_time(:millisecond) + 1_000, lane_manager: lane)
 
       result_wake_id = "ephemeral-result:" <> helper_key
 

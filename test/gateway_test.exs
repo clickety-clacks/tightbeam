@@ -2514,7 +2514,6 @@ defmodule Tightbeam.GatewayTest do
   @tag recipient_readiness: true
   test "retrying an idle post after its direct turn starts does not stage a second delivery",
        ctx do
-
     post = Gateway.handlers(%{db: ctx.db})["post"]
 
     call = %{
@@ -2735,7 +2734,6 @@ defmodule Tightbeam.GatewayTest do
 
   test "retire atomically cascades parent-last, interrupts assignments, and removes every wire",
        ctx do
-
     root = create_session(ctx.db, "cascade-root", "carla")
     child = create_session(ctx.db, "cascade-child", "carla", root.session_key)
     grandchild = create_session(ctx.db, "cascade-grandchild", "carla", child.session_key)
@@ -2825,7 +2823,6 @@ defmodule Tightbeam.GatewayTest do
 
   test "retirement archives unregistered local files and preserves registered file and directory paths",
        ctx do
-
     base_dir =
       Path.join(System.tmp_dir!(), "gateway_artifacts_#{System.unique_integer([:positive])}")
 
@@ -5447,9 +5444,7 @@ defmodule Tightbeam.GatewayTest do
       })
     end
 
-    NoticeBatcher.recover(ctx.db, System.system_time(:millisecond),
-      lane_manager: ctx.lane
-    )
+    NoticeBatcher.recover(ctx.db, System.system_time(:millisecond), lane_manager: ctx.lane)
 
     # Keep an independent pending workload after the first notices form a batch.
     for n <- 1..200 do
@@ -12192,9 +12187,7 @@ defmodule Tightbeam.GatewayTest do
              HarnessProcess.begin_park(ctx.db, {:antigravity, "shared", "testhost"})
 
     assert :appended =
-             Gateway.deliver_prompt("k1", "session:k1", "keep this prompt",
-               db: ctx.db
-             )
+             Gateway.deliver_prompt("k1", "session:k1", "keep this prompt", db: ctx.db)
 
     assert {:ok, [[prompt]]} =
              DB.query(
@@ -15238,7 +15231,6 @@ defmodule Tightbeam.GatewayTest do
   end
 
   test "learn and unlearn reload all law and unlearn names durable references", ctx do
-
     base_dir = role_test_base("learn-unlearn")
     Identity.init!(base_dir)
     handlers = Gateway.handlers(gateway_config(base_dir, ctx.db, 0))

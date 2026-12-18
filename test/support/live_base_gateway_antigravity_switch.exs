@@ -143,7 +143,6 @@ defmodule GuardAntigravitySwitch do
           }
         end)
 
-
         # Every remote command succeeds; only the Antigravity probe has a reply.
         sh = fn argv ->
           if "'probe'" in argv, do: {~s({"version":"1.5.21"}), 0}, else: {"", 0}

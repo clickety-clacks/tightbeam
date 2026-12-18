@@ -4316,8 +4316,7 @@ defmodule Tightbeam.HarnessHealth do
                 [target_ref, delivered_message.id, wake_id]
               )
 
-            {wake_id, delivery_turn_seq,
-             [{target_ref, owner, delivered_message.seq}], false}
+            {wake_id, delivery_turn_seq, [{target_ref, owner, delivered_message.seq}], false}
 
           {:staged, %{wake_id: source_wake_id}} ->
             {source_wake_id, nil, [], true}

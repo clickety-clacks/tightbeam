@@ -1305,7 +1305,6 @@ defmodule Tightbeam.Firehose.PublisherTest do
   end
 
   test "0.1.9 operator decisions emit opened, ruled, and withdrawn classes" do
-
     start_supervised!(
       Supervisor.child_spec({LaneStub, name: Tightbeam.LaneManager},
         id: :operator_decisions_delivery_lane

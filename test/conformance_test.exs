@@ -1554,7 +1554,6 @@ defmodule Tightbeam.ConformanceSupport do
 
     service_pids =
       [
-
         start_named_service(ModelCatalog, fn ->
           ModelCatalog.start_link(
             base_dir: base,

@@ -137,7 +137,6 @@ defmodule GuardReceiptTurn do
       {:ok, adapter} = AdapterStub.start_link(self())
       {:ok, coordinator} = CoordinatorStub.start_link({adapter, self()})
 
-
       Process.put(:receipt_gateway_runner_task, nil)
 
       try do

@@ -11,7 +11,6 @@ defmodule Tightbeam.FailedTurnIntentTest do
   end
 
   setup do
-
     case LaneDoorbell.start_link(Tightbeam.LaneManager) do
       {:ok, _pid} -> :ok
       {:error, {:already_started, _pid}} -> :ok
