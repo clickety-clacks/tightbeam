@@ -143,6 +143,11 @@ the map.
   are brought forward on upgrade. An archive record from before the archive
   directory was configured is settled once, and `workspace-cleanup status`
   and `doctor` answer promptly over thousands of cleanup rows.
+- **pi-launch**: needs no harness leg. The packaged gateway boots with its
+  base directory under a package.json that says `"type": "module"`, and a Pi
+  agent spawned there answers a turn. Its model is the e2e fake model on
+  Tightbeam's local-model provider and its pi CLI is the one the Harklight
+  compatibility harness pins, so it needs no credential.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to
@@ -164,8 +169,9 @@ only the changed and named areas.
 
 ### Pi and Cursor
 
-Pi and Cursor are not tested by this harness; their currently shipped
-versions are already cleared. Their adapter code, version pins, patches and
+Pi and Cursor have no harness legs; their currently shipped versions are
+already cleared. The **pi-launch** area above runs a Pi agent on a fake
+model to check that it starts; it is not a signed-in Pi test. Their adapter code, version pins, patches and
 launchers map to `manual:pi` and `manual:cursor` (the shared harness registry
 counts only when the Pi or Cursor entry itself changes). When the change range
 modifies one of those (for `full`, the changes since the previous published
