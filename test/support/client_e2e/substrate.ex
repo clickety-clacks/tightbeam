@@ -31,7 +31,11 @@ defmodule Tightbeam.ClientE2E.Substrate do
   def query(base_dir, sql) do
     path = Path.join(base_dir, "state.db")
 
-    case System.cmd("sqlite3", ["-json", "-readonly", path, sql], stderr_to_stdout: true) do
+    # A clean gateway stop removes the write-ahead log and its index. The
+    # sqlite3 that ships with macOS cannot open such a database read-only.
+    mode = if File.exists?(path <> "-shm"), do: ["-readonly"], else: []
+
+    case System.cmd("sqlite3", ["-json"] ++ mode ++ [path, sql], stderr_to_stdout: true) do
       {"", 0} ->
         []
 
