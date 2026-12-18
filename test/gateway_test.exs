@@ -10667,7 +10667,7 @@ defmodule Tightbeam.GatewayTest do
     # Claude stays a selectable harness for a session on another harness.
     Org.set_harness(ctx.db, "k1", "codex", "openai", Model.new("gpt-5.6-sol"))
 
-    assert %{supported: true, options: harness_options} =
+    assert %{"supported" => true, "options" => harness_options} =
              Gateway.session_status("k1", ctx.db).capabilities.setHarness
 
     assert %{"enabled" => true} = Enum.find(harness_options, &(&1["value"] == "claude"))
