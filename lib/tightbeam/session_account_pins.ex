@@ -14,25 +14,10 @@ defmodule Tightbeam.SessionAccountPins do
   provider accounts is covered without harness-specific code here.
   """
 
+  # The `session_account_pins` table is created by `Tightbeam.Schema`.
+
   alias Tightbeam.DB
   alias Tightbeam.DB.Txn
-
-  @doc false
-  def ensure_schema(db) do
-    {:ok, :ok} =
-      DB.transaction(db, fn txn ->
-        Txn.exec(txn, """
-        CREATE TABLE IF NOT EXISTS session_account_pins (
-          sessionKey TEXT PRIMARY KEY NOT NULL,
-          accountId TEXT NOT NULL,
-          pinnedAt INTEGER NOT NULL,
-          pinnedBy TEXT
-        )
-        """)
-      end)
-
-    :ok
-  end
 
   @doc """
   SQL for the account a session's pin selects, or NULL. `alias` names a
@@ -120,10 +105,9 @@ defmodule Tightbeam.SessionAccountPins do
 
   # A new pin is a new account for this session: messages held because the
   # previous account refused their model or ran out are released to it, as a
-  # serving change releases them for unpinned sessions.
+  # serving change releases them for unpinned sessions. The caller refreshes
+  # coordinator hold decisions.
   defp released_in_txn(txn, session_key, harness, host) do
-    Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
-
     if account_schema_in_txn?(txn) do
       _ = Tightbeam.Wakes.redeliver_account_model_holds_in_txn(txn, harness, host)
 

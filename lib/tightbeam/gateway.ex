@@ -10616,7 +10616,8 @@ defmodule Tightbeam.Gateway do
 
       case Tightbeam.SessionAccountPins.pin(db, session.session_key, account_id, call[:origin]) do
         {:ok, current} ->
-          # A turn held on the previous account can run now.
+          # A turn or decision held on the previous account can run now.
+          Tightbeam.CoordinatorHoldDecisions.changed()
           lane_manager = config[:lane_manager] || LaneManager
           if GenServer.whereis(lane_manager), do: LaneManager.ensure_lane(lane_manager, session.session_key)
           %{ok: true, sessionKey: session.session_key, account: current}
