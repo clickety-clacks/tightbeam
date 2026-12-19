@@ -242,7 +242,7 @@ def prepare_provider(root, fixture):
     for path in (adapter / "dist/v1", provider / ".bin", home / ".tightbeam"):
         path.mkdir(parents=True, exist_ok=True)
     (adapter / "package.json").write_text(
-        '{"name":"@agentclientprotocol/claude-agent-acp","version":"0.115.1"}'
+        '{"name":"@agentclientprotocol/claude-agent-acp","version":"0.116.0"}'
     )
     (adapter / "dist/v1/acp-agent.js").write_text(
         'content: { type: "text", text: lastRefusalExplanation },\n'
