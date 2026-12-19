@@ -81,11 +81,20 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     {ctx, rows} = walk(ctx, ["J0"])
     script!(ctx, "working")
     # The shared login stays the sandbox's API key.
-    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, fn -> forget_codex!(ctx) end, env(ctx, true))
-    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+    path = {"PATH", codex_path!(ctx)}
+
+    ctx =
+      restart(
+        ctx,
+        fn ->
+          forget_codex!(ctx)
+          point_recovery_check!(ctx)
+        end,
+        [path | env(ctx, true)]
+      )
 
     args = ["onboard", "openai", "--account", "new", "--label", "Second"]
-    {out, code} = run_cli(ctx, args ++ as_user(ctx), [{"PATH", codex_path!(ctx)}])
+    {out, code} = run_cli(ctx, args ++ as_user(ctx), [path])
     File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out)
     assert code == 0, "onboard exited #{code}: #{out}"
 
@@ -166,7 +175,7 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     script!(ctx, "working")
 
     seed = fn ->
-      forget_codex!(ctx)
+      point_recovery_check!(ctx)
       File.write!(Path.join(home, "auth.json"), login_json("e2e"))
       File.chmod!(Path.join(home, "auth.json"), 0o600)
       write_openai_config!(ctx, home)
@@ -190,7 +199,6 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
 
   defp env(ctx, accounts?) do
     [
-      {"PATH", codex_path!(ctx)},
       {"CODEX_REFRESH_TOKEN_URL_OVERRIDE", "http://127.0.0.1:#{fake_port(ctx)}/oauth/token"},
       {"TIGHTBEAM_SIGN_IN_RENEWAL", "true"},
       {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", if(accounts?, do: "1", else: "0")}
@@ -253,13 +261,43 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     })
   end
 
-  # A PATH whose `codex` is the real one, pointed at the scripted server: the
-  # recovery check ignores Codex's own config file, so it would otherwise call
-  # OpenAI. Its `login --device-auth` skips the browser: it prints a code and
-  # writes the login where Codex does.
+  # The recovery check tells Codex to ignore its own config file, so it would
+  # call OpenAI. It runs the engine the sessions launch, so that engine is the
+  # bundled one, pointed at the scripted server for that check.
+  defp point_recovery_check!(ctx) do
+    bin = Path.join(ctx.base_dir, "adapters/node_modules/@openai/codex/bin")
+    engine = Path.join(bin, "codex.js")
+    real = Path.join(bin, "codex-real.js")
+    fake = "http://127.0.0.1:#{fake_port(ctx)}"
+
+    args =
+      Enum.flat_map(
+        [
+          ~s(openai_base_url="#{fake}/v1"),
+          ~s(chatgpt_base_url="#{fake}/backend-api"),
+          "features.enable_request_compression=false",
+          "analytics.enabled=false"
+        ],
+        &["-c", &1]
+      )
+
+    File.rename!(engine, real)
+
+    File.write!(engine, """
+    #!/usr/bin/env node
+    if (process.argv.includes("--ignore-user-config")) {
+      process.argv.splice(2, 0, ...#{JSON.encode!(args)});
+    }
+    await import(#{JSON.encode!(real)});
+    """)
+
+    File.chmod!(engine, 0o755)
+  end
+
+  # A PATH whose `codex login --device-auth` skips the browser: it prints a code
+  # and writes the login where Codex does. Anything else runs the real one.
   defp codex_path!(ctx) do
     dir = Path.join(ctx.sandbox.dir, "codex-stand-in")
-    fake = "http://127.0.0.1:#{fake_port(ctx)}"
     File.mkdir_p!(dir)
     File.write!(Path.join(dir, "login.json"), login_json("e2e-second"))
     real = System.find_executable("codex") || flunk("no codex CLI on PATH")
@@ -274,9 +312,7 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
       cat '#{dir}/login.json' > "$CODEX_HOME/auth.json"
       exit 0
     fi
-    exec '#{real}' -c 'openai_base_url="#{fake}/v1"' \\
-      -c 'chatgpt_base_url="#{fake}/backend-api"' \\
-      -c features.enable_request_compression=false -c analytics.enabled=false "$@"
+    exec '#{real}' "$@"
     """)
 
     File.chmod!(path, 0o755)
