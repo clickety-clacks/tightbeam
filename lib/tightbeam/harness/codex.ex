@@ -949,9 +949,10 @@ defmodule Tightbeam.Harness.Codex do
   # host where codex had already run (#67). Nothing reads that file now.
   #
   # Two facts the probe needs exist only on the owning host, and both are taken
-  # there: the access token out of `auth.json`, and the version of the `codex`
-  # binary. Neither is interpolated into a command line by us — the remote shell
-  # expands both — so no credential transits and none appears in a process table.
+  # there: the access token out of `auth.json`, and the version of the Codex
+  # engine its sessions launch. Neither is interpolated into a command line by
+  # us — the remote shell expands both — so no credential transits and none
+  # appears in a process table.
   @impl true
   def fetch_catalog(state) do
     kind = Map.fetch!(state, :credential_kind)
@@ -1073,11 +1074,11 @@ defmodule Tightbeam.Harness.Codex do
   # (which renews the login itself the next time it uses it).
   defp renew_login(state, sh, executable) do
     host = Map.get(state, :host_name, Placement.local_host_name())
-    binary = if match?({:bound, _}, executable), do: elem(executable, 1), else: "codex"
 
     script = fn home ->
-      "exec node -e #{Support.shell_quote(@login_renewal_js)} " <>
-        "#{Support.shell_quote(binary)} #{Support.shell_quote(home)}"
+      "#{engine_assignment(executable)} && " <>
+        "exec node -e #{Support.shell_quote(@login_renewal_js)} " <>
+        "\"$codex_engine\" #{Support.shell_quote(home)}"
     end
 
     result =
@@ -1109,10 +1110,12 @@ defmodule Tightbeam.Harness.Codex do
     end
   end
 
-  # codex-acp receives this same host/harness CODEX_PATH overlay when it
-  # launches. The account route uses its version for `client_version`; the API
-  # route uses it for a separate native model/list capability check. Without an
-  # overlay both use the adapter's host-local PATH selection.
+  # The Codex engine this host's sessions launch. codex-acp receives this same
+  # host/harness CODEX_PATH overlay when it launches. Without an overlay it runs
+  # the CODEX_PATH of its own environment, or else the `@openai/codex` installed
+  # with it; it never looks for `codex` on PATH. The account route uses the
+  # engine's version for `client_version` and the engine itself to renew the
+  # login; the API route asks it for its native model/list.
   defp catalog_executable(state, _kind) do
     with {:ok, db} <- Map.fetch(state.options, :db),
          host <- Map.get(state, :host_name, Placement.local_host_name()),
@@ -1120,8 +1123,33 @@ defmodule Tightbeam.Harness.Codex do
            Enum.find(Placement.env_overlays(db, host, wire_name()), &("CODEX_PATH" == &1.name)) do
       {:bound, path}
     else
-      _ -> :bare_path
+      _ ->
+        base_dir = Map.get(state, :host_config, %{})[:base_dir] || state.base_dir
+        {:adapter, adapter_binary(%{host_config: %{base_dir: base_dir}})}
     end
+  end
+
+  # Resolves `@openai/codex` from the installed adapter, as codex-acp does.
+  # A spawn reads the model list before it installs the adapter on a new host,
+  # so until the adapter is there the answer comes from `codex` on PATH.
+  @bundled_engine_js ~S"""
+  let engine = "codex";
+  try {
+    const adapter = require("node:fs").realpathSync(process.argv[1]);
+    engine = require("node:module").createRequire(adapter).resolve("@openai/codex/bin/codex.js");
+  } catch {}
+  process.stdout.write(engine);
+  """
+
+  # Sets `codex_engine` in a script run on the owning host. The script inherits
+  # the environment an adapter on that host inherits, so CODEX_PATH there is the
+  # one codex-acp would see.
+  defp engine_assignment({:bound, path}), do: "codex_engine=#{Support.shell_quote(path)}"
+
+  defp engine_assignment({:adapter, adapter}) do
+    "if [ -n \"${CODEX_PATH:-}\" ]; then codex_engine=$CODEX_PATH; " <>
+      "else codex_engine=$(node -e #{Support.shell_quote(@bundled_engine_js)} " <>
+      "#{Support.shell_quote(adapter)}); fi"
   end
 
   # Query the same native model/list visibility that stock codex-acp 2.13.0
@@ -1212,11 +1240,10 @@ defmodule Tightbeam.Harness.Codex do
         "PATH=#{Support.shell_quote(path)}"
       end
 
-    binary = if match?({:bound, _}, executable), do: elem(executable, 1), else: "codex"
-
     script =
-      "#{path_assignment} exec node -e #{Support.shell_quote(@engine_model_list_js)} " <>
-        "#{Support.shell_quote(binary)} #{Support.shell_quote(home)}"
+      "#{path_assignment} && export PATH && #{engine_assignment(executable)} && " <>
+        "exec node -e #{Support.shell_quote(@engine_model_list_js)} " <>
+        "\"$codex_engine\" #{Support.shell_quote(home)}"
 
     argv = Support.catalog_probe_argv(Map.get(state, :host_config, %{ssh: nil}).ssh, script)
 
@@ -1308,9 +1335,9 @@ defmodule Tightbeam.Harness.Codex do
   # `client_version` is a SILENT filter ON THIS BRANCH ONLY: every model carries
   # a `minimal_client_version` and the account route drops the ones the caller is
   # too old for — returning 200 with an EMPTY list, not an error. So the version
-  # must be the one the `codex` binary on THAT host reports (it is an operator
-  # prerequisite there, #76). A constant in our source would filter the catalog
-  # to nothing and blame the account. It rides back on the status line so the
+  # must be the one the Codex engine that THAT host's sessions launch reports
+  # (see `catalog_executable/2`). A constant in our source would filter the
+  # catalog to nothing and blame the account. It rides back on the status line so the
   # refusal can name the version that produced an empty answer. The platform
   # route has no such filter — see the api-key clause below.
   defp probe_script(:subscription, auth_path, executable) do
@@ -1335,8 +1362,11 @@ defmodule Tightbeam.Harness.Codex do
 
     version =
       case executable do
-        :bare_path ->
-          "raw=$(codex --version)"
+        {:adapter, _adapter} ->
+          """
+          #{engine_assignment(executable)}
+          raw=$("$codex_engine" --version)
+          """
 
         {:bound, path} ->
           """
@@ -1521,7 +1551,7 @@ defmodule Tightbeam.Harness.Codex do
 
         # One HTTPS call made BY the owning host, so the seam is the runner and
         # the vector is a RESPONSE: body, then curl's status on a trailing line,
-        # then the `codex --version` that decided what the server would list.
+        # then the engine version that decided what the server would list.
         sh = fn command ->
           script = Enum.join(command, " ")
 
@@ -1545,7 +1575,7 @@ defmodule Tightbeam.Harness.Codex do
                   raise "codex api-key probe did not read the native api-key field: #{script}"
                 end
 
-                if String.contains?(script, "codex --version") do
+                if String.contains?(script, "--version") do
                   raise "codex api-key probe asked for a client_version the route ignores"
                 end
 

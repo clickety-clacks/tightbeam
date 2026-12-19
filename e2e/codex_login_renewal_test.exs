@@ -7,7 +7,7 @@ defmodule Tightbeam.E2E.CodexLoginRenewalTest do
   # renewal is one.
   #
   # Everything Tightbeam and Codex do is real: the packaged gateway's catalog
-  # check, the real `codex` CLI renewing the login in its own home, the
+  # check, the adapter's bundled Codex renewing the login in its own home, the
   # readiness verdict and the placement check of `spawn`. Only OpenAI is stood
   # in for: the scripted model server answers the account model list (401 for
   # every token but the renewed one) and the sign-in service's token renewal,
@@ -15,7 +15,8 @@ defmodule Tightbeam.E2E.CodexLoginRenewalTest do
   #
   # The seeded token's own expiry claim is still ahead and its last renewal is
   # recent, so no Codex process in the sandbox renews it on load: the model-list
-  # check's 401 is the only thing that can prompt the renewal.
+  # check's 401 is the only thing that can prompt the renewal. The `codex` on
+  # PATH only answers `--version`, so it cannot be what renews it.
   use Tightbeam.E2E.Case, area: "converse", harnesses: ["codex"]
 
   alias Tightbeam.ClientE2E.LegGateway
@@ -97,8 +98,14 @@ defmodule Tightbeam.E2E.CodexLoginRenewalTest do
       File.rename!(log, log <> ".first-boot")
     end
 
+    path_codex = Path.join([ctx.sandbox.dir, "path-codex", "codex"])
+    File.mkdir_p!(Path.dirname(path_codex))
+    File.write!(path_codex, ~s(#!/bin/sh\n[ "$1" = --version ] && echo "codex-cli 0.1.0"\n))
+    File.chmod!(path_codex, 0o755)
+
     {:ok, sandbox} =
       Sandbox.restart(ctx.sandbox, reseed, [
+        {"PATH", Path.dirname(path_codex) <> ":" <> System.get_env("PATH")},
         {"CODEX_REFRESH_TOKEN_URL_OVERRIDE", "http://127.0.0.1:#{fake_port}/oauth/token"}
       ])
 
