@@ -37,10 +37,170 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     answers_a_turn!(context, [{"TIGHTBEAM_SIGN_IN_RENEWAL", "true"}])
   end
 
+  # With provider accounts on, the gateway keeps account sign-in, removal and key
+  # replacement apart from running harnesses. Pi runs a readiness process and a
+  # process for each session in its shared login's home, and one process for an
+  # added account, so this runs them together and then changes keys under them.
+  test "with provider accounts on, pi sessions run together and keep their keys while live",
+       context do
+    keys = Path.join([E2E.config().run_root, "tests", "pi-keys"])
+    File.mkdir_p!(keys)
+    File.chmod!(keys, 0o700)
+    write_key = fn key ->
+      path = Path.join(keys, "opencode-go-api-key")
+      File.write!(path, key)
+      File.chmod!(path, 0o600)
+    end
+
+    {sandbox, cli} =
+      boot_pi_gateway(context, [
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"},
+        {"TIGHTBEAM_CREDENTIALS_DIRECTORY", keys}
+      ])
+
+    # A shared login's new key goes in before its processes are stopped, so it is
+    # the one in place when stopping them is refused.
+    bank = fn key ->
+      write_key.(key)
+
+      sign_in!(sandbox, key, fn ->
+        cli.(["onboard", "opencode-go", "--daemon-credential", "--as-user", @user])
+      end)
+    end
+
+    bank.("synthetic-first-key")
+
+    # The shared login: readiness and two sessions at once.
+    shared = [spawn_pi!(cli), spawn_pi!(cli)]
+    Enum.each(shared, &answers!(sandbox, cli, &1))
+    assert "pi:shared@#{E2E.machine()}" in running(sandbox.base)
+    for key <- shared, do: assert("pi:pi-session:#{key}@#{E2E.machine()}" in running(sandbox.base))
+
+    %{"id" => shared_account} = account!(cli, "shared")
+
+    # Deleting the key under live sessions is refused and leaves it in place.
+    assert_removal_refused!(sandbox, shared_account, "synthetic-first-key")
+
+    # Replacing it stops them, and they answer again with the new key.
+    bank.("synthetic-second-key")
+    assert banked?(sandbox.base, "synthetic-second-key")
+    Enum.each(shared, &answers!(sandbox, cli, &1))
+
+    # An added account: two sessions at once beside the shared login's.
+    onboard_account!(sandbox, "new", "synthetic-added-key")
+    %{"id" => added} = account!(cli, &String.starts_with?(&1, "acct_"))
+    on_added = for _ <- 1..2, do: spawn_pi!(cli, ["--account", added])
+    Enum.each(on_added, &answers!(sandbox, cli, &1))
+    Enum.each(shared, &answers!(sandbox, cli, &1))
+    assert "pi:#{added}@#{E2E.machine()}" in running(sandbox.base)
+    for key <- shared, do: assert("pi:pi-session:#{key}@#{E2E.machine()}" in running(sandbox.base))
+
+    onboard_account!(sandbox, added, "synthetic-added-second-key", "synthetic-added-key")
+    assert banked?(sandbox.base, "synthetic-added-second-key")
+    Enum.each(on_added, &answers!(sandbox, cli, &1))
+    assert_removal_refused!(sandbox, added, "synthetic-added-second-key")
+  end
+
+  defp cli!(cli, args) do
+    {out, code} = cli.(args)
+    assert code == 0, "#{Enum.join(args, " ")} failed (exit #{code}): #{out}"
+    out
+  end
+
+  # Signs in an added Pi account, whose key is read from stdin. Its processes are
+  # stopped before its key is replaced, so a refusal leaves the old key.
+  defp onboard_account!(sandbox, account, key, old_key \\ nil) do
+    args = ["onboard", "opencode-go", "--account", account, "--as-user", @user]
+    args = if account == "new", do: args ++ ["--label", "Added"], else: args
+
+    sign_in!(sandbox, old_key, fn ->
+      System.cmd(
+        "sh",
+        ["-c", "printf %s \"$1\" | { shift; exec \"$@\"; }", "sh", key] ++
+          [Path.join(sandbox.package, "bin/tightbeam") | args],
+        env: cli_env(sandbox, System.get_env("PATH")),
+        cd: sandbox.dir,
+        stderr_to_stdout: true
+      )
+    end)
+  end
+
+  # On any harness, a running process whose parent exits a moment before its
+  # child is not confirmed stopped: replacing the key is refused, and the
+  # operator runs it again. `kept` is the key a refusal leaves in place.
+  defp sign_in!(sandbox, kept, run, tries \\ 3) do
+    {out, code} = run.()
+
+    if code != 0 and tries > 1 and kept && out =~ "disappeared while process group" do
+      IO.puts(
+        "pi-launch: replacing a key was refused while stopping a process, leaving #{kept}; " <>
+          "running it again"
+      )
+
+      assert banked?(sandbox.base, kept)
+      sign_in!(sandbox, kept, run, tries - 1)
+    else
+      assert code == 0, "sign-in failed (exit #{code}): #{out}"
+    end
+  end
+
+  defp account!(cli, slot) when is_binary(slot), do: account!(cli, &(&1 == slot))
+
+  defp account!(cli, slot?) do
+    accounts = cli |> cli!(["accounts", "list", "--json", "--as-user", @user]) |> json!()
+    rows = accounts["accounts"] || get_in(accounts, ["result", "accounts"])
+    account = Enum.find(rows, &(&1["harness"] == "pi" and slot?.(&1["slot"])))
+    assert account, "no such Pi account in #{inspect(rows)}"
+    account
+  end
+
+  # Only the API deletes an account's key; a live process on it refuses that.
+  defp assert_removal_refused!(sandbox, account, key) do
+    {:ok, token} = Substrate.cli_token(sandbox.base)
+
+    body = %{
+      verb: "accounts",
+      params: %{action: "remove", accountId: account, deleteCredential: true},
+      asUser: @user
+    }
+
+    {:ok, {{_, _status, _}, _headers, response}} =
+      :httpc.request(
+        :post,
+        {~c"http://127.0.0.1:#{sandbox.port}/agent/dispatch",
+         [
+           {~c"authorization", ~c"Bearer #{token}"},
+           {~c"x-tightbeam-cli-version",
+            String.to_charlist(Tightbeam.CliCompatibility.required_version())}
+         ], ~c"application/json", JSON.encode!(body)},
+        [],
+        body_format: :binary
+      )
+
+    assert response =~ "account_in_use", "unexpected answer to the removal: #{response}"
+    assert banked?(sandbox.base, key)
+  end
+
+  defp banked?(base, key) do
+    base
+    |> Path.join("**/auth.json")
+    |> Path.wildcard(match_dot: true)
+    |> Enum.any?(&(File.read!(&1) =~ key))
+  end
+
+  defp running(base) do
+    base
+    |> Substrate.query("SELECT adapterKey FROM harness_processes WHERE state='running' AND resolvedAt IS NULL")
+    |> Enum.map(& &1["adapterKey"])
+  end
+
   defp answers_a_turn!(context, env) do
     {sandbox, cli} = boot_pi_gateway(context, env)
+    answers!(sandbox, cli, spawn_pi!(cli))
+  end
 
-    session = spawn_pi!(cli)
+  defp answers!(sandbox, cli, session) do
+    answered = answers(sandbox.base, session)
 
     {out, code} =
       cli.([
@@ -55,7 +215,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
     assert code == 0, "wake failed (exit #{code}): #{out}"
 
-    case await_reply(sandbox.base, session) do
+    case await_reply(sandbox.base, session, answered) do
       :ok ->
         :ok
 
@@ -197,19 +357,22 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
   # The gateway's pi preflight and adapter install can still be settling right
   # after boot; spawn retries while the gateway refuses it.
-  defp spawn_pi!(cli) do
+  defp spawn_pi!(cli, extra \\ []) do
+    unique = System.unique_integer([:positive])
+
     args = [
       "spawn",
       "--display",
-      "Pi launch check",
+      "Pi launch check #{unique}",
       "--name",
-      "check:pi-launch",
+      "check:pi-launch-#{unique}",
       "--harness",
       "pi",
       "--model",
       "fake/#{@model}",
       "--as-user",
       @user
+      | extra
     ]
 
     Enum.reduce_while(1..48, nil, fn attempt, _ ->
@@ -225,14 +388,21 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     end)
   end
 
-  defp await_reply(base, session) do
+  defp answers(base, session) do
+    Enum.count(
+      Substrate.messages(base, session),
+      &(&1["role"] == "assistant" and contains?(&1["content"], @reply))
+    )
+  end
+
+  defp await_reply(base, session, answered) do
     deadline = System.monotonic_time(:millisecond) + @turn_wait_ms
 
     Stream.repeatedly(fn ->
       messages = Substrate.messages(base, session)
 
       cond do
-        Enum.any?(messages, &(&1["role"] == "assistant" and contains?(&1["content"], @reply))) ->
+        answers(base, session) > answered ->
           :ok
 
         System.monotonic_time(:millisecond) > deadline or
@@ -256,15 +426,19 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
   defp cli(sandbox, path, args) do
     System.cmd(Path.join(sandbox.package, "bin/tightbeam"), args,
-      env: [
-        {"HOME", sandbox.home},
-        {"TMPDIR", sandbox.tmp},
-        {"PATH", path},
-        {"TIGHTBEAM_BASE_DIR", sandbox.base}
-      ],
+      env: cli_env(sandbox, path),
       cd: sandbox.dir,
       stderr_to_stdout: true
     )
+  end
+
+  defp cli_env(sandbox, path) do
+    [
+      {"HOME", sandbox.home},
+      {"TMPDIR", sandbox.tmp},
+      {"PATH", path},
+      {"TIGHTBEAM_BASE_DIR", sandbox.base}
+    ]
   end
 
   defp json!(out) do

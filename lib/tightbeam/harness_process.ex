@@ -167,6 +167,8 @@ defmodule Tightbeam.HarnessProcess do
     identity_path = Path.join([root, "harness-processes", launch_id <> ".identity"])
     dedicated_cursor? = Keyword.get(opts, :cursor_execution_identity, false)
     writer_lock = Keyword.get(opts, :account_writer_lock)
+    writer_launch? = writer_lock != nil or Keyword.get(opts, :account_writer_shared_home, false)
+    writer_key = Tightbeam.AccountWriter.home_key(key)
 
     preparation_boot =
       if is_nil(ssh) do
@@ -187,8 +189,8 @@ defmodule Tightbeam.HarnessProcess do
     if is_nil(writer_deadline), do: reconcile_writer(db, key, opts)
 
     admit = fn txn ->
-      if Tightbeam.AccountWriter.replacing?(txn, key_name(key)) or
-           (writer_lock && Tightbeam.AccountWriter.reserved?(txn, key_name(key))) do
+      if Tightbeam.AccountWriter.replacing?(txn, writer_key) or
+           (writer_launch? and Tightbeam.AccountWriter.reserved?(txn, writer_key)) do
         :writer_active
       else
         case DB.Txn.q(
@@ -206,7 +208,7 @@ defmodule Tightbeam.HarnessProcess do
                [
                  key_name(key),
                  key_name({harness, "shared", host}),
-                 if(writer_lock || route_parked_in_txn?(txn, key), do: 1, else: 0)
+                 if(writer_launch? or route_parked_in_txn?(txn, key), do: 1, else: 0)
                ]
              ) do
           [] ->
@@ -239,7 +241,7 @@ defmodule Tightbeam.HarnessProcess do
               ]
             )
 
-            if writer_lock do
+            if writer_launch? do
               Tightbeam.AccountWriter.track_launch(txn, launch_id)
             end
 
@@ -371,7 +373,12 @@ defmodule Tightbeam.HarnessProcess do
   defp reconcile_writer(db, key, opts) do
     if target = Keyword.get(opts, :account_writer_target) do
       slot_home = Keyword.get_lazy(opts, :account_writer_home, fn -> Keyword.fetch!(opts, :home) end)
-      Tightbeam.AccountWriter.reconcile(db, key_name(key), target, slot_home)
+      Tightbeam.AccountWriter.reconcile(
+        db,
+        Tightbeam.AccountWriter.home_key(key),
+        target,
+        slot_home
+      )
     end
   end
 
@@ -2388,7 +2395,7 @@ defmodule Tightbeam.HarnessProcess do
 
   defp ensure_process_fence_in_txn(txn, {_harness, slot, _host} = key, at) do
     unless String.starts_with?(to_string(slot), "acct_") or route_parked_in_txn?(txn, key) or
-             Tightbeam.AccountWriter.replacing?(txn, key_name(key)) or
+             Tightbeam.AccountWriter.replacing?(txn, Tightbeam.AccountWriter.home_key(key)) or
              dead_shared_account_in_txn?(txn, key) do
       ensure_fence_in_txn(txn, key_name(key), at)
     end

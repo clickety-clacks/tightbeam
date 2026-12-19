@@ -463,18 +463,8 @@ defmodule Tightbeam.ProviderAccounts do
   end
 
   defp account_busy_in_txn?(txn, id, adapter_key) do
-    Txn.q(
-      txn,
-      """
-      SELECT 1 FROM turns WHERE accountId = ?1 AND status = 'running'
-      UNION ALL
-      SELECT 1 FROM harness_processes WHERE adapterKey = ?2 AND resolvedAt IS NULL
-      UNION ALL
-      SELECT 1 FROM account_writer_leases WHERE adapterKey = ?2
-      LIMIT 1
-      """,
-      [id, adapter_key]
-    ) != []
+    Txn.q(txn, "SELECT 1 FROM turns WHERE accountId = ?1 AND status = 'running' LIMIT 1", [id]) !=
+      [] or Tightbeam.AccountWriter.idle_in_txn(txn, adapter_key) != :ok
   end
 
   defp remove_idle_account_in_txn(txn, id, harness, host) do
