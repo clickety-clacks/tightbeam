@@ -138,7 +138,8 @@ the map.
   runs out must hand its agents to the one with room, with no hold. When no
   account has room, or automatic switching is off, the hold must stay while
   usage is out, lift by itself when usage returns, and let the queued messages
-  run. A Codex agent moved between accounts while a background task it started
+  run. A message refused on both accounts, once or repeatedly, must then have
+  its answer in the chat exactly once. A Codex agent moved between accounts while a background task it started
   is still running must keep its conversation, leave one copy running, and not
   be woken by the end of the task.
 - **harklight**: the Harklight compatibility harness in
