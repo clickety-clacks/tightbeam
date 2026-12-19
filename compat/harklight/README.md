@@ -93,8 +93,8 @@ The compatibility cells never run these.
   `tightbeam harklight-capture`. Chat wakes the sender once and a reply sent with the command in the wake
   reaches the person; an answer shows as handed and then its result; a sender retired before or after its
   first reply is replaced by its parent; Chat sent while the gateway is down arrives once after the start;
-  and a send whose response was lost and then settled still gets its replies. Tightbeam's own Agent is never
-  run for those conversations. One sent through Tightbeam stays open beside them, so the shared stream
+  and a send whose response was lost and then settled still gets its replies. Tightbeam's own Agent never
+  listens to those conversations, reports their handoff or ends them. One sent through Tightbeam stays open beside them, so the shared stream
   is up, and works as before; each Chat and answer still makes one turn. The set runs
   with a listener per conversation and again with `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`.
 

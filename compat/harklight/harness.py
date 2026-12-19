@@ -2004,10 +2004,12 @@ def direct_cases(g, direct):
             direct_chat(g, "direct.lost_send", direct, h, item)
 
     def no_listener():
-        # every direct conversation, after the retirements and the gateway start above
-        touched = [args for h, item in direct.items for _, args in g.calls(rf"{re.escape(h)}|{re.escape(item)}")]
+        # Every direct conversation, after the retirements and the gateway start above. The shared stream
+        # reads the message of an entry it does not know, to learn its conversation; that read is not counted.
+        touched = [args for h, item in direct.items for _, args in g.calls(rf"{re.escape(h)}|--item-id {re.escape(item)}( |$)")
+                   if not args.startswith("message-get ")]
         R.check("direct.no_listener", direct.items and not touched,
-                f"Tightbeam's own Agent was run for {len(touched)} of {len(direct.items)} direct messages: {touched[:3]}")
+                f"Tightbeam's own Agent acted on {len(direct.items)} direct messages {len(touched)} times: {touched[:3]}")
         events = g.events()
         ids = [e["event_id"] for e in events]
         R.check("direct.no_listener", len(ids) == len(set(ids)), f"events={len(ids)} distinct={len(set(ids))}")
