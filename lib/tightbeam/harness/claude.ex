@@ -898,6 +898,11 @@ defmodule Tightbeam.Harness.Claude do
       cli_name: "claude",
       cli_version: "claude vector 1.0",
       probe_path: :discovered,
+      conversation_missing: %{
+        "code" => -32_002,
+        "message" => "Resource not found",
+        "data" => %{"sessionId" => "0c2e769f-2e0b-4aeb-bc97-cd4919409b5d"}
+      },
       account_out: %{
         "message" => "Internal error: You've hit your weekly limit · resets Aug 15, 12am (UTC)",
         "data" => %{"errorKind" => "rate_limit"}
@@ -1214,6 +1219,12 @@ defmodule Tightbeam.Harness.Claude do
   @doc false
   def installed_adapter(adapter_root),
     do: Path.join([adapter_root, "node_modules", ".bin", "claude-agent-acp"])
+
+  # What claude-agent-acp answers for a session with no transcript
+  # (`RequestError.sessionNotFound`).
+  @impl true
+  def conversation_missing?(%{"code" => -32_002}), do: true
+  def conversation_missing?(_reason), do: false
 
   @impl true
   def failure_evidence(%{"data" => %{"errorKind" => "rate_limit"}} = reason, context) do

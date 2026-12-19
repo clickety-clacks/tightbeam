@@ -1477,6 +1477,11 @@ defmodule Tightbeam.Harness.Codex do
       cli_name: "codex",
       cli_version: "codex vector 1.0",
       probe_path: :discovered,
+      conversation_missing: %{
+        "code" => -32_002,
+        "message" => "Session not found: 019b2f5e-0000-7000-8000-000000000000",
+        "data" => %{"sessionId" => "019b2f5e-0000-7000-8000-000000000000"}
+      },
       account_out: %{
         "message" => "You've hit your usage limit.",
         "data" => %{"codexErrorInfo" => "usageLimitExceeded"}
@@ -1879,6 +1884,14 @@ defmodule Tightbeam.Harness.Codex do
     |> then(target.sh)
     |> AdapterPatch.remote_result(detail, "codex")
   end
+
+  # What codex-acp answers when Codex has no such thread. Codex's app-server also
+  # uses -32002 for "not initialized", so the message decides.
+  @impl true
+  def conversation_missing?(%{"code" => -32_002, "message" => "Session not found: " <> _}),
+    do: true
+
+  def conversation_missing?(_reason), do: false
 
   @impl true
   def failure_evidence(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}, _context),
