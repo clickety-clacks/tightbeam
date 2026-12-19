@@ -15,7 +15,7 @@ defmodule Tightbeam.Harness.Antigravity do
     "enableTerminalSandbox" => false,
     "toolPermission" => "strict"
   }
-  @interactive_version "1.5.21"
+  @interactive_version "1.5.22"
   @release_manifest Path.expand("../../../priv/antigravity/releases.json", __DIR__)
   @external_resource @release_manifest
   @releases @release_manifest |> File.read!() |> JSON.decode!()
@@ -246,21 +246,66 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
+  # agy has no command that only renews; it refreshes its Google sign-in, and
+  # saves it to the file storage Tightbeam forces in its sign-in home, on any
+  # authenticated call. `agy usage` is the lightest one: it reads quota
+  # without a model turn. Google ends a refresh token unused for six months,
+  # and agy refreshes the access token hourly, so one call a day once the file
+  # is a day old keeps an idle host's sign-in alive with wide margin.
+  @sign_in_renew_after_ms :timer.hours(24)
+
+  @impl true
+  def sign_in_renewal_due(context),
+    do:
+      Support.renewal_due_by_file(
+        context,
+        context |> Support.sign_in_target() |> token_file(usage_request(context)),
+        @sign_in_renew_after_ms
+      )
+
+  @impl true
+  def renew_sign_in(context) do
+    target = Support.sign_in_target(context)
+    request = usage_request(context)
+
+    Support.renewal_by_file(context, token_file(target, request), fn ->
+      case capacity_usage(target, request) do
+        {:ok, _sample} -> :ok
+        {:error, error} -> {:error, error}
+      end
+    end)
+  end
+
+  # `agy usage` renews beside a running agy, as any other agy call does.
+  @impl true
+  def renews_as_account_writer?, do: false
+
+  defp usage_request(context),
+    do: %{home: Support.sign_in_home(context, id()), account: context.sign_in}
+
+  defp token_file(target, request),
+    do:
+      Path.join([
+        usage_config(target, request).home,
+        ".gemini",
+        "antigravity-cli",
+        "antigravity-oauth-token"
+      ])
+
   # An account signed in through Tightbeam reads its own login home; a shared
   # login that was not reads the host's native profile.
+  defp usage_config(target, %{account: %{"slot" => "acct_" <> _}, home: home})
+       when is_binary(home),
+       do: %{target_configuration(target) | home: home}
+
+  defp usage_config(target, %{home: home}) when is_binary(home),
+    do: account_config(target_configuration(target), home)
+
+  defp usage_config(target, _request), do: target_configuration(target)
+
   @impl true
   def capacity_usage(target, capacity_request) do
-    config =
-      case capacity_request do
-        %{account: %{"slot" => "acct_" <> _}, home: home} when is_binary(home) ->
-          %{target_configuration(target) | home: home}
-
-        %{home: home} when is_binary(home) ->
-          account_config(target_configuration(target), home)
-
-        _ ->
-          target_configuration(target)
-      end
+    config = usage_config(target, capacity_request)
 
     request =
       config

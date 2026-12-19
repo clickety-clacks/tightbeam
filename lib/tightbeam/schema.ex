@@ -3475,9 +3475,11 @@ defmodule Tightbeam.Schema do
     :ok = run_storage_steps(db, @wake_storage_upgrade_phase, __MODULE__)
     :ok = ensure_session_account_pins(db)
 
+    if Tightbeam.AccountWriter.enabled?(%{provider_accounts_enabled: provider_accounts_enabled}),
+      do: :ok = Tightbeam.AccountWriter.ensure_schema(db)
+
     if provider_accounts_enabled do
       :ok = Tightbeam.ProviderAccounts.ensure_schema(db)
-      :ok = Tightbeam.AccountWriter.ensure_schema(db)
       :ok = Tightbeam.ProviderAccounts.ensure_home_schema(db)
       :ok = Tightbeam.ProviderAccounts.ensure_pointer_schema(db)
       :ok = Tightbeam.HarnessHealth.ModelRateLimit.ensure_account_schema(db)
