@@ -1905,7 +1905,7 @@ defmodule Tightbeam.Acp.Adapter do
           end
 
         {:error, reason} ->
-          {:error, reason}
+          {:error, failed_prompt_reason(state.harness, reason, messages)}
       end
 
     GenServer.reply(from, reply)
@@ -1926,6 +1926,15 @@ defmodule Tightbeam.Acp.Adapter do
     if function_exported?(module, :prompt_result_error, 1) do
       module.prompt_result_error(reply)
     end
+  end
+
+  defp failed_prompt_reason(harness, reason, messages) do
+    module = adapter_harness(harness)
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :failed_prompt_reason, 2),
+      do: module.failed_prompt_reason(reason, messages),
+      else: reason
   end
 
   defp next_prompt(state, sid) do
@@ -2972,7 +2981,8 @@ defmodule Tightbeam.Acp.Adapter do
   end
 
   defp fast_wire_value(option, requested) do
-    offered = option["options"] || []
+    # Ultrafast reads back as Fast on, but turning Fast on never selects it.
+    offered = Enum.reject(option["options"] || [], &(&1["value"] == "ultrafast"))
 
     case Enum.find_value(offered, fn candidate ->
            value = candidate["value"]
@@ -2992,7 +3002,10 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
-  defp canonical_fast_value(value) when value in [true, "on", "enabled"], do: {:ok, "on"}
+  # Codex's speed option says "fast", and "ultrafast" on a model that has it.
+  defp canonical_fast_value(value) when value in [true, "on", "enabled", "fast", "ultrafast"],
+    do: {:ok, "on"}
+
   defp canonical_fast_value(value) when value in [false, "off", "disabled"], do: {:ok, "off"}
   defp canonical_fast_value(_value), do: {:error, :runtime_config_unknown}
 

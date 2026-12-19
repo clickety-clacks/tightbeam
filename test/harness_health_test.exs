@@ -18,14 +18,11 @@ defmodule Tightbeam.HarnessHealthTest do
   # Captured, not invented: immutable process-failure provenance report
   # process-failure-provenance-recon-frozen-214ac797f19e-2026-08-09.md,
   # specimens S1/lifecycle row 221422 and S9/lifecycle row 219529.
+  # codex-acp 2.16.1's shape, which carries no data.
   @captured_codex_rate_limit %{
-    "code" => -32_603,
-    "data" => %{
-      "codexErrorInfo" => "usageLimitExceeded",
-      "message" =>
-        "You've hit your usage limit. Visit the account usage page or try again at Aug 15th, 2026 8:29 PM."
-    },
-    "message" => "Internal error"
+    "code" => -32_003,
+    "message" =>
+      "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Aug 15th, 2026 8:29 PM."
   }
   @captured_claude_rate_limit %{
     "code" => -32_603,

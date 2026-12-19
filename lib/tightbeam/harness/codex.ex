@@ -6,9 +6,9 @@ defmodule Tightbeam.Harness.Codex do
   alias Tightbeam.Harness.{AdapterPatch, Support}
   alias Tightbeam.{ErrorDiagnostic, Model, Placement}
 
-  @adapter_version "2.13.0"
+  @adapter_version "2.16.1"
   @adapter_package "codex-acp"
-  # rust-v0.172.0 MAX_USER_INPUT_TEXT_CHARS and validate_v2_input_limit:
+  # rust-v0.178.0 MAX_USER_INPUT_TEXT_CHARS and validate_v2_input_limit:
   # Unicode scalar values summed across every submitted text item.
   @submission_text_limit 1_048_576
   # Two routes, one per credential kind, because they are two different accounts'
@@ -48,14 +48,14 @@ defmodule Tightbeam.Harness.Codex do
 
   @adapter_bundle "index.js"
   # codex-acp 2.x forwards developer instructions on resume and load only when
-  # the client sends an ACP systemPrompt. Tightbeam serves them in
+  # the client sends an ACP systemPrompt; both paths build their thread/resume
+  # params in one place, restoreSession. Tightbeam serves them in
   # `_meta.developerInstructions` instead; a systemPrompt, if one is ever sent,
   # still takes precedence through the stock spread that follows.
   @adapter_replacements [
     {
-      "      modelProvider: await this.getResumeModelProvider(),\n      threadId: request.sessionId,\n      ...instructions?.text",
-      "      modelProvider: await this.getResumeModelProvider(),\n      threadId: request.sessionId,\n      developerInstructions: request._meta?.developerInstructions,\n      ...instructions?.text",
-      global: true
+      "      ...!restoreModel && { modelProvider },\n      threadId: request.sessionId,\n      ...instructions?.text",
+      "      ...!restoreModel && { modelProvider },\n      threadId: request.sessionId,\n      developerInstructions: request._meta?.developerInstructions,\n      ...instructions?.text"
     }
   ]
 
@@ -1164,7 +1164,7 @@ defmodule Tightbeam.Harness.Codex do
       "#{Support.shell_quote(adapter)}); fi"
   end
 
-  # Query the same native model/list visibility that stock codex-acp 2.13.0
+  # Query the same native model/list visibility that stock codex-acp 2.16.1
   # queries. It does not pass includeHidden, and its set_config_option rejects
   # any model absent from that result. The provider's /v1/models IDs establish
   # entitlement separately; they cannot establish this client capability.
@@ -1489,9 +1489,14 @@ defmodule Tightbeam.Harness.Codex do
       cli_name: "codex",
       cli_version: "codex vector 1.0",
       probe_path: :discovered,
+      conversation_missing: %{
+        "code" => -32_002,
+        "message" => "Session not found: 019b2f5e-0000-7000-8000-000000000000",
+        "data" => %{"sessionId" => "019b2f5e-0000-7000-8000-000000000000"}
+      },
       account_out: %{
-        "message" => "You've hit your usage limit.",
-        "data" => %{"codexErrorInfo" => "usageLimitExceeded"}
+        "code" => -32_003,
+        "message" => "You’ve hit your usage limit."
       },
       auth_events: [
         %{
@@ -1892,9 +1897,47 @@ defmodule Tightbeam.Harness.Codex do
     |> AdapterPatch.remote_result(detail, "codex")
   end
 
+  # codex-acp 2.16.1 streams why a turn failed as a message without an id, then
+  # fails the prompt with this placeholder. It leaves out codexErrorInfo when
+  # Codex gave none.
+  @impl true
+  def failed_prompt_reason(
+        %{"data" => %{"message" => "Codex turn failed."} = data} = reason,
+        messages
+      ) do
+    data = Map.put_new(data, "codexErrorInfo", "other")
+
+    with %{message_id: nil, text: text} <- List.last(messages),
+         text when text != "" <- String.trim(text) do
+      %{reason | "message" => text, "data" => Map.delete(data, "message")}
+    else
+      _ -> %{reason | "data" => data}
+    end
+  end
+
+  def failed_prompt_reason(reason, _messages), do: reason
+
+  # What codex-acp answers when Codex has no such thread. Codex's app-server also
+  # uses -32002 for "not initialized", so the message decides.
+  @impl true
+  def conversation_missing?(%{"code" => -32_002, "message" => "Session not found: " <> _}),
+    do: true
+
+  def conversation_missing?(_reason), do: false
+
   @impl true
   def failure_evidence(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}, _context),
     do: %{class: "rate-limit-dead", authoritative?: true}
+
+  # codex-acp 2.16.1 reports an account that is out of usage as ACP's quota
+  # error, usually without data.
+  def failure_evidence(%{"code" => -32_003}, _context),
+    do: %{class: "rate-limit-dead", authoritative?: true}
+
+  # Codex ran the turn, made its own retries and reported how it ended. The
+  # message is already in its thread, and the account and harness still work.
+  def failure_evidence(%{"code" => -32_603, "data" => %{"codexErrorInfo" => _}}, _context),
+    do: %{class: nil, adapter_retry?: true}
 
   def failure_evidence(reason, _context) do
     text = Tightbeam.Harness.FailureEvidence.evidence_text(reason)

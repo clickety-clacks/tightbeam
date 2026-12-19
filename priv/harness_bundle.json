@@ -61,6 +61,11 @@
       "id": "HB-12-ACCOUNT-OUT",
       "title": "Account ran out",
       "description": "Recognise the provider's own error for an account that has used up its plan in failure_evidence, so automatic account switching can move unpinned sessions without core knowing the provider's wording. A harness with one login per machine declares a named divergence."
+    },
+    {
+      "id": "HB-13-CONVERSATION-MISSING",
+      "title": "Conversation missing",
+      "description": "Recognise the harness's own answer to loading a conversation it does not have in conversation_missing?, so the session starts a fresh conversation with its recent history instead of failing every turn. Every other load failure answers false."
     }
   ],
   "constant_accessor_callbacks": [
@@ -179,6 +184,13 @@
         "other_failure"
       ],
       "oracle": "the provider's used-up-account error is reported as rate-limit-dead with account evidence, and another failure is not; a harness without a second account is an explicit named-divergence unsupported case"
+    },
+    "conversation_missing?": {
+      "required_cases": [
+        "missing",
+        "other_failure"
+      ],
+      "oracle": "the harness's own answer for a conversation it does not have is recognised, and another load failure is not"
     },
     "fetch_catalog": {
       "required_cases": [
