@@ -129,6 +129,8 @@ the map.
   renewal are stood in for by the scripted model server, and its device sign-in
   by a placeholder `codex login`. A test module limits itself to some
   harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
+  Once, on the Codex leg, a `local-openai` sign-in must succeed when temporary
+  folders with the names an older gateway gave its sign-ins can't be written to.
   Also on the Codex leg, a route held after a usage limit must be released by a
   recovery turn on the engine sessions launch, with a `codex` on `PATH` that
   does not offer the model and with a host `CODEX_PATH` setting.
