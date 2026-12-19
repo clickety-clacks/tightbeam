@@ -12,9 +12,10 @@ defmodule Tightbeam.HarklightReceipts do
   @discovery_batch_turns 500
   # Harklight's refusals of a receipt that no later attempt can change. An
   # answer never changes once recorded, and the receipt for it is owed only
-  # after Harklight reported the item answered. `unsupported` says a person did
-  # not give that answer (an automatic default or an agent did) or the item has
-  # no conversation; `not_answered` says the answer has no delivery entry.
+  # after Harklight reported the item answered. `unsupported` says the answer
+  # did not come from the person's side (the connection that sent the item, an
+  # automatic default or an agent gave it) or the item has no conversation;
+  # `not_answered` says the answer has no delivery entry.
   # Every other refusal can clear: a key conflict, a paused account, or an
   # identity or item that Harklight does not accept for now.
   @lasting_refusals ["unsupported", "not_answered"]
