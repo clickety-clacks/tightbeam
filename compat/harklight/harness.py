@@ -1400,16 +1400,16 @@ def settled_calls(g, item, before=0):
 
 def default_answered(g):
     R = g.R
-    ok, d, raw = g.send("--type", "request", "--title", "anchor", "--choices-json", CHOICES)
-    h = d.get("handle")
+    ok, d, raw = g.send("--type", "request", "--title", "automatic default", "--choices-json", CHOICES)
+    h, item = d.get("handle"), d.get("messageId")
+    # harklight-send has no default option; the sender can add one to its message with the Agent.
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 15))
-    rc, out, err = g.cli("send", "--session", h, "--sender-id", SENDER, "--type", "request", "--title", "automatic default",
-                         "--choice", "Proceed", "--choice", "Defer", "--default", "Proceed", "--default-at", at)
-    item = next((j["item_id"] for j in json_lines(out) if j.get("item_id")), None)
+    rc, out, err = g.cli("revise", "--item-id", item, "--base-revision", "1", "--title", "automatic default", "--default", "Proceed", "--default-at", at)
     got = g.wait_event(h, is_terminal(item), 90)
     terminal = g.item(item)[0].get("terminal") or {}
-    if not got:
-        R.check("refused_receipt.ended", False, f"the default answer reached no turn: send rc={rc} terminal={terminal} {err[-200:]}")
+    # A receipt is owed once the turn is dispatched, not when the event is queued for it.
+    if not got or not g.wait(lambda: g.model_saw(got[0]["event_id"]), 180):
+        R.check("refused_receipt.ended", False, f"the default answer reached no turn: revise rc={rc} terminal={terminal} {err[-200:]}")
         return None
     rc, out, err = g.cli("receipt", "--item-id", item)
     frame = next(iter(json_lines(out)), {})
@@ -1436,7 +1436,7 @@ def left_looping(g, item):
     g.stop()
     before = len(receipt_calls(g, item))
     g.start()
-    time.sleep(12)
+    time.sleep(25)
     again = receipt_calls(g, item)[before:]
     g.R.check("refused_receipt.left_looping", bool(ended) and not again, f"a row an earlier gateway kept retrying: attempts={tries} ended={bool(row and row[2])}; after another restart attempts={again}")
 
