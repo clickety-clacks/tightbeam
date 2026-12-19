@@ -1478,8 +1478,8 @@ defmodule Tightbeam.Harness.Codex do
       cli_version: "codex vector 1.0",
       probe_path: :discovered,
       account_out: %{
-        "message" => "You've hit your usage limit.",
-        "data" => %{"codexErrorInfo" => "usageLimitExceeded"}
+        "code" => -32_003,
+        "message" => "You’ve hit your usage limit."
       },
       auth_events: [
         %{
@@ -1882,6 +1882,11 @@ defmodule Tightbeam.Harness.Codex do
 
   @impl true
   def failure_evidence(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}, _context),
+    do: %{class: "rate-limit-dead", authoritative?: true}
+
+  # codex-acp 2.16.1 reports an account that is out of usage as ACP's quota
+  # error, usually without data.
+  def failure_evidence(%{"code" => -32_003}, _context),
     do: %{class: "rate-limit-dead", authoritative?: true}
 
   def failure_evidence(reason, _context) do

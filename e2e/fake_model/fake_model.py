@@ -55,6 +55,9 @@ the request. The first matching rule wins; otherwise "default" applies.
   reply.slow   with reply.text: take that many seconds, streaming the text a
                line at a time (a turn long enough to cancel, interrupt or
                overlap). A plain JSON reply waits, then answers.
+  reply.usage_limit
+               with true, refuse a Responses request as an account that has
+               used up its Codex plan is refused (429 usage_limit_reached).
   reply.shell  answer with one shell tool call running that command, in the
                form the request's tools call for (Anthropic Bash; Responses
                exec_command function, code-mode exec, or shell function; Chat
@@ -475,6 +478,10 @@ class Handler(BaseHTTPRequestHandler):
         if "shell" in reply and item is None:
             rule, reply = "default", self.script["default"]
         kind = "shell" if item is not None else "text"
+        if reply.get("usage_limit"):
+            self._record("responses", req, rule, "usage_limit")
+            return self._json(429, {"error": {"type": "usage_limit_reached", "plan_type": "pro",
+                                              "message": "The usage limit has been reached"}})
         self._record("responses", req, rule, kind)
         if item is None:
             item = {"type": "message", "id": "msg_" + uuid.uuid4().hex[:24], "role": "assistant", "status": "completed",

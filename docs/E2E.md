@@ -116,7 +116,8 @@ the map.
   and the `CODEX_PATH` engine's when that is set. It turns Fast on and off for
   a Codex session on the real adapter and requires the session status and the
   speed Codex asks the model for to follow, including for a session that starts
-  on Ultrafast. OpenAI's account model list and sign-in token
+  on Ultrafast. A usage limit the model server answers with must put the
+  Codex route on hold at once. OpenAI's account model list and sign-in token
   renewal are stood in for by the scripted model server. A test module limits itself to some
   harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
 - **harklight**: the Harklight compatibility harness in
