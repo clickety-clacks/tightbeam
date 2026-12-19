@@ -87,6 +87,15 @@ The compatibility cells never run these.
   before every command, the note an upgraded Agent writes when it cannot refresh its Harklight skill.
   A request sent through Tightbeam and a revision of it must still commit and reach the Server:
   Tightbeam decodes an Agent command's stdout alone.
+- `direct-sends` (about fifteen minutes, needs Agent 0.2.39 or newer): sessions send with their own
+  `harklight-agent`, so Tightbeam has no record of the send, and the Agent's reply service (run in the
+  foreground, with the service manager's commands stood in for) hands each Chat and answer to
+  `tightbeam harklight-capture`. Chat wakes the sender once and a reply sent with the command in the wake
+  reaches the person; an answer shows as handed and then its result; a sender retired before or after its
+  first reply is replaced by its parent; Chat sent while the gateway is down arrives once after the start;
+  and a send whose response was lost and then settled still gets its replies. Tightbeam's own Agent is never
+  run for those conversations, and one sent through Tightbeam beside them works as before. The set runs
+  with a listener per conversation and again with `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`.
 
 
 ### Mementos released-package qualification
