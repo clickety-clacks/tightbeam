@@ -113,7 +113,7 @@ defmodule Tightbeam.TurnFailureNoticeTest do
                Wakes.preserve_failed_intent_for_terminal_in_txn(
                  txn,
                  seq,
-                 assessment.adapter_retry?
+                 assessment
                )
              end)
 
