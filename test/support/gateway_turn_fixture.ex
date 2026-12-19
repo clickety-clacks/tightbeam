@@ -33,7 +33,14 @@ defmodule Tightbeam.GatewayTurnFixture do
     def handle_call({:adapter_for, key}, _from, {adapter, parent} = state) do
       if is_pid(parent), do: send(parent, {:adapter_key, key})
       reply = if is_function(adapter, 1), do: adapter.(key), else: {:ok, adapter, 1}
+      with {:ok, pid, _generation} <- reply, do: Process.put({:running, key}, pid)
       {:reply, reply, state}
+    end
+
+    # An adapter this stub handed out that is still alive.
+    def handle_call({:running_adapter, key}, _from, state) do
+      pid = Process.get({:running, key})
+      {:reply, if(is_pid(pid) and Process.alive?(pid), do: {:ok, pid}, else: :not_running), state}
     end
 
     def handle_call({:adapter_for, key, _context}, from, state),

@@ -51,6 +51,8 @@ When a harness answers that it has no such conversation, the session starts a fr
 
 Each adapter recognises its own harness's answer in `conversation_missing?/1`. Every adapter must implement it, and the conformance suite checks it. Any other load failure answers `false`. On an added account, such a failure fails the turn and keeps the conversation for the next message.
 
+When a session's conversation moves to another account, Tightbeam closes it on the engine it leaves before loading it on the new one. This is the same for `accounts use`, automatic switching, pinning and unpinning, on every harness, and for a session moved to another host. Background tasks still running in the old copy end with it. Without this, such a task could start a turn there that Tightbeam never sent, beside the session's own. An engine that is not running is not started for this. If the close fails, the message still runs on the new account, and the old copy may stay open until its engine restarts. Tightbeam records that as a `runtime_cleanup_unverified` lifecycle event with the conversation's id and the reason.
+
 Restarting a session's engine through assignment repair (`restart` or `resume`) restarts the engine of the account holding its conversation, and retiring a session closes its conversation there. The engine keeps running while any session on that harness and host is active.
 
 ## Managing accounts
