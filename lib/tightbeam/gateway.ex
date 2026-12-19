@@ -2602,7 +2602,7 @@ defmodule Tightbeam.Gateway do
        )
        when action in ["restart", "resume"] do
     coordinator = Map.get(config, :adapter_coordinator, AdapterCoordinator)
-    key = adapter_key(session)
+    key = route_adapter_key(session, repair_route(config, db, session))
 
     # Refuse before closing the adapter or lifting the fence: both reach every
     # session on this harness and host, not only this assignment.
@@ -2610,7 +2610,8 @@ defmodule Tightbeam.Gateway do
       case AdapterCoordinator.close_adapter(coordinator, key) do
         :ok ->
           if incident.failure_class == "rate-limit-dead" do
-            :ok = HarnessProcess.complete_park(db, key)
+            # The fence is the route's, whichever account's engine restarted.
+            :ok = HarnessProcess.complete_park(db, adapter_key(session))
           end
 
           rerun_latest(db, call, assignment, incident)
@@ -2668,6 +2669,14 @@ defmodule Tightbeam.Gateway do
         message: "relaunch is only sanctioned when this assignment has produced no turn"
       }
     end
+  end
+
+  # The engine to restart: the one holding the conversation or, before there is
+  # one, the one that failed to start it.
+  defp repair_route(config, db, session) do
+    if Org.current_pointer(db, session.session_key),
+      do: resident_route(db, session),
+      else: turn_route(config, db, session)
   end
 
   # The terminal turn a repair would rerun: the explicit one, or the latest.
@@ -13837,7 +13846,7 @@ defmodule Tightbeam.Gateway do
 
   # Retire durability owns the ordering: every DB transition commits before
   # this seam touches a harness. Session workers are stopped as process trees.
-  # Other harness sessions remain on their shared adapter.
+  # Other conversations are closed on the engine that holds them.
   # Every operation is guarded so an absent/dead adapter cannot undo a retire.
   defp reap_retired_sessions(_config, _db, []), do: []
 
@@ -13861,17 +13870,22 @@ defmodule Tightbeam.Gateway do
                   session: session,
                   session_key: session_key,
                   sid: pointer && pointer.harness_session_id,
-                  key: adapter_key(session),
+                  key: route_adapter_key(session, resident_route(db, session)),
                   placement_key: placement_key
                 }
               ]
           end
         end)
 
-      {worker_sessions, shared_sessions} =
-        Enum.split_with(retired, &match?({:session, _}, Harness.adapter_key_scope(&1.key)))
+      # A session can still have its own worker from before its conversation
+      # moved to an added account.
+      worker_sessions =
+        for %{session: session} = entry <- retired,
+            session_worker?(session),
+            do: %{entry | key: adapter_key(session)}
 
-      shared_sessions
+      retired
+      |> Enum.reject(&match?({:session, _}, Harness.adapter_key_scope(&1.key)))
       |> Enum.filter(&is_binary(&1.sid))
       |> Enum.group_by(& &1.key)
       |> Enum.each(fn {key, sessions} ->
@@ -13955,7 +13969,8 @@ defmodule Tightbeam.Gateway do
     :exit, reason -> best_effort_failed("reap_adapter_sessions", :exit, reason, __STACKTRACE__)
   end
 
-  defp live_session_on_adapter?(db, {harness, "shared", host}) do
+  # Any active session on the harness and host can use any of its accounts.
+  defp live_session_on_adapter?(db, {harness, _slot, host}) do
     {:ok, [[count]]} =
       DB.query(
         db,

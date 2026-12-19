@@ -226,9 +226,6 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
     end
   end
 
-  @doc false
-  defdelegate binary_selection_program(harness), to: Tightbeam.Harness.RecoveryProbe
-
   defp record_result(db, check, {outcome, excerpt}) do
     now = System.system_time(:millisecond)
     excerpt = sanitize_excerpt(excerpt)

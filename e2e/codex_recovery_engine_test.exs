@@ -1,0 +1,200 @@
+defmodule Tightbeam.E2E.CodexRecoveryEngineTest do
+  # A Codex route held after a usage limit is released by a recovery turn. That
+  # turn runs on the engine the host's sessions launch, so a `codex` on PATH
+  # that does not offer the route's model cannot keep the route on hold.
+  #
+  # The packaged gateway, the hold, its schedule and the engine are real. The
+  # recovery turn tells Codex to ignore the user's config, which is also where
+  # the sandbox points Codex at the scripted model server, so the engines here
+  # are the bundled one with that one option removed. Each records the turns it
+  # runs. The `codex` on PATH refuses the model as the provider does for an
+  # engine too old for it.
+  use Tightbeam.E2E.Case, area: "converse", harnesses: ["codex"]
+
+  alias Tightbeam.ClientE2E.{Journeys, SimClient, Substrate}
+  alias Tightbeam.E2E
+  alias Tightbeam.E2E.{Sandbox, Scripted}
+
+  @moduletag timeout: 900_000
+  @usage_limit %{
+    "rules" => [
+      %{"id" => "limit", "when" => %{"text" => "use it up"}, "reply" => %{"usage_limit" => true}}
+    ],
+    "default" => %{"text" => "OK"}
+  }
+
+  @tag stands_in: "a codex on PATH that does not offer the model"
+  test "a held Codex route clears with an older codex on PATH", context do
+    {ctx, rows, engines} = start(context)
+    {ctx, after_hold} = hold_and_release(ctx)
+
+    assert turns_run(engines.bundled) == 1
+    assert turns_run(engines.on_path) == 0
+    assert_rows(ctx, rows ++ [after_hold])
+  end
+
+  @tag stands_in: "a codex on PATH that does not offer the model"
+  test "a held Codex route is checked on the host's CODEX_PATH engine", context do
+    {ctx, rows, engines} = start(context)
+
+    {out, code} =
+      run_cli(ctx, [
+        "host-env-set",
+        "--host",
+        E2E.machine(),
+        "--harness",
+        "codex",
+        "CODEX_PATH=#{engines.set}",
+        "--as-user",
+        ctx.client.user_id
+      ])
+
+    assert code == 0, "setting CODEX_PATH was refused (exit #{code}): #{out}"
+    {ctx, after_hold} = hold_and_release(ctx)
+
+    assert turns_run(engines.set) == 1
+    assert turns_run(engines.bundled) == 0
+    assert turns_run(engines.on_path) == 0
+    assert_rows(ctx, rows ++ [after_hold])
+  end
+
+  defp start(context) do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    client = SimClient.disconnect(ctx.client)
+    engines = engines!(ctx)
+    path = Path.dirname(engines.on_path) <> ":" <> System.get_env("PATH")
+
+    # The gateway links a `codex` it found on PATH here at an earlier start.
+    unlink = fn ->
+      File.rm(Path.join(ctx.base_dir, "bin/codex"))
+      :ok
+    end
+
+    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, unlink, [{"PATH", path}])
+    {:ok, client} = SimClient.reconnect(client)
+    {%{ctx | client: client, gateway: sandbox.gateway, sandbox: sandbox}, rows, engines}
+  end
+
+  # The account runs out, then has usage again before the recovery turn.
+  defp hold_and_release(ctx) do
+    Scripted.script!(ctx.sandbox.scripted, @usage_limit)
+    {:ok, client, _id} = SimClient.post(ctx.client, ctx.main_key, "use it up")
+    ctx = %{ctx | client: client}
+    assert await_hold(ctx, "open", 60_000) == "open"
+
+    Scripted.script!(ctx.sandbox.scripted, %{"default" => %{"text" => "OK"}})
+    state = await_hold(ctx, "resolved", 300_000)
+    assert state == "resolved", "the hold is still #{state}: #{inspect(checks(ctx))}"
+    assert [%{"outcome" => "succeeded", "model" => model}] = checks(ctx)
+    assert model == ctx.sandbox.harness.model
+
+    # The client was idle while the hold stood, so its connection may be gone.
+    {:ok, client} = ctx.client |> SimClient.disconnect() |> SimClient.reconnect()
+    ctx = %{ctx | client: client}
+    Journeys.turn_completes(ctx, ctx.main_key, "say AFTER", "H1", "turn after hold", "converse")
+  end
+
+  defp await_hold(ctx, wanted, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    poll_hold(ctx, wanted, deadline)
+  end
+
+  defp poll_hold(ctx, wanted, deadline) do
+    state =
+      case Substrate.query(
+             ctx.base_dir,
+             "SELECT state FROM harness_health_incidents WHERE failureClass='rate-limit-dead'"
+           ) do
+        [%{"state" => state}] -> state
+        [] -> nil
+      end
+
+    if state == wanted or System.monotonic_time(:millisecond) > deadline do
+      state
+    else
+      Process.sleep(1_000)
+      poll_hold(ctx, wanted, deadline)
+    end
+  end
+
+  defp checks(ctx) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT model, outcome, errorExcerpt FROM harness_health_recovery_checks"
+    )
+  end
+
+  defp engines!(ctx) do
+    bin = Path.join(ctx.base_dir, "adapters/node_modules/@openai/codex/bin")
+    bundled = Path.join(bin, "codex.js")
+    real = Path.join(bin, "codex-real.js")
+    File.rename!(bundled, real)
+
+    %{
+      bundled: engine!(bundled, real),
+      set: engine!(Path.join([ctx.sandbox.dir, "set-codex", "codex.mjs"]), real),
+      on_path: on_path!(Path.join([ctx.sandbox.dir, "path-codex", "codex"]), real)
+    }
+  end
+
+  defp engine!(path, real) do
+    executable!(path, """
+    #!/usr/bin/env node
+    import {appendFileSync} from "node:fs";
+    if (process.argv.includes("--ignore-user-config")) {
+      appendFileSync(#{JSON.encode!(path <> ".turns")}, "turn\\n");
+      process.argv = process.argv.filter(arg => arg !== "--ignore-user-config");
+      process.env.FAKE_MODEL_API_KEY = "placeholder";
+    }
+    await import(#{JSON.encode!(real)});
+    """)
+  end
+
+  defp on_path!(path, real) do
+    refusal =
+      JSON.encode!(%{
+        type: "turn.failed",
+        error: %{
+          message: JSON.encode!(%{status: 400, error: %{code: "model_not_found"}})
+        }
+      })
+
+    executable!(path, """
+    #!/bin/sh
+    case " $* " in
+      *" --ignore-user-config "*)
+        echo turn >> '#{path}.turns'
+        printf '%s\\n' '#{refusal}'
+        exit 1 ;;
+    esac
+    exec node '#{real}' "$@"
+    """)
+  end
+
+  defp executable!(path, source) do
+    File.mkdir_p!(Path.dirname(path))
+    File.write!(path, source)
+    File.chmod!(path, 0o755)
+    path
+  end
+
+  defp turns_run(engine) do
+    case File.read(engine <> ".turns") do
+      {:ok, turns} -> turns |> String.split("\n", trim: true) |> length()
+      {:error, :enoent} -> 0
+    end
+  end
+
+  defp run_cli(ctx, args) do
+    System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"), args,
+      cd: ctx.sandbox.dir,
+      env: [
+        {"HOME", ctx.sandbox.home},
+        {"TMPDIR", ctx.sandbox.tmp},
+        {"TIGHTBEAM_BASE_DIR", ctx.base_dir}
+      ],
+      stderr_to_stdout: true
+    )
+  end
+end
