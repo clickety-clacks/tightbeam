@@ -22,6 +22,7 @@ use crate::dispatch::{self, Endpoint, RequestSpec};
 use crate::harnesses::{self, HarnessCatalog, Onboarding};
 use crate::onboard_emit::{self, Deliverable, Notified};
 use crate::preflight;
+use crate::sign_in_terminal::SignInTerminal;
 
 /// Onboarding ceremony for a provider command.
 pub(crate) fn onboarding(command: &str) -> Option<Onboarding> {
@@ -1770,9 +1771,10 @@ fn write_delivery_file(provider: &str, minted_ms: i64, contents: &str) -> Option
 
 /// Spawn a device-auth child with its stdout TEED, and drive it under the lease with
 /// `attend_teed`. Forces the two things the tee needs and nothing provider-specific: a piped
-/// stdout, and the child's own process group (setpgid, so the lease watchdog can terminate the
-/// whole ceremony group -- the same setup `run_bounded_inner` does, replicated because the tee
-/// needs a custom `supervise` drive rather than the shared `attend`-only one). The caller
+/// stdout, and the child's own process group, so the lease watchdog can terminate the whole
+/// ceremony group: a session on a private terminal when the operator is at one
+/// (`SignInTerminal`), else setpgid as in `run_bounded_inner`. The setup is replicated because
+/// the tee needs a custom `supervise` drive rather than the shared `attend`-only one. The caller
 /// configures everything else (program, args, env, stdin, stderr).
 ///
 /// The adapter's sign-in spec drives it: its label names the ceremony, and its
@@ -1786,43 +1788,64 @@ fn supervise_teed(
     buffer: &mut Vec<u8>,
 ) -> Result<ExitStatus, RunError> {
     command.stdout(Stdio::piped());
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    let mut terminal = SignInTerminal::open(&mut command).map_err(|error| {
+        RunError::from(format!(
+            "could not open a terminal for {}: {error}",
+            drive.label
+        ))
+    })?;
+    if terminal.is_none() {
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 
     supervise(command, &drive.label, ceremony.deadline, |supervised| {
-        attend_teed(supervised, drive, ceremony, emitted, buffer)
+        attend_teed(
+            supervised,
+            drive,
+            ceremony,
+            terminal.as_mut(),
+            emitted,
+            buffer,
+        )
     })
     .map(|(_, status)| status)
 }
 
-/// `attend` with a teed stdout. Identical job-control and loop to `attend` -- setpgid, the
-/// terminal handoff, the SIGCONT, then the exact `exited?`/`interrupted?`/`leader_exited`/
-/// `expired?`/`wait` ordering -- with one addition: the piped stdout is drained each pass
-/// (and once more at exit) so the URL+code reach the operator while codex still polls. No
-/// stdin secret is delivered; codex reads none for device-auth.
+/// `attend` with a teed stdout. Without a private terminal its job control is `attend`'s:
+/// setpgid, the terminal handoff, the SIGCONT. With one, each pass also relays the operator's
+/// keys to the child's terminal. The loop is `attend`'s -- the exact `exited?`/`interrupted?`/
+/// `leader_exited`/`expired?`/`wait` ordering -- with one addition: the piped stdout is drained
+/// each pass (and once more at exit) so the URL+code reach the operator while codex still polls.
+/// No stdin secret is delivered; codex reads none for device-auth.
 fn attend_teed(
     supervised: &mut Supervised,
     drive: &SignInDrive,
     ceremony: &Ceremony<'_>,
+    mut terminal: Option<&mut SignInTerminal>,
     emitted: &mut bool,
     buffer: &mut Vec<u8>,
 ) -> Result<(), RunError> {
-    let pgid = supervised.pgid();
-    unsafe {
-        libc::setpgid(pgid, pgid);
-    }
-
-    let _terminal = TerminalHandoff::to(pgid);
-
-    unsafe {
-        libc::killpg(pgid, libc::SIGCONT);
-    }
+    // A child on a private terminal leads its own session already.
+    let _handoff = if terminal.is_none() {
+        let pgid = supervised.pgid();
+        unsafe {
+            libc::setpgid(pgid, pgid);
+        }
+        let handoff = TerminalHandoff::to(pgid);
+        unsafe {
+            libc::killpg(pgid, libc::SIGCONT);
+        }
+        handoff
+    } else {
+        None
+    };
 
     // Take the piped stdout and make it non-blocking, so draining it never wedges the loop
     // that also has to notice the lease expiring. A child whose stdout cannot be made
@@ -1837,6 +1860,9 @@ fn attend_teed(
     }
 
     loop {
+        if let Some(terminal) = terminal.as_deref_mut() {
+            terminal.relay();
+        }
         if let Some(out) = piped.as_mut() {
             tee_pump(out, drive, ceremony, emitted, buffer);
         }
@@ -1850,6 +1876,9 @@ fn attend_teed(
         if leader_exited {
             // A last drain: the bytes that carried the code may have landed between the final
             // pump and the exit.
+            if let Some(terminal) = terminal.as_deref_mut() {
+                terminal.relay();
+            }
             if let Some(out) = piped.as_mut() {
                 tee_pump(out, drive, ceremony, emitted, buffer);
             }

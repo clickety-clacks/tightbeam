@@ -149,6 +149,11 @@ ceremony unless someone is ready to complete it within a few minutes.
 and a newline to the waiting process on stdin. Claude Code reads the line
 directly, so a terminal is optional.
 
+**Ctrl-C ends a ceremony on every harness.** At a terminal, the vendor's sign-in
+runs on a private one and Tightbeam passes your typing through, so a sign-in that
+ignores Ctrl-C cannot keep going. Its processes are stopped and the lease is
+released. Nothing is signed in, and a login that was already there stays.
+
 **An abandoned ceremony reaps itself.** After 1800s the watchdog terminates the
 harness CLI and its whole process group — including children in their own
 process groups — names what it killed, and leaves the harness-home credential

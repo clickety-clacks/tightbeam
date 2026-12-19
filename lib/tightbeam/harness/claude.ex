@@ -369,8 +369,9 @@ defmodule Tightbeam.Harness.Claude do
          "unset" => @sign_in_unset,
          "label" => "Claude subscription login",
          "deliverable" => "browserUrl",
-         # Claude Code 2.1.280 prints the manual URL after these words.
-         "deliverableAfter" => "If the browser didn't open, visit: "
+         # Claude Code prints the manual URL after these words: 2.1.280 on the
+         # same line, 2.1.353 on the next.
+         "deliverableAfter" => "If the browser didn't open, visit:"
        }}
     end
   end
