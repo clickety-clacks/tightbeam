@@ -462,6 +462,18 @@ defmodule Tightbeam.Credentials do
     end
   end
 
+  @doc """
+  The credential provider a stored provider name belongs to on the harness
+  named `harness`, as `{provider, named_endpoint?}`; see
+  `Tightbeam.Harness.stored_credential_provider/2`.
+  """
+  def stored_credential_provider(harness, provider) do
+    case Harness.known_module(harness) do
+      nil -> nil
+      module -> Harness.stored_credential_provider(module, provider)
+    end
+  end
+
   @doc "Whether the provider's harness can check a banked credential against its provider."
   def recheck_supported?(provider) do
     case provider_module(provider) do
@@ -507,6 +519,12 @@ defmodule Tightbeam.Credentials do
   """
   def keep_account_sign_in(provider, account_id, lease_id, sign_in, server),
     do: GenServer.call(server, {:keep_account_sign_in, provider, account_id, lease_id, sign_in})
+
+  @doc false
+  # The machine-default sign-in keeps its begin step too, so finishing it
+  # reuses what the adapter named instead of looking the program up again.
+  def keep_sign_in(provider, lease_id, sign_in, server),
+    do: GenServer.call(server, {:keep_sign_in, provider, lease_id, sign_in})
 
   @doc false
   def cancel_account_onboard(provider, account_id, lease_id, server, mode \\ :staged_file),
@@ -1141,6 +1159,16 @@ defmodule Tightbeam.Credentials do
     case state.account_pending[account_id] do
       %{id: ^lease_id, provider: ^provider} = lease ->
         {:reply, :ok, put_in(state.account_pending[account_id], Map.put(lease, :sign_in, sign_in))}
+
+      _ ->
+        {:reply, {:error, :onboarding_lease_superseded}, state}
+    end
+  end
+
+  def handle_call({:keep_sign_in, provider, lease_id, sign_in}, _from, state) do
+    case state.pending[provider] do
+      %{id: ^lease_id, mode: :login_home} = lease ->
+        {:reply, :ok, put_in(state.pending[provider], Map.put(lease, :sign_in, sign_in))}
 
       _ ->
         {:reply, {:error, :onboarding_lease_superseded}, state}
@@ -2309,7 +2337,12 @@ defmodule Tightbeam.Credentials do
   # home once the adapter confirms it.
   defp commit_shared_login_home(config, state, provider, %{module: module} = lease) do
     with {:ok, signed_in} <-
-           complete_sign_in(module, credential_target(state), lease.path, sign_in_opts(config, state)) do
+           complete_sign_in(
+             module,
+             credential_target(state),
+             lease.path,
+             account_sign_in_opts(config, state, lease)
+           ) do
       if Map.get(config, :provider_accounts_enabled, false) do
         db = Map.get(config, :db, Tightbeam.DB)
 

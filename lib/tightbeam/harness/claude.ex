@@ -346,7 +346,15 @@ defmodule Tightbeam.Harness.Claude do
        "method" => "secret",
        "prompt" => "Anthropic API key",
        "path" => Path.join(path, @credential_file),
-       "template" => "{{secret}}"
+       "template" => "{{secret}}",
+       "keyVariable" => "ANTHROPIC_API_KEY",
+       # Recorded 2026-07-28: an invalid key gets 401 "API key is invalid."
+       "validate" => %{
+         "name" => "anthropic",
+         "method" => "GET",
+         "url" => "https://api.anthropic.com/v1/models?limit=1",
+         "headers" => %{"x-api-key" => "{{secret}}", "anthropic-version" => "2023-06-01"}
+       }
      }}
   end
 

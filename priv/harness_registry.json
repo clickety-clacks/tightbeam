@@ -69,6 +69,7 @@
     "setup_order": 50,
     "providers": [
       {"id": "antigravity", "command": "antigravity", "ceremony": "antigravity-native-login",
+       "subscription_sign_in": "login-home",
        "setup": {"subscription": true, "native": true, "enable_env": "TIGHTBEAM_ANTIGRAVITY_INTERACTIVE",
                  "platforms": ["darwin-arm64", "linux-x64", "linux-arm64"]}}
     ]

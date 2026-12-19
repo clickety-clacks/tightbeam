@@ -324,7 +324,17 @@ defmodule Tightbeam.Harness.Codex do
        "unset" => [],
        "stdin" => "secret",
        "label" => "`codex login --with-api-key`",
-       "expect" => [Path.join(path, "auth.json")]
+       "expect" => [Path.join(path, "auth.json")],
+       "keyVariable" => "OPENAI_API_KEY",
+       # Recorded 2026-07-28: an invalid key gets 401 `invalid_api_key`, and a
+       # ChatGPT subscription token gets 403 for the missing `api.model.read`
+       # scope, so this route tells an API key from a subscription token.
+       "validate" => %{
+         "name" => "openai",
+         "method" => "GET",
+         "url" => "https://api.openai.com/v1/models",
+         "headers" => %{"authorization" => "Bearer {{secret}}"}
+       }
      }}
   end
 

@@ -183,6 +183,23 @@ defmodule Tightbeam.Harness do
   the key through `"template"` to `"path"`; a `"program"` step with
   `"stdin" => "secret"` runs the program with the key on stdin. Optional: a
   harness without it takes no API key.
+
+  The step also names, for the CLI:
+
+    * `"keyVariable"`: the environment variable the vendor's own tools read
+      the key from, used in the hint that shows how to pipe it in.
+    * `"validate"`: the one request that checks the key with the vendor
+      before anything is staged. `"name"` is the vendor's name for messages;
+      `"method"` (`"GET"` or `"POST"`), `"url"`, `"headers"` and an optional
+      JSON `"body"` describe the request. Header values and body strings may
+      use `{{secret}}`, `{{secretBasic}}` (HTTP Basic credentials with the key
+      as username and an empty password), `{{requestId}}` and `{{model}}`.
+      `"model"`, when present, is `%{"setting" => name, "prefix" => prefix}`:
+      `{{model}}` is the operator's `name` setting with `prefix` removed, and
+      the check refuses to run when it does not start with `prefix`.
+      `"rejectedStatuses"` lists the HTTP statuses that mean the key itself is
+      bad; without it, any refusal does. Any other refusal is reported as
+      not establishing that the key is invalid.
   """
   @callback api_key_sign_in(target(), String.t(), keyword()) ::
               {:ok, account_sign_in()} | {:error, launch_refusal()}
@@ -378,6 +395,42 @@ defmodule Tightbeam.Harness do
                }}
               | :none
 
+  @doc """
+  Whether this harness runs only on the gateway's own host. A remote launch of
+  a local-only harness is refused through `c:preflight_launch/3` before any
+  credential is read. Optional: harnesses run on any host by default.
+  """
+  @callback local_only?() :: boolean()
+  @doc """
+  The PATH this harness's rails hooks run with, given the adapter's PATH, when
+  its launcher pins a PATH of its own. Optional: hooks run on the adapter's PATH.
+  """
+  @callback rails_path(String.t()) :: String.t()
+  @doc """
+  Prepare a home projected for this harness's adapter and return launch options
+  it needs from that work. `context` carries `:base_dir`, `:config`, `:rails`,
+  `:rails_path` and `:publisher` (the `tightbeam` program that publishes rails).
+  Optional: nothing more is done.
+  """
+  @callback home_projected(String.t(), map()) :: keyword()
+  @doc """
+  The directory that holds this harness's process identity on a local host,
+  given its home. Optional: the host's base directory.
+  """
+  @callback process_identity_dir(String.t()) :: String.t()
+  @doc """
+  The credential kind of a harness whose login is not banked in the credential
+  store, so its kind cannot be read there. Optional: read from the store.
+  """
+  @callback fixed_credential_kind() :: :subscription | :api_key
+  @doc """
+  The credential provider that holds this harness's credentials for endpoints
+  the operator names, when it has such endpoints. A credential named by
+  anything other than one of its runtime providers belongs to it.
+  Optional: the harness has none.
+  """
+  @callback named_credential_provider() :: atom()
+
   @doc "The credential file a harness keeps in its home."
   @spec credential_file(module()) :: String.t()
   @doc "Run `module`'s `c:credential_banked/1`, when it has one."
@@ -433,6 +486,65 @@ defmodule Tightbeam.Harness do
     if function_exported?(module, :account_credential_removal, 0),
       do: module.account_credential_removal(),
       else: :files
+  end
+
+  @doc "Whether `module` runs only on the gateway's host; see `c:local_only?/0`."
+  def local_only?(module) do
+    Code.ensure_loaded!(module)
+    function_exported?(module, :local_only?, 0) and module.local_only?()
+  end
+
+  @doc "The PATH `module`'s rails hooks need, or nil; see `c:rails_path/1`."
+  def rails_path(module, adapter_path) do
+    Code.ensure_loaded!(module)
+    if function_exported?(module, :rails_path, 1), do: module.rails_path(adapter_path.())
+  end
+
+  @doc "Run `module`'s `c:home_projected/2`, returning its launch options."
+  def home_projected(module, home, context) do
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :home_projected, 2),
+      do: module.home_projected(home, context),
+      else: []
+  end
+
+  @doc "Where `module` keeps its process identity on a local host; see `c:process_identity_dir/1`."
+  def process_identity_dir(module, home, default) do
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :process_identity_dir, 1),
+      do: module.process_identity_dir(home),
+      else: default
+  end
+
+  @doc """
+  The credential provider a stored provider name belongs to on `module`: one
+  of its runtime providers by name, else its `c:named_credential_provider/0`.
+  Returns `{provider, named?}`, or nil when neither applies.
+  """
+  def stored_credential_provider(module, provider) when is_binary(provider) do
+    Code.ensure_loaded!(module)
+
+    case Enum.find(runtime_credential_providers(module), &(Atom.to_string(&1) == provider)) do
+      nil ->
+        if function_exported?(module, :named_credential_provider, 0),
+          do: {module.named_credential_provider(), true}
+
+      known ->
+        {known, known == named_provider(module)}
+    end
+  end
+
+  defp named_provider(module) do
+    if function_exported?(module, :named_credential_provider, 0),
+      do: module.named_credential_provider()
+  end
+
+  @doc "The credential kind `module` fixes, or nil; see `c:fixed_credential_kind/0`."
+  def fixed_credential_kind(module) do
+    Code.ensure_loaded!(module)
+    if function_exported?(module, :fixed_credential_kind, 0), do: module.fixed_credential_kind()
   end
 
   def credential_file(module) do
@@ -494,6 +606,12 @@ defmodule Tightbeam.Harness do
   end
 
   @optional_callbacks legacy_credential_names: 2,
+                      local_only?: 0,
+                      rails_path: 1,
+                      home_projected: 2,
+                      process_identity_dir: 1,
+                      fixed_credential_kind: 0,
+                      named_credential_provider: 0,
                       api_key_sign_in: 3,
                       credential_banked: 1,
                       daemon_credential: 1,
@@ -738,7 +856,9 @@ defmodule Tightbeam.Harness do
   # The wire still names the login-home source `nativeCli`, as released CLIs send it.
   def onboarding_source(ceremony, phase, :subscription, nil)
       when ceremony in @login_home_ceremonies and phase in ["begin", "finish"],
-      do: {:error, {:credential_source, "this subscription onboarding requires nativeCli"}}
+      do: {:error,
+         {:credential_source,
+          "the tightbeam CLI on this host is older than the gateway; refresh it, then sign in again"}}
 
   def onboarding_source(_ceremony, _phase, _kind, nil), do: {:ok, :interactive}
 

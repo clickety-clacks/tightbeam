@@ -878,29 +878,32 @@ defmodule Tightbeam.TerminalCredentialFailure do
       "sign-in for #{harness}; run on #{host}: #{onboard}."
   end
 
-  defp credential_fact_provider("pi", "opencode_go"), do: "opencode_go"
-  defp credential_fact_provider("pi", _named_local_provider), do: "local_openai"
-  defp credential_fact_provider(_harness, provider), do: provider
-
-  defp onboarding_command(harness, provider) do
-    command =
-      harness
-      |> onboarding_provider(provider)
-      |> Credentials.onboard_command()
-
-    if harness == "pi" and provider != "opencode_go" do
-      String.replace(command, "<provider-name>", provider)
-    else
-      command
+  # The harness adapter says which of its credential providers a stored
+  # provider name belongs to; an endpoint the operator named belongs to the
+  # adapter's named-endpoint provider.
+  defp credential_fact_provider(harness, provider) do
+    case stored_provider(harness, provider) do
+      {owner, _named?} -> Atom.to_string(owner)
+      nil -> provider
     end
   end
 
-  defp onboarding_provider("pi", "opencode_go"), do: :opencode_go
-  defp onboarding_provider("pi", _named_local_provider), do: :local_openai
-  defp onboarding_provider(_harness, "openai"), do: :openai
-  defp onboarding_provider(_harness, "anthropic"), do: :anthropic
-  defp onboarding_provider(_harness, "cursor"), do: :cursor
-  defp onboarding_provider(_harness, "fixture_provider"), do: :fixture_provider
+  defp onboarding_command(harness, provider) do
+    case stored_provider(harness, provider) do
+      {owner, true} ->
+        owner |> Credentials.onboard_command() |> String.replace("<provider-name>", provider)
+
+      {owner, false} ->
+        Credentials.onboard_command(owner)
+
+      nil ->
+        raise ArgumentError, "no #{harness} sign-in exists for provider #{inspect(provider)}"
+    end
+  end
+
+  defp stored_provider(harness, provider) do
+    Credentials.stored_credential_provider(harness, provider)
+  end
 
   defp reconcile_delivery_in_txn(txn, incident_id, user_id, now) do
     incident = get_in_txn(txn, incident_id)
