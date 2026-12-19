@@ -2,7 +2,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   @moduledoc false
 
   alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Placement, ProviderAccounts}
-  alias Tightbeam.Harness.{Claude, ClaudeCli, Support}
+  alias Tightbeam.Harness.{Claude, ClaudeCli, Codex, Support}
 
   @supported_harnesses ~w(claude codex)
   @error_limit 512
@@ -196,7 +196,9 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       {:inconclusive, "recovery check timed out during binary selection"}
     else
       root = Path.join(host_config.base_dir, "adapters")
-      command = selection_script(path, home, selection_command(harness, root, pin, host_config))
+      prelude = selection_prelude(harness, pin, host_config)
+      selector = selection_command(harness, root, pin, host_config)
+      command = selection_script(path, home, prelude, selector)
 
       case port_command(host_config, command, timeout_ms, @selection_output_limit,
              stderr_to_stdout: false
@@ -222,7 +224,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     end
   end
 
-  defp selection_script(path, home, selector) do
+  defp selection_script(path, home, prelude, selector) do
     env = ~s(env -i PATH="$probe_path" HOME=#{Support.shell_quote(home)})
 
     # Resolve through the host's configured PATH while HOME still belongs to
@@ -235,6 +237,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       *) exit #{@node_unavailable_exit} ;;
     esac
     [ -x "$probe_node" ] || exit #{@node_unavailable_exit}
+    #{prelude}
     exec #{env} #{selector}
     """
   end
@@ -255,9 +258,27 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     override <> node_selector(script, args)
   end
 
-  defp selection_command("codex", root, pin, _host_config) do
-    node_selector(binary_selection_program("codex"), [root, "codex", pin || ""])
+  # `selection_script/4` has put the engine this host's sessions launch in
+  # `codex_engine`. Run the bundled one with the Node already resolved.
+  defp selection_command("codex", _root, _pin, _host_config) do
+    script = """
+    const engine = process.argv[1];
+    const command = engine.endsWith('/@openai/codex/bin/codex.js')
+      ? [process.execPath, engine]
+      : [engine];
+    process.stdout.write(JSON.stringify({command}));
+    """
+
+    node_selector(script, []) <> ~s( "$codex_engine")
   end
+
+  defp selection_prelude("codex", pin, host_config) do
+    assignment = Codex.session_engine_assignment(pin, host_config.base_dir)
+
+    ~s|codex_engine=$(PATH="$probe_path"; export PATH; #{assignment}; printf %s "$codex_engine")|
+  end
+
+  defp selection_prelude("claude", _pin, _host_config), do: ""
 
   defp node_selector(script, args) do
     # This prefix distinguishes Node startup failures from selector failures
@@ -275,8 +296,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
   defp decode_selected_binary("codex", output) do
     case JSON.decode(String.trim(output)) do
-      {:ok, %{"command" => command, "source" => source}}
-      when is_list(command) and source in ["pin", "path", "bundle"] ->
+      {:ok, %{"command" => command}} when is_list(command) ->
         if command != [] and Enum.all?(command, &(is_binary(&1) and &1 != "")) do
           {:ok, command}
         else
@@ -287,68 +307,6 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         {:uncheckable, "the selected harness CLI is unavailable"}
     end
   end
-
-  @doc false
-  def binary_selection_program("claude"), do: ClaudeCli.selection_program()
-
-  def binary_selection_program("codex") do
-    """
-    const fs = require('node:fs');
-    const path = require('node:path');
-    const {createRequire} = require('node:module');
-    const {spawnSync} = require('node:child_process');
-    const [root, vendor, pin] = process.argv.slice(1);
-    function bundle() {
-      const adapter = createRequire(path.join(root, 'package.json'));
-      const entry = adapter.resolve('@agentclientprotocol/codex-acp');
-      return createRequire(entry).resolve('@openai/codex/bin/codex.js');
-    }
-    function lookup(name) {
-      if (name.includes(path.sep)) return path.resolve(name);
-      for (const directory of (process.env.PATH || '').split(path.delimiter)) {
-        const candidate = path.resolve(directory, name);
-        try {
-          fs.accessSync(candidate, fs.constants.X_OK);
-          if (!fs.statSync(candidate).isDirectory()) return candidate;
-        } catch {}
-      }
-      return null;
-    }
-    function answersVersion(file, bundled) {
-      const nodeBundle = bundled && vendor === 'codex';
-      const result = spawnSync(nodeBundle ? process.execPath : file,
-        nodeBundle ? [file, '--version'] : ['--version'],
-        {encoding: 'utf8', timeout: 1200, env: process.env});
-      return !result.error && result.status === 0;
-    }
-    let selected = pin || null;
-    let source = pin ? 'pin' : 'bundle';
-    let isBundle = false;
-    if (!pin) {
-      const candidate = lookup(vendor);
-      if (candidate && answersVersion(candidate, false)) {
-        selected = candidate;
-        source = 'path';
-      }
-    }
-    if (!selected) {
-      try {
-        selected = bundle();
-        isBundle = true;
-      } catch {}
-    }
-    if (!selected) {
-      process.stdout.write(JSON.stringify({error: 'selected CLI is unavailable'}));
-    } else {
-      const command = isBundle && vendor === 'codex'
-        ? [process.execPath, selected]
-        : [selected];
-      process.stdout.write(JSON.stringify({command, source}));
-    }
-    """
-  end
-
-  def binary_selection_program(_harness), do: raise(ArgumentError, "unsupported recovery harness")
 
   defp harness_atom("claude"), do: :claude
   defp harness_atom("codex"), do: :codex

@@ -3341,9 +3341,9 @@ defmodule Tightbeam.Wakes do
   end
 
   @doc false
-  def preserve_failed_intent_for_terminal_in_txn(txn, turn_seq, adapter_retry? \\ false)
+  def preserve_failed_intent_for_terminal_in_txn(txn, turn_seq, assessment \\ %{})
 
-  def preserve_failed_intent_for_terminal_in_txn(%Txn{} = txn, turn_seq, adapter_retry?)
+  def preserve_failed_intent_for_terminal_in_txn(%Txn{} = txn, turn_seq, assessment)
       when is_integer(turn_seq) and turn_seq > 0 do
     case Txn.q(
            txn,
@@ -3351,7 +3351,7 @@ defmodule Tightbeam.Wakes do
            [turn_seq]
          ) do
       [[^turn_seq, "failed", error, wake_id, request_ref, prompt, ended_at]] ->
-        disposition = Tightbeam.Harness.FailureEvidence.terminal_retry(error, adapter_retry?)
+        disposition = Tightbeam.Harness.FailureEvidence.terminal_retry(error, assessment)
 
         Txn.q(
           txn,
@@ -3389,7 +3389,7 @@ defmodule Tightbeam.Wakes do
     end
   end
 
-  def preserve_failed_intent_for_terminal_in_txn(%Txn{}, _turn_seq, _adapter_retry?),
+  def preserve_failed_intent_for_terminal_in_txn(%Txn{}, _turn_seq, _assessment),
     do: :not_retryable
 
   # A captured discussion remains in custody until its carrying turn finishes

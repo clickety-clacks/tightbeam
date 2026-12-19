@@ -66,6 +66,27 @@ def log_text(log):
     return re.sub(r'^\ufeff?\d{4}-\d\d-\d\dT\S+Z ', '', text, flags=re.M)
 
 
+STAMP = r'^\ufeff?\d{4}-\d\d-\d\dT\S+Z '
+
+
+def gate_log(job_log, workflow):
+    """Cut the gate step's text out of its job's log.
+
+    A job log is its steps' logs in order. The gate's text starts at the
+    runner's `Run <first script line>` header and ends at the runner's exit
+    line. Step output can print lines like either, so take the first such
+    header and the last exit line: a wrong cut can only add text, and the gate
+    checks refuse added text (a second exit line, or anything after Cargo's
+    summary) just as they would refuse it inside the step itself."""
+    step = workflow.split(f'      - name: {GATE}\n', 1)[-1].split('\n      - ', 1)[0]
+    script = re.search(r'^        run: \|\n +(\S[^\n]*)$', step, re.M)
+    start = script and re.search(STAMP + re.escape(f'##[group]Run {script[1]}') + '$', job_log, re.M)
+    require(start, 'failed job did not reach authoritative gates')
+    exits = re.compile(STAMP + r'##\[error\]Process completed with exit code \d+\.$\n?', re.M)
+    end = max((line.end() for line in exits.finditer(job_log, start.start())), default=len(job_log))
+    return job_log[start.start():end]
+
+
 def gate_failures(log):
     text = log_text(log)
     exits = re.findall(r'^##\[error\]Process completed with exit code (\d+)\.$', text, re.M)
@@ -218,15 +239,16 @@ def prepare(args):
             'prior candidate predates targeted recovery; its original workflow cannot consume a request')
     attempt_path = f'repos/{repo}/actions/runs/{args.prior_run_id}/attempts/{run["run_attempt"]}'
     jobs = pages(attempt_path + '/jobs', 'jobs')
-    archive = ZipFile(io.BytesIO(api(attempt_path + '/logs')))
     logs = {}
     for job in jobs:
         if job['name'].startswith('test ') and job['conclusion'] == 'failure':
             platform = job['name'][len('test '):]
             gates = [s for s in job['steps'] if s['name'] == GATE]
             require(len(gates) == 1, 'failed job did not reach authoritative gates')
-            path = f'{job["name"]}/{gates[0]["number"]}_{GATE}.txt'
-            logs[platform] = archive.read(path).decode('utf-8-sig')
+            # The attempt's whole log archive can be too large to download;
+            # the failed job's own log holds every step, so cut out the gate.
+            job_log = api(f'repos/{repo}/actions/jobs/{job["id"]}/logs').decode('utf-8-sig')
+            logs[platform] = gate_log(job_log, workflow)
     plan = validate(run, jobs, logs, json.loads(args.tests), repo, args.candidate_branch, args.candidate_sha, workflow=workflow)
     plan['request_run_id'] = os.environ['GITHUB_RUN_ID']
     plan['request_workflow_sha'] = os.environ['GITHUB_WORKFLOW_SHA']

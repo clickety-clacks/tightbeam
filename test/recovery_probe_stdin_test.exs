@@ -96,6 +96,34 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     assert elapsed < 15_000
   end
 
+  for ssh <- [nil, "fixture@remote"] do
+    @tag :tmp_dir
+    test "Codex recovery runs the engine sessions launch, ssh: #{inspect(ssh)}", ctx do
+      if unquote(ssh), do: fake_ssh!(ctx.tmp_dir)
+      bundled = fake_codex_adapter!(ctx.tmp_dir)
+      on_path = fake_cli!(ctx.tmp_dir, "codex", @codex_help, @codex_features)
+      with_fixture_path(ctx.tmp_dir)
+      with_env("CODEX_PATH", nil)
+
+      assert {{:succeeded, nil}, _} = run(ctx, "codex", nil, unquote(ssh), 20_000)
+      assert File.exists?(bundled <> ".called")
+      refute File.exists?(on_path <> ".called")
+      File.rm!(bundled <> ".called")
+
+      inherited = fake_cli!(ctx.tmp_dir, "inherited codex", @codex_help, @codex_features)
+      with_env("CODEX_PATH", inherited)
+      assert {{:succeeded, nil}, _} = run(ctx, "codex", nil, unquote(ssh), 20_000)
+      assert File.exists?(inherited <> ".called")
+      File.rm!(inherited <> ".called")
+
+      set = fake_cli!(ctx.tmp_dir, "set-codex", @codex_help, @codex_features)
+      assert {{:succeeded, nil}, _} = run(ctx, "codex", set, unquote(ssh), 20_000)
+      assert File.exists?(set <> ".called")
+
+      for other <- [bundled, on_path, inherited], do: refute(File.exists?(other <> ".called"))
+    end
+  end
+
   @tag :tmp_dir
   test "SSH recovery resolves Node with the target host's login PATH and HOME", ctx do
     remote_bin = Path.join(ctx.tmp_dir, "remote-bin")
@@ -221,6 +249,26 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     assert elapsed < 15_000
   end
 
+  defp fake_codex_adapter!(dir) do
+    modules = Path.join(dir, "adapters/node_modules")
+    entry = Path.join(modules, "@agentclientprotocol/codex-acp/dist/index.js")
+    engine = Path.join(modules, "@openai/codex/bin/codex.js")
+    adapter = Path.join(modules, ".bin/codex-acp")
+    for path <- [entry, engine, adapter], do: File.mkdir_p!(Path.dirname(path))
+    File.write!(entry, "")
+    File.ln_s!(entry, adapter)
+
+    File.write!(engine, """
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    if (args[1] === "--help") console.log(#{JSON.encode!(Enum.join(@codex_help, " "))});
+    else if (args[0] === "features") console.log(#{JSON.encode!(Enum.join(@codex_features, " "))});
+    else fs.writeFileSync(__filename + ".called", "");
+    """)
+
+    engine
+  end
+
   defp fake_claude_adapter!(dir, version \\ "2.1.337") do
     root = Path.join(dir, "adapters")
     package = Path.join(root, "node_modules/@agentclientprotocol/claude-agent-acp")
@@ -291,8 +339,9 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     on_exit(fn -> System.put_env("PATH", path) end)
   end
 
-  defp with_claude_override(value) do
-    env = "CLAUDE_CODE_EXECUTABLE"
+  defp with_claude_override(value), do: with_env("CLAUDE_CODE_EXECUTABLE", value)
+
+  defp with_env(env, value) do
     previous = System.get_env(env)
     set_override(env, value)
     on_exit(fn -> set_override(env, previous) end)

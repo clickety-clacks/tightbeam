@@ -59,6 +59,13 @@ The compatibility cells never run these.
   waiting answer reaches the sending session exactly once, the earlier conversation shows nothing before its
   retry, and a further restart replays neither. Agent 0.2.21, whose `focus --follow` marks answers delivered,
   fails this scenario; 0.2.22 and newer pass.
+- `refused-receipt` (about six minutes): the Server refuses the handoff receipt (400 `unsupported`) for
+  a request answered by its automatic default, and for one answered on the connection that sent it. The
+  gateway tries each once, ends it, and `harklight-ack` says Harklight refused it. A held receipt is not
+  tried until `harklight-ack` settles it. A row an earlier gateway kept retrying ends after one
+  attempt and stays ended across a restart, as does one refused as 409 `not_answered`. A receipt
+  refused for a key conflict completes under a new key, and one sent while the Server is down keeps
+  its key and journal and completes when the Server is back.
 - `shared-feed` (about seven minutes, needs Agent 0.2.22 and Server 0.2.49 or newer): the gateway runs with
   `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`, its focus follower on as by default. Three sessions open eighteen conversations; there is one
   listener process for them throughout and the gateway's open file handles do not grow with them.

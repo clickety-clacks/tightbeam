@@ -27,7 +27,8 @@ for {scenario, module} <- [
       {"quiet-conversations", Tightbeam.E2E.HarklightQuietConversationsTest},
       {"shared-feed", Tightbeam.E2E.HarklightSharedFeedTest},
       {"agent-stderr", Tightbeam.E2E.HarklightAgentStderrTest},
-      {"pending-answer", Tightbeam.E2E.HarklightPendingAnswerTest}
+      {"pending-answer", Tightbeam.E2E.HarklightPendingAnswerTest},
+      {"refused-receipt", Tightbeam.E2E.HarklightRefusedReceiptTest}
     ] do
   defmodule module do
     use Tightbeam.E2E.Case, area: "harklight", legs: :none, async: false
