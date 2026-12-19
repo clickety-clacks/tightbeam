@@ -175,18 +175,16 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
     assert patched =~ "developerInstructions: request._meta?.developerInstructions"
 
     instruction = "developerInstructions: request._meta?.developerInstructions"
-    assert Enum.count(String.split(patched, instruction)) - 1 == 2
+    assert Enum.count(String.split(patched, instruction)) - 1 == 1
 
-    [_, after_resume_session] =
-      String.split(patched, "async resumeSession(request) {", parts: 2)
+    # Resume and load both build their thread/resume params in restoreSession.
+    [_, after_restore_session] =
+      String.split(patched, "async restoreSession(request, onSubscribed, options) {", parts: 2)
 
-    [resume_session, _] =
-      String.split(after_resume_session, "async loadSession(request) {", parts: 2)
+    [restore_session, _] =
+      String.split(after_restore_session, "async resumeSession(", parts: 2)
 
-    [_, load_session] = String.split(patched, "async loadSession(request) {", parts: 2)
-
-    assert resume_session =~ instruction
-    assert load_session =~ instruction
+    assert restore_session =~ instruction
 
     refute patched =~
              "threadStart({\n      modelProvider: this.getModelProvider(),\n      cwd: request.cwd,\n      developerInstructions"
@@ -411,21 +409,23 @@ defmodule Tightbeam.HarnessAdapterPatchTest do
         "      ...developerInstructions !== void 0 && { developerInstructions }\n" <>
         "    });\n" <>
         "  }\n" <>
-        "  async resumeSession(request) {\n" <>
-        "    await this.resumeThreadWithInstructions({\n" <>
+        "  async restoreSession(request, onSubscribed, options) {\n" <>
+        "    const params = {\n" <>
         "      excludeTurns: true,\n" <>
-        "      modelProvider: await this.getResumeModelProvider(),\n" <>
+        "      config: config2,\n" <>
+        "      cwd: request.cwd,\n" <>
+        "      runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],\n" <>
+        "      ...!restoreModel && { modelProvider },\n" <>
         "      threadId: request.sessionId,\n" <>
         "      ...instructions?.text !== void 0 ? { developerInstructions: instructions.developerInstructions } : {}\n" <>
-        "    }, request, previousInstructions);\n" <>
+        "    };\n" <>
+        "    const response = await this.resumeThread(params);\n" <>
         "  }\n" <>
-        "  async loadSession(request) {\n" <>
-        "    await this.resumeThreadWithInstructions({\n" <>
-        "      excludeTurns: true,\n" <>
-        "      modelProvider: await this.getResumeModelProvider(),\n" <>
-        "      threadId: request.sessionId,\n" <>
-        "      ...instructions?.text !== void 0 ? { developerInstructions: instructions.developerInstructions } : {}\n" <>
-        "    }, request, previousInstructions);\n" <>
+        "  async resumeSession(request, onSubscribed, options) {\n" <>
+        "    const { response, ...metadata } = await this.restoreSession(request, onSubscribed, options);\n" <>
+        "  }\n" <>
+        "  async loadSession(request, onSubscribed, options) {\n" <>
+        "    const { response, ...metadata } = await this.restoreSession(request, onSubscribed, options);\n" <>
         "  }\n"
 
     File.mkdir_p!(Path.dirname(binary))
