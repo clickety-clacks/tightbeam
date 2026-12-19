@@ -116,6 +116,48 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     assert incidents(ctx, machine) == incidents_before,
            "credential incidents changed: #{inspect(incidents(ctx, machine))}"
 
+    # A sign-in made through Tightbeam lives in a login home instead. Only its
+    # file is old here; the native profile's was just saved and is not due.
+    slot_home = Path.join([ctx.base_dir, "homes", machine, "antigravity"])
+    login_home = Path.expand(Path.join([slot_home, ".tightbeam", "login-homes", "e2e-epoch"]))
+    login_profile = Path.join([login_home, ".gemini", "antigravity-cli"])
+    login_token = Path.join(login_profile, "antigravity-oauth-token")
+
+    commit_login_home = fn ->
+      File.touch!(token, System.os_time(:second))
+
+      for dir <- [login_home, Path.join(login_home, ".gemini"), login_profile] do
+        File.mkdir_p!(dir)
+        File.chmod!(dir, 0o700)
+      end
+
+      File.write!(login_token, @placeholder)
+      File.chmod!(login_token, 0o600)
+      File.touch!(login_token, saved_at)
+
+      sql!(ctx, """
+      INSERT INTO account_home_epochs (accountId, epoch, path)
+      SELECT id, 'e2e-epoch', '#{login_home}' FROM provider_accounts
+      WHERE harness='antigravity' AND slot='shared' AND host='#{machine}';
+      """)
+
+      File.rename!(ctx.gateway.log_path, ctx.gateway.log_path <> ".native-profile")
+      :ok
+    end
+
+    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, commit_login_home, [])
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+
+    assert await(fn -> File.read!(ctx.gateway.log_path) =~ not_renewed end),
+           "the gateway did not ask agy to renew the login home's sign-in:\n" <>
+             File.read!(ctx.gateway.log_path)
+
+    assert File.regular?(Path.join(login_profile, "installation_id")),
+           "agy never ran in the login home"
+
+    assert File.stat!(login_token, time: :posix).mtime == saved_at
+    assert File.read!(login_token) == @placeholder
+
     assert_rows(ctx, rows)
   end
 

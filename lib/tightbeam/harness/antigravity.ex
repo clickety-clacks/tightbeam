@@ -212,6 +212,10 @@ defmodule Tightbeam.Harness.Antigravity do
   @doc false
   def native_account_kind, do: :subscription
 
+  # Antigravity's login lives in its profile, not the credential store.
+  @impl true
+  def fixed_credential_kind, do: native_account_kind()
+
   @usage_timeout_ms 30_000
 
   @impl true
@@ -243,7 +247,7 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   # agy has no command that only renews; it refreshes its Google sign-in, and
-  # saves it to the file storage Tightbeam forces in the native home, on any
+  # saves it to the file storage Tightbeam forces in its sign-in home, on any
   # authenticated call. `agy usage` is the lightest one: it reads quota
   # without a model turn. Google ends a refresh token unused for six months,
   # and agy refreshes the access token hourly, so one call a day once the file
@@ -255,16 +259,17 @@ defmodule Tightbeam.Harness.Antigravity do
     do:
       Support.renewal_due_by_file(
         context,
-        token_file(renewal_target(context)),
+        context |> renewal_target() |> then(&token_file(&1, renewal_home(context, &1))),
         @sign_in_renew_after_ms
       )
 
   @impl true
   def renew_sign_in(context) do
     target = renewal_target(context)
+    home = renewal_home(context, target)
 
-    Support.renewal_by_file(context, token_file(target), fn ->
-      case capacity_usage(target, %{}) do
+    Support.renewal_by_file(context, token_file(target, home), fn ->
+      case capacity_usage(target, %{home: home}) do
         {:ok, _sample} -> :ok
         {:error, error} -> {:error, error}
       end
@@ -280,23 +285,34 @@ defmodule Tightbeam.Harness.Antigravity do
     }
   end
 
-  defp token_file(target),
+  # The shared login's home, as launches resolve it: the login home of a sign-in
+  # made through Tightbeam, else one `account_config/2` reads as the native
+  # profile.
+  defp renewal_home(context, target) do
+    config = Map.get(context.options, :account_writer_config) || %{}
+    Tightbeam.Credentials.resolved_home(config, target, id(), "shared")
+  end
+
+  defp token_file(target, home),
     do:
       Path.join([
-        target_configuration(target).home,
+        account_config(target_configuration(target), home).home,
         ".gemini",
         "antigravity-cli",
         "antigravity-oauth-token"
       ])
 
-  # The shared account reads the host's native profile; a provider account
-  # reads its own login home.
+  # An account signed in through Tightbeam reads its own login home; a shared
+  # login that was not reads the host's native profile.
   @impl true
   def capacity_usage(target, capacity_request) do
     config =
       case capacity_request do
         %{account: %{"slot" => "acct_" <> _}, home: home} when is_binary(home) ->
           %{target_configuration(target) | home: home}
+
+        %{home: home} when is_binary(home) ->
+          account_config(target_configuration(target), home)
 
         _ ->
           target_configuration(target)
@@ -1103,28 +1119,6 @@ defmodule Tightbeam.Harness.Antigravity do
           {:error, reason} ->
             launch_refusal(:antigravity_provision_failed, inspect(reason))
         end
-    end
-  end
-
-  @doc false
-  def native_onboarding(target) do
-    with :ok <- ensure_managed(target),
-         :ok <- native_ready(target),
-         config <- target_configuration(target),
-         :ok <- prepare_login_profile(target, config) do
-      {:ok, %{status: "native_login", binary: config.binary, home: config.home}}
-    else
-      {:error, %{code: _}} = error ->
-        error
-
-      {:error, {code, detail}} when is_atom(code) and is_binary(detail) ->
-        launch_refusal(code, detail)
-
-      {:error, detail} when is_binary(detail) ->
-        launch_refusal(:unverified_antigravity_native_home, detail)
-
-      {:error, reason} when is_atom(reason) ->
-        launch_refusal(reason)
     end
   end
 

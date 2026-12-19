@@ -284,6 +284,10 @@ defmodule Tightbeam.Harness.Pi do
   @impl true
   def runtime_credential_providers, do: [:opencode_go, :local_openai]
 
+  # Endpoints the operator names are local OpenAI-compatible providers.
+  @impl true
+  def named_credential_provider, do: :local_openai
+
   @impl true
   def persisted_credential_provider(provider) when provider in ["opencode_go", :opencode_go],
     do: :opencode_go
@@ -825,8 +829,46 @@ defmodule Tightbeam.Harness.Pi do
 
   # Pi signs in to OpenCode Go with the plan's API key, stored in Pi's own
   # auth.json record shape in the login's PI_CODING_AGENT_DIR.
+  #
+  # Recorded 2026-08-23 against OpenCode Go with a valid key: a Pi-shaped
+  # Responses request returned 200 and Pi reported `stop_reason=stop`. The
+  # floor of 16 output tokens is the provider minimum Pi applies itself. Only a
+  # 401 says the key is bad; another refusal may be about the model.
   @impl true
-  def api_key_sign_in(target, path, opts), do: account_sign_in(target, path, opts)
+  def api_key_sign_in(target, path, opts) do
+    with {:ok, step} <- account_sign_in(target, path, opts) do
+      {:ok,
+       Map.merge(step, %{
+         "keyVariable" => "OPENCODE_API_KEY",
+         "validate" => %{
+           "name" => "OpenCode Go",
+           "method" => "POST",
+           "url" => "https://opencode.ai/zen/go/v1/responses",
+           "headers" => %{
+             "authorization" => "Bearer {{secret}}",
+             "x-opencode-client" => "pi",
+             "x-opencode-session" => "{{requestId}}",
+             "x-client-request-id" => "{{requestId}}",
+             "content-type" => "application/json"
+           },
+           "body" => %{
+             "model" => "{{model}}",
+             "input" => [
+               %{
+                 "role" => "user",
+                 "content" => [%{"type" => "input_text", "text" => "Reply with OK."}]
+               }
+             ],
+             "max_output_tokens" => 16,
+             "stream" => false,
+             "store" => false
+           },
+           "model" => %{"setting" => "TIGHTBEAM_DEFAULT_MODEL", "prefix" => "opencode-go/"},
+           "rejectedStatuses" => [401]
+         }
+       })}
+    end
+  end
 
   @impl true
   def account_sign_in(_target, home, _opts) do

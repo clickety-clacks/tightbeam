@@ -116,6 +116,9 @@ defmodule HarnessAccountsRuntime do
       launch_options_on_second_accounts(config, machine, signed_in)
       turns_on_second_accounts(config, machine, signed_in)
       manage(ctx, signed_in)
+      antigravity_machine_default_signs_in_to_a_login_home!(ctx)
+      antigravity_refuses_an_api_key!(ctx)
+      cursor_key_is_checked_with_basic_auth!(ctx)
       api_keys_staged_by_adapter_steps!(ctx, base)
     after
       Supervisor.stop(listener)
@@ -447,6 +450,50 @@ defmodule HarnessAccountsRuntime do
     end
 
     assert {:ok, [[0]]} = DB.query(db, "SELECT count(*) FROM account_writer_leases")
+  end
+
+  # Antigravity's machine-default sign-in runs the adapter's own step into a
+  # fresh login home for the shared login, as Claude's does.
+  defp antigravity_machine_default_signs_in_to_a_login_home!(%{
+         cli: cli,
+         db: db,
+         machine: machine
+       }) do
+    output = cli.(["onboard", "antigravity"], [])
+    assert output =~ ~s("status": "onboarded")
+
+    assert %{path: home} = ProviderAccounts.committed_home(db, machine, :antigravity, "shared")
+    assert Tightbeam.Homes.login_home?(home)
+
+    assert File.read!(Path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token")) ==
+             "synthetic-antigravity-token"
+
+    assert %{"loginState" => "signed_in"} =
+             ProviderAccounts.for_slot(db, machine, :antigravity, "shared")
+  end
+
+  defp antigravity_refuses_an_api_key!(%{cli: cli}) do
+    output =
+      cli.(["onboard", "antigravity", "--api-key"], stdin: "synthetic-key", expect_failure: true)
+
+    assert output =~ "antigravity takes no API key"
+  end
+
+  # Cursor's own URL is not redirected in tests, so the request it is asked to
+  # make is read from the gateway's begin.
+  defp cursor_key_is_checked_with_basic_auth!(%{port: port}) do
+    params = %{provider: "cursor", kind: "apiKey", phase: "begin"}
+
+    assert {200, %{"result" => %{"signIn" => %{"validate" => check}, "leaseId" => lease}}} =
+             request(port, params)
+
+    assert %{
+             "method" => "GET",
+             "url" => "https://api.cursor.com/v0/me",
+             "headers" => %{"authorization" => "Basic {{secretBasic}}"}
+           } = check
+
+    assert {200, _} = request(port, %{params | phase: "cancel"} |> Map.put(:leaseId, lease))
   end
 
   # A machine's API key is staged by the step its adapter names: Claude's is

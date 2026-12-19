@@ -15,7 +15,7 @@ Every harness supports more than one account: Claude, Codex, Pi and Antigravity.
 | Pi | `opencode-go` | An OpenCode Go API key, read from stdin: `printenv OPENCODE_API_KEY \| tightbeam onboard opencode-go --account new --label Work`. |
 | Antigravity | `antigravity` | Antigravity's own Google sign-in, run in a private profile at the account's login home through the verified Antigravity runtime. |
 
-The sign-in step comes from the harness adapter: the gateway asks the adapter how to sign in, the CLI carries that step out, and the adapter confirms the sign-in before the account is marked signed in. A machine's default Claude or Codex subscription (`tightbeam onboard anthropic` or `tightbeam onboard openai` without `--account`) uses the same step. Antigravity's machine default keeps its own native sign-in (`tightbeam onboard antigravity` without `--account`), and Pi has no default subscription: its accounts sign in with an OpenCode Go key. Cursor keeps one API key per machine (`tightbeam onboard cursor --api-key`) and has no separate accounts.
+The sign-in step comes from the harness adapter: the gateway asks the adapter how to sign in, the CLI carries that step out, and the adapter confirms the sign-in before the account is marked signed in. A machine's default Claude, Codex or Antigravity subscription (`tightbeam onboard anthropic`, `tightbeam onboard openai` or `tightbeam onboard antigravity` without `--account`) uses the same step. Claude's and Antigravity's machine defaults sign in to a fresh login home for the shared login, which their adapters then launch from. Pi has no default subscription: its accounts sign in with an OpenCode Go key. Cursor keeps one API key per machine (`tightbeam onboard cursor --api-key`) and has no separate accounts.
 
 ### The sign-in step, for harness adapters
 
@@ -29,7 +29,7 @@ The sign-in step comes from the harness adapter: the gateway asks the adapter ho
   - `"expect"`: absolute paths the program must leave non-empty. Use it for a vendor sign-in that exits zero when it is cancelled.
 - `"secret"` reads a value from stdin and writes `template` to `path`, with every `{{secret}}` string replaced by the value.
 
-A machine's API key (`tightbeam onboard <provider> --api-key`) is staged the same way. The adapter's `api_key_sign_in/3` returns a step for the staging directory. The CLI reads the key from stdin and checks it with the provider first, then runs the step. A `"secret"` step writes the key through its template. A `"program"` step with `"stdin": "secret"` runs the program with the key on stdin (Codex's `codex login --with-api-key`), so the key never appears in an argument or the environment. A harness without `api_key_sign_in/3` takes no API key.
+A machine's API key (`tightbeam onboard <provider> --api-key`) is staged the same way. The adapter's `api_key_sign_in/3` returns a step for the staging directory. The CLI reads the key from stdin and checks it with the provider first, then runs the step. The step names that check as `"validate"`: the one request to make (`"method"`, `"url"`, `"headers"` and an optional JSON `"body"`, filled from `{{secret}}`, `{{secretBasic}}`, `{{requestId}}` and `{{model}}`), the `"model"` setting it needs, if any, and the `"rejectedStatuses"` that mean the key itself is bad. It also names `"keyVariable"`, the environment variable shown in the hint for piping the key in. A `"secret"` step writes the key through its template. A `"program"` step with `"stdin": "secret"` runs the program with the key on stdin (Codex's `codex login --with-api-key`), so the key never appears in an argument or the environment. A harness without `api_key_sign_in/3` takes no API key.
 
 Other credential rules are also the adapter's:
 - `credential_auth_dir/2` names a store outside every harness home (Cursor's API key). Tightbeam banks the credential there in an owner-only directory.
@@ -39,6 +39,9 @@ Other credential rules are also the adapter's:
 - `auth_event_needs_confirmation?/1` marks authentication evidence that stays ambiguous until it is confirmed.
 - `account_credential_removal/0` says whether a login can be deleted as files.
 - `api_key_is_plan?/0` says the harness's API key is a usage plan's login, so automatic switching includes it.
+- `local_only?/0`, `rails_path/1`, `home_projected/2` and `process_identity_dir/1` describe a harness that runs as a dedicated local identity (Cursor): it runs only on the gateway's host, its hooks get the PATH its launcher needs, its projected home is prepared for that identity, and its process identity lives in its home.
+- `fixed_credential_kind/0` gives the credential kind of a login that is not banked in the credential store (Antigravity's profile).
+- `named_credential_provider/0` names the provider that holds credentials for endpoints the operator names (Pi's local OpenAI-compatible endpoints), so a recovery hint names the right `tightbeam onboard` command.
 
 ## Managing accounts
 

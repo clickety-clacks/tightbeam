@@ -244,8 +244,6 @@ Tightbeam.Placement -> Tightbeam.Credentials
 Tightbeam.Placement -> Tightbeam.Firehose.Publisher
 Tightbeam.Placement -> Tightbeam.GithubAuth
 Tightbeam.Placement -> Tightbeam.Harness
-Tightbeam.Placement -> Tightbeam.Harness.Antigravity
-Tightbeam.Placement -> Tightbeam.Harness.Cursor
 Tightbeam.Placement -> Tightbeam.Harness.Support
 Tightbeam.Placement -> Tightbeam.Homes
 Tightbeam.Placement -> Tightbeam.ProductionIdentityEnv

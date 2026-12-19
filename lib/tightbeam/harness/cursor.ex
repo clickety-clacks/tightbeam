@@ -110,6 +110,37 @@ defmodule Tightbeam.Harness.Cursor do
     end
   end
 
+  # Cursor's execution identity is a dedicated local user, so it runs only on
+  # the gateway's own host.
+  @impl true
+  def local_only?, do: true
+
+  # The dedicated identity's launcher pins PATH, so the rails hooks carry the
+  # helper directory ahead of the adapter's PATH.
+  @impl true
+  def rails_path(adapter_path), do: helper_path_dir() <> ":" <> adapter_path
+
+  # A projected home is readied for the dedicated identity: its runtime, access
+  # to the credential bank and its rails, whose digest the launch checks.
+  @impl true
+  def home_projected(home, %{config: config} = context) do
+    prepare_projection_runtime!(home)
+    grant_bank_access!(context.base_dir, Map.get(config, :cursor_execution_home))
+
+    sha256 =
+      project_execution_rails!(
+        Map.get(config, :cursor_execution_home),
+        context.rails,
+        path: context.rails_path,
+        publisher: Map.get_lazy(config, :cursor_rails_publisher, context.publisher)
+      )
+
+    [cursor_rails_sha256: sha256]
+  end
+
+  @impl true
+  def process_identity_dir(home), do: Path.join(home, ".tightbeam")
+
   @impl true
   def preflight_launch(target, _home, opts) do
     if local?(target) do
@@ -469,7 +500,16 @@ defmodule Tightbeam.Harness.Cursor do
        "method" => "secret",
        "prompt" => "Cursor API key",
        "path" => Path.join(path, @api_key_file),
-       "template" => "{{secret}}"
+       "template" => "{{secret}}",
+       "keyVariable" => "CURSOR_API_KEY",
+       # Cursor documents /v0/me with HTTP Basic authentication: the key is
+       # the username and the password is empty.
+       "validate" => %{
+         "name" => "cursor",
+         "method" => "GET",
+         "url" => "https://api.cursor.com/v0/me",
+         "headers" => %{"authorization" => "Basic {{secretBasic}}"}
+       }
      }}
   end
 

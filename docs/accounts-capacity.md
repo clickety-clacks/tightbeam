@@ -88,7 +88,8 @@ says it is due, and asks again on the hour after a renewal that did not work.
   off Claude answers that it cannot renew there.
 - **Antigravity** has no renew-only command. Its CLI refreshes and saves its
   Google sign-in on any authenticated call, so it runs `agy usage` once the
-  sign-in file in its native home is a day old.
+  sign-in file is a day old. That file is in the login home of a sign-in made
+  through Tightbeam, or in the native profile otherwise.
 - **Pi and Cursor** sign in with API keys (Pi: OpenCode Go and local
   providers), which do not expire, and answer `no_renewal`.
 
