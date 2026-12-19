@@ -91,7 +91,15 @@ an hour.
 - **Antigravity** has no renew-only command. Its CLI refreshes and saves its
   Google sign-in on any authenticated call, so it runs `agy usage` once the
   sign-in file is a day old. That file is in the login home of a sign-in made
-  through Tightbeam, or in the native profile otherwise.
+  through Tightbeam, or in the native profile otherwise. This needs `agy`
+  1.5.22, the version Tightbeam installs; 1.5.21, which it used to install on
+  macOS, has no `usage` command. A host still on 1.5.21 keeps launching, but its
+  sign-in is not renewed (the gateway log says "did not renew it") and its
+  capacity cannot be read. Upgrading or restarting Tightbeam does not replace
+  `agy`. The next `tightbeam onboard antigravity` for that host does, as does
+  running `tightbeam setup` again on it with
+  `TIGHTBEAM_ANTIGRAVITY_INTERACTIVE=true` in its environment. If you set
+  `TIGHTBEAM_ANTIGRAVITY_CLI`, replace that binary yourself.
 - **Pi and Cursor** sign in with API keys (Pi: OpenCode Go and local
   providers), which do not expire, and answer `no_renewal`.
 

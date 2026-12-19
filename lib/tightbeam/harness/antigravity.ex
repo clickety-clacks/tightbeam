@@ -15,7 +15,7 @@ defmodule Tightbeam.Harness.Antigravity do
     "enableTerminalSandbox" => false,
     "toolPermission" => "strict"
   }
-  @interactive_version "1.5.21"
+  @interactive_version "1.5.22"
   @release_manifest Path.expand("../../../priv/antigravity/releases.json", __DIR__)
   @external_resource @release_manifest
   @releases @release_manifest |> File.read!() |> JSON.decode!()
