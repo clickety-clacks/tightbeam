@@ -58,7 +58,12 @@
       "description": "Implement the credential callbacks so the gateway banks, checks, rechecks and retires the harness's shared credential without naming the harness: its credential file and format, hollow-credential reasons, the banked bytes, onboarding metadata, recheck support, terminal-authentication confirmation and its credential directory."
     },
     {
-      "id": "HB-12-SIGN-IN-RENEWAL",
+      "id": "HB-12-ACCOUNT-OUT",
+      "title": "Account ran out",
+      "description": "Recognise the provider's own error for an account that has used up its plan in failure_evidence, so automatic account switching can move unpinned sessions without core knowing the provider's wording. A harness with one login per machine declares a named divergence."
+    },
+    {
+      "id": "HB-13-SIGN-IN-RENEWAL",
       "title": "Sign-in renewal",
       "description": "Implement sign_in_renewal_due/1 and renew_sign_in/1 so the gateway renews the harness's sign-in before it expires through the vendor's own mechanism, judging when it is due without reading token bytes, or reports plainly that there is nothing to renew. A sign-in the adapter renews counts as working again, and the gateway clears the rejected marks recorded against it."
     }
@@ -172,6 +177,13 @@
         "negative"
       ],
       "oracle": "exact classification equals the expected classification; a missing positive envelope is an explicit named-divergence unsupported case"
+    },
+    "failure_evidence": {
+      "required_cases": [
+        "account_out",
+        "other_failure"
+      ],
+      "oracle": "the provider's used-up-account error is reported as rate-limit-dead with account evidence, and another failure is not; a harness without a second account is an explicit named-divergence unsupported case"
     },
     "fetch_catalog": {
       "required_cases": [

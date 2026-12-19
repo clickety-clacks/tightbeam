@@ -99,9 +99,20 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       const quota = process.env.QUOTA_DIR + "/" + encodeURIComponent(login);
       // A request small enough for what is left of the limit still runs.
       if (fs.existsSync(quota) && !text.includes("SMALL")) {
-        // This login has run out: the file holds the error it answers with.
-        const error = JSON.parse(fs.readFileSync(quota, "utf8"));
-        const refuse = () => send({ id: msg.id, error });
+        // This login has run out: the file holds the harness's own answer, an
+        // ACP error or (Antigravity) a notice in an otherwise ordinary reply.
+        const out = JSON.parse(fs.readFileSync(quota, "utf8"));
+        const refuse = () => {
+          if (!out.notice) return send({ id: msg.id, error: out });
+          send({
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: out.notice } }
+            }
+          });
+          send({ id: msg.id, result: { stopReason: "end_turn" } });
+        };
         if (!text.includes("SLOW")) return refuse();
         // A prompt that is still running when others fail.
         const poll = setInterval(() => {
@@ -147,21 +158,48 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     "fixture" => %{provider: "fixture_provider", model: "fixture-model", atom: :fixture}
   }
 
-  @codex_out %{
-    code: -32_603,
-    message: "usage limit reached",
-    data: %{codexErrorInfo: "usageLimitExceeded"}
+  # What each harness answers a prompt with once its account has run out.
+  @account_out %{
+    "codex" => %{
+      code: -32_603,
+      message: "Internal error",
+      data: %{
+        codexErrorInfo: "usageLimitExceeded",
+        message:
+          "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 8th, 2026 4:03 PM."
+      }
+    },
+    # Captured from a real session.
+    "claude" =>
+      Path.expand("fixtures/harness_recovery/main-wake-c2-claude.json", __DIR__)
+      |> File.read!()
+      |> JSON.decode!()
+      |> Map.fetch!("reason"),
+    # OpenCode Go's 429 body for a used-up plan, in Pi's rendering and
+    # Tightbeam's typed Pi turn error.
+    "pi" => %{
+      code: -32_603,
+      message:
+        ~s(Internal error: pi turn failed: 429: {"type":"GoUsageLimitError","message":"Weekly usage limit reached. Resets in 3 days. To continue using this model now, enable usage from your available balance: https://opencode.ai/go"}),
+      data: %{
+        errorKind: "pi_turn_failed",
+        piAttempts: 1,
+        transportAttempts: "unobserved",
+        finalError:
+          ~s(429: {"type":"GoUsageLimitError","message":"Weekly usage limit reached. Resets in 3 days. To continue using this model now, enable usage from your available balance: https://opencode.ai/go"})
+      }
+    },
+    "antigravity" => %{
+      notice:
+        "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 27m52s."
+    },
+    # Core has never heard of this one: only the adapter recognises it.
+    "fixture" => %{code: -32_603, message: "spent", data: %{errorKind: "fixture_account_out"}}
   }
 
-  # Claude's answer on a used-up plan, captured from a real session.
-  @claude_out Path.expand("fixtures/harness_recovery/main-wake-c2-claude.json", __DIR__)
-              |> File.read!()
-              |> JSON.decode!()
-              |> Map.fetch!("reason")
-
-  # Another of Claude's, captured the same way.
+  # Another of Claude's answers, captured the same way.
   @claude_spend_out %{
-    @claude_out
+    @account_out["claude"]
     | "message" =>
         "Internal error: You've hit your monthly spend limit · raise it at clau.de/usage-credits · your weekly limit resets Dec 22, 6am (UTC)"
   }
@@ -277,13 +315,16 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     # Two logins per harness: the shared one (serving) and a second one.
     accounts =
       for {harness, spec} <- @harnesses, into: %{} do
+        # A machine's default Pi login is an OpenCode Go key.
+        shared_kind = if harness == "pi", do: :api_key, else: :subscription
+
         {:ok, :ok} =
           ProviderAccounts.record_existing_shared(
             db,
             @host,
             spec.provider,
             harness,
-            "subscription",
+            shared_kind,
             "signed_in",
             "ok",
             now
@@ -298,7 +339,10 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
           ProviderAccounts.mark_signed_in(db, row["id"], %{"identityReason" => "not_checked"})
 
         if harness in @home_harnesses do
-          for {id, slot} <- [{shared, "shared"}, {row["id"], row["id"]}] do
+          for {id, slot, kind} <- [
+                {shared, "shared", shared_kind},
+                {row["id"], row["id"], :subscription}
+              ] do
             slot_home = Tightbeam.Homes.home_path(base, @host, spec.atom, slot)
             epoch = "epoch-#{slot}"
             home = Tightbeam.Homes.login_home(slot_home, epoch)
@@ -309,7 +353,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
                 db,
                 id,
                 %{"identityReason" => "not_checked"},
-                :subscription,
+                kind,
                 %{epoch: epoch, path: home}
               )
           end
@@ -661,20 +705,59 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
              })
   end
 
-  test "Claude's real limit message moves the session on its first failure", ctx do
-    %{shared: shared, second: second} = ctx.accounts["claude"]
-    [key] = sessions!(ctx, "claude", 1)
-    conversation = start_conversation(ctx, key, shared, "claude-shared")
-    assert %{value: %{"claude" => "on"}} = set_switching(ctx, "claude", "on")
+  for harness <- Map.keys(@harnesses) do
+    test "with switching on, a #{harness} session moves as soon as its provider says its account is out",
+         ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      login = login_of(ctx, harness, shared)
+      [key] = sessions!(ctx, harness, 1)
+      conversation = start_conversation(ctx, key, shared, login)
 
-    run_out!(ctx, "claude-shared", @claude_out)
-    limited = send_message(ctx, key, "LIMITED")
-    assert_receive {:turn_terminal, ^key, ^limited}, 10_000
-    assert ["failed", error, ^shared] = turn(ctx.db, limited)
-    assert error =~ "hit your weekly limit"
+      assert %{
+               value: %{^harness => "on"},
+               warnings: [%{code: "provider_agreement", message: warning}]
+             } = set_switching(ctx, harness, "on")
 
-    assert_moved(ctx, "claude", key, "LIMITED", conversation, second)
-    assert_unfenced(ctx, "claude")
+      assert warning ==
+               "Check your agreement with the #{String.capitalize(harness)} provider to see " <>
+                 "whether it allows switching between accounts."
+
+      run_out!(ctx, login, @account_out[harness])
+      limited = send_message(ctx, key, "LIMITED")
+      assert_receive {:turn_terminal, ^key, ^limited}, 10_000
+      assert ["failed", _error, ^shared] = turn(ctx.db, limited)
+
+      assert_moved(ctx, harness, key, "LIMITED", conversation, second)
+      assert calls(ctx, "session/new", login_of(ctx, harness, second)) == []
+      assert_unfenced(ctx, harness)
+
+      # The session goes on there, and nothing sends the message again.
+      next = send_message(ctx, key, "AFTER_SWITCH")
+      assert_receive {:turn_terminal, ^key, ^next}, 10_000
+      assert turn(ctx.db, next) == ["delivered", nil, second]
+      refute_receive {:turn_terminal, ^key, _}, 1_000
+      assert length(prompted_by(ctx, "LIMITED")) == 2
+    end
+
+    test "with switching off, a #{harness} session stays on the account that ran out", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      login = login_of(ctx, harness, shared)
+      [key] = sessions!(ctx, harness, 1)
+      start_conversation(ctx, key, shared, login)
+
+      run_out!(ctx, login, @account_out[harness])
+      limited = send_message(ctx, key, "LIMITED")
+      assert_receive {:turn_terminal, ^key, ^limited}, 10_000
+      assert ["failed", _error, ^shared] = turn(ctx.db, limited)
+
+      refute_receive {:turn_terminal, ^key, _}, 1_000
+      assert prompted_by(ctx, "LIMITED") == [login]
+      second_login = login_of(ctx, harness, second)
+      assert Enum.filter(captured(ctx), &(&1["login"] == second_login)) == []
+      assert %{id: ^shared, pinned: false} = listed_account(ctx, key)
+    end
   end
 
   test "Claude's monthly spend limit moves the session on its first failure and keeps its reset",
@@ -811,6 +894,41 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert prompts(ctx, "LIMITED") |> Enum.map(& &1["login"]) == ["codex-shared", "codex-shared"]
   end
 
+  for {harness, stated_ms} <- [{"claude", nil}, {"pi", 3 * 86_400_000}, {"antigravity", 1_672_000}] do
+    test "at the reset #{harness}'s provider stated, the held message runs on the account again", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      login = login_of(ctx, harness, shared)
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      {:ok, _} = ProviderAccounts.set_enabled(ctx.db, second, false)
+      run_out!(ctx, login, @account_out[harness])
+
+      limited = send_message(ctx, one, "LIMITED")
+      assert_receive {:turn_terminal, ^one, ^limited}, 10_000
+      assert ["failed", _error, ^shared] = turn(ctx.db, limited)
+      assert fenced?(ctx, harness)
+
+      assert [%{"resetSource" => "provider_stated", "resetAt" => reset_at} = limit] =
+               Enum.filter(ProviderAccounts.limits(ctx.db, shared), &is_nil(&1["clearedAt"]))
+
+      if stated = unquote(stated_ms) do
+        assert_in_delta reset_at, System.system_time(:millisecond) + stated, 60_000
+      end
+
+      held = send_message(ctx, two, "HELD")
+      refute_receive {:turn_terminal, ^two, _}, 500
+      assert prompted_by(ctx, "HELD") == []
+
+      File.rm!(Path.join(ctx.quota_dir, URI.encode_www_form(login)))
+      reach_reset!(ctx, limit)
+
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, shared]
+      refute fenced?(ctx, harness)
+    end
+  end
+
   for switching <- ["off", "on"] do
     test "a pinned account running out holds only its own session (automatic switching #{switching})",
          ctx do
@@ -824,7 +942,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       end
 
       assert %{ok: true} = tune_account(ctx, "cx-pinned", second)
-      run_out!(ctx, "codex-second", @codex_out)
+      run_out!(ctx, "codex-second", @account_out["codex"])
 
       limited = send_message(ctx, "cx-pinned", "PINNED_LIMITED")
       assert_receive {:turn_terminal, "cx-pinned", ^limited}, 10_000
@@ -944,7 +1062,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     })
   end
 
-  # From now on this login answers every prompt with its out-of-quota error.
+  # From now on this login answers every prompt as its harness does when out.
   defp run_out!(ctx, login, error),
     do: File.write!(Path.join(ctx.quota_dir, URI.encode_www_form(login)), JSON.encode!(error))
 
@@ -982,6 +1100,29 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert HarnessHealth.active(ctx.db) == []
     {:ok, rows} = DB.query(ctx.db, "SELECT adapterKey FROM harness_park_fences", [])
     refute Enum.any?(rows, fn [key] -> String.starts_with?(key, harness) end)
+  end
+
+  defp fenced?(ctx, harness),
+    do: HarnessProcess.fenced?(ctx.db, {@harnesses[harness].atom, "shared", @host})
+
+  # Brings the limit's stated reset to now and fires its wake, as the scheduler does.
+  defp reach_reset!(ctx, %{"id" => id, "resetAt" => reset_at}) do
+    due_at = System.system_time(:millisecond) - 1
+
+    {:ok, [[wake_id]]} =
+      DB.query(
+        ctx.db,
+        "SELECT wakeId FROM wakes WHERE consumer='rate_limit_reset' AND state='pending' AND prompt=?1 AND dueAt=?2",
+        [id, reset_at]
+      )
+
+    due_wake_id = String.replace(wake_id, ":#{reset_at}:", ":#{due_at}:")
+
+    {:ok, []} =
+      DB.query(ctx.db, "UPDATE wakes SET wakeId=?2,dueAt=?3 WHERE wakeId=?1", [wake_id, due_wake_id, due_at])
+
+    {:ok, []} = DB.query(ctx.db, "UPDATE account_limits SET resetAt=?2 WHERE id=?1", [id, due_at])
+    assert {:ok, :ok} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: due_wake_id})
   end
 
   defp wait_until(ready?, left \\ 500) do

@@ -455,6 +455,7 @@ defmodule Tightbeam.Harness.Support do
       "classify_auth_event" => classification_vectors(module, profile.auth_events, :auth),
       "classify_subagent_event" =>
         classification_vectors(module, profile.subagent_events, :subagent),
+      "failure_evidence" => failure_evidence_vectors(profile),
       "fetch_catalog" => catalog_vectors(module, profile),
       "capacity_usage" => capacity_vectors(profile),
       "wire_projection" => wire_projection_vectors(module, profile),
@@ -507,6 +508,21 @@ defmodule Tightbeam.Harness.Support do
 
   def observe_vector(module, "classify_subagent_event", %{input: input}),
     do: module.classify_subagent_event(input.envelope)
+
+  def observe_vector(module, "failure_evidence", %{input: input}) do
+    evidence =
+      module.failure_evidence(input.reason, %{
+        origin: :turn,
+        stage: "prompt",
+        model: nil,
+        observed_at: 0
+      })
+
+    if evidence[:class] == "rate-limit-dead" and
+         (evidence[:account_quota?] == true or evidence[:authoritative?] == true),
+       do: :account_out,
+       else: :not_account_out
+  end
 
   def observe_vector(module, "fetch_catalog", %{input: input}),
     do: observe_catalog(module, input.profile, input.case)
@@ -1331,6 +1347,26 @@ defmodule Tightbeam.Harness.Support do
 
       vector(event.case, event.expected, %{envelope: event.envelope}, support)
     end)
+  end
+
+  # Every adapter recognises its provider's "this account has run out" error,
+  # and does not read that into another failure.
+  defp failure_evidence_vectors(profile) do
+    account_out =
+      case profile.account_out do
+        {:unsupported, _divergence} = support ->
+          vector("account_out", :not_account_out, %{reason: %{}}, support)
+
+        reason ->
+          vector("account_out", :account_out, %{reason: reason})
+      end
+
+    [
+      account_out,
+      vector("other_failure", :not_account_out, %{
+        reason: %{"message" => "Connection reset", "data" => %{"unrelated" => true}}
+      })
+    ]
   end
 
   defp capacity_vectors(profile),

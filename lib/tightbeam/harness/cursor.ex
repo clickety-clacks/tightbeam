@@ -614,6 +614,9 @@ defmodule Tightbeam.Harness.Cursor do
   def classify_subagent_event(_event), do: :skip
 
   @impl true
+  def failure_evidence(_reason, _context), do: %{}
+
+  @impl true
   def fetch_catalog(state) do
     case get_in(state, [:options, :cursor_fetch]) do
       nil -> fetch_installed_catalog(state)
@@ -777,6 +780,8 @@ defmodule Tightbeam.Harness.Cursor do
       session_meta: %{instructions: "vector guidance"},
       cli_version: "cursor-agent vector 1.0",
       probe_path: :discovered,
+      # One API key serves the whole machine, so there is no second account.
+      account_out: {:unsupported, "DIV-CURSOR-MACHINE-WIDE-API-KEY"},
       auth_events: [
         %{
           case: "positive",

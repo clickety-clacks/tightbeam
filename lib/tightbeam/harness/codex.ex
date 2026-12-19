@@ -1472,6 +1472,10 @@ defmodule Tightbeam.Harness.Codex do
       cli_name: "codex",
       cli_version: "codex vector 1.0",
       probe_path: :discovered,
+      account_out: %{
+        "message" => "You've hit your usage limit.",
+        "data" => %{"codexErrorInfo" => "usageLimitExceeded"}
+      },
       auth_events: [
         %{
           case: "positive",
@@ -1875,5 +1879,8 @@ defmodule Tightbeam.Harness.Codex do
   def failure_evidence(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}, _context),
     do: %{class: "rate-limit-dead", authoritative?: true}
 
-  def failure_evidence(_reason, _context), do: %{}
+  def failure_evidence(reason, _context) do
+    text = Tightbeam.Harness.FailureEvidence.evidence_text(reason)
+    %{account_wide?: Regex.match?(~r/you(?:['’]ve| have) hit your|insufficient_quota/iu, text)}
+  end
 end
