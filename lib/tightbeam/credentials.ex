@@ -3345,7 +3345,7 @@ defmodule Tightbeam.Credentials do
   defp onboarding_staging_path(%{ssh: nil}, provider) do
     Path.join(
       System.tmp_dir!(),
-      "tightbeam-#{provider}-onboard-#{System.unique_integer([:positive])}"
+      "tightbeam-#{provider}-onboard-#{Tightbeam.Id.uuid4()}"
     )
   end
 
@@ -3354,7 +3354,7 @@ defmodule Tightbeam.Credentials do
       state.base_dir,
       "staging",
       "credential-onboarding",
-      "#{provider}-#{System.unique_integer([:positive])}"
+      "#{provider}-#{Tightbeam.Id.uuid4()}"
     ])
   end
 
