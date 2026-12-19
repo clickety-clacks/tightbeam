@@ -58,6 +58,57 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def capacity_renewal_diagnostics, do: @claude_renewal_diagnostics
 
+  # Claude rewrites `.credentials.json` each time it renews, and `claude auth
+  # status` (run by `capacity-probe --renew-claude`) renews only an access
+  # token that has expired, which takes hours. Asking once the file is eight
+  # hours old renews as soon as Claude will, and keeps the renewal token in use
+  # on a host where Claude is idle. The command runs only as the home's account
+  # writer, which is refused while a Claude runs in that home.
+  @sign_in_renew_after_ms :timer.hours(8)
+  @api_key_no_renewal "an Anthropic API key sign-in does not expire"
+
+  @impl true
+  def sign_in_renewal_due(%{credential_kind: :subscription} = context),
+    do: Support.renewal_due_by_file(context, sign_in_file(context), @sign_in_renew_after_ms)
+
+  def sign_in_renewal_due(_context), do: {:no_renewal, @api_key_no_renewal}
+
+  @impl true
+  def renew_sign_in(%{credential_kind: :subscription} = context),
+    do: Support.renewal_by_file(context, sign_in_file(context), fn -> renew_as_writer(context) end)
+
+  def renew_sign_in(_context), do: {:no_renewal, @api_key_no_renewal}
+
+  @impl true
+  def renews_as_account_writer?, do: true
+
+  defp sign_in_file(context) do
+    context
+    |> Support.sign_in_home(id())
+    |> Tightbeam.Credentials.credential_path(credential_provider())
+  end
+
+  defp renew_as_writer(%{options: %{account_writer_config: config}, sign_in: sign_in})
+       when is_map(config) do
+    result =
+      Tightbeam.Credentials.with_idle_account_writer(config, sign_in, fn %{
+                                                                           target: target,
+                                                                           home: home
+                                                                         } ->
+        capacity_credential_renewal(Tightbeam.Harness.CapacityProbe.executable(target), home)
+      end)
+
+    Tightbeam.Harness.CapacityProbe.log_renewal_diagnostics(result, @claude_renewal_diagnostics)
+
+    case result do
+      {:ok, {_output, 0}} -> :ok
+      {:ok, {_output, status}} -> {:error, {:claude_sign_in_renewal_failed, {:exit, status}}}
+      {:error, reason} -> {:error, {:claude_sign_in_renewal_failed, reason}}
+    end
+  end
+
+  defp renew_as_writer(_context), do: {:error, :no_account_writer}
+
   @impl true
   def wire_name, do: "claude"
 

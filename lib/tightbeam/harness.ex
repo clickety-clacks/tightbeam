@@ -28,10 +28,10 @@ defmodule Tightbeam.Harness do
                          end)
   # Providers whose machine-default subscription signs in to a fresh login home
   # through the adapter's own sign-in.
-  @login_home_ceremonies (for row <- @registry_rows,
-                              %{"ceremony" => ceremony, "subscription_sign_in" => "login-home"} <-
-                                Map.get(row, "providers", []),
-                              do: ceremony)
+  @login_home_ceremonies for row <- @registry_rows,
+                             %{"ceremony" => ceremony, "subscription_sign_in" => "login-home"} <-
+                               Map.get(row, "providers", []),
+                             do: ceremony
   @provider_modules (for row <- @registry_rows,
                          %{"id" => provider} <- Map.get(row, "providers", []),
                          into: %{} do
@@ -290,6 +290,46 @@ defmodule Tightbeam.Harness do
   parses, such as `" --api-key"`. Optional; defaults to none.
   """
   @callback onboard_command_flags() :: String.t()
+
+  @typedoc """
+  What core hands an adapter to renew one sign-in: the model catalog's probe
+  context (`host_name`, `base_dir`, `host_config`, `options` with `:sh`, `:db`
+  and `:account_writer_config`), the `sign_in` being asked about and the
+  `credential_kind` it holds. `sign_in` names its `"host"`, `"harness"` and
+  `"slot"` (`shared`, or a separate account's), and is the provider account row
+  when there is one. `Tightbeam.Harness.Support.sign_in_home/2` resolves its
+  home; an adapter never assumes the shared slot.
+  """
+  @type sign_in_context :: map()
+
+  @doc """
+  When the sign-in in `context` is next due for a
+  renewal, as wall-clock milliseconds, or `{:no_renewal, reason}` when it has
+  nothing to renew there, saying why in plain words. Every adapter answers.
+  The adapter judges from what it can see without reading token bytes, such as
+  the modification time of the sign-in file its harness rewrites on renewal.
+  """
+  @callback sign_in_renewal_due(sign_in_context()) ::
+              {:due_at, integer()} | {:no_renewal, String.t()}
+
+  @doc """
+  Ask the harness to renew the sign-in in `context`, through the
+  vendor's own supported mechanism. `:renewed` means the harness renewed it;
+  `{:not_renewed, reason}` means the attempt was made or refused and did not
+  renew it; `{:no_renewal, reason}` as for `c:sign_in_renewal_due/1`.
+  """
+  @callback renew_sign_in(sign_in_context()) ::
+              :renewed | {:not_renewed, term()} | {:no_renewal, String.t()}
+
+  @doc """
+  Whether `c:renew_sign_in/1` runs as the sign-in home's account writer
+  (`Tightbeam.Credentials.with_idle_account_writer/4`), which must not share
+  the home with a running harness. Launches of such a harness hold that home's
+  writer lock while sign-in renewal is on. The lock has one holder at a time, so
+  a harness that runs several processes in one home answers false.
+  """
+  @callback renews_as_account_writer?() :: boolean()
+
   @callback materialize_skills(target(), String.t(), map()) :: map()
   @callback credential_ready?(target(), String.t()) :: boolean()
   @callback credential_live?(target(), String.t(), keyword()) :: credential_liveness()

@@ -66,6 +66,11 @@
       "id": "HB-13-CONVERSATION-MISSING",
       "title": "Conversation missing",
       "description": "Recognise the harness's own answer to loading a conversation it does not have in conversation_missing?, so the session starts a fresh conversation with its recent history instead of failing every turn. Every other load failure answers false."
+    },
+    {
+      "id": "HB-14-SIGN-IN-RENEWAL",
+      "title": "Sign-in renewal",
+      "description": "Implement sign_in_renewal_due/1, renew_sign_in/1 and renews_as_account_writer?/0 so the gateway renews each of the harness's sign-ins, the one named in the context, before it expires through the vendor's own mechanism, judging when it is due without reading token bytes, or reports plainly that there is nothing to renew. Answer renews_as_account_writer?/0 true only when the renewal runs as the sign-in home's account writer, which must not share that home with a running harness. A sign-in the adapter renews counts as working again, and the gateway clears the rejected marks recorded against it."
     }
   ],
   "constant_accessor_callbacks": [
@@ -80,6 +85,7 @@
     "id",
     "install_package",
     "rechecks_credential?",
+    "renews_as_account_writer?",
     "wire_name"
   ],
   "vector_contract": {
@@ -224,6 +230,12 @@
         "banked_credential"
       ],
       "oracle": "the harness names its banked credential file (or none) and banks a credential without dropping its secret, explains a hollow credential with a reason or reports none, returns metadata maps for both kinds, answers a recheck only when it says it rechecks, treats unknown authentication evidence as non-terminal, and names its credential directory as an absolute path or none"
+    },
+    "sign_in_renewal_due/renew_sign_in": {
+      "required_cases": [
+        "no_sign_in"
+      ],
+      "oracle": "on a host with no sign-in and a vendor command that fails, the harness says plainly that nothing is due for renewal, and asking it to renew is refused with a reason or reported as not renewed, never as renewed"
     }
   },
   "wire_projection_fields": [

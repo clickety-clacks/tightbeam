@@ -3,7 +3,7 @@ defmodule Tightbeam.Capacity.Service do
 
   alias Tightbeam.{Credentials, Harness, ProviderAccounts}
   alias Tightbeam.Capacity.{Collector, Discovery, ReadPolicy, Refresh, Store, View}
-  alias Tightbeam.Harness.{CapacityProbe, Support}
+  alias Tightbeam.Harness.{CapacityProbe, SignInRenewal, Support}
 
   def start_link(config) do
     db = config.db
@@ -154,6 +154,7 @@ defmodule Tightbeam.Capacity.Service do
              ) do
           {:ok, _, current} ->
             maybe_renew_credential(config, account, outcome)
+            maybe_report_working_sign_in(config, account, outcome)
             {:ok, current}
 
           :superseded ->
@@ -179,8 +180,7 @@ defmodule Tightbeam.Capacity.Service do
       renewal = fn %{target: target, home: home} ->
         case ProviderAccounts.get(config.db, account["id"]) do
           %{"loginState" => "signed_in"} ->
-            executable = Path.join(probe_bin_dir(target), "tightbeam")
-            Harness.capacity_credential_renewal(module, executable, home)
+            Harness.capacity_credential_renewal(module, CapacityProbe.executable(target), home)
 
           _ ->
             {:error, :account_writer_target_changed}
@@ -199,6 +199,20 @@ defmodule Tightbeam.Capacity.Service do
 
   defp maybe_renew_credential(_, _, _), do: :ok
 
+  # A usage read the provider answered means the sign-in works
+  # (`TIGHTBEAM_SIGN_IN_RENEWAL`), so marks that recorded it as rejected are
+  # cleared.
+  defp maybe_report_working_sign_in(config, account, {:ok, _sample}) do
+    module = Harness.enabled_module(account["harness"])
+
+    if module && SignInRenewal.enabled?(),
+      do: SignInRenewal.sign_in_works(config.db, account, module)
+
+    :ok
+  end
+
+  defp maybe_report_working_sign_in(_config, _account, _outcome), do: :ok
+
   defp read_only(config, %{"harness" => harness} = account) do
     case Harness.enabled_module(harness) do
       nil ->
@@ -212,7 +226,7 @@ defmodule Tightbeam.Capacity.Service do
             request = %{
               account: account,
               home: home,
-              probe_executable: Path.join(probe_bin_dir(target), "tightbeam")
+              probe_executable: CapacityProbe.executable(target)
             }
 
             case Harness.capacity_usage(module, target, request) do
@@ -225,11 +239,6 @@ defmodule Tightbeam.Capacity.Service do
         end
     end
   end
-
-  defp probe_bin_dir(%{host_config: %{ssh: nil}, cli_bin: cli_bin}), do: cli_bin
-
-  defp probe_bin_dir(%{host_config: host}),
-    do: host[:cli_bin] || Path.join(host.base_dir, "bin")
 
   defp now, do: System.system_time(:millisecond)
 end
