@@ -13,7 +13,7 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
   # accepts the login at that moment.
   use Tightbeam.E2E.Case, area: "converse", harnesses: ["codex"]
 
-  alias Tightbeam.ClientE2E.{LegGateway, Substrate}
+  alias Tightbeam.ClientE2E.Substrate
   alias Tightbeam.E2E
   alias Tightbeam.E2E.{Sandbox, Scripted}
 
@@ -125,7 +125,7 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
   defp reject(%{sessions: [open, other]} = ctx) do
     for session <- ctx.sessions, do: answered!(ctx, session)
     script!(ctx, "unavailable")
-    ctx = ctx |> restart() |> await_ready()
+    ctx = restart(ctx)
     answered!(ctx, open)
     script!(ctx, "rejected")
     ask(ctx, other)
@@ -181,7 +181,8 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
       )
     end
 
-    ctx = ctx |> restart(seed, env(ctx, Keyword.fetch!(opts, :accounts))) |> await_ready()
+    ctx = ctx |> restart(seed, env(ctx, Keyword.fetch!(opts, :accounts)))
+    answered!(ctx, ctx.main_key)
     {Map.put(ctx, :sessions, [ctx.main_key, spawn!(ctx, "other", [])]), rows}
   end
 
@@ -276,8 +277,7 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
 
   # --- driving the gateway ---------------------------------------------------
 
-  # The gateway logs its readiness verdict once a boot, so an earlier boot's
-  # log is moved aside.
+  # An earlier boot's log is moved aside, so a line found is from this one.
   defp restart(ctx, while_stopped \\ fn -> :ok end, env \\ []) do
     log = ctx.gateway.log_path
 
@@ -288,16 +288,6 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
 
     {:ok, sandbox} = Sandbox.restart(ctx.sandbox, stopped, env)
     %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
-  end
-
-  defp await_ready(ctx) do
-    assert :ok =
-             LegGateway.await_runnable(ctx.gateway, "codex", E2E.machine(),
-               timeout_ms: @wait_ms,
-               progress: fn _ -> :ok end
-             )
-
-    ctx
   end
 
   defp spawn!(ctx, name, args) do

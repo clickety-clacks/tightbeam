@@ -2196,7 +2196,7 @@ defmodule Tightbeam.ModelCatalogTest do
       assert ModelCatalog.get("satellite", "claude", catalog) == expected
     end
 
-    test "without CODEX_PATH the codex client_version comes from bare PATH on the owning host",
+    test "without CODEX_PATH the codex client_version comes from the owning host's adapter engine",
          ctx do
       parent = self()
 
@@ -2212,9 +2212,12 @@ defmodule Tightbeam.ModelCatalogTest do
       line = Enum.join(command, " ")
 
       # `client_version` silently filters the catalog, so it must be the version
-      # the codex binary ON THAT HOST reports. A constant in our source would
-      # return 200 with an empty list and blame the account.
-      assert line =~ "raw=$(codex --version)"
+      # the engine ON THAT HOST reports, and the engine is the one bundled with
+      # that host's adapter. A constant in our source would return 200 with an
+      # empty list and blame the account.
+      assert line =~ ~s|raw=$("$codex_engine" --version)|
+      assert line =~ Path.join([ctx.satellite_base, "adapters/node_modules/.bin/codex-acp"])
+      refute line =~ "raw=$(codex --version)"
       refute line =~ "codex_path="
       assert line =~ "client_version=${raw##* }"
       refute line =~ ~r/client_version=\d/
