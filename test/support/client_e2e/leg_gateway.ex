@@ -254,6 +254,21 @@ defmodule Tightbeam.ClientE2E.LegGateway do
     poll_verdict(gateway, "#{harness} on #{host_name}", deadline, poll_ms, progress, nil)
   end
 
+  @doc """
+  The same verdict from summary lines the caller already holds, such as the
+  `lines` of `GET /api/setup-readiness`: the gateway's readiness now, where
+  its log only has the readiness it found at boot.
+  """
+  @spec leg_verdict([String.t()], String.t(), String.t()) ::
+          :ok | {:error, {:not_ready | :no_verdict, String.t()}}
+  def leg_verdict(lines, harness, host_name) do
+    case verdict(lines, "#{harness} on #{host_name}") do
+      :runnable -> :ok
+      {:not_runnable, quoted} -> {:error, {:not_ready, quoted}}
+      :no_verdict -> {:error, {:no_verdict, Enum.join(lines, "\n")}}
+    end
+  end
+
   defp poll_verdict(gateway, leg_name, deadline, poll_ms, progress, last_progress_at) do
     {lines, read_error} = log_lines(gateway.log_path)
 
