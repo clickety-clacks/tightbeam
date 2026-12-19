@@ -10,12 +10,23 @@ defmodule Tightbeam.AccountWriter do
   @doc """
   Whether sign-in homes have account writers on this installation: provider
   accounts sign in and renew through them, and so does sign-in renewal
-  (`TIGHTBEAM_SIGN_IN_RENEWAL`). Launches then hold the writer lock, so a
-  writer and a running harness never share a home.
+  (`TIGHTBEAM_SIGN_IN_RENEWAL`). Launches then settle an interrupted writer's
+  lease.
   """
   def enabled?(config) do
     Map.get(config, :provider_accounts_enabled, false) or
       Tightbeam.Harness.SignInRenewal.enabled?()
+  end
+
+  @doc """
+  Whether launches of `module` hold their home's writer lock, so a writer and a
+  running harness never share the home. Provider accounts write and remove
+  every harness's sign-ins; sign-in renewal writes only those its adapter says
+  it does.
+  """
+  def locks_launches?(config, module) do
+    Map.get(config, :provider_accounts_enabled, false) or
+      (Tightbeam.Harness.SignInRenewal.enabled?() and module.renews_as_account_writer?())
   end
 
   def ensure_schema(db) do
@@ -52,9 +63,8 @@ defmodule Tightbeam.AccountWriter do
     end
   end
 
-  # With sign-in renewal on, launches still take the writer lock and settle an
-  # interrupted renewal's lease; only a replacement sign-in's lease needs
-  # provider accounts to settle.
+  # With sign-in renewal on, launches still settle an interrupted renewal's
+  # lease; only a replacement sign-in's lease needs provider accounts to settle.
   def assert_opt_out_safe!(db) do
     table =
       if Tightbeam.Harness.SignInRenewal.enabled?(),
@@ -71,7 +81,8 @@ defmodule Tightbeam.AccountWriter do
         raise Tightbeam.Schema.ShapeError,
           message:
             "cannot disable provider accounts while a credential writer lease remains unsettled" <>
-              " (nor sign-in renewal; start with TIGHTBEAM_SIGN_IN_RENEWAL on to settle it)"
+              " (nor sign-in renewal; start with TIGHTBEAM_SIGN_IN_RENEWAL on and run a turn" <>
+              " on the harness whose sign-in was being renewed to settle it)"
       end
     end
 

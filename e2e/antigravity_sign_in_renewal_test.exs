@@ -161,6 +161,85 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
     assert_rows(ctx, rows)
   end
 
+  # A shared login that was not made through Tightbeam stays in the host's
+  # native profile, so Tightbeam never makes a sign-in home for it. A launch on
+  # it must not need one. `agy` cannot reach Google here, so this shows that the
+  # session's process starts, not that a turn is answered.
+  @tag stands_in: "Nothing: the real pinned agy is launched and cannot reach Google"
+  test "an Antigravity session on the native profile starts with renewal on", context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+
+    agy = install_agy!()
+    native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-home"))
+    profile = Path.join([native, ".gemini", "antigravity-cli"])
+
+    for dir <- [native, Path.join(native, ".gemini"), profile] do
+      File.mkdir_p!(dir)
+      File.chmod!(dir, 0o700)
+    end
+
+    token = Path.join(profile, "antigravity-oauth-token")
+    File.write!(token, @placeholder)
+    File.chmod!(token, 0o600)
+
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, fn -> :ok end, [
+        {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
+        {"TIGHTBEAM_ANTIGRAVITY_CLI", agy},
+        {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native},
+        {"TIGHTBEAM_SIGN_IN_RENEWAL", "true"}
+      ])
+
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+
+    spawn = ["spawn", "--display", "Antigravity launch", "--name", "e2e:antigravity"]
+    out = cli!(ctx, spawn ++ ["--harness", "antigravity", "--key", "antigravity-launch"])
+    spawned = JSON.decode!(out)
+    session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
+    assert is_binary(session), "spawn returned no session: #{out}"
+    cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer"])
+
+    assert await(fn -> launches(ctx) != [] and Enum.all?(launches(ctx), &settled?/1) end),
+           "no Antigravity launch settled: #{inspect(launches(ctx))}\n" <>
+             File.read!(ctx.gateway.log_path)
+
+    # A launch gets its process id once its launcher may run the harness, and
+    # otherwise the error that stopped it.
+    for launch <- launches(ctx) do
+      assert launch["osPid"], "the launch was refused: #{inspect(launch)}"
+    end
+
+    assert_rows(ctx, rows)
+  end
+
+  defp launches(ctx) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT adapterKey, state, osPid, lastError FROM harness_processes " <>
+        "WHERE harness='antigravity'"
+    )
+  end
+
+  defp settled?(launch), do: launch["osPid"] != nil or launch["lastError"] != nil
+
+  defp cli!(ctx, args) do
+    {out, code} =
+      System.cmd(
+        Path.join(ctx.base_dir, "bin/tightbeam"),
+        args ++ ["--as-user", ctx.client.user_id],
+        cd: ctx.sandbox.dir,
+        env: [
+          {"HOME", ctx.sandbox.home},
+          {"TMPDIR", ctx.sandbox.tmp},
+          {"TIGHTBEAM_BASE_DIR", ctx.base_dir}
+        ]
+      )
+
+    assert code == 0, "tightbeam #{Enum.join(args, " ")} exited #{code}: #{out}"
+    out
+  end
+
   defp account(ctx, machine) do
     ctx.base_dir
     |> Substrate.query(

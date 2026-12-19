@@ -266,6 +266,9 @@ defmodule Tightbeam.Harness.Pi do
   def renew_sign_in(_context), do: {:no_renewal, @no_renewal}
 
   @impl true
+  def renews_as_account_writer?, do: false
+
+  @impl true
   def credential_provider, do: :opencode_go
 
   @impl true

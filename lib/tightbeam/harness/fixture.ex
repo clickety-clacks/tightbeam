@@ -38,6 +38,9 @@ defmodule Tightbeam.Harness.Fixture do
   def renew_sign_in(_context), do: {:no_renewal, "the test fixture has no sign-in"}
 
   @impl true
+  def renews_as_account_writer?, do: false
+
+  @impl true
   def credential_provider, do: :fixture_provider
 
   @impl true

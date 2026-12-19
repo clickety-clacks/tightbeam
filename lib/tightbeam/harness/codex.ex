@@ -103,6 +103,9 @@ defmodule Tightbeam.Harness.Codex do
 
   def renew_sign_in(_context), do: {:no_renewal, @api_key_no_renewal}
 
+  @impl true
+  def renews_as_account_writer?, do: true
+
   defp login_file(context), do: Path.join(Support.sign_in_home(context, id()), "auth.json")
 
   @impl true

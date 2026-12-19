@@ -321,6 +321,15 @@ defmodule Tightbeam.Harness do
   @callback renew_sign_in(sign_in_context()) ::
               :renewed | {:not_renewed, term()} | {:no_renewal, String.t()}
 
+  @doc """
+  Whether `c:renew_sign_in/1` runs as the sign-in home's account writer
+  (`Tightbeam.Credentials.with_idle_account_writer/4`), which must not share
+  the home with a running harness. Launches of such a harness hold that home's
+  writer lock while sign-in renewal is on. The lock has one holder at a time, so
+  a harness that runs several processes in one home answers false.
+  """
+  @callback renews_as_account_writer?() :: boolean()
+
   @callback materialize_skills(target(), String.t(), map()) :: map()
   @callback credential_ready?(target(), String.t()) :: boolean()
   @callback credential_live?(target(), String.t(), keyword()) :: credential_liveness()

@@ -1534,10 +1534,14 @@ defmodule Tightbeam.Placement do
            not (is_binary(host_config.ssh) and Tightbeam.SatelliteWriterLock.unsupported?(host)) do
         slot_home = Homes.home_path(host_config.base_dir, host, harness, slot)
 
-        base
-        |> Keyword.put(:account_writer_lock, Homes.account_writer_lock(slot_home))
-        |> Keyword.put(:account_writer_home, slot_home)
-        |> Keyword.put(:account_writer_target, target)
+        base =
+          base
+          |> Keyword.put(:account_writer_home, slot_home)
+          |> Keyword.put(:account_writer_target, target)
+
+        if Tightbeam.AccountWriter.locks_launches?(config, module),
+          do: Keyword.put(base, :account_writer_lock, Homes.account_writer_lock(slot_home)),
+          else: base
       else
         base
       end

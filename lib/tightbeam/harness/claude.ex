@@ -79,6 +79,9 @@ defmodule Tightbeam.Harness.Claude do
 
   def renew_sign_in(_context), do: {:no_renewal, @api_key_no_renewal}
 
+  @impl true
+  def renews_as_account_writer?, do: true
+
   defp sign_in_file(context) do
     context
     |> Support.sign_in_home(id())

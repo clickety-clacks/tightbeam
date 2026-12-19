@@ -69,12 +69,14 @@ only while it runs, so a host where it sits idle can outlive its access token
 and be reported as needing a new sign-in. With the flag on, Tightbeam asks the
 harness to renew the sign-in before that happens.
 
-Every harness adapter implements two required callbacks.
+Every harness adapter implements three required callbacks.
 `sign_in_renewal_due/1` says when one sign-in is next due, judged from
 what the adapter can see without reading token bytes, usually the
 modification time of the sign-in file its harness rewrites on each renewal.
 `renew_sign_in/1` renews it through the vendor's own mechanism. An adapter with
 nothing to renew answers both with `{:no_renewal, reason}`, in plain words.
+A third, `renews_as_account_writer?/0`, says whether that renewal must not share
+the sign-in home with a running harness.
 Core holds no vendor knowledge. It names the sign-in it is asking about, and the
 model catalog's regular pass covers every sign-in Tightbeam holds on each host:
 the shared login, renewed just before its model-list check when the adapter
@@ -96,9 +98,12 @@ an hour.
 Codex and Claude renewals run as the sign-in home's account writer: they are
 refused while the harness runs in that home, which renews its own sign-in, and
 the harness does not start there until they finish. With the flag on this holds
-with provider accounts off too. An interrupted renewal's lease is settled when
-the harness next starts or is next renewed; a gateway started with both settings
-off before then refuses to boot and says so.
+with provider accounts off too. Renewal adds no such lock to the other
+harnesses' launches, so Pi can run one process per session in its one home. An
+interrupted renewal's lease is settled when the harness next starts or is next
+renewed; a gateway started with both settings off before then refuses to boot
+and says so. To settle it, start with renewal on and run a turn on that harness;
+starting alone does not.
 
 A sign-in that the harness renewed, or that a provider answered a usage read
 with, works. With the flag on, Tightbeam then clears the marks that recorded

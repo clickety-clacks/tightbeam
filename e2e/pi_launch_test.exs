@@ -27,7 +27,18 @@ defmodule Tightbeam.E2E.PiLaunchTest do
   @turn_wait_ms 600_000
 
   test "a pi agent answers a turn from a base under a type:module package.json", context do
-    {sandbox, cli} = boot_pi_gateway(context, [])
+    answers_a_turn!(context, [])
+  end
+
+  # A Pi session runs beside Pi's readiness process, and both use Pi's one
+  # sign-in home. Sign-in renewal takes a lock on the homes it writes in, for
+  # as long as a harness runs there, so it must not take one on Pi's.
+  test "a pi agent answers a turn with sign-in renewal on", context do
+    answers_a_turn!(context, [{"TIGHTBEAM_SIGN_IN_RENEWAL", "true"}])
+  end
+
+  defp answers_a_turn!(context, env) do
+    {sandbox, cli} = boot_pi_gateway(context, env)
 
     session = spawn_pi!(cli)
 
@@ -53,6 +64,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
         the Pi agent did not answer (turn failed, or no answer within #{div(@turn_wait_ms, 1000)}s)
         turns: #{inspect(Substrate.turns_for_session(sandbox.base, session) |> Enum.map(&Map.take(&1, ["seq", "status"])))}
         messages: #{inspect(Enum.map(messages, &Map.take(&1, ["role", "content"])))}
+        launches: #{inspect(launches(sandbox.base))}
         """)
     end
   end
@@ -234,6 +246,10 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     end)
     |> Enum.find(& &1)
   end
+
+  # Each Pi process the gateway launched, and why a refused one did not start.
+  defp launches(base),
+    do: Substrate.query(base, "SELECT adapterKey, state, lastError FROM harness_processes")
 
   defp contains?(content, text) when is_binary(content), do: String.contains?(content, text)
   defp contains?(_, _), do: false

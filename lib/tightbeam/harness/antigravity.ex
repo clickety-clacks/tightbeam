@@ -276,6 +276,10 @@ defmodule Tightbeam.Harness.Antigravity do
     end)
   end
 
+  # `agy usage` renews beside a running agy, as any other agy call does.
+  @impl true
+  def renews_as_account_writer?, do: false
+
   defp usage_request(context),
     do: %{home: Support.sign_in_home(context, id()), account: context.sign_in}
 
