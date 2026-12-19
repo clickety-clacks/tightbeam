@@ -607,21 +607,23 @@ defmodule Tightbeam.LegacyCredentialMigrationTest do
   end
 
   defp codex_adapter_fixture_source do
-    "  async resumeSession(request) {\n" <>
-      "    await this.resumeThreadWithInstructions({\n" <>
+    "  async restoreSession(request, onSubscribed, options) {\n" <>
+      "    const params = {\n" <>
       "      excludeTurns: true,\n" <>
-      "      modelProvider: await this.getResumeModelProvider(),\n" <>
+      "      config: config2,\n" <>
+      "      cwd: request.cwd,\n" <>
+      "      runtimeWorkspaceRoots: [request.cwd, ...additionalDirectories],\n" <>
+      "      ...!restoreModel && { modelProvider },\n" <>
       "      threadId: request.sessionId,\n" <>
       "      ...instructions?.text !== void 0 ? { developerInstructions: instructions.developerInstructions } : {}\n" <>
-      "    }, request, previousInstructions);\n" <>
+      "    };\n" <>
+      "    const response = await this.resumeThread(params);\n" <>
       "  }\n" <>
-      "  async loadSession(request) {\n" <>
-      "    await this.resumeThreadWithInstructions({\n" <>
-      "      excludeTurns: true,\n" <>
-      "      modelProvider: await this.getResumeModelProvider(),\n" <>
-      "      threadId: request.sessionId,\n" <>
-      "      ...instructions?.text !== void 0 ? { developerInstructions: instructions.developerInstructions } : {}\n" <>
-      "    }, request, previousInstructions);\n" <>
+      "  async resumeSession(request, onSubscribed, options) {\n" <>
+      "    const { response, ...metadata } = await this.restoreSession(request, onSubscribed, options);\n" <>
+      "  }\n" <>
+      "  async loadSession(request, onSubscribed, options) {\n" <>
+      "    const { response, ...metadata } = await this.restoreSession(request, onSubscribed, options);\n" <>
       "  }\n"
   end
 

@@ -72,7 +72,9 @@ defmodule Tightbeam.Harness.FailureEvidence do
            ) do
       # A typed error the adapter classed needs no second reading here.
       typed? =
-        (adapter_classed? and match?(%{"data" => %{}}, reason)) or
+        (adapter_classed? and
+           (match?(%{"data" => %{}}, reason) or
+              match?(%{"code" => code} when is_integer(code), reason))) or
           typed_redelivery_failure_class(reason) == class
 
       if class && typed?, do: class, else: "unclassified"
