@@ -629,6 +629,9 @@ defmodule Tightbeam.HarklightSend do
       :ok ->
         %{command: "settle", outcome: "committed", settled_command: "receipt", op_id: op_id}
 
+      {:refused, reason} ->
+        failure("settle", "harklight_receipt_refused", reason, "refused", %{op_id: op_id})
+
       {:error, reason} ->
         failure("settle", "harklight_receipt_unresolved", reason, "outcome_unknown", %{
           op_id: op_id

@@ -2602,7 +2602,7 @@ defmodule Tightbeam.Gateway do
        )
        when action in ["restart", "resume"] do
     coordinator = Map.get(config, :adapter_coordinator, AdapterCoordinator)
-    key = adapter_key(session)
+    key = route_adapter_key(session, repair_route(config, db, session))
 
     # Refuse before closing the adapter or lifting the fence: both reach every
     # session on this harness and host, not only this assignment.
@@ -2610,7 +2610,8 @@ defmodule Tightbeam.Gateway do
       case AdapterCoordinator.close_adapter(coordinator, key) do
         :ok ->
           if incident.failure_class == "rate-limit-dead" do
-            :ok = HarnessProcess.complete_park(db, key)
+            # The fence is the route's, whichever account's engine restarted.
+            :ok = HarnessProcess.complete_park(db, adapter_key(session))
           end
 
           rerun_latest(db, call, assignment, incident)
@@ -2668,6 +2669,14 @@ defmodule Tightbeam.Gateway do
         message: "relaunch is only sanctioned when this assignment has produced no turn"
       }
     end
+  end
+
+  # The engine to restart: the one holding the conversation or, before there is
+  # one, the one that failed to start it.
+  defp repair_route(config, db, session) do
+    if Org.current_pointer(db, session.session_key),
+      do: resident_route(db, session),
+      else: turn_route(config, db, session)
   end
 
   # The terminal turn a repair would rerun: the explicit one, or the latest.
@@ -3365,7 +3374,7 @@ defmodule Tightbeam.Gateway do
 
   defp live_runtime_projection(db, session) do
     with %{harness_session_id: sid} <- Org.current_pointer(db, session.session_key),
-         {:ok, adapter, _generation} <- resident_adapter(session),
+         {:ok, adapter, _generation} <- resident_adapter(db, session),
          true <- Adapter.knows_session?(adapter, sid),
          {:ok, %Model{} = model} <- Adapter.current_model(adapter, sid) do
       %{status: "known", model: model, label: Adapter.current_model_label(adapter, sid)}
@@ -3384,12 +3393,15 @@ defmodule Tightbeam.Gateway do
     pointer = Org.current_pointer(db, session.session_key)
 
     with {:needs_residency, true} <-
-           {:needs_residency, not resident_pointer?(session, pointer)},
+           {:needs_residency, not resident_pointer?(db, session, pointer)},
          {:ok, result} <-
            at_session_turn_boundary(config, session.session_key, fn ->
              run_session_mutation(session.session_key, fn ->
-               with {:ok, adapter, generation} <- checkout_adapter(session, config),
-                    {:ok, sid} <- harness_session(config, db, adapter, generation, session, nil),
+               route = turn_route(config, db, session)
+
+               with {:ok, adapter, generation} <- checkout_adapter(session, config, route),
+                    {:ok, sid} <-
+                      harness_session(config, db, adapter, generation, session, nil, route),
                     {:ok, %Model{}} <- Adapter.current_model(adapter, sid) do
                  :ok
                end
@@ -3402,10 +3414,10 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp resident_pointer?(_session, nil), do: false
+  defp resident_pointer?(_db, _session, nil), do: false
 
-  defp resident_pointer?(session, pointer) do
-    with {:ok, adapter, _generation} <- resident_adapter(session) do
+  defp resident_pointer?(db, session, pointer) do
+    with {:ok, adapter, _generation} <- resident_adapter(db, session) do
       Adapter.knows_session?(adapter, pointer.harness_session_id)
     else
       _ -> false
@@ -4765,6 +4777,24 @@ defmodule Tightbeam.Gateway do
     Harness.session_adapter_key(Harness.parse!(harness), session)
   end
 
+  defp route_adapter_key(session, %{account_slot: "acct_" <> _ = slot}),
+    do: {Harness.parse!(session.harness).id(), slot, session.host}
+
+  defp route_adapter_key(session, _route), do: adapter_key(session)
+
+  defp route_slot(route), do: Map.get(route, :account_slot, "shared")
+
+  defp adapter_for_route(coordinator, session, %{account_slot: "acct_" <> _} = route, turn?) do
+    key = route_adapter_key(session, route)
+
+    if turn?,
+      do: AdapterCoordinator.adapter_for_turn(coordinator, key),
+      else: AdapterCoordinator.adapter_for(coordinator, key)
+  end
+
+  defp adapter_for_route(coordinator, session, _route, turn?),
+    do: adapter_for_session(coordinator, session, turn?)
+
   defp adapter_for_session(coordinator, session, turn?) do
     fetch = fn key ->
       if turn?,
@@ -5195,7 +5225,12 @@ defmodule Tightbeam.Gateway do
     with {:pointer, %{harness_session_id: sid}} <-
            {:pointer, Org.current_pointer(db, session.session_key)},
          {:ok, adapter, _gen} <-
-           adapter_for_session(Tightbeam.AdapterCoordinator, session, false) do
+           adapter_for_route(
+             Tightbeam.AdapterCoordinator,
+             session,
+             resident_route(db, session),
+             false
+           ) do
       Tightbeam.Acp.Conn.notify(Tightbeam.Acp.Adapter.conn(adapter), "session/cancel", %{
         sessionId: sid
       })
@@ -5298,22 +5333,10 @@ defmodule Tightbeam.Gateway do
   defp admit_claimed_turn_route(_db, _session, %{account_slot: "acct_" <> _}), do: :ok
   defp admit_claimed_turn_route(db, session, turn), do: admit_turn_route(db, session, turn)
 
-  defp checkout_adapter(session, config, turn \\ %{}) do
+  defp checkout_adapter(session, config, turn) do
     coordinator = Map.get(config, :adapter_coordinator, Tightbeam.AdapterCoordinator)
 
-    checkout =
-      case turn do
-        %{account_slot: "acct_" <> _ = slot} ->
-          AdapterCoordinator.adapter_for_turn(
-            coordinator,
-            {Harness.parse!(session.harness).id(), slot, session.host}
-          )
-
-        _ ->
-          adapter_for_session(coordinator, session, true)
-      end
-
-    case checkout do
+    case adapter_for_route(coordinator, session, turn, true) do
       {:ok, adapter, generation} ->
         {:ok, adapter, generation}
 
@@ -5420,8 +5443,8 @@ defmodule Tightbeam.Gateway do
       )
   end
 
-  defp harness_session(config, db, adapter, generation, session, turn_seq, route \\ %{}) do
-    slot = Map.get(route, :account_slot, "shared")
+  defp harness_session(config, db, adapter, generation, session, turn_seq, route) do
+    slot = route_slot(route)
     account_id = Map.get(route, :account_id)
 
     previous_account =
@@ -5503,7 +5526,7 @@ defmodule Tightbeam.Gateway do
                   fn ->
                     residency = running_model_residency(account_id)
 
-                    loaded =
+                    load = fn ->
                       Adapter.load_session_for_turn(
                         adapter,
                         pointer.harness_session_id,
@@ -5512,6 +5535,17 @@ defmodule Tightbeam.Gateway do
                         mcp_servers,
                         snapshot.guidance
                       )
+                    end
+
+                    loaded = load.()
+
+                    # Claude's adapter gives the same answer when its program
+                    # dies while starting, so ask again before giving up the
+                    # conversation.
+                    loaded =
+                      if missing_conversation?(harness, loaded), do: load.(), else: loaded
+
+                    missing? = missing_conversation?(harness, loaded)
 
                     # Branch on the classification; a returned error keeps its
                     # carrier for the turn record.
@@ -5544,16 +5578,18 @@ defmodule Tightbeam.Gateway do
                       {:error, {:codex_identity_projection_failed, _reason}} ->
                         loaded
 
-                      {:error, _reason} when harness == :antigravity ->
+                      {:error, _reason} when harness == :antigravity and not missing? ->
                         loaded
 
-                      {:error, _reason} when changed_account? or slot != "shared" ->
+                      {:error, _reason}
+                      when (changed_account? or slot != "shared") and not missing? ->
                         loaded
 
                       {:error, lost} ->
                         # Spec §pointer chain: reason "fallback" — the harness lost
-                        # the session; start fresh, on the record, model context
-                        # forfeited but chat history substrate-side and intact.
+                        # the session; start fresh, on the record. The harness's
+                        # own context is gone; the session's recent history is
+                        # handed to the new conversation as for a harness move.
                         # A fallback is a memory loss: the WHY goes on the record.
                         Tightbeam.EventLog.lifecycle(
                           db,
@@ -5562,6 +5598,21 @@ defmodule Tightbeam.Gateway do
                           inspect(lost)
                         )
 
+                        handoff =
+                          replacement_handoff(config, db, session, %{
+                            seq: turn_seq,
+                            message_id: route[:message_id]
+                          })
+
+                        guidance =
+                          case handoff do
+                            {:guidance, records} ->
+                              append_durable_session_handoff(snapshot.guidance, records)
+
+                            _ ->
+                              snapshot.guidance
+                          end
+
                         with {:ok, sid} <-
                                new_harness_session(
                                  db,
@@ -5569,9 +5620,26 @@ defmodule Tightbeam.Gateway do
                                  session,
                                  cwd,
                                  mcp_servers,
-                                 snapshot.guidance
+                                 guidance
                                ) do
-                          Org.append_pointer(db, session.session_key, sid, "fallback", residency)
+                          append_replacement_pointer(db, session, sid, residency, fn txn ->
+                            if handoff == :first_turn do
+                              {:ok, _context_id} =
+                                HarnessSwitchContext.capture_switch_in_txn(
+                                  txn,
+                                  session,
+                                  session.harness,
+                                  session.model,
+                                  harness_switch_payload_evidence(
+                                    harness,
+                                    cwd,
+                                    guidance,
+                                    mcp_servers
+                                  )
+                                )
+                            end
+                          end)
+
                           stamp_session_identity(db, session.session_key, snapshot)
 
                           append_session_restart_marker(
@@ -5593,7 +5661,7 @@ defmodule Tightbeam.Gateway do
           end
       end
 
-    key = if slot == "shared", do: adapter_key(session), else: {harness, slot, session.host}
+    key = route_adapter_key(session, route)
 
     case enrich_adapter_unavailable(config, result, key, generation) do
       {:ok, sid} ->
@@ -5602,6 +5670,35 @@ defmodule Tightbeam.Gateway do
 
       error ->
         error
+    end
+  end
+
+  defp missing_conversation?(harness, {:error, reason}),
+    do: Harness.conversation_missing?(harness, reason)
+
+  defp missing_conversation?(_harness, _loaded), do: false
+
+  # How a conversation that replaces a lost one learns the session's history:
+  # the same two ways a harness move does. A move whose handoff has not reached
+  # a prompt yet still delivers that one.
+  defp replacement_handoff(config, db, session, turn) do
+    %{records: records} = durable_session_handoff(db, session.session_key)
+
+    cond do
+      records == [] -> nil
+      HarnessSwitchContext.handoff_waiting?(db, turn, session) -> nil
+      config[:harness_switch_context_enabled] && match?(%Model{}, session.model) -> :first_turn
+      true -> {:guidance, records}
+    end
+  end
+
+  defp append_replacement_pointer(db, session, sid, residency, before_append) do
+    case DB.transaction(db, fn txn ->
+           before_append.(txn)
+           Org.append_pointer_in_txn(txn, session.session_key, sid, "fallback", residency)
+         end) do
+      {:ok, pointer} -> pointer
+      {:error, error} -> raise error
     end
   end
 
@@ -5634,7 +5731,7 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp pin_home_to_session_model(config, session, harness, slot \\ "shared") do
+  defp pin_home_to_session_model(config, session, harness, slot) do
     deliver_opts = if config[:sh], do: [sh: config.sh], else: []
 
     Placement.deliver_home(
@@ -6363,23 +6460,22 @@ defmodule Tightbeam.Gateway do
     pointer = Org.current_pointer(db, session.session_key)
 
     if pointer do
-      if Harness.session_adapter_scope?(Harness.parse!(session.harness)) do
+      if session_engine?(session, resident_route(db, session)) do
         coordinator = config[:adapter_coordinator] || AdapterCoordinator
         AdapterCoordinator.close_adapter(coordinator, adapter_key(session))
       else
-        close_resident_main_session(config, session, pointer)
+        close_resident_main_session(config, db, session, pointer)
       end
     else
       :ok
     end
   end
 
-  defp close_resident_main_session(config, session, pointer) do
+  defp close_resident_main_session(config, db, session, pointer) do
     coordinator = config[:adapter_coordinator] || AdapterCoordinator
-    harness = Harness.parse!(session.harness).id()
 
     with {:ok, adapter, _generation} <-
-           AdapterCoordinator.adapter_for(coordinator, {harness, "shared", session.host}) do
+           adapter_for_route(coordinator, session, resident_route(db, session), false) do
       case Adapter.knows_session?(adapter, pointer.harness_session_id) do
         true -> Adapter.close_session(adapter, pointer.harness_session_id)
         false -> :ok
@@ -10762,7 +10858,7 @@ defmodule Tightbeam.Gateway do
 
   defp live_fast_projection(db, session) do
     with %{harness_session_id: sid} <- Org.current_pointer(db, session.session_key),
-         {:ok, adapter, _generation} <- resident_adapter(session),
+         {:ok, adapter, _generation} <- resident_adapter(db, session),
          true <- Adapter.knows_session?(adapter, sid) do
       case Adapter.fast_status(adapter, sid) do
         {:ok, %{fast: fast}} -> %{fast: fast, fast_status: "known"}
@@ -10774,21 +10870,52 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp resident_adapter(session) do
+  # The engine holding the session's current conversation.
+  defp resident_adapter(db, session), do: engine(session, resident_route(db, session))
+
+  # The engine for `route`, an account route from turn_route/3 or resident_route/2.
+  defp engine(session, route) do
     coordinator = Process.whereis(Tightbeam.AdapterCoordinator)
 
     if is_pid(coordinator) do
-      adapter_for_session(coordinator, session, false)
+      adapter_for_route(coordinator, session, route, false)
     else
       {:error, :adapter_unavailable}
     end
+  end
+
+  # The account the session's turns run on, in the shape a claimed turn carries.
+  defp turn_route(config, db, session) do
+    if Map.get(config, :provider_accounts_enabled, false),
+      do:
+        Tightbeam.SessionAccountPins.route(
+          db,
+          session.session_key,
+          session.harness,
+          session.host
+        ),
+      else: %{}
+  end
+
+  # The account the current conversation was last opened on. It can differ from
+  # turn_route/3 until the next turn moves the conversation.
+  defp resident_route(db, session) do
+    {slot, _report_after} =
+      DB.read_transaction!(db, fn txn ->
+        Tightbeam.AccountPointerResidency.pointer_model_scope_in_txn(
+          txn,
+          Org.current_pointer_snapshot_in_txn(txn, session.session_key)
+        )
+      end)
+
+    %{account_slot: slot}
   end
 
   defp apply_fast_change(config, db, session, requested) do
     case at_tune_boundary(config, db, session.session_key, fn ->
            run_session_mutation(session.session_key, fn ->
              with %{harness_session_id: sid} <- Org.current_pointer(db, session.session_key),
-                  {:ok, adapter, _generation} <- resident_adapter(session),
+                  {:ok, adapter, _generation} <- resident_adapter(db, session),
                   true <- Adapter.knows_session?(adapter, sid) do
                case Adapter.apply_fast(adapter, sid, requested) do
                  {:ok, %{fast: fast}} -> {:ok, adapter, sid, fast}
@@ -10910,9 +11037,6 @@ defmodule Tightbeam.Gateway do
   # by session_key and lanes are one-per-session, so they do NOT cover this
   # cross-session shared resource. Only the create/resume-after-loss branches
   # take this lock; the resident-turn common path holds no pin and never blocks.
-  defp with_home_pin_lock(harness, host, fun),
-    do: with_home_pin_lock(harness, host, "shared", fun)
-
   defp with_home_pin_lock(harness, host, slot, fun) do
     :global.trans({{__MODULE__, :home_pin, harness, host, slot}, self()}, fun)
   end
@@ -11070,16 +11194,21 @@ defmodule Tightbeam.Gateway do
     handoff = if context_enabled?, do: nil, else: durable_session_handoff(db, session.session_key)
     deliver_opts = if config[:sh], do: [sh: config.sh], else: []
     destination = %{session | harness: harness, model: model, provider: provider}
+    # The conversation is created where the session's turns will run: only the
+    # engine that created it has it until its first prompt.
+    route = turn_route(config, db, destination)
+    slot = route_slot(route)
+    residency = running_model_residency(route[:account_id])
 
     prepared =
-      with_home_pin_lock(harness_atom, session.host, fn ->
+      with_home_pin_lock(harness_atom, session.host, slot, fn ->
         Placement.deliver_home(
           config,
-          {harness_atom, "shared", session.host},
+          {harness_atom, slot, session.host},
           Keyword.put(deliver_opts, :model, model)
         )
 
-        with {:ok, adapter, _generation} <- resident_adapter(destination),
+        with {:ok, adapter, _generation} <- engine(destination, route),
              revision = session.identity_revision || Identity.live_revision!(config.base_dir),
              snapshot = served_snapshot(config, destination, harness_atom, revision),
              guidance =
@@ -11119,6 +11248,7 @@ defmodule Tightbeam.Gateway do
       {:ok, destination_adapter, destination_sid, handoff_through_seq,
        destination_payload_evidence} ->
         source_pointer = Org.current_pointer(db, session.session_key)
+        source_route = resident_route(db, session)
 
         committed =
           DB.transaction(db, fn txn ->
@@ -11172,7 +11302,14 @@ defmodule Tightbeam.Gateway do
               session.owner_user_id
             )
 
-            Org.append_pointer_in_txn(txn, call.session_key, destination_sid, "created")
+            Org.append_pointer_in_txn(
+              txn,
+              call.session_key,
+              destination_sid,
+              "created",
+              residency
+            )
+
             marker
           end)
 
@@ -11183,6 +11320,7 @@ defmodule Tightbeam.Gateway do
                 config,
                 db,
                 session,
+                source_route,
                 source_pointer,
                 call[:principal] || call.origin
               )
@@ -11200,6 +11338,7 @@ defmodule Tightbeam.Gateway do
                 config,
                 db,
                 destination,
+                route,
                 destination_adapter,
                 destination_sid,
                 error,
@@ -11221,11 +11360,12 @@ defmodule Tightbeam.Gateway do
 
       {:candidate_prepare_failed, _adapter, reason, sid, original_cleanup} ->
         cleanup =
-          if Harness.session_adapter_scope?(harness_atom) do
+          if session_engine?(destination, route) do
             close_runtime(
               config,
               db,
               destination,
+              route,
               nil,
               sid,
               reason,
@@ -11430,36 +11570,35 @@ defmodule Tightbeam.Gateway do
     cleanup_unverified(db, sid, cause, close_reason, principal)
   end
 
-  defp close_source_runtime(_config, _db, _session, nil, _principal),
+  defp close_source_runtime(_config, _db, _session, _route, nil, _principal),
     do: %{status: "verified"}
 
-  defp close_source_runtime(config, db, session, pointer, principal) do
-    if Harness.session_adapter_scope?(Harness.parse!(session.harness)) do
-      close_runtime(config, db, session, nil, pointer.harness_session_id, :superseded, principal)
+  defp close_source_runtime(config, db, session, route, pointer, principal) do
+    sid = pointer.harness_session_id
+
+    if session_engine?(session, route) do
+      close_runtime(config, db, session, route, nil, sid, :superseded, principal)
     else
-      case resident_adapter(session) do
+      case engine(session, route) do
         {:ok, adapter, _generation} ->
-          close_runtime(
-            config,
-            db,
-            session,
-            adapter,
-            pointer.harness_session_id,
-            :superseded,
-            principal
-          )
+          close_runtime(config, db, session, route, adapter, sid, :superseded, principal)
 
         {:error, reason} ->
-          cleanup_unverified(db, pointer.harness_session_id, nil, reason, principal)
+          cleanup_unverified(db, sid, nil, reason, principal)
       end
     end
   end
 
-  defp close_runtime(config, db, session, adapter, sid, cause, principal) do
+  # An engine that serves this one session and is closed with it. An added
+  # account's engine serves every session on that account.
+  defp session_engine?(session, route),
+    do: match?({:session, _}, Harness.adapter_key_scope(route_adapter_key(session, route)))
+
+  defp close_runtime(config, db, session, route, adapter, sid, cause, principal) do
     result =
-      if Harness.session_adapter_scope?(Harness.parse!(session.harness)) do
+      if session_engine?(session, route) do
         coordinator = Map.get(config, :adapter_coordinator, Tightbeam.AdapterCoordinator)
-        AdapterCoordinator.close_adapter(coordinator, adapter_key(session))
+        AdapterCoordinator.close_adapter(coordinator, route_adapter_key(session, route))
       else
         Adapter.close_session(adapter, sid, diagnostic: true)
       end
@@ -11796,7 +11935,7 @@ defmodule Tightbeam.Gateway do
 
   defp apply_running_model(config, db, session, new_ref, provider) do
     with %{harness_session_id: sid} <- Org.current_pointer(db, session.session_key),
-         {:ok, adapter, _generation} <- resident_adapter(session),
+         {:ok, adapter, _generation} <- resident_adapter(db, session),
          true <- Adapter.knows_session?(adapter, sid),
          {:ok, %Model{} = actual} <-
            Adapter.apply_model_strict(adapter, sid, new_ref, session.model) do
@@ -11836,10 +11975,13 @@ defmodule Tightbeam.Gateway do
       pointer ->
         coordinator = Process.whereis(Tightbeam.AdapterCoordinator)
         harness = Harness.parse!(session.harness).id()
+        route = turn_route(config, db, session)
+        slot = route_slot(route)
+        residency = running_model_residency(route[:account_id])
 
         with true <- is_pid(coordinator),
              {:ok, adapter, _generation} <-
-               adapter_for_session(coordinator, session, false) do
+               adapter_for_route(coordinator, session, route, false) do
           sid = pointer.harness_session_id
 
           case Adapter.knows_session?(adapter, sid) do
@@ -11849,8 +11991,13 @@ defmodule Tightbeam.Gateway do
               snapshot = served_snapshot(config, session, harness, revision)
               mcp = mcp_servers_for_archetype(session.archetype)
 
-              with_home_pin_lock(harness, session.host, fn ->
-                pin_home_to_session_model(config, Map.put(session, :model, new_ref), harness)
+              with_home_pin_lock(harness, session.host, slot, fn ->
+                pin_home_to_session_model(
+                  config,
+                  Map.put(session, :model, new_ref),
+                  harness,
+                  slot
+                )
 
                 result =
                   AdapterCoordinator.with_load_slot(coordinator, session.host, fn ->
@@ -11908,7 +12055,8 @@ defmodule Tightbeam.Gateway do
                       switched_sid,
                       new_ref,
                       provider,
-                      pointer_reason
+                      pointer_reason,
+                      residency
                     )
 
                   :next_turn ->
@@ -11954,18 +12102,9 @@ defmodule Tightbeam.Gateway do
     end
   end
 
+  # Keep the pointer: the next turn starts a fresh conversation in its place.
   defp defer_missing_tune_session(harness, reason) do
-    preset = Harness.module!(harness).session_config(%{}, "")
-
-    case {preset.resident_model_switch, ErrorDiagnostic.of(reason)} do
-      {:fork, %{"operation" => "session/load", "reason" => %{"code" => -32002}}} ->
-        # The same refusal can mean an empty or lost transcript, or a failed
-        # resume. Keep the pointer so the next turn can recover any history.
-        :next_turn
-
-      _ ->
-        {:error, reason}
-    end
+    if Harness.conversation_missing?(harness, reason), do: :next_turn, else: {:error, reason}
   end
 
   # A session with no harness pointer has no live runtime whose answer can be
@@ -11974,12 +12113,15 @@ defmodule Tightbeam.Gateway do
   defp prepare_initial_tuned_model(config, db, session, new_ref, provider, principal) do
     harness = Harness.parse!(session.harness).id()
     destination = %{session | model: new_ref, provider: provider}
+    route = turn_route(config, db, session)
+    slot = route_slot(route)
+    residency = running_model_residency(route[:account_id])
 
     prepared =
-      with_home_pin_lock(harness, session.host, fn ->
-        pin_home_to_session_model(config, destination, harness)
+      with_home_pin_lock(harness, session.host, slot, fn ->
+        pin_home_to_session_model(config, destination, harness, slot)
 
-        with {:ok, adapter, _generation} <- resident_adapter(destination),
+        with {:ok, adapter, _generation} <- engine(destination, route),
              revision = session.identity_revision || Identity.live_revision!(config.base_dir),
              snapshot = served_snapshot(config, destination, harness, revision),
              cwd = Placement.holder_workdir(config, session) do
@@ -12004,7 +12146,7 @@ defmodule Tightbeam.Gateway do
 
     case prepared do
       {:ok, adapter, sid} ->
-        case project_initial_tuned_model(db, session, sid, new_ref, provider) do
+        case project_initial_tuned_model(db, session, sid, new_ref, provider, residency) do
           {:ok, _marker} ->
             :ok
 
@@ -12012,23 +12154,23 @@ defmodule Tightbeam.Gateway do
             :ok
 
           {:error, error} ->
-            cleanup = close_runtime(config, db, session, adapter, sid, error, principal)
+            cleanup = close_runtime(config, db, session, route, adapter, sid, error, principal)
             {:error, commit_failed(error, cleanup, sid)}
         end
 
       {:candidate_prepare_failed, {:runtime_config_mismatch, %Model{} = actual} = reason, sid,
        cleanup} ->
         _cleanup =
-          if Harness.session_adapter_scope?(Harness.parse!(session.harness)),
-            do: close_runtime(config, db, session, nil, sid, reason, principal),
+          if session_engine?(session, route),
+            do: close_runtime(config, db, session, route, nil, sid, reason, principal),
             else: report_candidate_cleanup(db, sid, reason, principal, cleanup)
 
         {:error, {:initial_runtime_config_mismatch, actual}}
 
       {:candidate_prepare_failed, reason, sid, cleanup} ->
         cleanup =
-          if Harness.session_adapter_scope?(Harness.parse!(session.harness)),
-            do: close_runtime(config, db, session, nil, sid, reason, principal),
+          if session_engine?(session, route),
+            do: close_runtime(config, db, session, route, nil, sid, reason, principal),
             else: report_candidate_cleanup(db, sid, reason, principal, cleanup)
 
         {:error,
@@ -12045,7 +12187,7 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp project_initial_tuned_model(db, session, sid, new_ref, provider) do
+  defp project_initial_tuned_model(db, session, sid, new_ref, provider, residency) do
     case DB.transaction(db, fn txn ->
            {record_model, record_harness} = read_recorded_model(txn, session.session_key)
 
@@ -12056,7 +12198,7 @@ defmodule Tightbeam.Gateway do
                   {new_ref, record_harness, provider}
                 ) do
              {:ok, _updated} ->
-               Org.append_pointer_in_txn(txn, session.session_key, sid, "created")
+               Org.append_pointer_in_txn(txn, session.session_key, sid, "created", residency)
 
                {:appended, marker} =
                  Projection.append_marker_in_txn(txn, session.session_key, %{
@@ -12075,7 +12217,7 @@ defmodule Tightbeam.Gateway do
                {:changed, marker}
 
              {:duplicate, _current} ->
-               Org.append_pointer_in_txn(txn, session.session_key, sid, "created")
+               Org.append_pointer_in_txn(txn, session.session_key, sid, "created", residency)
                :duplicate
 
              :stale ->
@@ -12114,7 +12256,8 @@ defmodule Tightbeam.Gateway do
          switched_sid,
          new_ref,
          provider,
-         pointer_reason \\ "loaded"
+         pointer_reason \\ "loaded",
+         residency \\ nil
        ) do
     result =
       DB.transaction(db, fn txn ->
@@ -12128,7 +12271,13 @@ defmodule Tightbeam.Gateway do
              ) do
           {:ok, _updated} ->
             if switched_sid != prior_sid do
-              Org.append_pointer_in_txn(txn, session.session_key, switched_sid, pointer_reason)
+              Org.append_pointer_in_txn(
+                txn,
+                session.session_key,
+                switched_sid,
+                pointer_reason,
+                residency
+              )
             end
 
             {:appended, marker} =
@@ -12149,7 +12298,13 @@ defmodule Tightbeam.Gateway do
 
           {:duplicate, _current} ->
             if switched_sid != prior_sid do
-              Org.append_pointer_in_txn(txn, session.session_key, switched_sid, pointer_reason)
+              Org.append_pointer_in_txn(
+                txn,
+                session.session_key,
+                switched_sid,
+                pointer_reason,
+                residency
+              )
             end
 
             :duplicate
@@ -13691,7 +13846,7 @@ defmodule Tightbeam.Gateway do
 
   # Retire durability owns the ordering: every DB transition commits before
   # this seam touches a harness. Session workers are stopped as process trees.
-  # Other harness sessions remain on their shared adapter.
+  # Other conversations are closed on the engine that holds them.
   # Every operation is guarded so an absent/dead adapter cannot undo a retire.
   defp reap_retired_sessions(_config, _db, []), do: []
 
@@ -13715,17 +13870,22 @@ defmodule Tightbeam.Gateway do
                   session: session,
                   session_key: session_key,
                   sid: pointer && pointer.harness_session_id,
-                  key: adapter_key(session),
+                  key: route_adapter_key(session, resident_route(db, session)),
                   placement_key: placement_key
                 }
               ]
           end
         end)
 
-      {worker_sessions, shared_sessions} =
-        Enum.split_with(retired, &match?({:session, _}, Harness.adapter_key_scope(&1.key)))
+      # A session can still have its own worker from before its conversation
+      # moved to an added account.
+      worker_sessions =
+        for %{session: session} = entry <- retired,
+            session_worker?(session),
+            do: %{entry | key: adapter_key(session)}
 
-      shared_sessions
+      retired
+      |> Enum.reject(&match?({:session, _}, Harness.adapter_key_scope(&1.key)))
       |> Enum.filter(&is_binary(&1.sid))
       |> Enum.group_by(& &1.key)
       |> Enum.each(fn {key, sessions} ->
@@ -13809,7 +13969,8 @@ defmodule Tightbeam.Gateway do
     :exit, reason -> best_effort_failed("reap_adapter_sessions", :exit, reason, __STACKTRACE__)
   end
 
-  defp live_session_on_adapter?(db, {harness, "shared", host}) do
+  # Any active session on the harness and host can use any of its accounts.
+  defp live_session_on_adapter?(db, {harness, _slot, host}) do
     {:ok, [[count]]} =
       DB.query(
         db,
@@ -14264,7 +14425,8 @@ defmodule Tightbeam.Gateway do
   defp assignment_harness_cancel(config, db, session) do
     with %{harness_session_id: sid} <- Org.current_pointer(db, session.session_key),
          coordinator = Map.get(config, :adapter_coordinator, Tightbeam.AdapterCoordinator),
-         {:ok, adapter, _gen} <- adapter_for_session(coordinator, session, false),
+         {:ok, adapter, _gen} <-
+           adapter_for_route(coordinator, session, resident_route(db, session), false),
          :ok <-
            Tightbeam.Acp.Conn.notify(Tightbeam.Acp.Adapter.conn(adapter), "session/cancel", %{
              sessionId: sid

@@ -48,6 +48,7 @@ defmodule Tightbeam.GatewayTurnFixture do
     def handle_call({:close_adapter, key}, _from, {adapter, parent} = state)
         when is_function(adapter, 1) do
       if is_pid(parent), do: send(parent, {:close_adapter, key})
+      if is_function(parent, 1), do: parent.(key)
       {:reply, :ok, state}
     end
 

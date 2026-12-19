@@ -43,6 +43,16 @@ Other credential rules are also the adapter's:
 - `fixed_credential_kind/0` gives the credential kind of a login that is not banked in the credential store (Antigravity's profile).
 - `named_credential_provider/0` names the provider that holds credentials for endpoints the operator names (Pi's local OpenAI-compatible endpoints), so a recovery hint names the right `tightbeam onboard` command.
 
+## Conversations
+
+A conversation belongs to the login that created it until its first prompt; after that, every login of the harness can load it. So a session that moves to another harness gets its new conversation on the account its turns will run on: its pin there, else the serving account. Model changes, status reads, fast mode and cancels also use the session's own account.
+
+When a harness answers that it has no such conversation, the session starts a fresh one and the waiting message runs in it once. The new conversation receives the session's recent history in the same way as after a harness move, and the chat shows a context reset marker. This covers every harness and account, including a conversation that was created and never prompted before its harness process restarted or the session changed account. Tightbeam asks the harness a second time first, because a harness process that dies while starting can give the same answer.
+
+Each adapter recognises its own harness's answer in `conversation_missing?/1`. Every adapter must implement it, and the conformance suite checks it. Any other load failure answers `false`. On an added account, such a failure fails the turn and keeps the conversation for the next message.
+
+Restarting a session's engine through assignment repair (`restart` or `resume`) restarts the engine of the account holding its conversation, and retiring a session closes its conversation there. The engine keeps running while any session on that harness and host is active.
+
 ## Managing accounts
 
 - `tightbeam accounts list` and `tightbeam accounts show <accountId>` read account status from the gateway API. Add `--json` for the response as JSON.

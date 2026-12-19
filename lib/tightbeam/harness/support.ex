@@ -395,6 +395,7 @@ defmodule Tightbeam.Harness.Support do
       "classify_subagent_event" =>
         classification_vectors(module, profile.subagent_events, :subagent),
       "failure_evidence" => failure_evidence_vectors(profile),
+      "conversation_missing?" => conversation_missing_vectors(profile),
       "fetch_catalog" => catalog_vectors(module, profile),
       "capacity_usage" => capacity_vectors(profile),
       "wire_projection" => wire_projection_vectors(module, profile),
@@ -459,6 +460,9 @@ defmodule Tightbeam.Harness.Support do
        do: :account_out,
        else: :not_account_out
   end
+
+  def observe_vector(module, "conversation_missing?", %{input: input}),
+    do: module.conversation_missing?(input.reason)
 
   def observe_vector(module, "fetch_catalog", %{input: input}),
     do: observe_catalog(module, input.profile, input.case)
@@ -1298,6 +1302,17 @@ defmodule Tightbeam.Harness.Support do
       account_out,
       vector("other_failure", :not_account_out, %{
         reason: %{"message" => "Connection reset", "data" => %{"unrelated" => true}}
+      })
+    ]
+  end
+
+  # Every adapter recognises its harness's "no such conversation" answer to a
+  # load, and takes no other failure for it.
+  defp conversation_missing_vectors(profile) do
+    [
+      vector("missing", true, %{reason: profile.conversation_missing}),
+      vector("other_failure", false, %{
+        reason: %{"code" => -32_603, "message" => "Internal error"}
       })
     ]
   end
