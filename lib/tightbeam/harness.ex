@@ -307,7 +307,7 @@ defmodule Tightbeam.Harness do
           optional(:stage) => term()
         }
   @type provider_failure_evidence :: %{
-          optional(:class) => String.t(),
+          optional(:class) => String.t() | nil,
           optional(:authoritative?) => boolean(),
           optional(:account_quota?) => boolean(),
           optional(:account_wide?) => boolean(),
@@ -317,6 +317,11 @@ defmodule Tightbeam.Harness do
 
   @doc "Inspect an otherwise-ok ACP prompt reply for a harness-emitted terminal error notice."
   @callback prompt_result_error(map()) :: {:error, term()} | nil
+  @doc """
+  Name the reason for a failed prompt when the harness sent it as assistant
+  text and left only a placeholder in the error. Returns the error to record.
+  """
+  @callback failed_prompt_reason(term(), [map()]) :: term()
   @doc """
   Interpret the registered provider's terminal error, without changing durable state.
 
@@ -638,6 +643,7 @@ defmodule Tightbeam.Harness do
                       historical_credential_provider: 1,
                       route_credential_names: 3,
                       prompt_result_error: 1,
+                      failed_prompt_reason: 2,
                       reset_deadline: 2,
                       preflight_launch: 3,
                       check_launch: 3,

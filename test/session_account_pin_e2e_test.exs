@@ -184,13 +184,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   # What each harness answers a prompt with once its account has run out.
   @account_out %{
     "codex" => %{
-      code: -32_603,
-      message: "Internal error",
-      data: %{
-        codexErrorInfo: "usageLimitExceeded",
-        message:
-          "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 8th, 2026 4:03 PM."
-      }
+      code: -32_003,
+      message:
+        "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 8th, 2026 4:03 PM."
     },
     # Captured from a real session.
     "claude" =>
@@ -967,7 +963,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       limited = send_message(ctx, "cx-pinned", "PINNED_LIMITED")
       assert_receive {:turn_terminal, "cx-pinned", ^limited}, 10_000
       assert ["failed", error, ^second] = turn(ctx.db, limited)
-      assert error =~ "usageLimitExceeded"
+      assert error =~ "hit your usage limit"
 
       # Sessions on the serving account keep running, and their turns do not
       # put the held message back on the account that ran out.
