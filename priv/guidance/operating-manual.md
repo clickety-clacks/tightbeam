@@ -96,8 +96,9 @@ Use `tightbeam wake --prod-id <id>` for a prompt you may revise before delivery.
 ### Harklight in Tightbeam
 
 Use the native commands when your gateway is configured for Harklight. Send
-within your authority using the full sender ID granted to the gateway. Include
-the product in the title if the sender is shared. A committed send subscribes
+within your authority under a short, friendly sender label you choose, such as
+`app:tightbeam/my-product`. Include the product in the title if the label is
+shared. A committed send subscribes
 the originating Tightbeam session. Let Tightbeam wake that session for Chat
 and answers.
 
