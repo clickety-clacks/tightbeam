@@ -2001,6 +2001,221 @@ def scenario_agent_stderr(w):
         g.stop()
 
 
+# ---------------------------------------------------------------- an agent's own harklight-agent
+DIRECT_REQUIRED = ["direct.chat", "direct.answer", "direct.retired_before", "direct.retired_after",
+                   "direct.gateway_down", "direct.lost_send", "direct.no_listener", "direct.tightbeam_send"]
+
+
+class DirectAgent:
+    """harklight-agent as a person installs it: its accounts and state in the home directory and its
+    reply service running. Only the service manager's commands are stood in for."""
+
+    def __init__(self, g):
+        self.g = g
+        self.home, self.items, self.answers = f"{g.d}/home", [], []
+        bin_dir = f"{self.home}/bin"
+        os.makedirs(bin_dir)
+        for name, text in (("systemctl", "exit 0"), ("loginctl", "echo yes")):
+            with open(f"{bin_dir}/{name}", "w") as f:
+                f.write(f"#!/bin/sh\n{text}\n")
+            os.chmod(f"{bin_dir}/{name}", 0o755)
+        os.symlink(g.w.agent, f"{bin_dir}/harklight-agent")
+        self.env = g.w.base_env(HOME=self.home, TIGHTBEAM_BASE_DIR=g.base,
+                                PATH=f"{bin_dir}:{g.w.tb_dir}/bin:/usr/bin:/bin")
+        data = f"{self.home}/.local/share/harklight-agent"
+        for account, directory in ((None, data), ("direct", f"{data}/accounts/direct")):
+            enrolled = f"{g.d}/enrolled-{account or 'default'}"
+            g.w.enroll(enrolled, f"compat {g.name} direct {account or 'default'}")
+            shutil.copytree(enrolled, f"{directory}/identity")
+            shutil.copyfile(g.w.ca, f"{directory}/identity/invitation-ca.pem")
+            server = f"{directory}/identity/server.json"
+            saved = json.load(open(server)) if os.path.exists(server) else {"host": "localhost"}
+            with open(server, "w") as f:
+                json.dump(dict(saved, device_port=g.w.ports["proxy"]), f)
+            rc, out, err = self.run(account, "setup")
+            assert rc == 0, f"harklight-agent setup failed: {(out + err)[-600:]}"
+        log = open(f"{g.w.logs}/{g.name}-reply-service.log", "a")
+        self.service = subprocess.Popen([f"{bin_dir}/harklight-agent", "service", "run"], env=self.env, cwd=self.home,
+                                        stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+
+    def stop(self):
+        self.service.terminate()
+        self.service.wait(30)
+
+    def run(self, account, *args, key=None):
+        env = dict(self.env, TIGHTBEAM_HARKLIGHT_SESSION=key) if key else self.env
+        return self.g.w.run(["harklight-agent", *(["--account", account] if account else []), *args], env=env, cwd=self.home)
+
+    def request(self, key, title, account="direct", session="new", body="pick"):
+        """A request the session sends itself, without Tightbeam."""
+        rc, out, err = self.run(account, "send", "--session", session, "--sender-id", SENDER, "--type", "request", "--title", title,
+                                "--body", body, "--choice", "Proceed", "--choice", "Defer", key=key)
+        d = parse(out) or next(iter(json_lines(out + err)), {})
+        if d.get("item_id"):
+            self.items.append((d["session_handle"], d["item_id"]))
+        return rc, d
+
+    def told(self, event, verb, **values):
+        """Runs the `verb` command the wake itself gave for this event, with its placeholders filled in."""
+        prompt = next((json.dumps(x) for x in map(parse, open(self.g.w.model_log)) if x and event in json.dumps(x)), "")
+        found = re.search(rf"`(harklight-agent [^`]*\b{verb} [^`]*)`", prompt)
+        if not found:
+            return None, f"the wake gives no {verb} command"
+        argv = [values.get(word, word) for word in found.group(1).split(" ")]
+        rc, out, err = self.g.w.run(argv, env=self.env, cwd=self.home)
+        return rc, found.group(1) + ("" if rc == 0 else " " + (out + err)[-300:])
+
+
+def direct_chat(g, op, direct, handle, item, key=None, send=None, seconds=90):
+    """The person chats on a direct message; the session holding `key` is woken once and its reply, sent
+    with the command in the wake, reaches the person."""
+    R, text = g.R, f"direct-chat-{uuid.uuid4().hex[:8]}"
+    rc, d, raw = g.person("person-reply", "--item-id", item, "--text", text)
+    if send:
+        send()
+    got = g.wait_event(handle, is_chat(text), seconds, key=key)
+    if not R.check(op, rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
+                   f"person chat: rc={rc}, turns carrying it={len(got)}" + ("" if rc == 0 else " " + raw)):
+        return
+    handed = g.wait(lambda: [e for e in g.item(item)[1] if e.get("text") == text and (e.get("delivery") or {}).get("outcome") == "handed"], 30)
+    R.check(op, bool(handed), f"the person sees the chat handed={bool(handed)}")
+    body = f"direct-reply-{uuid.uuid4().hex[:8]}"
+    rc, how = direct.told(got[0]["event_id"], "reply", **{"<reply>": body})
+    seen = any(e.get("text") == body and e.get("author") == "origin" for e in g.item(item)[1])
+    R.check(op, rc == 0 and seen, f"reply rc={rc} person sees it={seen}: {how}")
+
+
+def direct_child(g, name):
+    """A session whose parent is the gateway's main scratch session."""
+    rc, d, raw = g.tb("spawn", "--display", f"compat {name}", "--name", f"compat-{name}", "--harness", "pi", "--model", "fake/echo")
+    assert rc == 0, "could not create a child session: " + raw
+    return d["sessionKey"]
+
+
+def scenario_direct(w):
+    """Sessions send with their own harklight-agent and Tightbeam never sees the send. The Agent's reply
+    service hands each answer and Chat to `tightbeam harklight-capture`, and the session is woken."""
+    for name, flags in (("direct-listeners", []), ("direct-shared-feed", ["TIGHTBEAM_HARKLIGHT_SHARED_FEED=true"])):
+        g = Gateway(w, name, flags)
+        g.start()
+        direct = None
+        try:
+            g.setup_org()
+            direct = DirectAgent(g)
+            direct_cases(g, direct)
+        finally:
+            if direct:
+                direct.stop()
+            g.stop()
+
+
+def direct_cases(g, direct):
+    R, w = g.R, g.w
+
+    # Open for the whole run, so that the shared stream is up and carries the direct conversations too.
+    through = {}
+
+    def tightbeam_open():
+        ok, d, raw = g.send("--type", "request", "--title", "through Tightbeam", "--choices-json", CHOICES)
+        through.update(h=d.get("handle"), item=d.get("messageId"))
+        chat_roundtrip(g, through["h"], through["item"], "direct.tightbeam_send")
+
+    def chat():
+        for account in (None, "direct"):
+            rc, d = direct.request(g.key, f"direct chat {account}", account)
+            direct_chat(g, "direct.chat", direct, d.get("session_handle"), d.get("item_id"))
+        h = d.get("session_handle")
+        rc, out, raw = g.tb("harklight-read", "--handle", h)
+        R.check("direct.chat", rc == 0 and "direct-chat-" in out.get("output", ""), f"harklight-read of the chat rc={rc}" + ("" if rc == 0 else " " + raw))
+        rc, d = direct.request(g.key, "direct second message", session=h)
+        R.check("direct.chat", d.get("session_handle") == h, f"a second message in the conversation rc={rc}")
+        direct_chat(g, "direct.chat", direct, h, d.get("item_id"))
+
+    def answer():
+        rc, d = direct.request(g.key, "direct answer")
+        answered(d.get("session_handle"), d.get("item_id"))
+        rc, d = direct.request(g.key, "direct answer after chat")
+        h, item = d.get("session_handle"), d.get("item_id")
+        direct_chat(g, "direct.answer", direct, h, item)
+        answered(h, item)
+
+    def answered(h, item):
+        direct.answers.append(item)
+        rc, _, raw = g.person("answer", "--item-id", item, "--request-revision", "1", "--choice", "choice-1")
+        got = g.wait_event(h, is_terminal(item), 90)
+        if not R.check("direct.answer", rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
+                       f"person answer: rc={rc}, turns carrying it={len(got)}" + ("" if rc == 0 else " " + raw)):
+            return
+
+        def outcome():
+            message = (parse(direct.run("direct", "message-get", "--item-id", item)[1]) or {}).get("message") or {}
+            return ((message.get("terminal") or {}).get("delivery") or {}).get("outcome")
+        handed = g.wait(lambda: outcome() == "handed", 30)
+        R.check("direct.answer", handed, f"the Server shows the answer handed={handed}")
+        rc, how = direct.told(got[0]["event_id"], "result", **{"applied|refused|received": "applied"})
+        status = (g.item(item)[0].get("result") or {}).get("status")
+        R.check("direct.answer", rc == 0 and status == "applied", f"result rc={rc} the person sees={status}: {how}")
+
+    def retired_before():
+        child = direct_child(g, "early-retiree")
+        rc, d = direct.request(child, "direct retired before")
+        rc, out, err = g.admin("retire", "--session", child)
+        R.check("direct.retired_before", rc == 0, f"retire rc={rc}" + ("" if rc == 0 else " " + err[-300:]))
+        direct_chat(g, "direct.retired_before", direct, d.get("session_handle"), d.get("item_id"))
+
+    def retired_after():
+        child = direct_child(g, "late-retiree")
+        rc, d = direct.request(child, "direct retired after")
+        h, item = d.get("session_handle"), d.get("item_id")
+        direct_chat(g, "direct.retired_after", direct, h, item, key=child)
+        rc, out, err = g.admin("retire", "--session", child)
+        R.check("direct.retired_after", rc == 0, f"retire rc={rc}" + ("" if rc == 0 else " " + err[-300:]))
+        direct_chat(g, "direct.retired_after", direct, h, item)
+
+    def gateway_down():
+        rc, d = direct.request(g.key, "direct gateway down")
+        if not needs(R, ["direct.gateway_down"], "the message to chat on", d.get("item_id")):
+            return
+        g.stop()
+
+        def back():
+            time.sleep(10)  # the reply service tries while the gateway is away
+            g.start()
+        direct_chat(g, "direct.gateway_down", direct, d.get("session_handle"), d.get("item_id"), send=back, seconds=180)
+
+    def lost_send():
+        with w.proxy:
+            first, d = direct.request(g.key, "direct lost send", body=BIG)
+        rc, out, err = direct.run("direct", "retry", "--op-id", d.get("op_id"))
+        settled = parse(out) or {}
+        h, item = settled.get("session_handle"), settled.get("item_id")
+        if R.check("direct.lost_send", first == 7 and rc == 0 and item, f"send with lost response rc={first}, retry rc={rc} kind={settled.get('kind')}"):
+            direct.items.append((h, item))
+            direct_chat(g, "direct.lost_send", direct, h, item)
+
+    def no_listener():
+        # Every direct conversation, after the retirements and the gateway start above. The shared stream
+        # reads the message of an entry it does not know, to learn its conversation; that read is not counted.
+        touched = [args for h, item in direct.items for _, args in g.calls(rf"{re.escape(h)}|--item-id {re.escape(item)}( |$)")
+                   if not args.startswith("message-get ")]
+        R.check("direct.no_listener", direct.items and not touched,
+                f"Tightbeam's own Agent acted on {len(direct.items)} direct messages {len(touched)} times: {touched[:3]}")
+        events = g.events()
+        ids = [e["event_id"] for e in events]
+        R.check("direct.no_listener", len(ids) == len(set(ids)), f"events={len(ids)} distinct={len(set(ids))}")
+        # counted again here, when anything the shared stream brought late has arrived
+        turns = {item: sum(is_terminal(item)(e) for e in events) for item in direct.answers}
+        R.check("direct.answer", turns and set(turns.values()) == {1}, f"turns carrying each answer={turns}")
+
+    def tightbeam_answer():
+        terminal_roundtrip(g, through.get("h"), through.get("item"), "applied", ["--choice", "choice-1"], "direct.tightbeam_send")
+
+    for op, case in (("direct.tightbeam_send", tightbeam_open), ("direct.chat", chat), ("direct.answer", answer), ("direct.retired_before", retired_before),
+                     ("direct.retired_after", retired_after), ("direct.gateway_down", gateway_down),
+                     ("direct.lost_send", lost_send), ("direct.no_listener", no_listener), ("direct.tightbeam_send", tightbeam_answer)):
+        step(R, op, case)
+
+
 class OwnerBrowser:
     """Use the fixture's verified HTTPS origin and an in-memory owner cookie."""
 
@@ -2367,6 +2582,7 @@ def scenario_mementos(w, updates=("revise", "progress")):
 LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": (SHARED_REQUIRED, scenario_shared),
         "agent-stderr": (STDERR_REQUIRED, scenario_agent_stderr),
         "setup-naming": (SETUP_NAMING_REQUIRED, scenario_setup_naming)}
+LONG["direct-sends"] = (DIRECT_REQUIRED, scenario_direct)
 LONG["pending-answer"] = (PENDING_ANSWER_REQUIRED, scenario_pending_answer)
 LONG["refused-receipt"] = (REFUSED_RECEIPT_REQUIRED, scenario_refused_receipt)
 LONG["mementos"] = (MEMENTOS_REQUIRED, scenario_mementos)
