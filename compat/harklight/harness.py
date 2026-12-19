@@ -1404,7 +1404,7 @@ def default_answered(g):
     h = d.get("handle")
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 15))
     rc, out, err = g.cli("send", "--session", h, "--sender-id", SENDER, "--type", "request", "--title", "automatic default",
-                         "--choices-json", CHOICES, "--default", "choice-1", "--default-at", at)
+                         "--choice", "Proceed", "--choice", "Defer", "--default", "Proceed", "--default-at", at)
     item = next((j["item_id"] for j in json_lines(out) if j.get("item_id")), None)
     got = g.wait_event(h, is_terminal(item), 90)
     terminal = g.item(item)[0].get("terminal") or {}
