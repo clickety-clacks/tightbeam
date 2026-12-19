@@ -56,22 +56,22 @@ defmodule Tightbeam.AccountWriter do
   # interrupted renewal's lease; only a replacement sign-in's lease needs
   # provider accounts to settle.
   def assert_opt_out_safe!(db) do
+    table =
+      if Tightbeam.Harness.SignInRenewal.enabled?(),
+        do: "account_writer_replacements",
+        else: "account_writer_leases"
+
     {:ok, writer_schema} =
-      DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name='account_writer_leases'")
+      DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name=?1", [table])
 
     if writer_schema != [] do
-      table =
-        if Tightbeam.Harness.SignInRenewal.enabled?(),
-          do: "account_writer_replacements",
-          else: "account_writer_leases"
-
       {:ok, outstanding} = DB.query(db, "SELECT 1 FROM #{table} LIMIT 1")
 
       if outstanding != [] do
         raise Tightbeam.Schema.ShapeError,
           message:
-            "cannot disable provider accounts or sign-in renewal while a credential writer " <>
-              "lease remains unsettled; start once more with the setting on to settle it"
+            "cannot disable provider accounts while a credential writer lease remains unsettled" <>
+              " (nor sign-in renewal; start with TIGHTBEAM_SIGN_IN_RENEWAL on to settle it)"
       end
     end
 

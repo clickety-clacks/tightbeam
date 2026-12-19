@@ -38,9 +38,10 @@ defmodule Tightbeam.ModelCatalog do
 
   @default_ttl_ms :timer.minutes(15)
   @credential_retry_ms :timer.seconds(60)
-  # The earliest a renewal of one sign-in is asked for again after the last request, whatever it did. A renewal that worked moves the
-  # sign-in file forward and is not due again for days; one that did not is
-  # asked for again on the hour rather than on every catalog pass.
+  # The earliest a renewal of one sign-in is asked for again after the last
+  # request, whatever it did. A renewal that worked moves the sign-in file
+  # forward and is not due again for days; one that did not is asked for again
+  # on the hour rather than on every catalog pass.
   @sign_in_renewal_retry_ms :timer.hours(1)
 
   defguardp credential_probe_failure?(reason)
