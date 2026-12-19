@@ -1,10 +1,12 @@
 """Targeted RC recovery contract; stdlib only, including real Actions log syntax."""
 
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -48,6 +50,34 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 673 filtered out; fi
 # failing binary target, failing integration target, then passing integration
 # target. Only the temporary compilation path was removed from the output.
 MULTI_CARGO_LOG = (ROOT / 'test/fixtures/release_candidate_recovery/cargo-no-fail-fast.log').read_text()
+
+
+WORKFLOW_TEXT = (ROOT / recovery.WORKFLOW).read_text()
+GATE_HEADER = ('##[group]Run if [ "$TEST_MODE" = targeted ]; then\n'
+               '\x1b[36;1mif [ "$TEST_MODE" = targeted ]; then\x1b[0m\n'
+               '\x1b[36;1m  (cd cli && cargo test --no-fail-fast)\x1b[0m\n'
+               'shell: /bin/bash -e {0}\n##[endgroup]\n')
+NEXT_HEADER = '##[group]Run python3 scripts/collect_darwin_diagnostic.py collect "$DD36_DARWIN_DIAGNOSTIC_DIR" "$CANDIDATE_SHA"\n'
+
+
+def stamped(text):
+    # A job log timestamps every line; excerpts that already carry one keep it.
+    return ''.join(line if re.match(r'\d{4}-\d\d-\d\dT\S+Z ', line) else f'2026-12-19T07:52:16.0765150Z {line}'
+                   for line in text.splitlines(keepends=True))
+
+
+def job_log(gate, before='', after=''):
+    """A failed test job's log (GET actions/jobs/{id}/logs): every step's
+    section in order. Step boundaries have the shapes the runner wrote in job
+    155669345001 of run 50451125882; `gate` is the gate step's output."""
+    return '\ufeff' + stamped(''.join([
+        "Current runner version: '2.338.2'\n",
+        '##[group]Run mix compile\n\x1b[36;1mmix compile\x1b[0m\nshell: /bin/bash -e {0}\n##[endgroup]\n',
+        'Generated tightbeam app\n', before,
+        GATE_HEADER, gate,
+        NEXT_HEADER, 'shell: /bin/bash -e {0}\n##[endgroup]\n', 'Collected bounded Darwin failure evidence\n', after,
+        '##[group]Run actions/upload-artifact@v4\n##[endgroup]\nArtifact upload finished\n',
+        'Post job cleanup.\n', 'Cleaning up orphan processes\n']))
 
 
 def passing_call(argv, **kwargs):
@@ -277,55 +307,87 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(plan['reused'], [])
         self.assertEqual(plan['failed']['linux-x86_64']['runner'], ['self-hosted', 'tb-linux'])
 
-    def test_prepare_reads_the_original_attempt_logs_and_records_the_request(self):
-        run, jobs, logs, requested = fixtures()
-        archive = io.BytesIO()
-        with ZipFile(archive, 'w') as output:
-            output.writestr('test darwin-aarch64/17_Run authoritative gates.txt', LOG)
-        with tempfile.TemporaryDirectory() as directory:
-            args = type('Args', (), {'prior_run_id': '123', 'candidate_sha': SHA, 'candidate_branch': 'main',
-                                     'tests': json.dumps(requested), 'output': f'{directory}/request.json'})()
-            env = {'GITHUB_REPOSITORY': REPO, 'GITHUB_RUN_ID': '456', 'GITHUB_WORKFLOW_SHA': 'b' * 40,
-                   'GITHUB_OUTPUT': f'{directory}/outputs'}
-            with patch.dict(os.environ, env), patch.object(recovery, 'api_json', return_value=run), \
-                 patch.object(recovery, 'pages', return_value=jobs) as pages, \
-                 patch.object(recovery, 'api', return_value=archive.getvalue()) as api, \
-                 patch.object(recovery.subprocess, 'check_output', return_value='scripts/recover_candidate_tests.py execute'):
+    def prepare(self, directory, log, requested=None, workflow=WORKFLOW_TEXT):
+        """Run the whole prepare command against GitHub responses: the run,
+        its attempt's jobs, the failed job's own log and the original workflow."""
+        run, jobs, logs, default = fixtures()
+        args = type('Args', (), {'prior_run_id': '123', 'candidate_sha': SHA, 'candidate_branch': 'main',
+                                 'tests': json.dumps(requested or default), 'output': f'{directory}/request.json'})()
+        env = {'GITHUB_REPOSITORY': REPO, 'GITHUB_RUN_ID': '456', 'GITHUB_WORKFLOW_SHA': 'b' * 40,
+               'GITHUB_OUTPUT': f'{directory}/outputs'}
+        responses = {f'repos/{REPO}/actions/jobs/11/logs': log.encode()}
+        with patch.dict(os.environ, env), patch.object(recovery, 'api_json', return_value=run), \
+             patch.object(recovery, 'pages', return_value=jobs) as pages, \
+             patch.object(recovery, 'api', side_effect=lambda path: responses[path]) as api, \
+             patch.object(recovery.subprocess, 'check_output', return_value=workflow) as git:
+            try:
                 recovery.prepare(args)
-            self.assertEqual(pages.call_args.args[0], f'repos/{REPO}/actions/runs/123/attempts/1/jobs')
-            self.assertEqual(api.call_args.args[0], f'repos/{REPO}/actions/runs/123/attempts/1/logs')
-            plan = json.loads(Path(args.output).read_text())
+            finally:
+                self.assertEqual(pages.call_args.args[0], f'repos/{REPO}/actions/runs/123/attempts/1/jobs')
+                # Only the failed job's own log is downloaded, never the attempt's whole log archive.
+                self.assertEqual([call.args[0] for call in api.call_args_list], list(responses))
+                git.assert_called_once_with(['git', 'show', f'{SHA}:{recovery.WORKFLOW}'], text=True)
+        return json.loads(Path(args.output).read_text()), Path(env['GITHUB_OUTPUT']).read_text()
+
+    def test_prepare_reads_the_failed_jobs_own_log_and_records_the_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan, outputs = self.prepare(directory, job_log(LOG))
             self.assertEqual(plan['request_workflow_sha'], 'b' * 40)
             self.assertEqual(plan['source_sha'], SHA)
-            self.assertIn('candidate-test-recovery-123-2', Path(env['GITHUB_OUTPUT']).read_text())
+            self.assertEqual(plan['failed']['darwin-aarch64']['tests'], [TEST])
+            # The recorded gate text is exactly the gate step's section of the job log.
+            self.assertEqual(plan['failed']['darwin-aarch64']['gate_log_sha256'],
+                             hashlib.sha256(stamped(GATE_HEADER + LOG).encode()).hexdigest())
+            self.assertIn('candidate-test-recovery-123-2', outputs)
 
     def test_prepare_binds_cargo_coverage_to_git_show_at_the_candidate_sha(self):
         for complete in (False, True):
             with self.subTest(complete=complete), tempfile.TemporaryDirectory() as directory:
-                run, jobs, logs, requested = fixtures()
-                requested['darwin-aarch64'] = [CARGO_TEST]
-                archive = io.BytesIO()
-                with ZipFile(archive, 'w') as output:
-                    output.writestr('test darwin-aarch64/17_Run authoritative gates.txt', CARGO_LOG)
-                workflow = (ROOT / recovery.WORKFLOW).read_text()
+                workflow = WORKFLOW_TEXT
                 if not complete:
                     workflow = workflow.replace('cargo test --no-fail-fast', 'cargo test')
-                args = type('Args', (), {'prior_run_id': '123', 'candidate_sha': SHA, 'candidate_branch': 'main',
-                                         'tests': json.dumps(requested), 'output': f'{directory}/request.json'})()
-                env = {'GITHUB_REPOSITORY': REPO, 'GITHUB_RUN_ID': '456', 'GITHUB_WORKFLOW_SHA': 'b' * 40,
-                       'GITHUB_OUTPUT': f'{directory}/outputs'}
-                with patch.dict(os.environ, env), patch.object(recovery, 'api_json', return_value=run), \
-                     patch.object(recovery, 'pages', return_value=jobs), \
-                     patch.object(recovery, 'api', return_value=archive.getvalue()), \
-                     patch.object(recovery.subprocess, 'check_output', return_value=workflow) as git:
-                    if complete:
-                        recovery.prepare(args)
-                        self.assertTrue(Path(args.output).exists())
-                    else:
-                        with self.assertRaisesRegex(ValueError, 'original candidate workflow'):
-                            recovery.prepare(args)
-                        self.assertFalse(Path(args.output).exists())
-                git.assert_called_once_with(['git', 'show', f'{SHA}:{recovery.WORKFLOW}'], text=True)
+                requested = {'darwin-aarch64': [CARGO_TEST]}
+                if complete:
+                    plan, _ = self.prepare(directory, job_log(CARGO_LOG), requested, workflow)
+                    self.assertEqual(plan['failed']['darwin-aarch64']['cargo_targets'],
+                                     {CARGO_TEST: ['--bin', 'tightbeam']})
+                else:
+                    with self.assertRaisesRegex(ValueError, 'original candidate workflow'):
+                        self.prepare(directory, job_log(CARGO_LOG), requested, workflow)
+                    self.assertFalse(Path(directory, 'request.json').exists())
+
+    def test_prepare_cuts_the_gate_step_despite_look_alike_step_lines_in_test_output(self):
+        # Test output can print what the runner prints at step boundaries,
+        # including the gate's own header. Such lines inside the gate, or the
+        # gate's header printed by an earlier step, leave the decision unchanged.
+        look_alikes = (GATE_HEADER.split('\n')[0] + '\n' + NEXT_HEADER +
+                       '##[group]Run actions/upload-artifact@v4\nPost job cleanup.\n##[endgroup]\n')
+        for test, log in ((CARGO_TEST, CARGO_LOG), (TEST, LOG)):
+            for case, text in (('gate output', job_log(look_alikes + log)),
+                               ('earlier step', job_log(log, before=GATE_HEADER.split('\n')[0] + '\n'))):
+                with self.subTest(test=test, case=case), tempfile.TemporaryDirectory() as directory:
+                    plan, _ = self.prepare(directory, text, {'darwin-aarch64': [test]})
+                    self.assertEqual(plan['failed']['darwin-aarch64']['tests'], [test])
+                    if case == 'gate output':
+                        self.assertEqual(plan['failed']['darwin-aarch64']['gate_log_sha256'],
+                                         hashlib.sha256(stamped(GATE_HEADER + look_alikes + log).encode()).hexdigest())
+
+    def test_prepare_refuses_exit_lines_beyond_the_gates_own_exit(self):
+        # A second exit line, inside the gate or printed by a later step, is
+        # refused just as a second exit line in the step itself always was.
+        exit_line = '##[error]Process completed with exit code 101.\n'
+        for case, text in (('gate output', job_log(exit_line + CARGO_LOG)),
+                           ('later step', job_log(CARGO_LOG, after=exit_line))):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(ValueError, 'did not end with an ordinary'):
+                    self.prepare(directory, text, {'darwin-aarch64': [CARGO_TEST]})
+                self.assertFalse(Path(directory, 'request.json').exists())
+
+    def test_prepare_refuses_a_job_log_without_the_gate_step(self):
+        with tempfile.TemporaryDirectory() as directory:
+            text = job_log(CARGO_LOG).replace('##[group]Run if [', '##[group]Run iff [', 1)
+            with self.assertRaisesRegex(ValueError, 'did not reach authoritative gates'):
+                self.prepare(directory, text, {'darwin-aarch64': [CARGO_TEST]})
 
     def test_same_self_hosted_placement_is_preserved(self):
         data = fixtures()
