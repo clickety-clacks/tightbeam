@@ -312,7 +312,8 @@ defmodule Tightbeam.ClientE2E.LegGateway do
 
   # Strip the Logger console prefix ("12:34:56.789 [info] ") so the summary
   # lines compare against what Tightbeam.Readiness.render/2 actually produced,
-  # indentation intact.
+  # indentation intact. The console writes a blank line after every entry; left
+  # in, it would end a gap's row before its reason.
   # A read failure is kept beside the (empty) lines: a log that could not be
   # read must not be reported as a gateway that never published its verdict.
   defp log_lines(path) do
@@ -322,6 +323,7 @@ defmodule Tightbeam.ClientE2E.LegGateway do
           content
           |> String.split("\n")
           |> Enum.map(&String.replace(&1, ~r/^\d{2}:\d{2}:\d{2}\.\d+ (?:[^\[]*)?\[[a-z]+\] /, ""))
+          |> Enum.reject(&(String.trim(&1) == ""))
 
         {lines, nil}
 
