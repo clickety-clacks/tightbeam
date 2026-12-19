@@ -97,10 +97,13 @@ defmodule Tightbeam.Harness.FailureEvidence do
 
   # Wake ownership has always followed the persisted presentation error.
   # It is distinct from incident authority and the typed health replay path.
-  def terminal_retry(error, adapter_retry? \\ false) do
-    case {classify_turn_failure(error), adapter_retry?} do
-      {"rate-limit-dead", true} -> "adapter"
-      {"rate-limit-dead", false} -> "wake"
+  # "adapter" leaves redelivery to a rate-limit incident. An assessment without
+  # a class opens none, whatever the error says, so the sender is told.
+  def terminal_retry(error, assessment \\ %{}) do
+    case {classify_turn_failure(error), assessment} do
+      {"rate-limit-dead", %{adapter_retry?: true, class: nil}} -> "notify"
+      {"rate-limit-dead", %{adapter_retry?: true}} -> "adapter"
+      {"rate-limit-dead", _} -> "wake"
       _ -> "notify"
     end
   end
