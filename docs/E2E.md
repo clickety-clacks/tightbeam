@@ -112,7 +112,10 @@ the map.
   401, and requires the real `codex` CLI to renew the login, the leg to be
   ready and a Codex `spawn` to be placed; a login whose renewal is refused must
   still be reported as rejected. OpenAI's account model list and sign-in token
-  renewal are stood in for by the scripted model server. A test module limits itself to some
+  renewal are stood in for by the scripted model server. It also turns Fast on
+  and off for a Codex session on the real adapter and requires the session
+  status and the speed Codex asks the model for to follow, including for a
+  session that starts on Ultrafast. A test module limits itself to some
   harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against

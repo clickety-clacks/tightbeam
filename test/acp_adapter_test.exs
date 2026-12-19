@@ -171,11 +171,32 @@ defmodule Tightbeam.Acp.AdapterTest do
     assert {:ok, %{fast: "on", option_id: "fast-mode"}} =
              Adapter.apply_fast(codex, "sess-1", "on")
 
-    assert [true] =
+    assert {:ok, %{fast: "off"}} = Adapter.apply_fast(codex, "sess-1", "off")
+
+    assert ["fast", "off"] =
              capture_path
              |> captured_requests()
              |> Enum.filter(
                &(&1["method"] == "session/set_config_option" and &1["configId"] == "fast-mode")
+             )
+             |> Enum.map(& &1["value"])
+
+    {ultrafast, _capture_path} =
+      start_adapter(harness: :codex, fail_mode: "fast-live-codex-ultrafast")
+
+    assert {:ok, "sess-1"} = Adapter.new_session(ultrafast, nil, "/tmp", [], "guidance")
+    assert {:ok, %{fast: "on"}} = Adapter.fast_status(ultrafast, "sess-1")
+
+    {boolean, capture_path} = start_adapter(fail_mode: "fast-live-boolean")
+    assert {:ok, "sess-1"} = Adapter.new_session(boolean, nil, "/tmp", [], "guidance")
+    assert {:ok, %{fast: "off"}} = Adapter.fast_status(boolean, "sess-1")
+    assert {:ok, %{fast: "on"}} = Adapter.apply_fast(boolean, "sess-1", "on")
+
+    assert [true] =
+             capture_path
+             |> captured_requests()
+             |> Enum.filter(
+               &(&1["method"] == "session/set_config_option" and &1["configId"] == "fast")
              )
              |> Enum.map(& &1["value"])
   end
@@ -295,17 +316,28 @@ defmodule Tightbeam.Acp.AdapterTest do
         return { value, name: value };
     }
   };
+  // codex-acp 2.16.1's speed option; Ultrafast only where the model has it.
+  const codexSpeed = failMode.startsWith("fast-live-codex");
+  const codexUltrafast = failMode === "fast-live-codex-ultrafast";
+  const booleanFast = failMode === "fast-live-boolean";
+  const fastOptions = codexSpeed
+    ? [
+        { value: "off", name: "Standard" },
+        { value: "fast", name: "Fast" },
+        ...(codexUltrafast ? [{ value: "ultrafast", name: "Ultrafast" }] : [])
+      ]
+    : booleanFast
+      ? [{ value: true, name: "On" }, { value: false, name: "Off" }]
+      : [{ value: "on", name: "On" }, { value: "off", name: "Off" }];
   const configOptions = (sid) => ({ configOptions: [
     ...(failMode.startsWith("fast-") ? [{
-      id: failMode === "fast-live-codex" ? "fast-mode" : "fast",
-      name: "Fast mode",
-      type: failMode === "fast-live-codex" ? "boolean" : "select",
+      id: codexSpeed ? "fast-mode" : "fast",
+      name: codexSpeed ? "Speed" : "Fast mode",
+      type: booleanFast ? "boolean" : "select",
       currentValue: Object.hasOwn(fastValues, sid)
         ? fastValues[sid]
-        : (failMode === "fast-live-codex" ? false : "off"),
-      options: failMode === "fast-live-codex"
-        ? [{ value: true, name: "On" }, { value: false, name: "Off" }]
-        : [{ value: "on", name: "On" }, { value: "off", name: "Off" }]
+        : (booleanFast ? false : codexUltrafast ? "ultrafast" : "off"),
+      options: fastOptions
     }] : []),
     {
       id: "model",
@@ -470,6 +502,9 @@ defmodule Tightbeam.Acp.AdapterTest do
           }
           models[m.params.sessionId] = m.params.value;
           return send({ id: m.id, result: configOptions(m.params.sessionId) });
+        }
+        if (codexSpeed && m.params.configId === "fast-mode" && !fastOptions.some((o) => o.value === m.params.value)) {
+          return send({ id: m.id, error: { code: -32602, message: "Invalid params" } });
         }
         if (failMode === "fast-refusal" && m.params.configId === "fast") {
           return send({ id: m.id, error: { code: -32000, message: "fast refused" } });

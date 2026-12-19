@@ -290,6 +290,8 @@ class Handler(BaseHTTPRequestHandler):
         }
         if req is not None:
             rec.update(model=req.model, stream=bool(req.body.get("stream")), tools=req.logged_tools())
+            if "service_tier" in req.body:
+                rec.update(service_tier=req.body["service_tier"])
         if rule is not None:
             rec.update(rule=rule, reply=reply_kind)
         self.log_file.write(json.dumps(rec) + "\n")

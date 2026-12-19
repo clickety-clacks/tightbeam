@@ -2972,7 +2972,8 @@ defmodule Tightbeam.Acp.Adapter do
   end
 
   defp fast_wire_value(option, requested) do
-    offered = option["options"] || []
+    # Ultrafast reads back as Fast on, but turning Fast on never selects it.
+    offered = Enum.reject(option["options"] || [], &(&1["value"] == "ultrafast"))
 
     case Enum.find_value(offered, fn candidate ->
            value = candidate["value"]
@@ -2992,7 +2993,10 @@ defmodule Tightbeam.Acp.Adapter do
     end
   end
 
-  defp canonical_fast_value(value) when value in [true, "on", "enabled"], do: {:ok, "on"}
+  # Codex's speed option says "fast", and "ultrafast" on a model that has it.
+  defp canonical_fast_value(value) when value in [true, "on", "enabled", "fast", "ultrafast"],
+    do: {:ok, "on"}
+
   defp canonical_fast_value(value) when value in [false, "off", "disabled"], do: {:ok, "off"}
   defp canonical_fast_value(_value), do: {:error, :runtime_config_unknown}
 
