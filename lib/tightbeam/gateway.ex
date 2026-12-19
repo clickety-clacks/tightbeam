@@ -5489,6 +5489,8 @@ defmodule Tightbeam.Gateway do
           end)
 
         pointer ->
+          leave_engine(config, db, session, pointer, route)
+
           # The adapter PROCESS is the authority on residency: stamped
           # generations reset across boots and can spuriously match.
           case account_residency(adapter, pointer.harness_session_id, changed_account?) do
@@ -5729,6 +5731,43 @@ defmodule Tightbeam.Gateway do
       residency ->
         residency
     end
+  end
+
+  # Before a conversation is loaded on `route`'s engine, close it on the engine
+  # it leaves, on another account or host: a copy left open there can act on its
+  # own, for example when one of its background tasks ends. Returns whether it
+  # moves. A close that fails does not stop the move; close_runtime/8 records
+  # what may still be open.
+  defp leave_engine(config, db, session, pointer, route) do
+    left = resident_route(db, session)
+    source = %{session | host: pointer.machine}
+    key = route_adapter_key(source, left)
+    moves? = key != route_adapter_key(session, route)
+
+    if moves? do
+      coordinator = Map.get(config, :adapter_coordinator, AdapterCoordinator)
+      sid = pointer.harness_session_id
+
+      if session_engine?(source, left) do
+        close_runtime(config, db, source, left, nil, sid, :superseded, "process:tightbeam")
+      else
+        # An engine that is not running holds no conversation.
+        with {:ok, adapter} <- AdapterCoordinator.running_adapter(coordinator, key) do
+          close_runtime(
+            config,
+            db,
+            source,
+            left,
+            adapter,
+            sid,
+            :superseded,
+            "process:tightbeam"
+          )
+        end
+      end
+    end
+
+    moves?
   end
 
   defp pin_home_to_session_model(config, session, harness, slot) do
@@ -11983,6 +12022,7 @@ defmodule Tightbeam.Gateway do
              {:ok, adapter, _generation} <-
                adapter_for_route(coordinator, session, route, false) do
           sid = pointer.harness_session_id
+          moves? = leave_engine(config, db, session, pointer, route)
 
           case Adapter.knows_session?(adapter, sid) do
             resident? when is_boolean(resident?) ->
@@ -12038,7 +12078,12 @@ defmodule Tightbeam.Gateway do
                              mcp,
                              snapshot.guidance
                            ) do
-                        {:ok, _reported} -> {:ok, sid, "loaded"}
+                        {:ok, _reported} ->
+                          if moves?,
+                            do: Org.append_pointer(db, session.session_key, sid, "loaded", residency)
+
+                          {:ok, sid, "loaded"}
+
                         {:error, reason} -> defer_missing_tune_session(harness, reason)
                       end
                     end

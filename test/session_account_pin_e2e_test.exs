@@ -60,6 +60,12 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   const breakFile = process.env.STORE_DIR + "/break";
   let broken = false;
   const loadFault = process.env.STORE_DIR + "/load-fault.json";
+  // A prompt that says BACKGROUND leaves a task running in the conversation. When
+  // it ends, the engine starts a turn of its own there, as long as the
+  // conversation is still open here.
+  const background = {};
+  const backgroundEnds = process.env.STORE_DIR + "/background-ends";
+  const closeFault = process.env.STORE_DIR + "/close-fault";
 
   const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\n");
   const record = (entry) => fs.appendFileSync(capturePath, JSON.stringify({ login, ...entry }) + "\n");
@@ -89,7 +95,13 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       return;
     }
 
-    if (msg.method === "session/close") record({ method: msg.method, sessionId: msg.params.sessionId });
+    if (msg.method === "session/close") {
+      const sid = msg.params.sessionId;
+      record({ method: msg.method, sessionId: sid });
+      if (fs.existsSync(closeFault)) return send({ id: msg.id, error: { code: -32603, message: "close failed" } });
+      live.delete(sid);
+      clearInterval(background[sid]);
+    }
 
     if (msg.method === "session/new" || msg.method === "session/prompt") {
       if (fs.existsSync(breakFile) && fs.readFileSync(breakFile, "utf8") === login) {
@@ -133,6 +145,13 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       const text = (msg.params.prompt || []).map((part) => part.text || "").join("\n");
       record({ method: "session/prompt", sessionId: sid, prompt: text });
       fs.writeFileSync(stored(sid), "");
+      if (text.includes("BACKGROUND")) {
+        background[sid] = setInterval(() => {
+          if (!fs.existsSync(backgroundEnds)) return;
+          clearInterval(background[sid]);
+          record({ method: "own-turn", sessionId: sid });
+        }, 20);
+      }
       const quota = process.env.QUOTA_DIR + "/" + encodeURIComponent(login);
       // A request small enough for what is left of the limit still runs.
       if (fs.existsSync(quota) && !text.includes("SMALL")) {
@@ -436,7 +455,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     home_config = %{base_dir: base, db: db, provider_accounts_enabled: true}
     {:ok, target} = Tightbeam.Placement.account_target(home_config, @host)
 
-    engine = fn {harness_id, identity, @host} = key ->
+    engine = fn {harness_id, identity, host} = key ->
       # Placement's slot for an adapter identity: an account's own slot, else
       # the shared login (Pi runs its shared login in a per-session adapter).
       slot = if String.starts_with?(identity, "acct_"), do: identity, else: "shared"
@@ -449,6 +468,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
         else
           {"#{harness}-#{if slot == "shared", do: "shared", else: "second"}", base}
         end
+
+      login = if host == @host, do: login, else: "#{login} on #{host}"
 
       Agent.get_and_update(engines, fn started ->
         case started do
@@ -589,6 +610,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
             do: :ok = DynamicSupervisor.terminate_child(engine_sup, pid)
       end,
       closed_engines: fn -> Agent.get(closed, & &1) end,
+      running_engines: fn -> Agent.get(engines, &Map.keys/1) end,
       lane_manager: lane_manager,
       session_status: router.session_status,
       accounts: accounts,
@@ -1261,6 +1283,129 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     end
   end
 
+  for harness <- Map.keys(@harnesses) do
+    test "a #{harness} conversation is closed on the account it leaves, however the account changes",
+         ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [key, stays] = sessions!(ctx, harness, 2)
+      conversation = start_conversation(ctx, key, shared, login_of(ctx, harness, shared))
+      assert %{ok: true} = tune_account(ctx, stays, shared)
+
+      for session <- [key, stays] do
+        seq = send_message(ctx, session, "BACKGROUND #{session}")
+        assert_receive {:turn_terminal, ^session, ^seq}, 10_000
+      end
+
+      use_account(ctx.db, harness, second)
+      assert_left(ctx, harness, key, conversation, "SERVING", shared, second)
+
+      # The old copy's background task ended with it. The session that stayed
+      # shows that one left open does start a turn of its own.
+      File.write!(Path.join(ctx.store_dir, "background-ends"), "")
+      wait_until(fn -> own_turns(ctx) != [] end)
+      Process.sleep(200)
+      stayed = Org.current_pointer(ctx.db, stays).harness_session_id
+      assert [%{"sessionId" => ^stayed}] = own_turns(ctx)
+
+      assert %{ok: true} = tune_account(ctx, key, shared)
+      assert_left(ctx, harness, key, conversation, "PINNED", second, shared)
+
+      assert %{ok: true} = tune_account(ctx, key, "none")
+      assert_left(ctx, harness, key, conversation, "UNPINNED", shared, second)
+      assert cleanup_events(ctx) == []
+    end
+
+    test "a status read closes a #{harness} conversation on the account it leaves", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [key] = sessions!(ctx, harness, 1)
+      conversation = start_conversation(ctx, key, shared, login_of(ctx, harness, shared))
+      # Residency is what a failed model change leaves unknown: the engine still
+      # has the conversation, and the next status read opens it again.
+      {:ok, old, _} = Tightbeam.AdapterCoordinator.adapter_for(shared_key(ctx, key))
+      :ok = Adapter.forget_model_residency(old, conversation)
+      use_account(ctx.db, harness, second)
+
+      before = length(captured(ctx))
+      assert %{} = ctx.session_status.(key)
+      assert_closed_first(ctx, harness, key, conversation, before, shared, second)
+      assert ProviderAccounts.pointer_account(ctx.db, key) == second
+    end
+
+    test "a model change closes a #{harness} conversation on the account it leaves", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [key] = sessions!(ctx, harness, 1)
+      conversation = start_conversation(ctx, key, shared, login_of(ctx, harness, shared))
+      use_account(ctx.db, harness, second)
+
+      before = length(captured(ctx))
+
+      assert %{accepted: true} =
+               ctx.handlers["tune"].(%{
+                 origin: "user:#{@user}",
+                 session_key: key,
+                 params: %{setting: "set_model", model: @harnesses[harness].model}
+               })
+
+      assert_closed_first(ctx, harness, key, conversation, before, shared, second)
+      assert ProviderAccounts.pointer_account(ctx.db, key) == second
+      assert_goes_on(ctx, harness, key, second)
+      assert length(calls(ctx, "session/load", login_of(ctx, harness, second))) == 1
+    end
+
+    test "an engine that is down is not started to close a #{harness} conversation", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [key] = sessions!(ctx, harness, 1)
+      start_conversation(ctx, key, shared, login_of(ctx, harness, shared))
+      ctx.restart_engines.()
+      use_account(ctx.db, harness, second)
+
+      assert_goes_on(ctx, harness, key, second)
+      refute shared_key(ctx, key) in ctx.running_engines.()
+      assert closes(ctx) == []
+      assert cleanup_events(ctx) == []
+    end
+  end
+
+  test "a close that fails does not hold the message and is recorded", ctx do
+    %{shared: shared, second: second} = ctx.accounts["claude"]
+    [key] = sessions!(ctx, "claude", 1)
+    conversation = start_conversation(ctx, key, shared, "claude-shared")
+    File.write!(Path.join(ctx.store_dir, "close-fault"), "")
+    use_account(ctx.db, "claude", second)
+
+    assert_goes_on(ctx, "claude", key, second)
+    assert [%{"login" => "claude-shared"}] = closes(ctx)
+    assert [[^conversation, detail]] = cleanup_events(ctx)
+    assert detail =~ "close failed"
+  end
+
+  test "a conversation is closed on the host it leaves", ctx do
+    [key] = sessions!(ctx, "codex", 1)
+    Org.set_host(ctx.db, key, "oldhost")
+    model = Model.new(@harnesses["codex"].model)
+    {:ok, old, _} = Tightbeam.AdapterCoordinator.adapter_for({:codex, "shared", "oldhost"})
+    {:ok, conversation} = Adapter.new_session(old, model, System.tmp_dir!(), [], "")
+    {:ok, _} = Adapter.prompt(old, conversation, "BACKGROUND")
+    Org.append_pointer(ctx.db, key, conversation, "created")
+    Org.set_host(ctx.db, key, @host)
+
+    before = length(captured(ctx))
+    assert_goes_on(ctx, "codex", key, ctx.accounts["codex"].shared)
+
+    assert [
+             %{"method" => "session/close", "login" => "codex-shared on oldhost", "sessionId" => ^conversation},
+             %{"method" => "session/load", "login" => "codex-shared", "sessionId" => ^conversation}
+           ] = moves(ctx, before)
+
+    File.write!(Path.join(ctx.store_dir, "background-ends"), "")
+    Process.sleep(200)
+    assert own_turns(ctx) == []
+  end
+
   test "an account on another harness cannot be pinned", ctx do
     %{second: claude_second} = ctx.accounts["claude"]
 
@@ -1313,7 +1458,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
         archetype: "default",
         host: @host,
         harness: harness,
-        provider: spec.provider,
+        # A session records the provider's credential name.
+        provider: String.replace(spec.provider, "-", "_"),
         model: Model.new(spec.model)
       })
 
@@ -1386,6 +1532,58 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
                session_key: key,
                params: %{}
              })
+  end
+
+  # The next message runs once, on `to`, in the same conversation, which was
+  # closed on `from` before `to` loaded it.
+  defp assert_left(ctx, harness, key, conversation, text, from, to) do
+    before = length(captured(ctx))
+    seq = send_message(ctx, key, text)
+    assert_receive {:turn_terminal, ^key, ^seq}, 10_000
+    assert turn(ctx.db, seq) == ["delivered", nil, to]
+    to_login = login_of(ctx, harness, to)
+    assert [%{"sessionId" => ^conversation, "login" => ^to_login}] = prompts(ctx, text)
+    assert_closed_first(ctx, harness, key, conversation, before, from, to)
+  end
+
+  defp assert_closed_first(ctx, harness, key, conversation, before, from, to) do
+    from_login = login_of(ctx, harness, from)
+    to_login = login_of(ctx, harness, to)
+
+    load = %{"method" => "session/load", "login" => to_login, "sessionId" => conversation}
+
+    if harness == "pi" and from == ctx.accounts["pi"].shared do
+      # On the shared login a Pi session has an engine of its own, which is
+      # stopped whole.
+      assert moves(ctx, before) == [load]
+      assert shared_key(ctx, key) in ctx.closed_engines.()
+      refute shared_key(ctx, key) in ctx.running_engines.()
+    else
+      close = %{"method" => "session/close", "login" => from_login, "sessionId" => conversation}
+      assert moves(ctx, before) == [close, load]
+    end
+  end
+
+  defp moves(ctx, before) do
+    ctx
+    |> captured()
+    |> Enum.drop(before)
+    |> Enum.filter(&(&1["method"] in ["session/close", "session/load"]))
+  end
+
+  defp own_turns(ctx), do: Enum.filter(captured(ctx), &(&1["method"] == "own-turn"))
+
+  defp shared_key(ctx, key), do: Gateway.adapter_key(Org.get(ctx.db, key))
+
+  defp cleanup_events(ctx) do
+    {:ok, rows} =
+      DB.query(
+        ctx.db,
+        "SELECT subject, detail FROM lifecycle_events WHERE kind='runtime_cleanup_unverified'",
+        []
+      )
+
+    rows
   end
 
   defp closes(ctx), do: Enum.filter(captured(ctx), &(&1["method"] == "session/close"))
@@ -1495,6 +1693,16 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
              calls(ctx, "session/load", login_of(ctx, harness, second)),
              &(&1["sessionId"] == conversation)
            )
+
+    # It was closed on the account that ran out.
+    if harness == "pi" do
+      assert shared_key(ctx, key) in ctx.closed_engines.()
+    else
+      assert Enum.any?(
+               calls(ctx, "session/close", login_of(ctx, harness, shared)),
+               &(&1["sessionId"] == conversation)
+             )
+    end
 
     assert %{id: ^second, pinned: false} = listed_account(ctx, key)
   end
