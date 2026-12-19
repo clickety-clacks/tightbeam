@@ -113,8 +113,11 @@ the map.
   ready and a Codex `spawn` to be placed; a login whose renewal is refused must
   still be reported as rejected. It also requires the listed Codex models to
   be the bundled engine's when `codex` on `PATH` is another version or absent,
-  and the `CODEX_PATH` engine's when that is set. OpenAI's account model list and sign-in token
-  renewal are stood in for by the scripted model server. A test module limits itself to some
+  and the `CODEX_PATH` engine's when that is set. A session on a second Codex
+  account whose conversation was created but never prompted must get a fresh one
+  after a gateway restart, with its waiting message run there once. OpenAI's
+  account model list and sign-in token renewal are stood in for by the scripted
+  model server, and its device sign-in by a placeholder `codex login`. A test module limits itself to some
   harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
