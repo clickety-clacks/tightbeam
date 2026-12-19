@@ -6,11 +6,11 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
   # off. The same sign-in rejected once more is recorded once more.
   #
   # Every mark here is made by the real rejection path: the real Codex and its
-  # real ACP adapter start on the login, OpenAI refuses it and its renewal, the
-  # adapter reports that no account is signed in, and Tightbeam records it. Only
-  # OpenAI is stood in for, by the scripted model server, whose "codex_login"
-  # says whether it accepts the login at that moment. The login's own bytes
-  # never change, so nothing but that answer decides.
+  # real ACP adapter run on the login, OpenAI stops accepting it, the adapter
+  # loads another session and reports that no account is signed in, and
+  # Tightbeam confirms that with OpenAI and records it. Only OpenAI is stood in
+  # for, by the scripted model server, whose "codex_login" says whether it
+  # accepts the login at that moment.
   use Tightbeam.E2E.Case, area: "converse", harnesses: ["codex"]
 
   alias Tightbeam.ClientE2E.{LegGateway, Substrate}
@@ -23,21 +23,17 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
 
   test "a renewed sign-in loses its rejected mark and can be rejected again", context do
     {ctx, rows} = sign_in_shared(context, accounts: true)
-    ctx = await_ready(ctx)
-
-    reject(ctx, ctx.main_key, "ASK-1")
+    ctx = reject(ctx)
     assert await(fn -> shared_login(ctx) == rejected() end), failure(ctx, "not rejected")
     assert [_] = rejections(ctx)
     assert route_parked?(ctx)
 
     ctx = renew(ctx)
     assert await(fn -> shared_login(ctx) == working() end), failure(ctx, "mark not cleared")
-    answered!(ctx, ctx.main_key, "ASK-2")
+    answered!(ctx, ctx.main_key)
 
-    # The same sign-in, rejected a second time. A fresh start, so that Codex
-    # starts on the login after OpenAI stopped accepting it.
-    ctx = ctx |> restart() |> await_ready()
-    reject(ctx, ctx.main_key, "ASK-3")
+    # The same sign-in, rejected a second time.
+    ctx = reject(ctx)
     assert await(fn -> shared_login(ctx) == rejected() end), failure(ctx, "not rejected again")
     assert [signed_in_at, signed_in_at] = rejections(ctx)
     assert route_parked?(ctx)
@@ -47,15 +43,13 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
 
     ctx = renew(ctx)
     assert await(fn -> shared_login(ctx) == working() end), failure(ctx, "second mark stands")
-    answered!(ctx, ctx.main_key, "ASK-4")
+    answered!(ctx, ctx.main_key)
     assert_rows(ctx, rows)
   end
 
   test "a working usage read clears the rejected mark", context do
     {ctx, rows} = sign_in_shared(context, accounts: true)
-    ctx = await_ready(ctx)
-
-    reject(ctx, ctx.main_key, "ASK-1")
+    ctx = reject(ctx)
     assert await(fn -> shared_login(ctx) == rejected() end), failure(ctx, "not rejected")
 
     # The login is fresh, so no renewal is due: the usage read is what sees it
@@ -64,20 +58,18 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     File.write!(Path.join(ctx.sandbox.dir, "capacity.txt"), capacity!(ctx))
     assert await(fn -> shared_login(ctx) == working() end), failure(ctx, "mark not cleared")
     refute File.read!(ctx.gateway.log_path) =~ "renewed before it expired"
-    answered!(ctx, ctx.main_key, "ASK-2")
+    answered!(ctx, ctx.main_key)
     assert_rows(ctx, rows)
   end
 
   test "without provider accounts a renewed sign-in loses its terminal mark", context do
     {ctx, rows} = sign_in_shared(context, accounts: false)
-    ctx = await_ready(ctx)
-
-    reject(ctx, ctx.main_key, "ASK-1")
+    ctx = reject(ctx)
     assert await(fn -> metadata(ctx)["terminal"] == true end), failure(ctx, "not rejected")
 
     ctx = renew(ctx)
     assert await(fn -> metadata(ctx)["terminal"] == false end), failure(ctx, "mark not cleared")
-    answered!(ctx, ctx.main_key, "ASK-2")
+    answered!(ctx, ctx.main_key)
     assert_rows(ctx, rows)
   end
 
@@ -105,27 +97,10 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
 
     write_openai_config!(ctx, Path.dirname(login))
 
-    # Codex first starts on the account once OpenAI has stopped accepting it.
-    script!(ctx, "rejected")
-
-    spawned =
-      cli!(ctx, [
-        "spawn",
-        "--display",
-        "Second account",
-        "--name",
-        "e2e:second-account",
-        "--harness",
-        "codex",
-        "--account",
-        id,
-        "--key",
-        "second-#{System.unique_integer([:positive])}"
-      ])
-      |> JSON.decode!()
-
-    session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
-    ask(ctx, session, "ASK-1")
+    ctx =
+      ctx
+      |> Map.put(:sessions, for(n <- ["one", "two"], do: spawn!(ctx, n, ["--account", id])))
+      |> reject()
 
     assert await(fn -> match?([%{"loginState" => "needs_sign_in"}], separate_accounts(ctx)) end),
            failure(ctx, "not rejected")
@@ -138,16 +113,23 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     assert File.read!(ctx.gateway.log_path) =~
              "sign-in for codex account #{id} on #{E2E.machine()} renewed before it expired"
 
-    answered!(ctx, session, "ASK-2")
+    answered!(ctx, hd(ctx.sessions))
     assert_rows(ctx, rows)
   end
 
   # --- the login, as OpenAI and Codex see it ---------------------------------
 
-  # OpenAI stops accepting the login, then a session needs Codex.
-  defp reject(ctx, session, text) do
+  # Codex runs with one session open when OpenAI stops accepting the login; the
+  # other session is then loaded. Its sign-in check was unavailable when it
+  # started, so it asks again for that load.
+  defp reject(%{sessions: [open, other]} = ctx) do
+    for session <- ctx.sessions, do: answered!(ctx, session)
+    script!(ctx, "unavailable")
+    ctx = ctx |> restart() |> await_ready()
+    answered!(ctx, open)
     script!(ctx, "rejected")
-    ask(ctx, session, text)
+    ask(ctx, other)
+    ctx
   end
 
   # OpenAI accepts the login again, and its file is six days old, which is when
@@ -160,11 +142,11 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
 
   defp script!(ctx, codex_login) do
     rules =
-      for n <- 1..4,
+      for n <- ?A..?Z,
           do: %{
-            "id" => "ask#{n}",
-            "when" => %{"text" => "ASK-#{n}"},
-            "reply" => %{"text" => "DONE-#{n}"}
+            "id" => "ask#{<<n>>}",
+            "when" => %{"text" => "ASK-#{<<n>>}"},
+            "reply" => %{"text" => "DONE-#{<<n>>}"}
           }
 
     Scripted.script!(ctx.sandbox.scripted, %{
@@ -199,7 +181,8 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
       )
     end
 
-    {restart(ctx, seed, env(ctx, Keyword.fetch!(opts, :accounts))), rows}
+    ctx = ctx |> restart(seed, env(ctx, Keyword.fetch!(opts, :accounts))) |> await_ready()
+    {Map.put(ctx, :sessions, [ctx.main_key, spawn!(ctx, "other", [])]), rows}
   end
 
   defp env(ctx, accounts?) do
@@ -317,20 +300,37 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     ctx
   end
 
-  defp ask(ctx, session, text),
-    do: cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer #{text}"])
+  defp spawn!(ctx, name, args) do
+    out =
+      cli!(
+        ctx,
+        ["spawn", "--display", "Codex #{name}", "--name", "e2e:codex-#{name}"] ++
+          ["--harness", "codex", "--key", "codex-#{name}"] ++ args
+      )
 
-  defp answered!(ctx, session, "ASK-" <> n = text) do
-    ask(ctx, session, text)
+    spawned = JSON.decode!(out)
+    key = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
+    assert is_binary(key), "spawn returned no session: #{out}"
+    key
+  end
+
+  # Each question has its own letter, so its answer is told from any other.
+  defp ask(ctx, session) do
+    n = Process.get(:asked, ?A)
+    Process.put(:asked, n + 1)
+    cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer ASK-#{<<n>>}"])
+    "DONE-#{<<n>>}"
+  end
+
+  defp answered!(ctx, session) do
+    answer = ask(ctx, session)
 
     assert await(fn ->
              ctx.base_dir
              |> Substrate.messages(session)
-             |> Enum.any?(
-               &(&1["role"] == "assistant" and to_string(&1["content"]) =~ "DONE-#{n}")
-             )
+             |> Enum.any?(&(&1["role"] == "assistant" and to_string(&1["content"]) =~ answer))
            end),
-           failure(ctx, "#{text} was not answered")
+           failure(ctx, "no #{answer} from #{session}")
   end
 
   defp capacity!(ctx), do: cli!(ctx, ["capacity", "--refresh", "--json"])
@@ -390,9 +390,13 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
       |> Enum.map(&"#{&1["path"]} #{&1["rule"]} #{&1["reply"]}")
       |> Enum.take(-40)
 
-    "#{what}\nlast requests:\n#{Enum.join(requests, "\n")}\ngateway log:\n" <>
-      (ctx.gateway.log_path |> File.read!() |> String.slice(-12_000, 12_000) ||
-         File.read!(ctx.gateway.log_path))
+    log =
+      ctx.gateway.log_path
+      |> File.stream!()
+      |> Enum.reject(&(&1 =~ "database startup call" or &1 == "\n"))
+      |> Enum.take(-120)
+
+    "#{what}\nlast requests:\n#{Enum.join(requests, "\n")}\ngateway log:\n#{log}"
   end
 
   defp await(check, deadline \\ System.monotonic_time(:millisecond) + @wait_ms) do

@@ -53,10 +53,17 @@ Script format (JSON):
 different models to Anthropic clients (requests carrying anthropic-version)
 and OpenAI clients. Without it, FAKE_MODEL_MODELS (the same JSON) applies.
 
-"codex_login" is "working" or "rejected": whether OpenAI accepts the Codex
-subscription login at this moment. While "rejected", every account endpoint
-answers 401 and every renewal is refused, whatever the login holds. A test
+"codex_login" is whether OpenAI accepts the Codex subscription login at this
+moment: "working", "rejected" or "unavailable". While "rejected", every account
+endpoint answers 401, whatever the login holds and even just after a renewal.
+While "unavailable", the sign-in check answers 503 and the rest works. A test
 flips it to have one login rejected, work again and be rejected again.
+
+The real Codex adapter reports such a login as signed out only on a path the
+two states are shaped for. A running Codex keeps a sign-in check that worked,
+so it asks again only if the check was "unavailable" when it started. And the
+adapter reports what a session load found, rather than failing that load, only
+when the check takes over a second, so a "rejected" check takes longer.
 
 A rule matches when its "when.text" occurs in the latest user-authored text of
 the request. The first matching rule wins; otherwise "default" applies.
@@ -375,7 +382,12 @@ class Handler(BaseHTTPRequestHandler):
                 and self.headers.get("authorization") == "Bearer " + RENEWED_ACCESS_TOKEN)
 
     def _account_read(self, path):
+        if path.endswith("/accounts/check") and self.script["codex_login"] == "unavailable":
+            self._record("account-read", rule="unavailable", reply_kind="503")
+            return self._json(503, {"detail": "Try again later."})
         accepted = self._login_accepted()
+        if path.endswith("/accounts/check") and self.script["codex_login"] == "rejected":
+            time.sleep(1.5)
         self._record("account-read", rule="renewed" if accepted else "stale", reply_kind="200" if accepted else "401")
         if not accepted:
             return self._json(401, {"detail": "Could not parse your authentication token. Please try signing in again."})
@@ -398,8 +410,7 @@ class Handler(BaseHTTPRequestHandler):
         ]})
 
     def _oauth_token(self):
-        rejected = (self._body().get("refresh_token") == REJECTED_REFRESH_TOKEN
-                    or self.script.get("codex_login") == "rejected")
+        rejected = self._body().get("refresh_token") == REJECTED_REFRESH_TOKEN
         self._record("oauth-token", rule="rejected" if rejected else "renewed", reply_kind="401" if rejected else "tokens")
         if rejected:
             return self._json(401, {"error": {"code": "refresh_token_expired", "message": "Refresh token expired."}})
@@ -422,11 +433,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._oauth_token()
         if path == "/v1/messages":
             return self._anthropic(Request("anthropic", self._body()))
-        if (path == "/v1/responses" and self.script.get("codex_login") == "rejected"
-                and self.headers.get("authorization") == "Bearer " + RENEWED_ACCESS_TOKEN):
-            self._body()
-            self._record("responses", rule="rejected", reply_kind="401")
-            return self._json(401, {"error": {"code": "token_expired", "message": "Sign in again."}})
         if path == "/v1/responses":
             return self._responses(Request("responses", self._body()))
         if path == "/v1/chat/completions":
