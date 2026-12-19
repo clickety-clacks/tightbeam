@@ -78,6 +78,36 @@ defmodule Tightbeam.Harness.Codex do
   def capacity_usage(target, request),
     do: Tightbeam.Harness.CapacityProbe.oauth_usage(target, request, credential_provider())
 
+  # Codex rewrites `auth.json` on every renewal, and its ChatGPT access token
+  # lasts about ten days; a running Codex renews only within minutes of that
+  # expiry, or after eight days when the token states none. Asking for a
+  # renewal once the file is five days old keeps an idle host's login current
+  # with days to spare for a host that is offline when the renewal falls due.
+  @sign_in_renew_after_ms :timer.hours(24 * 5)
+  @api_key_no_renewal "an OpenAI API key sign-in does not expire"
+
+  @impl true
+  def sign_in_renewal_due(%{credential_kind: :subscription} = context),
+    do: Support.renewal_due_by_file(context, login_file(context), @sign_in_renew_after_ms)
+
+  def sign_in_renewal_due(_context), do: {:no_renewal, @api_key_no_renewal}
+
+  @impl true
+  def renew_sign_in(%{credential_kind: :subscription} = context) do
+    sh = Map.get(context.options, :sh, &Support.system_cmd_out/1)
+
+    Support.renewal_by_file(context, login_file(context), fn ->
+      renew_login(context, sh, catalog_executable(context, :subscription))
+    end)
+  end
+
+  def renew_sign_in(_context), do: {:no_renewal, @api_key_no_renewal}
+
+  @impl true
+  def renews_as_account_writer?, do: true
+
+  defp login_file(context), do: Path.join(Support.sign_in_home(context, id()), "auth.json")
+
   @impl true
   def wire_name, do: "codex"
 
@@ -1021,10 +1051,14 @@ defmodule Tightbeam.Harness.Codex do
   end
 
   # `account/read` with `refreshToken` is Codex's own request for a renewal: it
-  # reloads `auth.json` under Codex's cross-process auth lock, renews through
-  # the login's issuer and rewrites the file in place. Codex answers the
-  # request once that attempt has finished, whether or not the account read
-  # that follows succeeds, so any answer means the attempt was made.
+  # reloads `auth.json`, renews through the login's issuer and rewrites the
+  # file in place. Codex's cross-process auth lock covers the reload and the
+  # rewrite, not the exchange with the issuer; what keeps two Codex processes
+  # from spending one renewal token twice is Codex's in-process refresh lock and
+  # its reload before renewing, which adopts a file another process already
+  # renewed. Codex answers the request once that attempt has finished, whether
+  # or not the account read that follows succeeds, so any answer means the
+  # attempt was made.
   @login_renewal_js ~S"""
   const {spawn} = require("node:child_process");
   const binary = process.argv[1];
@@ -1069,9 +1103,11 @@ defmodule Tightbeam.Harness.Codex do
   }});
   """
 
-  # With provider accounts on, the login's home has a writer custodian, so the
-  # renewal runs as its idle writer and waits its turn behind a running adapter
-  # (which renews the login itself the next time it uses it).
+  # With provider accounts or sign-in renewal on, the login's home has a writer
+  # custodian, so the renewal runs as its idle writer. While an adapter holds the home the writer
+  # is refused at once rather than queued; that adapter renews the login itself
+  # the next time it uses it, and the next check asks again. The model-list
+  # check's own renewal names no sign-in; it reads the shared login.
   defp renew_login(state, sh, executable) do
     host = Map.get(state, :host_name, Placement.local_host_name())
 
@@ -1091,7 +1127,8 @@ defmodule Tightbeam.Harness.Codex do
         config ->
           Tightbeam.Credentials.with_idle_account_writer(
             config,
-            %{"host" => host, "harness" => wire_name(), "slot" => "shared"},
+            Map.get(state, :sign_in) ||
+              %{"host" => host, "harness" => wire_name(), "slot" => "shared"},
             fn %{home: home} -> ["/bin/sh", "-c", script.(home)] end
           )
       end

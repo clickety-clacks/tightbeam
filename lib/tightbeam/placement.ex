@@ -1530,14 +1530,18 @@ defmodule Tightbeam.Placement do
       end
 
     base =
-      if Map.get(config, :provider_accounts_enabled, false) and
+      if Tightbeam.FeatureFlags.account_writers?(config) and
            not (is_binary(host_config.ssh) and Tightbeam.SatelliteWriterLock.unsupported?(host)) do
         slot_home = Homes.home_path(host_config.base_dir, host, harness, slot)
 
-        base
-        |> Keyword.put(:account_writer_lock, Homes.account_writer_lock(slot_home))
-        |> Keyword.put(:account_writer_home, slot_home)
-        |> Keyword.put(:account_writer_target, target)
+        base =
+          base
+          |> Keyword.put(:account_writer_home, slot_home)
+          |> Keyword.put(:account_writer_target, target)
+
+        if locks_launches?(config, module),
+          do: Keyword.put(base, :account_writer_lock, Homes.account_writer_lock(slot_home)),
+          else: base
       else
         base
       end
@@ -1545,6 +1549,14 @@ defmodule Tightbeam.Placement do
     with {:ok, plan} <- Harness.prepare_launch(module, target, home, launch_opts) do
       {:ok, Keyword.merge(base, plan)}
     end
+  end
+
+  # A launch holds its home's writer lock so a writer and a running harness
+  # never share the home. Provider accounts write and remove every harness's
+  # sign-ins; sign-in renewal writes only those its adapter says it does.
+  defp locks_launches?(config, module) do
+    Map.get(config, :provider_accounts_enabled, false) or
+      (Tightbeam.FeatureFlags.sign_in_renewal?() and module.renews_as_account_writer?())
   end
 
   @doc false

@@ -410,6 +410,18 @@ defmodule Tightbeam.Credentials do
   def recheck(provider, server \\ __MODULE__),
     do: GenServer.call(server, {:recheck, provider}, :infinity)
 
+  @doc """
+  Clear the terminal mark on `provider`'s shared credential once its sign-in is
+  seen working again without a new sign-in, and announce it as a completed
+  sign-in is announced. `:unchanged` when no such mark stands.
+  """
+  @spec clear_terminal(provider(), GenServer.server()) :: :cleared | :unchanged | {:error, term()}
+  def clear_terminal(provider, server \\ __MODULE__) do
+    if GenServer.whereis(server),
+      do: GenServer.call(server, {:clear_terminal, provider}, :infinity),
+      else: :unchanged
+  end
+
   @doc "Credential readiness for admission, retrying a stale verification failure."
   def admission_status(provider, server \\ __MODULE__) do
     case status(provider, server) do
@@ -1089,6 +1101,30 @@ defmodule Tightbeam.Credentials do
           {:error, reason} ->
             {:reply, {:error, reason}, state}
         end
+    end
+  end
+
+  def handle_call({:clear_terminal, provider} = request, from, %{park_pending: pending} = state)
+      when is_map_key(pending, provider) do
+    defer_credential_call(provider, request, from, state)
+  end
+
+  def handle_call({:clear_terminal, provider}, _from, state) do
+    with {:ok, %{"terminal" => true} = metadata} <- read_metadata(state, provider),
+         false <- Map.has_key?(state.pending, provider),
+         working =
+           Map.merge(metadata, %{
+             "terminal" => false,
+             "last_health" => "onboarded",
+             "park_pending" => false
+           }),
+         :ok <- write_metadata_result(state, provider, working) do
+      state = cancel_status_reads(state, provider)
+      {announced, state} = finish_activation_notifications(state, provider)
+      {:reply, if(announced == :ok, do: :cleared, else: announced), state}
+    else
+      {:error, {:credential_metadata_write_failed, _} = reason} -> {:reply, {:error, reason}, state}
+      _ -> {:reply, :unchanged, state}
     end
   end
 

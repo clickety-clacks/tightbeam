@@ -71,6 +71,87 @@ defmodule Tightbeam.Harness.Support do
   def catalog_probe_timeout_s, do: @catalog_probe_timeout_s
 
   @doc """
+  The home of the sign-in a sign-in context names, as launches resolve it: the
+  login home of a sign-in made through Tightbeam, else its slot's home.
+  """
+  @spec sign_in_home(map(), atom()) :: String.t()
+  def sign_in_home(%{sign_in: %{"slot" => slot}} = context, harness) do
+    config = Map.get(context.options, :account_writer_config) || %{}
+    Tightbeam.Credentials.resolved_home(config, sign_in_target(context), harness, slot)
+  end
+
+  @doc "The harness target on the host a sign-in context names."
+  @spec sign_in_target(map()) :: map()
+  def sign_in_target(context) do
+    %{
+      host_name: context.host_name,
+      host_config: context.host_config,
+      base_dir: context.base_dir,
+      sh: Map.get(context.options, :sh, &system_cmd_out/1)
+    }
+  end
+
+  @doc """
+  The modification time, in wall-clock milliseconds, of the regular file at
+  `path` on the host a sign-in context names, or `:missing`. Reads metadata
+  only, never the file. Adapters use it to tell when their harness last
+  rewrote its sign-in file.
+  """
+  @spec file_modified_at(map(), String.t()) :: {:ok, integer()} | :missing
+  def file_modified_at(%{host_config: %{ssh: ssh}} = context, path) when is_binary(ssh) do
+    sh = Map.get(context.options, :sh, &system_cmd_out/1)
+    quoted = shell_quote(path)
+
+    script =
+      "test -f #{quoted} && test ! -L #{quoted} && " <>
+        "{ stat -c %Y #{quoted} 2>/dev/null || stat -f %m #{quoted}; }"
+
+    with {output, 0} <- sh.(catalog_probe_argv(ssh, script)),
+         {seconds, ""} <- Integer.parse(String.trim(output)) do
+      {:ok, seconds * 1000}
+    else
+      _ -> :missing
+    end
+  end
+
+  def file_modified_at(_context, path) do
+    case File.lstat(path, time: :posix) do
+      {:ok, %File.Stat{type: :regular, mtime: seconds}} -> {:ok, seconds * 1000}
+      _ -> :missing
+    end
+  end
+
+  @doc """
+  Renew through `renew` and report whether the sign-in file at `path` moved
+  forward: the harness rewrites it on every renewal it makes.
+  """
+  @spec renewal_by_file(map(), String.t(), (-> :ok | {:error, term()})) ::
+          :renewed | {:not_renewed, term()}
+  def renewal_by_file(context, path, renew) do
+    before = file_modified_at(context, path)
+    result = renew.()
+
+    case {before, file_modified_at(context, path)} do
+      {{:ok, was}, {:ok, now}} when now > was -> :renewed
+      {:missing, {:ok, _now}} -> :renewed
+      _ -> {:not_renewed, result}
+    end
+  end
+
+  @doc """
+  When a sign-in file last rewritten at its modification time is next due for
+  renewal, `renew_after_ms` later; a missing file has nothing to renew.
+  """
+  @spec renewal_due_by_file(map(), String.t(), pos_integer()) ::
+          {:due_at, integer()} | {:no_renewal, String.t()}
+  def renewal_due_by_file(context, path, renew_after_ms) do
+    case file_modified_at(context, path) do
+      {:ok, modified_at} -> {:due_at, modified_at + renew_after_ms}
+      :missing -> {:no_renewal, "no sign-in file at #{path}"}
+    end
+  end
+
+  @doc """
   The argv for a catalog probe on `dest` (nil = this machine).
 
   A catalog is derived on the host that owns the credential, and for codex it
@@ -377,6 +458,7 @@ defmodule Tightbeam.Harness.Support do
 
   @account_contract "account_shared_entries/account_sign_in/account_complete_sign_in/account_credential_entries"
   @credential_contract "credential_hollow_reason/banked_credential/onboarded_metadata/recheck_credential/confirm_terminal_auth/credential_auth_dir"
+  @renewal_contract "sign_in_renewal_due/renew_sign_in"
 
   @doc false
   def conformance_vectors(module, profile) do
@@ -400,7 +482,10 @@ defmodule Tightbeam.Harness.Support do
       "capacity_usage" => capacity_vectors(profile),
       "wire_projection" => wire_projection_vectors(module, profile),
       @account_contract => account_vectors(profile),
-      @credential_contract => [vector("banked_credential", :credential_lifecycle_holds, %{}, :supported)]
+      @credential_contract => [
+        vector("banked_credential", :credential_lifecycle_holds, %{}, :supported)
+      ],
+      @renewal_contract => [vector("no_sign_in", :sign_in_renewal_holds, %{}, :supported)]
     }
   end
 
@@ -474,6 +559,9 @@ defmodule Tightbeam.Harness.Support do
 
   def observe_vector(module, @credential_contract, %{input: %{}}),
     do: observe_credential_lifecycle(module)
+
+  def observe_vector(module, @renewal_contract, %{input: %{}}),
+    do: observe_sign_in_renewal(module)
 
   def observe_vector(module, "wire_projection", %{input: %{}}) do
     {:ok, decoded} = module.wire_projection() |> JSON.decode()
@@ -1446,6 +1534,38 @@ defmodule Tightbeam.Harness.Support do
         (is_nil(auth_dir) or Path.type(auth_dir) == :absolute)
 
     if holds?, do: :credential_lifecycle_holds, else: {:credential_lifecycle_violated, module}
+  end
+
+  # On a host with no sign-in file, and a vendor command that always fails,
+  # every adapter says plainly that nothing is due and never claims a renewal.
+  defp observe_sign_in_renewal(module) do
+    with_tmp("renewal", fn base ->
+      answers =
+        for kind <- [:subscription, :api_key] do
+          context = %{
+            base_dir: base,
+            host_name: "vector",
+            host_config: %{base_dir: base, cli_bin: Path.join(base, "bin"), ssh: nil},
+            credential_kind: kind,
+            sign_in: %{"host" => "vector", "harness" => module.wire_name(), "slot" => "shared"},
+            options: %{sh: fn _argv -> {"", 127} end}
+          }
+
+          {module.sign_in_renewal_due(context), module.renew_sign_in(context)}
+        end
+
+      holds? =
+        Enum.all?(answers, fn {due, renewal} ->
+          match?({:no_renewal, reason} when is_binary(reason) and reason != "", due) and
+            case renewal do
+              {:no_renewal, reason} -> is_binary(reason) and reason != ""
+              {:not_renewed, _result} -> true
+              _ -> false
+            end
+        end)
+
+      if holds?, do: :sign_in_renewal_holds, else: {:sign_in_renewal_violated, module, answers}
+    end)
   end
 
   defp reason?(reason), do: is_nil(reason) or (is_binary(reason) and reason != "")

@@ -27,6 +27,51 @@ defmodule Tightbeam.E2E.PiLaunchTest do
   @turn_wait_ms 600_000
 
   test "a pi agent answers a turn from a base under a type:module package.json", context do
+    answers_a_turn!(context, [])
+  end
+
+  # A Pi session runs beside Pi's readiness process, and both use Pi's one
+  # sign-in home. Sign-in renewal takes a lock on the homes it writes in, for
+  # as long as a harness runs there, so it must not take one on Pi's.
+  test "a pi agent answers a turn with sign-in renewal on", context do
+    answers_a_turn!(context, [{"TIGHTBEAM_SIGN_IN_RENEWAL", "true"}])
+  end
+
+  defp answers_a_turn!(context, env) do
+    {sandbox, cli} = boot_pi_gateway(context, env)
+
+    session = spawn_pi!(cli)
+
+    {out, code} =
+      cli.([
+        "wake",
+        "--session",
+        session,
+        "--prompt",
+        "Say PI-LAUNCH-CHECK",
+        "--as-user",
+        @user
+      ])
+
+    assert code == 0, "wake failed (exit #{code}): #{out}"
+
+    case await_reply(sandbox.base, session) do
+      :ok ->
+        :ok
+
+      {:timeout, messages} ->
+        flunk("""
+        the Pi agent did not answer (turn failed, or no answer within #{div(@turn_wait_ms, 1000)}s)
+        turns: #{inspect(Substrate.turns_for_session(sandbox.base, session) |> Enum.map(&Map.take(&1, ["seq", "status"])))}
+        messages: #{inspect(Enum.map(messages, &Map.take(&1, ["role", "content"])))}
+        launches: #{inspect(launches(sandbox.base))}
+        """)
+    end
+  end
+
+  # Boots the packaged gateway with a real Pi CLI and the e2e fake model
+  # onboarded as Pi's local-model provider. Returns the sandbox and a CLI runner.
+  defp boot_pi_gateway(context, extra_env) do
     config = E2E.config()
     repo = Path.expand("..", __DIR__)
 
@@ -72,13 +117,14 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
     path = Enum.join([pi_bin, System.get_env("PATH")], ":")
 
-    env = [
-      {"HOME", sandbox.home},
-      {"TMPDIR", sandbox.tmp},
-      {"PATH", path},
-      {"npm_config_cache", Path.join(config.run_root, "npm-cache")},
-      {"TIGHTBEAM_LOCAL_HOST_NAME", E2E.machine()}
-    ]
+    env =
+      [
+        {"HOME", sandbox.home},
+        {"TMPDIR", sandbox.tmp},
+        {"PATH", path},
+        {"npm_config_cache", Path.join(config.run_root, "npm-cache")},
+        {"TIGHTBEAM_LOCAL_HOST_NAME", E2E.machine()}
+      ] ++ extra_env
 
     gateway =
       case LegGateway.boot(sandbox.base, sandbox.port,
@@ -118,31 +164,34 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
     assert code == 0, "onboard local-openai failed (exit #{code}): #{out}"
 
-    session = spawn_pi!(cli)
+    {sandbox, cli}
+  end
 
-    {out, code} =
-      cli.([
-        "wake",
-        "--session",
-        session,
-        "--prompt",
-        "Say PI-LAUNCH-CHECK",
-        "--as-user",
-        @user
-      ])
+  # Sign-in renewal is part of every harness adapter. Pi signs in with API
+  # keys, which do not expire, so its adapter answers that it has nothing to
+  # renew, and the gateway records that answer. No real Pi account is used.
+  test "pi's adapter reports that its sign-in has nothing to renew", context do
+    {sandbox, _cli} = boot_pi_gateway(context, [{"TIGHTBEAM_SIGN_IN_RENEWAL", "true"}])
 
-    assert code == 0, "wake failed (exit #{code}): #{out}"
+    expected =
+      "sign-in renewal for pi on #{E2E.machine()}: nothing to renew: " <>
+        "Pi signs in with API keys"
 
-    case await_reply(sandbox.base, session) do
-      :ok ->
-        :ok
+    assert await_log(sandbox.gateway.log_path, expected),
+           "the gateway did not record Pi's answer:\n" <> File.read!(sandbox.gateway.log_path)
+  end
 
-      {:timeout, messages} ->
-        flunk("""
-        the Pi agent did not answer (turn failed, or no answer within #{div(@turn_wait_ms, 1000)}s)
-        turns: #{inspect(Substrate.turns_for_session(sandbox.base, session) |> Enum.map(&Map.take(&1, ["seq", "status"])))}
-        messages: #{inspect(Enum.map(messages, &Map.take(&1, ["role", "content"])))}
-        """)
+  defp await_log(path, text, deadline \\ System.monotonic_time(:millisecond) + 300_000) do
+    cond do
+      File.read!(path) =~ text ->
+        true
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        false
+
+      true ->
+        Process.sleep(1_000)
+        await_log(path, text, deadline)
     end
   end
 
@@ -197,6 +246,10 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     end)
     |> Enum.find(& &1)
   end
+
+  # Each Pi process the gateway launched, and why a refused one did not start.
+  defp launches(base),
+    do: Substrate.query(base, "SELECT adapterKey, state, lastError FROM harness_processes")
 
   defp contains?(content, text) when is_binary(content), do: String.contains?(content, text)
   defp contains?(_, _), do: false
