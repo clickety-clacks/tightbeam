@@ -64,7 +64,14 @@ defmodule Tightbeam.E2E.CodexRecoveryEngineTest do
     client = SimClient.disconnect(ctx.client)
     engines = engines!(ctx)
     path = Path.dirname(engines.on_path) <> ":" <> System.get_env("PATH")
-    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, fn -> :ok end, [{"PATH", path}])
+
+    # The gateway links a `codex` it found on PATH here at an earlier start.
+    unlink = fn ->
+      File.rm(Path.join(ctx.base_dir, "bin/codex"))
+      :ok
+    end
+
+    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, unlink, [{"PATH", path}])
     {:ok, client} = SimClient.reconnect(client)
     {%{ctx | client: client, gateway: sandbox.gateway, sandbox: sandbox}, rows, engines}
   end
@@ -82,6 +89,9 @@ defmodule Tightbeam.E2E.CodexRecoveryEngineTest do
     assert [%{"outcome" => "succeeded", "model" => model}] = checks(ctx)
     assert model == ctx.sandbox.harness.model
 
+    # The client was idle while the hold stood, so its connection may be gone.
+    {:ok, client} = ctx.client |> SimClient.disconnect() |> SimClient.reconnect()
+    ctx = %{ctx | client: client}
     Journeys.turn_completes(ctx, ctx.main_key, "say AFTER", "H1", "turn after hold", "converse")
   end
 
