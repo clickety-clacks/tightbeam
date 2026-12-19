@@ -1539,9 +1539,16 @@ defmodule Tightbeam.Placement do
           |> Keyword.put(:account_writer_home, slot_home)
           |> Keyword.put(:account_writer_target, target)
 
-        if locks_launches?(config, module),
-          do: Keyword.put(base, :account_writer_lock, Homes.account_writer_lock(slot_home)),
-          else: base
+        cond do
+          not locks_launches?(config, module) ->
+            base
+
+          holds_lock_file?(key) ->
+            Keyword.put(base, :account_writer_lock, Homes.account_writer_lock(slot_home))
+
+          true ->
+            Keyword.put(base, :account_writer_shared_home, true)
+        end
       else
         base
       end
@@ -1557,6 +1564,18 @@ defmodule Tightbeam.Placement do
   defp locks_launches?(config, module) do
     Map.get(config, :provider_accounts_enabled, false) or
       (Tightbeam.FeatureFlags.sign_in_renewal?() and module.renews_as_account_writer?())
+  end
+
+  # Whether a launch under `key` holds the home's lock file for as long as it
+  # runs. Only one process can, so a harness that runs several in one home, as
+  # its adapter's key scopes say, does not: its launches are refused during a
+  # write, and writers refused while any of them runs, by the durable records.
+  defp holds_lock_file?(key) do
+    case Harness.adapter_key_scope(key) do
+      :readiness -> false
+      {:session, _} -> false
+      _ -> true
+    end
   end
 
   @doc false

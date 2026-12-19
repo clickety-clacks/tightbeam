@@ -182,6 +182,7 @@ guidance = [
 # without a harness leg or credential.
 paths = [
   "lib/tightbeam/harness/pi.ex",
+  "lib/tightbeam/account_writer.ex",
   "priv/pi-launcher.cjs",
   "e2e/pi_launch_test.exs",
 ]

@@ -2620,7 +2620,9 @@ defmodule Tightbeam.Credentials do
       GenServer.whereis(coordinator) ->
         Tightbeam.AdapterCoordinator.close_adapter(coordinator, key, :credential_replacement)
 
-      key in Tightbeam.HarnessProcess.unresolved_route_keys(db, harness, host) ->
+      db
+      |> Tightbeam.HarnessProcess.unresolved_route_keys(harness, host)
+      |> Enum.any?(&(Tightbeam.AccountWriter.home_key(&1) == Tightbeam.AccountWriter.home_key(key))) ->
         {:error, :adapter_unresolved}
 
       true ->
