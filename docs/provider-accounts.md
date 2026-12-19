@@ -51,6 +51,8 @@ When a harness answers that it has no such conversation, the session starts a fr
 
 Each adapter recognises its own harness's answer in `conversation_missing?/1`. Every adapter must implement it, and the conformance suite checks it. Any other load failure answers `false`. On an added account, such a failure fails the turn and keeps the conversation for the next message.
 
+Restarting a session's engine through assignment repair (`restart` or `resume`) restarts the engine of the account holding its conversation, and retiring a session closes its conversation there. The engine keeps running while any session on that harness and host is active.
+
 ## Managing accounts
 
 - `tightbeam accounts list` and `tightbeam accounts show <accountId>` read account status from the gateway API. Add `--json` for the response as JSON.

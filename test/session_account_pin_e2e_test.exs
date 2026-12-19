@@ -55,6 +55,10 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   const live = new Set();
   const stored = (sid) =>
     process.env.STORE_DIR + "/" + require("node:crypto").createHash("sha256").update(sid).digest("hex");
+  // An engine that meets a break file naming its login fails every request for a
+  // conversation or an answer until it is restarted.
+  const breakFile = process.env.STORE_DIR + "/break";
+  let broken = false;
   const loadFault = process.env.STORE_DIR + "/load-fault.json";
 
   const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\n");
@@ -83,6 +87,16 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
         result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } } }
       });
       return;
+    }
+
+    if (msg.method === "session/close") record({ method: msg.method, sessionId: msg.params.sessionId });
+
+    if (msg.method === "session/new" || msg.method === "session/prompt") {
+      if (fs.existsSync(breakFile) && fs.readFileSync(breakFile, "utf8") === login) {
+        fs.unlinkSync(breakFile);
+        broken = true;
+      }
+      if (broken) return send({ id: msg.id, error: { code: -32603, message: "Internal error" } });
     }
 
     if (msg.method === "session/new") {
@@ -465,7 +479,17 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       end)
     end
 
-    start_supervised!({CoordinatorStub, fn key -> {:ok, engine.(key), 1} end})
+    {:ok, closed} = start_supervised({Agent, fn -> [] end}, id: :closed_engines)
+
+    # Stops the engine, as the real coordinator does.
+    close_engine = fn key ->
+      Agent.update(closed, &(&1 ++ [key]))
+
+      with pid when is_pid(pid) <- Agent.get_and_update(engines, &Map.pop(&1, key)),
+           do: :ok = DynamicSupervisor.terminate_child(engine_sup, pid)
+    end
+
+    start_supervised!({CoordinatorStub, {fn key -> {:ok, engine.(key), 1} end, close_engine}})
 
     entry = fn family, provider ->
       %{
@@ -564,6 +588,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
         for {_key, pid} <- Agent.get_and_update(engines, &{&1, %{}}),
             do: :ok = DynamicSupervisor.terminate_child(engine_sup, pid)
       end,
+      closed_engines: fn -> Agent.get(closed, & &1) end,
       lane_manager: lane_manager,
       session_status: router.session_status,
       accounts: accounts,
@@ -1174,6 +1199,62 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert ProviderAccounts.pointer_account(ctx.db, key) == second
   end
 
+  for harness <- Map.keys(@harnesses), action <- ["restart", "resume"] do
+    test "assignment repair's #{action} restarts the #{harness} engine of the session's account",
+         ctx do
+      harness = unquote(harness)
+      %{second: second} = ctx.accounts[harness]
+      use_account(ctx.db, harness, second)
+      [key] = sessions!(ctx, harness, 1)
+      login = login_of(ctx, harness, second)
+      conversation = start_conversation(ctx, key, second, login)
+
+      assert_repaired(ctx, harness, key, second, unquote(action))
+      assert [%{"sessionId" => ^conversation, "login" => ^login}] = prompts(ctx, "REPAIR_ME")
+    end
+  end
+
+  test "assignment repair restarts the account's engine before the session has a conversation",
+       ctx do
+    %{second: second} = ctx.accounts["claude"]
+    use_account(ctx.db, "claude", second)
+    [key] = sessions!(ctx, "claude", 1)
+    assert_repaired(ctx, "claude", key, second, "restart")
+    assert [%{"login" => "claude-second"}] = prompts(ctx, "REPAIR_ME")
+  end
+
+  for harness <- Map.keys(@harnesses) do
+    test "retiring a #{harness} session closes its conversation on its account's engine", ctx do
+      harness = unquote(harness)
+      %{second: second} = ctx.accounts[harness]
+      use_account(ctx.db, harness, second)
+      [retired, kept] = sessions!(ctx, harness, 2)
+      login = login_of(ctx, harness, second)
+      conversation = start_conversation(ctx, retired, second, login)
+      start_conversation(ctx, kept, second, login)
+
+      retire!(ctx, retired)
+      assert [%{"sessionId" => ^conversation, "login" => ^login}] = closes(ctx)
+
+      # The account's engine keeps serving the other session.
+      refute engine_key(ctx, harness, second) in ctx.closed_engines.()
+      assert_goes_on(ctx, harness, kept, second)
+      assert calls(ctx, "session/load", login) == []
+
+      # With no session left on the harness, its engine is closed too.
+      {:ok, _} =
+        DB.query(
+          ctx.db,
+          "UPDATE sessions SET state='retired' WHERE harness=?1 AND sessionKey<>?2",
+          [harness, kept]
+        )
+
+      retire!(ctx, kept)
+      assert [_, %{"login" => ^login}] = closes(ctx)
+      assert engine_key(ctx, harness, second) in ctx.closed_engines.()
+    end
+  end
+
   test "an account on another harness cannot be pinned", ctx do
     %{second: claude_second} = ctx.accounts["claude"]
 
@@ -1241,6 +1322,72 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
 
   defp router_deps(%{start: start}), do: router_deps(start)
   defp router_deps(_term), do: nil
+
+  # The session's engine on `account` breaks during an assignment's turn. Repair
+  # restarts that engine alone, and the rerun is answered there.
+  defp assert_repaired(ctx, harness, key, account, action) do
+    assignment = "asg_repair"
+
+    {:ok, _} =
+      DB.query(
+        ctx.db,
+        """
+        INSERT INTO assignments
+          (id,subject,holderKey,openedByUser,openedAt,state,holderHarness,holderProvider)
+        VALUES (?1,'continue held work',?2,?3,1,'open',?4,?5)
+        """,
+        [assignment, key, @user, harness, @harnesses[harness].provider]
+      )
+
+    File.write!(Path.join(ctx.store_dir, "break"), login_of(ctx, harness, account))
+
+    failed = send_message(ctx, key, "REPAIR_ME", assignment)
+    assert_receive {:turn_terminal, ^key, ^failed}, 10_000
+    assert ["failed", _error, ^account] = turn(ctx.db, failed)
+
+    {:opened, _incident} =
+      HarnessHealth.observe(ctx.db, %{
+        correlation_id: "route-#{assignment}",
+        harness: harness,
+        host: @host,
+        failure_class: "task_crash",
+        evidence_kind: "authoritative-provider",
+        session_key: key,
+        assignment_id: assignment,
+        observed_at: System.system_time(:millisecond),
+        cause: "task_crash",
+        principal: "process:tightbeam"
+      })
+
+    assert %{ok: true, attemptTurnSeq: seq} =
+             ctx.handlers["repair-assignment"].(%{
+               origin: "user:#{@user}",
+               principal: {:user, @user},
+               lane_manager: ctx.lane_manager,
+               params: %{assignment_id: assignment, action: action, idempotency_key: "repair-once"}
+             })
+
+    assert_receive {:turn_terminal, ^key, ^seq}, 10_000
+    assert turn(ctx.db, seq) == ["delivered", nil, account]
+    assert ctx.closed_engines.() == [engine_key(ctx, harness, account)]
+  end
+
+  defp retire!(ctx, key) do
+    assert %{retired_session_keys: [^key]} =
+             ctx.handlers["retire"].(%{
+               origin: "user:#{@user}",
+               principal: {:user, @user},
+               session_key: key,
+               params: %{}
+             })
+  end
+
+  defp closes(ctx), do: Enum.filter(captured(ctx), &(&1["method"] == "session/close"))
+
+  defp engine_key(ctx, harness, account_id) do
+    {:ok, [[slot]]} = DB.query(ctx.db, "SELECT slot FROM provider_accounts WHERE id=?1", [account_id])
+    {@harnesses[harness].atom, slot, @host}
+  end
 
   # A session with history on another harness, moved to `harness` while an added
   # account serves it there.
@@ -1416,7 +1563,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     assert {:ok, {:ok, _}} = ProviderAccounts.use_account(db, account_id, revision)
   end
 
-  defp send_message(ctx, session_key, content) do
+  defp send_message(ctx, session_key, content, assignment_id \\ nil) do
     {:appended, message} =
       Projection.append(ctx.db, %{
         session_key: session_key,
@@ -1431,7 +1578,8 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
         session_key: session_key,
         message_id: message.id,
         origin: "user:#{@user}",
-        prompt: content
+        prompt: content,
+        assignment_id: assignment_id
       })
 
     :ok = LaneManager.ensure_lane(ctx.lane_manager, session_key)
