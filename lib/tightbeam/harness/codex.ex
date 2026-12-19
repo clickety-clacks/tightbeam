@@ -1141,6 +1141,18 @@ defmodule Tightbeam.Harness.Codex do
   process.stdout.write(engine);
   """
 
+  @doc """
+  Shell that sets `codex_engine` to the engine Codex sessions launch on the host
+  whose base directory is `base_dir`. `overlay` is that host's CODEX_PATH setting.
+  """
+  def session_engine_assignment(overlay, base_dir) do
+    engine_assignment(
+      if overlay in [nil, ""],
+        do: {:adapter, adapter_binary(%{host_config: %{base_dir: base_dir}})},
+        else: {:bound, overlay}
+    )
+  end
+
   # Sets `codex_engine` in a script run on the owning host. The script inherits
   # the environment an adapter on that host inherits, so CODEX_PATH there is the
   # one codex-acp would see.

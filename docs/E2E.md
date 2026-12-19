@@ -116,6 +116,9 @@ the map.
   and the `CODEX_PATH` engine's when that is set. OpenAI's account model list and sign-in token
   renewal are stood in for by the scripted model server. A test module limits itself to some
   harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
+  Also on the Codex leg, a route held after a usage limit must be released by a
+  recovery turn on the engine sessions launch, with a `codex` on `PATH` that
+  does not offer the model and with a host `CODEX_PATH` setting.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked
