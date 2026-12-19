@@ -109,9 +109,11 @@ the map.
   sign-in is stood in for by a wrapper around the real `claude` CLI.
   On the Codex leg only, converse also starts the gateway on a Codex
   subscription login whose access token the account model list answers with
-  401, and requires the real `codex` CLI to renew the login, the leg to be
+  401, and requires the adapter's bundled Codex to renew the login, the leg to be
   ready and a Codex `spawn` to be placed; a login whose renewal is refused must
-  still be reported as rejected. OpenAI's account model list and sign-in token
+  still be reported as rejected. It also requires the listed Codex models to
+  be the bundled engine's when `codex` on `PATH` is another version or absent,
+  and the `CODEX_PATH` engine's when that is set. OpenAI's account model list and sign-in token
   renewal are stood in for by the scripted model server. A test module limits itself to some
   harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
 - **harklight**: the Harklight compatibility harness in
