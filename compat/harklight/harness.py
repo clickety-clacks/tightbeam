@@ -1822,7 +1822,7 @@ class DirectAgent:
 
     def __init__(self, g):
         self.g = g
-        self.home, self.items = f"{g.d}/home", []
+        self.home, self.items, self.answers = f"{g.d}/home", [], []
         bin_dir = f"{self.home}/bin"
         os.makedirs(bin_dir)
         for name, text in (("systemctl", "exit 0"), ("loginctl", "echo yes")):
@@ -1922,6 +1922,14 @@ def scenario_direct(w):
 def direct_cases(g, direct):
     R, w = g.R, g.w
 
+    # Open for the whole run, so that the shared stream is up and carries the direct conversations too.
+    through = {}
+
+    def tightbeam_open():
+        ok, d, raw = g.send("--type", "request", "--title", "through Tightbeam", "--choices-json", CHOICES)
+        through.update(h=d.get("handle"), item=d.get("messageId"))
+        chat_roundtrip(g, through["h"], through["item"], "direct.tightbeam_send")
+
     def chat():
         for account in (None, "direct"):
             rc, d = direct.request(g.key, f"direct chat {account}", account)
@@ -1935,7 +1943,14 @@ def direct_cases(g, direct):
 
     def answer():
         rc, d = direct.request(g.key, "direct answer")
+        answered(d.get("session_handle"), d.get("item_id"))
+        rc, d = direct.request(g.key, "direct answer after chat")
         h, item = d.get("session_handle"), d.get("item_id")
+        direct_chat(g, "direct.answer", direct, h, item)
+        answered(h, item)
+
+    def answered(h, item):
+        direct.answers.append(item)
         rc, _, raw = g.person("answer", "--item-id", item, "--request-revision", "1", "--choice", "choice-1")
         got = g.wait_event(h, is_terminal(item), 90)
         if not R.check("direct.answer", rc == 0 and len(got) == 1 and g.model_saw(got[0]["event_id"]),
@@ -1993,18 +2008,19 @@ def direct_cases(g, direct):
         touched = [args for h, item in direct.items for _, args in g.calls(rf"{re.escape(h)}|{re.escape(item)}")]
         R.check("direct.no_listener", direct.items and not touched,
                 f"Tightbeam's own Agent was run for {len(touched)} of {len(direct.items)} direct messages: {touched[:3]}")
-        ids = [e["event_id"] for e in g.events()]
+        events = g.events()
+        ids = [e["event_id"] for e in events]
         R.check("direct.no_listener", len(ids) == len(set(ids)), f"events={len(ids)} distinct={len(set(ids))}")
+        # counted again here, when anything the shared stream brought late has arrived
+        turns = {item: sum(is_terminal(item)(e) for e in events) for item in direct.answers}
+        R.check("direct.answer", turns and set(turns.values()) == {1}, f"turns carrying each answer={turns}")
 
-    def tightbeam_send():
-        ok, d, raw = g.send("--type", "request", "--title", "through Tightbeam", "--choices-json", CHOICES)
-        h, item = d.get("handle"), d.get("messageId")
-        chat_roundtrip(g, h, item, "direct.tightbeam_send")
-        terminal_roundtrip(g, h, item, "applied", ["--choice", "choice-1"], "direct.tightbeam_send")
+    def tightbeam_answer():
+        terminal_roundtrip(g, through.get("h"), through.get("item"), "applied", ["--choice", "choice-1"], "direct.tightbeam_send")
 
-    for op, case in (("direct.chat", chat), ("direct.answer", answer), ("direct.retired_before", retired_before),
+    for op, case in (("direct.tightbeam_send", tightbeam_open), ("direct.chat", chat), ("direct.answer", answer), ("direct.retired_before", retired_before),
                      ("direct.retired_after", retired_after), ("direct.gateway_down", gateway_down),
-                     ("direct.lost_send", lost_send), ("direct.no_listener", no_listener), ("direct.tightbeam_send", tightbeam_send)):
+                     ("direct.lost_send", lost_send), ("direct.no_listener", no_listener), ("direct.tightbeam_send", tightbeam_answer)):
         step(R, op, case)
 
 

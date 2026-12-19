@@ -7427,8 +7427,7 @@ defmodule Tightbeam.HarklightWakes do
       Tightbeam.HarklightBriefings.chat_prompt_context_in_txn(txn, handle, sender, message)
   end
 
-  # A direct conversation is answered with the Agent that sent it, whose reply
-  # service confirms the handoff itself.
+  # A direct conversation is answered with the Agent that sent it.
   defp direct_instruction(
          %{"kind" => "entry", "item_id" => item, "data" => %{"entry_id" => entry}},
          handle,
@@ -7461,7 +7460,8 @@ defmodule Tightbeam.HarklightWakes do
 
   defp direct_action_instruction(handle) do
     "Handle this Harklight entry from your originating session. " <>
-      "Read it with `tightbeam harklight-read --handle #{handle}`. "
+      "Read it with `tightbeam harklight-read --handle #{handle}`. " <>
+      "The Harklight reply service confirms its handoff; no ack is needed. "
   end
 
   defp direct_agent(nil), do: "harklight-agent"

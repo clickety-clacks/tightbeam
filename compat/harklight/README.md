@@ -94,7 +94,8 @@ The compatibility cells never run these.
   reaches the person; an answer shows as handed and then its result; a sender retired before or after its
   first reply is replaced by its parent; Chat sent while the gateway is down arrives once after the start;
   and a send whose response was lost and then settled still gets its replies. Tightbeam's own Agent is never
-  run for those conversations, and one sent through Tightbeam beside them works as before. The set runs
+  run for those conversations. One sent through Tightbeam stays open beside them, so the shared stream
+  is up, and works as before; each Chat and answer still makes one turn. The set runs
   with a listener per conversation and again with `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`.
 
 
