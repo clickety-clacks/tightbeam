@@ -36,6 +36,7 @@ mod rail_action;
 mod session_connect;
 mod session_rail_scope;
 mod setup;
+mod sign_in_terminal;
 mod skills;
 mod transcript;
 mod transport_receipt;
