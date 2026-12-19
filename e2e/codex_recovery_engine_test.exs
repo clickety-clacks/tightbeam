@@ -11,7 +11,7 @@ defmodule Tightbeam.E2E.CodexRecoveryEngineTest do
   # engine too old for it.
   use Tightbeam.E2E.Case, area: "converse", harnesses: ["codex"]
 
-  alias Tightbeam.ClientE2E.{Journeys, SimClient, Substrate}
+  alias Tightbeam.ClientE2E.{SimClient, Substrate}
   alias Tightbeam.E2E
   alias Tightbeam.E2E.{Sandbox, Scripted}
 
@@ -26,11 +26,11 @@ defmodule Tightbeam.E2E.CodexRecoveryEngineTest do
   @tag stands_in: "a codex on PATH that does not offer the model"
   test "a held Codex route clears with an older codex on PATH", context do
     {ctx, rows, engines} = start(context)
-    {ctx, after_hold} = hold_and_release(ctx)
+    ctx = hold_and_release(ctx)
 
     assert turns_run(engines.bundled) == 1
     assert turns_run(engines.on_path) == 0
-    assert_rows(ctx, rows ++ [after_hold])
+    assert_rows(ctx, rows)
   end
 
   @tag stands_in: "a codex on PATH that does not offer the model"
@@ -50,12 +50,12 @@ defmodule Tightbeam.E2E.CodexRecoveryEngineTest do
       ])
 
     assert code == 0, "setting CODEX_PATH was refused (exit #{code}): #{out}"
-    {ctx, after_hold} = hold_and_release(ctx)
+    ctx = hold_and_release(ctx)
 
     assert turns_run(engines.set) == 1
     assert turns_run(engines.bundled) == 0
     assert turns_run(engines.on_path) == 0
-    assert_rows(ctx, rows ++ [after_hold])
+    assert_rows(ctx, rows)
   end
 
   defp start(context) do
@@ -92,7 +92,36 @@ defmodule Tightbeam.E2E.CodexRecoveryEngineTest do
     # The client was idle while the hold stood, so its connection may be gone.
     {:ok, client} = ctx.client |> SimClient.disconnect() |> SimClient.reconnect()
     ctx = %{ctx | client: client}
-    Journeys.turn_completes(ctx, ctx.main_key, "say AFTER", "H1", "turn after hold", "converse")
+    {:ok, client, id} = SimClient.post(ctx.client, ctx.main_key, "say AFTER")
+    assert_answered(ctx, id, System.monotonic_time(:millisecond) + 180_000)
+    %{ctx | client: client}
+  end
+
+  # The gateway announces the released hold to the session as this message is
+  # posted. The message gets a turn of its own, or is delivered in a batch when
+  # the announcement's turn is still open. Either turn must run and be answered.
+  defp assert_answered(ctx, id, deadline) do
+    turn = Substrate.delivery_turn_for_client_message(ctx.base_dir, ctx.main_key, id)
+
+    answered? =
+      turn["status"] == "delivered" and
+        Enum.any?(
+          Substrate.messages(ctx.base_dir, ctx.main_key),
+          &(&1["role"] == "assistant" and &1["content"] == "OK" and
+              &1["replyToMessageId"] == turn["messageId"])
+        )
+
+    cond do
+      answered? ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        flunk("the message posted after the hold was not answered; its turn: #{inspect(turn)}")
+
+      true ->
+        Process.sleep(1_000)
+        assert_answered(ctx, id, deadline)
+    end
   end
 
   defp await_hold(ctx, wanted, timeout_ms) do
