@@ -81,7 +81,7 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     {ctx, rows} = walk(ctx, ["J0"])
     script!(ctx, "working")
     # The shared login stays the sandbox's API key.
-    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, fn -> :ok end, env(ctx, true))
+    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, fn -> forget_codex!(ctx) end, env(ctx, true))
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
 
     args = ["onboard", "openai", "--account", "new", "--label", "Second"]
@@ -166,6 +166,7 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     script!(ctx, "working")
 
     seed = fn ->
+      forget_codex!(ctx)
       File.write!(Path.join(home, "auth.json"), login_json("e2e"))
       File.chmod!(Path.join(home, "auth.json"), 0o600)
       write_openai_config!(ctx, home)
@@ -281,6 +282,10 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     File.chmod!(path, 0o755)
     dir <> ":" <> System.get_env("PATH", "")
   end
+
+  # The gateway's first boot wrote `<base>/bin/codex`, which runs the `codex` it
+  # found then. Without it, the next boot writes one for the PATH it has now.
+  defp forget_codex!(ctx), do: File.rm!(Path.join(ctx.base_dir, "bin/codex"))
 
   # --- driving the gateway ---------------------------------------------------
 
