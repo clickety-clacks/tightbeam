@@ -38,6 +38,7 @@ Other credential rules are also the adapter's:
 - `onboard_command_flags/0` gives the flags a recovery hint adds to `tightbeam onboard`.
 - `auth_event_needs_confirmation?/1` marks authentication evidence that stays ambiguous until it is confirmed.
 - `account_credential_removal/0` says whether a login can be deleted as files.
+- `api_key_is_plan?/0` says the harness's API key is a usage plan's login, so automatic switching includes it.
 
 ## Managing accounts
 
@@ -55,6 +56,12 @@ Each harness adapter reads its own capacity through `capacity_usage/2`, for each
 Automatic switching is a separate per-harness setting, available for every harness. It starts off. `tightbeam config set account-switching on --harness codex` enables it for Codex. The command emits a warning to check whether your agreement with the harness provider allows switching between accounts. Use `config get account-switching` to see each harness's setting.
 
 When the serving account runs out, sessions that are not pinned move to another enabled, signed-in account with room on the same harness and host. Each message that hit the limit is delivered there once, in the same conversation. The evidence is the same that would otherwise fence the harness: limit failures in two sessions on that account. When the adapter recognises its provider's own message for a used-up account, the first failure is enough. The harness is fenced only when no account is left. A limit on one model does not move sessions. With the setting off, sessions stay on the account that ran out.
+
+Each harness adapter recognises its own provider's error for a used-up account in `failure_evidence/2`: Claude's plan-limit message, Codex's `usageLimitExceeded`, OpenCode Go's `GoUsageLimitError` as Pi reports it, and Antigravity's individual-quota notice. Every adapter must implement it, and the conformance suite checks it against the provider's error. Cursor has one login per machine, so it has no account to move to.
+
+When no account has room and the provider's message stated a reset, the next waiting message runs as a trial at that time, on any harness. If it succeeds, the rest follow.
+
+Switching moves between plan logins. A metered Claude or Codex API key takes no part. An OpenCode Go key is the login of a Go plan (`api_key_is_plan?/0`), so a machine's default Pi login takes part like any added account.
 
 ## Pin a session to an account
 

@@ -14,6 +14,8 @@ config :tightbeam, :ledger_callbacks,
 
 config :tightbeam, :account_capacity_service, Tightbeam.Capacity.Service
 
+config :tightbeam, :account_plan_key_harnesses, {Tightbeam.Harness, :plan_key_harnesses}
+
 config :tightbeam, :account_fence_probe_callbacks,
   probe: {Tightbeam.Harness.RecoveryProbe, :run_route},
   release_circuit: {Tightbeam.AdapterCoordinator, :release_account_recovery_circuit},

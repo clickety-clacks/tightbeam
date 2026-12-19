@@ -263,6 +263,12 @@ defmodule Tightbeam.Harness do
   """
   @callback daemon_credential(String.t()) :: {:ok, binary()} | {:error, term()}
   @doc """
+  Whether this harness's API key is the login of a usage plan, as a
+  subscription sign-in is elsewhere, so an account signed in with one takes
+  part in automatic switching. Optional: an API key is metered and does not.
+  """
+  @callback api_key_is_plan?() :: boolean()
+  @doc """
   Flags a recovery hint adds to `tightbeam onboard <provider>` so the command
   parses, such as `" --api-key"`. Optional; defaults to none.
   """
@@ -287,13 +293,31 @@ defmodule Tightbeam.Harness do
           optional(:class) => String.t(),
           optional(:authoritative?) => boolean(),
           optional(:account_quota?) => boolean(),
+          optional(:account_wide?) => boolean(),
           optional(:adapter_retry?) => boolean(),
           optional(:reset_at) => integer() | nil
         }
 
   @doc "Inspect an otherwise-ok ACP prompt reply for a harness-emitted terminal error notice."
   @callback prompt_result_error(map()) :: {:error, term()} | nil
-  @doc "Interpret the registered provider's terminal error, without changing durable state."
+  @doc """
+  Interpret the registered provider's terminal error, without changing durable state.
+
+  Every adapter recognises its own provider's "this account has run out" error
+  here, and answers it with class `"rate-limit-dead"` and `:account_quota?`
+  (or `:authoritative?`, when the error is also typed proof that the whole
+  harness is out). That answer is what moves unpinned sessions to another
+  account when automatic switching is on; core knows no provider's wording.
+
+    * `:class`: the failure class, when the provider's error settles it.
+    * `:account_wide?`: the limit is the plan's rather than one model's, but
+      the error does not prove the account has run out.
+    * `:adapter_retry?`: the harness already retried the request itself, so
+      the message is not sent again on the same account.
+    * `:reset_at`: when the provider says the limit ends.
+
+  Return `%{}` for an error that says none of this.
+  """
   @callback failure_evidence(term(), failure_context()) :: provider_failure_evidence()
   @callback reset_deadline(term(), integer()) :: integer() | nil
   @callback classify_auth_event(map()) :: :terminal | :transient | :unknown
@@ -375,6 +399,14 @@ defmodule Tightbeam.Harness do
   def daemon_credential?(module) do
     Code.ensure_loaded!(module)
     function_exported?(module, :daemon_credential, 1)
+  end
+
+  @doc "Wire names of the harnesses whose API key is a plan login; see `c:api_key_is_plan?/0`."
+  def plan_key_harnesses do
+    for module <- known(),
+        Code.ensure_loaded!(module),
+        function_exported?(module, :api_key_is_plan?, 0) and module.api_key_is_plan?(),
+        do: module.wire_name()
   end
 
   @doc "`module`'s `c:onboard_command_flags/0`, or none."
@@ -465,6 +497,7 @@ defmodule Tightbeam.Harness do
                       api_key_sign_in: 3,
                       credential_banked: 1,
                       daemon_credential: 1,
+                      api_key_is_plan?: 0,
                       onboard_command_flags: 0,
                       auth_event_needs_confirmation?: 1,
                       account_credential_removal: 0,
@@ -477,7 +510,6 @@ defmodule Tightbeam.Harness do
                       historical_credential_provider: 1,
                       route_credential_names: 3,
                       prompt_result_error: 1,
-                      failure_evidence: 2,
                       reset_deadline: 2,
                       preflight_launch: 3,
                       check_launch: 3,
