@@ -1490,9 +1490,11 @@ defmodule Tightbeam.Harness.Codex do
       cli_version: "codex vector 1.0",
       probe_path: :discovered,
       conversation_missing: %{
-        "code" => -32_002,
-        "message" => "Session not found: 019b2f5e-0000-7000-8000-000000000000",
-        "data" => %{"sessionId" => "019b2f5e-0000-7000-8000-000000000000"}
+        "code" => -32_603,
+        "message" => "Internal error",
+        "data" => %{
+          "details" => "no rollout found for thread id 019b2f5e-0000-7000-8000-000000000000"
+        }
       },
       account_out: %{
         "code" => -32_003,
@@ -1917,11 +1919,14 @@ defmodule Tightbeam.Harness.Codex do
 
   def failed_prompt_reason(reason, _messages), do: reason
 
-  # What codex-acp answers when Codex has no such thread. Codex's app-server also
-  # uses -32002 for "not initialized", so the message decides.
+  # What codex-acp answers session/load with when Codex has no such thread: the
+  # engine's own message inside a generic internal error, so the details decide.
   @impl true
-  def conversation_missing?(%{"code" => -32_002, "message" => "Session not found: " <> _}),
-    do: true
+  def conversation_missing?(%{
+        "code" => -32_603,
+        "data" => %{"details" => "no rollout found for thread id " <> _}
+      }),
+      do: true
 
   def conversation_missing?(_reason), do: false
 

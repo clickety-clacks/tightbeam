@@ -113,7 +113,10 @@ the map.
   ready and a Codex `spawn` to be placed; a login whose renewal is refused must
   still be reported as rejected. It also requires the listed Codex models to
   be the bundled engine's when `codex` on `PATH` is another version or absent,
-  and the `CODEX_PATH` engine's when that is set. It turns Fast on and off for
+  and the `CODEX_PATH` engine's when that is set. A session on a second Codex
+  account whose conversation was created but never prompted must get a fresh one
+  after a gateway restart, with its waiting message run there once. It turns
+  Fast on and off for
   a Codex session on the real adapter and requires the session status and the
   speed Codex asks the model for to follow, including for a session that starts
   on Ultrafast. A usage limit the model server answers with must put the
@@ -121,7 +124,8 @@ the map.
   is unsupported or overloaded, requests are throttled, the context is full)
   must show that reason once, must not be sent again and must not hold the
   route. OpenAI's account model list and sign-in token
-  renewal are stood in for by the scripted model server. A test module limits itself to some
+  renewal are stood in for by the scripted model server, and its device sign-in
+  by a placeholder `codex login`. A test module limits itself to some
   harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
   Also on the Codex leg, a route held after a usage limit must be released by a
   recovery turn on the engine sessions launch, with a `codex` on `PATH` that
