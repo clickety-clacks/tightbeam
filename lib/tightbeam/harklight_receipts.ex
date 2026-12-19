@@ -10,6 +10,16 @@ defmodule Tightbeam.HarklightReceipts do
   # Startup discovery scans this many turn sequence numbers per transaction,
   # so a long history never holds the database writer in one pass.
   @discovery_batch_turns 500
+  # Harklight's refusals of a receipt that no later attempt can change. An
+  # answer never changes once recorded, and the receipt for it is owed only
+  # after Harklight reported the item answered. `unsupported` says the answer
+  # did not come from the person's side (the connection that sent the item, an
+  # automatic default or an agent gave it) or the item has no conversation;
+  # `not_answered` says the answer has no delivery entry.
+  # Every other refusal can clear: a key conflict, a paused account, or an
+  # identity or item that Harklight does not accept for now.
+  @lasting_refusals ["unsupported", "not_answered"]
+  @refused "Harklight refused this handoff receipt for good, so Tightbeam stopped sending it. The event itself was delivered to this session; there is nothing to retry."
 
   def ensure_schema(db) do
     DB.execute(db, """
@@ -285,6 +295,7 @@ defmodule Tightbeam.HarklightReceipts do
                :ok <- settle_exact_receipt(db, op, result) do
             :ok
           else
+            {:refused, _reason} = refused -> refused
             {pause, reason} when pause in [:paused, :pause_unrecorded] -> {:error, reason}
             _ -> {:error, diagnostic || HarklightFailures.guard_diagnostic(op)}
           end
@@ -331,6 +342,10 @@ defmodule Tightbeam.HarklightReceipts do
     end
   end
 
+  defp acknowledge_receipt(_db, _opts, {:ok, [[_argv, _op, nil, completed]]})
+       when is_integer(completed),
+       do: {:refused, @refused}
+
   defp acknowledge_receipt(_db, _opts, {:ok, [[_argv, _op, _journal, completed]]})
        when is_integer(completed),
        do: :ok
@@ -339,6 +354,9 @@ defmodule Tightbeam.HarklightReceipts do
     case process_receipt(db, opts, JSON.decode!(argv), op, journal, :explicit) do
       :ok ->
         :ok
+
+      {:refused, _reason} = refused ->
+        refused
 
       {pause, reason} when pause in [:paused, :pause_unrecorded] ->
         {:error, reason}
@@ -415,6 +433,7 @@ defmodule Tightbeam.HarklightReceipts do
     case settle_exact_receipt(db, op, result) do
       {:paused, _diagnostic} -> :paused
       {:pause_unrecorded, _diagnostic} -> :guarded
+      {:refused, _reason} -> :ok
       {:error, :pending} -> retry_refused_receipt(db, op, result)
       other -> other
     end
@@ -441,6 +460,24 @@ defmodule Tightbeam.HarklightReceipts do
 
   defp settle_exact_receipt(db, op, {:internal_error, operation, request_id}) do
     HarklightFailures.hold_operation(db, operation, op, request_id)
+  end
+
+  # End the row. A handed-off receipt keeps the journal it was recorded under,
+  # so a completed row without one is a refused receipt.
+  defp settle_exact_receipt(
+         db,
+         op,
+         {[%{"kind" => "refused", "operation" => "receipt", "op_id" => op, "error" => error}],
+          exit}
+       )
+       when exit in [2, 5] and error in @lasting_refusals do
+    with :ok <-
+           persist(
+             db,
+             "UPDATE harklight_handoff_receipts SET completedAt=?2, journalId=NULL WHERE opId=?1",
+             [op, System.system_time(:millisecond)]
+           ),
+         do: {:refused, @refused}
   end
 
   defp settle_exact_receipt(_db, _op, _result), do: {:error, :pending}

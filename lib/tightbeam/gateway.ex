@@ -4675,7 +4675,7 @@ defmodule Tightbeam.Gateway do
               Tightbeam.Wakes.preserve_failed_intent_for_terminal_in_txn(
                 txn,
                 turn.seq,
-                assessment.adapter_retry?
+                assessment
               )
 
               HarnessHealth.record_turn_failure_in_txn(

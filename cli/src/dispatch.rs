@@ -7642,6 +7642,7 @@ mod tests {
                 token: "test-token".to_owned(),
                 origin: Origin::Provisioned,
             };
+            let (release, held) = std::sync::mpsc::channel::<()>();
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
@@ -7665,6 +7666,9 @@ mod tests {
                     stream
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"result\":{}}")
                         .unwrap();
+                    // macOS refuses a socket timeout once the peer has closed,
+                    // so stay open until the client has read the reply.
+                    let _ = held.recv();
                 }
                 request_id.unwrap()
             });
@@ -7689,6 +7693,7 @@ mod tests {
                 GatewayBudget::Default(budget),
                 &state,
             );
+            drop(release);
             assert_eq!(result.is_ok(), reply, "{result:?}");
 
             // Force the caller's deadline branch after I/O finishes, before

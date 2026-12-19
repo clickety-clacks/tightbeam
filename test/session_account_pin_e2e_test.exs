@@ -232,8 +232,12 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
 
   # What each harness answers to loading a conversation it does not have.
   @conversation_missing %{
-    "codex" => %{code: -32_002, message: "Session not found: gone", data: %{sessionId: "gone"}},
-    # Captured from a real session.
+    # Codex's and Claude's are captured from their real adapters and engines.
+    "codex" => %{
+      code: -32_603,
+      message: "Internal error",
+      data: %{details: "no rollout found for thread id gone"}
+    },
     "claude" => %{code: -32_002, message: "Resource not found", data: %{sessionId: "gone"}},
     "pi" => %{code: -32_602, message: "Invalid params", data: "Unknown sessionId: gone"},
     "antigravity" => %{code: -32_002, message: "Resource not found"},
@@ -1109,7 +1113,13 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
 
       ctx.restart_engines.()
       fault = Path.join(ctx.store_dir, "load-fault.json")
-      File.write!(fault, JSON.encode!(%{error: %{code: -32_603, message: "Internal error"}}))
+
+      File.write!(
+        fault,
+        JSON.encode!(%{
+          error: %{code: -32_603, message: "Internal error", data: %{details: "request timed out"}}
+        })
+      )
 
       failed = send_message(ctx, key, "DURING_FAULT")
       assert_receive {:turn_terminal, ^key, ^failed}, 10_000
