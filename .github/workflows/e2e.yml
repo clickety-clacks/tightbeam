@@ -54,7 +54,7 @@ jobs:
           E2E_PACKAGE: ${{ inputs.package }}
         run: |
           case "$E2E_PACKAGE" in
-            candidate:*) commit=$(gh run view "${E2E_PACKAGE#candidate:}" --repo "$GITHUB_REPOSITORY" --json headSha --jq .headSha) ;;
+            candidate:*) commit=$(git rev-parse HEAD) ;;
             tag:*) commit=$(git rev-parse --verify "refs/tags/${E2E_PACKAGE#tag:}^{commit}") ;;
             build:*) commit=$(git rev-parse --verify "${E2E_PACKAGE#build:}^{commit}") ;;
             *) commit=$(git rev-parse HEAD)
