@@ -19,7 +19,6 @@ defmodule Tightbeam.E2E.CodexLoginRenewalTest do
   # PATH only answers `--version`, so it cannot be what renews it.
   use Tightbeam.E2E.Case, area: "converse", harnesses: ["codex"]
 
-  alias Tightbeam.ClientE2E.LegGateway
   alias Tightbeam.E2E
   alias Tightbeam.E2E.{Sandbox, Scripted}
 
@@ -226,10 +225,7 @@ defmodule Tightbeam.E2E.CodexLoginRenewalTest do
   end
 
   defp await_verdict(ctx) do
-    LegGateway.await_runnable(ctx.gateway, "codex", E2E.machine(),
-      timeout_ms: 300_000,
-      progress: fn _ -> :ok end
-    )
+    Sandbox.await_ready(ctx.sandbox, "codex", timeout_ms: 300_000, token: ctx.client.token)
   end
 
   # What the stand-in saw of the login, in order: each model-list read and
