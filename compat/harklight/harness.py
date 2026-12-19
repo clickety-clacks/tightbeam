@@ -1351,6 +1351,148 @@ def no_replay(g, opened):
             f"after restart (Chat, answer) turns per conversation={counts}, captured events per conversation={rows}")
 
 
+# Opt-in: a receipt Harklight refuses for good is tried once and ended; a refusal
+# or failure that can clear still recovers. Every refusal is the real Server's.
+REFUSED_RECEIPT_REQUIRED = ["refused_receipt.agent_frame", "refused_receipt.ended", "refused_receipt.ack",
+                            "refused_receipt.left_looping", "refused_receipt.not_answered",
+                            "refused_receipt.conflict_recovers", "refused_receipt.unknown_recovers"]
+
+
+def scenario_refused_receipt(w):
+    g = Gateway(w, "refused-receipt")
+    R = g.R
+    g.start()
+    try:
+        g.setup_org()
+        made = step(R, "refused_receipt.ended", lambda: default_answered(g))
+        if needs(R, REFUSED_RECEIPT_REQUIRED[:5], "an automatically answered request", made):
+            step(R, "refused_receipt.left_looping", lambda: left_looping(g, made[1]))
+            step(R, "refused_receipt.not_answered", lambda: not_answered(g, made[1]))
+        ok, d, raw = g.send("--type", "request", "--title", "handed", "--choices-json", CHOICES)
+        h, item = d.get("handle"), d.get("messageId")
+        if needs(R, REFUSED_RECEIPT_REQUIRED[5:], "the request to chat on", h, item) and chat_roundtrip(g, h, item, "refused_receipt.conflict_recovers"):
+            step(R, "refused_receipt.conflict_recovers", lambda: conflict_recovers(g, item, made and made[1]))
+            step(R, "refused_receipt.unknown_recovers", lambda: unknown_recovers(g, item))
+    finally:
+        g.stop()
+
+
+def receipt_row(g, item):
+    rows = g.db("SELECT opId,journalId,completedAt FROM harklight_handoff_receipts WHERE instr(argv,?)", (f'"{item}"',))
+    return rows[0] if len(rows) == 1 else None
+
+
+def reopen_receipt(g, item, op, argv=None):
+    """With the gateway stopped, the row an earlier Tightbeam left behind: still owed, under a new key."""
+    g.db("UPDATE harklight_handoff_receipts SET opId=?,journalId=NULL,completedAt=NULL,argv=COALESCE(?,argv) WHERE instr(argv,?)", (op, argv, f'"{item}"'), write=True)
+
+
+def receipt_calls(g, item):
+    return [rc for rc, _ in g.calls(rf"^receipt --item-id {item} ")]
+
+
+def settled_calls(g, item, before=0):
+    """Agent attempts for this item's receipt, watched well past the gateway's five-second retry."""
+    g.wait(lambda: len(receipt_calls(g, item)) > before, 60)
+    time.sleep(17)
+    return receipt_calls(g, item)[before:]
+
+
+def default_answered(g):
+    R = g.R
+    ok, d, raw = g.send("--type", "request", "--title", "anchor", "--choices-json", CHOICES)
+    h = d.get("handle")
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 15))
+    rc, out, err = g.cli("send", "--session", h, "--sender-id", SENDER, "--type", "request", "--title", "automatic default",
+                         "--choices-json", CHOICES, "--default", "choice-1", "--default-at", at)
+    item = next((j["item_id"] for j in json_lines(out) if j.get("item_id")), None)
+    got = g.wait_event(h, is_terminal(item), 90)
+    terminal = g.item(item)[0].get("terminal") or {}
+    if not got:
+        R.check("refused_receipt.ended", False, f"the default answer reached no turn: send rc={rc} terminal={terminal} {err[-200:]}")
+        return None
+    rc, out, err = g.cli("receipt", "--item-id", item)
+    frame = next(iter(json_lines(out)), {})
+    R.check("refused_receipt.agent_frame", (rc, frame.get("kind"), frame.get("status"), frame.get("error")) == (5, "refused", 400, "unsupported"),
+            f"receipt for an automatic default answer: exit={rc} frame={json.dumps({k: frame.get(k) for k in ('kind', 'operation', 'status', 'error')})} terminal={json.dumps(terminal)}")
+    tries = settled_calls(g, item)
+    row = receipt_row(g, item)
+    R.check("refused_receipt.ended", tries == ["5"] and row and row[2] is not None, f"Agent attempts={tries} ended={bool(row and row[2])}")
+    before = len(receipt_calls(g, item))
+    rc, d, raw = g.tb("harklight-ack", "--handle", h, "--event", got[0]["event_id"])
+    R.check("refused_receipt.ack", rc != 0 and d.get("code") == "harklight_receipt_refused" and d.get("outcome") == "refused" and len(receipt_calls(g, item)) == before,
+            f"harklight-ack: rc={rc} code={d.get('code')} outcome={d.get('outcome')} reason={d.get('reason')}")
+    return h, item
+
+
+def left_looping(g, item):
+    g.stop()
+    reopen_receipt(g, item, str(uuid.uuid4()))
+    before = len(receipt_calls(g, item))
+    g.start()
+    tries = settled_calls(g, item, before)
+    row = receipt_row(g, item)
+    ended = tries == ["5"] and row and row[2] is not None
+    g.stop()
+    before = len(receipt_calls(g, item))
+    g.start()
+    time.sleep(12)
+    again = receipt_calls(g, item)[before:]
+    g.R.check("refused_receipt.left_looping", bool(ended) and not again, f"a row an earlier gateway kept retrying: attempts={tries} ended={bool(row and row[2])}; after another restart attempts={again}")
+
+
+def not_answered(g, item):
+    """The Server's other lasting refusal, drawn for real by pointing the row at an item with no answer."""
+    ok, d, raw = g.send("--type", "request", "--title", "no answer", "--choices-json", CHOICES)
+    other = d.get("messageId")
+    rc, out, err = g.cli("receipt", "--item-id", other)
+    frame = next(iter(json_lines(out)), {})
+    g.stop()
+    reopen_receipt(g, item, str(uuid.uuid4()), json.dumps(["receipt", "--item-id", other, "--agent", "compat"]))
+    g.start()
+    tries = settled_calls(g, other, 0)
+    row = receipt_row(g, other)
+    g.R.check("refused_receipt.not_answered", (rc, frame.get("status"), frame.get("error")) == (2, 409, "not_answered") and tries == ["2"] and row and row[2] is not None,
+              f"exit={rc} status={frame.get('status')} error={frame.get('error')}; attempts={tries} ended={bool(row and row[2])}")
+
+
+def conflict_recovers(g, item, other):
+    """A key the Server already holds for another request is refused; a new key then succeeds."""
+    entry = next(e["entry_id"] for e in g.item(item)[1] if e.get("author") == "person")
+    key = str(uuid.uuid4())
+    env = dict(g.hlenv, HARKLIGHT_AGENT_STATE_DIR=f"{g.d}/other-state")
+    rc, out, err = g.w.run([g.agent, "receipt", "--item-id", item, "--entry-id", entry, "--agent", "another", "--op-id", key], env=env)
+    g.stop()
+    reopen_receipt(g, item, key)
+    before = len(receipt_calls(g, item))
+    g.start()
+    g.wait(lambda: (receipt_row(g, item) or (0, 0, None))[2], 60)
+    tries = receipt_calls(g, item)[before:]
+    row = receipt_row(g, item)
+    g.R.check("refused_receipt.conflict_recovers", rc == 0 and tries == ["2", "0"] and row[2] is not None and row[0] != key,
+              f"key taken rc={rc}; attempts={tries} completed={bool(row[2])} new key={row[0] != key}")
+
+
+def unknown_recovers(g, item):
+    """No answer from the Server keeps the key and journal until it is back."""
+    key = str(uuid.uuid4())
+    g.stop()
+    reopen_receipt(g, item, key)
+    before = len(receipt_calls(g, item))
+    g.w.server_stop()
+    try:
+        g.start()
+        retried = lambda: [rc for rc, _ in g.calls(rf"^retry --op-id {key} --journal-id ")]
+        g.wait(lambda: len(retried()) >= 3, 90)
+        held, tries = receipt_row(g, item), receipt_calls(g, item)[before:]
+    finally:
+        g.w.server_start(g.w.srv_dir)
+    g.wait(lambda: (receipt_row(g, item) or (0, 0, None))[2], 90)
+    row = receipt_row(g, item)
+    g.R.check("refused_receipt.unknown_recovers", held[0] == key and held[1] and held[2] is None and row[0] == key and row[1] == held[1] and row[2] is not None,
+              f"Server down: attempts={tries} retries={retried()} key kept={held[0] == key} journal kept={bool(held[1])}; Server back: completed={bool(row[2])} under the same key={row[0] == key}")
+
+
 def scenario_legacy(w, name, flags, op):
     if not w.legacy:
         return
@@ -2178,6 +2320,7 @@ LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": 
         "agent-stderr": (STDERR_REQUIRED, scenario_agent_stderr),
         "setup-naming": (SETUP_NAMING_REQUIRED, scenario_setup_naming)}
 LONG["pending-answer"] = (PENDING_ANSWER_REQUIRED, scenario_pending_answer)
+LONG["refused-receipt"] = (REFUSED_RECEIPT_REQUIRED, scenario_refused_receipt)
 LONG["mementos"] = (MEMENTOS_REQUIRED, scenario_mementos)
 LONG["mementos-progress"] = (
     [op for op in MEMENTOS_REQUIRED if not op.startswith("mementos.revise.")
