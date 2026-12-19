@@ -156,6 +156,34 @@ defmodule Tightbeam.SessionAccountPins do
   end
 
   @doc """
+  The route a session's turns take on `harness`: its pin there, else the
+  account serving `harness` on `host`. The session may still be on another
+  harness. `%{}` when no usable account is selected, as for a route without
+  provider accounts.
+  """
+  def route(db, session_key, harness, host) do
+    {:ok, rows} =
+      DB.query(
+        db,
+        """
+        SELECT account.id, account.slot FROM provider_accounts account
+        WHERE account.loginState='signed_in' AND account.enabled=1 AND account.id=COALESCE(
+          (SELECT pin.accountId FROM session_account_pins pin
+           JOIN provider_accounts pinned ON pinned.id=pin.accountId
+             AND pinned.harness=?2 AND pinned.host=?3 AND pinned.loginState!='removed'
+           WHERE pin.sessionKey=?1),
+          (SELECT accountId FROM account_serving WHERE harness=?2 AND host=?3))
+        """,
+        [session_key, harness, host]
+      )
+
+    case rows do
+      [[account_id, slot]] -> %{account_id: account_id, account_slot: slot}
+      [] -> %{}
+    end
+  end
+
+  @doc """
   The account each session runs on, keyed by session key: `%{id, label,
   pinned}` where `pinned` says whether a pin chose it. Sessions on a route with
   no provider account are absent. Empty when provider accounts are not set up.

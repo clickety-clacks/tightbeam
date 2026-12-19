@@ -656,6 +656,14 @@ defmodule Tightbeam.Harness.Cursor do
   @impl true
   def classify_subagent_event(_event), do: :skip
 
+  # What `cursor-agent acp` answers when it has no store for the session.
+  @impl true
+  def conversation_missing?(%{"code" => -32_602, "data" => %{"message" => message}})
+      when is_binary(message),
+      do: Regex.match?(~r/\ASession ".*" not found\z/, message)
+
+  def conversation_missing?(_reason), do: false
+
   @impl true
   def failure_evidence(_reason, _context), do: %{}
 
@@ -823,6 +831,11 @@ defmodule Tightbeam.Harness.Cursor do
       session_meta: %{instructions: "vector guidance"},
       cli_version: "cursor-agent vector 1.0",
       probe_path: :discovered,
+      conversation_missing: %{
+        "code" => -32_602,
+        "message" => "Invalid params",
+        "data" => %{"message" => ~s(Session "6f1d1c0e-1111-4222-8333-944444444444" not found)}
+      },
       # One API key serves the whole machine, so there is no second account.
       account_out: {:unsupported, "DIV-CURSOR-MACHINE-WIDE-API-KEY"},
       auth_events: [

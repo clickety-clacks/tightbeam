@@ -377,6 +377,16 @@ defmodule Tightbeam.Harness do
   """
   @callback failure_evidence(term(), failure_context()) :: provider_failure_evidence()
   @callback reset_deadline(term(), integer()) :: integer() | nil
+  @doc """
+  Whether the harness's answer to loading a conversation means that the
+  conversation does not exist, as opposed to any other failure to load it.
+
+  `true` makes Tightbeam start a fresh conversation and hand it the session's
+  recent history, so return it only for the harness's own "no such
+  conversation" error. A refusal, a timeout or a crash is `false`: the
+  conversation may still be there on the next attempt.
+  """
+  @callback conversation_missing?(term()) :: boolean()
   @callback classify_auth_event(map()) :: :terminal | :transient | :unknown
   @callback classify_subagent_event(map()) ::
               {:subagent_start | :subagent_stop, map()} | :skip
@@ -715,6 +725,11 @@ defmodule Tightbeam.Harness do
 
   @spec ensure_adapter(module(), target()) :: ensure_result()
   def ensure_adapter(module, target), do: module.ensure_adapter(target)
+
+  @doc "Whether a conversation load failure is the harness saying it has no such conversation."
+  @spec conversation_missing?(atom() | String.t(), term()) :: boolean()
+  def conversation_missing?(harness, reason),
+    do: module!(harness).conversation_missing?(Tightbeam.ErrorDiagnostic.classified(reason))
 
   @spec session_load_meta(atom() | module(), map(), binary()) :: map()
   def session_load_meta(harness, session, guidance) do

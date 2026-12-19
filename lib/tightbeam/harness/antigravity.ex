@@ -574,6 +574,7 @@ defmodule Tightbeam.Harness.Antigravity do
       credential_live_unknown_reason: :native_antigravity_sign_in,
       credential_live_divergence: "DIV-ANTIGRAVITY-NATIVE-SIGN-IN",
       session_meta: %{antigravity: %{systemPrompt: %{append: "vector guidance"}}},
+      conversation_missing: %{"code" => -32_002, "message" => "Resource not found"},
       account_out: %{
         "code" => -32_000,
         "message" => "⚠ Individual quota reached. Resets in 27m52s.",
@@ -676,6 +677,12 @@ defmodule Tightbeam.Harness.Antigravity do
   end
 
   def prompt_result_error(_reply), do: nil
+
+  # `agy acp` answers `session/load` with -32002 when the conversation does not
+  # exist or belongs to another app.
+  @impl true
+  def conversation_missing?(%{"code" => -32_002}), do: true
+  def conversation_missing?(_reason), do: false
 
   @impl true
   def failure_evidence(reason, context) when is_map(reason) or is_binary(reason) do

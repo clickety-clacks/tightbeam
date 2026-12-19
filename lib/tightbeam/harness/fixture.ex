@@ -235,6 +235,12 @@ defmodule Tightbeam.Harness.Fixture do
   def classify_subagent_event(_event), do: :skip
 
   @impl true
+  def conversation_missing?(%{"data" => %{"errorKind" => "fixture_conversation_missing"}}),
+    do: true
+
+  def conversation_missing?(_reason), do: false
+
+  @impl true
   def failure_evidence(%{"data" => %{"errorKind" => "fixture_account_out"}}, _context),
     do: %{class: "rate-limit-dead", account_quota?: true}
 
@@ -313,6 +319,7 @@ defmodule Tightbeam.Harness.Fixture do
       cli_name: "fixture",
       cli_version: "fixture vector 1.0",
       probe_path: :discovered,
+      conversation_missing: %{"data" => %{"errorKind" => "fixture_conversation_missing"}},
       account_out: %{"data" => %{"errorKind" => "fixture_account_out"}},
       auth_events: [
         %{

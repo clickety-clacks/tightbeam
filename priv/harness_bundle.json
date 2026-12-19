@@ -63,7 +63,12 @@
       "description": "Recognise the provider's own error for an account that has used up its plan in failure_evidence, so automatic account switching can move unpinned sessions without core knowing the provider's wording. A harness with one login per machine declares a named divergence."
     },
     {
-      "id": "HB-13-SIGN-IN-RENEWAL",
+      "id": "HB-13-CONVERSATION-MISSING",
+      "title": "Conversation missing",
+      "description": "Recognise the harness's own answer to loading a conversation it does not have in conversation_missing?, so the session starts a fresh conversation with its recent history instead of failing every turn. Every other load failure answers false."
+    },
+    {
+      "id": "HB-14-SIGN-IN-RENEWAL",
       "title": "Sign-in renewal",
       "description": "Implement sign_in_renewal_due/1, renew_sign_in/1 and renews_as_account_writer?/0 so the gateway renews each of the harness's sign-ins, the one named in the context, before it expires through the vendor's own mechanism, judging when it is due without reading token bytes, or reports plainly that there is nothing to renew. Answer renews_as_account_writer?/0 true only when the renewal runs as the sign-in home's account writer, which must not share that home with a running harness. A sign-in the adapter renews counts as working again, and the gateway clears the rejected marks recorded against it."
     }
@@ -185,6 +190,13 @@
         "other_failure"
       ],
       "oracle": "the provider's used-up-account error is reported as rate-limit-dead with account evidence, and another failure is not; a harness without a second account is an explicit named-divergence unsupported case"
+    },
+    "conversation_missing?": {
+      "required_cases": [
+        "missing",
+        "other_failure"
+      ],
+      "oracle": "the harness's own answer for a conversation it does not have is recognised, and another load failure is not"
     },
     "fetch_catalog": {
       "required_cases": [
