@@ -673,7 +673,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     case Credentials.with_idle_account_writer(
            config,
            account,
-           fn _context -> ["/bin/sh", "-c", script] end,
+           fn _context -> ["/bin/sh", "-c", without_stdin(script)] end,
            run_command: runner
          ) do
       {:ok, result} -> result
@@ -757,9 +757,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
   defp port_command(host_config, script, timeout_ms, capture_limit, opts \\ []) do
     local? = is_nil(host_config.ssh)
-    # The child gets no stdin. `codex exec` otherwise waits for end of input on the
-    # open pipe. The redirect is inside the script, so ssh's remote shell gets it too.
-    script = "exec </dev/null\n" <> script
+    script = without_stdin(script)
 
     {executable, args} =
       if local? do
@@ -771,6 +769,10 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
     port_argv([executable | args], timeout_ms, capture_limit, not local?, opts)
   end
+
+  # The child gets no stdin. `codex exec` otherwise waits for end of input on the
+  # open pipe. The redirect is inside the script, so ssh's remote shell gets it too.
+  defp without_stdin(script), do: "exec </dev/null\n" <> script
 
   defp port_argv([command | args], timeout_ms, capture_limit, remote?, opts \\ []) do
     executable = System.find_executable(command) || command
