@@ -7,27 +7,8 @@ defmodule Tightbeam.AccountWriter do
 
   @launch_grace_ms 2_000
 
-  @doc """
-  Whether sign-in homes have account writers on this installation: provider
-  accounts sign in and renew through them, and so does sign-in renewal
-  (`TIGHTBEAM_SIGN_IN_RENEWAL`). Launches then settle an interrupted writer's
-  lease.
-  """
-  def enabled?(config) do
-    Map.get(config, :provider_accounts_enabled, false) or
-      Tightbeam.Harness.SignInRenewal.enabled?()
-  end
-
-  @doc """
-  Whether launches of `module` hold their home's writer lock, so a writer and a
-  running harness never share the home. Provider accounts write and remove
-  every harness's sign-ins; sign-in renewal writes only those its adapter says
-  it does.
-  """
-  def locks_launches?(config, module) do
-    Map.get(config, :provider_accounts_enabled, false) or
-      (Tightbeam.Harness.SignInRenewal.enabled?() and module.renews_as_account_writer?())
-  end
+  @doc "Whether sign-in homes have account writers on this installation."
+  defdelegate enabled?(config), to: Tightbeam.FeatureFlags, as: :account_writers?
 
   def ensure_schema(db) do
     DB.execute(db, """
@@ -67,7 +48,7 @@ defmodule Tightbeam.AccountWriter do
   # lease; only a replacement sign-in's lease needs provider accounts to settle.
   def assert_opt_out_safe!(db) do
     table =
-      if Tightbeam.Harness.SignInRenewal.enabled?(),
+      if Tightbeam.FeatureFlags.sign_in_renewal?(),
         do: "account_writer_replacements",
         else: "account_writer_leases"
 

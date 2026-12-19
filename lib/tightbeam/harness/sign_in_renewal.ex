@@ -24,7 +24,7 @@ defmodule Tightbeam.Harness.SignInRenewal do
 
   @doc "Whether the proactive renewal flag is on."
   @spec enabled?() :: boolean()
-  def enabled?, do: Tightbeam.FeatureFlags.read(:sign_in_renewal) == true
+  def enabled?, do: Tightbeam.FeatureFlags.sign_in_renewal?()
 
   @doc """
   Ask `module` to renew the sign-in `context` names when the
