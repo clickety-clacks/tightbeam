@@ -32,6 +32,18 @@ def private_directory(path):
         )
 
 
+def own_private(path):
+    """Make one of Tightbeam's own managed directories private.
+
+    Linking shared conversations can create these before the first sign-in, at
+    the umask's mode.
+    """
+    info = path.lstat()
+    if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and info.st_mode & 0o077:
+        path.chmod(stat.S_IMODE(info.st_mode) & 0o700)
+    private_directory(path)
+
+
 def regular_bytes(path):
     try:
         info = path.lstat()
@@ -114,7 +126,7 @@ def provision(request):
     release = request["releases"][target_platform()]
     for directory in (root, home, home / ".gemini", home / ".gemini" / "antigravity-cli"):
         directory.mkdir(mode=0o700, exist_ok=True)
-        private_directory(directory)
+        own_private(directory)
 
     try:
         pin, _ = runtime(request)
