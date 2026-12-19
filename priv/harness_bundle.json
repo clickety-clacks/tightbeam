@@ -65,7 +65,7 @@
     {
       "id": "HB-13-SIGN-IN-RENEWAL",
       "title": "Sign-in renewal",
-      "description": "Implement sign_in_renewal_due/1 and renew_sign_in/1 so the gateway renews the harness's sign-in before it expires through the vendor's own mechanism, judging when it is due without reading token bytes, or reports plainly that there is nothing to renew. A sign-in the adapter renews counts as working again, and the gateway clears the rejected marks recorded against it."
+      "description": "Implement sign_in_renewal_due/1 and renew_sign_in/1 so the gateway renews each of the harness's sign-ins, the one named in the context, before it expires through the vendor's own mechanism, judging when it is due without reading token bytes, or reports plainly that there is nothing to renew. A sign-in the adapter renews counts as working again, and the gateway clears the rejected marks recorded against it."
     }
   ],
   "constant_accessor_callbacks": [

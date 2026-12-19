@@ -63,57 +63,32 @@ defmodule Tightbeam.Harness.Claude do
   # token that has expired, which takes hours. Asking once the file is eight
   # hours old renews as soon as Claude will, and keeps the renewal token in use
   # on a host where Claude is idle. The command runs only as the home's account
-  # writer, so it is offered only where provider accounts give the home one.
+  # writer, which is refused while a Claude runs in that home.
   @sign_in_renew_after_ms :timer.hours(8)
+  @api_key_no_renewal "an Anthropic API key sign-in does not expire"
 
   @impl true
-  def sign_in_renewal_due(context) do
-    with {:ok, _config, _account, home} <- renewable_sign_in(context) do
-      Support.renewal_due_by_file(
-        context,
-        Tightbeam.Credentials.credential_path(home, credential_provider()),
-        @sign_in_renew_after_ms
-      )
-    end
-  end
+  def sign_in_renewal_due(%{credential_kind: :subscription} = context),
+    do: Support.renewal_due_by_file(context, sign_in_file(context), @sign_in_renew_after_ms)
+
+  def sign_in_renewal_due(_context), do: {:no_renewal, @api_key_no_renewal}
 
   @impl true
-  def renew_sign_in(context) do
-    with {:ok, config, account, home} <- renewable_sign_in(context) do
-      Support.renewal_by_file(
-        context,
-        Tightbeam.Credentials.credential_path(home, credential_provider()),
-        fn -> renew_shared_sign_in(config, account) end
-      )
-    end
+  def renew_sign_in(%{credential_kind: :subscription} = context),
+    do: Support.renewal_by_file(context, sign_in_file(context), fn -> renew_as_writer(context) end)
+
+  def renew_sign_in(_context), do: {:no_renewal, @api_key_no_renewal}
+
+  defp sign_in_file(context) do
+    context
+    |> Support.sign_in_home(id())
+    |> Tightbeam.Credentials.credential_path(credential_provider())
   end
 
-  defp renewable_sign_in(
-         %{credential_kind: :subscription, options: %{account_writer_config: config}} = context
-       )
+  defp renew_as_writer(%{options: %{account_writer_config: config}, sign_in: sign_in})
        when is_map(config) do
-    account = %{"host" => context.host_name, "harness" => wire_name(), "slot" => "shared"}
-
-    case Tightbeam.Credentials.account_target(config, account) do
-      {:ok, %{home: home}} ->
-        {:ok, config, account, home}
-
-      {:error, reason} ->
-        {:no_renewal, "the host's sign-in home is unavailable: #{inspect(reason)}"}
-    end
-  end
-
-  defp renewable_sign_in(%{credential_kind: :subscription}),
-    do:
-      {:no_renewal,
-       "Claude's renewal runs only as the home's account writer, which needs provider accounts on"}
-
-  defp renewable_sign_in(_context),
-    do: {:no_renewal, "an Anthropic API key sign-in does not expire"}
-
-  defp renew_shared_sign_in(config, account) do
     result =
-      Tightbeam.Credentials.with_idle_account_writer(config, account, fn %{
+      Tightbeam.Credentials.with_idle_account_writer(config, sign_in, fn %{
                                                                            target: target,
                                                                            home: home
                                                                          } ->
@@ -128,6 +103,8 @@ defmodule Tightbeam.Harness.Claude do
       {:error, reason} -> {:error, {:claude_sign_in_renewal_failed, reason}}
     end
   end
+
+  defp renew_as_writer(_context), do: {:error, :no_account_writer}
 
   @impl true
   def wire_name, do: "claude"

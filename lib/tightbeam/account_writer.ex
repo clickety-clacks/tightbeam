@@ -7,6 +7,17 @@ defmodule Tightbeam.AccountWriter do
 
   @launch_grace_ms 2_000
 
+  @doc """
+  Whether sign-in homes have account writers on this installation: provider
+  accounts sign in and renew through them, and so does sign-in renewal
+  (`TIGHTBEAM_SIGN_IN_RENEWAL`). Launches then hold the writer lock, so a
+  writer and a running harness never share a home.
+  """
+  def enabled?(config) do
+    Map.get(config, :provider_accounts_enabled, false) or
+      Tightbeam.Harness.SignInRenewal.enabled?()
+  end
+
   def ensure_schema(db) do
     DB.execute(db, """
     CREATE TABLE IF NOT EXISTS account_writer_leases (
@@ -41,17 +52,26 @@ defmodule Tightbeam.AccountWriter do
     end
   end
 
+  # With sign-in renewal on, launches still take the writer lock and settle an
+  # interrupted renewal's lease; only a replacement sign-in's lease needs
+  # provider accounts to settle.
   def assert_opt_out_safe!(db) do
     {:ok, writer_schema} =
       DB.query(db, "SELECT 1 FROM sqlite_schema WHERE name='account_writer_leases'")
 
     if writer_schema != [] do
-      {:ok, outstanding} = DB.query(db, "SELECT 1 FROM account_writer_leases LIMIT 1")
+      table =
+        if Tightbeam.Harness.SignInRenewal.enabled?(),
+          do: "account_writer_replacements",
+          else: "account_writer_leases"
+
+      {:ok, outstanding} = DB.query(db, "SELECT 1 FROM #{table} LIMIT 1")
 
       if outstanding != [] do
         raise Tightbeam.Schema.ShapeError,
           message:
-            "cannot disable provider accounts while a credential writer lease remains unsettled"
+            "cannot disable provider accounts or sign-in renewal while a credential writer " <>
+              "lease remains unsettled; start once more with the setting on to settle it"
       end
     end
 

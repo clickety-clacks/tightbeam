@@ -259,44 +259,30 @@ defmodule Tightbeam.Harness.Antigravity do
     do:
       Support.renewal_due_by_file(
         context,
-        context |> renewal_target() |> then(&token_file(&1, renewal_home(context, &1))),
+        context |> Support.sign_in_target() |> token_file(usage_request(context)),
         @sign_in_renew_after_ms
       )
 
   @impl true
   def renew_sign_in(context) do
-    target = renewal_target(context)
-    home = renewal_home(context, target)
+    target = Support.sign_in_target(context)
+    request = usage_request(context)
 
-    Support.renewal_by_file(context, token_file(target, home), fn ->
-      case capacity_usage(target, %{home: home}) do
+    Support.renewal_by_file(context, token_file(target, request), fn ->
+      case capacity_usage(target, request) do
         {:ok, _sample} -> :ok
         {:error, error} -> {:error, error}
       end
     end)
   end
 
-  defp renewal_target(context) do
-    %{
-      host_name: context.host_name,
-      host_config: context.host_config,
-      base_dir: context.base_dir,
-      sh: Map.get(context.options, :sh, &Support.system_cmd_out/1)
-    }
-  end
+  defp usage_request(context),
+    do: %{home: Support.sign_in_home(context, id()), account: context.sign_in}
 
-  # The shared login's home, as launches resolve it: the login home of a sign-in
-  # made through Tightbeam, else one `account_config/2` reads as the native
-  # profile.
-  defp renewal_home(context, target) do
-    config = Map.get(context.options, :account_writer_config) || %{}
-    Tightbeam.Credentials.resolved_home(config, target, id(), "shared")
-  end
-
-  defp token_file(target, home),
+  defp token_file(target, request),
     do:
       Path.join([
-        account_config(target_configuration(target), home).home,
+        usage_config(target, request).home,
         ".gemini",
         "antigravity-cli",
         "antigravity-oauth-token"
@@ -304,19 +290,18 @@ defmodule Tightbeam.Harness.Antigravity do
 
   # An account signed in through Tightbeam reads its own login home; a shared
   # login that was not reads the host's native profile.
+  defp usage_config(target, %{account: %{"slot" => "acct_" <> _}, home: home})
+       when is_binary(home),
+       do: %{target_configuration(target) | home: home}
+
+  defp usage_config(target, %{home: home}) when is_binary(home),
+    do: account_config(target_configuration(target), home)
+
+  defp usage_config(target, _request), do: target_configuration(target)
+
   @impl true
   def capacity_usage(target, capacity_request) do
-    config =
-      case capacity_request do
-        %{account: %{"slot" => "acct_" <> _}, home: home} when is_binary(home) ->
-          %{target_configuration(target) | home: home}
-
-        %{home: home} when is_binary(home) ->
-          account_config(target_configuration(target), home)
-
-        _ ->
-          target_configuration(target)
-      end
+    config = usage_config(target, capacity_request)
 
     request =
       config

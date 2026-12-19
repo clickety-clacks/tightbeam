@@ -13,6 +13,9 @@ defmodule Tightbeam.Harness.SignInRenewal do
   Behind the `TIGHTBEAM_SIGN_IN_RENEWAL` flag.
   """
 
+  alias Tightbeam.{Credentials, Gateway, TerminalCredentialFailure}
+  alias Tightbeam.HarnessHealth.AccountLogin
+
   @type outcome ::
           {:no_renewal, String.t()}
           | {:not_due, non_neg_integer()}
@@ -24,7 +27,7 @@ defmodule Tightbeam.Harness.SignInRenewal do
   def enabled?, do: Tightbeam.FeatureFlags.read(:sign_in_renewal) == true
 
   @doc """
-  Ask `module` to renew its sign-in on the host `context` names when the
+  Ask `module` to renew the sign-in `context` names when the
   adapter says it is due. `now` is wall-clock milliseconds.
   """
   @spec renew_if_due(module(), map(), integer()) :: outcome()
@@ -34,5 +37,33 @@ defmodule Tightbeam.Harness.SignInRenewal do
       {:due_at, _due_at} -> module.renew_sign_in(context)
       {:no_renewal, reason} -> {:no_renewal, reason}
     end
+  end
+
+  @doc """
+  `sign_in` was just seen working, without a new sign-in: its harness renewed
+  it or its provider answered a read with it. Clears every mark that recorded
+  it as rejected. `sign_in` is as it was read before that renewal or read.
+
+    * its provider account's rejected mark;
+    * for the shared login, the terminal mark in its credential metadata, which
+      stands in for that account when there is none;
+    * for the shared login, a terminal credential incident on its host and
+      harness: the `credential-present` fact a completed sign-in files is filed
+      for it, and the incident's own recovery reruns the model list.
+  """
+  @spec sign_in_works(GenServer.server(), map(), module()) :: :ok
+  def sign_in_works(db, %{"host" => host, "harness" => harness, "slot" => slot} = sign_in, module) do
+    if sign_in["id"], do: AccountLogin.clear_rejected_login(db, sign_in)
+
+    if slot == "shared" do
+      provider = module.credential_provider()
+
+      # Clearing the metadata mark files the fact itself.
+      if Credentials.clear_terminal(provider, Credentials.server(host)) != :cleared and
+           TerminalCredentialFailure.open?(db, host, harness),
+         do: Gateway.credential_present_hook(db, host).(provider)
+    end
+
+    :ok
   end
 end

@@ -292,15 +292,18 @@ defmodule Tightbeam.Harness do
   @callback onboard_command_flags() :: String.t()
 
   @typedoc """
-  What core hands an adapter to renew its sign-in on one host: the model
-  catalog's probe context (`host_name`, `base_dir`, `host_config`, `options`
-  with `:sh`, `:db` and `:account_writer_config`) plus the `credential_kind`
-  the host's sign-in holds.
+  What core hands an adapter to renew one sign-in: the model catalog's probe
+  context (`host_name`, `base_dir`, `host_config`, `options` with `:sh`, `:db`
+  and `:account_writer_config`), the `sign_in` being asked about and the
+  `credential_kind` it holds. `sign_in` names its `"host"`, `"harness"` and
+  `"slot"` (`shared`, or a separate account's), and is the provider account row
+  when there is one. `Tightbeam.Harness.Support.sign_in_home/2` resolves its
+  home; an adapter never assumes the shared slot.
   """
   @type sign_in_context :: map()
 
   @doc """
-  When this harness's sign-in on the host in `context` is next due for a
+  When the sign-in in `context` is next due for a
   renewal, as wall-clock milliseconds, or `{:no_renewal, reason}` when it has
   nothing to renew there, saying why in plain words. Every adapter answers.
   The adapter judges from what it can see without reading token bytes, such as
@@ -310,7 +313,7 @@ defmodule Tightbeam.Harness do
               {:due_at, integer()} | {:no_renewal, String.t()}
 
   @doc """
-  Ask the harness to renew its sign-in on the host in `context`, through the
+  Ask the harness to renew the sign-in in `context`, through the
   vendor's own supported mechanism. `:renewed` means the harness renewed it;
   `{:not_renewed, reason}` means the attempt was made or refused and did not
   renew it; `{:no_renewal, reason}` as for `c:sign_in_renewal_due/1`.

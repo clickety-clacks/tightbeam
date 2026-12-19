@@ -22,6 +22,18 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
   @tag stands_in:
          "Claude Code's own sign-in and renewal (the claude CLI's auth login and auth status)"
   test "an idle Claude sign-in is renewed and its rejected mark cleared", context do
+    renew_idle_sign_in(context, true)
+  end
+
+  # The default installation. The renewal still runs as the login home's
+  # account writer, so a Claude running there, or starting, never shares it.
+  @tag stands_in:
+         "Claude Code's own sign-in and renewal (the claude CLI's auth login and auth status)"
+  test "an idle Claude sign-in is renewed without provider accounts", context do
+    renew_idle_sign_in(context, false)
+  end
+
+  defp renew_idle_sign_in(context, accounts?) do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
     user = ctx.client.user_id
@@ -32,7 +44,7 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     wrapper = write_stand_in!(stand_in_dir, real)
     path = stand_in_dir <> ":" <> System.get_env("PATH", "")
 
-    # A fresh Claude sign-in on provider accounts, with renewal on.
+    # A fresh Claude sign-in, with renewal on.
     unseed = fn ->
       File.rm_rf!(Path.join(claude_home, ".credentials.json"))
       File.rm_rf!(Path.join([claude_home, ".tightbeam", "credential.json"]))
@@ -40,7 +52,7 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     end
 
     env = [
-      {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"},
+      {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", if(accounts?, do: "1", else: "0")},
       {"TIGHTBEAM_SIGN_IN_RENEWAL", "true"},
       {"PATH", path}
     ]
@@ -70,14 +82,16 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
       )
 
     # While the gateway is stopped: the login was last renewed nine hours ago,
-    # and a turn has since recorded the sign-in as rejected by the provider.
+    # and with provider accounts its sign-in carries a rejected mark.
     age_and_reject = fn ->
       File.touch!(login, System.os_time(:second) - 9 * 3600)
 
-      sql!(ctx, """
-      UPDATE provider_accounts SET loginState='needs_sign_in', loginReason='rejected_by_provider'
-      WHERE harness='claude' AND slot='shared' AND host='#{E2E.machine()}';
-      """)
+      if accounts?,
+        do:
+          sql!(ctx, """
+          UPDATE provider_accounts SET loginState='needs_sign_in', loginReason='rejected_by_provider'
+          WHERE harness='claude' AND slot='shared' AND host='#{E2E.machine()}';
+          """)
 
       File.rename!(ctx.gateway.log_path, ctx.gateway.log_path <> ".before-renewal")
       :ok
@@ -91,8 +105,25 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
 
     assert File.stat!(login, time: :posix).mtime > System.os_time(:second) - 3600
 
-    assert await(fn -> login_state(ctx) == ["signed_in", "ok"] end),
-           "the rejected mark was not cleared: #{inspect(login_state(ctx))}"
+    if accounts? do
+      assert await(fn -> login_state(ctx) == ["signed_in", "ok"] end),
+             "the rejected mark was not cleared: #{inspect(login_state(ctx))}"
+    end
+
+    # The writer lease was settled, so Claude starts in the same home.
+    cli(ctx, [
+      "spawn",
+      "--display",
+      "Claude after renewal",
+      "--name",
+      "e2e:after-renewal",
+      "--harness",
+      "claude",
+      "--key",
+      "after-renewal-#{System.unique_integer([:positive])}",
+      "--as-user",
+      user
+    ])
 
     assert_rows(ctx, rows)
   end

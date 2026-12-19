@@ -22,6 +22,11 @@ Endpoints:
                              only to the access token /oauth/token issues; any
                              other token gets the 401 an aged-out or rejected
                              login gets.
+  GET  /backend-api/wham/accounts/check
+  GET  /backend-api/wham/usage
+                             The ChatGPT account's sign-in check and its usage,
+                             answered like the model list, and only when the
+                             script has "codex_login" (see below).
   POST /oauth/token          Codex's login renewal (codex is pointed here with
                              CODEX_REFRESH_TOKEN_URL_OVERRIDE). Issues new
                              tokens, or refuses the refresh token
@@ -47,6 +52,11 @@ Script format (JSON):
 "models" is a list, or {"anthropic": [...], "openai": [...]} to list
 different models to Anthropic clients (requests carrying anthropic-version)
 and OpenAI clients. Without it, FAKE_MODEL_MODELS (the same JSON) applies.
+
+"codex_login" is "working" or "rejected": whether OpenAI accepts the Codex
+subscription login at this moment. While "rejected", every account endpoint
+answers 401 and every renewal is refused, whatever the login holds. A test
+flips it to have one login rejected, work again and be rejected again.
 
 A rule matches when its "when.text" occurs in the latest user-authored text of
 the request. The first matching rule wins; otherwise "default" applies.
@@ -331,6 +341,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/backend-api/codex/models":
             return self._account_models()
+        if path.startswith("/backend-api/wham/") and "codex_login" in self.script:
+            return self._account_read(path)
         self._record("models")
         # One entry shape that both Anthropic and OpenAI clients accept. Tightbeam
         # keeps an Anthropic entry only with max_input_tokens and
@@ -358,8 +370,24 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, m)
         return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "unknown path"}})
 
+    def _login_accepted(self):
+        return (self.script.get("codex_login") != "rejected"
+                and self.headers.get("authorization") == "Bearer " + RENEWED_ACCESS_TOKEN)
+
+    def _account_read(self, path):
+        accepted = self._login_accepted()
+        self._record("account-read", rule="renewed" if accepted else "stale", reply_kind="200" if accepted else "401")
+        if not accepted:
+            return self._json(401, {"detail": "Could not parse your authentication token. Please try signing in again."})
+        if path == "/backend-api/wham/usage":
+            window = {"used_percent": 1, "limit_window_seconds": 18000, "reset_after_seconds": 3600}
+            return self._json(200, {"plan_type": "pro", "rate_limit": {"primary_window": window}})
+        return self._json(200, {"accounts": [{
+            "id": "e2e-account", "account_id": "e2e-account", "workspace_backend_origin": "https://backend.invalid",
+            "account_routing_override": "us"}]})
+
     def _account_models(self):
-        renewed = self.headers.get("authorization") == "Bearer " + RENEWED_ACCESS_TOKEN
+        renewed = self._login_accepted()
         self._record("account-models", rule="renewed" if renewed else "stale", reply_kind="models" if renewed else "401")
         if not renewed:
             return self._json(401, {"detail": "Could not parse your authentication token. Please try signing in again."})
@@ -370,7 +398,8 @@ class Handler(BaseHTTPRequestHandler):
         ]})
 
     def _oauth_token(self):
-        rejected = self._body().get("refresh_token") == REJECTED_REFRESH_TOKEN
+        rejected = (self._body().get("refresh_token") == REJECTED_REFRESH_TOKEN
+                    or self.script.get("codex_login") == "rejected")
         self._record("oauth-token", rule="rejected" if rejected else "renewed", reply_kind="401" if rejected else "tokens")
         if rejected:
             return self._json(401, {"error": {"code": "refresh_token_expired", "message": "Refresh token expired."}})
@@ -393,6 +422,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._oauth_token()
         if path == "/v1/messages":
             return self._anthropic(Request("anthropic", self._body()))
+        if (path == "/v1/responses" and self.script.get("codex_login") == "rejected"
+                and self.headers.get("authorization") == "Bearer " + RENEWED_ACCESS_TOKEN):
+            self._body()
+            self._record("responses", rule="rejected", reply_kind="401")
+            return self._json(401, {"error": {"code": "token_expired", "message": "Sign in again."}})
         if path == "/v1/responses":
             return self._responses(Request("responses", self._body()))
         if path == "/v1/chat/completions":

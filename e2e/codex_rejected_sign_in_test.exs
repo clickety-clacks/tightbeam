@@ -1,0 +1,431 @@
+defmodule Tightbeam.E2E.CodexRejectedSignInTest do
+  # A sign-in OpenAI rejected, and that later works again, is usable again with
+  # no new sign-in, wherever Tightbeam recorded the rejection: the provider
+  # account's rejected mark, for the shared login and for a separate account,
+  # and the terminal mark in the credential metadata when provider accounts are
+  # off. The same sign-in rejected once more is recorded once more.
+  #
+  # Every mark here is made by the real rejection path: the real Codex and its
+  # real ACP adapter start on the login, OpenAI refuses it and its renewal, the
+  # adapter reports that no account is signed in, and Tightbeam records it. Only
+  # OpenAI is stood in for, by the scripted model server, whose "codex_login"
+  # says whether it accepts the login at that moment. The login's own bytes
+  # never change, so nothing but that answer decides.
+  use Tightbeam.E2E.Case, area: "converse", harnesses: ["codex"]
+
+  alias Tightbeam.ClientE2E.{LegGateway, Substrate}
+  alias Tightbeam.E2E
+  alias Tightbeam.E2E.{Sandbox, Scripted}
+
+  @moduletag timeout: 30 * 60_000
+  @moduletag stands_in: "OpenAI's account, sign-in and model endpoints"
+  @wait_ms 300_000
+
+  test "a renewed sign-in loses its rejected mark and can be rejected again", context do
+    {ctx, rows} = sign_in_shared(context, accounts: true)
+    ctx = await_ready(ctx)
+
+    reject(ctx, ctx.main_key, "ASK-1")
+    assert await(fn -> shared_login(ctx) == rejected() end), failure(ctx, "not rejected")
+    assert [_] = rejections(ctx)
+    assert route_parked?(ctx)
+
+    ctx = renew(ctx)
+    assert await(fn -> shared_login(ctx) == working() end), failure(ctx, "mark not cleared")
+    answered!(ctx, ctx.main_key, "ASK-2")
+
+    # The same sign-in, rejected a second time. A fresh start, so that Codex
+    # starts on the login after OpenAI stopped accepting it.
+    ctx = ctx |> restart() |> await_ready()
+    reject(ctx, ctx.main_key, "ASK-3")
+    assert await(fn -> shared_login(ctx) == rejected() end), failure(ctx, "not rejected again")
+    assert [signed_in_at, signed_in_at] = rejections(ctx)
+    assert route_parked?(ctx)
+
+    assert [%{"state" => "open"}] =
+             Enum.filter(auth_incidents(ctx), &(&1["state"] == "open"))
+
+    ctx = renew(ctx)
+    assert await(fn -> shared_login(ctx) == working() end), failure(ctx, "second mark stands")
+    answered!(ctx, ctx.main_key, "ASK-4")
+    assert_rows(ctx, rows)
+  end
+
+  test "a working usage read clears the rejected mark", context do
+    {ctx, rows} = sign_in_shared(context, accounts: true)
+    ctx = await_ready(ctx)
+
+    reject(ctx, ctx.main_key, "ASK-1")
+    assert await(fn -> shared_login(ctx) == rejected() end), failure(ctx, "not rejected")
+
+    # The login is fresh, so no renewal is due: the usage read is what sees it
+    # working.
+    script!(ctx, "working")
+    File.write!(Path.join(ctx.sandbox.dir, "capacity.txt"), capacity!(ctx))
+    assert await(fn -> shared_login(ctx) == working() end), failure(ctx, "mark not cleared")
+    refute File.read!(ctx.gateway.log_path) =~ "renewed before it expired"
+    answered!(ctx, ctx.main_key, "ASK-2")
+    assert_rows(ctx, rows)
+  end
+
+  test "without provider accounts a renewed sign-in loses its terminal mark", context do
+    {ctx, rows} = sign_in_shared(context, accounts: false)
+    ctx = await_ready(ctx)
+
+    reject(ctx, ctx.main_key, "ASK-1")
+    assert await(fn -> metadata(ctx)["terminal"] == true end), failure(ctx, "not rejected")
+
+    ctx = renew(ctx)
+    assert await(fn -> metadata(ctx)["terminal"] == false end), failure(ctx, "mark not cleared")
+    answered!(ctx, ctx.main_key, "ASK-2")
+    assert_rows(ctx, rows)
+  end
+
+  @tag stands_in: "OpenAI's endpoints and codex login's browser sign-in"
+  test "a separate account's sign-in is renewed and its mark cleared", context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    script!(ctx, "working")
+    # The shared login stays the sandbox's API key.
+    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, fn -> :ok end, env(ctx, true))
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+
+    path = write_codex_login!(ctx) <> ":" <> System.get_env("PATH", "")
+    args = ["onboard", "openai", "--account", "new", "--label", "Second"]
+    {out, code} = run_cli(ctx, args ++ as_user(ctx), [{"PATH", path}])
+    File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out)
+    assert code == 0, "onboard exited #{code}: #{out}"
+
+    assert [%{"id" => id, "loginState" => "signed_in"}] = separate_accounts(ctx)
+
+    assert [login] =
+             Path.wildcard(Path.join(ctx.base_dir, "homes/**/login-homes/*/auth.json"),
+               match_dot: true
+             )
+
+    write_openai_config!(ctx, Path.dirname(login))
+
+    # Codex first starts on the account once OpenAI has stopped accepting it.
+    script!(ctx, "rejected")
+
+    spawned =
+      cli!(ctx, [
+        "spawn",
+        "--display",
+        "Second account",
+        "--name",
+        "e2e:second-account",
+        "--harness",
+        "codex",
+        "--account",
+        id,
+        "--key",
+        "second-#{System.unique_integer([:positive])}"
+      ])
+      |> JSON.decode!()
+
+    session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
+    ask(ctx, session, "ASK-1")
+
+    assert await(fn -> match?([%{"loginState" => "needs_sign_in"}], separate_accounts(ctx)) end),
+           failure(ctx, "not rejected")
+
+    ctx = renew(ctx, login)
+
+    assert await(fn -> match?([%{"loginState" => "signed_in"}], separate_accounts(ctx)) end),
+           failure(ctx, "mark not cleared")
+
+    assert File.read!(ctx.gateway.log_path) =~
+             "sign-in for codex account #{id} on #{E2E.machine()} renewed before it expired"
+
+    answered!(ctx, session, "ASK-2")
+    assert_rows(ctx, rows)
+  end
+
+  # --- the login, as OpenAI and Codex see it ---------------------------------
+
+  # OpenAI stops accepting the login, then a session needs Codex.
+  defp reject(ctx, session, text) do
+    script!(ctx, "rejected")
+    ask(ctx, session, text)
+  end
+
+  # OpenAI accepts the login again, and its file is six days old, which is when
+  # Codex's adapter says it is due.
+  defp renew(ctx, login \\ nil) do
+    script!(ctx, "working")
+    login = login || Path.join(codex_home(ctx), "auth.json")
+    restart(ctx, fn -> File.touch!(login, System.os_time(:second) - 6 * 86_400) end)
+  end
+
+  defp script!(ctx, codex_login) do
+    rules =
+      for n <- 1..4,
+          do: %{
+            "id" => "ask#{n}",
+            "when" => %{"text" => "ASK-#{n}"},
+            "reply" => %{"text" => "DONE-#{n}"}
+          }
+
+    Scripted.script!(ctx.sandbox.scripted, %{
+      "codex_login" => codex_login,
+      "rules" => rules,
+      "default" => %{"text" => "OK"}
+    })
+  end
+
+  # Replaces the sandbox's placeholder API key with a ChatGPT login, and points
+  # Codex's own OpenAI provider at the scripted server.
+  defp sign_in_shared(context, opts) do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    home = codex_home(ctx)
+    script!(ctx, "working")
+
+    seed = fn ->
+      File.write!(Path.join(home, "auth.json"), login_json("e2e"))
+      File.chmod!(Path.join(home, "auth.json"), 0o600)
+      write_openai_config!(ctx, home)
+
+      File.write!(
+        Path.join([home, ".tightbeam", "credential.json"]),
+        JSON.encode!(%{
+          "provider" => "openai",
+          "kind" => "subscription",
+          "onboarded" => true,
+          "terminal" => false,
+          "last_health" => "onboarded"
+        })
+      )
+    end
+
+    {restart(ctx, seed, env(ctx, Keyword.fetch!(opts, :accounts))), rows}
+  end
+
+  defp env(ctx, accounts?) do
+    [
+      {"CODEX_REFRESH_TOKEN_URL_OVERRIDE", "http://127.0.0.1:#{fake_port(ctx)}/oauth/token"},
+      {"TIGHTBEAM_SIGN_IN_RENEWAL", "true"},
+      {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", if(accounts?, do: "1", else: "0")}
+    ]
+  end
+
+  defp fake_port(ctx) do
+    config = File.read!(Path.join(codex_home(ctx), "config.toml"))
+    [_, port] = Regex.run(~r{http://127\.0\.0\.1:(\d+)/v1}, config)
+    port
+  end
+
+  # Codex's built-in OpenAI provider, whose account the adapter reports on.
+  # The scripted server reads plain request bodies only.
+  defp write_openai_config!(ctx, home) do
+    fake = "http://127.0.0.1:#{fake_port(ctx)}"
+
+    File.write!(Path.join(home, "config.toml"), """
+    model = "#{ctx.leg.model}"
+    check_for_update_on_startup = false
+    openai_base_url = "#{fake}/v1"
+    chatgpt_base_url = "#{fake}/backend-api"
+
+    [analytics]
+    enabled = false
+
+    [feedback]
+    enabled = false
+
+    [features]
+    plugins = false
+    apps = false
+    enable_request_compression = false
+    """)
+  end
+
+  # Placeholder bytes in the shape Codex writes for a ChatGPT sign-in, holding
+  # the one access token the scripted server accepts.
+  defp login_json(refresh_token) do
+    {out, 0} =
+      System.cmd("python3", [
+        "-c",
+        "import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1]); " <>
+          "import fake_model as f; print(f.RENEWED_ID_TOKEN); print(f.RENEWED_ACCESS_TOKEN)",
+        Path.join(__DIR__, "fake_model")
+      ])
+
+    [id_token, access_token] = String.split(out)
+
+    JSON.encode!(%{
+      "auth_mode" => "chatgpt",
+      "OPENAI_API_KEY" => nil,
+      "tokens" => %{
+        "id_token" => id_token,
+        "access_token" => access_token,
+        "refresh_token" => refresh_token,
+        "account_id" => "e2e-account"
+      },
+      "last_refresh" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+    })
+  end
+
+  # `codex login --device-auth` without the browser: it prints a code and
+  # writes the login where Codex does.
+  defp write_codex_login!(ctx) do
+    dir = Path.join(ctx.sandbox.dir, "codex-stand-in")
+    File.mkdir_p!(dir)
+    File.write!(Path.join(dir, "login.json"), login_json("e2e-second"))
+    real = System.find_executable("codex") || flunk("no codex CLI on PATH")
+    path = Path.join(dir, "codex")
+
+    File.write!(path, """
+    #!/bin/sh
+    if [ "$1" = login ]; then
+      echo "Enter this one-time code"
+      echo "ABCD-12345"
+      umask 077
+      cat '#{dir}/login.json' > "$CODEX_HOME/auth.json"
+      exit 0
+    fi
+    exec '#{real}' "$@"
+    """)
+
+    File.chmod!(path, 0o755)
+    dir
+  end
+
+  # --- driving the gateway ---------------------------------------------------
+
+  # The gateway logs its readiness verdict once a boot, so an earlier boot's
+  # log is moved aside.
+  defp restart(ctx, while_stopped \\ fn -> :ok end, env \\ []) do
+    log = ctx.gateway.log_path
+
+    stopped = fn ->
+      while_stopped.()
+      File.rename!(log, log <> ".boot-#{System.unique_integer([:positive])}")
+    end
+
+    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, stopped, env)
+    %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+  end
+
+  defp await_ready(ctx) do
+    assert :ok =
+             LegGateway.await_runnable(ctx.gateway, "codex", E2E.machine(),
+               timeout_ms: @wait_ms,
+               progress: fn _ -> :ok end
+             )
+
+    ctx
+  end
+
+  defp ask(ctx, session, text),
+    do: cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer #{text}"])
+
+  defp answered!(ctx, session, "ASK-" <> n = text) do
+    ask(ctx, session, text)
+
+    assert await(fn ->
+             ctx.base_dir
+             |> Substrate.messages(session)
+             |> Enum.any?(
+               &(&1["role"] == "assistant" and to_string(&1["content"]) =~ "DONE-#{n}")
+             )
+           end),
+           failure(ctx, "#{text} was not answered")
+  end
+
+  defp capacity!(ctx), do: cli!(ctx, ["capacity", "--refresh", "--json"])
+
+  # --- what Tightbeam recorded -----------------------------------------------
+
+  defp rejected, do: ["needs_sign_in", "rejected_by_provider"]
+  defp working, do: ["signed_in", "ok"]
+
+  defp shared_login(ctx) do
+    case Substrate.query(
+           ctx.base_dir,
+           "SELECT loginState, loginReason FROM provider_accounts " <>
+             "WHERE harness='codex' AND slot='shared'"
+         ) do
+      [row] -> [row["loginState"], row["loginReason"]]
+      other -> other
+    end
+  end
+
+  defp separate_accounts(ctx) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT id, loginState, loginReason FROM provider_accounts " <>
+        "WHERE harness='codex' AND slot LIKE 'acct_%'"
+    )
+  end
+
+  defp rejections(ctx) do
+    ctx.base_dir
+    |> Substrate.query("SELECT signedInAt FROM account_login_failures")
+    |> Enum.map(& &1["signedInAt"])
+  end
+
+  defp route_parked?(ctx),
+    do: Substrate.query(ctx.base_dir, "SELECT adapterKey FROM account_route_parks") != []
+
+  defp auth_incidents(ctx) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT state FROM harness_health_incidents " <>
+        "WHERE harness='codex' AND failureClass='auth-dead'"
+    )
+  end
+
+  defp metadata(ctx) do
+    [codex_home(ctx), ".tightbeam", "credential.json"]
+    |> Path.join()
+    |> File.read!()
+    |> JSON.decode!()
+  end
+
+  defp failure(ctx, what) do
+    requests =
+      ctx.sandbox.scripted
+      |> Scripted.requests()
+      |> Enum.map(&"#{&1["path"]} #{&1["rule"]} #{&1["reply"]}")
+      |> Enum.take(-40)
+
+    "#{what}\nlast requests:\n#{Enum.join(requests, "\n")}\ngateway log:\n" <>
+      (ctx.gateway.log_path |> File.read!() |> String.slice(-12_000, 12_000) ||
+         File.read!(ctx.gateway.log_path))
+  end
+
+  defp await(check, deadline \\ System.monotonic_time(:millisecond) + @wait_ms) do
+    cond do
+      check.() ->
+        true
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        false
+
+      true ->
+        Process.sleep(1_000)
+        await(check, deadline)
+    end
+  end
+
+  defp codex_home(ctx), do: Path.join([ctx.base_dir, "homes", E2E.machine(), "codex"])
+  defp as_user(ctx), do: ["--as-user", ctx.client.user_id]
+
+  defp cli!(ctx, args) do
+    {out, code} = run_cli(ctx, args ++ as_user(ctx))
+    assert code == 0, "tightbeam #{Enum.join(args, " ")} exited #{code}: #{out}"
+    out
+  end
+
+  defp run_cli(ctx, args, env \\ []) do
+    System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"), args,
+      cd: ctx.sandbox.dir,
+      env: [
+        {"HOME", ctx.sandbox.home},
+        {"TMPDIR", ctx.sandbox.tmp},
+        {"TIGHTBEAM_BASE_DIR", ctx.base_dir} | env
+      ]
+    )
+  end
+end

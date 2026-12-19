@@ -71,6 +71,27 @@ defmodule Tightbeam.Harness.Support do
   def catalog_probe_timeout_s, do: @catalog_probe_timeout_s
 
   @doc """
+  The home of the sign-in a sign-in context names, as launches resolve it: the
+  login home of a sign-in made through Tightbeam, else its slot's home.
+  """
+  @spec sign_in_home(map(), atom()) :: String.t()
+  def sign_in_home(%{sign_in: %{"slot" => slot}} = context, harness) do
+    config = Map.get(context.options, :account_writer_config) || %{}
+    Tightbeam.Credentials.resolved_home(config, sign_in_target(context), harness, slot)
+  end
+
+  @doc "The harness target on the host a sign-in context names."
+  @spec sign_in_target(map()) :: map()
+  def sign_in_target(context) do
+    %{
+      host_name: context.host_name,
+      host_config: context.host_config,
+      base_dir: context.base_dir,
+      sh: Map.get(context.options, :sh, &system_cmd_out/1)
+    }
+  end
+
+  @doc """
   The modification time, in wall-clock milliseconds, of the regular file at
   `path` on the host a sign-in context names, or `:missing`. Reads metadata
   only, never the file. Adapters use it to tell when their harness last
@@ -1511,6 +1532,7 @@ defmodule Tightbeam.Harness.Support do
             host_name: "vector",
             host_config: %{base_dir: base, cli_bin: Path.join(base, "bin"), ssh: nil},
             credential_kind: kind,
+            sign_in: %{"host" => "vector", "harness" => module.wire_name(), "slot" => "shared"},
             options: %{sh: fn _argv -> {"", 127} end}
           }
 

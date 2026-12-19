@@ -18,7 +18,9 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
     )
     |> case do
       [[harness, host, slot]] ->
-        fact = "account-login:#{id}:#{signed_in_at || "initial"}"
+        # One sign-in can be rejected again after its mark was cleared, and each
+        # rejection is its own evidence.
+        fact = "account-login:#{id}:#{signed_in_at || "initial"}:#{Tightbeam.Id.uuid4()}"
 
         Txn.q(
           txn,
@@ -46,7 +48,8 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
   without a new sign-in: the harness renewed it or the provider answered a read
   with it. `account` is the row read before that renewal or read started; the
   mark is cleared only while the row still holds the same sign-in
-  (`signedInAt`), so a later sign-in's state is never touched.
+  (`signedInAt`), so a later sign-in's state is never touched. A parked route
+  is then probed with it, as after a sign-in.
   """
   def clear_rejected_login(db, %{"id" => id, "signedInAt" => signed_in_at}) do
     DB.transaction(db, fn txn ->
@@ -73,6 +76,7 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
           )
 
           Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+          :ok = Tightbeam.AccountSelection.request_probe_if_parked_in_txn(txn, id, now)
           {:cleared, id}
 
         [] ->
@@ -89,6 +93,7 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
            JOIN provider_accounts account ON account.id=failure.accountId
            WHERE account.id=?1 AND account.signedInAt IS ?2 AND failure.signedInAt IS ?2
              AND account.loginState='needs_sign_in' AND account.loginReason='rejected_by_provider'
+           ORDER BY failure.observedAt DESC, failure.rowid DESC LIMIT 1
            """,
            [id, signed_in_at]
          ) do

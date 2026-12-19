@@ -103,10 +103,7 @@ defmodule Tightbeam.Harness.Codex do
 
   def renew_sign_in(_context), do: {:no_renewal, @api_key_no_renewal}
 
-  defp login_file(context) do
-    host = Map.get(context, :host_name, Placement.local_host_name())
-    Path.join(Tightbeam.Homes.home_path(context.base_dir, host, :codex), "auth.json")
-  end
+  defp login_file(context), do: Path.join(Support.sign_in_home(context, id()), "auth.json")
 
   @impl true
   def wire_name, do: "codex"
@@ -1102,10 +1099,11 @@ defmodule Tightbeam.Harness.Codex do
   }});
   """
 
-  # With provider accounts on, the login's home has a writer custodian, so the
-  # renewal runs as its idle writer. While an adapter holds the home the writer
+  # With provider accounts or sign-in renewal on, the login's home has a writer
+  # custodian, so the renewal runs as its idle writer. While an adapter holds the home the writer
   # is refused at once rather than queued; that adapter renews the login itself
-  # the next time it uses it, and the next check asks again.
+  # the next time it uses it, and the next check asks again. The model-list
+  # check's own renewal names no sign-in; it reads the shared login.
   defp renew_login(state, sh, executable) do
     host = Map.get(state, :host_name, Placement.local_host_name())
     binary = if match?({:bound, _}, executable), do: elem(executable, 1), else: "codex"
@@ -1125,7 +1123,8 @@ defmodule Tightbeam.Harness.Codex do
         config ->
           Tightbeam.Credentials.with_idle_account_writer(
             config,
-            %{"host" => host, "harness" => wire_name(), "slot" => "shared"},
+            Map.get(state, :sign_in) ||
+              %{"host" => host, "harness" => wire_name(), "slot" => "shared"},
             fn %{home: home} -> ["/bin/sh", "-c", script.(home)] end
           )
       end
