@@ -1,0 +1,282 @@
+defmodule Tightbeam.E2E.AddedAccountModelsTest do
+  # A harness signed in only through an added account, with no shared login on
+  # the machine, can be chosen and used like any other. Its model list comes
+  # from that account, and sessions start on it, pinned or not, and move to it
+  # from another harness.
+  #
+  # The packaged gateway, its CLI, the real Codex and its real ACP adapter run
+  # here. OpenAI is the scripted model server. Its account lists two models: one
+  # that no built-in list names, so only the account's own list can show it, and
+  # the leg's, which Codex itself knows and the sessions run on.
+  use Tightbeam.E2E.Case, area: "converse", harnesses: ["codex"]
+
+  alias Tightbeam.ClientE2E.Substrate
+  alias Tightbeam.E2E
+  alias Tightbeam.E2E.{Sandbox, Scripted}
+
+  @moduletag timeout: 15 * 60_000
+  @wait_ms 180_000
+  @listed "e2e-account-model"
+
+  @tag stands_in:
+         "OpenAI's endpoints, codex login's browser sign-in, and a Claude login no turn uses"
+  test "a harness with only an added account lists its models and runs sessions", context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    script!(ctx)
+    path = {"PATH", codex_path!(ctx)}
+
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, fn -> only_claude_signed_in!(ctx) end, [
+        path,
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
+      ])
+
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+
+    args = ["onboard", "openai", "--account", "new", "--label", "Only"]
+    {out, code} = run_cli(ctx, args ++ as_user(ctx), [path])
+    File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out)
+    assert code == 0, "onboard exited #{code}: #{out}"
+    [%{"id" => id}] = Substrate.query(ctx.base_dir, accounts_sql())
+
+    assert [login] =
+             Path.wildcard(Path.join(ctx.base_dir, "homes/**/login-homes/*/auth.json"),
+               match_dot: true
+             )
+
+    write_openai_config!(ctx, Path.dirname(login))
+    refute File.exists?(Path.join(codex_home(ctx), "auth.json"))
+
+    listed = [ctx.leg.model, @listed]
+
+    assert await(fn -> listed -- codex_models(ctx) == [] end),
+           failure(ctx, "#{inspect(listed)} not listed, only #{inspect(codex_models(ctx))}")
+
+    codex = ["--harness", "codex", "--model", ctx.leg.model, "--effort", "medium"]
+    answered!(ctx, spawn!(ctx, "pinned", codex ++ ["--account", id]))
+
+    # `accounts use` makes it the account unpinned sessions run on.
+    cli!(ctx, ["accounts", "use", id])
+    answered!(ctx, spawn!(ctx, "unpinned", codex))
+
+    moved = spawn!(ctx, "moved", ["--harness", "claude", "--model", "claude-haiku-5-5"])
+    cli!(ctx, ["tune", "--session", moved] ++ codex)
+    answered!(ctx, moved)
+
+    assert_rows(ctx, rows)
+  end
+
+  # No Codex login on the machine, and a Claude one so that a session can start
+  # on another harness. `<base>/bin/codex` runs the `codex` the first boot found;
+  # without it the next boot writes one for the PATH it has now.
+  defp only_claude_signed_in!(ctx) do
+    File.rm!(Path.join(codex_home(ctx), "auth.json"))
+    File.rm!(Path.join([codex_home(ctx), ".tightbeam", "credential.json"]))
+    File.rm!(Path.join(ctx.base_dir, "bin/codex"))
+
+    claude = Path.join([ctx.base_dir, "homes", E2E.machine(), "claude"])
+    File.mkdir_p!(Path.join(claude, ".tightbeam"))
+    file = Path.join(claude, ".credentials.json")
+
+    File.write!(
+      file,
+      JSON.encode!(%{
+        "claudeAiOauth" => %{
+          "accessToken" => "e2e-placeholder",
+          "refreshToken" => "e2e-placeholder",
+          "expiresAt" => 4_102_444_800_000,
+          "scopes" => ["user:inference"],
+          "subscriptionType" => "max"
+        }
+      })
+    )
+
+    File.chmod!(file, 0o600)
+
+    File.write!(
+      Path.join([claude, ".tightbeam", "credential.json"]),
+      JSON.encode!(%{"onboarded" => true, "kind" => "subscription"})
+    )
+  end
+
+  defp script!(ctx) do
+    rules =
+      for n <- ?A..?C,
+          do: %{
+            "id" => "ask#{<<n>>}",
+            "when" => %{"text" => "ASK-#{<<n>>}"},
+            "reply" => %{"text" => "DONE-#{<<n>>}"}
+          }
+
+    Scripted.script!(ctx.sandbox.scripted, %{
+      "codex_login" => "working",
+      "models" => [ctx.leg.model, @listed],
+      "rules" => rules,
+      "default" => %{"text" => "OK"}
+    })
+  end
+
+  defp codex_models(ctx) do
+    list = ctx |> cli!(["list"]) |> JSON.decode!()
+    for %{"id" => id} <- get_in(list, ["models", E2E.machine(), "codex"]) || [], do: id
+  end
+
+  defp accounts_sql,
+    do:
+      "SELECT id FROM provider_accounts WHERE harness='codex' AND slot LIKE 'acct_%' " <>
+        "AND loginState='signed_in'"
+
+  defp spawn!(ctx, name, args) do
+    out = cli!(ctx, ["spawn", "--display", "E2E #{name}", "--name", "e2e:#{name}"] ++ args)
+    assert %{"sessionKey" => key} = JSON.decode!(out)
+    key
+  end
+
+  # Each question has its own letter, so its answer is told from any other.
+  defp answered!(ctx, session) do
+    n = Process.get(:asked, ?A)
+    Process.put(:asked, n + 1)
+    cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer ASK-#{<<n>>}"])
+
+    assert await(fn ->
+             ctx.base_dir
+             |> Substrate.messages(session)
+             |> Enum.any?(
+               &(&1["role"] == "assistant" and to_string(&1["content"]) =~ "DONE-#{<<n>>}")
+             )
+           end),
+           failure(ctx, "no DONE-#{<<n>>} from #{session}")
+  end
+
+  defp fake_port(ctx) do
+    config = File.read!(Path.join(codex_home(ctx), "config.toml"))
+    [_, port] = Regex.run(~r{http://127\.0\.0\.1:(\d+)/v1}, config)
+    port
+  end
+
+  # Codex's built-in OpenAI provider, whose account the adapter reports on.
+  # The scripted server reads plain request bodies only.
+  defp write_openai_config!(ctx, home) do
+    fake = "http://127.0.0.1:#{fake_port(ctx)}"
+
+    File.write!(Path.join(home, "config.toml"), """
+    model = "#{ctx.leg.model}"
+    check_for_update_on_startup = false
+    openai_base_url = "#{fake}/v1"
+    chatgpt_base_url = "#{fake}/backend-api"
+
+    [analytics]
+    enabled = false
+
+    [feedback]
+    enabled = false
+
+    [features]
+    plugins = false
+    apps = false
+    enable_request_compression = false
+    """)
+  end
+
+  # Placeholder bytes in the shape Codex writes for a ChatGPT sign-in, holding
+  # the one access token the scripted server accepts.
+  defp login_json(refresh_token) do
+    {out, 0} =
+      System.cmd("python3", [
+        "-c",
+        "import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1]); " <>
+          "import fake_model as f; print(f.RENEWED_ID_TOKEN); print(f.RENEWED_ACCESS_TOKEN)",
+        Path.join(__DIR__, "fake_model")
+      ])
+
+    [id_token, access_token] = String.split(out)
+
+    JSON.encode!(%{
+      "auth_mode" => "chatgpt",
+      "OPENAI_API_KEY" => nil,
+      "tokens" => %{
+        "id_token" => id_token,
+        "access_token" => access_token,
+        "refresh_token" => refresh_token,
+        "account_id" => "e2e-account"
+      },
+      "last_refresh" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+    })
+  end
+
+  # A PATH whose `codex login --device-auth` skips the browser: it prints a code
+  # and writes the login where Codex does. Anything else runs the real one.
+  defp codex_path!(ctx) do
+    dir = Path.join(ctx.sandbox.dir, "codex-stand-in")
+    File.mkdir_p!(dir)
+    File.write!(Path.join(dir, "login.json"), login_json("e2e-second"))
+    real = System.find_executable("codex") || flunk("no codex CLI on PATH")
+    path = Path.join(dir, "codex")
+
+    File.write!(path, """
+    #!/bin/sh
+    if [ "$1" = login ]; then
+      echo "Enter this one-time code"
+      echo "ABCD-12345"
+      umask 077
+      cat '#{dir}/login.json' > "$CODEX_HOME/auth.json"
+      exit 0
+    fi
+    exec '#{real}' "$@"
+    """)
+
+    File.chmod!(path, 0o755)
+    dir <> ":" <> System.get_env("PATH", "")
+  end
+
+  defp failure(ctx, what) do
+    requests =
+      ctx.sandbox.scripted
+      |> Scripted.requests()
+      |> Enum.map(&"#{&1["path"]} #{&1["rule"]} #{&1["reply"]}")
+      |> Enum.take(-40)
+
+    log =
+      ctx.gateway.log_path
+      |> File.stream!()
+      |> Enum.reject(&(&1 =~ "database startup call" or &1 == "\n"))
+      |> Enum.take(-120)
+
+    "#{what}\nlast requests:\n#{Enum.join(requests, "\n")}\ngateway log:\n#{log}"
+  end
+
+  defp await(check, deadline \\ System.monotonic_time(:millisecond) + @wait_ms) do
+    cond do
+      check.() ->
+        true
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        false
+
+      true ->
+        Process.sleep(1_000)
+        await(check, deadline)
+    end
+  end
+
+  defp codex_home(ctx), do: Path.join([ctx.base_dir, "homes", E2E.machine(), "codex"])
+  defp as_user(ctx), do: ["--as-user", ctx.client.user_id]
+
+  defp cli!(ctx, args) do
+    {out, code} = run_cli(ctx, args ++ as_user(ctx))
+    assert code == 0, "tightbeam #{Enum.join(args, " ")} exited #{code}: #{out}"
+    out
+  end
+
+  defp run_cli(ctx, args, env \\ []) do
+    System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"), args,
+      cd: ctx.sandbox.dir,
+      env: [
+        {"HOME", ctx.sandbox.home},
+        {"TMPDIR", ctx.sandbox.tmp},
+        {"TIGHTBEAM_BASE_DIR", ctx.base_dir} | env
+      ]
+    )
+  end
+end
