@@ -943,7 +943,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       limited = send_message(ctx, "cx-pinned", "PINNED_LIMITED")
       assert_receive {:turn_terminal, "cx-pinned", ^limited}, 10_000
       assert ["failed", error, ^second] = turn(ctx.db, limited)
-      assert error =~ "usageLimitExceeded"
+      assert error =~ "hit your usage limit"
 
       # Sessions on the serving account keep running, and their turns do not
       # put the held message back on the account that ran out.
