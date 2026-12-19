@@ -1074,6 +1074,11 @@ defmodule Tightbeam.Harness.Pi do
       cli_name: cli_binary(),
       cli_version: "0.84.1",
       probe_path: :discovered,
+      conversation_missing: %{
+        "code" => -32_602,
+        "message" => "Invalid params",
+        "data" => "Unknown sessionId: 6f1d1c0e-1111-4222-8333-944444444444"
+      },
       account_out: %{
         "message" =>
           ~s(pi turn failed: 429: {"type":"GoUsageLimitError","message":"Weekly usage limit reached. Resets in 3 days."}),
@@ -1312,6 +1317,13 @@ defmodule Tightbeam.Harness.Pi do
         :error
     end
   end
+
+  # What pi-acp answers for a session with no stored Pi session file.
+  @impl true
+  def conversation_missing?(%{"code" => -32_602, "data" => "Unknown sessionId: " <> _}),
+    do: true
+
+  def conversation_missing?(_reason), do: false
 
   @impl true
   def failure_evidence(
