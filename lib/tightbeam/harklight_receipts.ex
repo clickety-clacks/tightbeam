@@ -224,6 +224,7 @@ defmodule Tightbeam.HarklightReceipts do
       AND t.seq #{selector}
       AND e.entryKind IN ('discussion','terminal') AND e.entryAuthor='person'
       AND json_extract(e.rawLine,'$.kind') IN ('entry','message')
+      AND NOT EXISTS (SELECT 1 FROM harklight_direct_conversations x WHERE x.handle=e.handle)
     ORDER BY t.seq,e.feedCursor,d.wakeId
     """
   end

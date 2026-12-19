@@ -299,7 +299,7 @@ defmodule Tightbeam.E2E.Harklight do
   # Until a package bundles that Agent, the feature is not in what Tightbeam
   # ships, so the scenario does not apply to it; from then on it runs and
   # counts.
-  @scenario_min_agent %{"shared-feed" => "0.2.22"}
+  @scenario_min_agent %{"shared-feed" => "0.2.22", "direct-sends" => "0.2.39"}
 
   defp agent_too_old(name, agent_version) do
     with min when is_binary(min) <- @scenario_min_agent[name],

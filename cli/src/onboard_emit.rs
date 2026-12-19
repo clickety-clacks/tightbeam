@@ -202,18 +202,20 @@ pub(crate) fn strip_ansi(raw: &str) -> String {
     out
 }
 
-/// A browser URL printed on one complete output line, after the text the
-/// adapter's step names (`deliverableAfter`), or anywhere on the line when it
-/// names none.
+/// A browser URL printed on one complete output line. With the text the
+/// adapter's step names (`deliverableAfter`), it is what follows that text, on
+/// the same line or the next; with none, it may be anywhere on a line.
 pub(crate) fn extract_browser_url(raw: &str, after: Option<&str>) -> Option<Deliverable> {
     let text = strip_ansi(raw);
     let (complete, _) = text.rsplit_once('\n')?;
+    let marker = after.map_or("https://", str::trim_end);
     complete
-        .lines()
-        .filter_map(|line| match after {
-            Some(after) => line.split_once(after).map(|(_, rest)| rest.trim()),
-            None => line.find("https://").map(|start| line[start..].trim()),
+        .match_indices(marker)
+        .filter_map(|(start, _)| {
+            let from = start + after.map_or(0, |_| marker.len());
+            complete[from..].trim_start().lines().next()
         })
+        .map(str::trim_end)
         .find(|url| url.starts_with("https://") && !url.contains(char::is_whitespace))
         .map(|url| Deliverable::SignInUrl {
             url: url.to_owned(),
