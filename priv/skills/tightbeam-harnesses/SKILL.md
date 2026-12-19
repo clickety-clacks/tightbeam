@@ -103,9 +103,14 @@ The full proof table lives in `harness-support.md`.
   callbacks in `Tightbeam.Harness`, so Claude, Codex, Pi and Antigravity each
   sign in, serve and remove more than one account, each in its own login home
   (`tightbeam onboard <provider> --account new --label <label>`). Claude, Codex
-  and Antigravity run their vendor's own sign-in; Pi banks an OpenCode Go key
-  read from stdin. Cursor keeps one API key per machine under
-  `DIV-CURSOR-MACHINE-WIDE-API-KEY`. See `docs/provider-accounts.md`.
+  and Antigravity run their vendor's own sign-in, for the machine default too;
+  Pi banks an OpenCode Go key read from stdin. Adapters also name how an API
+  key is checked and staged, and any local-only launch work. Cursor keeps one
+  API key per machine under `DIV-CURSOR-MACHINE-WIDE-API-KEY`. With
+  `account-switching` on for a harness (off by default), unpinned Claude,
+  Codex, Pi and Antigravity sessions move to another account when theirs runs
+  out; each adapter recognises its own provider's error in
+  `failure_evidence/2`. See `docs/provider-accounts.md`.
 Pi also has `DIV-PI-ACP-NO-SUBAGENT-EVENT`: pi-acp does not emit the ACP
 subagent start/stop envelopes Tightbeam's lineage recognizer consumes.
 

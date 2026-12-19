@@ -15,7 +15,7 @@ Every harness supports more than one account: Claude, Codex, Pi and Antigravity.
 | Pi | `opencode-go` | An OpenCode Go API key, read from stdin: `printenv OPENCODE_API_KEY \| tightbeam onboard opencode-go --account new --label Work`. |
 | Antigravity | `antigravity` | Antigravity's own Google sign-in, run in a private profile at the account's login home through the verified Antigravity runtime. |
 
-The sign-in step comes from the harness adapter: the gateway asks the adapter how to sign in, the CLI carries that step out, and the adapter confirms the sign-in before the account is marked signed in. A machine's default Claude or Codex subscription (`tightbeam onboard anthropic` or `tightbeam onboard openai` without `--account`) uses the same step. Antigravity's machine default keeps its own native sign-in (`tightbeam onboard antigravity` without `--account`), and Pi has no default subscription: its accounts sign in with an OpenCode Go key. Cursor keeps one API key per machine (`tightbeam onboard cursor --api-key`) and has no separate accounts.
+The sign-in step comes from the harness adapter: the gateway asks the adapter how to sign in, the CLI carries that step out, and the adapter confirms the sign-in before the account is marked signed in. A machine's default Claude, Codex or Antigravity subscription (`tightbeam onboard anthropic`, `tightbeam onboard openai` or `tightbeam onboard antigravity` without `--account`) uses the same step. Claude's and Antigravity's machine defaults sign in to a fresh login home for the shared login, which their adapters then launch from. Pi has no default subscription: its accounts sign in with an OpenCode Go key. Cursor keeps one API key per machine (`tightbeam onboard cursor --api-key`) and has no separate accounts.
 
 ### The sign-in step, for harness adapters
 
@@ -29,7 +29,7 @@ The sign-in step comes from the harness adapter: the gateway asks the adapter ho
   - `"expect"`: absolute paths the program must leave non-empty. Use it for a vendor sign-in that exits zero when it is cancelled.
 - `"secret"` reads a value from stdin and writes `template` to `path`, with every `{{secret}}` string replaced by the value.
 
-A machine's API key (`tightbeam onboard <provider> --api-key`) is staged the same way. The adapter's `api_key_sign_in/3` returns a step for the staging directory. The CLI reads the key from stdin and checks it with the provider first, then runs the step. A `"secret"` step writes the key through its template. A `"program"` step with `"stdin": "secret"` runs the program with the key on stdin (Codex's `codex login --with-api-key`), so the key never appears in an argument or the environment. A harness without `api_key_sign_in/3` takes no API key.
+A machine's API key (`tightbeam onboard <provider> --api-key`) is staged the same way. The adapter's `api_key_sign_in/3` returns a step for the staging directory. The CLI reads the key from stdin and checks it with the provider first, then runs the step. The step names that check as `"validate"`: the one request to make (`"method"`, `"url"`, `"headers"` and an optional JSON `"body"`, filled from `{{secret}}`, `{{secretBasic}}`, `{{requestId}}` and `{{model}}`), the `"model"` setting it needs, if any, and the `"rejectedStatuses"` that mean the key itself is bad. It also names `"keyVariable"`, the environment variable shown in the hint for piping the key in. A `"secret"` step writes the key through its template. A `"program"` step with `"stdin": "secret"` runs the program with the key on stdin (Codex's `codex login --with-api-key`), so the key never appears in an argument or the environment. A harness without `api_key_sign_in/3` takes no API key.
 
 Other credential rules are also the adapter's:
 - `credential_auth_dir/2` names a store outside every harness home (Cursor's API key). Tightbeam banks the credential there in an owner-only directory.
@@ -38,6 +38,10 @@ Other credential rules are also the adapter's:
 - `onboard_command_flags/0` gives the flags a recovery hint adds to `tightbeam onboard`.
 - `auth_event_needs_confirmation?/1` marks authentication evidence that stays ambiguous until it is confirmed.
 - `account_credential_removal/0` says whether a login can be deleted as files.
+- `api_key_is_plan?/0` says the harness's API key is a usage plan's login, so automatic switching includes it.
+- `local_only?/0`, `rails_path/1`, `home_projected/2` and `process_identity_dir/1` describe a harness that runs as a dedicated local identity (Cursor): it runs only on the gateway's host, its hooks get the PATH its launcher needs, its projected home is prepared for that identity, and its process identity lives in its home.
+- `fixed_credential_kind/0` gives the credential kind of a login that is not banked in the credential store (Antigravity's profile).
+- `named_credential_provider/0` names the provider that holds credentials for endpoints the operator names (Pi's local OpenAI-compatible endpoints), so a recovery hint names the right `tightbeam onboard` command.
 
 ## Managing accounts
 
@@ -55,6 +59,12 @@ Each harness adapter reads its own capacity through `capacity_usage/2`, for each
 Automatic switching is a separate per-harness setting, available for every harness. It starts off. `tightbeam config set account-switching on --harness codex` enables it for Codex. The command emits a warning to check whether your agreement with the harness provider allows switching between accounts. Use `config get account-switching` to see each harness's setting.
 
 When the serving account runs out, sessions that are not pinned move to another enabled, signed-in account with room on the same harness and host. Each message that hit the limit is delivered there once, in the same conversation. The evidence is the same that would otherwise fence the harness: limit failures in two sessions on that account. When the adapter recognises its provider's own message for a used-up account, the first failure is enough. The harness is fenced only when no account is left. A limit on one model does not move sessions. With the setting off, sessions stay on the account that ran out.
+
+Each harness adapter recognises its own provider's error for a used-up account in `failure_evidence/2`: Claude's plan-limit message, Codex's `usageLimitExceeded`, OpenCode Go's `GoUsageLimitError` as Pi reports it, and Antigravity's individual-quota notice. Every adapter must implement it, and the conformance suite checks it against the provider's error. Cursor has one login per machine, so it has no account to move to.
+
+When no account has room and the provider's message stated a reset, the next waiting message runs as a trial at that time, on any harness. If it succeeds, the rest follow.
+
+Switching moves between plan logins. A metered Claude or Codex API key takes no part. An OpenCode Go key is the login of a Go plan (`api_key_is_plan?/0`), so a machine's default Pi login takes part like any added account.
 
 ## Pin a session to an account
 

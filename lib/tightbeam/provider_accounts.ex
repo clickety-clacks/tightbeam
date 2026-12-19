@@ -772,12 +772,15 @@ defmodule Tightbeam.ProviderAccounts do
         ]
       )
 
+      # The shared login serves only when no other account already does: a
+      # machine default signed in after accounts were added leaves serving as is.
       if Txn.changes(txn) == 1 and Keyword.get(opts, :serving, true) do
         Txn.q(
           txn,
           """
           INSERT INTO account_serving (harness, host, accountId, revision, reason, sinceAt)
           VALUES (?1, ?2, ?3, 1, 'initial', ?4)
+          ON CONFLICT (harness, host) DO NOTHING
           """,
           [to_string(harness), host, account_id, now]
         )

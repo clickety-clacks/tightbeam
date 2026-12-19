@@ -219,6 +219,15 @@ defmodule Tightbeam.Harness.Pi do
     {@pi_agent_settled, @pi_agent_settled_patched}
   ]
 
+  # OpenCode Go answers a request on a used-up plan with HTTP 429 and
+  # `{"type":"error","error":{"type":"GoUsageLimitError","message":"Weekly usage
+  # limit reached. Resets in 3 days. ..."}}`. Pi does not retry it, and its final
+  # error is the status followed by that body or by the message alone.
+  @plan_limit ~r/\bGoUsageLimitError\b|\b(?:5-hour|weekly|monthly) usage limit reached\. Resets in /i
+
+  # The reset that message states: "3 days", "2hr 5min" or "12min".
+  @plan_reset ~r/\bResets in (?:(?<days>\d+) days?|(?:(?<hours>\d+)hr )?(?<minutes>\d+)min)\b/i
+
   @credential_file "auth.json"
   @probe_model %Model{family: "opencode-go/gpt-5.6-luna", effort: "medium", context: nil}
   @identity_skill "served-identity"
@@ -263,6 +272,10 @@ defmodule Tightbeam.Harness.Pi do
 
   @impl true
   def runtime_credential_providers, do: [:opencode_go, :local_openai]
+
+  # Endpoints the operator names are local OpenAI-compatible providers.
+  @impl true
+  def named_credential_provider, do: :local_openai
 
   @impl true
   def persisted_credential_provider(provider) when provider in ["opencode_go", :opencode_go],
@@ -805,8 +818,46 @@ defmodule Tightbeam.Harness.Pi do
 
   # Pi signs in to OpenCode Go with the plan's API key, stored in Pi's own
   # auth.json record shape in the login's PI_CODING_AGENT_DIR.
+  #
+  # Recorded 2026-08-23 against OpenCode Go with a valid key: a Pi-shaped
+  # Responses request returned 200 and Pi reported `stop_reason=stop`. The
+  # floor of 16 output tokens is the provider minimum Pi applies itself. Only a
+  # 401 says the key is bad; another refusal may be about the model.
   @impl true
-  def api_key_sign_in(target, path, opts), do: account_sign_in(target, path, opts)
+  def api_key_sign_in(target, path, opts) do
+    with {:ok, step} <- account_sign_in(target, path, opts) do
+      {:ok,
+       Map.merge(step, %{
+         "keyVariable" => "OPENCODE_API_KEY",
+         "validate" => %{
+           "name" => "OpenCode Go",
+           "method" => "POST",
+           "url" => "https://opencode.ai/zen/go/v1/responses",
+           "headers" => %{
+             "authorization" => "Bearer {{secret}}",
+             "x-opencode-client" => "pi",
+             "x-opencode-session" => "{{requestId}}",
+             "x-client-request-id" => "{{requestId}}",
+             "content-type" => "application/json"
+           },
+           "body" => %{
+             "model" => "{{model}}",
+             "input" => [
+               %{
+                 "role" => "user",
+                 "content" => [%{"type" => "input_text", "text" => "Reply with OK."}]
+               }
+             ],
+             "max_output_tokens" => 16,
+             "stream" => false,
+             "store" => false
+           },
+           "model" => %{"setting" => "TIGHTBEAM_DEFAULT_MODEL", "prefix" => "opencode-go/"},
+           "rejectedStatuses" => [401]
+         }
+       })}
+    end
+  end
 
   @impl true
   def account_sign_in(_target, home, _opts) do
@@ -1023,6 +1074,16 @@ defmodule Tightbeam.Harness.Pi do
       cli_name: cli_binary(),
       cli_version: "0.84.1",
       probe_path: :discovered,
+      account_out: %{
+        "message" =>
+          ~s(pi turn failed: 429: {"type":"GoUsageLimitError","message":"Weekly usage limit reached. Resets in 3 days."}),
+        "data" => %{
+          "errorKind" => "pi_turn_failed",
+          "piAttempts" => 1,
+          "finalError" =>
+            ~s(429: {"type":"GoUsageLimitError","message":"Weekly usage limit reached. Resets in 3 days."})
+        }
+      },
       auth_events: [
         %{
           case: "positive",
@@ -1253,9 +1314,49 @@ defmodule Tightbeam.Harness.Pi do
   end
 
   @impl true
-  def failure_evidence(%{"data" => %{"errorKind" => kind}}, %{origin: :turn})
-      when kind in ["pi_retry_exhausted", "pi_turn_failed"],
-      do: %{adapter_retry?: true}
+  def failure_evidence(
+        %{"data" => %{"errorKind" => kind} = data} = reason,
+        %{origin: :turn} = context
+      )
+      when kind in ["pi_retry_exhausted", "pi_turn_failed"] do
+    error = data["finalError"]
+
+    cond do
+      not is_binary(error) ->
+        %{adapter_retry?: true}
+
+      Regex.match?(@plan_limit, error) ->
+        %{
+          class: "rate-limit-dead",
+          account_quota?: true,
+          adapter_retry?: true,
+          reset_at: reset_deadline(reason, context.observed_at)
+        }
+
+      true ->
+        %{adapter_retry?: true, account_wide?: String.contains?(error, "insufficient_quota")}
+    end
+  end
 
   def failure_evidence(_reason, _context), do: %{}
+
+  @impl true
+  def reset_deadline(%{"data" => %{"finalError" => error}}, observed_at)
+      when is_binary(error) and is_integer(observed_at) do
+    with true <- Regex.match?(@plan_limit, error),
+         %{} = stated <- Regex.named_captures(@plan_reset, error) do
+      [days, hours, minutes] =
+        for unit <- ~w(days hours minutes), do: String.to_integer("0" <> stated[unit])
+
+      observed_at + ((days * 24 + hours) * 60 + minutes) * 60_000
+    else
+      _ -> nil
+    end
+  end
+
+  def reset_deadline(_reason, _observed_at), do: nil
+
+  # An OpenCode Go key belongs to a Go plan, with the plan's usage limits.
+  @impl true
+  def api_key_is_plan?, do: true
 end

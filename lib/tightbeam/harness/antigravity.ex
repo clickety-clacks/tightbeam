@@ -212,6 +212,10 @@ defmodule Tightbeam.Harness.Antigravity do
   @doc false
   def native_account_kind, do: :subscription
 
+  # Antigravity's login lives in its profile, not the credential store.
+  @impl true
+  def fixed_credential_kind, do: native_account_kind()
+
   @usage_timeout_ms 30_000
 
   @impl true
@@ -242,14 +246,17 @@ defmodule Tightbeam.Harness.Antigravity do
     end
   end
 
-  # The shared account reads the host's native profile; a provider account
-  # reads its own login home.
+  # An account signed in through Tightbeam reads its own login home; a shared
+  # login that was not reads the host's native profile.
   @impl true
   def capacity_usage(target, capacity_request) do
     config =
       case capacity_request do
         %{account: %{"slot" => "acct_" <> _}, home: home} when is_binary(home) ->
           %{target_configuration(target) | home: home}
+
+        %{home: home} when is_binary(home) ->
+          account_config(target_configuration(target), home)
 
         _ ->
           target_configuration(target)
@@ -522,6 +529,11 @@ defmodule Tightbeam.Harness.Antigravity do
       credential_live_unknown_reason: :native_antigravity_sign_in,
       credential_live_divergence: "DIV-ANTIGRAVITY-NATIVE-SIGN-IN",
       session_meta: %{antigravity: %{systemPrompt: %{append: "vector guidance"}}},
+      account_out: %{
+        "code" => -32_000,
+        "message" => "⚠ Individual quota reached. Resets in 27m52s.",
+        "data" => %{"errorKind" => "rate_limit", "reason" => "RESOURCE_EXHAUSTED"}
+      },
       auth_events: [
         %{
           case: "positive",
@@ -1051,28 +1063,6 @@ defmodule Tightbeam.Harness.Antigravity do
           {:error, reason} ->
             launch_refusal(:antigravity_provision_failed, inspect(reason))
         end
-    end
-  end
-
-  @doc false
-  def native_onboarding(target) do
-    with :ok <- ensure_managed(target),
-         :ok <- native_ready(target),
-         config <- target_configuration(target),
-         :ok <- prepare_login_profile(target, config) do
-      {:ok, %{status: "native_login", binary: config.binary, home: config.home}}
-    else
-      {:error, %{code: _}} = error ->
-        error
-
-      {:error, {code, detail}} when is_atom(code) and is_binary(detail) ->
-        launch_refusal(code, detail)
-
-      {:error, detail} when is_binary(detail) ->
-        launch_refusal(:unverified_antigravity_native_home, detail)
-
-      {:error, reason} when is_atom(reason) ->
-        launch_refusal(reason)
     end
   end
 

@@ -30,6 +30,8 @@ pub struct ProviderProjection {
     /// `login-home` when the machine-default subscription signs in to a fresh
     /// login home the gateway prepares.
     pub subscription_sign_in: Option<String>,
+    /// The environment variable an operator keeps this provider's API key in.
+    pub key_variable: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +255,10 @@ fn parse_providers(value: &Value) -> Result<Vec<ProviderProjection>, String> {
         let command = field("command")?;
         let ceremony = field("ceremony")?;
         let subscription_sign_in = field("subscription_sign_in")?;
+        let key_variable = row
+            .pointer("/setup/key_env")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         if ceremony.is_some() && command.is_none() {
             return Err("harness provider ceremony missing command".to_owned());
         }
@@ -266,6 +272,7 @@ fn parse_providers(value: &Value) -> Result<Vec<ProviderProjection>, String> {
             command,
             ceremony,
             subscription_sign_in,
+            key_variable,
         });
     }
     Ok(providers)
@@ -723,6 +730,7 @@ mod tests {
                 command: Some("third-provider".to_owned()),
                 ceremony: Some("future-flow".to_owned()),
                 subscription_sign_in: None,
+                key_variable: None,
             }
         );
         assert!(onboarding("third-provider").is_none());

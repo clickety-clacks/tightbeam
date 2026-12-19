@@ -429,6 +429,39 @@ defmodule Tightbeam.Capacity.HarnessCapacityTest do
       assert ProviderAccounts.shared_id(ctx.db, "antigravity", @broken) == nil
     end
 
+    test "a shared login signed in through Tightbeam is read from its login home", ctx do
+      owner = self()
+      config = satellite_config(ctx, @agy_usage)
+
+      helper = fn argv ->
+        if "'usage'" in argv, do: send(owner, {:usage_read, Enum.join(argv, " ")})
+        config.sh.(argv)
+      end
+
+      config = %{config | sh: helper, sh_out: helper}
+      start_supervised!({Service, config})
+      shared = await_shared(ctx.db, @satellite)
+
+      slot_home =
+        Tightbeam.Homes.home_path(Path.join(ctx.base_dir, "satellite"), @satellite, :antigravity)
+
+      home = Tightbeam.Homes.login_home(slot_home, "signed-in")
+
+      {:ok, :ok} =
+        ProviderAccounts.mark_signed_in(
+          ctx.db,
+          shared,
+          %{"identityReason" => "not_checked"},
+          :subscription,
+          %{epoch: "signed-in", path: home}
+        )
+
+      flush_usage_reads()
+      assert {:ok, %{results: [%{status: "live"}]}} = Service.usage(ctx.db, Service, :wait)
+      assert_received {:usage_read, command}
+      assert command =~ home
+    end
+
     test "a profile that still needs sign-in reports a re-sign-in error", ctx do
       assert {:error, %{code: "CREDENTIAL_MISSING"}} = Antigravity.Usage.decode(@signed_out, 1)
 
@@ -552,6 +585,14 @@ defmodule Tightbeam.Capacity.HarnessCapacityTest do
   # the ssh helper does, so the adapter's own request and decoding run as in
   # production while the pinned `agy` binary is replaced by its recorded output.
   # Any command for the broken host raises.
+  defp flush_usage_reads do
+    receive do
+      {:usage_read, _} -> flush_usage_reads()
+    after
+      0 -> :ok
+    end
+  end
+
   defp satellite_config(ctx, usage_output, report \\ nil) do
     base = Path.join(ctx.base_dir, "satellite")
 
@@ -568,6 +609,10 @@ defmodule Tightbeam.Capacity.HarnessCapacityTest do
 
         "'probe'" in argv ->
           {~s({"version":"1.5.22"}), 0}
+
+        # No machine-default sign-in recorded its login home on this host.
+        "cat" in argv ->
+          {"", 1}
       end
     end
 

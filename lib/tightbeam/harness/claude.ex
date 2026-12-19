@@ -346,7 +346,15 @@ defmodule Tightbeam.Harness.Claude do
        "method" => "secret",
        "prompt" => "Anthropic API key",
        "path" => Path.join(path, @credential_file),
-       "template" => "{{secret}}"
+       "template" => "{{secret}}",
+       "keyVariable" => "ANTHROPIC_API_KEY",
+       # Recorded 2026-07-28: an invalid key gets 401 "API key is invalid."
+       "validate" => %{
+         "name" => "anthropic",
+         "method" => "GET",
+         "url" => "https://api.anthropic.com/v1/models?limit=1",
+         "headers" => %{"x-api-key" => "{{secret}}", "anthropic-version" => "2023-06-01"}
+       }
      }}
   end
 
@@ -890,6 +898,10 @@ defmodule Tightbeam.Harness.Claude do
       cli_name: "claude",
       cli_version: "claude vector 1.0",
       probe_path: :discovered,
+      account_out: %{
+        "message" => "Internal error: You've hit your weekly limit · resets Aug 15, 12am (UTC)",
+        "data" => %{"errorKind" => "rate_limit"}
+      },
       auth_events: [
         %{
           case: "positive",
@@ -1215,7 +1227,8 @@ defmodule Tightbeam.Harness.Claude do
         %{
           class: "rate-limit-dead",
           reset_at: reset_deadline(reason, context.observed_at),
-          account_quota?: account_quota?
+          account_quota?: account_quota?,
+          account_wide?: claude_plan_limit?(reason)
         }
     end
   end
@@ -1235,6 +1248,12 @@ defmodule Tightbeam.Harness.Claude do
     do: %{reason | "message" => message}
 
   defp without_acp_prefix(reason), do: reason
+
+  # Claude's wording for any plan limit, including one it scopes further.
+  defp claude_plan_limit?(%{"message" => message}) when is_binary(message),
+    do: Regex.match?(~r/you(?:['’]ve| have) hit your|extra usage/iu, message)
+
+  defp claude_plan_limit?(_reason), do: false
 
   # Match only the provider's model-free account messages and optional reset
   # suffix. Extra wording can carry model scope even after an account-like prefix.

@@ -52,7 +52,7 @@ defmodule Tightbeam.AccountSelection do
   end
 
   def exhausted_in_txn(txn, harness, host, account_id, observed_at, evidence, turn_seq, reset_at) do
-    if AccountSelectionReads.switching_enabled_in_txn?(txn, harness) and AccountSelectionReads.subscription_in_txn?(txn, account_id) do
+    if AccountSelectionReads.switching_enabled_in_txn?(txn, harness) and AccountSelectionReads.plan_login_in_txn?(txn, account_id) do
       :ok = record_exhaustion_in_txn(txn, account_id, observed_at, evidence, turn_seq, reset_at)
 
       case Txn.q(
@@ -86,7 +86,7 @@ defmodule Tightbeam.AccountSelection do
   def pinned_exhausted_in_txn(txn, harness, host, account_id, observed_at, evidence, turn_seq, reset_at) do
     :ok = record_exhaustion_in_txn(txn, account_id, observed_at, evidence, turn_seq, reset_at)
 
-    if AccountSelectionReads.switching_enabled_in_txn?(txn, harness) and AccountSelectionReads.subscription_in_txn?(txn, account_id) do
+    if AccountSelectionReads.switching_enabled_in_txn?(txn, harness) and AccountSelectionReads.plan_login_in_txn?(txn, account_id) do
       case Txn.q(txn, "SELECT revision FROM account_serving WHERE harness=?1 AND host=?2 AND accountId=?3", [
              harness,
              host,
@@ -363,8 +363,9 @@ defmodule Tightbeam.AccountSelection do
       txn,
       """
       INSERT INTO account_recovery_due(accountId,requestedAt)
-      SELECT id,?3 FROM provider_accounts
-      WHERE harness=?1 AND host=?2 AND enabled=1 AND loginState='signed_in' AND kind='subscription'
+      SELECT id,?3 FROM provider_accounts account
+      WHERE harness=?1 AND host=?2 AND enabled=1 AND loginState='signed_in'
+        AND #{AccountSelectionReads.plan_login_sql("account")}
         AND EXISTS (SELECT 1 FROM harness_park_fences WHERE adapterKey=?1 || ':shared@' || ?2)
       ON CONFLICT(accountId) DO NOTHING
       """,
@@ -401,7 +402,7 @@ defmodule Tightbeam.AccountSelection do
       """
       UPDATE account_limits SET clearedAt=?2,clearCause='probe_succeeded'
       WHERE accountId=?1 AND scope='account' AND clearedAt IS NULL
-        AND EXISTS (SELECT 1 FROM provider_accounts WHERE id=?1 AND kind='subscription')
+        AND EXISTS (SELECT 1 FROM provider_accounts account WHERE id=?1 AND #{AccountSelectionReads.plan_login_sql("account")})
       """,
       [account_id, now]
     )
@@ -449,7 +450,8 @@ defmodule Tightbeam.AccountSelection do
       WHERE standing.scope='account' AND standing.clearedAt IS NULL
         AND EXISTS (
           SELECT 1 FROM turns delivered
-          JOIN provider_accounts account ON account.id=delivered.accountId AND account.kind='subscription'
+          JOIN provider_accounts account ON account.id=delivered.accountId
+            AND #{AccountSelectionReads.plan_login_sql("account")}
           WHERE delivered.seq=?1 AND delivered.status='delivered'
             AND delivered.accountId=standing.accountId AND delivered.startedAt>standing.observedAt
         )

@@ -226,6 +226,12 @@ defmodule Tightbeam.Harness.Fixture do
   def classify_subagent_event(_event), do: :skip
 
   @impl true
+  def failure_evidence(%{"data" => %{"errorKind" => "fixture_account_out"}}, _context),
+    do: %{class: "rate-limit-dead", account_quota?: true}
+
+  def failure_evidence(_reason, _context), do: %{}
+
+  @impl true
   def fetch_catalog(state) do
     fetch = get_in(state, [:options, :fixture_fetch]) || fn -> {:ok, :valid} end
 
@@ -298,6 +304,7 @@ defmodule Tightbeam.Harness.Fixture do
       cli_name: "fixture",
       cli_version: "fixture vector 1.0",
       probe_path: :discovered,
+      account_out: %{"data" => %{"errorKind" => "fixture_account_out"}},
       auth_events: [
         %{
           case: "positive",

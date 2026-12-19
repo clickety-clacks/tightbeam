@@ -15,7 +15,7 @@ defmodule Tightbeam.Harness.AntigravityTest do
     }
 
     assert {:error, %{code: "antigravity_interactive_disabled"}} =
-             Antigravity.native_onboarding(target)
+             Antigravity.account_sign_in(target, "/unused/home", [])
   end
 
   @tag :tmp_dir
@@ -52,9 +52,6 @@ defmodule Tightbeam.Harness.AntigravityTest do
 
     binary = paths.binary
     home = paths.home
-
-    assert {:ok, %{status: "native_login", binary: ^binary, home: ^home}} =
-             Antigravity.native_onboarding(target)
 
     assert {:ok, %{bin: ^binary, version: "1.5.22"}} = Antigravity.probe_cli(target)
     assert {:ok, launch} = Antigravity.prepare_launch(target, local, [])
