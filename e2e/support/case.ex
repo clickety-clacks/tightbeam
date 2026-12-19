@@ -63,17 +63,13 @@ defmodule Tightbeam.E2E.Case do
   def journey_ctx(context) do
     sandbox = Sandbox.start!(context)
     harness = sandbox.harness
-    device_id = "e2e-#{System.unique_integer([:positive])}"
-
-    {:ok, %{token: token}} =
-      SimClient.pair("127.0.0.1", sandbox.port, device_id: device_id, claimed_name: "e2e")
-
+    {:ok, %{token: token}} = Sandbox.pair(sandbox)
     {:ok, _main_key} = SimClient.seed_main("127.0.0.1", sandbox.port, token)
     {:ok, cli_token} = Tightbeam.ClientE2E.Substrate.cli_token(sandbox.base)
 
     {:ok, client} =
       SimClient.connect("127.0.0.1", sandbox.port, token,
-        device_id: device_id,
+        device_id: sandbox.device_id,
         cli_token: cli_token
       )
 
