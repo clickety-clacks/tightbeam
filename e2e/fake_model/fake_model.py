@@ -65,6 +65,10 @@ so it asks again only if the check was "unavailable" when it started. And the
 adapter reports what a session load found, rather than failing that load, only
 when the check takes over a second, so a "rejected" check takes longer.
 
+"used_up" lists the ChatGPT accounts that are out of usage at this moment.
+Their Responses requests are refused as reply.usage_limit refuses one, and their
+usage reads 100 percent.
+
 A rule matches when its "when.text" occurs in the latest user-authored text of
 the request. The first matching rule wins; otherwise "default" applies.
 
@@ -95,7 +99,7 @@ A shell reply for a request with no shell tool (a side request such as a title)
 falls back to "default".
 
 Each request is logged as one JSON line: method, path, API, header names (never
-values), model, stream flag, tool names, the rule applied and the reply kind.
+values), the ChatGPT account and Codex thread it names, model, stream flag, tool names, the rule applied and the reply kind.
 """
 import argparse
 import base64
@@ -116,14 +120,20 @@ def unsigned_jwt(claims):
 # What /oauth/token issues. Codex reads the plan and account out of the id
 # token and the expiry out of the access token; neither is checked by anyone.
 RENEWED_ACCESS_TOKEN = unsigned_jwt({"exp": 4102444800, "sub": "e2e-renewed"})
-RENEWED_ID_TOKEN = unsigned_jwt({
-    "email": "e2e@example.invalid",
-    "https://api.openai.com/auth": {
-        "chatgpt_plan_type": "pro",
-        "chatgpt_account_id": "e2e-account",
-        "chatgpt_user_id": "e2e-user",
-    },
-})
+
+
+def id_token(account, user="e2e-user"):
+    return unsigned_jwt({
+        "email": "%s@example.invalid" % user,
+        "https://api.openai.com/auth": {
+            "chatgpt_plan_type": "pro",
+            "chatgpt_account_id": account,
+            "chatgpt_user_id": user,
+        },
+    })
+
+
+RENEWED_ID_TOKEN = id_token("e2e-account")
 REJECTED_REFRESH_TOKEN = "e2e-rejected-refresh"
 
 GATE_RULE = {
@@ -313,6 +323,10 @@ class Handler(BaseHTTPRequestHandler):
             "api": api,
             "headers": sorted(k.lower() for k in self.headers.keys()),
         }
+        if self.headers.get("chatgpt-account-id"):
+            rec.update(account=self.headers["chatgpt-account-id"])
+        if self.headers.get("thread-id"):
+            rec.update(thread=self.headers["thread-id"])
         if req is not None:
             rec.update(model=req.model, stream=bool(req.body.get("stream")), tools=req.logged_tools())
             if "service_tier" in req.body:
@@ -387,6 +401,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, m)
         return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "unknown path"}})
 
+    def _used_up(self):
+        return self.headers.get("chatgpt-account-id") in self.script.get("used_up", [])
+
     def _login_accepted(self):
         return (self.script.get("codex_login") != "rejected"
                 and self.headers.get("authorization") == "Bearer " + RENEWED_ACCESS_TOKEN)
@@ -402,10 +419,11 @@ class Handler(BaseHTTPRequestHandler):
         if not accepted:
             return self._json(401, {"detail": "Could not parse your authentication token. Please try signing in again."})
         if path == "/backend-api/wham/usage":
-            window = {"used_percent": 1, "limit_window_seconds": 18000, "reset_after_seconds": 3600}
+            window = {"used_percent": 100 if self._used_up() else 1, "limit_window_seconds": 18000, "reset_after_seconds": 3600}
             return self._json(200, {"plan_type": "pro", "rate_limit": {"primary_window": window}})
+        account = self.headers.get("chatgpt-account-id") or "e2e-account"
         return self._json(200, {"accounts": [{
-            "id": "e2e-account", "account_id": "e2e-account", "workspace_backend_origin": "https://backend.invalid",
+            "id": account, "account_id": account, "workspace_backend_origin": "https://backend.invalid",
             "account_routing_override": "us"}]})
 
     def _account_models(self):
@@ -523,7 +541,7 @@ class Handler(BaseHTTPRequestHandler):
         if "shell" in reply and item is None:
             rule, reply = "default", self.script["default"]
         kind = "shell" if item is not None else "text"
-        if reply.get("usage_limit"):
+        if reply.get("usage_limit") or self._used_up():
             self._record("responses", req, rule, "usage_limit")
             return self._json(429, {"error": {"type": "usage_limit_reached", "plan_type": "pro",
                                               "message": "The usage limit has been reached"}})

@@ -48,10 +48,13 @@ defmodule Tightbeam.E2E.Sandbox do
   and waits until the gateway says the harness can run turns (`await_ready/3`).
   Registers teardown with `on_exit`.
 
+  `prepare` runs just before that first boot, with everything else in place, and
+  returns gateway environment variables to add.
+
   Returns the sandbox map, with `:gateway` set when boot succeeded. A failed
   boot raises after the sandbox is registered, so its evidence is kept.
   """
-  def start!(context) do
+  def start!(context, prepare \\ fn _sandbox -> [] end) do
     config = E2E.config()
     harness = E2E.harness!(context.harness)
     source = context.source
@@ -93,11 +96,12 @@ defmodule Tightbeam.E2E.Sandbox do
 
     sandbox = place_model_source!(sandbox, config, context)
     place_cli!(sandbox)
+    env = prepare.(sandbox)
 
     boot_opts = [
       package_dir: sandbox.package,
       repo_root: dir,
-      env: gateway_env(sandbox, config),
+      env: gateway_env(sandbox, config) ++ env,
       wrap: sandbox.wrap,
       boot_timeout_ms: 180_000
     ]

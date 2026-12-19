@@ -166,15 +166,13 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     })
   end
 
-  # Replaces the sandbox's placeholder API key with a ChatGPT login, and points
-  # Codex's own OpenAI provider at the scripted server.
+  # Starts the sandbox with a ChatGPT login in place of its placeholder API key,
+  # and with Codex's own OpenAI provider pointed at the scripted server.
   defp sign_in_shared(context, opts) do
-    ctx = journey_ctx(context)
-    {ctx, rows} = walk(ctx, ["J0"])
-    home = codex_home(ctx)
-    script!(ctx, "working")
-
-    seed = fn ->
+    prepare = fn ctx ->
+      home = codex_home(ctx)
+      script!(ctx, "working")
+      env = env(ctx, Keyword.fetch!(opts, :accounts))
       point_recovery_check!(ctx)
       File.write!(Path.join(home, "auth.json"), login_json("e2e"))
       File.chmod!(Path.join(home, "auth.json"), 0o600)
@@ -190,9 +188,13 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
           "last_health" => "onboarded"
         })
       )
+
+      env
     end
 
-    ctx = ctx |> restart(seed, env(ctx, Keyword.fetch!(opts, :accounts)))
+    ctx = journey_ctx(context, prepare)
+    {ctx, rows} = walk(ctx, ["J0"], %{"codex_login" => "working"})
+    script!(ctx, "working")
     answered!(ctx, ctx.main_key)
     {Map.put(ctx, :sessions, [ctx.main_key, spawn!(ctx, "other", [])]), rows}
   end

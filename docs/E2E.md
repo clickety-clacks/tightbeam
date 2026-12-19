@@ -134,6 +134,13 @@ the map.
   Also on the Codex leg, a route held after a usage limit must be released by a
   recovery turn on the engine sessions launch, with a `codex` on `PATH` that
   does not offer the model and with a host `CODEX_PATH` setting.
+  With provider accounts on and two Codex accounts signed in, an account that
+  runs out must hand its agents to the one with room, with no hold. When no
+  account has room, or automatic switching is off, the hold must stay while
+  usage is out, lift by itself when usage returns, and let the queued messages
+  run. A Codex agent moved between accounts while a background task it started
+  is still running must keep its conversation, leave one copy running, and not
+  be woken by the end of the task.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked
