@@ -1905,7 +1905,7 @@ defmodule Tightbeam.Acp.Adapter do
           end
 
         {:error, reason} ->
-          {:error, reason}
+          {:error, failed_prompt_reason(state.harness, reason, messages)}
       end
 
     GenServer.reply(from, reply)
@@ -1926,6 +1926,15 @@ defmodule Tightbeam.Acp.Adapter do
     if function_exported?(module, :prompt_result_error, 1) do
       module.prompt_result_error(reply)
     end
+  end
+
+  defp failed_prompt_reason(harness, reason, messages) do
+    module = adapter_harness(harness)
+    Code.ensure_loaded!(module)
+
+    if function_exported?(module, :failed_prompt_reason, 2),
+      do: module.failed_prompt_reason(reason, messages),
+      else: reason
   end
 
   defp next_prompt(state, sid) do

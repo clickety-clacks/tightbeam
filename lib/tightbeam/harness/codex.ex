@@ -1880,6 +1880,26 @@ defmodule Tightbeam.Harness.Codex do
     |> AdapterPatch.remote_result(detail, "codex")
   end
 
+  # codex-acp 2.16.1 streams why a turn failed as a message without an id, then
+  # fails the prompt with this placeholder. It leaves out codexErrorInfo when
+  # Codex gave none.
+  @impl true
+  def failed_prompt_reason(
+        %{"data" => %{"message" => "Codex turn failed."} = data} = reason,
+        messages
+      ) do
+    data = Map.put_new(data, "codexErrorInfo", "other")
+
+    with %{message_id: nil, text: text} <- List.last(messages),
+         text when text != "" <- String.trim(text) do
+      %{reason | "message" => text, "data" => Map.delete(data, "message")}
+    else
+      _ -> %{reason | "data" => data}
+    end
+  end
+
+  def failed_prompt_reason(reason, _messages), do: reason
+
   @impl true
   def failure_evidence(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}, _context),
     do: %{class: "rate-limit-dead", authoritative?: true}
@@ -1888,6 +1908,11 @@ defmodule Tightbeam.Harness.Codex do
   # error, usually without data.
   def failure_evidence(%{"code" => -32_003}, _context),
     do: %{class: "rate-limit-dead", authoritative?: true}
+
+  # Codex ran the turn, made its own retries and reported how it ended. The
+  # message is already in its thread, and the account and harness still work.
+  def failure_evidence(%{"code" => -32_603, "data" => %{"codexErrorInfo" => _}}, _context),
+    do: %{class: nil, adapter_retry?: true}
 
   def failure_evidence(reason, _context) do
     text = Tightbeam.Harness.FailureEvidence.evidence_text(reason)

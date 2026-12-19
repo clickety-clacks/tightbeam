@@ -161,13 +161,9 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
   # What each harness answers a prompt with once its account has run out.
   @account_out %{
     "codex" => %{
-      code: -32_603,
-      message: "Internal error",
-      data: %{
-        codexErrorInfo: "usageLimitExceeded",
-        message:
-          "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 8th, 2026 4:03 PM."
-      }
+      code: -32_003,
+      message:
+        "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 8th, 2026 4:03 PM."
     },
     # Captured from a real session.
     "claude" =>

@@ -58,6 +58,11 @@ the request. The first matching rule wins; otherwise "default" applies.
   reply.usage_limit
                with true, refuse a Responses request as an account that has
                used up its Codex plan is refused (429 usage_limit_reached).
+  reply.refuse
+               {"status", "body"}: refuse a Responses request with that status
+               and JSON body.
+  reply.fail   {"code", "message"}: start a Responses stream, send reply.text
+               if given, then end it as failed with that error.
   reply.shell  answer with one shell tool call running that command, in the
                form the request's tools call for (Anthropic Bash; Responses
                exec_command function, code-mode exec, or shell function; Chat
@@ -482,7 +487,10 @@ class Handler(BaseHTTPRequestHandler):
             self._record("responses", req, rule, "usage_limit")
             return self._json(429, {"error": {"type": "usage_limit_reached", "plan_type": "pro",
                                               "message": "The usage limit has been reached"}})
-        self._record("responses", req, rule, kind)
+        if reply.get("refuse"):
+            self._record("responses", req, rule, "refuse")
+            return self._json(reply["refuse"]["status"], reply["refuse"]["body"])
+        self._record("responses", req, rule, "fail" if reply.get("fail") else kind)
         if item is None:
             item = {"type": "message", "id": "msg_" + uuid.uuid4().hex[:24], "role": "assistant", "status": "completed",
                     "content": [{"type": "output_text", "annotations": [], "text": reply.get("text", "")}]}
@@ -507,6 +515,9 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(wait)
         self._event("response.output_item.done", {"type": "response.output_item.done", "sequence_number": next(seq),
                                                   "output_index": 0, "item": item})
+        if reply.get("fail"):
+            return self._event("response.failed", {"type": "response.failed", "sequence_number": next(seq),
+                                                   "response": dict(response, status="failed", error=reply["fail"])})
         self._event("response.completed", {"type": "response.completed", "sequence_number": next(seq),
                                            "response": dict(response, status="completed", output=[item], usage=usage)})
 
