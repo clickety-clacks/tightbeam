@@ -1609,6 +1609,10 @@ defmodule Tightbeam.ConditionFactsTest do
             {process_a, ctx.session.session_key},
             {process_b, other.session_key}
           ] do
+        # The scheduler can deliver between reads. Read the delivery rows first,
+        # so a wake still pending afterwards cannot have had any.
+        source_refs = Tightbeam.NoticeBatcher.source_refs(ctx.db, wake.wake_id)
+        turn_rows = turn_rows_for_source(ctx.db, wake.wake_id)
         recognized = Wakes.get(ctx.db, wake.wake_id)
 
         if ctx.matching_path == :dependency do
@@ -1626,8 +1630,8 @@ defmodule Tightbeam.ConditionFactsTest do
             assert status in ["queued", "delivered"]
 
           "pending" ->
-            assert Tightbeam.NoticeBatcher.source_refs(ctx.db, wake.wake_id) == []
-            assert turn_rows_for_source(ctx.db, wake.wake_id) == []
+            assert source_refs == []
+            assert turn_rows == []
         end
       end
 
