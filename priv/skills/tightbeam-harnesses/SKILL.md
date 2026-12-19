@@ -110,7 +110,10 @@ The full proof table lives in `harness-support.md`.
   `account-switching` on for a harness (off by default), unpinned Claude,
   Codex, Pi and Antigravity sessions move to another account when theirs runs
   out; each adapter recognises its own provider's error in
-  `failure_evidence/2`. See `docs/provider-accounts.md`.
+  `failure_evidence/2`. A conversation its harness no longer has is replaced by
+  a fresh one that receives the session's recent history, on every harness;
+  each adapter recognises that answer in `conversation_missing?/1`. See
+  `docs/provider-accounts.md`.
 Pi also has `DIV-PI-ACP-NO-SUBAGENT-EVENT`: pi-acp does not emit the ACP
 subagent start/stop envelopes Tightbeam's lineage recognizer consumes.
 
