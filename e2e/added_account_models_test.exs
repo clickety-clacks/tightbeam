@@ -75,10 +75,20 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     assert await(fn -> incidents(ctx) == ["open"] end), failure(ctx, "no incident opened")
     onboard_added!(ctx, path)
 
-    # What a sign-in records, and what starts the incident's recovery check.
-    scope = "#{E2E.machine()}:openai"
-    cli!(ctx, ["condition", "--kind", "credential-present", "--scope", scope])
-    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, fn -> :ok end, [])
+    # The mark a session's rejected sign-in leaves, without which the model list
+    # would not turn to the added account, and the record a sign-in leaves. At its
+    # next start the gateway sees that record is newer than the incident and runs
+    # the recovery check, with the login still refused.
+    {:ok, sandbox} =
+      Sandbox.restart(
+        ctx.sandbox,
+        fn ->
+          write_shared_metadata!(ctx, %{"terminal" => true, "last_health" => "revoked"})
+          record_sign_in!(ctx)
+        end,
+        []
+      )
+
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
 
     assert await(fn -> recoveries(ctx) != [] end), failure(ctx, "no recovery check ran")
@@ -103,6 +113,19 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     id
   end
 
+  defp record_sign_in!(ctx) do
+    sql =
+      "INSERT INTO condition_facts (ts, kind, scope, origin) VALUES " <>
+        "(#{System.system_time(:millisecond)}, 'credential-present', " <>
+        "'#{E2E.machine()}:openai', 'process:tightbeam')"
+
+    {out, code} =
+      System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), sql], stderr_to_stdout: true)
+
+    assert code == 0, out
+    :ok
+  end
+
   defp incidents(ctx) do
     sql = "SELECT state FROM terminal_credential_incidents WHERE harness='codex'"
     for row <- Substrate.query(ctx.base_dir, sql), do: row["state"]
@@ -123,12 +146,17 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     File.write!(file, JSON.encode!(login))
     File.chmod!(file, 0o600)
 
+    write_shared_metadata!(ctx, %{})
+    File.rm!(Path.join(ctx.base_dir, "bin/codex"))
+  end
+
+  defp write_shared_metadata!(ctx, marks) do
+    metadata = %{"provider" => "openai", "kind" => "subscription", "onboarded" => true}
+
     File.write!(
       Path.join([codex_home(ctx), ".tightbeam", "credential.json"]),
-      JSON.encode!(%{"provider" => "openai", "kind" => "subscription", "onboarded" => true})
+      JSON.encode!(Map.merge(metadata, marks))
     )
-
-    File.rm!(Path.join(ctx.base_dir, "bin/codex"))
   end
 
   # No Codex login on the machine, and a Claude one so that a session can start
