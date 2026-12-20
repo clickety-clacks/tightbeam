@@ -80,8 +80,8 @@ the request. The first matching rule wins; otherwise "default" applies.
                with true, refuse a Responses request as an account that has
                used up its Codex plan is refused (429 usage_limit_reached).
   reply.refuse
-               {"status", "body"}: refuse a Responses request with that status
-               and JSON body.
+               {"status", "body"}: refuse a Responses or Chat Completions request
+               with that status and JSON body.
   reply.fail   {"code", "message"}: start a Responses stream, send reply.text
                if given, then end it as failed with that error.
   reply.shell  answer with one shell tool call running that command, in the
@@ -588,6 +588,9 @@ class Handler(BaseHTTPRequestHandler):
         rule, reply = choose(self.script, req)
         if "shell" in reply and "bash" not in req.tool_names:
             rule, reply = "default", self.script["default"]
+        if reply.get("refuse"):
+            self._record("chat", req, rule, "refuse")
+            return self._json(reply["refuse"]["status"], reply["refuse"]["body"])
         kind = "shell" if "shell" in reply else "text"
         self._record("chat", req, rule, kind)
         chat_id = "chatcmpl-" + uuid.uuid4().hex[:24]

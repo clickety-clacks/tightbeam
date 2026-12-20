@@ -3793,9 +3793,9 @@ defmodule Tightbeam.Gateway do
     }
   end
 
-  defp prompt_with_attachment_outcomes(db, adapter, harness_session_id, prepared, opts) do
+  defp prompt_with_attachment_outcomes(db, prepared, prompt) do
     try do
-      result = Adapter.prompt(adapter, harness_session_id, prepared.content, opts)
+      result = prompt.()
       outcome = if match?({:ok, _}, result), do: :accepted, else: :unknown
       persist_attachment_attempts(db, prepared.attempts, outcome)
       result
@@ -3808,6 +3808,55 @@ defmodule Tightbeam.Gateway do
         persist_attachment_attempts(db, prepared.attempts, :unknown)
         :erlang.raise(kind, reason, __STACKTRACE__)
     end
+  end
+
+  defp prompt_turn(config, db, turn, runtime, prepared, path_plan, trace_dispatch) do
+    %{adapter: adapter, harness_session_id: sid, session: session, generation: generation} =
+      runtime
+
+    notes = Tightbeam.PathNotes.notes(path_plan)
+
+    prompt = fn session_id, event_key, input ->
+      Adapter.prompt(adapter, session_id, Tightbeam.PathNotes.append(input.content, notes),
+        trace_dispatch: &trace_dispatch.(&1, event_key),
+        session_key: turn.session_key,
+        turn_seq: turn.seq
+      )
+    end
+
+    prompt_with_attachment_outcomes(db, prepared, fn ->
+      result = prompt.(sid, "prompt:dispatched", prepared)
+
+      with {:error, reason} <- result,
+           true <- Harness.unused_conversation_lost?(session.harness, reason) do
+        fresh =
+          with_session_mutation_lock(session.session_key, fn ->
+            session = %{session | model: Org.get(db, session.session_key).model}
+
+            harness_session(
+              config,
+              db,
+              adapter,
+              generation,
+              session,
+              turn.seq,
+              turn,
+              {sid, reason}
+            )
+          end)
+
+        # A switch handoff already bound to this message is reused. A
+        # replacement can also have captured a handoff for this very turn.
+        input = %{prepared | content: prepared.incoming_content}
+
+        with {:ok, fresh_sid} <- fresh,
+             {:ok, retry} <- prepare_switch_context(db, turn, session, input, config) do
+          prompt.(fresh_sid, "prompt:dispatched:replacement", retry)
+        end
+      else
+        _ -> result
+      end
+    end)
   end
 
   defp persist_attachment_attempts(_db, [], _outcome), do: :ok
@@ -3838,7 +3887,13 @@ defmodule Tightbeam.Gateway do
         config
       )
 
-    prepare_switch_context(db, turn, session, prepared, config)
+    prepare_switch_context(
+      db,
+      turn,
+      session,
+      Map.put(prepared, :incoming_content, prepared.content),
+      config
+    )
   end
 
   defp prepare_switch_context(db, turn, session, prepared, config) do
@@ -4415,12 +4470,10 @@ defmodule Tightbeam.Gateway do
                stage(:checkout, checkout_adapter(session, config, turn)),
              {:ok,
               %{
-                harness_session_id: harness_session_id,
-                adapter: prompt_adapter,
                 generation: prompt_generation,
                 session: active_session,
                 identity_refresh_revision: identity_refresh_revision
-              }} <-
+              } = runtime} <-
                stage(
                  :session,
                  with_session_mutation_lock(turn.session_key, fn ->
@@ -4471,16 +4524,18 @@ defmodule Tightbeam.Gateway do
              {:ok, result} <-
                stage_with_session(
                  :prompt,
-                 prompt_with_attachment_outcomes(
+                 prompt_turn(
+                   config,
                    db,
-                   prompt_adapter,
-                   harness_session_id,
-                   Tightbeam.PathNotes.annotate(prepared_prompt, path_plan),
-                   trace_dispatch: fn request_id ->
+                   turn,
+                   runtime,
+                   prepared_prompt,
+                   path_plan,
+                   fn request_id, event_key ->
                      result =
                        DB.owed_work(fn ->
                          Tightbeam.TurnLifecycle.append(db, turn.seq, %{
-                           event_key: "prompt:dispatched",
+                           event_key: event_key,
                            producer_event_id:
                              "acp:#{turn.owner_lease}:request:#{request_id}:prompt-dispatched",
                            kind: "prompt_dispatched",
@@ -4499,9 +4554,7 @@ defmodule Tightbeam.Gateway do
                        do: Tightbeam.HarklightReceipts.dispatched(turn.seq)
 
                      result
-                   end,
-                   session_key: turn.session_key,
-                   turn_seq: turn.seq
+                   end
                  ),
                  active_session
                ) do
@@ -5445,7 +5498,7 @@ defmodule Tightbeam.Gateway do
       )
   end
 
-  defp harness_session(config, db, adapter, generation, session, turn_seq, route) do
+  defp harness_session(config, db, adapter, generation, session, turn_seq, route, lost \\ nil) do
     slot = route_slot(route)
     account_id = Map.get(route, :account_id)
 
@@ -5492,13 +5545,21 @@ defmodule Tightbeam.Gateway do
 
         pointer ->
           leave_engine(config, db, session, pointer, route)
+          sid = pointer.harness_session_id
+
+          lost_reason =
+            case lost do
+              {^sid, reason} -> reason
+              _ -> nil
+            end
 
           # The adapter PROCESS is the authority on residency: stamped
           # generations reset across boots and can spuriously match.
-          case account_residency(adapter, pointer.harness_session_id, changed_account?) do
-            true ->
-              sid = pointer.harness_session_id
+          residency =
+            if lost_reason, do: false, else: account_residency(adapter, sid, changed_account?)
 
+          case residency do
+            true ->
               with :ok <- push_known_model_for_turn(adapter, sid, session.model),
                    :ok <-
                      Tightbeam.ProviderAccounts.record_pointer_account(
@@ -5541,15 +5602,22 @@ defmodule Tightbeam.Gateway do
                       )
                     end
 
-                    loaded = load.()
+                    {loaded, missing?} =
+                      case lost_reason do
+                        nil ->
+                          loaded = load.()
 
-                    # Claude's adapter gives the same answer when its program
-                    # dies while starting, so ask again before giving up the
-                    # conversation.
-                    loaded =
-                      if missing_conversation?(harness, loaded), do: load.(), else: loaded
+                          # Claude's adapter gives the same answer when its program
+                          # dies while starting, so ask again before giving up the
+                          # conversation.
+                          loaded =
+                            if missing_conversation?(harness, loaded), do: load.(), else: loaded
 
-                    missing? = missing_conversation?(harness, loaded)
+                          {loaded, missing_conversation?(harness, loaded)}
+
+                        reason ->
+                          {{:error, reason}, true}
+                      end
 
                     # Branch on the classification; a returned error keeps its
                     # carrier for the turn record.
