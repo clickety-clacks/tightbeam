@@ -190,6 +190,9 @@ the map.
   on, several Pi sessions answer side by side on the shared login and on an
   added account. While they run, an account cannot be removed, and replacing
   its key stops them and starts them again on the new one.
+  It also adds a satellite, a second base directory behind its own `sshd` on
+  the same machine, signs Pi in there, and checks that Pi answers, comes back
+  after a gateway restart and stops, with provider accounts off and on.
 - **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
   both directly and as `node tightbeam-select`, from an install root under a
   package.json that says `"type": "module"` and from one with no package.json
