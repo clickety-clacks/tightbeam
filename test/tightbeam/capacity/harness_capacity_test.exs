@@ -340,6 +340,14 @@ defmodule Tightbeam.Capacity.HarnessCapacityTest do
                  by_id(@agy_windows, ~w(id scope model usedPercent windowSeconds resetsAt))
       end
 
+      # The provider answered, so each found login is signed in and selectable.
+      for id <- [first, later] do
+        assert %{"loginState" => "signed_in", "loginReason" => "ok", "signedInAt" => nil} =
+                 ProviderAccounts.get(ctx.db, id)
+
+        assert {:ok, {:ok, _revision}} = ProviderAccounts.use_account(ctx.db, id, 0)
+      end
+
       assert {501, %{"error" => %{"code" => "CAPACITY_UNSUPPORTED"}}} =
                get(ctx.db, "/api/capacity/#{pi}")
 
@@ -472,6 +480,9 @@ defmodule Tightbeam.Capacity.HarnessCapacityTest do
       assert {:ok, %{results: [result]}} = Service.usage(ctx.db, Service, :wait)
       assert result.status == "error"
       assert %{code: "CREDENTIAL_MISSING"} = result.error
+
+      assert %{"loginState" => "unknown"} =
+               ProviderAccounts.for_slot(ctx.db, @satellite, "antigravity", "shared")
 
       assert %{providers: %{"antigravity" => %{accounts: %{"reauthRequired" => 1}}}} =
                Service.health(ctx.db)

@@ -386,10 +386,14 @@ defmodule Tightbeam.AccountSelection do
            [id]
          ) do
       [[harness, host]] ->
-        :ok =
-          fence_callback(:begin_park, [txn, harness, host])
-
-        request_probe_in_txn(txn, id, now)
+        # The park makes a successful check the only way out. Without a check the
+        # route keeps the hold it has, with its own timer.
+        if fence_callback(:probe_supported?, [harness]) do
+          :ok = fence_callback(:begin_park, [txn, harness, host])
+          request_probe_in_txn(txn, id, now)
+        else
+          :ok
+        end
 
       [] ->
         :ok
