@@ -3474,6 +3474,7 @@ defmodule Tightbeam.Schema do
     :ok = Tightbeam.Wakes.ensure_terminal_retry_schema(db)
     :ok = run_storage_steps(db, @wake_storage_upgrade_phase, __MODULE__)
     :ok = ensure_session_account_pins(db)
+    :ok = ensure_user_related_accounts(db)
 
     if Tightbeam.AccountWriter.enabled?(%{provider_accounts_enabled: provider_accounts_enabled}),
       do: :ok = Tightbeam.AccountWriter.ensure_schema(db)
@@ -3507,6 +3508,24 @@ defmodule Tightbeam.Schema do
           accountId TEXT NOT NULL,
           pinnedAt INTEGER NOT NULL,
           pinnedBy TEXT
+        )
+        """)
+      end)
+
+    :ok
+  end
+
+  # A user's accounts on other services; see Tightbeam.UserAccounts.
+  defp ensure_user_related_accounts(db) do
+    {:ok, _} =
+      DB.transaction(db, fn txn ->
+        Txn.exec(txn, """
+        CREATE TABLE IF NOT EXISTS user_related_accounts (
+          userId TEXT NOT NULL REFERENCES users(userId),
+          service TEXT NOT NULL,
+          account TEXT NOT NULL,
+          isDefault INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (userId, service, account)
         )
         """)
       end)

@@ -62,6 +62,7 @@ defmodule Tightbeam.Gateway do
     Supervision,
     TerminalCredentialFailure,
     Unroutable,
+    UserAccounts,
     Wakes,
     WorkspaceCleanup,
     WorkItems,
@@ -1820,6 +1821,15 @@ defmodule Tightbeam.Gateway do
             user -> %{user: StateResources.user(user)}
           end
         end),
+      {"user-accounts", []} => fn call ->
+        UserAccounts.list(db, principal_caller(db, call)[:owner_user_id], call.params)
+      end,
+      {"user-account-add", []} => fn call ->
+        UserAccounts.add(db, principal_caller(db, call)[:owner_user_id], call.params)
+      end,
+      {"user-account-remove", []} => fn call ->
+        UserAccounts.remove(db, principal_caller(db, call)[:owner_user_id], call.params)
+      end,
       {"read-marker-set", ["read_marker.updated"]} => fn call ->
         read_marker_result(db, call, :set)
       end,

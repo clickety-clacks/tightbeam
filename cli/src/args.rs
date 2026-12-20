@@ -1859,6 +1859,25 @@ COMMANDS:
       accounts enable|disable|remove|verify <accountId>
       Enable and disable change one login’s eligibility.
 
+  user-accounts [--user <userId>]
+      List the accounts a user has on other services, such as github or jira,
+      and which one is the default for each. Without --user, this is the
+      calling session's own user; the result names the user. Use the list to
+      choose an account or to find where to reach someone. It guides agents and
+      restricts nothing. Tightbeam stores each service and account as given and
+      does not check them. `tightbeam accounts` is separate: it manages model
+      provider logins.
+  user-account-add <service> <account> [--default] [--user <userId>]
+      Add an account to a user's list. Use --default to make a new or already
+      listed account the user's default for that service:
+        tightbeam user-account-add github octocat --default
+        tightbeam user-account-add jira sam@example.com --user sam
+      <account> is the name the service or its own tool uses. Never put a
+      password, key, token or other secret here: anyone in the organization can
+      read the list.
+  user-account-remove <service> <account> [--user <userId>]
+      Remove an account from a user's list.
+
   config get default-archetype|default-priority  read an organization default
   config set default-archetype <name>            set the default spawn archetype
   config set default-priority <0..8>              set the default card priority
