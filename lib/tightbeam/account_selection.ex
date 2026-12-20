@@ -520,13 +520,14 @@ defmodule Tightbeam.AccountSelection do
 
   # With a recovery check, the check resolves an incident on whichever account
   # it finds room. Without one, a turn does, on the account whose reset lifted
-  # the hold after the last failure.
+  # the hold after the last failure, which now serves.
   defp reset_account_served_in_txn?(txn, turn_seq, observed_at) do
     case Txn.q(
            txn,
            """
            SELECT account.harness FROM turns served
            JOIN provider_accounts account ON account.id=served.accountId
+           JOIN account_serving serving ON serving.accountId=account.id
            JOIN account_limits passed ON passed.accountId=account.id AND passed.scope='account'
            WHERE served.seq=?1 AND served.status='delivered' AND passed.clearedAt>?2
              AND passed.clearCause IN ('reset_passed','assumed_expiry')

@@ -1075,6 +1075,47 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       assert turn(ctx.db, next) == ["delivered", nil, shared]
     end
 
+    test "with switching off, another #{harness} account's reset does not lift the hold", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two, pinned] = sessions!(ctx, harness, 3)
+      assert %{ok: true} = tune_account(ctx, pinned, second)
+      run_out!(ctx, login_of(ctx, harness, second), account_out(harness, "12min", "12m"))
+      out = send_message(ctx, pinned, "PINNED_LIMITED")
+      assert_receive {:turn_terminal, ^pinned, ^out}, 10_000
+      limit = standing_limit(ctx, second)
+
+      # The serving account's own hold: its provider's answer, met by two sessions.
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "3 days", "72h"))
+      for key <- [one, two], do: send_message(ctx, key, "LIMITED")
+      wait_until(fn -> fenced?(ctx, harness) end)
+
+      has_room!(ctx, harness, second)
+      reach_reset!(ctx, limit)
+      assert fenced?(ctx, harness)
+      assert %{"accountId" => ^shared} = ProviderAccounts.serving(ctx.db, harness, @host)
+    end
+
+    test "a #{harness} hold outlives switching being turned off, until its own account's reset",
+         ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "12min", "12m"))
+      run_out!(ctx, login_of(ctx, harness, second), account_out(harness, nil, nil))
+      held = hold!(ctx, harness, one, two)
+      [first, later] = Enum.map([shared, second], &standing_limit(ctx, &1))
+      assert %{value: %{^harness => "off"}} = set_switching(ctx, harness, "off")
+
+      reach_reset!(ctx, first)
+      assert fenced?(ctx, harness)
+      has_room!(ctx, harness, second)
+      reach_reset!(ctx, later)
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, second]
+    end
+
     test "a #{harness} hold whose engines are still closing at the reset lifts once they have",
          ctx do
       harness = unquote(harness)
