@@ -153,7 +153,7 @@ defmodule Tightbeam.StaleTurnSettlementTest do
   end
 
   test "authorized cancel is atomic, replay-safe, private, and releases queued work", ctx do
-    target = stale_turn!(ctx.db, "k1", "phantom", 42)
+    target = stale_turn!(ctx.db, "k1", "phantom after replacement", [41, 42])
     successor = enqueue!(ctx.db, "k1", "successor")
     call = settle_call("k1", target, "cancel", "operator confirmed phantom", "settle-1")
 
@@ -315,7 +315,7 @@ defmodule Tightbeam.StaleTurnSettlementTest do
     send(:sys.get_state(lane, 60_000).task_pid, {:release_runner, lane_live})
     assert eventually(fn -> turn_status(ctx.db, lane_live) == "delivered" end)
 
-    provider_live = stale_turn!(ctx.db, "k2", "provider live", 2)
+    provider_live = stale_turn!(ctx.db, "k2", "replacement provider request is live", [1, 2])
     conn = Adapter.conn(ctx.adapter)
 
     pending =
@@ -738,16 +738,17 @@ defmodule Tightbeam.StaleTurnSettlementTest do
     refute Tightbeam.Idempotency.settlement(ctx.db, request.principal, request.idempotency_key)
   end
 
-  defp stale_turn!(db, session_key, prompt, request_id) do
+  defp stale_turn!(db, session_key, prompt, request_ids) do
     seq = enqueue!(db, session_key, prompt)
     assert {:ok, %{owner_lease: lease}} = Ledger.claim_next(db, session_key, "stale-fixture")
     assert :ok = Ledger.stamp_adapter(db, seq, 1)
 
-    if request_id do
+    for {request_id, index} <- request_ids |> List.wrap() |> Enum.with_index() do
       assert :ok =
                TurnLifecycle.append(db, seq, %{
-                 event_key: "prompt:dispatched",
-                 producer_event_id: "fixture:prompt:#{seq}",
+                 event_key:
+                   if(index == 0, do: "prompt:dispatched", else: "prompt:dispatched:replacement"),
+                 producer_event_id: "fixture:prompt:#{seq}:#{request_id}",
                  kind: "prompt_dispatched",
                  stage: "prompt",
                  outcome: "dispatched",
