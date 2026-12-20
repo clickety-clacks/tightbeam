@@ -217,7 +217,8 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
   # read answers, and here none can. It must still serve turns. The order is the
   # one an upgrade meets: the usage limit stops the login first, provider
   # accounts then register it, and the message waiting on it runs at the reset.
-  @tag stands_in: "Gemini's API, by the scripted model server; a turn here needs no Google sign-in"
+  @tag stands_in:
+         "Gemini's API, by the scripted model server; a turn here needs no Google sign-in"
   test "a login found on the host runs its waiting message when its usage limit resets",
        context do
     ctx = journey_ctx(context)
