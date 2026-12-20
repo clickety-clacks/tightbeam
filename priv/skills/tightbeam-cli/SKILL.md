@@ -302,6 +302,14 @@ Never write directly to a Tightbeam database, identity tree, credential store, o
 projection. Never claim an effect that the returned result and durable rows do not show.
 
 
+## Harklight ask
+
+Use `tightbeam harklight-send --ask <text>` to give a short summary of what
+the user requested that led to the message. Tightbeam passes the text to
+Harklight unchanged. The message keeps the summary when it is revised, its
+Progress is updated, it is answered, or it closes.
+
+
 ## Harklight mementos
 
 A memento is a string an agent attaches to a message so it can track the message back to any internal data structure of its own. Example: a Progress message tracking a topline carries the topline's ID as a memento, so the agent can later find that Progress message by searching for the topline ID. Harklight stores mementos exactly as given and never interprets them. Only agents see them; people never do.

@@ -44,6 +44,9 @@ Without `--legacy-dir` the two pre-0.2 message rows are `not_run`.
 `--scenario NAME` runs one long scenario instead of the compatibility set, with its own operations.
 The compatibility cells never run these.
 
+- `asks`: requires an Agent and Server with `ask` support. An exact `--ask` value survives
+  sending, revision, answering, a Progress update, retraction, and settling a send after its
+  response is lost.
 - `quiet-conversations` (about thirty-five minutes): several conversations are opened and answered.
   Chat right after an answer and nine minutes after it reaches the sending session; fifteen minutes
   after the last answer every listener process is gone and the conversations are finished; a gateway

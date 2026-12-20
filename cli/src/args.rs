@@ -266,6 +266,7 @@ pub enum Command {
         message_type: String,
         message_kind: Option<String>,
         importance: Option<String>,
+        ask: Option<String>,
         stake: Option<String>,
         by_when: Option<String>,
         reply: bool,
@@ -1301,7 +1302,7 @@ COMMANDS:
       Accept one Harklight Agent v1 capture object from stdin.
   harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>]
       [--type fyi|request|progress] [--kind blocker|success]
-      [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
+      [--importance low|normal|high|now] [--ask <text>] [--stake <text>] [--by-when <RFC3339>]
       [--reply] [--supersedes <id>]... [--memento <value>]...
       [--body <text>] [--choices-json <array>] [--choice-groups-json <array>]
       [--files-json <array>] [--answer-ui <path>]
@@ -1315,6 +1316,8 @@ COMMANDS:
       Use --type progress with --progress, or supply --progress to infer the type.
       --blocked marks Progress as blocked and shows the reason. It can be used
       with --next-update-due.
+      Use --ask for a short summary of what the user requested that led to this message.
+      Tightbeam passes the text to Harklight unchanged.
       For Progress, --next-update-due says when you will update it next: an RFC 3339
       time or a duration from now such as 45m, 6h or 2d. Harklight's default is one
       day. If it is below 100% and not updated by then, a reminder arrives as a wake.
@@ -3745,6 +3748,7 @@ fn parse_flags(
                             | "type"
                             | "kind"
                             | "importance"
+                            | "ask"
                             | "stake"
                             | "by-when"
                             | "reply"
@@ -3768,7 +3772,7 @@ fn parse_flags(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--memento <value>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--ask <text>] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--memento <value>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3859,6 +3863,9 @@ fn parse_flags(
                         .map_err(|_| format!("--{name} must be a JSON array of strings")),
                 }
             };
+            if parsed.missing_values.contains("ask") {
+                return Err("--ask requires a value".to_owned());
+            }
             let sender_identity = identity(flags)?;
             Ok(Command::HarklightSend {
                 identity: sender_identity,
@@ -3868,6 +3875,7 @@ fn parse_flags(
                 message_type,
                 message_kind: flags.get("kind").cloned(),
                 importance: flags.get("importance").cloned(),
+                ask: flags.get("ask").cloned(),
                 stake: flags.get("stake").cloned(),
                 by_when: flags.get("by-when").cloned(),
                 reply: flags.contains_key("reply"),
@@ -7066,6 +7074,7 @@ mod tests {
                 message_type: "request".to_owned(),
                 message_kind: Some("blocker".to_owned()),
                 importance: Some("high".to_owned()),
+                ask: None,
                 stake: Some("the demo slips".to_owned()),
                 by_when: Some("2026-11-01T17:00:00Z".to_owned()),
                 reply: true,

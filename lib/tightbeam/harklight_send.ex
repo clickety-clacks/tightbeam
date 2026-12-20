@@ -1654,7 +1654,7 @@ defmodule Tightbeam.HarklightSend do
   defp inputs(params) do
     allowed =
       ~w(
-        harklight_session sender_id title message_type message_kind importance stake by_when reply
+        harklight_session sender_id title message_type message_kind importance ask stake by_when reply
         body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
         progress_plan_json blocked next_update_due account mementos
       )a
@@ -1807,6 +1807,7 @@ defmodule Tightbeam.HarklightSend do
            message_type: message_type,
            message_kind: message_kind,
            importance: importance,
+           ask: params[:ask],
            stake: stake,
            by_when: by_when,
            supplied_type: supplied_type,

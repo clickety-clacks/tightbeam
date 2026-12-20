@@ -670,6 +670,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             message_type,
             message_kind,
             importance,
+            ask,
             stake,
             by_when,
             reply,
@@ -726,6 +727,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = importance {
                 params.push(string_field("importance", value));
+            }
+            if let Some(value) = ask {
+                params.push(string_field("ask", value));
             }
             if let Some(value) = stake {
                 params.push(string_field("stake", value));
