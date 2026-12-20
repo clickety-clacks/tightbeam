@@ -2083,7 +2083,7 @@ defmodule Tightbeam.Ledger do
   def end_turns_in_txn(_txn, [], _terminal, _kind, _opts), do: []
 
   def end_turns_in_txn(%Txn{} = txn, seqs, terminal, kind, opts) do
-    Enum.flat_map(terminal_effects(kind), fn
+    run = fn
       :history ->
         Enum.each(seqs, &append_terminal_in_txn(txn, &1, terminal, opts))
         []
@@ -2148,6 +2148,10 @@ defmodule Tightbeam.Ledger do
 
       :interrupted_health ->
         interrupted_health_in_txn(txn, seqs, terminal, Keyword.fetch!(opts, :settled_at))
+    end
+
+    Enum.flat_map(terminal_effects(kind), fn effect ->
+      Txn.side_record(txn, "turn end #{effect}", fn -> run.(effect) end) || []
     end)
   end
 

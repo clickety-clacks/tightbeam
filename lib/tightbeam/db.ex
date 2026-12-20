@@ -764,6 +764,7 @@ defmodule Tightbeam.DB do
             query_trace: term(),
             notice_occurrence: {String.t(), String.t() | nil, reference()} | nil,
             settled_notice_occurrence?: boolean(),
+            spare_side_records?: boolean(),
             fenced_archetypes: MapSet.t(),
             deadline: integer() | :infinity
           }
@@ -774,6 +775,7 @@ defmodule Tightbeam.DB do
       :query_trace,
       :notice_occurrence,
       settled_notice_occurrence?: false,
+      spare_side_records?: false,
       fenced_archetypes: MapSet.new(),
       deadline: :infinity
     ]
@@ -839,6 +841,37 @@ defmodule Tightbeam.DB do
       :ok
     end
 
+    @doc """
+    Run a step that accompanies a transaction's main result. Its failure rolls
+    the transaction back like any other, unless the transaction was told to
+    spare side records: then only this step is undone and logged.
+    """
+    def side_record(%__MODULE__{spare_side_records?: false}, _label, fun), do: fun.()
+
+    def side_record(%__MODULE__{} = txn, label, fun) do
+      handoffs = handoff_checkpoint(txn)
+      row_commits = Tightbeam.DB.row_commit_checkpoint(txn)
+      :ok = exec(txn, "SAVEPOINT side_record")
+
+      try do
+        result = fun.()
+        :ok = exec(txn, "RELEASE side_record")
+        result
+      rescue
+        error ->
+          :ok = exec(txn, "ROLLBACK TO side_record")
+          :ok = exec(txn, "RELEASE side_record")
+          restore_handoffs(txn, handoffs)
+          Tightbeam.DB.restore_row_commits(txn, row_commits)
+
+          Logger.error(
+            "#{label} was not recorded: #{Tightbeam.ErrorDiagnostic.safe_log_summary(error)}"
+          )
+
+          nil
+      end
+    end
+
     @doc "Run one SQL statement inside the transaction; returns rows (positional lists)."
     @spec q(t(), String.t(), [term()]) :: [Tightbeam.DB.row()]
     def q(%__MODULE__{conn: conn, query_trace: trace} = txn, sql, params \\ []) do
@@ -879,6 +912,15 @@ defmodule Tightbeam.DB do
   def record_row_commit(%Txn{conn: conn}, transition) when is_map(transition) do
     key = row_commit_key(conn)
     Process.put(key, [transition | Process.get(key, [])])
+    :ok
+  end
+
+  @doc false
+  def row_commit_checkpoint(%Txn{conn: conn}), do: Process.get(row_commit_key(conn), [])
+
+  @doc false
+  def restore_row_commits(%Txn{conn: conn}, checkpoint) do
+    Process.put(row_commit_key(conn), checkpoint)
     :ok
   end
 
