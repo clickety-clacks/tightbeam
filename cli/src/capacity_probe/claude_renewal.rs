@@ -54,10 +54,32 @@ fn warn(category: &str) {
     let _ = writeln!(io::stderr().lock(), "Claude renewal: {category}");
 }
 
+/// Renew the login in `home` through Claude's own commands.
+///
+/// `claude plugin list` renews an expired access token and saves it before it
+/// exits, without a model call. `claude auth status` does so only in a home
+/// Claude has never used, but its exit status says whether Claude is signed in.
+/// That check is needed because Claude blanks the login file, and still exits
+/// 0, when the sign-in service refuses the renewal.
 pub(super) fn renew(home: &Path, binary: &Path) -> Result<i32, RunError> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+
+    match claude(home, binary, ["plugin", "list"], deadline)? {
+        0 => {}
+        status => return Ok(status),
+    }
+
+    let status = claude(home, binary, ["auth", "status"], deadline)?;
+    if status != 0 {
+        warn("signed out");
+    }
+    Ok(status)
+}
+
+fn claude(home: &Path, binary: &Path, args: [&str; 2], deadline: Instant) -> Result<i32, RunError> {
     let mut command = Command::new(binary);
     command
-        .args(["auth", "status"])
+        .args(args)
         .current_dir(home)
         .env("CLAUDE_CONFIG_DIR", home)
         .env("DISABLE_AUTOUPDATER", "1")
@@ -71,20 +93,15 @@ pub(super) fn renew(home: &Path, binary: &Path) -> Result<i32, RunError> {
         .stderr(Stdio::null())
         .process_group(0);
 
-    let (_, status) = supervise(
-        command,
-        "Claude credential renewal",
-        Instant::now() + Duration::from_secs(15),
-        |child| {
-            while !child.exited()? {
-                if let Some(error) = child.interrupted().or_else(|| child.expired()) {
-                    return Err(error);
-                }
-                child.wait(None);
+    let (_, status) = supervise(command, "Claude credential renewal", deadline, |child| {
+        while !child.exited()? {
+            if let Some(error) = child.interrupted().or_else(|| child.expired()) {
+                return Err(error);
             }
-            Ok(())
-        },
-    )?;
+            child.wait(None);
+        }
+        Ok(())
+    })?;
 
     if status.signal().is_some() {
         warn("child terminated by signal");

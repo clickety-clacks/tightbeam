@@ -23,6 +23,7 @@ defmodule Tightbeam.Spinup do
     module = Harness.module!(harness)
     credential_provider = Keyword.get(opts, :credential_provider, module.credential_provider())
     credential_names = Keyword.get(opts, :credential_names)
+    slot = Keyword.get(opts, :account_slot, "shared")
 
     {result, detail} =
       case Map.fetch(Placement.hosts(config.base_dir, db), host_name) do
@@ -44,7 +45,7 @@ defmodule Tightbeam.Spinup do
               :error -> target
             end
 
-          ensure_host(target, module, credential_provider, credential_names, config, db)
+          ensure_host(target, module, credential_provider, credential_names, slot, config, db)
       end
 
     :ok = EventLog.lifecycle(db, "spinup", "#{harness}@#{host_name}", detail)
@@ -243,14 +244,14 @@ defmodule Tightbeam.Spinup do
       " (reinstall the ACP adapters on #{target.host_name}, then verify the ACP adapter installation on #{target.host_name} produced an executable at #{path})"
   end
 
-  defp ensure_host(target, Tightbeam.Harness.Antigravity, _provider, _names, _config, _db) do
+  defp ensure_host(target, Tightbeam.Harness.Antigravity, _provider, _names, _slot, _config, _db) do
     case Tightbeam.Harness.Antigravity.native_ready(target) do
       :ok -> {:ok, "verified Antigravity executable and dedicated profile on the execution host"}
       {:error, denial} -> {{:error, denial}, "DENIED: #{denial.message}"}
     end
   end
 
-  defp ensure_host(target, module, credential_provider, credential_names, config, db) do
+  defp ensure_host(target, module, credential_provider, credential_names, slot, config, db) do
     host = target.host_config
 
     reachability =
@@ -325,7 +326,7 @@ defmodule Tightbeam.Spinup do
                         Map.put_new(config, :db, db),
                         target,
                         module.id(),
-                        "shared"
+                        slot
                       )
 
                     if credential_home != home or

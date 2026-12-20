@@ -120,10 +120,10 @@ defmodule Tightbeam.E2E.Accounts do
   Has every account in `used_up` refused as out of usage, and answers the
   others: `ASK-A` gets `DONE-A`, and so on. Claude sends a message it was
   refused again with the next one, so the last letter in a request counts.
-  `rules` come before those. `codex_login` is whether OpenAI accepts the Codex
-  login (see `e2e/fake_model/fake_model.py`).
+  `rules` come before those. `extra` overrides the scripted server defaults
+  (see `e2e/fake_model/fake_model.py`).
   """
-  def script!(ctx, used_up, rules \\ [], codex_login \\ "working") do
+  def script!(ctx, used_up, rules \\ [], extra \\ %{}) do
     asks =
       for n <- ?Z..?A//-1,
           do: %{
@@ -132,12 +132,18 @@ defmodule Tightbeam.E2E.Accounts do
             "reply" => %{"text" => "DONE-#{<<n>>}"}
           }
 
-    Scripted.script!(ctx.sandbox.scripted, %{
-      "codex_login" => codex_login,
-      "used_up" => used_up,
-      "rules" => rules ++ asks,
-      "default" => %{"text" => "OK"}
-    })
+    Scripted.script!(
+      ctx.sandbox.scripted,
+      Map.merge(
+        %{
+          "codex_login" => "working",
+          "used_up" => used_up,
+          "rules" => rules ++ asks,
+          "default" => %{"text" => "OK"}
+        },
+        extra
+      )
+    )
   end
 
   def accounts(ctx) do

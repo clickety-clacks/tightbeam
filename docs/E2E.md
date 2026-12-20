@@ -120,7 +120,10 @@ the map.
   be the bundled engine's when `codex` on `PATH` is another version or absent,
   and the `CODEX_PATH` engine's when that is set. A session on a second Codex
   account whose conversation was created but never prompted must get a fresh one
-  after a gateway restart, with its waiting message run there once. It turns
+  after a gateway restart, with its waiting message run there once. With no
+  shared Codex login, a signed-in added account's models must be listed, and
+  sessions must run on it pinned, unpinned and moved from Claude; it must not
+  clear a shared login's rejection. It turns
   Fast on and off for
   a Codex session on the real adapter and requires the session status and the
   speed Codex asks the model for to follow, including for a session that starts
@@ -132,7 +135,9 @@ the map.
   A turn Codex fails for another reason (the model
   is unsupported or overloaded, requests are throttled, the context is full)
   must show that reason once, must not be sent again and must not hold the
-  route. OpenAI's account model list and sign-in token
+  route. When a record saved alongside an answer fails, the answer must still be
+  saved once and reach the open chat, and an answer that cannot be saved must
+  never leave its turn delivered. OpenAI's account model list and sign-in token
   renewal are stood in for by the scripted model server, and its device sign-in
   by a placeholder `codex login`. A test module limits itself to some
   harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
@@ -200,8 +205,13 @@ the map.
   compatibility harness pins, so it needs no credential. With provider accounts
   on, several Pi sessions answer side by side on the shared login and on an
   added account. While they run, an account cannot be removed, and replacing
-  its key stops them and starts them again on the new one. Signing in again on
-  a shared login that needs a sign-in runs the messages held on it.
+  its key stops them and starts them again on the new one. With both accounts
+  out of usage, the hold must lift at the earlier of their resets and the
+  waiting messages run. Signing in again on a shared login that needs a
+  sign-in runs the messages held on it.
+  It also adds a satellite, a second base directory behind its own `sshd` on
+  the same machine, signs Pi in there, and checks that Pi answers, comes back
+  after a gateway restart and stops, with provider accounts off and on.
 - **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
   both directly and as `node tightbeam-select`, from an install root under a
   package.json that says `"type": "module"` and from one with no package.json

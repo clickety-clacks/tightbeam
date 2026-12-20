@@ -40,6 +40,28 @@ defmodule Tightbeam.Harness.SignInRenewal do
   end
 
   @doc """
+  Why a sign-in was not renewed, for the log: the codes its adapter gave.
+  Text a harness printed is left out.
+  """
+  @spec not_renewed_reason(term()) :: String.t()
+  def not_renewed_reason(:ok), do: "the renewal ran but left the sign-in unchanged"
+
+  def not_renewed_reason({:error, reason}) do
+    case reason_codes(reason) do
+      [] -> "no reason code"
+      codes -> Enum.join(codes, " ")
+    end
+  end
+
+  defp reason_codes(code) when is_atom(code) or is_integer(code), do: [to_string(code)]
+  defp reason_codes(%{code: code}) when is_binary(code), do: [code]
+
+  defp reason_codes(reason) when is_tuple(reason),
+    do: reason |> Tuple.to_list() |> Enum.flat_map(&reason_codes/1)
+
+  defp reason_codes(_reason), do: []
+
+  @doc """
   `sign_in` was just seen working, without a new sign-in: its harness renewed
   it or its provider answered a read with it. Clears every mark that recorded
   it as rejected. `sign_in` is as it was read before that renewal or read.

@@ -392,12 +392,25 @@ defmodule Tightbeam.Harness do
   conversation may still be there on the next attempt.
   """
   @callback conversation_missing?(term()) :: boolean()
+  @doc """
+  Whether a prompt was rejected before it ran because its unused conversation
+  no longer exists. Tightbeam replaces the conversation and retries the prompt.
+  """
+  @callback unused_conversation_lost?(term()) :: boolean()
+  @optional_callbacks unused_conversation_lost?: 1
   @callback classify_auth_event(map()) :: :terminal | :transient | :unknown
   @callback classify_subagent_event(map()) ::
               {:subagent_start | :subagent_stop, map()} | :skip
   @doc "Fetch one catalog. A positive omission count marks a usable but incomplete listing."
   @callback fetch_catalog(map()) ::
               {:ok, [map()]} | {:ok, [map()], pos_integer()} | {:error, term()}
+  @doc """
+  List replacements after the held account refuses the recovery model.
+  The context supplies the held home, selected CLI and a host-local catalog runner.
+  A nil entry asks the harness to choose its own account default.
+  """
+  @callback recovery_models(map(), String.t()) :: {:ok, [String.t() | nil]} | {:error, term()}
+  @optional_callbacks recovery_models: 2
 
   @callback records_tool_calls?() :: boolean()
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
@@ -736,6 +749,17 @@ defmodule Tightbeam.Harness do
   @spec conversation_missing?(atom() | String.t(), term()) :: boolean()
   def conversation_missing?(harness, reason),
     do: module!(harness).conversation_missing?(Tightbeam.ErrorDiagnostic.classified(reason))
+
+  @spec unused_conversation_lost?(atom() | String.t(), term()) :: boolean()
+  def unused_conversation_lost?(harness, reason) when is_binary(harness),
+    do: unused_conversation_lost?(parse!(harness), reason)
+
+  def unused_conversation_lost?(harness, reason) do
+    module = harness |> module!() |> Code.ensure_loaded!()
+
+    function_exported?(module, :unused_conversation_lost?, 1) and
+      module.unused_conversation_lost?(Tightbeam.ErrorDiagnostic.classified(reason))
+  end
 
   @spec session_load_meta(atom() | module(), map(), binary()) :: map()
   def session_load_meta(harness, session, guidance) do

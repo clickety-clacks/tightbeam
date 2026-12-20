@@ -1005,6 +1005,17 @@ defmodule Tightbeam.Harness.Codex do
     end
   end
 
+  @impl true
+  def recovery_models(%{home: home, command: command, kind: kind, run: run}, refused) do
+    script = probe_script(kind, Path.join(home, "auth.json"), {:command, command})
+
+    with {:ok, body, _trailer} <- Support.catalog_probe(run, ["sh", "-c", script]),
+         {:ok, models} <- decode_catalog(kind, body),
+         {:ok, entries} <- derive_catalog_entries(kind, models) do
+      {:ok, for(%{family: model} <- entries, model != refused, uniq: true, do: model)}
+    end
+  end
+
   # An empty answer means two different things on the two routes, and saying the
   # wrong one sends the operator after the wrong fix. Only the account route
   # filters by client version (see `probe_script/2`); the platform route has no
@@ -1018,12 +1029,7 @@ defmodule Tightbeam.Harness.Codex do
     sh = Map.get(state.options, :sh, &Support.system_cmd_out/1)
     executable = catalog_executable(state, kind)
 
-    auth =
-      Tightbeam.Credentials.credential_path(
-        state.base_dir,
-        Map.get(state, :host_name, Tightbeam.Placement.local_host_name()),
-        credential_provider()
-      )
+    auth = Support.catalog_credential_path(state, __MODULE__)
 
     run = fn ->
       sh
@@ -1395,22 +1401,51 @@ defmodule Tightbeam.Harness.Codex do
     # torn read, transient), 67 EX_NOUSER (parsed, but carries no access token —
     # a real credential-shape problem). `set -e` propagates the substitution's
     # status, so the script exits with whichever one node chose.
+    account_prefix =
+      case executable do
+        {:command, _} ->
+          ~s|process.stdout.write((d.tokens.account_id ?? "") + "\\n");|
+
+        _ ->
+          ""
+      end
+
     node_program =
       ~s|const fs=require("fs");let raw;| <>
         ~s|try{raw=fs.readFileSync("#{auth_path}","utf8")}catch(e){process.exit(66)}| <>
         ~s|let d;try{d=JSON.parse(raw)}catch(e){process.exit(75)}| <>
         ~s|const t=d&&d.tokens?d.tokens.access_token:undefined;| <>
-        ~s|if(!(typeof t==="string"&&t.length)){process.exit(67)}process.stdout.write(t)|
+        ~s|if(!(typeof t==="string"&&t.length)){process.exit(67)}| <>
+        account_prefix <> "process.stdout.write(t)"
+
+    {token_setup, headers} =
+      case executable do
+        {:command, _} ->
+          {"""
+           login=$(node -e '#{node_program}')
+           newline='
+           '
+           account=${login%%"$newline"*}
+           token=${login#*"$newline"}
+           """, [~s|authorization: Bearer $token|, "ChatGPT-Account-ID: $account"]}
+
+        _ ->
+          {"token=$(node -e '#{node_program}')", [~s|authorization: Bearer $token|]}
+      end
 
     curl =
       Support.catalog_curl(
         "#{Tightbeam.ProviderEndpoints.url(@models_url)}?client_version=${raw##* }",
-        [~s|authorization: Bearer $token|],
+        headers,
         " ${raw##* }"
       )
 
     version =
       case executable do
+        {:command, command} ->
+          command = Enum.map_join(command, " ", &Support.shell_quote/1)
+          "raw=$(#{command} --version)"
+
         {:adapter, _adapter} ->
           """
           #{engine_assignment(executable)}
@@ -1432,7 +1467,7 @@ defmodule Tightbeam.Harness.Codex do
     """
     exec 2>&1
     set -eu
-    token=$(node -e '#{node_program}')
+    #{token_setup}
     #{version}
     exec #{curl}
     """
@@ -1966,6 +2001,22 @@ defmodule Tightbeam.Harness.Codex do
       do: true
 
   def conversation_missing?(_reason), do: false
+
+  # codex-acp keeps the conversation resident across app-server restarts, but
+  # rejects its first prompt if the engine has no rollout to reopen.
+  @impl true
+  def unused_conversation_lost?(%{
+        "code" => 1001,
+        "data" => %{"restartable" => false},
+        "message" => "Session " <> message
+      }) do
+    String.ends_with?(
+      message,
+      " had no messages yet and was lost when the Codex app-server restarted. Start a new session."
+    )
+  end
+
+  def unused_conversation_lost?(_reason), do: false
 
   @impl true
   def failure_evidence(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}, _context),

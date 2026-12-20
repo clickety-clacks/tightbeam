@@ -169,7 +169,7 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     restart(ctx, fn -> File.touch!(login, System.os_time(:second) - 6 * 86_400) end)
   end
 
-  defp openai!(ctx, codex_login), do: script!(ctx, [], [], codex_login)
+  defp openai!(ctx, codex_login), do: script!(ctx, [], [], %{"codex_login" => codex_login})
 
   # Starts the sandbox with a ChatGPT login in place of its placeholder API key.
   defp sign_in_shared(context, opts) do

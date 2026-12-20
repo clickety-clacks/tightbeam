@@ -1,7 +1,7 @@
 defmodule Tightbeam.RecoveryProbeStdinTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, Placement}
+  alias Tightbeam.{Credentials, DB, Placement}
   alias Tightbeam.Harness.{Claude, ClaudeCli, RecoveryProbe, Support}
 
   @codex_help ~w(--ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -C -m -s -c
@@ -22,7 +22,14 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
 
   # Every CLI call reads standard input to end of file before answering, as
   # `codex exec` does. The check call also fails unless that input is empty.
-  defp fake_cli!(dir, name, help, features, version \\ "2.1.337") do
+  defp fake_cli!(
+         dir,
+         name,
+         help,
+         features,
+         version \\ "2.1.337",
+         prompt_command \\ ~S(touch "$0.called")
+       ) do
     path = Path.join(dir, name)
 
     File.write!(path, """
@@ -33,7 +40,7 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
       "--version ") echo "#{version} (Claude Code)" ;;
       "exec --help"|"--help ") echo "#{Enum.join(help, " ")}" ;;
       "features list") echo "#{Enum.join(features, " ")}" ;;
-      *) touch "$0.called" ;;
+      *) #{prompt_command} ;;
     esac
     """)
 
@@ -84,6 +91,71 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     started = System.monotonic_time(:millisecond)
     result = RecoveryProbe.run_route(dir, ctx.db, route, timeout_ms)
     {result, System.monotonic_time(:millisecond) - started}
+  end
+
+  @tag :tmp_dir
+  test "Claude recovery records the JSON error even when the result subtype says success", ctx do
+    File.ln_s!(real_node!(), Path.join(ctx.tmp_dir, "node"))
+    with_fixture_path(ctx.tmp_dir)
+    fake_claude_adapter!(ctx.tmp_dir)
+
+    error = "Failed to authenticate: OAuth session expired and could not be refreshed"
+    result = JSON.encode!(%{type: "result", subtype: "success", is_error: true, result: error})
+    prompt_command = "printf '%s\\n' #{Support.shell_quote(result)}; exit 1"
+    binary = fake_cli!(ctx.tmp_dir, "claude", @claude_help, [], "2.1.337", prompt_command)
+
+    assert {{:failed, ^error}, _} = run(ctx, "claude", binary, nil, 20_000)
+  end
+
+  @tag :tmp_dir
+  test "a legacy Codex API-key route retries with a model from the platform catalog", ctx do
+    File.ln_s!(real_node!(), Path.join(ctx.tmp_dir, "node"))
+    with_fixture_path(ctx.tmp_dir)
+
+    host = "stdinhost"
+    auth = Credentials.credential_path(ctx.tmp_dir, host, :openai)
+    metadata = Credentials.metadata_path(ctx.tmp_dir, host, :openai, "shared")
+    File.mkdir_p!(Path.dirname(metadata))
+    File.write!(auth, JSON.encode!(%{"OPENAI_API_KEY" => "synthetic-api-key"}))
+    File.write!(metadata, JSON.encode!(%{"kind" => "api_key", "onboarded" => true}))
+
+    server = Credentials.server(host)
+    start_supervised!({Credentials, name: server, base_dir: ctx.tmp_dir, machine: host})
+    assert Credentials.kind(:openai, server) == :api_key
+
+    curl = Path.join(ctx.tmp_dir, "curl")
+    File.write!(curl, """
+    #!/bin/sh
+    case "$*" in
+      *"/v1/models") printf '%s\\n' '{"data":[{"id":"offered-model"}]}' 200 ;;
+      *) exit 9 ;;
+    esac
+    """)
+    File.chmod!(curl, 0o755)
+
+    error =
+      "unexpected status 404 Not Found: " <>
+        "The model `fixture-model` does not exist or you do not have access to it., " <>
+        "url: https://api.openai.com/v1/responses, request id: req_fixture"
+
+    event = JSON.encode!(%{type: "turn.failed", error: %{message: error}})
+
+    prompt_command = """
+    case " $* " in
+      *" -m fixture-model "*) printf '%s\\n' #{Support.shell_quote(event)}; exit 1 ;;
+      *" -m offered-model "*) exit 0 ;;
+      *) exit 9 ;;
+    esac
+    """
+
+    binary =
+      fake_cli!(ctx.tmp_dir, "codex", @codex_help, @codex_features, "0.145.0", prompt_command)
+
+    assert {{:succeeded, nil}, _} = run(ctx, "codex", binary, nil, 20_000)
+
+    refute RecoveryProbe.model_not_offered?(
+             "unexpected status 404 Not Found: Unknown endpoint, url: https://api.openai.com/v1/responses"
+           )
   end
 
   @tag :tmp_dir

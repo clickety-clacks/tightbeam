@@ -15,6 +15,65 @@ defmodule Tightbeam.E2E.CodexMissingConversationTest do
 
   @env [{"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}]
 
+  for {mode, value} <- [{"disabled", "0"}, {"enabled", "1"}] do
+    @tag provider_accounts: value
+    test "provider accounts #{mode}: Codex delivers the first prompt after restart", context do
+      ctx =
+        journey_ctx(context, fn _ ->
+          [{"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", context.provider_accounts}]
+        end)
+
+      {ctx, rows} = walk(ctx, ["J0"])
+      spawned = cli!(ctx, ["spawn", "--display", "Switch to Codex", "--harness", "claude"])
+      key = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
+      assert is_binary(key), "spawn returned no session: #{inspect(spawned)}"
+
+      cli!(ctx, ["tune", "--session", key, "--harness", "codex", "--model", ctx.leg.model])
+      assert %{"harnessSessionId" => lost} = List.last(pointers(ctx, key))
+      assert Substrate.turns_for_session(ctx.base_dir, key) == []
+
+      {adapter_pid, app_server_pid} = stop_app_server(ctx)
+
+      Scripted.script!(ctx.sandbox.scripted, %{
+        "rules" => [
+          %{
+            "id" => "waiting",
+            "when" => %{"text" => "still there"},
+            "reply" => %{"text" => "Yes."}
+          },
+          %{
+            "id" => "followup",
+            "when" => %{"text" => "follow up"},
+            "reply" => %{"text" => "Still here."}
+          }
+        ],
+        "default" => %{"text" => "OK"}
+      })
+
+      ctx = post_and_await(ctx, key, "are you still there?")
+      assert {^adapter_pid, fresh_pid} = codex_processes(ctx)
+      assert fresh_pid != app_server_pid
+      recovered_pointers = pointers(ctx, key)
+
+      assert %{"harnessSessionId" => fresh, "reason" => "fallback"} =
+               List.last(recovered_pointers)
+
+      assert fresh != lost
+      assert [_once] = Substrate.turns_for_session(ctx.base_dir, key)
+      assert ["Yes."] = replies(ctx, key)
+      assert [_once] = prompts_in_codex(ctx, fresh)
+
+      # Once the conversation has messages, the adapter can reopen it.
+      assert {^adapter_pid, ^fresh_pid} = stop_app_server(ctx)
+      ctx = post_and_await(ctx, key, "follow up")
+      assert {^adapter_pid, reopened_pid} = codex_processes(ctx)
+      assert reopened_pid != fresh_pid
+      assert pointers(ctx, key) == recovered_pointers
+      assert ["Yes.", "Still here."] = replies(ctx, key)
+      assert_rows(ctx, rows)
+    end
+  end
+
   @tag stands_in: "OpenAI's device sign-in (codex login)"
   test "a session on an added account replaces a conversation Codex no longer has", context do
     ctx = journey_ctx(context)
@@ -67,6 +126,54 @@ defmodule Tightbeam.E2E.CodexMissingConversationTest do
     {:ok, sandbox} = Sandbox.restart(ctx.sandbox, fn -> :ok end, @env)
     {:ok, client} = SimClient.reconnect(client)
     %{ctx | client: client, gateway: sandbox.gateway, sandbox: sandbox}
+  end
+
+  defp codex_processes(ctx) do
+    {ps, 0} = System.cmd("ps", ["-eo", "pid=,ppid=,args="])
+
+    processes =
+      for line <- String.split(ps, "\n", trim: true),
+          [pid, parent, args] <- [String.split(line, ~r/\s+/, trim: true, parts: 3)],
+          do: {pid, parent, args}
+
+    assert [pair] =
+             for(
+               {adapter, _, args} <- processes,
+               String.contains?(args, Path.join(ctx.base_dir, "adapters/")),
+               String.contains?(args, "codex-acp"),
+               {engine, ^adapter, command} <- processes,
+               [_path, "app-server" | _] <- [String.split(command)],
+               do: {adapter, engine}
+             )
+
+    pair
+  end
+
+  defp stop_app_server(ctx) do
+    {adapter, pid} = codex_processes(ctx)
+    assert {_, 0} = System.cmd("kill", ["-TERM", pid])
+    await_process_exit(pid, System.monotonic_time(:millisecond) + 60_000)
+    {adapter, pid}
+  end
+
+  defp post_and_await(ctx, key, message) do
+    {:ok, client} = ctx.client |> SimClient.disconnect() |> SimClient.reconnect()
+    {:ok, client, id} = SimClient.post(client, key, message)
+    assert {:ok, turn} = Substrate.await_turn_terminal(ctx.base_dir, id, 60_000)
+    assert turn["status"] == "delivered", "the message failed: #{inspect(turn)}"
+    %{ctx | client: client}
+  end
+
+  defp await_process_exit(pid, deadline) do
+    case System.cmd("kill", ["-0", pid], stderr_to_stdout: true) do
+      {_out, 0} ->
+        assert System.monotonic_time(:millisecond) < deadline, "Codex app-server did not exit"
+        Process.sleep(50)
+        await_process_exit(pid, deadline)
+
+      {_out, _status} ->
+        :ok
+    end
   end
 
   defp pointers(ctx, key) do

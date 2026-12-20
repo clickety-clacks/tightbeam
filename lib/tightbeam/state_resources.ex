@@ -1522,6 +1522,18 @@ defmodule Tightbeam.StateResources do
     end)
   end
 
+  @doc """
+  The row a message's change notice carries. A notice is sent in the transaction
+  that saves the message, so unclear ownership must not refuse it: the first
+  turn is used, the one `query_message/2` names when there is only one.
+  """
+  def query_message_for_notice(txn, id) do
+    case query(txn, message_select(txn) <> " WHERE m.id = ?1 ORDER BY t.seq LIMIT 1", [id]) do
+      [row] -> [message_row(row)] |> with_replaced_wake_record_events(txn) |> hd()
+      [] -> nil
+    end
+  end
+
   @doc false
   def message_query_plan(source, id) do
     query(source, "EXPLAIN QUERY PLAN " <> message_select(source) <> " WHERE m.id = ?1", [id])
