@@ -1,39 +1,43 @@
 defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
   # Sign-in renewal is part of every harness adapter. Claude's adapter renews an
-  # idle Claude subscription sign-in through Claude's own `claude auth status`,
-  # run as the login home's account writer, once the login file it rewrites on
-  # each renewal is old enough. A sign-in it renews works, so a rejected mark
-  # recorded against that same sign-in on its provider account is cleared,
-  # with no new sign-in.
+  # idle Claude subscription sign-in through Claude's own CLI, run as the login
+  # home's account writer, once the login file it rewrites on each renewal is
+  # old enough. A sign-in it renews works, so a rejected mark recorded against
+  # that same sign-in on its provider account is cleared, with no new sign-in.
+  # A sign-in Claude could not renew keeps its mark.
   #
-  # Everything Tightbeam does is real: the packaged CLI's `onboard anthropic`
-  # ceremony, provider accounts and the account writer lease, the model
-  # catalog's renewal pass, `capacity-probe --renew-claude` and the account
-  # row. Only Claude's own renewal is stood in for: a wrapper named `claude`
-  # answers `auth login` by writing a placeholder login, and `auth status` by
-  # rewriting it, as Claude Code does when it renews; every other command goes
-  # to the real CLI. The sandbox cannot reach claude.ai.
+  # Everything Tightbeam does is real, and so is Claude Code's renewal: the real
+  # CLI renews an expired placeholder login in a home it has used before. Only
+  # claude.ai is stood in for: a wrapper named `claude` answers `auth login` by
+  # writing a placeholder login, and runs the commands Tightbeam uses to check
+  # and renew a login next to `sandbox/claude_sign_in_service.py`, which answers
+  # as Claude's sign-in service. The sandbox cannot reach claude.ai.
   use Tightbeam.E2E.Case, area: "converse", harnesses: ["claude"]
 
   alias Tightbeam.ClientE2E.Substrate
   alias Tightbeam.E2E
   alias Tightbeam.E2E.Sandbox
 
-  @tag stands_in:
-         "Claude Code's own sign-in and renewal (the claude CLI's auth login and auth status)"
+  @tag stands_in: "claude.ai (its browser sign-in and the service that renews a login)"
   test "an idle Claude sign-in is renewed and its rejected mark cleared", context do
     renew_idle_sign_in(context, true)
   end
 
   # The default installation. The renewal still runs as the login home's
   # account writer, so a Claude running there, or starting, never shares it.
-  @tag stands_in:
-         "Claude Code's own sign-in and renewal (the claude CLI's auth login and auth status)"
+  @tag stands_in: "claude.ai (its browser sign-in and the service that renews a login)"
   test "an idle Claude sign-in is renewed without provider accounts", context do
     renew_idle_sign_in(context, false)
   end
 
-  defp renew_idle_sign_in(context, accounts?) do
+  # Claude blanks its login file when the renewal is refused, which moves the
+  # file's date just as a renewal does.
+  @tag stands_in: "claude.ai (its browser sign-in and the service that renews a login)"
+  test "an idle Claude sign-in whose renewal is refused keeps its rejected mark", context do
+    renew_idle_sign_in(context, true, :refused)
+  end
+
+  defp renew_idle_sign_in(context, accounts?, answer \\ :renewed) do
     ctx = journey_ctx(context)
     {ctx, rows} = walk(ctx, ["J0"])
     user = ctx.client.user_id
@@ -41,7 +45,7 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
 
     real = System.find_executable("claude") || flunk("no claude CLI on PATH")
     stand_in_dir = Path.join(ctx.sandbox.dir, "claude-stand-in")
-    wrapper = write_stand_in!(stand_in_dir, real)
+    wrapper = write_stand_in!(stand_in_dir, real, answer)
     path = stand_in_dir <> ":" <> System.get_env("PATH", "")
 
     # A fresh Claude sign-in, with renewal on.
@@ -81,9 +85,14 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
         match_dot: true
       )
 
-    # While the gateway is stopped: the login was last renewed nine hours ago,
-    # and with provider accounts its sign-in carries a rejected mark.
+    assert File.regular?(Path.join(Path.dirname(login), ".claude.json")),
+           "the sign-in did not leave a home Claude has used"
+
+    # While the gateway is stopped: the login was last renewed nine hours ago
+    # and has expired, and with provider accounts its sign-in carries a rejected
+    # mark.
     age_and_reject = fn ->
+      File.write!(login, placeholder_login(System.os_time(:second) - 3600))
       File.touch!(login, System.os_time(:second) - 9 * 3600)
 
       if accounts?,
@@ -100,15 +109,9 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     {:ok, sandbox} = Sandbox.restart(ctx.sandbox, age_and_reject)
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
 
-    assert await(fn -> File.read!(ctx.gateway.log_path) =~ renewed_line() end),
-           "Claude's sign-in was not renewed:\n" <> File.read!(ctx.gateway.log_path)
+    assert_outcome(ctx, login, accounts?, answer)
 
-    assert File.stat!(login, time: :posix).mtime > System.os_time(:second) - 3600
-
-    if accounts? do
-      assert await(fn -> login_state(ctx) == ["signed_in", "ok"] end),
-             "the rejected mark was not cleared: #{inspect(login_state(ctx))}"
-    end
+    assert File.read!(Path.join(stand_in_dir, "requests.log")) =~ "POST /v1/oauth/token"
 
     # The writer lease was settled, so Claude starts in the same home.
     cli(ctx, [
@@ -126,6 +129,33 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     ])
 
     assert_rows(ctx, rows)
+  end
+
+  defp assert_outcome(ctx, login, accounts?, :renewed) do
+    assert await(fn -> File.read!(ctx.gateway.log_path) =~ renewed_line() end),
+           "Claude's sign-in was not renewed:\n" <> File.read!(ctx.gateway.log_path)
+
+    assert %{"claudeAiOauth" => %{"accessToken" => "e2e-renewed"}} =
+             login |> File.read!() |> JSON.decode!()
+
+    if accounts? do
+      assert await(fn -> login_state(ctx) == ["signed_in", "ok"] end),
+             "the rejected mark was not cleared: #{inspect(login_state(ctx))}"
+    end
+  end
+
+  defp assert_outcome(ctx, _login, _accounts?, :refused) do
+    not_renewed =
+      "sign-in renewal for claude on #{E2E.machine()} did not renew it: " <>
+        "claude_sign_in_renewal_failed exit 1"
+
+    assert await(fn -> File.read!(ctx.gateway.log_path) =~ not_renewed end),
+           "the refused renewal was not logged:\n" <> File.read!(ctx.gateway.log_path)
+
+    log = File.read!(ctx.gateway.log_path)
+    assert log =~ "Claude renewal: signed out"
+    refute log =~ renewed_line()
+    assert login_state(ctx) == ["needs_sign_in", "rejected_by_provider"]
   end
 
   defp renewed_line, do: "sign-in for claude on #{E2E.machine()} renewed before it expired"
@@ -156,31 +186,45 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     end
   end
 
-  # Placeholder login bytes only. `auth status` rewrites the login with a new
-  # expiry, which is what Claude Code does when it renews an expired login.
-  defp write_stand_in!(dir, real) do
+  # Placeholder login bytes only.
+  defp placeholder_login(expires_at) do
+    JSON.encode!(%{
+      claudeAiOauth: %{
+        accessToken: "e2e-placeholder",
+        refreshToken: "e2e-placeholder",
+        expiresAt: expires_at * 1000,
+        scopes: ["user:inference", "user:profile"],
+        subscriptionType: "max"
+      }
+    })
+  end
+
+  # A session launch speaks stream-json; every other command Tightbeam runs is
+  # one that checks or renews the login, so it gets the sign-in service.
+  defp write_stand_in!(dir, real, answer) do
     File.mkdir_p!(dir)
     path = Path.join(dir, "claude")
+    service = Path.expand("sandbox/claude_sign_in_service.py", __DIR__)
+    refuse = if answer == :refused, do: "--refuse"
+
+    File.write!(
+      Path.join(dir, "login.json"),
+      placeholder_login(System.os_time(:second) + 28_800)
+    )
 
     File.write!(path, """
     #!/bin/sh
-    write_login() {
+    if [ "$1" = auth ] && [ "$2" = login ]; then
       umask 077
       mkdir -p "$CLAUDE_CONFIG_DIR"
-      printf '{"claudeAiOauth":{"accessToken":"e2e-placeholder","refreshToken":"e2e-placeholder","expiresAt":%s000,"scopes":["user:inference"],"subscriptionType":"max"}}' \\
-        "$(($(date +%s) + 28800))" > "$CLAUDE_CONFIG_DIR/.credentials.json"
-    }
-    if [ "$1" = auth ] && [ "$2" = login ]; then
-      write_login
+      cat '#{dir}/login.json' > "$CLAUDE_CONFIG_DIR/.credentials.json"
       echo "Login successful."
       exit 0
     fi
-    if [ "$1" = auth ] && [ "$2" = status ]; then
-      write_login
-      printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","configDirectory":"%s"}\\n' "$CLAUDE_CONFIG_DIR"
-      exit 0
-    fi
-    exec '#{real}' "$@"
+    case " $* " in
+      *stream-json*) exec '#{real}' "$@" ;;
+    esac
+    exec python3 -I '#{service}' --log '#{dir}/requests.log' #{refuse} -- '#{real}' "$@"
     """)
 
     File.chmod!(path, 0o755)
