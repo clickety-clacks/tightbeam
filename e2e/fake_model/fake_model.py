@@ -289,7 +289,10 @@ def choose(script, req):
     """Return (rule id, reply dict) for a request."""
     rules = list(script["rules"]) + [GATE_RULE]
     for rule in rules:
-        needle = (rule.get("when") or {}).get("text")
+        match = rule.get("when") or {}
+        if "model" in match and match["model"] != req.model:
+            continue
+        needle = match.get("text")
         if needle and needle in req.user_text:
             if req.tool_results and "then" in rule:
                 then = rule["then"]
@@ -432,9 +435,11 @@ class Handler(BaseHTTPRequestHandler):
         if not renewed:
             return self._json(401, {"detail": "Could not parse your authentication token. Please try signing in again."})
         levels = [{"effort": e, "description": e} for e in ("low", "medium", "high")]
+        account = self.headers.get("chatgpt-account-id")
+        models = self.script.get("account_models", {}).get(account, self.models_for_client())
         return self._json(200, {"models": [
             {"slug": m, "display_name": m, "supported_reasoning_levels": levels, "max_input_tokens": 200000}
-            for m in self.models_for_client()
+            for m in models
         ]})
 
     def _oauth_token(self):

@@ -419,7 +419,7 @@ defmodule Tightbeam.Firehose.Publisher do
       message_id = message[:id] || message["id"]
 
       canonical =
-        StateResources.query_message(txn, message_id) ||
+        StateResources.query_message_for_notice(txn, message_id) ||
           raise ArgumentError, "committed transcript message is missing from its transaction"
 
       class =

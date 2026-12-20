@@ -168,6 +168,36 @@ Continue with the returned `newestId` when there are more pages. If you have no
 saved cursor for a session, read its transcript normally and page back as
 needed. Reconcile buffered notices by message ID.
 
+## Find a user's accounts on other services
+
+Each Tightbeam user has a list of accounts on other services. Read it before you act on
+a service where the account matters, or to find where to reach someone:
+
+```sh
+tightbeam user-accounts                # your own user; the result names that user
+tightbeam user-accounts --user sam     # another user
+```
+
+Each entry has a `service`, an `account` and a `default` mark. When a user has several
+accounts for one service, use the default unless the task names another. The list guides
+you; it does not sign you in or restrict which account you use. Look it up when you need
+it, because changes apply to the next lookup.
+
+Use `--user` to change another user's list. Without it, these commands change
+your own user's list. Pass `--default` to `user-account-add` to make a new or
+already listed account the default for its service.
+
+```sh
+tightbeam user-account-add github octocat --default
+tightbeam user-account-add jira sam@example.com --user sam
+tightbeam user-account-add github octocat-work --default
+tightbeam user-account-remove jira sam@example.com --user sam
+```
+
+Use the account name the service or its tool uses. Never put a password, key, token or
+other secret in the list. `tightbeam accounts` is separate: it manages model provider
+logins.
+
 ## Perform only the obligation
 
 Read the assignment subject, its attests, the work item, and the named artifacts before
@@ -248,6 +278,21 @@ its recipient a turn. `--class` labels urgency for the recipient's batch; it doe
 the recipient run sooner. When your instruction to an assignment's holder changes, send the
 correction with `--assignment <assignment-id> --replace-queued`, or withdraw a pending wake
 with `tightbeam cancel-wake <wake-id>`.
+
+When you may have to send a wake again, for example after a lost response or from a script
+that retries, give it `--key <unique-key>`. The same caller sending the same key gets the
+first result back, and the message arrives once. Keys do not expire. The key works on an immediate wake without
+`--assignment` and on fact, predicate and after-turn waits; other wakes ignore it with a
+warning.
+
+A plain wake (no `--cron`, `--when-fact` or `--assignment`) to a session that has already
+retired goes to its nearest live parent, or the owner's Main, and opens by saying who it was
+first meant for. The response then has `redirectedFrom` and `redirectedTo`. When no live
+successor exists, the command fails with `session_retired` and sends nothing.
+
+Exit 0 means the wake is saved. When the gateway refuses or cannot be reached, the last line
+on stderr is one JSON object: `error.code` is `session_retired` when nobody is left to
+receive the message. Pipe a prompt too long for one argument in with `--prompt-stdin`.
 
 Use `tightbeam operator-ask --question "..." --note "..." --assignment <assignment-id>`
 when work needs an owner decision:

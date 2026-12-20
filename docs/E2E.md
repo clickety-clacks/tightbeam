@@ -135,7 +135,9 @@ the map.
   A turn Codex fails for another reason (the model
   is unsupported or overloaded, requests are throttled, the context is full)
   must show that reason once, must not be sent again and must not hold the
-  route. OpenAI's account model list and sign-in token
+  route. When a record saved alongside an answer fails, the answer must still be
+  saved once and reach the open chat, and an answer that cannot be saved must
+  never leave its turn delivered. OpenAI's account model list and sign-in token
   renewal are stood in for by the scripted model server, and its device sign-in
   by a placeholder `codex login`. A test module limits itself to some
   harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
@@ -206,6 +208,11 @@ the map.
   both directly and as `node tightbeam-select`, from an install root under a
   package.json that says `"type": "module"` and from one with no package.json
   above it.
+- **user-accounts**: an agent session and a person change and read users'
+  lists of accounts on other services through the packaged CLI. The agent
+  reads its own user's list without naming the user, each change shows on the
+  next lookup, and the lists survive a packaged restart. It runs on the Codex
+  leg only.
 - **guidance**: needs no harness leg. It fails when the run's
   change touches agent-facing code (`paths` in `[area.guidance]`) but no
   guidance (`guidance` in the same table). The failure tells the author to

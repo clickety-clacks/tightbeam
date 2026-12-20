@@ -13,7 +13,7 @@ defmodule Tightbeam.SessionLaneReminderDeliveryTest do
   end
 
   @tag timeout: 180_000, cold_gateway: true, tmp_dir: true
-  test "the fallback terminal transaction consumes a reminder claim when the reply cannot be recorded",
+  test "the second terminal attempt saves the reply and consumes a reminder claim when a side record fails",
        %{tmp_dir: tmp} do
     Tightbeam.GuardRuntimeFixture.run!(
       tmp,
