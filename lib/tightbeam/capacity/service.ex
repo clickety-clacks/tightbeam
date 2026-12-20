@@ -4,6 +4,7 @@ defmodule Tightbeam.Capacity.Service do
   alias Tightbeam.{Credentials, Harness, ProviderAccounts}
   alias Tightbeam.Capacity.{Collector, Discovery, ReadPolicy, Refresh, Store, View}
   alias Tightbeam.Harness.{CapacityProbe, SignInRenewal, Support}
+  alias Tightbeam.HarnessHealth.AccountLogin
 
   def start_link(config) do
     db = config.db
@@ -154,6 +155,7 @@ defmodule Tightbeam.Capacity.Service do
              ) do
           {:ok, _, current} ->
             maybe_renew_credential(config, account, outcome)
+            maybe_mark_found_login(config, account, outcome)
             maybe_report_working_sign_in(config, account, outcome)
             {:ok, current}
 
@@ -198,6 +200,12 @@ defmodule Tightbeam.Capacity.Service do
   end
 
   defp maybe_renew_credential(_, _, _), do: :ok
+
+  # A shared login discovery found is unverified until its provider answers.
+  defp maybe_mark_found_login(config, %{"loginState" => "unknown"} = account, {:ok, _sample}),
+    do: AccountLogin.mark_found_login_working(config.db, account)
+
+  defp maybe_mark_found_login(_config, _account, _outcome), do: :ok
 
   # A usage read the provider answered means the sign-in works
   # (`TIGHTBEAM_SIGN_IN_RENEWAL`), so marks that recorded it as rejected are
