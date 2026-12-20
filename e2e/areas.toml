@@ -54,6 +54,12 @@ paths = [
   "lib/tightbeam/devices.ex",
 ]
 
+[area.account-recovery-model]
+paths = [
+  "lib/tightbeam/harness/recovery_probe.ex",
+  "e2e/account_recovery_model_test.exs",
+]
+
 [area.cancel]
 paths = [
   "lib/tightbeam/harness/**",

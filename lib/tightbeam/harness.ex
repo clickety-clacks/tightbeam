@@ -404,6 +404,13 @@ defmodule Tightbeam.Harness do
   @doc "Fetch one catalog. A positive omission count marks a usable but incomplete listing."
   @callback fetch_catalog(map()) ::
               {:ok, [map()]} | {:ok, [map()], pos_integer()} | {:error, term()}
+  @doc """
+  List replacements after the held account refuses the recovery model.
+  The context supplies the held home, selected CLI and a host-local catalog runner.
+  A nil entry asks the harness to choose its own account default.
+  """
+  @callback recovery_models(map(), String.t()) :: {:ok, [String.t() | nil]} | {:error, term()}
+  @optional_callbacks recovery_models: 2
 
   @callback records_tool_calls?() :: boolean()
   @doc "Whether a running turn accepts model tuning without replacing its conversation."
