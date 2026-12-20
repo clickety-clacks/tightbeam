@@ -1298,6 +1298,22 @@ defmodule Tightbeam.Org do
     session
   end
 
+  @doc """
+  For a retired session, the session and the live one that now gets its direct
+  wakes (nil when there is none): the same one retirement sends its pending
+  direct wakes to. Nil when the session has not retired.
+  """
+  @spec retired_successor_in_txn(Txn.t(), String.t()) :: {session(), String.t() | nil} | nil
+  def retired_successor_in_txn(%Txn{} = txn, session_key) do
+    case get_in_txn(txn, session_key) do
+      %{state: "retired"} = session ->
+        {session, retirement_replacement_target(txn, session_key, nil, nil, nil, nil, "prompt")}
+
+      _ ->
+        nil
+    end
+  end
+
   defp retire_conversations_in_txn(txn, session_key, opts) do
     unless Keyword.get(opts, :defer_people_messages, false),
       do: Tightbeam.PeopleMessages.retire_in_txn(txn, session_key)

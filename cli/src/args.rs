@@ -1062,10 +1062,10 @@ TARGET (for commands that take one — pass exactly one):
   --user <id>          that human's Main
 
 COMMANDS:
-  wake (--session <key> | --role <name> | --user <id>) --prompt "<text>"
+  wake (--session <key> | --role <name> | --user <id>) (--prompt "<text>" | --prompt-stdin)
        [--after 30s|5m|2h] [--at <epochMs>] [--cron "<schedule>"] [--assignment <id>] [--replace-queued]
        [--class fyi|status-query|input-needed|blocker|algedonic]
-       [--prod-id <id>] [--wait-reason <reason>]
+       [--prod-id <id>] [--wait-reason <reason>] [--key <idempotencyKey>]
       Condition wake:
         tightbeam wake (--session <key> | --role <name> | --user <id>)
           --when-fact <kind> [--when-scope <scope>]
@@ -1088,6 +1088,23 @@ COMMANDS:
       --at = a scheduled wake that fires later. A wake ALWAYS carries a prompt —
       there is no content-free ping. This is how you DM or nudge another
       session (or yourself).
+      --prompt-stdin reads the prompt from stdin, for text too long for one
+      argument.
+      Exit 0 means the wake is saved. When the gateway refuses or cannot be
+      reached, the last line on stderr is one JSON object whose error.code says
+      why. session_retired means the session and everyone who could stand in
+      for it are gone, so sending again cannot help.
+      --key makes a retry safe: the same caller sending the same key again gets
+      the first wake's result, and the message arrives once. It applies to
+      immediate wakes without --assignment and to the condition, dependency and
+      after-turn forms below; other forms ignore it with a warning. Keys do
+      not expire. On an immediate wake, a gateway too old to send a retired
+      session's message on is refused with capability_missing; nothing is sent.
+      A wake to a --session that has already retired goes to its nearest live
+      parent, or its owner's Main, and opens by saying who it was first meant
+      for. The response names both in redirectedFrom and redirectedTo. With no
+      live successor the command fails with session_retired and sends nothing.
+      This does not apply to --cron, --when-fact or --assignment wakes.
       An assignment on an immediate wake is a message reference, not a wait.
       A matching fact or fallback delivers a new notification turn.
       It never resumes or replays prior work. The fact stamp reports why the prompt arrived.
@@ -2058,6 +2075,7 @@ const BOOLEAN_FLAGS: &[&str] = &[
     "allow-unpinned",
     "after-turn",
     "replace-queued",
+    "prompt-stdin",
     "api-key",
     "clear-spec-ref",
     "clear-choices",
@@ -3123,8 +3141,19 @@ fn parse_flags(
             if parsed.positional.get(1).is_some() || targets.len() != 1 {
                 return Err("usage: tightbeam wake exactly one of --session <key>, --role <name>, --user <id> --prompt ...".to_owned());
             }
-            let prompt = nonempty(flags, "prompt")
-                .ok_or_else(|| "--prompt is required (a wake must carry a prompt)".to_owned())?;
+            let prompt = if flags.contains_key("prompt-stdin") {
+                if flags.contains_key("prompt") {
+                    return Err("--prompt and --prompt-stdin are mutually exclusive".to_owned());
+                }
+                let mut prompt = String::new();
+                input
+                    .read_to_string(&mut prompt)
+                    .map_err(|error| format!("could not read the prompt from stdin: {error}"))?;
+                Some(prompt).filter(|prompt| !prompt.is_empty())
+            } else {
+                nonempty(flags, "prompt")
+            }
+            .ok_or_else(|| "--prompt is required (a wake must carry a prompt)".to_owned())?;
             for (name, error) in [
                 ("at", "--at requires a time in epoch milliseconds"),
                 ("after", "--after requires a duration such as 30m"),
@@ -3243,7 +3272,11 @@ fn parse_flags(
                     "--predicate/--after-turn cannot be combined with --when-fact".to_owned(),
                 );
             }
-            let idempotency_key = if condition_kind.is_some() || wait {
+            let plain_immediate = after_ms.is_none()
+                && at.is_none()
+                && cron.is_none()
+                && assignment_id.is_none();
+            let idempotency_key = if condition_kind.is_some() || wait || plain_immediate {
                 nonempty(flags, "key")
             } else {
                 None
