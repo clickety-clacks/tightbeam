@@ -66,6 +66,9 @@ The compatibility cells never run these.
   attempt and stays ended across a restart, as does one refused as 409 `not_answered`. A receipt
   refused for a key conflict completes under a new key, and one sent while the Server is down keeps
   its key and journal and completes when the Server is back.
+- `threads` (about two minutes): `harklight-send --thread` stores the value on the message exactly as given,
+  and the message keeps it when it is revised, when its Progress is updated, when the person answers it, and
+  when its send lost the response and was settled.
 - `shared-feed` (about seven minutes, needs Agent 0.2.22 and Server 0.2.49 or newer): the gateway runs with
   `TIGHTBEAM_HARKLIGHT_SHARED_FEED=true`, its focus follower on as by default. Three sessions open eighteen conversations; there is one
   listener process for them throughout and the gateway's open file handles do not grow with them.
