@@ -183,12 +183,14 @@ accounts for one service, use the default unless the task names another. The lis
 you; it does not sign you in or restrict which account you use. Look it up when you need
 it, because changes apply to the next lookup.
 
-Change the list when its user asks. Without `--user`, these change your own user's list:
+Use `--user` to change another user's list. Without it, these commands change
+your own user's list. Pass `--default` to `user-account-add` to make a new or
+already listed account the default for its service.
 
 ```sh
 tightbeam user-account-add github octocat --default
 tightbeam user-account-add jira sam@example.com --user sam
-tightbeam user-account-default github octocat-work
+tightbeam user-account-add github octocat-work --default
 tightbeam user-account-remove jira sam@example.com --user sam
 ```
 

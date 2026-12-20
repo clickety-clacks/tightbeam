@@ -67,7 +67,7 @@ defmodule Tightbeam.GatewayTest do
 
     expected =
       expected ++
-        ~w(user-accounts user-account-add user-account-remove user-account-default)
+        ~w(user-accounts user-account-add user-account-remove)
 
     expected =
       expected ++ ~w(subtree-guidance-set subtree-guidance-withdraw subtree-guidance-show)

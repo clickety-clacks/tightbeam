@@ -30,7 +30,7 @@ defmodule Tightbeam.E2E.UserAccountsTest do
                 {"github", "octocat-work", false}
               ]}
 
-    ok!(ctx, agent, ["user-account-default", "github", "octocat-work"])
+    ok!(ctx, agent, ["user-account-add", "github", "octocat-work", "--default"])
 
     # An agent adds to another user's list, and a person reads and changes both.
     ok!(ctx, agent, ["user-account-add", "github", "sam-example", "--user", "sam"])
@@ -52,7 +52,6 @@ defmodule Tightbeam.E2E.UserAccountsTest do
     assert list(ctx, agent, ["--user", "sam"]) == sam_list
 
     # A name that is not there changes nothing and says so.
-    assert refused!(ctx, agent, ["user-account-default", "github", "nobody"]) =~ "not_found"
     assert refused!(ctx, agent, ["user-account-remove", "github", "nobody"]) =~ "not_found"
     assert refused!(ctx, agent, ["user-accounts", "--user", "nobody"]) =~ "unknown_user"
     assert refused!(ctx, person, ["user-accounts", "--as-process", "e2e"]) =~ "--user"

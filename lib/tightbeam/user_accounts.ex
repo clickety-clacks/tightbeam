@@ -22,7 +22,15 @@ defmodule Tightbeam.UserAccounts do
         [user, service, account]
       )
 
-      if params[:default], do: mark_default(txn, user, service, account), else: :ok
+      if params[:default] do
+        Txn.q(
+          txn,
+          "UPDATE user_related_accounts SET isDefault=(account=?3) WHERE userId=?1 AND service=?2",
+          [user, service, account]
+        )
+      end
+
+      :ok
     end)
   end
 
@@ -36,30 +44,6 @@ defmodule Tightbeam.UserAccounts do
 
       if Txn.changes(txn) == 1, do: :ok, else: not_listed(user, service, account)
     end)
-  end
-
-  def set_default(db, caller_user, %{service: service, account: account} = params) do
-    for_user(db, caller_user, params, &mark_default(&1, &2, service, account))
-  end
-
-  defp mark_default(txn, user, service, account) do
-    case Txn.q(
-           txn,
-           "SELECT 1 FROM user_related_accounts WHERE userId=?1 AND service=?2 AND account=?3",
-           [user, service, account]
-         ) do
-      [] ->
-        not_listed(user, service, account)
-
-      _ ->
-        Txn.q(
-          txn,
-          "UPDATE user_related_accounts SET isDefault=(account=?3) WHERE userId=?1 AND service=?2",
-          [user, service, account]
-        )
-
-        :ok
-    end
   end
 
   # Every command answers with the user's list as it now stands.

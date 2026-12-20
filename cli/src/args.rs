@@ -1851,15 +1851,13 @@ COMMANDS:
       does not check them. `tightbeam accounts` is separate: it manages model
       provider logins.
   user-account-add <service> <account> [--default] [--user <userId>]
-      Add an account to a user's list, or with --default also make it the
-      user's default for that service:
+      Add an account to a user's list. Use --default to make a new or already
+      listed account the user's default for that service:
         tightbeam user-account-add github octocat --default
         tightbeam user-account-add jira sam@example.com --user sam
       <account> is the name the service or its own tool uses. Never put a
       password, key, token or other secret here: anyone in the organization can
       read the list.
-  user-account-default <service> <account> [--user <userId>]
-      Make a listed account the user's default for that service.
   user-account-remove <service> <account> [--user <userId>]
       Remove an account from a user's list.
 

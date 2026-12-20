@@ -1830,9 +1830,6 @@ defmodule Tightbeam.Gateway do
       {"user-account-remove", []} => fn call ->
         UserAccounts.remove(db, principal_caller(db, call)[:owner_user_id], call.params)
       end,
-      {"user-account-default", []} => fn call ->
-        UserAccounts.set_default(db, principal_caller(db, call)[:owner_user_id], call.params)
-      end,
       {"read-marker-set", ["read_marker.updated"]} => fn call ->
         read_marker_result(db, call, :set)
       end,

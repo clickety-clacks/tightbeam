@@ -338,14 +338,16 @@ Any person or agent can read and change any user's list:
 ```sh
 tightbeam user-account-add github octocat --default
 tightbeam user-account-add github octocat-work
+tightbeam user-account-add github octocat-work --default
 tightbeam user-account-add jira sam@example.com --user sam
-tightbeam user-account-default github octocat-work
 tightbeam user-account-remove jira sam@example.com --user sam
 tightbeam user-accounts
 ```
 
-Without `--user`, the commands use the calling agent's own user. Every command
-prints the user and their list. A change shows on the next lookup. Tightbeam
+Pass `--default` to `user-account-add` to select a new or already listed
+account as the default for its service. Without `--user`, the commands use
+the calling agent's own user. Every command prints the user and their list.
+A change shows on the next lookup. Tightbeam
 stores each service and account name as given. The list does not sign anyone
 in or restrict which account an agent uses. Never put a password, key, token
 or other secret in it. `tightbeam accounts` is separate: it manages model
