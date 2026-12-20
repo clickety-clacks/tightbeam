@@ -2432,9 +2432,8 @@ def threads(g):
     R = g.R
 
     def kept(op, item, changed, what):
-        it = g.item(item)[0]
-        got = (it.get("message") or {}).get("thread")
-        R.check(op, changed and got == THREAD, f"{what}: changed={changed} message thread={got!r} group thread={it.get('thread')!r}")
+        got = (g.item(item)[0].get("message") or {}).get("thread")
+        R.check(op, changed and got == THREAD, f"{what}: changed={changed} server thread={got!r}")
 
     ok, d, raw = g.send("--type", "request", "--title", "threaded", "--choices-json", CHOICES, "--thread", THREAD)
     item = d.get("messageId")
