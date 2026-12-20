@@ -153,6 +153,48 @@ defmodule Tightbeam.RateLimitReset do
     :ok
   end
 
+  # A provider-stated reset may have already asked for a throwaway check by
+  # the time the adapter reports it cannot make one. Give that same limit a
+  # real-turn trial, still due at the provider's original reset.
+  def schedule_skipped_probe_in_txn(%Txn{} = txn, %{"accountId" => account_id}) do
+    case Txn.q(
+           txn,
+           """
+           SELECT standing.id,standing.resetAt,standing.evidenceTurnSeq,turn.sessionKey
+           FROM account_limits standing JOIN turns turn ON turn.seq=standing.evidenceTurnSeq
+           WHERE standing.accountId=?1 AND standing.scope='account'
+             AND standing.clearedAt IS NULL AND standing.resetSource='provider_stated'
+           """,
+           [account_id]
+         ) do
+      [[limit_id, reset_at, turn_seq, session_key]] when is_integer(reset_at) ->
+        original = account_wake_id(limit_id, reset_at, turn_seq)
+        trial = original <> ":recovery-trial"
+
+        if Txn.q(
+             txn,
+             "SELECT 1 FROM wakes WHERE (wakeId=?1 AND state='pending') OR wakeId=?2",
+             [original, trial]
+           ) == [] do
+          Wakes.schedule_in_txn(txn, %{
+            wake_id: trial,
+            session_key: session_key,
+            origin: "process:tightbeam",
+            consumer: @consumer,
+            prompt: limit_id,
+            due_at: reset_at
+          })
+        end
+
+      _ ->
+        :ok
+    end
+
+    :ok
+  end
+
+  def schedule_skipped_probe_in_txn(_txn, _route), do: :ok
+
   # A route with no recovery check lifts only at a reset, so the accounts that
   # readings show to be out need theirs scheduled too.
   def schedule_read_accounts_in_txn(%Txn{} = txn, session, harness, observed_at, turn_seq) do
@@ -218,9 +260,15 @@ defmodule Tightbeam.RateLimitReset do
            [limit_id, due_at]
          ) do
       [[reset_source, evidence_turn_seq, account_id, harness, host]] ->
-        if wake_id == account_wake_id(limit_id, due_at, evidence_turn_seq) do
+        original = account_wake_id(limit_id, due_at, evidence_turn_seq)
+
+        by_reset? =
+          reset_source == "provider_stated" and
+            Tightbeam.HarnessHealth.RecoveryCheck.wait_for_reset_in_txn?(txn, account_id)
+
+        if wake_id == original or (by_reset? and wake_id == original <> ":recovery-trial") do
           cause = if reset_source == "assumed", do: "assumed_expiry", else: "reset_passed"
-          only_reset? = only_reset_lifts?(txn, harness, host)
+          only_reset? = only_reset_lifts?(txn, harness, host) or by_reset?
 
           any_account? =
             only_reset? and AccountSelectionReads.switching_enabled_in_txn?(txn, harness)
@@ -350,7 +398,8 @@ defmodule Tightbeam.RateLimitReset do
         # Without a recovery check a hold opened here could never lift, whatever the
         # switching setting. A usage limit opens its own hold, and any other failure
         # is that turn's alone.
-        if succeeded? or not AccountSelection.recovery_check?(harness) do
+        if succeeded? or not AccountSelection.recovery_check?(harness) or
+             Tightbeam.HarnessHealth.RecoveryCheck.wait_for_reset_in_txn?(txn, account_id) do
           HarnessProcess.resume_queued_in_txn(txn, harness, host)
         else
           HarnessProcess.begin_route_park_in_txn(txn, {Tightbeam.Harness.parse!(harness).id(), "shared", host})

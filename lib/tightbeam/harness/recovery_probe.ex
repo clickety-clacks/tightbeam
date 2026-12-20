@@ -622,16 +622,21 @@ defmodule Tightbeam.Harness.RecoveryProbe do
       is_binary(result) ->
         message = String.downcase(result)
 
-        if String.contains?(message, "model") and
-             String.contains?(message, [
+        cond do
+          Claude.recovery_by_reset?(result) ->
+            {:uncheckable, result}
+
+          String.contains?(message, "model") and
+              String.contains?(message, [
                "model_not_found",
                "not found",
                "may not exist",
                "do not have access"
-             ]) do
-          {:model_unavailable, result}
-        else
-          {:failed, result}
+              ]) ->
+            {:model_unavailable, result}
+
+          true ->
+            {:failed, result}
         end
 
       status == 0 ->

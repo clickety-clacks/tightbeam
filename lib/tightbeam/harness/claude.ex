@@ -816,7 +816,8 @@ defmodule Tightbeam.Harness.Claude do
   def recovery_models(_context, _refused), do: {:ok, [nil]}
 
   @recovery_expired "Claude OAuth access token has expired"
-  @recovery_auth_unavailable "Claude recovery needs a file-backed sign-in"
+  @recovery_auth_unavailable "Claude recovery could not read the sign-in"
+  @recovery_reset "Claude login is unavailable to a Keychain-free check; waiting for the usage reset"
   @recovery_environment_js """
   const fs = require("node:fs");
   const {spawnSync} = require("node:child_process");
@@ -827,7 +828,11 @@ defmodule Tightbeam.Harness.Claude do
   }
   let value;
   try { value = fs.readFileSync(path, "utf8").trim(); }
-  catch { fail(#{JSON.encode!(@recovery_auth_unavailable)}); }
+  catch (error) {
+    if (kind === "subscription" && error.code === "ENOENT")
+      fail(#{JSON.encode!(@recovery_reset)});
+    fail(#{JSON.encode!(@recovery_auth_unavailable)});
+  }
   const env = {...process.env};
   if (kind === "subscription") {
     let login;
@@ -864,6 +869,9 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def recovery_login_expired?(error),
     do: error in [@recovery_expired, "Failed to authenticate: OAuth session expired and could not be refreshed"]
+
+  @impl true
+  def recovery_by_reset?(error), do: error == @recovery_reset
 
   # Subscription inference and refresh belong to Claude Code. The optional fetcher
   # supplies synthetic catalog responses for the catalog derivation tests.
