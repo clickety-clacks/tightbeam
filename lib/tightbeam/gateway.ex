@@ -10073,6 +10073,7 @@ defmodule Tightbeam.Gateway do
   defp spawn_candidate_route(config, db, host, harness, module, model, p) do
     with {:ok, routed} <-
            validate_catalog_model(config, host, harness, model, from_default?(p)),
+         routed = route_on_account(config, db, routed, host, account: p[:account]),
          :ok <- validate_credential(config, routed, host),
          :ok <-
            Spinup.ensure_ready(config, module.id(), host, spinup_opts(config, db, routed)),
@@ -10089,6 +10090,7 @@ defmodule Tightbeam.Gateway do
 
     with nil <- TerminalCredentialFailure.get_open(db, host, harness),
          {:ok, routed} <- Route.resolve(module, host, model, route_target(config, host)),
+         routed = route_on_account(config, db, routed, host, []),
          :ok <- validate_credential(config, routed, host),
          :ok <-
            Spinup.ensure_ready(
@@ -10146,7 +10148,8 @@ defmodule Tightbeam.Gateway do
                    harness_string,
                    harness_atom,
                    model,
-                   from_default?(p)
+                   from_default?(p),
+                   account: p[:account]
                  ) do
             {:ok, {model, routed}}
           else
@@ -10599,7 +10602,8 @@ defmodule Tightbeam.Gateway do
                          harness,
                          harness_atom,
                          model,
-                         from_default?(p)
+                         from_default?(p),
+                         session: session.session_key
                        ) do
                   LaneManager.ensure_lane_quiet(
                     config[:lane_manager] || LaneManager,
@@ -12614,9 +12618,12 @@ defmodule Tightbeam.Gateway do
   end
 
   # Credential, catalog and spinup checks for a new route on `host`.
-  defp ready_route(config, db, host, harness, harness_atom, model, configured_default?) do
+  # `run_as` names what picks the session's account besides the serving one: the
+  # `:account` a spawn pins, or the `:session` whose pin applies.
+  defp ready_route(config, db, host, harness, harness_atom, model, configured_default?, run_as) do
     with {:ok, routed} <-
            validate_catalog_model(config, host, harness, model, configured_default?),
+         routed = route_on_account(config, db, routed, host, run_as),
          :ok <- validate_credential(config, routed, host),
          :ok <-
            Spinup.ensure_ready(config, harness_atom, host, spinup_opts(config, db, routed)),
@@ -12632,7 +12639,7 @@ defmodule Tightbeam.Gateway do
              config,
              harness_atom,
              host,
-             spinup_opts(config, db, current_route)
+             spinup_opts(config, db, Map.merge(current_route, Map.take(routed, [:account_slot])))
            )
   end
 
@@ -12684,8 +12691,34 @@ defmodule Tightbeam.Gateway do
     %{code: Unroutable.code(unroutable), message: Unroutable.message(unroutable)}
   end
 
+  defp validate_credential(_config, %{account_slot: "acct_" <> _}, _machine), do: :ok
+
   defp validate_credential(config, %{credential_provider: provider}, machine),
     do: check_credential(config, provider, machine)
+
+  # The login the session's turns will run on: the signed-in account it is
+  # pinned to or that serves the harness, else the shared login. `run_as` is the
+  # `:account` a spawn pins, or the `:session` whose pin applies.
+  defp route_on_account(%{provider_accounts_enabled: true}, db, routed, host, run_as) do
+    account =
+      case run_as[:account] do
+        id when is_binary(id) ->
+          case Tightbeam.ProviderAccounts.get(db, id) do
+            %{"slot" => slot, "loginState" => "signed_in", "enabled" => true} ->
+              %{account_slot: slot}
+
+            _ ->
+              %{}
+          end
+
+        nil ->
+          Tightbeam.SessionAccountPins.route(db, run_as[:session], routed.harness, host)
+      end
+
+    Map.put(routed, :account_slot, Map.get(account, :account_slot, "shared"))
+  end
+
+  defp route_on_account(_config, _db, routed, _host, _run_as), do: routed
 
   defp check_credential(config, :antigravity, machine) do
     with {:ok, target} <- Placement.account_target(config, machine) do
@@ -13143,7 +13176,8 @@ defmodule Tightbeam.Gateway do
     [
       db: db,
       credential_provider: route.credential_provider,
-      credential_names: route.credential_names
+      credential_names: route.credential_names,
+      account_slot: Map.get(route, :account_slot, "shared")
     ]
     |> maybe_put_opt(:sh, config[:sh])
     |> maybe_put_opt(:patch_adapter, config[:patch_adapter])

@@ -1018,12 +1018,7 @@ defmodule Tightbeam.Harness.Codex do
     sh = Map.get(state.options, :sh, &Support.system_cmd_out/1)
     executable = catalog_executable(state, kind)
 
-    auth =
-      Tightbeam.Credentials.credential_path(
-        state.base_dir,
-        Map.get(state, :host_name, Tightbeam.Placement.local_host_name()),
-        credential_provider()
-      )
+    auth = Support.catalog_credential_path(state, __MODULE__)
 
     run = fn ->
       sh

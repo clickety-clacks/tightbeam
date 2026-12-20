@@ -820,12 +820,7 @@ defmodule Tightbeam.Harness.Claude do
   end
 
   defp catalog_getter(%{credential_kind: :api_key} = state) do
-    credential_path =
-      Tightbeam.Credentials.credential_path(
-        state.base_dir,
-        Map.get(state, :host_name, Tightbeam.Placement.local_host_name()),
-        credential_provider()
-      )
+    credential_path = Support.catalog_credential_path(state, __MODULE__)
 
     case Map.get(state, :host_config, %{ssh: nil}).ssh do
       nil -> local_api_key_getter(state, credential_path)

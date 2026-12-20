@@ -6,11 +6,12 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
   alias Tightbeam.Acp.{Adapter, Conn}
   alias Tightbeam.Harness.Antigravity
   alias Tightbeam.Harness.Antigravity.Target
+  alias Tightbeam.Harness.Support
 
   @timeout 5_000
 
   def fetch(target) do
-    with {:ok, launch} <- Antigravity.prepare_launch(target, nil, []),
+    with {:ok, launch} <- Antigravity.prepare_launch(target, sign_in_home(target), []),
          config <- launch[:antigravity_cli],
          workspace <- Path.join(config.home, "catalog-#{Tightbeam.Id.uuid4()}"),
          :ok <- catalog_workspace(config, workspace, "catalog_create") do
@@ -39,6 +40,10 @@ defmodule Tightbeam.Harness.Antigravity.Catalog do
       Logger.warning("Antigravity catalog adapter exited (#{reason_class(reason)})")
       unavailable(:adapter_exited)
   end
+
+  # An added account's login home when the check names one, else the native home.
+  defp sign_in_home(%{sign_in: %{}} = target), do: Support.sign_in_home(target, Antigravity.id())
+  defp sign_in_home(_target), do: nil
 
   # Only the reason's class: an atom, or the tag of a tagged tuple. Never
   # adapter output, frames or paths.

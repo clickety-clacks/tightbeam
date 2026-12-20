@@ -30,6 +30,7 @@ defmodule Tightbeam.ModelCatalog do
     Model,
     Placement,
     ProviderAccountRows,
+    ProviderAccounts,
     TerminalCredentialFailure,
     Unroutable
   }
@@ -1000,7 +1001,8 @@ defmodule Tightbeam.ModelCatalog do
 
       host_config ->
         owner = state.owner
-        probe = probe_state(state, key, host_config)
+        # The incident is the shared login's, so only its own answer may end it.
+        probe = state |> probe_state(key, host_config) |> Map.put(:shared_login_only?, true)
         snapshot = state
 
         {:ok, _pid} =
@@ -1106,33 +1108,14 @@ defmodule Tightbeam.ModelCatalog do
       if Map.get(probe, :renew_sign_in?, false),
         do: renew_shared_sign_in(state, module, probe, host)
 
-      with :onboarded <- catalog_onboarding_status(module, catalog_state, state, host),
-           kind when kind in [:api_key, :subscription] <-
-             catalog_credential_kind(module, catalog_state, state, host) do
-        probe = Map.put(probe, :credential_kind, kind)
+      result = derive_shared(module, catalog_state, probe, state, host)
 
-        module.fetch_catalog(probe)
-      else
-        {:needs_onboarding, reason} ->
-          {:error, {:needs_onboarding, reason}}
+      case result do
+        {:error, {:needs_onboarding, _reason}} when not is_map_key(probe, :shared_login_only?) ->
+          derive_added_account(module, probe, state, host) || result
 
-        {:unavailable, detail} ->
-          {:error, {:credential_status_unavailable, detail}}
-
-        {:pending, nil} ->
-          {:error, :credential_status_pending}
-
-        # Onboarded, but the harness-home metadata records no kind. Refused rather than
-        # defaulted: the two kinds read different routes, so a catalog derived
-        # against a guessed kind would be a confident answer about the wrong
-        # account. Production cannot reach this — `:onboarded` and a readable
-        # kind have the same preconditions — but a half-migrated or
-        # hand-assembled home can, and it deserves a refusal, not a guess.
-        :none ->
-          {:error, {:needs_onboarding, :missing}}
-
-        {:error, reason} ->
-          {:error, reason}
+        _ ->
+          result
       end
     rescue
       # Keep the old health classification for existing callers and attach the
@@ -1169,6 +1152,69 @@ defmodule Tightbeam.ModelCatalog do
         classification = {kind, redact_caught_reason(reason)}
         {:error, ErrorDiagnostic.diagnosed(classification, diagnostic)}
     end
+  end
+
+  defp derive_shared(module, catalog_state, probe, state, host) do
+    with :onboarded <- catalog_onboarding_status(module, catalog_state, state, host),
+         kind when kind in [:api_key, :subscription] <-
+           catalog_credential_kind(module, catalog_state, state, host) do
+      module.fetch_catalog(Map.put(probe, :credential_kind, kind))
+    else
+      {:needs_onboarding, reason} ->
+        {:error, {:needs_onboarding, reason}}
+
+      {:unavailable, detail} ->
+        {:error, {:credential_status_unavailable, detail}}
+
+      {:pending, nil} ->
+        {:error, :credential_status_pending}
+
+      # Onboarded, but the harness-home metadata records no kind. Refused rather than
+      # defaulted: the two kinds read different routes, so a catalog derived
+      # against a guessed kind would be a confident answer about the wrong
+      # account. Production cannot reach this — `:onboarded` and a readable
+      # kind have the same preconditions — but a half-migrated or
+      # hand-assembled home can, and it deserves a refusal, not a guess.
+      :none ->
+        {:error, {:needs_onboarding, :missing}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  # A host can hold no usable shared login and still be signed in through an
+  # added account, whose sessions need a model list too. `nil` when there is no
+  # such account or it gave no list, so the shared login's answer stands.
+  defp derive_added_account(module, probe, state, host) do
+    with %{} = account <- added_account(state, host, module.wire_name()) do
+      kind = if account["kind"] == "api_key", do: :api_key, else: :subscription
+
+      case module.fetch_catalog(Map.merge(probe, %{credential_kind: kind, sign_in: account})) do
+        {:error, reason} when reason != :subscription_catalog_unavailable ->
+          Logger.warning(
+            "model catalog #{module.wire_name()} on #{host} could not be read from account " <>
+              "#{account["id"]}: " <> ErrorDiagnostic.log_summary(:error, reason)
+          )
+
+          nil
+
+        result ->
+          result
+      end
+    end
+  end
+
+  # The account serving the harness, else the first one signed in.
+  defp added_account(state, host, harness) do
+    accounts =
+      for %{"host" => ^host, "harness" => ^harness, "slot" => "acct_" <> _} = account <-
+            separate_accounts(state),
+          account["loginState"] == "signed_in" and account["enabled"],
+          do: account
+
+    serving = accounts != [] && ProviderAccounts.serving(state.db, harness, host)
+    Enum.find(accounts, List.first(accounts), &(serving && &1["id"] == serving["accountId"]))
   end
 
   defp redact_caught_reason(reason) when is_binary(reason),
