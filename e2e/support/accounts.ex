@@ -94,11 +94,13 @@ defmodule Tightbeam.E2E.Accounts do
 
   @doc """
   Has every account in `used_up` refused as out of usage, and answers the
-  others: `ASK-A` gets `DONE-A`, and so on. `rules` come before those.
+  others: `ASK-A` gets `DONE-A`, and so on. Claude sends a message it was
+  refused again with the next one, so the last letter in a request counts.
+  `rules` come before those.
   """
   def script!(ctx, used_up, rules \\ []) do
     asks =
-      for n <- ?A..?Z,
+      for n <- ?Z..?A//-1,
           do: %{
             "id" => "ask#{<<n>>}",
             "when" => %{"text" => "ASK-#{<<n>>}"},

@@ -26,8 +26,20 @@ defmodule Tightbeam.E2E.AccountRestartTest do
     assert Enum.sort(answered_by(ctx, "A")) == [shared(), second()]
     before = for {_, agent} <- agents, do: conversations(ctx, agent)
 
-    # Each agent has one message waiting behind another when the gateway stops.
-    for {_, agent} <- agents, letter <- ["B", "C"], do: wake(ctx, agent, letter)
+    # When the gateway stops, each agent is answering one message and has
+    # another waiting behind it.
+    script!(ctx, [], [
+      %{
+        "id" => "askB",
+        "when" => %{"text" => "ASK-B"},
+        "reply" => %{"text" => String.duplicate("working\n", 19) <> "DONE-B", "slow" => 20}
+      }
+    ])
+
+    for {_, agent} <- agents, do: wake(ctx, agent, "B")
+    assert await(fn -> Enum.sort(answered_by(ctx, "B")) == [shared(), second()] end)
+    for {_, agent} <- agents, do: wake(ctx, agent, "C")
+    assert answers(ctx, elem(hd(agents), 1), "B") == []
     assert {:ok, sandbox} = Sandbox.restart(ctx.sandbox)
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
 

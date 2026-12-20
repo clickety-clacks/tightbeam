@@ -63,15 +63,18 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     # A harness that can't say the whole account is out is held once two of its
     # agents are refused.
     script!(ctx, [shared()])
-    wake(ctx, other, "D")
+    wake(ctx, other, "C")
     ctx = hold_with_queue(ctx, other)
     assert refused_accounts(ctx) == [shared()]
 
     stays_held!(ctx)
     script!(ctx, [])
     assert await(fn -> holds(ctx) == ["resolved"] end), failure(ctx, "still on hold")
-    refused_ran!(ctx, shared())
-    answered!(ctx, other, "D")
+
+    # Main is also told that the other agent's message failed. Claude sends A
+    # again with that notice, so it may be answered there too.
+    assert await(fn -> answers(ctx, ctx.main_key, "A") != [] end), failure(ctx, "no DONE-A")
+    answered!(ctx, other, "C")
     queued_ran!(ctx, other, shared())
     assert_rows(ctx, rows)
   end
@@ -96,7 +99,7 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     ctx = post(ctx, "A")
     assert await(fn -> holds(ctx) == ["open"] end), failure(ctx, "no hold")
     ctx = post(ctx, "B")
-    wake(ctx, other, "C")
+    wake(ctx, other, "D")
     ctx
   end
 
@@ -134,8 +137,8 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   # The messages that arrived during the hold.
   defp queued_ran!(ctx, other, account) do
     answered!(ctx, ctx.main_key, "B")
-    answered!(ctx, other, "C")
-    for letter <- ["B", "C"], do: assert(answered_by(ctx, letter) == [account])
+    answered!(ctx, other, "D")
+    for letter <- ["B", "D"], do: assert(answered_by(ctx, letter) == [account])
   end
 
   defp refused_accounts(ctx) do
