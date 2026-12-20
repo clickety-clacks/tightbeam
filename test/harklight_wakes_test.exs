@@ -1639,10 +1639,15 @@ defmodule Tightbeam.HarklightWakesTest do
           {JSON.encode!(%{"kind" => "journal", "journal_id" => "journal-1"}), 0}
 
         ["send", "--prepare", "--op-id", key | args] ->
+          {display_name_args, args} =
+            Enum.split_with(args, &String.starts_with?(&1, "--display-name="))
+
+          assert display_name_args == ["--display-name=Origin"]
+
           assert args ==
                    ["--session", "new", "--sender-id", "sender", "--title", "Question"] ++
                      message_args ++
-                     ["--display-name=Origin", "--importance", "high"] ++
+                     ["--importance", "high"] ++
                      ["--progress", "42", "--progress-stage", " Review "] ++ choices
 
           {JSON.encode!(%{
