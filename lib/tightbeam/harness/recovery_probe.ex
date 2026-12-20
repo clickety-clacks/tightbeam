@@ -356,10 +356,9 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   defp harness_atom("claude"), do: :claude
   defp harness_atom("codex"), do: :codex
 
-  defp selected_credential_kind("codex", _host), do: {:ok, :subscription}
-
-  defp selected_credential_kind("claude", host) do
-    server = Tightbeam.Credentials.server(host)
+  defp selected_credential_kind(harness, host) do
+    provider = Harness.parse!(harness).credential_provider()
+    server = Credentials.server(host)
 
     case GenServer.whereis(server) do
       nil ->
@@ -368,7 +367,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         {:ok, :subscription}
 
       _pid ->
-        case Tightbeam.Credentials.kind(:anthropic, server) do
+        case Credentials.kind(provider, server) do
           :api_key -> {:ok, :api_key}
           :subscription -> {:ok, :subscription}
           :none -> {:ok, :subscription}

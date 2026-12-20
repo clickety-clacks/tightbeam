@@ -1,7 +1,7 @@
 defmodule Tightbeam.RecoveryProbeStdinTest do
   use Tightbeam.TestCase, async: false
 
-  alias Tightbeam.{DB, Placement}
+  alias Tightbeam.{Credentials, DB, Placement}
   alias Tightbeam.Harness.{Claude, ClaudeCli, RecoveryProbe, Support}
 
   @codex_help ~w(--ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -C -m -s -c
@@ -104,6 +104,49 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     binary = fake_cli!(ctx.tmp_dir, "claude", @claude_help, [], "2.1.337", prompt_command)
 
     assert {{:failed, ^error}, _} = run(ctx, "claude", binary, nil, 20_000)
+  end
+
+  @tag :tmp_dir
+  test "a legacy Codex API-key route retries with a model from the platform catalog", ctx do
+    File.ln_s!(real_node!(), Path.join(ctx.tmp_dir, "node"))
+    with_fixture_path(ctx.tmp_dir)
+
+    host = "stdinhost"
+    auth = Credentials.credential_path(ctx.tmp_dir, host, :openai)
+    metadata = Credentials.metadata_path(ctx.tmp_dir, host, :openai, "shared")
+    File.mkdir_p!(Path.dirname(metadata))
+    File.write!(auth, JSON.encode!(%{"OPENAI_API_KEY" => "synthetic-api-key"}))
+    File.write!(metadata, JSON.encode!(%{"kind" => "api_key", "onboarded" => true}))
+
+    server = Credentials.server(host)
+    start_supervised!({Credentials, name: server, base_dir: ctx.tmp_dir, machine: host})
+    assert Credentials.kind(:openai, server) == :api_key
+
+    curl = Path.join(ctx.tmp_dir, "curl")
+    File.write!(curl, """
+    #!/bin/sh
+    case "$*" in
+      *"/v1/models") printf '%s\\n' '{"data":[{"id":"offered-model"}]}' 200 ;;
+      *) exit 9 ;;
+    esac
+    """)
+    File.chmod!(curl, 0o755)
+
+    error = JSON.encode!(%{status: 400, error: %{code: "model_not_found"}})
+    event = JSON.encode!(%{type: "turn.failed", error: %{message: error}})
+
+    prompt_command = """
+    case " $* " in
+      *" -m fixture-model "*) printf '%s\\n' #{Support.shell_quote(event)}; exit 1 ;;
+      *" -m offered-model "*) exit 0 ;;
+      *) exit 9 ;;
+    esac
+    """
+
+    binary =
+      fake_cli!(ctx.tmp_dir, "codex", @codex_help, @codex_features, "0.145.0", prompt_command)
+
+    assert {{:succeeded, nil}, _} = run(ctx, "codex", binary, nil, 20_000)
   end
 
   @tag :tmp_dir
