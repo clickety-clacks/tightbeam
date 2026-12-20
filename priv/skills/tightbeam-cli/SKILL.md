@@ -168,6 +168,34 @@ Continue with the returned `newestId` when there are more pages. If you have no
 saved cursor for a session, read its transcript normally and page back as
 needed. Reconcile buffered notices by message ID.
 
+## Find a user's accounts on other services
+
+Each Tightbeam user has a list of accounts on other services. Read it before you act on
+a service where the account matters, or to find where to reach someone:
+
+```sh
+tightbeam user-accounts                # your own user; the result names that user
+tightbeam user-accounts --user sam     # another user
+```
+
+Each entry has a `service`, an `account` and a `default` mark. When a user has several
+accounts for one service, use the default unless the task names another. The list guides
+you; it does not sign you in or restrict which account you use. Look it up when you need
+it, because changes apply to the next lookup.
+
+Change the list when its user asks. Without `--user`, these change your own user's list:
+
+```sh
+tightbeam user-account-add github octocat --default
+tightbeam user-account-add jira sam@example.com --user sam
+tightbeam user-account-default github octocat-work
+tightbeam user-account-remove jira sam@example.com --user sam
+```
+
+Use the account name the service or its tool uses. Never put a password, key, token or
+other secret in the list. `tightbeam accounts` is separate: it manages model provider
+logins.
+
 ## Perform only the obligation
 
 Read the assignment subject, its attests, the work item, and the named artifacts before

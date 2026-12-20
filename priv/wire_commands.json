@@ -125,6 +125,53 @@
         "handle": {"type": "string", "flag": "session"}
       },
       "exactlyOne": [["all", "messageId", "handle"]]
+    },
+    "user-accounts": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "userId": {"type": "string", "flag": "user"}
+      }
+    },
+    "user-account-add": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "service": {"type": "string", "positional": 1, "required": true},
+        "account": {"type": "string", "positional": 2, "required": true},
+        "default": {"type": "boolean", "flag": "default"},
+        "userId": {"type": "string", "flag": "user"}
+      }
+    },
+    "user-account-remove": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "service": {"type": "string", "positional": 1, "required": true},
+        "account": {"type": "string", "positional": 2, "required": true},
+        "userId": {"type": "string", "flag": "user"}
+      }
+    },
+    "user-account-default": {
+      "surface": "cli",
+      "callers": ["session", "organization"],
+      "target": "none",
+      "effects": [],
+      "strict": true,
+      "params": {
+        "service": {"type": "string", "positional": 1, "required": true},
+        "account": {"type": "string", "positional": 2, "required": true},
+        "userId": {"type": "string", "flag": "user"}
+      }
     }
   }
 }

@@ -197,6 +197,14 @@ paths = [
   "e2e/select_cjs_test.exs",
 ]
 
+[area.user-accounts]
+# A user's list of accounts on other services, through the packaged CLI
+# (e2e/user_accounts_test.exs).
+paths = [
+  "lib/tightbeam/user_accounts.ex",
+  "e2e/user_accounts_test.exs",
+]
+
 [area."manual:pi"]
 manual = true
 # The banner fires only when a change touches Pi's own adapter code, pins,

@@ -66,6 +66,10 @@ defmodule Tightbeam.GatewayTest do
     expected = expected ++ ~w(work-item-wait work-item-wait-withdraw)
 
     expected =
+      expected ++
+        ~w(user-accounts user-account-add user-account-remove user-account-default)
+
+    expected =
       expected ++ ~w(subtree-guidance-set subtree-guidance-withdraw subtree-guidance-show)
 
     assert Enum.sort(Map.keys(handlers)) == Enum.sort(expected)

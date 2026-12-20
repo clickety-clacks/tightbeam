@@ -329,6 +329,28 @@ finished first. For a named connection, complete the same setup in fresh
 directories and update only that entry, with the same owner-approved service
 boundary.
 
+## A user's accounts on other services
+
+Each Tightbeam user has a list of the accounts they have on other services.
+Agents read it to choose the right account or to find where to reach someone.
+Any person or agent can read and change any user's list:
+
+```sh
+tightbeam user-account-add github octocat --default
+tightbeam user-account-add github octocat-work
+tightbeam user-account-add jira sam@example.com --user sam
+tightbeam user-account-default github octocat-work
+tightbeam user-account-remove jira sam@example.com --user sam
+tightbeam user-accounts
+```
+
+Without `--user`, the commands use the calling agent's own user. Every command
+prints the user and their list. A change shows on the next lookup. Tightbeam
+stores each service and account name as given. The list does not sign anyone
+in or restrict which account an agent uses. Never put a password, key, token
+or other secret in it. `tightbeam accounts` is separate: it manages model
+provider logins.
+
 ## Antigravity terminal commands
 
 The Antigravity launch uses native review prompts with the vendor terminal sandbox disabled. For a permission request from the active session and workspace, Tightbeam runs the applicable Rails gates before using its shared ACP approval handler. This does not provide operating-system filesystem or network isolation.
