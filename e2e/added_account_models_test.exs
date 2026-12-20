@@ -45,6 +45,11 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     answered!(ctx, spawn!(ctx, "pinned", codex ++ ["--account", id]))
     answered!(ctx, spawn!(ctx, "unpinned", codex))
 
+    second = onboard_added!(ctx, path, "Second")
+    assert await(fn -> serving_account(ctx) == nil end)
+    cli!(ctx, ["accounts", "disable", second])
+    assert await(fn -> serving_account(ctx) == id end)
+
     # The explicit choice also applies when switching an unpinned session.
     cli!(ctx, ["accounts", "use", id])
 
@@ -106,23 +111,45 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     assert [%{"adapterKey" => _}] =
              Substrate.query(ctx.base_dir, "SELECT adapterKey FROM harness_park_fences")
 
+    # A route-wide park still prevents new starts on the added account.
+    write_state!(
+      ctx,
+      "INSERT INTO account_route_parks (adapterKey) VALUES ('codex:shared@#{E2E.machine()}')"
+    )
+
+    {_, exit_code} =
+      run_cli(
+        ctx,
+        ["spawn", "--display", "E2E held", "--name", "e2e:held"] ++ codex ++ as_user(ctx)
+      )
+
+    assert exit_code == 1
+
     assert_rows(ctx, rows)
   end
 
-  defp onboard_added!(ctx, path) do
-    args = ["onboard", "openai", "--account", "new", "--label", "Only"]
+  defp serving_account(ctx) do
+    case Substrate.query(ctx.base_dir, "SELECT accountId FROM account_serving WHERE harness='codex'") do
+      [%{"accountId" => id}] -> id
+      [] -> nil
+    end
+  end
+
+  defp onboard_added!(ctx, path, label \\ "Only") do
+    existing = added_logins(ctx)
+    args = ["onboard", "openai", "--account", "new", "--label", label]
     {out, code} = run_cli(ctx, args ++ as_user(ctx), [path])
     File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out)
     assert code == 0, "onboard exited #{code}: #{out}"
-    [%{"id" => id}] = Substrate.query(ctx.base_dir, accounts_sql())
-
-    assert [login] =
-             Path.wildcard(Path.join(ctx.base_dir, "homes/**/login-homes/*/auth.json"),
-               match_dot: true
-             )
+    [%{"id" => id}] = Substrate.query(ctx.base_dir, accounts_sql(label))
+    assert [login] = added_logins(ctx) -- existing
 
     write_openai_config!(ctx, Path.dirname(login))
     id
+  end
+
+  defp added_logins(ctx) do
+    Path.wildcard(Path.join(ctx.base_dir, "homes/**/login-homes/*/auth.json"), match_dot: true)
   end
 
   defp record_sign_in!(ctx) do
@@ -252,10 +279,10 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     for %{"id" => id} <- get_in(list, ["models", E2E.machine(), "codex"]) || [], do: id
   end
 
-  defp accounts_sql,
+  defp accounts_sql(label),
     do:
       "SELECT id FROM provider_accounts WHERE harness='codex' AND slot LIKE 'acct_%' " <>
-        "AND loginState='signed_in'"
+        "AND loginState='signed_in' AND label='#{label}'"
 
   defp spawn!(ctx, name, args) do
     out = cli!(ctx, ["spawn", "--display", "E2E #{name}", "--name", "e2e:#{name}"] ++ args)

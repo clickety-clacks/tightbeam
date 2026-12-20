@@ -10204,7 +10204,7 @@ defmodule Tightbeam.Gateway do
                  p.idempotency_key
                ) do
             nil ->
-              with :ok <- spawn_fence_check_in_txn(txn, routed.harness, host),
+              with :ok <- spawn_fence_check_in_txn(txn, routed, host),
                    nil <- held_spawn_name_refusal(txn, p[:handle]),
                    true <- not is_nil(Archetypes.get(archetype.name)) do
                 if spawn_cap_reached_in_txn?(
@@ -10365,8 +10365,11 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp spawn_fence_check_in_txn(txn, harness, host) do
-    if HarnessProcess.parked_in_txn?(txn, {Harness.parse!(harness).id(), "shared", host}) do
+  defp spawn_fence_check_in_txn(txn, routed, host) do
+    harness = routed.harness
+    slot = Map.get(routed, :account_slot, "shared")
+
+    if Tightbeam.HarnessRouteCustody.turn_parked_in_txn?(txn, {Harness.parse!(harness).id(), slot, host}) do
       {:error,
        %{
          code: "harness_fenced",
