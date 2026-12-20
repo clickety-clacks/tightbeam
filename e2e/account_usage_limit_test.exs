@@ -92,7 +92,11 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
 
     ctx = post(ctx, "A")
 
-    assert await(fn -> Enum.count(attempts(ctx, "A"), &(&1 == "failed")) >= 3 end),
+    # If an engine is still stopping at the first recovery check, its next
+    # check is scheduled six minutes after the hold opened.
+    deadline = System.monotonic_time(:millisecond) + :timer.minutes(9)
+
+    assert await(fn -> Enum.count(attempts(ctx, "A"), &(&1 == "failed")) >= 3 end, deadline),
            failure(ctx, "A did not fail three times")
 
     script!(ctx, [])
