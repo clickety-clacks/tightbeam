@@ -1608,7 +1608,11 @@ defmodule Tightbeam.AdapterCoordinator do
               )
           end
 
-          failures = entry.failures + 1
+          # An engine whose account is out of usage is not a failing engine:
+          # starting it again cannot succeed until the account has usage. The
+          # next checkout starts it.
+          out_of_usage? = Tightbeam.Acp.Adapter.account_limit(reason) != nil
+          failures = if out_of_usage?, do: 0, else: entry.failures + 1
 
           circuit = if failures >= state.failure_circuit, do: :open, else: :closed
 
@@ -1617,7 +1621,7 @@ defmodule Tightbeam.AdapterCoordinator do
           # this adapter checked out, and the only one it can ask about.
           died_at = entry.generation
           generation = entry.generation + 1
-          timer = schedule_restart(state, key, generation, failures)
+          timer = if not out_of_usage?, do: schedule_restart(state, key, generation, failures)
 
           entry = %{
             entry

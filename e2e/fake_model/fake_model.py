@@ -81,8 +81,8 @@ the request. The first matching rule wins; otherwise "default" applies.
                line at a time (a turn long enough to cancel, interrupt or
                overlap). A plain JSON reply waits, then answers.
   reply.usage_limit
-               with true, refuse a Responses request as an account that has
-               used up its Codex plan is refused (429 usage_limit_reached).
+               with true, refuse a Messages or Responses request as an account
+               that has used up its Claude or Codex plan is refused (429).
   reply.refuse
                {"status", "body"}: refuse a Responses request with that status
                and JSON body.
@@ -506,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
         rule, reply = choose(self.script, req)
         if "shell" in reply and "Bash" not in req.tool_names:
             rule, reply = "default", self.script["default"]
-        if self._used_up():
+        if reply.get("usage_limit") or self._used_up():
             self._record("anthropic", req, rule, "usage_limit")
             resets = str(int(time.time()) + 3600)
             return self._json(429, {"type": "error", "error": {

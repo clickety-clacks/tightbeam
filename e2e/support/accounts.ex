@@ -45,9 +45,7 @@ defmodule Tightbeam.E2E.Accounts do
 
   @doc "Signs in on the added login, and returns its login file."
   def add_second!(ctx) do
-    path = {"PATH", sign_in_path(ctx)}
-    out = cli!(ctx, ["onboard", provider(ctx), "--account", "new", "--label", "Second"], [path])
-    File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out)
+    onboard!(ctx, @second, ["--account", "new", "--label", "Second"])
 
     assert [login] =
              ctx.base_dir
@@ -57,6 +55,13 @@ defmodule Tightbeam.E2E.Accounts do
 
     write_config!(ctx, Path.dirname(login))
     login
+  end
+
+  @doc "Runs `tightbeam onboard`, with the browser sign-in done on `account`."
+  def onboard!(ctx, account, args \\ []) do
+    write_login!(ctx, sign_in_login(ctx), account)
+    out = cli!(ctx, ["onboard", provider(ctx) | args], [{"PATH", sign_in_path(ctx)}])
+    File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out, [:append])
   end
 
   @doc """
@@ -367,18 +372,18 @@ defmodule Tightbeam.E2E.Accounts do
   end
 
   # A PATH whose harness CLI skips the browser when it signs in: it writes the
-  # second login where the CLI does. Anything else runs the real one.
+  # login `onboard!/3` chose where the CLI does. Anything else runs the real one.
   defp sign_in_path(ctx),
-    do: Path.join(ctx.sandbox.dir, "sign-in") <> ":" <> System.get_env("PATH", "")
+    do: Path.dirname(sign_in_login(ctx)) <> ":" <> System.get_env("PATH", "")
+
+  defp sign_in_login(ctx), do: Path.join([ctx.sandbox.dir, "sign-in", "login.json"])
 
   defp write_sign_in!(ctx) do
-    dir = Path.join(ctx.sandbox.dir, "sign-in")
-    File.mkdir_p!(dir)
-    login = Path.join(dir, "login.json")
-    write_login!(ctx, login, @second)
+    login = sign_in_login(ctx)
+    File.mkdir_p!(Path.dirname(login))
     cli = adapter(ctx).cli_binary()
     real = System.find_executable(cli) || flunk("no #{cli} CLI on PATH")
-    path = Path.join(dir, cli)
+    path = Path.join(Path.dirname(login), cli)
     File.write!(path, sign_in_script(ctx, login, real))
     File.chmod!(path, 0o755)
   end

@@ -41,6 +41,7 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     ctx = hold_with_queue(ctx, other)
     assert Enum.sort(refused_accounts(ctx)) == [shared(), second()]
     hold_lifts!(ctx)
+    refused_ran!(ctx, shared())
     queued_ran!(ctx, other, shared())
     assert_rows(ctx, rows)
   end
@@ -77,6 +78,27 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     answered!(ctx, other, "C")
     queued_ran!(ctx, other, shared())
     refused_once!(ctx)
+    assert_rows(ctx, rows)
+  end
+
+  test "a message refused on both accounts, then again after the hold, is answered once",
+       context do
+    {ctx, rows, _other} = start(context, switching: "on")
+
+    # Only this message is refused, so each hold lifts and it is tried again.
+    script!(ctx, [], [
+      %{"id" => "refuseA", "when" => %{"text" => "ASK-A"}, "reply" => %{"usage_limit" => true}}
+    ])
+
+    ctx = post(ctx, "A")
+
+    assert await(fn -> Enum.count(attempts(ctx, "A"), &(&1 == "failed")) >= 3 end),
+           failure(ctx, "A did not fail three times")
+
+    script!(ctx, [])
+    answered!(ctx, ctx.main_key, "A")
+    assert await(fn -> List.last(attempts(ctx, "A")) == "delivered" end)
+    assert Enum.count(attempts(ctx, "A"), &(&1 == "delivered")) == 1
     assert_rows(ctx, rows)
   end
 
@@ -168,5 +190,14 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   defp refused_accounts(ctx) do
     for(%{"reply" => "usage_limit"} = request <- requests(ctx), do: request["account"])
     |> Enum.uniq()
+  end
+
+  # The status of each turn that ran a question, oldest first.
+  defp attempts(ctx, letter) do
+    ctx.base_dir
+    |> Substrate.query(
+      "SELECT status FROM turns WHERE prompt LIKE '%ASK-#{letter}%' ORDER BY seq"
+    )
+    |> Enum.map(& &1["status"])
   end
 end

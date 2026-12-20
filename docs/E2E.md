@@ -106,14 +106,17 @@ the map.
   `tightbeam onboard anthropic` (a Claude subscription) and requires its first
   Claude `spawn` to be placed, both when the sign-in leaves a login file and
   when it leaves none (as a macOS Keychain sign-in can); claude.ai's browser
-  sign-in is stood in for by a wrapper around the real `claude` CLI.
+  sign-in is stood in for by a wrapper around the real `claude` CLI. Signing in
+  again on a rejected shared login, with an API key and with a subscription,
+  must mark its account signed in and run the messages held meanwhile.
   It also holds Antigravity on a usage limit, turns provider accounts on, and
   requires the message waiting on the host's own login to run at the reset.
   On the Codex leg only, converse also starts the gateway on a Codex
   subscription login whose access token the account model list answers with
   401, and requires the adapter's bundled Codex to renew the login, the leg to be
   ready and a Codex `spawn` to be placed; a login whose renewal is refused must
-  still be reported as rejected. It also requires the listed Codex models to
+  still be reported as rejected, and signing in again must clear that and run
+  the messages held meanwhile. It also requires the listed Codex models to
   be the bundled engine's when `codex` on `PATH` is another version or absent,
   and the `CODEX_PATH` engine's when that is set. A session on a second Codex
   account whose conversation was created but never prompted must get a fresh one
@@ -122,7 +125,9 @@ the map.
   a Codex session on the real adapter and requires the session status and the
   speed Codex asks the model for to follow, including for a session that starts
   on Ultrafast. A usage limit the model server answers with must put the
-  Codex route on hold at once. An agent whose wake or dispatch brief fails on a
+  Codex route on hold at once, and so must one that meets Codex's start-up
+  check after a gateway restart: the messages sent meanwhile must run once the
+  account has usage again, or on a second account that has room. An agent whose wake or dispatch brief fails on a
   rate limit that is not a used-up account must be told it was not delivered.
   A turn Codex fails for another reason (the model
   is unsupported or overloaded, requests are throttled, the context is full)
@@ -139,10 +144,11 @@ the map.
   On both legs, with two accounts signed in, an account that runs out must hand
   its agents to the one with room, with no hold. When no account has room, or
   automatic switching is off, the hold must stay while usage is out, lift by
-  itself when usage returns, and let the queued messages run. An agent moved
-  between accounts while a background task it started is still running must
-  keep its conversation, leave one copy running, and not be woken by the end of
-  the task. In restart-recovery, agents on two accounts must keep their account
+  itself when usage returns, and let the queued messages run. A message refused
+  on both accounts, once or repeatedly, must then have its answer in the chat
+  exactly once. An agent moved between accounts while a background task it
+  started is still running must keep its conversation, leave one copy running,
+  and not be woken by the end of the task. In restart-recovery, agents on two accounts must keep their account
   and conversation through a gateway restart, and answer the messages it
   interrupted once each.
   Every test gateway starts with provider accounts on, as a working
@@ -194,7 +200,8 @@ the map.
   compatibility harness pins, so it needs no credential. With provider accounts
   on, several Pi sessions answer side by side on the shared login and on an
   added account. While they run, an account cannot be removed, and replacing
-  its key stops them and starts them again on the new one.
+  its key stops them and starts them again on the new one. Signing in again on
+  a shared login that needs a sign-in runs the messages held on it.
 - **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
   both directly and as `node tightbeam-select`, from an install root under a
   package.json that says `"type": "module"` and from one with no package.json
