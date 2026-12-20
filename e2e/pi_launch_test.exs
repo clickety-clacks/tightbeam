@@ -230,7 +230,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
       # Retiring a session stops its own process.
       cli!(cli, ["retire", "--session", shared, "--as-user", @user])
 
-      assert await(fn -> "pi:pi-session:#{shared}@satellite" not in running(sandbox.base) end),
+      assert await_until(fn -> "pi:pi-session:#{shared}@satellite" not in running(sandbox.base) end),
              "the retired session's process is still running: #{inspect(launches(sandbox.base))}"
     end
   end
@@ -370,11 +370,11 @@ defmodule Tightbeam.E2E.PiLaunchTest do
   end
 
   defp await_satellite_stopped(satellite) do
-    await(fn -> satellite_processes(satellite) == [] end)
+    await_until(fn -> satellite_processes(satellite) == [] end)
     satellite_processes(satellite)
   end
 
-  defp await(done?, deadline \\ System.monotonic_time(:millisecond) + 60_000) do
+  defp await_until(done?, deadline \\ System.monotonic_time(:millisecond) + 60_000) do
     cond do
       done?.() ->
         true
@@ -384,7 +384,7 @@ defmodule Tightbeam.E2E.PiLaunchTest do
 
       true ->
         Process.sleep(500)
-        await(done?, deadline)
+        await_until(done?, deadline)
     end
   end
 
