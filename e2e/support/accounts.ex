@@ -89,7 +89,7 @@ defmodule Tightbeam.E2E.Accounts do
   Has every account in `used_up` refused as out of usage, and answers the
   others: `ASK-A` gets `DONE-A`, and so on. `rules` come before those.
   """
-  def script!(ctx, used_up, rules \\ []) do
+  def script!(ctx, used_up, rules \\ [], extra \\ %{}) do
     asks =
       for n <- ?A..?Z,
           do: %{
@@ -98,12 +98,18 @@ defmodule Tightbeam.E2E.Accounts do
             "reply" => %{"text" => "DONE-#{<<n>>}"}
           }
 
-    Scripted.script!(ctx.sandbox.scripted, %{
-      "codex_login" => "working",
-      "used_up" => used_up,
-      "rules" => rules ++ asks,
-      "default" => %{"text" => "OK"}
-    })
+    Scripted.script!(
+      ctx.sandbox.scripted,
+      Map.merge(
+        %{
+          "codex_login" => "working",
+          "used_up" => used_up,
+          "rules" => rules ++ asks,
+          "default" => %{"text" => "OK"}
+        },
+        extra
+      )
+    )
   end
 
   def accounts(ctx) do
