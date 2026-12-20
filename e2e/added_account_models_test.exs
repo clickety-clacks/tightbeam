@@ -33,19 +33,7 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
       ])
 
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
-
-    args = ["onboard", "openai", "--account", "new", "--label", "Only"]
-    {out, code} = run_cli(ctx, args ++ as_user(ctx), [path])
-    File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out)
-    assert code == 0, "onboard exited #{code}: #{out}"
-    [%{"id" => id}] = Substrate.query(ctx.base_dir, accounts_sql())
-
-    assert [login] =
-             Path.wildcard(Path.join(ctx.base_dir, "homes/**/login-homes/*/auth.json"),
-               match_dot: true
-             )
-
-    write_openai_config!(ctx, Path.dirname(login))
+    id = onboard_added!(ctx, path)
     refute File.exists?(Path.join(codex_home(ctx), "auth.json"))
 
     listed = [ctx.leg.model, @listed]
@@ -65,6 +53,82 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     answered!(ctx, moved)
 
     assert_rows(ctx, rows)
+  end
+
+  # The shared login's incident holds its messages, so only that login working
+  # again may end it. A list read with the added account must not.
+  @tag stands_in: "OpenAI's endpoints and codex login's browser sign-in"
+  test "an added account does not clear a rejected shared login", context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    script!(ctx)
+    path = {"PATH", codex_path!(ctx)}
+
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, fn -> rejected_shared_login!(ctx) end, [
+        path,
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"},
+        {"CODEX_REFRESH_TOKEN_URL_OVERRIDE", "http://127.0.0.1:#{fake_port(ctx)}/oauth/token"}
+      ])
+
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+    assert await(fn -> incidents(ctx) == ["open"] end), failure(ctx, "no incident opened")
+    onboard_added!(ctx, path)
+
+    # What a sign-in records, and what starts the incident's recovery check.
+    scope = "#{E2E.machine()}:openai"
+    cli!(ctx, ["condition", "--kind", "credential-present", "--scope", scope])
+    {:ok, sandbox} = Sandbox.restart(ctx.sandbox, fn -> :ok end, [])
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+
+    assert await(fn -> recoveries(ctx) != [] end), failure(ctx, "no recovery check ran")
+    assert incidents(ctx) == ["open"], "the added account ended it: #{inspect(recoveries(ctx))}"
+
+    assert_rows(ctx, rows)
+  end
+
+  defp onboard_added!(ctx, path) do
+    args = ["onboard", "openai", "--account", "new", "--label", "Only"]
+    {out, code} = run_cli(ctx, args ++ as_user(ctx), [path])
+    File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out)
+    assert code == 0, "onboard exited #{code}: #{out}"
+    [%{"id" => id}] = Substrate.query(ctx.base_dir, accounts_sql())
+
+    assert [login] =
+             Path.wildcard(Path.join(ctx.base_dir, "homes/**/login-homes/*/auth.json"),
+               match_dot: true
+             )
+
+    write_openai_config!(ctx, Path.dirname(login))
+    id
+  end
+
+  defp incidents(ctx) do
+    sql = "SELECT state FROM terminal_credential_incidents WHERE harness='codex'"
+    for row <- Substrate.query(ctx.base_dir, sql), do: row["state"]
+  end
+
+  defp recoveries(ctx) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT outcomeClass FROM terminal_credential_observations WHERE kind='recovery-outcome'"
+    )
+  end
+
+  # A shared login whose access token OpenAI refuses and whose renewal it refuses.
+  defp rejected_shared_login!(ctx) do
+    login = JSON.decode!(login_json("e2e-rejected-refresh"))
+    login = put_in(login, ["tokens", "access_token"], login["tokens"]["id_token"])
+    file = Path.join(codex_home(ctx), "auth.json")
+    File.write!(file, JSON.encode!(login))
+    File.chmod!(file, 0o600)
+
+    File.write!(
+      Path.join([codex_home(ctx), ".tightbeam", "credential.json"]),
+      JSON.encode!(%{"provider" => "openai", "kind" => "subscription", "onboarded" => true})
+    )
+
+    File.rm!(Path.join(ctx.base_dir, "bin/codex"))
   end
 
   # No Codex login on the machine, and a Claude one so that a session can start

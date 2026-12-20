@@ -117,7 +117,8 @@ the map.
   account whose conversation was created but never prompted must get a fresh one
   after a gateway restart, with its waiting message run there once. With no
   shared Codex login, a signed-in added account's models must be listed, and
-  sessions must run on it pinned, unpinned and moved from Claude. It turns
+  sessions must run on it pinned, unpinned and moved from Claude; it must not
+  clear a shared login's rejection. It turns
   Fast on and off for
   a Codex session on the real adapter and requires the session status and the
   speed Codex asks the model for to follow, including for a session that starts

@@ -1001,7 +1001,8 @@ defmodule Tightbeam.ModelCatalog do
 
       host_config ->
         owner = state.owner
-        probe = probe_state(state, key, host_config)
+        # The incident is the shared login's, so only its own answer may end it.
+        probe = state |> probe_state(key, host_config) |> Map.put(:shared_login_only?, true)
         snapshot = state
 
         {:ok, _pid} =
@@ -1110,7 +1111,7 @@ defmodule Tightbeam.ModelCatalog do
       result = derive_shared(module, catalog_state, probe, state, host)
 
       case result do
-        {:error, {:needs_onboarding, _reason}} ->
+        {:error, {:needs_onboarding, _reason}} when not is_map_key(probe, :shared_login_only?) ->
           derive_added_account(module, probe, state, host) || result
 
         _ ->
