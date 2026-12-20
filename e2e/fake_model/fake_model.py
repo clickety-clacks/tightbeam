@@ -513,7 +513,7 @@ class Handler(BaseHTTPRequestHandler):
             rule, reply = "default", self.script["default"]
         if reply.get("usage_limit") or self._used_up():
             self._record("anthropic", req, rule, "usage_limit")
-            resets = str(int(time.time()) + 3600)
+            resets = str(int(time.time()) + self.script.get("claude_reset_after_seconds", 3600))
             return self._json(429, {"type": "error", "error": {
                 "type": "rate_limit_error", "message": "This request would exceed your account's rate limit."}}, {
                 "anthropic-ratelimit-unified-status": "rejected",

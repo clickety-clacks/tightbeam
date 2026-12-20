@@ -16,6 +16,7 @@ defmodule Tightbeam.E2E.Accounts do
   alias Tightbeam.E2E
   alias Tightbeam.E2E.{Case, Scripted}
   alias Tightbeam.Harness
+  alias Tightbeam.Harness.Support
 
   @shared "e2e-account"
   @second "e2e-second"
@@ -113,6 +114,12 @@ defmodule Tightbeam.E2E.Accounts do
   def shared_claude_expiry!(%{leg: %{harness: "claude"}} = ctx, expires_at) do
     login = put_in(login("claude", @shared), ["claudeAiOauth", "expiresAt"], expires_at)
     File.write!(Path.join(shared_home(ctx), login_file(ctx)), JSON.encode!(login))
+  end
+
+  @doc false
+  def shared_claude_keychain_only!(%{leg: %{harness: "claude"}} = ctx) do
+    File.write!(Path.join(ctx.sandbox.dir, "shared-keychain-login"), "")
+    File.rm!(Path.join(shared_home(ctx), login_file(ctx)))
   end
 
   # The sandbox's Codex config names the scripted server on every leg.
@@ -431,6 +438,10 @@ defmodule Tightbeam.E2E.Accounts do
     if [ "$1 $2" = "auth status" ]; then
       printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","configDirectory":"%s"}\\n' "$CLAUDE_CONFIG_DIR"
       exit 0
+    fi
+    if [ "$CLAUDE_CONFIG_DIR" = #{Support.shell_quote(shared_home(ctx))} ] &&
+       [ -f #{Support.shell_quote(Path.join(ctx.sandbox.dir, "shared-keychain-login"))} ]; then
+      export CLAUDE_CODE_OAUTH_TOKEN=#{Support.shell_quote(@shared)}
     fi
     export ANTHROPIC_BASE_URL='#{fake_url(ctx)}'
     export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
