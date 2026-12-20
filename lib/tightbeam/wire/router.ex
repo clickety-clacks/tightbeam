@@ -323,7 +323,8 @@ defmodule Tightbeam.Wire.Router do
         "stale-turn-settlement-v1",
         "transcript-filters-v1",
         "test-provider-base-urls-v1",
-        "userModelSwitch"
+        "userModelSwitch",
+        "wake-successor-v1"
       ],
       "adapters" => snapshot.adapters,
       "adaptersAsOf" => snapshot.as_of,

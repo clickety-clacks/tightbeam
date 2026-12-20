@@ -40,6 +40,38 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     end
 
     assert length(wakes(ctx, "separate")) == 3
+
+    # The agent retires after the first call and before the retry.
+    wake =
+      ["wake", "--session", agent, "--prompt", "before retiring", "--key", "retiring"] ++
+        ["--as-process", "courier"]
+
+    first = cli!(ctx, wake)
+    assert_arrived_once(ctx, agent, "before retiring")
+    cli!(ctx, ["retire", "--session", agent] ++ user)
+    assert Map.delete(cli!(ctx, wake), "state") == Map.delete(first, "state")
+    assert_arrived_once(ctx, agent, "before retiring")
+    assert_rows(ctx, rows)
+  end
+
+  test "a wake takes a prompt too long for one argument from stdin",
+       %{ctx: ctx, rows: rows, agent: agent} do
+    prompt = "long message\n" <> String.duplicate("0123456789", 20_000)
+    path = Path.join(ctx.sandbox.dir, "prompt")
+    File.write!(path, prompt)
+
+    {out, 0} =
+      System.cmd(
+        "sh",
+        ["-c", "exec \"$0\" \"$@\" < '#{path}'", Path.join(ctx.base_dir, "bin/tightbeam")] ++
+          ["wake", "--session", agent, "--prompt-stdin", "--key", "long"] ++
+          ["--as-process", "courier"],
+        cd: ctx.sandbox.dir,
+        env: cli_env(ctx)
+      )
+
+    assert %{"wakeId" => _} = JSON.decode!(out)
+    assert assert_arrived_once(ctx, agent, "long message") =~ prompt
     assert_rows(ctx, rows)
   end
 
@@ -114,7 +146,10 @@ defmodule Tightbeam.E2E.PlainWakeTest do
       cli(ctx, ["wake", "--session", agent, "--prompt", "lost", "--as-process", "courier"])
 
     assert code != 0
-    assert out =~ "session_retired"
+
+    # A program reads the cause from the last line, not from the prose.
+    refusal = out |> String.split("\n", trim: true) |> List.last() |> JSON.decode!()
+    assert refusal["error"]["code"] == "session_retired"
     assert out =~ "no live successor; nothing was sent"
     assert wakes(ctx, "lost") == []
     assert_rows(ctx, rows)
@@ -173,11 +208,15 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     System.cmd(Path.join(ctx.base_dir, "bin/tightbeam"), args,
       cd: ctx.sandbox.dir,
       stderr_to_stdout: stderr_to_stdout,
-      env: [
-        {"HOME", ctx.sandbox.home},
-        {"TMPDIR", ctx.sandbox.tmp},
-        {"TIGHTBEAM_BASE_DIR", ctx.base_dir}
-      ]
+      env: cli_env(ctx)
     )
+  end
+
+  defp cli_env(ctx) do
+    [
+      {"HOME", ctx.sandbox.home},
+      {"TMPDIR", ctx.sandbox.tmp},
+      {"TIGHTBEAM_BASE_DIR", ctx.base_dir}
+    ]
   end
 end

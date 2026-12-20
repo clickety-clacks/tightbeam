@@ -4940,6 +4940,36 @@ where
                     }
                 }
             }
+            // A keyed immediate wake comes from a caller that relies on it being
+            // passed on when its recipient has retired.
+            if let Command::Wake {
+                idempotency_key: Some(_),
+                after_ms: None,
+                at: None,
+                after_turn: false,
+                ..
+            } = &command
+            {
+                let version = RequestSpec {
+                    attempt_context,
+                    receipt_base_override: None,
+                    path: "/version",
+                    body_json: String::new(),
+                };
+                let advertised = send_request(&endpoint, &version, None)?;
+                if !advertised
+                    .as_ref()
+                    .and_then(|v| v.get("features"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|features| {
+                        features
+                            .iter()
+                            .any(|f| f.as_str() == Some("wake-successor-v1"))
+                    })
+                {
+                    return Err("capability_missing: wake-successor-v1; upgrade the gateway to use --key on an immediate wake".to_owned());
+                }
+            }
             let request = build_request(&command)?;
             let mut command_failure = None;
             let result = send_request(&endpoint, &request, None)?;
