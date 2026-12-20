@@ -141,6 +141,11 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
   defp onboard_added!(ctx, path, label \\ "Only") do
     existing = added_logins(ctx)
+    if label == "Second" do
+      dir = Path.join(ctx.sandbox.dir, "codex-stand-in")
+      File.write!(Path.join(dir, "login.json"), login_json("e2e-other-refresh", "e2e-other-account"))
+    end
+
     args = ["onboard", "openai", "--account", "new", "--label", label]
     {out, code} = run_cli(ctx, args ++ as_user(ctx), [path])
     File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out)
@@ -307,7 +312,18 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
                &(&1["role"] == "assistant" and to_string(&1["content"]) =~ "DONE-#{<<n>>}")
              )
            end),
-           failure(ctx, "no DONE-#{<<n>>} from #{session}")
+           failure(ctx, "no DONE-#{<<n>>} from #{session}\n#{turn_diagnostics(ctx, session)}")
+  end
+
+  defp turn_diagnostics(ctx, session) do
+    [
+      "SELECT status, accountId, error FROM turns WHERE sessionKey='#{session}'",
+      "SELECT accountId, reason FROM account_serving WHERE harness='codex'",
+      "SELECT adapterKey FROM harness_park_fences",
+      "SELECT adapterKey FROM account_route_parks",
+      "SELECT accountId FROM account_reset_trials"
+    ]
+    |> Enum.map_join("\n", fn sql -> inspect(Substrate.query(ctx.base_dir, sql)) end)
   end
 
   defp fake_port(ctx) do
@@ -342,13 +358,14 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
   # Placeholder bytes in the shape Codex writes for a ChatGPT sign-in, holding
   # the one access token the scripted server accepts.
-  defp login_json(refresh_token) do
+  defp login_json(refresh_token, account_id \\ "e2e-account") do
     {out, 0} =
       System.cmd("python3", [
         "-c",
         "import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1]); " <>
-          "import fake_model as f; print(f.RENEWED_ID_TOKEN); print(f.RENEWED_ACCESS_TOKEN)",
-        Path.join(__DIR__, "fake_model")
+          "import fake_model as f; print(f.id_token(sys.argv[2])); print(f.RENEWED_ACCESS_TOKEN)",
+        Path.join(__DIR__, "fake_model"),
+        account_id
       ])
 
     [id_token, access_token] = String.split(out)
@@ -360,7 +377,7 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
         "id_token" => id_token,
         "access_token" => access_token,
         "refresh_token" => refresh_token,
-        "account_id" => "e2e-account"
+        "account_id" => account_id
       },
       "last_refresh" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
     })
