@@ -109,6 +109,12 @@ defmodule Tightbeam.E2E.Accounts do
   defp login_file(ctx), do: adapter(ctx).credential_file()
   defp shared_home(ctx), do: Path.join([ctx.base_dir, "homes", E2E.machine(), ctx.leg.harness])
 
+  @doc false
+  def shared_claude_expiry!(%{leg: %{harness: "claude"}} = ctx, expires_at) do
+    login = put_in(login("claude", @shared), ["claudeAiOauth", "expiresAt"], expires_at)
+    File.write!(Path.join(shared_home(ctx), login_file(ctx)), JSON.encode!(login))
+  end
+
   # The sandbox's Codex config names the scripted server on every leg.
   defp fake_url(ctx) do
     config = File.read!(Path.join([ctx.base_dir, "homes", E2E.machine(), "codex/config.toml"]))
