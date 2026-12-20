@@ -4,6 +4,7 @@
 # as a guidance change. Bump it when you have checked the guidance.
 2026-12-20
 # 2026-12-20: Added each user's list of accounts on other services (`tightbeam user-accounts`) to the CLI skill.
+# 2026-12-20: Described first-prompt recovery when a harness loses an unused conversation.
 # 2026-12-20: Checked account guidance for the launcher's lock folder and found Antigravity logins; no shipped guidance describes either (docs/accounts-capacity.md does).
 # 2026-12-19: Described a refused Harklight receipt (`harklight_receipt_refused`) in the CLI skill.
 # 2026-12-19: Added the replacement of conversations a harness no longer has to the harnesses skill.

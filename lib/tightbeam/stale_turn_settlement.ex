@@ -29,6 +29,11 @@ defmodule Tightbeam.StaleTurnSettlement do
 
   @terminal ~w(delivered canceled failed failed_unknown)
 
+  @latest_dispatch_sql """
+  SELECT acpRequestId,adapterGen FROM turn_lifecycle_events
+  WHERE turnSeq=?1 AND kind='prompt_dispatched' ORDER BY ordinal DESC LIMIT 1
+  """
+
   @type request :: %{
           session_key: String.t(),
           turn_seq: pos_integer(),
@@ -474,11 +479,7 @@ defmodule Tightbeam.StaleTurnSettlement do
   defp running(_turn), do: error("turn_not_running", "turn is not running")
 
   defp dispatch_request(db, turn_seq, generation) do
-    case DB.query(
-           db,
-           "SELECT acpRequestId,adapterGen FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='prompt_dispatched'",
-           [turn_seq]
-         ) do
+    case DB.query(db, @latest_dispatch_sql, [turn_seq]) do
       {:ok, [[request_id, ^generation]]} when is_integer(request_id) and request_id > 0 ->
         {:ok, request_id}
 
@@ -488,11 +489,7 @@ defmodule Tightbeam.StaleTurnSettlement do
   end
 
   defp dispatch_request_in_txn(txn, turn_seq, generation) do
-    case Txn.q(
-           txn,
-           "SELECT acpRequestId,adapterGen FROM turn_lifecycle_events WHERE turnSeq=?1 AND kind='prompt_dispatched'",
-           [turn_seq]
-         ) do
+    case Txn.q(txn, @latest_dispatch_sql, [turn_seq]) do
       [[request_id, ^generation]] when is_integer(request_id) and request_id > 0 ->
         {:ok, request_id}
 
