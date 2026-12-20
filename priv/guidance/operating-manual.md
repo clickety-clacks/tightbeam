@@ -101,6 +101,11 @@ the product in the title if the sender is shared. A committed send subscribes
 the originating Tightbeam session. Let Tightbeam wake that session for Chat
 and answers.
 
+`tightbeam harklight-send` uses the sending session's display name for the
+recipient's sender line. Use `--display-name` to give one message a different
+display name. The sender ID and selected connection stay the same. Settlement
+uses the name saved with the original send.
+
 Conversation listeners no longer push focus into your prompt; read it on demand with `tightbeam harklight-focus`, or subscribe for 30 minutes with `tightbeam harklight-focus-subscribe`.
 
 ```sh

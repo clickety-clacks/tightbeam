@@ -25,14 +25,19 @@ defmodule Tightbeam.HarklightSend do
     account = send_account(db, call.params)
 
     result =
-      with :ok <- origin!(db, call),
+      with {:ok, origin} <- origin_session(db, call),
            {:ok, input} <- inputs(call.params),
            {:ok, account} <- account,
            :ok <- HarklightUserAccounts.authorize(db, call, account),
            :ok <- HarklightWakes.first_open_pending(db, input.session),
            {:ok, input, unresolved} <- split_unresolved(db, Map.put(input, :account, account)),
            {:ok, runner} <- runner(HarklightAccounts.put(opts, account)) do
-        input = Map.merge(input, %{unresolved: unresolved, account: account})
+        input =
+          Map.merge(input, %{
+            display_name: input.display_name || session_display_name(origin),
+            unresolved: unresolved,
+            account: account
+          })
 
         send_with_association(db, call, input, runner, opts)
         |> put_message_type(input.message_type)
@@ -1637,24 +1642,31 @@ defmodule Tightbeam.HarklightSend do
   defp early_reason(code), do: "The command did not run: #{code}."
 
   defp origin!(db, call) do
-    if is_binary(call[:session_key]) and call[:principal] == {:session, call.session_key} and
-         call[:transport_session_key] == call.session_key and
-         origin_ready?(db, call.session_key),
-       do: :ok,
-       else: {:error, "harklight_origin_unavailable"}
+    with {:ok, _session} <- origin_session(db, call), do: :ok
   end
 
-  defp origin_ready?(db, session_key) do
-    case Org.get(db, session_key) do
-      %{state: "active"} -> true
-      _ -> false
+  defp origin_session(db, call) do
+    if is_binary(call[:session_key]) and call[:principal] == {:session, call.session_key} and
+         call[:transport_session_key] == call.session_key do
+      case Org.get(db, call.session_key) do
+        %{state: "active"} = session -> {:ok, session}
+        _ -> {:error, "harklight_origin_unavailable"}
+      end
+    else
+      {:error, "harklight_origin_unavailable"}
     end
   end
+
+  defp session_display_name(%{display_name: name}) when is_binary(name) do
+    if String.trim(name) != "", do: name
+  end
+
+  defp session_display_name(_session), do: nil
 
   defp inputs(params) do
     allowed =
       ~w(
-        harklight_session sender_id title message_type message_kind importance stake by_when thread reply
+        harklight_session sender_id display_name title message_type message_kind importance stake by_when thread reply
         body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
         progress_plan_json blocked next_update_due account mementos
       )a
@@ -1725,7 +1737,8 @@ defmodule Tightbeam.HarklightSend do
 
       not valid_mementos?(params) or not valid_progress_plan?(params) or
         not valid_blocked_reason?(params) or
-        not text_or_nil?(params[:next_update_due]) or not text_or_nil?(params[:thread]) ->
+        not text_or_nil?(params[:next_update_due]) or not text_or_nil?(params[:thread]) or
+          not text_or_nil?(params[:display_name]) ->
         {:error, "invalid_harklight_send"}
 
       not is_nil(params[:filing_wake_id]) and
@@ -1803,6 +1816,7 @@ defmodule Tightbeam.HarklightSend do
          %{
            session: session,
            sender: sender,
+           display_name: params[:display_name],
            title: title,
            message_type: message_type,
            message_kind: message_kind,
