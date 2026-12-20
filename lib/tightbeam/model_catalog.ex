@@ -806,6 +806,8 @@ defmodule Tightbeam.ModelCatalog do
             refresh_unsuppressed(state, key, host_config, force?, now, cache)
 
           incident ->
+            reconcile_initial_account(state, key, :unavailable)
+
             state
             |> refresh_serving_catalog(key, host_config, incident, cache, now)
             |> renew_rejected_sign_in(key, host_config)
@@ -1168,6 +1170,10 @@ defmodule Tightbeam.ModelCatalog do
 
       result = derive_shared(module, catalog_state, probe, state, host)
 
+      unless Map.has_key?(probe, :shared_login_only?) do
+        reconcile_initial_account(state, {host, harness}, shared_readiness(module, state, host, result))
+      end
+
       case result do
         {:error, {:needs_onboarding, _reason}} when not is_map_key(probe, :shared_login_only?) ->
           derive_added_account(module, probe, host, added_account(state, host, harness)) ||
@@ -1210,6 +1216,31 @@ defmodule Tightbeam.ModelCatalog do
 
         classification = {kind, redact_caught_reason(reason)}
         {:error, ErrorDiagnostic.diagnosed(classification, diagnostic)}
+    end
+  end
+
+  defp shared_readiness(_module, _state, _host, {:ok, _}), do: :ready
+  defp shared_readiness(_module, _state, _host, {:ok, _, _}), do: :ready
+
+  defp shared_readiness(Tightbeam.Harness.Pi, state, host, {:error, {:needs_onboarding, :missing}}) do
+    if Enum.all?([:opencode_go, :local_openai], fn provider ->
+         credential_status(state, provider, host) in [
+           {:needs_onboarding, :missing},
+           {:needs_onboarding, :revoked}
+         ]
+       end),
+      do: :unavailable
+  end
+
+  defp shared_readiness(_module, _state, _host, {:error, {:needs_onboarding, reason}})
+       when reason in [:missing, :revoked, :antigravity_sign_in_required],
+       do: :unavailable
+
+  defp shared_readiness(_module, _state, _host, _result), do: nil
+
+  defp reconcile_initial_account(state, {host, harness}, readiness) do
+    if readiness && provider_accounts?(state) do
+      Tightbeam.AccountServing.reconcile_initial_account(state.db, harness, host, readiness)
     end
   end
 
