@@ -542,8 +542,10 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
 
     settled? =
       if route_parked?,
-        do: Tightbeam.HarnessRouteCustody.route_settled_in_txn?(txn, hold["harness"], hold["host"]),
-        else: Tightbeam.HarnessRouteCustody.shared_settled_in_txn?(txn, hold["harness"], hold["host"])
+        do:
+          Tightbeam.HarnessRouteCustody.route_settled_in_txn?(txn, hold["harness"], hold["host"]),
+        else:
+          Tightbeam.HarnessRouteCustody.shared_settled_in_txn?(txn, hold["harness"], hold["host"])
 
     if settled? do
       case Txn.q(
@@ -568,7 +570,13 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
                )
              ORDER BY check_row.finishedAt,check_row.routeKey LIMIT 1
              """,
-             [hold["id"], cycle_id, hold["harness"], hold["host"], if(route_parked?, do: 1, else: 0)]
+             [
+               hold["id"],
+               cycle_id,
+               hold["harness"],
+               hold["host"],
+               if(route_parked?, do: 1, else: 0)
+             ]
            ) do
         [[id, slot]] -> {:account, id, slot, route_parked?}
         [] -> nil

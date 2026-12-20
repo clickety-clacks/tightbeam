@@ -1839,8 +1839,15 @@ defmodule Tightbeam.HarnessHealth do
                 {%{input | cause: "account probe succeeded in recovery cycle #{cycle_id}"}, slot}
 
               {:account, account_id, "shared", false} ->
-                :ok = Tightbeam.AccountSelection.accept_account_recovery_in_txn(txn, account_id, observed_at)
-                {%{input | cause: "shared account probe succeeded in recovery cycle #{cycle_id}"}, "shared"}
+                :ok =
+                  Tightbeam.AccountSelection.accept_account_recovery_in_txn(
+                    txn,
+                    account_id,
+                    observed_at
+                  )
+
+                {%{input | cause: "shared account probe succeeded in recovery cycle #{cycle_id}"},
+                 "shared"}
             end
 
           case resolve_open(txn, input) do

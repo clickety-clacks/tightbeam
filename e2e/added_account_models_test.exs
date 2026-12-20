@@ -147,7 +147,11 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
     Scripted.script!(ctx.sandbox.scripted, %{
       "rules" => [
-        %{"id" => "limit", "when" => %{"text" => "exhaust shared"}, "reply" => %{"usage_limit" => true}}
+        %{
+          "id" => "limit",
+          "when" => %{"text" => "exhaust shared"},
+          "reply" => %{"usage_limit" => true}
+        }
       ],
       "default" => %{"text" => "OK"}
     })
@@ -251,10 +255,14 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     fake = "http://127.0.0.1:#{fake_port(ctx)}"
 
     options = [
-      "-c", ~s(openai_base_url="#{fake}/v1"),
-      "-c", ~s(chatgpt_base_url="#{fake}/backend-api"),
-      "-c", "features.enable_request_compression=false",
-      "-c", "analytics.enabled=false"
+      "-c",
+      ~s(openai_base_url="#{fake}/v1"),
+      "-c",
+      ~s(chatgpt_base_url="#{fake}/backend-api"),
+      "-c",
+      "features.enable_request_compression=false",
+      "-c",
+      "analytics.enabled=false"
     ]
 
     File.rename!(engine, upstream)
