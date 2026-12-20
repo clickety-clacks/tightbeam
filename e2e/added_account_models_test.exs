@@ -181,16 +181,13 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     [launch] = added_launches(ctx, id)
     point_recovery_check!(ctx)
     write_stand_in_login!(ctx, "e2e-replacement-refresh", "e2e-replacement-account")
-    cli!(ctx, ["onboard", "openai"])
+    cli!(ctx, ["onboard", "openai"], [path])
 
     assert await(fn -> usage_incidents(ctx) == [%{"id" => hold, "state" => "resolved"}] end),
-           failure(ctx, "shared usage recovery did not finish")
+           failure(ctx, "shared usage recovery did not finish: #{inspect(recovery_checks(ctx, hold))}")
 
     assert [%{"sharedAccount" => "shared", "outcome" => "succeeded"}] =
-             Substrate.query(
-               ctx.base_dir,
-               "SELECT sharedAccount, outcome FROM harness_health_recovery_checks WHERE holdId='#{hold}'"
-             )
+             Enum.map(recovery_checks(ctx, hold), &Map.take(&1, ["sharedAccount", "outcome"]))
 
     assert serving_account(ctx) == id
     assert added_launches(ctx, id) == [launch]
@@ -204,6 +201,13 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     Substrate.query(
       ctx.base_dir,
       "SELECT id, state FROM harness_health_incidents WHERE failureClass='rate-limit-dead'"
+    )
+  end
+
+  defp recovery_checks(ctx, hold) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT sharedAccount, outcome, errorExcerpt FROM harness_health_recovery_checks WHERE holdId='#{hold}'"
     )
   end
 
@@ -570,8 +574,8 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
   defp codex_home(ctx), do: Path.join([ctx.base_dir, "homes", E2E.machine(), "codex"])
   defp as_user(ctx), do: ["--as-user", ctx.client.user_id]
 
-  defp cli!(ctx, args) do
-    {out, code} = run_cli(ctx, args ++ as_user(ctx))
+  defp cli!(ctx, args, env \\ []) do
+    {out, code} = run_cli(ctx, args ++ as_user(ctx), env)
     assert code == 0, "tightbeam #{Enum.join(args, " ")} exited #{code}: #{out}"
     out
   end
