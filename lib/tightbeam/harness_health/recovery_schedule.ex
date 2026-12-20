@@ -210,7 +210,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
 
   @doc false
   def retry_now_in_txn(txn, incident_id, now, caller)
-      when caller in [:operator, :coordinator, :account_outage] do
+      when caller in [:operator, :coordinator, :account_outage, :sign_in_renewed] do
     case Snapshot.harness_health_hold(txn, incident_id) do
       %{
         "state" => "open",
@@ -219,7 +219,9 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
         "routes" => [_ | _]
       } = hold ->
         source = "harness-health-hold:#{incident_id}:opened"
-        reconcile_hold_in_txn(txn, hold, source, now, explicit_retry: caller == :operator)
+        reconcile_hold_in_txn(txn, hold, source, now,
+          explicit_retry: caller in [:operator, :sign_in_renewed]
+        )
 
         case Txn.q(
                txn,
@@ -284,6 +286,41 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
 
   @doc "Recheck open usage-limit holds after the harness credential changes."
   defdelegate credential_changed(db, provider, host), to: Tightbeam.Harness.RecoveryProbe
+
+  @doc false
+  def sign_in_renewed(db, %{"host" => host, "harness" => harness} = sign_in) do
+    now = System.system_time(:millisecond)
+
+    {:ok, restarted?} =
+      DB.transaction(db, fn txn ->
+        Txn.q(
+          txn,
+          """
+          SELECT schedule.holdId,schedule.cycleId FROM harness_health_recovery_schedules schedule
+          JOIN harness_health_incidents hold ON hold.id=schedule.holdId
+          WHERE hold.harness=?1 AND hold.host=?2 AND hold.state='open'
+            AND hold.failureClass='rate-limit-dead' AND schedule.status='withdrawn'
+          """,
+          [harness, host]
+        )
+        |> Enum.map(fn [hold_id, cycle_id] ->
+          if Tightbeam.HarnessHealth.RecoveryCheck.expired_login_renewed_in_txn?(
+               txn,
+               hold_id,
+               cycle_id,
+               sign_in
+             ) do
+            match?({:ok, _}, retry_now_in_txn(txn, hold_id, now, :sign_in_renewed))
+          else
+            false
+          end
+        end)
+        |> Enum.any?()
+      end)
+
+    if restarted?, do: RecoveryScheduler.refresh()
+    :ok
+  end
 
   @doc false
   def operator_requested_in_txn?(txn, hold_id, cycle_id) do

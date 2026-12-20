@@ -526,27 +526,37 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   @doc false
   def expired_logins_in_txn?(txn, hold, cycle_id) do
     eligible = cycle_routes_in_txn(txn, hold, nil)
+    expired = expired_logins_for_cycle(txn, hold["id"], cycle_id)
 
-    expired =
-      Txn.q(
-        txn,
-        """
-        SELECT routeJson,errorExcerpt FROM harness_health_recovery_checks
-        WHERE holdId=?1 AND cycleId=?2 AND outcome='failed'
-        """,
-        [hold["id"], cycle_id]
-      )
-      |> Enum.reduce(MapSet.new(), fn [encoded, error], expired ->
-        route = JSON.decode!(encoded)
-        module = Tightbeam.Harness.parse!(route["harness"])
+    eligible != [] and Enum.all?(eligible, &(recovery_login(&1) in expired))
+  end
 
-        if function_exported?(module, :recovery_login_expired?, 1) and
-             module.recovery_login_expired?(error),
-           do: MapSet.put(expired, recovery_login(route)),
-           else: expired
-      end)
+  @doc false
+  def expired_login_renewed_in_txn?(txn, hold_id, cycle_id, sign_in) do
+    Enum.any?(expired_logins_for_cycle(txn, hold_id, cycle_id), fn route ->
+      route["sharedAccount"] == sign_in["slot"] and
+        (is_nil(route["accountId"]) or route["accountId"] == sign_in["id"])
+    end)
+  end
 
-    eligible != [] and Enum.all?(eligible, &MapSet.member?(expired, recovery_login(&1)))
+  defp expired_logins_for_cycle(txn, hold_id, cycle_id) do
+    Txn.q(
+      txn,
+      """
+      SELECT routeJson,errorExcerpt FROM harness_health_recovery_checks
+      WHERE holdId=?1 AND cycleId=?2 AND outcome='failed'
+      """,
+      [hold_id, cycle_id]
+    )
+    |> Enum.flat_map(fn [encoded, error] ->
+      route = JSON.decode!(encoded)
+      module = Tightbeam.Harness.parse!(route["harness"])
+
+      if function_exported?(module, :recovery_login_expired?, 1) and
+           module.recovery_login_expired?(error),
+         do: [recovery_login(route)],
+         else: []
+    end)
   end
 
   defp recovery_login(route),
