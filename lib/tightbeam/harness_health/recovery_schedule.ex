@@ -323,6 +323,8 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   end
 
   @doc false
+  def operator_requested_in_txn?(_txn, _hold_id, nil), do: false
+
   def operator_requested_in_txn?(txn, hold_id, cycle_id) do
     Txn.q(
       txn,
