@@ -202,7 +202,8 @@ defmodule Tightbeam.Capacity.Service do
   defp maybe_renew_credential(_, _, _), do: :ok
 
   # A shared login discovery found is unverified until its provider answers.
-  defp maybe_mark_found_login(config, %{"loginState" => "unknown"} = account, {:ok, _sample}),
+  defp maybe_mark_found_login(config, %{"loginState" => state} = account, {:ok, _sample})
+       when state in ["unknown", "needs_sign_in"],
     do: AccountLogin.mark_found_login_working(config.db, account)
 
   defp maybe_mark_found_login(_config, _account, _outcome), do: :ok
