@@ -10001,7 +10001,7 @@ defmodule Tightbeam.Gateway do
             resolve_spawn_preference_for_host(config, db, archetype, host, module)
           else
             with {:ok, ^host} <- Placement.resolve(archetype, host, hosts),
-                 nil <- TerminalCredentialFailure.get_open(db, host, harness),
+                 nil <- spawn_credential_incident(config, db, host, harness, account: p[:account]),
                  model = spawn_model_selection(host, harness, p, default_model),
                  {:ok, routed} <-
                    spawn_candidate_route(config, db, host, harness, module, model, p) do
@@ -10088,7 +10088,7 @@ defmodule Tightbeam.Gateway do
     [%Model{} = model | _] = archetype.model_preferences
     harness = module.wire_name()
 
-    with nil <- TerminalCredentialFailure.get_open(db, host, harness),
+    with nil <- spawn_credential_incident(config, db, host, harness, []),
          {:ok, routed} <- Route.resolve(module, host, model, route_target(config, host)),
          routed = route_on_account(config, db, routed, host, []),
          :ok <- validate_credential(config, routed, host),
@@ -10139,7 +10139,8 @@ defmodule Tightbeam.Gateway do
         %{host: ^host} ->
           model = spawn_model_selection(host, harness_string, p, default_model)
 
-          with nil <- TerminalCredentialFailure.get_open(db, host, harness_string),
+          with nil <-
+                 spawn_credential_incident(config, db, host, harness_string, account: p[:account]),
                {:ok, routed} <-
                  ready_route(
                    config,
@@ -12695,6 +12696,19 @@ defmodule Tightbeam.Gateway do
 
   defp validate_credential(config, %{credential_provider: provider}, machine),
     do: check_credential(config, provider, machine)
+
+  defp spawn_credential_incident(config, db, host, harness, run_as) do
+    case TerminalCredentialFailure.get_open(db, host, harness) do
+      nil ->
+        nil
+
+      incident ->
+        case route_on_account(config, db, %{harness: harness}, host, run_as) do
+          %{account_slot: "acct_" <> _} -> nil
+          _ -> incident
+        end
+    end
+  end
 
   # The login the session's turns will run on: the signed-in account it is
   # pinned to or that serves the harness, else the shared login. `run_as` is the

@@ -43,10 +43,10 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
     codex = ["--harness", "codex", "--model", ctx.leg.model, "--effort", "medium"]
     answered!(ctx, spawn!(ctx, "pinned", codex ++ ["--account", id]))
-
-    # `accounts use` makes it the account unpinned sessions run on.
-    cli!(ctx, ["accounts", "use", id])
     answered!(ctx, spawn!(ctx, "unpinned", codex))
+
+    # The explicit choice also applies when switching an unpinned session.
+    cli!(ctx, ["accounts", "use", id])
 
     moved = spawn!(ctx, "moved", ["--harness", "claude", "--model", "claude-haiku-5-5"])
     cli!(ctx, ["tune", "--session", moved] ++ codex)
@@ -73,7 +73,8 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
     assert await(fn -> incidents(ctx) == ["open"] end), failure(ctx, "no incident opened")
-    onboard_added!(ctx, path)
+    id = onboard_added!(ctx, path)
+    cli!(ctx, ["accounts", "use", id])
 
     # The mark a session's rejected sign-in leaves, without which the model list
     # would not turn to the added account, and the record a sign-in leaves. At its
@@ -93,6 +94,13 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
     assert await(fn -> recoveries(ctx) != [] end), failure(ctx, "no recovery check ran")
     assert incidents(ctx) == ["open"], "the added account ended it: #{inspect(recoveries(ctx))}"
+
+    codex = ["--harness", "codex", "--model", ctx.leg.model, "--effort", "medium"]
+    answered!(ctx, spawn!(ctx, "serving", codex))
+    assert await(fn -> @listed in codex_models(ctx) end),
+           failure(ctx, "serving account model was hidden by the shared incident")
+
+    assert incidents(ctx) == ["open"]
 
     assert_rows(ctx, rows)
   end
