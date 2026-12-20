@@ -886,6 +886,31 @@ defmodule Tightbeam.SessionLane do
     end
   end
 
+  defp harness_parked?(%{provider_accounts_enabled: true} = state) do
+    account = Tightbeam.SessionAccountPins.effective_sql("session", "serving.accountId")
+
+    DB.read_transaction!(state.db, fn txn ->
+      case DB.Txn.q(
+             txn,
+             """
+             SELECT session.harness, COALESCE(account.slot,'shared'), session.host
+             FROM sessions session
+             LEFT JOIN account_serving serving
+               ON serving.harness=session.harness AND serving.host=session.host
+             LEFT JOIN provider_accounts account ON account.id=#{account}
+             WHERE session.sessionKey=?1
+             """,
+             [state.session_key]
+           ) do
+        [[harness, slot, host]] ->
+          Tightbeam.HarnessRouteCustody.turn_parked_in_txn?(txn, {harness, slot, host})
+
+        [] ->
+          false
+      end
+    end)
+  end
+
   defp harness_parked?(state) do
     case DB.query(state.db, "SELECT harness,host FROM sessions WHERE sessionKey=?1", [
            state.session_key

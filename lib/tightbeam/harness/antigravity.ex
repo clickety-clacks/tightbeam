@@ -455,6 +455,14 @@ defmodule Tightbeam.Harness.Antigravity do
   def credential_live?(_target, _home, _opts), do: {:unknown, :native_antigravity_sign_in}
 
   @impl true
+  def native_shared_login_readiness({:error, {:needs_onboarding, :antigravity_sign_in_required}}),
+    do: :unavailable
+
+  def native_shared_login_readiness({:ok, _entries}), do: :ready
+  def native_shared_login_readiness({:ok, _entries, _omitted}), do: :ready
+  def native_shared_login_readiness(_result), do: nil
+
+  @impl true
   def install_cli_projection(_cli_bin), do: :ok
 
   @impl true

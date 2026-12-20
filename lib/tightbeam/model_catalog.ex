@@ -333,6 +333,10 @@ defmodule Tightbeam.ModelCatalog do
     GenServer.cast(server, {:credential_present, host, provider})
   end
 
+  @doc false
+  def account_changed(host, harness, server \\ __MODULE__),
+    do: GenServer.cast(server, {:account_changed, host, harness})
+
   @doc "Consume one committed credential transition through the durable recovery owner."
   @spec credential_transition(String.t(), atom(), pos_integer(), GenServer.server()) :: :ok
   def credential_transition(host, provider, fact_id, server \\ __MODULE__)
@@ -537,6 +541,9 @@ defmodule Tightbeam.ModelCatalog do
     {:noreply, Enum.reduce(keys, state, &force_rederive(&2, &1))}
   end
 
+  defp background_cast({:account_changed, host, harness}, state),
+    do: {:noreply, force_rederive(state, {host, harness})}
+
   defp background_cast({:credential_transition, host, provider, fact_id}, state) do
     keys = credential_keys(host, provider)
 
@@ -608,6 +615,26 @@ defmodule Tightbeam.ModelCatalog do
         state = put_in(state, [:entries, key], cache)
         {:noreply, maybe_recheck(state, key, recheck?)}
     end
+  end
+
+  defp background_info({:serving_catalog, key, account_id, result}, state) do
+    cache = Map.get(state.entries, key, new_cache())
+
+    cache =
+      case {serving_added_account(state, key), result} do
+        {%{"id" => ^account_id}, {:ok, entries, omitted}} ->
+          successful_cache(entries, omitted, now_ms(state))
+          |> Map.put(:added_account_id, account_id)
+
+        {%{"id" => ^account_id}, {:ok, entries}} ->
+          successful_cache(entries, 0, now_ms(state))
+          |> Map.put(:added_account_id, account_id)
+
+        _ ->
+          Map.put(cache, :refreshing, false)
+      end
+
+    {:noreply, put_in(state, [:entries, key], cache)}
   end
 
   defp background_info(
@@ -727,10 +754,11 @@ defmodule Tightbeam.ModelCatalog do
         {{:open, incident, successor}, _} ->
           state =
             update_in(state, [:entries, key], fn cache ->
-              (cache || new_cache())
-              |> Map.put(:reason, {:terminal_credential_failure, incident.id})
-              |> Map.put(:refreshing, false)
-              |> Map.put(:recheck, false)
+              if is_map_key(cache || %{}, :added_account_id) do
+                cache
+              else
+                terminal_cache(cache || new_cache(), incident.id)
+              end
             end)
 
           if successor, do: start_recovery(state, successor), else: state
@@ -785,8 +813,10 @@ defmodule Tightbeam.ModelCatalog do
             refresh_unsuppressed(state, key, host_config, force?, now, cache)
 
           incident ->
+            reconcile_initial_account(state, key, :unavailable)
+
             state
-            |> put_in([:entries, key], terminal_cache(cache, incident.id))
+            |> refresh_serving_catalog(key, host_config, incident, cache, now)
             |> renew_rejected_sign_in(key, host_config)
         end
     end
@@ -810,10 +840,43 @@ defmodule Tightbeam.ModelCatalog do
 
   defp terminal_cache(cache, incident_id) do
     cache
+    |> Map.delete(:added_account_id)
     |> Map.put(:entries, [])
     |> Map.put(:reason, {:terminal_credential_failure, incident_id})
     |> Map.put(:refreshing, false)
     |> Map.put(:recheck, false)
+  end
+
+  defp refresh_serving_catalog(state, key, host_config, incident, cache, now) do
+    case serving_added_account(state, key) do
+      nil ->
+        put_in(state, [:entries, key], terminal_cache(cache, incident.id))
+
+      %{"id" => id} = account ->
+        cache =
+          if Map.get(cache, :added_account_id) in [nil, id],
+            do: cache,
+            else: terminal_cache(cache, incident.id)
+
+        state = put_in(state, [:entries, key], cache)
+
+        if not cache.refreshing and expired?(cache, now, state.ttl_ms) do
+          owner = state.owner
+          version = Map.get(state.versions, key, 0)
+          {host, harness} = key
+          probe = probe_state(state, key, host_config)
+
+          {:ok, _pid} =
+            Task.start(fn ->
+              result = derive_added_account(Harness.parse!(harness), probe, host, account)
+              send(owner, {:catalog_result, key, version, {:serving_catalog, key, id, result}})
+            end)
+
+          put_in(state, [:entries, key], %{cache | refreshing: true, attempted_at: now})
+        else
+          state
+        end
+    end
   end
 
   defp refresh_unsuppressed(state, key, host_config, force?, now, cache) do
@@ -1015,10 +1078,14 @@ defmodule Tightbeam.ModelCatalog do
           end)
 
         update_in(state, [:entries, key], fn cache ->
-          (cache || new_cache())
-          |> Map.put(:reason, {:terminal_credential_failure, claim.incident_id})
-          |> Map.put(:refreshing, true)
-          |> Map.put(:recheck, false)
+          if is_map_key(cache || %{}, :added_account_id) do
+            cache
+          else
+            (cache || new_cache())
+            |> Map.put(:reason, {:terminal_credential_failure, claim.incident_id})
+            |> Map.put(:refreshing, true)
+            |> Map.put(:recheck, false)
+          end
         end)
     end
   end
@@ -1110,9 +1177,17 @@ defmodule Tightbeam.ModelCatalog do
 
       result = derive_shared(module, catalog_state, probe, state, host)
 
+      if provider_accounts?(state) and not Map.has_key?(probe, :shared_login_only?) do
+        readiness =
+          Harness.shared_login_readiness(module, &credential_status(state, &1, host), result)
+
+        reconcile_initial_account(state, {host, harness}, readiness)
+      end
+
       case result do
         {:error, {:needs_onboarding, _reason}} when not is_map_key(probe, :shared_login_only?) ->
-          derive_added_account(module, probe, state, host) || result
+          derive_added_account(module, probe, host, added_account(state, host, harness)) ||
+            result
 
         _ ->
           result
@@ -1154,6 +1229,12 @@ defmodule Tightbeam.ModelCatalog do
     end
   end
 
+  defp reconcile_initial_account(state, {host, harness}, readiness) do
+    if readiness && provider_accounts?(state) do
+      Tightbeam.AccountServing.reconcile_initial_account(state.db, harness, host, readiness)
+    end
+  end
+
   defp derive_shared(module, catalog_state, probe, state, host) do
     with :onboarded <- catalog_onboarding_status(module, catalog_state, state, host),
          kind when kind in [:api_key, :subscription] <-
@@ -1186,21 +1267,30 @@ defmodule Tightbeam.ModelCatalog do
   # A host can hold no usable shared login and still be signed in through an
   # added account, whose sessions need a model list too. `nil` when there is no
   # such account or it gave no list, so the shared login's answer stands.
-  defp derive_added_account(module, probe, state, host) do
-    with %{} = account <- added_account(state, host, module.wire_name()) do
-      kind = if account["kind"] == "api_key", do: :api_key, else: :subscription
+  defp derive_added_account(_module, _probe, _host, nil), do: nil
 
-      case module.fetch_catalog(Map.merge(probe, %{credential_kind: kind, sign_in: account})) do
-        {:error, reason} when reason != :subscription_catalog_unavailable ->
-          Logger.warning(
-            "model catalog #{module.wire_name()} on #{host} could not be read from account " <>
-              "#{account["id"]}: " <> ErrorDiagnostic.log_summary(:error, reason)
-          )
+  defp derive_added_account(module, probe, host, account) do
+    kind = if account["kind"] == "api_key", do: :api_key, else: :subscription
 
-          nil
+    case module.fetch_catalog(Map.merge(probe, %{credential_kind: kind, sign_in: account})) do
+      {:error, reason} when reason != :subscription_catalog_unavailable ->
+        Logger.warning(
+          "model catalog #{module.wire_name()} on #{host} could not be read from account " <>
+            "#{account["id"]}: " <> ErrorDiagnostic.log_summary(:error, reason)
+        )
 
-        result ->
-          result
+        nil
+
+      result ->
+        result
+    end
+  end
+
+  defp serving_added_account(state, {host, harness}) do
+    if provider_accounts?(state) do
+      case Tightbeam.SessionAccountPins.route(state.db, nil, harness, host) do
+        %{account_id: id, account_slot: "acct_" <> _} -> ProviderAccountRows.get(state.db, id)
+        _ -> nil
       end
     end
   end

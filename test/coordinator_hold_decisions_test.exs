@@ -268,6 +268,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     :ok = configure_switching(ctx, "on")
     limit_accounts(ctx, accounts)
     incident = account_hold(ctx, @worker)
+    assert {:ok, :ok} = DB.transaction(ctx.db, &HarnessProcess.begin_route_park_in_txn(&1, @park))
     at = System.system_time(:millisecond)
 
     assert {:ok, :ok} =
@@ -348,6 +349,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     :ok = configure_switching(ctx, "on")
     limit_accounts(ctx, accounts)
     incident = account_hold(ctx, @worker)
+    assert {:ok, :ok} = DB.transaction(ctx.db, &HarnessProcess.begin_route_park_in_txn(&1, @park))
     at = System.system_time(:millisecond)
 
     assert {:ok, :ok} =
@@ -389,6 +391,7 @@ defmodule Tightbeam.CoordinatorHoldDecisionsTest do
     [first, second] = signed_in_accounts(ctx, "build-host", ["First", "Second"])
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(ctx.db, first, 0)
     incident = account_hold(ctx)
+    assert {:ok, :ok} = DB.transaction(ctx.db, &HarnessProcess.begin_route_park_in_txn(&1, @park))
 
     assert reconcile_accounts(ctx) == nil
     assert [%{question: question}] = requests(ctx)

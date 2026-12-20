@@ -377,7 +377,7 @@ defmodule Tightbeam.AccountSelection do
     case Txn.q(
            txn,
            """
-           SELECT account.harness,account.host
+           SELECT account.harness,account.host,account.slot
            FROM provider_accounts account
            JOIN harness_park_fences fence ON fence.adapterKey=account.harness || ':shared@' || account.host
            WHERE account.id=?1 AND account.enabled=1 AND account.loginState='signed_in'
@@ -385,14 +385,32 @@ defmodule Tightbeam.AccountSelection do
            """,
            [id]
          ) do
-      [[harness, host]] ->
-        # The park makes a successful check the only way out. Without a check the
-        # route keeps the hold it has, with its own timer.
-        if recovery_check?(harness) do
-          :ok = fence_callback(:begin_park, [txn, harness, host])
-          request_probe_in_txn(txn, id, now)
-        else
-          :ok
+      [[harness, host, slot]] ->
+        # An added login can recover an all-account park. It cannot extend a
+        # shared-only fence to the route or serve as evidence for that login.
+        route_parked? = HarnessRouteCustody.route_parked_in_txn?(txn, {harness, slot, host})
+
+        cond do
+          route_parked? and recovery_check?(harness) ->
+            :ok = fence_callback(:begin_park, [txn, harness, host])
+            request_probe_in_txn(txn, id, now)
+
+          slot == "shared" and recovery_check?(harness) ->
+            if Txn.q(
+                 txn,
+                 """
+                 SELECT 1 FROM harness_health_incidents
+                 WHERE harness=?1 AND host=?2 AND state='open' AND failureClass='rate-limit-dead'
+                 """,
+                 [harness, host]
+               ) != [] do
+              request_probe_in_txn(txn, id, now)
+            else
+              :ok
+            end
+
+          true ->
+            :ok
         end
 
       [] ->
@@ -416,15 +434,7 @@ defmodule Tightbeam.AccountSelection do
   end
 
   def accept_recovery_in_txn(txn, account_id, harness, host, now) do
-    Txn.q(
-      txn,
-      """
-      UPDATE account_limits SET clearedAt=?2,clearCause='probe_succeeded'
-      WHERE accountId=?1 AND scope='account' AND clearedAt IS NULL
-        AND EXISTS (SELECT 1 FROM provider_accounts account WHERE id=?1 AND #{AccountSelectionReads.plan_login_sql("account")})
-      """,
-      [account_id, now]
-    )
+    :ok = accept_account_recovery_in_txn(txn, account_id, now)
 
     Txn.q(
       txn,
@@ -436,8 +446,23 @@ defmodule Tightbeam.AccountSelection do
       [harness, host]
     )
 
-    Txn.q(txn, "DELETE FROM account_reset_trials WHERE accountId=?1", [account_id])
     serve_recovered_in_txn(txn, harness, host, account_id)
+  end
+
+  def accept_account_recovery_in_txn(txn, account_id, now) do
+    Txn.q(
+      txn,
+      """
+      UPDATE account_limits SET clearedAt=?2,clearCause='probe_succeeded'
+      WHERE accountId=?1 AND scope='account' AND clearedAt IS NULL
+        AND EXISTS (SELECT 1 FROM provider_accounts account WHERE id=?1 AND #{AccountSelectionReads.plan_login_sql("account")})
+      """,
+      [account_id, now]
+    )
+
+    Txn.q(txn, "DELETE FROM account_recovery_due WHERE accountId=?1", [account_id])
+    Txn.q(txn, "DELETE FROM account_reset_trials WHERE accountId=?1", [account_id])
+    :ok
   end
 
   def serve_recovered_in_txn(txn, harness, host, account_id) do
@@ -514,6 +539,31 @@ defmodule Tightbeam.AccountSelection do
         ) == [[1]] or reset_account_served_in_txn?(txn, turn_seq, observed_at)
 
       [] ->
+        legacy_incident_success?(txn, incident_id, turn_seq)
+    end
+  end
+
+  # An alternate login can answer while a legacy quota fence still covers
+  # only the shared adapter. That answer says nothing about the shared quota.
+  defp legacy_incident_success?(txn, incident_id, turn_seq) do
+    case Txn.q(
+           txn,
+           """
+           SELECT incident.harness, incident.host, account.slot
+           FROM harness_health_incidents incident
+           JOIN turns turn ON turn.seq=?2
+           JOIN provider_accounts account ON account.id=turn.accountId
+           WHERE incident.id=?1 AND incident.failureClass='rate-limit-dead'
+           """,
+           [incident_id, turn_seq]
+         ) do
+      [[harness, host, "acct_" <> _]] ->
+        shared = {harness, "shared", host}
+
+        not HarnessRouteCustody.parked_in_txn?(txn, shared) or
+          HarnessRouteCustody.route_parked_in_txn?(txn, shared)
+
+      _ ->
         true
     end
   end
