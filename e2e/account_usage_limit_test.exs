@@ -7,6 +7,8 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
 
   import Tightbeam.E2E.Accounts
 
+  alias Tightbeam.ClientE2E.Substrate
+
   @moduletag timeout: 30 * 60_000
   @moduletag stands_in: "the provider's endpoints and the harness CLI's browser sign-in"
 
@@ -72,10 +74,20 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     assert await(fn -> holds(ctx) == ["resolved"] end), failure(ctx, "still on hold")
 
     # Main is also told that the other agent's message failed. Claude sends A
-    # again with that notice, so it may be answered there too.
-    assert await(fn -> answers(ctx, ctx.main_key, "A") != [] end), failure(ctx, "no DONE-A")
+    # again with that notice, so the notice's answer may say DONE-A too. A
+    # itself is answered once.
+    assert [a] =
+             for(
+               %{"role" => "user", "content" => "Please answer ASK-A"} = message <-
+                 Substrate.messages(ctx.base_dir, ctx.main_key),
+               do: message["id"]
+             )
+
+    to_a = fn -> for m <- answers(ctx, ctx.main_key, "A"), m["replyToMessageId"] == a, do: m end
+    assert await(fn -> to_a.() != [] end), failure(ctx, "no DONE-A")
     answered!(ctx, other, "C")
     queued_ran!(ctx, other, shared())
+    assert [_] = to_a.()
     assert_rows(ctx, rows)
   end
 
