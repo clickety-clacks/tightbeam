@@ -35,14 +35,10 @@ LEGACY_SENDER = "app:compat"
 CHOICES = '["Proceed","Defer"]'
 BIG = "x " * 20000
 
-# A thread value no part of the route may trim, parse as a flag or change.
-THREAD = "--Thread  a=b ☃\nline two "
-
 # The operations every run must prove. Names are stable: CI reports them.
 REQUIRED = [
     "setup",
     "send.fyi", "send.request_choices", "send.reply", "send.progress", "send.all_options", "send.answer_ui",
-    "send.thread", "revise.thread", "progress.thread", "answer.thread", "settle.thread",
     "progress.update", "capabilities.local",
     "listen.snapshot", "listen.after", "listen.expired_cursor", "listen.restart_catchup",
     "listen.reply_wake", "listen.answer_wake", "listen.chat_wake", "listen.seen_wake",
@@ -859,42 +855,6 @@ def progress_update(g, item, pct):
               f"rc={rc} outcome={d.get('outcome')} server percent={p.get('percent')}" + ("" if rc == 0 else " " + raw))
 
 
-def threads(g):
-    """--thread reaches the Server as given, and no revise, Progress update or answer drops it."""
-    R = g.R
-
-    def kept(op, item, changed, what):
-        it = g.item(item)[0]
-        got = (it.get("message") or {}).get("thread")
-        R.check(op, changed and got == THREAD, f"{what}: changed={changed} message thread={got!r} group thread={it.get('thread')!r}")
-
-    ok, d, raw = g.send("--type", "request", "--title", "threaded", "--choices-json", CHOICES, "--thread", THREAD)
-    item = d.get("messageId")
-    kept("send.thread", item, ok, "request" + ("" if ok else " " + raw))
-    if needs(R, ["revise.thread"], "the request with a thread", item):
-        rc, d, raw = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "threaded, revised")
-        title = (g.item(item)[0].get("message") or {}).get("title")
-        kept("revise.thread", item, rc == 0 and title == "threaded, revised", f"revise rc={rc}" + ("" if rc == 0 else " " + raw))
-    if needs(R, ["answer.thread"], "the request with a thread", item):
-        rc, d, raw = g.person("answer", "--item-id", item, "--request-revision", "2", "--choice", "choice-1")
-        state = (g.item(item)[0].get("terminal") or {}).get("state")
-        kept("answer.thread", item, rc == 0 and state == "answered", f"answer rc={rc} state={state}" + ("" if rc == 0 else " " + raw))
-    ok, d, raw = g.send("--type", "progress", "--title", "threaded progress", "--progress", "10", "--progress-stage", "Build", "--thread", THREAD)
-    item = d.get("messageId")
-    kept("send.thread", item, ok, "progress" + ("" if ok else " " + raw))
-    if needs(R, ["progress.thread"], "the Progress message with a thread", item):
-        rc, d, raw = g.tb("harklight-progress", "--message", item, "--percent", "50", "--stage", "Verification")
-        pct = ((g.item(item)[0].get("message") or {}).get("progress") or {}).get("percent")
-        kept("progress.thread", item, rc == 0 and pct == 50, f"update rc={rc}" + ("" if rc == 0 else " " + raw))
-    with g.w.proxy:
-        ok, d, raw = g.send("--type", "fyi", "--title", "lost threaded send", "--body", BIG, "--thread", THREAD)
-    first, op = d.get("outcome"), d.get("opId")
-    if needs(R, ["settle.thread"], "the send with a lost response", op):
-        rc, d, raw = g.tb("harklight-settle", "--op-id", op)
-        kept("settle.thread", d.get("messageId"), first == "outcome_unknown" and rc == 0 and d.get("outcome") == "committed",
-             f"send with lost response: first={first}, settle rc={rc} outcome={d.get('outcome')}" + ("" if rc == 0 else " " + raw))
-
-
 def send_extras(g):
     R = g.R
     note = f"{g.d}/note.txt"
@@ -1190,7 +1150,6 @@ def scenario_default(w):
         R.check("receipt", bool(g.calls(r"^receipt --item-id \S+ --agent ")), "receipt for an answer (no entry id) observed")
         step(R, "listen.seen_wake", lambda: terminal_roundtrip(g, *c.get("fyi", (None, None)), "received", ["--choice", "seen"], "listen.seen_wake"))
         saved = {}
-        step(R, "send.thread", lambda: threads(g))
         step(R, "files", lambda: saved.update(x=send_extras(g)))
         step(R, "revise", lambda: revise_retract(g))
         step(R, "message_get.item", lambda: unrecorded(g))
@@ -2463,6 +2422,57 @@ def scenario_setup_naming(w):
     R.check("naming.routing", all(devices) and len(set(devices)) == 2, "two distinct approved connection keys")
 
 
+# A thread value no part of the route may trim, parse as a flag or change.
+THREAD = "--Thread  a=b ☃\nline two "
+THREADS_REQUIRED = ["send.thread", "revise.thread", "progress.thread", "answer.thread", "settle.thread"]
+
+
+def threads(g):
+    """--thread reaches the Server as given, and no revise, Progress update or answer drops it."""
+    R = g.R
+
+    def kept(op, item, changed, what):
+        it = g.item(item)[0]
+        got = (it.get("message") or {}).get("thread")
+        R.check(op, changed and got == THREAD, f"{what}: changed={changed} message thread={got!r} group thread={it.get('thread')!r}")
+
+    ok, d, raw = g.send("--type", "request", "--title", "threaded", "--choices-json", CHOICES, "--thread", THREAD)
+    item = d.get("messageId")
+    kept("send.thread", item, ok, "request" + ("" if ok else " " + raw))
+    if needs(R, ["revise.thread"], "the request with a thread", item):
+        rc, d, raw = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "threaded, revised")
+        title = (g.item(item)[0].get("message") or {}).get("title")
+        kept("revise.thread", item, rc == 0 and title == "threaded, revised", f"revise rc={rc}" + ("" if rc == 0 else " " + raw))
+    if needs(R, ["answer.thread"], "the request with a thread", item):
+        rc, d, raw = g.person("answer", "--item-id", item, "--request-revision", "2", "--choice", "choice-1")
+        state = (g.item(item)[0].get("terminal") or {}).get("state")
+        kept("answer.thread", item, rc == 0 and state == "answered", f"answer rc={rc} state={state}" + ("" if rc == 0 else " " + raw))
+    ok, d, raw = g.send("--type", "progress", "--title", "threaded progress", "--progress", "10", "--progress-stage", "Build", "--thread", THREAD)
+    item = d.get("messageId")
+    kept("send.thread", item, ok, "progress" + ("" if ok else " " + raw))
+    if needs(R, ["progress.thread"], "the Progress message with a thread", item):
+        rc, d, raw = g.tb("harklight-progress", "--message", item, "--percent", "50", "--stage", "Verification")
+        pct = ((g.item(item)[0].get("message") or {}).get("progress") or {}).get("percent")
+        kept("progress.thread", item, rc == 0 and pct == 50, f"update rc={rc}" + ("" if rc == 0 else " " + raw))
+    with g.w.proxy:
+        ok, d, raw = g.send("--type", "fyi", "--title", "lost threaded send", "--body", BIG, "--thread", THREAD)
+    first, op = d.get("outcome"), d.get("opId")
+    if needs(R, ["settle.thread"], "the send with a lost response", op):
+        rc, d, raw = g.tb("harklight-settle", "--op-id", op)
+        kept("settle.thread", d.get("messageId"), first == "outcome_unknown" and rc == 0 and d.get("outcome") == "committed",
+             f"send with lost response: first={first}, settle rc={rc} outcome={d.get('outcome')}" + ("" if rc == 0 else " " + raw))
+
+
+def scenario_threads(w):
+    g = Gateway(w, "threads")
+    g.start()
+    try:
+        g.setup_org()
+        step(g.R, "send.thread", lambda: threads(g))
+    finally:
+        g.stop()
+
+
 # Opt-in released-package qualification. Do not substitute a development Agent
 # or infer support from a version number; the input provenance is recorded by World.
 MEMENTOS_REQUIRED = ["mementos.send", "mementos.progress_send", "mementos.legacy",
@@ -2626,6 +2636,7 @@ LONG = {"quiet-conversations": (QUIET_REQUIRED, scenario_quiet), "shared-feed": 
 LONG["direct-sends"] = (DIRECT_REQUIRED, scenario_direct)
 LONG["pending-answer"] = (PENDING_ANSWER_REQUIRED, scenario_pending_answer)
 LONG["refused-receipt"] = (REFUSED_RECEIPT_REQUIRED, scenario_refused_receipt)
+LONG["threads"] = (THREADS_REQUIRED, scenario_threads)
 LONG["mementos"] = (MEMENTOS_REQUIRED, scenario_mementos)
 LONG["mementos-progress"] = (
     [op for op in MEMENTOS_REQUIRED if not op.startswith("mementos.revise.")
