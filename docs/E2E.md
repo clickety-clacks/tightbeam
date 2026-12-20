@@ -197,9 +197,11 @@ the map.
   added account. While they run, an account cannot be removed, and replacing
   its key stops them and starts them again on the new one. With both accounts
   out of usage, the hold must lift at the earlier of their resets and the
-  waiting messages run.
-  Signing in again on a shared login that needs a sign-in runs the messages
-  held on it.
+  waiting messages run. Signing in again on a shared login that needs a
+  sign-in runs the messages held on it.
+  It also adds a satellite, a second base directory behind its own `sshd` on
+  the same machine, signs Pi in there, and checks that Pi answers, comes back
+  after a gateway restart and stops, with provider accounts off and on.
 - **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
   both directly and as `node tightbeam-select`, from an install root under a
   package.json that says `"type": "module"` and from one with no package.json
