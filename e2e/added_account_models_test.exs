@@ -97,6 +97,7 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
     codex = ["--harness", "codex", "--model", ctx.leg.model, "--effort", "medium"]
     answered!(ctx, spawn!(ctx, "serving", codex))
+
     assert await(fn -> @listed in codex_models(ctx) end),
            failure(ctx, "serving account model was hidden by the shared incident")
 

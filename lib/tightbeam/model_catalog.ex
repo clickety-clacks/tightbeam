@@ -1171,7 +1171,11 @@ defmodule Tightbeam.ModelCatalog do
       result = derive_shared(module, catalog_state, probe, state, host)
 
       unless Map.has_key?(probe, :shared_login_only?) do
-        reconcile_initial_account(state, {host, harness}, shared_readiness(module, state, host, result))
+        reconcile_initial_account(
+          state,
+          {host, harness},
+          shared_readiness(module, state, host, result)
+        )
       end
 
       case result do
@@ -1222,14 +1226,19 @@ defmodule Tightbeam.ModelCatalog do
   defp shared_readiness(_module, _state, _host, {:ok, _}), do: :ready
   defp shared_readiness(_module, _state, _host, {:ok, _, _}), do: :ready
 
-  defp shared_readiness(Tightbeam.Harness.Pi, state, host, {:error, {:needs_onboarding, :missing}}) do
+  defp shared_readiness(
+         Tightbeam.Harness.Pi,
+         state,
+         host,
+         {:error, {:needs_onboarding, :missing}}
+       ) do
     if Enum.all?([:opencode_go, :local_openai], fn provider ->
          credential_status(state, provider, host) in [
            {:needs_onboarding, :missing},
            {:needs_onboarding, :revoked}
          ]
        end),
-      do: :unavailable
+       do: :unavailable
   end
 
   defp shared_readiness(_module, _state, _host, {:error, {:needs_onboarding, reason}})
