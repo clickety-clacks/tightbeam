@@ -77,6 +77,8 @@ Each harness adapter recognises its own provider's error for a used-up account i
 
 When no account has room and the provider's message stated a reset, the next waiting message runs as a trial at that time, on any harness. If it succeeds, the rest follow.
 
+An account can already be out of usage when its engine starts, for example after a gateway restart. Codex's start-up check asks the model for a reply, so the provider refuses the check instead of the message. Tightbeam treats that refusal as the account's usage limit, the same as one a message hits: the limit is recorded, another account with room is used when switching allows it, and otherwise the message waits and runs when the account has usage again. It is not counted as an engine failure. On every other harness the message itself meets the limit. Claude, Cursor and Antigravity send no model request when they start. Pi sends one when hook rules are set, but from a separate process that runs no messages; a usage-limit refusal there only stops counting as an engine failure.
+
 Switching moves between plan logins. A metered Claude or Codex API key takes no part. An OpenCode Go key is the login of a Go plan (`api_key_is_plan?/0`), so a machine's default Pi login takes part like any added account.
 
 ## Pin a session to an account
