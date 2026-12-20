@@ -43,6 +43,13 @@ paths = [
   "lib/tightbeam/wire/**",
   "lib/tightbeam/transcript.ex",
   "priv/harness_registry.json",
+  "lib/tightbeam/account_*.ex",
+  "lib/tightbeam/provider_account*.ex",
+  "lib/tightbeam/session_account_pins.ex",
+  "lib/tightbeam/harness_health.ex",
+  "lib/tightbeam/harness_health/**",
+  "lib/tightbeam/rate_limit_reset.ex",
+  "lib/tightbeam/capacity/**",
 ]
 
 [area.streams]
@@ -114,6 +121,9 @@ paths = [
   "lib/tightbeam/db_reader.ex",
   "lib/tightbeam/live_base_*.ex",
   "packaging/tightbeam-gateway",
+  "lib/tightbeam/account_*.ex",
+  "lib/tightbeam/provider_account*.ex",
+  "lib/tightbeam/session_account_pins.ex",
 ]
 
 [area.wakes]

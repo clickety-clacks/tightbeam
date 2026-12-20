@@ -7498,9 +7498,16 @@ defmodule Tightbeam.Gateway do
           %{code: "account_operation_failed", message: "account operation failed"}
 
         {:ok, _} ->
-          %{account: Tightbeam.StateResources.provider_account(ProviderAccounts.get(db, id))}
+          account = ProviderAccounts.get(db, id)
+
+          if action in ["enable", "disable", "remove", "use"],
+            do: ModelCatalog.account_changed(account["host"], account["harness"])
+
+          %{account: Tightbeam.StateResources.provider_account(account)}
 
         {:verified, result} ->
+          account = ProviderAccounts.get(db, id)
+          ModelCatalog.account_changed(account["host"], account["harness"])
           %{account_id: id, verification: result}
       end
     else
@@ -7727,6 +7734,8 @@ defmodule Tightbeam.Gateway do
 
     case result do
       {:ok, data} ->
+        ModelCatalog.account_changed(machine, Harness.account_module(provider_atom).wire_name())
+
         Map.merge(data, %{
           provider: provider_atom,
           status: "onboarded",
@@ -10082,7 +10091,7 @@ defmodule Tightbeam.Gateway do
             resolve_spawn_preference_for_host(config, db, archetype, host, module)
           else
             with {:ok, ^host} <- Placement.resolve(archetype, host, hosts),
-                 nil <- TerminalCredentialFailure.get_open(db, host, harness),
+                 nil <- spawn_credential_incident(config, db, host, harness, account: p[:account]),
                  model = spawn_model_selection(host, harness, p, default_model),
                  {:ok, routed} <-
                    spawn_candidate_route(config, db, host, harness, module, model, p) do
@@ -10169,7 +10178,7 @@ defmodule Tightbeam.Gateway do
     [%Model{} = model | _] = archetype.model_preferences
     harness = module.wire_name()
 
-    with nil <- TerminalCredentialFailure.get_open(db, host, harness),
+    with nil <- spawn_credential_incident(config, db, host, harness, []),
          {:ok, routed} <- Route.resolve(module, host, model, route_target(config, host)),
          routed = route_on_account(config, db, routed, host, []),
          :ok <- validate_credential(config, routed, host),
@@ -10220,7 +10229,8 @@ defmodule Tightbeam.Gateway do
         %{host: ^host} ->
           model = spawn_model_selection(host, harness_string, p, default_model)
 
-          with nil <- TerminalCredentialFailure.get_open(db, host, harness_string),
+          with nil <-
+                 spawn_credential_incident(config, db, host, harness_string, account: p[:account]),
                {:ok, routed} <-
                  ready_route(
                    config,
@@ -10275,7 +10285,7 @@ defmodule Tightbeam.Gateway do
                  p.idempotency_key
                ) do
             nil ->
-              with :ok <- spawn_fence_check_in_txn(txn, routed.harness, host),
+              with :ok <- spawn_fence_check_in_txn(txn, routed, host),
                    nil <- held_spawn_name_refusal(txn, p[:handle]),
                    true <- not is_nil(Archetypes.get(archetype.name)) do
                 if spawn_cap_reached_in_txn?(
@@ -10436,8 +10446,14 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp spawn_fence_check_in_txn(txn, harness, host) do
-    if HarnessProcess.parked_in_txn?(txn, {Harness.parse!(harness).id(), "shared", host}) do
+  defp spawn_fence_check_in_txn(txn, routed, host) do
+    harness = routed.harness
+    slot = Map.get(routed, :account_slot, "shared")
+
+    if Tightbeam.HarnessRouteCustody.turn_parked_in_txn?(
+         txn,
+         {Harness.parse!(harness).id(), slot, host}
+       ) do
       {:error,
        %{
          code: "harness_fenced",
@@ -12776,6 +12792,19 @@ defmodule Tightbeam.Gateway do
 
   defp validate_credential(config, %{credential_provider: provider}, machine),
     do: check_credential(config, provider, machine)
+
+  defp spawn_credential_incident(config, db, host, harness, run_as) do
+    case TerminalCredentialFailure.get_open(db, host, harness) do
+      nil ->
+        nil
+
+      incident ->
+        case route_on_account(config, db, %{harness: harness}, host, run_as) do
+          %{account_slot: "acct_" <> _} -> nil
+          _ -> incident
+        end
+    end
+  end
 
   # The login the session's turns will run on: the signed-in account it is
   # pinned to or that serves the harness, else the shared login. `run_as` is the

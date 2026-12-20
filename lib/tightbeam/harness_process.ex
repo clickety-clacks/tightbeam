@@ -169,6 +169,8 @@ defmodule Tightbeam.HarnessProcess do
     writer_lock = Keyword.get(opts, :account_writer_lock)
     writer_launch? = writer_lock != nil or Keyword.get(opts, :account_writer_shared_home, false)
     writer_key = Tightbeam.AccountWriter.home_key(key)
+    shared_key = key_name({harness, "shared", host})
+    shared_writer_launch? = writer_launch? and writer_key == shared_key
 
     preparation_boot =
       if is_nil(ssh) do
@@ -207,8 +209,8 @@ defmodule Tightbeam.HarnessProcess do
                """,
                [
                  key_name(key),
-                 key_name({harness, "shared", host}),
-                 if(writer_launch? or route_parked_in_txn?(txn, key), do: 1, else: 0)
+                 shared_key,
+                 if(shared_writer_launch? or route_parked_in_txn?(txn, key), do: 1, else: 0)
                ]
              ) do
           [] ->
@@ -734,14 +736,10 @@ defmodule Tightbeam.HarnessProcess do
     Enum.map(rows, fn [slot] -> {harness, slot, host} end)
   end
 
-  def route_parked_in_txn?(txn, {harness, _slot, host}) do
-    route_park_marker_in_txn?(txn, key_name({harness, "shared", host}))
-  end
+  defdelegate route_parked_in_txn?(txn, key), to: Tightbeam.HarnessRouteCustody
 
-  defp route_park_marker_in_txn?(txn, adapter_key) do
-    DB.Txn.q(txn, "SELECT 1 FROM sqlite_schema WHERE name='account_route_parks'") == [[1]] and
-      DB.Txn.q(txn, "SELECT 1 FROM account_route_parks WHERE adapterKey=?1", [adapter_key]) != []
-  end
+  defp route_park_marker_in_txn?(txn, adapter_key),
+    do: Tightbeam.HarnessRouteCustody.route_park_marker_in_txn?(txn, adapter_key)
 
   @doc "True while any unresolved durable launch or park request fences the key."
   @spec fenced?(DB.server(), tuple()) :: boolean()

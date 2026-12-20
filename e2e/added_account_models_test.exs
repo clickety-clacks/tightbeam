@@ -43,10 +43,15 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
     codex = ["--harness", "codex", "--model", ctx.leg.model, "--effort", "medium"]
     answered!(ctx, spawn!(ctx, "pinned", codex ++ ["--account", id]))
-
-    # `accounts use` makes it the account unpinned sessions run on.
-    cli!(ctx, ["accounts", "use", id])
     answered!(ctx, spawn!(ctx, "unpinned", codex))
+
+    second = onboard_added!(ctx, path, "Second")
+    assert await(fn -> serving_account(ctx) == nil end)
+    cli!(ctx, ["accounts", "disable", second])
+    assert await(fn -> serving_account(ctx) == id end)
+
+    # The explicit choice also applies when switching an unpinned session.
+    cli!(ctx, ["accounts", "use", id])
 
     moved = spawn!(ctx, "moved", ["--harness", "claude", "--model", "claude-haiku-5-5"])
     cli!(ctx, ["tune", "--session", moved] ++ codex)
@@ -73,7 +78,13 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
     assert await(fn -> incidents(ctx) == ["open"] end), failure(ctx, "no incident opened")
-    onboard_added!(ctx, path)
+    park_shared_adapter!(ctx)
+
+    id = onboard_added!(ctx, path)
+    assert_shared_only_fence(ctx)
+
+    cli!(ctx, ["accounts", "use", id])
+    assert_shared_only_fence(ctx)
 
     # The mark a session's rejected sign-in leaves, without which the model list
     # would not turn to the added account, and the record a sign-in leaves. At its
@@ -94,23 +105,188 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     assert await(fn -> recoveries(ctx) != [] end), failure(ctx, "no recovery check ran")
     assert incidents(ctx) == ["open"], "the added account ended it: #{inspect(recoveries(ctx))}"
 
+    assert_shared_only_fence(ctx)
+    codex = ["--harness", "codex", "--model", ctx.leg.model, "--effort", "medium"]
+    answered!(ctx, spawn!(ctx, "serving", codex))
+
+    assert await(fn -> @listed in codex_models(ctx) end),
+           failure(ctx, "serving account model was hidden by the shared incident")
+
+    assert incidents(ctx) == ["open"]
+
+    assert [%{"adapterKey" => _}] =
+             Substrate.query(ctx.base_dir, "SELECT adapterKey FROM harness_park_fences")
+
+    assert [%{"state" => "open"}] =
+             Substrate.query(
+               ctx.base_dir,
+               "SELECT state FROM harness_health_incidents WHERE id='e2e-usage-incident'"
+             )
+
+    # A route-wide park still prevents new starts on the added account.
+    write_state!(
+      ctx,
+      "INSERT INTO account_route_parks (adapterKey) VALUES ('codex:shared@#{E2E.machine()}')"
+    )
+
+    {_, exit_code} =
+      run_cli(
+        ctx,
+        ["spawn", "--display", "E2E held", "--name", "e2e:held"] ++ codex ++ as_user(ctx)
+      )
+
+    assert exit_code == 1
+
     assert_rows(ctx, rows)
   end
 
-  defp onboard_added!(ctx, path) do
-    args = ["onboard", "openai", "--account", "new", "--label", "Only"]
+  @tag stands_in: "OpenAI's endpoints and codex login's browser sign-in"
+  test "shared usage recovery leaves the serving added engine running", context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+
+    Scripted.script!(ctx.sandbox.scripted, %{
+      "rules" => [
+        %{
+          "id" => "limit",
+          "when" => %{"text" => "exhaust shared"},
+          "reply" => %{"usage_limit" => true}
+        }
+      ],
+      "default" => %{"text" => "OK"}
+    })
+
+    cli!(ctx, ["wake", "--session", ctx.main_key, "--prompt", "exhaust shared"])
+    assert await(fn -> usage_incidents(ctx) != [] end), failure(ctx, "no shared usage incident")
+    assert [%{"id" => hold, "state" => "open"}] = usage_incidents(ctx)
+
+    path = {"PATH", codex_path!(ctx)}
+
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, fn -> File.rm!(Path.join(ctx.base_dir, "bin/codex")) end, [
+        path,
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
+      ])
+
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+    script!(ctx)
+    id = onboard_added!(ctx, path)
+    cli!(ctx, ["accounts", "use", id])
+    assert_shared_only_fence(ctx)
+
+    codex = ["--harness", "codex", "--model", ctx.leg.model, "--effort", "medium"]
+    serving = spawn!(ctx, "serving", codex)
+    answered!(ctx, serving)
+
+    [launch] = added_launches(ctx, id)
+    point_recovery_check!(ctx)
+    write_stand_in_login!(ctx, "e2e-replacement-refresh", "e2e-replacement-account")
+    cli!(ctx, ["onboard", "openai"], [path])
+
+    assert await(fn -> usage_incidents(ctx) == [%{"id" => hold, "state" => "resolved"}] end),
+           failure(
+             ctx,
+             "shared usage recovery did not finish: #{inspect(recovery_checks(ctx, hold))}"
+           )
+
+    assert [%{"sharedAccount" => "shared", "outcome" => "succeeded"}] =
+             Enum.map(recovery_checks(ctx, hold), &Map.take(&1, ["sharedAccount", "outcome"]))
+
+    assert serving_account(ctx) == id
+    assert added_launches(ctx, id) == [launch]
+    assert [] == Substrate.query(ctx.base_dir, "SELECT adapterKey FROM account_route_parks")
+    answered!(ctx, serving)
+
+    assert_rows(ctx, rows)
+  end
+
+  defp usage_incidents(ctx) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT id, state FROM harness_health_incidents WHERE failureClass='rate-limit-dead'"
+    )
+  end
+
+  defp recovery_checks(ctx, hold) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT sharedAccount, outcome, errorExcerpt FROM harness_health_recovery_checks WHERE holdId='#{hold}'"
+    )
+  end
+
+  defp added_launches(ctx, id) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT launchId FROM harness_processes WHERE preset='#{id}' AND state='running'"
+    )
+  end
+
+  defp serving_account(ctx) do
+    case Substrate.query(
+           ctx.base_dir,
+           "SELECT accountId FROM account_serving WHERE harness='codex'"
+         ) do
+      [%{"accountId" => id}] -> id
+      [] -> nil
+    end
+  end
+
+  defp onboard_added!(ctx, path, label \\ "Only") do
+    existing = added_logins(ctx)
+
+    if label == "Second" do
+      write_stand_in_login!(ctx, "e2e-other-refresh", "e2e-other-account")
+    end
+
+    args = ["onboard", "openai", "--account", "new", "--label", label]
     {out, code} = run_cli(ctx, args ++ as_user(ctx), [path])
     File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out)
     assert code == 0, "onboard exited #{code}: #{out}"
-    [%{"id" => id}] = Substrate.query(ctx.base_dir, accounts_sql())
-
-    assert [login] =
-             Path.wildcard(Path.join(ctx.base_dir, "homes/**/login-homes/*/auth.json"),
-               match_dot: true
-             )
+    [%{"id" => id}] = Substrate.query(ctx.base_dir, accounts_sql(label))
+    assert [login] = added_logins(ctx) -- existing
 
     write_openai_config!(ctx, Path.dirname(login))
     id
+  end
+
+  defp write_stand_in_login!(ctx, refresh, account) do
+    path = Path.join([ctx.sandbox.dir, "codex-stand-in", "login.json"])
+    File.write!(path, login_json(refresh, account))
+  end
+
+  # The recovery probe ignores Codex's user config. Give just that invocation
+  # the same scripted endpoints as the session engine.
+  defp point_recovery_check!(ctx) do
+    engine = Path.join(ctx.base_dir, "adapters/node_modules/@openai/codex/bin/codex.js")
+    upstream = Path.join(Path.dirname(engine), "codex-real.js")
+    fake = "http://127.0.0.1:#{fake_port(ctx)}"
+
+    options = [
+      "-c",
+      ~s(openai_base_url="#{fake}/v1"),
+      "-c",
+      ~s(chatgpt_base_url="#{fake}/backend-api"),
+      "-c",
+      "features.enable_request_compression=false",
+      "-c",
+      "analytics.enabled=false"
+    ]
+
+    File.rename!(engine, upstream)
+
+    File.write!(engine, """
+    #!/usr/bin/env node
+    if (process.argv.includes("--ignore-user-config")) {
+      process.argv.splice(2, 0, ...#{JSON.encode!(options)});
+    }
+    await import("./codex-real.js");
+    """)
+
+    File.chmod!(engine, 0o755)
+  end
+
+  defp added_logins(ctx) do
+    Path.wildcard(Path.join(ctx.base_dir, "homes/**/login-homes/*/auth.json"), match_dot: true)
   end
 
   defp record_sign_in!(ctx) do
@@ -119,6 +295,40 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
         "(#{System.system_time(:millisecond)}, 'credential-present', " <>
         "'#{E2E.machine()}:openai', 'process:tightbeam')"
 
+    write_state!(ctx, sql)
+  end
+
+  defp park_shared_adapter!(ctx) do
+    key = "codex:shared@#{E2E.machine()}"
+    now = System.system_time(:millisecond)
+
+    write_state!(
+      ctx,
+      """
+      BEGIN;
+      INSERT INTO harness_park_fences (adapterKey, requestedAt) VALUES ('#{key}', #{now});
+      INSERT INTO harness_health_observations
+        (id, correlationId, harness, host, failureClass, evidenceKind, observedAt, cause, principal)
+        VALUES ('e2e-usage-observation', 'e2e-usage-observation', 'codex', '#{E2E.machine()}',
+                'rate-limit-dead', 'authoritative-provider', #{now}, 'test usage limit', 'process:tightbeam');
+      INSERT INTO harness_health_incidents
+        (id, harness, host, failureClass, state, openedAt, openObservationId)
+        VALUES ('e2e-usage-incident', 'codex', '#{E2E.machine()}', 'rate-limit-dead',
+                'open', #{now}, 'e2e-usage-observation');
+      COMMIT;
+      """
+    )
+  end
+
+  defp assert_shared_only_fence(ctx) do
+    assert [%{"adapterKey" => _}] =
+             Substrate.query(ctx.base_dir, "SELECT adapterKey FROM harness_park_fences")
+
+    assert [] == Substrate.query(ctx.base_dir, "SELECT adapterKey FROM account_route_parks")
+    assert [] == Substrate.query(ctx.base_dir, "SELECT accountId FROM account_recovery_due")
+  end
+
+  defp write_state!(ctx, sql) do
     {out, code} =
       System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), sql], stderr_to_stdout: true)
 
@@ -214,10 +424,10 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     for %{"id" => id} <- get_in(list, ["models", E2E.machine(), "codex"]) || [], do: id
   end
 
-  defp accounts_sql,
+  defp accounts_sql(label),
     do:
       "SELECT id FROM provider_accounts WHERE harness='codex' AND slot LIKE 'acct_%' " <>
-        "AND loginState='signed_in'"
+        "AND loginState='signed_in' AND label='#{label}'"
 
   defp spawn!(ctx, name, args) do
     out = cli!(ctx, ["spawn", "--display", "E2E #{name}", "--name", "e2e:#{name}"] ++ args)
@@ -238,7 +448,18 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
                &(&1["role"] == "assistant" and to_string(&1["content"]) =~ "DONE-#{<<n>>}")
              )
            end),
-           failure(ctx, "no DONE-#{<<n>>} from #{session}")
+           failure(ctx, "no DONE-#{<<n>>} from #{session}\n#{turn_diagnostics(ctx, session)}")
+  end
+
+  defp turn_diagnostics(ctx, session) do
+    [
+      "SELECT status, accountId, error FROM turns WHERE sessionKey='#{session}'",
+      "SELECT accountId, reason FROM account_serving WHERE harness='codex'",
+      "SELECT adapterKey FROM harness_park_fences",
+      "SELECT adapterKey FROM account_route_parks",
+      "SELECT accountId FROM account_reset_trials"
+    ]
+    |> Enum.map_join("\n", fn sql -> inspect(Substrate.query(ctx.base_dir, sql)) end)
   end
 
   defp fake_port(ctx) do
@@ -273,13 +494,14 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
   # Placeholder bytes in the shape Codex writes for a ChatGPT sign-in, holding
   # the one access token the scripted server accepts.
-  defp login_json(refresh_token) do
+  defp login_json(refresh_token, account_id \\ "e2e-account") do
     {out, 0} =
       System.cmd("python3", [
         "-c",
         "import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1]); " <>
-          "import fake_model as f; print(f.RENEWED_ID_TOKEN); print(f.RENEWED_ACCESS_TOKEN)",
-        Path.join(__DIR__, "fake_model")
+          "import fake_model as f; print(f.id_token(sys.argv[2])); print(f.RENEWED_ACCESS_TOKEN)",
+        Path.join(__DIR__, "fake_model"),
+        account_id
       ])
 
     [id_token, access_token] = String.split(out)
@@ -291,7 +513,7 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
         "id_token" => id_token,
         "access_token" => access_token,
         "refresh_token" => refresh_token,
-        "account_id" => "e2e-account"
+        "account_id" => account_id
       },
       "last_refresh" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
     })
@@ -355,8 +577,8 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
   defp codex_home(ctx), do: Path.join([ctx.base_dir, "homes", E2E.machine(), "codex"])
   defp as_user(ctx), do: ["--as-user", ctx.client.user_id]
 
-  defp cli!(ctx, args) do
-    {out, code} = run_cli(ctx, args ++ as_user(ctx))
+  defp cli!(ctx, args, env \\ []) do
+    {out, code} = run_cli(ctx, args ++ as_user(ctx), env)
     assert code == 0, "tightbeam #{Enum.join(args, " ")} exited #{code}: #{out}"
     out
   end

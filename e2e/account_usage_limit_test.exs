@@ -1,16 +1,16 @@
 defmodule Tightbeam.E2E.AccountUsageLimitTest do
-  # Codex accounts that run out of usage, with provider accounts on and two
-  # accounts signed in. OpenAI is stood in for by the scripted model server,
-  # which refuses the accounts a test says are used up. The packaged gateway,
-  # Codex, its adapter and the recovery check are real.
-  use Tightbeam.E2E.Case, area: "converse", harnesses: ["codex"]
+  # Accounts that run out of usage, with provider accounts on and two accounts
+  # signed in. The provider is stood in for by the scripted model server, which
+  # refuses the accounts a test says are used up. The packaged gateway, the
+  # harness, its adapter and the recovery check are real.
+  use Tightbeam.E2E.Case, area: "converse"
 
   import Tightbeam.E2E.Accounts
 
   alias Tightbeam.ClientE2E.Substrate
 
   @moduletag timeout: 30 * 60_000
-  @moduletag stands_in: "OpenAI's endpoints and codex login's browser sign-in"
+  @moduletag stands_in: "the provider's endpoints and the harness CLI's browser sign-in"
 
   test "an account that runs out hands its agents to the one with room", context do
     {ctx, rows, other} = start(context, switching: "on")
@@ -30,7 +30,7 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   test "with every account out, the hold lifts by itself when usage returns", context do
     {ctx, rows, other} = start(context, switching: "on")
 
-    # Codex is running on the other account when the two run out.
+    # The harness is running on the other account when the two run out.
     cli!(ctx, ["tune", "--session", other, "--account", ctx.accounts[second()]])
     wake(ctx, other, "X")
     answered!(ctx, other, "X")
@@ -63,14 +63,22 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   test "with automatic switching off, the hold lifts by itself when usage returns", context do
     {ctx, rows, other} = start(context, switching: "off")
 
+    # A harness that can't say the whole account is out is held once two of its
+    # agents are refused.
     script!(ctx, [shared()])
+    wake(ctx, other, "C")
     ctx = hold_with_queue(ctx, other)
     assert refused_accounts(ctx) == [shared()]
 
+    stays_held!(ctx)
     script!(ctx, [])
     assert await(fn -> holds(ctx) == ["resolved"] end), failure(ctx, "still on hold")
-    refused_ran!(ctx, shared())
+
+    refused_once!(ctx)
+    answered!(ctx, other, "C")
     queued_ran!(ctx, other, shared())
+    refused_once!(ctx)
+    assert answered_by(ctx, "A") == [shared()]
     assert_rows(ctx, rows)
   end
 
@@ -85,12 +93,17 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
 
     ctx = post(ctx, "A")
 
-    assert await(fn -> Enum.count(attempts(ctx, "A"), &(&1 == "failed")) >= 3 end),
+    # If an engine is still stopping at the first recovery check, its next
+    # check is scheduled six minutes after the hold opened.
+    deadline = System.monotonic_time(:millisecond) + :timer.minutes(9)
+
+    assert await(fn -> Enum.count(attempts(ctx, "A"), &(&1 == "failed")) >= 3 end, deadline),
            failure(ctx, "A did not fail three times")
 
+    assert Enum.sort(refused_accounts(ctx)) == [shared(), second()]
     script!(ctx, [])
-    answered!(ctx, ctx.main_key, "A")
     assert await(fn -> List.last(attempts(ctx, "A")) == "delivered" end)
+    refused_once!(ctx, "recovered from a rate-limit-dead outage.")
     assert Enum.count(attempts(ctx, "A"), &(&1 == "delivered")) == 1
     assert_rows(ctx, rows)
   end
@@ -110,22 +123,26 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     {ctx, rows, other}
   end
 
-  # A message that hits the limit, then two more that arrive during the hold.
+  # A message sent while usage is out, then two more that arrive during the hold.
   defp hold_with_queue(ctx, other) do
     ctx = post(ctx, "A")
     assert await(fn -> holds(ctx) == ["open"] end), failure(ctx, "no hold")
     ctx = post(ctx, "B")
-    wake(ctx, other, "C")
+    wake(ctx, other, "D")
     ctx
   end
 
-  # Every account is out. A check leaves the hold in place until usage returns,
-  # here on the shared login only.
-  defp hold_lifts!(ctx) do
+  # A check made while usage is out leaves the hold in place.
+  defp stays_held!(ctx) do
     assert await(fn -> Enum.any?(checks(ctx), &(&1["outcome"] == "failed")) end),
            failure(ctx, "no recovery check ran")
 
     assert holds(ctx) == ["open"]
+  end
+
+  # Every account is out until usage returns, here on the shared login only.
+  defp hold_lifts!(ctx) do
+    stays_held!(ctx)
     script!(ctx, [second()])
     assert await(fn -> holds(ctx) == ["resolved"] end), failure(ctx, "still on hold")
 
@@ -146,11 +163,34 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     assert answered_by(ctx, "A") == [account]
   end
 
+  # Claude can repeat DONE-A in its reply to a Tightbeam notice. Count the
+  # reply to the original question separately and verify any extra reply.
+  defp refused_once!(ctx, notice_text \\ "could not run: ")
+
+  defp refused_once!(%{leg: %{harness: "claude"}} = ctx, notice_text) do
+    assert await(fn -> Enum.any?(answered_messages(ctx), &(&1 == "Please answer ASK-A")) end),
+           failure(ctx, "no DONE-A")
+
+    assert {[_], notices} =
+             Enum.split_with(answered_messages(ctx), &(&1 == "Please answer ASK-A"))
+
+    assert length(notices) <= 1
+    for notice <- notices, do: assert(notice =~ notice_text)
+  end
+
+  defp refused_once!(ctx, _notice_text), do: answered!(ctx, ctx.main_key, "A")
+
+  # What each DONE-A from Main replies to.
+  defp answered_messages(ctx) do
+    asked = Map.new(Substrate.messages(ctx.base_dir, ctx.main_key), &{&1["id"], &1["content"]})
+    for answer <- answers(ctx, ctx.main_key, "A"), do: asked[answer["replyToMessageId"]]
+  end
+
   # The messages that arrived during the hold.
   defp queued_ran!(ctx, other, account) do
     answered!(ctx, ctx.main_key, "B")
-    answered!(ctx, other, "C")
-    for letter <- ["B", "C"], do: assert(answered_by(ctx, letter) == [account])
+    answered!(ctx, other, "D")
+    for letter <- ["B", "D"], do: assert(answered_by(ctx, letter) == [account])
   end
 
   defp refused_accounts(ctx) do
@@ -161,9 +201,12 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   # The status of each turn that ran a question, oldest first.
   defp attempts(ctx, letter) do
     ctx.base_dir
-    |> Substrate.query(
-      "SELECT status FROM turns WHERE prompt LIKE '%ASK-#{letter}%' ORDER BY seq"
-    )
+    |> Substrate.query("""
+    SELECT turns.status FROM turns
+    JOIN messages ON messages.id = turns.messageId
+    WHERE messages.content = 'Please answer ASK-#{letter}'
+    ORDER BY turns.seq
+    """)
     |> Enum.map(& &1["status"])
   end
 end

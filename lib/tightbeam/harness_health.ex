@@ -1826,7 +1826,7 @@ defmodule Tightbeam.HarnessHealth do
               :legacy ->
                 {input, "shared"}
 
-              {:account, account_id, slot} ->
+              {:account, account_id, slot, true} ->
                 :ok =
                   Tightbeam.AccountSelection.accept_recovery_in_txn(
                     txn,
@@ -1837,11 +1837,22 @@ defmodule Tightbeam.HarnessHealth do
                   )
 
                 {%{input | cause: "account probe succeeded in recovery cycle #{cycle_id}"}, slot}
+
+              {:account, account_id, "shared", false} ->
+                :ok =
+                  Tightbeam.AccountSelection.accept_account_recovery_in_txn(
+                    txn,
+                    account_id,
+                    observed_at
+                  )
+
+                {%{input | cause: "shared account probe succeeded in recovery cycle #{cycle_id}"},
+                 "shared"}
             end
 
           case resolve_open(txn, input) do
             {:resolved, incident} ->
-              if match?({:account, _, _}, witness) do
+              if match?({:account, _, _, _}, witness) do
                 :ok = HarnessProcess.complete_proven_park_in_txn(txn, adapter_key(harness, host))
               end
 

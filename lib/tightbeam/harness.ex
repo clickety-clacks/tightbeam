@@ -83,6 +83,7 @@ defmodule Tightbeam.Harness do
   @callback wire_name() :: String.t()
   @callback credential_provider() :: atom()
   @callback route_credential_providers(Tightbeam.Model.t() | nil) :: [atom()]
+  @callback native_shared_login_readiness(term()) :: :ready | :unavailable | nil
   @callback legacy_credential_names(atom(), Tightbeam.Model.t() | nil) :: [String.t()] | nil
   @callback runtime_credential_providers() :: [atom()]
   @callback persisted_credential_provider(term()) :: atom()
@@ -693,6 +694,7 @@ defmodule Tightbeam.Harness do
                       adapter_identity_scope: 1,
                       runtime_launch_opts: 3,
                       route_credential_providers: 1,
+                      native_shared_login_readiness: 1,
                       historical_credential_provider: 1,
                       route_credential_names: 3,
                       prompt_result_error: 1,
@@ -1019,6 +1021,30 @@ defmodule Tightbeam.Harness do
     if Code.ensure_loaded?(module) and function_exported?(module, :route_credential_providers, 1),
       do: module.route_credential_providers(model),
       else: [module.credential_provider()]
+  end
+
+  @doc false
+  def shared_login_readiness(module, credential_status, result) do
+    if function_exported?(module, :native_shared_login_readiness, 1) do
+      module.native_shared_login_readiness(result)
+    else
+      statuses = Enum.map(credential_providers(module), credential_status)
+
+      cond do
+        :onboarded in statuses ->
+          :ready
+
+        statuses != [] and
+            Enum.all?(
+              statuses,
+              &(&1 in [{:needs_onboarding, :missing}, {:needs_onboarding, :revoked}])
+            ) ->
+          :unavailable
+
+        true ->
+          nil
+      end
+    end
   end
 
   @doc "Infer a credential owner from retained adapter and model evidence alone."

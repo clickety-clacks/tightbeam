@@ -453,7 +453,7 @@ defmodule Tightbeam.ProviderAccounts do
           if account_busy_in_txn?(txn, id, "#{harness}:#{slot}@#{host}") do
             {:error, :account_in_use}
           else
-            remove_idle_account_in_txn(txn, id, harness, host)
+            remove_idle_account_in_txn(txn, id, harness, host, slot)
           end
 
         [] ->
@@ -467,7 +467,7 @@ defmodule Tightbeam.ProviderAccounts do
       [] or Tightbeam.AccountWriter.idle_in_txn(txn, adapter_key) != :ok
   end
 
-  defp remove_idle_account_in_txn(txn, id, harness, host) do
+  defp remove_idle_account_in_txn(txn, id, harness, host, slot) do
     now = System.system_time(:millisecond)
 
     Txn.q(
@@ -493,10 +493,14 @@ defmodule Tightbeam.ProviderAccounts do
 
     case Txn.q(
            txn,
-           "SELECT revision FROM account_serving WHERE harness = ?1 AND host = ?2 AND accountId = ?3",
+           "SELECT revision, reason FROM account_serving WHERE harness = ?1 AND host = ?2 AND accountId = ?3",
            [harness, host, id]
          ) do
-      [[revision]] ->
+      [[revision, "initial"]] when slot != "shared" ->
+        {:ok, _} = choose_serving_in_txn(txn, harness, host, nil, revision, "initial")
+        :ok
+
+      [[revision, _reason]] ->
         [[remaining]] =
           Txn.q(
             txn,

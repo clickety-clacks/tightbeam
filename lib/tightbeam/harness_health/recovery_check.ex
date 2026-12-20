@@ -463,6 +463,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
         cycle_id
       ) do
     if Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold) do
+      route_parked? = route_parked?(txn, hold)
       switching? = Tightbeam.AccountSelectionReads.switching_enabled_in_txn?(txn, hold["harness"])
 
       retry_all? =
@@ -478,15 +479,17 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
           ON serving.harness=account.harness AND serving.host=account.host
         WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
           AND account.loginState='signed_in'
+          AND (?5=1 OR account.slot='shared')
           AND (account.kind='subscription' OR (
             account.kind='api_key' AND account.slot='shared' AND due.accountId IS NOT NULL
           ))
-          AND (?3=1 OR due.accountId IS NOT NULL OR (
+          AND (?5=0 OR ?3=1 OR due.accountId IS NOT NULL OR (
             (?4=1 OR account.id=serving.accountId) AND NOT EXISTS (
               SELECT 1 FROM account_recovery_due requested
               JOIN provider_accounts candidate ON candidate.id=requested.accountId
               WHERE candidate.harness=?1 AND candidate.host=?2 AND candidate.enabled=1
                 AND candidate.loginState='signed_in'
+                AND (?5=1 OR candidate.slot='shared')
                 AND (candidate.kind='subscription' OR (
                   candidate.kind='api_key' AND candidate.slot='shared'
                 ))
@@ -498,7 +501,8 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
           hold["harness"],
           hold["host"],
           if(retry_all?, do: 1, else: 0),
-          if(switching?, do: 1, else: 0)
+          if(switching?, do: 1, else: 0),
+          if(route_parked?, do: 1, else: 0)
         ]
       )
       |> Enum.map(fn [id, slot, version, revision] ->
@@ -534,7 +538,16 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   def recovery_witness_in_txn(_txn, _hold, _cycle_id), do: nil
 
   defp account_witness_in_txn(txn, hold, cycle_id) do
-    if Tightbeam.HarnessRouteCustody.route_settled_in_txn?(txn, hold["harness"], hold["host"]) do
+    route_parked? = route_parked?(txn, hold)
+
+    settled? =
+      if route_parked?,
+        do:
+          Tightbeam.HarnessRouteCustody.route_settled_in_txn?(txn, hold["harness"], hold["host"]),
+        else:
+          Tightbeam.HarnessRouteCustody.shared_settled_in_txn?(txn, hold["harness"], hold["host"])
+
+    if settled? do
       case Txn.q(
              txn,
              """
@@ -545,6 +558,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
              WHERE check_row.holdId=?1 AND check_row.cycleId=?2 AND check_row.outcome='succeeded'
                AND check_row.harness=?3 AND check_row.host=?4
                AND account.harness=?3 AND account.host=?4 AND account.slot=check_row.sharedAccount
+               AND (?5=1 OR account.slot='shared')
                AND account.rowVersion=json_extract(check_row.routeJson,'$.accountVersion')
                AND COALESCE(serving.revision,0)=json_extract(check_row.routeJson,'$.servingRevision')
                AND account.enabled=1 AND account.loginState='signed_in'
@@ -556,12 +570,25 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
                )
              ORDER BY check_row.finishedAt,check_row.routeKey LIMIT 1
              """,
-             [hold["id"], cycle_id, hold["harness"], hold["host"]]
+             [
+               hold["id"],
+               cycle_id,
+               hold["harness"],
+               hold["host"],
+               if(route_parked?, do: 1, else: 0)
+             ]
            ) do
-        [[id, slot]] -> {:account, id, slot}
+        [[id, slot]] -> {:account, id, slot, route_parked?}
         [] -> nil
       end
     end
+  end
+
+  defp route_parked?(txn, hold) do
+    Tightbeam.HarnessRouteCustody.route_parked_in_txn?(
+      txn,
+      {hold["harness"], "shared", hold["host"]}
+    )
   end
 
   defp all_current_routes_succeeded?(
