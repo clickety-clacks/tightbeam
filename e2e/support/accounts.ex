@@ -403,7 +403,9 @@ defmodule Tightbeam.E2E.Accounts do
   end
 
   # The recovery check gives Claude no address, so it would call Anthropic. This
-  # gives every Claude the scripted server's, as Tightbeam gives a session's.
+  # gives every Claude the scripted server's, as Tightbeam gives a session's, and
+  # keeps it from Anthropic's other endpoints, which would refuse the placeholder
+  # login and have Claude drop it.
   defp sign_in_script(%{leg: %{harness: "claude"}} = ctx, login, real) do
     """
     #!/bin/sh
@@ -419,6 +421,7 @@ defmodule Tightbeam.E2E.Accounts do
       exit 0
     fi
     export ANTHROPIC_BASE_URL='#{fake_url(ctx)}'
+    export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
     exec '#{real}' "$@"
     """
   end
