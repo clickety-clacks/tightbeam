@@ -147,7 +147,8 @@ the map.
   installation runs them. A test that needs them off sets
   `TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED` to `0`.
   Pi has no scripted leg: `pi_launch_test.exs` covers a Pi turn, not usage
-  limits or moving between accounts. Cursor is not covered.
+  limits or moving between accounts. Neither is covered for Cursor or
+  Antigravity.
 - **harklight**: the Harklight compatibility harness in
   [compat/harklight](../compat/harklight/README.md), run unchanged against
   the package under test, the published Harklight Server release marked

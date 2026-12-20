@@ -73,21 +73,10 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     script!(ctx, [])
     assert await(fn -> holds(ctx) == ["resolved"] end), failure(ctx, "still on hold")
 
-    # Main is also told that the other agent's message failed. Claude sends A
-    # again with that notice, so the notice's answer may say DONE-A too. A
-    # itself is answered once.
-    assert [a] =
-             for(
-               %{"role" => "user", "content" => "Please answer ASK-A"} = message <-
-                 Substrate.messages(ctx.base_dir, ctx.main_key),
-               do: message["id"]
-             )
-
-    to_a = fn -> for m <- answers(ctx, ctx.main_key, "A"), m["replyToMessageId"] == a, do: m end
-    assert await(fn -> to_a.() != [] end), failure(ctx, "no DONE-A")
+    refused_once!(ctx)
     answered!(ctx, other, "C")
     queued_ran!(ctx, other, shared())
-    assert [_] = to_a.()
+    refused_once!(ctx)
     assert_rows(ctx, rows)
   end
 
@@ -106,7 +95,7 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     {ctx, rows, other}
   end
 
-  # A message that hits the limit, then two more that arrive during the hold.
+  # A message sent while usage is out, then two more that arrive during the hold.
   defp hold_with_queue(ctx, other) do
     ctx = post(ctx, "A")
     assert await(fn -> holds(ctx) == ["open"] end), failure(ctx, "no hold")
@@ -144,6 +133,29 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   defp refused_ran!(ctx, account) do
     answered!(ctx, ctx.main_key, "A")
     assert answered_by(ctx, "A") == [account]
+  end
+
+  # Main is also told that the other agent's message failed. Claude sends the
+  # message it was refused again with that notice, so the answer to the notice
+  # says DONE-A too. The message itself has one answer on either harness.
+  defp refused_once!(%{leg: %{harness: "claude"}} = ctx) do
+    assert await(fn -> Enum.any?(answered_messages(ctx), &(&1 == "Please answer ASK-A")) end),
+           failure(ctx, "no DONE-A")
+
+    assert {[_], notices} =
+             Enum.split_with(answered_messages(ctx), &(&1 == "Please answer ASK-A"))
+
+    assert length(notices) <= 1
+    for notice <- notices, do: assert(notice =~ "could not run: ")
+    assert answered_by(ctx, "A") == [shared()]
+  end
+
+  defp refused_once!(ctx), do: refused_ran!(ctx, shared())
+
+  # What each DONE-A from Main replies to.
+  defp answered_messages(ctx) do
+    asked = Map.new(Substrate.messages(ctx.base_dir, ctx.main_key), &{&1["id"], &1["content"]})
+    for answer <- answers(ctx, ctx.main_key, "A"), do: asked[answer["replyToMessageId"]]
   end
 
   # The messages that arrived during the hold.
