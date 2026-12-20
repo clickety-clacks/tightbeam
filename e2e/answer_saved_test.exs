@@ -52,15 +52,17 @@ defmodule Tightbeam.E2E.AnswerSavedTest do
     BEGIN SELECT RAISE(ABORT,'e2e refuses the answer'); END
     """)
 
+    mark = SimClient.mark(ctx.client)
     {:ok, client, id} = SimClient.post(ctx.client, ctx.main_key, "ask-unsaved")
-    ctx = %{ctx | client: client}
 
-    # The lane manager's periodic pass ends the turn.
+    # Read the socket while the lane manager's periodic pass ends the turn,
+    # so the client answers WebSocket pings during the wait.
+    assert {:ok, _marker, client} = SimClient.await(client, mark, &failed_marker?/1, 300_000)
+
     assert {:ok, %{"status" => "failed_unknown"}} =
-             Substrate.await_turn_terminal(ctx.base_dir, id, 300_000)
+             Substrate.await_turn_terminal(ctx.base_dir, id, 60_000)
 
     assert contents(ctx, "answer-unsaved") == []
-    assert {:ok, _marker, client} = SimClient.await(ctx.client, 0, &failed_marker?/1, 60_000)
     drop!(ctx, "unsaved")
 
     # The session goes on.
