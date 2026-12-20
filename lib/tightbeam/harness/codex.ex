@@ -1962,6 +1962,22 @@ defmodule Tightbeam.Harness.Codex do
 
   def conversation_missing?(_reason), do: false
 
+  # codex-acp keeps the conversation resident across app-server restarts, but
+  # rejects its first prompt if the engine has no rollout to reopen.
+  @impl true
+  def unused_conversation_lost?(%{
+        "code" => 1001,
+        "data" => %{"restartable" => false},
+        "message" => "Session " <> message
+      }) do
+    String.ends_with?(
+      message,
+      " had no messages yet and was lost when the Codex app-server restarted. Start a new session."
+    )
+  end
+
+  def unused_conversation_lost?(_reason), do: false
+
   @impl true
   def failure_evidence(%{"data" => %{"codexErrorInfo" => "usageLimitExceeded"}}, _context),
     do: %{class: "rate-limit-dead", authoritative?: true}

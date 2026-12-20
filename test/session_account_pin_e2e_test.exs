@@ -152,7 +152,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
           record({ method: "own-turn", sessionId: sid });
         }, 20);
       }
-      const quota = process.env.QUOTA_DIR + "/" + encodeURIComponent(login);
+      const quota = process.env.QUOTA_DIR + "/" + require("node:crypto").createHash("sha256").update(login).digest("hex");
       // A request small enough for what is left of the limit still runs.
       if (fs.existsSync(quota) && !text.includes("SMALL")) {
         // This login has run out: the file holds the harness's own answer, an
@@ -983,12 +983,167 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       refute_receive {:turn_terminal, ^two, _}, 500
       assert prompted_by(ctx, "HELD") == []
 
-      File.rm!(Path.join(ctx.quota_dir, URI.encode_www_form(login)))
+      File.rm!(quota_file(ctx, login))
       reach_reset!(ctx, limit)
 
       assert_receive {:turn_terminal, ^two, ^held}, 10_000
       assert turn(ctx.db, held) == ["delivered", nil, shared]
       refute fenced?(ctx, harness)
+    end
+  end
+
+  # Pi and Antigravity have no recovery check, so only a reset can lift a hold
+  # on them. Claude's and Codex's check does it when the reset is not enough.
+  for harness <- ["pi", "antigravity"] do
+    test "with every #{harness} account out, the hold lifts at the earliest reset", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+
+      # The account that runs out first has room again first.
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "12min", "12m"))
+      run_out!(ctx, login_of(ctx, harness, second), account_out(harness, "3 days", "72h"))
+      held = hold!(ctx, harness, one, two)
+      assert [first, later] = Enum.map([shared, second], &standing_limit(ctx, &1))
+      assert first["resetAt"] < later["resetAt"]
+
+      has_room!(ctx, harness, shared)
+      reach_reset!(ctx, first)
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, shared]
+      assert_delivered(ctx, one, shared)
+      refute fenced?(ctx, harness)
+    end
+
+    test "a #{harness} account read as out, and so never tried, lifts the hold at its reset",
+         ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      reset_at = System.system_time(:millisecond) + 12 * 60_000
+      read_as_out!(ctx, second, reset_at)
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "3 days", "72h"))
+      held = hold!(ctx, harness, one, two)
+      assert prompted_by(ctx, "LIMITED") == [login_of(ctx, harness, shared)]
+
+      assert %{"resetAt" => ^reset_at} = limit = standing_limit(ctx, second)
+      reach_reset!(ctx, limit)
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, second]
+      assert_delivered(ctx, one, second)
+      refute fenced?(ctx, harness)
+    end
+
+    test "a #{harness} hold with no stated reset lifts at the one Tightbeam assumed", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      {:ok, _} = ProviderAccounts.set_enabled(ctx.db, second, false)
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, nil, nil))
+      held = hold!(ctx, harness, one, two)
+
+      assert %{"resetSource" => "assumed"} = limit = standing_limit(ctx, shared)
+      has_room!(ctx, harness, shared)
+      reach_reset!(ctx, limit)
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, shared]
+      refute fenced?(ctx, harness)
+    end
+
+    test "a #{harness} turn that fails for another reason after the reset does not hold the rest",
+         ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      {:ok, _} = ProviderAccounts.set_enabled(ctx.db, second, false)
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "12min", "12m"))
+      held = hold!(ctx, harness, one, two)
+
+      run_out!(ctx, login_of(ctx, harness, shared), %{code: -32_603, message: "boom", data: %{}})
+      reach_reset!(ctx, standing_limit(ctx, shared))
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert ["failed", _error, ^shared] = turn(ctx.db, held)
+      refute fenced?(ctx, harness)
+
+      has_room!(ctx, harness, shared)
+      next = send_message(ctx, two, "NEXT")
+      assert_receive {:turn_terminal, ^two, ^next}, 10_000
+      assert turn(ctx.db, next) == ["delivered", nil, shared]
+    end
+
+    test "with switching off, another #{harness} account's reset does not lift the hold", ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two, pinned] = sessions!(ctx, harness, 3)
+      assert %{ok: true} = tune_account(ctx, pinned, second)
+      run_out!(ctx, login_of(ctx, harness, second), account_out(harness, "12min", "12m"))
+      out = send_message(ctx, pinned, "PINNED_LIMITED")
+      assert_receive {:turn_terminal, ^pinned, ^out}, 10_000
+      limit = standing_limit(ctx, second)
+
+      # The serving account's own hold: its provider's answer, met by two sessions.
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "3 days", "72h"))
+      for key <- [one, two], do: send_message(ctx, key, "LIMITED")
+      wait_until(fn -> fenced?(ctx, harness) end)
+
+      has_room!(ctx, harness, second)
+      reach_reset!(ctx, limit)
+      assert fenced?(ctx, harness)
+      assert %{"accountId" => ^shared} = ProviderAccounts.serving(ctx.db, harness, @host)
+    end
+
+    test "a #{harness} hold outlives switching being turned off, until its own account's reset",
+         ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "12min", "12m"))
+      run_out!(ctx, login_of(ctx, harness, second), account_out(harness, nil, nil))
+      held = hold!(ctx, harness, one, two)
+      [first, later] = Enum.map([shared, second], &standing_limit(ctx, &1))
+      assert %{value: %{^harness => "off"}} = set_switching(ctx, harness, "off")
+
+      reach_reset!(ctx, first)
+      assert fenced?(ctx, harness)
+      has_room!(ctx, harness, second)
+      reach_reset!(ctx, later)
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, second]
+    end
+
+    test "a #{harness} hold whose engines are still closing at the reset lifts once they have",
+         ctx do
+      harness = unquote(harness)
+      %{shared: shared, second: second} = ctx.accounts[harness]
+      [one, two] = sessions!(ctx, harness, 2)
+      assert %{value: %{^harness => "on"}} = set_switching(ctx, harness, "on")
+      {:ok, _} = ProviderAccounts.set_enabled(ctx.db, second, false)
+      run_out!(ctx, login_of(ctx, harness, shared), account_out(harness, "12min", "12m"))
+      held = hold!(ctx, harness, one, two)
+      has_room!(ctx, harness, shared)
+
+      closing = fn pending ->
+        {:ok, _} =
+          DB.query(
+            ctx.db,
+            "INSERT INTO harness_park_fence_owners(adapterKey,closePending) VALUES (?1,?2) " <>
+              "ON CONFLICT(adapterKey) DO UPDATE SET closePending=excluded.closePending",
+            ["#{harness}:shared@#{@host}", pending]
+          )
+      end
+
+      closing.(1)
+      wake_id = reach_reset!(ctx, standing_limit(ctx, shared), :retry)
+      assert fenced?(ctx, harness)
+      closing.(0)
+      assert {:ok, :ok} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: wake_id})
+      assert_receive {:turn_terminal, ^two, ^held}, 10_000
+      assert turn(ctx.db, held) == ["delivered", nil, shared]
     end
   end
 
@@ -1029,7 +1184,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
         assert %{ok: true} = tune_account(ctx, "cx-pinned", shared)
       else
         # The account's limit clearing runs the held message on it again.
-        File.rm!(Path.join(ctx.quota_dir, "codex-second"))
+        File.rm!(quota_file(ctx, "codex-second"))
         [limit] = Enum.filter(ProviderAccounts.limits(ctx.db, second), &is_nil(&1["clearedAt"]))
 
         {:ok, :ok} =
@@ -1665,7 +1820,10 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
 
   # From now on this login answers every prompt as its harness does when out.
   defp run_out!(ctx, login, error),
-    do: File.write!(Path.join(ctx.quota_dir, URI.encode_www_form(login)), JSON.encode!(error))
+    do: File.write!(quota_file(ctx, login), JSON.encode!(error))
+
+  defp quota_file(ctx, login),
+    do: Path.join(ctx.quota_dir, Base.encode16(:crypto.hash(:sha256, login), case: :lower))
 
   # Pi reports every provider error through its own typed turn error.
   defp unrecognised("pi") do
@@ -1717,7 +1875,7 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
     do: HarnessProcess.fenced?(ctx.db, {@harnesses[harness].atom, "shared", @host})
 
   # Brings the limit's stated reset to now and fires its wake, as the scheduler does.
-  defp reach_reset!(ctx, %{"id" => id, "resetAt" => reset_at}) do
+  defp reach_reset!(ctx, %{"id" => id, "resetAt" => reset_at}, outcome \\ :ok) do
     due_at = System.system_time(:millisecond) - 1
 
     {:ok, [[wake_id]]} =
@@ -1733,7 +1891,76 @@ defmodule Tightbeam.SessionAccountPinE2ETest do
       DB.query(ctx.db, "UPDATE wakes SET wakeId=?2,dueAt=?3 WHERE wakeId=?1", [wake_id, due_wake_id, due_at])
 
     {:ok, []} = DB.query(ctx.db, "UPDATE account_limits SET resetAt=?2 WHERE id=?1", [id, due_at])
-    assert {:ok, :ok} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: due_wake_id})
+    assert {:ok, ^outcome} = Tightbeam.RateLimitReset.release(ctx.db, %{wake_id: due_wake_id})
+    due_wake_id
+  end
+
+  # One message meets the limit, and one sent during the hold waits. Returns the
+  # second.
+  defp hold!(ctx, harness, limited, waiting) do
+    send_message(ctx, limited, "LIMITED")
+    wait_until(fn -> fenced?(ctx, harness) and HarnessHealth.active(ctx.db) != [] end)
+    flush_terminals(limited)
+    held = send_message(ctx, waiting, "HELD")
+    refute_receive {:turn_terminal, ^waiting, _}, 500
+    assert prompted_by(ctx, "HELD") == []
+    held
+  end
+
+  defp flush_terminals(key) do
+    receive do
+      {:turn_terminal, ^key, _} -> flush_terminals(key)
+    after
+      500 -> :ok
+    end
+  end
+
+  defp has_room!(ctx, harness, account),
+    do: File.rm!(quota_file(ctx, login_of(ctx, harness, account)))
+
+  defp standing_limit(ctx, account) do
+    assert [limit] =
+             Enum.filter(ProviderAccounts.limits(ctx.db, account), &is_nil(&1["clearedAt"]))
+
+    limit
+  end
+
+  # A current usage reading with nothing left until the reset.
+  defp read_as_out!(ctx, account, reset_at) do
+    now = System.system_time(:millisecond)
+
+    {:ok, _} =
+      DB.query(
+        ctx.db,
+        "INSERT INTO capacity_windows (accountId, windowId, windowScope, usedPercent, resetAt, " <>
+          "observedAt, readAttemptAt, freshness) VALUES (?1,'primary','account',100,?2,?3,?3,'current')",
+        [account, reset_at, now]
+      )
+  end
+
+  # The harness's own answer for a used-up account, stating this reset or none.
+  defp account_out("pi", reset, _) do
+    stated = if reset, do: " Resets in #{reset}.", else: ""
+
+    error =
+      ~s(429: {"type":"GoUsageLimitError","message":"Weekly usage limit reached.#{stated}"})
+
+    out = @account_out["pi"]
+
+    %{
+      out
+      | message: "Internal error: pi turn failed: " <> error,
+        data: %{out.data | finalError: error}
+    }
+  end
+
+  defp account_out("antigravity", _, reset) do
+    stated = if reset, do: " Resets in #{reset}.", else: ""
+
+    %{
+      notice:
+        "⚠ Individual quota reached. Please upgrade your subscription to increase your limits.#{stated}"
+    }
   end
 
   defp wait_until(ready?, left \\ 500) do
