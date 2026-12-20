@@ -334,6 +334,8 @@ defmodule Tightbeam.E2E.Sandbox do
     |> Enum.find(& &1)
   end
 
+  # Provider accounts are on, as a working installation runs them. A test that
+  # needs them off sets the variable to "0".
   defp gateway_env(sandbox, config) do
     h = sandbox.harness
 
@@ -344,7 +346,8 @@ defmodule Tightbeam.E2E.Sandbox do
       {"TIGHTBEAM_LOCAL_HOST_NAME", E2E.machine()},
       {"TIGHTBEAM_DEFAULT_HARNESS", h.name},
       {"TIGHTBEAM_DEFAULT_MODEL", h.model},
-      {"TIGHTBEAM_DEFAULT_EFFORT", h.effort}
+      {"TIGHTBEAM_DEFAULT_EFFORT", h.effort},
+      {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
     ] ++ sandbox.source_env ++ Enum.to_list(config.selection.flag_env)
   end
 

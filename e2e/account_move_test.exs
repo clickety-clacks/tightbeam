@@ -1,16 +1,16 @@
 defmodule Tightbeam.E2E.AccountMoveTest do
-  # A Codex agent moved to another account while a background task it started
-  # is still running keeps its conversation, and leaves no copy behind that the
-  # end of the task could wake. OpenAI is stood in for by the scripted model
-  # server; the packaged gateway, Codex and its adapter are real.
-  use Tightbeam.E2E.Case, area: "converse", harnesses: ["codex"]
+  # An agent moved to another account while a background task it started is
+  # still running keeps its conversation, and leaves no copy behind that the end
+  # of the task could wake. The provider is stood in for by the scripted model
+  # server; the packaged gateway, the harness and its adapter are real.
+  use Tightbeam.E2E.Case, area: "converse"
 
   import Tightbeam.E2E.Accounts
 
   alias Tightbeam.ClientE2E.Substrate
 
   @moduletag timeout: 30 * 60_000
-  @moduletag stands_in: "OpenAI's endpoints and codex login's browser sign-in"
+  @moduletag stands_in: "the provider's endpoints and the harness CLI's browser sign-in"
   @task_seconds 90
 
   test "an agent moved between accounts leaves no copy for its task to wake", context do
@@ -24,7 +24,8 @@ defmodule Tightbeam.E2E.AccountMoveTest do
         "id" => "task",
         "when" => %{"text" => "start the task"},
         "reply" => %{
-          "shell" => "echo $$ > '#{started}'; sleep #{@task_seconds}; echo $$ > '#{ended}'"
+          "shell" => "echo $$ > '#{started}'; sleep #{@task_seconds}; echo $$ > '#{ended}'",
+          "background" => true
         },
         "then" => %{"text" => "DONE-T"}
       }
@@ -70,18 +71,9 @@ defmodule Tightbeam.E2E.AccountMoveTest do
 
   defp alive?(pid), do: match?({_, 0}, System.cmd("kill", ["-0", pid], stderr_to_stdout: true))
 
-  # The conversations Tightbeam has loaded for this agent.
-  defp conversations(ctx, agent) do
-    ctx.base_dir
-    |> Substrate.query(
-      "SELECT DISTINCT harnessSessionId FROM harness_pointers WHERE sessionKey='#{agent}'"
-    )
-    |> Enum.map(& &1["harnessSessionId"])
-  end
-
-  # How often Codex asked the model for this conversation, on any account.
+  # How often the harness asked the model for this conversation, on any account.
   defp asked(ctx, conversation),
-    do: Enum.count(requests(ctx), &(&1["api"] == "responses" and &1["thread"] == conversation))
+    do: Enum.count(requests(ctx), &(&1["reply"] && &1["thread"] == conversation))
 
   defp turns(ctx, agent) do
     Substrate.query(ctx.base_dir, "SELECT seq, status FROM turns WHERE sessionKey='#{agent}'")

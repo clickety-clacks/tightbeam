@@ -1,14 +1,14 @@
 defmodule Tightbeam.E2E.AccountUsageLimitTest do
-  # Codex accounts that run out of usage, with provider accounts on and two
-  # accounts signed in. OpenAI is stood in for by the scripted model server,
-  # which refuses the accounts a test says are used up. The packaged gateway,
-  # Codex, its adapter and the recovery check are real.
-  use Tightbeam.E2E.Case, area: "converse", harnesses: ["codex"]
+  # Accounts that run out of usage, with provider accounts on and two accounts
+  # signed in. The provider is stood in for by the scripted model server, which
+  # refuses the accounts a test says are used up. The packaged gateway, the
+  # harness, its adapter and the recovery check are real.
+  use Tightbeam.E2E.Case, area: "converse"
 
   import Tightbeam.E2E.Accounts
 
   @moduletag timeout: 30 * 60_000
-  @moduletag stands_in: "OpenAI's endpoints and codex login's browser sign-in"
+  @moduletag stands_in: "the provider's endpoints and the harness CLI's browser sign-in"
 
   test "an account that runs out hands its agents to the one with room", context do
     {ctx, rows, other} = start(context, switching: "on")
@@ -28,7 +28,7 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   test "with every account out, the hold lifts by itself when usage returns", context do
     {ctx, rows, other} = start(context, switching: "on")
 
-    # Codex is running on the other account when the two run out.
+    # The harness is running on the other account when the two run out.
     cli!(ctx, ["tune", "--session", other, "--account", ctx.accounts[second()]])
     wake(ctx, other, "X")
     answered!(ctx, other, "X")
@@ -60,13 +60,18 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   test "with automatic switching off, the hold lifts by itself when usage returns", context do
     {ctx, rows, other} = start(context, switching: "off")
 
+    # A harness that can't say the whole account is out is held once two of its
+    # agents are refused.
     script!(ctx, [shared()])
+    wake(ctx, other, "D")
     ctx = hold_with_queue(ctx, other)
     assert refused_accounts(ctx) == [shared()]
 
+    stays_held!(ctx)
     script!(ctx, [])
     assert await(fn -> holds(ctx) == ["resolved"] end), failure(ctx, "still on hold")
     refused_ran!(ctx, shared())
+    answered!(ctx, other, "D")
     queued_ran!(ctx, other, shared())
     assert_rows(ctx, rows)
   end
@@ -95,13 +100,17 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     ctx
   end
 
-  # Every account is out. A check leaves the hold in place until usage returns,
-  # here on the shared login only.
-  defp hold_lifts!(ctx) do
+  # A check made while usage is out leaves the hold in place.
+  defp stays_held!(ctx) do
     assert await(fn -> Enum.any?(checks(ctx), &(&1["outcome"] == "failed")) end),
            failure(ctx, "no recovery check ran")
 
     assert holds(ctx) == ["open"]
+  end
+
+  # Every account is out until usage returns, here on the shared login only.
+  defp hold_lifts!(ctx) do
+    stays_held!(ctx)
     script!(ctx, [second()])
     assert await(fn -> holds(ctx) == ["resolved"] end), failure(ctx, "still on hold")
 

@@ -27,6 +27,9 @@ Endpoints:
                              The ChatGPT account's sign-in check and its usage,
                              answered like the model list, and only when the
                              script has "codex_login" (see below).
+  GET  /api/oauth/usage
+  GET  /api/oauth/profile    A Claude account's usage and profile, only when
+                             the script has "used_up" (see below).
   POST /oauth/token          Codex's login renewal (codex is pointed here with
                              CODEX_REFRESH_TOKEN_URL_OVERRIDE). Issues new
                              tokens, or refuses the refresh token
@@ -65,9 +68,10 @@ so it asks again only if the check was "unavailable" when it started. And the
 adapter reports what a session load found, rather than failing that load, only
 when the check takes over a second, so a "rejected" check takes longer.
 
-"used_up" lists the ChatGPT accounts that are out of usage at this moment.
-Their Responses requests are refused as reply.usage_limit refuses one, and their
-usage reads 100 percent.
+"used_up" lists the accounts that are out of usage at this moment: a ChatGPT
+account by its account id, a Claude one by its access token, which starts with
+"e2e-". Their model requests are refused as the provider refuses them, and
+their usage reads 100 percent.
 
 A rule matches when its "when.text" occurs in the latest user-authored text of
 the request. The first matching rule wins; otherwise "default" applies.
@@ -89,6 +93,9 @@ the request. The first matching rule wins; otherwise "default" applies.
                exec_command function, code-mode exec, or shell function; Chat
                Completions bash function; Gemini run_command or
                run_shell_command function).
+  reply.background
+               with reply.shell and true, have Claude run it as a background
+               task. Codex leaves any long command running by itself.
   then         used once the request carries the tool's result: answer with
                "then.text", followed by the tool output when "then.echo" is true.
 
@@ -99,7 +106,8 @@ A shell reply for a request with no shell tool (a side request such as a title)
 falls back to "default".
 
 Each request is logged as one JSON line: method, path, API, header names (never
-values), the ChatGPT account and Codex thread it names, model, stream flag, tool names, the rule applied and the reply kind.
+values), the account and the conversation it names, model, stream flag, tool
+names, the rule applied and the reply kind.
 """
 import argparse
 import base64
@@ -108,6 +116,7 @@ import os
 import sys
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -323,10 +332,11 @@ class Handler(BaseHTTPRequestHandler):
             "api": api,
             "headers": sorted(k.lower() for k in self.headers.keys()),
         }
-        if self.headers.get("chatgpt-account-id"):
-            rec.update(account=self.headers["chatgpt-account-id"])
-        if self.headers.get("thread-id"):
-            rec.update(thread=self.headers["thread-id"])
+        if self._account():
+            rec.update(account=self._account())
+        thread = self.headers.get("thread-id") or self.headers.get("x-claude-code-session-id")
+        if thread:
+            rec.update(thread=thread)
         if req is not None:
             rec.update(model=req.model, stream=bool(req.body.get("stream")), tools=req.logged_tools())
             if "service_tier" in req.body:
@@ -341,9 +351,11 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b""
         return json.loads(raw) if raw else {}
 
-    def _json(self, code, obj):
+    def _json(self, code, obj, headers={}):
         data = json.dumps(obj).encode()
         self.send_response(code)
+        for name, value in headers.items():
+            self.send_header(name, value)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(data)))
         self.end_headers()
@@ -374,6 +386,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._account_models()
         if path.startswith("/backend-api/wham/") and "codex_login" in self.script:
             return self._account_read(path)
+        if path in ("/api/oauth/usage", "/api/oauth/profile") and "used_up" in self.script:
+            return self._claude_account_read(path)
         self._record("models")
         # One entry shape that both Anthropic and OpenAI clients accept. Tightbeam
         # keeps an Anthropic entry only with max_input_tokens and
@@ -401,8 +415,20 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, m)
         return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "unknown path"}})
 
+    def _account(self):
+        token = (self.headers.get("authorization") or "").removeprefix("Bearer ")
+        return self.headers.get("chatgpt-account-id") or (token if token.startswith("e2e-") else None)
+
     def _used_up(self):
-        return self.headers.get("chatgpt-account-id") in self.script.get("used_up", [])
+        return self._account() in self.script.get("used_up", [])
+
+    def _claude_account_read(self, path):
+        self._record("account-read", reply_kind="200")
+        if path.endswith("/profile"):
+            return self._json(200, {"subscription_status": "active"})
+        resets = datetime.now(timezone.utc) + timedelta(hours=1)
+        return self._json(200, {"five_hour": {
+            "utilization": 100 if self._used_up() else 1, "resets_at": resets.isoformat()}})
 
     def _login_accepted(self):
         return (self.script.get("codex_login") != "rejected"
@@ -480,11 +506,24 @@ class Handler(BaseHTTPRequestHandler):
         rule, reply = choose(self.script, req)
         if "shell" in reply and "Bash" not in req.tool_names:
             rule, reply = "default", self.script["default"]
+        if self._used_up():
+            self._record("anthropic", req, rule, "usage_limit")
+            resets = str(int(time.time()) + 3600)
+            return self._json(429, {"type": "error", "error": {
+                "type": "rate_limit_error", "message": "This request would exceed your account's rate limit."}}, {
+                "anthropic-ratelimit-unified-status": "rejected",
+                "anthropic-ratelimit-unified-representative-claim": "five_hour",
+                "anthropic-ratelimit-unified-reset": resets,
+                "anthropic-ratelimit-unified-5h-status": "rejected",
+                "anthropic-ratelimit-unified-5h-utilization": "1.0",
+                "anthropic-ratelimit-unified-5h-reset": resets,
+                "x-should-retry": "false"})
         kind = "shell" if "shell" in reply else "text"
         self._record("anthropic", req, rule, kind)
         if kind == "shell":
             blocks = [{"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:20], "name": "Bash",
-                       "input": {"command": reply["shell"], "description": "Run the scripted command"}}]
+                       "input": {"command": reply["shell"], "description": "Run the scripted command",
+                                 **({"run_in_background": True} if reply.get("background") else {})}}]
             stop = "tool_use"
         else:
             blocks = [{"type": "text", "text": reply.get("text", "")}]
