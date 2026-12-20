@@ -673,6 +673,7 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             ask,
             stake,
             by_when,
+            thread,
             reply,
             body,
             choices,
@@ -736,6 +737,9 @@ fn build_unobserved_request(command: &Command) -> Result<RequestSpec, String> {
             }
             if let Some(value) = by_when {
                 params.push(string_field("byWhen", value));
+            }
+            if let Some(value) = thread {
+                params.push(string_field("thread", value));
             }
             if let Some(value) = decision_request_id {
                 params.push(string_field("decisionRequestId", value));

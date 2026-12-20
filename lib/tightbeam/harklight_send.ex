@@ -1654,7 +1654,7 @@ defmodule Tightbeam.HarklightSend do
   defp inputs(params) do
     allowed =
       ~w(
-        harklight_session sender_id title message_type message_kind importance ask stake by_when reply
+        harklight_session sender_id title message_type message_kind importance ask stake by_when thread reply
         body choices choice_groups files answer_ui vendor_session_id supersedes decision_request_id filing_wake_id progress progress_stage progress_note
         progress_plan_json blocked next_update_due account mementos
       )a
@@ -1725,7 +1725,7 @@ defmodule Tightbeam.HarklightSend do
 
       not valid_mementos?(params) or not valid_progress_plan?(params) or
         not valid_blocked_reason?(params) or
-          not text_or_nil?(params[:next_update_due]) ->
+        not text_or_nil?(params[:next_update_due]) or not text_or_nil?(params[:thread]) ->
         {:error, "invalid_harklight_send"}
 
       not is_nil(params[:filing_wake_id]) and
@@ -1810,6 +1810,7 @@ defmodule Tightbeam.HarklightSend do
            ask: params[:ask],
            stake: stake,
            by_when: by_when,
+           thread: params[:thread],
            supplied_type: supplied_type,
            progress_passthrough: progress_passthrough,
            reply: (not progress? or progress_passthrough) and reply == true,

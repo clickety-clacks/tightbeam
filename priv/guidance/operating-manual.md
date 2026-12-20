@@ -111,6 +111,21 @@ tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
   --choices-json '["Proceed", "Defer"]' --reply
 ```
 
+Use `--thread` to mark the messages about one idea or piece of work. Make one
+UUID for it and pass that value on every message about it, whatever the message
+type or conversation, with the same sender ID:
+
+```sh
+tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
+  --type fyi --title "Product update" --thread "$HARKLIGHT_THREAD"
+```
+
+Keep the value where you will find it again, such as your work record. Use a new
+value for a new idea. A message keeps its thread when it is revised, updated or
+answered, so only `harklight-send` takes `--thread`. Tightbeam passes the value
+on unchanged. A thread is not a memento, which is your own data, and not a Codex
+thread ID.
+
 When you connect a gateway to Harklight, give Tightbeam its own identity and
 state directories, never `harklight-agent`'s defaults, which belong to the
 `harklight-agent` that the person or their own agents run.

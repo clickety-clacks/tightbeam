@@ -302,13 +302,30 @@ Never write directly to a Tightbeam database, identity tree, credential store, o
 projection. Never claim an effect that the returned result and durable rows do not show.
 
 
+## Harklight threads
+
+Use `--thread` to mark the messages about one idea or piece of work. Make one
+UUID for it and pass that value on every message about it, whatever the message
+type or conversation, with the same sender ID:
+
+```sh
+tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
+  --type fyi --title "Product update" --thread "$HARKLIGHT_THREAD"
+```
+
+Keep the value where you will find it again, such as your work record. Use a new
+value for a new idea. A message keeps its thread when it is revised, updated or
+answered, so only `harklight-send` takes `--thread`. Tightbeam passes the value
+on unchanged. A thread is not a memento, which is your own data, and not a Codex
+thread ID.
+
+
 ## Harklight ask
 
 Use `tightbeam harklight-send --ask <text>` to give a short summary of what
 the user requested that led to the message. Tightbeam passes the text to
 Harklight unchanged. The message keeps the summary when it is revised, its
 Progress is updated, it is answered, or it closes.
-
 
 ## Harklight mementos
 

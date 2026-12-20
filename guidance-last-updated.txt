@@ -7,6 +7,7 @@
 # 2026-12-20: Checked account guidance for the launcher's lock folder and found Antigravity logins; no shipped guidance describes either (docs/accounts-capacity.md does).
 # 2026-12-19: Described a refused Harklight receipt (`harklight_receipt_refused`) in the CLI skill.
 # 2026-12-19: Added the replacement of conversations a harness no longer has to the harnesses skill.
+# 2026-12-20: Described harklight-send --thread in the operating manual and the Tightbeam CLI skill.
 # 2026-12-18: Added account switching on every harness to the harnesses skill.
 # 2026-12-18: Added `tightbeam deploy` (production deploy records and owner notices) to the operating manual skill.
 # 2026-12-18: Added session account pinning (spawn/tune --account) to the operating manual skill.
