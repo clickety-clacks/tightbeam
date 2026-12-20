@@ -3814,10 +3814,10 @@ defmodule Tightbeam.Gateway do
     %{adapter: adapter, harness_session_id: sid, session: session, generation: generation} =
       runtime
 
-    prompt = fn session_id, event_key, input ->
-      %{content: content} = Tightbeam.PathNotes.annotate(input, path_plan)
+    notes = Tightbeam.PathNotes.notes(path_plan)
 
-      Adapter.prompt(adapter, session_id, content,
+    prompt = fn session_id, event_key, input ->
+      Adapter.prompt(adapter, session_id, Tightbeam.PathNotes.append(input.content, notes),
         trace_dispatch: &trace_dispatch.(&1, event_key),
         session_key: turn.session_key,
         turn_seq: turn.seq
