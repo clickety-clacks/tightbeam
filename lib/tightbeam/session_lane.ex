@@ -1102,28 +1102,34 @@ defmodule Tightbeam.SessionLane do
     # Alert routing settles on prompt receipt. The turn itself records work failure.
     receipt_status = if refused?, do: "delivered", else: terminal
 
-    transaction =
+    finish = fn action, spare? ->
       Ledger.measure_finish(state.db, fn ->
         tx =
           DB.transaction_then(
             state.db,
             fn txn ->
+              txn = %{txn | spare_side_records?: spare?}
+
               if Ledger.finish_in_txn(txn, seq, terminal, error, terminal_opts) do
                 # Reminder consumption belongs to the winning terminal transition,
-                # not the runner's optional response-record callback. The fallback
-                # terminal path applies the same fenced transition below.
-                if terminal == "delivered",
-                  do: Tightbeam.ReminderDelivery.delivered_in_txn(txn, seq)
+                # not the runner's response record.
+                if terminal == "delivered" do
+                  DB.Txn.side_record(txn, "reminder delivery", fn ->
+                    Tightbeam.ReminderDelivery.delivered_in_txn(txn, seq)
+                  end)
+                end
 
-                recorded = if is_function(in_txn, 1), do: in_txn.(txn), else: nil
+                recorded = if is_function(action, 1), do: action.(txn), else: nil
 
                 route_publication =
-                  HarnessHealth.settle_other_route_in_txn(
-                    txn,
-                    seq,
-                    receipt_status,
-                    System.system_time(:millisecond)
-                  )
+                  DB.Txn.side_record(txn, "alert route settlement", fn ->
+                    HarnessHealth.settle_other_route_in_txn(
+                      txn,
+                      seq,
+                      receipt_status,
+                      System.system_time(:millisecond)
+                    )
+                  end)
 
                 {true, {:terminal_recorded, recorded, route_publication}}
               else
@@ -1139,10 +1145,15 @@ defmodule Tightbeam.SessionLane do
 
         {match?({:ok, {true, _}}, tx), tx}
       end)
+    end
 
-    required_record? = refused? or not is_nil(prewrite_evidence)
+    # A delivered turn never ends without its answer. The second attempt gives
+    # up the side records that fail, not the answer; if the answer itself cannot
+    # be saved, the turn stays running and recovery ends it as interrupted.
+    delivered? = terminal == "delivered"
+    required_record? = delivered? or refused? or not is_nil(prewrite_evidence)
 
-    case transaction do
+    case finish.(in_txn, false) do
       {:ok, {won, recorded}} ->
         finish_result(state, seq, terminal, error, publish, after_commit, won, recorded)
 
@@ -1154,45 +1165,7 @@ defmodule Tightbeam.SessionLane do
           inspect(reason, limit: 20)
         )
 
-        fallback =
-          Ledger.measure_finish(state.db, fn ->
-            tx =
-              DB.transaction_then(
-                state.db,
-                fn txn ->
-                  if Ledger.finish_in_txn(txn, seq, terminal, error, terminal_opts) do
-                    if terminal == "delivered",
-                      do: Tightbeam.ReminderDelivery.delivered_in_txn(txn, seq)
-
-                    recorded =
-                      if required_record? and is_function(in_txn, 1),
-                        do: in_txn.(txn),
-                        else: nil
-
-                    route_publication =
-                      HarnessHealth.settle_other_route_in_txn(
-                        txn,
-                        seq,
-                        receipt_status,
-                        System.system_time(:millisecond)
-                      )
-
-                    {true, {:terminal_recorded, recorded, route_publication}}
-                  else
-                    {false, nil}
-                  end
-                end,
-                fn txn, result ->
-                  Tightbeam.Wakes.row_commit_in_txn(txn, [])
-                  result
-                end,
-                data_kind: "row-commit-effects"
-              )
-
-            {match?({:ok, {true, _}}, tx), tx}
-          end)
-
-        case fallback do
+        case finish.(if(required_record?, do: in_txn), delivered?) do
           {:ok, {won, recorded}} ->
             finish_result(
               state,

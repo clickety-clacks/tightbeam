@@ -4575,9 +4575,11 @@ defmodule Tightbeam.Gateway do
 
             health_publication =
               unless refused? do
-                HarnessHealth.resolve_normal_turn_in_txn(txn, active_session, turn,
-                  provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)
-                )
+                DB.Txn.side_record(txn, "harness recovery", fn ->
+                  HarnessHealth.resolve_normal_turn_in_txn(txn, active_session, turn,
+                    provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)
+                  )
+                end)
               end
 
             fn ->
@@ -4785,7 +4787,10 @@ defmodule Tightbeam.Gateway do
           attention_tier: attention_tier
         })
 
-      Tightbeam.Firehose.Publisher.message_in_txn(txn, turn.session_key, reply)
+      DB.Txn.side_record(txn, "answer notice", fn ->
+        Tightbeam.Firehose.Publisher.message_in_txn(txn, turn.session_key, reply)
+      end)
+
       reply
     end)
   end

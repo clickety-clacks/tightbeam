@@ -135,7 +135,9 @@ the map.
   A turn Codex fails for another reason (the model
   is unsupported or overloaded, requests are throttled, the context is full)
   must show that reason once, must not be sent again and must not hold the
-  route. OpenAI's account model list and sign-in token
+  route. When a record saved alongside an answer fails, the answer must still be
+  saved once and reach the open chat, and an answer that cannot be saved must
+  never leave its turn delivered. OpenAI's account model list and sign-in token
   renewal are stood in for by the scripted model server, and its device sign-in
   by a placeholder `codex login`. A test module limits itself to some
   harness legs with `use Tightbeam.E2E.Case, harnesses: [...]`.
