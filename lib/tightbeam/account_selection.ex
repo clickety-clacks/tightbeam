@@ -388,7 +388,7 @@ defmodule Tightbeam.AccountSelection do
       [[harness, host]] ->
         # The park makes a successful check the only way out. Without a check the
         # route keeps the hold it has, with its own timer.
-        if fence_callback(:probe_supported?, [harness]) do
+        if recovery_check?(harness) do
           :ok = fence_callback(:begin_park, [txn, harness, host])
           request_probe_in_txn(txn, id, now)
         else
@@ -397,6 +397,21 @@ defmodule Tightbeam.AccountSelection do
 
       [] ->
         :ok
+    end
+  end
+
+  @doc "Whether a check can show that a held route's account has room again."
+  def recovery_check?(harness), do: fence_callback(:probe_supported?, [harness])
+
+  @doc """
+  Every account on a route is out. Switching passed over the ones whose usage
+  readings say so without trying them, so each gets a limit with the reset it
+  was read with. Returns their IDs.
+  """
+  def record_read_exhaustion_in_txn(txn, harness, host, now, turn_seq) do
+    for [id, reset_at] <- AccountSelectionReads.read_exhausted_in_txn(txn, harness, host, now) do
+      :ok = record_exhaustion_in_txn(txn, id, now, "capacity-reading", turn_seq, reset_at)
+      id
     end
   end
 
@@ -422,7 +437,10 @@ defmodule Tightbeam.AccountSelection do
     )
 
     Txn.q(txn, "DELETE FROM account_reset_trials WHERE accountId=?1", [account_id])
+    serve_recovered_in_txn(txn, harness, host, account_id)
+  end
 
+  def serve_recovered_in_txn(txn, harness, host, account_id) do
     revision =
       case Txn.q(txn, "SELECT revision FROM account_serving WHERE harness=?1 AND host=?2", [
              harness,
@@ -493,10 +511,32 @@ defmodule Tightbeam.AccountSelection do
           WHERE seq=?1 AND status='delivered' AND accountId=?2 AND startedAt>?3
           """,
           [turn_seq, account_id, observed_at]
-        ) == [[1]]
+        ) == [[1]] or reset_account_served_in_txn?(txn, turn_seq, observed_at)
 
       [] ->
         true
+    end
+  end
+
+  # With a recovery check, the check resolves an incident on whichever account
+  # it finds room. Without one, a turn does, on the account whose reset lifted
+  # the hold after the last failure.
+  defp reset_account_served_in_txn?(txn, turn_seq, observed_at) do
+    case Txn.q(
+           txn,
+           """
+           SELECT account.harness FROM turns served
+           JOIN provider_accounts account ON account.id=served.accountId
+           JOIN account_limits passed ON passed.accountId=account.id AND passed.scope='account'
+           WHERE served.seq=?1 AND served.status='delivered' AND passed.clearedAt>?2
+             AND passed.clearCause IN ('reset_passed','assumed_expiry')
+             AND served.startedAt>=passed.clearedAt
+           LIMIT 1
+           """,
+           [turn_seq, observed_at]
+         ) do
+      [[harness]] -> not recovery_check?(harness)
+      [] -> false
     end
   end
 end

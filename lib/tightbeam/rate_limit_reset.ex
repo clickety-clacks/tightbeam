@@ -153,6 +153,23 @@ defmodule Tightbeam.RateLimitReset do
     :ok
   end
 
+  # A route with no recovery check lifts only at a reset, so the accounts that
+  # readings show to be out need theirs scheduled too.
+  def schedule_read_accounts_in_txn(%Txn{} = txn, session, harness, observed_at, turn_seq) do
+    unless AccountSelection.recovery_check?(harness) do
+      txn
+      |> AccountSelection.record_read_exhaustion_in_txn(
+        harness,
+        session.host,
+        observed_at,
+        turn_seq
+      )
+      |> Enum.each(&schedule_account_in_txn(txn, session, &1, turn_seq))
+    end
+
+    :ok
+  end
+
   def release(db, %{wake_id: wake_id}) do
     DB.transaction(db, fn txn ->
       at = System.system_time(:millisecond)
@@ -165,13 +182,13 @@ defmodule Tightbeam.RateLimitReset do
         [[reference, due_at]] when due_at <= at ->
           case wake_id do
             <<@account_prefix, _::binary>> ->
-              Wakes.consume_internal_in_txn(txn, wake_id)
+              released =
+                if account_trials_available?(txn),
+                  do: release_account_in_txn(txn, reference, wake_id, due_at, at),
+                  else: :ok
 
-              if account_trials_available?(txn) do
-                release_account_in_txn(txn, reference, wake_id, due_at, at)
-              end
-
-              :ok
+              if released == :ok, do: Wakes.consume_internal_in_txn(txn, wake_id)
+              released
 
             _ ->
               consume_reset_in_txn(txn, wake_id, open_incident(txn, reference))
@@ -203,23 +220,45 @@ defmodule Tightbeam.RateLimitReset do
       [[reset_source, evidence_turn_seq, account_id, harness, host]] ->
         if wake_id == account_wake_id(limit_id, due_at, evidence_turn_seq) do
           cause = if reset_source == "assumed", do: "assumed_expiry", else: "reset_passed"
+          check? = AccountSelection.recovery_check?(harness)
 
-          if reset_source == "provider_stated" and
-               admit_trial_in_txn(txn, account_id, harness, host, at) do
-            AccountSelection.clear_limit_in_txn(txn, limit_id, at, cause)
-          else
-            AccountSelection.settle_limit_in_txn(txn, limit_id, at, cause)
+          cond do
+            (reset_source == "provider_stated" or not check?) and
+                admit_trial_in_txn(txn, account_id, harness, host, at, check?) ->
+              AccountSelection.clear_limit_in_txn(txn, limit_id, at, cause)
+
+            check? ->
+              AccountSelection.settle_limit_in_txn(txn, limit_id, at, cause)
+              :ok
+
+            # The engines stopped for the hold are still closing. Nothing else
+            # will lift it, so this reset is tried again.
+            closing?(txn, harness, host) ->
+              :retry
+
+            true ->
+              AccountSelection.clear_limit_in_txn(txn, limit_id, at, cause)
           end
+        else
+          :ok
         end
 
       [] ->
         :ok
     end
-
-    :ok
   end
 
-  defp admit_trial_in_txn(txn, account_id, harness, host, at) do
+  defp closing?(txn, harness, host) do
+    key = {Tightbeam.Harness.parse!(harness).id(), "shared", host}
+
+    HarnessProcess.parked_in_txn?(txn, key) and
+      not Tightbeam.HarnessRouteCustody.route_settled_in_txn?(txn, harness, host)
+  end
+
+  # With a recovery check, only the serving account is tried at its reset and
+  # the check finds any other account with room. Without one, whichever account
+  # resets first is tried, and serves.
+  defp admit_trial_in_txn(txn, account_id, harness, host, at, check?) do
     key = {Tightbeam.Harness.parse!(harness).id(), "shared", host}
 
     if HarnessProcess.parked_in_txn?(txn, key) and
@@ -229,19 +268,23 @@ defmodule Tightbeam.RateLimitReset do
         """
         INSERT OR IGNORE INTO account_reset_trials(accountId)
         SELECT account.id FROM provider_accounts account
-        JOIN account_serving serving
-          ON serving.accountId=account.id AND serving.harness=account.harness AND serving.host=account.host
+        LEFT JOIN account_serving serving
+          ON serving.harness=account.harness AND serving.host=account.host
         WHERE account.id=?1 AND account.enabled=1 AND account.loginState='signed_in'
+          AND (?2=0 OR serving.accountId=account.id)
           AND EXISTS (
             SELECT 1 FROM harness_health_incidents incident
             WHERE incident.harness=account.harness AND incident.host=account.host
               AND incident.failureClass='rate-limit-dead' AND incident.state='open'
           )
         """,
-        [account_id]
+        [account_id, if(check?, do: 1, else: 0)]
       )
 
       if Txn.changes(txn) == 1 do
+        unless check?,
+          do: :ok = AccountSelection.serve_recovered_in_txn(txn, harness, host, account_id)
+
         HarnessProcess.complete_proven_park_in_txn(txn, key)
 
         EventLog.lifecycle_in_txn(
@@ -299,7 +342,9 @@ defmodule Tightbeam.RateLimitReset do
       [[account_id, harness, host]] ->
         Txn.q(txn, "DELETE FROM account_reset_trials WHERE firstTurnSeq=?1", [turn_seq])
 
-        if succeeded? do
+        # Without a recovery check a failed trial proves nothing: a usage limit
+        # opens its own hold, and any other failure is that turn's alone.
+        if succeeded? or not AccountSelection.recovery_check?(harness) do
           HarnessProcess.resume_queued_in_txn(txn, harness, host)
         else
           HarnessProcess.begin_route_park_in_txn(txn, {Tightbeam.Harness.parse!(harness).id(), "shared", host})

@@ -189,7 +189,9 @@ the map.
   compatibility harness pins, so it needs no credential. With provider accounts
   on, several Pi sessions answer side by side on the shared login and on an
   added account. While they run, an account cannot be removed, and replacing
-  its key stops them and starts them again on the new one.
+  its key stops them and starts them again on the new one. With both accounts
+  out of usage, the hold must lift at the earlier of their resets and the
+  waiting messages run.
 - **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
   both directly and as `node tightbeam-select`, from an install root under a
   package.json that says `"type": "module"` and from one with no package.json
