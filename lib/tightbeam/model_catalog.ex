@@ -884,7 +884,7 @@ defmodule Tightbeam.ModelCatalog do
       {:not_renewed, result} ->
         Logger.warning(
           "sign-in renewal for #{name} on #{host} did not renew it: " <>
-            ErrorDiagnostic.log_summary(:error, result)
+            SignInRenewal.not_renewed_reason(result)
         )
 
       {:no_renewal, reason} ->
