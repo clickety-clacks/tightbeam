@@ -1642,7 +1642,7 @@ defmodule Tightbeam.HarklightWakesTest do
           assert args ==
                    ["--session", "new", "--sender-id", "sender", "--title", "Question"] ++
                      message_args ++
-                     ["--importance", "high"] ++
+                     ["--display-name=Origin", "--importance", "high"] ++
                      ["--progress", "42", "--progress-stage", " Review "] ++ choices
 
           {JSON.encode!(%{
@@ -1722,6 +1722,7 @@ defmodule Tightbeam.HarklightWakesTest do
       "message" => %{
         "message_type" => "fyi",
         "title" => "A new send",
+        "display_name" => "Origin",
         "progress" => %{"percent" => 4, "stage" => "Start"}
       },
       "files" => [],
@@ -1749,6 +1750,7 @@ defmodule Tightbeam.HarklightWakesTest do
         "A new send",
         "--type",
         ^agent_type,
+        "--display-name=Origin",
         "--progress",
         "4",
         "--progress-stage",
