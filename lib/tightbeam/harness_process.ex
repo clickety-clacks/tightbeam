@@ -1931,9 +1931,10 @@ defmodule Tightbeam.HarnessProcess do
     direct_command(helper_path, identity_path, launch_id, cmd, writer_lock)
   end
 
+  # `ssh` is the bare name, or the absolute path Pi resolves it to.
   defp wrap_command(
          _key_and_mode,
-         ["ssh" | rest],
+         [ssh | rest],
          destination,
          helper_path,
          identity_path,
@@ -1948,7 +1949,7 @@ defmodule Tightbeam.HarnessProcess do
       [^destination | remote_cmd] ->
         remote_cmd = if List.first(remote_cmd) == "exec", do: tl(remote_cmd), else: remote_cmd
 
-        ["ssh" | prefix] ++
+        [ssh | prefix] ++
           [
             destination,
             "exec",
