@@ -445,6 +445,7 @@ defmodule Tightbeam.AccountSelectionTest do
              end)
 
     park = {:codex, "shared", "fixture-host"}
+
     assert {:ok, :ok} =
              DB.transaction(db, &Tightbeam.HarnessProcess.begin_route_park_in_txn(&1, park))
 
@@ -737,9 +738,7 @@ defmodule Tightbeam.AccountSelectionTest do
     assert Enum.sort(due) == Enum.sort([[first], [second], [third]])
   end
 
-  test "a route-wide park without an incident resumes held work without replaying an older failure", %{
-    db: db
-  } do
+  test "a route-wide park with no incident resumes held work without replay", %{db: db} do
     first = account(db, "First")
     other = account(db, "Other")
     assert {:ok, {:ok, 1}} = ProviderAccounts.use_account(db, first, 0)
@@ -762,6 +761,7 @@ defmodule Tightbeam.AccountSelectionTest do
       })
 
     key = {:codex, "shared", "fixture-host"}
+
     assert {:ok, :ok} =
              DB.transaction(db, &Tightbeam.HarnessProcess.begin_route_park_in_txn(&1, key))
 
