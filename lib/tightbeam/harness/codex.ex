@@ -1050,7 +1050,7 @@ defmodule Tightbeam.Harness.Codex do
         headers.push("ChatGPT-Account-ID: " + account);
     }
     const result = spawnSync("curl", [
-      "-sS", "--max-time", "#{Support.catalog_probe_timeout_s()}",
+      "--disable", "-sS", "--max-time", "#{Support.catalog_probe_timeout_s()}",
       "-w", "\\n%{http_code}", "--header", "@-", url.href
     ], {input: headers.join("\\n") + "\\n", stdio: ["pipe", "inherit", "inherit"]});
     process.exit(result.status ?? 1);

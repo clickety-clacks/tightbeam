@@ -136,6 +136,7 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     curl = Path.join(ctx.tmp_dir, "curl")
     File.write!(curl, """
     #!/bin/sh
+    [ "$1" = "--disable" ] || exit 9
     case "$*" in
       *"synthetic-api-key"*) exit 9 ;;
     esac
