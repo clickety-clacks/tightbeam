@@ -112,7 +112,10 @@ The full proof table lives in `harness-support.md`.
   out; each adapter recognises its own provider's error in
   `failure_evidence/2`. A conversation its harness no longer has is replaced by
   a fresh one that receives the session's recent history, on every harness;
-  each adapter recognises that answer in `conversation_missing?/1`. See
+  each adapter recognises that answer in `conversation_missing?/1`. If the
+  adapter reports that a prompt could not start because its unused
+  conversation disappeared, Tightbeam replaces it and retries the same
+  prompt. See
   `docs/provider-accounts.md`.
 Pi also has `DIV-PI-ACP-NO-SUBAGENT-EVENT`: pi-acp does not emit the ACP
 subagent start/stop envelopes Tightbeam's lineage recognizer consumes.
