@@ -673,8 +673,9 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
   @doc """
   Whether a recorded Codex error says the account's model catalog does not
-  offer the route's model. The subscription error carries a code; the Codex
-  CLI's platform HTTP 404 displays the provider's message without the code.
+  offer the route's model. Codex can emit the subscription error as structured
+  JSON or as the provider's plain message. Its platform HTTP 404 displays the
+  provider's message after the status.
   """
   def model_not_offered?("unexpected status 404 Not Found: " <> message) do
     Regex.match?(
@@ -686,11 +687,18 @@ defmodule Tightbeam.Harness.RecoveryProbe do
   def model_not_offered?(error) when is_binary(error) do
     case JSON.decode(error) do
       {:ok, %{"status" => 400, "error" => %{"code" => "model_not_found"}}} -> true
-      _ -> false
+      _ -> subscription_model_refusal?(error)
     end
   end
 
   def model_not_offered?(_error), do: false
+
+  defp subscription_model_refusal?(error) do
+    Regex.match?(
+      ~r/\AThe (?:'[^'\r\n]+' model|model) is not supported when using Codex with a ChatGPT account\.\z/,
+      error
+    )
+  end
 
   defp binary_args(args), do: List.flatten(args)
 
