@@ -150,7 +150,10 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
     if label == "Second" do
       dir = Path.join(ctx.sandbox.dir, "codex-stand-in")
-      File.write!(Path.join(dir, "login.json"), login_json("e2e-other-refresh", "e2e-other-account"))
+      File.write!(
+        Path.join(dir, "login.json"),
+        login_json("e2e-other-refresh", "e2e-other-account")
+      )
     end
 
     args = ["onboard", "openai", "--account", "new", "--label", label]
