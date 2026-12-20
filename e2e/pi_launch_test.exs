@@ -106,12 +106,63 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     assert_removal_refused!(sandbox, added, "synthetic-added-second-key")
   end
 
+  # A first sign-in that did not finish leaves the shared login's account needing
+  # one, and messages on it are held. The next sign-in must release them. The mark
+  # is written as a gateway start records it; everything after it is real.
+  test "signing in again on the shared login runs messages held for a sign-in", context do
+    keys = Path.join([E2E.config().run_root, "tests", "pi-keys-again"])
+    File.mkdir_p!(keys)
+    File.chmod!(keys, 0o700)
+    key = Path.join(keys, "opencode-go-api-key")
+    File.write!(key, "synthetic-again-key")
+    File.chmod!(key, 0o600)
+
+    {sandbox, cli} =
+      boot_pi_gateway(context, [
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"},
+        {"TIGHTBEAM_CREDENTIALS_DIRECTORY", keys}
+      ])
+
+    onboard = ["onboard", "opencode-go", "--daemon-credential", "--as-user", @user]
+    sign_in!(sandbox, "synthetic-again-key", fn -> cli.(onboard) end)
+    session = spawn_pi!(cli)
+    answers!(sandbox, cli, session)
+
+    needs_sign_in = fn ->
+      {out, code} =
+        System.cmd(
+          "sqlite3",
+          [
+            Path.join(sandbox.base, "state.db"),
+            "UPDATE provider_accounts SET loginState='needs_sign_in', " <>
+              "loginReason='never_verified', signedInAt=NULL WHERE harness='pi' AND slot='shared'"
+          ],
+          stderr_to_stdout: true
+        )
+
+      assert code == 0, "sqlite3 exited #{code}: #{out}"
+      :ok
+    end
+
+    {:ok, sandbox} = Sandbox.restart(sandbox, needs_sign_in)
+    assert account!(cli, "shared")["loginState"] == "needs_sign_in"
+    answered = answers(sandbox.base, session)
+    wake = ["wake", "--session", session, "--prompt", "Say PI-LAUNCH-CHECK"]
+    cli!(cli, wake ++ ["--as-user", @user])
+    Process.sleep(5_000)
+    assert answers(sandbox.base, session) == answered
+
+    sign_in!(sandbox, "synthetic-again-key", fn -> cli.(onboard) end)
+    assert %{"loginState" => "signed_in", "loginReason" => "ok"} = account!(cli, "shared")
+    assert await_reply(sandbox.base, session, answered) == :ok
+  end
+
   # A satellite's agents are launched through ssh. This one is a second base
   # directory on this machine behind its own sshd, so the ssh is real.
   for accounts <- ["0", "1"] do
     @accounts accounts
-    test "pi signs in, answers and stops on a satellite (provider accounts #{accounts})",
-         context do
+    @state if(accounts == "1", do: "on", else: "off")
+    test "with provider accounts #{@state}, pi runs on a satellite", context do
       satellite = start_satellite!()
       env = [{"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", @accounts}]
       {sandbox, cli} = boot_pi_gateway(context, env, satellite)
