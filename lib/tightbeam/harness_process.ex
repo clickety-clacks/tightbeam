@@ -169,6 +169,8 @@ defmodule Tightbeam.HarnessProcess do
     writer_lock = Keyword.get(opts, :account_writer_lock)
     writer_launch? = writer_lock != nil or Keyword.get(opts, :account_writer_shared_home, false)
     writer_key = Tightbeam.AccountWriter.home_key(key)
+    shared_key = key_name({harness, "shared", host})
+    shared_writer_launch? = writer_launch? and writer_key == shared_key
 
     preparation_boot =
       if is_nil(ssh) do
@@ -207,8 +209,8 @@ defmodule Tightbeam.HarnessProcess do
                """,
                [
                  key_name(key),
-                 key_name({harness, "shared", host}),
-                 if(writer_launch? or route_parked_in_txn?(txn, key), do: 1, else: 0)
+                 shared_key,
+                 if(shared_writer_launch? or route_parked_in_txn?(txn, key), do: 1, else: 0)
                ]
              ) do
           [] ->

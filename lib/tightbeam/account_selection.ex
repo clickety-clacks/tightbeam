@@ -514,6 +514,31 @@ defmodule Tightbeam.AccountSelection do
         ) == [[1]] or reset_account_served_in_txn?(txn, turn_seq, observed_at)
 
       [] ->
+        legacy_incident_success?(txn, incident_id, turn_seq)
+    end
+  end
+
+  # An alternate login can answer while a legacy quota fence still covers
+  # only the shared adapter. That answer says nothing about the shared quota.
+  defp legacy_incident_success?(txn, incident_id, turn_seq) do
+    case Txn.q(
+           txn,
+           """
+           SELECT incident.harness, incident.host, account.slot
+           FROM harness_health_incidents incident
+           JOIN turns turn ON turn.seq=?2
+           JOIN provider_accounts account ON account.id=turn.accountId
+           WHERE incident.id=?1 AND incident.failureClass='rate-limit-dead'
+           """,
+           [incident_id, turn_seq]
+         ) do
+      [[harness, host, "acct_" <> _]] ->
+        shared = {harness, "shared", host}
+
+        not HarnessRouteCustody.parked_in_txn?(txn, shared) or
+          Tightbeam.HarnessProcess.route_parked_in_txn?(txn, shared)
+
+      _ ->
         true
     end
   end

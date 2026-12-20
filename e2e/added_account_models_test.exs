@@ -112,6 +112,12 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     assert [%{"adapterKey" => _}] =
              Substrate.query(ctx.base_dir, "SELECT adapterKey FROM harness_park_fences")
 
+    assert [%{"state" => "open"}] =
+             Substrate.query(
+               ctx.base_dir,
+               "SELECT state FROM harness_health_incidents WHERE id='e2e-usage-incident'"
+             )
+
     # A route-wide park still prevents new starts on the added account.
     write_state!(
       ctx,
@@ -141,6 +147,7 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
   defp onboard_added!(ctx, path, label \\ "Only") do
     existing = added_logins(ctx)
+
     if label == "Second" do
       dir = Path.join(ctx.sandbox.dir, "codex-stand-in")
       File.write!(Path.join(dir, "login.json"), login_json("e2e-other-refresh", "e2e-other-account"))
