@@ -1801,7 +1801,8 @@ defmodule Tightbeam.Wakes do
             txn,
             wake,
             Map.fetch!(input, :prod_sender),
-            input.prod_id
+            input.prod_id,
+            input[:prod_recipient_session_key] || wake.session_key
           )
 
         Map.put(wake, :replaced_wake_ids, replaced_ids)

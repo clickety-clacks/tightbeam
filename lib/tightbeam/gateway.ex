@@ -9123,7 +9123,10 @@ defmodule Tightbeam.Gateway do
           "[This message was first meant for \"#{retired.display_name}\" (#{session_key}), " <>
             "which has retired.]\n\n" <> call.params.prompt
 
-        call = %{call | session_key: successor, params: %{call.params | prompt: prompt}}
+        call =
+          %{call | session_key: successor, params: %{call.params | prompt: prompt}}
+          |> Map.put(:prod_recipient_session_key, session_key)
+
         wake = schedule_wake_in_txn(txn, call, successor, due_at)
 
         if is_map(wake) and is_binary(wake[:wake_id]),
@@ -9553,6 +9556,7 @@ defmodule Tightbeam.Gateway do
         assignment_id: assignment_id,
         prod_id: p[:prod_id],
         prod_sender: prod_sender(call[:principal]),
+        prod_recipient_session_key: call[:prod_recipient_session_key],
         activity_assignment_id: activity_assignment_id,
         firehose_capture_item: call[:firehose_in_txn] == true
       })

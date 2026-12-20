@@ -128,6 +128,36 @@ defmodule Tightbeam.E2E.PlainWakeTest do
     assert_rows(ctx, rows)
   end
 
+  test "a redirected prod replaces only wakes for its original recipient",
+       %{ctx: ctx, rows: rows, user: user, lead: lead, agent: agent} do
+    cli!(ctx, ["retire", "--session", agent] ++ user)
+    prod = ["--prod-id", "status", "--as-process", "courier"]
+    later = ["--after", "1h"] ++ prod
+
+    parent =
+      cli!(ctx, ["wake", "--session", lead, "--prompt", "question for the lead"] ++ later)
+
+    worker =
+      cli!(ctx, ["wake", "--session", agent, "--prompt", "question for the worker"] ++ later)
+
+    assert %{"redirectedFrom" => ^agent, "redirectedTo" => ^lead} = worker
+    assert Map.get(worker, "replacedWakeIds", []) == []
+
+    updated =
+      cli!(ctx, ["wake", "--session", agent, "--prompt", "updated worker question"] ++ prod)
+
+    assert updated["replacedWakeIds"] == [worker["wakeId"]]
+    assert_arrived_once(ctx, lead, "updated worker question")
+
+    assert [%{"state" => "pending"}] =
+             Substrate.query(
+               ctx.base_dir,
+               "SELECT state FROM wakes WHERE wakeId='#{parent["wakeId"]}'"
+             )
+
+    assert_rows(ctx, rows)
+  end
+
   @tag stands_in: "an owner whose Main is no longer active"
   test "a wake nobody can get is refused",
        %{ctx: ctx, rows: rows, user: user, lead: lead, agent: agent} do
