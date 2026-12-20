@@ -14,6 +14,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
     Model,
     Org,
     Projection,
+    ProviderAccounts,
     RateLimitReset,
     Schema,
     Wakes
@@ -21,6 +22,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
 
   alias Tightbeam.Acp.Adapter
   alias Tightbeam.GatewayTurnFixture.CoordinatorStub
+  alias Tightbeam.HarnessHealth.AccountLogin
 
   @host "testhost"
   @user "tester"
@@ -295,7 +297,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
 
     :ok = DB.assert_base_admitted!(db, base)
     :initialized = Identity.init!(base)
-    :ok = Schema.ensure_all(db)
+    :ok = Schema.ensure_all(db, provider_accounts_enabled: true)
     _ = Archetypes.load!(base)
     Devices.add_user(db, @user, true)
 
@@ -360,6 +362,7 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
       base_dir: base,
       cwd: base,
       db: db,
+      provider_accounts_enabled: true,
       port: 0,
       default_harness: :antigravity,
       default_model: Model.new(@model),
@@ -510,6 +513,34 @@ defmodule Tightbeam.AntigravityQuotaFenceE2ETest do
              DB.query(ctx.db, "SELECT status FROM turns WHERE seq=?1", [queued_seq])
 
     assert length(captured_prompts(ctx.capture_path)) == prompt_count_before_hold
+
+    # Marking the login signed in, after a usage read or a new sign-in, must not
+    # take the hold off its timer: Antigravity has no recovery check to end it.
+    assert {:ok, :ok} =
+             ProviderAccounts.record_existing_shared(
+               ctx.db,
+               @host,
+               :antigravity,
+               :antigravity,
+               :subscription,
+               "unknown",
+               "never_verified",
+               nil,
+               nil,
+               serving: false
+             )
+
+    login = fn -> ProviderAccounts.for_slot(ctx.db, @host, "antigravity", "shared") end
+    assert {:ok, :ok} = AccountLogin.mark_found_login_working(ctx.db, login.())
+    assert %{"loginState" => "signed_in", "signedInAt" => nil} = login.()
+
+    assert {:ok, :ok} =
+             ProviderAccounts.mark_signed_in(ctx.db, login.()["id"], %{
+               "identityReason" => "not_checked"
+             })
+
+    refute HarnessProcess.route_parked?(ctx.db, @adapter_key)
+    assert HarnessProcess.parked?(ctx.db, @adapter_key)
 
     # 4. Once the scheduled reset deadline arrives, the wake releases the fence,
     # the queued turn dispatches and delivers, and the open incident resolves.

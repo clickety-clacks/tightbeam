@@ -137,8 +137,10 @@ it as rejected, without a new sign-in:
   not decode, or repeats a bucket already read, is left out with an
   `ANTIGRAVITY_USAGE_WINDOW_OMITTED` diagnostic and the other windows are
   kept. Registration adds an account for capacity only; it does not change
-  where turns run. The login state starts as `unknown` and the read reports
-  `CREDENTIAL_MISSING` while the profile still needs `agy` sign-in.
+  where turns run. The login state starts as `unknown`, and agents can already
+  run on the login. The first read that answers marks it `signed_in`; a usage
+  hold on Antigravity keeps its reset time. A read
+  reports `CREDENTIAL_MISSING` while the profile still needs `agy` sign-in.
   Registration runs when the gateway starts and again on each capacity refresh
   cycle, so a host registered or provisioned later appears without a restart.
 - **Pi and Cursor** have no subscription quota to report.
