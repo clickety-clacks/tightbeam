@@ -34,11 +34,20 @@ defmodule Tightbeam.E2E.Accounts do
   the names above to Tightbeam's account IDs.
   """
   def start_on_both(context) do
-    ctx = Case.journey_ctx(context, &prepare/1)
+    ctx = Case.journey_ctx(context, &sign_in_shared!/1)
     {ctx, rows} = Case.walk(ctx, ["J0"], %{"codex_login" => "working"})
     script!(ctx, [])
+    add_second!(ctx)
+
+    assert [%{"id" => shared_id, "slot" => "shared"}, %{"id" => second_id}] = accounts(ctx)
+    {Map.put(ctx, :accounts, %{@shared => shared_id, @second => second_id}), rows}
+  end
+
+  @doc "Signs in on the added login, and returns its login file."
+  def add_second!(ctx) do
     path = {"PATH", sign_in_path(ctx)}
-    cli!(ctx, ["onboard", provider(ctx), "--account", "new", "--label", "Second"], [path])
+    out = cli!(ctx, ["onboard", provider(ctx), "--account", "new", "--label", "Second"], [path])
+    File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out)
 
     assert [login] =
              ctx.base_dir
@@ -47,17 +56,17 @@ defmodule Tightbeam.E2E.Accounts do
              |> Enum.filter(&(File.read!(&1) =~ @second))
 
     write_config!(ctx, Path.dirname(login))
-
-    assert [%{"id" => shared_id, "slot" => "shared"}, %{"id" => second_id}] = accounts(ctx)
-    {Map.put(ctx, :accounts, %{@shared => shared_id, @second => second_id}), rows}
+    login
   end
 
-  # What a machine signed in on a subscription holds.
-  defp prepare(ctx) do
+  @doc """
+  Before the gateway's first start, signs the machine in on the shared
+  subscription login. Returns the gateway environment it needs.
+  """
+  def sign_in_shared!(ctx) do
     script!(ctx, [])
     write_login!(ctx, Path.join(shared_home(ctx), login_file(ctx)), @shared)
     write_config!(ctx, shared_home(ctx))
-    write_sign_in!(ctx)
 
     File.write!(
       Path.join([shared_home(ctx), ".tightbeam", "credential.json"]),
@@ -70,15 +79,25 @@ defmodule Tightbeam.E2E.Accounts do
       })
     )
 
-    [{"PATH", sign_in_path(ctx)} | prepare_harness(ctx)]
+    stand_in!(ctx)
   end
 
-  defp prepare_harness(%{leg: %{harness: "codex"}} = ctx) do
+  @doc """
+  Before the gateway's first start, stands in for the provider where the sandbox
+  does not: the CLI's browser sign-in, Codex's login renewal and the recovery
+  check. Returns the gateway environment it needs.
+  """
+  def stand_in!(ctx) do
+    write_sign_in!(ctx)
+    [{"PATH", sign_in_path(ctx)} | stand_in_harness!(ctx)]
+  end
+
+  defp stand_in_harness!(%{leg: %{harness: "codex"}} = ctx) do
     point_recovery_check!(ctx)
     [{"CODEX_REFRESH_TOKEN_URL_OVERRIDE", fake_url(ctx) <> "/oauth/token"}]
   end
 
-  defp prepare_harness(_ctx), do: []
+  defp stand_in_harness!(_ctx), do: []
 
   defp adapter(ctx), do: ctx.leg.harness |> String.to_existing_atom() |> Harness.module!()
   defp provider(ctx), do: to_string(adapter(ctx).credential_provider())
@@ -96,9 +115,10 @@ defmodule Tightbeam.E2E.Accounts do
   Has every account in `used_up` refused as out of usage, and answers the
   others: `ASK-A` gets `DONE-A`, and so on. Claude sends a message it was
   refused again with the next one, so the last letter in a request counts.
-  `rules` come before those.
+  `rules` come before those. `codex_login` is whether OpenAI accepts the Codex
+  login (see `e2e/fake_model/fake_model.py`).
   """
-  def script!(ctx, used_up, rules \\ []) do
+  def script!(ctx, used_up, rules \\ [], codex_login \\ "working") do
     asks =
       for n <- ?Z..?A//-1,
           do: %{
@@ -108,7 +128,7 @@ defmodule Tightbeam.E2E.Accounts do
           }
 
     Scripted.script!(ctx.sandbox.scripted, %{
-      "codex_login" => "working",
+      "codex_login" => codex_login,
       "used_up" => used_up,
       "rules" => rules ++ asks,
       "default" => %{"text" => "OK"}
