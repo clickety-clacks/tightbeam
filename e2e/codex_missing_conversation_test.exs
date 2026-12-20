@@ -17,8 +17,7 @@ defmodule Tightbeam.E2E.CodexMissingConversationTest do
 
   for {mode, value} <- [{"disabled", "0"}, {"enabled", "1"}] do
     @tag provider_accounts: value
-    test "a Codex app-server restart preserves delivery with provider accounts #{mode}",
-         context do
+    test "provider accounts #{mode}: Codex delivers the first prompt after restart", context do
       ctx =
         journey_ctx(context, fn _ ->
           [{"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", context.provider_accounts}]

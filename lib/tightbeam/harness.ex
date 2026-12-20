@@ -744,6 +744,9 @@ defmodule Tightbeam.Harness do
     do: module!(harness).conversation_missing?(Tightbeam.ErrorDiagnostic.classified(reason))
 
   @spec unused_conversation_lost?(atom() | String.t(), term()) :: boolean()
+  def unused_conversation_lost?(harness, reason) when is_binary(harness),
+    do: unused_conversation_lost?(parse!(harness), reason)
+
   def unused_conversation_lost?(harness, reason) do
     module = harness |> module!() |> Code.ensure_loaded!()
 
