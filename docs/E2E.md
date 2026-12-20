@@ -106,14 +106,17 @@ the map.
   `tightbeam onboard anthropic` (a Claude subscription) and requires its first
   Claude `spawn` to be placed, both when the sign-in leaves a login file and
   when it leaves none (as a macOS Keychain sign-in can); claude.ai's browser
-  sign-in is stood in for by a wrapper around the real `claude` CLI.
+  sign-in is stood in for by a wrapper around the real `claude` CLI. Signing in
+  again on a rejected shared login, with an API key and with a subscription,
+  must mark its account signed in and run the messages held meanwhile.
   It also holds Antigravity on a usage limit, turns provider accounts on, and
   requires the message waiting on the host's own login to run at the reset.
   On the Codex leg only, converse also starts the gateway on a Codex
   subscription login whose access token the account model list answers with
   401, and requires the adapter's bundled Codex to renew the login, the leg to be
   ready and a Codex `spawn` to be placed; a login whose renewal is refused must
-  still be reported as rejected. It also requires the listed Codex models to
+  still be reported as rejected, and signing in again must clear that and run
+  the messages held meanwhile. It also requires the listed Codex models to
   be the bundled engine's when `codex` on `PATH` is another version or absent,
   and the `CODEX_PATH` engine's when that is set. A session on a second Codex
   account whose conversation was created but never prompted must get a fresh one
@@ -191,7 +194,11 @@ the map.
   compatibility harness pins, so it needs no credential. With provider accounts
   on, several Pi sessions answer side by side on the shared login and on an
   added account. While they run, an account cannot be removed, and replacing
-  its key stops them and starts them again on the new one.
+  its key stops them and starts them again on the new one. With both accounts
+  out of usage, the hold must lift at the earlier of their resets and the
+  waiting messages run.
+  Signing in again on a shared login that needs a sign-in runs the messages
+  held on it.
 - **select-cjs**: needs no harness leg. The package's `tightbeam-select` runs,
   both directly and as `node tightbeam-select`, from an install root under a
   package.json that says `"type": "module"` and from one with no package.json
