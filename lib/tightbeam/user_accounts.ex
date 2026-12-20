@@ -7,7 +7,7 @@ defmodule Tightbeam.UserAccounts do
 
   # The `user_related_accounts` table is created by `Tightbeam.Schema`.
 
-  alias Tightbeam.{DB, Devices}
+  alias Tightbeam.DB
   alias Tightbeam.DB.Txn
 
   @doc "The accounts of the user named in the call, or of `caller_user` when it names none."
@@ -64,22 +64,26 @@ defmodule Tightbeam.UserAccounts do
 
   # Every command answers with the user's list as it now stands.
   defp for_user(db, caller_user, params, fun) do
-    user = params[:user_id] || caller_user
-
-    cond do
-      is_nil(user) ->
+    case params[:user_id] || caller_user do
+      nil ->
         %{code: "user_required", message: "this caller has no user; name one with --user"}
 
-      is_nil(Devices.user(db, user)) ->
-        %{code: "unknown_user", message: "unknown user: #{user}"}
-
-      true ->
+      user ->
         {:ok, result} =
           DB.transaction(db, fn txn ->
-            with :ok <- fun.(txn, user), do: %{user_id: user, accounts: accounts(txn, user)}
+            with :ok <- known_user(txn, user),
+                 :ok <- fun.(txn, user),
+                 do: %{user_id: user, accounts: accounts(txn, user)}
           end)
 
         result
+    end
+  end
+
+  defp known_user(txn, user) do
+    case Txn.q(txn, "SELECT 1 FROM users WHERE userId=?1", [user]) do
+      [] -> %{code: "unknown_user", message: "unknown user: #{user}"}
+      _ -> :ok
     end
   end
 
