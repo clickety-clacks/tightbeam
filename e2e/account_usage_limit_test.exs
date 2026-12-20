@@ -78,6 +78,7 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     answered!(ctx, other, "C")
     queued_ran!(ctx, other, shared())
     refused_once!(ctx)
+    assert answered_by(ctx, "A") == [shared()]
     assert_rows(ctx, rows)
   end
 
@@ -99,9 +100,10 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     assert await(fn -> Enum.count(attempts(ctx, "A"), &(&1 == "failed")) >= 3 end, deadline),
            failure(ctx, "A did not fail three times")
 
+    assert Enum.sort(refused_accounts(ctx)) == [shared(), second()]
     script!(ctx, [])
-    answered!(ctx, ctx.main_key, "A")
     assert await(fn -> List.last(attempts(ctx, "A")) == "delivered" end)
+    refused_once!(ctx, "recovered from a rate-limit-dead outage.")
     assert Enum.count(attempts(ctx, "A"), &(&1 == "delivered")) == 1
     assert_rows(ctx, rows)
   end
@@ -161,10 +163,11 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
     assert answered_by(ctx, "A") == [account]
   end
 
-  # Main is also told that the other agent's message failed. Claude sends the
-  # message it was refused again with that notice, so the answer to the notice
-  # says DONE-A too. The message itself has one answer on either harness.
-  defp refused_once!(%{leg: %{harness: "claude"}} = ctx) do
+  # Claude can repeat DONE-A in its reply to a Tightbeam notice. Count the
+  # reply to the original question separately and verify any extra reply.
+  defp refused_once!(ctx, notice_text \\ "could not run: ")
+
+  defp refused_once!(%{leg: %{harness: "claude"}} = ctx, notice_text) do
     assert await(fn -> Enum.any?(answered_messages(ctx), &(&1 == "Please answer ASK-A")) end),
            failure(ctx, "no DONE-A")
 
@@ -172,11 +175,10 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
              Enum.split_with(answered_messages(ctx), &(&1 == "Please answer ASK-A"))
 
     assert length(notices) <= 1
-    for notice <- notices, do: assert(notice =~ "could not run: ")
-    assert answered_by(ctx, "A") == [shared()]
+    for notice <- notices, do: assert(notice =~ notice_text)
   end
 
-  defp refused_once!(ctx), do: refused_ran!(ctx, shared())
+  defp refused_once!(ctx, _notice_text), do: answered!(ctx, ctx.main_key, "A")
 
   # What each DONE-A from Main replies to.
   defp answered_messages(ctx) do
@@ -199,9 +201,12 @@ defmodule Tightbeam.E2E.AccountUsageLimitTest do
   # The status of each turn that ran a question, oldest first.
   defp attempts(ctx, letter) do
     ctx.base_dir
-    |> Substrate.query(
-      "SELECT status FROM turns WHERE prompt LIKE '%ASK-#{letter}%' ORDER BY seq"
-    )
+    |> Substrate.query("""
+    SELECT turns.status FROM turns
+    JOIN messages ON messages.id = turns.messageId
+    WHERE messages.content = 'Please answer ASK-#{letter}'
+    ORDER BY turns.seq
+    """)
     |> Enum.map(& &1["status"])
   end
 end
