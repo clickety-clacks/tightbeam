@@ -648,8 +648,6 @@ defmodule Tightbeam.Harness.Pi do
 
   @impl true
   def reconcile_home(target, home, desired) do
-    desired = Map.put_new(desired, :auth_dir, home)
-
     rails =
       case desired.rails do
         nil ->
@@ -664,7 +662,6 @@ defmodule Tightbeam.Harness.Pi do
 
     result =
       Tightbeam.Homes.reconcile(target, home, %{desired | rails: rails},
-        credential_names: [@credential_file],
         rails_filename: "extensions/tightbeam.ts"
       )
 
@@ -1308,7 +1305,7 @@ defmodule Tightbeam.Harness.Pi do
 
   defp ensure_private_home!(target, path, ssh) do
     script =
-      "umask 077; mkdir -p -- #{Support.shell_quote(path)} && chmod 700 -- #{Support.shell_quote(path)}"
+      "umask 077; mkdir -p -- #{Support.shell_quote(path)} && chmod 700 #{Support.shell_quote(path)}"
 
     Support.run!(
       target,
