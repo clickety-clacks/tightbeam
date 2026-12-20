@@ -227,8 +227,8 @@ defmodule Tightbeam.Harness.Antigravity do
 
   # A host whose native profile is provisioned holds the shared Antigravity
   # login. Tightbeam cannot tell a signed-in profile from a fresh one without
-  # reading usage, so the account is registered unverified and the usage read
-  # reports whether it needs sign-in.
+  # reading usage, so the account is registered unverified. It can serve turns
+  # like that. A usage read marks it signed in, or reports that it needs sign-in.
   @impl true
   def capacity_shared_account(target) do
     case native_ready(target) do

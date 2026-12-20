@@ -101,6 +101,9 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     kind, reason -> {:inconclusive, diagnostic({kind, reason})}
   end
 
+  @doc "Whether this harness has a recovery check at all."
+  def supported_harness?(harness), do: harness in @supported_harnesses
+
   @doc false
   def supported_route?(%{"accountId" => account_id, "sharedAccount" => slot} = route) do
     is_binary(account_id) and is_integer(route["accountVersion"]) and

@@ -2778,9 +2778,34 @@ defmodule Tightbeam.Credentials do
     with :ok <- stop_for_staged_activation(state, provider),
          :ok <- start_for_finish(state, provider, kind),
          :ok <- mark_onboarded_for_finish(state, provider, kind, credential) do
-      :ok
+      mark_shared_account_signed_in(state, provider, kind)
     end
   end
+
+  # A staged sign-in replaces the shared login its account row describes, so it
+  # ends any mark the row holds against the old one. Without a live row there is
+  # nothing to mark; `start_shared_backfill/2` records a login that has none.
+  defp mark_shared_account_signed_in(%{provider_accounts_db: db} = state, provider, kind)
+       when not is_nil(db) do
+    alias Tightbeam.ProviderAccounts
+
+    module = provider_module(provider)
+
+    case module && ProviderAccounts.for_slot(db, state.machine, module.id(), "shared") do
+      %{"id" => id, "loginState" => login_state} when login_state != "removed" ->
+        identity = %{"identityReason" => "not_checked"}
+
+        case ProviderAccounts.mark_signed_in(db, id, identity, kind) do
+          {:ok, result} -> result
+          {:error, _} = error -> error
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp mark_shared_account_signed_in(_state, _provider, _kind), do: :ok
 
   # A staged credential is installed into the slot home itself, so a login
   # home committed for the shared slot by an account sign-in is retired.

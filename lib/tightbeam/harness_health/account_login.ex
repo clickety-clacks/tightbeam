@@ -85,6 +85,30 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
     end)
   end
 
+  @doc """
+  Mark a shared login found on its host signed in, once its provider has
+  answered a read with it. It has no `signedInAt`, because Tightbeam did not
+  sign it in. A hold on its route stays as it is: the login was never the reason
+  for that hold.
+  """
+  def mark_found_login_working(db, %{"id" => id}) do
+    DB.transaction(db, fn txn ->
+      Txn.q(
+        txn,
+        """
+        UPDATE provider_accounts SET loginState = 'signed_in', loginReason = 'ok',
+          updatedAt = ?2, rowVersion = MAX(rowVersion + 1, ?2)
+        WHERE id = ?1 AND slot = 'shared' AND signedInAt IS NULL
+          AND loginState = 'unknown' AND loginReason = 'never_verified'
+        """,
+        [id, System.system_time(:millisecond)]
+      )
+
+      if Txn.changes(txn) == 1, do: Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+      :ok
+    end)
+  end
+
   def confirmed_login_failure_in_txn(txn, id, signed_in_at) do
     case Txn.q(
            txn,

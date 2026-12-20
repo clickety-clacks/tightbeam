@@ -1891,6 +1891,12 @@ defmodule Tightbeam.Placement do
       %{"loginState" => "needs_sign_in", "loginReason" => "rejected_by_provider"} ->
         {:error, %{code: "account_login_unusable", message: "Sign in to this account again."}}
 
+      # A shared login found on its host that Tightbeam never signed in itself.
+      # It has not been read yet, so let the harness try it.
+      %{"slot" => "shared", "loginState" => "unknown", "signedInAt" => nil} ->
+        :ok
+
+      # A sign-in that started replacing this login and did not finish.
       %{"loginState" => "unknown", "loginReason" => "never_verified"} ->
         {:error, %{code: "account_login_unusable", message: "Sign in to this account again."}}
 

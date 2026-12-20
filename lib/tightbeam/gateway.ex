@@ -3911,12 +3911,14 @@ defmodule Tightbeam.Gateway do
       open_deadline =
         min(System.monotonic_time(:millisecond) + @harness_switch_compactor_open_ms, deadline)
 
-      case Adapter.new_compactor_session(
-             adapter,
-             selected_model,
-             cwd,
-             instructions,
-             open_deadline
+      case Adapter.start_refusal(
+             Adapter.new_compactor_session(
+               adapter,
+               selected_model,
+               cwd,
+               instructions,
+               open_deadline
+             )
            ) do
         {:ok, acp_session_id} ->
           prompt_timeout =
@@ -5798,20 +5800,30 @@ defmodule Tightbeam.Gateway do
     # belongs to a PREVIOUS attempt — we get nil and say the cause is unrecorded.
     # Mislabelling a new death with its predecessor's reason would be worse than
     # saying less (cross-review F4).
-    reason =
-      case AdapterCoordinator.last_failure(coordinator, key, generation) do
-        nil -> "adapter is not running; no failure is recorded for this attempt"
-        failure -> Adapter.failure_text(failure)
-      end
+    failure = AdapterCoordinator.last_failure(coordinator, key, generation)
 
-    {:error, {:adapter_unavailable, reason}}
+    cond do
+      error = Adapter.account_limit(failure) ->
+        {:error, error}
+
+      is_nil(failure) ->
+        {:error,
+         {:adapter_unavailable,
+          "adapter is not running; no failure is recorded for this attempt"}}
+
+      true ->
+        {:error, {:adapter_unavailable, Adapter.failure_text(failure)}}
+    end
   rescue
     exception -> unreadable_adapter_failure(:error, exception, __STACKTRACE__)
   catch
     :exit, reason -> unreadable_adapter_failure(:exit, reason, __STACKTRACE__)
   end
 
-  defp enrich_adapter_unavailable(_config, result, _key, _generation), do: result
+  # An account that is out of usage refuses its engine's start-up check as it
+  # refuses a prompt, so the turn fails with the provider's error.
+  defp enrich_adapter_unavailable(_config, result, _key, _generation),
+    do: Adapter.start_refusal(result)
 
   # `:noproc` already proves the adapter is not running; only the lookup of WHY
   # failed, so both facts are kept rather than reading as a clean "no record".

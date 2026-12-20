@@ -13,6 +13,9 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
   # accepts the login at that moment. The route reopens the way it does after a
   # sign-in: Tightbeam's recovery check runs Codex on the login and gets an
   # answer.
+  #
+  # Signing in again on the shared login ends its rejected mark the same way, as
+  # a new sign-in, and the messages held meanwhile run.
   use Tightbeam.E2E.Case, area: "converse", harnesses: ["codex"]
 
   alias Tightbeam.ClientE2E.Substrate
@@ -61,6 +64,58 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     assert await(fn -> shared_login(ctx) == working() end), failure(ctx, "mark not cleared")
     refute File.read!(ctx.gateway.log_path) =~ "renewed before it expired"
     answered!(ctx, ctx.main_key)
+    assert_rows(ctx, rows)
+  end
+
+  @tag stands_in: "OpenAI's endpoints and codex login's browser sign-in"
+  test "signing in again on the shared login clears its mark and runs held messages", context do
+    {ctx, rows} = sign_in_shared(context, accounts: true)
+    path = {"PATH", codex_path!(ctx)}
+    ctx = restart(ctx, fn -> forget_codex!(ctx) end, [path])
+    ctx = reject(ctx)
+    assert await(fn -> shared_login(ctx) == rejected() end), failure(ctx, "not rejected")
+    assert route_parked?(ctx)
+    before = signed_in_at(ctx)
+
+    held = ask(ctx, ctx.main_key)
+    Process.sleep(5_000)
+    refute answer?(ctx, ctx.main_key, held)
+
+    script!(ctx, "working")
+    {out, code} = run_cli(ctx, ["onboard", "openai"] ++ as_user(ctx), [path])
+    File.write!(Path.join(ctx.sandbox.dir, "onboard-again.txt"), out)
+    assert code == 0, "onboard exited #{code}: #{out}"
+
+    # Only a sign-in moves signedInAt; a renewal or a usage read does not.
+    assert shared_login(ctx) == working(), failure(ctx, "mark not cleared")
+    assert signed_in_at(ctx) > (before || 0)
+    assert await(fn -> answer?(ctx, ctx.main_key, held) end), failure(ctx, "message still held")
+    refute route_parked?(ctx)
+    assert_rows(ctx, rows)
+  end
+
+  @tag stands_in: "OpenAI's endpoints and codex login's browser sign-in"
+  test "a ChatGPT sign-in replaces a shared API key on its account", context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+    script!(ctx, "working")
+    path = {"PATH", codex_path!(ctx)}
+
+    seed = fn ->
+      forget_codex!(ctx)
+      point_recovery_check!(ctx)
+    end
+
+    ctx = restart(ctx, seed, [path | env(ctx, true)])
+    assert await(fn -> shared_kind(ctx) == "api_key" end), failure(ctx, "no API key account")
+
+    {out, code} = run_cli(ctx, ["onboard", "openai"] ++ as_user(ctx), [path])
+    File.write!(Path.join(ctx.sandbox.dir, "onboard-chatgpt.txt"), out)
+    assert code == 0, "onboard exited #{code}: #{out}"
+
+    # Usage reads and automatic switching go by the account's kind.
+    assert shared_kind(ctx) == "subscription"
+    assert shared_login(ctx) == working()
     assert_rows(ctx, rows)
   end
 
@@ -166,15 +221,13 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
     })
   end
 
-  # Replaces the sandbox's placeholder API key with a ChatGPT login, and points
-  # Codex's own OpenAI provider at the scripted server.
+  # Starts the sandbox with a ChatGPT login in place of its placeholder API key,
+  # and with Codex's own OpenAI provider pointed at the scripted server.
   defp sign_in_shared(context, opts) do
-    ctx = journey_ctx(context)
-    {ctx, rows} = walk(ctx, ["J0"])
-    home = codex_home(ctx)
-    script!(ctx, "working")
-
-    seed = fn ->
+    prepare = fn ctx ->
+      home = codex_home(ctx)
+      script!(ctx, "working")
+      env = env(ctx, Keyword.fetch!(opts, :accounts))
       point_recovery_check!(ctx)
       File.write!(Path.join(home, "auth.json"), login_json("e2e"))
       File.chmod!(Path.join(home, "auth.json"), 0o600)
@@ -190,9 +243,13 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
           "last_health" => "onboarded"
         })
       )
+
+      env
     end
 
-    ctx = ctx |> restart(seed, env(ctx, Keyword.fetch!(opts, :accounts)))
+    ctx = journey_ctx(context, prepare)
+    {ctx, rows} = walk(ctx, ["J0"], %{"codex_login" => "working"})
+    script!(ctx, "working")
     answered!(ctx, ctx.main_key)
     {Map.put(ctx, :sessions, [ctx.main_key, spawn!(ctx, "other", [])]), rows}
   end
@@ -363,12 +420,14 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
   defp answered!(ctx, session) do
     answer = ask(ctx, session)
 
-    assert await(fn ->
-             ctx.base_dir
-             |> Substrate.messages(session)
-             |> Enum.any?(&(&1["role"] == "assistant" and to_string(&1["content"]) =~ answer))
-           end),
+    assert await(fn -> answer?(ctx, session, answer) end),
            failure(ctx, "no #{answer} from #{session}")
+  end
+
+  defp answer?(ctx, session, answer) do
+    ctx.base_dir
+    |> Substrate.messages(session)
+    |> Enum.any?(&(&1["role"] == "assistant" and to_string(&1["content"]) =~ answer))
   end
 
   defp capacity!(ctx), do: cli!(ctx, ["capacity", "--refresh", "--json"])
@@ -387,6 +446,26 @@ defmodule Tightbeam.E2E.CodexRejectedSignInTest do
       [row] -> [row["loginState"], row["loginReason"]]
       other -> other
     end
+  end
+
+  defp shared_kind(ctx) do
+    case Substrate.query(
+           ctx.base_dir,
+           "SELECT kind FROM provider_accounts WHERE harness='codex' AND slot='shared'"
+         ) do
+      [row] -> row["kind"]
+      _ -> nil
+    end
+  end
+
+  defp signed_in_at(ctx) do
+    [row] =
+      Substrate.query(
+        ctx.base_dir,
+        "SELECT signedInAt FROM provider_accounts WHERE harness='codex' AND slot='shared'"
+      )
+
+    row["signedInAt"]
   end
 
   defp separate_accounts(ctx) do

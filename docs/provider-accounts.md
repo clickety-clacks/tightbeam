@@ -17,6 +17,8 @@ Every harness supports more than one account: Claude, Codex, Pi and Antigravity.
 
 The sign-in step comes from the harness adapter: the gateway asks the adapter how to sign in, the CLI carries that step out, and the adapter confirms the sign-in before the account is marked signed in. A machine's default Claude, Codex or Antigravity subscription (`tightbeam onboard anthropic`, `tightbeam onboard openai` or `tightbeam onboard antigravity` without `--account`) uses the same step. Claude's and Antigravity's machine defaults sign in to a fresh login home for the shared login, which their adapters then launch from. Pi has no default subscription: its accounts sign in with an OpenCode Go key. Cursor keeps one API key per machine (`tightbeam onboard cursor --api-key`) and has no separate accounts.
 
+Signing in again on a machine's default login, with a subscription or an API key, marks its account signed in, and messages held because that login needed a sign-in then run.
+
 ### The sign-in step, for harness adapters
 
 `account_sign_in/3` in `Tightbeam.Harness` returns one of two steps. The CLI knows nothing else about the harness.
@@ -77,6 +79,8 @@ When the serving account runs out, sessions that are not pinned move to another 
 Each harness adapter recognises its own provider's error for a used-up account in `failure_evidence/2`: Claude's plan-limit message, Codex's `usageLimitExceeded`, OpenCode Go's `GoUsageLimitError` as Pi reports it, and Antigravity's individual-quota notice. Every adapter must implement it, and the conformance suite checks it against the provider's error. Cursor has one login per machine, so it has no account to move to.
 
 When no account has room and the provider's message stated a reset, the next waiting message runs as a trial at that time, on any harness. If it succeeds, the rest follow.
+
+An account can already be out of usage when its engine starts, for example after a gateway restart. Codex's start-up check asks the model for a reply, so the provider refuses the check instead of the message. Tightbeam treats that refusal as the account's usage limit, the same as one a message hits: the limit is recorded, another account with room is used when switching allows it, and otherwise the message waits and runs when the account has usage again. It is not counted as an engine failure. On every other harness the message itself meets the limit. Claude, Cursor and Antigravity send no model request when they start. Pi sends one when hook rules are set, but from a separate process that runs no messages; a usage-limit refusal there only stops counting as an engine failure.
 
 Switching moves between plan logins. A metered Claude or Codex API key takes no part. An OpenCode Go key is the login of a Go plan (`api_key_is_plan?/0`), so a machine's default Pi login takes part like any added account.
 
