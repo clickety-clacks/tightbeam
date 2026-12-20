@@ -66,7 +66,9 @@ adapter reports what a session load found, rather than failing that load, only
 when the check takes over a second, so a "rejected" check takes longer.
 
 A rule matches when its "when.text" occurs in the latest user-authored text of
-the request. The first matching rule wins; otherwise "default" applies.
+the request. With "when.account" it matches only requests sent to
+/account/<name>/v1/..., the base URL a test gives one login to tell its requests
+from another's. The first matching rule wins; otherwise "default" applies.
 
   reply.text   answer with that text.
   reply.slow   with reply.text: take that many seconds, streaming the text a
@@ -88,9 +90,9 @@ the request. The first matching rule wins; otherwise "default" applies.
   then         used once the request carries the tool's result: answer with
                "then.text", followed by the tool output when "then.echo" is true.
 
-Built in: the codex adapter's wiring probe. When the user text names
-tightbeam-gate-probe, the server runs that command with the shell tool and then
-echoes the tool output, so Tightbeam's hook refusal marker comes back verbatim.
+Built in: the codex adapter's wiring probe, unless a rule of the script matches
+it. When the user text names tightbeam-gate-probe, the server runs that command
+with the shell tool and then echoes the tool output, so Tightbeam's hook refusal marker comes back verbatim.
 A shell reply for a request with no shell tool (a side request such as a title)
 falls back to "default".
 
@@ -192,6 +194,7 @@ class Request:
         self.api = api
         self.body = body
         self.model = body.get("model")
+        self.account = None
         self.nested_tools = []
         getattr(self, "_" + api)(body)
 
@@ -279,8 +282,9 @@ def choose(script, req):
     """Return (rule id, reply dict) for a request."""
     rules = list(script["rules"]) + [GATE_RULE]
     for rule in rules:
-        needle = (rule.get("when") or {}).get("text")
-        if needle and needle in req.user_text:
+        when = rule.get("when") or {}
+        needle = when.get("text")
+        if needle and needle in req.user_text and when.get("account") in (None, req.account):
             if req.tool_results and "then" in rule:
                 then = rule["then"]
                 text = then.get("text", "")
@@ -439,12 +443,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self):
         path = self.path.split("?")[0]
+        account = None
+        if path.startswith("/account/"):
+            account, rest = path[len("/account/"):].split("/", 1)
+            path = "/" + rest
         if path == "/oauth/token":
             return self._oauth_token()
         if path == "/v1/messages":
             return self._anthropic(Request("anthropic", self._body()))
         if path == "/v1/responses":
-            return self._responses(Request("responses", self._body()))
+            req = Request("responses", self._body())
+            req.account = account
+            return self._responses(req)
         if path == "/v1/chat/completions":
             return self._chat(Request("chat", self._body()))
         if path.startswith("/v1beta/models/") and ":" in path:

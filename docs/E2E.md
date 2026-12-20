@@ -120,7 +120,9 @@ the map.
   a Codex session on the real adapter and requires the session status and the
   speed Codex asks the model for to follow, including for a session that starts
   on Ultrafast. A usage limit the model server answers with must put the
-  Codex route on hold at once. An agent whose wake or dispatch brief fails on a
+  Codex route on hold at once, and so must one that meets Codex's start-up
+  check after a gateway restart: the messages sent meanwhile must run once the
+  account has usage again, or on a second account that has room. An agent whose wake or dispatch brief fails on a
   rate limit that is not a used-up account must be told it was not delivered.
   A turn Codex fails for another reason (the model
   is unsupported or overloaded, requests are throttled, the context is full)
