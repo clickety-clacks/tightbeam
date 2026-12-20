@@ -80,6 +80,25 @@ defmodule Tightbeam.Harness.Support do
     Tightbeam.Credentials.resolved_home(config, sign_in_target(context), harness, slot)
   end
 
+  @doc """
+  The credential file a model-list check reads: the added account's when the
+  check names one, else the shared login's.
+  """
+  @spec catalog_credential_path(map(), module()) :: String.t()
+  def catalog_credential_path(%{sign_in: %{}} = state, module) do
+    state
+    |> sign_in_home(module.id())
+    |> Tightbeam.Credentials.credential_path(module.credential_provider())
+  end
+
+  def catalog_credential_path(state, module) do
+    Tightbeam.Credentials.credential_path(
+      state.base_dir,
+      Map.get(state, :host_name, Tightbeam.Placement.local_host_name()),
+      module.credential_provider()
+    )
+  end
+
   @doc "The harness target on the host a sign-in context names."
   @spec sign_in_target(map()) :: map()
   def sign_in_target(context) do
@@ -123,17 +142,24 @@ defmodule Tightbeam.Harness.Support do
 
   @doc """
   Renew through `renew` and report whether the sign-in file at `path` moved
-  forward: the harness rewrites it on every renewal it makes.
+  forward: the harness rewrites it on every renewal it makes. `renew` answers
+  `{:refused, reason}` when the harness is known not to have renewed, whatever
+  it did to the file.
   """
-  @spec renewal_by_file(map(), String.t(), (-> :ok | {:error, term()})) ::
+  @spec renewal_by_file(
+          map(),
+          String.t(),
+          (-> :ok | {:error, term()} | {:refused, term()})
+        ) ::
           :renewed | {:not_renewed, term()}
   def renewal_by_file(context, path, renew) do
     before = file_modified_at(context, path)
     result = renew.()
 
-    case {before, file_modified_at(context, path)} do
-      {{:ok, was}, {:ok, now}} when now > was -> :renewed
-      {:missing, {:ok, _now}} -> :renewed
+    case {result, before, file_modified_at(context, path)} do
+      {{:refused, reason}, _before, _after} -> {:not_renewed, {:error, reason}}
+      {_result, {:ok, was}, {:ok, now}} when now > was -> :renewed
+      {_result, :missing, {:ok, _now}} -> :renewed
       _ -> {:not_renewed, result}
     end
   end

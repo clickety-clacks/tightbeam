@@ -415,6 +415,14 @@ defmodule Tightbeam.WorkspaceCleanup do
           mv "$source" "$target"
         else
           mkdir -p "$target" || exit 1
+          # An earlier move may have left read-only copies here. cp cannot write
+          # over them, so open the ones it is about to replace; it restores the
+          # source's permissions as it copies.
+          find "$source" ! -type l -exec sh -c 's=$1; t=$2; shift 2
+            for p; do
+              q=$t${p#"$s"}
+              [ ! -e "$q" ] || [ -L "$q" ] || [ -w "$q" ] || chmod u+w "$q"
+            done' sh "$source" "$target" {} + || exit 1
           remaining=$((cleanup_deadline - $(date +%s)))
           [ "$remaining" -gt 0 ] || exit 1
           cp -a "$source/." "$target/" &
@@ -431,7 +439,9 @@ defmodule Tightbeam.WorkspaceCleanup do
           result=$?
           kill "$watchdog" 2>/dev/null || :
           wait "$watchdog" 2>/dev/null || :
-          [ "$result" -eq 0 ] && rm -rf "$source"
+          [ "$result" -eq 0 ] || exit 1
+          # rm cannot empty a read-only directory, even one of ours.
+          find "$source" -type d ! -perm -u+w -exec chmod u+w {} + && rm -rf "$source"
         fi
       elif [ ! -e "$source" ] && [ -d "$target" ]; then
         :
