@@ -17,6 +17,8 @@ Every harness supports more than one account: Claude, Codex, Pi and Antigravity.
 
 The sign-in step comes from the harness adapter: the gateway asks the adapter how to sign in, the CLI carries that step out, and the adapter confirms the sign-in before the account is marked signed in. A machine's default Claude, Codex or Antigravity subscription (`tightbeam onboard anthropic`, `tightbeam onboard openai` or `tightbeam onboard antigravity` without `--account`) uses the same step. Claude's and Antigravity's machine defaults sign in to a fresh login home for the shared login, which their adapters then launch from. Pi has no default subscription: its accounts sign in with an OpenCode Go key. Cursor keeps one API key per machine (`tightbeam onboard cursor --api-key`) and has no separate accounts.
 
+Signing in again on a machine's default login, with a subscription or an API key, marks its account signed in, and messages held because that login needed a sign-in then run.
+
 ### The sign-in step, for harness adapters
 
 `account_sign_in/3` in `Tightbeam.Harness` returns one of two steps. The CLI knows nothing else about the harness.
