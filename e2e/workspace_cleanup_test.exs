@@ -118,6 +118,7 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
           File.rename!(interrupted_workspace, interrupted_archive)
           {_, 0} = System.cmd("cp", ["-a", partial_workspace <> "/.", partial_archive])
           File.rm_rf!(Path.join(partial_workspace, "main"))
+          read_only_leftover!(ctx.base_dir, archive_root)
 
           sql(ctx, """
           BEGIN;
@@ -155,6 +156,20 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
         end,
         cleanup_env(archive_root)
       )
+
+    # An old archive entry left behind in read-only directories, its copy
+    # already made, is moved: nothing is lost and the permissions are kept.
+    leftover = Path.join([ctx.base_dir, "archive", "read-only-leftover"])
+    moved = Path.join(archive_root, "read-only-leftover")
+    await_gone(leftover)
+    assert File.read!(Path.join([moved, "evidence", "report.txt"])) == "report\n"
+    assert File.read!(Path.join([moved, "evidence", "only-moved.txt"])) == "only moved\n"
+    assert Bitwise.band(File.stat!(Path.join(moved, "evidence")).mode, 0o222) == 0
+
+    assert Bitwise.band(File.stat!(Path.join([moved, "evidence", "report.txt"])).mode, 0o222) ==
+             0
+
+    File.chmod!(Path.join(moved, "evidence"), 0o755)
 
     # 2: the record of an archive that exists nowhere is settled once.
     await_cleanup(ctx, early, &String.starts_with?(&1["archivePath"], archive_root <> "/"))
@@ -487,6 +502,33 @@ defmodule Tightbeam.E2E.WorkspaceCleanupTest do
         "Capture or copy the listed work, or acknowledge the exact inventory, then retry."
       ]
     })
+  end
+
+  # What a move that copied but could not remove its source leaves behind.
+  defp read_only_leftover!(base_dir, archive_root) do
+    for {root, files} <- [
+          {Path.join(base_dir, "archive"), ["report.txt"]},
+          {archive_root, ["report.txt", "only-moved.txt"]}
+        ] do
+      evidence = Path.join([root, "read-only-leftover", "evidence"])
+      File.mkdir_p!(evidence)
+
+      Enum.each(files, fn name ->
+        path = Path.join(evidence, name)
+        File.write!(path, String.replace(Path.rootname(name), "-", " ") <> "\n")
+        File.chmod!(path, 0o444)
+      end)
+
+      File.chmod!(evidence, 0o555)
+    end
+  end
+
+  defp await_gone(path, attempts \\ 600) do
+    cond do
+      not File.exists?(path) -> :ok
+      attempts == 0 -> flunk("#{path} was not moved")
+      true -> Process.sleep(100) && await_gone(path, attempts - 1)
+    end
   end
 
   # Archives live in their own directory. The free-space reserve is off so
