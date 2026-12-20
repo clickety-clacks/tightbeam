@@ -107,6 +107,8 @@ the map.
   Claude `spawn` to be placed, both when the sign-in leaves a login file and
   when it leaves none (as a macOS Keychain sign-in can); claude.ai's browser
   sign-in is stood in for by a wrapper around the real `claude` CLI.
+  It also holds Antigravity on a usage limit, turns provider accounts on, and
+  requires the message waiting on the host's own login to run at the reset.
   On the Codex leg only, converse also starts the gateway on a Codex
   subscription login whose access token the account model list answers with
   401, and requires the adapter's bundled Codex to renew the login, the leg to be
