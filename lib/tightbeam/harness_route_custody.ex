@@ -37,6 +37,23 @@ defmodule Tightbeam.HarnessRouteCustody do
       not route_close_pending_in_txn?(txn, harness, host, adapter_key)
   end
 
+  def shared_settled_in_txn?(txn, harness, host) do
+    adapter_key = "#{harness}:shared@#{host}"
+
+    DB.Txn.q(
+      txn,
+      """
+      SELECT 1 FROM harness_processes
+      WHERE adapterKey=?1 AND resolvedAt IS NULL
+        AND state IN ('launching','running','park_requested','kill_failed')
+      UNION ALL
+      SELECT 1 FROM harness_park_fence_owners WHERE adapterKey=?1 AND closePending=1
+      LIMIT 1
+      """,
+      [adapter_key]
+    ) == []
+  end
+
   defp route_close_pending_in_txn?(txn, harness, host, adapter_key) do
     DB.Txn.q(
       txn,

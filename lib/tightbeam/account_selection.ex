@@ -390,11 +390,27 @@ defmodule Tightbeam.AccountSelection do
         # shared-only fence to the route or serve as evidence for that login.
         route_parked? = Tightbeam.HarnessProcess.route_parked_in_txn?(txn, {harness, slot, host})
 
-        if (slot == "shared" or route_parked?) and recovery_check?(harness) do
-          :ok = fence_callback(:begin_park, [txn, harness, host])
-          request_probe_in_txn(txn, id, now)
-        else
-          :ok
+        cond do
+          route_parked? and recovery_check?(harness) ->
+            :ok = fence_callback(:begin_park, [txn, harness, host])
+            request_probe_in_txn(txn, id, now)
+
+          slot == "shared" and recovery_check?(harness) ->
+            if Txn.q(
+                 txn,
+                 """
+                 SELECT 1 FROM harness_health_incidents
+                 WHERE harness=?1 AND host=?2 AND state='open' AND failureClass='rate-limit-dead'
+                 """,
+                 [harness, host]
+               ) != [] do
+              request_probe_in_txn(txn, id, now)
+            else
+              :ok
+            end
+
+          true ->
+            :ok
         end
 
       [] ->
@@ -418,15 +434,7 @@ defmodule Tightbeam.AccountSelection do
   end
 
   def accept_recovery_in_txn(txn, account_id, harness, host, now) do
-    Txn.q(
-      txn,
-      """
-      UPDATE account_limits SET clearedAt=?2,clearCause='probe_succeeded'
-      WHERE accountId=?1 AND scope='account' AND clearedAt IS NULL
-        AND EXISTS (SELECT 1 FROM provider_accounts account WHERE id=?1 AND #{AccountSelectionReads.plan_login_sql("account")})
-      """,
-      [account_id, now]
-    )
+    :ok = accept_account_recovery_in_txn(txn, account_id, now)
 
     Txn.q(
       txn,
@@ -438,8 +446,23 @@ defmodule Tightbeam.AccountSelection do
       [harness, host]
     )
 
-    Txn.q(txn, "DELETE FROM account_reset_trials WHERE accountId=?1", [account_id])
     serve_recovered_in_txn(txn, harness, host, account_id)
+  end
+
+  def accept_account_recovery_in_txn(txn, account_id, now) do
+    Txn.q(
+      txn,
+      """
+      UPDATE account_limits SET clearedAt=?2,clearCause='probe_succeeded'
+      WHERE accountId=?1 AND scope='account' AND clearedAt IS NULL
+        AND EXISTS (SELECT 1 FROM provider_accounts account WHERE id=?1 AND #{AccountSelectionReads.plan_login_sql("account")})
+      """,
+      [account_id, now]
+    )
+
+    Txn.q(txn, "DELETE FROM account_recovery_due WHERE accountId=?1", [account_id])
+    Txn.q(txn, "DELETE FROM account_reset_trials WHERE accountId=?1", [account_id])
+    :ok
   end
 
   def serve_recovered_in_txn(txn, harness, host, account_id) do

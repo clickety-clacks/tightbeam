@@ -23,6 +23,10 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   SELECT 1 FROM account_recovery_due due
   JOIN provider_accounts account ON account.id=due.accountId
   WHERE account.harness=incident.harness AND account.host=incident.host
+    AND (account.slot='shared' OR EXISTS (
+      SELECT 1 FROM account_route_parks park
+      WHERE park.adapterKey=incident.harness || ':shared@' || incident.host
+    ))
   """
   @unchecked_accounts @requested_accounts <>
                         """

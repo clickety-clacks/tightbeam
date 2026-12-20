@@ -140,6 +140,76 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     assert_rows(ctx, rows)
   end
 
+  @tag stands_in: "OpenAI's endpoints and codex login's browser sign-in"
+  test "shared usage recovery leaves the serving added engine running", context do
+    ctx = journey_ctx(context)
+    {ctx, rows} = walk(ctx, ["J0"])
+
+    Scripted.script!(ctx.sandbox.scripted, %{
+      "rules" => [
+        %{"id" => "limit", "when" => %{"text" => "exhaust shared"}, "reply" => %{"usage_limit" => true}}
+      ],
+      "default" => %{"text" => "OK"}
+    })
+
+    cli!(ctx, ["wake", "--session", ctx.main_key, "--prompt", "exhaust shared"])
+    assert await(fn -> usage_incidents(ctx) != [] end), failure(ctx, "no shared usage incident")
+    assert [%{"id" => hold, "state" => "open"}] = usage_incidents(ctx)
+
+    path = {"PATH", codex_path!(ctx)}
+
+    {:ok, sandbox} =
+      Sandbox.restart(ctx.sandbox, fn -> File.rm!(Path.join(ctx.base_dir, "bin/codex")) end, [
+        path,
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
+      ])
+
+    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+    script!(ctx)
+    id = onboard_added!(ctx, path)
+    cli!(ctx, ["accounts", "use", id])
+    assert_shared_only_fence(ctx)
+
+    codex = ["--harness", "codex", "--model", ctx.leg.model, "--effort", "medium"]
+    serving = spawn!(ctx, "serving", codex)
+    answered!(ctx, serving)
+
+    [launch] = added_launches(ctx, id)
+    point_recovery_check!(ctx)
+    write_stand_in_login!(ctx, "e2e-replacement-refresh", "e2e-replacement-account")
+    cli!(ctx, ["onboard", "openai"])
+
+    assert await(fn -> usage_incidents(ctx) == [%{"id" => hold, "state" => "resolved"}] end),
+           failure(ctx, "shared usage recovery did not finish")
+
+    assert [%{"sharedAccount" => "shared", "outcome" => "succeeded"}] =
+             Substrate.query(
+               ctx.base_dir,
+               "SELECT sharedAccount, outcome FROM harness_health_recovery_checks WHERE holdId='#{hold}'"
+             )
+
+    assert serving_account(ctx) == id
+    assert added_launches(ctx, id) == [launch]
+    assert [] == Substrate.query(ctx.base_dir, "SELECT adapterKey FROM account_route_parks")
+    answered!(ctx, serving)
+
+    assert_rows(ctx, rows)
+  end
+
+  defp usage_incidents(ctx) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT id, state FROM harness_health_incidents WHERE failureClass='rate-limit-dead'"
+    )
+  end
+
+  defp added_launches(ctx, id) do
+    Substrate.query(
+      ctx.base_dir,
+      "SELECT launchId FROM harness_processes WHERE preset='#{id}' AND state='running'"
+    )
+  end
+
   defp serving_account(ctx) do
     case Substrate.query(
            ctx.base_dir,
@@ -154,12 +224,7 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     existing = added_logins(ctx)
 
     if label == "Second" do
-      dir = Path.join(ctx.sandbox.dir, "codex-stand-in")
-
-      File.write!(
-        Path.join(dir, "login.json"),
-        login_json("e2e-other-refresh", "e2e-other-account")
-      )
+      write_stand_in_login!(ctx, "e2e-other-refresh", "e2e-other-account")
     end
 
     args = ["onboard", "openai", "--account", "new", "--label", label]
@@ -171,6 +236,38 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
     write_openai_config!(ctx, Path.dirname(login))
     id
+  end
+
+  defp write_stand_in_login!(ctx, refresh, account) do
+    path = Path.join([ctx.sandbox.dir, "codex-stand-in", "login.json"])
+    File.write!(path, login_json(refresh, account))
+  end
+
+  # The recovery probe ignores Codex's user config. Give just that invocation
+  # the same scripted endpoints as the session engine.
+  defp point_recovery_check!(ctx) do
+    engine = Path.join(ctx.base_dir, "adapters/node_modules/@openai/codex/bin/codex.js")
+    upstream = Path.join(Path.dirname(engine), "codex-real.js")
+    fake = "http://127.0.0.1:#{fake_port(ctx)}"
+
+    options = [
+      "-c", ~s(openai_base_url="#{fake}/v1"),
+      "-c", ~s(chatgpt_base_url="#{fake}/backend-api"),
+      "-c", "features.enable_request_compression=false",
+      "-c", "analytics.enabled=false"
+    ]
+
+    File.rename!(engine, upstream)
+
+    File.write!(engine, """
+    #!/usr/bin/env node
+    if (process.argv.includes("--ignore-user-config")) {
+      process.argv.splice(2, 0, ...#{JSON.encode!(options)});
+    }
+    await import("./codex-real.js");
+    """)
+
+    File.chmod!(engine, 0o755)
   end
 
   defp added_logins(ctx) do
