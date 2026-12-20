@@ -95,6 +95,7 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     assert await(fn -> recoveries(ctx) != [] end), failure(ctx, "no recovery check ran")
     assert incidents(ctx) == ["open"], "the added account ended it: #{inspect(recoveries(ctx))}"
 
+    park_shared_adapter!(ctx)
     codex = ["--harness", "codex", "--model", ctx.leg.model, "--effort", "medium"]
     answered!(ctx, spawn!(ctx, "serving", codex))
 
@@ -102,6 +103,8 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
            failure(ctx, "serving account model was hidden by the shared incident")
 
     assert incidents(ctx) == ["open"]
+    assert [%{"adapterKey" => _}] =
+             Substrate.query(ctx.base_dir, "SELECT adapterKey FROM harness_park_fences")
 
     assert_rows(ctx, rows)
   end
@@ -128,6 +131,32 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
         "(#{System.system_time(:millisecond)}, 'credential-present', " <>
         "'#{E2E.machine()}:openai', 'process:tightbeam')"
 
+    write_state!(ctx, sql)
+  end
+
+  defp park_shared_adapter!(ctx) do
+    key = "codex:shared@#{E2E.machine()}"
+    now = System.system_time(:millisecond)
+
+    write_state!(
+      ctx,
+      """
+      BEGIN;
+      INSERT INTO harness_park_fences (adapterKey, requestedAt) VALUES ('#{key}', #{now});
+      INSERT INTO harness_health_observations
+        (id, correlationId, harness, host, failureClass, evidenceKind, observedAt, cause, principal)
+        VALUES ('e2e-usage-observation', 'e2e-usage-observation', 'codex', '#{E2E.machine()}',
+                'rate-limit-dead', 'authoritative-provider', #{now}, 'test usage limit', 'process:tightbeam');
+      INSERT INTO harness_health_incidents
+        (id, harness, host, failureClass, state, openedAt, openObservationId)
+        VALUES ('e2e-usage-incident', 'codex', '#{E2E.machine()}', 'rate-limit-dead',
+                'open', #{now}, 'e2e-usage-observation');
+      COMMIT;
+      """
+    )
+  end
+
+  defp write_state!(ctx, sql) do
     {out, code} =
       System.cmd("sqlite3", [Path.join(ctx.base_dir, "state.db"), sql], stderr_to_stdout: true)
 

@@ -7483,9 +7483,16 @@ defmodule Tightbeam.Gateway do
           %{code: "account_operation_failed", message: "account operation failed"}
 
         {:ok, _} ->
-          %{account: Tightbeam.StateResources.provider_account(ProviderAccounts.get(db, id))}
+          account = ProviderAccounts.get(db, id)
+
+          if action in ["enable", "disable", "remove", "use"],
+            do: ModelCatalog.account_changed(account["host"], account["harness"])
+
+          %{account: Tightbeam.StateResources.provider_account(account)}
 
         {:verified, result} ->
+          account = ProviderAccounts.get(db, id)
+          ModelCatalog.account_changed(account["host"], account["harness"])
           %{account_id: id, verification: result}
       end
     else
@@ -7712,6 +7719,8 @@ defmodule Tightbeam.Gateway do
 
     case result do
       {:ok, data} ->
+        ModelCatalog.account_changed(machine, Harness.account_module(provider_atom).wire_name())
+
         Map.merge(data, %{
           provider: provider_atom,
           status: "onboarded",

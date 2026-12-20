@@ -1187,21 +1187,21 @@ defmodule Tightbeam.Ledger do
            txn,
            """
            SELECT #{account_column}, account.slot, account.signedInAt, account.loginState,
-                  account.enabled, #{trial_seq}, fence.adapterKey
+                  account.enabled, #{trial_seq}, sessions.harness, sessions.host
            FROM sessions LEFT JOIN account_serving AS serving
              ON sessions.harness = serving.harness AND sessions.host = serving.host
            LEFT JOIN provider_accounts AS account ON account.id = #{account_column}
            #{trial_join}
-           LEFT JOIN harness_park_fences AS fence
-             ON fence.adapterKey = sessions.harness || ':shared@' || sessions.host
            WHERE sessions.sessionKey = ?1
              AND (serving.harness IS NOT NULL OR #{account_column} IS NOT NULL)
            """,
            [session_key]
          ) do
-      [[id, slot, signed_in_at, "signed_in", 1, nil, nil]]
+      [[id, slot, signed_in_at, "signed_in", 1, nil, harness, host]]
       when is_binary(id) and is_binary(slot) ->
-        {id, slot, signed_in_at}
+        if Tightbeam.HarnessRouteCustody.turn_parked_in_txn?(txn, {harness, slot, host}),
+          do: :held,
+          else: {id, slot, signed_in_at}
 
       [] -> :legacy
       _ -> :held

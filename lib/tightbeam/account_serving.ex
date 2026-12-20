@@ -18,12 +18,12 @@ defmodule Tightbeam.AccountServing do
              [harness, host]
            ) do
         [] when shared_readiness == :unavailable ->
-          choose_sole_added(txn, harness, host, 0)
+          choose_sole_added(txn, harness, host, 0, nil)
 
-        [[revision, "initial", "shared"]] when shared_readiness == :unavailable ->
-          choose_sole_added(txn, harness, host, revision)
+        [[revision, "initial", slot]] when shared_readiness == :unavailable ->
+          choose_sole_added(txn, harness, host, revision, slot)
 
-        [[revision, "initial", "acct_" <> _]] when shared_readiness == :ready ->
+        [[revision, "initial", slot]] when shared_readiness == :ready and slot != "shared" ->
           restore_initial_shared(txn, harness, host, revision)
 
         _ ->
@@ -32,7 +32,7 @@ defmodule Tightbeam.AccountServing do
     end)
   end
 
-  defp choose_sole_added(txn, harness, host, revision) do
+  defp choose_sole_added(txn, harness, host, revision, slot) do
     case Txn.q(
            txn,
            """
@@ -43,6 +43,9 @@ defmodule Tightbeam.AccountServing do
            [harness, host]
          ) do
       [[id]] -> choose_serving_in_txn(txn, harness, host, id, revision, "initial")
+      _ when is_binary(slot) and slot != "shared" ->
+        choose_serving_in_txn(txn, harness, host, nil, revision, "initial")
+
       _ -> :ok
     end
   end

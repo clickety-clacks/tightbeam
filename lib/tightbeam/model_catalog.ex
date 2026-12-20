@@ -333,6 +333,10 @@ defmodule Tightbeam.ModelCatalog do
     GenServer.cast(server, {:credential_present, host, provider})
   end
 
+  @doc false
+  def account_changed(host, harness, server \\ __MODULE__),
+    do: GenServer.cast(server, {:account_changed, host, harness})
+
   @doc "Consume one committed credential transition through the durable recovery owner."
   @spec credential_transition(String.t(), atom(), pos_integer(), GenServer.server()) :: :ok
   def credential_transition(host, provider, fact_id, server \\ __MODULE__)
@@ -536,6 +540,9 @@ defmodule Tightbeam.ModelCatalog do
 
     {:noreply, Enum.reduce(keys, state, &force_rederive(&2, &1))}
   end
+
+  defp background_cast({:account_changed, host, harness}, state),
+    do: {:noreply, force_rederive(state, {host, harness})}
 
   defp background_cast({:credential_transition, host, provider, fact_id}, state) do
     keys = credential_keys(host, provider)
@@ -1170,12 +1177,11 @@ defmodule Tightbeam.ModelCatalog do
 
       result = derive_shared(module, catalog_state, probe, state, host)
 
-      unless Map.has_key?(probe, :shared_login_only?) do
-        reconcile_initial_account(
-          state,
-          {host, harness},
-          shared_readiness(module, state, host, result)
-        )
+      if provider_accounts?(state) and not Map.has_key?(probe, :shared_login_only?) do
+        readiness =
+          Harness.shared_login_readiness(module, &credential_status(state, &1, host), result)
+
+        reconcile_initial_account(state, {host, harness}, readiness)
       end
 
       case result do
@@ -1222,30 +1228,6 @@ defmodule Tightbeam.ModelCatalog do
         {:error, ErrorDiagnostic.diagnosed(classification, diagnostic)}
     end
   end
-
-  defp shared_readiness(_module, _state, _host, {:ok, _}), do: :ready
-  defp shared_readiness(_module, _state, _host, {:ok, _, _}), do: :ready
-
-  defp shared_readiness(
-         Tightbeam.Harness.Pi,
-         state,
-         host,
-         {:error, {:needs_onboarding, :missing}}
-       ) do
-    if Enum.all?([:opencode_go, :local_openai], fn provider ->
-         credential_status(state, provider, host) in [
-           {:needs_onboarding, :missing},
-           {:needs_onboarding, :revoked}
-         ]
-       end),
-       do: :unavailable
-  end
-
-  defp shared_readiness(_module, _state, _host, {:error, {:needs_onboarding, reason}})
-       when reason in [:missing, :revoked, :antigravity_sign_in_required],
-       do: :unavailable
-
-  defp shared_readiness(_module, _state, _host, _result), do: nil
 
   defp reconcile_initial_account(state, {host, harness}, readiness) do
     if readiness && provider_accounts?(state) do
