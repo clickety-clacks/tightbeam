@@ -585,7 +585,7 @@ defmodule Tightbeam.HarnessHealth.RecoveryCheck do
   end
 
   defp route_parked?(txn, hold) do
-    Tightbeam.HarnessProcess.route_parked_in_txn?(txn, {hold["harness"], "shared", hold["host"]})
+    Tightbeam.HarnessRouteCustody.route_parked_in_txn?(txn, {hold["harness"], "shared", hold["host"]})
   end
 
   defp all_current_routes_succeeded?(

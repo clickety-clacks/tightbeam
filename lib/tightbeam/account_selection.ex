@@ -388,7 +388,7 @@ defmodule Tightbeam.AccountSelection do
       [[harness, host, slot]] ->
         # An added login can recover an all-account park. It cannot extend a
         # shared-only fence to the route or serve as evidence for that login.
-        route_parked? = Tightbeam.HarnessProcess.route_parked_in_txn?(txn, {harness, slot, host})
+        route_parked? = HarnessRouteCustody.route_parked_in_txn?(txn, {harness, slot, host})
 
         cond do
           route_parked? and recovery_check?(harness) ->
@@ -561,7 +561,7 @@ defmodule Tightbeam.AccountSelection do
         shared = {harness, "shared", host}
 
         not HarnessRouteCustody.parked_in_txn?(txn, shared) or
-          Tightbeam.HarnessProcess.route_parked_in_txn?(txn, shared)
+          HarnessRouteCustody.route_parked_in_txn?(txn, shared)
 
       _ ->
         true

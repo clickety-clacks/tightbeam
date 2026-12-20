@@ -4,7 +4,16 @@ defmodule Tightbeam.HarnessRouteCustody do
   alias Tightbeam.DB
 
   def turn_parked_in_txn?(txn, key) do
-    parked_in_txn?(txn, key) or Tightbeam.HarnessProcess.route_parked_in_txn?(txn, key)
+    parked_in_txn?(txn, key) or route_parked_in_txn?(txn, key)
+  end
+
+  def route_parked_in_txn?(txn, {harness, _slot, host}) do
+    route_park_marker_in_txn?(txn, "#{harness}:shared@#{host}")
+  end
+
+  def route_park_marker_in_txn?(txn, adapter_key) do
+    DB.Txn.q(txn, "SELECT 1 FROM sqlite_schema WHERE name='account_route_parks'") == [[1]] and
+      DB.Txn.q(txn, "SELECT 1 FROM account_route_parks WHERE adapterKey=?1", [adapter_key]) != []
   end
 
   def parked_in_txn?(%DB.Txn{} = txn, {harness, slot, host}) do
