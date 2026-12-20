@@ -377,7 +377,7 @@ defmodule Tightbeam.AccountSelection do
     case Txn.q(
            txn,
            """
-           SELECT account.harness,account.host
+           SELECT account.harness,account.host,account.slot
            FROM provider_accounts account
            JOIN harness_park_fences fence ON fence.adapterKey=account.harness || ':shared@' || account.host
            WHERE account.id=?1 AND account.enabled=1 AND account.loginState='signed_in'
@@ -385,10 +385,12 @@ defmodule Tightbeam.AccountSelection do
            """,
            [id]
          ) do
-      [[harness, host]] ->
-        # The park makes a successful check the only way out. Without a check the
-        # route keeps the hold it has, with its own timer.
-        if recovery_check?(harness) do
+      [[harness, host, slot]] ->
+        # An added login can recover an all-account park. It cannot extend a
+        # shared-only fence to the route or serve as evidence for that login.
+        route_parked? = Tightbeam.HarnessProcess.route_parked_in_txn?(txn, {harness, slot, host})
+
+        if (slot == "shared" or route_parked?) and recovery_check?(harness) do
           :ok = fence_callback(:begin_park, [txn, harness, host])
           request_probe_in_txn(txn, id, now)
         else

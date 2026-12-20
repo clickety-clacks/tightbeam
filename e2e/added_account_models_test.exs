@@ -78,8 +78,13 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
 
     ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
     assert await(fn -> incidents(ctx) == ["open"] end), failure(ctx, "no incident opened")
+    park_shared_adapter!(ctx)
+
     id = onboard_added!(ctx, path)
+    assert_shared_only_fence(ctx)
+
     cli!(ctx, ["accounts", "use", id])
+    assert_shared_only_fence(ctx)
 
     # The mark a session's rejected sign-in leaves, without which the model list
     # would not turn to the added account, and the record a sign-in leaves. At its
@@ -100,7 +105,7 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     assert await(fn -> recoveries(ctx) != [] end), failure(ctx, "no recovery check ran")
     assert incidents(ctx) == ["open"], "the added account ended it: #{inspect(recoveries(ctx))}"
 
-    park_shared_adapter!(ctx)
+    assert_shared_only_fence(ctx)
     codex = ["--harness", "codex", "--model", ctx.leg.model, "--effort", "medium"]
     answered!(ctx, spawn!(ctx, "serving", codex))
 
@@ -200,6 +205,14 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
       COMMIT;
       """
     )
+  end
+
+  defp assert_shared_only_fence(ctx) do
+    assert [%{"adapterKey" => _}] =
+             Substrate.query(ctx.base_dir, "SELECT adapterKey FROM harness_park_fences")
+
+    assert [] == Substrate.query(ctx.base_dir, "SELECT adapterKey FROM account_route_parks")
+    assert [] == Substrate.query(ctx.base_dir, "SELECT accountId FROM account_recovery_due")
   end
 
   defp write_state!(ctx, sql) do
