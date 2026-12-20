@@ -3810,12 +3810,14 @@ defmodule Tightbeam.Gateway do
     end
   end
 
-  defp prompt_turn(config, db, turn, runtime, prepared, trace_dispatch) do
+  defp prompt_turn(config, db, turn, runtime, prepared, path_plan, trace_dispatch) do
     %{adapter: adapter, harness_session_id: sid, session: session, generation: generation} =
       runtime
 
-    prompt = fn session_id, event_key ->
-      Adapter.prompt(adapter, session_id, prepared.content,
+    prompt = fn session_id, event_key, input ->
+      %{content: content} = Tightbeam.PathNotes.annotate(input, path_plan)
+
+      Adapter.prompt(adapter, session_id, content,
         trace_dispatch: &trace_dispatch.(&1, event_key),
         session_key: turn.session_key,
         turn_seq: turn.seq
@@ -3823,7 +3825,7 @@ defmodule Tightbeam.Gateway do
     end
 
     prompt_with_attachment_outcomes(db, prepared, fn ->
-      result = prompt.(sid, "prompt:dispatched")
+      result = prompt.(sid, "prompt:dispatched", prepared)
 
       with {:error, reason} <- result,
            true <- Harness.unused_conversation_lost?(session.harness, reason) do
@@ -3843,8 +3845,13 @@ defmodule Tightbeam.Gateway do
             )
           end)
 
-        with {:ok, fresh_sid} <- fresh do
-          prompt.(fresh_sid, "prompt:dispatched:replacement")
+        # A switch handoff already bound to this message is reused. A
+        # replacement can also have captured a handoff for this very turn.
+        input = %{prepared | content: prepared.incoming_content}
+
+        with {:ok, fresh_sid} <- fresh,
+             {:ok, retry} <- prepare_switch_context(db, turn, session, input, config) do
+          prompt.(fresh_sid, "prompt:dispatched:replacement", retry)
         end
       else
         _ -> result
@@ -3880,7 +3887,13 @@ defmodule Tightbeam.Gateway do
         config
       )
 
-    prepare_switch_context(db, turn, session, prepared, config)
+    prepare_switch_context(
+      db,
+      turn,
+      session,
+      Map.put(prepared, :incoming_content, prepared.content),
+      config
+    )
   end
 
   defp prepare_switch_context(db, turn, session, prepared, config) do
@@ -4516,7 +4529,8 @@ defmodule Tightbeam.Gateway do
                    db,
                    turn,
                    runtime,
-                   Tightbeam.PathNotes.annotate(prepared_prompt, path_plan),
+                   prepared_prompt,
+                   path_plan,
                    fn request_id, event_key ->
                      result =
                        DB.owed_work(fn ->
