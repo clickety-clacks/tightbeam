@@ -1308,7 +1308,7 @@ defmodule Tightbeam.Harness.Pi do
 
   defp ensure_private_home!(target, path, ssh) do
     script =
-      "umask 077; mkdir -p -- #{Support.shell_quote(path)} && chmod 700 -- #{Support.shell_quote(path)}"
+      "umask 077; mkdir -p -- #{Support.shell_quote(path)} && chmod 700 #{Support.shell_quote(path)}"
 
     Support.run!(
       target,
