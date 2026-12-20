@@ -103,6 +103,9 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     onboard_account!(sandbox, added, "synthetic-added-second-key", "synthetic-added-key")
     assert banked?(sandbox.base, "synthetic-added-second-key")
     Enum.each(on_added, &answers!(sandbox, cli, &1))
+    # Preparing a login's home again leaves its key in place.
+    Enum.each(shared, &answers!(sandbox, cli, &1))
+    assert banked?(sandbox.base, "synthetic-second-key")
     assert_removal_refused!(sandbox, added, "synthetic-added-second-key")
   end
 
@@ -221,6 +224,8 @@ defmodule Tightbeam.E2E.PiLaunchTest do
                end)
 
       Enum.each(sessions, &answers!(sandbox, cli, &1))
+      # Preparing the satellite's homes again leaves the sign-in in place.
+      if @accounts == "1", do: assert(banked?(satellite.base, "synthetic-added-key"))
 
       # Retiring a session stops its own process.
       cli!(cli, ["retire", "--session", shared, "--as-user", @user])
