@@ -276,6 +276,66 @@ defmodule Tightbeam.Capacity.HarnessCapacityTest do
       end)
     end
 
+    test "a live usage read admits a queued turn on a legacy unverified shared login", ctx do
+      start_supervised!({Hub, name: Hub, db: ctx.db})
+      Devices.add_user(ctx.db, "admin", true)
+      config = satellite_config(ctx, @agy_usage)
+
+      assert {:ok, :ok} =
+               ProviderAccounts.record_existing_shared(
+                 ctx.db,
+                 @satellite,
+                 "antigravity",
+                 "antigravity",
+                 :subscription,
+                 "needs_sign_in",
+                 "never_verified",
+                 nil
+               )
+
+      id = ProviderAccounts.shared_id(ctx.db, "antigravity", @satellite)
+
+      assert {:ok, []} =
+               DB.query(
+                 ctx.db,
+                 """
+                 INSERT INTO sessions
+                   (sessionKey,displayName,ownerUserId,origin,archetype,identityName,harness,
+                    provider,model,thinkingLevel,host,createdAt,updatedAt)
+                 VALUES ('discovered-login','Fixture','admin','user:admin','default','default',
+                         'antigravity','antigravity','fixture-model','medium',?1,1,1)
+                 """,
+                 [@satellite]
+               )
+
+      {:appended, message} =
+        Tightbeam.Projection.append(ctx.db, %{
+          session_key: "discovered-login",
+          role: "user",
+          sender: "user:admin",
+          content: "hello"
+        })
+
+      {:ok, seq} =
+        Tightbeam.Ledger.enqueue(ctx.db, %{
+          session_key: "discovered-login",
+          message_id: message.id,
+          origin: "user:admin",
+          prompt: "hello"
+        })
+
+      assert :held = Tightbeam.Ledger.claim_next(ctx.db, "discovered-login", "fixture-lane", true)
+
+      start_supervised!({Service, config})
+      assert {200, %{"status" => "live"}} = get(ctx.db, "/api/capacity/#{id}?refresh=wait")
+
+      assert %{"loginState" => "signed_in", "loginReason" => "ok", "signedInAt" => nil} =
+               ProviderAccounts.get(ctx.db, id)
+
+      assert {:ok, %{seq: ^seq, account_id: ^id}} =
+               Tightbeam.Ledger.claim_next(ctx.db, "discovered-login", "fixture-lane", true)
+    end
+
     test "the wire shows shared logins registered at start and on a later refresh cycle", ctx do
       start_supervised!({Hub, name: Hub, db: ctx.db})
       Devices.add_user(ctx.db, "admin", true)
