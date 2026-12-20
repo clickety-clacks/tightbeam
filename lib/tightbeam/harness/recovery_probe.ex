@@ -673,8 +673,16 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
   @doc """
   Whether a recorded Codex error says the account's model catalog does not
-  offer the route's model (HTTP 400 `model_not_found`).
+  offer the route's model. The subscription error carries a code; the Codex
+  CLI's platform HTTP 404 displays the provider's message without the code.
   """
+  def model_not_offered?("unexpected status 404 Not Found: " <> message) do
+    Regex.match?(
+      ~r/\AThe model `[^`\r\n]+` does not exist or you do not have access to it\.(?:, |\z)/,
+      message
+    )
+  end
+
   def model_not_offered?(error) when is_binary(error) do
     case JSON.decode(error) do
       {:ok, %{"status" => 400, "error" => %{"code" => "model_not_found"}}} -> true

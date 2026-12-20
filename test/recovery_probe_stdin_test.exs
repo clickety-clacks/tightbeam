@@ -132,7 +132,11 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     """)
     File.chmod!(curl, 0o755)
 
-    error = JSON.encode!(%{status: 400, error: %{code: "model_not_found"}})
+    error =
+      "unexpected status 404 Not Found: " <>
+        "The model `fixture-model` does not exist or you do not have access to it., " <>
+        "url: https://api.openai.com/v1/responses, request id: req_fixture"
+
     event = JSON.encode!(%{type: "turn.failed", error: %{message: error}})
 
     prompt_command = """
@@ -147,6 +151,10 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
       fake_cli!(ctx.tmp_dir, "codex", @codex_help, @codex_features, "0.145.0", prompt_command)
 
     assert {{:succeeded, nil}, _} = run(ctx, "codex", binary, nil, 20_000)
+
+    refute RecoveryProbe.model_not_offered?(
+             "unexpected status 404 Not Found: Unknown endpoint, url: https://api.openai.com/v1/responses"
+           )
   end
 
   @tag :tmp_dir
