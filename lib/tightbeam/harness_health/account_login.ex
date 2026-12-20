@@ -99,7 +99,7 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
         UPDATE provider_accounts SET loginState = 'signed_in', loginReason = 'ok',
           updatedAt = ?2, rowVersion = MAX(rowVersion + 1, ?2)
         WHERE id = ?1 AND slot = 'shared' AND signedInAt IS NULL
-          AND loginState = 'unknown' AND loginReason = 'never_verified'
+          AND loginState IN ('unknown', 'needs_sign_in') AND loginReason = 'never_verified'
         """,
         [id, System.system_time(:millisecond)]
       )

@@ -41,7 +41,8 @@ defmodule Tightbeam.Harness.Claude do
     "Claude renewal: interrupted",
     "Claude renewal: timed out",
     "Claude renewal: supervision failed",
-    "Claude renewal: child terminated by signal"
+    "Claude renewal: child terminated by signal",
+    "Claude renewal: signed out"
   ]
 
   @impl true
@@ -58,9 +59,9 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def capacity_renewal_diagnostics, do: @claude_renewal_diagnostics
 
-  # Claude rewrites `.credentials.json` each time it renews, and `claude auth
-  # status` (run by `capacity-probe --renew-claude`) renews only an access
-  # token that has expired, which takes hours. Asking once the file is eight
+  # Claude rewrites `.credentials.json` each time it renews, and `claude plugin
+  # list` (run by `capacity-probe --renew-claude`) renews only an access token
+  # that has expired, which takes hours. Asking once the file is eight
   # hours old renews as soon as Claude will, and keeps the renewal token in use
   # on a host where Claude is idle. The command runs only as the home's account
   # writer, which is refused while a Claude runs in that home.
@@ -102,7 +103,7 @@ defmodule Tightbeam.Harness.Claude do
 
     case result do
       {:ok, {_output, 0}} -> :ok
-      {:ok, {_output, status}} -> {:error, {:claude_sign_in_renewal_failed, {:exit, status}}}
+      {:ok, {_output, status}} -> {:refused, {:claude_sign_in_renewal_failed, {:exit, status}}}
       {:error, reason} -> {:error, {:claude_sign_in_renewal_failed, reason}}
     end
   end
@@ -819,12 +820,7 @@ defmodule Tightbeam.Harness.Claude do
   end
 
   defp catalog_getter(%{credential_kind: :api_key} = state) do
-    credential_path =
-      Tightbeam.Credentials.credential_path(
-        state.base_dir,
-        Map.get(state, :host_name, Tightbeam.Placement.local_host_name()),
-        credential_provider()
-      )
+    credential_path = Support.catalog_credential_path(state, __MODULE__)
 
     case Map.get(state, :host_config, %{ssh: nil}).ssh do
       nil -> local_api_key_getter(state, credential_path)

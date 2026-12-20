@@ -254,6 +254,9 @@ mod tests {
         let binary = dir.join("vendor");
         std::fs::write(&binary, r#"#!/bin/sh
 set -eu
+if [ "$1" = plugin ] && [ "$2" = list ]; then
+    exit 0
+fi
 if [ "$1" = auth ]; then
     printf '%s\n' '{"loggedIn": true,"email":"private-fixture"}'
     touch finished-claude

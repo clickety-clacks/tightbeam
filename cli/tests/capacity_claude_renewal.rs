@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 #[test]
-fn native_claude_renewal_requires_a_writer_and_runs_once_in_the_account_home() {
+fn native_claude_renewal_requires_a_writer_and_runs_in_the_account_home() {
     let root =
         std::env::temp_dir().join(format!("tightbeam-claude-renewal-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
@@ -14,13 +14,12 @@ fn native_claude_renewal_requires_a_writer_and_runs_once_in_the_account_home() {
         r#"#!/bin/sh
 set -eu
 test "$#" -eq 2
-test "$1" = auth
-test "$2" = status
 test "$PWD" = "$CLAUDE_CONFIG_DIR"
 test -z "${CLAUDE_CODE_OAUTH_TOKEN+x}"
 test -z "${ANTHROPIC_API_KEY+x}"
 test -z "${ANTHROPIC_AUTH_TOKEN+x}"
-printf 'once\n' >> marker
+printf '%s %s\n' "$1" "$2" >> marker
+test ! -e signed-out || test "$1" != auth
 printf 'private stdout\n'
 printf 'private stderr\n' >&2
 "#,
@@ -74,10 +73,35 @@ printf 'private stderr\n' >&2
     assert!(locked.status.success());
     assert!(locked.stdout.is_empty());
     assert!(locked.stderr.is_empty());
-    assert_eq!(fs::read_to_string(home.join("marker")).unwrap(), "once\n");
+    assert_eq!(
+        fs::read_to_string(home.join("marker")).unwrap(),
+        "plugin list\nauth status\n"
+    );
     assert_eq!(
         fs::read_to_string(receipt).unwrap(),
         "tightbeam-account-writer-v1\tsynthetic-lease\t0\n"
+    );
+
+    // Claude exits 0 from the renewal itself even when it was refused.
+    fs::write(home.join("signed-out"), "").unwrap();
+    let refused = Command::new(cli)
+        .arg("harness-exec")
+        .arg(home.join("refused.identity"))
+        .args(["synthetic-refused", "--writer-lock"])
+        .arg(home.join("lease.lock"))
+        .arg("--writer-receipt")
+        .arg(home.join("refused.done"))
+        .args(["--", cli])
+        .args(renewal)
+        .arg(&home)
+        .arg(&vendor)
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(refused.stderr).unwrap(),
+        "Claude renewal: signed out\n"
     );
 
     let denied = home.join("private-denied-binary");
