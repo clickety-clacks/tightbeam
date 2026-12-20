@@ -1,12 +1,13 @@
 defmodule Tightbeam.E2E.Accounts do
   @moduledoc """
-  Signs a Codex leg's sandbox in on ChatGPT logins with provider accounts on:
-  the machine's shared login and one added account, `"e2e-account"` and
-  `"e2e-second"` to the scripted model server.
+  Signs a scripted leg's sandbox in on subscription logins with provider
+  accounts on: the machine's shared login and one added account,
+  `"e2e-account"` and `"e2e-second"` to the scripted model server.
 
-  Tightbeam, Codex and its adapter are real. Codex's own OpenAI provider is
-  pointed at the scripted server, and `codex login`'s browser step is stood in
-  for by a wrapper that writes the login Codex would.
+  Tightbeam, the harness CLI and its adapter are real. The CLI's browser sign-in
+  is stood in for by a wrapper on `PATH` that writes the login the CLI would.
+  Codex's own OpenAI provider is pointed at the scripted server, and that
+  wrapper points Claude at it.
   """
 
   import ExUnit.Assertions
@@ -14,6 +15,7 @@ defmodule Tightbeam.E2E.Accounts do
   alias Tightbeam.ClientE2E.{SimClient, Substrate}
   alias Tightbeam.E2E
   alias Tightbeam.E2E.{Case, Scripted}
+  alias Tightbeam.Harness
 
   @shared "e2e-account"
   @second "e2e-second"
@@ -26,43 +28,55 @@ defmodule Tightbeam.E2E.Accounts do
   def second, do: @second
 
   @doc """
-  Starts a sandbox whose machine is signed in on the shared ChatGPT login and
-  has provider accounts on from its first start, walks J0, and adds the second
+  Starts a sandbox whose machine is signed in on the shared login and
+  walks J0, and adds the second
   login. Returns the context and J0's rows. The context gains `:accounts`, from
   the names above to Tightbeam's account IDs.
   """
   def start_on_both(context) do
-    ctx = Case.journey_ctx(context, &prepare/1)
+    ctx = Case.journey_ctx(context, &sign_in_shared!/1)
     {ctx, rows} = Case.walk(ctx, ["J0"], %{"codex_login" => "working"})
     script!(ctx, [])
-    path = {"PATH", sign_in_path(ctx)}
-    cli!(ctx, ["onboard", "openai", "--account", "new", "--label", "Second"], [path])
-
-    assert [login] =
-             ctx.base_dir
-             |> Path.join("homes/**/auth.json")
-             |> Path.wildcard(match_dot: true)
-             |> List.delete(Path.join(shared_home(ctx), "auth.json"))
-
-    write_config!(ctx, Path.dirname(login), fake_url(ctx))
+    add_second!(ctx)
 
     assert [%{"id" => shared_id, "slot" => "shared"}, %{"id" => second_id}] = accounts(ctx)
     {Map.put(ctx, :accounts, %{@shared => shared_id, @second => second_id}), rows}
   end
 
-  # What a machine signed in with `codex login` on a ChatGPT account holds.
-  defp prepare(ctx) do
-    fake = fake_url(ctx)
+  @doc "Signs in on the added login, and returns its login file."
+  def add_second!(ctx) do
+    onboard!(ctx, @second, ["--account", "new", "--label", "Second"])
+
+    assert [login] =
+             ctx.base_dir
+             |> Path.join("homes/**/#{login_file(ctx)}")
+             |> Path.wildcard(match_dot: true)
+             |> Enum.filter(&(File.read!(&1) =~ @second))
+
+    write_config!(ctx, Path.dirname(login))
+    login
+  end
+
+  @doc "Runs `tightbeam onboard`, with the browser sign-in done on `account`."
+  def onboard!(ctx, account, args \\ []) do
+    write_login!(ctx, sign_in_login(ctx), account)
+    out = cli!(ctx, ["onboard", provider(ctx) | args], [{"PATH", sign_in_path(ctx)}])
+    File.write!(Path.join(ctx.sandbox.dir, "onboard.txt"), out, [:append])
+  end
+
+  @doc """
+  Before the gateway's first start, signs the machine in on the shared
+  subscription login. Returns the gateway environment it needs.
+  """
+  def sign_in_shared!(ctx) do
     script!(ctx, [])
-    point_recovery_check!(ctx, fake)
-    write_login!(Path.join(shared_home(ctx), "auth.json"), @shared)
-    write_config!(ctx, shared_home(ctx), fake)
-    write_sign_in!(ctx)
+    write_login!(ctx, Path.join(shared_home(ctx), login_file(ctx)), @shared)
+    write_config!(ctx, shared_home(ctx))
 
     File.write!(
       Path.join([shared_home(ctx), ".tightbeam", "credential.json"]),
       JSON.encode!(%{
-        "provider" => "openai",
+        "provider" => provider(ctx),
         "kind" => "subscription",
         "onboarded" => true,
         "terminal" => false,
@@ -70,28 +84,48 @@ defmodule Tightbeam.E2E.Accounts do
       })
     )
 
-    [
-      {"PATH", sign_in_path(ctx)},
-      {"CODEX_REFRESH_TOKEN_URL_OVERRIDE", fake <> "/oauth/token"},
-      {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}
-    ]
+    stand_in!(ctx)
   end
 
-  defp shared_home(ctx), do: Path.join([ctx.base_dir, "homes", E2E.machine(), "codex"])
+  @doc """
+  Before the gateway's first start, stands in for the provider where the sandbox
+  does not: the CLI's browser sign-in, Codex's login renewal and the recovery
+  check. Returns the gateway environment it needs.
+  """
+  def stand_in!(ctx) do
+    write_sign_in!(ctx)
+    [{"PATH", sign_in_path(ctx)} | stand_in_harness!(ctx)]
+  end
 
+  defp stand_in_harness!(%{leg: %{harness: "codex"}} = ctx) do
+    point_recovery_check!(ctx)
+    [{"CODEX_REFRESH_TOKEN_URL_OVERRIDE", fake_url(ctx) <> "/oauth/token"}]
+  end
+
+  defp stand_in_harness!(_ctx), do: []
+
+  defp adapter(ctx), do: ctx.leg.harness |> String.to_existing_atom() |> Harness.module!()
+  defp provider(ctx), do: to_string(adapter(ctx).credential_provider())
+  defp login_file(ctx), do: adapter(ctx).credential_file()
+  defp shared_home(ctx), do: Path.join([ctx.base_dir, "homes", E2E.machine(), ctx.leg.harness])
+
+  # The sandbox's Codex config names the scripted server on every leg.
   defp fake_url(ctx) do
-    config = File.read!(Path.join(shared_home(ctx), "config.toml"))
+    config = File.read!(Path.join([ctx.base_dir, "homes", E2E.machine(), "codex/config.toml"]))
     [url] = Regex.run(~r{http://127\.0\.0\.1:\d+}, config)
     url
   end
 
   @doc """
   Has every account in `used_up` refused as out of usage, and answers the
-  others: `ASK-A` gets `DONE-A`, and so on. `rules` come before those.
+  others: `ASK-A` gets `DONE-A`, and so on. Claude sends a message it was
+  refused again with the next one, so the last letter in a request counts.
+  `rules` come before those. `extra` overrides the scripted server defaults
+  (see `e2e/fake_model/fake_model.py`).
   """
   def script!(ctx, used_up, rules \\ [], extra \\ %{}) do
     asks =
-      for n <- ?A..?Z,
+      for n <- ?Z..?A//-1,
           do: %{
             "id" => "ask#{<<n>>}",
             "when" => %{"text" => "ASK-#{<<n>>}"},
@@ -200,6 +234,15 @@ defmodule Tightbeam.E2E.Accounts do
     )
   end
 
+  @doc "The conversations Tightbeam has loaded for this agent."
+  def conversations(ctx, agent) do
+    ctx.base_dir
+    |> Substrate.query(
+      "SELECT DISTINCT harnessSessionId FROM harness_pointers WHERE sessionKey='#{agent}'"
+    )
+    |> Enum.map(& &1["harnessSessionId"])
+  end
+
   def failure(ctx, what) do
     requests =
       ctx
@@ -233,7 +276,9 @@ defmodule Tightbeam.E2E.Accounts do
 
   # Codex's built-in OpenAI provider, whose account the adapter reports on.
   # The scripted server reads plain request bodies only.
-  defp write_config!(ctx, home, fake) do
+  defp write_config!(%{leg: %{harness: "codex"}} = ctx, home) do
+    fake = fake_url(ctx)
+
     File.write!(Path.join(home, "config.toml"), """
     model = "#{ctx.leg.model}"
     check_for_update_on_startup = false
@@ -253,8 +298,28 @@ defmodule Tightbeam.E2E.Accounts do
     """)
   end
 
-  # Placeholder bytes in the shape Codex writes for a ChatGPT sign-in.
-  defp write_login!(path, account) do
+  defp write_config!(_ctx, _home), do: :ok
+
+  # Placeholder bytes in the shape the CLI writes for a subscription sign-in.
+  defp write_login!(ctx, path, account) do
+    File.write!(path, JSON.encode!(login(ctx.leg.harness, account)))
+    File.chmod!(path, 0o600)
+  end
+
+  # The scripted server tells Claude's accounts apart by access token.
+  defp login("claude", account) do
+    %{
+      "claudeAiOauth" => %{
+        "accessToken" => account,
+        "refreshToken" => account,
+        "expiresAt" => 4_102_444_800_000,
+        "scopes" => ["user:inference", "user:profile"],
+        "subscriptionType" => "max"
+      }
+    }
+  end
+
+  defp login("codex", account) do
     {out, 0} =
       System.cmd("python3", [
         "-c",
@@ -266,29 +331,24 @@ defmodule Tightbeam.E2E.Accounts do
 
     [id_token, access_token] = String.split(out)
 
-    File.write!(
-      path,
-      JSON.encode!(%{
-        "auth_mode" => "chatgpt",
-        "OPENAI_API_KEY" => nil,
-        "tokens" => %{
-          "id_token" => id_token,
-          "access_token" => access_token,
-          "refresh_token" => account,
-          "account_id" => account
-        },
-        "last_refresh" =>
-          DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
-      })
-    )
-
-    File.chmod!(path, 0o600)
+    %{
+      "auth_mode" => "chatgpt",
+      "OPENAI_API_KEY" => nil,
+      "tokens" => %{
+        "id_token" => id_token,
+        "access_token" => access_token,
+        "refresh_token" => account,
+        "account_id" => account
+      },
+      "last_refresh" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+    }
   end
 
   # The recovery check tells Codex to ignore its own config file, so it would
   # call OpenAI. It runs the engine the sessions launch, so that engine is the
   # bundled one, pointed at the scripted server for that check.
-  defp point_recovery_check!(ctx, fake) do
+  defp point_recovery_check!(ctx) do
+    fake = fake_url(ctx)
     bin = Path.join(ctx.base_dir, "adapters/node_modules/@openai/codex/bin")
     engine = Path.join(bin, "codex.js")
     real = Path.join(bin, "codex-real.js")
@@ -317,30 +377,58 @@ defmodule Tightbeam.E2E.Accounts do
     File.chmod!(engine, 0o755)
   end
 
-  # A PATH whose `codex login --device-auth` skips the browser: it prints a code
-  # and writes the second login where Codex does. Anything else runs the real one.
+  # A PATH whose harness CLI skips the browser when it signs in: it writes the
+  # login `onboard!/3` chose where the CLI does. Anything else runs the real one.
   defp sign_in_path(ctx),
-    do: Path.join(ctx.sandbox.dir, "codex-stand-in") <> ":" <> System.get_env("PATH", "")
+    do: Path.dirname(sign_in_login(ctx)) <> ":" <> System.get_env("PATH", "")
+
+  defp sign_in_login(ctx), do: Path.join([ctx.sandbox.dir, "sign-in", "login.json"])
 
   defp write_sign_in!(ctx) do
-    dir = Path.join(ctx.sandbox.dir, "codex-stand-in")
-    File.mkdir_p!(dir)
-    write_login!(Path.join(dir, "login.json"), @second)
-    real = System.find_executable("codex") || flunk("no codex CLI on PATH")
-    path = Path.join(dir, "codex")
+    login = sign_in_login(ctx)
+    File.mkdir_p!(Path.dirname(login))
+    cli = adapter(ctx).cli_binary()
+    real = System.find_executable(cli) || flunk("no #{cli} CLI on PATH")
+    path = Path.join(Path.dirname(login), cli)
+    File.write!(path, sign_in_script(ctx, login, real))
+    File.chmod!(path, 0o755)
+  end
 
-    File.write!(path, """
+  defp sign_in_script(%{leg: %{harness: "codex"}}, login, real) do
+    """
     #!/bin/sh
     if [ "$1" = login ]; then
       echo "Enter this one-time code"
       echo "ABCD-12345"
       umask 077
-      cat '#{dir}/login.json' > "$CODEX_HOME/auth.json"
+      cat '#{login}' > "$CODEX_HOME/auth.json"
       exit 0
     fi
     exec '#{real}' "$@"
-    """)
+    """
+  end
 
-    File.chmod!(path, 0o755)
+  # The recovery check gives Claude no address, so it would call Anthropic. This
+  # gives every Claude the scripted server's, as Tightbeam gives a session's, and
+  # keeps it from Anthropic's other endpoints, which would refuse the placeholder
+  # login and have Claude drop it.
+  defp sign_in_script(%{leg: %{harness: "claude"}} = ctx, login, real) do
+    """
+    #!/bin/sh
+    if [ "$1 $2" = "auth login" ]; then
+      echo "If the browser didn't open, visit: https://claude.invalid/sign-in"
+      umask 077
+      cat '#{login}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
+      echo "Login successful."
+      exit 0
+    fi
+    if [ "$1 $2" = "auth status" ]; then
+      printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","configDirectory":"%s"}\\n' "$CLAUDE_CONFIG_DIR"
+      exit 0
+    fi
+    export ANTHROPIC_BASE_URL='#{fake_url(ctx)}'
+    export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+    exec '#{real}' "$@"
+    """
   end
 end
