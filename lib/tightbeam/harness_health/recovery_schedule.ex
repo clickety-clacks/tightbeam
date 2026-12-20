@@ -101,11 +101,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
 
     case policy do
       {:ok, settings, digest} ->
-        if eligible?(hold, settings) do
-          upsert(txn, hold, source_event_id, settings, digest, now, opts)
-        else
-          withdraw(txn, hold["id"], now)
-        end
+        reconcile_with_policy(txn, hold, source_event_id, settings, digest, now, opts)
 
       :unavailable ->
         withdraw(txn, hold["id"], now)
@@ -223,7 +219,7 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
         "routes" => [_ | _]
       } = hold ->
         source = "harness-health-hold:#{incident_id}:opened"
-        reconcile_hold_in_txn(txn, hold, source, now)
+        reconcile_hold_in_txn(txn, hold, source, now, explicit_retry: caller == :operator)
 
         case Txn.q(
                txn,
@@ -234,7 +230,10 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
             if Tightbeam.AccountSelectionReads.recovery_storage?(txn) and
                  (caller == :account_outage or
                     (caller == :operator and
-                       Tightbeam.AccountSelectionReads.switching_enabled_in_txn?(txn, hold["harness"]) and
+                       Tightbeam.AccountSelectionReads.switching_enabled_in_txn?(
+                         txn,
+                         hold["harness"]
+                       ) and
                        Tightbeam.AccountSelectionReads.scoped_recovery_in_txn?(txn, hold))) do
               AccountSelection.request_fenced_route_probes_in_txn(
                 txn,
@@ -342,20 +341,20 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   def next_due_at(db) do
     sql =
       if Tightbeam.AccountSelectionReads.recovery_storage?(db) do
-           """
-           SELECT MIN(schedule.dueAt)
-           FROM harness_health_recovery_schedules schedule
-           JOIN harness_health_incidents incident ON incident.id=schedule.holdId
-           WHERE schedule.status='pending' OR (schedule.status='due' AND (
-             EXISTS (#{@unchecked_accounts}) OR (
-               EXISTS (#{@requested_accounts}) AND NOT EXISTS (
-                 SELECT 1 FROM harness_health_recovery_checks check_row
-                 WHERE check_row.holdId=schedule.holdId AND check_row.cycleId=schedule.cycleId
-                   AND check_row.outcome='running'
-               )
-             )
-           ))
-           """
+        """
+        SELECT MIN(schedule.dueAt)
+        FROM harness_health_recovery_schedules schedule
+        JOIN harness_health_incidents incident ON incident.id=schedule.holdId
+        WHERE schedule.status='pending' OR (schedule.status='due' AND (
+          EXISTS (#{@unchecked_accounts}) OR (
+            EXISTS (#{@requested_accounts}) AND NOT EXISTS (
+              SELECT 1 FROM harness_health_recovery_checks check_row
+              WHERE check_row.holdId=schedule.holdId AND check_row.cycleId=schedule.cycleId
+                AND check_row.outcome='running'
+            )
+          )
+        ))
+        """
       else
         "SELECT MIN(dueAt) FROM harness_health_recovery_schedules WHERE status='pending'"
       end
@@ -525,10 +524,25 @@ defmodule Tightbeam.HarnessHealth.RecoverySchedule do
   end
 
   defp reconcile_with_policy(txn, hold, source_event_id, settings, digest, now, opts) do
-    if eligible?(hold, settings) do
+    if eligible?(hold, settings) and
+         (opts[:explicit_retry] || not waiting_for_login?(txn, hold)) do
       upsert(txn, hold, source_event_id, settings, digest, now, opts)
     else
       withdraw(txn, hold["id"], now)
+    end
+  end
+
+  defp waiting_for_login?(txn, hold) do
+    case Txn.q(
+           txn,
+           "SELECT cycleId FROM harness_health_recovery_schedules WHERE holdId=?1 AND status='withdrawn'",
+           [hold["id"]]
+         ) do
+      [[cycle_id]] ->
+        Tightbeam.HarnessHealth.RecoveryCheck.expired_logins_in_txn?(txn, hold, cycle_id)
+
+      [] ->
+        false
     end
   end
 

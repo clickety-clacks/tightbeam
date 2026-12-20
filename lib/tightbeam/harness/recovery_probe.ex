@@ -526,6 +526,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     case run_cli(binary, args, "claude", host_config, path, home, @help_output_limit,
            timeout_ms: timeout_ms,
            capture_stdout: true,
+           recovery_auth: true,
            credential_kind: credential_kind
          ) do
       {:ok, output} -> claude_outcome(0, output)
@@ -576,6 +577,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     case run_cli(binary, binary_args(args), "codex", host_config, path, home, @help_output_limit,
            timeout_ms: timeout_ms,
            schema: @schema_text,
+           recovery_auth: true,
            capture_stdout: true
          ) do
       {:ok, _output} ->
@@ -717,7 +719,8 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         capture_limit,
         schema,
         capture_stdout?,
-        credential_kind
+        credential_kind,
+        opts[:recovery_auth]
       )
 
     case run_command(host_config, script, timeout_ms, capture_limit) do
@@ -756,7 +759,8 @@ defmodule Tightbeam.Harness.RecoveryProbe do
          _capture_limit,
          schema,
          capture_stdout?,
-         credential_kind
+         credential_kind,
+         recovery_auth?
        ) do
     schema_setup =
       if schema do
@@ -798,6 +802,18 @@ defmodule Tightbeam.Harness.RecoveryProbe do
     command =
       "env -i PATH=#{path_assignment} HOME=#{Support.shell_quote(home)}#{codex_env}#{claude_env}#{credential_env} " <>
         executable <> " " <> args
+
+    command =
+      if recovery_auth? do
+        Harness.parse!(harness).recovery_cli(
+          %{home: home, kind: credential_kind, path: path_assignment},
+          executable,
+          args,
+          command
+        )
+      else
+        command
+      end
 
     stdout_redirect = if capture_stdout?, do: "", else: " >/dev/null"
 

@@ -1016,6 +1016,15 @@ defmodule Tightbeam.Harness.Codex do
     end
   end
 
+  @impl true
+  def recovery_cli(%{home: home, path: path}, executable, args, _ordinary) do
+    home = Support.shell_quote(home)
+    auth_store = Support.shell_quote(~s(cli_auth_credentials_store="file"))
+
+    "env -i PATH=#{path} HOME=#{home} CODEX_HOME=#{home} " <>
+      "#{executable} -c #{auth_store} #{args}"
+  end
+
   # An empty answer means two different things on the two routes, and saying the
   # wrong one sends the operator after the wrong fix. Only the account route
   # filters by client version (see `probe_script/2`); the platform route has no

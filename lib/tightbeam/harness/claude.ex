@@ -815,6 +815,56 @@ defmodule Tightbeam.Harness.Claude do
   @impl true
   def recovery_models(_context, _refused), do: {:ok, [nil]}
 
+  @recovery_expired "Claude OAuth access token has expired"
+  @recovery_auth_unavailable "Claude recovery needs a file-backed sign-in"
+  @recovery_environment_js """
+  const fs = require("node:fs");
+  const {spawnSync} = require("node:child_process");
+  const [path, kind, executable, ...args] = process.argv.slice(1);
+  function fail(result) {
+    process.stdout.write(JSON.stringify({type:"result", is_error:true, result}) + "\\n");
+    process.exit(1);
+  }
+  let value;
+  try { value = fs.readFileSync(path, "utf8").trim(); }
+  catch { fail(#{JSON.encode!(@recovery_auth_unavailable)}); }
+  const env = {...process.env};
+  if (kind === "subscription") {
+    let login;
+    try { login = JSON.parse(value).claudeAiOauth; }
+    catch { fail(#{JSON.encode!(@recovery_auth_unavailable)}); }
+    if (!login || typeof login.accessToken !== "string" || !login.accessToken.trim())
+      fail(#{JSON.encode!(@recovery_auth_unavailable)});
+    if (Number.isFinite(login.expiresAt) && login.expiresAt <= Date.now())
+      fail(#{JSON.encode!(@recovery_expired)});
+    env.CLAUDE_CODE_OAUTH_TOKEN = login.accessToken;
+  } else {
+    if (!value) fail(#{JSON.encode!(@recovery_auth_unavailable)});
+    env.ANTHROPIC_API_KEY = value;
+  }
+  const result = spawnSync(executable, args, {env, stdio:"inherit"});
+  process.exit(result.status ?? 1);
+  """
+
+  @impl true
+  def recovery_cli(%{home: home, kind: kind, path: path}, executable, args, ordinary) do
+    program = Support.shell_quote(@recovery_environment_js)
+    credential = Support.shell_quote(Path.join(home, @credential_file))
+    environment = ~s(env -i PATH=#{path} HOME="$scratch" CLAUDE_CONFIG_DIR="$scratch")
+
+    """
+    if [ "$(/usr/bin/uname -s)" = Darwin ]; then
+      #{environment} node -e #{program} -- #{credential} #{kind} #{executable} #{args}
+    else
+      #{ordinary}
+    fi
+    """
+  end
+
+  @impl true
+  def recovery_login_expired?(error),
+    do: error in [@recovery_expired, "Failed to authenticate: OAuth session expired and could not be refreshed"]
+
   # Subscription inference and refresh belong to Claude Code. The optional fetcher
   # supplies synthetic catalog responses for the catalog derivation tests.
   defp catalog_getter(%{credential_kind: :subscription, options: options}) do
