@@ -163,6 +163,29 @@ defmodule Tightbeam.AccountSelectionReads do
     |> Enum.map(fn {_band, _first, _second, _signed_in_at, id} -> id end)
   end
 
+  @doc "Usable accounts whose current readings say they are out, with the reset read for each."
+  def read_exhausted_in_txn(txn, harness, host, now) do
+    Txn.q(
+      txn,
+      """
+      SELECT account.id, MAX(window.resetAt) FROM provider_accounts account
+      JOIN capacity_windows window ON window.accountId=account.id
+      WHERE account.harness=?1 AND account.host=?2 AND account.enabled=1
+        AND account.loginState='signed_in' AND #{plan_login_sql("account")}
+        AND window.windowScope='account' AND window.freshness='current'
+        AND window.usedPercent>=100 AND window.resetAt>?3
+        AND window.observedAt BETWEEN ?4 AND ?3
+        AND NOT EXISTS (
+          SELECT 1 FROM account_limits standing
+          WHERE standing.accountId=account.id AND standing.scope='account'
+            AND standing.clearedAt IS NULL
+        )
+      GROUP BY account.id
+      """,
+      [harness, host, now, now - @fresh_ms]
+    )
+  end
+
   def replay_claim_allowed?(txn, turn_seq, account_id) do
     if Txn.q(
          txn,
