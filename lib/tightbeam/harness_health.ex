@@ -1211,6 +1211,14 @@ defmodule Tightbeam.HarnessHealth do
                 adapter_key(observation.harness, session.host)
               )
 
+              Tightbeam.RateLimitReset.schedule_read_accounts_in_txn(
+                txn,
+                session,
+                observation.harness,
+                observation.observed_at,
+                turn.seq
+              )
+
               opened
 
             effect ->

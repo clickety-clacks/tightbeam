@@ -624,6 +624,94 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     {Map.put(sandbox, :model_port, model_port), cli}
   end
 
+  # Pi has no recovery check, so a hold on it can lift only at a reset. The
+  # account that resets first here is not the one the waiting messages were on.
+  @tag stands_in: "OpenCode Go's answer for a used-up plan, by the scripted model server"
+  test "with every pi account out, the hold lifts at the earliest reset", context do
+    keys = Path.join([E2E.config().run_root, "tests", "pi-keys-out"])
+    File.mkdir_p!(keys)
+    File.chmod!(keys, 0o700)
+    key = Path.join(keys, "opencode-go-api-key")
+    File.write!(key, "synthetic-out-key")
+    File.chmod!(key, 0o600)
+
+    {sandbox, cli} =
+      boot_pi_gateway(context, [
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"},
+        {"TIGHTBEAM_CREDENTIALS_DIRECTORY", keys}
+      ])
+
+    onboard = ["onboard", "opencode-go", "--daemon-credential", "--as-user", @user]
+    sign_in!(sandbox, "synthetic-out-key", fn -> cli.(onboard) end)
+    onboard_account!(sandbox, "new", "synthetic-out-added-key")
+    %{"id" => added} = account!(cli, &String.starts_with?(&1, "acct_"))
+    switching = ["config", "set", "account-switching", "on", "--harness", "pi"]
+    cli!(cli, switching ++ ["--as-user", @user])
+
+    pinned = spawn_pi!(cli, ["--account", added])
+    [one, two] = [spawn_pi!(cli), spawn_pi!(cli)]
+    Enum.each([pinned, one, two], &answers!(sandbox, cli, &1))
+    before = Map.new([one, two], &{&1, answers(sandbox.base, &1)})
+
+    out = fn text, reset ->
+      message = "Weekly usage limit reached. Resets in #{reset}."
+
+      body = %{
+        "type" => "error",
+        "error" => %{"type" => "GoUsageLimitError", "message" => message}
+      }
+
+      %{
+        "id" => text,
+        "when" => %{"text" => text},
+        "reply" => %{"refuse" => %{"status" => 429, "body" => body}}
+      }
+    end
+
+    script = Path.join(sandbox.dir, "model-script.json")
+    working = File.read!(script)
+    rules = [out.("ADDED-OUT", "2min"), out.("PI-LAUNCH-CHECK", "3 days")]
+    File.write!(script, working |> JSON.decode!() |> Map.put("rules", rules) |> JSON.encode!())
+
+    wake = fn session, text ->
+      cli!(cli, ["wake", "--session", session, "--prompt", text, "--as-user", @user])
+    end
+
+    limit = fn account ->
+      Substrate.query(
+        sandbox.base,
+        "SELECT resetAt FROM account_limits WHERE accountId='#{account}' AND clearedAt IS NULL"
+      )
+    end
+
+    held? = fn ->
+      Substrate.query(
+        sandbox.base,
+        "SELECT adapterKey FROM harness_park_fences WHERE adapterKey='pi:shared@#{E2E.machine()}'"
+      ) != []
+    end
+
+    wake.(pinned, "ADDED-OUT")
+    assert await(fn -> limit.(added) != [] end, 120_000), "the added account did not run out"
+    [%{"resetAt" => reset_at}] = limit.(added)
+    wake.(one, "Say PI-LAUNCH-CHECK")
+    assert await(held?, 100_000), "no hold with every account out"
+    wake.(two, "Say PI-LAUNCH-CHECK")
+    File.write!(script, working)
+
+    assert await(fn -> not held?.() end, 300_000),
+           "the hold did not lift at the earliest reset:\n" <>
+             File.read!(sandbox.gateway.log_path)
+
+    assert System.system_time(:millisecond) >= reset_at
+
+    for session <- [one, two] do
+      assert await(fn -> answers(sandbox.base, session) > before[session] end, 120_000),
+             "a waiting message did not run: " <>
+               inspect(Substrate.turns_for_session(sandbox.base, session))
+    end
+  end
+
   # Sign-in renewal is part of every harness adapter. Pi signs in with API
   # keys, which do not expire, so its adapter answers that it has nothing to
   # renew, and the gateway records that answer. No real Pi account is used.
@@ -690,6 +778,20 @@ defmodule Tightbeam.E2E.PiLaunchTest do
       Substrate.messages(base, session),
       &(&1["role"] == "assistant" and contains?(&1["content"], @reply))
     )
+  end
+
+  defp await(ready?, left_ms) do
+    cond do
+      ready?.() ->
+        true
+
+      left_ms <= 0 ->
+        false
+
+      true ->
+        Process.sleep(500)
+        await(ready?, left_ms - 500)
+    end
   end
 
   defp await_reply(base, session, answered) do
