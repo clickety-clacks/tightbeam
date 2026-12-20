@@ -22,7 +22,14 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
 
   # Every CLI call reads standard input to end of file before answering, as
   # `codex exec` does. The check call also fails unless that input is empty.
-  defp fake_cli!(dir, name, help, features, version \\ "2.1.337") do
+  defp fake_cli!(
+         dir,
+         name,
+         help,
+         features,
+         version \\ "2.1.337",
+         prompt_command \\ ~S(touch "$0.called")
+       ) do
     path = Path.join(dir, name)
 
     File.write!(path, """
@@ -33,7 +40,7 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
       "--version ") echo "#{version} (Claude Code)" ;;
       "exec --help"|"--help ") echo "#{Enum.join(help, " ")}" ;;
       "features list") echo "#{Enum.join(features, " ")}" ;;
-      *) touch "$0.called" ;;
+      *) #{prompt_command} ;;
     esac
     """)
 
@@ -84,6 +91,19 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
     started = System.monotonic_time(:millisecond)
     result = RecoveryProbe.run_route(dir, ctx.db, route, timeout_ms)
     {result, System.monotonic_time(:millisecond) - started}
+  end
+
+  @tag :tmp_dir
+  test "Claude recovery records the JSON error even when the result subtype says success", ctx do
+    File.ln_s!(real_node!(), Path.join(ctx.tmp_dir, "node"))
+    with_fixture_path(ctx.tmp_dir)
+
+    error = "Failed to authenticate: OAuth session expired and could not be refreshed"
+    result = JSON.encode!(%{type: "result", subtype: "success", is_error: true, result: error})
+    prompt_command = "printf '%s\\n' #{Support.shell_quote(result)}; exit 1"
+    binary = fake_cli!(ctx.tmp_dir, "claude", @claude_help, [], "2.1.337", prompt_command)
+
+    assert {{:failed, ^error}, _} = run(ctx, "claude", binary, nil, 20_000)
   end
 
   @tag :tmp_dir

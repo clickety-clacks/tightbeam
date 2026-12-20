@@ -809,6 +809,11 @@ defmodule Tightbeam.Harness.Claude do
     end
   end
 
+  # Claude Code resolves its default on the current login, including subscriptions
+  # that do not have access to the platform model-list endpoint.
+  @impl true
+  def recovery_models(_context, _refused), do: {:ok, [nil]}
+
   # Subscription inference and refresh belong to Claude Code. The optional fetcher
   # supplies synthetic catalog responses for the catalog derivation tests.
   defp catalog_getter(%{credential_kind: :subscription, options: options}) do

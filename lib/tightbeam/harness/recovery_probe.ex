@@ -1,7 +1,7 @@
 defmodule Tightbeam.Harness.RecoveryProbe do
   @moduledoc false
 
-  alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Placement, ProviderAccounts}
+  alias Tightbeam.{Credentials, DB, ErrorDiagnostic, Harness, Placement, ProviderAccounts}
   alias Tightbeam.Harness.{Claude, ClaudeCli, Codex, Support}
 
   @supported_harnesses ~w(claude codex)
@@ -58,22 +58,32 @@ defmodule Tightbeam.Harness.RecoveryProbe do
           {:ok, command} ->
             case preflight(harness, command, host_config, path, home, deadline) do
               {:ok, true} ->
-                case remaining(deadline) do
-                  timeout when timeout > 0 ->
-                    execute_route(
-                      harness,
-                      command,
-                      host_config,
-                      path,
-                      home,
-                      credential_kind,
-                      route["model"],
-                      timeout
-                    )
+                run = fn model ->
+                  case remaining(deadline) do
+                    timeout when timeout > 0 ->
+                      execute_route(
+                        harness,
+                        command,
+                        host_config,
+                        path,
+                        home,
+                        credential_kind,
+                        model,
+                        timeout
+                      )
 
-                  _ ->
-                    {:inconclusive, "recovery check timed out before the route request"}
+                    _ ->
+                      {:inconclusive, "recovery check timed out before the route request"}
+                  end
                 end
+
+                recover_with_model(
+                  Harness.parse!(harness),
+                  %{home: home, command: command, kind: credential_kind},
+                  &run_catalog(host_config, path, &1, deadline),
+                  route["model"],
+                  run
+                )
 
               {:uncheckable, reason} ->
                 {:uncheckable, reason}
@@ -103,6 +113,38 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
   @doc "Whether this harness has a recovery check at all."
   def supported_harness?(harness), do: harness in @supported_harnesses
+
+  defp recover_with_model(module, context, catalog, model, run) do
+    case run.(model) do
+      {:model_unavailable, error} ->
+        case module.recovery_models(Map.put(context, :run, catalog), model) do
+          {:ok, replacements} ->
+            Enum.reduce_while(replacements, {:uncheckable, error}, fn replacement, _outcome ->
+              case run.(replacement) do
+                {:model_unavailable, error} -> {:cont, {:uncheckable, error}}
+                outcome -> {:halt, outcome}
+              end
+            end)
+
+          {:error, _reason} ->
+            {:uncheckable, error}
+        end
+
+      outcome ->
+        outcome
+    end
+  end
+
+  defp run_catalog(host, path, ["sh", "-c", script], deadline) do
+    script = "export PATH=#{shell_path_assignment(path)}\n" <> script
+
+    case port_command(host, script, remaining(deadline), :infinity, stderr_to_stdout: false) do
+      {:exit, status, output} -> {output, status}
+      {:timeout, output} -> {output, 124}
+      {:transport_error, output} -> {output, 255}
+      {:error, reason} -> {diagnostic(reason), 1}
+    end
+  end
 
   @doc false
   def supported_route?(%{"accountId" => account_id, "sharedAccount" => slot} = route) do
@@ -468,27 +510,29 @@ defmodule Tightbeam.Harness.RecoveryProbe do
          model,
          timeout_ms
        ) do
+    model_args = if model, do: ["--model", model], else: []
+
     args = [
       "-p",
       "--tools",
       "",
-      "--model",
-      model,
       "--safe-mode",
       "--strict-mcp-config",
       "--no-session-persistence",
       "--output-format",
-      "json",
-      @prompt
+      "json"
     ]
 
-    case run_cli(binary, args, "claude", host_config, path, home, @error_limit,
+    args = args ++ model_args ++ [@prompt]
+
+    case run_cli(binary, args, "claude", host_config, path, home, @help_output_limit,
            timeout_ms: timeout_ms,
+           capture_stdout: true,
            credential_kind: credential_kind
          ) do
-      {:ok, _bounded_stderr} -> {:succeeded, nil}
-      {:exit, status, error} when status != 0 -> {:failed, error}
-      {:timeout, error} -> {:inconclusive, error}
+      {:ok, output} -> claude_outcome(0, output)
+      {:exit, status, output} -> claude_outcome(status, output)
+      {:timeout, output} -> {:inconclusive, output}
       {:transport_error, output} -> {:inconclusive, diagnostic(output)}
       {:error, reason} -> {:failed, diagnostic(reason)}
     end
@@ -543,7 +587,7 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         error = codex_error(output)
 
         if model_not_offered?(error),
-          do: {:uncheckable, error},
+          do: {:model_unavailable, error},
           else: {:failed, error}
 
       {:timeout, output} ->
@@ -554,6 +598,50 @@ defmodule Tightbeam.Harness.RecoveryProbe do
 
       {:error, reason} ->
         {:failed, diagnostic(reason)}
+    end
+  end
+
+  # Claude can print `subtype: "success"` with `is_error: true`. The
+  # provider's printable result is on stdout even when the CLI exits nonzero.
+  defp claude_outcome(status, output) do
+    result =
+      output
+      |> String.split("\n")
+      |> Enum.find_value(fn line ->
+        case JSON.decode(String.trim(line)) do
+          {:ok, %{"type" => "result", "is_error" => true, "result" => error}}
+          when is_binary(error) ->
+            error
+
+          _ ->
+            nil
+        end
+      end)
+
+    cond do
+      is_binary(result) ->
+        message = String.downcase(result)
+
+        if String.contains?(message, "model") and
+             String.contains?(message, [
+               "model_not_found",
+               "not found",
+               "may not exist",
+               "do not have access"
+             ]) do
+          {:model_unavailable, result}
+        else
+          {:failed, result}
+        end
+
+      status == 0 ->
+        {:succeeded, nil}
+
+      String.trim(output) == "" ->
+        {:failed, "Claude exited with status #{status} without an error message"}
+
+      true ->
+        {:failed, output}
     end
   end
 
@@ -773,6 +861,8 @@ defmodule Tightbeam.Harness.RecoveryProbe do
         {:timeout, captured}
     end
   end
+
+  defp append_bounded(existing, data, :infinity), do: existing <> data
 
   defp append_bounded(existing, data, limit) do
     remaining = max(limit - byte_size(existing), 0)
