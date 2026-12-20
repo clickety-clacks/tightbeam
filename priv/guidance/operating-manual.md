@@ -111,6 +111,10 @@ tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
   --choices-json '["Proceed", "Defer"]' --reply
 ```
 
+`harklight-send --thread <value>` passes the value unchanged to the Harklight
+Agent's `send --thread`. The message keeps its thread when you revise it or
+update its Progress.
+
 When you connect a gateway to Harklight, give Tightbeam its own identity and
 state directories, never `harklight-agent`'s defaults, which belong to the
 `harklight-agent` that the person or their own agents run.

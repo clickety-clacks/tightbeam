@@ -268,6 +268,7 @@ pub enum Command {
         importance: Option<String>,
         stake: Option<String>,
         by_when: Option<String>,
+        thread: Option<String>,
         reply: bool,
         body: Option<String>,
         choices: Vec<String>,
@@ -1302,6 +1303,7 @@ COMMANDS:
   harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>]
       [--type fyi|request|progress] [--kind blocker|success]
       [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>]
+      [--thread <value>]
       [--reply] [--supersedes <id>]... [--memento <value>]...
       [--body <text>] [--choices-json <array>] [--choice-groups-json <array>]
       [--files-json <array>] [--answer-ui <path>]
@@ -1342,6 +1344,7 @@ COMMANDS:
       Later commands for the message or conversation use its connection without --account.
       {{HARKLIGHT_MEMENTOS}}
       Repeat --memento <value> to attach exact ordered strings; omission supplies none.
+      --thread is passed unchanged to the Harklight Agent's send --thread.
   harklight-briefings-catchup [--limit <count>] [--rule <name>]
       Reconcile all of your open decision requests, stage every disposition, and
       admit at most the requested number of uncovered briefings (default: stage only).
@@ -3747,6 +3750,7 @@ fn parse_flags(
                             | "importance"
                             | "stake"
                             | "by-when"
+                            | "thread"
                             | "reply"
                             | "body"
                             | "decision-request-id"
@@ -3768,7 +3772,7 @@ fn parse_flags(
                     )
                 })
             {
-                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--reply] [--supersedes <id>]... [--memento <value>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
+                return Err("usage: tightbeam harklight-send --session new|<handle> --sender-id <id> --title <text> [--account <name>] [--type fyi|request|progress] [--kind blocker|success] [--importance low|normal|high|now] [--stake <text>] [--by-when <RFC3339>] [--thread <value>] [--reply] [--supersedes <id>]... [--memento <value>]... [--body <text>] [--choices-json <array>] [--choice-groups-json <array>] [--files-json <array>] [--answer-ui <path>] [--vendor-session-id <id>] [--decision-request-id <dr_id>] [--filing-wake-id <wake_id>] [--progress <0..100> --progress-stage <label> [--progress-note <text>]] [--progress-plan-json <object>] [--blocked <reason>] [--next-update-due <when>]".to_owned());
             }
             let progress = flags
                 .get("progress")
@@ -3859,6 +3863,9 @@ fn parse_flags(
                         .map_err(|_| format!("--{name} must be a JSON array of strings")),
                 }
             };
+            if parsed.missing_values.contains("thread") {
+                return Err("--thread requires a value".to_owned());
+            }
             let sender_identity = identity(flags)?;
             Ok(Command::HarklightSend {
                 identity: sender_identity,
@@ -3870,6 +3877,7 @@ fn parse_flags(
                 importance: flags.get("importance").cloned(),
                 stake: flags.get("stake").cloned(),
                 by_when: flags.get("by-when").cloned(),
+                thread: flags.get("thread").cloned(),
                 reply: flags.contains_key("reply"),
                 body: flags.get("body").cloned(),
                 choices: list("choices-json")?,
@@ -7068,6 +7076,7 @@ mod tests {
                 importance: Some("high".to_owned()),
                 stake: Some("the demo slips".to_owned()),
                 by_when: Some("2026-11-01T17:00:00Z".to_owned()),
+                thread: None,
                 reply: true,
                 body: None,
                 choices: vec!["Yes".to_owned(), "No".to_owned()],
