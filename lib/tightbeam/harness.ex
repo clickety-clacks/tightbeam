@@ -1028,7 +1028,10 @@ defmodule Tightbeam.Harness do
           :ready
 
         statuses != [] and
-            Enum.all?(statuses, &(&1 in [{:needs_onboarding, :missing}, {:needs_onboarding, :revoked}])) ->
+            Enum.all?(
+              statuses,
+              &(&1 in [{:needs_onboarding, :missing}, {:needs_onboarding, :revoked}])
+            ) ->
           :unavailable
 
         true ->

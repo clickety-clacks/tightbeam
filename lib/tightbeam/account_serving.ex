@@ -42,11 +42,14 @@ defmodule Tightbeam.AccountServing do
            """,
            [harness, host]
          ) do
-      [[id]] -> choose_serving_in_txn(txn, harness, host, id, revision, "initial")
+      [[id]] ->
+        choose_serving_in_txn(txn, harness, host, id, revision, "initial")
+
       _ when is_binary(slot) and slot != "shared" ->
         choose_serving_in_txn(txn, harness, host, nil, revision, "initial")
 
-      _ -> :ok
+      _ ->
+        :ok
     end
   end
 

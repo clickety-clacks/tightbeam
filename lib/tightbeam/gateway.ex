@@ -10369,7 +10369,10 @@ defmodule Tightbeam.Gateway do
     harness = routed.harness
     slot = Map.get(routed, :account_slot, "shared")
 
-    if Tightbeam.HarnessRouteCustody.turn_parked_in_txn?(txn, {Harness.parse!(harness).id(), slot, host}) do
+    if Tightbeam.HarnessRouteCustody.turn_parked_in_txn?(
+         txn,
+         {Harness.parse!(harness).id(), slot, host}
+       ) do
       {:error,
        %{
          code: "harness_fenced",

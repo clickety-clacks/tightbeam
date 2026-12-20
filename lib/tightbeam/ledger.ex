@@ -1203,8 +1203,11 @@ defmodule Tightbeam.Ledger do
           do: :held,
           else: {id, slot, signed_in_at}
 
-      [] -> :legacy
-      _ -> :held
+      [] ->
+        :legacy
+
+      _ ->
+        :held
     end
   end
 

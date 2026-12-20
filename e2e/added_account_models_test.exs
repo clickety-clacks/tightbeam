@@ -108,6 +108,7 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
            failure(ctx, "serving account model was hidden by the shared incident")
 
     assert incidents(ctx) == ["open"]
+
     assert [%{"adapterKey" => _}] =
              Substrate.query(ctx.base_dir, "SELECT adapterKey FROM harness_park_fences")
 
@@ -129,7 +130,10 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
   end
 
   defp serving_account(ctx) do
-    case Substrate.query(ctx.base_dir, "SELECT accountId FROM account_serving WHERE harness='codex'") do
+    case Substrate.query(
+           ctx.base_dir,
+           "SELECT accountId FROM account_serving WHERE harness='codex'"
+         ) do
       [%{"accountId" => id}] -> id
       [] -> nil
     end
