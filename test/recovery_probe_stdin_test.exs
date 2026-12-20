@@ -97,6 +97,7 @@ defmodule Tightbeam.RecoveryProbeStdinTest do
   test "Claude recovery records the JSON error even when the result subtype says success", ctx do
     File.ln_s!(real_node!(), Path.join(ctx.tmp_dir, "node"))
     with_fixture_path(ctx.tmp_dir)
+    fake_claude_adapter!(ctx.tmp_dir)
 
     error = "Failed to authenticate: OAuth session expired and could not be refreshed"
     result = JSON.encode!(%{type: "result", subtype: "success", is_error: true, result: error})

@@ -511,18 +511,17 @@ defmodule Tightbeam.Harness.RecoveryProbe do
        ) do
     model_args = if model, do: ["--model", model], else: []
 
-    args = [
-      "-p",
-      "--tools",
-      "",
-      "--safe-mode",
-      "--strict-mcp-config",
-      "--no-session-persistence",
-      "--output-format",
-      "json"
-    ]
-
-    args = args ++ model_args ++ [@prompt]
+    args =
+      ["-p", "--tools", ""] ++
+        model_args ++
+        [
+          "--safe-mode",
+          "--strict-mcp-config",
+          "--no-session-persistence",
+          "--output-format",
+          "json",
+          @prompt
+        ]
 
     case run_cli(binary, args, "claude", host_config, path, home, @help_output_limit,
            timeout_ms: timeout_ms,
