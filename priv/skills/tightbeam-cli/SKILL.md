@@ -249,6 +249,17 @@ the recipient run sooner. When your instruction to an assignment's holder change
 correction with `--assignment <assignment-id> --replace-queued`, or withdraw a pending wake
 with `tightbeam cancel-wake <wake-id>`.
 
+When you may have to send a wake again, for example after a lost response or from a script
+that retries, give it `--key <unique-key>`. The same caller sending the same key gets the
+first result back, and the message arrives once. The key works on an immediate wake without
+`--assignment` and on fact, predicate and after-turn waits; other wakes ignore it with a
+warning.
+
+A plain wake (no `--cron`, `--when-fact` or `--assignment`) to a session that has already
+retired goes to its nearest live parent, or the owner's Main, and opens by saying who it was
+first meant for. The response then has `redirectedFrom` and `redirectedTo`. When no live
+successor exists, the command fails with `session_retired` and sends nothing.
+
 Use `tightbeam operator-ask --question "..." --note "..." --assignment <assignment-id>`
 when work needs an owner decision:
 the question contains everything needed to understand the choice; the note holds

@@ -9030,6 +9030,7 @@ defmodule Tightbeam.Gateway do
           wake_response(wake)
           |> maybe_add_wait_reason(wake)
           |> maybe_add_replaced_wake_ids(wake)
+          |> maybe_add_redirect(wake)
           |> maybe_add_producer_warning(wake)
           |> maybe_add_after_fact_hint(db, p)
         else
@@ -9057,14 +9058,14 @@ defmodule Tightbeam.Gateway do
     if prior do
       wake =
         Wakes.get_in_txn(txn, prior.session_key)
-        |> replay_wake_replacement_in_txn(txn, call.origin, p.idempotency_key)
+        |> replay_wake_response_in_txn(txn, call.origin, p.idempotency_key)
 
       if is_map(wake),
         do: Tightbeam.Firehose.Publisher.maybe_observed_accepted_in_txn(txn, call)
 
       wake
     else
-      wake = schedule_wake_in_txn(txn, call, session_key, due_at)
+      {call, wake} = schedule_or_redirect_wake_in_txn(txn, call, session_key, due_at)
 
       {assignment_item, wake} =
         if is_map(wake), do: Map.pop(wake, :firehose_assignment_item), else: {nil, wake}
@@ -9077,14 +9078,16 @@ defmodule Tightbeam.Gateway do
           session_key: wake.wake_id
         })
 
-        if Map.has_key?(wake, :replaced_wake_ids) do
+        replayed = replayed_wake_fields(wake)
+
+        if replayed != %{} do
           DB.Txn.q(
             txn,
             "UPDATE wire_idempotency SET responseJson=?3 WHERE ownerUserId=?1 AND operation='wake' AND idempotencyKey=?2",
             [
               call.origin,
               p.idempotency_key,
-              JSON.encode!(%{replacedWakeIds: wake.replaced_wake_ids})
+              JSON.encode!(replayed)
             ]
           )
         end
@@ -9098,6 +9101,44 @@ defmodule Tightbeam.Gateway do
       warn_unserved_condition_in_txn(txn, wake, p[:condition_kind])
       |> warn_missing_wait_reason(call, due_at)
     end
+  end
+
+  # A plain wake to a session that has already retired goes where retirement
+  # sends the wakes still pending then, and tells the reader who it was for.
+  defp schedule_or_redirect_wake_in_txn(txn, call, session_key, due_at) do
+    case if(plain_wake?(call), do: Org.retired_successor_in_txn(txn, session_key)) do
+      nil ->
+        {call, schedule_wake_in_txn(txn, call, session_key, due_at)}
+
+      {_retired, nil} ->
+        {call,
+         %{
+           code: "session_retired",
+           message:
+             "session #{session_key} has retired and has no live successor; nothing was sent"
+         }}
+
+      {retired, successor} ->
+        prompt =
+          "[This message was first meant for \"#{retired.display_name}\" (#{session_key}), " <>
+            "which has retired.]\n\n" <> call.params.prompt
+
+        call = %{call | session_key: successor, params: %{call.params | prompt: prompt}}
+        wake = schedule_wake_in_txn(txn, call, successor, due_at)
+
+        if is_map(wake) and is_binary(wake[:wake_id]),
+          do: {call, Map.merge(wake, %{redirected_from: session_key, redirected_to: successor})},
+          else: {call, wake}
+    end
+  end
+
+  # Rule remedies and lineage wakes choose their own recipients.
+  defp plain_wake?(%{principal: {:remedy, _}}), do: false
+
+  defp plain_wake?(%{params: p} = call) do
+    is_nil(Map.get(call, :target_role)) and is_nil(p[:cron]) and is_nil(p[:condition_kind]) and
+      is_nil(p[:predicate]) and p[:after_turn] != true and p[:replace_queued] != true and
+      is_nil(p[:assignment_id]) and is_nil(p[:reresolve])
   end
 
   defp warn_missing_wait_reason(%{wake_id: _} = wake, %{principal: {:session, _}} = call, due_at) do
@@ -9121,22 +9162,43 @@ defmodule Tightbeam.Gateway do
 
   defp warn_missing_wait_reason(wake, _call, _due_at), do: wake
 
-  defp replay_wake_replacement_in_txn(wake, txn, owner, key) when is_map(wake) do
+  # What a repeated key must return that the wake row does not hold.
+  @replayed_wake_fields %{
+    replaced_wake_ids: "replacedWakeIds",
+    redirected_from: "redirectedFrom",
+    redirected_to: "redirectedTo"
+  }
+
+  defp replayed_wake_fields(wake) do
+    for {field, name} <- @replayed_wake_fields, Map.has_key?(wake, field), into: %{} do
+      {name, Map.fetch!(wake, field)}
+    end
+  end
+
+  defp replay_wake_response_in_txn(wake, txn, owner, key) when is_map(wake) do
     case DB.Txn.q(
            txn,
            "SELECT responseJson FROM wire_idempotency WHERE ownerUserId=?1 AND operation='wake' AND idempotencyKey=?2",
            [owner, key]
          ) do
       [[response]] when is_binary(response) ->
-        %{"replacedWakeIds" => ids} = JSON.decode!(response)
-        Map.put(wake, :replaced_wake_ids, ids)
+        stored = JSON.decode!(response)
+
+        for {field, name} <- @replayed_wake_fields, Map.has_key?(stored, name), into: wake do
+          {field, Map.fetch!(stored, name)}
+        end
 
       [[nil]] ->
         wake
     end
   end
 
-  defp replay_wake_replacement_in_txn(wake, _txn, _owner, _key), do: wake
+  defp replay_wake_response_in_txn(wake, _txn, _owner, _key), do: wake
+
+  defp maybe_add_redirect(response, %{redirected_from: from, redirected_to: to}),
+    do: Map.merge(response, %{redirected_from: from, redirected_to: to})
+
+  defp maybe_add_redirect(response, _wake), do: response
 
   defp maybe_add_replaced_wake_ids(response, %{replaced_wake_ids: ids}),
     do: Map.put(response, :replaced_wake_ids, ids)

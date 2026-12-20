@@ -1064,7 +1064,7 @@ COMMANDS:
   wake (--session <key> | --role <name> | --user <id>) --prompt "<text>"
        [--after 30s|5m|2h] [--at <epochMs>] [--cron "<schedule>"] [--assignment <id>] [--replace-queued]
        [--class fyi|status-query|input-needed|blocker|algedonic]
-       [--prod-id <id>] [--wait-reason <reason>]
+       [--prod-id <id>] [--wait-reason <reason>] [--key <idempotencyKey>]
       Condition wake:
         tightbeam wake (--session <key> | --role <name> | --user <id>)
           --when-fact <kind> [--when-scope <scope>]
@@ -1087,6 +1087,15 @@ COMMANDS:
       --at = a scheduled wake that fires later. A wake ALWAYS carries a prompt —
       there is no content-free ping. This is how you DM or nudge another
       session (or yourself).
+      --key makes a retry safe: the same caller sending the same key again gets
+      the first wake's result, and the message arrives once. It applies to
+      immediate wakes without --assignment and to the condition, dependency and
+      after-turn forms below; other forms ignore it with a warning.
+      A wake to a --session that has already retired goes to its nearest live
+      parent, or its owner's Main, and opens by saying who it was first meant
+      for. The response names both in redirectedFrom and redirectedTo. With no
+      live successor the command fails with session_retired and sends nothing.
+      This does not apply to --cron, --when-fact or --assignment wakes.
       An assignment on an immediate wake is a message reference, not a wait.
       A matching fact or fallback delivers a new notification turn.
       It never resumes or replays prior work. The fact stamp reports why the prompt arrived.
@@ -3238,7 +3247,11 @@ fn parse_flags(
                     "--predicate/--after-turn cannot be combined with --when-fact".to_owned(),
                 );
             }
-            let idempotency_key = if condition_kind.is_some() || wait {
+            let plain_immediate = after_ms.is_none()
+                && at.is_none()
+                && cron.is_none()
+                && assignment_id.is_none();
+            let idempotency_key = if condition_kind.is_some() || wait || plain_immediate {
                 nonempty(flags, "key")
             } else {
                 None
