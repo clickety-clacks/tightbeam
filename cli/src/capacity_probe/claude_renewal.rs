@@ -76,12 +76,7 @@ pub(super) fn renew(home: &Path, binary: &Path) -> Result<i32, RunError> {
     Ok(status)
 }
 
-fn claude(
-    home: &Path,
-    binary: &Path,
-    args: [&str; 2],
-    deadline: Instant,
-) -> Result<i32, RunError> {
+fn claude(home: &Path, binary: &Path, args: [&str; 2], deadline: Instant) -> Result<i32, RunError> {
     let mut command = Command::new(binary);
     command
         .args(args)
@@ -98,20 +93,15 @@ fn claude(
         .stderr(Stdio::null())
         .process_group(0);
 
-    let (_, status) = supervise(
-        command,
-        "Claude credential renewal",
-        deadline,
-        |child| {
-            while !child.exited()? {
-                if let Some(error) = child.interrupted().or_else(|| child.expired()) {
-                    return Err(error);
-                }
-                child.wait(None);
+    let (_, status) = supervise(command, "Claude credential renewal", deadline, |child| {
+        while !child.exited()? {
+            if let Some(error) = child.interrupted().or_else(|| child.expired()) {
+                return Err(error);
             }
-            Ok(())
-        },
-    )?;
+            child.wait(None);
+        }
+        Ok(())
+    })?;
 
     if status.signal().is_some() {
         warn("child terminated by signal");

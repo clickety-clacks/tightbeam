@@ -114,19 +114,21 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
     assert File.read!(Path.join(stand_in_dir, "requests.log")) =~ "POST /v1/oauth/token"
 
     # The writer lease was settled, so Claude starts in the same home.
-    cli(ctx, [
-      "spawn",
-      "--display",
-      "Claude after renewal",
-      "--name",
-      "e2e:after-renewal",
-      "--harness",
-      "claude",
-      "--key",
-      "after-renewal-#{System.unique_integer([:positive])}",
-      "--as-user",
-      user
-    ])
+    if answer == :renewed do
+      cli(ctx, [
+        "spawn",
+        "--display",
+        "Claude after renewal",
+        "--name",
+        "e2e:after-renewal",
+        "--harness",
+        "claude",
+        "--key",
+        "after-renewal-#{System.unique_integer([:positive])}",
+        "--as-user",
+        user
+      ])
+    end
 
     assert_rows(ctx, rows)
   end
@@ -218,7 +220,12 @@ defmodule Tightbeam.E2E.ClaudeSignInRenewalTest do
       umask 077
       mkdir -p "$CLAUDE_CONFIG_DIR"
       cat '#{dir}/login.json' > "$CLAUDE_CONFIG_DIR/.credentials.json"
+      printf '%s\\n' '{"hasCompletedOnboarding":true}' > "$CLAUDE_CONFIG_DIR/.claude.json"
       echo "Login successful."
+      exit 0
+    fi
+    if [ "$1" = auth ] && [ "$2" = status ] && [ "$3" = --json ]; then
+      printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","configDirectory":"%s"}\\n' "$CLAUDE_CONFIG_DIR"
       exit 0
     fi
     case " $* " in
