@@ -182,8 +182,10 @@ defmodule Tightbeam.Capacity.Service do
          {:ok, %{target: target, home: home}} <- Credentials.account_target(config, account) do
       path = Credentials.credential_path(home, module.credential_provider())
 
+      metadata_context = Map.put(target, :options, %{sh: stdout_runner(config)})
+
       renewal =
-        Support.renewal_by_file(Map.put(target, :options, %{sh: target.sh}), path, fn ->
+        Support.renewal_by_file(metadata_context, path, fn ->
           renew_capacity_login(config, account, module)
         end)
 
@@ -245,7 +247,7 @@ defmodule Tightbeam.Capacity.Service do
       module ->
         case Credentials.account_target(config, account) do
           {:ok, %{target: target, home: home}} ->
-            target = Map.put(target, :sh, config[:sh_out] || (&Support.system_cmd_out/1))
+            target = Map.put(target, :sh, stdout_runner(config))
 
             request = %{
               account: account,
@@ -263,6 +265,8 @@ defmodule Tightbeam.Capacity.Service do
         end
     end
   end
+
+  defp stdout_runner(config), do: config[:sh_out] || (&Support.system_cmd_out/1)
 
   defp now, do: System.system_time(:millisecond)
 end
