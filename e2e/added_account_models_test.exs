@@ -184,7 +184,10 @@ defmodule Tightbeam.E2E.AddedAccountModelsTest do
     cli!(ctx, ["onboard", "openai"], [path])
 
     assert await(fn -> usage_incidents(ctx) == [%{"id" => hold, "state" => "resolved"}] end),
-           failure(ctx, "shared usage recovery did not finish: #{inspect(recovery_checks(ctx, hold))}")
+           failure(
+             ctx,
+             "shared usage recovery did not finish: #{inspect(recovery_checks(ctx, hold))}"
+           )
 
     assert [%{"sharedAccount" => "shared", "outcome" => "succeeded"}] =
              Enum.map(recovery_checks(ctx, hold), &Map.take(&1, ["sharedAccount", "outcome"]))
