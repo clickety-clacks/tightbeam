@@ -125,7 +125,9 @@ the map.
   a Codex session on the real adapter and requires the session status and the
   speed Codex asks the model for to follow, including for a session that starts
   on Ultrafast. A usage limit the model server answers with must put the
-  Codex route on hold at once. An agent whose wake or dispatch brief fails on a
+  Codex route on hold at once, and so must one that meets Codex's start-up
+  check after a gateway restart: the messages sent meanwhile must run once the
+  account has usage again, or on a second account that has room. An agent whose wake or dispatch brief fails on a
   rate limit that is not a used-up account must be told it was not delivered.
   A turn Codex fails for another reason (the model
   is unsupported or overloaded, requests are throttled, the context is full)
@@ -143,7 +145,8 @@ the map.
   runs out must hand its agents to the one with room, with no hold. When no
   account has room, or automatic switching is off, the hold must stay while
   usage is out, lift by itself when usage returns, and let the queued messages
-  run. A Codex agent moved between accounts while a background task it started
+  run. A message refused on both accounts, once or repeatedly, must then have
+  its answer in the chat exactly once. A Codex agent moved between accounts while a background task it started
   is still running must keep its conversation, leave one copy running, and not
   be woken by the end of the task.
 - **harklight**: the Harklight compatibility harness in

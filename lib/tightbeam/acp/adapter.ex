@@ -277,10 +277,42 @@ defmodule Tightbeam.Acp.Adapter do
 
   # `:noproc` stays an ATOM: it means the adapter was ALREADY dead when the call
   # went out, so this call carries no reason of its own and the caller should
-  # prefer the coordinator's record of the death. Every other exit yields text.
+  # prefer the coordinator's record of the death. A start refused because the
+  # account is out of usage keeps the provider's error, for start_refusal/1.
+  # Every other exit yields text.
   defp unavailable_reason({:noproc, {GenServer, :call, _args}}), do: :noproc
-  defp unavailable_reason({reason, {GenServer, :call, _args}}), do: failure_text(reason)
-  defp unavailable_reason(reason), do: failure_text(reason)
+  defp unavailable_reason({reason, {GenServer, :call, _args}}), do: unavailable_reason(reason)
+
+  defp unavailable_reason(reason) do
+    case account_limit(reason) do
+      nil -> failure_text(reason)
+      error -> {:account_limit, error}
+    end
+  end
+
+  @doc """
+  The provider's error when an adapter died because its start-up check found
+  the account out of usage, else nil. The engine itself works.
+  """
+  @spec account_limit(term()) :: term() | nil
+  def account_limit(reason) do
+    case ErrorDiagnostic.classified(reason) do
+      {:adapter_fault, %{reason: reason}} -> account_limit(reason)
+      {:gate_attestation_failed, {:account_limit, error}} -> error
+      _ -> nil
+    end
+  end
+
+  @doc """
+  Give a result that failed because the account was already out of usage when
+  its engine started the error a prompt on that account gets, so that callers
+  handle both the same way. Any other result is returned as it is.
+  """
+  @spec start_refusal(term()) :: term()
+  def start_refusal({:error, {:adapter_unavailable, {:account_limit, error}}}),
+    do: {:error, error}
+
+  def start_refusal(result), do: result
 
   @doc """
   Render an adapter DEATH reason as the one-line turn-facing text. The stderr
@@ -293,6 +325,9 @@ defmodule Tightbeam.Acp.Adapter do
 
   defp death_text({:adapter_fault, %{reason: reason, stderr: line}}),
     do: one_line("#{inspect(reason)}: #{line}")
+
+  defp death_text({:account_limit, %{"message" => message}}) when is_binary(message),
+    do: one_line("the account is out of usage: #{message}")
 
   defp death_text(reason), do: one_line(inspect(reason))
 
@@ -730,7 +765,7 @@ defmodule Tightbeam.Acp.Adapter do
 
             gate_log(
               opts,
-              "gate wiring-check FAIL detail=#{ErrorDiagnostic.classified(detail)} " <>
+              "gate wiring-check FAIL detail=#{gate_detail(detail)} " <>
                 "output=#{inspect(output)}" <> gate_diagnostic(detail)
             )
 
@@ -3411,7 +3446,7 @@ defmodule Tightbeam.Acp.Adapter do
              )
            ),
          {:ok, _} <- gate_step("session/set_mode", gate_mode(state, sid, request)) do
-      case gate_prompt(state.conn, sid) do
+      case gate_prompt(state, sid) do
         {:ok, output} ->
           case verify_guidance_hook(state, sid) do
             :ok -> {:ok, output}
@@ -3446,6 +3481,13 @@ defmodule Tightbeam.Acp.Adapter do
         )
       )
 
+  defp gate_detail(detail) do
+    case ErrorDiagnostic.classified(detail) do
+      {:account_limit, _error} -> "account_limit"
+      detail -> detail
+    end
+  end
+
   defp gate_diagnostic(detail) do
     case ErrorDiagnostic.of(detail) do
       nil -> ""
@@ -3459,7 +3501,7 @@ defmodule Tightbeam.Acp.Adapter do
   defp verify_guidance_hook(%{on_guidance_verified: nil}, _sid), do: :ok
   defp verify_guidance_hook(state, sid), do: state.on_guidance_verified.(sid)
 
-  defp gate_prompt(conn, sid) do
+  defp gate_prompt(%{conn: conn, harness: harness}, sid) do
     parent = self()
 
     Task.start(fn ->
@@ -3475,13 +3517,14 @@ defmodule Tightbeam.Acp.Adapter do
       send(parent, {:gate_attestation_prompt_done, sid, result})
     end)
 
-    gate_prompt_wait(sid, {[], []})
+    gate_prompt_wait(harness, sid, {[], []})
   end
 
-  defp gate_prompt_wait(sid, {output, raw_updates}) do
+  defp gate_prompt_wait(harness, sid, {output, raw_updates}) do
     receive do
       {:acp_notification, "session/update", %{"sessionId" => ^sid, "update" => update}} ->
         gate_prompt_wait(
+          harness,
           sid,
           {
             gate_update_output(update) ++ output,
@@ -3490,7 +3533,7 @@ defmodule Tightbeam.Acp.Adapter do
         )
 
       {:acp_notification, _method, _params} ->
-        gate_prompt_wait(sid, {output, raw_updates})
+        gate_prompt_wait(harness, sid, {output, raw_updates})
 
       {:gate_attestation_prompt_done, ^sid, result} ->
         collected = output |> Enum.reverse() |> Enum.join()
@@ -3502,13 +3545,39 @@ defmodule Tightbeam.Acp.Adapter do
               else: {:error, :no_marker, collected, raw_updates}
 
           {:error, error} ->
-            {:error, gate_failure(error, step: "session/prompt"), collected, raw_updates}
+            {:error, gate_prompt_failure(harness, error), collected, raw_updates}
         end
 
       {:acp_exit, status} ->
         {:error, gate_failure({:closed, status}, step: "session/prompt"),
          output |> Enum.reverse() |> Enum.join(), raw_updates}
     end
+  end
+
+  # The check's prompt uses the account like any turn. Its adapter says whether
+  # the provider refused it because the account is out of usage.
+  defp gate_prompt_failure(harness, error) do
+    reason = ErrorDiagnostic.classified(error)
+
+    evidence =
+      adapter_harness(harness).failure_evidence(reason, %{
+        origin: :turn,
+        stage: :prompt,
+        model: nil,
+        observed_at: System.system_time(:millisecond)
+      })
+
+    out_of_usage? =
+      evidence[:class] == "rate-limit-dead" and
+        (evidence[:authoritative?] == true or evidence[:account_quota?] == true)
+
+    if out_of_usage?,
+      do:
+        ErrorDiagnostic.diagnosed(
+          {:account_limit, reason},
+          ErrorDiagnostic.with_facts(error, step: "session/prompt")
+        ),
+      else: gate_failure(error, step: "session/prompt")
   end
 
   defp gate_update_output(%{

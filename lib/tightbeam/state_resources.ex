@@ -136,6 +136,9 @@ defmodule Tightbeam.StateResources do
   LEFT JOIN work_items AS wi ON wi.id = a.workItemId
   """
 
+  # `Wakes.health_redelivery_key/2` is the prefix and JSON [sessionKey, turnSeq].
+  @health_first_source "json_extract(substr(health.idempotencyKey, 1 + length('health-redelivery:')), '$[1]')"
+
   defp message_select(source) do
     """
     SELECT m.seq, m.id, m.sessionKey, m.role, m.messageType, m.content,
@@ -255,12 +258,15 @@ defmodule Tightbeam.StateResources do
             WHERE health.sessionKey = m.sessionKey
               AND health.sourceMessageId = direct.messageId
               AND direct.sessionKey = health.sessionKey
-              AND direct.seq > health.sourceTurnSeq
+              -- The key keeps the turn this record was made for. An account
+              -- re-arm moves sourceTurnSeq on to each redelivery that failed.
+              AND direct.seq > #{@health_first_source}
               AND (
-                direct.seq IN (health.redeliveryTurnSeq, health.cycleReleaseTurnSeq)
+                direct.seq IN (health.redeliveryTurnSeq, health.cycleReleaseTurnSeq, health.sourceTurnSeq)
                 OR (
-                  -- Re-arming clears the direct pointer after an adapter refusal.
-                  -- Require the copied enqueue fields and that turn's refusal.
+                  -- Re-arming clears the pointer to the failed redelivery. Require
+                  -- the copied enqueue fields and, unless the source has moved
+                  -- past that turn, its adapter refusal.
                   direct.status = 'failed'
                   AND direct.createdAt >= health.createdAt
                   AND (
@@ -275,12 +281,12 @@ defmodule Tightbeam.StateResources do
                   AND direct.assignmentId IS health.assignmentId
                   AND direct.jobRef IS health.jobRef
                   AND direct.requestRef IS health.requestRef
-                  AND EXISTS (
+                  AND (direct.seq < health.sourceTurnSeq OR EXISTS (
                     SELECT 1 FROM harness_health_observations AS refusal
                     WHERE refusal.correlationId = 'harness-turn:' || direct.seq || ':adapter_unavailable'
                       AND refusal.sessionKey = direct.sessionKey
                       AND refusal.evidenceKind = 'terminal-failure'
-                  )
+                  ))
                 )
               )
           )
