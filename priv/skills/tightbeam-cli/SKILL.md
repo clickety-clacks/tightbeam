@@ -304,9 +304,23 @@ projection. Never claim an effect that the returned result and durable rows do n
 
 ## Harklight threads
 
-`harklight-send --thread <value>` passes the value unchanged to the Harklight
-Agent's `send --thread`. The message keeps its thread when you revise it or
-update its Progress.
+A thread groups the messages that belong to one idea or piece of work. To start
+one, make a UUID and pass it as `--thread` on the first message about it:
+
+```sh
+tightbeam harklight-send --session new --sender-id "$HARKLIGHT_SENDER" \
+  --type fyi --title "Product update" --thread "$HARKLIGHT_THREAD"
+```
+
+Pass the same value, from the same sender ID, on every later message about it,
+whatever its type or conversation. Use a new value for a new idea. Keep the
+value where you will find it again, such as your work record. A message keeps
+its thread when it is revised, updated or answered, so only `harklight-send`
+takes `--thread`; Tightbeam passes the value on unchanged.
+
+A thread is not a memento. A memento is your own data, which Harklight stores
+and never interprets. A thread is for Harklight, whose apps may use it to group
+messages. Do not promise the person a particular grouped view.
 
 ## Harklight mementos
 

@@ -42,7 +42,7 @@ THREAD = "--Thread  a=b ☃\nline two "
 REQUIRED = [
     "setup",
     "send.fyi", "send.request_choices", "send.reply", "send.progress", "send.all_options", "send.answer_ui",
-    "send.thread", "revise.thread", "progress.thread", "settle.thread",
+    "send.thread", "revise.thread", "progress.thread", "answer.thread", "settle.thread",
     "progress.update", "capabilities.local",
     "listen.snapshot", "listen.after", "listen.expired_cursor", "listen.restart_catchup",
     "listen.reply_wake", "listen.answer_wake", "listen.chat_wake", "listen.seen_wake",
@@ -860,12 +860,13 @@ def progress_update(g, item, pct):
 
 
 def threads(g):
-    """--thread reaches the Server as given, and neither a revise nor a Progress update, which cannot name one, drops it."""
+    """--thread reaches the Server as given, and no revise, Progress update or answer drops it."""
     R = g.R
 
     def kept(op, item, changed, what):
-        got = g.item(item)[0].get("thread")
-        R.check(op, changed and got == THREAD, f"{what}: changed={changed} server thread={got!r}")
+        it = g.item(item)[0]
+        got = (it.get("message") or {}).get("thread")
+        R.check(op, changed and got == THREAD, f"{what}: changed={changed} message thread={got!r} group thread={it.get('thread')!r}")
 
     ok, d, raw = g.send("--type", "request", "--title", "threaded", "--choices-json", CHOICES, "--thread", THREAD)
     item = d.get("messageId")
@@ -874,6 +875,10 @@ def threads(g):
         rc, d, raw = g.tb("harklight-revise", "--message", item, "--base-revision", "1", "--title", "threaded, revised")
         title = (g.item(item)[0].get("message") or {}).get("title")
         kept("revise.thread", item, rc == 0 and title == "threaded, revised", f"revise rc={rc}" + ("" if rc == 0 else " " + raw))
+    if needs(R, ["answer.thread"], "the request with a thread", item):
+        rc, d, raw = g.person("answer", "--item-id", item, "--request-revision", "2", "--choice", "choice-1")
+        state = (g.item(item)[0].get("terminal") or {}).get("state")
+        kept("answer.thread", item, rc == 0 and state == "answered", f"answer rc={rc} state={state}" + ("" if rc == 0 else " " + raw))
     ok, d, raw = g.send("--type", "progress", "--title", "threaded progress", "--progress", "10", "--progress-stage", "Build", "--thread", THREAD)
     item = d.get("messageId")
     kept("send.thread", item, ok, "progress" + ("" if ok else " " + raw))

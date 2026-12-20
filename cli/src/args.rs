@@ -1344,7 +1344,9 @@ COMMANDS:
       Later commands for the message or conversation use its connection without --account.
       {{HARKLIGHT_MEMENTOS}}
       Repeat --memento <value> to attach exact ordered strings; omission supplies none.
-      --thread is passed unchanged to the Harklight Agent's send --thread.
+      --thread groups this message with the others about the same idea or piece of work. Make a UUID
+      for a new one and pass the same value, from the same sender ID, on every later message about
+      it. The message keeps it when revised, updated or answered. It is passed to Harklight unchanged.
   harklight-briefings-catchup [--limit <count>] [--rule <name>]
       Reconcile all of your open decision requests, stage every disposition, and
       admit at most the requested number of uncovered briefings (default: stage only).
