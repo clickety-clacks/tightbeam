@@ -859,7 +859,9 @@ defmodule Tightbeam.Harness.Claude do
 
     """
     if [ "$(/usr/bin/uname -s)" = Darwin ]; then
-      #{environment} node -e #{program} -- #{credential} #{kind} #{executable} #{args}
+      # Resolve PATH shims before replacing the target login's HOME.
+      probe_node=$(PATH=#{path} node -p 'process.execPath') || exit "$?"
+      #{environment} "$probe_node" -e #{program} -- #{credential} #{kind} #{executable} #{args}
     else
       #{ordinary}
     fi
