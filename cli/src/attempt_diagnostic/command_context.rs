@@ -49,6 +49,7 @@ impl CommandContext {
             // Do not claim that this command has that metadata until its
             // dedicated transport callers are explicitly integrated.
             IdentityCurrent
+            | GatewayVersion
             | GithubAuthCheck { .. }
             | Accounts {
                 action: AccountAction::List | AccountAction::Show(_),
@@ -380,6 +381,7 @@ fn dispatch_effect(command: &Command) -> EffectContract {
         },
         Help
         | CommandHelp(_)
+        | GatewayVersion
         | Doctor { .. }
         | SessionDiagnose { .. }
         | HarnessHealthEvidenceOther { .. }

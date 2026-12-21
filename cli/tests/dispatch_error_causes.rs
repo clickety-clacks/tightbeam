@@ -40,10 +40,14 @@ fn stderr(output: &Output) -> &str {
     std::str::from_utf8(&output.stderr).unwrap()
 }
 
-/// Answers one request with a 200 whose body is not JSON.
-fn malformed_gateway() -> (String, std::thread::JoinHandle<()>) {
+/// Answers one gateway request and returns its request line to the test.
+fn gateway_reply(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
     let worker = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream
@@ -70,20 +74,77 @@ fn malformed_gateway() -> (String, std::thread::JoinHandle<()>) {
             }
             assert!(count > 0, "request ended early");
         }
-        let body = "{not json";
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
         stream.write_all(response.as_bytes()).unwrap();
+        std::str::from_utf8(&received)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned()
     });
     (url, worker)
 }
 
 #[test]
+fn gateway_version_reports_only_advertised_metadata_without_a_session() {
+    let base = serde_json::json!({
+        "version": "0.1.18",
+        "build": 8281,
+        "sha": "abc1234",
+        "protocolVersion": 1
+    });
+    for features in [
+        None,
+        Some(serde_json::json!(["transcript-filters-v1"])),
+        Some(serde_json::json!([
+            "transcript-filters-v1",
+            "wake-successor-v1"
+        ])),
+    ] {
+        let mut expected = base.clone();
+        if let Some(features) = features {
+            expected["features"] = features;
+        }
+        let mut reply = expected.clone();
+        reply["adapters"] = serde_json::json!([]);
+        let root = Root::new();
+        let (url, worker) = gateway_reply("200 OK", &reply.to_string());
+        std::fs::write(
+            root.0.join("gateway.json"),
+            serde_json::json!({"url": url}).to_string(),
+        )
+        .unwrap();
+        let output = root.cli().arg("gateway-version").output().unwrap();
+        assert_eq!(worker.join().unwrap(), "GET /version HTTP/1.1");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn gateway_version_reports_a_missing_endpoint_as_failure() {
+    let root = Root::new();
+    let (url, worker) = gateway_reply("404 Not Found", r#"{"error":{"code":"not_found"}}"#);
+    let output = root
+        .cli()
+        .arg("gateway-version")
+        .env("TIGHTBEAM_URL", url)
+        .env("TIGHTBEAM_TOKEN", "synthetic-loopback-token")
+        .output()
+        .unwrap();
+    assert_eq!(worker.join().unwrap(), "GET /version HTTP/1.1");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(stderr(&output).contains("not_found"), "{output:?}");
+}
+
+#[test]
 fn session_diagnose_names_the_decoder_class_of_a_malformed_reply() {
     let root = Root::new();
-    let (url, worker) = malformed_gateway();
+    let (url, worker) = gateway_reply("200 OK", "{not json");
     let output = root
         .cli()
         .args(["session-diagnose", "--session", "seat", "--as-user", "fixture"])
