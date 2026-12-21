@@ -53,15 +53,23 @@ defmodule Tightbeam.AccountServing do
     end
   end
 
+  # Discovery can fill an absent default after a successful capacity read.
+  # An existing row, including an explicit selection of no account, wins.
+  def select_missing_shared_in_txn(txn, harness, host) do
+    with [] <-
+           Txn.q(txn, "SELECT 1 FROM account_serving WHERE harness=?1 AND host=?2", [
+             harness,
+             host
+           ]),
+         [[id]] <- ready_shared(txn, harness, host) do
+      {:ok, _} = choose_serving_in_txn(txn, harness, host, id, 0, "initial")
+    end
+
+    :ok
+  end
+
   defp restore_initial_shared(txn, harness, host, revision) do
-    case Txn.q(
-           txn,
-           """
-           SELECT id FROM provider_accounts
-           WHERE harness=?1 AND host=?2 AND slot='shared' AND loginState='signed_in' AND enabled=1
-           """,
-           [harness, host]
-         ) do
+    case ready_shared(txn, harness, host) do
       [[id]] ->
         choose_serving_in_txn(txn, harness, host, id, revision, "initial")
 
@@ -69,6 +77,17 @@ defmodule Tightbeam.AccountServing do
         Txn.q(txn, "DELETE FROM account_serving WHERE harness=?1 AND host=?2", [harness, host])
         Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
     end
+  end
+
+  defp ready_shared(txn, harness, host) do
+    Txn.q(
+      txn,
+      """
+      SELECT id FROM provider_accounts
+      WHERE harness=?1 AND host=?2 AND slot='shared' AND loginState='signed_in' AND enabled=1
+      """,
+      [harness, host]
+    )
   end
 
   def choose_serving_in_txn(txn, harness, host, account_id, revision, reason) do

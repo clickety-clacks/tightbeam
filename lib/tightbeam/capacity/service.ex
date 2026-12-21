@@ -8,6 +8,7 @@ defmodule Tightbeam.Capacity.Service do
 
   def start_link(config) do
     db = config.db
+    :ok = Discovery.restore_shared_selection(config)
 
     case Refresh.start_link(
            name: __MODULE__,
@@ -151,7 +152,8 @@ defmodule Tightbeam.Capacity.Service do
         outcome = read_only(config, account)
 
         case Collector.record(config.db, account, outcome, attempted_at, max(attempted_at, now()),
-               hub: Tightbeam.Firehose.Hub
+               hub: Tightbeam.Firehose.Hub,
+               provider_accounts_enabled: Map.get(config, :provider_accounts_enabled, false)
              ) do
           {:ok, _, current} ->
             maybe_renew_credential(config, account, outcome)
@@ -221,7 +223,7 @@ defmodule Tightbeam.Capacity.Service do
   # A shared login discovery found is unverified until its provider answers.
   defp maybe_mark_found_login(config, %{"loginState" => state} = account, {:ok, _sample})
        when state in ["unknown", "needs_sign_in"],
-    do: AccountLogin.mark_found_login_working(config.db, account)
+       do: AccountLogin.mark_found_login_working(config.db, account)
 
   defp maybe_mark_found_login(_config, _account, _outcome), do: :ok
 

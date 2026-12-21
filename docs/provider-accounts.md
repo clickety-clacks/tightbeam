@@ -71,6 +71,8 @@ Restarting a session's engine through assignment repair (`restart` or `resume`) 
 
 Each harness adapter reads its own capacity through `capacity_usage/2`, for each account's own login home. Claude and Codex report their plan usage, and Antigravity reports its usage for the shared login and for each account. Pi does not report usage to Tightbeam, so capacity for its accounts reads `CAPACITY_UNSUPPORTED`.
 
+A successful Antigravity capacity read verifies a shared login discovered on a host. If the host has no serving selection for Antigravity, that shared login becomes the default for unpinned sessions and is marked as serving in capacity output. This also applies to already verified shared logins with no selection.
+
 ## Automatic switching
 
 Automatic switching is a separate per-harness setting, available for every harness. It starts off. `tightbeam config set account-switching on --harness codex` enables it for Codex. The command emits a warning to check whether your agreement with the harness provider allows switching between accounts. Use `config get account-switching` to see each harness's setting.

@@ -92,21 +92,23 @@ defmodule Tightbeam.HarnessHealth.AccountLogin do
   for that hold.
   """
   def mark_found_login_working(db, %{"id" => id}) do
-    DB.transaction(db, fn txn ->
-      Txn.q(
-        txn,
-        """
-        UPDATE provider_accounts SET loginState = 'signed_in', loginReason = 'ok',
-          updatedAt = ?2, rowVersion = MAX(rowVersion + 1, ?2)
-        WHERE id = ?1 AND slot = 'shared' AND signedInAt IS NULL
-          AND loginState IN ('unknown', 'needs_sign_in') AND loginReason = 'never_verified'
-        """,
-        [id, System.system_time(:millisecond)]
-      )
+    DB.transaction(db, &mark_found_login_working_in_txn(&1, id))
+  end
 
-      if Txn.changes(txn) == 1, do: Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
-      :ok
-    end)
+  def mark_found_login_working_in_txn(txn, id) do
+    Txn.q(
+      txn,
+      """
+      UPDATE provider_accounts SET loginState = 'signed_in', loginReason = 'ok',
+        updatedAt = ?2, rowVersion = MAX(rowVersion + 1, ?2)
+      WHERE id = ?1 AND slot = 'shared' AND signedInAt IS NULL
+        AND loginState IN ('unknown', 'needs_sign_in') AND loginReason = 'never_verified'
+      """,
+      [id, System.system_time(:millisecond)]
+    )
+
+    if Txn.changes(txn) == 1, do: Tightbeam.CoordinatorHoldDecisions.changed_in_txn(txn)
+    :ok
   end
 
   def confirmed_login_failure_in_txn(txn, id, signed_in_at) do

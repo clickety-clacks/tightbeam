@@ -3,9 +3,10 @@ defmodule Tightbeam.Capacity.Collector do
 
   require Logger
 
-  alias Tightbeam.{DB, ErrorDiagnostic, ProviderAccounts}
+  alias Tightbeam.{AccountServing, DB, ErrorDiagnostic, Harness, ProviderAccounts}
   alias Tightbeam.Capacity.{Selection, Store}
   alias Tightbeam.Firehose.Publisher
+  alias Tightbeam.HarnessHealth.AccountLogin
 
   @login_generation ~w(id host provider harness kind slot identityKey signedInAt)
 
@@ -28,6 +29,7 @@ defmodule Tightbeam.Capacity.Collector do
              case Store.record_in_txn(txn, account_id, outcome, attempted_at, received_at) do
                {:ok, previous, next} ->
                  :ok = Selection.put_in_txn(txn, account_id, next)
+                 :ok = recognize_shared_login(txn, current, outcome, opts)
                  publish_change(txn, opts[:hub], account_id, previous, next)
                  {:ok, previous, next}
 
@@ -49,6 +51,24 @@ defmodule Tightbeam.Capacity.Collector do
         {:error, %{code: "HISTORY_PERSISTENCE_ERROR"}}
     end
   end
+
+  defp recognize_shared_login(
+         txn,
+         %{"id" => id, "host" => host, "harness" => harness, "slot" => "shared"},
+         {:ok, _sample},
+         opts
+       ) do
+    with true <- opts[:provider_accounts_enabled],
+         module when not is_nil(module) <- Harness.enabled_module(harness),
+         true <- Harness.discovers_capacity_shared_account?(module) do
+      :ok = AccountLogin.mark_found_login_working_in_txn(txn, id)
+      AccountServing.select_missing_shared_in_txn(txn, harness, host)
+    end
+
+    :ok
+  end
+
+  defp recognize_shared_login(_txn, _account, _outcome, _opts), do: :ok
 
   defp publish_change(txn, hub, id, previous, next) do
     if hub &&

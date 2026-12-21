@@ -2,16 +2,15 @@ defmodule Tightbeam.Capacity.Discovery do
   @moduledoc false
 
   # Registers the shared logins that registered harnesses already hold on each
-  # host. A harness opts in by implementing `capacity_shared_account/1`; nothing
-  # here names a harness. Registration records the account for capacity only:
-  # it adds no serving row, so it does not change where turns run. It runs when
-  # capacity starts and again on each capacity refresh cycle, so a host
+  # host. A harness opts in by implementing `capacity_shared_account/1`.
+  # Registration leaves account selection to a successful authenticated read.
+  # Discovery runs when capacity starts and again on each capacity refresh cycle, so a host
   # registered or provisioned later appears without a restart; a host that
   # already has the shared account is skipped.
 
   require Logger
 
-  alias Tightbeam.{Harness, Placement, ProviderAccounts}
+  alias Tightbeam.{AccountServing, DB, Harness, Placement, ProviderAccounts}
 
   @doc "Register missing shared accounts. Returns how many were added."
   def run(config) do
@@ -25,6 +24,25 @@ defmodule Tightbeam.Capacity.Discovery do
       added -> added + register(config, module, host, host_config)
     end
   end
+
+  # Recover defaults for formerly discovered logins before serving capacity
+  # snapshots. Startup can do this from the stored verification alone.
+  def restore_shared_selection(%{provider_accounts_enabled: true} = config) do
+    modules = Enum.filter(Harness.all(), &Harness.discovers_capacity_shared_account?/1)
+    hosts = Map.keys(Placement.hosts(config.base_dir, config.db))
+
+    if modules != [] do
+      DB.transaction(config.db, fn txn ->
+        for module <- modules, host <- hosts do
+          AccountServing.select_missing_shared_in_txn(txn, module.wire_name(), host)
+        end
+      end)
+    end
+
+    :ok
+  end
+
+  def restore_shared_selection(_config), do: :ok
 
   defp register(config, module, host, host_config) do
     with {:ok, target} <- Placement.account_target(config, host),
