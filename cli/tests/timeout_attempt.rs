@@ -375,18 +375,39 @@ impl Drop for CliRoot {
 }
 
 fn finish_cli(mut child: std::process::Child) -> std::process::Output {
+    // The full help text can exceed the pipe capacity. Drain both streams
+    // while the child runs so the deadline measures the command itself.
+    fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).unwrap();
+            bytes
+        })
+    }
+
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            return child.wait_with_output().unwrap();
+    let (status, timed_out) = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break (status, false);
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            let output = child.wait_with_output().unwrap();
-            panic!("CLI did not finish its one gateway exchange: {output:?}");
+            break (child.wait().unwrap(), true);
         }
         thread::sleep(Duration::from_millis(2));
-    }
+    };
+    let output = std::process::Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    };
+    assert!(
+        !timed_out,
+        "CLI did not finish its one gateway exchange: {output:?}"
+    );
+    output
 }
 
 fn generated_id(request: &str) -> String {
