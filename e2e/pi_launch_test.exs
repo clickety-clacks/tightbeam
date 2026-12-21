@@ -230,7 +230,9 @@ defmodule Tightbeam.E2E.PiLaunchTest do
       # Retiring a session stops its own process.
       cli!(cli, ["retire", "--session", shared, "--as-user", @user])
 
-      assert await_until(fn -> "pi:pi-session:#{shared}@satellite" not in running(sandbox.base) end),
+      assert await_until(fn ->
+               "pi:pi-session:#{shared}@satellite" not in running(sandbox.base)
+             end),
              "the retired session's process is still running: #{inspect(launches(sandbox.base))}"
     end
   end
@@ -624,6 +626,121 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     {Map.put(sandbox, :model_port, model_port), cli}
   end
 
+  # With provider accounts on, a Pi agent moved to another account keeps its
+  # conversation and leaves no process on the old one, and agents on both
+  # accounts carry on after a gateway restart: a message running when the
+  # gateway stops and one waiting behind it are each answered once. Pi has no
+  # background tasks, so nothing outlives a turn to wake an old copy.
+  test "with provider accounts on, a pi agent moved between accounts carries on after a restart",
+       context do
+    keys = Path.join([E2E.config().run_root, "tests", "pi-keys-move"])
+    File.mkdir_p!(keys)
+    File.chmod!(keys, 0o700)
+    key = Path.join(keys, "opencode-go-api-key")
+    File.write!(key, "synthetic-move-key")
+    File.chmod!(key, 0o600)
+
+    {sandbox, cli} =
+      boot_pi_gateway(context, [
+        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"},
+        {"TIGHTBEAM_CREDENTIALS_DIRECTORY", keys}
+      ])
+
+    onboard = ["onboard", "opencode-go", "--daemon-credential", "--as-user", @user]
+    sign_in!(sandbox, "synthetic-move-key", fn -> cli.(onboard) end)
+    onboard_account!(sandbox, "new", "synthetic-move-added-key")
+    %{"id" => shared} = account!(cli, "shared")
+    %{"id" => added} = account!(cli, &String.starts_with?(&1, "acct_"))
+    machine = E2E.machine()
+
+    mover = spawn_pi!(cli)
+    other = spawn_pi!(cli, ["--account", added])
+    Enum.each([mover, other], &answers!(sandbox, cli, &1))
+    assert [conversation] = conversations(sandbox.base, mover)
+    assert resident(sandbox.base, mover) == shared
+    assert "pi:pi-session:#{mover}@#{machine}" in running(sandbox.base)
+
+    cli!(cli, ["tune", "--session", mover, "--account", added, "--as-user", @user])
+    answers!(sandbox, cli, mover)
+    assert conversations(sandbox.base, mover) == [conversation], "the agent lost its conversation"
+    assert resident(sandbox.base, mover) == added
+
+    assert await_until(fn ->
+             "pi:pi-session:#{mover}@#{machine}" not in running(sandbox.base)
+           end),
+           "the old account still runs the moved agent: #{inspect(launches(sandbox.base))}"
+
+    assert "pi:#{added}@#{machine}" in running(sandbox.base)
+
+    # Each agent is answering one message when the gateway stops, and has
+    # another waiting behind it.
+    script = Path.join(sandbox.dir, "model-script.json")
+    working = File.read!(script)
+    slow = %{"text" => String.duplicate("working\n", 19) <> @reply, "slow" => 20}
+    rule = %{"id" => "pi-slow", "when" => %{"text" => "PI-SLOW-CHECK"}, "reply" => slow}
+    rules = working |> JSON.decode!() |> Map.update!("rules", &[rule | &1])
+    File.write!(script, JSON.encode!(rules))
+
+    sessions = [mover, other]
+    before = Map.new(sessions, &{&1, answers(sandbox.base, &1)})
+    conversations = Map.new(sessions, &{&1, conversations(sandbox.base, &1)})
+
+    for session <- sessions do
+      cli!(cli, [
+        "wake",
+        "--session",
+        session,
+        "--prompt",
+        "Say PI-SLOW-CHECK",
+        "--as-user",
+        @user
+      ])
+    end
+
+    assert await_until(fn -> Enum.all?(sessions, &running_turn?(sandbox.base, &1)) end),
+           "the slow messages did not start: #{inspect(Enum.map(sessions, &Substrate.turns_for_session(sandbox.base, &1)))}"
+
+    for session <- sessions do
+      cli!(cli, [
+        "wake",
+        "--session",
+        session,
+        "--prompt",
+        "Say PI-LAUNCH-CHECK",
+        "--as-user",
+        @user
+      ])
+    end
+
+    assert {:ok, sandbox} = Sandbox.restart(sandbox)
+
+    for session <- sessions do
+      assert await(
+               fn -> answers(sandbox.base, session) >= before[session] + 2 end,
+               @turn_wait_ms
+             ),
+             "a message running or waiting at the restart was not answered: " <>
+               inspect(Substrate.turns_for_session(sandbox.base, session)) <>
+               "\n" <> File.read!(sandbox.gateway.log_path)
+    end
+
+    Process.sleep(10_000)
+
+    for session <- sessions do
+      assert answers(sandbox.base, session) == before[session] + 2, "a message was answered twice"
+      assert conversations(sandbox.base, session) == conversations[session]
+
+      refute Enum.any?(
+               Substrate.turns_for_session(sandbox.base, session),
+               &(&1["status"] == "failed")
+             )
+    end
+
+    assert resident(sandbox.base, mover) == added
+    assert resident(sandbox.base, other) == added
+    File.write!(script, working)
+  end
+
   # Pi has no recovery check, so a hold on it can lift only at a reset. The
   # account that resets first here is not the one the waiting messages were on.
   @tag stands_in: "OpenCode Go's answer for a used-up plan, by the scripted model server"
@@ -815,6 +932,30 @@ defmodule Tightbeam.E2E.PiLaunchTest do
     end)
     |> Enum.find(& &1)
   end
+
+  # The conversations Tightbeam has loaded for this agent.
+  defp conversations(base, session) do
+    base
+    |> Substrate.query(
+      "SELECT DISTINCT harnessSessionId FROM harness_pointers WHERE sessionKey='#{session}'"
+    )
+    |> Enum.map(& &1["harnessSessionId"])
+  end
+
+  # The account the agent's latest conversation was loaded on.
+  defp resident(base, session) do
+    case Substrate.query(
+           base,
+           "SELECT r.accountId FROM harness_pointers p JOIN account_pointer_residency r " <>
+             "ON r.pointerId=p.id WHERE p.sessionKey='#{session}' ORDER BY p.id DESC LIMIT 1"
+         ) do
+      [%{"accountId" => account}] -> account
+      [] -> nil
+    end
+  end
+
+  defp running_turn?(base, session),
+    do: Enum.any?(Substrate.turns_for_session(base, session), &(&1["status"] == "running"))
 
   # Each Pi process the gateway launched, and why a refused one did not start.
   defp launches(base),

@@ -214,84 +214,91 @@ defmodule Tightbeam.E2E.AntigravitySignInRenewalTest do
   end
 
   # A login Tightbeam finds on the host is an unverified account until a usage
-  # read answers, and here none can. It must still serve turns. The order is the
-  # one an upgrade meets: the usage limit stops the login first, provider
-  # accounts then register it, and the message waiting on it runs at the reset.
-  @tag stands_in:
-         "Gemini's API, by the scripted model server; a turn here needs no Google sign-in"
-  test "a login found on the host runs its waiting message when its usage limit resets",
-       context do
-    ctx = journey_ctx(context)
-    {ctx, rows} = walk(ctx, ["J0"])
-    machine = E2E.machine()
+  # read answers, and here none can. It must still serve turns. With provider
+  # accounts off at first, the order is the one an upgrade meets: the usage limit
+  # stops the login first, provider accounts then register it, and the message
+  # waiting on it runs at the reset. With them on from the first start, the hold
+  # goes on with accounts on. Either way the gateway restarts during the hold,
+  # and the agent carries on after it.
+  for first <- ["0", "1"] do
+    @first first
+    @tag stands_in:
+           "Gemini's API, by the scripted model server; a turn here needs no Google sign-in"
+    test if(first == "1", do: "with provider accounts on from the start, ", else: "") <>
+           "a login found on the host runs its waiting message when its usage limit resets",
+         context do
+      ctx = journey_ctx(context)
+      {ctx, rows} = walk(ctx, ["J0"])
+      machine = E2E.machine()
 
-    agy = install_agy!()
-    native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-home"))
-    profile = Path.join([native, ".gemini", "antigravity-cli"])
+      agy = install_agy!()
+      native = Path.expand(Path.join(ctx.sandbox.dir, "antigravity-home"))
+      profile = Path.join([native, ".gemini", "antigravity-cli"])
 
-    for dir <- [native, Path.join(native, ".gemini"), profile] do
-      File.mkdir_p!(dir)
-      File.chmod!(dir, 0o700)
-    end
+      for dir <- [native, Path.join(native, ".gemini"), profile] do
+        File.mkdir_p!(dir)
+        File.chmod!(dir, 0o700)
+      end
 
-    token = Path.join(profile, "antigravity-oauth-token")
-    File.write!(token, @placeholder)
-    File.chmod!(token, 0o600)
+      token = Path.join(profile, "antigravity-oauth-token")
+      File.write!(token, @placeholder)
+      File.chmod!(token, 0o600)
 
-    answers = fn text -> %{"rules" => [], "default" => %{"text" => text}} end
+      answers = fn text -> %{"rules" => [], "default" => %{"text" => text}} end
 
-    Scripted.script!(
-      ctx.sandbox.scripted,
-      answers.(
-        "⚠ Individual quota reached. Please upgrade your subscription to increase your " <>
-          "limits. Resets in 2m30s."
+      Scripted.script!(
+        ctx.sandbox.scripted,
+        answers.(
+          "⚠ Individual quota reached. Please upgrade your subscription to increase your " <>
+            "limits. Resets in 2m30s."
+        )
       )
-    )
 
-    {:ok, sandbox} =
-      Sandbox.restart(ctx.sandbox, fn -> :ok end, [
-        {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
-        {"TIGHTBEAM_ANTIGRAVITY_CLI", agy},
-        {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native},
-        {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "0"}
-      ])
+      {:ok, sandbox} =
+        Sandbox.restart(ctx.sandbox, fn -> :ok end, [
+          {"TIGHTBEAM_ANTIGRAVITY_INTERACTIVE", "true"},
+          {"TIGHTBEAM_ANTIGRAVITY_CLI", agy},
+          {"TIGHTBEAM_ANTIGRAVITY_NATIVE_HOME", native},
+          {"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", @first}
+        ])
 
-    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
-    spawn = ["spawn", "--display", "Antigravity limit", "--name", "e2e:antigravity-limit"]
-    agy_args = ["--harness", "antigravity", "--model", gemini_model(ctx), "--key", "agy-limit"]
-    spawned = JSON.decode!(cli!(ctx, spawn ++ agy_args))
-    session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
-    cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer"])
+      ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+      spawn = ["spawn", "--display", "Antigravity limit", "--name", "e2e:antigravity-limit"]
+      agy_args = ["--harness", "antigravity", "--model", gemini_model(ctx), "--key", "agy-limit"]
+      spawned = JSON.decode!(cli!(ctx, spawn ++ agy_args))
+      session = spawned["sessionKey"] || get_in(spawned, ["session", "sessionKey"])
+      cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer"])
 
-    assert await(fn -> held?(ctx, machine) end),
-           "the usage limit did not hold Antigravity: #{inspect(turns(ctx, session))}\n" <>
-             File.read!(ctx.gateway.log_path)
+      assert await(fn -> held?(ctx, machine) end),
+             "the usage limit did not hold Antigravity: #{inspect(turns(ctx, session))}\n" <>
+               File.read!(ctx.gateway.log_path)
 
-    Scripted.script!(ctx.sandbox.scripted, answers.("ANSWERED-AFTER-RESET"))
+      Scripted.script!(ctx.sandbox.scripted, answers.("ANSWERED-AFTER-RESET"))
 
-    {:ok, sandbox} =
-      Sandbox.restart(ctx.sandbox, fn -> :ok end, [{"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}])
+      {:ok, sandbox} =
+        Sandbox.restart(ctx.sandbox, fn -> :ok end, [{"TIGHTBEAM_PROVIDER_ACCOUNTS_ENABLED", "1"}])
 
-    ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
-    assert await(fn -> account(ctx, machine) == ["unknown", "never_verified"] end)
-    cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer after the reset"])
-    assert held?(ctx, machine)
+      ctx = %{ctx | gateway: sandbox.gateway, sandbox: sandbox}
+      assert await(fn -> account(ctx, machine) == ["unknown", "never_verified"] end)
+      cli!(ctx, ["wake", "--session", session, "--prompt", "Please answer after the reset"])
+      assert held?(ctx, machine)
 
-    assert await(fn -> not held?(ctx, machine) end),
-           "the hold did not lift at the reset:\n" <> File.read!(ctx.gateway.log_path)
+      assert await(fn -> not held?(ctx, machine) end),
+             "the hold did not lift at the reset:\n" <> File.read!(ctx.gateway.log_path)
 
-    assert await(fn ->
-             ctx.base_dir
-             |> Substrate.messages(session)
-             |> Enum.any?(&(to_string(&1["content"]) =~ "ANSWERED-AFTER-RESET"))
-           end),
-           "the waiting message did not run: #{inspect(turns(ctx, session))}\n" <>
-             File.read!(ctx.gateway.log_path)
+      assert await(fn ->
+               ctx.base_dir
+               |> Substrate.messages(session)
+               |> Enum.any?(&(to_string(&1["content"]) =~ "ANSWERED-AFTER-RESET"))
+             end),
+             "the waiting message did not run: #{inspect(turns(ctx, session))}\n" <>
+               File.read!(ctx.gateway.log_path)
 
-    refute Enum.any?(turns(ctx, session), &(to_string(&1["error"]) =~ "Sign in")),
-           "a turn was refused: #{inspect(turns(ctx, session))}"
+      refute Enum.any?(turns(ctx, session), &(to_string(&1["error"]) =~ "Sign in")),
+             "a turn was refused: #{inspect(turns(ctx, session))}"
 
-    assert_rows(ctx, rows)
+      assert_rows(ctx, rows)
+    end
   end
 
   # A Gemini model the pinned agy lists itself.
